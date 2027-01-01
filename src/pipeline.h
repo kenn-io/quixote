@@ -190,6 +190,9 @@ struct OutputState {
   // text. Codes may be build-row or entry numbers, so equal texts can have
   // different codes and must never be compared in place of the texts.
   uint64_t accepts_coded_text = 0;
+  // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
+  // writes the texts of these rows out. Empty if there are none.
+  std::vector<bool> gathers_text;
   // Bitmask of output columns with texts that the consumer does not read,
   // except for whether they are NULL.
   uint64_t counted_text = 0;

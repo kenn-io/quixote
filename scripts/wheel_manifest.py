@@ -178,6 +178,7 @@ BINDING_TESTS = (
     "test_radix_swiss_regex_perf",
     "test_regex",
     "test_retention",
+    "test_rows",
     "test_runtime_bindings_perf",
     "test_sancho",
     "test_shutdown",

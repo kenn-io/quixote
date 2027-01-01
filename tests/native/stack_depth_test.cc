@@ -561,6 +561,11 @@ void SanchoTest(std::span<const size_t> sizes = kSizes) {
   refused("days after days of an unknown name", [&](size_t n) { return row("nope" + Repeat(" + 1 day", n)); });
   refused("midnights of an unknown name", [&](size_t n) { return row(Repeat("midnight(date(", n) + "nope" + Repeat(", \"UTC\"), \"UTC\")", n)); });
   refused("lookups before days that are too late", [&](size_t n) { return last("t of s before midnight(date(ts, \"UTC\")" + Repeat(" + 1 day", n) + ", \"UTC\")"); });
+  // Each of them is a shallow definition of its own, and all together say where a month begins.
+  refused("lookups before months that are too late", [&](size_t n) {
+    return input + "table m: each group of t by s, month = floor(date(ts, \"UTC\"), 1 month)\n  x = sum(x)\n\ntable r: each row of t\n  let a0 = floor(date(ts, \"UTC\"), 1 month)" +
+           Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i + 1) + " = a" + std::to_string(i) + " + 1 month"; }) + "\n  y = last(m of s before a" + std::to_string(n) + ").x\n";
+  });
   for (const auto* open : {"(", "- ", "max(", "t of (", "t of ", "last(t of s through ", "not ", "1 if x > 2 else ", "1 if ", "x in (", "x otherwise ", "x < ", "prior(", "max(history of ", "count(where ", "sum(x within (", "t[", "exists(t as o where ", "x ^ ", "x ^ -", "greatest(x, ", "concat(s, ", "round(", "midnight(date("})
     refused(open, [&](size_t n) { return row(Repeat(open, n)); });
 }

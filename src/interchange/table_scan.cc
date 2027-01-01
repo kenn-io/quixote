@@ -790,7 +790,7 @@ struct KeyColumn {
 
   Column Read(const std::shared_ptr<const ForeignBatches>& batches, size_t batch, uint64_t begin, uint64_t rows,
               const std::shared_ptr<QueryBudget>& budget, bool allow_pin,
-              std::shared_ptr<const Dictionary>& out_dict) const {
+              std::shared_ptr<const Dictionary>& out_dict, bool validated) const {
     const uint32_t id = of_batch[batch];
     auto entries = AcquireDict(batches, batch, budget, allow_pin, false, out_dict);
     const bool ascends = out_dict ? out_dict->Ascends()
@@ -798,7 +798,7 @@ struct KeyColumn {
     const auto& array = batches->arrays[batch];
     const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
     return ReadKey(schema(), *Array(array), field, array.offset + static_cast<int64_t>(begin), static_cast<int64_t>(rows),
-                   {owner, budget, true}, std::move(entries), ascends);
+                   {owner, budget, true}, std::move(entries), ascends, validated);
   }
 
   std::shared_ptr<const NestedColumns> SharedDictionary(const std::shared_ptr<const ForeignBatches>& batches,
@@ -892,8 +892,9 @@ void CheckBatches(const ForeignBatches& batches, const Schema& table, std::span<
   }
 }
 
-// Checks and converts some rows of a batch. The result keeps the memory of the producer.
-Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selected& columns, size_t index, uint64_t begin, uint64_t rows) {
+// Checks and converts some rows of a batch. The result keeps the memory of the producer. What it converts can take `most_bytes`.
+Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selected& columns, size_t index, uint64_t begin, uint64_t rows,
+               uint64_t most_bytes = UINT64_MAX) {
   struct Part {
     std::shared_ptr<const ForeignBatches> batches;
     std::vector<ArrowArray*> children;
@@ -916,7 +917,7 @@ Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selec
   part.value.private_data = state.release();
   // Lists and records have all of their items and fields. Each part would check those of the others again.
   const bool cut = begin || static_cast<int64_t>(rows) != whole.length;
-  return ReadArray(&columns.schema, &part.value, nullptr, true, cut);
+  return ReadArray(&columns.schema, &part.value, nullptr, true, cut, most_bytes);
 }
 
 class State final : public ScanState {
@@ -925,6 +926,7 @@ class State final : public ScanState {
       : table_(std::move(table)), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
         end_row_(projection.end_row),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
+        gathered_text_(projection.gathered_text),
         coded_filters_(projection.coded_filters), byte_lengths_(projection.byte_lengths),
         char_lengths_(projection.char_lengths), validity_only_(projection.validity_only),
         validity_filters_(projection.validity_filters),
@@ -1542,7 +1544,7 @@ class State final : public ScanState {
       }
     }
 
-    // Lazy fallback: for WorksOnDictionary (= / <>), SelectRows evaluates directly on coded columns zero-copy.
+    // Lazy fallback: for WorksOnDictionary, SelectRows evaluates directly on coded columns zero-copy.
     if (entry.works_on_dict) {
       return SelectRows(scratch, entry.plan, {&col, 1}, 0, count, selection, nullptr,
                         all ? std::nullopt : std::optional(SelectedPrefix{0, active}))
@@ -1819,6 +1821,9 @@ class State final : public ScanState {
         }
       } else {
         output = wanted(column, coded_text_, true);
+        // Numbers are the shorter way for these, whatever the size of the dictionary, because the consumer writes out the texts of the rows
+        // that it keeps. But one that reads numbers itself, or hands them on to such a step, wants none of a dictionary that is too large.
+        if (!output.key && !contains(coded_text_, column)) output = wanted(column, gathered_text_, false);
         // Keep dictionary text/binary outputs coded in first/later and decode in byte-bounded slices charged to budget_
         // so 32-bit offsets cannot overflow and tight memory limits are enforced.
         if (!output.key && table_->schema.fields[column].type.has_byte_offsets()) {
@@ -1883,7 +1888,7 @@ class State final : public ScanState {
         columns[spec.slot] = spec.key->of_batch[part.batch] == KeyColumn::kTexts
                                  ? Columns(read(spec.key->texts)).front()
                                  : spec.key->Read(batches_, part.batch, part.begin, part.rows, budget_, allow_pin,
-                                                  out_dicts[spec.slot]);
+                                                  out_dicts[spec.slot], table_->validated);
       }
     }
     out = std::move(columns);
@@ -1926,7 +1931,7 @@ class State final : public ScanState {
   BudgetResource resource_;
   const bool filtering_;
   const uint64_t end_row_;
-  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_, char_lengths_,
+  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, gathered_text_, coded_filters_, byte_lengths_, char_lengths_,
       validity_only_, validity_filters_;  // See ScanProjection.
   std::vector<std::shared_ptr<const BoundExpr>> predicates_;
   std::vector<EntryFilter> entry_filters_;
@@ -1954,6 +1959,20 @@ class State final : public ScanState {
   std::vector<std::unique_ptr<Context>> contexts_;
 };
 
+// Lists the texts that the consumer only hands on, and that this step does not read itself, in `gathered_text`.
+void ProjectGatheredText(const BoundPlan& plan, ScanProjection& projection) {
+  if (projection.gathers_text.empty() || plan.aggregate || !plan.order.empty() || plan.ExtendsRows() || plan.single_row ||
+      plan.distinct != BoundPlan::Distinct::None) return;
+  std::vector<bool> reads(projection.outputs.size()), gathers(projection.outputs.size());
+  for (size_t out = 0; out < plan.values.size(); ++out) {
+    const auto& value = *plan.values[out];
+    if (projection.gathers_text[out] && value.op == Op::Column) gathers[value.column] = true;
+    else VisitColumnRefs(value, [&](size_t slot) { reads[slot] = true; });
+  }
+  for (size_t slot = 0; slot < gathers.size(); ++slot)
+    if (gathers[slot] && !reads[slot]) projection.gathered_text.push_back(projection.outputs[slot]);
+}
+
 class Plan final : public ScanPlan {
  public:
   explicit Plan(std::shared_ptr<const TableInMemory> table) : table_(std::move(table)) {}
@@ -1961,11 +1980,21 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  NoValues HasNoValues(size_t column) const override {
+    const auto batches = table_->open(std::span(&column, 1));
+    CheckBatches(*batches, table_->schema, std::span(&column, 1));
+    const auto only_nulls = [&](const auto& batch) {
+      const auto& values = *batch.children[batches->places[0]];
+      return values.null_count == values.length;  // PyArrow and Polars always count them.
+    };
+    return std::ranges::all_of(batches->arrays, only_nulls) ? NoValues::InRows : NoValues::Unknown;
+  }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection, true, table_->dictionary_columns);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectCodedText(plan, projection, true);
+    ProjectGatheredText(plan, projection);
     auto only_column = [&](const BoundExpr& expr) -> std::optional<size_t> {
       std::optional<size_t> only;
       bool one = true;
@@ -2016,7 +2045,8 @@ class Plan final : public ScanPlan {
       }
       FindPieces(batches->arrays.size(), places_of_pieces, length, [&](size_t i) { return static_cast<uint64_t>(batches->arrays[i].length); },
                  [&](size_t piece, size_t i, uint64_t row, uint64_t count) {
-        const auto batch = ReadRows(batches, selected, i, row, count);
+        // Texts of a dictionary are written out here. If they are long, that takes longer than a look is worth.
+        const auto batch = ReadRows(batches, selected, i, row, count, std::max<uint64_t>(1 << 20, count * 4096));
         std::vector<Column> all(table_->schema.fields.size());
         for (size_t c = 0; c < columns.size(); ++c) all[columns[c]] = Columns(batch)[c];
         out.push_back({piece, MakeUncheckedBatch(budget, table_->schema, count, all)});

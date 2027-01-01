@@ -656,7 +656,15 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   }
   // For two tables without a condition, their sizes tell enough.
   const auto filtered = [](const QueryStats& leaf) { return leaf.rows < leaf.base_rows; };
-  if (rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed)) && (n > 2 || std::ranges::any_of(leaf_stats, filtered)))
+  double largest = 0.0, second = 0.0;
+  bool in_memory = false;
+  for (const auto& leaf : leaf_stats) {
+    in_memory |= !leaf.has_parquet_probe;
+    second = std::max(second, std::min(largest, leaf.base_rows));
+    largest = std::max(largest, leaf.base_rows);
+  }
+  const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
+  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered))
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
 
   for (auto& ec : equiv_classes) {

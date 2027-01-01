@@ -28,6 +28,7 @@
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "sort.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
@@ -253,6 +254,49 @@ void BestRowsOnDiskSurviveTheBound(size_t contexts, uint64_t memory, int64_t row
     CHECK(runtime->stats().total_spilled_bytes > spilled);
   }
   CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+// The pages of the scan fill the memory, so the sort writes runs that are too short to find a bound in one of them. Their marks give
+// one together, and the scan drops rows. How many depends on how far ahead it is. See ShortRunsFindABound() in sort_memory_test.cc.
+void ShortRunsBoundTheScan(size_t contexts, const std::string& key, int64_t limit, uint64_t memory) {
+  constexpr int64_t kRows = 300000;
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  const auto runtime = MakeTestRuntime({.cpu_threads = contexts, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"});
+  Session session(runtime, 512 << 20);
+  WriteParquet(session.Sql("SELECT k, k // 1000 AS ties, range AS id FROM (SELECT range, range * 7919 % " + std::to_string(kRows) + " AS k FROM range(" + std::to_string(kRows) + "))"),
+               folder / "t.parquet", {.row_group_rows = 30000, .page_rows = 30000});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  const auto sql = "SELECT k, id FROM t ORDER BY " + key + " LIMIT " + std::to_string(limit);
+  const auto read = [](ResultStream& stream) {
+    std::vector<std::string> rows;
+    while (const auto batch = stream.Next())
+      for (uint64_t row = 0; row < batch->num_rows(); ++row) rows.push_back(detail::ShowRow(*batch, row));
+    return rows;
+  };
+  auto stream = session.Sql(sql).Stream({.memory_limit = memory, .max_contexts = contexts, .profile = true}), in_memory = session.Sql(sql).Stream({.max_contexts = 1});
+  const auto rows = read(stream);
+  CHECK(rows == read(in_memory) && int64_t(rows.size()) == limit);
+  CHECK(stream.profile()->total_spilled_bytes > 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+// The texts of the key get shorter from run to run, and the longest ones come first in the order. So the marks of the first runs stay,
+// and those of later ones must not count as if all were as short.
+void MarksOfLongTextsTakeLittle() {
+  constexpr uint64_t kMemory = 2 << 20;
+  constexpr int64_t kLimit = 3000;
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  const auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"});
+  Session session(runtime, 512 << 20);
+  WriteParquet(session.Sql("SELECT repeat('a', 4000 // (1 + range // 500)) || range AS s, range AS id FROM range(20000)"), folder / "t.parquet", {.row_group_rows = 500, .page_rows = 50});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  detail::MostBytesOfMarks() = 0;
+  int64_t rows = 0;
+  auto stream = session.Sql("SELECT s, id FROM t ORDER BY s DESC LIMIT " + std::to_string(kLimit)).Stream({.memory_limit = kMemory, .max_contexts = 1});
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == kLimit && detail::MostBytesOfMarks() > 0 && detail::MostBytesOfMarks() <= kMemory / 128);
 }
 
 // Threads share the rows of a large group in the second pass too. A row where two parts meet must neither be lost nor come
@@ -696,6 +740,10 @@ int main() {
   RUN(BestRowsOnDiskSurviveTheBound(1, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 400, 64 << 10));
+  for (const size_t contexts : {1, 4}) RUN(ShortRunsBoundTheScan(contexts, "k", 10000, 2 << 20));
+  for (const size_t contexts : {1, 4}) RUN(ShortRunsBoundTheScan(contexts, "k", 40000, 3 << 20));
+  RUN(ShortRunsBoundTheScan(1, "ties DESC, id", 10000, 2 << 20));
+  RUN(MarksOfLongTextsTakeLittle());
   RUN(ReadsOnlyGroupsThatCanWin());
   RUN(AllHearOfTheFetch());
   RUN(FewRowsBoundTheScanOfManyContexts());

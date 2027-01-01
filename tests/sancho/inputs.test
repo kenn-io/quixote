@@ -308,6 +308,32 @@ table result: each row of daily
 ----
 line 4, column 8: 'day' is both a series and the time
 
+# The type of a column without any value does not matter for an optional input. In a view, NULL has none at all.
+statement ok
+CREATE TABLE quiet AS SELECT i, NULL::DOUBLE AS note FROM (VALUES (1), (2)) AS t(i)
+
+statement ok
+CREATE VIEW silent AS SELECT i, NULL AS note, note AS number FROM quiet
+
+program
+input silent
+  key i : int
+  note : text?
+  number : date?
+
+input quiet
+  i : int
+  note : instant?
+
+table result: each row of quiet
+  keep i, note
+  text = silent[i].note
+  day  = silent[i].number otherwise 2026-01-05
+----
+i int64  note timestamp(ns, UTC)?  text utf8?  day date32
+1        NULL                      NULL        2026-01-05
+2        NULL                      NULL        2026-01-05
+
 # The type of a key cannot allow missing values, so there is no hint to write one that does.
 statement ok
 CREATE TABLE holes AS SELECT * FROM (VALUES ('a', 1.5::DOUBLE), (NULL, 2.5)) AS t(name, x)

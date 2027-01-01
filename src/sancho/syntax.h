@@ -180,6 +180,7 @@ struct Node {
   NodePtr valid_for = {};          // how long a row is valid at most, or null.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
   std::unique_ptr<Along> along = {};  // Of a Call, or null.
+  bool distinct = false;              // Of a Call: `count(distinct x)`.
   NodePtr condition = {};             // Of a Call or Rows: what stands behind `where`.
   NodePtr over = {};                  // Of a Call in a measure: the name of the rows that it goes over, if it is used for those of another table.
   std::string alias = {};             // Of Rows: the name of one of them in the condition, or empty.

@@ -58,6 +58,9 @@ std::string Show(const ValuePtr& value) {
     case Op::Subtract: op = "-"; break;
     case Op::Multiply: op = "*"; break;
     case Op::Count: op = "count"; break;
+    case Op::CountDistinct: op = "count", more = ", \"distinct\": true"; break;
+    case Op::Any: op = "any"; break;
+    case Op::Every: op = "every"; break;
     case Op::Sum: op = "sum"; break;
     case Op::Mean: op = "mean"; break;
     case Op::Min: op = "min"; break;
@@ -132,6 +135,7 @@ std::string Show(const TableCore& table) {
          }) +
          ", \"keys\": " + Places(table.keys) + ", \"series\": " + Places(table.series) + (table.time ? ", \"time\": " + std::to_string(*table.time) : "") +
          ", \"ties\": " + Places(table.ties) + ", \"clock\": " + (table.clock ? "true" : "false") + (table.delay ? ", \"delay\": " + std::to_string(table.delay) : "") +
+         (table.period ? ", \"period\": [" + Json(table.period->length) + ", " + Json(table.period->zone) + "]" : "") +
          ", \"status\": " + Json(table.status == TableCore::Status::Constant ? "constant" : table.status == TableCore::Status::Timed ? "timed" : "open") +
          (input ? "" : ", \"source\": " + std::to_string(table.source) + (table.where.empty() ? "" : ", \"where\": " + List<ValuePtr>(table.where, [](const auto& condition) { return Show(condition); })) +
                           ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); }) +

@@ -54,7 +54,9 @@ def must_fit(printed: dict, data: pa.Table) -> None:
         name, kind = column["name"], type_of(column)
         if name not in data.column_names:
             raise ProgramFails(f"the table {printed['name']} has no column {name}")
-        if not holds(kind, data.schema.field(name).type):
+        # The type "null" says nothing about the values, and another one only if there is a value. But a type that allows none to be missing has to fit.
+        have = data.schema.field(name).type
+        if not holds(kind, have) and not pa.types.is_null(have) and not (kind.optional and data.column(name).null_count == len(data)):
             raise ProgramFails(f"{printed['name']}.{name} is {data.schema.field(name).type} in the data, which is no {kind}")
 
 
@@ -78,7 +80,9 @@ def holds(kind: Type, have: pa.DataType) -> bool:
 
 
 def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
-    if kind.name == "date":
+    if column.null_count == len(column):
+        found = [None] * len(column)
+    elif kind.name == "date":
         found = column.cast(pa.date32()).cast(pa.int32()).to_pylist()
     elif column.type == pa.month_day_nano_interval():  # What DuckDB has. The difference of two times has no months.
         found = [None if value is None else value.days * 86_400 * 10**9 + value.nanoseconds for value in column.to_pylist()]
@@ -117,7 +121,7 @@ class Reader:
         name = [column["name"] for column in printed["columns"]]
         order = [*([printed["time"]] if "time" in printed else []), *printed["ties"]]
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], type_of(printed["columns"][printed["time"]]) if printed["clock"] else None)
-        made.timed, made.delay = "time" in printed, printed.get("delay", 0)
+        made.timed, made.delay, made.period = "time" in printed, printed.get("delay", 0), period_of(printed)
         keys = printed["keys"] if made.kind == "group" else []
         columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}
@@ -192,11 +196,11 @@ class Reader:
             return Expr("round_to", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op in ("prior", "next"):
             return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
-        if op in ("count", "sum", "mean", "min", "max", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max"):
+        if op in ("count", "any", "every", "sum", "mean", "min", "max", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max"):
             line = self.along(e, whose) if "along" in e else Members("member")
             inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one. Beside others it stays.
             condition = self.expr(e["where"], inside) if "where" in e else None
-            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, isinstance(line, Own), {"quantile": Fraction(repr(float(e["q"])))} if op == "quantile" else {}))
+            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, isinstance(line, Own), {"quantile": Fraction(repr(float(e["q"])))} if op == "quantile" else {"distinct": e.get("distinct", False)}))
         return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])
 
 
@@ -219,6 +223,14 @@ def type_of(printed: dict) -> Type:
     name, _, zone = printed["type"].partition(" in ")
     name, *digits = re.findall(r"\w+", name)
     return Type(name, printed["optional"], *map(int, digits), **({"zone": zone.strip('"')} if zone else {}))
+
+
+def period_of(printed: dict) -> tuple[int, int, str] | None:
+    """The months, the days and the time zone of the periods that the times of a table begin."""
+    if "period" not in printed:
+        return None
+    length, zone = printed["period"]
+    return (*literal(length, Type("period")), zone)
 
 
 def literal(text: str, kind: Type):

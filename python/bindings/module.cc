@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "batch.h"
 #include "expression.h"
 #include "file_error.h"
 #include "path_text.h"
@@ -676,6 +677,44 @@ void Close(PyStream& stream) {
   WithoutGil unlock;
   stream.value->Close(); stream.value.reset(); stream.session.reset();
 }
+// Goes through the rows of a stream and keeps only the batch that it is at. An error or Ctrl+C closes the stream.
+class StreamRows {
+ public:
+  explicit StreamRows(nb::object stream) : owner_(std::move(stream)), stream_(nb::cast<PyStream&>(owner_)) { Busy open(stream_); }
+  ~StreamRows() { Drop(batch_); }
+  nb::object Next() {
+    nb::object row;
+    try {
+      Busy busy(stream_);
+      if (FindRow()) row = reader_->Read(*batch_, row_++);
+    } catch (...) {
+      auto first = std::current_exception();
+      if (!first) StopThread();
+      if (!stream_.busy) try { Close(stream_); } catch (...) {}
+      std::rethrow_exception(first);
+    }
+    if (!row.is_valid()) throw nb::stop_iteration();
+    return row;
+  }
+
+ private:
+  bool FindRow() {
+    while (!batch_ || row_ == batch_->num_rows()) {
+      Drop(batch_);
+      row_ = 0;
+      batch_ = Wait(*stream_.value, [&] { return stream_.value->Next(); });
+      if (!batch_) return false;
+      detail::RequireCanonicalBatch(*batch_);
+    }
+    if (!reader_) reader_.emplace(batch_->schema());
+    return true;
+  }
+  nb::object owner_;
+  PyStream& stream_;
+  std::optional<RowReader> reader_;
+  std::optional<Batch> batch_;
+  uint64_t row_ = 0;
+};
 nb::module_ ImportOptional(const char* module_name, const char* method_name) {
   try {
     return nb::module_::import_(module_name);
@@ -1772,6 +1811,10 @@ void Bind(nb::module_& module) {
     .def("to_polars", [](nb::handle self) {
       return ImportOptional("polars", "to_polars").attr("DataFrame")(self);
     }, "Return a Polars DataFrame through the Arrow C Stream interface. Requires polars.\nPolars copies types that it stores in another way. Buffers that it shares count toward runtime\nheld_bytes until released.")
+    .def("rows", &Rows,
+         "Return all rows as a list of tuples of Python values. Needs no other package.\n"
+         "The values are those of PyArrow's to_pylist(), but always of Python itself: a datetime, for example.\n"
+         "One that Python cannot hold, such as a time with nanoseconds, is an error. For many rows use to_arrow().")
     .def("__repr__", [](const Table& self) {
       return "Result(num_rows=" + std::to_string(self.num_rows()) +
              ", schema=" + FormatSchemaSummary(self.schema()) + ")";
@@ -1788,6 +1831,9 @@ void Bind(nb::module_& module) {
              ", schema=" + FormatSchemaSummary(self.schema()) + ")";
     })
     .def("__arrow_c_array__", ExportBatch, "requested_schema"_a = nb::none());
+  nb::class_<StreamRows>(module, "_RowIterator")
+    .def("__iter__", [](nb::handle self) { return nb::borrow(self); })
+    .def("__next__", &StreamRows::Next);
   nb::class_<PyStream>(module, "Stream", "Single-consumer batch cursor. Close or use a with block to cancel/drain unfinished work.\nArrow stream export transfers the cursor; retained batches remain valid.")
     .def_prop_ro("profile", [](PyStream& self) -> std::optional<QueryProfile> {
       if (self.completion) if (auto p = self.completion->Get()) return *p;
@@ -1804,6 +1850,9 @@ void Bind(nb::module_& module) {
       if (!batch) throw nb::stop_iteration();
       return *batch;
     })
+    .def("rows", [](nb::object self) { return std::make_unique<StreamRows>(std::move(self)); },
+         "Iterate the rows as tuples of Python values, like Result.rows(). Pulls one batch after the other and\n"
+         "keeps only the one that it is at. An error closes the stream, and so does Ctrl-C.")
     .def("close", Close)
     .def("__enter__", [](PyStream& self) -> PyStream& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PyStream& self, nb::handle, nb::handle, nb::handle) { Close(self); }, nb::arg().none(), nb::arg().none(), nb::arg().none())

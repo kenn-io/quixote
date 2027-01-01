@@ -453,19 +453,27 @@ struct GroupSpill {
              std::optional<Batch>& frame, unsigned level, BudgetResource* resource, size_t context = 0) {
     if (!frame->num_rows()) return;
     std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
-    {
-      GroupState::Buckets buckets(files.size(), resource);
-      GroupState::PartitionPartials(*frame, level, buckets);
-      for (size_t p = 0; p < files.size(); ++p) {
-        if (buckets[p].empty()) continue;
-        if (buckets[p].size() == frame->num_rows()) {
-          parts.emplace_back(p, *frame);
-          break;
-        }
-        const auto column = GatherColumn(budget, frame_schema.fields[0], Columns(*frame)[0], buckets[p]);
-        parts.emplace_back(p, MakeSinkBatch(budget, frame_schema, buckets[p].size(), {&column, 1}));
-      }
+    GroupState::Buckets buckets(files.size(), resource);
+    GroupState::PartitionPartials(*frame, level, buckets);
+    const auto part = [this, budget](const Batch& all, std::span<const uint32_t> rows) {
+      if (rows.size() == all.num_rows()) return all;
+      const auto column = GatherColumn(budget, frame_schema.fields[0], Columns(all)[0], rows);
+      return MakeSinkBatch(budget, frame_schema, rows.size(), {&column, 1});
+    };
+    try {
+      for (size_t p = 0; p < files.size(); ++p) if (!buckets[p].empty()) parts.emplace_back(p, part(*frame, buckets[p]));
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      // All parts of a small frame take several times as much as the frame, since each has a header. So they are made where they are
+      // written, one after the other.
+      std::pmr::vector<std::pair<size_t, Batch>>(resource).swap(parts);
+      query.StartIO(context, [this, &files, budget, part, all = std::move(*frame), buckets = std::move(buckets)] {
+        for (size_t p = 0; p < files.size(); ++p) if (!buckets[p].empty()) WritePart(files, p, part(all, buckets[p]), budget);
+      });
+      frame.reset();
+      return;
     }
+    GroupState::Buckets(resource).swap(buckets);
     frame.reset();
     WriteParts(query, budget, files, context, std::move(parts));
   }
@@ -507,11 +515,15 @@ struct GroupSpill {
       const size_t start = n ? context % n : 0;
       for (size_t i = 0; i < n; ++i) {
         const auto& [p, frame] = parts[(start + i) % n];
-        std::lock_guard guard(file_locks[p % file_locks.size()]);
-        if (!files[p]) files[p].emplace(budget->state()->ledger);
-        SpillWriter::Write(*files[p], frame, budget);
+        WritePart(files, p, frame, budget);
       }
     });
+  }
+
+  void WritePart(Files& files, size_t p, const Batch& frame, const std::shared_ptr<QueryBudget>& budget) {
+    std::lock_guard guard(file_locks[p % file_locks.size()]);
+    if (!files[p]) files[p].emplace(budget->state()->ledger);
+    SpillWriter::Write(*files[p], frame, budget);
   }
 
   Phase phase = Phase::Input;
@@ -1972,7 +1984,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 GroupState& group;
               } asks{group};
               if (spillable && SumPredicate()) group.before_expanding = &ask;
-              if (prefix_) PrepareEntries(local.scratch, group.plan, columns, group);
+              if (prefix_ && !has_distinct_) PrepareTexts(local.scratch, group.plan, columns, selection ? selection->size() : count, group);
               if (has_distinct_ ||
                   (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
                        budget_->state()->limit / groups_.size() / 32)) &&
@@ -6610,6 +6622,7 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   projection.cutoff = cutoff;
   projection.filtering |= selects_rows;
   projection.accepts_coded_text = output.accepts_coded_text;
+  projection.gathers_text = output.gathers_text;
   scan.ProjectByteLengths(plan, projection);
   scan.ProjectCodedText(plan, projection);
   ProjectCounts(plan, projection);
@@ -8263,6 +8276,18 @@ ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan&
   return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
 }
 
+// For OutputState::gathers_text: the texts that a sort does not read itself. All of its rows leave it through one function, which takes
+// both forms.
+std::vector<bool> TextsToGather(const Schema& input_schema, const BoundPlan& consumer) {
+  if (consumer.order.empty() || consumer.aggregate || consumer.ExtendsRows() || consumer.single_row || !consumer.predicates.empty() ||
+      consumer.distinct != BoundPlan::Distinct::None || !IsPassThroughValues(consumer, input_schema)) return {};
+  std::vector<bool> texts;
+  for (const auto& field : input_schema.fields) texts.push_back(field.type.has_byte_offsets());
+  for (const auto& key : consumer.order) texts[key.column] = false;
+  if (std::ranges::find(texts, true) == texts.end()) texts.clear();
+  return texts;
+}
+
 // The same for the input columns that a step hands on to `output` as they are: output column i is input column sources[i], if the input
 // has that. What the step behind it does with them counts then. A column that the step reads itself is not among them.
 ConsumerTextMasks PassedTexts(const Schema& input_schema, std::span<const size_t> sources, uint64_t read, const OutputState& output) {
@@ -8280,6 +8305,19 @@ ConsumerTextMasks PassedTexts(const Schema& input_schema, std::span<const size_t
 
 void MarkColumns(uint64_t& columns, const BoundExpr& expr) {
   VisitColumnRefs(expr, [&](size_t column) { if (column < 64) columns |= uint64_t{1} << column; });
+}
+
+// For the left side of a join, whatever the step behind the join takes. It looks at the texts of its keys and of its condition.
+std::vector<bool> TextsToGather(const JoinPlan& join) {
+  if (join.asof || join.type == JoinType::RightSemi || join.type == JoinType::RightAnti) return {};
+  std::vector<bool> texts;
+  for (const auto& field : join.left.plan->schema.fields) texts.push_back(field.type.has_byte_offsets());
+  for (const auto key : join.left_keys) texts[key] = false;
+  if (join.filter)
+    for (const auto& predicate : join.filter->predicates)
+      VisitColumnRefs(*predicate, [&](size_t column) { if (column < texts.size()) texts[column] = false; });
+  if (std::ranges::find(texts, true) == texts.end()) texts.clear();
+  return texts;
 }
 
 // For the left side of a join.
@@ -8520,6 +8558,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const auto passed = PassedTexts(*join, *joined);
     left->accepts_coded_text |= passed.coded;
     left->counted_text |= passed.counted & ~left->accepts_coded_text;
+    left->gathers_text = TextsToGather(*join);
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.
@@ -8629,6 +8668,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         const auto text_masks = ConsumerTextUsage(stage->schema, **next, stage->keys.size());
         destination->accepts_coded_text = text_masks.coded;
         destination->counted_text = text_masks.counted;
+        destination->gathers_text = TextsToGather(stage->schema, **next);
       }
       // The batches of a scan carry their places, and need not wait for each other.
       if (by_place && input->scan && !stage->row_limit) {

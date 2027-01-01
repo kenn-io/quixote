@@ -856,6 +856,12 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
       hit_limit = e.code() == ErrorCode::ResourceLimit;
     }
     CHECK(hit_limit);
+    // The planner looks at a few rows, and would write these texts out for each of them. It does without if that takes too long.
+    const auto looks = [&](uint64_t rows) {
+      return detail::VisitSomeRows(*detail::QueryAccess::Data(interop::ScanTable(tight, table)).input, {true}, std::vector<uint64_t>{0, 20'000}, rows,
+                                   [](size_t, std::span<const detail::Column>, uint64_t, uint64_t) {});
+    };
+    CHECK(looks(8) && !looks(16));
     // length(k) evaluates per dictionary entry without decoding.
     CHECK(Number(tight.Sql("SELECT sum(length(k))::BIGINT AS s FROM big").Collect()) == kRows * 65536);
     CHECK(Number(tight.Sql("SELECT count(*) AS n FROM big WHERE k = k").Collect()) == kRows);

@@ -32,9 +32,9 @@ bool OffsetsAscend(const NestedColumns& dictionary);
 // A grouping reads only the entries named by non-null rows. A producer can supply several numbers for the same
 // text, or different dictionaries from one batch to the next. The grouping interns the strings by value.
 // Checks the numbers of `rows` rows from `skip`. If the offsets of the dictionary did not pass OffsetsAscend, it also checks
-// those of each entry that a row names.
+// those of each entry that a row names. With `validated`, an earlier call has checked all numbers of the column already.
 Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip, int64_t rows,
-               const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked);
+               const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked, bool validated = false);
 // Reads only the effective validity (combining index and dictionary-entry validity) without touching dictionary
 // offsets or text bytes. When `validated` is true, indices and non-nullability were already checked at registration.
 Column ReadKeyValidity(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip,

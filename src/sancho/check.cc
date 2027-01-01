@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "c_locale.h"
+#include "decimal.h"
 #include "plan_work.h"
 #include "sancho/core.h"
 #include "sancho/days.h"
@@ -494,7 +495,7 @@ class TableChecker {
     if (!kept(of.series) || (of.time && !kept({*of.time})) || !kept(of.ties)) return out;  // Then it has no order that a program could use.
     out.series = places(of.series), out.ties = places(of.ties);
     if (of.time) out.time = places({*of.time})[0];
-    out.clock = of.clock, out.delay = of.delay, out.hindsight = of.hindsight;
+    out.clock = of.clock, out.delay = of.delay, out.period = of.period, out.hindsight = of.hindsight;
     if (out.clock && !out.hindsight)
       for (const auto& [name, place] : line.names) out.columns[*out.Find(name)].hindsight = of.columns[*of.Find(name)].hindsight;
     return out;
@@ -691,13 +692,14 @@ class TableChecker {
     for (const auto t : source_.ties) out_.ties.push_back(Take(t));
     out_.clock = source_.clock;
     out_.delay = source_.delay;
+    out_.period = source_.period;
     out_.sorted = out_.follows = source_.sorted;
     inherited_ = out_.columns.size();
   }
 
   void GroupKeys() {
-    // Keys that are made from the time of the rows, and how much later than their time the rows of such a group are known.
-    std::vector<std::pair<std::size_t, int64_t>> moments;
+    // Keys that are made from the time of the rows, and how much later than their time, or than the end of their period, the rows of such a group are known.
+    std::vector<std::pair<std::size_t, AsTime>> moments;
     std::optional<std::size_t> chosen;
     for (const auto& key : table_.keys) {
       if (out_.Find(key.name)) Refuse(key.place, "the group key '" + key.name + "' is there twice");
@@ -717,8 +719,8 @@ class TableChecker {
       out_.keys.push_back(place);
       auto later = Later(*value);
       // Without a clock a day puts the groups in order if the program says so. Most dates are no time of their row.
-      if (key.time && !later && !source_.clock && value->type.kind == Kind::Date && !value->type.optional) later = 0;
-      if (later) moments.emplace_back(place, *later);
+      if (key.time && !later && !source_.clock && value->type.kind == Kind::Date && !value->type.optional) later = AsTime{};
+      if (later) moments.emplace_back(place, *std::move(later));
       if (!key.time) continue;
       if (!later && NoPlace(value->type)) Refuse(key.place, kNoPlace, "write for example `time " + key.name + " = date(…, \"America/New_York\")`");
       if (!later) Refuse(key.place, "'" + key.name + "' is not made from the time of '" + source_.name + "'", "a time is that of the rows, or for example `floor(" + (source_.time ? source_.columns[*source_.time].name : "ts") + ", 5 min)`");
@@ -733,8 +735,12 @@ class TableChecker {
     const auto& [time, later] = moments[chosen.value_or(0)];
     out_.time = time;
     out_.clock = source_.clock;
-    if (source_.clock && __builtin_add_overflow(source_.delay, later, &out_.delay))
-      Refuse(table_.keys[time].place, "a group would be known more than 292 years after its beginning");
+    if (source_.clock) {
+      const auto delay = later.delay + source_.delay;
+      if (delay > std::numeric_limits<int64_t>::max()) Refuse(table_.keys[time].place, "a group would be known more than 292 years after its beginning");
+      out_.delay = static_cast<int64_t>(delay);
+      out_.period = later.period;
+    }
     for (const auto k : out_.keys)
       if (k != time) out_.series.push_back(k);
   }
@@ -745,20 +751,27 @@ class TableChecker {
     return "a group key made from the time puts them in order, such as `" + (time.type.kind == Kind::Date ? "week = floor(" + time.name + ", 1 week)`" : "day = date(" + time.name + ", \"America/New_York\")`");
   }
 
-  // Whether a group key gives the groups a time, and how long after it the last row of a group can come.
-  std::optional<int64_t> Later(const Value& key) const {
-    if (!source_.clock) return key.type.kind == Kind::Instant && !key.type.optional ? std::optional<int64_t>(0) : std::nullopt;
+  // A group key that gives the groups a time: how long after it the last row of a group can come, or after the end of its period.
+  struct AsTime {
+    detail::Int128 delay = 0;
+    std::optional<Period> period = {};
+  };
+  std::optional<AsTime> Later(const Value& key) const {
+    if (!source_.clock) return key.type.kind == Kind::Instant && !key.type.optional ? std::optional<AsTime>(AsTime{}) : std::nullopt;
     if (NoPlace(key.type)) return {};  // The same day ends elsewhere at another time.
     const auto is_time = [&](const Value& value) { return value.op == Op::Source && value.index == source_.time; };
-    if (is_time(key) || (IsDayOf(key) && is_time(*key.parts[0]))) return 0;  // A day counts from its end, so all of it is there.
+    if (is_time(key)) return AsTime{0, source_.period};
+    // The period of a row of the source ends so much after its time, and can reach over the end of the group.
+    const auto rest = [&]() -> int64_t { return source_.period ? RestOfPeriod(*source_.period, source_.columns[*source_.time].type.kind == Kind::Instant) : 0; };
+    if (IsDayOf(key) && is_time(*key.parts[0])) return AsTime{rest()};  // A day counts from its end, so all of it is there.
     if (FloorsToPeriod(key)) {
-      const bool of_moment = key.parts.size() == 3;
       const auto& of = *key.parts[0];
       if (!is_time(of) && !(IsDayOf(of) && is_time(*of.parts[0]))) return {};
-      const auto lengths = LengthsOfDays(of_moment ? key.parts[2]->text : key.type.zone);
-      return (of_moment ? lengths.longest : 0) + DaysAfterFirst(key.parts[1]->text) * lengths.step;
+      const auto period = PeriodOf(key);
+      return AsTime{source_.period && !Divides(*source_.period, period) ? rest() : 0, period};
     }
-    if (key.op == Op::Function && key.text == "floor" && key.parts.size() == 2 && key.parts[1]->type.kind == Kind::Duration && is_time(*key.parts[0])) return std::stoll(key.parts[1]->text);
+    if (key.op == Op::Function && key.text == "floor" && key.parts.size() == 2 && key.parts[1]->type.kind == Kind::Duration && is_time(*key.parts[0]))
+      return AsTime{detail::Int128{std::stoll(key.parts[1]->text)} + rest()};
     return {};
   }
 
@@ -1776,12 +1789,12 @@ class TableChecker {
       if (node.condition && node.parts.empty() && !node.along && node.place.use == table_.use) Refuse(node.place, "'" + source_.name + "' has no measure '" + node.text + "'", "a function of the program takes values, and has a `where` in its body");
       Refuse(node.place, "there is no function '" + node.text + "'");
     }
-    return by_itself([&] { return Aggregate(node, aggregate->second); });
+    return by_itself([&] { return Aggregate(node, node.distinct ? Op::CountDistinct : aggregate->second); });
   }
 
   static const std::map<std::string, Op, std::less<>>& kAggregates() {
     static const std::map<std::string, Op, std::less<>> all{{"count", Op::Count}, {"sum", Op::Sum}, {"mean", Op::Mean}, {"min", Op::Min}, {"max", Op::Max},
-                                                            {"median", Op::Quantile}, {"quantile", Op::Quantile}, {"std", Op::Std}, {"corr", Op::Corr},
+                                                            {"median", Op::Quantile}, {"quantile", Op::Quantile}, {"std", Op::Std}, {"corr", Op::Corr}, {"any", Op::Any}, {"every", Op::Every},
                                                             {"first", Op::First}, {"last", Op::Last}, {"time_mean", Op::TimeMean}, {"arg_min", Op::ArgMin}, {"arg_max", Op::ArgMax}};
     return all;
   }
@@ -1988,8 +2001,10 @@ class TableChecker {
       for (const auto& part : node.parts)
         if (!quantile || parts.empty()) parts.push_back(Finished(Bind(*part), part->place));
     auto share = !quantile ? "" : node.parts.size() == 1 ? "0.5" : Share(*node.parts[1]);
-    Type type{Kind::Int};
-    if (op != Op::Count) {
+    Type type{op == Op::Any || op == Op::Every ? Kind::Bool : Kind::Int};
+    if (type.kind == Kind::Bool) {
+      if (parts[0]->type.kind != Kind::Bool) Refuse(node.parts[0]->place, "`" + name + "` takes a condition, and this is " + Name(parts[0]->type.kind), "write for example `" + name + "(size > 100)`");
+    } else if (op != Op::Count && op != Op::CountDistinct) {
       const auto of = parts[0]->type;
       for (std::size_t i = 0; i < (of_floats ? parts.size() : op == Op::Sum || op == Op::Mean ? 1 : 0); ++i) {
         const auto kind = parts[i]->type.kind;
@@ -2000,9 +2015,8 @@ class TableChecker {
       }
       type = of_floats || (op == Op::Mean && of.kind != Kind::Duration) ? Type{Kind::Float} : op == Op::Mean ? of.With(false) : op == Op::Sum ? Type{of.kind, false, of.kind == Kind::Decimal ? 38 : 0, of.scale} : of.With(false);
     }
-    // A Count and a Sum of nothing are 0.
     const bool optional = std::ranges::any_of(parts, [](const auto& part) { return part->type.optional; });
-    type.optional = op == Op::Count || op == Op::Sum ? window.full : !some || optional || op == Op::Std || op == Op::Corr || op == Op::TimeMean;
+    type.optional = OfNothing(op) ? window.full : !some || optional || op == Op::Std || op == Op::Corr || op == Op::TimeMean;
     std::ranges::move(peers, std::back_inserter(parts));
     const bool filtered = condition != nullptr;
     if (filtered) parts.push_back(std::move(condition));

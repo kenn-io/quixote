@@ -18,10 +18,18 @@ struct TextComparison {
   }
 };
 
+// Whether a condition asks which texts of a column come before or after a constant one, or are between two.
+inline bool IsTextRange(const BoundExpr& e) {
+  const auto texts = [](const BoundExpr& column) { return column.op == Op::Column && column.type.has_byte_offsets(); };
+  if (e.op == Op::Between) return texts(*e.left) && e.right->op == Op::Literal && e.otherwise->op == Op::Literal;
+  return (e.op == Op::Less || e.op == Op::LessEqual) &&
+         ((texts(*e.left) && e.right->op == Op::Literal) || (texts(*e.right) && e.left->op == Op::Literal));
+}
+
 // Whether a condition only compares a text column with a text, or looks for NULL. SelectRows can do that with the numbers of
 // dictionary entries too: see Dictionary in utf8.h.
 inline bool WorksOnDictionary(const BoundExpr& e) {
-  return TextComparison::Bind(e) || ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left->op == Op::Column);
+  return TextComparison::Bind(e) || IsTextRange(e) || ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left->op == Op::Column);
 }
 
 struct StringPredicate {
