@@ -455,6 +455,39 @@ void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
     }
   }
 }
+// A list column is put together for its whole row group, and not batch by batch. So a reader needs the memory for that, and a limit
+// that is enough for one of them is enough for a query that could have eight.
+void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
+  constexpr uint32_t kRows = 10'000, kRowGroups = 8;
+  const auto path = (dir / "lists.parquet").string();
+  // Each text is in the file once for its row group, so the column takes far less there than in memory.
+  const std::string text = "repeat(CAST(i % 50 + 100 AS VARCHAR), 20)";
+  WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql(
+                   "SELECT i, [" + text + ", " + text + ", " + text + "] AS texts, [i, i + 1, i + 2, i + 3] AS numbers FROM range(" + std::to_string(kRows * kRowGroups) + ") t(i)"),
+               path, {.row_group_rows = kRows, .page_rows = kRows / 2});
+  const auto works = [&](size_t contexts, const char* columns, bool filters, uint64_t limit, uint64_t seed) {
+    const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 64 << 20});
+    order->Seed(seed);
+    Session session(runtime, limit);
+    EnableParquetSql(session);
+    auto stream = session.Sql(std::string("SELECT ") + columns + " FROM '" + path + "'" + (filters ? " WHERE i % 3 > 0" : "")).Stream();
+    try { CHECK(order->TakeAll(stream) == kRows * kRowGroups - (filters ? (kRows * kRowGroups + 2) / 3 : 0)); }
+    catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    }
+    return true;
+  };
+  for (const auto* columns : {"texts", "numbers", "numbers, i, texts"})
+    for (const bool filters : {false, true}) {
+      uint64_t limit = 1 << 20;
+      while (!works(1, columns, filters, limit, 0)) limit += limit / 8;
+      for (const auto more : {1.2, 2.0, 4.0})
+        for (uint64_t seed = 0; seed < 3; ++seed)
+          if (!works(8, columns, filters, static_cast<uint64_t>(more * static_cast<double>(limit)), seed))
+            throw std::runtime_error(std::string(columns) + (filters ? " with a filter: " : ": ") + std::to_string(limit) + " bytes are enough for one context, and " + std::to_string(more) + " times that is not for eight");
+    }
+}
 // The scan of such a source does not say whether rows can wait. So a stream only lets them wait if each context has plenty of memory.
 void OtherSourcesNeedNoMore() {
   const auto [runtime, order] = ChosenOrder::Make({8, 2, 256 << 20});
@@ -499,5 +532,6 @@ int main() {
   RUN(RowsInUseCountAfterTheirReader(dir));
   RUN(MoreContextsThanParts(dir));
   RUN(LargerLimitsAreEnoughToo(dir));
+  RUN(ListsNeedTheirWholeRowGroup(dir));
   RUN(OtherSourcesNeedNoMore());
 }
