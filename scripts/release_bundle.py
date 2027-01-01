@@ -1,7 +1,6 @@
 #!/usr/bin/env -S uv run --no-sync python
 """Assemble a tested CI cohort for installation; never build or publish packages."""
 import argparse
-from compression import zstd
 import hashlib
 import json
 from pathlib import Path
@@ -16,18 +15,9 @@ from workspace import check
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def verify_native_capsule(record_path):
+def verify_native_tests(record_path):
     record = json.loads(record_path.read_text())
-    archive = record_path.with_suffix(".tar.zst")
-    require(digest(archive) == record["archive_sha256"], f"native capsule differs: {archive}")
-    members = {}
-    with zstd.open(archive, "rb") as stream:
-        with tarfile.open(fileobj=stream, mode="r|") as tar:
-            for member in tar:
-                require(member.isfile() and member.name not in members, "invalid native capsule member")
-                members[member.name] = hashlib.file_digest(tar.extractfile(member), "sha256").hexdigest()
-    require(members == record["members"], f"native image differs: {archive}")
-    require(record["tests"]["tests"], f"empty native qualification: {record_path}")
+    require(record["tests"]["tests"] and record["files"], f"empty native qualification: {record_path}")
 
 
 def build_bundle(artifacts, output, *, revision, run_url):
@@ -48,7 +38,7 @@ def build_bundle(artifacts, output, *, revision, run_url):
             qualified = sdk / "sdk-qualified"
             for name in ("dev", "parquet", "consumer-core", "consumer-parquet",
                          "consumer-parquet-core-only"):
-                verify_native_capsule(qualified / f"native-{name}.json")
+                verify_native_tests(qualified / f"native-{name}.json")
             prefix = qualified / "relocated-parquet"
             expected = json.loads((qualified / "installed-parquet.json").read_text())["files"]
             actual = {path.relative_to(prefix).as_posix(): digest(path)

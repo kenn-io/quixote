@@ -1474,7 +1474,7 @@ void FiltersBecomeHints() {
       {"i64 > i32", ""},
       {"f > 1", "7:(1.0.."},
       {"dec > 1", ""},
-      {"ts > TIMESTAMP '2020-01-01 00:00:00'", ""},
+      {"ts > TIMESTAMP '2020-01-01 00:00:00'", "9:2020-01-01 00:00:00.000001.."},
       {"b", ""},
       // The first filter can fail for a row that the second would exclude.
       {"i64 > 5 AND CAST(s AS INTEGER) = 3", "2:6.."},
@@ -1877,6 +1877,230 @@ void FloatFilterHints() {
   }
 }
 
+// Unzoned timestamp columns receive exact typed bounds in their own unit; zoned columns and casts do not.
+void TimestampFilterHints() {
+  const Schema schema{
+      {{"ts_s", Type::Timestamp(TimeUnit::Second), true, {}},
+       {"ts_ms", Type::Timestamp(TimeUnit::Milli), true, {}},
+       {"ts_us", Type::TimestampUs(), true, {}},
+       {"ts_ns", Type::Timestamp(TimeUnit::Nano), true, {}},
+       {"ts_utc", Type::TimestampUtc(), true, {}},
+       {"ts_ny", Type::Timestamp(TimeUnit::Micro, "America/New_York"), true, {}},
+       {"s", Type::Utf8, true, {}},
+       {"v", Type::Int64, false, {}}},
+      {}};
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  std::vector<ScanRequest::Filter> last;
+  std::string seen;
+  int opens = 0;
+  auto empty_source = session.FromSource(schema, [&](const ScanRequest& request) {
+    ++opens;
+    last = request.filters;
+    seen = Show(request.filters);
+    for (const auto& f : request.filters) {
+      for (const auto& end : {f.min, f.max}) {
+        if (!end) continue;
+        CHECK(end->inclusive);
+        CHECK(end->value.type() == schema.fields[f.column].type && !end->value.is_null());
+      }
+    }
+    return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(schema, request.columns),
+                                         [](int) -> std::optional<Batch> { return {}; });
+  });
+  session.RegisterQuery("ts_t", empty_source);
+
+  auto expect = [&](const std::string& where, const std::string& want) {
+    opens = 0;
+    last.clear();
+    seen.clear();
+    (void)session.Sql("SELECT count(*) FROM ts_t WHERE " + where).Collect();
+    if (opens != 1 || seen != want)
+      throw std::runtime_error(where + ": expected '" + want + "', got '" + seen + "'");
+  };
+
+  // All four unzoned units, half-open intervals, exact equality, BETWEEN, reversed, subsecond, pre-1970, and DATE.
+  expect("ts_us >= TIMESTAMP '2025-01-01 04:00:00' AND ts_us < TIMESTAMP '2025-01-01 05:00:00'",
+         "2:2025-01-01 04:00:00..2025-01-01 04:59:59.999999");
+  CHECK(last.size() == 1 && last[0].min->value.as_int64() == 1'735'704'000'000'000LL &&
+        last[0].max->value.as_int64() == 1'735'707'599'999'999LL);
+
+  expect("ts_us = TIMESTAMP '2025-01-01 04:00:00.123456'",
+         "2:2025-01-01 04:00:00.123456..2025-01-01 04:00:00.123456");
+  expect("ts_us >= TIMESTAMP '2025-01-01 04:00:00.123456' AND ts_us < TIMESTAMP '2025-01-01 04:00:00.123457'",
+         "2:2025-01-01 04:00:00.123456..2025-01-01 04:00:00.123456");
+  expect("TIMESTAMP '2025-01-01 04:00:00' <= ts_us AND TIMESTAMP '2025-01-01 05:00:00' > ts_us",
+         "2:2025-01-01 04:00:00..2025-01-01 04:59:59.999999");
+  expect("ts_us BETWEEN TIMESTAMP '2025-01-01 04:00:00' AND TIMESTAMP '2025-01-01 05:00:00'",
+         "2:2025-01-01 04:00:00..2025-01-01 05:00:00");
+  expect("ts_us BETWEEN SYMMETRIC TIMESTAMP '2025-01-01 05:00:00' AND TIMESTAMP '2025-01-01 04:00:00'",
+         "2:2025-01-01 04:00:00..2025-01-01 05:00:00");
+  // Pre-1970 negative ticks and crossing epoch.
+  expect("ts_us < TIMESTAMP '1970-01-01 00:00:00'", "2:..1969-12-31 23:59:59.999999");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max->value.as_int64() == -1);
+  expect("ts_us >= TIMESTAMP '1969-12-31 23:59:59.500' AND ts_us < TIMESTAMP '1970-01-01 00:00:00.500'",
+         "2:1969-12-31 23:59:59.5..1970-01-01 00:00:00.499999");
+  CHECK(last.size() == 1 && last[0].min->value.as_int64() == -500'000 && last[0].max->value.as_int64() == 499'999);
+
+  // Coarser and finer units: quoted strings & DATE coerce to the column unit without a cast on the column.
+  expect("ts_s >= '2025-01-01 04:00:00' AND ts_s < '2025-01-01 05:00:00'",
+         "0:2025-01-01 04:00:00..2025-01-01 04:59:59");
+  CHECK(last.size() == 1 && last[0].min->value.type() == Type::Timestamp(TimeUnit::Second) &&
+        last[0].min->value.as_int64() == 1'735'704'000LL && last[0].max->value.as_int64() == 1'735'707'599LL);
+  expect("ts_ms >= '2025-01-01 04:00:00.250' AND ts_ms < '2025-01-01 04:00:00.750'",
+         "1:2025-01-01 04:00:00.25..2025-01-01 04:00:00.749");
+  CHECK(last.size() == 1 && last[0].min->value.type() == Type::Timestamp(TimeUnit::Milli) &&
+        last[0].min->value.as_int64() == 1'735'704'000'250LL && last[0].max->value.as_int64() == 1'735'704'000'749LL);
+  expect("ts_ns >= TIMESTAMP '2025-01-01 04:00:00' AND ts_ns < '2025-01-01 04:00:00.000000005'",
+         "3:2025-01-01 04:00:00..2025-01-01 04:00:00.000000004");
+  CHECK(last.size() == 1 && last[0].min->value.type() == Type::Timestamp(TimeUnit::Nano) &&
+        last[0].max->value.as_int64() - last[0].min->value.as_int64() == 4);
+  expect("ts_s >= DATE '2025-01-01' AND ts_s < DATE '2025-01-02'",
+         "0:2025-01-01 00:00:00..2025-01-01 23:59:59");
+
+  // Mixed precision and offset literals: SQL rewrites safe tick comparisons into exact column-unit bounds.
+  expect("ts_s >= TIMESTAMP '2025-01-01 04:00:00'", "0:2025-01-01 04:00:00..");
+  expect("ts_s >= TIMESTAMP '2025-01-01 04:00:00.500'", "0:2025-01-01 04:00:01..");
+  expect("ts_s < TIMESTAMP '2025-01-01 04:00:00.500'", "0:..2025-01-01 04:00:00");
+  expect("ts_s >= TIMESTAMP '1969-12-31 23:59:59.500'", "0:1970-01-01 00:00:00..");
+  expect("ts_s < TIMESTAMP '1969-12-31 23:59:59.500'", "0:..1969-12-31 23:59:59");
+  expect("ts_us >= TIMESTAMPTZ '2025-01-01 06:00:00+02:00'", "2:2025-01-01 04:00:00..");
+
+  // Bound timestamp parameters produce the same hints as literals.
+  opens = 0;
+  last.clear();
+  seen.clear();
+  (void)session.Sql("SELECT count(*) FROM ts_t WHERE ts_us >= $1 AND ts_us < $2",
+                    {Value::Temporal(Type::TimestampUs(), 1'735'704'000'000'000LL),
+                     Value::Temporal(Type::TimestampUs(), 1'735'707'600'000'000LL)})
+      .Collect();
+  CHECK(opens == 1 && seen == "2:2025-01-01 04:00:00..2025-01-01 04:59:59.999999");
+
+  // Unsafe / unsupported cases must omit min/max hints.
+  expect("ts_utc >= TIMESTAMPTZ '2025-01-01 04:00:00Z'", "");
+  expect("ts_ny >= TIMESTAMPTZ '2025-01-01 04:00:00Z'", "");
+  expect("ts_utc IS NOT NULL", "4:not null");
+  expect("ts_us AT TIME ZONE 'America/New_York' >= TIMESTAMPTZ '2025-01-01 04:00:00Z'", "");
+  // An explicit widening cast can overflow int64 ticks, so it must emit no bound.
+  expect("CAST(ts_s AS TIMESTAMP) >= TIMESTAMP '2025-01-01 04:00:00'", "");
+  // Out-of-range nanosecond bounds emit no bound (either impossible or tautological).
+  expect("ts_ns >= TIMESTAMP '3000-01-01 00:00:00'", "");
+  expect("ts_ns < TIMESTAMP '1600-01-01 00:00:00'", "");
+  expect("ts_ns >= TIMESTAMP '1600-01-01 00:00:00'", "");
+  expect("ts_us <> TIMESTAMP '2025-01-01 04:00:00'", "");
+  expect("ts_us < TIMESTAMP '2025-01-01 04:00:00' OR ts_us > TIMESTAMP '2025-01-01 05:00:00'", "");
+  expect("ts_us >= TIMESTAMP '2025-01-01 05:00:00' AND ts_us < TIMESTAMP '2025-01-01 04:00:00'", "");
+  expect("CAST(s AS INTEGER) = 3 AND ts_us >= TIMESTAMP '2025-01-01 04:00:00'", "");
+  expect("ts_us >= TIMESTAMP '2025-01-01 04:00:00' AND CAST(s AS INTEGER) = 3", "2:2025-01-01 04:00:00..");
+
+  // Extreme int64 tick boundaries via C++ Expr API.
+  auto cpp_hints = [&](const Expr& filter) {
+    opens = 0;
+    last.clear();
+    seen.clear();
+    (void)empty_source.Filter(filter).Select({CountRows()}).Collect();
+    CHECK(opens == 1);
+    return seen;
+  };
+  const auto min_ts = LitTicks(INT64_MIN, Type::TimestampUs());
+  const auto max_ts = LitTicks(INT64_MAX, Type::TimestampUs());
+  CHECK(cpp_hints(Col("ts_us").GreaterEqual(min_ts)).empty());
+  CHECK(cpp_hints(Col("ts_us").Less(min_ts)).empty());
+  CHECK(cpp_hints(Col("ts_us").Greater(max_ts)).empty());
+  CHECK(cpp_hints(Col("ts_us").LessEqual(max_ts)).empty());
+  (void)cpp_hints(Col("ts_us").Greater(min_ts));
+  CHECK(last.size() == 1 && last[0].min && last[0].min->value.as_int64() == INT64_MIN + 1 && !last[0].max);
+  (void)cpp_hints(Col("ts_us").Less(max_ts));
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->value.as_int64() == INT64_MAX - 1);
+
+  // Differential pruning test across three chunks (pre-1970, 2025 00:00..02:00, 2025 03:00..05:00 + subsecond + NULLs).
+  struct Chunk {
+    std::vector<Cell> ts;
+    std::vector<Cell> temp;
+    int64_t lo, hi;  // non-null min/max of `ts`
+    bool has_null;
+  };
+  constexpr int64_t kHourUs = 3'600'000'000LL;
+  constexpr int64_t k2025Us = 1'735'689'600'000'000LL;  // 2025-01-01 00:00:00 UTC
+  const std::vector<Chunk> chunks{
+      // Chunk 0: pre-1970 around epoch (-2h, -0.5s, 0, +0.5s) and a NULL.
+      {{-2 * kHourUs, -500'000, 0, 500'000, std::nullopt}, {10, 20, 30, 40, 50}, -2 * kHourUs, 500'000, true},
+      // Chunk 1: 2025-01-01 00:00, 01:00, 02:00 (no NULLs).
+      {{k2025Us, k2025Us + kHourUs, k2025Us + 2 * kHourUs}, {60, 70, 80}, k2025Us, k2025Us + 2 * kHourUs, false},
+      // Chunk 2: 2025-01-01 03:00, 04:00, 04:30:00.123456, 05:00, and a NULL.
+      {{k2025Us + 3 * kHourUs, k2025Us + 4 * kHourUs, k2025Us + 4 * kHourUs + 1'800'123'456LL,
+        k2025Us + 5 * kHourUs, std::nullopt},
+       {90, 100, 110, 120, 130}, k2025Us + 3 * kHourUs, k2025Us + 5 * kHourUs, true},
+  };
+  const Schema zarr_schema{{{"time", Type::TimestampUs(), true, {}}, {"temp", Type::Int64, false, {}}}, {}};
+  int chunks_read = 0, rows_sent = 0;
+  auto make_zarr = [&](bool prune) {
+    return session.FromSource(zarr_schema, [&, prune](const ScanRequest& request) {
+      std::vector<Batch> out;
+      for (const auto& chunk : chunks) {
+        if (prune) {
+          bool skip = false;
+          for (const auto& f : request.filters) {
+            if (f.column != 0) continue;
+            if (f.nulls == ScanRequest::Filter::Nulls::Only && !chunk.has_null) skip = true;
+            if (f.min && chunk.hi < f.min->value.as_int64()) skip = true;
+            if (f.max && chunk.lo > f.max->value.as_int64()) skip = true;
+          }
+          if (skip) continue;
+        }
+        ++chunks_read;
+        rows_sent += static_cast<int>(chunk.ts.size());
+        std::vector<std::vector<Cell>> cols;
+        for (const auto c : request.columns) cols.push_back(c == 0 ? chunk.ts : chunk.temp);
+        out.push_back(FixtureBatch(Narrow(zarr_schema, request.columns), cols));
+      }
+      return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(zarr_schema, request.columns),
+          [batches = std::move(out)](int call) -> std::optional<Batch> {
+            if (static_cast<std::size_t>(call) >= batches.size()) return {};
+            return batches[static_cast<std::size_t>(call)];
+          });
+    });
+  };
+  session.RegisterQuery("z_pruned", make_zarr(true));
+  session.RegisterQuery("z_full", make_zarr(false));
+
+  struct Case {
+    const char* where;
+    int want_chunks;
+    int64_t want_count;
+    Cell want_sum;
+  };
+  const Case queries[]{
+      // Half-open interval hitting only chunk 2 (04:00 -> 100, 04:30.123456 -> 110; excludes 05:00 -> 120).
+      {"WHERE time >= TIMESTAMP '2025-01-01 04:00:00' AND time < TIMESTAMP '2025-01-01 05:00:00'", 1, 2, int64_t{210}},
+      // Offset TIMESTAMPTZ literal compared with unzoned column (06:00+02 == 04:00 UTC).
+      {"WHERE time >= TIMESTAMPTZ '2025-01-01 06:00:00+02:00' AND time < TIMESTAMPTZ '2025-01-01 07:00:00+02:00'", 1, 2, int64_t{210}},
+      // Subsecond boundary inside chunk 2.
+      {"WHERE time >= TIMESTAMP '2025-01-01 04:30:00.123456' AND time < TIMESTAMP '2025-01-01 04:30:00.123457'", 1, 1, int64_t{110}},
+      // Exact endpoint matching only chunk 1.
+      {"WHERE time = TIMESTAMP '2025-01-01 02:00:00'", 1, 1, int64_t{80}},
+      // Pre-1970 and epoch boundary hitting only chunk 0 (-0.5s -> 20, 0 -> 30; excludes +0.5s -> 40).
+      {"WHERE time >= TIMESTAMP '1969-12-31 23:59:59.500' AND time < TIMESTAMP '1970-01-01 00:00:00.500'", 1, 2, int64_t{50}},
+      {"WHERE time < TIMESTAMP '1970-01-01 00:00:00'", 1, 2, int64_t{30}},
+      // Disjoint future interval prunes all 3 chunks.
+      {"WHERE time >= TIMESTAMP '2030-01-01 00:00:00'", 0, 0, std::nullopt},
+      // IS NULL prunes chunk 1 (which has no NULLs) and matches the 2 NULL rows (50 + 130).
+      {"WHERE time IS NULL", 2, 2, int64_t{180}},
+      // Interval with OR falls back cleanly to all chunks (NULLs 50, 130 + 04:00 100 + 04:30 110 + 05:00 120).
+      {"WHERE time IS NULL OR time >= TIMESTAMP '2025-01-01 04:00:00'", 3, 5, int64_t{510}},
+  };
+  for (const auto& q : queries) {
+    chunks_read = rows_sent = 0;
+    const auto pruned = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_pruned ") + q.where).Collect();
+    const int pruned_chunks = chunks_read;
+    const auto full = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_full ") + q.where).Collect();
+    CHECK(pruned_chunks == q.want_chunks);
+    CHECK(Values(pruned, 0) == (std::vector<Cell>{q.want_count}));
+    CHECK(Values(pruned, 1) == (std::vector<Cell>{q.want_sum}));
+    for (std::size_t c = 0; c < 4; ++c) CHECK(Values(pruned, c) == Values(full, c));
+  }
+}
+
 // A source may use all of a hint, part of it or nothing. The answer stays.
 void SkippingRowsKeepsTheAnswer() {
   auto runtime = MakeTestRuntime({4, 2, 64 << 20});
@@ -2065,6 +2289,7 @@ int main() {
       {"a chain of joins that ends early", AChainOfJoinsThatEndsEarlyOpensNothing},
       {"cancel before a join", ACancelReachesASourceThatWaitsForAJoin},
       {"hints", FiltersBecomeHints},
+      {"timestamp hints", TimestampFilterHints},
       {"float hints", FloatFilterHints},
       {"skipped rows", SkippingRowsKeepsTheAnswer},
       {"replay budget", ReplayingMoreThanTheBudgetFails},

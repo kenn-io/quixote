@@ -24,8 +24,16 @@ using Rows = std::vector<std::vector<Cell>>;
 
 // Splits small inputs into many tasks for the queries that this thread starts.
 struct SmallSteps {
-  SmallSteps(size_t probe, size_t build, size_t hints = 65536) { detail::series_step_rows = {probe, build, hints}; }
-  ~SmallSteps() { detail::series_step_rows = {}; }
+  SmallSteps(size_t probe, size_t build, size_t hints = 65536) {
+    detail::series_step_rows = {probe, build, hints};
+    // So some of the left sides are few rows, and others are more than that.
+    if (probe % 3) detail::FewRows().rows = 2 * probe;
+  }
+  ~SmallSteps() {
+    detail::series_step_rows = {};
+    detail::FewRows().rows = few;
+  }
+  const uint64_t few = detail::FewRows().rows;
 };
 
 Schema Series(bool nullable = true) {

@@ -26,9 +26,9 @@ std::string Describe(const Schema& schema, std::size_t column) {
 }
 
 struct Limits { int64_t low, high; };
-// The smallest and largest number of an integer or date type other than UInt64.
+// The smallest and largest number of an integer, date, or timestamp type other than UInt64.
 Limits LimitsOf(Type type) {
-  const auto bits = type.is_date() ? ValueBitWidth(type) : type.integer_bits();
+  const auto bits = type.is_date() || type.id() == TypeId::Timestamp ? ValueBitWidth(type) : type.integer_bits();
   if (type.is_unsigned_integer()) return {0, (int64_t{1} << bits) - 1};
   const int64_t high = INT64_MAX >> (64 - bits);
   return {-high - 1, high};
@@ -358,8 +358,9 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
     std::size_t column = 0;
     VisitColumnRefs(expr, [&](std::size_t c) { column = c; });
     const auto& type = schema.fields[column].type;
-    // Values of UInt64 need not fit the ends of a range.
-    if ((!type.integer_bits() && !type.is_date()) || type == Type::UInt64) return;
+    // Values of UInt64 need not fit the ends of a range, and zoned timestamps are omitted.
+    const bool unzoned_ts = type.id() == TypeId::Timestamp && type.timezone().empty();
+    if ((!type.integer_bits() && !type.is_date() && !unzoned_ts) || type == Type::UInt64) return;
     auto& limits = columns[column].limits;
     if (!limits) limits = LimitsOf(type);
     limits->low = std::max(limits->low, static_cast<int64_t>(bound->lower));

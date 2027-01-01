@@ -65,8 +65,10 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    Retain `quixote-release-docs`, both `quixote-sdk-*` artifacts, the source,
    wheels, and validated manifest before their seven-day expiry. The separate
    docs workflow is a checkout preview, and its `quixote-user-docs` artifact
-   does not replace the release guide. SDK artifacts contain installed prefixes,
-   test capsules and results, logs, and build flags, not complete build trees.
+   does not replace the release guide. SDK artifacts contain the installed SDK
+   with Parquet, logs, build flags, and a record of the native tests with the
+   SHA-256 and size of each program that ran. They do not contain the programs.
+   If a native test fails, `crash-reports-<platform>` has its program.
    Record completed run identities and actual results. A lint check or a replay
    of previous wheels does not qualify those workflows.
 
@@ -103,12 +105,12 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
 
    Replace the placeholders with the producer's actual run and revision, and
    reuse the same command locally and in CI. The script validates all twenty
-   wheels against the source and execution receipts, verifies native capsules
-   and installed SDK inventories, and preserves SDKs, guide, runnable examples,
-   notices, and checksums. Existing output is never replaced, and failed
-   assembly leaves no candidate directory. Preserve failed inputs instead of
-   editing receipts. CI uploads `quixote-alpha-candidate` alongside the separate
-   producer artifacts and wheel manifest.
+   wheels against the source and execution receipts, requires the records of the
+   native tests, verifies installed SDK inventories, and preserves SDKs, guide,
+   runnable examples, notices, and checksums. Existing output is never replaced,
+   and failed assembly leaves no candidate directory. Preserve failed inputs
+   instead of editing receipts. CI uploads `quixote-release-bundle` alongside the
+   separate producer artifacts and wheel manifest.
 
    SDK producers record `installed-<preset>.json` immediately after
    installation, before moving the prefix. Assembly requires the Parquet SDK
@@ -135,7 +137,7 @@ in the release receipt.
 
 ## Reviewable handoff
 
-Download `quixote-alpha-candidate` from a successful Wheel candidates run. Its
+Download `quixote-release-bundle` from a successful Wheel candidates run. Its
 README provides index-free wheel installation, both Python examples, exact Q6, a
 relocated C++ SDK example, and a local guide command. `qualification.json`
 identifies the source and producer run. `wheel-manifest.json` connects all cells
@@ -223,7 +225,7 @@ The website does not go live by itself. It needs somebody with access to its Ver
 ## PyPI Trusted Publishing
 
 `.github/workflows/publish.yml` publishes the verified sdist and twenty wheels
-from `quixote-alpha-candidate` through PyPI OIDC Trusted Publishing
+from `quixote-release-bundle` through PyPI OIDC Trusted Publishing
 (`id-token: write`) in the `pypi` GitHub environment. Before cutting the first
 release, a maintainer registers a pending publisher on PyPI:
 

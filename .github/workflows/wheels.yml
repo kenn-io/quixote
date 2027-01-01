@@ -177,9 +177,8 @@ jobs:
           path: |
             build/release/sdk-qualified/logs/
             build/release/sdk-qualified/native-*.json
-            build/release/sdk-qualified/native-*.tar.zst
             build/release/sdk-qualified/installed-*.json
-            build/release/sdk-qualified/relocated-*/
+            build/release/sdk-qualified/relocated-parquet/
             build/release/sdk-build/CMakeCache.txt
             build/release/sdk-build/build.ninja
             build/release/sdk-build/CMakeFiles/rules.ninja
@@ -279,12 +278,14 @@ jobs:
       - name: Collect macOS crash reports and the native tests that failed
         # A report holds the stacks of a program that aborted. macOS writes it a while after the program ended.
         # Only that same program leads from its addresses to the code.
-        if: failure() && runner.os == 'macOS'
+        if: failure() && runner.os != 'Windows'
         run: |
           mkdir -p build/release/crash-reports
-          sleep 30
-          find ~/Library/Logs/DiagnosticReports -name '*.ips' -newer .git/HEAD \
-            -exec cp {} build/release/crash-reports/ \; || true
+          if [ "$RUNNER_OS" = macOS ]; then
+            sleep 30
+            find ~/Library/Logs/DiagnosticReports -name '*.ips' -newer .git/HEAD \
+              -exec cp {} build/release/crash-reports/ \; || true
+          fi
           # ctest writes this file in a build only if one of its tests failed. Keep what those tests ran: the
           # program, and a library that it loads.
           find "$PWD/build/release" -name LastTestsFailed.log | while read -r failed; do
@@ -295,7 +296,7 @@ jobs:
               done
           done
       - uses: actions/upload-artifact@v7.0.2
-        if: failure() && runner.os == 'macOS'
+        if: failure() && runner.os != 'Windows'
         with:
           # Without the prefix quixote-, by which the verify job collects the candidates.
           name: crash-reports-${{ matrix.platform }}
@@ -348,20 +349,20 @@ jobs:
           uv python install --no-bin
           uv sync --frozen --no-install-project --group release
           uv run --no-sync python scripts/release_bundle.py \
-            --artifacts build/release/artifacts --output build/release/alpha \
+            --artifacts build/release/artifacts --output build/release/bundle \
             --revision "$GITHUB_SHA" \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: quixote-wheel-manifest
-          path: build/release/alpha/wheel-manifest.json
+          path: build/release/bundle/wheel-manifest.json
           if-no-files-found: error
           overwrite: true
           retention-days: 7
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: quixote-alpha-candidate
-          path: build/release/alpha/
+          name: quixote-release-bundle
+          path: build/release/bundle/
           if-no-files-found: error
           overwrite: true
           retention-days: 7

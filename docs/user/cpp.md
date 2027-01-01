@@ -222,9 +222,10 @@ you already have an Arrow C Stream of the requested columns, return
 - **Filters.** Quixote filters every row itself, so you can return all of them. To
   send less, use `request.filters`. Each entry has a `column`, which is a position in
   the registered schema, and says what a row needs there to pass:
-    - `min` and `max`: the smallest and largest value of an integer, date, or
-      floating-point column, from filters such as `id >= 95`, `lat < 40.0`, or `BETWEEN`.
-      Each has a `value`. If `inclusive` is false, that value itself does not pass.
+    - `min` and `max`: the smallest and largest value of an integer, date, unzoned
+      timestamp, or floating-point column, from filters such as `id >= 95`, `lat < 40.0`,
+      or `BETWEEN`. Each has a `value`. If `inclusive` is false, that value itself does
+      not pass.
     - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
     - `none_of`: it must have none of these, from `site <> 'oslo'`. Never beside `one_of`.
     - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`
@@ -233,10 +234,12 @@ you already have an Arrow C Stream of the requested columns, return
     Each of them stands for itself. Use the ones you like, leave out the rows that
     break them, and no others. A later release can fill them for more types, so skip an
     entry if you do not handle the type of its column. `as_int64()` reads a date as
-    days since 1970 for Date32 and as milliseconds for Date64. Compare those numbers and
-    not whole days: for `day < DATE '1970-01-03'`, the largest value is the last
-    millisecond of the day before. For `Float32` and `Float64`, read bounds with
-    `as_double()`; `inclusive` describes the emitted endpoint (adjusted to a
+    days since 1970 for Date32, as milliseconds for Date64, and as ticks in the column's
+    time unit for an unzoned timestamp. Compare those numbers and not whole days or
+    seconds: for `day < DATE '1970-01-03'`, the largest value is the last millisecond of
+    the day before, and for `time < TIMESTAMP '2025-01-01 05:00:00'` on a microsecond
+    column, it is `2025-01-01 04:59:59.999999`. For `Float32` and `Float64`, read bounds
+    with `as_double()`; `inclusive` describes the emitted endpoint (adjusted to a
     representable value of the column's type and never `NaN` or `-0.0`), `-0.0` equals
     `0.0`, and `NaN` is greater than every number (including `+inf`), so `x > 5` lets
     `NaN` pass in SQL — treat `NaN` as above `+inf` (and keep rows or chunks that may
@@ -246,9 +249,10 @@ you already have an Arrow C Stream of the requested columns, return
 - **What leaves the machine.** A hint contains values from the query: its literals and the
   values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
-  `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
-  can fail. If a query reads the table twice, the source is opened once for both, and
-  usually gets no hints, even if both parts have the same `WHERE`.
+  `OR`, most `IN`, `LIKE`, a range on a UInt64 or zoned timestamp column, and a filter
+  that follows one that can fail. If a query reads the table twice, the source is
+  opened once for both, and usually gets no hints, even if both parts have the same
+  `WHERE`.
 - **Size.** If you know about how many rows the table has, say so with
   `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
   side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole
