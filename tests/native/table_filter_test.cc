@@ -246,6 +246,25 @@ void OutputsLargerThanTheInput() {
   Fixture f(2, 1, texts, uint64_t{128} << 20);
   CHECK(f.Run("SELECT count(*), max(0" + lengths + ") FROM (SELECT k" + copies + " FROM t WHERE k % 2 = 0) AS t JOIN z ON k % 5 = id").first == std::vector<std::string>{"4000 | 45600"});
 }
+
+// A table with very many columns. All batches that a step can take together would need more than the memory of the query.
+void WideRows() {
+  constexpr int kColumns = 300;
+  const auto some = Numbered({1000});
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  Schema schema;
+  std::string sum = "0";
+  for (int c = 0; c < kColumns; ++c) {
+    schema.fields.push_back({"c" + std::to_string(c), Type::Int64, false, {}});
+    sum += " + c" + std::to_string(c);
+  }
+  // All columns have the same numbers, and all batches are the same one.
+  const auto batch = MakeBatch(budget, schema, 1000, std::vector<Column>(kColumns, Columns(some.batches().front())[0]));
+  Fixture f(2, 1, Table::FromBatches(schema, std::vector<Batch>(66, batch)), uint64_t{128} << 20);
+  const auto got = f.Run("SELECT count(*), sum(" + sum + ") FROM t JOIN z ON c0 % 5 = id WHERE c0 > 0").first;
+  // 66 * 300 * (1 + 2 + ... + 999)
+  CHECK(got == std::vector<std::string>{"65934 | 9890100000"});
+}
 }  // namespace
 
 int main() {
@@ -257,4 +276,5 @@ int main() {
   RUN(LongTexts());
   RUN(OutputsLargerThanTheInput());
   RUN(BatchesWithoutBuffers());
+  RUN(WideRows());
 }

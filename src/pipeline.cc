@@ -2142,7 +2142,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Divides the table among the steps: parts of a large batch, or small ones together, up to `step_rows` rows (at most 32 following,
   // matching Acquire). Whole batches need no list. False if there is no room for it, or if the texts of a step could be too long.
   bool SliceTable() {
-    const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
+    uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
+    // A filter copies the rows that stay, and hands them on at the end of its step. With very many columns that is less than usual.
+    if (direct_table_rows_) step = std::clamp<uint64_t>(MakingShare() / 2 / FixedRowBytes(), 1, step);
     const auto batches = input_->table->batches();
     const auto each = [&](const auto& visit) {
       for (size_t b = 0; b < batches.size();) {
@@ -2561,6 +2563,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     bool publishing = false, ended = false;
   };
 
+  // What a row that comes out takes, without the bytes of its texts.
+  uint64_t FixedRowBytes() const {
+    uint64_t bytes = 1;
+    for (const auto& field : plan_->schema.fields)
+      bytes += 1 + (field.type.has_byte_offsets() ? field.type.offset_width() : (ValueBitWidth(field.type) + 7) / 8);
+    return bytes;
+  }
   // Whether the texts that come out are those of the input, each at most once. Then they are no longer than what the stage reads.
   bool HandsOnTexts() const {
     if (texts_ && texts_->made) return false;
