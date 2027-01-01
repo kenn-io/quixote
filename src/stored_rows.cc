@@ -219,30 +219,33 @@ class RowStore {
     return room;
   }
 
+  // If there is no memory for this, another context can come here before the query has ended, and has to find everything as it was. So
+  // all of that memory comes first.
   void Finish(const std::shared_ptr<QueryBudget>& budget) {
-    done_ = true;
     reserve_ = {};
     std::pmr::vector<Batch> rest(resource_.get());
     rest.reserve(batches_->size());
-    for (auto& batch : *batches_) {
-      rest.push_back(first_ ? Slice(budget, resource_.get(), batch, first_, batch.num_rows() - first_) : std::move(batch));
-      first_ = 0;
+    for (const auto& batch : *batches_)
+      rest.push_back(rest.empty() && first_ ? Slice(budget, resource_.get(), batch, first_, batch.num_rows() - first_) : batch);
+    {
+      std::lock_guard lock(part_->output->mutex);
+      if (stored_) {
+        stored_->rest_first.reserve(rest.size());
+        auto row = stored_->file.rows();
+        for (const auto& batch : rest) {
+          stored_->rest_first.push_back(row);
+          row += batch.num_rows();
+        }
+        stored_->rest = std::move(rest);
+        stored_->readers = std::max<size_t>(1, part_->readers.size());
+        part_->stored = std::move(stored_);
+      } else {
+        part_->output->table = MakeTable(schema_, resource_, std::move(rest));
+      }
     }
     batches_.reset();
-    std::lock_guard lock(part_->output->mutex);
-    if (stored_) {
-      stored_->rest_first.reserve(rest.size());
-      auto row = stored_->file.rows();
-      for (const auto& batch : rest) {
-        stored_->rest_first.push_back(row);
-        row += batch.num_rows();
-      }
-      stored_->rest = std::move(rest);
-      stored_->readers = std::max<size_t>(1, part_->readers.size());
-      part_->stored = std::move(stored_);
-    } else {
-      part_->output->table = MakeTable(schema_, resource_, std::move(rest));
-    }
+    first_ = 0;
+    done_ = true;
   }
 
   std::mutex mutex_;
