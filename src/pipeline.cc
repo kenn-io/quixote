@@ -2223,21 +2223,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       auto& local = locals_[index];
       PrepareScratch(local.scratch, query);
       const auto batches = input_->table->batches();
-      Work work = table_slices_.empty()
-          ? Work{batches[slot], 0, batches[slot].num_rows(), 0, {}, true}
-          : Work{batches[table_slices_[slot].batch], table_slices_[slot].begin, table_slices_[slot].count, 0,
-                 table_slices_[slot].batch_count > 1
-                     ? batches.subspan(table_slices_[slot].batch + 1, table_slices_[slot].batch_count - 1)
-                     : std::span<const Batch>{},
-                 true};
-      Bind(work);
+      auto* const bound_counter = ReadAheadSettings().bound_by_steps.load(std::memory_order_relaxed);
+      const size_t first_batch = table_slices_.empty() ? static_cast<size_t>(slot) : table_slices_[slot].batch;
+      const uint32_t batch_count = table_slices_.empty() ? 1u : table_slices_[slot].batch_count;
+      const uint64_t first_begin = table_slices_.empty() ? 0 : table_slices_[slot].begin;
+      const uint64_t first_count = table_slices_.empty() ? batches[first_batch].num_rows() : table_slices_[slot].count;
       Selection selection;
-      do {
-        const uint64_t begin = work.begin;
-        const uint64_t count = work.count;
+      for (uint32_t bi = 0; bi < batch_count; ++bi) {
+        const auto& batch = batches[first_batch + bi];
+        RequireCanonicalBatch(batch);
+        const uint64_t begin = bi == 0 ? first_begin : 0;
+        const uint64_t count = bi == 0 ? first_count : batch.num_rows();
+        if (bound_counter && begin == 0) bound_counter->fetch_add(1, std::memory_order_relaxed);
+        selection.reset();
         std::optional<ProfileScope> work_phase;
         if (output_->op) work_phase.emplace(output_->op);
-        const auto columns = Columns(work.input);
+        const auto columns = Columns(batch);
         local.scratch.place = 0;
         if (output_->scan_op) {
           output_->scan_op->Input(count);
@@ -2266,7 +2267,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           Accumulate(local.scratch, InputPlan(), columns, begin, count,
                      selection, local.accumulators, local.decimals, collections_);
         }
-      } while (NextOfTable(work, selection));
+      }
     }
     guard.armed = false;
     const uint64_t prev = table_state_.fetch_sub(kTableActiveOne, std::memory_order_acq_rel);
