@@ -372,6 +372,15 @@ second one checks the whole, with the same error as in one step. An average divi
 exact sum once at the end, so that it is rounded once. Sums and averages of floating-point
 numbers depend on the order of the rows and stay in one step.
 
+A list such as `list(DISTINCT x)` or `string_agg(DISTINCT x, ',')` always takes the two steps,
+whatever the number of groups, because one step keeps every row of a group until the end
+(`CollectsEachOnce`). The first step leaves one row for each value, the second one collects
+these, and what makes the list need not look for equal values again (`ReadingEachOnce`).
+Without keys the two steps are a grouping by `x` and a reduction. A list stays in one step if
+it needs more than its value, such as an order or a filter by another column, or if there is a
+second distinct argument beside it. If there are very many small groups and nearly all values
+differ, two steps take up to a quarter longer. Nobody knows that before.
+
 If `count(DISTINCT x)` is the only aggregate, the first step makes the pairs of keys and `x`
 distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
 a tenth of its pairs have a key that no other pair has, there are many keys. Then the keys

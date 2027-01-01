@@ -120,7 +120,7 @@ TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
 }
 
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input) {
-  if (!stage.aggregate || (stage.keys.empty() && !std::ranges::all_of(stage.values, [](const auto& value) { return CollectsEachOnce(*value); }))) return {};
+  if (!stage.aggregate || (stage.keys.empty() && !AlwaysInTwoSteps(stage))) return {};
   ExprPtr x;
   const auto rows = MostRows(stage, input);
   for (const auto& value : stage.values) {
@@ -131,7 +131,8 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         break;
       case Op::CountRows: case Op::Count: break;
       case Op::Sum: case Op::Avg:
-        if (!TypeOfParts(*value->left, rows)) return {};
+        // Without keys nothing adds up exact totals to another one.
+        if (!TypeOfParts(*value->left, rows) || (value->op == Op::Avg && stage.keys.empty())) return {};
         break;
       case Op::Min: case Op::Max:
         // 0.0 and -0.0 are equal, and so are some lists, structs and maps that differ. The operand of those is a key in bytes.
