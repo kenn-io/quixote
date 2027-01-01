@@ -115,7 +115,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `arg_max("price")` and `arg_min("price")`. See [Aggregates](semantics.md#aggregates).
 - Read `query.schema` (and `query.schema.names`) or call `query.explain()` to
   inspect a plan before execution. Call `collect()`, `to_arrow()`, `to_polars()`
-  or `stream()` to read results. Use `sink_parquet(path)` or
+  or `stream()` to read results, or `collect().rows()` for
+  [Python values](#read-rows-as-python-values). Use `sink_parquet(path)` or
   `write_parquet(path)` to write them to a file.
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
@@ -134,6 +135,22 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
 such as `"64 MiB"`. Set `max_contexts=1` to run with one execution context.
+
+## Read rows as Python values
+
+For a few rows you need neither PyArrow nor Polars:
+
+```python
+--8<-- "examples/rows.py"
+```
+
+Each row is a tuple. A null is `None`, and the other values are those of Python, such as `Decimal`,
+`date`, `datetime`, `timedelta` and `bytes`. A list stays a list, a struct is a `dict`, and a map is a
+list of pairs. For many rows use `to_arrow()` or `to_polars()`: here every value becomes an object of
+its own, which takes more time and memory.
+
+Python's times have no nanoseconds, so a time that has some is an error. Cast the column to
+microseconds first, as in `.cast(qe.Type.timestamp("us"))`, or use Arrow.
 
 ## Runtimes, sessions and limits
 

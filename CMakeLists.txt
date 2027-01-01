@@ -786,7 +786,7 @@ if(QUIXOTE_BUILD_PYTHON)
   # nanobind would compile these files for size. They come first in the link, so all of the module would use their slower copies
   # of the inline functions that they share with the library, such as the one that copies a Schema.
   nanobind_add_module(_native NB_STATIC NOMINSIZE python/bindings/module.cc python/bindings/interchange.cc
-    python/bindings/types.cc python/bindings/gil.cc)
+    python/bindings/types.cc python/bindings/rows.cc python/bindings/gil.cc)
   target_include_directories(_native PRIVATE src third_party/nanoarrow/include)
   # Other packages that use nanobind keep their own types, error handlers and leak report.
   target_compile_definitions(_native PRIVATE NANOARROW_DLL= NB_DOMAIN=quixote)
@@ -1163,6 +1163,12 @@ if(BUILD_TESTING)
   target_link_libraries(arrow_table_scan_test PRIVATE Quixote::interchange)
   add_test(NAME arrow_table_scan COMMAND arrow_table_scan_test)
   set_tests_properties(arrow_table_scan PROPERTIES LABELS interchange TIMEOUT 60)
+  add_executable(dictionary_rows_test tests/native/dictionary_rows_test.cc)
+  target_include_directories(dictionary_rows_test PRIVATE src tests/support third_party/nanoarrow/include)
+  target_compile_definitions(dictionary_rows_test PRIVATE NANOARROW_DLL=)
+  target_link_libraries(dictionary_rows_test PRIVATE Quixote::interchange)
+  add_test(NAME dictionary_rows COMMAND dictionary_rows_test)
+  set_tests_properties(dictionary_rows PROPERTIES LABELS interchange TIMEOUT 60)
   add_executable(arrow_dictionary_keys_test tests/native/arrow_dictionary_keys_test.cc)
   target_include_directories(arrow_dictionary_keys_test PRIVATE src tests/support third_party/nanoarrow/include)
   target_compile_definitions(arrow_dictionary_keys_test PRIVATE NANOARROW_DLL=)

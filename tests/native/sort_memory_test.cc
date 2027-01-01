@@ -23,6 +23,7 @@
 #include "show_row.h"
 #include "sort.h"
 #include "test_platform.h"
+#include "topk_cutoff.h"
 #include "utf8.h"
 
 using namespace quixote;
@@ -142,7 +143,10 @@ struct Driver {
   std::mt19937 random{};
   std::function<void(QueryBudget&)> before_step = [](QueryBudget&) {};
   size_t contexts = 1;
+  int64_t keys = 50;         // different ones
+  int64_t wanted = INT64_MAX;  // Of a sort with a limit, which tells the source what cannot win any more.
   int64_t given = 0, got = 0;  // batches in, rows out
+  int64_t before_bound = 0;    // How many of the rows that it took come before the last bound or are the bound. Zero without one.
   uint64_t most_held = 0;      // what the stage said that it holds
   bool failed = false;         // whether the memory was not enough for a sort without rows
 
@@ -151,7 +155,7 @@ struct Driver {
     const auto caller = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     const Schema schema{{{"k", Type::Int64, false, {}}, {"i", Type::Int64, false, {}}, {"v", third, false, {}}}, {}};
     const int64_t rows = long_texts ? 2 : kBatchRows, all = batches * rows;
-    const auto key = [&](int64_t i) { return (long_texts ? i / 2 : i) * 7919 % (long_texts ? 5 : 50); };  // Two long rows of a batch are equal.
+    const auto key = [&](int64_t i) { return (long_texts ? i / 2 : i) * 7919 % (long_texts ? 5 : keys); };  // Two long rows of a batch are equal.
     const auto runtime = MakeTestRuntime({1, 1, 16 << 20, disk});
     Session session(runtime, limit);
     const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
@@ -160,8 +164,15 @@ struct Driver {
     std::iota(order.begin(), order.end(), 0);
     if (!ordered) std::ranges::shuffle(order, random);
     const auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+    std::vector<int64_t> sorted(all);  // The places of the rows in the output.
+    std::iota(sorted.begin(), sorted.end(), 0);
+    std::ranges::stable_sort(sorted, {}, key);
+    TopKCutoff::View bound;
+    if (wanted < all) {
+      plan->row_limit = wanted;
+      channel->cutoff = std::make_shared<TopKCutoff>(0, Type::Int64, plan->order.front(), true);
+    }
     auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false, contexts);
-    int64_t last = -1;
     const auto batch = [&](const std::shared_ptr<QueryBudget>& budget, int64_t first) {
       std::vector<Column> columns;
       const auto numbers = [&](const auto& number) {
@@ -195,12 +206,20 @@ struct Driver {
       }
       const auto result = invoke(query, index);
       most_held = std::max(most_held, output->Held());
+      if (const auto last = bound.version; wanted < all) {
+        channel->cutoff->Refresh(bound);
+        if (bound.version != last) {
+          before_bound = 0;
+          for (int64_t b = 0; b < given - (channel->batch ? 1 : 0); ++b)
+            for (int64_t i = order[b] * rows; i < (order[b] + 1) * rows; ++i) before_bound += TopKCutoff::Bound{channel->cutoff->Rank(key(i)), uint64_t(i)} <= bound.bound;
+          CHECK(before_bound >= wanted);  // Else it would drop a row that can win.
+        }
+      }
       if (const auto out = output->TakeBatch()) {
         const auto number = [&](size_t c, uint64_t row) { return reinterpret_cast<const int64_t*>(Columns(*out)[c].values.data())[Columns(*out)[c].offset + row]; };
         for (uint64_t row = 0; row < out->num_rows(); ++row, ++got) {
-          const auto k = number(0, row), i = number(1, row);
-          CHECK(k == key(i) && k * all + i > last);  // Equal keys in the order of the input.
-          last = k * all + i;
+          const auto i = number(1, row);
+          CHECK(got < all && i == sorted[got] && number(0, row) == key(i));  // Equal keys in the order of the input.
         }
       }
       return result == InvokeResult::Finished ? result : InvokeResult::Ready;
@@ -211,7 +230,7 @@ struct Driver {
       if (all || error.code() != ErrorCode::ResourceLimit) throw;
       failed = true;
     }
-    CHECK(got == all);
+    CHECK(got == std::min(all, wanted));
     invoke = nullptr;
     before_step = {};  // With all that it holds.
     const auto stats = runtime->stats();
@@ -290,6 +309,23 @@ void ASortHeedsTheOthers(const std::filesystem::path& disk) {
   sort_step_rows.order = 10;
   Driver one{.disk = disk, .before_step = [](QueryBudget& budget) { budget.state()->will_need = 900 << 10; }, .contexts = 2};
   CHECK(one.Run() >= kRowBytes);
+}
+
+// A sort with a limit needs several times as many rows as that to find a bound among them. Here others have most of the memory, so it
+// writes runs before it has as many. The marks of the runs give a bound nevertheless. It is the closer the more marks there is room for.
+void ShortRunsFindABound(const std::filesystem::path& disk) {
+  for (const size_t heap : {0, 16384})  // All rows of a run, or only the best ones.
+    for (const int64_t keys : {7, 50, 11987})
+      for (const uint64_t limit : {1 << 20, 8 << 20}) {
+        const Free free(4 << 10);
+        sort_step_rows.spill_heap = sort_step_rows.heap = heap;
+        Driver sort{.disk = disk, .ordered = false, .limit = limit, .keys = keys, .wanted = 2000};
+        sort.before_step = [limit, taken = std::make_shared<MutableBuffer>()](QueryBudget& budget) {
+          if (!taken->size()) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), limit - (664 << 10));
+        };
+        // The driver checks after each step that the bound drops no row that can win.
+        CHECK(sort.Run() && sort.before_bound && (limit == 1 << 20 || sort.before_bound < sort.wanted * 3 / 2));
+      }
 }
 
 // Without rows there is nothing to write that would give memory back.
@@ -417,6 +453,7 @@ int main(int argc, char** argv) {
   }
   RUN(ASortHeedsTheOthers(disk.path));
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
+  RUN(ShortRunsFindABound(disk.path));
   RUN(NoRowsAndNoMemory(disk.path));
   RUN(LongTextsOfTheCaller(disk.path));
   RUN(LongRowsKeepTheirPlaces(disk.path));
