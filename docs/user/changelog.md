@@ -31,8 +31,8 @@ it has ended. **Two kinds of programs in Sancho have to change: look at the list
 - **Fewer errors.** A filter outside of a subquery drops its rows before the subquery computes a value for them, also above a `UNION`, a `GROUP BY` or a
   `DISTINCT`. So a cast that fails only in rows that you do not want no longer ends the query. [What you can rely on](semantics.md) has the details
   (#1574). And `a JOIN b ON a.id + 1 = b.id` gave an error if one `a.id` was the largest `BIGINT`. Now such a row has no partner (#1524).
-@@1590: - **A single text that is larger than the memory limit of a query** is an error now also where only something computed from it is wanted, as in
-  `SELECT i, octet_length(d) FROM t ORDER BY i LIMIT 1`. To return or to change such a text has always needed the memory (#1590).@@
+- **A single text that is larger than the memory limit of a query** is an error now also where only something computed from it is wanted, as in
+  `SELECT i, octet_length(d) FROM t ORDER BY i LIMIT 1`. To return or to change such a text has always needed the memory (#1590).
 - **A registered table keeps the short form of repeated texts,** such as the categories of pandas and Polars. So a query that returns all of them, such as
   `SELECT * FROM t`, now writes them out itself and needs the memory for that. With a small `query_memory_limit` it can be refused where it worked. Use
   `stream()` or a higher limit (#1484).
@@ -72,7 +72,7 @@ Each change was measured against the code right before it, mostly on workstation
   #1508, #1544, #1559). Grouped `min` and `max` of numbers are up to 5 times as fast if most rows have the same key (#1438).
 - **Arrow tables with a dictionary,** such as categorical columns, keep it in `session.register()`. To register 5 million rows takes 3 ms and not 291
   (#1484). Filters, lengths, joins, groupings and sorts read the numbers of the dictionary, and write the texts out only for the rows that stay (#1419,
-  #1444, #1523, #1576, #1587, #1599). @@1590: (#1590)@@
+  #1444, #1523, #1576, #1587, #1590, #1599).
 - **Totals without a `GROUP BY`** take up to half the time with many threads (#1550). A filter below a join is 1.7 to 3.9 times as fast over a table of
   many small pieces, such as `CREATE TABLE … AS SELECT` makes (#1534). `WHERE t.ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)` skips what it can also
   in the smaller table of a join (#1476).
@@ -118,8 +118,8 @@ Each change was measured against the code right before it, mostly on workstation
   we found it costs 2.3 times the work (#1574).
 - **Counts of different values beside the `min` or `max` of a text** take 1.2 to 1.4 times as long in a few cases, mostly with 64 threads and more (#1547).
 - **The matches of a row can come in another order** after a join with a range that goes to disk, if the query does not ask for one (#1482).
-- **Writing a very small Parquet file** wakes all threads. Three rows of a table take 1.8 and not 0.5 ms with 128 threads, and 0.55 and not 0.4 with 32.
-  From about a million rows on, writing is 2 to 5 times as fast (#1420).
+- **Writing a small Parquet file** wakes all threads. With 128 threads, three rows take 1.8 and not 0.6 ms, and 10,000 rows 3.5 and not 1.4. With 32
+  threads, three rows take up to 0.2 ms longer, and with 16 as long as before. From about a million rows on, writing is 2 to 5 times as fast (#1420).
 - **Some groupings with very many groups hold more memory,** mostly 15 to 45 %, and most of them take less work for it. The most that we found is
   ClickBench query 8 over 12 files, with 163 and not 66 MiB (#1474, #1493).
 - **A few things need a little more:** some medians 10 % more memory (#1538). With 512 MiB, writing a Parquet file with 50 columns takes about 0.5 and not
