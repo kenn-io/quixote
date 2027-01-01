@@ -18,7 +18,6 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read  # Temporary
 
 env:
   UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
@@ -137,7 +136,7 @@ jobs:
       # Only these tools: the SDKs for Linux and macOS are built with the CMake of the runner.
       - uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.23
+          version: 2026.12.16
           install_args: ${{ matrix.tools }}
           add_shims_to_path: false
           cache: false
@@ -250,52 +249,6 @@ jobs:
           MSYS_NO_PATHCONV=1 docker run --rm --env 'PYTHONPATH=C:\bare\packages' \
             --volume "$(cygpath -w "$PWD/$bare"):C:\bare" "$image" \
             'C:\bare\python\python.exe' 'C:\bare\bare_windows.py'
-      - name: Temporary - beside the wheel of main
-        if: matrix.platform == 'windows'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow wheels.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-          gh run view "$id" --repo "$GITHUB_REPOSITORY" --json headSha --jq '"main: " + .headSha'
-          gh run download "$id" --repo "$GITHUB_REPOSITORY" --name quixote-wheels-windows --dir "$RUNNER_TEMP/main"
-          before=$(find "$RUNNER_TEMP/main" -name '*-cp314-*.whl' | head -1)
-          now=$(find "$PWD/build/release/candidates/windows" -name '*-cp314-*.whl' | head -1)
-          ls -l "$before" "$now"
-          for side in before now; do
-            uv venv -q "$RUNNER_TEMP/$side" --python 3.14
-            uv pip install -q --python "$RUNNER_TEMP/$side" "${!side}"
-            ls -l "$RUNNER_TEMP/$side"/Lib/site-packages/quixote/*.pyd "$RUNNER_TEMP/$side"/Lib/site-packages/quixote/*.dll || true
-          done
-          cat > "$RUNNER_TEMP/compare.py" <<'PY'
-          import statistics as st, subprocess, sys
-          pythons = dict(zip(("before", "now"), sys.argv[1:]))
-          START = "import time; t = time.perf_counter(); import quixote; print((time.perf_counter() - t) * 1e3)"
-          CALLS = """
-          import time, quixote as qe
-          def least(times, f):
-              best = 1e9
-              for _ in range(times):
-                  t = time.perf_counter(); f(); best = min(best, time.perf_counter() - t)
-              return best * 1e6
-          rows = qe.sql("SELECT i, i * 0.5 AS d, 'text ' || i AS s, DATE '2026-01-01' + i AS t FROM range(200000) x(i)").collect()
-          print(least(7, rows.rows), least(4000, lambda: qe.sql("SELECT 1").collect()))
-          with qe.Session() as s:
-              s.execute("CREATE TABLE t AS SELECT i AS k, i * 7 % 1000 AS g, i * 0.25 AS v, 'name ' || i % 5000 AS s FROM range(3000000) x(i)")
-              for q in ("SELECT g, count(*), sum(v) FROM t GROUP BY g", "SELECT s, max(v) FROM t GROUP BY s", "SELECT count(*) FROM t WHERE s LIKE '%42%'",
-                        "SELECT * FROM t ORDER BY v DESC, k LIMIT 10", "SELECT count(*) FROM t a JOIN t b ON a.k = b.k", "SELECT count(DISTINCT s) FROM t"):
-                  print(least(12, lambda: s.sql(q).collect()))
-          """
-          run = lambda python, code: [float(x) for x in subprocess.run([python, "-c", code], capture_output=True, text=True, check=True).stdout.split()]
-          got = {name: ([], []) for name in pythons}
-          for i in range(60):
-              for name in list(pythons)[:: 1 if i % 2 else -1]: got[name][0].extend(run(pythons[name], START))
-          for i in range(6):
-              for name in list(pythons)[:: 1 if i % 2 else -1]: got[name][1].append(run(pythons[name], CALLS))
-          for name, (start, calls) in got.items():
-              least = [min(c) for c in zip(*calls)]
-              print(f"{name:6}: import median {st.median(start):.2f} ms, least {min(start):.2f}; rows() {least[0] / 1e3:.1f} ms; SELECT 1 {least[1]:.1f} us; six queries {sum(least[2:]) / 1e3:.1f} ms:", " ".join(f"{x / 1e3:.1f}" for x in least[2:]))
-          PY
-          uv run --no-sync python "$RUNNER_TEMP/compare.py" "$(cygpath -w "$RUNNER_TEMP/before/Scripts/python.exe")" "$(cygpath -w "$RUNNER_TEMP/now/Scripts/python.exe")"
       - name: Run the ADBC validation suite against a candidate wheel's driver
         env:
           PLATFORM: ${{ matrix.platform }}
