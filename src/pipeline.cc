@@ -779,7 +779,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(DistinctState::HasDistinct(*plan) ? DistinctStoragePlan(plan) : plan),
         output_(std::move(output)), collect_(collect), rows_stay_(collect || output_->rows_stay), pruning_(group_output.pruning),
-        prefix_(group_output.prefix),
+        prefix_(group_output.prefix), contexts_(contexts),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         join_filters_(filters), runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         filtered_(input_->scan &&
@@ -1023,6 +1023,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                        !spill_ && !has_distinct_ && !distinct_ && !replay_ &&
                        !choice_ && !held_ && !PassesGroups() && !KeepsRowByPlace(*plan_) &&
                        collections_.empty() && !eof_;
+    if (direct_scan_agg_) direct_finished_ = std::make_unique<bool[]>(contexts_);
     direct_table_agg_ = input_->table && plan_->aggregate && groups_.empty() && contexts > 1 &&
                         !spill_ && !texts_ && !has_distinct_ && !distinct_ && !replay_ && !scan_ &&
                         !plan_->row_limit && !Page() && !choice_ &&
@@ -2332,12 +2333,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // contexts and transitions once into EOF.
   InvokeResult InvokeDirectScanAgg(QueryState& query, std::size_t index,
                                    uint64_t& remaining, ScanWork& scan_work) {
+    if (auto* const hook = ReadAheadSettings().on_direct_scan_agg_enter.load(std::memory_order_relaxed)) hook(index);
     if (output_->stopped.load(std::memory_order_acquire)) return InvokeResult::Finished;
     if (broken_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
     if (output_->failed.load(std::memory_order_acquire)) return InvokeResult::Cancelled;
-    auto& local = locals_[index];
-    if (local.finished) return InvokeResult::Waiting;
+    if (direct_finished_[index]) return InvokeResult::Waiting;
     if (scan_->IsReading(index) || scan_->HasToRest(query, index)) return InvokeResult::Waiting;
+    auto& local = locals_[index];
     struct FailGuard {
       Pipeline& self;
       bool armed = true;
@@ -2378,8 +2380,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (next.status != ScanStatus::Ready) {
       guard.armed = false;
       if (next.status == ScanStatus::Finished) {
+        direct_finished_[index] = true;
         local.finished = true;
-        if (finished_inputs_.fetch_add(1, std::memory_order_acq_rel) + 1 == locals_.size())
+        if (finished_inputs_.fetch_add(1, std::memory_order_acq_rel) + 1 == contexts_)
           return EnterScanEof(query);
         return InvokeResult::Waiting;
       }
@@ -6142,6 +6145,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       local.accumulators[c].count += summary.present[column] - (summary.extremes[column].validity.size() ? 0 : 2);
     }
   }
+  const std::size_t contexts_;
   std::pmr::vector<Local> locals_;
   // Null unless the scan combines small batches, the first in any order and the second in order.
   std::unique_ptr<std::pmr::vector<Gathered>> gathered_;
@@ -6242,6 +6246,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t begin, count;
   };
   bool direct_scan_agg_ = false;
+  std::unique_ptr<bool[]> direct_finished_;
   std::atomic<bool> scan_eof_{false};
   bool direct_table_agg_ = false;
   std::pmr::vector<TableSlice> table_slices_{resource_.get()};

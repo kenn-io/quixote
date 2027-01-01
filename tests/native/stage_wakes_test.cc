@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Threads that find nothing to do sleep until another one has news for them. These tests run the steps of a query in
 // many orders. It must never stand still, and nobody must be left asleep who could help.
+#include <barrier>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "array_fixture.h"
@@ -921,6 +923,111 @@ void LockFreeScanAggregateEndsCleanly() {
       }
       CHECK(cancelled && checked_incomplete.load(std::memory_order_relaxed));
     }
+  }
+
+  // 7. Re-invoking finished contexts concurrently with the final context calling Finish() (`locals_.clear()`).
+  // A finished context that passed `scan_eof_ == false` just before the final context cleared `locals_`
+  // must not touch `locals_` or read `locals_.size()` after `finished_inputs_.fetch_add(1)`.
+  for (int round = 0; round < 64; ++round) {
+    constexpr size_t kWorkers = 4;
+    const auto runtime = MakeTestRuntime({kWorkers, 1, 128 << 20});
+    Session session(runtime, kLimit);
+    const auto scan = std::make_shared<MockScan>(kPairs, make_batches(1, 4, 3));
+    const auto plan = std::make_shared<BoundPlan>(sum_plan);
+    const auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(scan), plan, output, true, kWorkers, kLimit).invoke;
+    std::barrier ready(kWorkers);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> finished_early{0};
+    auto query = RuntimeAccess::Start(session, [&, invoke](QueryState& state, size_t i) mutable {
+      ready.arrive_and_wait();
+      if (i + 1 < kWorkers) {
+        while (!stop.load(std::memory_order_acquire)) {
+          const auto r = invoke(state, i);
+          if (r == InvokeResult::Waiting) {
+            finished_early.fetch_add(1, std::memory_order_acq_rel);
+            break;
+          }
+          if (r == InvokeResult::Finished) return InvokeResult::Finished;
+        }
+        while (!stop.load(std::memory_order_acquire)) {
+          const auto r = invoke(state, i);
+          if (r == InvokeResult::Finished) return InvokeResult::Finished;
+        }
+        return InvokeResult::Finished;
+      }
+      while (finished_early.load(std::memory_order_acquire) < kWorkers - 1) std::this_thread::yield();
+      while (!output->complete.load(std::memory_order_acquire)) {
+        const auto r = invoke(state, i);
+        if (r == InvokeResult::Finished) break;
+      }
+      stop.store(true, std::memory_order_release);
+      state.Wake();
+      return InvokeResult::Finished;
+    }, {}, [output] { output->Fail(); }, kWorkers);
+    query->Wait();
+    CHECK(output->table && Values(*output->table, 0) == Cells{int64_t{12}} &&
+          Values(*output->table, 1) == Cells{int64_t{4}});
+  }
+
+  // 8. Deterministic interleaving: context 0 finishes its scan, is re-invoked and pauses inside
+  // InvokeDirectScanAgg (after observing !scan_eof_), context 1 completes Finish() (`locals_.clear()`),
+  // and context 0 resumes. Must never touch `locals_` after `locals_.clear()`.
+  {
+    struct HookState {
+      std::atomic<bool> armed{false};
+      std::atomic<bool> paused{false};
+      std::atomic<bool> release{false};
+    };
+    static HookState* active_hook = nullptr;
+    HookState hs;
+    active_hook = &hs;
+    struct ResetHook {
+      ~ResetHook() {
+        ReadAheadSettings().on_direct_scan_agg_enter.store(nullptr, std::memory_order_release);
+        active_hook = nullptr;
+      }
+    } reset;
+    ReadAheadSettings().on_direct_scan_agg_enter.store(
+        +[](size_t idx) {
+          if (idx == 0 && active_hook && active_hook->armed.exchange(false, std::memory_order_acq_rel)) {
+            active_hook->paused.store(true, std::memory_order_release);
+            while (!active_hook->release.load(std::memory_order_acquire)) std::this_thread::yield();
+          }
+        },
+        std::memory_order_release);
+    constexpr size_t kWorkers = 2;
+    const auto runtime = MakeTestRuntime({kWorkers, 1, 128 << 20});
+    Session session(runtime, kLimit);
+    const auto scan = std::make_shared<MockScan>(kPairs, make_batches(1, 4, 3));
+    const auto plan = std::make_shared<BoundPlan>(sum_plan);
+    const auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(scan), plan, output, true, kWorkers, kLimit).invoke;
+    std::barrier ready(kWorkers);
+    auto query = RuntimeAccess::Start(session, [&, invoke](QueryState& state, size_t i) mutable {
+      ready.arrive_and_wait();
+      if (i == 0) {
+        // Consume scan until context 0 hits Finished (returns Waiting).
+        while (invoke(state, 0) != InvokeResult::Waiting) {}
+        // Arm the pause hook and re-invoke context 0 while scan_eof_ is still false.
+        hs.armed.store(true, std::memory_order_release);
+        (void)invoke(state, 0);
+        return InvokeResult::Finished;
+      }
+      // Wait until context 0 is paused inside InvokeDirectScanAgg (past !scan_eof_).
+      while (!hs.paused.load(std::memory_order_acquire)) std::this_thread::yield();
+      // Finish context 1 -> EnterScanEof -> Finish() -> locals_.clear().
+      while (!output->complete.load(std::memory_order_acquire)) {
+        if (invoke(state, 1) == InvokeResult::Finished) break;
+      }
+      // Now release context 0 to resume inside InvokeDirectScanAgg after locals_.clear().
+      hs.release.store(true, std::memory_order_release);
+      state.Wake();
+      return InvokeResult::Finished;
+    }, {}, [output] { output->Fail(); }, kWorkers);
+    query->Wait();
+    CHECK(output->table && Values(*output->table, 0) == Cells{int64_t{12}} &&
+          Values(*output->table, 1) == Cells{int64_t{4}});
   }
 }
 // A step takes two rows of a table or a stage, and all threads take part in each round of a recursion.

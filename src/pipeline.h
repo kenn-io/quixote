@@ -256,6 +256,8 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> step_rows{32768};
   // If a test sets this, it counts the batches of tables that steps bind themselves, so without the lock of the stage.
   std::atomic<std::atomic<uint64_t>*> bound_by_steps{nullptr};
+  // If a test sets this, InvokeDirectScanAgg calls it after observing !scan_eof_ and before reading per-context state.
+  std::atomic<void (*)(std::size_t)> on_direct_scan_agg_enter{nullptr};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
