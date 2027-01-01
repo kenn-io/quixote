@@ -62,6 +62,7 @@ struct DictFilterCache {
 // Cached UTF-8 character lengths for each entry of a Dictionary, built lock-free in 4,096-entry blocks.
 struct DictCharLenCache {
   std::atomic<uint64_t> asked_rows{0};
+  std::atomic<uint64_t> scanned_rows{0};
   std::atomic<uint8_t> state{0};       // 0 = pending/running, 1 = ready, 2 = disabled
   std::atomic<uint8_t> init_state{0};  // 0 = uninitialized, 1 = initializing, 2 = allocated, 3 = disabled
   std::atomic<uint64_t> next_entry{0};
@@ -314,7 +315,8 @@ const int64_t* DictCharLenCache::EnsureReady(const QueryState* query, const Dict
   const uint8_t width = dict_col.offset_width;
   const auto* raw = reinterpret_cast<const char*>(dict_col.values.data());
   const Utf8Counter counter = NativeUtf8Counter();
-  while (true) {
+  constexpr size_t kMaxBlocksPerCall = 2;
+  for (size_t done_here = 0; done_here < kMaxBlocksPerCall; ++done_here) {
     if (query && query->IsTerminal()) return nullptr;
     if (state.load(std::memory_order_acquire) != 0) break;
     const uint64_t begin = next_entry.fetch_add(kDictFilterBlock, std::memory_order_relaxed);
@@ -465,7 +467,7 @@ Column DecodeByteLengths(const std::shared_ptr<QueryBudget>& budget, const Colum
 }
 
 Column DecodeCharLengths(const QueryState* query, const std::shared_ptr<QueryBudget>& budget,
-                         const Dictionary* dict_meta, const Column& col, uint64_t count,
+                         const Dictionary* dict_meta, uint64_t dict_rows, const Column& col, uint64_t count,
                          std::optional<std::span<const uint32_t>> selection = {}, bool sparse = false) {
   const size_t n = selection ? selection->size() : static_cast<size_t>(count);
   const size_t out_len = sparse ? static_cast<size_t>(count) : n;
@@ -481,8 +483,18 @@ Column DecodeCharLengths(const QueryState* query, const std::shared_ptr<QueryBud
     if (dict_meta) {
       const uint64_t entries = dict_meta->entries->length;
       const uint64_t asked = dict_meta->char_len_cache.asked_rows.fetch_add(n, std::memory_order_relaxed) + n;
-      if (entries && asked >= entries) {
-        cached = dict_meta->char_len_cache.EnsureReady(query, *dict_meta, budget);
+      const uint64_t scanned =
+          dict_meta->char_len_cache.scanned_rows.fetch_add(count, std::memory_order_relaxed) + count;
+      if (dict_meta->char_len_cache.state.load(std::memory_order_acquire) == 1) {
+        cached = reinterpret_cast<const int64_t*>(dict_meta->char_len_cache.lengths->data());
+      } else if (entries && asked >= entries) {
+        const uint64_t rem = dict_rows > scanned ? dict_rows - scanned : 0;
+        const bool started = dict_meta->char_len_cache.init_state.load(std::memory_order_acquire) == 2;
+        if (started || (rem > entries &&
+                        (scanned == asked || static_cast<double>(rem) * static_cast<double>(asked) >
+                                                 static_cast<double>(entries) * static_cast<double>(scanned)))) {
+          cached = dict_meta->char_len_cache.EnsureReady(query, *dict_meta, budget);
+        }
       }
     } else if (col.children && col.children->length && n >= col.children->length &&
                OffsetsAscend(*col.children)) {
@@ -950,7 +962,7 @@ class State final : public ScanState {
         } else if (out.is_char_length) {
           uint64_t dict_rows = 0;
           const Dictionary* dict_meta = char_len_keys_[i] ? char_len_keys_[i]->DictOfBatch(c.current.batch, dict_rows) : nullptr;
-          c.output.push_back(DecodeCharLengths(c.query, budget_, dict_meta, src, c.count,
+          c.output.push_back(DecodeCharLengths(c.query, budget_, dict_meta, dict_rows, src, c.count,
                                                all ? std::nullopt : std::optional(selection)));
         } else if (all) {
           c.output.push_back(src);
@@ -1671,7 +1683,8 @@ class State final : public ScanState {
       } else if (output.is_char_length) {
         uint64_t dict_rows = 0;
         const Dictionary* dict_meta = char_len_keys_[i] ? char_len_keys_[i]->DictOfBatch(c.current.batch, dict_rows) : nullptr;
-        c.output.push_back(DecodeCharLengths(c.query, budget_, dict_meta, col, c.count, selection, selection.has_value()));
+        c.output.push_back(
+            DecodeCharLengths(c.query, budget_, dict_meta, dict_rows, col, c.count, selection, selection.has_value()));
       } else if (output.decode_selected && detail::Dictionary(col)) {
         const auto* dict = detail::Dictionary(col);
         const StringColumnView view(col);
