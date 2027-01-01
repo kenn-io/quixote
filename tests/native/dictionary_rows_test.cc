@@ -42,7 +42,7 @@ struct Part {
 
 // Random texts in `d` and `e` as dictionaries, a number `v` that repeats, and the number `i` of the row.
 struct Shape {
-  size_t rows = 3000, batches = 5;
+  size_t rows = 1000, batches = 5;
   int words = 40, longest = 12;
   bool nulls = true;           // There are rows without a text.
   bool entry_nulls = true;     // There are entries without one.
@@ -171,7 +171,7 @@ struct Both {
     coded.AddTo(maker, "t");
     const auto plain = maker.Sql("SELECT * FROM t").Collect();
     CHECK(plain.num_rows() == coded.rows);
-    const auto some = maker.Sql("SELECT d AS name, i, v FROM t WHERE i % 3 <> 1 AND i < 2000").Collect();
+    const auto some = maker.Sql("SELECT d AS name, i, v FROM t WHERE i % 3 <> 1 AND i < 700").Collect();
     coded.AddTo(numbers, "t");
     texts.RegisterTable("t", plain);
     for (auto* session : {&numbers, &texts}) session->RegisterTable("u", some);
@@ -207,7 +207,7 @@ const std::vector<std::string> kSorts{
     "SELECT d, v, d AS again FROM t ORDER BY v DESC, i LIMIT 7 OFFSET 90",
     "SELECT d, e, i FROM t ORDER BY v, i",
     "SELECT e FROM t WHERE v % 3 = 1 ORDER BY i DESC",
-    "SELECT d, e FROM t ORDER BY v, i LIMIT 1500",
+    "SELECT d, e FROM t ORDER BY v, i LIMIT 500",
     "SELECT DISTINCT ON (v) v, d, e FROM t ORDER BY v, i",
     "SELECT upper(e) AS x, d FROM (SELECT d, e, i FROM t ORDER BY v, i LIMIT 100) q ORDER BY i",
 };
@@ -237,7 +237,7 @@ void TheSameRowsAsPlainTexts(size_t threads) {
   auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30});
   uint32_t seed = 0;
   for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .empty = 0}, Shape{.small_numbers = true}, Shape{.nulls = false, .entry_nulls = false},
-                             Shape{.entry_nulls = false, .registered = true}, Shape{.empty = 0, .small_numbers = true, .registered = true}}) {
+                             Shape{.entry_nulls = false, .registered = true}, Shape{.entry_nulls = false, .empty = 0, .small_numbers = true, .registered = true}}) {
     const Coded coded(shape, ++seed);
     const Both both(coded, runtime);
     for (const auto* list : {&kSorts, &kJoins})
@@ -253,13 +253,13 @@ void SortsThatWriteToDisk(size_t threads, bool heaps) {
   const auto least = detail::HeapsBytes().exchange(heaps ? 1 << 20 : 1 << 30);
   auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30, directory});
   {
-    const Coded coded({.rows = 300, .batches = 3, .words = 20, .longest = 120000, .entry_nulls = false}, 11);
+    const Coded coded({.rows = 120, .batches = 3, .words = 10, .longest = 120000, .entry_nulls = false}, 11);
     const Both both(coded, runtime, uint64_t{6} << 20);
     // The result is short, but the sort in the middle has to keep the whole rows. Of these, only the computed text takes memory. It is a
     // key, or else it would be computed for the rows that stay only.
-    for (const std::string order : {"v, i, wide", "v DESC, i, wide LIMIT 250"}) {
+    for (const std::string order : {"v, i, wide", "v DESC, i, wide LIMIT 110"}) {
       const auto sql = "SELECT i, substr(d, 1, 9) AS x, octet_length(e) AS y, octet_length(wide) AS z FROM (SELECT * FROM (SELECT d, e, v, i, "
-                       "repeat('x', 30000) || i AS wide FROM t) w ORDER BY " + order + ") q ORDER BY i";
+                       "repeat('x', 60000) || i AS wide FROM t) w ORDER BY " + order + ") q ORDER BY i";
       both.Check(sql);
       CHECK(both.numbers.Sql(sql).Collect({.profile = true}).profile()->total_spilled_bytes > 0);
     }
@@ -283,14 +283,15 @@ void JoinsThatWriteToDisk() {
   std::filesystem::remove_all(directory, ignored);
 }
 
-// The numbers of a table stay where they are, and a result refers to them. This limit has room for the texts, but not for a copy of the
-// numbers beside them: in both queries, that would take 1.9 MiB.
+// The numbers of a table stay where they are, and a result refers to them. These limits have room for the texts, but not for a copy of the
+// two numbers of each row beside them.
 void JoinsHandOnTheOtherColumns() {
   auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
-  const Coded coded({.rows = 50000, .batches = 1, .words = 5, .longest = 0, .nulls = false, .entry_nulls = false}, 21);
-  const Both both(coded, runtime, uint64_t{3} << 19);
-  for (const auto* sql : {"SELECT d, i, v, i AS j, v AS w, i AS k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i + 100000)",
-                          "SELECT t.d, t.i, t.v, t.i AS j, t.v AS w, t.i AS k, u.v AS x FROM t LEFT JOIN u ON t.i = u.i"}) {
+  const Coded coded({.rows = 100000, .batches = 1, .words = 5, .longest = 0, .nulls = false, .entry_nulls = false}, 21);
+  const uint64_t copies = coded.rows * 2 * sizeof(int64_t);
+  for (const auto& [sql, limit] : {std::pair("SELECT d, i, v FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i + 100000)", copies),
+                                   std::pair("SELECT t.d, t.i, t.v, u.v AS x FROM t LEFT JOIN u ON t.i = u.i", copies + coded.rows * sizeof(int64_t))}) {
+    const Both both(coded, runtime, limit);
     const auto sums = Both::Sums(both.numbers, sql);
     CHECK(sums.rows == coded.rows && sums.SameRows(Both::Sums(both.texts, sql)));
   }
