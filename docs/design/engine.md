@@ -472,6 +472,18 @@ run and reads that. A sort that never had more than a third of Q does not do tha
 A run takes the memory to order it in one step, and if there is not enough, a part
 of the rows goes first.
 
+A sort that just misses its memory writes only the rows that come last in the
+order. When the memory gets short for the first time, it takes a row from a sample
+as a bound, like one with a large limit does. All contexts divide the batches there:
+the rows after the bound go to disk, and the others stay. Later batches are divided
+in the same way. At the end the rows in memory go out as if nothing was on disk, and
+the files follow. So these rows can still go to disk too while they go out. If the
+memory gets short once more and few rows after the bound are there, the sort writes
+all rows. It keeps half of them at first. But if the source says how many rows will
+come (`OutputState::all_rows`), it keeps as many as will fit, and with more than twice
+as many it does not divide them at all. A sort with a limit does not do this, nor one
+with rows of a table, which take no memory of the query.
+
 A merge compares rows by a 64-bit word for each of their first four keys
 (`KeyWords`), whose order is that of the keys. It makes the words only for the row
 that is next in each run, so they need no memory. If two words are equal and can
