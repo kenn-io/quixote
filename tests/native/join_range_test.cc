@@ -133,7 +133,11 @@ const std::vector<Shape> shapes{
     {"p.k = b.k AND abs(p.n - b.n) <= 2 AND p.t >= b.t"}, {"p.k = b.k AND p.t - b.t >= 0 AND p.t - b.e < 0"}, {"p.k = b.k AND p.n - b.n <= 5 AND b.n <= p.n"}, {"p.k = b.k AND p.n - b.n <= p.t - 150 AND b.n <= p.n"},
     {"p.k = b.k AND (DATE '2026-01-01' + p.n) - (DATE '2026-01-03' + b.n) BETWEEN 0 AND 4"},
     {"p.k = b.k AND (TIMESTAMP '2026-01-01' + p.t * INTERVAL 1 SECOND) - (TIMESTAMP '2026-01-01' + b.t * INTERVAL 1 SECOND) < INTERVAL 5 SECOND AND b.t <= p.t"},
-    {"p.k = b.k AND p.n - b.n <= b.x", false}, {"p.k = b.k AND abs(p.d - b.d) < 1", false}, {"p.k = b.k AND abs(p.t - b.t) > 90", false}, {"p.k = b.k AND p.t - b.t <> 3", false},
+    {"p.k = b.k AND p.n - b.n <= b.x", false}, {"p.k = b.k AND p.d - b.d > 3", false},
+    // Floating-point numbers. The distance is rounded, so the pairs near the end need a look.
+    {"p.k = b.k AND abs(p.d - b.d) < 1"}, {"p.k = b.k AND p.d / 3 - b.d / 3 <= 0.25 AND b.d <= p.d"}, {"p.k = b.k AND b.d - p.d < p.w / 2.0 AND p.d - b.d <= 0.5"},
+    {"p.k = b.k AND abs(p.d - b.d) <= CASE p.w WHEN 0 THEN CAST('inf' AS DOUBLE) WHEN 1 THEN CAST('nan' AS DOUBLE) ELSE 0.5 END"},
+    {"p.k = b.k AND abs(p.t - b.t) > 90", false}, {"p.k = b.k AND p.t - b.t <> 3", false},
     // One side is cast to the type of the other. Numbers without a sign have an order of their own.
     {"p.k = b.k AND CAST(b.n AS UINTEGER) BETWEEN CAST(p.n AS UBIGINT) AND greatest(CAST(p.n AS UBIGINT), CAST(7 AS UBIGINT))"}, {"p.k = b.k AND CAST(b.n AS BIGINT) <= p.t AND b.n > p.n - 4"},
     // No key, and two keys.

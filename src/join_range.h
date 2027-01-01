@@ -23,10 +23,12 @@ struct RangeTerms {
   struct Bound {
     Term value;  // from the probe side
     bool inclusive;
-    // Of a difference, such as p.t - b.t <= 5: what is added to the value, or subtracted from it. The bits are those of the difference.
+    // Of a difference, such as p.t - b.t <= 5: what is added to the value, or subtracted from it. The bits are those of the difference,
+    // or 0 if it is a floating-point number. Then the bound is a little too wide, and each pair still needs the test.
     Term shift{};
     bool minus = false;
     int bits = 64;
+    bool is_exact() const { return bits; }
   };
   Term key;  // from the build side
   std::vector<Bound> lower, upper;

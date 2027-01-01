@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <bitset>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 #include <thread>
@@ -48,8 +49,16 @@ const Term& WithoutSameNumbers(const Term& e) {
 
 // Whether it is the left number minus the right one.
 bool IsDifference(const BoundExpr& e) {
-  return (e.op == Op::Subtract && e.type.integer_bits() && !e.type.is_unsigned_integer()) ||
+  return (e.op == Op::Subtract && ((e.type.integer_bits() && !e.type.is_unsigned_integer()) || e.type == Type::Float64)) ||
          (e.op == Op::DateDiffDays && e.left->type == Type::Date32 && e.right->type == Type::Date32);
+}
+
+// A number as an integer in the same order. A NaN is greater than all numbers.
+template <class T, class Bits = std::conditional_t<sizeof(T) == 8, int64_t, int32_t>>
+int64_t OrderOf(T value) {
+  const int64_t bits = std::bit_cast<Bits>(value + T{0});  // -0.0 becomes 0.0.
+  constexpr int64_t most = std::numeric_limits<Bits>::max();
+  return value != value ? most : bits < 0 ? bits ^ most : bits;
 }
 
 // The values as integers in the same order, also as neighbors if no value lies between them. A NaN is greater than all numbers.
@@ -57,17 +66,15 @@ bool IsDifference(const BoundExpr& e) {
 void ReadOrdered(Type type, const Column& column, uint64_t begin, std::span<int64_t> out) {
   const auto* values = column.values.data();
   const auto first = column.offset + begin;
-  const auto real = [&]<class T, class Bits>() {
+  const auto real = [&]<class T>() {
     for (size_t i = 0; i < out.size(); ++i) {
       T value;
       std::memcpy(&value, values + (first + i) * sizeof(T), sizeof(T));
-      const int64_t bits = std::bit_cast<Bits>(value + T{0});  // -0.0 becomes 0.0.
-      constexpr int64_t most = std::numeric_limits<Bits>::max();
-      out[i] = value != value ? most : bits < 0 ? bits ^ most : bits;
+      out[i] = OrderOf(value);
     }
   };
-  if (type == Type::Float64) return real.template operator()<double, int64_t>();
-  if (type == Type::Float32) return real.template operator()<float, int32_t>();
+  if (type == Type::Float64) return real.template operator()<double>();
+  if (type == Type::Float32) return real.template operator()<float>();
   if (type.id() != TypeId::Decimal128) return ReadTimes(type, column, begin, out);
   for (size_t i = 0; i < out.size(); ++i) {
     Int128 value;
@@ -119,11 +126,13 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
   // or at least. p - b <= c is b >= p - c, and b - p <= c is b <= p + c.
   const auto compare_difference = [&](const Term& e, const Term& with, bool is_less, bool inclusive, unsigned half) {
     if (!IsDifference(*e)) return false;
+    // A NaN is greater than all numbers. So with one of them a difference can be at least as large as anything.
+    if (e->type == Type::Float64 && !is_less) return false;
     const auto &x = WithoutSameNumbers(e->left), &y = WithoutSameNumbers(e->right);
     const auto a = reads(*x), b = reads(*y);
     const bool minus = b.second && !b.first && !a.second;
     if (!minus && !(a.second && !a.first && !b.second)) return false;
-    comparisons.push_back({minus ? y : x, {minus ? x : y, inclusive, with, minus, e->type.integer_bits()}, is_less != minus, terms.size(), half});
+    comparisons.push_back({minus ? y : x, {minus ? x : y, inclusive, with, minus, static_cast<int>(e->type.integer_bits())}, is_less != minus, terms.size(), half});
     return true;
   };
   // `part` is the half of a BETWEEN, or 0. Returns how many halves the comparison has otherwise.
@@ -139,7 +148,7 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
     else if (of_less.second && !compare_difference(less, greater, true, inclusive, half) && !part && less->op == Op::Abs) {
       // abs(p - b) <= c is b >= p - c and b <= p + c.
       const auto& e = WithoutSameNumbers(less->left);
-      if (!less->type.integer_bits() || !compare_difference(e, greater, true, inclusive, 1)) return 1;
+      if (less->type != e->type || !compare_difference(e, greater, true, inclusive, 1)) return 1;
       auto other = comparisons.back();
       other.upper = !other.upper, other.probe.minus = !other.probe.minus, other.half = 2;
       comparisons.push_back(std::move(other));
@@ -188,13 +197,13 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
   for (const auto& c : comparisons) {
     if (!BoundExprEqual(c.build, out.key)) continue;
     (c.upper ? out.upper : out.lower).push_back(c.probe);
-    used[c.term] |= c.half;
+    if (c.probe.is_exact()) used[c.term] |= c.half;
   }
   if (end) {
     out.end = end->build;
     out.reach = end->probe;
     out.end_term = terms[end->term];
-    used[end->term] |= end->half;
+    if (end->probe.is_exact()) used[end->term] |= end->half;
   }
   // A search leaves out pairs that would be tested one by one. An error in another condition does not count for these, since an AND
   // is false as soon as one part is. But a BETWEEN with an error in one half fails also if the other half is false. And a semi join
@@ -263,6 +272,25 @@ bool RangeSearch::Bind(size_t context, const Batch& probe, uint64_t begin, uint3
       const bool inclusive = term.inclusive;
       const auto& column = read(bound);
       const auto nothing = [&](size_t i) { bounds.low[i] = INT64_MAX, bounds.high[i] = INT64_MIN; };
+      if (term.shift && !term.is_exact()) {
+        const auto* values_of = reinterpret_cast<const std::byte*>(column.values.data()) + column.offset * sizeof(double);
+        const auto& by = Columns(values)[at++];
+        const auto* shifts = reinterpret_cast<const std::byte*>(by.values.data()) + by.offset * sizeof(double);
+        for (uint32_t i = 0; i < count; ++i) {
+          double value, add;
+          std::memcpy(&value, values_of + i * sizeof(value), sizeof(value));
+          std::memcpy(&add, shifts + i * sizeof(add), sizeof(add));
+          if (!std::isfinite(value) || !std::isfinite(add)) continue;  // The pairs tell.
+          // The difference of the pair is rounded, and so is this sum. Both errors are less than the last bits of the two numbers.
+          const double sum = term.minus ? value - add : value + add, more = std::scalbn(std::abs(value) + std::abs(add), -50);
+          const auto wide = upper ? std::nextafter(sum + more, INFINITY) : std::nextafter(sum - more, -INFINITY);
+          if (wide != wide) continue;
+          out[i] = upper ? std::min(out[i], OrderOf(wide)) : std::max(out[i], OrderOf(wide));
+        }
+        VisitNulls(column, count, nothing);
+        VisitNulls(by, count, nothing);
+        return;
+      }
       if (term.shift) {
         const auto& by = read(shift);
         const auto [least, most] = extremes_[of_end];
