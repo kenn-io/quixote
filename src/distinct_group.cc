@@ -106,7 +106,8 @@ void DistinctTable::AddNumbers(std::span<const int64_t> numbers) {
   for (size_t begin = 0; begin < numbers.size(); begin += block.size()) {
     const auto some = numbers.subspan(begin, std::min(block.size(), numbers.size() - begin));
     if (const size_t need = keys_.size() + some.size(); numbers_->room() < need) {
-      numbers_->Reset(std::max(2 * numbers_->room(), need));
+      numbers_->Reset(NextRoom(need));
+      keys_.reserve(numbers_->room());
       for (size_t i = 0; i < keys_.size(); i += block.size()) numbers_->AddDifferent(keys_.data() + i, std::min(block.size(), keys_.size() - i));
     }
     std::ranges::copy(some, block.begin());
@@ -233,13 +234,16 @@ uint64_t DistinctTable::TupleHash64(size_t row) const noexcept {
 }
 
 uint64_t DistinctTable::GrowthBytes(size_t rows, bool tight) const {
+  if (numbers_only_) {
+    const size_t need = size() + rows;
+    if (numbers_ && need <= numbers_->room()) return 0;
+    // The old list is there until the numbers are in the new one.
+    return NumberLookup::BytesFor(NextRoom(need)) - (numbers_ ? numbers_->bytes() : 0) + NextRoom(need) * sizeof(int64_t);
+  }
   ArrayGrowth arrays;
   uint64_t bytes = swiss_ ? swiss_->GrowthBytes(rows) : 0;
   arrays.Add(keys_, rows * width_, tight);
-  if (numbers_only_) {
-    const size_t need = size() + rows, room = numbers_ ? numbers_->room() : 0;
-    if (room < need) bytes += NumberLookup::BytesFor(std::max(2 * room, need)) - (numbers_ ? numbers_->bytes() : 0);
-  } else if (!valid_.empty()) {
+  if (!valid_.empty()) {
     arrays.Add(valid_, rows * width_, tight);
   } else {
     // The first missing key makes this array as long as that of the keys, which can grow with the same rows.
@@ -250,7 +254,7 @@ uint64_t DistinctTable::GrowthBytes(size_t rows, bool tight) const {
 }
 
 void DistinctTable::ReserveMore(size_t rows) {
-  if (pool_only_) return;
+  if (pool_only_ || numbers_only_) return;
   const size_t need = size() + rows;
   if (need * width_ <= keys_.capacity()) return;
   const size_t next = std::max(need, size() + size() / 8) * width_;

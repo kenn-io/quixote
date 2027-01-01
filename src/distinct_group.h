@@ -92,6 +92,13 @@ class DistinctTable {
 
   // Only for tuples of one number with up to 64 bits.
   void AddNumbers(std::span<const int64_t> numbers);
+  // The lookup grows to room for so many of them, if it needs room for `need`. A large one grows in smaller steps. What comes back
+  // from disk is such a set, and if it just does not fit, it has to be divided and written once more.
+  size_t NextRoom(size_t need) const {
+    constexpr size_t large = 1 << 17;
+    const size_t room = numbers_ ? numbers_->room() : 0;
+    return std::max(need, room < large ? 2 * room : room + room / 2);
+  }
 
   void MergeFrom(const DistinctTable& other, size_t begin, size_t count);
 
