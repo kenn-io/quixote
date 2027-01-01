@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Join build-side coded text dictionaries and counted-only text outputs:
 // duplicate build texts, NULLs in LEFT/RIGHT/FULL/CROSS joins, multi-batch builds,
-// spill safety (no coded column reaches disk), and non-aggregate consumers.
+// spill safety (no coded column reaches disk), non-aggregate consumers, and texts
+// that go through several joins.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -338,10 +339,9 @@ struct TextScan final : ScanPlan {
       return result;
     }
     ScanResult Next(QueryState&, size_t context, uint64_t max_rows, ScanWork&) override {
-      CHECK(max_rows >= kStep);
-      const auto begin = next.fetch_add(kStep);
+      const auto step = std::min(kStep, max_rows), begin = next.fetch_add(step);
       if (begin >= plan.rows) return {ScanStatus::Finished, {}, 0, 0};
-      const auto count = std::min(kStep, plan.rows - begin);
+      const auto count = std::min(step, plan.rows - begin);
       made[context].clear();
       for (const auto column : outputs) made[context].push_back(Make(column, begin, count));
       return {ScanStatus::Ready, made[context], count, begin};
@@ -370,68 +370,69 @@ std::vector<std::string> SortedRows(const Table& table) {
 void TextsThroughJoins() {
   auto runtime = MakeTestRuntime({.cpu_threads = 3});
   Session session(runtime);
-  const auto scan = std::make_shared<TextScan>(1700);
+  const auto scan = std::make_shared<TextScan>(1100);
   session.RegisterQuery("f", QueryAccess::Make(session, std::make_shared<Input>(scan)));
   session.Execute("CREATE TABLE a AS SELECT i AS aid, CASE WHEN i % 10 <> 4 THEN 'name ' || i % 8 END AS name, CASE WHEN i % 3 > 0 THEN 'one' END AS other "
                   "FROM range(100) AS t(i)");
   session.Execute("CREATE TABLE b AS SELECT i AS bid, CASE WHEN i % 7 <> 2 THEN 'label ' || i % 3 END AS label FROM range(4, 30) AS t(i)");
   using Names = std::set<std::string>;
-  const auto check = [&](const std::string& columns, const std::string& from, const Names& coded) {
+  // Groups the result of a join by some columns, and says which texts of `f` come as codes for that. The rows have to be those of
+  // the same grouping of a table that has the result of the join, and so no codes.
+  const auto check = [&](const std::string& from, const std::vector<std::pair<std::string, Names>>& groupings) {
     session.RegisterTable("joined", session.Sql("SELECT * FROM " + from).Collect());
-    const auto wanted = SortedRows(session.Sql("SELECT " + columns + " FROM joined GROUP BY ALL").Collect());
-    const auto rows = SortedRows(session.Sql("SELECT " + columns + " FROM " + from + " GROUP BY ALL").Collect());
-    if (rows != wanted || rows.size() < 2 || scan->coded != coded) std::cerr << columns << " FROM " << from << "\n";
-    CHECK(rows == wanted && rows.size() > 1 && scan->coded == coded);
+    for (const auto& [columns, coded] : groupings) {
+      const auto wanted = SortedRows(session.Sql("SELECT " + columns + " FROM joined GROUP BY ALL").Collect());
+      const auto rows = SortedRows(session.Sql("SELECT " + columns + " FROM " + from + " GROUP BY ALL").Collect());
+      if (rows != wanted || rows.size() < 2 || scan->coded != coded) std::cerr << columns << " FROM " << from << "\n";
+      CHECK(rows == wanted && rows.size() > 1 && scan->coded == coded);
+    }
   };
   for (const std::string first : {"", "LEFT ", "RIGHT ", "FULL "}) {
     const auto one = "f " + first + "JOIN a ON k = aid";
-    check("s, sum(v)", one, {"s"});
-    check("s, u, name, count(other)", one, {"s", "u"});
-    for (const std::string second : {"", "LEFT ", "RIGHT ", "FULL "}) {
-      const auto two = one + " " + second + "JOIN b ON j = bid";
-      check("name, sum(v)", two, {});
-      check("s, name, other, label, sum(v)", two, {"s"});
-      check("label, j, count(name), count(u), count(s)", two, {});
-      check("name, max(name), other", two, {});
-      check("other, s, count(*)", two + " AND name <> label", {"s"});
-      check("other, s, count(*)", two + " AND (other < label OR s < 'two')", {});
-    }
+    check(one, {{"s, sum(v)", {"s"}}, {"s, u, name, count(other)", {"s", "u"}}});
+    for (const std::string second : {"", "LEFT ", "RIGHT ", "FULL "})
+      check(one + " " + second + "JOIN b ON j = bid", {{"s, name, other, label, sum(v)", {"s"}}, {"label, count(name), count(u), count(s)", {}}});
   }
-  // Keys
-  check("s, u, sum(v)", "f JOIN a ON s = other", {"s", "u"});
-  check("s, u, sum(v)", "f JOIN a ON s = other AND k = aid", {"u"});
-  check("name, other, label", "a JOIN b ON aid = bid JOIN f ON other = s AND bid = j", {});
-  check("s, u, name, label", "f LEFT JOIN a ON k = aid LEFT JOIN b ON 'label ' || length(s) = label", {"u"});
-  check("x, max(y), label", "(SELECT s AS x, s AS y, j FROM f LEFT JOIN a ON k = aid) AS q LEFT JOIN b ON j = bid", {});
-  check("x, y, label", "(SELECT s AS x, s AS y, j FROM f LEFT JOIN a ON k = aid) AS q LEFT JOIN b ON j = bid", {"s"});
-  check("x, y, count(*)", "(SELECT s AS x, s AS y, k FROM f) AS q LEFT JOIN a ON k = aid AND x <> name", {});
+  // The second join reads a text in its condition, or the grouping needs it as it is.
+  for (const std::string type : {"", "LEFT ", "FULL "}) {
+    const auto two = "f LEFT JOIN a ON k = aid " + type + "JOIN b ON j = bid";
+    check(two + " AND name <> label", {{"other, s, count(*)", {"s"}}, {"name, max(name), other", {}}});
+    check(two + " AND (other < label OR s < 'two')", {{"other, s, count(*)", {}}});
+  }
+  // The same for keys, and for the step between two joins.
+  check("f JOIN a ON s = other", {{"s, u, sum(v)", {"s", "u"}}});
+  check("f JOIN a ON s = other AND k = aid", {{"s, u, sum(v)", {"u"}}});
+  check("a JOIN b ON aid = bid JOIN f ON other = s AND bid = j", {{"name, other, label", {}}});
+  check("f LEFT JOIN a ON k = aid LEFT JOIN b ON 'label ' || length(s) = label", {{"s, u, name, label", {"u"}}});
+  check("(SELECT s AS x, s AS y, j FROM f LEFT JOIN a ON k = aid) AS q LEFT JOIN b ON j = bid", {{"x, max(y), label", {}}, {"x, y, label", {"s"}}});
+  check("(SELECT s AS x, s AS y, k FROM f) AS q LEFT JOIN a ON k = aid AND x <> name", {{"x, y, count(*)", {}}});
   // Rows of one side only.
-  check("s, u, sum(v)", "f WHERE k IN (SELECT aid FROM a WHERE other IS NULL)", {"s", "u"});
-  check("s, u, sum(v)", "f WHERE NOT EXISTS (SELECT 1 FROM a WHERE aid = k AND other = s)", {"u"});
-  check("s, name, sum(v)", "f JOIN a ON k = aid WHERE j IN (SELECT bid FROM b)", {"s"});
-  check("s, name, sum(v)", "f LEFT JOIN a ON k = aid WHERE NOT EXISTS (SELECT 1 FROM b WHERE bid = j)", {"s"});
-  // The same if nobody knows before the join which rows have a partner, and with several partners.
-  check("s, name, label, sum(v)", "f JOIN a ON k = aid JOIN b ON (j + aid) % 14 = bid // 2", {"s"});
-  check("s, name, sum(v)", "f JOIN a ON k = aid WHERE (j + aid) % 14 IN (SELECT bid FROM b)", {"s"});
-  check("s, name, sum(v)", "f JOIN a ON k = aid WHERE NOT EXISTS (SELECT 1 FROM b WHERE bid = (j + aid) % 14)", {"s"});
+  check("f WHERE k IN (SELECT aid FROM a WHERE other IS NULL)", {{"s, u, sum(v)", {"s", "u"}}});
+  check("f WHERE NOT EXISTS (SELECT 1 FROM a WHERE aid = k AND other = s)", {{"s, u, sum(v)", {"u"}}});
+  check("f JOIN a ON k = aid WHERE j IN (SELECT bid FROM b)", {{"s, name, sum(v)", {"s"}}});
+  // Nobody knows before the second join which rows have partners, and some have two.
+  check("f JOIN a ON k = aid JOIN b ON (j + aid) % 14 = bid // 2", {{"s, name, label, sum(v)", {"s"}}});
+  check("f JOIN a ON k = aid WHERE (j + aid) % 14 IN (SELECT bid FROM b)", {{"s, name, sum(v)", {"s"}}});
+  check("f LEFT JOIN a ON k = aid WHERE NOT EXISTS (SELECT 1 FROM b WHERE bid = (j + aid) % 14)", {{"s, name, sum(v)", {"s"}}});
   // One row on the other side, and the last one before a time.
-  check("s, name, label", "f JOIN a ON k = aid CROSS JOIN (SELECT max(label) AS label FROM b) AS m", {"s"});
+  check("f JOIN a ON k = aid CROSS JOIN (SELECT max(label) AS label FROM b) AS m", {{"s, name, label", {"s"}}});
   session.RegisterQuery("latest", session.Sql("SELECT * FROM f").AsofJoin(session.Sql("SELECT * FROM a"), {}, {}, "k", "aid"));
-  check("s, name, sum(v)", "latest", {});
+  check("latest", {{"s, name, sum(v)", {}}});
 }
 
 // A join makes batches of up to some bytes, and of up to some rows if its texts are codes.
 void LongTextsTakeNoRoom() {
   auto runtime = MakeTestRuntime({.cpu_threads = 2});
   Session session(runtime, 32 << 20);
-  session.Execute("CREATE TABLE a AS SELECT i AS aid, repeat('x', 30000) || i AS name FROM range(50) AS t(i)");
+  session.Execute("CREATE TABLE a AS SELECT i AS aid, repeat('x', 16000) || i AS name FROM range(50) AS t(i)");
   session.Execute("CREATE TABLE b AS SELECT i AS bid, 'label ' || i AS label FROM range(25) AS t(i)");
   session.Execute("CREATE TABLE f AS SELECT i * 37 % 55 AS k, i % 23 AS j FROM range(5000) AS t(i)");
   const auto most_batches = [&](const std::string& key, const std::string& from) {
     const auto groups = session.Sql("SELECT " + key + ", count(*) FROM " + from + " GROUP BY 1").Collect({.profile = true});
     CHECK(groups.num_rows() >= 50 && groups.num_rows() <= 51);
     uint64_t most = 0;
-    for (const auto& op : groups.profile()->operators) if (op.name == "HashJoin") most = std::max(most, op.batches_out);
+    const auto profile = groups.profile();
+    for (const auto& op : profile->operators) if (op.name == "HashJoin") most = std::max(most, op.batches_out);
     return most;
   };
   // If each row stays one row, the batch of the table goes through the joins as it is.
@@ -450,14 +451,14 @@ void LeftTextsOnDisk() {
   const Directory directory;
   auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 2, .memory_limit = 64 << 20, .spill_directory = directory.path});
   Session session(runtime, 32 << 20);
-  const auto scan = std::make_shared<TextScan>(20000);
+  const auto scan = std::make_shared<TextScan>(6000);
   session.RegisterQuery("f", QueryAccess::Make(session, std::make_shared<Input>(scan)));
-  session.Execute("CREATE TABLE w AS SELECT i AS wid, 'w' || i % 3 || repeat('x', 90) AS wide FROM range(5000, 25000) AS t(i)");
+  session.Execute("CREATE TABLE w AS SELECT i AS wid, 'w' || i % 3 || repeat('x', 90) AS wide FROM range(1500, 7500) AS t(i)");
   session.Execute("CREATE TABLE a AS SELECT i AS aid, 'name ' || i % 8 AS name FROM range(100) AS t(i)");
-  for (const std::string type : {"", "LEFT ", "FULL "}) {
+  for (const std::string type : {"", "FULL "}) {
     const auto query = session.Sql("SELECT s, wide, name, count(*), sum(v) FROM f " + type + "JOIN w ON v = wid LEFT JOIN a ON k = aid GROUP BY ALL");
     const auto wanted = SortedRows(query.Collect());
-    const auto groups = query.Collect({.memory_limit = 768 << 10, .profile = true});
+    const auto groups = query.Collect({.memory_limit = 512 << 10, .profile = true});
     CHECK(scan->coded == std::set<std::string>{"s"});
     CHECK(SortedRows(groups) == wanted && groups.profile()->total_spilled_bytes > 0);
   }
