@@ -201,14 +201,14 @@ bool IsTerminal(std::FILE* file) {
 #endif
 }
 
-void Write(std::string_view text) {
-  if (text.empty() || (std::fwrite(text.data(), 1, text.size(), stdout) == text.size() && !std::fflush(stdout))) return;
+void Write(std::string_view text, std::FILE* file = stdout) {
+  if (text.empty() || (std::fwrite(text.data(), 1, text.size(), file) == text.size() && !std::fflush(file))) return;
 #ifdef _WIN32
   if (errno == EPIPE || errno == EINVAL) throw OutputClosed{};
 #else
   if (errno == EPIPE) throw OutputClosed{};
 #endif
-  throw std::runtime_error(std::string("cannot write the output: ") + std::strerror(errno));
+  throw std::runtime_error(std::string(file == stdout ? "cannot write the output: " : "cannot write the times: ") + std::strerror(errno));
 }
 
 // Runs the inputs of one call.
@@ -253,7 +253,8 @@ class Runner {
   void Done() const {
     if (!time_) return;
     const auto took = std::chrono::round<std::chrono::milliseconds>(Clock::now() - start_).count();
-    std::fprintf(stderr, "%lld.%03d\n", static_cast<long long>(took / 1000), static_cast<int>(took % 1000));
+    const auto digits = std::to_string(took % 1000);
+    Send(std::to_string(took / 1000) + "." + std::string(3 - digits.size(), '0') + digits + "\n", stderr);
   }
 
   // There is one query at a time, so it can have nearly all that the tables of the session leave, or half of it if it is not alone.
@@ -262,11 +263,11 @@ class Runner {
     return {.memory_limit = std::max<uint64_t>(alone ? left - left / 8 : left / 2, 1)};
   }
 
-  void Send(std::string_view text) const {
+  void Send(std::string_view text, std::FILE* file = stdout) const {
     while (!text.empty()) {
-      const auto size = interrupt_.Writable(text.size());
+      const auto size = interrupt_.Writable(file, text.size());
       if (!size) throw Interrupted{};
-      Write(text.substr(0, size));
+      Write(text.substr(0, size), file);
       text.remove_prefix(size);
     }
   }

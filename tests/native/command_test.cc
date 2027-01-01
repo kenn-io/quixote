@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/wait.h>
@@ -245,8 +246,9 @@ struct Child {
   pid_t id;
   int out;
 };
-// With `write_end`, the caller keeps the other end of the pipe, too. A program in the background starts with SIG_IGN for Ctrl-C.
-Child Start(const std::vector<std::string>& arguments, int* write_end = nullptr, void (*on_interrupt)(int) = SIG_DFL) {
+// With `write_end`, the caller keeps the other end of the pipe, too. A program in the background starts with SIG_IGN for Ctrl-C. Its
+// errors go to `errors`, if there is one.
+Child Start(const std::vector<std::string>& arguments, int* write_end = nullptr, void (*on_interrupt)(int) = SIG_DFL, int errors = -1) {
   int out[2];
   CHECK(!::pipe(out));
   std::vector<char*> texts{program.data()};
@@ -258,6 +260,7 @@ Child Start(const std::vector<std::string>& arguments, int* write_end = nullptr,
   if (!id) {
     ::signal(SIGINT, on_interrupt), ::signal(SIGPIPE, SIG_DFL);
     ::dup2(out[1], STDOUT_FILENO), ::close(out[0]), ::close(out[1]);
+    if (errors >= 0) ::dup2(errors, STDERR_FILENO);
     ::execv(texts[0], texts.data());
     ::_exit(99);
   }
@@ -299,6 +302,23 @@ void CtrlCEndsItBesideAReaderThatStandsStill() {
   CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);
 }
 
+void CtrlCEndsItBesideATimeThatNobodyReads() {
+  int errors[2];
+  CHECK(!::pipe(errors));
+  // Full before the program starts, so the first time has no room.
+  CHECK(!::fcntl(errors[1], F_SETFL, O_NONBLOCK));
+  while (::write(errors[1], "x", 1) == 1) {}
+  CHECK(!::fcntl(errors[1], F_SETFL, 0));
+  const auto child = Start({"--time", "SELECT 1 AS a"}, nullptr, SIG_DFL, errors[1]);
+  // Once its rows are here, the time is next.
+  std::string rows;
+  for (char byte; rows != "a\n-\n1\n" && ::read(child.out, &byte, 1) == 1;) rows += byte;
+  CHECK(!::kill(child.id, SIGINT));
+  const int status = Ended(child);
+  for (const int end : {child.out, errors[0], errors[1]}) ::close(end);
+  CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);
+}
+
 void InTheBackgroundItIgnoresCtrlC() {
   // The rows do not fit into the pipe, so it is at work when the signal comes.
   const auto child = Start({"SELECT range AS a FROM range(100000)"}, nullptr, SIG_IGN);
@@ -331,9 +351,13 @@ void AClosedPipeEndsIt() {
 
 void AFullDiskIsAnError() {
   if (!fs::exists("/dev/full")) return;
-  const int status = std::system(("\"" + program + "\" \"SELECT 1\" > /dev/full 2> error.txt").c_str());
+  int status = std::system(("\"" + program + "\" \"SELECT 1\" > /dev/full 2> error.txt").c_str());
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1);
   CHECK(Contents("error.txt").starts_with("cannot write the output: "));
+  // Nobody can read that a time is missing, but the exit code says it.
+  status = std::system(("\"" + program + "\" --time \"SELECT 1 AS a\" > out.txt 2> /dev/full").c_str());
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1);
+  SAME(Contents("out.txt"), "a\n-\n1\n");
 }
 #endif
 }  // namespace
@@ -365,6 +389,7 @@ int main(int count, char** arguments) {
 #ifndef _WIN32
   RUN(CtrlCCancels());
   RUN(CtrlCEndsItBesideAReaderThatStandsStill());
+  RUN(CtrlCEndsItBesideATimeThatNobodyReads());
   RUN(InTheBackgroundItIgnoresCtrlC());
   RUN(AClosedPipeEndsIt());
   RUN(AFullDiskIsAnError());
