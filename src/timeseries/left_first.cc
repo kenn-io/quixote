@@ -67,8 +67,11 @@ void LeftFirst::AddNumbers(size_t left, size_t right, std::optional<Int128> add_
   places_ += 2;
 }
 
-std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit) {
+std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit, size_t contexts) {
   if (!FewRows().rows) return nullptr;
+  // Every context that has begun with the left side keeps the rows that it works on while the right side needs room.
+  constexpr uint64_t kContextBytes = 512 << 10;
+  if (limit / contexts < kContextBytes) return nullptr;
   // A grouping, a sort or a join goes by the memory that is left when it starts. If the left side has one, and both sides could fill half of the
   // memory, the right side has to come first, as its rows can have no other place. A row takes about 32 bytes, with what belongs to it.
   constexpr uint64_t kRowBytes = 32;
