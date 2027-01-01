@@ -1442,7 +1442,7 @@ class State final : public ScanState {
     };
     std::vector<bool> needs_text(wanted_filters_.size());
     for (const auto& expr : predicates_) {
-      if (!only_column(*expr)) VisitColumnRefs(*expr, [&](size_t c) { if (c < needs_text.size()) needs_text[c] = true; });
+      if (!only_column(*expr) && !WorksOnDictionary(*expr)) VisitColumnRefs(*expr, [&](size_t c) { if (c < needs_text.size()) needs_text[c] = true; });
     }
     for (size_t i = 0; i < predicates_.size(); ++i) {
       const auto col = only_column(*predicates_[i]);
@@ -1980,6 +1980,7 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  bool ComesAsNumbers(size_t column) const override { return column < table_->dictionary_columns.size() && table_->dictionary_columns[column]; }
   NoValues HasNoValues(size_t column) const override {
     const auto batches = table_->open(std::span(&column, 1));
     CheckBatches(*batches, table_->schema, std::span(&column, 1));
@@ -2004,16 +2005,13 @@ class Plan final : public ScanPlan {
       return only;
     };
     std::vector<bool> needs_text(projection.filters.size());
-    std::vector<bool> has_single_text(projection.filters.size());
+    std::vector<bool> takes_numbers(projection.filters.size());
     for (const auto& predicate : plan.predicates) {
-      if (const auto col = only_column(*predicate)) {
-        has_single_text[*col] = true;
-      } else {
-        VisitColumnRefs(*predicate, [&](size_t slot) { if (slot < needs_text.size()) needs_text[slot] = true; });
-      }
+      auto& slots = only_column(*predicate) || WorksOnDictionary(*predicate) ? takes_numbers : needs_text;
+      VisitColumnRefs(*predicate, [&](size_t slot) { if (slot < slots.size()) slots[slot] = true; });
     }
     for (size_t slot = 0; slot < needs_text.size(); ++slot) {
-      if (needs_text[slot] || !has_single_text[slot]) continue;
+      if (needs_text[slot] || !takes_numbers[slot]) continue;
       const auto column = projection.filters[slot];
       if (std::ranges::find(projection.coded_filters, column) == projection.coded_filters.end())
         projection.coded_filters.push_back(column);

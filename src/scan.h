@@ -335,6 +335,9 @@ class ScanPlan {
   // About how many different values a column has at most, if it has few: then each one has many rows. It can be several times the real number,
   // but is rarely less. Nothing if there are many values, or metadata does not tell.
   virtual std::optional<double> MostValues(size_t /*column*/) const { return {}; }
+  // Whether the texts of a column come as the numbers of dictionary entries to a step that takes these. Then a row with such a text costs
+  // little to hand on.
+  virtual bool ComesAsNumbers(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.
   virtual std::optional<ScanCosts> CostsOf(std::span<const size_t> /*columns*/) const { return {}; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.
