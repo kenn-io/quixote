@@ -72,8 +72,7 @@ id int64
 9223372036854775807
 NULL
 
-# DuckDB fails.
-skipif duckdb
+# The join with c drops the row with the largest id. It may come first or last.
 query
 SELECT c.id, b.id AS other FROM c JOIN a ON a.id = c.id JOIN b ON b.id = a.id + 1 ORDER BY ALL
 ----
@@ -81,8 +80,6 @@ id int64  other int64
 1         2
 2         3
 
-# DuckDB fails.
-skipif duckdb
 query
 SELECT c.id, b.id AS other FROM b JOIN a ON b.id = a.id + 1 JOIN c ON a.id = c.id ORDER BY ALL
 ----
