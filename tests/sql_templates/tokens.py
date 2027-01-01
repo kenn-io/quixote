@@ -19,7 +19,8 @@ QUERIES = [
     "SELECT count(*) AS n FROM t WHERE NOT EXISTS (SELECT 1) ISNULL", "SELECT NOT EXISTS (SELECT 1) IS NULL AS x", "SELECT NOT EXISTS (SELECT 1) IN (TRUE, FALSE) AS x",
     "SELECT NOT EXISTS (SELECT 1) IS DISTINCT FROM NULL AS x", "SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) ISNULL ORDER BY k",
     "SELECT k FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k = t.k) AND k NOTNULL"]
-JOINS = ["ASOF JOIN", "ASOF INNER JOIN", "ASOF LEFT JOIN", "ASOF RIGHT JOIN", "ASOF FULL JOIN", "ASOF SEMI JOIN", "ASOF ANTI JOIN", "POSITIONAL JOIN"]
+JOINS = ["ASOF JOIN", "ASOF INNER JOIN", "ASOF LEFT JOIN", "ASOF SEMI JOIN", "ASOF ANTI JOIN"]
+NOT_SUPPORTED = {"ASOF RIGHT JOIN": "ASOF RIGHT JOIN and ASOF FULL JOIN are not supported", "ASOF FULL JOIN": "ASOF RIGHT JOIN and ASOF FULL JOIN are not supported", "POSITIONAL JOIN": "POSITIONAL JOIN is not supported"}
 
 
 def tokens(file):
@@ -38,10 +39,12 @@ def tokens(file):
     for number, statements in TOUCHING.items():
         file.refused("Invalid", f"invalid number '{number}'", *statements)
     file.refused("Invalid", "invalid parameter '$1abc'", "SELECT $1abc")
-    # Read as an alias, the word would leave an ordinary equality join behind.
-    for join in JOINS:
-        for left in ("t", "t a", "(SELECT * FROM t)"):
-            file.refused("NotImplemented", f"{join.split()[0]} JOIN is not supported", f"SELECT w FROM {left} {join} u USING (k)")
+    # Read as an alias, the word would leave an ordinary equality join behind, which finds one row fewer: 3 has no equal k, but one before it.
+    for left in ("t", "t a", "(SELECT * FROM t)"):
+        for join in JOINS:
+            file.query(f"SELECT count(*) AS n FROM {left} {join} u USING (k)", whole="int64")
+        for join, message in NOT_SUPPORTED.items():
+            file.refused("NotImplemented", message, f"SELECT w FROM {left} {join} u USING (k)")
 
 
 FILES = {"tokens": tokens}

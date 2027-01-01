@@ -353,7 +353,7 @@ void EachField(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, P
   word(Columns(batch).size());
   auto buffer = [&](std::span<const std::byte> bytes) { word(bytes.size()); put(bytes); };
   auto bitmap = [&](const Buffer& source, uint64_t offset, uint64_t rows) {
-    const auto n = rows / 8 + (rows % 8 != 0);
+    const std::size_t n = CheckedSize(rows / 8 + (rows % 8 != 0));
     if (!source.size() || !n) { word(0); return; }
     auto bytes = std::span(source.data(), source.size()).subspan(offset / 8);
     const auto shift = offset % 8;
@@ -453,12 +453,19 @@ void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::sha
 
 std::span<const std::byte> SpillWriter::Encode(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, MutableBuffer& into) {
   uint64_t size = sizeof(uint64_t);
-  auto count = [&](std::span<const std::byte> bytes) { size += bytes.size(); };
+  auto count = [&](std::span<const std::byte> bytes) {
+    if (bytes.size() > std::numeric_limits<uint64_t>::max() - size)
+      throw EngineError(ErrorCode::ResourceLimit, "spill frame exceeds size limit");
+    size += bytes.size();
+  };
   EachField(batch, budget, count);
-  if (into.size() < size) {
+  const std::size_t exact = CheckedSize(size);
+  if (into.size() < exact) {
     into = {};
     // The next frames are about as long.
-    into = MutableBuffer::Allocate(budget, size + size / 16);
+    const std::size_t extra = exact / 16;
+    const std::size_t grown = exact <= std::numeric_limits<std::size_t>::max() - extra ? exact + extra : exact;
+    into = MutableBuffer::Allocate(budget, grown);
   }
   FrameHash hash;
   auto* to = into.data();
@@ -469,7 +476,7 @@ std::span<const std::byte> SpillWriter::Encode(const Batch& batch, const std::sh
   };
   EachField(batch, budget, put);
   std::memcpy(to, &hash.value, sizeof(hash.value));
-  return {into.data(), size};
+  return {into.data(), exact};
 }
 
 uint64_t SpillWriter::WriteEncoded(SpillFile& file, std::span<const std::byte> frame, uint64_t rows, const std::shared_ptr<QueryBudget>& budget) {
@@ -558,8 +565,9 @@ std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& sche
     const auto size = word();
     if (size > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill buffer");
     if (!size) return Buffer{};
-    auto data = MutableBuffer::Allocate(budget, size);
-    take({data.data(), size});
+    const std::size_t bytes = CheckedSize(size);
+    auto data = MutableBuffer::Allocate(budget, bytes);
+    take({data.data(), bytes});
     return std::move(data).Freeze();
   };
   BudgetResource resource(budget);
