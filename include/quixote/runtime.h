@@ -49,8 +49,9 @@ struct RuntimeOptions {
   std::filesystem::path spill_directory{};
   uint64_t max_spill_bytes = 0;
   // The most memory to keep between queries, instead of giving it back to the
-  // system at once. Zero keeps none. By default a quarter of memory_limit and
-  // at most 8 GiB. It goes back when a query or its result needs the room, and
+  // system at once. Zero keeps none once the last query has ended, and up to
+  // 4 MiB for each CPU thread while queries run. By default a quarter of
+  // memory_limit and at most 8 GiB. It goes back when a query or its result needs the room, and
   // after about two seconds without use. While queries go on, what none of them
   // has needed for about ten seconds goes back.
   // Only what fits within memory_limit beside used and held memory is kept.
