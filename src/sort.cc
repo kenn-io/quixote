@@ -2690,10 +2690,15 @@ class SortState {
       return InvokeResult::Ready;
     }
     if (takes) {
-      // A batch in one piece can have rows of both kinds. So none of the new ones may stay among those that the sort keeps.
-      for (std::size_t b = 0; b < passed; ++b) {
+      // A batch in one piece can have rows of both kinds. So none of the new ones may stay among those that the sort keeps. Each
+      // part goes right behind its own batch, because the next ones can end up in another run, and equal rows come in the order of
+      // the runs.
+      for (std::size_t b = passed; b-- > 0;) {
         const auto part = std::exchange(split_.parts[b], {});
-        if (part.rows && !part.whole) batches_.push_back(*part.rows), batch_numbers_.push_back(part.number);
+        if (!part.rows || part.whole) continue;
+        const auto behind = std::ptrdiff_t(cut_.first + b + 1);
+        batches_.insert(batches_.begin() + behind, *part.rows);
+        batch_numbers_.insert(batch_numbers_.begin() + behind, part.number);
       }
       cut_.rows = RowsOf(batches_);
       WriteAll(cut_.first);
