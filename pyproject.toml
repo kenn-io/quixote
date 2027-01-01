@@ -50,6 +50,10 @@ interop = ["pyarrow==26.0.0", "polars==2.0.0", "duckdb==2.0.1", "adbc-driver-man
 release = ["cibuildwheel==4.4.0", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
 wheel-test = [{include-group = "dev"}, {include-group = "interop"}, "ninja==1.13.2"]
 docs = ["zensical==0.1.1", "quixote-sancho-lexer"]
+# For tests/fixtures/vortex, whose files this version of vortex-data wrote.
+vortex = ["pyarrow==26.0.0", "vortex-data==0.93.0"]
+# For scripts/release/candidate.sh, which looks at the packages as PyPI does.
+release-check = ["readme-renderer[md]==46.0", "twine==7.0.0"]
 
 [tool.uv.sources]
 quixote-sancho-lexer = { path = "docs/sancho-lexer", editable = true }
