@@ -49,6 +49,8 @@ struct RangeSearchLimits {
   std::atomic<void (*)()> before_publish{nullptr};  // Called with an order that nobody else can see yet.
   // A sort of so many rows is long. Who needs the order of the key waits for it.
   std::atomic<uint32_t> long_sort{1 << 16};
+  // About so many build rows tell how many have the same key. Only if there are more than 256 times as many, it takes more of them.
+  std::atomic<uint32_t> counted{1 << 14};
 };
 RangeSearchLimits& RangeLimits();
 
@@ -136,8 +138,9 @@ class RangeSearch {
   static constexpr uint64_t kShare = 2;
   // What the order of so many rows takes.
   static uint64_t Bytes(const RangeTerms& terms, uint64_t rows) noexcept { return (terms.end ? 2 : 1) * 8 * (rows + Places(rows)) + 8 * ((rows + 63) / 64) + 4 * (rows + Places(rows)); }
-  // What the order takes for a build row then, and a sort of its key for a while.
-  static constexpr uint64_t kRowBytes = 40;
+  // What the order takes for a build row then, and a sort of its key for a while. `index` is what the index may take, which is a high
+  // guess. So with an index there is room for the ends of the rows.
+  static uint64_t RowBytes(const RangeTerms& terms, uint64_t index) noexcept { return std::max<uint64_t>(index + 40, terms.end ? 64 : 0); }
 
   // After that: counts the rows of one key, and makes its order if that is worth it now. `next(row)` is the next build row with
   // the same key, or `none`. Not while the caller has a Reading. Returns whether others can wait for this. Then the caller has to
