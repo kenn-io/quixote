@@ -57,6 +57,12 @@ void CountsTheCoresOfTheProcess() {
   const auto lists = [](size_t cpu) { return cpu < 8 ? std::to_string(cpu % 4) + "," + std::to_string(cpu % 4 + 4) : std::to_string(cpu); };
   const auto count = [&](std::vector<size_t> cpus) { return detail::CountCores(cpus, lists); };
   CHECK(count({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) == 6 && count({0, 4}) == 1 && count({1, 2, 6}) == 2 && count({8, 9}) == 2 && count({}) == 0);
+  // Affinity subset where a sibling lies above max_cpu in the subset.
+  CHECK(count({0, 1, 4}) == 2);
+  // High CPU IDs above the direct-indexed bitset threshold fall back cleanly.
+  CHECK(detail::CountCores(std::vector<size_t>{70000, 70001, 70004}, [](size_t cpu) {
+          return cpu == 70000 || cpu == 70004 ? "70000,70004" : std::to_string(cpu);
+        }) == 2);
   // The system does not say, or what it says makes no sense.
   for (const std::string list : {"", "x", "7"}) CHECK(detail::CountCores(std::vector<size_t>{0, 1}, [&](size_t) { return list; }) == 0);
   const auto here = detail::PhysicalCores();
