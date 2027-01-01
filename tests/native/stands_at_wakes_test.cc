@@ -38,7 +38,7 @@ struct Directory {
 
 // The tables have few rows, so all sizes are small.
 struct SmallSteps {
-  SmallSteps() { sort_step_rows = {.order = 700, .output = 300, .sample = 512, .free = 1 << 10, .piece = 2 << 10}; }
+  SmallSteps() { sort_step_rows = {.order = 700, .output = 300, .sample = 512, .free = 1 << 10, .piece = 2 << 10, .divided = 0}; }
   ~SmallSteps() { sort_step_rows = {}; }
 };
 
