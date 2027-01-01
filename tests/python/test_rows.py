@@ -3,6 +3,7 @@ import _thread
 import datetime as dt
 from decimal import Decimal as D
 import math
+import signal
 import subprocess
 import sys
 import threading
@@ -56,6 +57,9 @@ def columns():
 
 def plain(value):
     """A value with its type and all that `==` leaves out: -0.0, NaN, the digits of a Decimal, the local time in a zone."""
+    # Where pandas is there, PyArrow gives its objects for nanoseconds.
+    for name in ("to_pydatetime", "to_pytimedelta"):
+        value = getattr(value, name, lambda: value)()
     if isinstance(value, dt.datetime) and value.tzinfo:
         return dt.datetime, value.replace(tzinfo=None), value.fold, value.utcoffset(), value.tzname()
     if isinstance(value, (list, tuple)):
@@ -189,20 +193,30 @@ def wait_for_a_reader(stream):
 
 
 def test_ctrl_c_in_the_middle_of_a_stream(session):
-    first_read = threading.Event()
+    first_read, taken = threading.Event(), threading.Event()
 
     def batches():
         yield pa.record_batch({"v": [1]})
         assert first_read.wait(30)
         wait_for_a_reader(stream)
         _thread.interrupt_main()
+        assert taken.wait(30)  # No row comes before. The stream waits for this batch when it closes.
         yield pa.record_batch({"v": [2]})
+
+    def interrupt(*_):
+        taken.set()
+        raise KeyboardInterrupt
     stream = session.from_arrow(reader(batches())).stream()
     rows = stream.rows()
     assert next(rows) == (1,)
-    first_read.set()
-    with pytest.raises(KeyboardInterrupt):
-        next(rows)
+    # Ctrl+C does nothing in a program that a script has started in the background, unless it has a handler.
+    before = signal.signal(signal.SIGINT, interrupt)
+    try:
+        first_read.set()
+        with pytest.raises(KeyboardInterrupt):
+            next(rows)
+    finally:
+        signal.signal(signal.SIGINT, before)
     with pytest.raises(ValueError, match="closed"):
         next(rows)
 
@@ -213,13 +227,16 @@ def test_a_stream_is_read_in_one_place(session):
     def batches():
         assert begun.wait(30)
         errors.append(wait_for_a_reader(stream))
-        with pytest.raises(ValueError, match="stream is already in use"):
-            next(rows)
+        try:
+            errors.append(f"a second reader got {next(rows)}")
+        except ValueError as error:
+            errors.append(str(error))
         yield pa.record_batch({"v": [1]})
     stream = session.from_arrow(reader(batches())).stream()
     rows = stream.rows()
     begun.set()
-    assert iter(rows) is rows and list(rows) == [(1,)] and list(rows) == [] and errors == ["stream is already in use"]
+    assert iter(rows) is rows and list(rows) == [(1,)] and list(rows) == []
+    assert errors == ["stream is already in use"] * 2
     stream.close()
     with pytest.raises(ValueError, match="closed"):
         stream.rows()
