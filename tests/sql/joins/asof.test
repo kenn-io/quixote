@@ -1,0 +1,527 @@
+# ASOF JOIN joins each row with the nearest one of the other table: the last one at or before its time, or the next one.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (1, 'A', TIMESTAMP '2026-01-05 10:00:00', 1), (2, 'A', TIMESTAMP '2026-01-05 10:00:10', 2), (3, 'B', TIMESTAMP '2026-01-05 10:00:05', 3), (4, NULL, TIMESTAMP '2026-01-05 10:00:05', 4), (5, 'A', NULL, 5), (6, 'C', TIMESTAMP '2026-01-05 09:00:00', 6)) AS v(id, sym, ts, size)
+
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES ('A', TIMESTAMP '2026-01-05 09:59:00', 10, 1), ('A', TIMESTAMP '2026-01-05 10:00:00', 11, 2), ('A', TIMESTAMP '2026-01-05 10:00:09', 13, 3), ('B', TIMESTAMP '2026-01-05 10:00:06', 20, 4), (NULL, TIMESTAMP '2026-01-05 09:30:00', 30, 5), ('A', NULL, 40, 6)) AS v(sym, ts, bid, n)
+
+# The last quote at or before each trade. A NULL in a key or a time meets nothing.
+query
+SELECT t.id, q.n FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# Before it, and not at the same time.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND q.ts < t.ts ORDER BY ALL
+----
+id int64  n int64
+1         1
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# The next one.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT OUTER JOIN quotes q ON t.sym = q.sym AND t.ts <= q.ts ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         NULL
+3         4
+4         NULL
+5         NULL
+6         NULL
+
+query
+SELECT t.id, q.n FROM trades t ASOF INNER JOIN quotes q ON t.sym = q.sym AND q.ts > t.ts ORDER BY ALL
+----
+id int64  n int64
+1         3
+3         4
+
+query
+SELECT t.id FROM trades t ASOF SEMI JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts ORDER BY id
+----
+id int64
+1
+2
+
+query
+SELECT t.id FROM trades t ASOF ANTI JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts ORDER BY id
+----
+id int64
+3
+4
+5
+6
+
+# Without a key.
+query
+SELECT t.id, q.n FROM trades t ASOF JOIN quotes q ON t.ts >= q.ts ORDER BY id
+----
+id int64  n int64
+1         2
+2         3
+3         2
+4         2
+
+# The last column of USING is the time, and the result has that of the first table. The other one has the name of its table.
+query
+SELECT * FROM trades ASOF JOIN quotes USING (sym, ts) ORDER BY id
+----
+id int64  sym utf8  ts timestamp(us)     size int64  bid int64  n int64
+1         A         2026-01-05 10:00:00  1           11         2
+2         A         2026-01-05 10:00:10  2           13         3
+
+query
+SELECT id, q.ts AS quoted, t.ts AS traded, ts, n FROM trades t ASOF LEFT JOIN quotes q USING (sym, ts) ORDER BY id
+----
+id int64  quoted timestamp(us)  traded timestamp(us)  ts timestamp(us)     n int64
+1         2026-01-05 10:00:00   2026-01-05 10:00:00   2026-01-05 10:00:00  2
+2         2026-01-05 10:00:09   2026-01-05 10:00:10   2026-01-05 10:00:10  3
+3         NULL                  2026-01-05 10:00:05   2026-01-05 10:00:05  NULL
+4         NULL                  2026-01-05 10:00:05   2026-01-05 10:00:05  NULL
+5         NULL                  NULL                  NULL                 NULL
+6         NULL                  2026-01-05 09:00:00   2026-01-05 09:00:00  NULL
+
+query
+SELECT t.*, n FROM trades t ASOF JOIN quotes q USING (ts) ORDER BY id
+----
+id int64  sym utf8  ts timestamp(us)     size int64  n int64
+1         A         2026-01-05 10:00:00  1           2
+2         A         2026-01-05 10:00:10  2           3
+3         B         2026-01-05 10:00:05  3           2
+4         NULL      2026-01-05 10:00:05  4           2
+
+# A condition on the second table holds before the nearest row is chosen. So the trade 2 gets an older one.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND q.bid <> 13 ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         2
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# One on the first table says which rows meet any at all.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND t.size > 1 ORDER BY ALL
+----
+id int64  n int64
+1         NULL
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+query
+SELECT t.id, q.n FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND t.size > 1 ORDER BY ALL
+----
+id int64  n int64
+2         3
+
+query
+SELECT t.id FROM trades t ASOF ANTI JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND t.size > 1 ORDER BY id
+----
+id int64
+1
+3
+4
+5
+6
+
+# But WHERE comes after that.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts WHERE q.bid <> 13 ORDER BY id
+----
+id int64  n int64
+1         2
+
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts WHERE t.size > 1 AND q.n IS NULL ORDER BY id
+----
+id int64  n int64
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q USING (sym, ts) WHERE sym = 'A' AND ts > TIMESTAMP '2026-01-05 10:00:01' ORDER BY id
+----
+id int64  n int64
+2         3
+
+# How far away the quote can be.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND t.ts - q.ts < INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         NULL
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND t.ts - q.ts <= INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+query
+SELECT t.id, q.n FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.ts <= q.ts AND q.ts - t.ts <= INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+3         4
+
+query
+SELECT t.id FROM trades t ASOF ANTI JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND t.ts - q.ts < INTERVAL 1 SECOND ORDER BY id
+----
+id int64
+2
+3
+4
+5
+6
+
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND q.ts >= t.ts - INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND q.ts BETWEEN t.ts - INTERVAL 1 SECOND AND t.ts ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND q.ts BETWEEN t.ts AND t.ts + INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         NULL
+3         4
+4         NULL
+5         NULL
+6         NULL
+
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND q.ts > t.ts - INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         NULL
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# How far can depend on the row.
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND q.ts >= t.ts - t.size * INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# DuckDB has no abs() of a length of time.
+skipif duckdb
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND abs(t.ts - q.ts) <= t.size * INTERVAL 1 SECOND ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# A constant end beside it is a condition on the second table.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND q.ts BETWEEN TIMESTAMP '2026-01-05 10:00:00' AND t.ts ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+
+# The times can be calculated.
+query
+SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts + INTERVAL 1 SECOND >= q.ts ORDER BY ALL
+----
+id int64  n int64
+1         2
+2         3
+3         4
+4         NULL
+5         NULL
+6         NULL
+
+# Between other joins.
+query
+SELECT t.id, q.n, s.name FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts JOIN (VALUES ('A', 'Alpha'), ('B', 'Beta')) s(sym, name) ON s.sym = t.sym ORDER BY id
+----
+id int64  n int64  name utf8
+1         2        Alpha
+2         3        Alpha
+
+query
+SELECT t.id, q.n, p.n AS before FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts ASOF LEFT JOIN quotes p ON p.sym = q.sym AND q.ts > p.ts ORDER BY id
+----
+id int64  n int64  before int64
+1         2        1
+2         3        2
+3         NULL     NULL
+4         NULL     NULL
+5         NULL     NULL
+6         NULL     NULL
+
+query
+WITH last AS (SELECT t.id, t.sym, q.bid FROM trades t ASOF LEFT JOIN quotes q USING (sym, ts)) SELECT a.id, b.id AS other FROM last a JOIN last b ON a.bid < b.bid WHERE a.sym = 'A' ORDER BY ALL
+----
+id int64  other int64
+1         2
+
+# In a subquery for each row.
+query
+SELECT s.sym, (SELECT sum(q.bid)::BIGINT FROM trades t ASOF JOIN quotes q USING (sym, ts) WHERE t.sym = s.sym) AS bids FROM (VALUES ('A'), ('B')) s(sym) ORDER BY 1
+----
+sym utf8  bids int64
+A         24
+B         NULL
+
+query
+SELECT sym, count(*) AS n, sum(q.bid)::BIGINT AS bids FROM trades t ASOF JOIN quotes q USING (sym, ts) GROUP BY sym
+----
+sym utf8  n int64  bids int64
+A         2        24
+
+# Whole numbers and days, in place of times.
+query
+SELECT a.i, b.i AS j FROM range(0, 50, 7) a(i) ASOF LEFT JOIN range(0, 40, 10) b(i) ON a.i >= b.i ORDER BY 1
+----
+i int64  j int64
+0        0
+7        0
+14       10
+21       20
+28       20
+35       30
+42       30
+49       30
+
+query
+SELECT a.d, b.d AS e FROM (VALUES (DATE '2026-01-05'), (DATE '2026-02-05')) a(d) ASOF LEFT JOIN (VALUES (DATE '2026-01-31'), (DATE '2026-02-28')) b(d) ON a.d <= b.d ORDER BY 1
+----
+d date32    e date32
+2026-01-05  2026-01-31
+2026-02-05  2026-02-28
+
+query
+SELECT a.i, b.i AS j FROM range(0, 50, 7) a(i) ASOF LEFT JOIN range(0, 40, 10) b(i) ON a.i >= b.i AND a.i - b.i <= 4 ORDER BY 1
+----
+i int64  j int64
+0        0
+7        NULL
+14       10
+21       20
+28       NULL
+35       NULL
+42       NULL
+49       NULL
+
+query
+SELECT a.d, b.d AS e FROM (VALUES (DATE '2026-01-05'), (DATE '2026-02-05')) a(d) ASOF LEFT JOIN (VALUES (DATE '2026-01-31'), (DATE '2026-02-28')) b(d) ON a.d <= b.d AND b.d - a.d <= 23 ORDER BY 1
+----
+d date32    e date32
+2026-01-05  NULL
+2026-02-05  2026-02-28
+
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT a.d, b.d AS e FROM (VALUES (DATE '2026-02-05'), (DATE '2026-02-08')) a(d) ASOF LEFT JOIN (VALUES (DATE '2026-01-31'), (DATE '2026-02-28')) b(d) ON a.d >= b.d AND b.d >= a.d - INTERVAL 1 WEEK ORDER BY 1
+----
+d date32    e date32
+2026-02-05  2026-01-31
+2026-02-08  NULL
+
+# A month is not always as long.
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT a.d, b.d AS e FROM (VALUES (DATE '2026-02-28'), (DATE '2026-03-01')) a(d) ASOF LEFT JOIN (VALUES (DATE '2026-01-28')) b(d) ON a.d >= b.d AND b.d >= a.d - INTERVAL 1 MONTH ORDER BY 1
+----
+d date32    e date32
+2026-02-28  2026-01-28
+2026-03-01  NULL
+
+# A day and a time, and times of day.
+query
+SELECT a.t, b.n FROM (VALUES (DATE '2026-01-05'), (DATE '2026-01-06')) a(t) ASOF LEFT JOIN (VALUES (TIMESTAMP '2026-01-05 12:00:00', 1)) b(t, n) ON a.t >= b.t ORDER BY 1
+----
+t date32    n int64
+2026-01-05  NULL
+2026-01-06  1
+
+query
+SELECT a.t, b.n FROM (VALUES (TIME '00:02:00'), (TIME '00:20:00')) a(t) ASOF LEFT JOIN (VALUES (TIME '00:01:00', 1), (TIME '00:20:00', 2)) b(t, n) ON a.t > b.t ORDER BY 1
+----
+t time64(us)  n int64
+00:02:00      1
+00:20:00      1
+
+# Of several rows with the nearest time, the last one counts, and the first one if the next row is looked for.
+# DuckDB takes any of them.
+skipif duckdb
+query
+SELECT a.i, b.n FROM range(3) a(i) ASOF JOIN (VALUES (0, 'first'), (0, 'last'), (5, 'first'), (5, 'last')) b(i, n) ON a.i >= b.i ORDER BY 1
+----
+i int64  n utf8
+0        last
+1        last
+2        last
+
+query
+SELECT a.i, b.n FROM range(1, 3) a(i) ASOF JOIN (VALUES (0, 'first'), (0, 'last'), (5, 'first'), (5, 'last')) b(i, n) ON a.i <= b.i ORDER BY 1
+----
+i int64  n utf8
+1        first
+2        first
+
+# The word is no name in front of JOIN, but it is one behind AS.
+# It is never a name in DuckDB.
+skipif duckdb
+query
+SELECT asof.x FROM (SELECT 1 AS x) AS asof JOIN (SELECT 1 AS x) b ON asof.x = b.x
+----
+x int64
+1
+
+statement error Invalid
+SELECT * FROM trades t ASOF JOIN quotes q ON t.sym = q.sym
+----
+an ASOF JOIN needs a comparison
+
+statement error Invalid
+SELECT * FROM trades t ASOF JOIN quotes q ON t.sym = q.sym AND t.ts = q.ts
+----
+an ASOF JOIN needs a comparison
+
+statement error NotImplemented
+SELECT * FROM trades t ASOF JOIN quotes q ON t.ts >= q.ts AND q.n > t.id
+----
+how far away the row can be
+
+statement error NotImplemented
+SELECT * FROM trades t ASOF JOIN quotes q ON t.ts >= q.ts AND t.ts >= q.ts - INTERVAL 1 SECOND
+----
+how far away the row can be
+
+# It is not clear from which of the two times the nearest row is looked for.
+statement error NotImplemented
+SELECT * FROM trades t ASOF JOIN quotes q ON q.ts BETWEEN t.ts - INTERVAL 5 SECOND AND t.ts - INTERVAL 1 SECOND
+----
+how far away the row can be
+
+statement error NotImplemented
+SELECT * FROM (SELECT *, ts - INTERVAL 1 MINUTE AS start FROM trades) t ASOF JOIN quotes q ON q.ts BETWEEN t.start AND t.ts
+----
+how far away the row can be
+
+# DuckDB looks for the nearest of the rows that pass.
+skipif duckdb
+statement error NotImplemented
+SELECT * FROM trades t ASOF JOIN quotes q ON t.ts >= q.ts AND q.n <> t.id + 1
+----
+how far away the row can be
+
+# DuckDB can also say how close it can be.
+skipif duckdb
+statement error NotImplemented
+SELECT * FROM trades t ASOF JOIN quotes q ON t.ts >= q.ts AND t.ts - q.ts > INTERVAL 1 SECOND
+----
+how far away the row can be
+
+# DuckDB has these two.
+skipif duckdb
+statement error NotImplemented
+SELECT * FROM trades t ASOF RIGHT JOIN quotes q USING (sym, ts)
+----
+ASOF RIGHT JOIN and ASOF FULL JOIN are not supported
+
+# DuckDB also compares numbers with a fraction.
+skipif duckdb
+statement error NotImplemented
+SELECT * FROM trades t ASOF JOIN quotes q ON t.size * 1.5 >= q.bid
+----
+needs a date, a time or a whole number
+
+# DuckDB runs it.
+skipif duckdb
+statement error NotImplemented
+SELECT * FROM trades t ASOF JOIN quotes q ON t.ts >= q.ts AND t.size = (SELECT 1)
+----
+a subquery in the ON of an ASOF JOIN
+
+statement error Invalid
+SELECT * FROM trades NATURAL ASOF JOIN quotes
+----
+NATURAL cannot stand before asof joins

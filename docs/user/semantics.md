@@ -779,7 +779,8 @@ where you can.
 its symbol at or before the trade's time. It keeps every left row once, in its
 order, and the right columns are null where there is no such row. The keys in `by`
 are there once. The time of the right row is a column too, with the suffix if it
-has the same name, so that you can tell how old the match is.
+has the same name, so that you can tell how old the match is. In SQL, write
+[`ASOF JOIN`](sql.md#the-nearest-row-in-time).
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.

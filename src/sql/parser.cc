@@ -1425,8 +1425,11 @@ class Parser {
       const Position p = Peek().pos;
       std::optional<JoinType> jt;
       const bool natural = MatchKw("natural");
-      if (AtAsofOrPositionalJoin())
-        Fail(p, AtKw("asof") ? "ASOF JOIN is not supported" : "POSITIONAL JOIN is not supported", ErrorCode::NotImplemented);
+      if (AtAsofOrPositionalJoin() && (natural || AtKw("positional")))
+        Fail(p, natural ? "NATURAL cannot stand before " + detail::FoldAscii(Peek().text) + " joins" : "POSITIONAL JOIN is not supported", natural ? ErrorCode::Invalid : ErrorCode::NotImplemented);
+      const bool asof = AtAsofOrPositionalJoin() && MatchKw("asof");
+      if (asof && (AtKw("right") || AtKw("full")))
+        Fail(p, "ASOF RIGHT JOIN and ASOF FULL JOIN are not supported", ErrorCode::NotImplemented);
       if (!natural && MatchKw("cross")) {
         ExpectKw("join");
         jt = JoinType::Cross;
@@ -1471,6 +1474,7 @@ class Parser {
       j->left = std::move(left);
       j->right = std::move(right);
       j->natural = natural;
+      j->asof = asof;
       if (*jt != JoinType::Cross && !natural) {
         if (MatchKw("on")) {
           j->on = ParseExpr();

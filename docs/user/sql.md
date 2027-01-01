@@ -950,12 +950,39 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
 
-Not supported yet: `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
-the `ON` of an outer join, and an equality between two lists or structs in `ON`. To look up
-the latest row at a time, use [`asof_join`](semantics.md#the-latest-row-at-a-time) in Python
-or C++.
+Not supported yet: `POSITIONAL JOIN`, a subquery in the `ON` of an outer join, and an
+equality between two lists or structs in `ON`.
 `LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
 after a comma.
+
+### The nearest row in time
+
+`ASOF JOIN` gives each row at most one of the other table: the last one at or before its
+time. Run `examples/sql_asof_join.py` to find the quote that was valid at each trade:
+
+```python
+--8<-- "examples/sql_asof_join.py"
+```
+
+- `ON` takes any number of equalities and one comparison of a time of each table. `t.ts >= q.ts`
+  finds the last quote at or before the trade, and `t.ts > q.ts` the last one before it. `<=` and
+  `<` find the next one. The time can be a timestamp, a date, a time of day or a whole number.
+- `ASOF JOIN` keeps the rows with a match, and `ASOF LEFT JOIN` keeps all. `ASOF SEMI JOIN` and
+  `ASOF ANTI JOIN` keep those with and without a match.
+- `USING (sym, ts)` joins on equal `sym` and on the last `ts` at or before that of the row. The
+  result has the `ts` of the first table. The other one is `quotes.ts`.
+- Say how old the match can be with `t.ts - q.ts <= INTERVAL 5 MINUTE`, or with
+  `q.ts >= t.ts - INTERVAL 5 MINUTE`.
+- A condition in `ON` that reads only the second table, such as `q.bid > 0`, holds before the
+  nearest row is chosen, so an older row can match. In `WHERE` it is tested on the row that was chosen.
+- Of several rows with the nearest time, the last one of the table counts, or the first one with
+  `<=` or `<`. DuckDB can take any of them.
+- DuckDB refuses a second comparison such as `q.ts >= t.ts - INTERVAL 5 MINUTE`, and takes only
+  the distance. It also has `ASOF RIGHT JOIN` and `ASOF FULL JOIN`, other conditions that read both
+  tables, and keys and times that are floating-point numbers or decimals. Here they are errors.
+
+[`asof_join`](semantics.md#the-latest-row-at-a-time) does the same in Python and C++, and its
+rules for memory and nulls hold here too.
 
 ### Recursive queries
 
