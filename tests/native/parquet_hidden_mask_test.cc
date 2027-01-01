@@ -5,9 +5,11 @@
 // and concurrent execution.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <latch>
@@ -179,8 +181,11 @@ void AlternatingDeletesAndSummaries() {
     }
     CHECK(saw_scan);
 
-    // Mixed-null count(opt_v), min/max/sum, filters, uncastable hidden rows, ORDER BY LIMIT, and nested list<varchar>.
+    // Mixed-null count(opt_v), independent min/max (without SUM so summaries are eligible),
+    // filters, uncastable hidden rows, ORDER BY LIMIT, and nested list<varchar>.
     const char* queries[]{
+        "SELECT count(opt_v) FROM alt",
+        "SELECT min(id), max(id) FROM alt",
         "SELECT count(*), count(opt_v), min(id), max(id), sum(id), sum(opt_v) FROM alt",
         "SELECT count(*), sum(CAST(txt AS BIGINT)) FROM alt WHERE CAST(txt AS BIGINT) >= 4000",
         "SELECT id, txt FROM alt WHERE id BETWEEN 1995 AND 2010 ORDER BY id",
@@ -189,6 +194,8 @@ void AlternatingDeletesAndSummaries() {
         "SELECT id % 13 AS k, count(*), sum(id) FROM alt GROUP BY k ORDER BY k",
     };
     const char* ref_queries[]{
+        "SELECT count(opt_v) FROM ref WHERE id % 2 = 0",
+        "SELECT min(id), max(id) FROM ref WHERE id % 2 = 0",
         "SELECT count(*), count(opt_v), min(id), max(id), sum(id), sum(opt_v) FROM ref WHERE id % 2 = 0",
         "SELECT count(*), sum(CAST(txt AS BIGINT)) FROM ref WHERE id % 2 = 0 AND CAST(txt AS BIGINT) >= 4000",
         "SELECT id, txt FROM ref WHERE id % 2 = 0 AND id BETWEEN 1995 AND 2010 ORDER BY id",
@@ -199,6 +206,15 @@ void AlternatingDeletesAndSummaries() {
     for (size_t i = 0; i < std::size(queries); ++i)
       CHECK(RowsOf(session.Sql(queries[i]).Collect()) == RowsOf(session.Sql(ref_queries[i]).Collect()));
   }
+
+  // Planning/optimization (including EstimateScan null-count scaling on a join with positive null counts)
+  // must NEVER invoke RowMask::Mark or RowMask::Count.
+  auto plan_mask = std::make_shared<FnMask>(kRows, [](uint64_t r) { return (r & 1) == 1; }, true);
+  session.RegisterQuery("plan_only", ScanParquet(session, {{.file = ref_file, .hidden_mask = plan_mask}}));
+  auto planned_join = session.Sql(
+      "SELECT sum(a.id) FROM plan_only a JOIN (SELECT 10 AS k) b ON a.id = b.k WHERE a.opt_v IS NOT NULL");
+  CHECK(plan_mask->mark_calls.load() == 0 && plan_mask->count_calls.load() == 0);
+  CHECK(RowsOf(planned_join.Collect()) == std::vector<std::string>{"10"});
 }
 
 // 2. Overlapping explicit `hidden` ranges + `hidden_mask`, plus multi-file scan mixing ranges, masks,
@@ -232,7 +248,7 @@ void OverlappingRangesAndMultiFile() {
     for (const auto& [a, b] : rs) if (r >= a && r < b) return true;
     return false;
   };
-  int64_t expected_visible = 0, expected_sum = 0;
+  int64_t expected_visible = 0, expected_sum = 0, expected_nonnull_tags = 0;
   for (int64_t id = 0; id < 4 * kRows; ++id) {
     const int64_t f = id / kRows;
     const uint64_t local = static_cast<uint64_t>(id % kRows);
@@ -244,8 +260,11 @@ void OverlappingRangesAndMultiFile() {
     if (!hid) {
       ++expected_visible;
       expected_sum += id;
+      if (local % 5 != 0) ++expected_nonnull_tags;
     }
   }
+  const std::string want_nested =
+      std::to_string(expected_nonnull_tags) + "|" + std::to_string(expected_nonnull_tags * 2);
 
   for (const auto& m : {shared_mask, no_count_mask}) {
     std::vector<ParquetFile> files{
@@ -265,30 +284,59 @@ void OverlappingRangesAndMultiFile() {
     const auto sums = session.Sql("SELECT count(*), sum(id) FROM multi").Collect();
     CHECK(RowsOf(sums) == std::vector<std::string>{std::to_string(expected_visible) + "|" + std::to_string(expected_sum)});
 
-    // Nested column over overlapping ranges + masks.
+    // Nested column over overlapping ranges + masks: assert exact visible non-null count and list length sum.
     const auto nested = session.Sql("SELECT count(*), sum(list_length(tags)) FROM multi WHERE tags IS NOT NULL").Collect();
-    CHECK(nested.num_rows() == 1);
+    CHECK(RowsOf(nested) == std::vector<std::string>{want_nested});
   }
 }
 
-// 3. ReusePagesWith isolation: self-join of the same file with two different RowMasks must NOT share pages.
+// 3. ReusePagesWith isolation: flat local-file grouped semi-join self-join (the exact shape
+//    ReuseGroupedProbePages recognizes) with two different RowMasks must NOT share pages.
 void SelfJoinDifferentMasks() {
   auto rt = MakeTestRuntime({4, 2, 128 * MiB});
   Session session(rt, 64 * MiB);
-  constexpr int64_t kRows = 4096;
-  auto bytes = MakeFixture(session, 0, kRows, 1024);
-  auto f = MemoryFile(bytes, std::make_shared<std::vector<std::byte>>(bytes), "shared.parquet");
+  constexpr int64_t kRows = 8192;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto path = std::filesystem::temp_directory_path() /
+      ("quixote_hidden_mask_reuse_" + std::to_string(stamp) + ".parquet");
+  struct RemoveFile {
+    std::filesystem::path p;
+    ~RemoveFile() { std::error_code ec; std::filesystem::remove(p, ec); }
+  } guard{path};
+  (void)WriteParquet(
+      session.Sql("SELECT range AS id, range % 64 AS k, range * 2 AS v FROM range(0, " + std::to_string(kRows) + ")"),
+      path.string(), {.compression = ParquetCompression::Snappy, .row_group_rows = 2048, .page_rows = 512});
+
   auto hide_odd = std::make_shared<FnMask>(kRows, [](uint64_t r) { return (r & 1) == 1; });
   auto hide_even = std::make_shared<FnMask>(kRows, [](uint64_t r) { return (r & 1) == 0; });
+  const auto keys = session.Sql("SELECT range * 4 AS id FROM range(0, 500)");
 
-  session.RegisterQuery("evens", ScanParquet(session, {{.file = f, .hidden_mask = hide_odd}}));
-  session.RegisterQuery("odds", ScanParquet(session, {{.file = f, .hidden_mask = hide_even}}));
-  // Disjoint sets -> inner join MUST return 0!
-  CHECK(RowsOf(session.Sql("SELECT count(*) FROM evens a JOIN odds b ON a.id = b.id").Collect()) ==
-        std::vector<std::string>{"0"});
-  // Same mask -> inner join returns 2048!
-  CHECK(RowsOf(session.Sql("SELECT count(*) FROM evens a JOIN evens b ON a.id = b.id").Collect()) ==
-        std::vector<std::string>{"2048"});
+  // Build the exact grouped-probe join shape that triggers ReuseGroupedProbePages on a local flat file:
+  // outer = left.Join(inner.GroupBy(...), ...) where inner = right.Join(keys, ..., LeftSemi).
+  const auto run_reuse_shape = [&](const std::shared_ptr<const RowMask>& left_mask,
+                                   const std::shared_ptr<const RowMask>& right_mask) {
+    auto left = ScanParquet(session, {{.path = path.string(), .hidden_mask = left_mask}});
+    auto right = ScanParquet(session, {{.path = path.string(), .hidden_mask = right_mask}});
+    auto grouped = right.Join(keys, {"id"}, {"id"}, JoinType::LeftSemi)
+                        .GroupBy({Col("k")}, {Col("v").Sum().Alias("sv")});
+    return left.Join(grouped, {"k"}, {"k"}, JoinType::Inner)
+               .GroupBy({}, {Col("v").Count().Alias("c"), Col("v").Sum().Alias("s")})
+               .Collect();
+  };
+
+  // `keys` has only even ids (range * 4).
+  // When right hides even rows (hide_even), right.Join(keys, LeftSemi) is EMPTY -> outer join has 0 rows.
+  CHECK(RowsOf(run_reuse_shape(hide_odd, hide_even)) == std::vector<std::string>{"0|null"});
+  // When both hide odd rows (same mask -> ReusePagesWith allowed), every even key matches!
+  // Compare against a plain SQL reference on the file.
+  session.RegisterQuery("ref_flat", ScanParquet(session, {{.path = path.string()}}));
+  const auto ref_same = session.Sql(
+      "SELECT count(*), sum(a.v) FROM ref_flat a "
+      "JOIN (SELECT b.k FROM ref_flat b WHERE b.id % 2 = 0 AND b.id IN (SELECT range * 4 FROM range(0, 500)) GROUP BY b.k) g "
+      "ON a.k = g.k WHERE a.id % 2 = 0").Collect();
+  CHECK(RowsOf(run_reuse_shape(hide_odd, hide_odd)) == RowsOf(ref_same));
+  // Left hides even (odd rows survive), right hides odd (even keys match): disjoint k -> 0 rows.
+  CHECK(RowsOf(run_reuse_shape(hide_even, hide_odd)) == std::vector<std::string>{"0|null"});
 }
 
 // 4. Error propagation: throwing in Mark, Count, on the 3rd call, ResourceLimit inside SelectPages,
@@ -329,10 +377,26 @@ void ErrorsAndValidation() {
   ExpectError(ErrorCode::ResourceLimit, "count rl", [&] {
     (void)session.Sql("SELECT count(*) FROM tc_rl").Collect({.profile = true});
   });
-  // Also trigger SelectPages with a join runtime filter + profiling enabled.
-  ExpectError(ErrorCode::ResourceLimit, "count rl", [&] {
-    (void)session.Sql("SELECT sum(a.id) FROM tc_rl a JOIN (SELECT 10 AS k) b ON a.id = b.k").Collect({.profile = true});
+  // Also trigger SelectPages with a join runtime filter + profiling enabled, throwing ONLY on
+  // the first Count call so that swallowing the ResourceLimit inside SelectPages would let the query succeed.
+  struct ThrowFirstCountOnly final : RowMask {
+    mutable std::atomic<int> calls{0};
+    void Mark(uint64_t, uint64_t, std::span<uint64_t>) const override {}
+    std::optional<uint64_t> Count(uint64_t, uint64_t) const override {
+      if (calls.fetch_add(1, std::memory_order_relaxed) == 0)
+        throw EngineError(ErrorCode::ResourceLimit, "select pages rl");
+      return 0;
+    }
+  };
+  auto one_rg = MakeFixture(session, 0, 2000, 2000);
+  auto f_one = MemoryFile(one_rg, std::make_shared<std::vector<std::byte>>(one_rg), "one_rg.parquet");
+  auto sp_mask = std::make_shared<ThrowFirstCountOnly>();
+  session.RegisterQuery("tc_sp", ScanParquet(session, {{.file = f_one, .hidden_mask = sp_mask}}));
+  ExpectError(ErrorCode::ResourceLimit, "select pages rl", [&] {
+    (void)session.Sql("SELECT sum(a.id) FROM tc_sp a JOIN (SELECT 10 AS k) b ON a.id = b.k")
+        .Collect({.max_contexts = 1, .profile = true});
   });
+  CHECK(sp_mask->calls.load() == 1);
 
   // 4d. Count returning > end - begin fails with ErrorCode::Invalid.
   struct BadCount final : RowMask {
@@ -403,17 +467,76 @@ void CancelAndConcurrentStress() {
   ExpectError(ErrorCode::Cancelled, "", [&] { (void)cancel_session->Sql("SELECT sum(id) FROM blk").Collect(); });
   canceller.join();
 
-  // 5b. 8 threads running mixed queries concurrently against one shared RowMask + overlapping ranges.
+  // 5b. Cancellation interrupts long bitmap walks (> 4096-row windows) in both CountMasks and NextVisible.
+  {
+    constexpr int64_t kBig = 100'000;
+    auto big_out = std::make_shared<MemoryOutput>();
+    (void)WriteParquet(session.Sql("SELECT range AS id FROM range(0, " + std::to_string(kBig) + ")"), big_out,
+                       {.compression = ParquetCompression::Uncompressed, .row_group_rows = static_cast<uint32_t>(kBig)});
+    auto f_big = MemoryFile(big_out->bytes, std::make_shared<std::vector<std::byte>>(big_out->bytes), "big.parquet");
+    struct CancelOnSecondMark final : RowMask {
+      Session* target;
+      mutable std::atomic<uint64_t> calls{0};
+      explicit CancelOnSecondMark(Session* s) : target(s) {}
+      void Mark(uint64_t, uint64_t, std::span<uint64_t> words) const override {
+        if (calls.fetch_add(1, std::memory_order_relaxed) == 1) target->Cancel();
+        std::fill(words.begin(), words.end(), UINT64_MAX);  // all hidden so NextVisible keeps walking windows
+      }
+    };
+    // CountMasks fallback (Count returns nullopt -> would take 25 windows unless interrupted at call 2).
+    {
+      Session s(rt, 64 * MiB);
+      auto m = std::make_shared<CancelOnSecondMark>(&s);
+      s.RegisterQuery("big", ScanParquet(s, {{.file = f_big, .hidden_mask = m}}));
+      ExpectError(ErrorCode::Cancelled, "", [&] { (void)s.Sql("SELECT count(*) FROM big").Collect({.max_contexts = 1}); });
+      CHECK(m->calls.load() == 2);
+    }
+    // NextVisible walk across all-hidden windows (would take 25 windows unless interrupted at call 2).
+    {
+      Session s(rt, 64 * MiB);
+      auto m = std::make_shared<CancelOnSecondMark>(&s);
+      s.RegisterQuery("big", ScanParquet(s, {{.file = f_big, .hidden_mask = m}}));
+      ExpectError(ErrorCode::Cancelled, "", [&] { (void)s.Sql("SELECT sum(id) FROM big").Collect({.max_contexts = 1}); });
+      CHECK(m->calls.load() == 2);
+    }
+  }
+
+  // 5c. Large single row group (> 4096 rows): multi-window cache refills, 10,000-row hidden run, and split execution.
+  {
+    constexpr int64_t kLarge = 20'000;
+    auto large_bytes = MakeFixture(session, 0, kLarge, kLarge);
+    auto f_large = MemoryFile(large_bytes, std::make_shared<std::vector<std::byte>>(large_bytes), "large.parquet");
+    auto large_mask = std::make_shared<FnMask>(
+        kLarge, [](uint64_t r) { return (r >= 2000 && r < 12000) || (r % 11 == 0); }, true);
+    session.RegisterQuery("large", ScanParquet(session, {{.file = f_large, .hidden_mask = large_mask}}));
+    int64_t want_c = 0, want_s = 0, want_t = 0;
+    for (int64_t r = 0; r < kLarge; ++r) {
+      const uint64_t u = static_cast<uint64_t>(r);
+      if ((u >= 2000 && u < 12000) || (u % 11 == 0)) continue;
+      ++want_c;
+      want_s += r;
+      if (u % 5 != 0) ++want_t;
+    }
+    CHECK(RowsOf(session.Sql("SELECT count(*), sum(id) FROM large").Collect({.max_contexts = 4})) ==
+          std::vector<std::string>{std::to_string(want_c) + "|" + std::to_string(want_s)});
+    CHECK(RowsOf(session.Sql("SELECT count(*), sum(list_length(tags)) FROM large WHERE tags IS NOT NULL")
+                     .Collect({.max_contexts = 4})) ==
+          std::vector<std::string>{std::to_string(want_t) + "|" + std::to_string(want_t * 2)});
+  }
+
+  // 5d. 8 threads running mixed queries concurrently against one shared RowMask + overlapping ranges.
   auto shared_mask = std::make_shared<FnMask>(kRows, [](uint64_t r) { return (r % 3) == 1 || (r >= 3000 && r < 4000); }, true);
   std::vector<RowRange> ranges{{0, 50}, {3500, 4200}};
-  int64_t want_cnt = 0, want_sum = 0;
+  int64_t want_cnt = 0, want_sum = 0, want_tags = 0;
   for (int64_t r = 0; r < kRows; ++r) {
     const uint64_t u = static_cast<uint64_t>(r);
     if ((u < 50) || (u >= 3500 && u < 4200) || (u % 3 == 1) || (u >= 3000 && u < 4000)) continue;
     ++want_cnt;
     want_sum += r;
+    if (u % 5 != 0) ++want_tags;
   }
   const std::string want = std::to_string(want_cnt) + "|" + std::to_string(want_sum);
+  const std::string want_nested = std::to_string(want_tags) + "|" + std::to_string(want_tags * 2);
 
   std::vector<std::thread> threads;
   std::atomic<int> failures{0};
@@ -429,7 +552,7 @@ void CancelAndConcurrentStress() {
             CHECK(RowsOf(s.Sql("SELECT count(*), sum(id) FROM t").Collect()) == std::vector<std::string>{want});
           } else {
             const auto res = s.Sql("SELECT count(*), sum(list_length(tags)) FROM t WHERE tags IS NOT NULL").Collect();
-            CHECK(res.num_rows() == 1);
+            CHECK(RowsOf(res) == std::vector<std::string>{want_nested});
           }
         }
       } catch (const std::exception& e) {

@@ -206,6 +206,7 @@ struct NestedReader::Assembly {
       events_read = 0;
       for (auto& repetition : repetitions) {
         if (!repetition) {
+          if (next_row >= end_row) Invalid("Parquet nested page has more rows than the row group");
           row_hidden = hidden->IsHidden(hidden_cursor, next_row, end_row);
           ++next_row;
         }

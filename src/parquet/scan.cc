@@ -774,7 +774,7 @@ class State final : public ScanState {
   // with some dictionaries, or enough.
   enum class Known { No, Some, WithEntries, Yes };
   // For a context, about the part that it has taken. It then says of which columns in `tellable`.
-  Known HasSummary(const RowGroup&, GroupStats&, Context* = nullptr) const;
+  Known HasSummary(const RowGroup&, GroupStats&, Context* = nullptr, HiddenRows::CancelCheck = {}) const;
   std::pair<Int128, Int128> Extremes(Context&, const FileLayout&, size_t summary) const;
   // For a column whose extremes have been told, one of them for each row of a batch. It changes nothing, and nobody reads the column.
   // Empty if it has to be read.
@@ -828,7 +828,7 @@ class State final : public ScanState {
   std::optional<uint64_t> BestRank(const RowGroup&) const;
   void OrderByText();
   bool Excluded(Context&) const;
-  int64_t NextVisible(Context&) const;
+  int64_t NextVisible(const QueryState&, Context&) const;
   std::span<const uint32_t> SelectVisible(Context&, uint64_t first, uint32_t count) const;
   Column ReadVisibleText(Context&, size_t slot, uint64_t first, uint32_t count);
   void SelectCandidates(Context&, uint32_t count, ScanWork&);
@@ -1296,7 +1296,7 @@ class Plan final : public ScanPlan {
     size_t found = 0;
     for (size_t g = 0; g < metadata.groups.size() && found < most; ++g) {
       const auto& group = metadata.groups[g];
-      found += VisibleRows(group) && IsHostFile(file ? file.get() : bound->parts[group.file_index]->file.get()) &&
+      found += RangeVisibleRows(group) && IsHostFile(file ? file.get() : bound->parts[group.file_index]->file.get()) &&
                (predicates.empty() || MayMatch(Layout(group), group, columns, predicates));
     }
     return found;
@@ -1829,10 +1829,10 @@ class Plan final : public ScanPlan {
     const auto rows = static_cast<uint64_t>(end - begin);
     return hidden ? rows - hidden->RangeCount(group.ordinal + begin, group.ordinal + end) : rows;
   }
-  uint64_t VisibleRows(const RowGroup& group) const { return VisibleRows(group, 0, group.rows); }
-  uint64_t VisibleRows(const RowGroup& group, int64_t begin, int64_t end) const {
+  uint64_t VisibleRows(const RowGroup& group, int64_t begin, int64_t end,
+                       HiddenRows::CancelCheck cancelled = {}) const {
     const auto rows = static_cast<uint64_t>(end - begin);
-    return hidden ? rows - hidden->Count(group.ordinal + begin, group.ordinal + end) : rows;
+    return hidden ? rows - hidden->Count(group.ordinal + begin, group.ordinal + end, cancelled) : rows;
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->range_total() : 0); }
   bool HidesRows() const override { return hidden != nullptr; }
@@ -1996,7 +1996,7 @@ class Plan final : public ScanPlan {
             const auto& group = metadata.groups[g];
             auto count = group.Column(c).null_count;
             // As if hidden rows were null as often as the others.
-            if (hidden && count > 0) count = static_cast<int64_t>(double(count) * VisibleRows(group) / group.rows);
+            if (hidden && count > 0) count = static_cast<int64_t>(double(count) * RangeVisibleRows(group) / group.rows);
             nulls = count < 0 || nulls < 0 ? -1 : nulls + count;
           }
           out.columns[c].null_count = nulls;
@@ -3145,21 +3145,24 @@ static bool NeedsEntries(const ColumnRange& stats, ValueEncoding encoding, Type 
          ExtremeFloats(stats, encoding, type, &best);
 }
 
+static bool QueryStopped(const void* q) noexcept { return static_cast<const QueryState*>(q)->IsTerminal(); }
+static HiddenRows::CancelCheck CancelOf(const QueryState& query) noexcept { return {&query, &QueryStopped}; }
+
 // A bound counts only if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
-State::Known State::HasSummary(const RowGroup& group, GroupStats& kept, Context* context) const {
+State::Known State::HasSummary(const RowGroup& group, GroupStats& kept, Context* context,
+                               HiddenRows::CancelCheck cancelled) const {
   if (!summarizes_ || !group.rows) return Known::No;
   // Never invoke RowMask callbacks during PlanRanges (`context == nullptr`, called under engine locks).
   if (!context && plan_.hidden && plan_.hidden->has_masks()) return Known::No;
-  const bool has_extremes = std::ranges::any_of(summaries_, [](const auto& s) { return s.need.extremes; });
   uint64_t part_hidden = 0;
   if (plan_.hidden) {
     const uint64_t begin = context ? group.ordinal + context->begin : group.ordinal;
     const uint64_t end = context ? group.ordinal + context->end : group.ordinal + group.rows;
-    part_hidden = plan_.hidden->Count(begin, end);
-    if (has_extremes) {
+    part_hidden = plan_.hidden->Count(begin, end, cancelled);
+    if (std::ranges::any_of(summaries_, [](const auto& s) { return s.need.extremes; })) {
       // Group-level bounds describe hidden rows too, so any hidden row in the group disqualifies them.
       const uint64_t group_hidden = (context && context->split)
-          ? plan_.hidden->Count(group.ordinal, group.ordinal + group.rows)
+          ? plan_.hidden->Count(group.ordinal, group.ordinal + group.rows, cancelled)
           : part_hidden;
       if (group_hidden) return Known::No;
     }
@@ -3792,10 +3795,11 @@ bool State::Excluded(Context& context) const {
 }
 
 // The first row to see from the current one on, or the end of the range that the context reads.
-int64_t State::NextVisible(Context& context) const {
+int64_t State::NextVisible(const QueryState& query, Context& context) const {
   const auto ordinal = plan_.metadata.groups[context.group].ordinal;
   return static_cast<int64_t>(
-      hidden_->NextVisible(context.hidden_cursor, ordinal + context.row, ordinal + context.end) - ordinal);
+      hidden_->NextVisible(context.hidden_cursor, ordinal + context.row, ordinal + context.end, CancelOf(query)) -
+      ordinal);
 }
 
 // The rows to see among `count` rows of a slice, of which some are hidden.
@@ -3865,7 +3869,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged(context.file->path());
   if (result.status != ScanStatus::Finished) CheckUnopened(context);
   if (plan_.hidden && work.count_hidden && !result.summary)
-    result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows);
+    result.hidden = plan_.hidden->Count(result.ordinal, result.ordinal + result.rows, CancelOf(query));
   return result;
 }
 
@@ -3914,7 +3918,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       uint64_t rows = context.row - context.begin;
       if (plan_.hidden) {
         const auto first = plan_.metadata.groups[context.group].ordinal + context.begin;
-        rows -= plan_.hidden->Count(first, first + rows);
+        rows -= plan_.hidden->Count(first, first + rows, CancelOf(query));
       }
       op->owner.Span(context.split ? "ParquetScan.RowRange" : "ParquetScan.RowGroup", op->op.id,
                      context.profile_start, op->owner.Now(), 0, rows, 0);
@@ -3988,7 +3992,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       // be ruled out, and few of them cost more than these tests.
       context.stats.Begin(group);
       const bool excluded = summarizes_ && !MayMatch(layout, group, selected_, predicates_, &context.stats);
-      const auto known = excluded ? Known::No : HasSummary(group, context.stats, &context);
+      const auto known = excluded ? Known::No : HasSummary(group, context.stats, &context, CancelOf(query));
       if (known == Known::WithEntries) {
         UseFile(context, group, layout);
         context.entries.resize(summaries_.size());
@@ -4037,7 +4041,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       }
       if (!MatchesKeys(layout, group, selected_, work.runtime_filters)) {
         if (auto* op = ProfileScope::Current()) {
-          const auto rows = plan_.VisibleRows(group, context.begin, context.end);
+          const auto rows = plan_.VisibleRows(group, context.begin, context.end, CancelOf(query));
           if (!context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
           ProfileSlot::Add(op->op.runtime_filter_rows_in, rows);
           ProfileSlot::Add(op->op.runtime_filter_rows_pruned, rows);
@@ -4047,7 +4051,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.row = context.begin;
       if (hidden_) context.hidden_cursor.Reset(hidden_->From(group.ordinal + context.begin));
       context.hidden_until = 0;
-      if ((hidden_ && NextVisible(context) == context.end) || ((cutoff_ || text_cutoff_) && Excluded(context))) {
+      if ((hidden_ && NextVisible(query, context) == context.end) || ((cutoff_ || text_cutoff_) && Excluded(context))) {
         if (auto* op = ProfileScope::Current(); op && !context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
         return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
       }
@@ -4419,7 +4423,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     constexpr int64_t long_range = 4096;
     if (context.row >= context.hidden_until) {
       const auto end = context.row + static_cast<int64_t>(range_rows);
-      const auto visible = std::min(NextVisible(context), end);
+      const auto visible = std::min(NextVisible(query, context), end);
       if (visible == end || visible - context.row >= long_range) context.hidden_until = visible;
     }
     // This can take several calls. Pages that end before the last row to skip have no values to read.

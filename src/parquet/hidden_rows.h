@@ -17,6 +17,12 @@
 #include "quixote/parquet.h"
 
 namespace quixote::detail::parquet_scan {
+struct HiddenCancelCheck {
+  const void* ctx = nullptr;
+  bool (*fn)(const void*) noexcept = nullptr;
+  bool operator()() const noexcept { return fn && fn(ctx); }
+};
+
 // The rows that a scan leaves out, as positions in all of its files together: explicit sorted
 // non-overlapping ranges and optional per-file RowMask bitmaps. Their union defines hidden rows.
 // A context steps forward with a Cursor of its own; when no RowMask is present, the range-only
@@ -24,6 +30,7 @@ namespace quixote::detail::parquet_scan {
 class HiddenRows {
  public:
   static constexpr uint32_t kCacheRows = 4096;
+  using CancelCheck = HiddenCancelCheck;
 
   struct Cursor {
     explicit Cursor(std::pmr::memory_resource* r = std::pmr::get_default_resource()) : cache(r) {}
@@ -94,7 +101,7 @@ class HiddenRows {
   }
 
   // Exact union count of ranges and masks in [begin, end). May invoke RowMask::Count / Mark.
-  uint64_t Count(uint64_t begin, uint64_t end) const {
+  uint64_t Count(uint64_t begin, uint64_t end, CancelCheck cancelled = {}) const {
     if (begin >= end) return 0;
     if (masks_.empty()) return RangeCount(begin, end);
     uint64_t rows = 0;
@@ -102,11 +109,11 @@ class HiddenRows {
     for (size_t at = From(begin); at < ranges_.size() && ranges_[at].begin < end; ++at) {
       const uint64_t lo = std::max(ranges_[at].begin, begin);
       const uint64_t hi = std::min(ranges_[at].end, end);
-      if (cursor < lo) rows += CountMasks(cursor, lo);
+      if (cursor < lo) rows += CountMasks(cursor, lo, cancelled);
       rows += hi - lo;
       cursor = hi;
     }
-    if (cursor < end) rows += CountMasks(cursor, end);
+    if (cursor < end) rows += CountMasks(cursor, end, cancelled);
     return rows;
   }
 
@@ -117,7 +124,7 @@ class HiddenRows {
   }
 
   // Full NextVisible bounded by `limit`, using `cursor`'s 4096-row cache when masks are present.
-  uint64_t NextVisible(Cursor& cursor, uint64_t row, uint64_t limit) const {
+  uint64_t NextVisible(Cursor& cursor, uint64_t row, uint64_t limit, CancelCheck cancelled = {}) const {
     if (masks_.empty()) return std::min(NextVisible(cursor.at, row), limit);
     Advance(cursor.at, row);
     size_t look = cursor.at;
@@ -125,6 +132,7 @@ class HiddenRows {
       row = std::min(NextVisible(look, row), limit);
       if (row >= limit) return limit;
       if (row < cursor.cache_begin || row >= cursor.cache_end) {
+        if (cancelled()) throw EngineError(ErrorCode::Cancelled, "query cancelled");
         const auto fm = std::ranges::upper_bound(masks_, row, {}, &FileMask::end);
         if (fm == masks_.end() || fm->first > row) return row;
         FillCache(cursor, row, limit);
@@ -147,6 +155,7 @@ class HiddenRows {
   // Single-row visibility check for NestedReader, amortized over 4096-row cached windows.
   bool IsHidden(Cursor& cursor, uint64_t row, uint64_t limit) const {
     if (masks_.empty()) return NextVisible(cursor.at, row) != row;
+    if (row >= limit) return false;
     if (row < cursor.cache_begin || row >= cursor.cache_end) FillCache(cursor, row, limit);
     const uint32_t bit = static_cast<uint32_t>(row - cursor.cache_begin);
     return ((cursor.cache[bit / 64] >> (bit % 64)) & 1) != 0;
@@ -294,10 +303,11 @@ class HiddenRows {
   }
 
   // Exact count of hidden rows from `masks_` in a gap [begin, end) disjoint from `ranges_`.
-  uint64_t CountMasks(uint64_t begin, uint64_t end) const {
+  uint64_t CountMasks(uint64_t begin, uint64_t end, CancelCheck cancelled) const {
     uint64_t total = 0;
     for (auto it = std::ranges::upper_bound(masks_, begin, {}, &FileMask::end);
          it != masks_.end() && it->first < end; ++it) {
+      if (cancelled()) throw EngineError(ErrorCode::Cancelled, "query cancelled");
       const uint64_t a = std::max(begin, it->first), b = std::min(end, it->end);
       const uint64_t f_lo = a - it->first, f_hi = b - it->first;
       std::optional<uint64_t> cheap;
@@ -313,6 +323,7 @@ class HiddenRows {
       }
       // Fallback: count bits via Mark in bounded 4096-row chunks (no heap allocation).
       for (uint64_t cur = f_lo; cur < f_hi;) {
+        if (cancelled()) throw EngineError(ErrorCode::Cancelled, "query cancelled");
         const uint64_t chunk_end = std::min(f_hi, cur + kCacheRows);
         const uint64_t aligned_lo = cur & ~uint64_t{63};
         const size_t nwords = static_cast<size_t>((chunk_end - aligned_lo + 63) / 64);
