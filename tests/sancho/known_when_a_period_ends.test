@@ -320,3 +320,21 @@ table result: each row of trades
   n = last(by_day of sym before date(ts, "America/New_York")).n
 ----
 line 12, column 7: 'n' is not known yet when its row is (at ts): it uses rows of 'by_day' that can become known up to 175 h after this row
+
+# The key is a day that has ended. But if it is a Monday, its week still goes on.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table weekly: each group of daily by sym, week = floor(day, 1 week)
+  days = count()
+
+table result: each row of trades
+  days = weekly[sym, date(ts - 48 h, "America/New_York")].days
+----
+line 13, column 10: 'days' is not known yet when its row is (at ts): it uses rows of 'weekly' that can become known up to 127 h after this row
