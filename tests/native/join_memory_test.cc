@@ -372,6 +372,7 @@ struct Refusing final : BudgetState {
 };
 
 // What a query over tables "a" and "b" gives, in a chosen order of its steps, if its memory says no to large request number `refused`.
+using MakeQuery = std::function<Query(Session&)>;
 struct Refusals {
   Table a, b;
   uint64_t limit = 64 << 20, least = 20'000;  // From how many bytes on a request is large.
@@ -382,7 +383,8 @@ struct Refusals {
     size_t asked = 0;
     bool failed = false;
   };
-  Result Run(const std::string& sql, size_t refused = 0) const {
+  Result Run(const std::string& sql, size_t refused = 0) const { return Run([&](Session& session) { return session.Sql(sql); }, refused); }
+  Result Run(const MakeQuery& make, size_t refused = 0) const {
     Result out;
     const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20, disk});
     {
@@ -390,7 +392,7 @@ struct Refusals {
       session.RegisterTable("a", a);
       session.RegisterTable("b", b);
       const auto output = std::make_shared<OutputState>();
-      auto invoke = PrepareQuery(QueryAccess::Data(session.Sql(sql)), output, true, 3, limit).invoke;
+      auto invoke = PrepareQuery(QueryAccess::Data(make(session)), output, true, 3, limit).invoke;
       std::shared_ptr<Refusing> state;
       const auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& query, size_t index) mutable {
         if (output->table) return InvokeResult::Finished;
@@ -458,7 +460,8 @@ void ReadsManySmallPieces(const std::filesystem::path& disk) {
     const auto in_memory = session.Sql(sums(type)).Collect({.memory_limit = 64 << 20});
     CHECK(ShowRow(result.batches()[0], 0) == ShowRow(in_memory.batches()[0], 0));
     uint64_t written = 0, read = 0;
-    for (const auto& step : result.profile()->operators) written += step.spill_bytes_written, read += step.spill_bytes_read;
+    const auto profile = *result.profile();
+    for (const auto& step : profile.operators) written += step.spill_bytes_written, read += step.spill_bytes_read;
     std::cout << "  " << type << ": " << written << " bytes written, " << read << " read" << std::endl;
     // One by one, it would be 15 times as much as it has written. The pieces of the build side still are read like that.
     CHECK(written > 300'000 && read < 5 * written);
@@ -473,6 +476,32 @@ void ReadsManySmallPieces(const std::filesystem::path& disk) {
   }
   std::cout << "  " << failures << " of 40 refusals among " << usual.asked << " requests end the query" << std::endl;
   CHECK(failures < 30);  // It was 14 here. But which requests these are depends on the sizes of a system.
+}
+// If the build side does not fit, a join reads its left rows several times, and keeps notes of those that have a partner. With a limit it
+// stops behind the last row that anybody wants. How many pieces a read takes depends on the memory, so it can stop in another place each time.
+void StopsInAnotherPlace(const std::filesystem::path& disk) {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  // With so few keys, the build side cannot be divided.
+  const auto left = tables.Sql("SELECT range AS i, range % 3 AS k, 'text ' || range % 977 AS t FROM range(1500)").Collect();
+  const auto right = tables.Sql("SELECT range % 3 AS k, CASE WHEN range % 50 = 0 THEN range * 7919 % 1511 ELSE 100000 END AS n, 'text ' || range AS u FROM range(18000)").Collect();
+  static std::minstd_rand random;
+  struct Steps {
+    Steps() { join_replay_steps.one_piece = [] { return random() % 3 == 0; }; }
+    ~Steps() { join_replay_steps.one_piece = nullptr; }
+  } const steps;
+  for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti}) {
+    const MakeQuery make = [&](Session& session) {
+      const auto same = Col("n").Subtract(Col("i")).Modulo(Lit(int64_t{64})).Equal(Lit(int64_t{0}));
+      return QueryAccess::KeepOrder(session.FromTable(left).Join(session.FromTable(right), {"k"}, {"k"}, type, same)).Limit(100);
+    };
+    const auto expected = Refusals{.a = left, .b = right}.Run(make).rows;
+    CHECK(expected.size() == 100);
+    for (int turn = 0; turn < 2; ++turn) {
+      random.seed(unsigned(turn + 1));
+      const auto got = Refusals{.a = left, .b = right, .limit = 420 << 10, .disk = disk}.Run(make);
+      CHECK(!got.failed && got.rows == expected);
+    }
+  }
 }
 }  // namespace
 
@@ -490,6 +519,7 @@ int main() {
     RUN(RoomOfOthersIsNotForTables(disk));
     RUN(MoreMemoryNeverFails(disk));
     RUN(ReadsManySmallPieces(disk));
+    RUN(StopsInAnotherPlace(disk));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

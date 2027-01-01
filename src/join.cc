@@ -4532,7 +4532,8 @@ class GraceJoin {
   // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one. The build side does not
   // use this: there, the size of a piece says how closely a chunk can fill the memory.
   std::optional<Batch> NextRows(SpillReader& reader, const SpillFile& file, const Schema& schema) const {
-    if (std::ranges::any_of(schema.fields, [](const Field& field) { return field.type.is_nested(); })) return reader.Next(file, schema, budget_);
+    if (std::ranges::any_of(schema.fields, [](const Field& field) { return field.type.is_nested(); }) || (steps_.one_piece && steps_.one_piece()))
+      return reader.Next(file, schema, budget_);
     const auto begin = reader.offset();
     try {
       std::pmr::vector<Batch> pieces(r_);
@@ -4961,7 +4962,10 @@ class GraceJoin {
       if (!read_frame_) { probe_done_ = true; return; }
       if (!TrackMatchedLeft(plan_)) return;
       read_hits_.assign(read_frame_->num_rows(), std::byte{});
-      if (previous_hits_) previous_hits_->Read(hit_offset_, read_hits_);
+      // The pass before this one stopped behind the last row that a limit wants. Where exactly depends on how many pieces were read at once.
+      // Nobody wants the rows that it has not seen.
+      if (previous_hits_ && hit_offset_ < previous_hits_->size())
+        previous_hits_->Read(hit_offset_, std::span(read_hits_).first(std::min<uint64_t>(read_hits_.size(), previous_hits_->size() - hit_offset_)));
       hit_offset_ += read_hits_.size();
     });
   }
