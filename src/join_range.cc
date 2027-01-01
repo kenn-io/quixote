@@ -256,12 +256,8 @@ void RangeSearch::Free() noexcept {
 
 // One thread does this once. The others see nothing of it before `ready_`.
 void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t rows, uint64_t free, const QueryState& query) {
-  // Each order has at least kFewest rows, and one place in front of them.
-  const auto places = uint64_t{rows} + rows / kFewest + 1, words = (uint64_t{rows} + 63) / 64;
-  const uint64_t sides = terms_.end ? 2 : 1;
-  const auto bytes = sides * 8 * (rows + places) + 8 * words + 4 * (rows + places);
-  // Three quarters stay for the rest of the query. Of the rows from disk, only as many were read as leave room for this, so two thirds do.
-  const bool fits = from_disk_ ? bytes + readers_.size() * sizeof(Bounds) <= free / 3 : bytes <= free / 4;
+  const auto places = Places(rows), words = (uint64_t{rows} + 63) / 64, bytes = Bytes(terms_, rows);
+  const bool fits = from_disk_ ? bytes + readers_.size() * sizeof(Bounds) <= free / kShare : bytes <= free / kShare;
   if (places >= kPlaced || !fits) return off_.store(true, std::memory_order_relaxed);
   try {
     budget_->state()->AddSpare(this, [](void* self) noexcept { static_cast<RangeSearch*>(self)->GiveBack(); });

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <optional>
+#include <span>
 #include "memory.h"
 #include "file.h"
 #include "file_metadata.h"
@@ -44,6 +46,22 @@ struct Page {
   bool late = false;  // A dictionary that was put off, now read for a data page after it.
   size_t backing_bytes = 0;  // Full allocation, or unknown for an externally supplied window.
 };
+
+// The page of a column that has the first row of a part of its row group, for a file that has no index of the pages. Whoever comes
+// there first sets it. The place is zero until then.
+struct PageMark {
+  int64_t row = 0;  // Of the part. Set before any context reads.
+  std::atomic<int64_t> offset{0}, first_row{0};
+  void Set(int64_t page, int64_t begins) noexcept {
+    first_row.store(begins, std::memory_order_relaxed);
+    offset.store(page, std::memory_order_release);
+  }
+};
+// Finds the data pages with the rows from `begin` to `end` of a column without lists, and before them page 0, which can come
+// without its size. Goes from one header to the next, and begins at the last of the marks that is known. Reads only what is in
+// memory already. False if a header is not, or if anything about them looks wrong.
+bool FindPages(const File&, const ColumnRange&, int64_t rows, int64_t begin, int64_t end, std::span<PageMark> marks,
+               std::pmr::vector<PageLocation>& pages);
 
 // CPU owns decoding state. A pending request allocates storage on first use;
 // its admitted I/O task may allocate/fill it before CPU calls CompleteRead.
