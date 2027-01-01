@@ -506,16 +506,25 @@ class Query:
     def sink_parquet(self, path: str | _PathLike[str], *,
                      compression: Literal["zstd", "snappy", "lz4", "gzip", "uncompressed"] = "zstd",
                      compression_level: int | None = None, row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
+                     bloom_filter_columns: str | Sequence[str] | None = None,
+                     bloom_filter_false_positive_ratio: float | None = None,
+                     bloom_filter_max_bytes: _Bytes | None = None,
                      memory_limit: _Bytes | None = None, max_contexts: int | None = None, profile: Literal[False] = False) -> None: ...
     @overload
     def sink_parquet(self, path: str | _PathLike[str], *,
                      compression: Literal["zstd", "snappy", "lz4", "gzip", "uncompressed"] = "zstd",
                      compression_level: int | None = None, row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
+                     bloom_filter_columns: str | Sequence[str] | None = None,
+                     bloom_filter_false_positive_ratio: float | None = None,
+                     bloom_filter_max_bytes: _Bytes | None = None,
                      memory_limit: _Bytes | None = None, max_contexts: int | None = None, profile: Literal[True]) -> QueryProfile: ...
     @overload
     def sink_parquet(self, path: str | _PathLike[str], *,
                      compression: Literal["zstd", "snappy", "lz4", "gzip", "uncompressed"] = "zstd",
                      compression_level: int | None = None, row_group_rows: int = 131072, page_rows: int = 8192, overwrite: bool = False,
+                     bloom_filter_columns: str | Sequence[str] | None = None,
+                     bloom_filter_false_positive_ratio: float | None = None,
+                     bloom_filter_max_bytes: _Bytes | None = None,
                      memory_limit: _Bytes | None = None, max_contexts: int | None = None, profile: bool) -> QueryProfile | None: ...
     write_parquet = sink_parquet
     @overload

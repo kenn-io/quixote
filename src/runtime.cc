@@ -198,6 +198,7 @@ struct RuntimeState : MemoryObserver {
 
   void RegisterLocked(const std::shared_ptr<QueryState>& query) {
     query->registry_position_ = queries.insert(queries.end(), query);
+    if (ledger->pages) ledger->pages->QueryBegins();
   }
 
   static bool CpuReady(const ExecutionContext& context) noexcept {
@@ -531,8 +532,6 @@ struct RuntimeState : MemoryObserver {
                 const ReleaseScope scope(completion.released);
                 completion.result = context.invoke(*query, index);
               }
-              // Those that sleep look for work again. Otherwise fewer threads work on many small batches.
-              if (!completion.released.empty()) query->Wake();
               if (query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed)) break;
               if (completion.result == InvokeResult::Waiting ||
                   completion.result == InvokeResult::OutputBlocked) {
@@ -983,6 +982,7 @@ struct RuntimeState : MemoryObserver {
       cleanup->profiler.reset();
       cleanup->session_.reset();
       cleanup->metadata_.Release();
+      if (ledger->pages) ledger->pages->QueryEnds();
       {
         std::lock_guard lock(mutex);
         cleanup->phase_ = QueryState::Phase::Done;
@@ -1287,7 +1287,13 @@ void QueryState::WakeTeam(std::size_t size) noexcept {
 }
 
 void QueryState::Wake() noexcept {
-  if (team_here && team_here->query_ == this) return WakeTeam(team_here->size_);
+  if (team_here && team_here->query_ == this) WakeTeam(team_here->size_);
+  else WakeAll();
+  // The query can have ended by now.
+  if (after_wake) after_wake();
+}
+
+void QueryState::WakeAll() noexcept {
   auto state = wake_state_.load();
   while (!(state & 1)) {
     if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
@@ -1517,6 +1523,12 @@ std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
   return state.queries.size();
 }
 
+bool RuntimeAccess::HandsOverSteps(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.external_cpu_submitting;  // Each step goes without the lock, but this stays set until the last one has gone.
+}
+
 uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional<uint64_t> override) {
   return override.value_or(binding.session->limit);
 }
@@ -1705,6 +1717,8 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
   state->ledger->pages = detail::PageHeap::Make({
       .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
                       options.memory_limit),
+      // Under the address sanitizer the C++ allocator takes all blocks then, as by default.
+      .always = options.kept_memory_limit && !detail::PageHeap::kSanitized,
       .memory_limit = options.memory_limit, .threads = options.cpu_threads});
   state->ledger->observer = state;
   return std::shared_ptr<Runtime>(new Runtime(std::move(state)));

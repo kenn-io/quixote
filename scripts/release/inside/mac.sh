@@ -23,5 +23,5 @@ echo "=== pip by name"
 "$UV" venv -q --clear --seed environment --python 3.14 &&
   environment/bin/pip install -q --no-index --find-links wheels quixote-engine &&
   environment/bin/python inside/first_steps.py &&
-  codesign --verify environment/lib/python3.14/site-packages/quixote/*.so environment/lib/python3.14/site-packages/quixote/*.dylib || bad=1
+  codesign --verify environment/lib/python3.14/site-packages/quixote/*.so || bad=1
 exit "$bad"

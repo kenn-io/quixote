@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "check.h"
+#include "chosen_order.h"
 #include "interchange/table_scan.h"
 #include "query.h"
 #include "quixote/query.h"
@@ -63,7 +64,7 @@ struct Coded {
     rows = uint64_t(row);
     table.schema = schema;
     table.rows = rows;
-    table.dictionary_columns = {1, 1, 0, 0};
+    table.dictionary_columns = {2, 2, 0, 0};
     const char* format = shape.small_numbers ? "C" : "i";
     table.open = [this, format](std::span<const size_t> wanted) {
       static const auto keep = [](auto* value) { value->release = nullptr; };
@@ -378,6 +379,29 @@ void SortsTakeNumbersFromJoins() {
     CHECK(sums.SameRows(Both::Sums(both.texts, sql)));
   }
 }
+
+// The scan borrows the numbers of each batch from the application and gives them back after it. That is no news for those who sleep. So
+// each context takes its batches, looks once more at the end, and nobody is woken in between. With 64 threads and as many batches, most
+// threads slept and were woken after each batch.
+void ABatchThatIsDoneWakesNobody() {
+  constexpr size_t contexts = 32, batches = 24;
+  const Coded coded({.rows = 2000 * batches, .batches = batches}, 7);
+  const auto [runtime, order] = ChosenOrder::Make({contexts, 1, uint64_t{1} << 30});
+  Session session(runtime, 1 << 28);
+  coded.AddTo(session, "t");
+  for (const std::string sql : {"SELECT i, d FROM t WHERE v % 3 = 0", "SELECT d, count(*) AS n FROM t GROUP BY d"})
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+      order->Seed(seed);
+      const auto before = order->steps();
+      auto result = detail::QueryAccess::StartCollect(session.Sql(sql));
+      CHECK(order->waiting() == contexts);
+      order->RunAll();
+      CHECK(result.WaitFor(std::chrono::milliseconds(0)) && result.Finish().num_rows());
+      order->RunAll();
+      const auto steps = order->steps() - before;
+      if (steps > 2 * contexts + 2) throw std::runtime_error(std::to_string(steps) + " steps of " + std::to_string(contexts) + " contexts: " + sql);
+    }
+}
 }  // namespace
 
 int main() {
@@ -391,6 +415,7 @@ int main() {
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
     RUN(SortsTakeNumbersFromJoins());
+    RUN(ABatchThatIsDoneWakesNobody());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
