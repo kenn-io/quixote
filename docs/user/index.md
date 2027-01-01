@@ -81,7 +81,7 @@ uv and pip install the Python package. [dbc](https://docs.columnar.tech/dbc/) in
     ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-light.svg#only-light)
     ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-dark.svg#only-dark)
 
-    Who is ahead depends on the machine: ClickHouse is on a laptop, and on this server with 8 and 16 threads. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [All results](benchmarks.md#clickbench)
+    Who is ahead depends on the machine: ClickHouse is on a laptop, and on this server with 8 threads. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [All results](benchmarks.md#clickbench)
 
 </div>
 
@@ -456,7 +456,7 @@ component, it also reads and writes [Vortex files](vortex.md).
 
 ### Platforms
 
-Release `0.8.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
+Release `0.9.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
 and ARM), Apple Silicon with macOS 15 or later, and Windows x86-64. `dbc`
 installs the ADBC driver on x86-64 Linux, macOS, and Windows, and can offer a new
 release later than PyPI. The C++20 SDK for Linux and macOS is
@@ -484,7 +484,7 @@ see how to [contribute](contribute.md).
 
 ## Status
 
-Quixote `0.8.0` is alpha software and runs on a single machine. The Python,
+Quixote `0.9.0` is alpha software and runs on a single machine. The Python,
 C++, and SQL APIs can change in every release. So can the language and the
 calls of Sancho, which is experimental.
 
