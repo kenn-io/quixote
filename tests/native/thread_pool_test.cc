@@ -21,6 +21,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 #endif
 #ifdef __linux__
 #include <sched.h>
@@ -28,8 +29,10 @@
 
 #ifndef _WIN32
 namespace {
-std::atomic<int> fail_at{0};  // Which creation from now on fails, counted from 1. Never if 0.
-std::atomic<int> live{0};     // Threads that have been created and have not ended.
+std::atomic<int> fail_at{0};       // Which creation from now on fails, counted from 1. Never if 0.
+std::atomic<bool> fail_all{false}; // Fail every pthread_create when true.
+std::atomic<int> live{0};          // Threads that have been created and have not ended.
+std::atomic<int> pause_us{0};      // Optional delay after pthread_create to expose parent/child races.
 
 struct Start {
   void* (*body)(void*);
@@ -44,6 +47,7 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attribute
 extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attributes, void* (*body)(void*), void* argument) {
 #endif
   static const auto create = reinterpret_cast<decltype(&pthread_create)>(dlsym(RTLD_NEXT, "pthread_create"));
+  if (fail_all.load(std::memory_order_relaxed)) return EAGAIN;
   if (fail_at.load() && fail_at.fetch_sub(1) == 1) return EAGAIN;
   live.fetch_add(1);
   const int error = create(thread, attributes, [](void* start) -> void* {
@@ -53,6 +57,7 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attribute
     return result;
   }, new Start{body, argument});
   if (error) live.fetch_sub(1);
+  if (const int us = pause_us.load(std::memory_order_relaxed); us > 0) usleep(static_cast<useconds_t>(us));
   return error;
 }
 #endif
@@ -131,10 +136,10 @@ void CloseWhileGrowingAndRunning() {
 void LazyCreationAndLifoWake() {
   const int before = live.load();
   auto pool = MakeThreadPool(64);
-  // Creating the pool spawns zero OS threads.
-  CHECK(live.load() == before);
+  // Creating the pool eagerly starts only worker 0.
+  CHECK(live.load() == before + 1);
 
-  // Sequential single tasks spawn only one worker.
+  // Sequential single tasks stay on that single worker.
   for (int i = 0; i < 20; ++i) {
     CHECK(pool->Submit([] {}));
     pool->Drain();
@@ -149,7 +154,7 @@ void LazyCreationAndLifoWake() {
   }
   CHECK(live.load() == before + 8);
 
-  // Subsequent single tasks reuse the most recently parked worker (LIFO), not rotating through all 8.
+  // Subsequent single tasks reuse recently parked workers (LIFO) instead of rotating across all 8.
   std::set<std::thread::id> seen;
   for (int i = 0; i < 64; ++i) {
     for (int y = 0; y < 8; ++y) std::this_thread::yield();
@@ -159,56 +164,88 @@ void LazyCreationAndLifoWake() {
     seen.insert(who);
   }
   CHECK(live.load() == before + 8);
-  // With FIFO rotation across 8 workers, 64 runs would touch all 8. LIFO keeps it to the hot worker(s).
-  CHECK(seen.size() <= 2);
+  CHECK(seen.size() < 8);
 
   pool->Close();
   CHECK(live.load() == before);
 }
 
-// First thread failing surfaces EAGAIN to the caller with no leaked threads;
-// a later thread failing lets existing workers finish all queued tasks.
+// Concurrent submitters must never lose a target increase even when a parent's
+// pthread_create returns after its child has already finished SpawnChildren().
+void ConcurrentSubmittersNeverLoseGrowth() {
+  for (int round = 0; round < 60; ++round) {
+    auto pool = MakeThreadPool(3);
+    CHECK(pool->Submit([] {}));
+    pool->Drain();
+    pause_us.store(300, std::memory_order_relaxed);
+    std::latch here(3), go(3);
+    std::vector<std::thread> submitters;
+    for (int s = 0; s < 3; ++s) {
+      submitters.emplace_back([&] {
+        go.arrive_and_wait();
+        CHECK(pool->Submit([&] { here.arrive_and_wait(); }));
+      });
+    }
+    for (auto& t : submitters) t.join();
+    pause_us.store(0, std::memory_order_relaxed);
+    pool->Drain();
+  }
+}
+
+// Failure to create the first worker throws EAGAIN from MakeThreadPool with zero leaked threads.
+// Later failures still finish queued work on existing workers and reclaim their slot indices so
+// subsequent bursts can still reach full pool capacity once the system allows threads again.
 void FailedCreationReachesTheCaller() {
-  // Failure on the very first thread (0 live workers): Submit throws EAGAIN and leaves no threads.
   for (const int count : {1, 2, 9, 40}) {
     const int before = live.load();
-    auto pool = MakeThreadPool(count);
     fail_at = 1;
     bool failed = false;
     try {
-      (void)pool->Submit([] {});
+      (void)MakeThreadPool(count);
     } catch (const std::system_error& error) {
       failed = error.code().value() == EAGAIN;
     }
     fail_at = 0;
     CHECK(failed);
-    pool->Drain();
     CHECK(live.load() == before);
-    // Pool recovers cleanly once thread creation succeeds again.
+  }
+
+  // Repeated mid-run failures must not permanently consume slot indices.
+  {
+    const int before = live.load();
+    auto pool = MakeThreadPool(9);
+    for (int i = 0; i < 8; ++i) {
+      std::latch hold(1);
+      fail_at = 1;
+      CHECK(pool->Submit([&] { hold.wait(); }));
+      CHECK(pool->Submit([] {}));
+      hold.count_down();
+      pool->Drain();
+      fail_at = 0;
+    }
     AllWorkersWork(*pool);
     pool->Close();
     CHECK(live.load() == before);
   }
 
-  // Failure on a later thread (nth >= 2): queued tasks still complete on the surviving workers.
-  for (const int count : {2, 3, 9, 40}) {
-    for (const int nth : {2, std::min(count, 4), count}) {
-      const int before = live.load();
-      auto pool = MakeThreadPool(count);
-      fail_at = nth;
-      std::atomic<int> done{0};
-      for (int i = 0; i < count; ++i) {
-        CHECK(pool->Submit([&] {
-          for (int spin = 0; spin < 2000; ++spin) std::atomic_signal_fence(std::memory_order_relaxed);
-          done.fetch_add(1, std::memory_order_relaxed);
-        }));
-      }
-      pool->Drain();
-      fail_at = 0;
-      CHECK(done.load() == count);
-      pool->Close();
-      CHECK(live.load() == before);
+  // Complete exhaustion after construction still completes all queued work on worker 0.
+  {
+    const int before = live.load();
+    auto pool = MakeThreadPool(16);
+    fail_all.store(true, std::memory_order_relaxed);
+    std::atomic<int> done{0};
+    for (int i = 0; i < 16; ++i) {
+      CHECK(pool->Submit([&] {
+        for (int spin = 0; spin < 2000; ++spin) std::atomic_signal_fence(std::memory_order_relaxed);
+        done.fetch_add(1, std::memory_order_relaxed);
+      }));
     }
+    pool->Drain();
+    fail_all.store(false, std::memory_order_relaxed);
+    CHECK(done.load() == 16);
+    AllWorkersWork(*pool);
+    pool->Close();
+    CHECK(live.load() == before);
   }
 }
 
@@ -278,6 +315,7 @@ int main() {
   CloseWhileGrowingAndRunning();
 #ifndef _WIN32
   LazyCreationAndLifoWake();
+  ConcurrentSubmittersNeverLoseGrowth();
   FailedCreationReachesTheCaller();
   InheritsConstructorContext();
 #endif

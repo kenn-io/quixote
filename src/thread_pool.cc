@@ -111,22 +111,36 @@ class ThreadPool final : public Executor {
 #ifndef _WIN32
     has_sigmask_ = pthread_sigmask(SIG_SETMASK, nullptr, &ctor_sigmask_) == 0;
 #endif
+    // Start the first worker eagerly so the pool always has at least one thread for
+    // query work and cleanup, and OS thread-creation failures with zero workers surface
+    // immediately from Runtime::Make(). Additional workers grow on demand up to `count`.
+    park_->created = 1;
+    park_->target = 1;
+    park_->creating = 2;  // 1 for constructor emplace, 1 for worker 0's SpawnChildren().
+    created_.store(1, std::memory_order_release);
+    try {
+      SpawnWorker(0);
+    } catch (...) {
+      park_->created = 0;
+      park_->target = 0;
+      park_->creating = 0;
+      created_.store(0, std::memory_order_release);
+      throw;
+    }
+    std::lock_guard lock(park_->mutex);
+    park_->live = 1;
+    live_workers_.store(1, std::memory_order_release);
+    --park_->creating;
   }
   ~ThreadPool() override { Close(); }
 
   bool Submit(Task task) override {
     if (!task) return false;
-    if (queued_.load(std::memory_order_acquire) & closed_bit) return false;
-    // Create the first worker before reserving a task slot so a thread-creation
-    // failure with zero workers leaves the pool empty and surfaces the OS error.
-    if (live_workers_.load(std::memory_order_acquire) == 0) {
-      if (!EnsureFirstWorker()) return false;
-    }
     auto queued = queued_.load(std::memory_order_relaxed);
     do {
       if (queued >= capacity()) return false;
     } while (!queued_.compare_exchange_weak(queued, queued + 1, std::memory_order_acq_rel, std::memory_order_relaxed));
-    const auto outstanding = outstanding_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    outstanding_.fetch_add(1, std::memory_order_acq_rel);
     // A global slot is already reserved. A full local deque can always spill
     // into the injection queue, which holds the pool's entire queued capacity.
     if (!IsWorker() || !locals_[worker_index_].Push(task)) injection_.Push(task);
@@ -150,12 +164,12 @@ class ThreadPool final : public Executor {
         if (wake) {
           // Unlock before notify so the woken worker does not immediately block on park_->mutex.
           wake->ready.notify_one();
-          return true;
         }
       }
-      const auto created = created_.load(std::memory_order_acquire);
-      if (created < capacity() && outstanding > live_workers_.load(std::memory_order_acquire)) {
-        Grow(std::min(capacity(), outstanding));
+      const auto live = live_workers_.load(std::memory_order_acquire);
+      if (live < capacity()) {
+        const auto need = outstanding_.load(std::memory_order_acquire);
+        if (need > live) Grow(std::min(capacity(), need));
       }
     }
     return true;
@@ -167,7 +181,9 @@ class ThreadPool final : public Executor {
            locals_.capacity() * sizeof(TaskQueue) +
            locals_.size() * locals_.front().slots.capacity() * sizeof(Task) +
            (workers_ ? workers_->capacity() * sizeof(std::optional<Worker>) : 0) +
-           (park_ ? sizeof(ParkState) + park_->slots.size() * sizeof(Slot) : 0);
+           (park_ ? sizeof(ParkState) + park_->slots.size() * sizeof(Slot) +
+                        park_->free_slots.capacity() * sizeof(std::size_t)
+                  : 0);
   }
   bool CanContinueInPlace(std::size_t runtime_queued = 0) const noexcept override {
     return (queued_.load(std::memory_order_acquire) & ~closed_bit) <= runtime_queued;
@@ -203,7 +219,6 @@ class ThreadPool final : public Executor {
           parked_.fetch_sub(1, std::memory_order_relaxed);
           slot->ready.notify_one();
         }
-        park_->first_ready.notify_all();
         park_->create_done.wait(lock, [&] { return park_->creating == 0; });
         created = park_->created;
       }
@@ -228,20 +243,22 @@ class ThreadPool final : public Executor {
   };
 
   struct ParkState {
-    explicit ParkState(std::size_t count) : slots(count) {}
+    explicit ParkState(std::size_t count) : slots(count) { free_slots.reserve(count); }
+    std::size_t Claimed() const noexcept { return created - free_slots.size(); }
+
     std::mutex mutex;
     std::vector<Slot> slots;
-    Slot* idle = nullptr;  // Intrusive LIFO stack of parked workers.
-    std::size_t created = 0;
-    std::size_t target = 0;
-    std::size_t creating = 0;  // Parent emplace + child SpawnChildren tokens; Close() waits for 0.
+    std::vector<std::size_t> free_slots;  // Reclaimed indices from failed creations.
+    Slot* idle = nullptr;                 // Intrusive LIFO stack of parked workers.
+    std::size_t created = 0;              // High-water mark of slot indices ever claimed.
+    std::size_t target = 0;               // Desired worker count (<= capacity).
+    std::size_t creating = 0;             // Parent emplace + child SpawnChildren tokens; Close() waits for 0.
     std::size_t live = 0;
     bool closed = false;
     std::condition_variable create_done;
-    std::condition_variable first_ready;
   };
 
-  // On Linux each newly created worker spawns up to two children while created < target.
+  // On Linux each newly created worker spawns up to two children while Claimed() < target.
   // This spreads threads across cores and avoids serial pthread_create stalls in Submit().
 #ifdef __linux__
   static constexpr bool tree = true;
@@ -249,123 +266,87 @@ class ThreadPool final : public Executor {
   static constexpr bool tree = false;
 #endif
 
-  void ApplyConstructorContext() const noexcept {
-#ifndef _WIN32
-    if (has_sigmask_) (void)pthread_sigmask(SIG_SETMASK, &ctor_sigmask_, nullptr);
-#endif
-#ifdef __linux__
-    ctor_affinity_.Apply();
-#endif
-  }
-
-  // Ensures at least one worker exists before queuing the first task.
-  // Returns false if the pool is closed. Rethrows OS errors if creation fails with 0 workers.
-  bool EnsureFirstWorker() {
-    for (;;) {
-      std::size_t idx = 0;
-      {
-        std::unique_lock lock(park_->mutex);
-        if (park_->closed) return false;
-        if (park_->live > 0) return true;
-        if (park_->creating > 0) {
-          park_->first_ready.wait(lock, [&] {
-            return park_->closed || park_->live > 0 || park_->creating == 0;
-          });
-          continue;
-        }
-        idx = park_->created++;
-        if (park_->target < park_->created) park_->target = park_->created;
-        park_->creating += 2;  // 1 for parent emplace, 1 for child SpawnChildren.
-        created_.store(park_->created, std::memory_order_release);
-      }
-      try {
-        SpawnWorker(idx);
-      } catch (...) {
-        {
-          std::lock_guard lock(park_->mutex);
-          if (park_->live == 0 && park_->created == idx + 1) {
-            --park_->created;
-            if (park_->target > park_->created) park_->target = park_->created;
-            created_.store(park_->created, std::memory_order_release);
-          } else {
-            park_->target = park_->created;
-          }
-          park_->creating -= 2;
-          if (park_->creating == 0 && park_->closed) park_->create_done.notify_all();
-          park_->first_ready.notify_all();
-        }
-        throw;
-      }
-      {
-        std::lock_guard lock(park_->mutex);
-        ++park_->live;
-        live_workers_.store(park_->live, std::memory_order_release);
-        if (--park_->creating == 0 && park_->closed) park_->create_done.notify_all();
-        park_->first_ready.notify_all();
-      }
-      return true;
+  std::size_t ClaimSlotLocked() noexcept {
+    std::size_t idx = 0;
+    if (!park_->free_slots.empty()) {
+      idx = park_->free_slots.back();
+      park_->free_slots.pop_back();
+    } else {
+      idx = park_->created++;
+      created_.store(park_->created, std::memory_order_release);
     }
-  }
-
-  // Raises target up to `want` and launches worker(s) if no spawner is currently active.
-  // If creation fails while at least one worker exists, stops growing this burst and lets
-  // existing workers finish the queued tasks.
-  void Grow(std::size_t want) noexcept {
-    std::size_t claim = 0;
-    std::size_t indices[2];
-    {
-      std::lock_guard lock(park_->mutex);
-      if (park_->closed) return;
-      if (want > park_->target) park_->target = want;
-      if (park_->created >= park_->target) return;
-      // On Linux, if a spawner is already active, let the tree claim children in parallel.
-      // On non-Linux (no tree), Submit creates directly up to target.
-      if (tree && park_->creating > 0) return;
-      const std::size_t batch = tree ? std::size_t{1} : (park_->target - park_->created);
-      for (std::size_t i = 0; i < batch && park_->created < park_->target; ++i) {
-        if (tree) {
-          indices[claim++] = park_->created++;
-          park_->creating += 2;
-        } else {
-          const std::size_t idx = park_->created++;
-          park_->creating += 2;
-          created_.store(park_->created, std::memory_order_release);
-          park_->mutex.unlock();
-          const bool ok = SpawnAndFinishParent(idx);
-          park_->mutex.lock();
-          if (!ok || park_->closed) return;
-        }
-      }
-      if (claim) created_.store(park_->created, std::memory_order_release);
-    }
-    for (std::size_t i = 0; i < claim; ++i) (void)SpawnAndFinishParent(indices[i]);
+    park_->creating += 2;  // 1 for parent emplace, 1 for child SpawnChildren().
+    return idx;
   }
 
   void SpawnWorker(std::size_t index) {
+#ifndef _WIN32
+    // Apply the constructor's signal mask around pthread_create so the new worker
+    // inherits it atomically without a window before its entry point runs.
+    struct SigMaskGuard {
+      sigset_t saved{};
+      bool active = false;
+      explicit SigMaskGuard(const sigset_t& desired, bool enabled) noexcept {
+        if (enabled && pthread_sigmask(SIG_SETMASK, &desired, &saved) == 0) active = true;
+      }
+      ~SigMaskGuard() {
+        if (active) (void)pthread_sigmask(SIG_SETMASK, &saved, nullptr);
+      }
+    } mask_guard(ctor_sigmask_, has_sigmask_);
+#endif
     (*workers_)[index].emplace(Task([this, index] {
-      ApplyConstructorContext();
+#ifdef __linux__
+      ctor_affinity_.Apply();
+#endif
       SpawnChildren();
       Run(index);
     }));
   }
 
-  // Runs emplace outside park_->mutex and updates parent's creating/live bookkeeping.
-  bool SpawnAndFinishParent(std::size_t index) noexcept {
+  // Runs emplace outside park_->mutex. Caller re-acquires park_->mutex inside this
+  // function and updates creating/live/free_slots before returning whether it succeeded.
+  bool SpawnAndFinishParent(std::size_t index, bool& last_token_released) noexcept {
     try {
       SpawnWorker(index);
     } catch (...) {
       std::lock_guard lock(park_->mutex);
-      // Stop growing this burst; existing workers will drain the queue.
-      park_->target = park_->created;
+      park_->free_slots.push_back(index);
+      // Stop growing this burst; existing workers drain the queue and future bursts
+      // can reclaim `index` from free_slots.
+      park_->target = park_->Claimed();
       park_->creating -= 2;
-      if (park_->creating == 0 && park_->closed) park_->create_done.notify_all();
+      last_token_released = (park_->creating == 0);
+      if (last_token_released && park_->closed) park_->create_done.notify_all();
       return false;
     }
     std::lock_guard lock(park_->mutex);
     ++park_->live;
     live_workers_.store(park_->live, std::memory_order_release);
-    if (--park_->creating == 0 && park_->closed) park_->create_done.notify_all();
+    last_token_released = (--park_->creating == 0);
+    if (last_token_released && park_->closed) park_->create_done.notify_all();
     return true;
+  }
+
+  // Raises target up to `want` and launches worker(s) if no spawner is currently active.
+  // If creation fails, existing workers (at least worker 0) still finish queued tasks.
+  void Grow(std::size_t want) noexcept {
+    for (;;) {
+      std::size_t idx = 0;
+      {
+        std::lock_guard lock(park_->mutex);
+        if (park_->closed) return;
+        if (want > park_->target) park_->target = want;
+        if (park_->Claimed() >= park_->target) return;
+        if (tree && park_->creating > 0) return;
+        idx = ClaimSlotLocked();
+      }
+      bool last_released = false;
+      if (!SpawnAndFinishParent(idx, last_released)) return;
+      // On Linux, if our child already released its token before our emplace finished
+      // (so creating dropped to 0) and another submitter raised target meanwhile, loop
+      // to restart growth. On non-Linux (no tree), loop until Claimed() == target.
+      if (tree && !last_released) return;
+    }
   }
 
   // Called once by each newly started worker before entering Run(). Releases its child
@@ -376,12 +357,10 @@ class ThreadPool final : public Executor {
       std::size_t indices[2];
       {
         std::lock_guard lock(park_->mutex);
-        if (tree && !park_->closed && park_->created < park_->target) {
-          for (int i = 0; i < 2 && park_->created < park_->target; ++i) {
-            indices[claim++] = park_->created++;
-            park_->creating += 2;
+        if (tree && !park_->closed && park_->Claimed() < park_->target) {
+          for (int i = 0; i < 2 && park_->Claimed() < park_->target; ++i) {
+            indices[claim++] = ClaimSlotLocked();
           }
-          created_.store(park_->created, std::memory_order_release);
         }
         if (claim == 0) {
           if (--park_->creating == 0 && park_->closed) park_->create_done.notify_all();
@@ -390,7 +369,8 @@ class ThreadPool final : public Executor {
       }
       bool ok = true;
       for (std::size_t i = 0; i < claim; ++i) {
-        if (!SpawnAndFinishParent(indices[i])) ok = false;
+        bool unused = false;
+        if (!SpawnAndFinishParent(indices[i], unused)) ok = false;
       }
       if (!ok) {
         std::lock_guard lock(park_->mutex);
@@ -400,7 +380,7 @@ class ThreadPool final : public Executor {
       // If other spawners are still active, hand off the rest of the tree and start working.
       // Only loop again if we hold the very last creating token and target grew meanwhile.
       std::lock_guard lock(park_->mutex);
-      if (!park_->closed && park_->created < park_->target && park_->creating == 1) continue;
+      if (!park_->closed && park_->Claimed() < park_->target && park_->creating == 1) continue;
       if (--park_->creating == 0 && park_->closed) park_->create_done.notify_all();
       return;
     }
