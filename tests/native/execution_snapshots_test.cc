@@ -331,6 +331,57 @@ void QueuedExecutionCancelledBeforeAdmission() {
   CHECK(runtime->Executions().empty());
 }
 
+void ConcurrentBudgetGrowthReportsConsistentPair() {
+  constexpr uint64_t kRuntimeLimit = 64 << 20;
+  constexpr uint64_t kInitialLimit = 16 << 20;
+  constexpr uint64_t kMaxLimit = 32 << 20;
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1, .memory_limit = kRuntimeLimit});
+  Session session(runtime, kInitialLimit);
+  const auto binding = detail::RuntimeAccess::Bind(session);
+
+  std::atomic<bool> stop{false};
+  std::atomic<bool> mismatch{false};
+  std::atomic<uint64_t> max_limit_seen{0};
+  std::thread observer([&] {
+    while (!stop.load(std::memory_order_acquire)) {
+      for (const auto& info : runtime->Executions()) {
+        if (info.state == ExecutionState::Admitted) {
+          if (info.reserved_bytes != info.memory_limit) {
+            mismatch.store(true, std::memory_order_release);
+          }
+          uint64_t prev = max_limit_seen.load(std::memory_order_relaxed);
+          while (info.memory_limit > prev &&
+                 !max_limit_seen.compare_exchange_weak(prev, info.memory_limit, std::memory_order_relaxed)) {}
+        }
+      }
+    }
+  });
+
+  // Grow a query's working-memory budget repeatedly via AskForMore while snapshots are polled.
+  for (int run = 0; run < 20; ++run) {
+    auto query = detail::RuntimeAccess::Start(
+        binding,
+        [](detail::QueryState& state, std::size_t) -> detail::InvokeResult {
+          auto budget = state.budget();
+          auto& bstate = *budget->state();
+          while (true) {
+            const uint64_t seen = bstate.limit.load(std::memory_order_acquire);
+            if (!bstate.AskForMore(seen, /*or_fail=*/true)) break;
+          }
+          return detail::InvokeResult::Finished;
+        },
+        kInitialLimit, {}, /*contexts=*/1, /*reservation=*/std::nullopt, /*serial_start=*/false,
+        /*profiler=*/{}, /*usual_contexts=*/1, /*complete=*/nullptr, /*most=*/kMaxLimit, "grow");
+    query->Wait();
+  }
+  stop.store(true, std::memory_order_release);
+  observer.join();
+
+  CHECK(!mismatch.load(std::memory_order_acquire));
+  CHECK(max_limit_seen.load(std::memory_order_acquire) > kInitialLimit);
+  CHECK(runtime->Executions().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -339,5 +390,6 @@ int main() {
   RUN(AdmittedQueuedStoppingAndSessionFiltering());
   RUN(ExecuteCollectAndInternalShareVisibility());
   RUN(QueuedExecutionCancelledBeforeAdmission());
+  RUN(ConcurrentBudgetGrowthReportsConsistentPair());
   return 0;
 }
