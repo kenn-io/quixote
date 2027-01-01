@@ -598,7 +598,7 @@ class RadixGroupState {
     std::optional<SwissTable> swiss;
     // Takes the rows that waited in place of the lookup above if only the rows of each number are counted.
     std::optional<NumberCounts> numbers;
-    // See GroupTheBest.
+    // See GroupTheBest. It takes some KiB, so only the partitions have one on which a context works.
     struct Choice {
       explicit Choice(std::pmr::memory_resource* resource) : picked(resource) {}
       enum class Step : uint8_t { MergePartials, CountGroups, CountRows, CountHashes, Mark, GroupMarked, GroupOthers } step = Step::MergePartials;
@@ -613,7 +613,7 @@ class RadixGroupState {
       std::array<uint64_t, 1024> bits{};
       StagedChunk picked;
     };
-    std::optional<Choice> choice;
+    std::shared_ptr<Choice> choice;
     bool no_choice = false;  // There was no memory for the counts.
     uint64_t null_rows = 0;
     // How far FinishCounts is.
@@ -646,6 +646,8 @@ class RadixGroupState {
           drain_kbuf(r), drain_vbuf(r), drain_hbuf(r), drain_gids(r),
           drain_partials(r), drain_chunks(r), elsewhere(r) {}
   };
+  // A grouping has hundreds of these, also one with little memory.
+  static_assert(sizeof(Partition) < 2048);
 
   template <class T> void ScatterNumber(WorkerState& w, const Vector& v, size_t rows, Selection selection, const auto& batch_row);
   static size_t InitialPartitionCount(const BoundPlan& plan,

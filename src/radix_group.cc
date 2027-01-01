@@ -2514,7 +2514,16 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
   auto& state = *targets_[p].state;
   const size_t stride = layout_.row_stride;
   const uint32_t mask = PartitionHooks().choice_mask.load(std::memory_order_relaxed);
-  if (!part.choice) part.choice.emplace(table_resource_);
+  if (!part.choice) {
+    try {
+      const std::pmr::polymorphic_allocator<Partition::Choice> allocator(table_resource_);
+      part.choice = std::allocate_shared<Partition::Choice>(allocator, table_resource_);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      part.no_choice = true;
+      return false;
+    }
+  }
   auto& c = *part.choice;
   // To look at a row or at a slot takes far less than to group a row.
   const size_t quick = max_rows > SIZE_MAX / 8 ? SIZE_MAX : max_rows * 8;
