@@ -66,7 +66,7 @@ uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session 
 ```
 
 **7. Compare.** Each engine has one result file for a round. `median_ms` in it is the time of a query, and `samples_ms` has the
-single runs. Our times are in <!-- benchmarks: summary_file -->[`benchmarks.json`](https://github.com/kenn-io/quixote/blob/73da34e61e4b98b13568e89a564e472c253e26d3/benchmarks.json)<!-- /benchmarks --> as `queries_ms`. They are
+single runs. Our times are in <!-- benchmarks: summary_file -->[`benchmarks.json`](https://github.com/kenn-io/quixote/blob/0c13565557c4ef3f1ad21c66ed989dc42b746ba0/benchmarks.json)<!-- /benchmarks --> as `queries_ms`. They are
 medians over all runs of all rounds. Compare the ratio between two engines, and not their times,
 unless you have the same processor. If a ratio differs from ours by more than your rounds do, please
 [open an issue](https://github.com/kenn-io/quixote/issues) and attach your result files and `suite.json`.

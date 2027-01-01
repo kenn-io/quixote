@@ -125,6 +125,31 @@ void EachGroupIsWrittenOnce() {
     if (written < 340 || written > 400) throw std::runtime_error(std::to_string(written) + " bytes are written for each group");
   }
 }
+// A frame of groups is divided among the files, and each part of it has a header. If the table has just become larger, there can be room
+// for the frame and not for all of its parts together. So a limit above one that works must not fail. One thread does the same each time.
+void EveryLimitAboveOneThatWorksDoes() {
+  const Directory directory;
+  uint64_t first = 0;
+  for (uint64_t limit = 18 << 10; limit <= 36 << 10; limit += 96) {
+    const auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+    Session maker(runtime, 1 << 20), session(runtime, limit);
+    session.RegisterTable("t", maker.Sql("SELECT i // 14 AS k FROM range(8000) AS r(i)").Collect());
+    uint64_t rows = 0;
+    try {
+      auto stream = session.Sql("SELECT k FROM t GROUP BY k").Stream();
+      while (const auto batch = stream.Next()) rows += batch->num_rows();
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      if (first) throw std::runtime_error(std::to_string(limit) + " bytes are not enough, but " + std::to_string(first) + " were");
+      continue;
+    }
+    if (rows != 572) throw std::runtime_error(std::to_string(rows) + " groups with " + std::to_string(limit) + " bytes");
+    if (!first) first = limit;
+  }
+  // The smallest one is too little for anybody, so the ladder begins below.
+  if (first <= 18 << 10) throw std::runtime_error("the smallest limit works, or none: " + std::to_string(first));
+}
+
 }  // namespace
 
 int main() {
@@ -133,6 +158,7 @@ int main() {
     RUN(AnyValues());
     RUN(KeptValues());
     RUN(EachGroupIsWrittenOnce());
+    RUN(EveryLimitAboveOneThatWorksDoes());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -14,7 +14,7 @@ These are the versions of Quixote on this page. We measure a machine again when 
 
 | Machine | TPC-H | ClickBench |
 | --- | --- | --- |
-| Server | 0.8.0, and 0.6.0 in first runs | 0.6.0 |
+| Server | 0.8.0 | 0.6.0 |
 | Mini-PC | 0.8.0, and 0.6.0 at SF 100 | 0.8.0 |
 | Laptop | 0.7.2 | 0.7.2 |
 
@@ -62,7 +62,7 @@ All tables: [server](benchmarks-details.md#clickbench-on-a-server), [mini-PC](be
 
 ## What else to know
 
-- **First runs.** With a new process for each query, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.25 times as long as<!-- /benchmarks --> Quixote SQL on TPC-H (server, V1). [More](benchmarks-details.md#what-a-first-run-adds).
+- **First runs.** With a new process for each query, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.40 times as long as<!-- /benchmarks --> Quixote SQL on TPC-H (server, V1). [More](benchmarks-details.md#what-a-first-run-adds).
 - **Settings.** Engines run with their defaults. We change one only if the whole suite gets faster. No engine may reuse a result.
   [All settings](benchmarks-details.md#settings).
 - **Builds.** Quixote is the package from PyPI. Only the times of 0.6.0 on the server and the mini-PC are from a build of our own, within 3% of the package on the server.
