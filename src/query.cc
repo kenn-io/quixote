@@ -21,6 +21,7 @@
 #include "timeseries/window_join.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <ranges>
@@ -140,6 +141,8 @@ class RowLimits {
   // `later` is what the steps after these do with the texts that they get. A result has all of them.
   std::optional<Limits> Of(const Input& input, const BoundPlan& plan, Texts later = Texts::All) {
     CheckStack();
+    for (auto stage = &plan; stage; stage = stage->upstream.get())
+      if (stage->call || stage->host_groups || stage->unnest) return {};
     const auto use = UseOf(input, plan, later);
     // A plan can read one part many times. Counting must not take longer than the threads save.
     if (!parts_left_) return {};
@@ -156,15 +159,22 @@ class RowLimits {
       out.pieces = Pieces(out.rows, kRowsOfPiece);
       if (use == Texts::All && HasText(input, plan)) out.texts = out.pieces;
     } else if (input.join) {
-      const auto left = Of(*input.join->left.input, *input.join->left.plan, use);
+      // A condition on pairs can compute something from both texts for each pair.
+      const auto& pairs = input.join->filter;
+      const auto reads_text = [&](const BoundExpr& e) { return ReadsText(e, input.join->combined) && !WorksOnDictionary(e); };
+      const bool reads = pairs && std::ranges::any_of(pairs->predicates, [&](const auto& e) { return AnyPart(*e, reads_text); });
+      const auto sides = reads ? Texts::All : use;
+      const auto left = Of(*input.join->left.input, *input.join->left.plan, sides);
       if (!left) return {};
-      const auto right = Of(*input.join->right.input, *input.join->right.plan, use);
+      const auto right = Of(*input.join->right.input, *input.join->right.plan, sides);
       if (!right) return {};
       out = Join(*input.join, *left, *right);
     } else if (input.set_op) {
-      const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan, use);
+      // EXCEPT and INTERSECT compare all rows with each other.
+      const auto sides = input.set_op->kind == SetKind::UnionAll ? use : Texts::All;
+      const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan, sides);
       if (!left) return {};
-      const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan, use);
+      const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan, sides);
       if (!right) return {};
       out = {Plus(left->rows, right->rows), std::max(left->most, right->most), Plus(left->pieces, right->pieces),
              Plus(left->texts, right->texts)};
@@ -176,7 +186,6 @@ class RowLimits {
     uint64_t above = UINT64_MAX;
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-      if (stage->call || stage->host_groups || stage->unnest) return {};
       sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
@@ -209,19 +218,28 @@ class RowLimits {
     }
     return std::min<uint64_t>(table.batches().size(), bytes / kTextPerContext);
   }
+  // Whether it is so for one of the conditions that all have to hold.
+  template <class F>
+  static bool AnyPart(const BoundExpr& e, const F& f) {
+    CheckStack();
+    return e.op == Op::And ? AnyPart(*e.left, f) || AnyPart(*e.right, f) : f(e);
+  }
+  static bool ReadsText(const BoundExpr& e, const Schema& schema) {
+    bool text = false;
+    VisitColumnRefs(e, [&](size_t c) { text = text || (c < schema.fields.size() && schema.fields[c].type.has_byte_offsets()); });
+    return text;
+  }
   // The steps from the first one on. The first that does not only hand on what it gets decides.
   static Texts UseOf(const Input& input, const BoundPlan& plan, Texts later) {
     std::vector<const BoundPlan*> stages;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
     const bool scan = input.scan && input.scan->IsInMemory();
     for (const auto* stage : stages | std::views::reverse) {
+      // A window has inputs of its own, and its values can be columns that no step before has.
+      if (stage->window) return Texts::All;
       const auto& fields = (stage->upstream ? stage->upstream->schema : input.schema).fields;
       const auto comes_as_number = [&](size_t c) { return stage->upstream || !scan || input.scan->ComesAsNumbers(c); };
-      const auto reads = [&](const BoundExpr& e) {
-        bool text = false;
-        VisitColumnRefs(e, [&](size_t c) { text = text || fields[c].type.has_byte_offsets(); });
-        return text;
-      };
+      const auto reads = [&](const BoundExpr& e) { return ReadsText(e, stage->upstream ? stage->upstream->schema : input.schema); };
       const auto hands_on = [&](const auto& e) { return e && e->op == Op::Column && comes_as_number(e->column); };
       // These compare numbers, or the scan looks at each entry of the dictionary and not at each row: see BindEntryFilters in table_scan.cc.
       const auto on_entries = [&](const BoundExpr& e) {
@@ -231,7 +249,7 @@ class RowLimits {
         return numbers && (WorksOnDictionary(e) || (scan && !stage->upstream && one && !CanFailOnAnyRow(e) && !CanMakeLongText(e)));
       };
       const auto takes_number = [&](const BoundExpr& e) { return (e.op == Op::Count || e.op == Op::Min || e.op == Op::Max) && hands_on(e.left); };
-      if (std::ranges::any_of(stage->predicates, [&](const auto& e) { return reads(*e) && !on_entries(*e); }) ||
+      if (std::ranges::any_of(stage->predicates, [&](const auto& e) { return AnyPart(*e, [&](const BoundExpr& part) { return reads(part) && !on_entries(part); }); }) ||
           std::ranges::any_of(stage->keys, [&](const auto& e) { return reads(*e) && !hands_on(e); }) ||
           std::ranges::any_of(stage->values, [&](const auto& e) { return reads(*e) && !hands_on(e) && !takes_number(*e); })) return Texts::All;
       if (stage->aggregate || stage->single_row || (stage->row_limit && *stage->row_limit <= kRowsOfPiece)) return Texts::Few;
@@ -241,10 +259,8 @@ class RowLimits {
   static bool HasText(const Input& input, const BoundPlan& plan) {
     auto stage = &plan;
     while (stage->upstream) stage = stage->upstream.get();
-    bool text = false;
-    for (const auto* list : {&stage->predicates, &stage->keys, &stage->values})
-      for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { text = text || input.schema.fields[c].type.has_byte_offsets(); });
-    return text;
+    return std::ranges::any_of(std::array{&stage->predicates, &stage->keys, &stage->values},
+                               [&](const auto* list) { return std::ranges::any_of(*list, [&](const auto& e) { return ReadsText(*e, input.schema); }); });
   }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);

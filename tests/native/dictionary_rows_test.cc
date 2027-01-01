@@ -289,13 +289,18 @@ void NumbersTakeFewThreads() {
   for (const std::string sql : {"SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT v, max(d) AS m, count(e) AS n FROM t GROUP BY v", "SELECT i, d FROM t ORDER BY i LIMIT 10",
                                 "SELECT i FROM t WHERE d = 'x1' AND e LIKE '%2%'", "SELECT count(*) AS n FROM (SELECT d, i FROM t WHERE upper(d) <> 'X') q",
                                 "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d",
-                                "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 10) q", "SELECT count(*) AS n FROM t WHERE d < e"})
+                                "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 10) q", "SELECT count(*) AS n FROM t WHERE d < e",
+                                "SELECT count(*) AS n FROM t JOIN (SELECT * FROM u LIMIT 1) w ON t.i > w.i AND t.d <> w.name"})
     if (threads(sql) > few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
   for (const std::string sql : {"SELECT d, i FROM t", "SELECT d, i FROM t ORDER BY i", "SELECT max(upper(d)) AS m FROM t", "SELECT i FROM t WHERE d || e > 'x' LIMIT 10",
                                 "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k",
                                 "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q", "SELECT count(*) AS n FROM t WHERE d || d > 'x'",
-                                "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5"})
+                                "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5",
+                                "SELECT max(n) AS m FROM (SELECT arg_max(i, d) OVER (PARTITION BY v) AS n FROM t) q",
+                                "SELECT count(*) AS n FROM t JOIN (SELECT * FROM u LIMIT 1) w ON t.i > w.i AND t.d || w.name > 'x'"})
     if (threads(sql) <= few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  // Both read the table twice, but only the first one compares the texts.
+  CHECK(threads("SELECT count(*) AS n FROM (SELECT d FROM t EXCEPT SELECT e FROM t) q") > threads("SELECT count(*) AS n FROM (SELECT d FROM t UNION ALL SELECT e FROM t) q"));
   // Not all tables can promise that a text comes as a number.
   auto other = coded.table;
   other.dictionary_columns = {1, 1, 0, 0};
