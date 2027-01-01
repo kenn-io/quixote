@@ -48,8 +48,8 @@ thread-indexed aggregate state.
 
 ### Counts of a number
 
-`SELECT UserID, count(*) ... GROUP BY UserID ORDER BY count(*) DESC LIMIT 10`
-keeps few groups, so the rows of a partition can wait until the input ends
+In `SELECT UserID, count(*) ... GROUP BY UserID` the rows of a partition can
+wait until the input ends, if there is memory for them
 (`RadixGroupState::Defer`). Then one thread gets all of them at once. If the key
 is one whole number, date or time, and nothing but `count(*)` is asked for, it
 counts them in a `NumberCounts` (`src/number_counts.h`). Only `UBIGINT` does not

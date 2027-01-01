@@ -26,8 +26,9 @@ bool CountedType(const Type& type);
 // queries, and with 32, all were better than 16 for a scan of 20 milliseconds.
 inline constexpr std::size_t kFewestThreads = 32;
 // How many of `threads` a query is worth on a machine with so many cores. No more than one for each core, also if nobody knows its
-// work: the memory limits what so many cores can do, and the second thread of a core made three of 97 queries a little faster, and
-// most others slower. Each further thread takes a fixed time to wake, to give tables, and to merge what it found. So the best
-// number grows with the square root of the work.
+// work: the second thread of a core made three of 97 queries a little faster, and most others slower. How much of that comes from
+// the memory, and how much from locks that the threads share, has not been measured. So look again when a lock is gone. Each further
+// thread takes a fixed time to wake, to give tables, and to merge what it found. So the best number grows with the square root of
+// the work.
 std::size_t WorthThreads(std::optional<QueryWork> work, std::size_t threads, std::size_t cores);
 }  // namespace quixote::detail

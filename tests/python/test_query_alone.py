@@ -28,8 +28,8 @@ def test_the_usual_limit_can_rise_and_a_set_one_cannot(tmp_path):
 
 
 def test_without_a_directory_it_no_longer_fails():
-    with qe.Runtime(cpu_threads=4, memory_limit=160 * MIB) as runtime:
-        with qe.Session(runtime, query_memory_limit=40 * MIB) as exact, pytest.raises(qe.ResourceLimitError):
+    with qe.Runtime(cpu_threads=4, memory_limit=112 * MIB) as runtime:
+        with qe.Session(runtime, query_memory_limit=28 * MIB) as exact, pytest.raises(qe.ResourceLimitError):
             exact.sql(GROUPS).collect()
         with qe.Session(runtime) as usual:
             assert usual.sql(GROUPS).collect().num_rows == 1200000

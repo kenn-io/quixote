@@ -517,6 +517,38 @@ std::optional<Column> StoredField(const BoundExpr& expr, std::span<const Column>
 }
 }  // namespace
 
+// For ChosenText() of a column that holds numbers of dictionary entries: the numbers stay, and only the rows that are NULL are new.
+// Text itself is copied, because a result must not take along that of the rows which the condition rejects.
+static Column ChooseNumbers(const std::shared_ptr<QueryBudget>& budget, KernelScratch& scratch, const Field& field, const BoundExpr& expr,
+                            std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) {
+  scratch.next = 0;
+  Vector holds;
+  if (!EvaluateCondition(scratch, *expr.left, input, begin, count, selection, holds)) holds = Evaluate(scratch, *expr.left, input, begin, count, selection);
+  if (const auto row = FirstError(holds, {}, count, selection, false)) ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+  auto column = input[expr.right->column];
+  column.offset += begin;
+  const auto rows = selection ? selection->size() : count;
+  auto validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+  auto* kept = reinterpret_cast<uint8_t*>(validity.data());
+  std::memset(kept, 0, validity.size());
+  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  uint64_t all = 0;
+  VisitValues(holds, [&](auto get) {
+    for (uint64_t i = 0; i < rows; ++i) {
+      const uint64_t row = selection ? (*selection)[i] : i;
+      const bool keep = get(row) && IsValid(holds, row) && (!valid || bits::GetBit(valid, column.offset + row));
+      kept[i / 8] |= static_cast<uint8_t>(keep << (i % 8));
+      all += keep;
+    }
+  });
+  // The bits begin at the first row, so the numbers have to as well.
+  if (selection) column = GatherColumn(budget, field, column, *selection, true);
+  column.values = column.values.Slice(column.offset * sizeof(uint32_t), rows * sizeof(uint32_t));
+  column.offset = 0;
+  column.validity = all < rows ? std::move(validity).Freeze() : Buffer{};
+  return column;
+}
+
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage,
@@ -570,6 +602,11 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       columns.push_back(packed ? std::move(*packed) : PackCells(budget, expr.type, rows, [&](size_t i) {
         return CellAt(expr.type, value, filtered ? (*selection)[i] : i);
       }));
+      continue;
+    }
+    if (const auto* chosen = ChosenText(expr); chosen && Dictionary(input[chosen->column])) {
+      columns.push_back(ChooseNumbers(budget, scratch, plan.schema.fields[c], expr, input, begin, count, selection));
+      passed[c] = true;
       continue;
     }
     if (expr.type.has_byte_offsets() && expr.op != Op::Column) {

@@ -4448,11 +4448,14 @@ void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool di
     const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
     for (size_t out = 0; out < plan.values.size(); ++out) {
       const bool accepted = out < 64 && (projection.accepts_coded_text & (uint64_t{1} << out)) != 0;
-      if (!accepted || plan.values[out]->op != Op::Column) reads(*plan.values[out]);
+      const auto& value = *plan.values[out];
+      if (accepted && ChosenText(value)) reads(*value.left);
+      else if (!accepted || value.op != Op::Column) reads(value);
     }
     for (size_t out = 0; out < plan.values.size() && out < 64; ++out) {
       if (!(projection.accepts_coded_text & (uint64_t{1} << out))) continue;
-      const auto& col = *plan.values[out];
+      const auto* chosen = ChosenText(*plan.values[out]);
+      const auto& col = chosen ? *chosen : *plan.values[out];
       if (col.op != Op::Column || !col.type.has_byte_offsets() || needs_text[col.column]) continue;
       projection.coded_text.push_back(projection.outputs[col.column]);
       needs_text[col.column] = true;

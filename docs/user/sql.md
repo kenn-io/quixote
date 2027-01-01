@@ -907,12 +907,15 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   date or time is looked up as well, among the rows with equal keys or among all rows:
   `q.ts <= t.ts AND q.ts > t.ts - INTERVAL 5 MINUTE`, `x BETWEEN r.low AND r.high`, or
   only one end. The value to look for can be calculated, but from the columns of one
-  table. For `t.ts - q.ts < ...` or two ranges with `OR`, the join tests all rows with
+  table. Or write the distance: `t.ts - q.ts < INTERVAL 5 MINUTE` and
+  `abs(a.day - b.day) <= 7` are ranges as well. With a distance of floating-point
+  numbers or decimals, or with two ranges and an `OR`, the join tests all rows with
   equal keys. Without an equality and a range between the two tables, it tests every
   pair of rows, so its time grows with the product of their row counts. Comparisons of
   numbers, dates and times are much faster there than functions and texts. Without an
-  equality, the join keeps one of the tables in memory
-  and does not spill. An outer join keeps the one it estimates to be smaller.
+  equality, the join keeps one of the tables in memory. If that does not fit, it goes to
+  disk if there is a range, and else the query fails. An outer join keeps the table that it
+  estimates to be smaller.
   A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
   condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
   same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in
@@ -1013,6 +1016,12 @@ order of the list says nothing about the order in which they happen:
   Parquet pruning and SIMD range selection. A condition on the first table of a
   `LEFT JOIN` filters that table before the join. If `WHERE` drops every row that
   found no match, a `LEFT JOIN` is planned as a `JOIN`.
+- **Conditions of `ON` on one table.** In `ON a.k = b.k AND a.x > 5`, the second
+  condition is tested once for each row of `a`, and not for each pair of rows with equal
+  keys. If rows that fail it still come out, as in a `LEFT JOIN`, `EXPLAIN` says
+  `partners only for left rows that pass a filter`. A condition that can stop the
+  query with an error, such as `a.x + 1 > 5` if the sum is too large, is still tested
+  for the pairs.
 - **Correlated subquery scoping and self-group rewrites.** Scopes correlated
   aggregate subqueries to matching outer keys when the outer side is smaller,
   and answers a subquery about a row's own group from the outer rows.

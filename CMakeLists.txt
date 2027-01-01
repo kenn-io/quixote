@@ -85,7 +85,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/distinct_join.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc src/distinct_steps.cc src/distinct_join.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/needed_parts.cc src/sql/interval.cc src/sql/date_functions.cc
   src/known_totals.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
@@ -496,7 +496,7 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_narrow_decimals COMMAND parquet_narrow_decimals_test)
     set_tests_properties(parquet_narrow_decimals PROPERTIES LABELS parquet TIMEOUT 60)
     # These make their files page by page.
-    foreach(name changed_files many_files strings layouts filters encodings levels extremes text_lengths unread_pages read_ahead
+    foreach(name changed_files many_files strings find_pages layouts filters encodings levels extremes text_lengths unread_pages read_ahead
         row_filters entry_filters settled_conditions distinct_counts several_distinct_counts group_look fixed_bytes binary_as_string types unread_columns utf8 damaged_dictionary long_texts little_memory)
       add_executable(parquet_${name}_test tests/native/parquet_${name}_test.cc)
       target_include_directories(parquet_${name}_test PRIVATE src tests/support third_party/zstd/lib)
@@ -529,6 +529,10 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(sql_plans_test PRIVATE Quixote::parquet)
     add_test(NAME sql_plans COMMAND sql_plans_test)
     set_tests_properties(sql_plans PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(chosen_text_test tests/native/chosen_text_test.cc)
+    target_include_directories(chosen_text_test PRIVATE src tests/support)
+    target_link_libraries(chosen_text_test PRIVATE Quixote::parquet)
+    add_test(NAME chosen_text COMMAND chosen_text_test)
     add_executable(join_plans_test tests/native/join_plans_test.cc)
     target_include_directories(join_plans_test PRIVATE src tests/support)
     target_link_libraries(join_plans_test PRIVATE Quixote::parquet)
@@ -1362,6 +1366,11 @@ if(BUILD_TESTING)
   target_include_directories(join_rows_test PRIVATE src tests/support)
   target_link_libraries(join_rows_test PRIVATE Quixote::core)
   add_test(NAME join_rows COMMAND join_rows_test)
+
+  add_executable(join_coded_text_test tests/native/join_coded_text_test.cc)
+  target_include_directories(join_coded_text_test PRIVATE src tests/support)
+  target_link_libraries(join_coded_text_test PRIVATE Quixote::core)
+  add_test(NAME join_coded_text COMMAND join_coded_text_test)
   set_tests_properties(join_rows PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
   add_executable(join_pairs_test tests/native/join_pairs_test.cc)
   target_include_directories(join_pairs_test PRIVATE src tests/support)
@@ -1373,6 +1382,10 @@ if(BUILD_TESTING)
   target_link_libraries(join_order_test PRIVATE Quixote::core)
   add_test(NAME join_order COMMAND join_order_test)
   set_tests_properties(join_order PROPERTIES LABELS core TIMEOUT 120 PROCESSORS 4)
+  add_executable(join_conditions_test tests/native/join_conditions_test.cc)
+  target_include_directories(join_conditions_test PRIVATE src tests/support)
+  target_link_libraries(join_conditions_test PRIVATE Quixote::core)
+  add_test(NAME join_conditions COMMAND join_conditions_test)
   add_executable(one_partner_test tests/native/one_partner_test.cc)
   target_include_directories(one_partner_test PRIVATE src tests/support)
   target_link_libraries(one_partner_test PRIVATE Quixote::core)

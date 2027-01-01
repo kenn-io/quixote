@@ -347,6 +347,24 @@ std::vector<std::string> Shown(const Table& table) {
   return rows;
 }
 
+// One context asks for the other columns of the best rows, which a scan of its own then reads. That ends only when all contexts have
+// seen its end. So those that sleep by then, because the first scan is over, have to hear of it. That is so in a third of the orders.
+// It does not show with a row group of 32,768 rows or fewer, which a scan reads in one step.
+void AllHearOfTheFetch() {
+  Folder folder;
+  Session writes(MakeTestRuntime({1, 1, 1 << 30}));
+  WriteParquet(writes.Sql("SELECT range * 7919 % 400009 AS k, range * 104729 % 1000003 AS a FROM range(33000)"), folder / "t.parquet",
+               {.row_group_rows = 33000, .page_rows = 1000});
+  auto [runtime, order] = ChosenOrder::Make({2, 2, 1 << 30}, ChosenOrder::Calls::AreSteps);
+  Session session(runtime);
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  for (uint64_t seed = 0; seed < 20; ++seed) {
+    order->Seed(seed);
+    auto stream = session.Sql("SELECT * FROM t ORDER BY k LIMIT 1").Stream();
+    CHECK(order->TakeAll(stream) == 1);
+  }
+}
+
 // A few rows of each row group pass the filter. Together they are soon enough to bound the scan, also if many contexts take
 // them in turns. How many rows come after that depends on the turns, so the test chooses them.
 void FewRowsBoundTheScanOfManyContexts() {
@@ -614,6 +632,7 @@ int main() {
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 400, 64 << 10));
   RUN(ReadsOnlyGroupsThatCanWin());
+  RUN(AllHearOfTheFetch());
   RUN(FewRowsBoundTheScanOfManyContexts());
   RUN(NullsAfterTheBestValue());
   RUN(EqualKeysInSeveralFiles());
