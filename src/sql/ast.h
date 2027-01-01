@@ -543,6 +543,13 @@ std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateName
 // inputs instead of copying a million nodes.
 inline thread_local size_t sql_max_grouping_nodes = size_t{1} << 20;
 
+// Whether PlanStatement() gives a query for it, whose rows can come as a stream. All others need ExecuteStatement().
+inline bool ProducesRows(const StatementAst& statement) {
+  const auto* const explain = std::get_if<ExplainAst>(&statement.body);
+  return std::holds_alternative<QueryAst>(statement.body) || std::holds_alternative<ShowTablesAst>(statement.body) ||
+         std::holds_alternative<DescribeAst>(statement.body) || (explain && !explain->analyze);
+}
+
 // Prepared parameter binding (used by ADBC prepared statements).
 struct BoundParam {
   Type type = Type::Int32;

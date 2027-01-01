@@ -614,7 +614,9 @@ void TheLastReaderFreesTheRows() {
   CHECK(stats.total_spilled_bytes && !stats.spilled_bytes);
 }
 // A limit stops the first reader after a few rows, or before it has begun. It must not keep the file and its last rows for
-// the rest of the query. A function of the host sees the sum of the other reader, which is done by then.
+// the rest of the query. A function of the host sees the sum of the other reader, which is done by then. A step that is in the middle
+// of the rows when the limit is reached lets go of them at its end. So the steps come one after the other here. On threads, the system
+// can hold one of them up for longer than the rest of the query takes.
 void AStoppedReaderFreesTheRows() {
   struct Observer final : FunctionEvaluator {
     Observer(const Runtime& r, std::atomic<uint64_t>& bytes) : runtime(r), on_disk(bytes) {}
@@ -629,22 +631,56 @@ void AStoppedReaderFreesTheRows() {
   };
   const Directory directory;
   for (const size_t workers : {1, 4}) {
-    auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});
+    auto [runtime, order] = ChosenOrder::Make({workers, 2, 64 << 20, directory.path}, ChosenOrder::Calls::AreSteps);
+    order->RunByItself(*runtime);
     Session session(runtime, 1200 << 10);
     std::atomic<uint64_t> on_disk{UINT64_MAX};
-    session.RegisterFunction("acme_look", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
-      return std::make_shared<Observer>(*runtime, on_disk);
+    session.RegisterFunction("acme_look", {{Type::Int64}, Type::Int64, [&, look = runtime.get()](const CallRequest&) {
+      return std::make_shared<Observer>(*look, on_disk);
     }});
-    for (const char* first : {"SELECT x FROM p WHERE n > 5 LIMIT 3", "SELECT x FROM (SELECT x FROM p UNION ALL SELECT n FROM p) LIMIT 3"}) {
-      on_disk = UINT64_MAX;
-      const auto rows = session.Sql(std::string("WITH p AS (SELECT x, 40000 - x AS n FROM t LIMIT 40000), f AS (") + first + ") "
-                                    "SELECT max(acme_look(u.x + a.m + b.m)) AS y FROM u, (SELECT count(*) AS m FROM f) AS a, (SELECT max(n) AS m FROM p) AS b",
-                                    {{"t", Numbers(session)}, {"u", Numbers(session, 4000, 5)}}).Collect();
-      CHECK(Values(rows) == std::vector<Cell>{3999 + 3 + kRows});
-      CHECK(runtime->stats().total_spilled_bytes > 0);  // nothing else in here needs the disk
-      CHECK(on_disk == 0);
-    }
+    for (const char* first : {"SELECT x FROM p WHERE n > 5 LIMIT 3", "SELECT x FROM (SELECT x FROM p UNION ALL SELECT n FROM p) LIMIT 3"})
+      for (uint64_t seed = 0; seed < 10; ++seed) {
+        order->Seed(seed);
+        on_disk = UINT64_MAX;
+        const auto spilled = runtime->stats().total_spilled_bytes;
+        const auto rows = session.Sql(std::string("WITH p AS (SELECT x, 40000 - x AS n FROM t LIMIT 40000), f AS (") + first + ") "
+                                      "SELECT max(acme_look(u.x + a.m + b.m)) AS y FROM u, (SELECT count(*) AS m FROM f) AS a, (SELECT max(n) AS m FROM p) AS b",
+                                      {{"t", Numbers(session)}, {"u", Numbers(session, 4000, 5)}}).Collect();
+        CHECK(Values(rows) == std::vector<Cell>{3999 + 3 + kRows});
+        CHECK(runtime->stats().total_spilled_bytes > spilled);  // nothing else in here needs the disk
+        CHECK(on_disk == 0);
+      }
   }
+}
+
+// A reader can be in the middle of these rows when it is stopped. It keeps them until the end of its step, and no longer.
+void AReaderThatIsStoppedInAStepLetsGoAtItsEnd() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 1 << 20);
+  std::weak_ptr<const StoredRows> rows;
+  std::shared_ptr<ScanPlan> plan;
+  std::unique_ptr<ScanState> scan;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (!scan) {
+      auto stored = std::make_shared<StoredRows>(std::make_shared<BudgetResource>(state.budget()), SpillFile(state.budget()->state()->ledger));
+      CHECK(SpillWriter::TryWrite(stored->file, FixtureBatch(schema, {Range(0, 100)}), state.budget()));
+      stored->pieces.push_back({0, stored->file.size(), 0, stored->file.size()});
+      rows = stored;
+      plan = ScanStoredRows(schema, std::move(stored));
+      scan = plan->Open(state.budget(), {.outputs = {0}}, 1, {});
+    }
+    ScanWork work;
+    if (scan->Next(state, index, 10, work).status == ScanStatus::Waiting) return InvokeResult::Waiting;
+    scan->RequestCancel();
+    CHECK(!rows.expired());
+    scan->Leave(index);
+    CHECK(rows.expired());
+    scan.reset();
+    return InvokeResult::Finished;
+  }, 1 << 20, {}, 1);
+  query->Wait();
+  CHECK(plan && !scan);
 }
 
 // Several parts of a query can go through the rows at the same time. A context whose first part has to wait goes on with the next
@@ -811,6 +847,7 @@ int main() {
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
   RUN(AStoppedReaderFreesTheRows());
+  RUN(AReaderThatIsStoppedInAStepLetsGoAtItsEnd());
   for (const size_t readers : {2, 4}) RUN(ReadersLeaveRoomForEachOther(readers));
   RUN(APieceKnowsItsSizeInMemory());
   RUN(ACancelLeavesTheRestOfABatch());
