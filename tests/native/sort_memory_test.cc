@@ -355,6 +355,16 @@ void AHeapWritesInTheMiddleOfABatch(const std::filesystem::path& disk) {
   }
 }
 
+// The 100 best rows are in many batches, and each of these is a small part of three pages. All pages together do not fit, but the rows do. So
+// the heap has to go by what the pages take, and not by the rows of the batches.
+void AHeapLetsGoOfLargePages(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  sort_step_rows.spill_heap = sort_step_rows.heap = 16384;
+  sort_step_rows.piece = 32 << 10;
+  Driver sort{.disk = disk, .ordered = false, .limit = 6 << 20, .batches = 200, .batch_rows = 20, .page = 64 << 10, .keys = 11987, .wanted = 100};
+  CHECK(!sort.Run());
+}
+
 // Others have half of the memory. To write the few rows of a small limit would give next to nothing back, so they stay. But a
 // few rows can keep large pages in memory. Then the sort has to let go of these. A heap copies its rows out of them, and needs no disk.
 void FewRowsStayInMemory(const std::filesystem::path& disk) {
@@ -527,6 +537,7 @@ int main(int argc, char** argv) {
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
   RUN(ShortRunsFindABound(disk.path));
   RUN(AHeapWritesInTheMiddleOfABatch(disk.path));
+  RUN(AHeapLetsGoOfLargePages(disk.path));
   RUN(FewRowsStayInMemory(disk.path));
   RUN(AllThatTheRowsKeepCounts(disk.path));
   RUN(NoRowsAndNoMemory(disk.path));

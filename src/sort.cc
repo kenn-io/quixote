@@ -677,13 +677,51 @@ uint64_t ChargedBytes(const Schema& schema, const Batch& batch, const QueryBudge
   return bytes;
 }
 
-// A heap of best rows keeps the batches that they are in, and a few rows can keep batches of many megabytes. When it has taken this many
-// bytes of new batches, it looks which ones to copy its rows out of. That takes time for each of its rows, so there have to be some bytes
-// for each.
-uint64_t BytesUntilCopies(const QueryBudget& budget, bool memory_is_short, std::size_t rows) {
-  const auto bytes = memory_is_short ? 1 : std::clamp<uint64_t>(budget.state()->limit / 64, 64 << 10, 4 << 20);
-  return std::max<uint64_t>(bytes, 128 * uint64_t{rows});
+// Calls `visit` with each allocation of a batch that counts towards the memory of the query, and its bytes. A view without any bytes
+// keeps its allocation, too.
+template <class Visit>
+void VisitAllocations(std::span<const Column> columns, const QueryBudget& budget, const Visit& visit) {
+  for (const auto& column : columns) {
+    for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
+      if (buffer->capacity() && buffer->ChargedTo(budget)) visit(buffer->storage().origin, buffer->capacity());
+    if (!column.children) continue;
+    visit(column.children.get(), sizeof(NestedColumns) + column.children->columns.size() * sizeof(Column));
+    VisitAllocations(column.children->columns, budget, visit);
+  }
 }
+
+// What the batches keep in memory that a heap of best rows has taken. That can be much more than their rows, which can be a part of large
+// pages. Batches one after another are often parts of the same ones.
+struct TakenBytes {
+  // Without the entries of a dictionary, which many batches have.
+  static uint64_t Of(const Batch& batch, const QueryBudget& budget) {
+    uint64_t bytes = 0;
+    for (const auto& column : Columns(batch)) {
+      const auto add = [&](const void*, uint64_t more) { bytes += more; };
+      if (!Dictionary(column)) VisitAllocations(std::span(&column, 1), budget, add);
+      else if (column.values.ChargedTo(budget)) bytes += column.values.capacity() + column.validity.capacity();
+    }
+    return bytes;
+  }
+  void Add(const Schema& schema, const Batch& batch, const QueryBudget& budget) {
+    const void* first = nullptr;
+    for (const auto& column : Columns(batch))
+      if (column.values.ChargedTo(budget)) {
+        first = column.values.storage().origin;
+        break;
+      }
+    bytes += first && std::exchange(page, first) == first ? ChargedBytes(schema, batch, budget) : Of(batch, budget);
+  }
+  // A look at which batches to copy the rows out of takes time for each row of the heap, so there have to be some bytes for each.
+  bool AreMany(const QueryBudget& budget, bool memory_is_short, std::size_t rows) const {
+    const auto most = memory_is_short ? 1 : std::clamp<uint64_t>(budget.state()->limit / 64, 64 << 10, 4 << 20);
+    return bytes >= std::max<uint64_t>(most, 128 * uint64_t{rows});
+  }
+  // Whether a batch keeps so much more than these of its rows that a copy of them pays.
+  static bool PaysToCopy(uint64_t rows, uint64_t kept) { return kept >= 2 * rows + 1024; }
+  uint64_t bytes = 0;
+  const void* page = nullptr;  // of the last batch
+};
 
 struct GatherSource {
   const std::byte* values;
@@ -2109,24 +2147,11 @@ class SortState {
   // What a batch takes beside its buffers.
   uint64_t NoteBytes() const { return 64 + plan_->schema.fields.size() * sizeof(Column); }
 
-  // Calls `visit` with each allocation of a batch that counts towards the memory of the query, and its bytes. A view without any bytes
-  // keeps its allocation, too.
-  template <class Visit>
-  void VisitAllocations(std::span<const Column> columns, const Visit& visit) const {
-    for (const auto& column : columns) {
-      for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
-        if (buffer->capacity() && buffer->ChargedTo(*budget_)) visit(buffer->storage().origin, buffer->capacity());
-      if (!column.children) continue;
-      visit(column.children.get(), sizeof(NestedColumns) + column.children->columns.size() * sizeof(Column));
-      VisitAllocations(column.children->columns, visit);
-    }
-  }
-
   // Notes what a new batch keeps in memory. That can be much more than its rows: a few of them can be a part of a large page.
   void Keeps(const Batch& batch) {
     if (!external_ || !plan_->row_limit) return;
     kept_most_ += NoteBytes();
-    VisitAllocations(Columns(batch), [&](const void*, uint64_t bytes) { kept_most_ += bytes; });
+    VisitAllocations(Columns(batch), *budget_, [&](const void*, uint64_t bytes) { kept_most_ += bytes; });
   }
 
   // Whether hardly more memory would be free if the rows went to disk. The pages of a scan can take most of the memory of a query, and
@@ -2149,7 +2174,7 @@ class SortState {
         if (last && Columns(*last).data() == Columns(batch).data()) continue;  // A heap has a batch once for each row.
         last = &batch;
         lists += NoteBytes();
-        VisitAllocations(Columns(batch), [&](const void* origin, uint64_t bytes) { kept.emplace_back(origin, bytes); });
+        VisitAllocations(Columns(batch), *budget_, [&](const void* origin, uint64_t bytes) { kept.emplace_back(origin, bytes); });
       }
       BatchesAddedUp().fetch_add(batches_.size(), std::memory_order_relaxed);
       std::ranges::sort(kept);
@@ -3509,19 +3534,19 @@ class SortState {
       const auto worst = heap.front();
       PublishCutoff(*cutoff, *plan_, Columns(batches_[worst.batch]), worst.row, batch_numbers_[worst.batch] + worst.row);
     }
-    if (takes && !std::exchange(pending_kept_, true)) Keeps(batch), taken_bytes_ += OwnBytes(batch);
+    if (takes && !std::exchange(pending_kept_, true)) Keeps(batch), taken_.Add(plan_->schema, batch, *budget_);
     next_row_ += end - step.begin;
     if (next_row_ == rows) {
       pending_kept_ = false;
       pending_.reset();
       next_row_ = 0;
-      if (taken_bytes_ && taken_bytes_ >= BytesUntilCopies(*budget_, SortMemory{*budget_, input_->channel.get()}.Short(), heap.size())) CopyBest();
+      if (taken_.AreMany(*budget_, SortMemory{*budget_, input_->channel.get()}.Short(), heap.size())) CopyBest();
     }
   }
 
-  // Copies the rows of the heap out of each batch that takes more than twice as much memory as they do, and lets go of the batch.
+  // Copies the rows of the heap out of each batch that keeps much more memory than they take, and lets go of the batch.
   void CopyBest() {
-    taken_bytes_ = 0;
+    taken_.bytes = 0;
     auto& heap = order_.rows;
     try {
       // The rows of a batch one after another, in its order. The same order is that of their places in the input.
@@ -3539,7 +3564,7 @@ class SortState {
           rows.push_back({0, heap[places[end]].row});
           bytes += size(rows.back().row);
         }
-        if (2 * bytes >= OwnBytes(batch)) continue;
+        if (!TakenBytes::PaysToCopy(bytes, TakenBytes::Of(batch, *budget_))) continue;
         const auto copy = GatherRows(budget_, resource_.get(), plan_->schema, std::span(&batch, 1), std::span<const SortRow>(rows), true);
         for (std::size_t i = 0; i < rows.size(); ++i) {
           auto& kept = heap[places[begin + i]];
@@ -3618,7 +3643,7 @@ class SortState {
   bool heap_ = false;
   std::optional<Batch> pending_;
   bool pending_kept_ = false;  // Whether the heap has a row of it.
-  uint64_t taken_bytes_ = 0;   // of the batches that the heap has taken rows from since it looked which ones to copy
+  TakenBytes taken_;           // since the heap looked which batches to copy its rows out of
   Cut cut_;
   std::pmr::vector<Mark> marks_;  // A heap with the last one in the order on top. Together they stand for these rows:
   uint64_t marked_rows_ = 0, marked_bytes_ = 0;
@@ -3666,7 +3691,7 @@ struct LocalTopKHeap {
   bool from_end = false;  // The rows of the pending batch are taken from its end.
   uint32_t pending_batch_id = UINT32_MAX;
   uint32_t batches_since_compact = 0;
-  uint64_t bytes_since_compact = 0;
+  TakenBytes taken_since_compact;
 
   LocalTopKHeap(std::shared_ptr<BudgetResource> res, const SortMemory& memory)
       : resource(std::move(res)), memory(&memory), batches(resource.get()), heap(resource.get()) {}
@@ -3676,7 +3701,7 @@ struct LocalTopKHeap {
     next_row = 0;
     pending_batch_id = UINT32_MAX;
     batches_since_compact = 0;
-    bytes_since_compact = 0;
+    taken_since_compact.bytes = 0;
     std::pmr::vector<HeapEntry>(resource.get()).swap(heap);
     batches.clear();
     std::pmr::vector<Batch>(resource.get()).swap(batches);
@@ -3684,7 +3709,7 @@ struct LocalTopKHeap {
 
   void DropUnreferenced() {
     batches_since_compact = 0;
-    bytes_since_compact = 0;
+    taken_since_compact.bytes = 0;
     if (heap.empty()) {
       batches.clear();
       return;
@@ -3710,53 +3735,35 @@ struct LocalTopKHeap {
     std::pmr::vector<uint32_t> live_counts(kept, 0, resource.get());
     for (const auto& entry : heap) ++live_counts[entry.batch];
 
-    // 2. Retain externally owned (borrowed) batches by reference so compaction
-    //    never converts 0-byte borrowed rows into budget-charged copies. But
-    //    beside borrowed columns a batch can have others that the query has
-    //    made. Then it counts as sparse if a copy frees twice what it takes.
-    //    Compact only sparse charged batches (and coalesce many tiny dense
-    //    charged batches only when their combined copy fits in headroom).
+    // 2. Copy the rows out of each batch that keeps much more memory than they
+    //    take, and with little memory out of each that has other rows too. Keep
+    //    the rest by reference, above all batches that take no memory of the
+    //    query. Many tiny batches of its own become one only when their
+    //    combined copy fits in headroom.
     auto headroom = [&]() -> uint64_t {
       return budget->state()->Room();
     };
     const bool pressure = memory->Short();
 
     std::pmr::vector<uint8_t> mode(kept, 0, resource.get());  // 0=keep, 1=sparse, 2=dense-charged
-    std::pmr::vector<uint64_t> live_bytes(kept, 0, resource.get()), freed(kept, 0, resource.get());
+    std::pmr::vector<uint64_t> live_bytes(kept, 0, resource.get());
+    const RowSizes sizes(plan.schema);
+    for (const auto& entry : heap) live_bytes[entry.batch] += sizes(batches[entry.batch])(entry.row);
     uint32_t sparse_count = 0, dense_charged_count = 0;
+    uint64_t sparse_live_bytes = 0, dense_live_bytes = 0;
     for (uint32_t b = 0; b < kept; ++b) {
-      if (BatchHasBorrowedBuffers(batches[b], *budget)) {
-        if (live_counts[b] < batches[b].num_rows()) freed[b] = ChargedBytes(plan.schema, batches[b], *budget);
-        if (freed[b]) mode[b] = 1, ++sparse_count;
-        continue;
-      }
-      if (live_counts[b] < batches[b].num_rows()) {
-        if (pressure || live_counts[b] * 2 <= batches[b].num_rows()) {
-          mode[b] = 1;
-          ++sparse_count;
-        }
-      } else {
+      const bool dense = live_counts[b] == batches[b].num_rows(), borrowed = BatchHasBorrowedBuffers(batches[b], *budget);
+      if (TakenBytes::PaysToCopy(live_bytes[b], TakenBytes::Of(batches[b], *budget)) || (pressure && !dense && !borrowed)) {
+        mode[b] = 1;
+        ++sparse_count;
+        sparse_live_bytes += live_bytes[b];
+      } else if (dense && !borrowed) {
         mode[b] = 2;
         ++dense_charged_count;
+        dense_live_bytes += live_bytes[b];
       }
     }
     if (sparse_count == 0 && dense_charged_count < 16) return;
-
-    uint64_t sparse_live_bytes = 0, dense_live_bytes = 0;
-    const RowSizes sizes(plan.schema);
-    for (const auto& entry : heap) {
-      if (mode[entry.batch] == 0) continue;
-      const auto rb = sizes(batches[entry.batch])(entry.row);
-      live_bytes[entry.batch] += rb;
-      if (mode[entry.batch] == 1) sparse_live_bytes += rb;
-      else dense_live_bytes += rb;
-    }
-    for (uint32_t b = 0; b < kept; ++b) {
-      if (!freed[b] || 2 * live_bytes[b] <= freed[b]) continue;
-      mode[b] = 0;
-      --sparse_count;
-      sparse_live_bytes -= live_bytes[b];
-    }
 
     const uint64_t avail = headroom();
     const bool coalesce_dense = dense_charged_count >= 16 &&
@@ -3864,7 +3871,7 @@ struct LocalTopKHeap {
         pending_batch_id = static_cast<uint32_t>(batches.size());
         batches.push_back(batch);
         ++batches_since_compact;
-        bytes_since_compact += ChargedBytes(plan.schema, batch, *budget);
+        taken_since_compact.Add(plan.schema, batch, *budget);
       }
       return pending_batch_id;
     };
@@ -3910,7 +3917,7 @@ struct LocalTopKHeap {
     pending.reset();
     next_row = 0;
     pending_batch_id = UINT32_MAX;
-    if (batches_since_compact >= 16 || (bytes_since_compact && bytes_since_compact >= BytesUntilCopies(*budget, false, heap.size())) ||
+    if (batches_since_compact >= 16 || taken_since_compact.AreMany(*budget, false, heap.size()) ||
         (batches_since_compact && memory->Short())) Compact(plan, budget);
     return true;
   }
