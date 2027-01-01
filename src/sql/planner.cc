@@ -1502,7 +1502,9 @@ Relation PlanAsofJoin(PlannerState& st, JoinInputs source) {
   }
   auto [left_time, right_time] = add(time.left, time.right);
   if (!left_time.type.integer_bits() && !left_time.type.is_date() && left_time.type.id() != TypeId::Timestamp && !left_time.type.is_time())
-    Fail(time.left.pos, "the comparison of an ASOF JOIN needs a date, a time or a whole number on both sides, and not a " + left_time.type.ToString(), ErrorCode::NotImplemented);
+    Fail(time.left.pos, "the comparison of an ASOF JOIN needs a date, a time or a whole number on both sides, and not a " + left_time.type.ToString() +
+         (left_time.type.is_floating() || left_time.type.id() == TypeId::Decimal128 ? ". to_timestamp() makes a time of seconds since 1970, and a cast to BIGINT a whole number" : ""),
+         ErrorCode::NotImplemented);
   auto moment = std::move(left_time.expr);
   // A left row that does not pass meets no row. It only stays where the join keeps such rows, and then a time that is missing does the same.
   const bool keeps = type == JoinType::Left || type == JoinType::LeftAnti;
