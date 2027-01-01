@@ -52,65 +52,116 @@ struct CancelState {
     return true;
   }
 
-  // Allocation-free DFS fallback when a DAG has > 64 two-parent nodes and heap allocation fails.
-  // Fast-forwards single-parent chains without consuming stack frames and explores both `outer`
-  // and `extra_outer` at every two-parent node.
-  [[gnu::noinline]] static bool SearchDagNoAlloc(const CancelState* start) noexcept {
-    constexpr std::size_t kMaxDepth = 256;
-    struct Frame {
-      const CancelState* head;
-      const CancelState* branch;
-      uint8_t next_child;
-    };
+  // Allocation-free, O(V)-time intrusive DFS fallback when a DAG has > 64 two-parent nodes and
+  // heap allocation fails. Guards the intrusive traversal fields with `oom_mutex`, and never
+  // blocks on `Phase::Ending` while holding it so concurrent End() calls cannot deadlock.
+  [[gnu::noinline]] static bool SearchDagIntrusive(const CancelState* start) noexcept {
+    static std::mutex oom_mutex;
+    static uint64_t oom_epoch_counter = 0;
     for (;;) {
-      std::array<Frame, kMaxDepth> stack{};
-      std::size_t depth = 0;
+      const CancelState* wait_on = nullptr;
       bool retry = false;
+      {
+        std::lock_guard lock(oom_mutex);
+        const uint64_t epoch = ++oom_epoch_counter;
+        const CancelState* worklist = nullptr;
 
-      auto verify_stack = [&](std::size_t count) noexcept -> bool {
-        for (std::size_t i = count; i-- > 0;) {
-          if (WaitPhase(stack[i].branch) == Phase::Ended) return false;
-          if (!VerifyLinear(stack[i].head, stack[i].branch)) return false;
-        }
-        return true;
-      };
-      auto advance = [&](const CancelState* head) noexcept -> int {
-        for (const CancelState* s = head; s; s = s->outer.get()) {
-          const auto p = WaitPhase(s);
-          if (p == Phase::Ended) return 0;
-          if (p == Phase::Cancelled) {
-            return (s == head || VerifyLinear(head, s)) && verify_stack(depth) ? 1 : -1;
+        auto verify_linear_nonblocking = [&](const CancelState* seg_start,
+                                             const CancelState* witness) noexcept -> int {
+          while (witness != seg_start) {
+            const CancelState* closer = nullptr;
+            for (const CancelState* s = seg_start; s != witness; s = s->outer.get()) {
+              const auto p = s->phase.load(std::memory_order_seq_cst);
+              if (p == Phase::Ending) {
+                wait_on = s;
+                return -1;
+              }
+              if (p == Phase::Ended) return 0;
+              if (p == Phase::Cancelled) {
+                closer = s;
+                break;
+              }
+            }
+            if (!closer) return 1;
+            witness = closer;
           }
-          if (s->extra_outer && depth < kMaxDepth) {
-            stack[depth++] = {head, s, 0};
-            return 0;
-          }
-        }
-        return 0;
-      };
+          return 1;
+        };
 
-      const int first = advance(start);
-      if (first == 1) return true;
-      if (first == -1) continue;
-      while (depth > 0) {
-        auto& top = stack[depth - 1];
-        const CancelState* child = nullptr;
-        if (top.next_child == 0) {
-          top.next_child = 1;
-          child = top.branch->outer.get();
-        } else if (top.next_child == 1) {
-          top.next_child = 2;
-          child = top.branch->extra_outer.get();
-        } else {
-          --depth;
-          continue;
-        }
-        const int r = advance(child);
-        if (r == 1) return true;
-        if (r == -1) {
+        auto verify_ancestors = [&](const CancelState* parent) noexcept -> int {
+          for (const CancelState* b = parent; b; b = b->oom_parent) {
+            const auto p = b->phase.load(std::memory_order_seq_cst);
+            if (p == Phase::Ending) {
+              wait_on = b;
+              return -1;
+            }
+            if (p == Phase::Ended) return 0;
+            const int v = verify_linear_nonblocking(b->oom_head, b);
+            if (v != 1) return v;
+          }
+          return 1;
+        };
+
+        // Returns 1 = cancelled, 0 = continue, -1 = retry (or wait_on set).
+        auto push = [&](const CancelState* head, const CancelState* parent) noexcept -> int {
+          const CancelState* branch = nullptr;
+          for (const CancelState* s = head; s; s = s->outer.get()) {
+            if (s->oom_epoch == epoch) return 0;
+            const auto p = s->phase.load(std::memory_order_seq_cst);
+            if (p == Phase::Ending) {
+              wait_on = s;
+              return -1;
+            }
+            if (p == Phase::Ended) return 0;
+            if (p == Phase::Cancelled) {
+              if (s != head) {
+                const int v = verify_linear_nonblocking(head, s);
+                if (v != 1) return -1;
+              }
+              const int a = verify_ancestors(parent);
+              return a == 1 ? 1 : -1;
+            }
+            if (s->extra_outer) {
+              branch = s;
+              break;
+            }
+            s->oom_epoch = epoch;
+          }
+          if (!branch) return 0;
+          branch->oom_epoch = epoch;
+          branch->oom_head = head;
+          branch->oom_parent = parent;
+          branch->oom_next = worklist;
+          worklist = branch;
+          return 0;
+        };
+
+        const int first = push(start, nullptr);
+        if (first == 1) return true;
+        if (first == -1) {
           retry = true;
-          break;
+        } else {
+          while (worklist) {
+            const CancelState* cur = worklist;
+            worklist = cur->oom_next;
+            const int r1 = push(cur->outer.get(), cur);
+            if (r1 == 1) return true;
+            if (r1 == -1) {
+              retry = true;
+              break;
+            }
+            const int r2 = push(cur->extra_outer.get(), cur);
+            if (r2 == 1) return true;
+            if (r2 == -1) {
+              retry = true;
+              break;
+            }
+          }
         }
+      }
+      if (wait_on) {
+        WaitPhase(wait_on);
+        continue;
       }
       if (!retry) return false;
     }
@@ -192,7 +243,7 @@ struct CancelState {
       const int first = push(start, kNoParent);
       if (first == 1) return true;
       if (first == -1) continue;
-      if (first == -2) return SearchDagNoAlloc(start);
+      if (first == -2) return SearchDagIntrusive(start);
       while (use_heap ? !stack_heap.empty() : stack_count > 0) {
         std::size_t idx = 0;
         if (use_heap) {
@@ -208,14 +259,14 @@ struct CancelState {
           retry = true;
           break;
         }
-        if (r1 == -2) return SearchDagNoAlloc(start);
+        if (r1 == -2) return SearchDagIntrusive(start);
         const int r2 = push(state->extra_outer.get(), idx);
         if (r2 == 1) return true;
         if (r2 == -1) {
           retry = true;
           break;
         }
-        if (r2 == -2) return SearchDagNoAlloc(start);
+        if (r2 == -2) return SearchDagIntrusive(start);
       }
       if (!retry) return false;
     }
@@ -254,6 +305,11 @@ struct CancelState {
   std::condition_variable returned;
   std::vector<std::shared_ptr<CancelEntry>> waiting;
   std::shared_ptr<CancelState> next_to_tell;  // for the one that cancelled it, see CancelledTokens
+  // Guarded exclusively by SearchDagIntrusive's mutex; never touched on the normal path.
+  mutable uint64_t oom_epoch = 0;
+  mutable const CancelState* oom_next = nullptr;
+  mutable const CancelState* oom_head = nullptr;
+  mutable const CancelState* oom_parent = nullptr;
 };
 
 CancelSource::CancelSource(const CancelToken& outer) : CancelSource(outer, CancelToken{}) {}

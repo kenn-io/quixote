@@ -162,13 +162,14 @@ void EndUnderAllocationFailurePreservesExtraOuter() {
     CHECK(leaf.cancelled());
     CHECK(calls.load() == 1);
   }
-  // 2. 70 nested two-parent nodes (exceeding kInline = 64) with only the deepest extra parent cancelled.
+  // 2. 300 nested two-parent nodes (exceeding kInline = 64 and arbitrary small fixed stacks)
+  //    with only the deepest extra parent cancelled.
   {
     quixote::CancelSource outer, deepest_extra;
     std::vector<std::unique_ptr<quixote::CancelSource>> side_parents;
     std::vector<std::unique_ptr<detail::CancelSource>> dag;
     dag.push_back(std::make_unique<detail::CancelSource>(outer.token(), deepest_extra.token()));
-    for (int i = 0; i < 70; ++i) {
+    for (int i = 0; i < 300; ++i) {
       side_parents.push_back(std::make_unique<quixote::CancelSource>());
       dag.push_back(std::make_unique<detail::CancelSource>(dag.back()->token(), side_parents.back()->token()));
     }
@@ -183,11 +184,53 @@ void EndUnderAllocationFailurePreservesExtraOuter() {
     CHECK(leaf.cancelled());
     CHECK(calls.load() == 1);
   }
+  // 3. 65 chained diamonds with distinct single-parent wrappers under allocation failure.
+  //    Without visited tracking this would explore 2^65 paths and hang.
+  for (bool cancel_root : {false, true}) {
+    quixote::CancelSource root;
+    std::vector<std::unique_ptr<detail::CancelSource>> nodes;
+    CancelToken current = root.token();
+    for (int i = 0; i < 65; ++i) {
+      nodes.push_back(std::make_unique<detail::CancelSource>(current));
+      const CancelToken left = nodes.back()->token();
+      nodes.push_back(std::make_unique<detail::CancelSource>(current));
+      const CancelToken right = nodes.back()->token();
+      nodes.push_back(std::make_unique<detail::CancelSource>(left, right));
+      current = nodes.back()->token();
+    }
+    std::atomic<int> calls{0};
+    const auto held = current.OnCancel([&] { ++calls; });
+    if (cancel_root) {
+      root.Cancel();
+      CHECK(current.cancelled());
+    }
+    FailNewAfter(0);
+    nodes.back()->End();
+    FailNewAfter(-1);
+    CHECK(current.cancelled() == cancel_root);
+    CHECK(calls.load() == (cancel_root ? 1 : 0));
+  }
 }
 
 // Shared-ancestor diamond: ending one branch while root cancels must still see root via the
 // remaining open branch and stay monotonic across concurrent leaf End().
 void ConcurrentSharedAncestorDiamondStaysMonotonic() {
+  // Deterministic check: left ends first, root cancels, leaf ends — surviving right path wins.
+  {
+    quixote::CancelSource root;
+    detail::CancelSource left(root.token());
+    detail::CancelSource right(root.token());
+    detail::CancelSource leaf(left.token(), right.token());
+    const CancelToken token = leaf.token();
+    std::atomic<int> calls{0};
+    const auto held = token.OnCancel([&] { ++calls; });
+    left.End();
+    root.Cancel();
+    CHECK(token.cancelled());
+    leaf.End();
+    CHECK(token.cancelled());
+    CHECK(calls.load() == 1);
+  }
   for (int run = 0; run < 1000; ++run) {
     quixote::CancelSource root;
     detail::CancelSource left(root.token());
