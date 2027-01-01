@@ -387,10 +387,13 @@ void EmptyChannelSkipsWithoutLosingWakes() {
           const auto output = std::make_shared<OutputState>();
           auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
           const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-            if (output->table) return InvokeResult::Finished;
+            if (output->complete.load(std::memory_order_acquire)) return InvokeResult::Finished;
             const auto result = invoke(state, index);
-            if (output->table) state.Wake();
-            return output->table ? InvokeResult::Finished : result;
+            if (output->complete.load(std::memory_order_acquire)) {
+              state.Wake();
+              return InvokeResult::Finished;
+            }
+            return result;
           }, {}, [output] { output->Fail(); }, kContexts);
           CHECK(f.order->waiting() == kContexts);
           f.order->RunAll(threads);
@@ -517,10 +520,13 @@ void EmptyChannelSkipsWithoutLosingWakes() {
         const auto output = std::make_shared<OutputState>();
         auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
         const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-          if (output->table) return InvokeResult::Finished;
+          if (output->complete.load(std::memory_order_acquire)) return InvokeResult::Finished;
           const auto result = invoke(state, index);
-          if (output->table) state.Wake();
-          return output->table ? InvokeResult::Finished : result;
+          if (output->complete.load(std::memory_order_acquire)) {
+            state.Wake();
+            return InvokeResult::Finished;
+          }
+          return result;
         }, {}, [output] { output->Fail(); }, kContexts);
         CHECK(f.order->waiting() == kContexts);
         f.order->RunAll(threads);
@@ -552,10 +558,13 @@ void EmptyChannelSkipsWithoutLosingWakes() {
     const auto output = std::make_shared<OutputState>();
     auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
     const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-      if (output->table) return InvokeResult::Finished;
+      if (output->complete.load(std::memory_order_acquire)) return InvokeResult::Finished;
       const auto result = invoke(state, index);
-      if (output->table) state.Wake();
-      return output->table ? InvokeResult::Finished : result;
+      if (output->complete.load(std::memory_order_acquire)) {
+        state.Wake();
+        return InvokeResult::Finished;
+      }
+      return result;
     }, {}, [output] { output->Fail(); }, kContexts);
     f.order->RunToEnd(*query, 3);
     CHECK(output->table && output->table->num_rows() == 0);
