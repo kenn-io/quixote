@@ -362,7 +362,7 @@ Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t 
   const auto bitmap = (count + 7) / 8;
   auto zeros = [&](size_t bytes) {
     auto buffer = MutableBuffer::Allocate(budget, bytes);
-    std::memset(buffer.data(), 0, bytes);
+    if (bytes) std::memset(buffer.data(), 0, bytes);
     return std::move(buffer).Freeze();
   };
   if (type.is_nested()) return PackCells(budget, type, count, [](size_t) { return CellValue{}; });

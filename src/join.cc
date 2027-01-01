@@ -5625,10 +5625,7 @@ class JoinState {
       try {
         return make();
       } catch (const EngineError& e) {
-        if (e.code() == ErrorCode::ResourceLimit &&
-            std::string_view(e.what()).starts_with("query working memory limit exceeded")) {
-          return std::nullopt;
-        }
+        if (e.code() == ErrorCode::ResourceLimit) return std::nullopt;
         throw;
       }
     };
