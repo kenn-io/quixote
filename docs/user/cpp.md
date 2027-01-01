@@ -242,9 +242,10 @@ you already have an Arrow C Stream of the requested columns, return
 - **What leaves the machine.** A hint contains values from the query: its literals and the
   values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
-  `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
-  can fail. If a query reads the table twice, the source is opened once for both, and
-  usually gets no hints, even if both parts have the same `WHERE`.
+  `OR`, most `IN`, `LIKE`, a range on a UInt64 or zoned timestamp column, and a filter
+  that follows one that can fail. If a query reads the table twice, the source is
+  opened once for both, and usually gets no hints, even if both parts have the same
+  `WHERE`.
 - **Size.** If you know about how many rows the table has, say so with
   `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
   side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole

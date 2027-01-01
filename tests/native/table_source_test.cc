@@ -1622,7 +1622,19 @@ void TimestampFilterHints() {
   expect("ts_s >= TIMESTAMP '2025-01-01 04:00:00'", "0:2025-01-01 04:00:00..");
   expect("ts_s >= TIMESTAMP '2025-01-01 04:00:00.500'", "0:2025-01-01 04:00:01..");
   expect("ts_s < TIMESTAMP '2025-01-01 04:00:00.500'", "0:..2025-01-01 04:00:00");
+  expect("ts_s >= TIMESTAMP '1969-12-31 23:59:59.500'", "0:1970-01-01 00:00:00..");
+  expect("ts_s < TIMESTAMP '1969-12-31 23:59:59.500'", "0:..1969-12-31 23:59:59");
   expect("ts_us >= TIMESTAMPTZ '2025-01-01 06:00:00+02:00'", "2:2025-01-01 04:00:00..");
+
+  // Bound timestamp parameters produce the same hints as literals.
+  opens = 0;
+  last.clear();
+  seen.clear();
+  (void)session.Sql("SELECT count(*) FROM ts_t WHERE ts_us >= $1 AND ts_us < $2",
+                    {Value::Temporal(Type::TimestampUs(), 1'735'704'000'000'000LL),
+                     Value::Temporal(Type::TimestampUs(), 1'735'707'600'000'000LL)})
+      .Collect();
+  CHECK(opens == 1 && seen == "2:2025-01-01 04:00:00..2025-01-01 04:59:59.999999");
 
   // Unsafe / unsupported cases must omit min/max hints.
   expect("ts_utc >= TIMESTAMPTZ '2025-01-01 04:00:00Z'", "");
@@ -1650,34 +1662,35 @@ void TimestampFilterHints() {
     CHECK(opens == 1);
     return seen;
   };
-  const auto min_ts = detail::ExprAccess::Make({detail::Op::Literal, {}, INT64_MIN, Type::TimestampUs()});
-  const auto max_ts = detail::ExprAccess::Make({detail::Op::Literal, {}, INT64_MAX, Type::TimestampUs()});
+  const auto min_ts = LitTicks(INT64_MIN, Type::TimestampUs());
+  const auto max_ts = LitTicks(INT64_MAX, Type::TimestampUs());
   CHECK(cpp_hints(Col("ts_us").GreaterEqual(min_ts)).empty());
   CHECK(cpp_hints(Col("ts_us").Less(min_ts)).empty());
   CHECK(cpp_hints(Col("ts_us").Greater(max_ts)).empty());
   CHECK(cpp_hints(Col("ts_us").LessEqual(max_ts)).empty());
   (void)cpp_hints(Col("ts_us").Greater(min_ts));
-  CHECK(last.size() == 1 && last[0].min->value.as_int64() == INT64_MIN + 1 && !last[0].max);
+  CHECK(last.size() == 1 && last[0].min && last[0].min->value.as_int64() == INT64_MIN + 1 && !last[0].max);
   (void)cpp_hints(Col("ts_us").Less(max_ts));
-  CHECK(last.size() == 1 && !last[0].min && last[0].max->value.as_int64() == INT64_MAX - 1);
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->value.as_int64() == INT64_MAX - 1);
 
   // Differential pruning test across three chunks (pre-1970, 2025 00:00..02:00, 2025 03:00..05:00 + subsecond + NULLs).
   struct Chunk {
     std::vector<Cell> ts;
     std::vector<Cell> temp;
     int64_t lo, hi;  // non-null min/max of `ts`
+    bool has_null;
   };
   constexpr int64_t kHourUs = 3'600'000'000LL;
   constexpr int64_t k2025Us = 1'735'689'600'000'000LL;  // 2025-01-01 00:00:00 UTC
   const std::vector<Chunk> chunks{
       // Chunk 0: pre-1970 around epoch (-2h, -0.5s, 0, +0.5s) and a NULL.
-      {{-2 * kHourUs, -500'000, 0, 500'000, std::nullopt}, {10, 20, 30, 40, 50}, -2 * kHourUs, 500'000},
-      // Chunk 1: 2025-01-01 00:00, 01:00, 02:00.
-      {{k2025Us, k2025Us + kHourUs, k2025Us + 2 * kHourUs}, {60, 70, 80}, k2025Us, k2025Us + 2 * kHourUs},
+      {{-2 * kHourUs, -500'000, 0, 500'000, std::nullopt}, {10, 20, 30, 40, 50}, -2 * kHourUs, 500'000, true},
+      // Chunk 1: 2025-01-01 00:00, 01:00, 02:00 (no NULLs).
+      {{k2025Us, k2025Us + kHourUs, k2025Us + 2 * kHourUs}, {60, 70, 80}, k2025Us, k2025Us + 2 * kHourUs, false},
       // Chunk 2: 2025-01-01 03:00, 04:00, 04:30:00.123456, 05:00, and a NULL.
       {{k2025Us + 3 * kHourUs, k2025Us + 4 * kHourUs, k2025Us + 4 * kHourUs + 1'800'123'456LL,
         k2025Us + 5 * kHourUs, std::nullopt},
-       {90, 100, 110, 120, 130}, k2025Us + 3 * kHourUs, k2025Us + 5 * kHourUs},
+       {90, 100, 110, 120, 130}, k2025Us + 3 * kHourUs, k2025Us + 5 * kHourUs, true},
   };
   const Schema zarr_schema{{{"time", Type::TimestampUs(), true, {}}, {"temp", Type::Int64, false, {}}}, {}};
   int chunks_read = 0, rows_sent = 0;
@@ -1689,6 +1702,7 @@ void TimestampFilterHints() {
           bool skip = false;
           for (const auto& f : request.filters) {
             if (f.column != 0) continue;
+            if (f.nulls == ScanRequest::Filter::Nulls::Only && !chunk.has_null) skip = true;
             if (f.min && chunk.hi < f.min->value.as_int64()) skip = true;
             if (f.max && chunk.lo > f.max->value.as_int64()) skip = true;
           }
@@ -1710,31 +1724,39 @@ void TimestampFilterHints() {
   session.RegisterQuery("z_pruned", make_zarr(true));
   session.RegisterQuery("z_full", make_zarr(false));
 
-  const std::pair<const char*, int> queries[]{
-      // Half-open interval hitting only chunk 2 (prunes chunks 0 and 1).
-      {"WHERE time >= TIMESTAMP '2025-01-01 04:00:00' AND time < TIMESTAMP '2025-01-01 05:00:00'", 1},
-      // Offset TIMESTAMPTZ literal compared with unzoned column (06:00+02 == 04:00 UTC).
-      {"WHERE time >= TIMESTAMPTZ '2025-01-01 06:00:00+02:00' AND time < TIMESTAMPTZ '2025-01-01 07:00:00+02:00'", 1},
-      // Subsecond boundary inside chunk 2.
-      {"WHERE time >= TIMESTAMP '2025-01-01 04:30:00.123456' AND time < TIMESTAMP '2025-01-01 04:30:00.123457'", 1},
-      // Exact endpoint matching only chunk 1.
-      {"WHERE time = TIMESTAMP '2025-01-01 02:00:00'", 1},
-      // Pre-1970 and epoch boundary hitting only chunk 0.
-      {"WHERE time >= TIMESTAMP '1969-12-31 23:59:59.500' AND time < TIMESTAMP '1970-01-01 00:00:00.500'", 1},
-      {"WHERE time < TIMESTAMP '1970-01-01 00:00:00'", 1},
-      // Disjoint future interval prunes all 3 chunks.
-      {"WHERE time >= TIMESTAMP '2030-01-01 00:00:00'", 0},
-      // NULLs still match when asked.
-      {"WHERE time IS NULL", 3},
-      // Interval with OR falls back cleanly to all chunks.
-      {"WHERE time IS NULL OR time >= TIMESTAMP '2025-01-01 04:00:00'", 3},
+  struct Case {
+    const char* where;
+    int want_chunks;
+    int64_t want_count;
+    Cell want_sum;
   };
-  for (const auto& [where, want_chunks] : queries) {
+  const Case queries[]{
+      // Half-open interval hitting only chunk 2 (04:00 -> 100, 04:30.123456 -> 110; excludes 05:00 -> 120).
+      {"WHERE time >= TIMESTAMP '2025-01-01 04:00:00' AND time < TIMESTAMP '2025-01-01 05:00:00'", 1, 2, int64_t{210}},
+      // Offset TIMESTAMPTZ literal compared with unzoned column (06:00+02 == 04:00 UTC).
+      {"WHERE time >= TIMESTAMPTZ '2025-01-01 06:00:00+02:00' AND time < TIMESTAMPTZ '2025-01-01 07:00:00+02:00'", 1, 2, int64_t{210}},
+      // Subsecond boundary inside chunk 2.
+      {"WHERE time >= TIMESTAMP '2025-01-01 04:30:00.123456' AND time < TIMESTAMP '2025-01-01 04:30:00.123457'", 1, 1, int64_t{110}},
+      // Exact endpoint matching only chunk 1.
+      {"WHERE time = TIMESTAMP '2025-01-01 02:00:00'", 1, 1, int64_t{80}},
+      // Pre-1970 and epoch boundary hitting only chunk 0 (-0.5s -> 20, 0 -> 30; excludes +0.5s -> 40).
+      {"WHERE time >= TIMESTAMP '1969-12-31 23:59:59.500' AND time < TIMESTAMP '1970-01-01 00:00:00.500'", 1, 2, int64_t{50}},
+      {"WHERE time < TIMESTAMP '1970-01-01 00:00:00'", 1, 2, int64_t{30}},
+      // Disjoint future interval prunes all 3 chunks.
+      {"WHERE time >= TIMESTAMP '2030-01-01 00:00:00'", 0, 0, std::nullopt},
+      // IS NULL prunes chunk 1 (which has no NULLs) and matches the 2 NULL rows (50 + 130).
+      {"WHERE time IS NULL", 2, 2, int64_t{180}},
+      // Interval with OR falls back cleanly to all chunks (NULLs 50, 130 + 04:00 100 + 04:30 110 + 05:00 120).
+      {"WHERE time IS NULL OR time >= TIMESTAMP '2025-01-01 04:00:00'", 3, 5, int64_t{510}},
+  };
+  for (const auto& q : queries) {
     chunks_read = rows_sent = 0;
-    const auto pruned = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_pruned ") + where).Collect();
+    const auto pruned = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_pruned ") + q.where).Collect();
     const int pruned_chunks = chunks_read;
-    const auto full = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_full ") + where).Collect();
-    CHECK(pruned_chunks == want_chunks);
+    const auto full = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_full ") + q.where).Collect();
+    CHECK(pruned_chunks == q.want_chunks);
+    CHECK(Values(pruned, 0) == (std::vector<Cell>{q.want_count}));
+    CHECK(Values(pruned, 1) == (std::vector<Cell>{q.want_sum}));
     for (std::size_t c = 0; c < 4; ++c) CHECK(Values(pruned, c) == Values(full, c));
   }
 }
