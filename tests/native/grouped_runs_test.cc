@@ -9,6 +9,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "radix_group.h"
+#include "utf8.h"
 #include <array>
 #include <cmath>
 #include <functional>
@@ -27,24 +28,30 @@ struct Memory {
 };
 constexpr size_t kPartitions = 16, kChunkRows = 64;
 
-// The groups of the input after the partitions, by key, and how many rows were staged for them. For a text stands its length.
-struct Partitioned {
-  std::map<std::vector<Cell>, std::vector<Cell>> groups;
-  size_t staged = 0;
-};
-Partitioned Partition(const BoundPlan& plan, const Batch& input, Selection selection = {}) {
+// Calls `visit` with the groups that each partition has for the input. Returns how many rows were staged for them.
+size_t VisitPartitions(const BoundPlan& plan, const Batch& input, Selection selection, const auto& visit) {
   Memory memory;
   KernelScratch scratch(&memory.resource);
   // No row is drained before the count.
   RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 64 << 20);
   CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, input.num_rows(), selection, 0).empty());
-  Partitioned out{.staged = radix.PendingRows()};
+  const auto staged = radix.PendingRows();
   for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
   for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  for (const auto& target : radix.targets())
+    if (target.state && target.state->size()) visit(ReduceGroups(memory.budget, &memory.resource, plan, *target.state, 0, target.state->size()));
+  return staged;
+}
+
+// These groups by key. For a text stands its length.
+struct Partitioned {
+  std::map<std::vector<Cell>, std::vector<Cell>> groups;
+  size_t staged = 0;
+};
+Partitioned Partition(const BoundPlan& plan, const Batch& input, Selection selection = {}) {
+  Partitioned out;
   const auto keys = plan.keys.size();
-  for (const auto& target : radix.targets()) {
-    if (!target.state || !target.state->size()) continue;
-    const auto batch = ReduceGroups(memory.budget, &memory.resource, plan, *target.state, 0, target.state->size());
+  out.staged = VisitPartitions(plan, input, selection, [&](const Batch& batch) {
     for (size_t r = 0; r < batch.num_rows(); ++r) {
       std::vector<Cell> cells;
       for (size_t c = 0; c < plan.schema.fields.size(); ++c) {
@@ -55,7 +62,7 @@ Partitioned Partition(const BoundPlan& plan, const Batch& input, Selection selec
       CHECK(out.groups.emplace(std::vector<Cell>(cells.begin(), cells.begin() + keys),
                                std::vector<Cell>(cells.begin() + keys, cells.end())).second);
     }
-  }
+  });
   return out;
 }
 Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::vector<std::vector<Cell>>& columns, Selection selection = {}) {
@@ -151,6 +158,63 @@ void CountsOfOneNumber() {
     CHECK(Partition(BindGroupBy(BindInput(kSchema), {key}, {CountRows()}), kSchema, columns, selection).groups == expected);
     for (auto& [_, count] : expected) count.clear();
     CHECK(Partition(BindGroupBy(BindInput(kSchema), {key}, {}), kSchema, columns, selection).groups == expected);
+  }
+}
+
+// The same for one text, in every form that a column of texts can have.
+void CountsOfOneText() {
+  const Schema schema{{{"k", Type::Utf8, true}}};
+  const auto counted = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}), once = BindGroupBy(BindInput(schema), {Col("k")}, {});
+  using Text = std::optional<std::string>;
+  for (uint32_t seed = 0; seed < 400; ++seed) {
+    std::mt19937 random(seed);
+    const auto pick = [&](int64_t low, int64_t high) { return std::uniform_int_distribution<int64_t>(low, high)(random); };
+    const bool dictionary = seed % 4 == 3, nulls = pick(0, 1);
+    const size_t rows = pick(1, 4000), longest = std::array{1, 4, 700}[pick(0, 2)], skipped = pick(0, 70);
+    // Texts of the same length, and an empty one. A dictionary has each of them twice.
+    std::vector<std::string> texts{""};
+    for (int64_t i = pick(1, 300); i; --i) texts.push_back(i % 50 ? "text " + std::to_string(1000 + i) : std::string(2000 + i, 'x'));
+    const size_t different = texts.size();
+    if (dictionary) for (size_t i = 0; i < different; ++i) texts.push_back(texts[i]);
+    std::vector<std::optional<uint32_t>> numbers;
+    while (numbers.size() < skipped + rows) {
+      const auto number = nulls && !pick(0, 7) ? std::optional<uint32_t>() : pick(0, 2) ? pick(0, 3) * different % texts.size() : pick(0, texts.size() - 1);
+      for (int64_t n = pick(1, longest); n; --n) numbers.push_back(number);
+    }
+    numbers.resize(skipped + rows);
+
+    Memory memory;
+    const auto read = [&](size_t r) { return numbers[r] ? StringValue(texts[*numbers[r]]) : std::nullopt; };
+    auto column = MakeStrings(memory.budget, numbers.size(), seed % 4 == 2 ? 8 : 4, read);
+    if (dictionary) {
+      auto codes = MutableBuffer::Allocate(memory.budget, numbers.size() * sizeof(uint32_t));
+      for (size_t r = 0; r < numbers.size(); ++r) {
+        const uint32_t code = numbers[r].value_or(0);
+        std::memcpy(codes.data() + r * sizeof(code), &code, sizeof(code));
+      }
+      column = Column(std::move(codes).Freeze(), std::move(column.validity));
+      column.children = NestedColumns::MakeDictionary(memory.budget, Type::Utf8, texts.size(),
+                                                      MakeStrings(memory.budget, texts.size(), 4, [&](size_t i) { return StringValue(texts[i]); }));
+    }
+    column.offset = skipped;
+    const auto input = MakeUncheckedBatch(memory.budget, schema, rows, {&column, 1});
+    std::vector<uint32_t> some;
+    for (uint32_t i = 0; i < rows; ++i) if (pick(0, 3)) some.push_back(i);
+    const auto selection = !some.empty() && pick(0, 1) ? Selection(some) : Selection{};
+
+    std::map<Text, int64_t> expected, got;
+    for (size_t i = 0; i < (selection ? some.size() : rows); ++i) ++expected[Text(read(skipped + (selection ? some[i] : i)))];
+    for (const auto* plan : {&counted, &once}) {
+      got.clear();
+      VisitPartitions(*plan, input, selection, [&](const Batch& batch) {
+        for (size_t r = 0; r < batch.num_rows(); ++r) {
+          const auto n = plan == &once ? 1 : static_cast<int64_t>(ReadLane(ColumnVector(Type::Int64, Columns(batch)[1]), r));
+          CHECK(got.emplace(Text(StringAt(Columns(batch)[0], r)), n).second);
+        }
+      });
+      CHECK(got == expected);
+      for (auto& [_, count] : expected) count = 1;
+    }
   }
 }
 
@@ -338,9 +402,11 @@ void EqualRanksKeepTheFirstOfARun() {
 }
 
 // A context that finds the queue of a partition full groups the partition's rows itself. It must get every row of a
-// run back, with its place in the batch.
+// run back, with its place in the batch. The column `s` has the numbers as texts.
 void RowsOfARunAreHandedBack(const std::vector<Expr>& keys, const std::vector<Expr>& values) {
-  const auto plan = BindGroupBy(BindInput(kSchema), keys, values);
+  auto schema = kSchema;
+  schema.fields.push_back({"s", Type::Utf8, true});
+  const auto plan = BindGroupBy(BindInput(schema), keys, values);
   Memory memory;
   KernelScratch scratch(&memory.resource);
   RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 16 << 10);
@@ -349,8 +415,13 @@ void RowsOfARunAreHandedBack(const std::vector<Expr>& keys, const std::vector<Ex
   const auto batch = [&] {
     std::vector<std::vector<Cell>> columns(4);
     for (int64_t i = 0; i < kRows; ++i) for (auto& column : columns) column.push_back((next + i) / kRun);
+    const auto numbers = FixtureBatch(kSchema, columns);
+    std::vector<std::string> texts;
+    for (const auto& number : columns.front()) texts.push_back(std::to_string(*number));
+    std::vector<Column> all(Columns(numbers).begin(), Columns(numbers).end());
+    all.push_back(MakeStrings(memory.budget, kRows, 4, [&](size_t i) { return StringValue(texts[i]); }));
     next += kRows;
-    return FixtureBatch(kSchema, columns);
+    return MakeUncheckedBatch(memory.budget, schema, kRows, all);
   };
   bool full = false;
   for (int i = 0; i < 1000 && !full; ++i)
@@ -868,6 +939,7 @@ int main() {
     RUN(RowsOfDifferentWidths());
     RUN(RunsAndNulls());
     RUN(CountsOfOneNumber());
+    RUN(CountsOfOneText());
     RUN(SumsOfARunThatDoNotFit());
     RUN(SumsOfNarrowedNumbers());
     RUN(EndsOfEveryIntegerType());
@@ -886,6 +958,7 @@ int main() {
     RUN(EqualRanksKeepTheFirstOfARun());
     RUN(RowsOfARunAreHandedBack({Col("k"), Col("m")}, {CountRows(), Col("v").Max()}));
     RUN(RowsOfARunAreHandedBack({Col("k")}, {CountRows()}));
+    RUN(RowsOfARunAreHandedBack({Col("s")}, {CountRows()}));
     RUN(RowsWithoutRoomWait());
     RUN(ErrorsAreThoseOfSingleRows());
     RUN(ASearchTakesNoMemory());
