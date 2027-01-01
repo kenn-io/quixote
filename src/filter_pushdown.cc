@@ -30,6 +30,7 @@ struct Condition {
   // Which one of those that Place() knows it comes from, and whether it still says all that this one does.
   size_t origin = 0;
   bool exact = true;
+  bool holds = false;  // Constants of a step say that every row passes it there.
 };
 using Conditions = std::vector<Condition>;
 
@@ -193,6 +194,49 @@ bool CanFail(const BoundPlan& stage) {
   return GroupingCanFail(stage) || std::ranges::any_of(stage.keys, overflows) || std::ranges::any_of(stage.values, overflows);
 }
 
+bool ReadsColumns(const BoundExpr& expr) {
+  bool any = false;
+  VisitColumnRefs(expr, [&](size_t) { any = true; });
+  return any;
+}
+
+// A value that is the same in every row, such as the year that a branch gives to all rows of its file.
+bool IsConstant(const BoundExpr& expr) { return !ReadsColumns(expr) && !CanFailOnAnyRow(expr); }
+
+// Whether a condition without columns holds.
+bool Holds(const ExprPtr& condition) {
+  BoundPlan test;
+  test.predicates = {condition};
+  std::pmr::monotonic_buffer_resource memory;
+  KernelScratch scratch(&memory);
+  std::pmr::vector<uint32_t> selection(&memory);
+  return !SelectRows(scratch, test, {}, 0, 1, selection, nullptr).empty();
+}
+
+// What is left of a condition after its parts without columns are decided. Nothing if all of it is, and then `holds` says how.
+// A part that is null passes no row, as one that is false.
+ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
+  CheckStack();
+  if (!ReadsColumns(*condition)) {
+    holds = Holds(condition);
+    return nullptr;
+  }
+  if (condition->op != Op::And && condition->op != Op::Or) return condition;
+  const bool both = condition->op == Op::And;
+  bool left_holds = false, right_holds = false;
+  auto left = Undecided(condition->left, left_holds), right = Undecided(condition->right, right_holds);
+  if (left && right) return Both(condition->op, std::move(left), std::move(right));
+  // Here at most one of them has columns. What the other one says can be enough.
+  const bool other = left ? right_holds : left_holds;
+  if (left || right) {
+    if (other == both) return left ? left : right;
+    holds = other;
+    return nullptr;
+  }
+  holds = both ? left_holds && right_holds : left_holds || right_holds;
+  return nullptr;
+}
+
 // Whether the condition compares columns with constants or with each other. Then it needs all of them for every row, unlike a CASE.
 bool Compares(const BoundExpr& e) {
   CheckStack();
@@ -328,6 +372,7 @@ class Pusher {
     // text that cannot fail is made for all rows and read twice, and not made twice for the rows that stay. For a number that
     // would take longer: a filter and a grouping compute one while they read the rows.
     void Add(const BoundPlan& stage, const ExprPtr& above, const Condition& ahead) {
+      if (ahead.holds) return;
       const auto& columns = stage.aggregate ? stage.keys : stage.values;
       bool computes = false, fails = !ahead.exact || stage.emit_row_position;
       VisitColumnRefs(*above, [&](size_t c) {
@@ -547,9 +592,18 @@ class Pusher {
 
   // The same for the stage itself, which can test it before it computes its values. If one of these values fails in the
   // condition, the stage fails on the row anyway. But the condition itself must not fail: another one above can drop the row.
+  // What it says about constants of the stage, such as the year of a file, is decided here.
   std::optional<Condition> AheadOfValues(const BoundPlan& stage, const Condition& condition) const {
     if (CanFailOnAnyRow(*condition.expr)) return {};
-    return Below(stage, condition);
+    auto ahead = Below(stage, condition);
+    if (ahead && ReadsConstant(stage, *condition.expr)) if (auto left = Undecided(ahead->expr, ahead->holds)) ahead->expr = std::move(left);
+    return ahead;
+  }
+
+  static bool ReadsConstant(const BoundPlan& stage, const BoundExpr& condition) {
+    bool any = false;
+    if (!stage.aggregate && Computes(stage)) VisitColumnRefs(condition, [&](size_t c) { any = any || (c < stage.values.size() && IsConstant(*stage.values[c])); });
+    return any;
   }
 
   struct PlacedInput { TreePtr<Input> input; std::vector<bool> tested; };
@@ -572,9 +626,11 @@ class Pusher {
     const auto inside = all ? conditions : Conditions{};
     auto left = Place(plan.left, inside, false), right = Place(plan.right, inside, false);
     std::vector<bool> tested(conditions.size());
-    // If one side tests a condition, the other one does it as well. Then nobody has to do it above.
+    // If one side tests a condition, the other one does it as well. Then nobody has to do it above. But one about a constant of a side stays
+    // there, too: a side that nobody wants goes as a whole later on, see MoveFiltersIntoUnions.
     if (all) for (size_t c = 0; c < conditions.size(); ++c)
-      tested[c] = (left.tested[c] || right.tested[c]) && (left.tested[c] || TestAtEnd(left.part, conditions[c])) &&
+      tested[c] = !ReadsConstant(*plan.left.plan, *conditions[c].expr) && !ReadsConstant(*plan.right.plan, *conditions[c].expr) &&
+                  (left.tested[c] || right.tested[c]) && (left.tested[c] || TestAtEnd(left.part, conditions[c])) &&
                   (right.tested[c] || TestAtEnd(right.part, conditions[c]));
     if (Same(left.part, plan.left) && Same(right.part, plan.right)) return {input, std::move(tested)};
     return {std::make_shared<Input>(input->schema, std::make_shared<const SetPlan>(std::move(left.part), std::move(right.part), plan.kind)), std::move(tested)};
@@ -760,49 +816,6 @@ bool CanGo(const JoinChild& part, bool tested = false) {
   return IsUnionAll(input) ? CanGo(input.set_op->left, tested) && CanGo(input.set_op->right, tested) : input.scan || input.table;
 }
 
-bool ReadsColumns(const BoundExpr& expr) {
-  bool any = false;
-  VisitColumnRefs(expr, [&](size_t) { any = true; });
-  return any;
-}
-
-// A value that is the same in every row, such as the year that a branch gives to all rows of its file.
-bool IsConstant(const BoundExpr& expr) { return !ReadsColumns(expr) && !CanFailOnAnyRow(expr); }
-
-// Whether a condition without columns holds.
-bool Holds(const ExprPtr& condition) {
-  BoundPlan test;
-  test.predicates = {condition};
-  std::pmr::monotonic_buffer_resource memory;
-  KernelScratch scratch(&memory);
-  std::pmr::vector<uint32_t> selection(&memory);
-  return !SelectRows(scratch, test, {}, 0, 1, selection, nullptr).empty();
-}
-
-// What is left of a condition after its parts without columns are decided. Nothing if all of it is, and then `holds` says how.
-// A part that is null passes no row, as one that is false.
-ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
-  CheckStack();
-  if (!ReadsColumns(*condition)) {
-    holds = Holds(condition);
-    return nullptr;
-  }
-  if (condition->op != Op::And && condition->op != Op::Or) return condition;
-  const bool both = condition->op == Op::And;
-  bool left_holds = false, right_holds = false;
-  auto left = Undecided(condition->left, left_holds), right = Undecided(condition->right, right_holds);
-  if (left && right) return Both(condition->op, std::move(left), std::move(right));
-  // Here at most one of them has columns. What the other one says can be enough.
-  const bool other = left ? right_holds : left_holds;
-  if (left || right) {
-    if (other == both) return left ? left : right;
-    holds = other;
-    return nullptr;
-  }
-  holds = both ? left_holds && right_holds : left_holds || right_holds;
-  return nullptr;
-}
-
 // Moves the conditions above a UNION ALL into its branches. One that only reads constants of a branch is decided here: the
 // branch goes, or the condition does. The rows that pass any other have to be copied to come up through the union, so a
 // condition that most rows pass is faster above it. Those only move if the footers of files rule out enough of the rows.
@@ -953,8 +966,10 @@ class UnionFilter {
         ExprCopies copies;
         const auto own = ReplaceColumns(condition, plan.values, false, copies);
         bool holds = false;
-        if (auto left = Undecided(own, holds)) out->predicates.push_back(std::move(left));
-        else if (holds) continue;
+        if (auto left = Undecided(own, holds)) {
+          // Where a value can fail, the branch has it already.
+          if (std::ranges::none_of(out->predicates, [&](const auto& e) { return BoundExprEqual(e, left); })) out->predicates.push_back(std::move(left));
+        } else if (holds) continue;
         else if (!CanGo(branch)) out->predicates.push_back(own);
         else return Nothing(plan.schema, columns);
       }

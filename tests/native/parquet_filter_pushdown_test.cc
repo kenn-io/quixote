@@ -76,6 +76,10 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
     // The count of all rows would not need any scan.
     const auto run = Run(session, "SELECT count(*) FILTER (WHERE price >= 0) FROM " + years + " WHERE " + condition);
     CHECK(run.groups_total == 10 * scans && run.result == rows);
+    // The same if a value of the branches can fail. Nobody reads it here.
+    const auto with_cast = Run(session, "SELECT count(*) FILTER (WHERE price >= 0) FROM (SELECT 2010 AS year, *, CAST(amount AS INTEGER) AS n FROM year0 UNION ALL "
+                                        "SELECT 2011, *, CAST(amount AS INTEGER) FROM year1 UNION ALL SELECT 2012, *, CAST(amount AS INTEGER) FROM year2) t WHERE " + condition);
+    CHECK(with_cast.groups_total == run.groups_total && with_cast.groups_pruned == run.groups_pruned && with_cast.result == rows);
   }
   // From one year into the next, five row groups of the last one and one of that before.
   const auto across = Run(session, "SELECT count(*) FROM " + years + " WHERE (year > 2011 AND day >= 250) OR (year = 2011 AND day < 110)");
