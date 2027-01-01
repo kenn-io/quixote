@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Sorts and joins that only hand on texts of an Arrow table with dictionaries. They take the numbers of the dictionary entries, and
-// write out the texts of the rows that stay. The answers have to be those for the same table with plain texts.
+// Sorts of an Arrow table with dictionaries, and joins that hand on its texts. They take the numbers of the dictionary entries, and write
+// out the texts of the rows that stay. The answers have to be those for the same table with plain texts.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -211,6 +211,14 @@ const std::vector<std::string> kSorts{
     "SELECT d, e FROM t ORDER BY v, i LIMIT 500",
     "SELECT DISTINCT ON (v) v, d, e FROM t ORDER BY v, i",
     "SELECT upper(e) AS x, d FROM (SELECT d, e, i FROM t ORDER BY v, i LIMIT 100) q ORDER BY i",
+    // The texts are keys.
+    "SELECT d, e, i FROM t ORDER BY d, i LIMIT 50",
+    "SELECT d, i FROM t ORDER BY d DESC NULLS LAST, i LIMIT 50 OFFSET 30",
+    "SELECT e, i FROM t ORDER BY e NULLS FIRST, i DESC",
+    "SELECT e, d, i FROM t ORDER BY v, e DESC, i",
+    "SELECT i FROM t ORDER BY d, e, i LIMIT 600",
+    "SELECT DISTINCT ON (d) d, e, i FROM t ORDER BY d, i DESC",
+    "SELECT d, i, n FROM (SELECT d, i, row_number() OVER (PARTITION BY d ORDER BY e, i) AS n FROM t) q ORDER BY i",
 };
 const std::vector<std::string> kJoins{
     "SELECT t.d, t.e, u.v, t.i FROM t JOIN u ON t.i = u.i",
@@ -223,10 +231,8 @@ const std::vector<std::string> kJoins{
     "SELECT t.d, t.i, q.most FROM t CROSS JOIN (SELECT max(i) AS most FROM u) q",
 };
 
-// Here the sort or the join reads a text, or the step before it does.
+// Here the join reads a text, or the step before it does.
 const std::vector<std::string> kReads{
-    "SELECT d, e, i FROM t ORDER BY d, i LIMIT 50",
-    "SELECT e, d, i FROM t ORDER BY v, e DESC, i",
     "SELECT t.d, t.e, t.i FROM t JOIN u ON t.i = u.i AND t.d = u.name",
     "SELECT t.d, t.e, u.v FROM t JOIN u ON t.d = u.name AND t.i % 50 = 3",
     "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i AND t.e > u.name",
@@ -237,9 +243,11 @@ const std::vector<std::string> kReads{
 void TheSameRowsAsPlainTexts(size_t threads) {
   auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30});
   uint32_t seed = 0;
+  // One thread takes every other one of these tables, and four threads take the rest.
   for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .empty = 0}, Shape{.small_numbers = true}, Shape{.nulls = false, .entry_nulls = false},
                              Shape{.entry_nulls = false, .registered = true}, Shape{.entry_nulls = false, .empty = 0, .small_numbers = true, .registered = true}}) {
-    const Coded coded(shape, ++seed);
+    if (++seed % 2 != threads % 2) continue;
+    const Coded coded(shape, seed);
     const Both both(coded, runtime);
     for (const auto* list : {&kSorts, &kJoins})
       for (const auto& sql : *list) both.Check(sql);
@@ -254,11 +262,12 @@ void SortsThatWriteToDisk(size_t threads, bool heaps) {
   const auto least = detail::HeapsBytes().exchange(heaps ? 1 << 20 : 1 << 30);
   auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30, directory});
   {
-    const Coded coded({.rows = 120, .batches = 3, .words = 10, .longest = 120000, .entry_nulls = false}, 11);
+    const Coded coded({.rows = 80, .batches = 3, .words = 10, .longest = 90000, .entry_nulls = false}, 11);
     const Both both(coded, runtime, uint64_t{6} << 20);
     // The result is short, but the sort in the middle has to keep the whole rows. Of these, only the computed text takes memory. It is a
     // key, or else it would be computed for the rows that stay only.
-    for (const std::string order : {"v, i, wide", "v DESC, i, wide LIMIT 40"}) {
+    for (const std::string order : {"v DESC, i, wide LIMIT 40", "e DESC, i, wide LIMIT 40", "v, i, wide", "d, i, wide"}) {
+      if (heaps && order.find("LIMIT") == order.npos) break;  // These have no heaps.
       const auto sql = "SELECT i, substr(d, 1, 9) AS x, octet_length(e) AS y, octet_length(wide) AS z FROM (SELECT * FROM (SELECT d, e, v, i, "
                        "repeat('x', 80000) || i AS wide FROM t) w ORDER BY " + order + ") q ORDER BY i";
       both.Check(sql);

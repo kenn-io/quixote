@@ -67,13 +67,23 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
 }
 
+// Not inline, so that plain texts pay no more than the test for it.
+[[gnu::noinline]] StringValue TextOfEntry(const Column& column, uint64_t row) {
+  return Valid(column, row) ? StringAt(*Dictionary(column), Load<uint32_t>(column, row)) : StringValue();
+}
+// The text in a row of an input batch, which can come as the number of a dictionary entry. In files and results there are only texts.
+inline StringValue TextAt(const Column& column, uint64_t row) {
+  if (column.children) [[unlikely]] return TextOfEntry(column, row);
+  return StringAt(column, row);
+}
+
 // Offer the worst row of a full heap to the scan. A null bounds nothing here:
 // rows on either side of it still need the operator's own comparison.
 void PublishCutoff(TopKCutoff& cutoff, const BoundPlan& plan, std::span<const Column> columns, uint64_t row,
                    uint64_t ordinal) {
   const auto c = plan.order.front().column;
   if (!Valid(columns[c], row)) return;
-  if (cutoff.is_text()) cutoff.TightenText(*StringAt(columns[c], row), ordinal);
+  if (cutoff.is_text()) cutoff.TightenText(*TextAt(columns[c], row), ordinal);
   else cutoff.Tighten(Value(plan.schema.fields[c].type, columns[c], row), ordinal);
 }
 
@@ -323,7 +333,7 @@ bool BeforeRows(const BoundPlan& plan, std::span<const Column> a, uint64_t left,
     if (!va) continue;
     const auto type = plan.schema.fields[key.column].type;
     if (type.has_byte_offsets() || type.is_floating()) {
-      auto cmp = type.has_byte_offsets() ? StringAt(ca, left)->compare(*StringAt(cb, right)) :
+      auto cmp = type.has_byte_offsets() ? TextAt(ca, left)->compare(*TextAt(cb, right)) :
                 type == Type::Float32 ? FloatCompare(Load<float>(ca, left), Load<float>(cb, right)) :
                 FloatCompare(Load<double>(ca, left), Load<double>(cb, right));
       if (cmp) return key.descending ? cmp > 0 : cmp < 0;
@@ -382,7 +392,7 @@ inline HeapStep NextHeapStep(uint64_t rows, uint64_t done, bool from_end) {
                         uint64_t worst_row, bool earlier) {
   const auto& key = plan.order.front();
   const StringColumnView values(columns[key.column]);
-  const auto threshold = StringAt(worst[key.column], worst_row);
+  const auto threshold = TextAt(worst[key.column], worst_row);
   for (; row < end; ++row) {
     const auto value = values.Get(row);
     if (value.has_value() != threshold.has_value()) {
@@ -853,7 +863,7 @@ class SortState {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), divided_bytes_(steps.divided), addresses_(steps.addresses),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), divided_bytes_(steps.divided), addresses_(steps.addresses), shared_out_(steps.shared_out),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_numbers_(resource_.get()), marks_(resource_.get()), split_(resource_.get()),
@@ -1033,6 +1043,7 @@ class SortState {
       if (started == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
       if (started == EmitMode::ParallelCollect) return ParallelCollectStep(query, 0);
       if (started == EmitMode::ParallelStream) return ParallelStreamStep(query, 0);
+      if (started == EmitMode::Files) return BeginFiles(query);  // The others have put out all rows already.
       if (query.IsTerminal()) return InvokeResult::Cancelled;
       if (output_->stopped) return InvokeResult::Finished;
     }
@@ -1343,6 +1354,7 @@ class SortState {
       return EmitMode::Serial;
     }
     query.Wake();
+    if (shared_out_) (*shared_out_)();
     return emit_mode_.load(std::memory_order_acquire);
   }
 
@@ -3000,7 +3012,7 @@ class SortState {
         auto bytes = each;
         for (const auto& key : plan_->order)
           if (const auto& column = Columns(batches_[row.batch])[key.column]; plan_->schema.fields[key.column].type.has_byte_offsets() && Valid(column, row.row))
-            bytes += StringAt(column, row.row)->size();
+            bytes += TextBytes(column, row.row);
         if (marked_bytes_ + bytes > room || row.row > UINT32_MAX) return;  // A long text can be most of the memory.
         marks_.push_back({BoundAt(row), step, bytes});
         std::ranges::push_heap(marks_, later);
@@ -3432,6 +3444,7 @@ class SortState {
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
   const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_, divided_bytes_;
   const double addresses_;
+  const std::function<void()>* const shared_out_;
   // What a sort that can write to disk leaves free while it takes in rows, for the stages below it.
   const uint64_t kept_free_;
   SortClaims claims_;
@@ -4458,7 +4471,7 @@ uint64_t KeyOrder::Word(const Entry& entry, uint32_t index, uint32_t part) const
       break;
     }
     case Kind::Text: {
-      const auto text = *StringAt(column, entry.row);
+      const auto text = *TextAt(column, entry.row);
       const auto left = text.size() - std::size_t{part} * 7;
       const auto take = std::min<std::size_t>(left, 7);
       const auto* bytes = reinterpret_cast<const uint8_t*>(text.data()) + std::size_t{part} * 7;

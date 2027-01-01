@@ -283,6 +283,19 @@ On macOS, install Xcode and select it with `xcode-select`. The runner takes a
 separate whole-process Time Profiler recording, including Python startup, and
 writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
 
+## See what makes the library large
+
+On Linux, `scripts/code_size.py` adds up the machine code of a build by part of the engine, by source file and by
+function with all its instances. With a second build it shows the largest changes first:
+
+```sh
+cmake --build --preset dev --target quixote_adbc_shared
+uv run --no-sync python scripts/code_size.py build/dev
+```
+
+Files that only some queries need are compiled for size. Their list, `quixote_compiled_for_size` in `CMakeLists.txt`, says
+what belongs there.
+
 ## Optional Arrow adapter and full installation check
 
 Point the Arrow preset at the application SDK; the preset keeps Python disabled:
