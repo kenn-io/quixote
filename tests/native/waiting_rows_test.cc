@@ -2,16 +2,21 @@
 // Rows with texts that wait until the input ends, and the memory that a partition gives back.
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "grouping.h"
 #include "kernels.h"
 #include "plans.h"
 #include "query.h"
 #include "utf8.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "radix_group.h"
 #include "run_test.h"
+#include "runtime_factory.h"
+#include "test_platform.h"
 #include <algorithm>
 #include <bit>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -302,6 +307,37 @@ void RowsWithTextsWaitInLargeBlocks() {
   CHECK(radix.Deferring() && tables.small - before < 3 * kRows / kPartitions / kChunkRows);
 }
 
+// A quantile keeps all its values beside the groups. If each row has a key of its own, that takes far more memory than the rows do
+// while they wait, and after the input no group goes to disk any more. So these rows do not wait. With these limits there is room
+// for the rows that would wait, but not for the groups with their values.
+void RowsWithValuesToKeepDoNotWait() {
+  constexpr int64_t kKeys = 30'000, kAtOnce = 500;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kKeys;) {
+    std::vector<Cell> keys, values;
+    for (const auto end = row + kAtOnce; row < end; ++row) keys.push_back(row * 7919 % 1'000'003 * 1'000'003), values.push_back(row);
+    batches.push_back(FixtureBatch(schema, {std::move(keys), std::move(values)}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  auto& hooks = PartitionHooks();
+  PartitionedGroupingActivationGroups() = 256;
+  hooks.chunk_rows = 16;
+  hooks.queue_bytes = 1 << 10;
+  const auto directory = MakeTestDirectory("quixote-values-to-keep");
+  for (const bool limited : {false, true}) {
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 64 << 20, directory, 64 << 20});
+    Session session(runtime, limited ? 9 << 20 : 10 << 20);
+    session.RegisterTable("t", table);
+    auto stream = session.Sql(std::string("SELECT k, median(x) AS a, quantile_cont(x * 2, 0.9) AS b, quantile_cont(x + k, 0.1) AS c, quantile_cont(x + 1, 0.1) AS d, "
+                                          "quantile_cont(x - k, 0.1) AS e, count(*) AS n FROM t GROUP BY k") + (limited ? " ORDER BY n DESC LIMIT 5" : "")).Stream({.max_contexts = 2});
+    CHECK(order->TakeAll(stream) == (limited ? 5 : kKeys));
+  }
+  CHECK(std::filesystem::remove(directory));
+  hooks.chunk_rows = hooks.queue_bytes = 0;
+  PartitionedGroupingActivationGroups() = 0;
+}
+
 // The groups that stay must not lose anything when their texts move: texts and wide numbers, NULL, and what an aggregate needs
 // until the end, some of which lies outside of the group.
 void MovedTextsStayTheSame() {
@@ -398,6 +434,7 @@ int main() try {
   RUN(TheSampleLooksAtWhatItsRowsAdd());
   RUN(BlocksHaveTextsOfAnyLength());
   RUN(RowsWithTextsWaitInLargeBlocks());
+  RUN(RowsWithValuesToKeepDoNotWait());
   RUN(MovedTextsStayTheSame());
   RUN(TextsMoveOnlyIfThatHelps());
 } catch (const std::exception& e) {

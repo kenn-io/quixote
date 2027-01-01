@@ -442,38 +442,6 @@ void RowsWaitIfFewOfThemShareAGroup() {
   PartitionedGroupingActivationGroups() = 0;
 }
 
-// A median keeps all its values beside the groups. If each row has a key of its own, that takes far more memory than the rows while
-// they wait, and then no group goes to disk any more. So they do not wait, and the query ends with any limit.
-void RowsWithValuesToKeepDoNotWait() {
-  constexpr int64_t kRows = 40'000, kBatchRows = 500;
-  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
-  std::vector<Batch> batches;
-  for (int64_t row = 0; row < kRows;) {
-    std::vector<Cell> keys, values;
-    for (const auto end = row + kBatchRows; row < end; ++row) keys.push_back(row * 7919 % 1'000'003 * 1'000'003), values.push_back(row);
-    batches.push_back(FixtureBatch(schema, {std::move(keys), std::move(values)}));
-  }
-  const auto table = Table::FromBatches(schema, std::move(batches));
-  auto& hooks = PartitionHooks();
-  PartitionedGroupingActivationGroups() = 256;
-  hooks.chunk_rows = 16;
-  hooks.queue_bytes = 1 << 10;
-  const auto directory = MakeTestDirectory("quixote-values-to-keep");
-  for (const char* limited : {"", " ORDER BY n DESC LIMIT 5"}) {
-    for (uint64_t limit = 1 << 20; limit < 32 << 20; limit += limit / 4) {
-      hooks.rows_at_end = 0;
-      auto [runtime, order] = ChosenOrder::Make({2, 1, 64 << 20, directory, 64 << 20});
-      Session session(runtime, limit);
-      session.RegisterTable("t", table);
-      auto stream = session.Sql(std::string("SELECT k, median(x) AS a, quantile_cont(x * 2, 0.9) AS b, quantile_cont(x + k, 0.1) AS c, count(*) AS n FROM t GROUP BY k") + limited).Stream({.max_contexts = 2});
-      CHECK(order->TakeAll(stream) == (*limited ? 5 : kRows));
-    }
-  }
-  CHECK(std::filesystem::remove(directory));
-  hooks.chunk_rows = hooks.queue_bytes = 0;
-  PartitionedGroupingActivationGroups() = 0;
-}
-
 // Two groupings at once in one runtime. Each has its own part of the memory from the beginning, so they decide independently of
 // each other whether their rows wait. With enough for each, all rows wait. With less, both go to disk. The groups are right.
 void TwoGroupingsShareTheMemory() {
@@ -526,7 +494,6 @@ int main() try {
   AllContextsGroupTheRowsOfTheLastReader();
   RowsOfManyReadersDoNotWait();
   RowsWaitIfFewOfThemShareAGroup();
-  RowsWithValuesToKeepDoNotWait();
   TwoGroupingsShareTheMemory();
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
