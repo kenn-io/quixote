@@ -21,6 +21,7 @@
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "show_row.h"
 #include "sort.h"
 #include "sql/catalog.h"
@@ -276,6 +277,31 @@ void TheSameRowsAsPlainTexts(size_t threads) {
   }
 }
 
+// A text that comes as a number is no more work than a number. So these queries take no more threads than one over a number, and the others
+// take all, because nobody knows how long their texts are.
+void NumbersTakeFewThreads() {
+  auto runtime = MakeTestRuntime({32, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 100000, .batches = 1, .nulls = false, .entry_nulls = false, .empty = 9}, 71);
+  const Both both(coded, runtime);
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  const auto threads = [&](const std::string& sql) { return detail::InputContexts(detail::QueryAccess::Data(both.numbers.Sql(sql)), {}); };
+  const auto few = threads("SELECT v, count(*) AS n FROM t GROUP BY v");
+  for (const std::string sql : {"SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT v, max(d) AS m, count(e) AS n FROM t GROUP BY v", "SELECT i, d FROM t ORDER BY i LIMIT 10",
+                                "SELECT i FROM t WHERE d = 'x1' AND e LIKE '%2%'", "SELECT count(*) AS n FROM (SELECT d, i FROM t WHERE upper(d) <> 'X') q",
+                                "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d"})
+    if (threads(sql) > few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  for (const std::string sql : {"SELECT d, i FROM t", "SELECT d, i FROM t ORDER BY i", "SELECT max(upper(d)) AS m FROM t", "SELECT i FROM t WHERE d || e > 'x' LIMIT 10",
+                                "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k"})
+    if (threads(sql) <= few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  // Not all tables can promise that a text comes as a number.
+  auto other = coded.table;
+  other.dictionary_columns = {1, 1, 0, 0};
+  Session session(runtime, uint64_t{1} << 28);
+  session.RegisterQuery("t", interop::ScanTable(session, std::make_shared<const interop::TableInMemory>(std::move(other))));
+  CHECK(detail::InputContexts(detail::QueryAccess::Data(session.Sql("SELECT d, count(*) AS n FROM t GROUP BY d")), {}) > few);
+  detail::RowsPerContext() = in_tests;
+}
+
 // The scan writes texts out and tells how long they were. From that the query finds how many rows fit into the next step. If a scan does
 // not tell it, a step soon has only a row or two, and these queries take thousands of steps.
 void StepsByTheLengthOfTheTexts() {
@@ -384,6 +410,7 @@ int main() {
   try {
     RUN(TheSameRowsAsPlainTexts(1));
     RUN(TheSameRowsAsPlainTexts(4));
+    RUN(NumbersTakeFewThreads());
     RUN(StepsByTheLengthOfTheTexts());
     RUN(SortsThatWriteToDisk(1, false));
     RUN(SortsThatWriteToDisk(4, false));
