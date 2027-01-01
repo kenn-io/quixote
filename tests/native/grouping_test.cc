@@ -2386,7 +2386,7 @@ void SpilledCountsAndCancellation() {
     auto runtime = MakeTestRuntime({1, 1, 16 << 20, path});
     Session session(runtime, 3 << 20);
     const auto binding = RuntimeAccess::Bind(session);
-    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1, 1, std::nullopt);
     auto input = std::make_shared<MergeInput>(batch);
     auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();

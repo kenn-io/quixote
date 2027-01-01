@@ -5376,4 +5376,8 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     return lazy->serial->Invoke(query, index);
   };
 }
+bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
+  const auto k = limit.row_limit.value_or(0), offset = limit.row_offset;
+  return !sort.order.empty() && k && (!offset || (k <= RowOrder::run_rows && offset <= RowOrder::run_rows - k));
+}
 }  // namespace quixote::detail

@@ -1753,6 +1753,8 @@ void Bind(nb::module_& module) {
     .def_ro("total_spilled_bytes", &QueryProfile::total_spilled_bytes)
     .def_ro("memory_limit", &QueryProfile::memory_limit, "How much memory the query could use in the end. If nobody has set its limit,\nthat can be more than session.query_memory_limit.")
     .def_ro("cpu_threads", &QueryProfile::cpu_threads)
+    .def_ro("query_threads", &QueryProfile::query_threads)
+    .def_ro("estimated_cpu_ns", &QueryProfile::estimated_cpu_ns)
     .def_ro("io_threads", &QueryProfile::io_threads)
     .def_ro("spans_dropped", &QueryProfile::spans_dropped);
   nb::class_<Table>(module, "Result", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
