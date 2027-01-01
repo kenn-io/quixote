@@ -142,9 +142,11 @@ void TheRowsStay() {
   std::filesystem::remove(path);
 }
 
-// Where a condition goes. EXPLAIN says it.
+// Where a condition goes. EXPLAIN says it. Nearly all rows pass some of them. They are worth it, too: each row that does not can have many
+// partners, which the join would all look at.
 void WhereEachGoes(const Session& session) {
-  const auto a = session.Sql("SELECT range AS k, range AS x, range::VARCHAR AS s FROM range(100)"), b = session.Sql("SELECT range AS l, range AS y, range::VARCHAR AS t FROM range(100)");
+  const auto a = session.FromTable(session.Sql("SELECT range AS k, range AS x, range::VARCHAR AS s FROM range(100)").Collect());
+  const auto b = session.FromTable(session.Sql("SELECT range AS l, range AS y, range::VARCHAR AS t FROM range(100)").Collect());
   const std::string left_filter = "] -> filter, ", right_filter = "] -> filter)", key = ", partners only for ";
   struct Case { std::vector<JoinType> types; std::string condition, says; };
   using enum JoinType;
@@ -156,8 +158,8 @@ void WhereEachGoes(const Session& session) {
            {{Inner, Left, LeftAnti, LeftSemi, RightSemi}, "never", right_filter}, {{Right, RightAnti}, "never", left_filter}, {{Full}, "never", key + "right rows that pass a filter ("},
            {{Inner, Left, Right, Full, LeftAnti, LeftSemi, RightSemi, RightAnti}, "both", ""}, {{Inner, Left, Full, LeftAnti, LeftSemi}, "left or right", ""},
            {{Inner, Left, Right, Full, LeftAnti, LeftSemi, RightSemi, RightAnti}, "always", ""}})
-    for (const auto type : types) {
-      const auto text = a.Join(b, {"k"}, {"l"}, type, std::ranges::find(Conditions(), condition, &Condition::name)->expr).Explain();
+    for (const auto type : types) for (const bool texts : {false, true}) {
+      const auto text = a.Join(b, {texts ? "s" : "k"}, {texts ? "t" : "l"}, type, std::ranges::find(Conditions(), condition, &Condition::name)->expr).Explain();
       for (const auto& part : {left_filter, right_filter, key})
         if ((text.find(part) != text.npos) != says.starts_with(part) || text.find(says) == text.npos) throw std::runtime_error(kTypes.at(type) + " join, " + condition + ": " + text);
     }

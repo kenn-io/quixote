@@ -849,16 +849,6 @@ WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const 
   return out;
 }
 
-std::optional<double> ShareInMemory(const Input& input, const std::vector<ExprPtr>& own, const std::vector<ExprPtr>& conditions) {
-  if (!IsInMemory(input)) return {};
-  auto all = own;
-  const auto before = own.empty() ? std::nullopt : CountInSample(input, own);
-  all.insert(all.end(), conditions.begin(), conditions.end());
-  const auto after = CountInSample(input, all);
-  if (!after) return {};
-  return static_cast<double>(after->passed) / std::max(1.0, static_cast<double>(before ? before->passed : after->all));
-}
-
 WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, const WaitingConditions& later) {
   WaitingConditions out{{}, later.values};
   // In place of a right row that is missing, an as-of join would take another one. And a join that allows a left row one partner
@@ -907,7 +897,13 @@ WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, cons
 bool DropsMany(const Input& input, const std::vector<ExprPtr>& own, const std::vector<ExprPtr>& conditions) {
   // To test a row in the scan took 68 instructions with one condition, and to give it to a join and to test it there 170.
   constexpr double kMostLeft = 0.6;
-  if (IsInMemory(input)) return ShareInMemory(input, own, conditions).value_or(0) <= kMostLeft;
+  if (IsInMemory(input)) {
+    auto all = own;
+    const auto before = own.empty() ? std::nullopt : CountInSample(input, own);
+    all.insert(all.end(), conditions.begin(), conditions.end());
+    const auto after = CountInSample(input, all);
+    return !after || static_cast<double>(after->passed) <= kMostLeft * static_cast<double>(before ? before->passed : after->all);
+  }
   return !input.scan || sql::EstimateShare(*input.scan, own, conditions) <= kMostLeft;
 }
 

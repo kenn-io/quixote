@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "join_conditions.h"
-#include "filter_pushdown.h"
 #include "join.h"
 #include "kernels.h"
 #include "scan_predicate.h"
 #include "stack_guard.h"
 #include <algorithm>
 #include <memory_resource>
-#include <optional>
 #include <ranges>
 #include <string>
 #include <unordered_map>
@@ -106,18 +104,6 @@ size_t KeyFor(const Schema& schema, const std::vector<size_t>& keys) {
     return type.has_byte_offsets() ? 3 : type.id() == TypeId::Decimal128 ? 2 : type.is_floating() ? 1 : 0;
   };
   return static_cast<size_t>(std::ranges::min_element(keys, {}, cost) - keys.begin());
-}
-
-// A text is copied to get it into another column. That takes longer than to test the few rows that do not pass if each has one partner,
-// so it is not worth it if nearly all rows of a table in memory pass. Of a file nobody knows.
-bool PaysOff(const JoinChild& side, const std::vector<size_t>& keys, const Exprs& conditions) {
-  constexpr double kMostPass = 0.9;
-  if (!side.plan->schema.fields[keys[KeyFor(side.plan->schema, keys)]].type.has_byte_offsets()) return true;
-  if (side.plan->upstream || !TakesMore(*side.plan, conditions)) return true;
-  LastStage last(side, conditions);
-  Exprs below;
-  for (const auto& condition : conditions) below.push_back(last.Over(condition));
-  return ShareInMemory(*side.input, side.plan->predicates, below).value_or(0) <= kMostPass;
 }
 
 // Gives the join a new key in place of one of `left` or right.
@@ -252,13 +238,6 @@ JoinConditions SortConditions(const JoinPlan& join) {
     if (right) condition = RemapColumns(condition, [&](size_t c) { return c - left_columns; });
     (to_right ? right_drops ? out.right_filter : out.right_key : left_drops ? out.left_filter : out.left_key).push_back(std::move(condition));
   }
-  const auto keep = [&](Exprs& conditions, const JoinChild& side, const std::vector<size_t>& keys, size_t first) {
-    if (conditions.empty() || PaysOff(side, keys, conditions)) return;
-    for (const auto& condition : conditions) out.pairs.push_back(RemapColumns(condition, [&](size_t c) { return c + first; }));
-    conditions.clear();
-  };
-  keep(out.left_key, join.left, join.left_keys, 0);
-  keep(out.right_key, join.right, join.right_keys, left_columns);
   return out;
 }
 
