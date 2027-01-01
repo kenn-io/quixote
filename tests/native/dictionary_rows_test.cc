@@ -288,10 +288,13 @@ void NumbersTakeFewThreads() {
   const auto few = threads("SELECT v, count(*) AS n FROM t GROUP BY v");
   for (const std::string sql : {"SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT v, max(d) AS m, count(e) AS n FROM t GROUP BY v", "SELECT i, d FROM t ORDER BY i LIMIT 10",
                                 "SELECT i FROM t WHERE d = 'x1' AND e LIKE '%2%'", "SELECT count(*) AS n FROM (SELECT d, i FROM t WHERE upper(d) <> 'X') q",
-                                "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d"})
+                                "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d",
+                                "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 10) q", "SELECT count(*) AS n FROM t WHERE d < e"})
     if (threads(sql) > few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
   for (const std::string sql : {"SELECT d, i FROM t", "SELECT d, i FROM t ORDER BY i", "SELECT max(upper(d)) AS m FROM t", "SELECT i FROM t WHERE d || e > 'x' LIMIT 10",
-                                "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k"})
+                                "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k",
+                                "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q", "SELECT count(*) AS n FROM t WHERE d || d > 'x'",
+                                "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5"})
     if (threads(sql) <= few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
   // Not all tables can promise that a text comes as a number.
   auto other = coded.table;
