@@ -54,9 +54,12 @@ constexpr double kDecimal = 10;       // more for an operation with decimals
 constexpr double kTextValue = 20;     // more for each text that an operation reads, and for each of its bytes:
 constexpr double kTextValueByte = 0.6;
 constexpr double kGroupedRow = 60;    // to find the group of a row, and half as much for each further key
+constexpr double kFarGroup = 20;      // more if the groups do not fit into the caches, which begins at about so many:
+constexpr double kManyGroups = 1 << 20;
 constexpr double kText = 80;          // more for a text in a key, to hash it and to compare it, and for each of its bytes:
 constexpr double kTextByte = 3;
 constexpr double kBuiltRow = 50, kProbedRow = 20, kPair = 10, kSortedRow = 60, kSortedColumn = 10, kBestRow = 1;
+constexpr double kRowsOfFewValues = 256;  // See ScanPlan::HasFewValues().
 
 struct Part {
   double rows = 0, seconds = 0;
@@ -77,7 +80,7 @@ class Work {
       out.rows = static_cast<double>(RowsInMemory(input));
       out.text = Texts(input, ReadBy(input, *lowest));
     } else if (input.scan) {
-      const auto scan = Scan(input, *lowest);
+      const auto scan = Scan(input, *lowest, FirstRowsOf(plan));
       if (!scan) return {};
       out = *scan;
     } else if (input.join) {
@@ -145,8 +148,16 @@ class Work {
     const auto* limit = stage.row_limit ? &stage : next && next->row_limit && next->order.empty() && !next->aggregate && next->predicates.empty() ? next : nullptr;
     return limit && FusesTopK(stage, *limit) && *limit->row_limit + limit->row_offset <= kLateTopKMaxRows;
   }
-  // The columns that the lowest step reads. For the first rows of an order, the engine can read some of them only for these rows,
-  // but whether that pays shows only later.
+  // The step that only finds the first rows of what the lowest step gives, or null, and how many.
+  static std::pair<const BoundPlan*, double> FirstRowsOf(const BoundPlan& plan) {
+    const BoundPlan *next = nullptr, *order = nullptr, *stage = &plan;
+    for (; stage->upstream; stage = stage->upstream.get()) next = order, order = stage;
+    const bool plain = !stage->aggregate && !stage->single_row && !stage->row_limit && stage->order.empty() && stage->distinct == BoundPlan::Distinct::None;
+    if (!order || !plain || order->order.empty() || order->aggregate || !OnlyFirstRows(*order, next)) return {};
+    const auto& limit = order->row_limit ? *order : *next;
+    return {order, static_cast<double>(*limit.row_limit + limit.row_offset)};
+  }
+  // The columns that the lowest step reads.
   std::vector<bool> ReadBy(const Input& input, const BoundPlan& plan) {
     std::vector<bool> read(input.schema.fields.size(), false);
     for (const auto* list : {&plan.predicates, &plan.keys, &plan.values})
@@ -154,8 +165,16 @@ class Work {
     return read;
   }
 
-  std::optional<Part> Scan(const Input& input, const BoundPlan& plan) {
+  std::optional<Part> Scan(const Input& input, const BoundPlan& plan, std::pair<const BoundPlan*, double> first) {
     const auto read = ReadBy(input, plan);
+    // What neither the order nor a condition needs is read for the rows that are among the best of their time, or for fewer.
+    const auto [first_rows, best] = first;
+    std::vector<bool> late(read.size(), first_rows != nullptr);
+    const auto needed = [&](const BoundExpr& e) { Each(e, [&](const BoundExpr& op) { if (op.op == Op::Column) late[op.column] = false; }); };
+    if (first_rows) {
+      for (const auto& e : plan.predicates) needed(*e);
+      for (const auto& key : first_rows->order) if (key.column < plan.values.size()) needed(*plan.values[key.column]);
+    }
     const auto width = read.size();
     std::vector<size_t> columns;
     for (size_t c = 0; c < width; ++c) if (read[c]) columns.push_back(c);
@@ -167,8 +186,10 @@ class Work {
       if (const auto known = input.scan->EstimateScan(plan.predicates, std::vector<bool>(width, false)); known && known->total_rows)
         left = static_cast<double>(known->surviving_rows) / static_cast<double>(known->total_rows);
     Part out{.rows = costs->rows * left, .text = std::vector<std::optional<double>>(width)};
+    const auto touched = best * (1 + std::log(std::max(1.0, costs->rows / std::max(1.0, best))));  // See FetchPays().
     for (size_t i = 0; i < columns.size(); ++i) {
-      out.seconds += costs->columns[i].bytes * left * kByte / 1e9;
+      const auto share = late[columns[i]] ? 1 - std::exp(-touched / std::max(1.0, costs->columns[i].pages)) : 1;
+      out.seconds += costs->columns[i].bytes * left * kByte * share / 1e9;
       if (input.schema.fields[columns[i]].type.has_byte_offsets() && costs->rows) out.text[columns[i]] = costs->columns[i].plain / costs->rows;
     }
     return out;
@@ -243,7 +264,10 @@ class Work {
     }
     constexpr double kGaps = 10;  // The numbers of the orders in TPC-H are a quarter of all.
     const auto values = static_cast<double>(found.max_int) - static_cast<double>(found.min_int) + 1;
-    return found.has_int_bounds && (!all || values <= kGaps * rows) ? std::optional(values) : std::nullopt;
+    const auto range = found.has_int_bounds && (!all || values <= kGaps * rows) ? std::optional(values) : std::nullopt;
+    // The dictionaries of a file only tell a bound.
+    if (all || IsInMemory(input) || !input.scan->HasFewValues(column)) return range;
+    return std::min(range.value_or(rows), std::max(1.0, rows / kRowsOfFewValues));
   }
   // The same for what an expression gives for the rows of a step.
   std::optional<double> Values(const Input& input, const BoundPlan* step, const BoundExpr& e, bool all) {
@@ -285,13 +309,16 @@ class Work {
       if (!known || !*one) return;
       each += *one;
       bool decimal = op.type.id() == TypeId::Decimal128;
+      // A text is compared with '' by its length.
+      const auto is_empty = [](const auto& value) { return value && value->op == Op::Literal && value->type.has_byte_offsets() && value->text.empty(); };
+      const bool by_length = (op.op == Op::Equal || op.op == Op::NotEqual) && (is_empty(op.left) || is_empty(op.right));
       const auto reads = [&](const BoundExpr* value) {
         if (!value) return;
         decimal = decimal || value->type.id() == TypeId::Decimal128;
         if (!value->type.has_byte_offsets() || value->op == Op::Literal) return;
         const auto bytes = TextOf(*value, part);
         known = known && bytes && op.op != Op::Cast;  // A cast from a text reads it, and that takes longer.
-        each += kTextValue + bytes.value_or(0) * kTextValueByte;
+        if (!by_length) each += kTextValue + bytes.value_or(0) * kTextValueByte;
       };
       for (const auto* value : {&op.left, &op.right, &op.otherwise}) reads(value->get());
       for (const auto& value : op.fields) reads(value.get());
@@ -318,6 +345,16 @@ class Work {
     return most;
   }
 
+  // The column x in sum(x), and in sum(x + 1) or sum(x - 1) with any constant, if such sums are made from one.
+  static std::optional<size_t> SummedColumn(const BoundExpr& e) {
+    if (e.op != Op::Sum || !e.left) return {};
+    const auto* x = e.left.get();
+    if ((x->op == Op::Add || x->op == Op::Subtract) && x->right->op == Op::Literal) x = x->left.get();
+    while (x->op == Op::Cast) x = x->left.get();
+    const auto bits = x->type.integer_bits();
+    return x->op == Op::Column && bits && bits <= 32 ? std::optional(x->column) : std::nullopt;
+  }
+
   bool Step(const Input& input, const BoundPlan& stage, bool only_first, Part& part) {
     if (!CountedStep(stage)) return false;
     double each = 0;
@@ -331,23 +368,38 @@ class Work {
       if (type.has_byte_offsets()) each += kText + bytes.value_or(0) * kTextByte;
       return !type.has_byte_offsets() || bytes;
     };
+    // At most how many values.
+    const auto values_of = [&](const BoundExpr& e) { return std::min(part.rows, Values(input, stage.upstream.get(), e, false).value_or(part.rows)); };
+    // If a text has few values, they come from files with their places in a dictionary, and each is hashed once in a batch.
+    const auto hash = [&](const BoundExpr& e, std::optional<double> bytes, double values) { return (bytes && values <= part.rows / kRowsOfFewValues) || compare(e.type, bytes); };
     // Nobody knows how many rows a condition keeps, beyond what the scan has counted already. So the next steps get all of them.
     for (const auto& e : stage.predicates) if (!count(*e)) return false;
     bool distinct = false;
     std::vector<std::optional<double>> text;  // The keys come first among the columns that a step gives.
+    double groups = 1, different = 0;
     for (const auto& e : stage.keys) {
       text.push_back(TextOf(*e, part));
-      if (!count(*e) || !compare(e->type, text.back())) return false;
+      const auto values = values_of(*e);
+      if (!count(*e) || !hash(*e, text.back(), values)) return false;
+      groups = std::min(part.rows, groups * values);
     }
-    if (!stage.keys.empty()) each += kGroupedRow * (0.5 + 0.5 * static_cast<double>(stage.keys.size()));
+    if (!stage.keys.empty()) each += kGroupedRow * (0.5 + 0.5 * static_cast<double>(stage.keys.size())) + (groups > kManyGroups ? kFarGroup : 0);
+    std::vector<size_t> summed;
     for (const auto& e : stage.values) {
       text.push_back(TextOf(*e, part));
+      // Without groups, sum(x), sum(x + 1), sum(x + 2) and so on come from one sum.
+      if (const auto x = stage.keys.empty() ? SummedColumn(*e) : std::nullopt) {
+        if (std::ranges::find(summed, *x) != summed.end()) continue;
+        summed.push_back(*x);
+      }
       if (!count(*e)) return false;
       if (!IsDistinctAggregate(e->op)) continue;
-      if (!compare(e->left->type, TextOf(*e->left, part))) return false;
+      const auto values = values_of(*e->left);
+      if (!hash(*e->left, TextOf(*e->left, part), values)) return false;
       distinct = true;
+      different = std::max(different, std::min(part.rows, groups * values));
     }
-    if (distinct) each += kGroupedRow;
+    if (distinct) each += kGroupedRow + (different > kManyGroups ? kFarGroup : 0);
     if (!stage.order.empty()) {
       each += only_first ? kBestRow : kSortedRow;
       for (const auto& bytes : text) each += kSortedColumn + bytes.value_or(0) * kTextValueByte;
@@ -357,11 +409,7 @@ class Work {
     part.merges = part.merges || !stage.keys.empty() || distinct || (!stage.order.empty() && !only_first);
     part.seconds += part.rows * each / 1e9;
     if (stage.single_row || (stage.aggregate && stage.keys.empty())) part.rows = 1;
-    if (stage.aggregate && !stage.keys.empty()) {
-      std::optional<double> groups = 1;
-      for (const auto& e : stage.keys) if (const auto of = Values(input, stage.upstream.get(), *e, false)) *groups *= *of; else { groups.reset(); break; }
-      if (groups) part.rows = std::min(part.rows, *groups);
-    }
+    if (stage.aggregate && !stage.keys.empty()) part.rows = groups;
     if (stage.row_limit) part.rows = std::min(part.rows, static_cast<double>(*stage.row_limit));
     part.text = std::move(text);
     return exprs_left_ > 0;
@@ -377,7 +425,7 @@ std::size_t WorthThreads(std::optional<QueryWork> work, std::size_t threads, std
   const auto most = std::min(threads, cores);
   if (!work || most <= kFewestThreads) return most;
   // With n threads a query takes seconds / n + n * each, which is least here:
-  const double each = work->merges ? 0.0008 : 0.0001;
+  const double each = work->merges ? 0.0012 : 0.0002;
   return static_cast<std::size_t>(std::clamp(std::sqrt(work->seconds / each), static_cast<double>(kFewestThreads), static_cast<double>(most)));
 }
 

@@ -29,9 +29,9 @@ namespace {
 void ThreadsGrowWithTheRootOfTheWork() {
   const auto threads = [](double seconds, size_t all, size_t cores, bool merges = true) { return WorthThreads(detail::QueryWork{seconds, merges}, all, cores); };
   // On 192 cores: a query of a tenth of a second, one of 2, one of 8, and one of a minute.
-  CHECK(threads(0.1, 192, 192) == 32 && threads(2, 192, 192) == 50 && threads(8, 192, 192) == 100 && threads(60, 192, 192) == 192);
+  CHECK(threads(0.1, 192, 192) == 32 && threads(2, 192, 192) == 40 && threads(8, 192, 192) == 81 && threads(60, 192, 192) == 192);
   // If there is nothing to put together at the end, a further thread costs less.
-  CHECK(threads(0.1, 192, 192, false) == 32 && threads(1, 192, 192, false) == 100 && threads(4, 192, 192, false) == 192);
+  CHECK(threads(0.1, 192, 192, false) == 32 && threads(1, 192, 192, false) == 70 && threads(8, 192, 192, false) == 192);
   // No more than one for each core, also if nobody knows the work. A runtime can have fewer.
   CHECK(threads(1000, 256, 128) == 128 && WorthThreads({}, 256, 128) == 128 && WorthThreads({}, 40, 128) == 40 && threads(1000, 40, 128) == 40);
   CHECK(threads(0, 20, 128) == 20 && WorthThreads({}, 20, 128) == 20);
@@ -83,6 +83,9 @@ void AQueryOverAFileTakesWhatItIsWorth() {
   };
   const auto [few, estimate] = threads("SELECT k, count(*) FROM t GROUP BY k");
   CHECK(few == detail::kFewestThreads && estimate > 1'000'000 && estimate < 200'000'000);
+  // The estimate also shows if the query is worth all of them. This join could have 20,000 million rows.
+  const auto [all, much] = threads("SELECT a.id FROM t AS a JOIN t AS b ON a.id % 2 = b.id % 2 LIMIT 1");
+  CHECK(all == 40 && much > 10'000'000'000);
   // Without an estimate, here for a list, one for each core.
   CHECK(threads("SELECT k, count(*) FROM (SELECT k, [id] AS l FROM t) AS u WHERE list_contains(l, 7) GROUP BY k") == std::pair(uint32_t{40}, uint64_t{0}));
   // What the caller asks for counts, and nothing was estimated.
@@ -146,6 +149,38 @@ void OnlyKnownWorkIsEstimated() {
     CHECK(seconds(sql).value_or(1) > 0);
   // Nobody has counted these rows, or what these steps do.
   CHECK(!seconds("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT count(*) FROM r"));
+}
+// What the engine does once for many rows, or for few of them, is not counted for each.
+void WorkThatIsSavedIsNotCounted() {
+  Files files;
+  Session session(MakeTestRuntime({2, 1, 1 << 30}));
+  const auto path = (files.path / "t.parquet").string();
+  WriteParquet(session.Sql("SELECT range AS id, (range * 7919 % 100000)::INTEGER AS far, range * 7919 % 100000 AS wide, 'a text with few values ' || range % 10 AS few, 'a text with many values ' || range AS many FROM range(100000)"), path, {.row_group_rows = 50000, .page_rows = 100});
+  session.RegisterQuery("t", ScanParquet(session, path));
+  session.Execute("CREATE TABLE m AS SELECT * FROM t");
+  const auto seconds = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql))).value().seconds; };
+  const auto sums = [](const std::string& argument) {
+    std::string out = "sum(far)";
+    for (int i = 0; i < 50; ++i) out += ", sum(" + argument + std::to_string(i + 1) + ")";
+    return out;
+  };
+  // All come from the one sum of `far`, but not with groups, if the numbers differ by a factor, or if they have 64 bits.
+  const auto one = seconds("SELECT sum(far) FROM t");
+  CHECK(seconds("SELECT " + sums("far + ") + " FROM t") < 1.5 * one && seconds("SELECT " + sums("far - ") + " FROM t") < 1.5 * one);
+  CHECK(seconds("SELECT " + sums("far * ") + " FROM t") > 5 * one && seconds("SELECT few, " + sums("far + ") + " FROM t GROUP BY few") > 5 * one);
+  CHECK(seconds("SELECT " + sums("wide + ") + " FROM t") > 5 * one);
+  // A file says with its dictionaries that a text has few values. A table in memory does not.
+  CHECK(2 * seconds("SELECT few, count(*) FROM t GROUP BY few") < seconds("SELECT many, count(*) FROM t GROUP BY many"));
+  CHECK(2 * seconds("SELECT few, count(*) FROM t GROUP BY few") < seconds("SELECT few, count(*) FROM m GROUP BY few"));
+  CHECK(2 * seconds("SELECT count(DISTINCT few) FROM t") < seconds("SELECT count(DISTINCT many) FROM t"));
+  // The groups of the first step are few rows for the next one.
+  CHECK(seconds("SELECT a, count(*) FROM (SELECT few, max(many) AS a FROM t GROUP BY few) AS u GROUP BY a") < 1.2 * seconds("SELECT few, max(many) AS a FROM t GROUP BY few"));
+  // Other columns are read for the best rows, which are in few pages or in nearly all. Those of a condition or of the order are read for all rows.
+  const auto ten = seconds("SELECT id, many FROM t ORDER BY id LIMIT 10"), thousand = seconds("SELECT id, many FROM t ORDER BY id LIMIT 1000");
+  CHECK(1.05 * ten < thousand);
+  CHECK(seconds("SELECT id, many FROM t WHERE many <> '' ORDER BY id LIMIT 10") > thousand && seconds("SELECT id, many FROM t ORDER BY many LIMIT 10") > thousand);
+  // A text is empty if its length is zero.
+  CHECK(seconds("SELECT count(*) FROM m WHERE many <> ''") < seconds("SELECT count(*) FROM m WHERE many <> 'x'") / 3);
 }
 // A new operation, type or step is unknown until somebody puts it on the list. So this looks at all of them.
 void WhatIsNotOnTheListIsUnknown() {
@@ -221,5 +256,6 @@ int main() {
   RUN(AQueryOverAFileTakesWhatItIsWorth());
   RUN(SomeOfTheThreadsFinishAQuery());
   RUN(OnlyKnownWorkIsEstimated());
+  RUN(WorkThatIsSavedIsNotCounted());
   RUN(WhatIsNotOnTheListIsUnknown());
 }

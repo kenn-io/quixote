@@ -395,7 +395,7 @@ std::atomic<uint64_t>& HeapsBytes() {
 
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
 // whether the others get anything to do.
-// `seconds` is the estimated work, if that is why there are no more.
+// `seconds` is the estimated work, if there is an estimate.
 struct Contexts {
   std::size_t usual, all;
   std::optional<double> seconds = {};
@@ -408,7 +408,7 @@ Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool col
   if (usual > kFewestThreads && cores > kFewestThreads && !options.max_contexts && !to_sink && RowsPerContext() == kRowsPerContext) {
     const auto work = EstimateWork(data);
     const auto worth = WorthThreads(work, usual, cores);
-    if (work && worth < std::min(usual, cores)) seconds = work->seconds;
+    if (work) seconds = work->seconds;
     usual = worth;
   }
   if (!host_files_seen.load(std::memory_order_relaxed)) return {usual, usual, seconds};

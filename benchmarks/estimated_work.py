@@ -81,6 +81,7 @@ def main() -> None:
         session.execute(f"CREATE TABLE memory AS SELECT {COLUMNS.format(rows=options.rows)} FROM range({options.rows})")
         session.sql("SELECT * FROM memory").write_parquet(Path(folder) / "file.parquet", row_group_rows=50_000)
         session.register("file", str(Path(folder) / "file.parquet"))
+        most = session.sql("SELECT max(list_sum(l)) FROM memory").collect(profile=True).profile.query_threads  # Its work is unknown.
         end = time.monotonic() + options.seconds
         while time.monotonic() < end:
             sql = query(r, r.choice(["memory", "file"]), options.rows)
@@ -91,11 +92,12 @@ def main() -> None:
                 print(f"refused: {str(error).splitlines()[0][:120]}\n    {sql}")
                 continue
             estimated, used = profile.estimated_cpu_ns / 1e9, profile.total_cpu_ms / 1e3
+            counts["fewer" if profile.query_threads < most else "all threads"] += 1
             if not estimated:
-                counts["all threads"] += 1
                 continue
-            counts["fewer"] += 1
             ratios.append(used / estimated)
+            if profile.query_threads == most:
+                continue
             if used > max(0.5, 4 * estimated):
                 counts["too low"] += 1
                 print(f"{used / estimated:6.1f} times: {used:.2f} s, not {estimated:.2f}, with {profile.query_threads} threads\n    {sql}", flush=True)
