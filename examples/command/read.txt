@@ -1,0 +1,4 @@
+region  total
+------  -----
+north     200
+west       75
