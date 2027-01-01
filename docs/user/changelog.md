@@ -54,6 +54,7 @@ one in time. With little memory, queries use all their threads in most cases whe
 - **`Database`** lets several sessions share tables and views in memory. `Database::Make(runtime)` makes one, and `db->Connect()` a session of it (#1718).
 - **A table that your program provides** can hear which times a query needs (#1691) and which floating-point numbers (#1697), and not only which whole
   numbers and dates. So it can leave out what lies outside. It also hears the keys of a `LEFT JOIN` of a few rows with it (#1605).
+- **The libraries compile for 32-bit targets** such as WebAssembly. Nothing tests them there yet (#1677, #1726).
 
 ### Faster { #faster-0100 }
 
@@ -86,8 +87,9 @@ Each change was measured against the code right before it, mostly on workstation
   rows, a `GROUP BY` of two long texts takes 3.3 and not 26 ms, and `count(DISTINCT)` of one 1.5 and not 11 (#1633).
 - **A few rows against a long time series.** `window_join`, `asof_join` and `ASOF JOIN` read only the times and keys that the few rows need: 3,600 rows of
   one hour against 20 million of eight months take 19 and not 112 ms in memory, and 10 and not 157 ms from a Parquet file with statistics. From the file,
-  that takes 6 and not 968 MB of memory (#1617). With left rows in no order against a long history, a window join takes 0.8 and not 1.5 seconds in our
-  example, and medians gain most (#1604).
+  that takes 6 and not 968 MB of memory (#1617). A distance such as `abs(q.ts - t.ts) <= 5000000000` between times from `generate_series()` and those of a
+  long table is as fast as `BETWEEN`: 35 ms and not 1.4 seconds for 1,000 times and 4 million rows (#1731). With left rows in no order against a long
+  history, a window join takes 0.8 and not 1.5 seconds in our example, and medians gain most (#1604).
 - **The next query over the same Parquet files** in a session starts sooner, also if a view or `read_parquet(…)` names them: planning takes 2.0 and not 7.5
   ms over 58 files of taxi trips, and 2.5 and not 6.2 over the 100 files of ClickBench. The session still checks each file for changes.
   [@chicagobuss](https://github.com/chicagobuss) found and measured this, thank you (#1673). If the files of a folder have different columns, the first
@@ -95,6 +97,7 @@ Each change was measured against the code right before it, mostly on workstation
 - **Files that are sorted by the column of the filter** take up to 40 % less time with many threads (#1675).
 - **`LIKE 'abc%z'`** skips the parts of a file that cannot have a match, as `LIKE 'abc%'` does: an example takes 2.7 and not 13.9 ms (#1730). The report is
   by [@chicagobuss](https://github.com/chicagobuss), too.
+- **On a Mac,** files that pandas wrote take up to 13 % less time if they are in memory, and a query over 1,000 small files 20 to 27 % less (#1732).
 - **The first start after a boot,** or in a new container, takes 11 to 16 % less time with the packages for Linux. They read half as much of the library
   from the disk (#1699). On a machine with 64 cores, each start is a millisecond faster (#1663).
 - **Small registered tables with categories** take only as many threads as they have work for. A `GROUP BY` over 100,000 rows takes 0.5 and not 0.8 ms with
@@ -144,6 +147,7 @@ Each row is from one pull request. "Before" is the code right before it, which h
 - **A caller who takes the rows of a stream slowly** leaves more of them waiting: up to 60 of 256 MiB with 16 threads, and not 29 (#1672).
 - **Large groupings by text on disk** take more processor time, 7.5 and not 6.3 seconds in the example above. And one very long text among millions of
   short ones needs a little more memory: with 2 threads and 128 MiB, it may take 37 % of the limit and not 44 % (#1662).
+- **On a Mac, a search for one value** can take longer: ClickBench query 19 over ten files 4.3 and not 3.6 ms with 8 threads (#1732).
 - **Short queries with `kept_memory_limit=0`** take up to twice as long, because each gets its memory from the system again (#1611).
 - **Lists in Parquet files** with just enough memory for all threads are read by fewer of them now. With 8 threads and 64 MiB, two examples take 1.8 and
   not 1.0 ms, and 8.9 and not 5.0 (#1702).

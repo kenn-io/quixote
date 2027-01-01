@@ -194,6 +194,13 @@ def results_and_tables_in_python() -> None:
     say("all texts of a dictionary, a small limit", lambda: limited("SELECT * FROM t", repeated))
 
 
+def nulls_without_a_type() -> None:
+    for query in ("SELECT NULL || NULL AS x", "SELECT min(NULL) OVER () AS x", "SELECT 7 // coalesce(abs(NULL), 3) AS x", "SELECT coalesce(NULL || NULL, 3) AS x"):
+        say(query, lambda: str(session.sql(query).collect().to_arrow()["x"].type) + " " + str(session.sql(query).collect().rows()))
+    for offset in ("1.5", "TIMESTAMP '2024-01-01'"):
+        sql(f"lag by {offset}", f"SELECT lag(i, {offset}) OVER (ORDER BY i) AS x FROM range(2) AS r(i) ORDER BY i")
+
+
 def rows_near_in_time() -> None:
     times = [dt.datetime(2026, 1, 5, 9, minute) for minute in (1, 3, 30)]
     trades = pa.table({"id": [1, 2, 3], "sym": ["A", "A", "B"], "ts": times})
@@ -312,7 +319,7 @@ def files(folder: Path) -> None:
 
 
 print("quixote-engine", metadata.version("quixote-engine"))
-for part in (texts_and_times, queries, python, sancho, periods_and_odd_rows_in_sancho, results_and_tables_in_python, rows_near_in_time,
+for part in (texts_and_times, queries, python, sancho, periods_and_odd_rows_in_sancho, results_and_tables_in_python, nulls_without_a_type, rows_near_in_time,
              driver_and_command, arrow_data):
     part()
 with tempfile.TemporaryDirectory() as folder:
