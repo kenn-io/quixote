@@ -44,6 +44,13 @@ void BoundEncodedColumn(WorkingBound& bytes, const Type& type, const Column& col
   if (!rows) return;
   const auto start = col.offset + begin;
   bytes.Add(rows);  // Validity tag for each non-null cell.
+  if (type.has_byte_offsets() && Dictionary(col)) {
+    const StringColumnView view(col);
+    for (uint64_t r = 0; r < rows; ++r) {
+      if (const auto s = view.Get(begin + r)) bytes.Add(s->size());
+    }
+    return;
+  }
   if (type.has_list_offsets() || type.has_byte_offsets()) {
     const auto first = StringOffset(col, start), last = StringOffset(col, start + rows);
     if (type.has_list_offsets()) {

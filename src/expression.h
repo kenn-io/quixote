@@ -743,6 +743,9 @@ struct ScanProjection {
   // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
   // scan may deliver any other values for them.
   std::vector<size_t> counted;
+  // Physical columns whose output or filter slots only read validity (COUNT(col), col IS NULL, col IS NOT NULL).
+  std::vector<size_t> validity_only;
+  std::vector<size_t> validity_filters;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
