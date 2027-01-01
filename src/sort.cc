@@ -2834,9 +2834,12 @@ class SortState {
 
   // The rows of the last merge go to the next stage, which needs some memory for its own batches. A merge that only just fits
   // would let that one fail, although the query works with less memory, where the merge does not fit and takes fewer runs.
+  // Each batch has a list of its columns. With many columns and little memory the lists take more than the rows, and the next stage
+  // can make several batches from one of this sort. An as-of join on disk has about eight at once.
   bool LeavesNothingAbove() const {
+    const uint64_t lists = 10 * plan_->schema.fields.size() * sizeof(Column);
     return budget_->state()->StaysShort([&] {
-      return budget_->state()->Available() < std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
+      return budget_->state()->Available() < lists + std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
     });
   }
 

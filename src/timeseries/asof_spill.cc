@@ -182,6 +182,7 @@ InvokeResult AsofSpill::Feed(QueryState& query, OutputState& left, OutputState& 
 // Some of the columns. All of them can have nulls here, those of the other input.
 Batch AsofSpill::View(const Batch& batch, std::span<const size_t> slots) const {
   std::pmr::vector<Column> columns(resource_.get());
+  columns.reserve(slots.size());
   for (const auto slot : slots) columns.push_back(Columns(batch)[slot]);
   return MakeSinkBatch(budget_, Pick(rows_schema_, slots), batch.num_rows(), columns);
 }
@@ -255,6 +256,7 @@ InvokeResult AsofSpill::Match(QueryState& query) {
   }
   if (!nothing_) {
     std::pmr::vector<Column> columns(resource_.get());
+    columns.reserve(rows_schema_.fields.size());
     for (const auto& field : rows_schema_.fields) columns.push_back(NullColumn(budget_, field.type, 1));
     nothing_ = MakeSinkBatch(budget_, rows_schema_, 1, columns);
   }
@@ -288,12 +290,16 @@ InvokeResult AsofSpill::Match(QueryState& query) {
     } else rights.push_back({Nothing, 0});
   }
   if (!lefts.empty()) {
-    const auto left = View(*current_, left_out_);
-    const Batch right[] = {View(*nothing_, right_out_), View(kept_ ? *kept_ : *nothing_, right_out_),
-                           View(*current_, right_out_)};
-    const auto a = MaterializeRows(budget_, resource_.get(), left_schema_, {&left, 1}, lefts, true);
-    const auto b = MaterializeRows(budget_, resource_.get(), right_schema_, right, rights, true);
+    const auto a = [&] {
+      const auto left = View(*current_, left_out_);
+      return MaterializeRows(budget_, resource_.get(), left_schema_, {&left, 1}, lefts, true);
+    }();
+    const auto b = [&] {
+      const Batch right[] = {View(*nothing_, right_out_), View(kept_ ? *kept_ : *nothing_, right_out_), View(*current_, right_out_)};
+      return MaterializeRows(budget_, resource_.get(), right_schema_, right, rights, true);
+    }();
     std::pmr::vector<Column> out(resource_.get());
+    out.reserve(matched_schema_.fields.size());
     size_t next_left = 0, next_right = 0;
     for (size_t c = 0; c < plan_.schema.fields.size(); ++c) {
       const auto source = plan_.output_columns.empty() ? c : plan_.output_columns[c];
