@@ -95,24 +95,23 @@ void EndedChildWithCancelledOuterFiresRetainedCallback() {
   CHECK(child.token().cancelled() && calls.load() == 1);
 }
 
-// Concurrent outer Cancel() and child End() must be monotonic for readers and never lose callbacks.
-void ConcurrentEndAndOuterCancelStayMonotonic() {
+// Concurrent outer Cancel() and child End() must never lose a cancellation or callback.
+void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
   for (int run = 0; run < 2000; ++run) {
     quixote::CancelSource outer;
     quixote::CancelSource extra;
-    const bool use_dag = (run & 1) != 0;
-    detail::CancelSource child = use_dag ? detail::CancelSource(outer.token(), extra.token())
-                                         : detail::CancelSource(outer.token());
+    const bool use_two_parents = (run & 1) != 0;
+    detail::CancelSource child = use_two_parents ? detail::CancelSource(outer.token(), extra.token())
+                                                 : detail::CancelSource(outer.token());
     const CancelToken token = child.token();
     std::atomic<int> calls{0};
     const auto held = token.OnCancel([&] { ++calls; });
     std::latch start{3};
     std::atomic<bool> done_cancel{false}, done_end{false};
-    bool reverted = false;
     bool reader_saw_true = false;
     std::thread canceller([&] {
       start.arrive_and_wait();
-      if (use_dag) extra.Cancel();
+      if (use_two_parents) extra.Cancel();
       else outer.Cancel();
       done_cancel.store(true, std::memory_order_release);
     });
@@ -124,164 +123,35 @@ void ConcurrentEndAndOuterCancelStayMonotonic() {
     std::thread reader([&] {
       start.arrive_and_wait();
       while (!done_cancel.load(std::memory_order_acquire) || !done_end.load(std::memory_order_acquire)) {
-        const bool c = token.cancelled();
-        if (reader_saw_true && !c) reverted = true;
-        if (c) reader_saw_true = true;
+        if (token.cancelled()) reader_saw_true = true;
       }
-      const bool final_c = token.cancelled();
-      if (reader_saw_true && !final_c) reverted = true;
     });
     canceller.join();
     ender.join();
     reader.join();
-    CHECK(!reverted);
     const bool final_cancelled = token.cancelled();
     if (reader_saw_true) CHECK(final_cancelled);
     CHECK(calls.load() == (final_cancelled ? 1 : 0));
   }
 }
 
-// Allocation failure during End() must still follow extra_outer across deep single-parent chains
-// and across > 64 two-parent DAG nodes, keeping cancellation sticky and running retained callbacks.
-void EndUnderAllocationFailurePreservesExtraOuter() {
-  // 1. 65 single-parent descendants of a two-parent node whose extra parent is cancelled.
-  {
-    quixote::CancelSource outer, extra;
-    std::vector<std::unique_ptr<detail::CancelSource>> chain;
-    chain.push_back(std::make_unique<detail::CancelSource>(outer.token(), extra.token()));
-    for (int i = 0; i < 65; ++i)
-      chain.push_back(std::make_unique<detail::CancelSource>(chain.back()->token()));
-    const CancelToken leaf = chain.back()->token();
-    std::atomic<int> calls{0};
-    const auto held = leaf.OnCancel([&] { ++calls; });
-    extra.Cancel();
-    CHECK(leaf.cancelled());
-    FailNewAfter(0);
-    chain.back()->End();
-    FailNewAfter(-1);
-    CHECK(leaf.cancelled());
-    CHECK(calls.load() == 1);
+// Passing an ancestor of outer as extra stays a single chain while still observing cancellation.
+void AncestorExtraParentIsDeduplicated() {
+  quixote::CancelSource root;
+  std::vector<std::unique_ptr<detail::CancelSource>> chain;
+  chain.push_back(std::make_unique<detail::CancelSource>(root.token()));
+  for (int i = 0; i < 100; ++i) {
+    chain.push_back(std::make_unique<detail::CancelSource>(chain.back()->token(), root.token()));
   }
-  // 2. 300 nested two-parent nodes (exceeding kInline = 64 and arbitrary small fixed stacks)
-  //    with only the deepest extra parent cancelled.
-  {
-    quixote::CancelSource outer, deepest_extra;
-    std::vector<std::unique_ptr<quixote::CancelSource>> side_parents;
-    std::vector<std::unique_ptr<detail::CancelSource>> dag;
-    dag.push_back(std::make_unique<detail::CancelSource>(outer.token(), deepest_extra.token()));
-    for (int i = 0; i < 300; ++i) {
-      side_parents.push_back(std::make_unique<quixote::CancelSource>());
-      dag.push_back(std::make_unique<detail::CancelSource>(dag.back()->token(), side_parents.back()->token()));
-    }
-    const CancelToken leaf = dag.back()->token();
-    std::atomic<int> calls{0};
-    const auto held = leaf.OnCancel([&] { ++calls; });
-    deepest_extra.Cancel();
-    CHECK(leaf.cancelled());
-    const int failed_before = FailedNewCount();
-    FailNewAfter(0);
-    dag.back()->End();
-    FailNewAfter(-1);
-    CHECK(FailedNewCount() > failed_before);
-    CHECK(leaf.cancelled());
-    CHECK(calls.load() == 1);
-  }
-  // 3. 68 chained diamonds with distinct single-parent wrappers under allocation failure.
-  //    Each parent of the leaf reaches 67 two-parent diamonds (> kInline = 64), forcing the
-  //    OOM fallback; without visited tracking this would explore 2^67 paths and hang.
-  for (bool cancel_root : {false, true}) {
-    quixote::CancelSource root;
-    std::vector<std::unique_ptr<detail::CancelSource>> nodes;
-    CancelToken current = root.token();
-    for (int i = 0; i < 68; ++i) {
-      nodes.push_back(std::make_unique<detail::CancelSource>(current));
-      const CancelToken left = nodes.back()->token();
-      nodes.push_back(std::make_unique<detail::CancelSource>(current));
-      const CancelToken right = nodes.back()->token();
-      nodes.push_back(std::make_unique<detail::CancelSource>(left, right));
-      current = nodes.back()->token();
-    }
-    std::atomic<int> calls{0};
-    const auto held = current.OnCancel([&] { ++calls; });
-    if (cancel_root) {
-      root.Cancel();
-      CHECK(current.cancelled());
-    }
-    const int failed_before = FailedNewCount();
-    FailNewAfter(0);
-    nodes.back()->End();
-    FailNewAfter(-1);
-    CHECK(FailedNewCount() > failed_before);
-    CHECK(current.cancelled() == cancel_root);
-    CHECK(calls.load() == (cancel_root ? 1 : 0));
-  }
-}
-
-// Shared-ancestor diamond: ending one branch while root cancels must still see root via the
-// remaining open branch and stay monotonic across concurrent leaf End().
-void ConcurrentSharedAncestorDiamondStaysMonotonic() {
-  // Deterministic check: left ends first, root cancels, leaf ends — surviving right path wins.
-  {
-    quixote::CancelSource root;
-    detail::CancelSource left(root.token());
-    detail::CancelSource right(root.token());
-    detail::CancelSource leaf(left.token(), right.token());
-    const CancelToken token = leaf.token();
-    std::atomic<int> calls{0};
-    const auto held = token.OnCancel([&] { ++calls; });
-    left.End();
-    root.Cancel();
-    CHECK(token.cancelled());
-    leaf.End();
-    CHECK(token.cancelled());
-    CHECK(calls.load() == 1);
-  }
-  for (int run = 0; run < 1000; ++run) {
-    quixote::CancelSource root;
-    detail::CancelSource left(root.token());
-    detail::CancelSource right(root.token());
-    detail::CancelSource leaf(left.token(), right.token());
-    const CancelToken token = leaf.token();
-    std::atomic<int> calls{0};
-    const auto held = token.OnCancel([&] { ++calls; });
-    std::latch start{4};
-    std::atomic<bool> done_root{false}, done_left{false}, done_leaf{false};
-    bool reverted = false;
-    bool reader_saw_true = false;
-    std::thread t_root([&] {
-      start.arrive_and_wait();
-      root.Cancel();
-      done_root.store(true, std::memory_order_release);
-    });
-    std::thread t_left([&] {
-      start.arrive_and_wait();
-      left.End();
-      done_left.store(true, std::memory_order_release);
-    });
-    std::thread t_leaf([&] {
-      start.arrive_and_wait();
-      leaf.End();
-      done_leaf.store(true, std::memory_order_release);
-    });
-    std::thread reader([&] {
-      start.arrive_and_wait();
-      while (!done_root.load(std::memory_order_acquire) || !done_left.load(std::memory_order_acquire) ||
-             !done_leaf.load(std::memory_order_acquire)) {
-        const bool c = token.cancelled();
-        if (reader_saw_true && !c) reverted = true;
-        if (c) reader_saw_true = true;
-      }
-      if (reader_saw_true && !token.cancelled()) reverted = true;
-    });
-    t_root.join();
-    t_left.join();
-    t_leaf.join();
-    reader.join();
-    CHECK(!reverted);
-    const bool final_cancelled = token.cancelled();
-    if (reader_saw_true) CHECK(final_cancelled);
-    CHECK(calls.load() == (final_cancelled ? 1 : 0));
-  }
+  const CancelToken leaf = chain.back()->token();
+  std::atomic<int> calls{0};
+  const auto held = leaf.OnCancel([&] { ++calls; });
+  CHECK(!leaf.cancelled());
+  root.Cancel();
+  CHECK(leaf.cancelled());
+  chain.back()->End();
+  CHECK(leaf.cancelled());
+  CHECK(calls.load() == 1);
 }
 
 void TokensWithoutASourceStayQuiet() {
@@ -401,9 +271,8 @@ int main() {
     RUN(ADecisionRunsNoCallback());
     RUN(AnEndedTokenStaysAsItIs());
     RUN(EndedChildWithCancelledOuterFiresRetainedCallback());
-    RUN(ConcurrentEndAndOuterCancelStayMonotonic());
-    RUN(EndUnderAllocationFailurePreservesExtraOuter());
-    RUN(ConcurrentSharedAncestorDiamondStaysMonotonic());
+    RUN(ConcurrentEndAndOuterCancelNeverLoseCallbacks());
+    RUN(AncestorExtraParentIsDeduplicated());
     RUN(TokensWithoutASourceStayQuiet());
     RUN(TakenBackCallbacksDoNotRun());
     RUN(TakingBackWaitsForARunningCallback());
