@@ -182,7 +182,7 @@ class Rewriter {
 }  // namespace
 
 std::vector<BoundPlan> GroupingsByArgument(const BoundPlan& stage, const Input& input) {
-  if (!stage.aggregate || stage.keys.empty() || (!input.table && !input.scan)) return {};
+  if (!stage.aggregate || stage.keys.empty() || (!input.table && !input.scan) || AlwaysInTwoSteps(stage)) return {};
   std::vector<std::shared_ptr<const BoundExpr>> arguments;
   bool counts_key = false;
   for (const auto& value : stage.values) {
