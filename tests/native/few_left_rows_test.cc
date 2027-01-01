@@ -82,6 +82,7 @@ void TheRightSideGivesWhatCounts(Session& session) {
              missing = session.Sql("SELECT k, sym, if(k = 9, at, NULL) AS at FROM trades"), ends = session.Sql("SELECT *, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM trades");
   for (const bool file : {false, true}) {
     const auto quotes = session.Sql(std::string("SELECT k, sym, ts, bid FROM ") + (file ? "file" : "memory"));
+    const auto longer = session.Sql(std::string("SELECT *, ts + INTERVAL 1 HOUR AS until FROM ") + (file ? "file" : "memory") + " WHERE ts < ts + INTERVAL 5 HOUR");
     const auto window = [&](const Query& left, TimeRange range, const std::string& by = "k", const std::vector<Expr>& what = {}) {
       return left.WindowJoin(quotes, {by}, {by}, "at", "ts", what.empty() ? sums : what, std::move(range));
     };
@@ -102,6 +103,8 @@ void TheRightSideGivesWhatCounts(Session& session) {
            {"the next quote", asof(trades, {.forward = true}), 1600, 6},
            {"the next quote of ten seconds", asof(trades, {.forward = true, .within = Seconds(10)}), 81, 28},
            {"the last quote of one text", asof(one, {.within = Seconds(10)}, "sym"), 37, 28},
+           // A time can lie so near its end that an interval does not fit any more. That keeps no condition from the scan.
+           {"a view that adds an interval", trades.WindowJoin(longer, {"k"}, {"k"}, "at", "ts", sums, {Seconds(-30), Seconds(0)}), 94, 27},
            {"no left rows", window(none, {Seconds(-30), Seconds(0)}), 0, 0},
            {"no times", window(missing, {Seconds(-30), Seconds(0)}), 0, 0}},
           file);

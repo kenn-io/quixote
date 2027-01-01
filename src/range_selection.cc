@@ -184,7 +184,7 @@ bool IsNonThrowingScanExpr(const BoundExpr& e, Overflow overflow) {
     case Op::LookUpKey: return IsNonThrowingScanExpr(*e.left->left, overflow) && (!e.left->right || IsNonThrowingScanExpr(*e.left->right, overflow));
     // These fail for some types and operands only.
     case Op::Cast: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide:
-    case Op::Modulo: case Op::Negate: case Op::Abs:
+    case Op::Modulo: case Op::Negate: case Op::Abs: case Op::DateAddInterval: case Op::DateAddDays:
       return !OperatorCanFail(e, overflow) && IsNonThrowingScanExpr(*e.left, overflow) && (!e.right || IsNonThrowingScanExpr(*e.right, overflow));
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
