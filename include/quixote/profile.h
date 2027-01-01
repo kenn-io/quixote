@@ -39,7 +39,7 @@ struct OperatorProfile {
   std::string name, detail;
   uint64_t rows_in = 0, rows_out = 0, batches_in = 0, batches_out = 0;
   uint64_t wall_ns = 0, cpu_ns = 0, io_bytes = 0, io_ns = 0, io_reads = 0;
-  uint64_t row_groups_total = 0, row_groups_pruned = 0, bloom_filter_row_groups_pruned = 0;
+  uint64_t row_groups_total = 0, row_groups_pruned = 0, bloom_filter_row_groups_pruned = 0, bloom_filters_omitted = 0;
   uint64_t pages_total = 0, pages_pruned = 0;
   uint64_t runtime_filter_rows_in = 0, runtime_filter_rows_pruned = 0;
   uint64_t build_rows = 0, probe_rows = 0, build_ns = 0, probe_ns = 0;

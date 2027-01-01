@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -795,6 +796,9 @@ void CacheReuseAndFileReplacement() {
 }  // namespace
 
 int main() {
+  // Keep in-memory host files off the slow-remote path regardless of CPU load;
+  // SlowRemoteCostGate overrides long_wait temporarily via ReadAheadReset.
+  HostReadAhead().long_wait.store(std::numeric_limits<int64_t>::max());
   RUN(ParseAndProbeContract());
   RUN(RandomAccessReadsAndOptionB());
   RUN(OmittedBloomLength());

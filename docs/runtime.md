@@ -50,6 +50,13 @@ chooses the order itself: with `tests/support/chosen_order.h` no thread runs on
 its own, and a query that has no step left before it has finished is an error.
 See `tests/native/stage_wakes_test.cc`.
 
+On a busy machine, the other contexts can be done with everything before the one
+that has woken them goes on. So a step that shares out work and wakes the others
+looks again afterwards at what is left. With `tests/support/stands_at_wakes.h`, a
+context stands still after some of its wakes until the others have gone as far as
+they can. `sqltest --stress` and `tests/native/stands_at_wakes_test.cc` do that for
+all stages.
+
 Invocation descriptors, I/O descriptors, and reusable scratch use budgeted PMR
 storage. All context descriptors must fit before any invocation starts. A
 one-shot source is claimed only after shared pipeline control storage succeeds,
