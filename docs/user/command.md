@@ -172,6 +172,19 @@ program ended:
 Rows that were written before an error stay written, so look at the exit code before you use
 them. Ctrl-C ends a query.
 
+## Time each statement
+
+With `--time`, `quixote` writes to the error stream how many seconds each statement took, as
+a line with only the number, such as `0.123`. The time goes from the SQL of a statement to
+its last row. It includes the writing of the rows, but not the start of the program:
+
+```sh
+quixote --time views.sql "SELECT count(*) AS n FROM orders" > /dev/null
+```
+
+This writes two lines, one for the view and one for the query. A statement that fails has an
+error and no time.
+
 ## Limit threads and memory
 
 By default, `quixote` uses a thread for each processor and at most 80 % of the memory of the

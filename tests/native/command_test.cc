@@ -123,6 +123,35 @@ void StatementsRunInOneSession() {
   CHECK(!Has(Call({"EXPLAIN SELECT 1 AS a"}).out, "---"));
 }
 
+void EachStatementIsTimed() {
+  // How many lines of `text` are times such as 0.123, if all before `rest` are.
+  const auto times = [](const std::string& text, const std::string& rest = "") {
+    int count = 0;
+    std::size_t at = 0;
+    for (; at < text.size() && text.substr(at) != rest; ++count) {
+      const auto end = text.find('\n', at), digits = text.find_first_not_of("0123456789", at);
+      if (end == text.npos || digits == at || digits + 4 != end || text[digits] != '.' || text.find_first_not_of("0123456789", digits + 1) != end)
+        throw std::runtime_error("not only times: " + text);
+      at = end + 1;
+    }
+    return count;
+  };
+  Store("two.sql", "CREATE TABLE t AS SELECT 1 AS a; INSERT INTO t VALUES (2);");
+  Store("rows.sancho", "input t\n  a : int\n\ntable result: each row of t\n  keep all\n");
+  const std::string input = "SELECT a FROM t ORDER BY a; SELECT 3 AS b";
+  const auto result = Call({"--time", "two.sql", "-", "EXPLAIN SELECT a FROM t", "rows.sancho"}, input);
+  CHECK(result.code == 0 && times(result.error) == 6);
+  // The rows are the same as without it.
+  const auto plain = Call({"two.sql", "-", "EXPLAIN SELECT a FROM t", "rows.sancho"}, input);
+  CHECK(plain.code == 0);
+  SAME(plain.error, "");
+  SAME(result.out, plain.out);
+  // One that fails has an error and no time.
+  const auto error = Call({"SELECT b"}).error;
+  const auto failed = Call({"--time", "SELECT 1 AS a", "SELECT b", "SELECT 2 AS a"});
+  CHECK(failed.code == 1 && Has(error, "unknown column") && times(failed.error, error) == 1 && failed.error.ends_with(error));
+}
+
 void WrongCallsRunNothing() {
   const auto refused = [](const std::vector<std::string>& arguments, const std::string& part) {
     const auto result = Call(arguments);
@@ -310,6 +339,7 @@ int main(int count, char** arguments) {
   RUN(FormatsWriteEachType());
   RUN(WidthsComeFromTheFirstRows());
   RUN(StatementsRunInOneSession());
+  RUN(EachStatementIsTimed());
   RUN(WrongCallsRunNothing());
   RUN(NothingReachesTheTerminalAsACommand());
   RUN(MemoryGoesAround());
