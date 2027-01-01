@@ -278,35 +278,38 @@ void TheSameRowsAsPlainTexts(size_t threads) {
 }
 
 // A text that comes as a number is no more work than a number. So these queries take no more threads than one over a number, and the others
-// take all, because nobody knows how long their texts are.
+// take all, because nobody knows how long their texts are. Nobody reads a row for that, and these tables have none to give.
 void NumbersTakeFewThreads() {
-  auto runtime = MakeTestRuntime({32, 1, uint64_t{1} << 30});
-  const Coded coded({.rows = 100000, .batches = 1, .nulls = false, .entry_nulls = false, .empty = 9}, 71);
-  const Both both(coded, runtime);
-  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
-  const auto threads = [&](const std::string& sql) { return detail::InputContexts(detail::QueryAccess::Data(both.numbers.Sql(sql)), {}); };
+  Session session(MakeTestRuntime({32, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);  // after the runtime, which changes it
+  const Schema schema{{Field{"d", Type::Utf8, true, {}}, Field{"e", Type::Utf8, true, {}}, Field{"s", Type::Utf8, true, {}}, Field{"v", Type::Int64, false, {}},
+                       Field{"i", Type::Int64, false, {}}}, {}};
+  const auto no_rows = [](auto&&...) -> std::shared_ptr<const interop::ForeignBatches> { throw std::logic_error("a query is not run here"); };
+  // `s` has no dictionary whose numbers can go on.
+  const auto add = [&](const std::string& name, uint64_t rows) {
+    session.RegisterQuery(name, interop::ScanTable(session, std::make_shared<const interop::TableInMemory>(interop::TableInMemory{
+        .schema = schema, .rows = rows, .dictionary_columns = {2, 2, 1, 0, 0}, .open = no_rows, .look = no_rows})));
+  };
+  add("t", 100000);
+  add("u", 10);
+  const auto threads = [&](const std::string& sql) { return detail::InputContexts(detail::QueryAccess::Data(session.Sql(sql)), {}); };
   const auto few = threads("SELECT v, count(*) AS n FROM t GROUP BY v");
+  CHECK(few == 4);
   for (const std::string sql : {"SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT v, max(d) AS m, count(e) AS n FROM t GROUP BY v", "SELECT i, d FROM t ORDER BY i LIMIT 10",
                                 "SELECT i FROM t WHERE d = 'x1' AND e LIKE '%2%'", "SELECT count(*) AS n FROM (SELECT d, i FROM t WHERE upper(d) <> 'X') q",
-                                "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d",
-                                "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 10) q", "SELECT count(*) AS n FROM t WHERE d < e",
-                                "SELECT count(*) AS n FROM t JOIN (SELECT * FROM u LIMIT 1) w ON t.i > w.i AND t.d <> w.name"})
-    if (threads(sql) > few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
-  for (const std::string sql : {"SELECT d, i FROM t", "SELECT d, i FROM t ORDER BY i", "SELECT max(upper(d)) AS m FROM t", "SELECT i FROM t WHERE d || e > 'x' LIMIT 10",
-                                "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k",
-                                "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q", "SELECT count(*) AS n FROM t WHERE d || d > 'x'",
-                                "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5",
-                                "SELECT max(n) AS m FROM (SELECT arg_max(i, d) OVER (PARTITION BY v) AS n FROM t) q",
-                                "SELECT count(*) AS n FROM t JOIN (SELECT * FROM u LIMIT 1) w ON t.i > w.i AND t.d || w.name > 'x'"})
+                                "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d"})
+    if (threads(sql) != few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  for (const std::string sql : {
+           "SELECT d, i FROM t", "SELECT d, i FROM t ORDER BY i", "SELECT d, i FROM t ORDER BY i LIMIT 50000",  // These return many texts.
+           "SELECT max(upper(d)) AS m FROM t", "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k", "SELECT max(d) FILTER (WHERE upper(d) > 'X') AS m FROM t",
+           "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q",
+           "SELECT max(n) AS m FROM (SELECT arg_max(i, d) OVER (PARTITION BY v) AS n FROM t) q",
+           // Here the scan tests each row, or makes long texts.
+           "SELECT i FROM t WHERE d || e > 'x' LIMIT 10", "SELECT count(*) AS n FROM t WHERE d || d > 'x'", "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5",
+           "SELECT s, count(*) AS n FROM t GROUP BY s", "SELECT count(*) AS n FROM t WHERE s = 'x1'",
+           // A join or a UNION gives texts to the next step.
+           "SELECT d, count(*) AS n FROM (SELECT d FROM t UNION ALL SELECT d FROM t) q GROUP BY d", "SELECT count(*) AS n FROM t JOIN u ON t.i > u.i AND t.d || u.d > 'x'"})
     if (threads(sql) <= few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
-  // Both read the table twice, but only the first one compares the texts.
-  CHECK(threads("SELECT count(*) AS n FROM (SELECT d FROM t EXCEPT SELECT e FROM t) q") > threads("SELECT count(*) AS n FROM (SELECT d FROM t UNION ALL SELECT e FROM t) q"));
-  // Not all tables can promise that a text comes as a number.
-  auto other = coded.table;
-  other.dictionary_columns = {1, 1, 0, 0};
-  Session session(runtime, uint64_t{1} << 28);
-  session.RegisterQuery("t", interop::ScanTable(session, std::make_shared<const interop::TableInMemory>(std::move(other))));
-  CHECK(detail::InputContexts(detail::QueryAccess::Data(session.Sql("SELECT d, count(*) AS n FROM t GROUP BY d")), {}) > few);
   detail::RowsPerContext() = in_tests;
 }
 
