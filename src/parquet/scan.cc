@@ -1431,7 +1431,7 @@ class Plan final : public ScanPlan {
         const auto values = nested ? nested / all * batch : batch * width;
         bytes += dictionary + values + (nested ? nested : values);
         if (nested && !early) shared += values;  // A condition copies the rows that it leaves.
-        if (pages > 1 || positive(column.values) > 32768) pieces = std::max(pieces, nested);
+        if (pages > 1 || positive(column.values) > 32768) pieces = std::max(pieces, nested);  // More than one piece.
         passing += values;
         if (text) texts += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
       }
