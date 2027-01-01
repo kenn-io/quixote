@@ -24,7 +24,7 @@ has it.
 - **A query with far too little memory ends with its error.** Since 0.6.0, some could go on for ever instead, with one thread at 100 % and also after a
   cancel. That needed a part that several readers share, such as `WITH … AS MATERIALIZED`, and a limit that ran out at one certain moment (#1703).
 - **Fewer errors.** A query that failed because a number or a time did not fit can have an answer now, if a join does not need that row and no longer reads
-  it (#1605, #1617). No other answer changes.
+  it (#1605, #1617). No answer changes by that.
 - **Some queries hold more memory than before,** because all threads work: a copy of a Parquet file, and sorts of tables in very many tiny pieces. A
   session also keeps up to 64 MiB for the files that it has read. [The last section](#disappoint-0100) has the numbers.
 
