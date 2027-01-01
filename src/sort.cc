@@ -3352,11 +3352,10 @@ class SortState {
   // The same for a merge while rows still come, which has the first blocks of `have` runs. A scan lets a thread read if all that it needs has room
   // at that moment. If the merge took this room later, that thread would fail. Returns how many of the runs leave an eighth of the limit.
   size_t RunsBesideInput(size_t have) const {
-    if (input_finished_) return have;
-    const auto& state = *budget_->state();
-    if (!budget_->state()->StaysShort([&] { return budget_->state()->Available() < state.limit / 8; })) return have;
-    const auto free = budget_->state()->Available(), kept = state.limit / 8;
-    return have - std::min<uint64_t>(have, (kept - std::min(kept, free) + external_->largest_frame - 1) / external_->largest_frame);
+    auto& state = *budget_->state();
+    if (input_finished_ || !state.StaysShort([&] { return state.Available() < state.limit / 8; })) return have;
+    const auto kept = state.limit / 8, missing = kept - std::min(kept, state.Available());
+    return have - std::min<uint64_t>(have, (missing + external_->largest_frame - 1) / external_->largest_frame);
   }
 
   // Whether the index of a merge can take one more row. If there is no memory for that, a smaller frame goes out first.
