@@ -946,10 +946,9 @@ class Parser {
       ++at;
     }
     if (at != text.size()) wrong("moment");
-    int64_t moment = 0;
-    if (__builtin_mul_overflow(days * 86'400 - ahead, int64_t{1'000'000'000}, &moment) || __builtin_add_overflow(moment, time, &moment))
-      Refuse(start, "this moment does not fit", "an instant lies in the years 1677 to 2262");
-    return made(Node::Kind::Instant, moment);
+    const auto moment = detail::Int128{days * 86'400 - ahead} * 1'000'000'000 + time;  // The first day that has a moment begins before the first one.
+    if (moment != static_cast<int64_t>(moment)) Refuse(start, "this moment does not fit", "an instant lies in the years 1677 to 2262");
+    return made(Node::Kind::Instant, static_cast<int64_t>(moment));
   }
 
   // A number of days or months, such as `1 day` or `2 weeks`. These are no lengths of time.

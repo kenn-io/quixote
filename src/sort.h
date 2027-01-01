@@ -60,6 +60,8 @@ inline thread_local SortStepRows sort_step_rows;
 // four times as much, as nobody knows how long they are. Each sort reads it once. Tests set less.
 std::atomic<uint64_t>& HeapsBytes();
 
+// How often a sort has kept the first rows in memory and written the others to disk, for tests.
+std::atomic<uint64_t>& SortsSplit();
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows, bool preserve_narrow_decimals = false);

@@ -309,13 +309,16 @@ class GroupState {
   uint64_t EstimatePrefixes() const;
   bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count, bool filtered);
   void ExpandOrderedSums();
+  // Is called before the sums of keys in order become a table, which takes several times as much. It can take them with PutAside().
+  const std::function<void()>* before_expanding = nullptr;
   void PruneOrderedRange(size_t begin, const SumFilter&);
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   // Arrays that start take `byte_limit` at most, and `wider_limit` when they become wider, if it is given.
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
                        size_t contexts, uint64_t input_rows = 0, std::optional<uint64_t> wider_limit = {});
-  void MoveBitmapTo(GroupState& empty);
+  // Moves the bitmap, or the sums of keys in order, to an empty state. The groups of this one begin anew.
+  void PutAside(GroupState& empty);
   void MaterializeDistinct();
   // The keys of so many words of the bitmap, with their counts. `rows` is how many there are, if the caller has counted.
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words, std::optional<size_t> rows = {}) const;
@@ -337,11 +340,11 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
-  // The most memory that MaterializeDistinct and a few new groups take at once. The arrays for the rows double then, one
-  // after the other, and the lookup has at least two places for each.
+  // The most memory that MaterializeDistinct or ExpandOrderedSums and a few new groups take at once. The arrays for the rows
+  // double then, one after the other, and the lookup has at least two places for each.
   uint64_t MaterializePeak() const {
-    const uint64_t rows = distinct_count_ + 1;
-    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator)) +
+    const uint64_t rows = size() + 1;
+    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
         std::bit_ceil(2 * rows) * sizeof(uint32_t);
   }
   // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.

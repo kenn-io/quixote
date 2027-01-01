@@ -205,6 +205,7 @@ struct OutputState {
   // The same. What a sink needs to work on a half of them, beside a copy.
   uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
+  uint64_t all_rows = 0;  // How many rows there will be in all, or zero if nobody knows. Set for a sort.
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
   uint64_t reader_bytes = 0;
@@ -256,6 +257,8 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> step_rows{32768};
   // If a test sets this, it counts the batches of tables that steps bind themselves, so without the lock of the stage.
   std::atomic<std::atomic<uint64_t>*> bound_by_steps{nullptr};
+  // If a test sets this, InvokeDirectScanAgg calls it after observing !scan_eof_ and before reading per-context state.
+  std::atomic<void (*)(std::size_t)> on_direct_scan_agg_enter{nullptr};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
