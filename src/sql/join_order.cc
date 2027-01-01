@@ -175,7 +175,35 @@ bool MayOverflow(const std::vector<ColumnRef>& cols, const Expr& expr) {
   for (const auto& c : cols) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
   return MayOverflow(detail::BindSelect(detail::BindInput(schema), {expr}).values);
 }
+bool StepCanFail(const detail::BoundPlan& step) {
+  using detail::Op;
+  const auto safe = [](const auto& e) { return detail::IsNonThrowingScanExpr(*e, detail::Overflow::MayHide); };
+  const auto safe_value = [&](const auto& e) {
+    const bool reduces = e->op == Op::CountRows || e->op == Op::Count || e->op == Op::Min || e->op == Op::Max || e->op == Op::AnyValue;
+    return reduces ? !e->right && !e->otherwise && e->fields.empty() && (!e->left || safe(e->left)) : safe(e);
+  };
+  return step.single_row || step.ExtendsRows() || !std::ranges::all_of(step.predicates, safe) || !std::ranges::all_of(step.keys, safe) ||
+         !std::ranges::all_of(step.values, safe_value);
+}
+bool CanFailInside(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
+  detail::CheckStack();
+  detail::ChargePlanWork();
+  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get())
+    if (StepCanFail(*plan)) return true;
+  if (!part.input || !seen.insert(part.input.get()).second) return false;
+  if (part.input->iterate || part.input->shared) return true;
+  if (const auto& join = part.input->join)
+    return (join->filter && StepCanFail(*join->filter)) || join->one_partner || CanFailInside(join->left, seen) || CanFailInside(join->right, seen);
+  const auto& set_op = part.input->set_op;
+  return set_op && (CanFailInside(set_op->left, seen) || CanFailInside(set_op->right, seen));
+}
 }  // namespace
+
+bool CanFailInside(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  std::unordered_set<const detail::Input*> seen;
+  return CanFailInside({data.input, data.plan}, seen);
+}
 
 bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,
               const std::vector<ColumnRef>& both, const std::optional<Expr>& condition) {
