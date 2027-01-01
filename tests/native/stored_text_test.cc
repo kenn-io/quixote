@@ -59,6 +59,9 @@ const std::vector<std::string> kQueries{
     "SELECT few, count(*) AS n FROM {} WHERE few > 'key 3' GROUP BY few",
     "SELECT many, count(*) AS n FROM {} WHERE few = 'key 4' AND empty = '' GROUP BY many",
     "SELECT few, max(empty) AS a, count(*) AS n FROM {} WHERE length(few || empty) % 3 = 1 AND upper(few) <> 'KEY 7' GROUP BY few",
+    // These look at the texts themselves, and so the grouping gets them, too.
+    "SELECT few, count(*) AS n FROM {} WHERE length(few) > 5 GROUP BY few",
+    "SELECT few, many, count(*) AS n FROM {} WHERE least(few, many) = few GROUP BY few, many",
     "SELECT upper(few) AS k, few, count(*) AS n FROM {} GROUP BY ALL",
     "SELECT few, max(upper(empty) || v) AS a, min('x' || alone) AS b FROM {} GROUP BY few",
     "SELECT few, last(i ORDER BY v) AS a, string_agg(empty, ',' ORDER BY i) AS b FROM {} WHERE i % 40 = 1 GROUP BY few",

@@ -2015,8 +2015,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
                            begin, count, selection, output_->internal_sink, std::move(row_positions),
                            input_->table || input_->channel || input_->shared, output_->stored != nullptr);
-          if (output_->stored) result = StoreTexts(budget_, *result, *output_->stored);
-          if (collect_ && output_->internal_sink)
+          if (output_->stored)
+            result = StoreForTable(*result);
+          else if (collect_ && output_->internal_sink)
             result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
           else if (output_->keeps_rows)
             result = OwnIfRoom(budget_, resource_.get(), std::move(*result), *output_);
@@ -2662,7 +2663,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       row_positions.emplace(MakePositionColumn(next.ordinal, count, source_rows, hydrated_compacted, selection));
     auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
                           0, count, selection, output_->internal_sink, std::move(row_positions), false, output_->stored != nullptr);
-    if (output_->stored) result = StoreTexts(budget_, result, *output_->stored);
+    if (output_->stored) result = StoreForTable(result);
     if (texts_) NoteScanned(scan_work, filter_input, index, local, &result);
     if (gathered && result.num_rows() < Gathered::small_batch) {
       uint64_t bytes = 0;
@@ -3790,6 +3791,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
   }
 
+  // From here on, another thread can take the numbers away: see StoredNumbers::GiveBack. So until the statement has all its rows, nobody may
+  // look at them, as whoever copies rows of an input or keeps them for another stage does. Such an output is never that of a table.
+  Batch StoreForTable(const Batch& batch) {
+    assert(!output_->internal_sink && !output_->keeps_rows);
+    return StoreTexts(budget_, batch, *output_->stored);
+  }
+
   // A step of a stage that makes texts from a table. Until its batch is ready, it changes nothing outside of this
   // context, so it can start again with fewer rows. Functions of the application never run here.
   InvokeResult MakeTexts(QueryState& query, size_t index) {
@@ -3809,8 +3817,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (rows) {
         result = Project(budget_, resource_.get(), local.scratch, *plan_, columns, own.begin, own.now,
                          filters ? Selection(selected) : Selection(), output_->internal_sink, {}, false, output_->stored != nullptr);
-        if (output_->stored) result = StoreTexts(budget_, *result, *output_->stored);
-        if (collect_ && output_->internal_sink) result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
+        if (output_->stored) result = StoreForTable(*result);
+        else if (collect_ && output_->internal_sink) result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
         else if (output_->keeps_rows) result = OwnIfRoom(budget_, resource_.get(), std::move(*result), *output_);
       }
     } catch (const EngineError& error) {
