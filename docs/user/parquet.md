@@ -436,9 +436,9 @@ files are unsupported.
   the column, such as `min(ts::DATE)`, `max(year(ts))` or `max(10 - small::BIGINT)`. If they are
   known for some columns of a row group, the scan reads only the others there.
 - For a `REAL` or `DOUBLE` the two values are not enough, because statistics leave out NaN, which
-  is the largest value here. They count if the file says that it has no NaN, as DuckDB writes, or
-  if the dictionary of the column shows it, as in most files of Arrow and pandas. The scan then
-  reads only the dictionary. Otherwise it reads the column.
+  is the largest value here. They count if the file says that it has no NaN, as files of
+  Quixote and DuckDB do, or if the dictionary of the column shows it, as in most files of Arrow
+  and pandas. The scan then reads only the dictionary. Otherwise it reads the column.
 - If a query needs a column only for `count(column)`, the scan does not read it in
   row groups without a NULL there, as the statistics tell. Damaged data in it stays
   unnoticed too. So use another function, such as `max(length(name))`, to check that a
@@ -468,8 +468,8 @@ files are unsupported.
   `WHERE ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)`. The subquery runs first, and the
   scan then skips what cannot match. That is also so for a table that turns out to have one row,
   as in `FROM trips, settings WHERE ts >= settings.since`. The condition can convert the column, as
-  in `ts::DATE = (SELECT max(ts)::DATE FROM trips)`. It does not yet work for a table on the right
-  side of a join.
+  in `ts::DATE = (SELECT max(ts)::DATE FROM trips)`. In a join it works for the tables on both
+  sides.
 
 A surviving row may still require reading and decompressing a whole page.
 A large page or dictionary can exceed the query's memory budget.

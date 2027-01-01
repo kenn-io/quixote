@@ -7,6 +7,7 @@
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
+#include "query.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include <algorithm>
@@ -76,6 +77,32 @@ const std::vector<Case> kCases = {
     {"SELECT count(*) FROM f LEFT JOIN three ON f.id = three.v WHERE id >= (SELECT v FROM one)", 50, 1},
     {"SELECT count(*) FROM f WHERE id NOT IN (SELECT v FROM three) AND id < (SELECT v FROM one) - 900", 47, 1},
     {"SELECT sum(id) FROM (SELECT id FROM f WHERE id >= (SELECT v FROM one) LIMIT 3)", 2853, 1},
+    // `f` on the right side of a join, which it is as the smaller table. `big` has each number up to 1999 three times.
+    {"SELECT count(*) FROM big JOIN f ON n = id WHERE id >= (SELECT v FROM one)", 150, 1},
+    {"SELECT count(*) FROM big JOIN f ON n = id WHERE id > (SELECT v FROM one) AND half < (SELECT v FROM one) / 2 + 5", 27, 1},
+    {"SELECT count(*) FROM big JOIN f ON n = id WHERE date_trunc('minute', ts) = (SELECT date_trunc('minute', max(at)) FROM moment)", 180, 1},
+    {"SELECT count(*) FROM big JOIN f ON n = id WHERE id >= (SELECT v FROM none)", 0, 0},
+    {"SELECT count(*) FROM big JOIN f ON n = id WHERE id + n >= (SELECT v FROM one)", 1575, 10},
+    {"SELECT count(*) FROM big JOIN f ON n = id JOIN three ON f.id % 3 = three.v WHERE id >= (SELECT v FROM one)", 150, 1},
+    {"SELECT count(*) FROM big JOIN (SELECT id AS i FROM f UNION ALL SELECT id + 0 FROM f) ON n = i WHERE i >= (SELECT v FROM one)", 300, 2},
+    {"SELECT count(*) FROM big JOIN (SELECT id, max(half) AS most FROM f GROUP BY id) ON n = id WHERE id >= (SELECT v FROM one)", 150, 1},
+    {"SELECT count(*) FROM big JOIN (SELECT * FROM f LIMIT 960) ON n = id WHERE id >= (SELECT v FROM one)", 30, 10},
+    // A left row without a right one has NULL there. The condition has to drop it, or the row of `f` has to stay.
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE id >= (SELECT v FROM one)", 150, 1},
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE date_trunc('minute', ts) >= (SELECT max(at) FROM moment)", 120, 1},
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE id >= (SELECT v FROM one) OR id IS NULL", 3150, 10},
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE (id >= (SELECT v FROM one)) IS NULL", 3000, 10},
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE coalesce(id, 5000) >= (SELECT v FROM one)", 3150, 10},
+    {"SELECT count(*) FROM big RIGHT JOIN f ON n = id + 1990 WHERE id >= (SELECT v FROM one) - 945", 1005, 10},
+    {"SELECT count(*) FROM big RIGHT JOIN f ON n = id + 1990 WHERE id >= (SELECT v FROM one)", 50, 1},
+    {"SELECT count(*) FROM big FULL JOIN f ON n = id WHERE id >= (SELECT v FROM one)", 150, 1},
+    {"SELECT count(*) FROM big FULL JOIN f ON n = id WHERE id >= (SELECT v FROM one) OR n > (SELECT v FROM one) + 1000", 297, 10},
+    // The key of the left row says the same about the right one. But a row of `f` that has no left row comes out with a NULL there.
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE n BETWEEN (SELECT v FROM one) AND 1009", 180, 1},
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id AND n % 7 <> 3 WHERE n BETWEEN (SELECT v FROM one) AND 1009", 180, 1},  // Some rows have no key there.
+    {"SELECT count(*) FROM big RIGHT JOIN f ON n = id WHERE n >= (SELECT v FROM one)", 150, 1},
+    {"SELECT count(*) FROM (SELECT n FROM big WHERE n >= 500) RIGHT JOIN f ON n = id WHERE n >= (SELECT v FROM one) OR n IS NULL", 650, 10},
+    {"SELECT count(*) FROM big LEFT JOIN f ON n = id WHERE n >= (SELECT v FROM one) AND n + coalesce(id, 5000) >= (SELECT v FROM one) + 4000", 3000, 1},
     // Of a grouping, only what is the same for the whole group can be known before.
     {"SELECT count(*) FROM (SELECT id // 100 AS g, max(id) AS most FROM f GROUP BY 1) WHERE most >= (SELECT v FROM one)", 1, 10},
     // The rows that a LIMIT takes do not depend on what comes later.
@@ -92,6 +119,8 @@ const std::vector<Failure> kFailures = {
     {"SELECT count(*) FROM f WHERE 100 // id = (SELECT v FROM one)", "division"},
     // What is computed of the value belongs to the comparison, which a row has to reach.
     {"SELECT count(*) FROM f WHERE id >= (SELECT v FROM one) + 9223372036854775807", "overflow"},
+    {"SELECT count(*) FROM big JOIN f ON n = id WHERE id >= (SELECT v FROM one) + 9223372036854775807", "overflow"},
+    {"SELECT count(*) FROM big JOIN f ON n = id WHERE id >= (SELECT v FROM three)", "more than one row"},
 };
 const std::vector<Case> kNoFailures = {
     {"SELECT count(*) FROM none WHERE v >= (SELECT v FROM one) + 9223372036854775807", 0, 0},
@@ -102,6 +131,7 @@ void Tables(Session& session, const std::string& path) {
                            " 'n' || lpad(range::VARCHAR, 3, '0') AS name, (range / 10)::DECIMAL(9, 2) AS price FROM range(1000)"),
                path, {.row_group_rows = 100, .page_rows = 100});
   session.RegisterQuery("f", ScanParquet(session, path));
+  session.Execute("CREATE TABLE big AS SELECT range % 2000 AS n FROM range(6000)");
   session.Execute("CREATE TABLE one AS SELECT 950::BIGINT AS v");
   session.Execute("CREATE TABLE three AS SELECT range AS v FROM range(3)");
   session.Execute("CREATE TABLE none AS SELECT v FROM one WHERE v < 0");
@@ -162,6 +192,33 @@ int FailsBeforeTheCutoff(Session& session) {
   // Without a row beside it nothing is computed.
   CHECK(got(beside(beside(f, none, Col("id").Less(hundredth)), cutoff, late)) == "0");
   return wrong;
+}
+
+// A key that two right rows have is an error in such a join, also if a condition above it would leave only one of them. So nobody may
+// take a right row away. The same join without that rule reads one row group.
+void ASecondPartnerIsSeen(Session& session, const std::string& path) {
+  WriteParquet(session.Sql("SELECT range AS id, range AS price FROM range(1000) UNION ALL SELECT 7, 990"), path, {.row_group_rows = 100, .page_rows = 100});
+  const auto twice = ScanParquet(session, path), big = session.Sql("SELECT n FROM big"), one = session.Sql("SELECT v FROM one");
+  for (const auto type : {JoinType::Left, JoinType::Inner}) {
+    const auto above = [&](const Query& join) {
+      return join.Join(one, {}, {}, JoinType::Inner, Col("price").GreaterEqual(Col("v"))).GroupBy({}, {CountRows().Alias("rows")});
+    };
+    const auto rows = big.Join(twice, {"n"}, {"id"}, type);
+    const auto read = Run(above(rows));
+    CHECK(read.answer == 153 && read.groups < 5);
+    std::string got = "no error";
+    try { (void)above(detail::QueryAccess::OnePartner(rows, "two partners")).Collect(); }
+    catch (const EngineError& error) { got = error.what(); }
+    CHECK(got.find("two partners") != std::string::npos);
+  }
+  // A subquery for each row is such a join.
+  session.RegisterQuery("twice", twice);
+  const auto priced = [&](const std::string& rows) { return session.Sql("SELECT count(*) FROM " + rows + " WHERE (SELECT price FROM twice WHERE id = n) >= (SELECT v FROM one)"); };
+  std::string got = "no error";
+  try { (void)priced("big").Collect(); }
+  catch (const EngineError& error) { got = error.what(); }
+  CHECK(got.find("more than one row") != std::string::npos);
+  CHECK(Run(priced("(SELECT n FROM big WHERE n <> 7)")).answer == 150);
 }
 
 // A table of the application that has one row.
@@ -259,6 +316,7 @@ int main() {
     Tables(session, (dir / ("f" + std::to_string(threads) + ".parquet")).string());
     wrong += Answers(session);
     wrong += FailsBeforeTheCutoff(session);
+    ASecondPartnerIsSeen(session, (dir / ("twice" + std::to_string(threads) + ".parquet")).string());
     EachRunHasItsValue(session);
     EndsWhileTheScanWaits(session);
   }

@@ -374,6 +374,7 @@ struct EncodedColumn {
   std::pmr::vector<ByteBuffer> chunk;
   size_t chunk_size = 0;
   std::pmr::vector<PageSummary> pages;
+  size_t coded_pages = 0;  // Those of `pages` with the numbers of dictionary entries.
   std::pmr::string bounds;
   bool column_index_usable = true;
   // The bounds of the whole chunk for the footer, set by FinishBounds.
@@ -401,6 +402,7 @@ class ColumnEncoder : public EncodedColumn {
     chunk_bounds = {};
     chunk_bound_bytes.clear();
     level_count = null_count = nan_count = 0;
+    coded_pages = 0;
     byte_array_data_bytes = 0;
     column_index = index; uncompressed = 0; encodings = 0;
     chunk.clear();
@@ -1232,6 +1234,7 @@ class ColumnEncoder : public EncodedColumn {
                      repetition_bytes, logical_rows ? logical_rows : count);
     uncompressed += part.size() - before + levels.size() + raw_values;
     encodings |= encoding;
+    coded_pages += encoding == Dictionary;
     part.Append(levels);
     part.Append(values);
     auto& page = pages.back();
@@ -1465,6 +1468,7 @@ class Writer final : public QuerySink {
                                     found->byte_array_data_bytes,
                                     {}, found->nan_count};
         summary.level_count = found->level_count;
+        if (found->dictionary_bytes && found->coded_pages == found->pages.size()) summary.coded_pages = static_cast<int32_t>(found->coded_pages);
         const auto type = layout_.leaves[next_write_].type;
         summary.bounds = found->chunk_bounds;
         summary.bounds.start = bounds_.size();
