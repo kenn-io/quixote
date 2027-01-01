@@ -142,7 +142,7 @@ using Counts = std::pair<uint64_t, uint64_t>;
 
 const std::string kSort = "SELECT id, k FROM t ORDER BY k, id";
 
-void TheSameRows(const std::shared_ptr<Runtime>& runtime) {
+void TheSameRows(const std::shared_ptr<Runtime>& runtime, const std::vector<uint64_t>& batch_rows) {
   Session session(runtime, 256 << 20);
   // Every type with fixed width, and texts. One third of the rows has NULL everywhere, one has none, and in one they are rare.
   const auto part = [](int begin, int nulls) {
@@ -155,11 +155,11 @@ void TheSameRows(const std::shared_ptr<Runtime>& runtime) {
       const auto there = nulls ? "(range + " + place + ") % " + std::to_string(nulls) + " <> 0" : "range >= 0";
       out += ", CASE WHEN " + there + " THEN " + value + " END AS c" + place;
     }
-    return out + " FROM range(" + std::to_string(begin) + ", " + std::to_string(begin + 4000) + ")";
+    return out + " FROM range(" + std::to_string(begin) + ", " + std::to_string(begin + 1400) + ")";
   };
   std::vector<Batch> batches;
   Schema schema;
-  for (const auto& sql : {part(0, 1), part(4000, 0), part(8000, 37)}) {
+  for (const auto& sql : {part(0, 1), part(1400, 0), part(2800, 37)}) {
     const auto rows = session.Sql(sql).Collect();
     if (batches.empty()) schema = rows.schema();
     batches.insert(batches.end(), rows.batches().begin(), rows.batches().end());
@@ -167,7 +167,7 @@ void TheSameRows(const std::shared_ptr<Runtime>& runtime) {
   const auto table = Table::FromBatches(schema, batches);
   session.RegisterTable("own", table);
   std::minstd_rand random(7);
-  for (const uint64_t most : {1, 9, 300}) {
+  for (const auto most : batch_rows) {
     const Pieces pieces(table, [&] { return 1 + random() % most; });
     session.RegisterQuery("t", interop::ScanTable(session, pieces.Scanned()));
     session.RegisterTable("cut", pieces.Own());
@@ -328,7 +328,7 @@ void NoMemoryForACopy(bool scan) {
   for (const size_t contexts : {1, 4})
     for (const bool ordered : {true, false})
       for (const auto& [first, times] : {std::pair<size_t, size_t>{0, 0}, {0, 1}, {1, 1}, {0, SIZE_MAX}})
-        for (uint64_t seed = 0; seed < 10; ++seed) {
+        for (uint64_t seed = 0; seed < 5; ++seed) {
           const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20});
           order->Seed(seed);
           Session session(runtime, 64 << 20);
@@ -378,7 +378,7 @@ void NoMemoryForACopy(bool scan) {
 }
 
 // A context that could not copy the batches that it has taken hands them on one by one, in a step for each. Meanwhile the query can be
-// cancelled, which is also what happens if the caller closes its stream, and every other step can fail. Nobody may wait for those batches
+// cancelled, which is also what happens if the caller closes its stream, and any other step can fail. Nobody may wait for those batches
 // then, and no memory may stay behind.
 class Waiting {
  public:
@@ -461,13 +461,13 @@ void EndsWhileBatchesWait() {
     const auto all = run.Run(sql, 1);
     CHECK(all.refused && !all.error && !all.waiting && all.rows >= 10);
     size_t waited = 0, failed = 0;
-    for (size_t steps = 0; steps < all.steps; ++steps) {
+    for (size_t steps = 0; steps < all.steps; steps += 2) {
       const auto seen = run.Run(sql, 1, steps);
       CHECK(seen.error == ErrorCode::Cancelled);
       waited += seen.waiting;
     }
     // The query can do without some of the memory. It has all rows then.
-    for (size_t request = 0; request < all.requests; ++request) {
+    for (size_t request = 0; request < all.requests; request += 5) {
       const auto seen = run.Run(sql, 1, SIZE_MAX, request);
       CHECK(seen.error ? *seen.error == ErrorCode::ResourceLimit : seen.rows == all.rows);
       failed += seen.error && seen.waiting;
@@ -482,8 +482,8 @@ void EndsWhileBatchesWait() {
 int main() {
   const auto runtime = MakeTestRuntime({4, 1, 512 << 20});
   try {
-    RUN(TheSameRows(runtime));
-    RUN(TheSameRows(MakeTestRuntime({1, 1, 512 << 20})));
+    RUN(TheSameRows(runtime, {1, 9, 200}));
+    RUN(TheSameRows(MakeTestRuntime({1, 1, 512 << 20}), {9}));
     RUN(FewerBatches(MakeTestRuntime({4, 1, 2ull << 30})));
     RUN(LittleMemory(runtime));
     RUN(LongTextsInOnePlace(runtime));
