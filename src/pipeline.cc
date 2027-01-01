@@ -1048,10 +1048,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                         !plan_->row_limit && !Page() && !choice_ &&
                         !PassesGroups() && !KeepsRowByPlace(*plan_) && collections_.empty() && !eof_;
     // A filter can leave a few rows of each batch of a table, as of each page of a file. See Gathered. Without one the rows only change
-    // hands, and then the lock of this stage is a third of what the threads of a join with a small table wait for.
+    // hands, and then the lock of this stage is a third of what the threads of a join with a small table wait for. But small batches are
+    // joined first, which leaves few locks.
     direct_table_rows_ = input_->table && !plan_->aggregate && !collect_ && contexts > 1 && !plan_->row_limit &&
                          !plan_->ExtendsRows() && !plan_->emit_row_position && !output_->ordered_output && output_->internal_sink && !output_->cutoff &&
-                         HandsOnTexts() && !replay_ && !spill_ && !eof_ && GathersRows();
+                         HandsOnTexts() && !replay_ && !spill_ && !eof_ && GathersRows() && (!plan_->predicates.empty() || !JoinsSeveral());
     if ((direct_table_agg_ || direct_table_rows_) && !SliceTable()) direct_table_agg_ = direct_table_rows_ = false;
     takes_rows_ = input_->channel && contexts > 1 && !plan_->row_limit && !spill_ && !texts_ && !replay_ && !eof_ &&
                   plan_->keys.empty() && plan_->distinct == BoundPlan::Distinct::None &&
@@ -3205,6 +3206,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool MemoryIsShort() const { return budget_->state()->Used() > budget_->state()->limit / 4; }
   // Whether the batches of this stage go to another one that needs all rows.
   bool HandsOn() const { return !plan_->aggregate && !collect_ && output_->internal_sink && ReadsAhead(); }
+  // Whether a step joins two batches of the table or more, on average.
+  bool JoinsSeveral() const { return joined_rows_ && joined_rows_ * input_->table->batches().size() >= 2 * input_->table->num_rows(); }
   // Sets how many rows of a table a step joins, if its batches are small. See SmallBytes().
   void ChooseJoins() {
     const auto batches = input_->table->batches();
