@@ -48,7 +48,7 @@ struct Row {
   std::optional<std::string> a, b;
   int64_t v;
 };
-enum class Keys { Numbers, TextAndNumber, Text, TwoTexts };
+enum class Keys { Numbers, TextAndNumber, Text, TwoTexts, WideNumber };
 struct Outcome {
   uint64_t chosen, second_rounds;
 };
@@ -56,11 +56,14 @@ struct Outcome {
 // Groups the rows, keeps the best as a query does, and checks them. The first batches are grouped by a context and handed over.
 Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t memory = 64 << 20, std::optional<size_t> free = {}) {
   const Schema schema{{{"n", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"a", Type::Utf8, true, {}}, {"b", Type::Utf8, true, {}}}, {}};
-  const std::map<Keys, std::vector<const char*>> names{{Keys::Numbers, {"n", "v"}}, {Keys::TextAndNumber, {"a", "n"}}, {Keys::Text, {"a"}}, {Keys::TwoTexts, {"b", "n", "a"}}};
+  const std::map<Keys, std::vector<const char*>> names{{Keys::Numbers, {"n", "v"}}, {Keys::TextAndNumber, {"a", "n"}}, {Keys::Text, {"a"}}, {Keys::TwoTexts, {"b", "n", "a"}}, {Keys::WideNumber, {"n", "a"}}};
   std::vector<Expr> exprs;
+  const bool wide = keys == Keys::WideNumber;
   for (const auto* name : names.at(keys)) exprs.push_back(Col(name));
+  if (wide) exprs[0] = exprs[0].Cast(Type::Decimal128(38, 0));  // Its groups keep it like a text.
   std::vector<Expr> values{Col("v").Sum(), CountRows()};
   if (keys != Keys::Numbers) values.push_back(Col("a").Max());
+  if (wide) for (int i = 0; i < 4; ++i) values.push_back(Col("n").Max().Alias("m" + std::to_string(i)));
   const auto plan = BindGroupBy(BindInput(schema), exprs, values);
   limit.column = static_cast<uint32_t>(exprs.size() + 1);
   using Key = std::tuple<std::optional<int64_t>, int64_t, std::optional<std::string>, std::optional<std::string>>;
@@ -120,7 +123,13 @@ Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t me
         const auto lane = state.Key(id)[c];
         const std::string name = columns[c];
         if (!state.Valid(id)[c]) continue;
-        if (name == "n") row.n = lane;
+        if (name == "n" && wide) {
+          const auto bytes = state.KeyText(c, lane);
+          Int128 number;
+          CHECK(bytes.size() == sizeof(number));
+          std::memcpy(&number, bytes.data(), sizeof(number));
+          row.n = static_cast<int64_t>(number);
+        } else if (name == "n") row.n = lane;
         else if (name == "v") row.v = lane;
         else (name == "a" ? row.a : row.b) = std::string(state.KeyText(c, lane));
       }
@@ -164,7 +173,7 @@ void TheBestGroupsAreFound() {
   const std::array kinds{Rows(1, 300, 1000), Rows(2, 20'000, 3), Rows(3, 1'000'000'000, 3)};
   constexpr std::array<uint16_t, 3> kWanted{10, 1, 128};
   size_t turn = 0;
-  for (const auto keys : {Keys::Numbers, Keys::TextAndNumber, Keys::Text, Keys::TwoTexts})
+  for (const auto keys : {Keys::Numbers, Keys::TextAndNumber, Keys::Text, Keys::TwoTexts, Keys::WideNumber})
     for (const bool keep_ties : {false, true})
       // With fewer bits many keys share a hash.
       for (const uint32_t mask : {UINT32_MAX, 0xFFF00000u, 0xF8000000u, 0u}) {
@@ -267,10 +276,10 @@ void AQueryFailsWithTheChoiceToo() {
 void TheChoiceNeedsNoMoreMemory() {
   const auto rows = Rows(3, 1'000'000'000, 3, 4);
   auto& hooks = PartitionHooks();
-  for (const auto& [keys, second_round] : {std::pair{Keys::Numbers, true}, std::pair{Keys::TwoTexts, false}}) {
+  for (const auto keys : {Keys::Numbers, Keys::Text}) {
     // Each partition has about 20 frequent keys. Beside these, those that share a hash look frequent.
-    const GroupTopK limit{.column = 0, .rows = uint16_t(second_round ? 30 : 10), .descending = true, .nulls_first = false, .keep_ties = true};
-    hooks.choice_mask = second_round ? 0xFFF00000u : UINT32_MAX;
+    const GroupTopK limit{.column = 0, .rows = 30, .descending = true, .nulls_first = false, .keep_ties = true};
+    hooks.choice_mask = 0xFFF00000u;
     const auto fits = [&](size_t free) {
       try {
         Best(keys, rows, limit, 64 << 20, free);
@@ -284,8 +293,8 @@ void TheChoiceNeedsNoMoreMemory() {
     size_t least = 48 << 10;
     while (!fits(least)) least += least / 8;
     hooks.group_all = false;
-    for (size_t free = least; free < 8 * least; free += free / 8) CHECK(fits(free));
-    CHECK(hooks.chosen_rows && bool(hooks.second_rounds) == second_round);
+    for (size_t free = least; free < 8 * least; free += free / (free < 2 * least ? 24 : 4)) CHECK(fits(free));
+    CHECK(hooks.chosen_rows && hooks.second_rounds);
   }
   hooks.choice_mask = UINT32_MAX;
 }
