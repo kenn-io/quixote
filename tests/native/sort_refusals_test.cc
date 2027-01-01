@@ -293,7 +293,7 @@ void RefuseLargePieces(const Sort& sort, const std::filesystem::path& disk, bool
 
 int main(int argc, char** argv) {
   const Directory disk;
-  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10, .piece = 1 << 10};
+  sort_step_rows = {.order = 500, .output = 200, .heap = 100, .heaps = 100, .sample = 200, .cut = 4, .free = 1 << 10, .piece = 1 << 10, .divided = 0};
   const bool all = argc > 3;
   const size_t part = all ? std::stoul(argv[2]) : 0, parts = all ? std::stoul(argv[3]) : 1;
   size_t number = 0;

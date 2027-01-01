@@ -37,7 +37,9 @@ struct Directory {
 
 // The tables have few rows, so all sizes are small.
 struct SmallSteps {
-  SmallSteps() { sort_step_rows = {.order = 700, .output = 300, .sample = 512, .free = 1 << 10, .piece = 2 << 10}; }
+  explicit SmallSteps(size_t divided) {
+    sort_step_rows = {.order = 700, .output = 300, .sample = 512, .free = 1 << 10, .piece = 2 << 10, .divided = divided};
+  }
   ~SmallSteps() { sort_step_rows = {}; }
 };
 
@@ -62,13 +64,13 @@ std::vector<std::string> InMemory(const std::string& sql) {
   return rows;
 }
 
-struct Outcome { std::vector<std::string> rows; uint64_t written = 0, splits = 0; bool failed = false; };
+struct Outcome { std::vector<std::string> rows; uint64_t written = 0, splits = 0, added_up = 0; bool failed = false; };
 
 // Runs a query. `seed` decides in which order the steps come, and also whether all others go on as far as they can while the context
 // that shares out the sorted rows stands still. Half of the tables are made by threads.
-Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigned seed, bool collect, const std::filesystem::path& disk) {
-  Numbers();  // They need steps of another size.
-  const SmallSteps small;
+Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigned seed, bool collect, const std::filesystem::path& disk,
+               const Table& numbers = Numbers(), size_t divided = 0) {
+  const SmallSteps small(divided);
   auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
   const bool by_threads = collect && seed % 4 < 2;
   if (by_threads) runtime = MakeTestRuntime({contexts, 2, 256 << 20, disk});
@@ -77,11 +79,11 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
   const std::function<void()> others = [order = order] { order->RunOthers(); };
   if (!by_threads && seed % 2) sort_step_rows.shared_out = &others;
   Outcome out;
-  const auto splits = SortsSplit().load();
+  const auto splits = SortsSplit().load(), added_up = BatchesAddedUp().load();
   const auto add = [&](const Batch& batch) { for (uint64_t i = 0; i < batch.num_rows(); ++i) out.rows.push_back(ShowRow(batch, i)); };
   {
     Session session(runtime, memory);
-    session.RegisterTable("numbers", Numbers());
+    session.RegisterTable("numbers", numbers);
     try {
       if (by_threads) {
         const auto table = session.Sql(sql).Collect();
@@ -123,6 +125,7 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
   CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(disk));
   out.written = stats.total_spilled_bytes;
   out.splits = SortsSplit() - splits;
+  out.added_up = BatchesAddedUp() - added_up;
   return out;
 }
 
@@ -202,6 +205,23 @@ void ItWritesFewerRows(const std::filesystem::path& disk) {
   const auto useless = run(unknown, 1200);
   CHECK(useless.splits == 1 && useless.rows == all.rows);
 }
+
+// Each pass divides a few new batches. If it looked at all those that the sort has, the time would grow with the square of their number.
+void ManySmallBatches(const std::filesystem::path& disk) {
+  const auto tiny = InBatchesOf(12, Numbers());
+  const auto batches = tiny.batches().size();
+  const auto run = [&](const Table& numbers, size_t divided, uint64_t kib) {
+    return OnDisk("SELECT i, a, c FROM (SELECT i + 0 AS i, i * 7919 % 100003 AS a, i * 3 AS c FROM numbers) AS t ORDER BY a", 4, kib << 10, 1, false, disk, numbers, divided);
+  };
+  // So many small batches take more memory than the same rows in large ones.
+  const auto large = run(Numbers(), 0, 3200), small = run(tiny, 0, 5000);
+  CHECK(batches > 5000 && small.splits == 1 && small.added_up < 20 * batches);
+  CHECK(small.rows == large.rows && small.rows.size() == 60'000);
+  // It takes longer to divide such batches than to write all rows, so usually a sort does not do it. Here 500 rows have 12,000 bytes.
+  const auto whole = run(tiny, 10'000, 5000);
+  CHECK(!whole.splits && whole.written && whole.added_up < 20 * batches && whole.rows == large.rows);
+  CHECK(run(Numbers(), 10'000, 3200).splits == 1 && !run(Numbers(), 14'000, 3200).splits);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -212,4 +232,5 @@ int main(int argc, char** argv) {
   RUN(RandomSorts(disk.path, 0, 60));
   RUN(TheRestGoesToDiskToo(disk.path));
   RUN(ItWritesFewerRows(disk.path));
+  RUN(ManySmallBatches(disk.path));
 }
