@@ -1451,6 +1451,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       if (StoresBytes(node.op)) {
         result->type = binding.field.type = Type::LargeBinary();
         result->decimal = node.decimal;
+        result->value = node.value;
       }
       if (node.op == Op::KeepNumber) {
         result->type = binding.field.type = child.field.type.fields()[1].type;
@@ -4252,6 +4253,8 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
     int64_t required;
     std::shared_ptr<const BoundExpr> operand;
     size_t reduction;
+    bool each_once;
+    Expr unbound;
   };
   std::vector<Stored> stored;
   // What is stored needs names that no key or other output has.
@@ -4283,17 +4286,21 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
       operand = CollectedOperand(*node, input);
       bound = Bind(ExprAccess::Get(operand), input, false).expr;
     }
+    const bool each_once = (node->op == Op::ListAgg || node->op == Op::StringAgg) && node->value;
     const auto known = std::ranges::find_if(stored, [&](const Stored& s) {
       return s.op == op && s.order == order && s.required == required && BoundExprEqual(s.operand, bound);
     });
     if (known != stored.end()) {
+      known->each_once &= each_once;
       outputs.push_back({known->reduction, std::move(reader)});
       continue;
     }
-    stored.push_back({op, order, required, std::move(bound), reductions.size()});
+    stored.push_back({op, order, required, std::move(bound), reductions.size(), each_once, operand});
     outputs.push_back({reductions.size(), std::move(reader)});
     reductions.push_back(ExprAccess::Store(op, operand, order, required).Alias(prefix + std::to_string(stored.size())));
   }
+  for (size_t s = 0; s < stored.size(); ++s)
+    if (stored[s].each_once) reductions[stored[s].reduction] = ExprAccess::Store(Op::Collect, stored[s].unbound, 0, kEachOnce).Alias(prefix + std::to_string(s + 1));
   const auto groups = keys.empty() && !distinct ? BindSelect(input, reductions) : BindGroupBy(input, keys, reductions);
   auto plan = StageInput(groups);
   const auto fields = std::exchange(plan.schema.fields, {});

@@ -1051,7 +1051,8 @@ void PlanText::Write(const Part& part) {
       continue;
     }
     if (!stage.predicates.empty()) text_ += " -> filter";
-    if ((stage.look || stage.many_groups) &&
+    if (detail::AlwaysInTwoSteps(stage) && !detail::DistinctInTwoSteps(stage, *part.input).empty()) text_ += " -> group in two steps [";
+    else if ((stage.look || stage.many_groups) && !detail::AlwaysInTwoSteps(stage) &&
         (!detail::DistinctInTwoSteps(stage, *part.input).empty() || !detail::GroupingsByArgument(stage, *part.input).empty()))
       text_ += stage.look ? " -> group in one or two steps [" : " -> group in two steps [";
     else text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "distinct_steps.h"
+#include "collected.h"
 #include "pipeline.h"
 #include "scan.h"
 #include <algorithm>
@@ -43,7 +44,56 @@ std::optional<Type> TypeOfParts(const BoundExpr& operand, uint64_t rows) {
   if (LargestInteger(operand) * rows > Int128{1} << 62) return Type::Decimal128(38, 0);
   return type.is_unsigned_integer() ? Type::UInt64 : Type::Int64;
 }
+
+// The same with `column` in the place of x. Nothing if it reads anything else.
+ExprPtr WithColumn(const ExprPtr& expr, const ExprPtr& x, const ExprPtr& column) {
+  CheckStack();
+  if (BoundExprEqual(expr, x)) return column;
+  if (expr->op == Op::Column || !expr->part_casts.empty()) return {};
+  auto copy = std::make_shared<BoundExpr>(*expr);
+  for (auto* part : {&copy->left, &copy->right, &copy->otherwise})
+    if (*part && !(*part = WithColumn(*part, x, column))) return {};
+  for (auto& field : copy->fields) if (!(field = WithColumn(field, x, column))) return {};
+  return copy;
+}
+
+// What a list of each x once takes as x: its value, or with a filter that reads nothing else, what the value is made of.
+ExprPtr ValueOfList(const BoundExpr& list) {
+  const auto& value = list.left->fields[1];
+  return value->op == Op::IfElse && !WithColumn(list.left, value, value) ? ExprPtr(value->right) : ExprPtr(value);
+}
 }  // namespace
+
+bool AlwaysInTwoSteps(const BoundPlan& stage) {
+  return stage.aggregate && std::ranges::any_of(stage.values, [](const auto& value) { return CollectsEachOnce(*value); });
+}
+
+std::shared_ptr<const BoundPlan> ReadingEachOnce(const std::shared_ptr<const BoundPlan>& above, const BoundPlan& stage) {
+  const auto reads = [&](const auto& self, const ExprPtr& expr) -> ExprPtr {
+    CheckStack();
+    if (!expr) return expr;
+    auto copy = std::make_shared<BoundExpr>(*expr);
+    bool changed = false;
+    if (expr->value && (expr->op == Op::ListAgg || expr->op == Op::StringAgg) && expr->left->op == Op::Column &&
+        expr->left->column >= stage.keys.size() && CollectsEachOnce(*stage.values[expr->left->column - stage.keys.size()])) {
+      copy->value = 0;
+      changed = true;
+    }
+    const auto visit = [&](auto& part) {
+      const auto next = self(self, part);
+      changed |= next != part;
+      part = next;
+    };
+    visit(copy->left), visit(copy->right), visit(copy->otherwise);
+    for (auto& field : copy->fields) visit(field);
+    for (auto& cast : copy->part_casts) visit(cast);
+    return changed ? ExprPtr(std::move(copy)) : expr;
+  };
+  auto out = std::make_shared<BoundPlan>(*above);
+  for (auto& value : out->values) value = reads(reads, value);
+  for (auto& predicate : out->predicates) predicate = reads(reads, predicate);
+  return out;
+}
 
 TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
   uint64_t bytes = 0, parts = 0;
@@ -70,7 +120,7 @@ TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
 }
 
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input) {
-  if (!stage.aggregate || stage.keys.empty()) return {};
+  if (!stage.aggregate || (stage.keys.empty() && !std::ranges::all_of(stage.values, [](const auto& value) { return CollectsEachOnce(*value); }))) return {};
   ExprPtr x;
   const auto rows = MostRows(stage, input);
   for (const auto& value : stage.values) {
@@ -87,8 +137,13 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         // 0.0 and -0.0 are equal, and so are some lists, structs and maps that differ. The operand of those is a key in bytes.
         if (value->type.is_floating() || value->type.is_nested()) return {};
         break;
-      default: return {};
+      default: if (!CollectsEachOnce(*value)) return {};
     }
+  }
+  for (const auto& value : stage.values) {
+    if (!CollectsEachOnce(*value)) continue;
+    if (!x) x = ValueOfList(*value);
+    if (!WithColumn(value->left, x, x)) return {};
   }
   if (!x) return {};
 
@@ -145,6 +200,13 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         average.left = total(Op::Sum, part, type, true, exact);
         average.right = total(Op::Sum, Reduction(Op::Count, Type::Int64, false, value->left), Type::Int64, false, true);
         output.push_back(std::make_shared<const BoundExpr>(std::move(average)));
+        break;
+      }
+      case Op::Collect: {
+        auto list = std::make_shared<BoundExpr>(*value);
+        list->value = 0;
+        list->left = WithColumn(value->left, x, ColumnAt(parts.schema.fields[keys], keys));
+        output.push_back(add_total(std::move(list)));
         break;
       }
       default: output.push_back(total(value->op, value, value->type, value->nullable, false));

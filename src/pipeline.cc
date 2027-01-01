@@ -7930,9 +7930,11 @@ void ExtremesBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, 
 
 void SplitDistinctCounts(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& input, const StageChoices& choices) {
   for (size_t at = plans.size(); at-- > 0;) {
-    if (!choices.InTwoSteps(*plans[at])) continue;
-    const auto steps = DistinctInTwoSteps(*plans[at], input);
+    const auto stage = plans[at];
+    if (!AlwaysInTwoSteps(*stage) && !choices.InTwoSteps(*stage)) continue;
+    const auto steps = DistinctInTwoSteps(*stage, input);
     if (steps.empty()) continue;
+    if (at && AlwaysInTwoSteps(*stage)) plans[at - 1] = ReadingEachOnce(plans[at - 1], *stage);
     plans.erase(plans.begin() + static_cast<std::ptrdiff_t>(at));
     plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), steps.begin(), steps.end());
     for (size_t p = at; p-- > 0;) {

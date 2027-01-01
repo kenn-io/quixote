@@ -902,7 +902,7 @@ class LookFinder {
     for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->row_limit == 0) return;  // Programs ask in this way which columns a query has. That should take no time.
       if (stage->row_limit) limited = true;
-      if (stage->look && !limited && HasMemoryFor(*stage->look, limit_)) {
+      if (stage->look && !limited && !AlwaysInTwoSteps(*stage) && HasMemoryFor(*stage->look, limit_)) {
         if (!DistinctInTwoSteps(*stage, input).empty()) Add(*stage, input);
         else for (const auto& grouping : GroupingsByArgument(*stage, input)) Add(grouping, input);
       }
