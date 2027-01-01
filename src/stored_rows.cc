@@ -271,12 +271,14 @@ class State final : public ScanState {
         const ScanProjection& projection, size_t contexts)
       : schema_(schema), rows_(std::move(rows)), budget_(std::move(budget)), resource_(budget_),
         outputs_(projection.outputs), first_(projection.filtering ? projection.filters : projection.outputs) {
-    // Each context holds the piece that it works on, and all readers can be at work at the same time. Together their pieces
-    // may take a quarter of the memory, because each context needs more than that for what it makes of the rows. With little
-    // memory, fewer of them read.
+    // Each context holds the piece that it works on. With little memory, fewer of them read. All readers can be at work at the
+    // same time, and then a context holds a piece for each. It needs as much again for what it makes of the rows, and more if
+    // the piece is small: a grouping takes about 64 KiB for the first text.
+    constexpr uint64_t kLeastWork = 128 << 10;
     uint64_t largest = 1;
     for (const auto& piece : rows_->pieces) largest = std::max({largest, piece.bytes, piece.memory});
-    const auto readers = std::clamp<uint64_t>(budget_->state()->Available() / 4 / rows_->readers / largest, 1, contexts);
+    const auto free = budget_->state()->Available();
+    const auto readers = std::clamp<uint64_t>(std::min(free / 4 / largest, free / rows_->readers / (largest + std::max(largest, kLeastWork))), 1, contexts);
     contexts_.reserve(readers);
     while (contexts_.size() < readers) contexts_.push_back(std::make_unique<Context>(&resource_));
   }

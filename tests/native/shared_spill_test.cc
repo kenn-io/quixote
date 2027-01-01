@@ -599,10 +599,11 @@ void AStoppedReaderFreesTheRows() {
   }
 }
 
-// Two parts of a query can go through the rows at the same time. A context whose first part has to wait goes on with the second,
-// and holds a piece for each. What it makes of them needs memory, too. So all these pieces may take a quarter together.
-void ReadersShareTheRoomForTheirPieces() {
-  constexpr size_t kContexts = 4, kReaders = 2;
+// Several parts of a query can go through the rows at the same time. A context whose first part has to wait goes on with the next
+// one, and holds a piece for each. There has to be room for all these pieces and for what the contexts make of them, which is 128 KiB
+// for a grouping that begins.
+void ReadersLeaveRoomForEachOther(size_t readers) {
+  constexpr size_t kContexts = 4;
   const Directory directory;
   auto runtime = MakeTestRuntime({kContexts, 2, 64 << 20, directory.path});
   Session session(runtime, 32 << 20);
@@ -610,13 +611,13 @@ void ReadersShareTheRoomForTheirPieces() {
   const auto from = std::make_shared<OutputState>();
   const auto part = std::make_shared<SharedResult>();
   from->internal_sink = true;
-  part->readers.resize(kReaders);
+  part->readers.resize(readers);
   const auto store = StoreRows(from, part, rows.schema(), kContexts);
   const ScanProjection projection{.outputs = {0}};
   std::vector<std::shared_ptr<ScanPlan>> plans;
   std::vector<std::unique_ptr<ScanState>> scans;
-  std::array<size_t, kContexts> taken{};
-  std::atomic<size_t> ready{0};
+  std::array<size_t, kContexts> asked{};
+  std::atomic<size_t> ready{0}, pieces{0};
   size_t next = 0;
   uint64_t free = 0, left = 0;
   const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
@@ -629,23 +630,25 @@ void ReadersShareTheRoomForTheirPieces() {
         else if (!from->batch) from->PushBatch(rows.batches()[next++]);
       }
       if (store(state, index) != InvokeResult::Finished) return state.HasOutstandingIO(index) ? InvokeResult::Waiting : InvokeResult::Ready;
-      CHECK(part->stored && part->stored->pieces.size() >= kReaders * kContexts);
+      CHECK(part->stored && part->stored->pieces.size() >= readers * kContexts);
       free = memory->Available();
-      for (size_t i = 0; i < kReaders; ++i) plans.push_back(ScanStoredRows(rows.schema(), part->stored));
+      for (size_t i = 0; i < readers; ++i) plans.push_back(ScanStoredRows(rows.schema(), part->stored));
       for (const auto& plan : plans) scans.push_back(plan->Open(state.budget(), projection, kContexts, {}));
       ready = 1;
       state.Wake();
     }
-    while (taken[index] < kReaders) {
+    while (asked[index] < readers) {
       ScanWork work;
-      if (scans[taken[index]]->Next(state, index, 1, work).status == ScanStatus::Waiting) return InvokeResult::Waiting;
-      ++taken[index];
+      const auto status = scans[asked[index]]->Next(state, index, 1, work).status;
+      if (status == ScanStatus::Waiting) return InvokeResult::Waiting;
+      pieces += status == ScanStatus::Ready;
+      ++asked[index];
     }
     if (ready.fetch_add(1) == kContexts) left = memory->Available();
     return InvokeResult::Finished;
   }, 1 << 20, {}, kContexts);
   query->Wait();
-  CHECK(left && free - left <= free / 4);
+  CHECK(pieces >= readers && free - left + pieces * (128 << 10) <= free);
 }
 
 // The number of readers goes by the memory that the largest piece takes, and not by its size on disk. For small batches of
@@ -759,7 +762,7 @@ int main() {
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
   RUN(AStoppedReaderFreesTheRows());
-  RUN(ReadersShareTheRoomForTheirPieces());
+  for (const size_t readers : {2, 4}) RUN(ReadersLeaveRoomForEachOther(readers));
   RUN(APieceKnowsItsSizeInMemory());
   RUN(ACancelLeavesTheRestOfABatch());
   RUN(ManySmallBatches());
