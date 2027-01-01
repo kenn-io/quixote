@@ -995,6 +995,7 @@ void GroupState::PruneOrderedRange(size_t begin, const SumFilter& filter) {
 }
 
 void GroupState::ExpandOrderedSums() {
+  if (compact_sums_ && before_expanding) (*before_expanding)();
   if (!compact_sums_) return;
   valid_.resize(keys_.size(), 1);
   hashes_.reserve(keys_.size());
@@ -1151,7 +1152,13 @@ void GroupState::FinishDistinctRange(size_t added, const DenseCarries& carries) 
   for (const auto& [offset, amount] : carries) count_carries_[offset] += amount;
 }
 
-void GroupState::MoveBitmapTo(GroupState& empty) {
+void GroupState::PutAside(GroupState& empty) {
+  if (compact_sums_) {
+    empty.keys_.swap(keys_);
+    empty.accumulators_.swap(accumulators_);
+    std::swap(empty.compact_sums_, compact_sums_);
+    return;
+  }
   empty.distinct_bits_.swap(distinct_bits_);
   empty.dense_counts_.swap(dense_counts_);
   empty.count_carries_.swap(count_carries_);
