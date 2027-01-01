@@ -270,6 +270,8 @@ void NewsFromOutsideComeWhileSomebodyReads() {
   // The first one gives its memory to the second, which another thread reads then. So that one keeps it for a while.
   OnAnotherThread([&] { CHECK(other.Read()); });
   CHECK(engine.reserved() > 60 * M && engine.reserved() < engine.limit);
+  // Whoever reads it now can be asleep before the news come, so the reader has to know this before it sleeps.
+  CHECK(source->query.load()->WaitsForMemory());
   std::atomic<bool> reading{false};
   std::thread reader([&] {
     reading = true;
