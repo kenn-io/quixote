@@ -51,7 +51,7 @@ void Check(const std::vector<int>& keys, const std::function<uint32_t(int)>& has
       work.Build(part, scratch, links ? next.data() : nullptr, [&](uint32_t a, uint32_t b) { return keys[a] == keys[b]; },
                  [] { return false; });
     });
-    work.BeginMerge(table, chains);
+    work.BeginMerge(table, chains, 0);
     each(work.parts(), [&](size_t part) { work.Merge(part, table, chains); });
     work.FinishMerge(table);
 
