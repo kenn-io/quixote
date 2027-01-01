@@ -478,6 +478,9 @@ struct CopyAst {
   std::string compression;  // Empty: the format's default.
   std::optional<int> compression_level;
   bool overwrite = true;
+  std::vector<std::string> bloom_filter_columns;
+  std::optional<double> bloom_filter_false_positive_ratio;
+  std::optional<uint32_t> bloom_filter_max_bytes;
 };
 
 struct ShowTablesAst {

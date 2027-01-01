@@ -14,6 +14,9 @@ struct Settings {
   // Even a few rows are divided among all threads and joins, as if there were millions of them, and there is a directory for
   // what does not fit into memory.
   bool stress = false;
+  // If not 0, one thread runs all steps in an order that this number decides. After some of its wakes, a context stands still
+  // until the others have gone as far as they can. See tests/support/stands_at_wakes.h.
+  std::size_t order = 0;
   // For each query, in KiB, or 0 for no small limit. It gives the right answer or says that it needs more memory. Statements
   // that change tables have no limit.
   std::size_t memory = 0;
@@ -32,6 +35,9 @@ struct Result {
   std::vector<Failure> failures{};
   std::vector<Record> unanswered{};  // Queries without an answer, now with the one of the engine. Each is a failure, too.
 };
+
+// Whether contexts can stand still on this system. If not, nobody does with Settings::order.
+bool ContextsCanStand();
 
 // Hears the line of each test before it runs.
 using At = std::function<void(std::size_t)>;
