@@ -717,13 +717,13 @@ void LateTopKLifecycleTests() {
     CHECK(small_rt->stats().working_live_bytes == 0);
   }
 
-  // 7. Streaming with spill enabled keeps the spill-capable plan when fetched rows
-  //    exceed the query budget, while still rewriting small fixed-width streams.
+  // 7. Streaming with spill enabled: fetched rows with texts that exceed the query budget
+  //    go to disk, and small fixed-width streams stay in memory.
   {
     const auto spill_dir = MakeTestDirectory("quixote-late-topk-spill");
     {
       auto spill_rt = MakeTestRuntime({1, 1, 4 << 20, spill_dir});
-      // 1,000 selected rows x (16 + 512) B = 528 KiB > 256 KiB query budget, while
+      // 1,000 fetched rows x (16 + 512) B = 528 KiB > 256 KiB query budget, while
       // 64-row input batches (34 KiB) let SortState spill runs and stream cleanly.
       Session tight(spill_rt, 256 << 10);
       auto wide = MakeFakePositionScan({.total_rows = 70000, .batch_rows = 64, .payload_string_bytes = 512});
@@ -736,7 +736,7 @@ void LateTopKLifecycleTests() {
         rows += b->num_rows();
       }
       CHECK(rows == 1000);
-      CHECK(wide->phase2_opens == 0);
+      CHECK(wide->phase2_opens == 1);
       CHECK(spill_rt->stats().total_spilled_bytes > 0);
       CHECK(spill_rt->stats().working_live_bytes == 0);
 

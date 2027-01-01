@@ -136,9 +136,9 @@ hold:
   `LIMIT 0`, which stops its inputs instead, or for a positive offset with
   `K + OFFSET` above 2,048 rows. Those queries stay eager.
 - When streaming (or feeding a downstream stage) with disk spilling enabled on
-  the runtime, keep the spill-capable `Sort`/`TopK` plan unless all output
-  columns are fixed-width and `K` fetched rows plus gather state fit within
-  `limit / 4`.
+  the runtime, `K` fetched rows of fixed-width columns plus gather state fit
+  within `limit / 4`. With a text or nested column nobody knows that before, so
+  another stage takes the place of the gather (see "With a spill directory").
 - The scan stage does not receive join runtime filters.
 
 Stages after the limit, such as a final projection, are unaffected. They
@@ -179,6 +179,24 @@ charged to the query budget.
 
 `OFFSET` is applied by the key top-K exactly as the fused stage applies it
 today. Only the K rows after the offset are fetched.
+
+#### With a spill directory
+
+The gather keeps all K rows in memory until they go out. A query with a directory
+must not fail because of that: the few best rows can have by far the longest texts,
+and neither the average length nor the footer tells. So if the rows do not go to a
+collected result, which has to hold them anyway, and have a text or nested column,
+stage 4 is split:
+
+- A small stage behind the key top-K publishes the positions and opens the gate.
+- The fetched rows go to a top-K stage with the keys of the query and the limit K.
+  It writes to disk when it has to, like that of a single pass. Equal keys keep the
+  order of the source in both top-K stages.
+
+It sorts K rows once more, which takes little beside the reads. An upper bound of the
+fetched texts was tried instead. Large chunks of a file often have a dictionary and
+plain pages, and then the footer only tells that a text is not longer than its chunk.
+Ten rows of ClickBench could take 3.5 GB by that, and really take a few KB.
 
 ### Source positions
 
@@ -255,7 +273,8 @@ the file.
 ### Profiles
 
 The profile shows the rewrite: the key top-K keeps its `TopK` operator name,
-and the fetch and gather stages add `Fetch` and `RankGather` operators. Tests
+and the fetch and gather stages add `Fetch` and `RankGather` operators. With a second
+top-K stage in place of the gather, `Fetch` stands between two `TopK` operators. Tests
 use this to confirm the rewrite applied.
 
 ## Verification
@@ -399,10 +418,7 @@ Implemented decisions for the items originally left to the builder:
   set on the Phase 1 key scan.
 - **Eligibility threshold:** `kLateTopKMaxRows = 16384`, and `FetchPays` below
   that. For a scan without `ScanPlan::CostsOf`, `kLateTopKMaxRatio = 64` (1/64 of
-  `ScanPlan::EstimatedRows()`). When
-  streaming with disk spilling enabled, only fixed-width projections whose
-  fetched payload and gather state fit within `limit / 4` rewrite; otherwise
-  the spill-capable `Sort`/`TopK` plan is retained.
+  `ScanPlan::EstimatedRows()`).
 - **Proxy plan and lifetime:** `DeferredFetchPlan` reads the published sorted
   positions under `SharedFetchPositions::mutex`, calls `base->FetchPositions`,
   and stores the concrete `ScanPlan` in `SharedFetchPositions::opened` so it

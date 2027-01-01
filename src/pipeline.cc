@@ -7014,6 +7014,69 @@ class DeferredFetchPlan final : public ScanPlan {
   std::shared_ptr<SharedFetchPositions> shared_;
 };
 
+// Takes the places of the best rows, which are the last column of their keys. Once all are there, the fetch can begin.
+class FetchStart {
+ public:
+  FetchStart(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, std::shared_ptr<OutputState> keys,
+      std::shared_ptr<OutputState> fetched, std::shared_ptr<SharedFetchPositions> shared, std::shared_ptr<std::atomic<bool>> gate)
+      : resource_(std::move(resource)), budget_(std::move(budget)), keys_(std::move(keys)), fetched_(std::move(fetched)),
+        shared_(std::move(shared)), gate_(std::move(gate)), ranked(resource_.get()) {}
+
+  // Ready as long as more can be there, and Finished at the end.
+  InvokeResult Invoke(QueryState& query, ProfileSlot* op) {
+    std::optional<Batch> batch;
+    bool eof = false, wake_producer = false;
+    {
+      std::lock_guard lock(keys_->mutex);
+      batch = keys_->TakeBatch(&wake_producer);
+      eof = !batch && keys_->finished;
+    }
+    if (wake_producer) query.Wake();
+    if (!batch && !eof) return InvokeResult::Waiting;
+    ProfileScope phase(op);
+    if (batch) {
+      if (const auto rows = batch->num_rows()) {
+        const auto& places = Columns(*batch).back();
+        const auto* data = reinterpret_cast<const uint64_t*>(places.values.data()) + places.offset;
+        ranked.insert(ranked.end(), data, data + rows);
+      }
+      return InvokeResult::Ready;
+    }
+    auto resource = std::make_shared<BudgetResource>(budget_);
+    auto holder = std::allocate_shared<BudgetedPositions>(ResourceAllocator<BudgetedPositions>(resource), resource);
+    holder->positions.assign(ranked.begin(), ranked.end());
+    std::sort(holder->positions.begin(), holder->positions.end());
+    if (std::adjacent_find(holder->positions.begin(), holder->positions.end()) != holder->positions.end())
+      throw EngineError(ErrorCode::Internal, "duplicate source position in late top-K");
+    sorted = {holder, &holder->positions};
+    if (ranked.empty()) {
+      std::lock_guard lock(fetched_->mutex);
+      fetched_->finished = true;
+      fetched_->Notify();
+    } else {
+      {
+        std::lock_guard lock(shared_->mutex);
+        shared_->positions = sorted;
+      }
+      gate_->store(true, std::memory_order_release);
+    }
+    // All have to come to this scan, because it ends only when each has seen its end.
+    query.Wake();
+    return InvokeResult::Finished;
+  }
+
+ private:
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<OutputState> keys_, fetched_;
+  std::shared_ptr<SharedFetchPositions> shared_;
+  std::shared_ptr<std::atomic<bool>> gate_;
+
+ public:
+  std::pmr::vector<uint64_t> ranked;  // In the order of the result, and then in that of the source.
+  std::shared_ptr<const std::pmr::vector<uint64_t>> sorted;
+};
+
 class RankGatherState {
  public:
   RankGatherState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -7022,11 +7085,10 @@ class RankGatherState {
       std::shared_ptr<SharedFetchPositions> shared_positions,
       std::shared_ptr<std::atomic<bool>> fetch_gate)
       : resource_(std::move(resource)), budget_(std::move(budget)),
-        key_channel_(std::move(key_channel)), fetch_channel_(std::move(fetch_channel)),
+        fetch_channel_(std::move(fetch_channel)),
         output_(std::move(output)), schema_(std::move(schema)), collect_(collect),
         fetched_unordered_(!fetch_channel_->ordered_output),
-        shared_positions_(std::move(shared_positions)), fetch_gate_(std::move(fetch_gate)),
-        rank_positions_(resource_.get()),
+        start_(resource_, budget_, std::move(key_channel), fetch_channel_, std::move(shared_positions), std::move(fetch_gate)),
         fetched_batches_(resource_.get()), fetched_ordinals_(resource_.get()),
         batch_offsets_(resource_.get()),
         rank_rows_(resource_.get()),
@@ -7037,51 +7099,9 @@ class RankGatherState {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (output_->stopped) return InvokeResult::Finished;
     if (phase_ == Phase::CollectKeys) {
-      std::optional<Batch> batch;
-      bool eof = false, wake_producer = false;
-      {
-        std::lock_guard lock(key_channel_->mutex);
-        batch = key_channel_->TakeBatch(&wake_producer);
-        eof = !batch && key_channel_->finished;
-      }
-      if (wake_producer) query.Wake();
-      if (batch) {
-        ProfileScope phase(output_->op);
-        const auto rows = batch->num_rows();
-        if (rows) {
-          const auto& pos_col = Columns(*batch).back();
-          const auto* data = reinterpret_cast<const uint64_t*>(pos_col.values.data()) + pos_col.offset;
-          const auto prev = rank_positions_.size();
-          rank_positions_.resize(prev + rows);
-          std::memcpy(rank_positions_.data() + prev, data, rows * sizeof(uint64_t));
-        }
-        return InvokeResult::Ready;
-      }
-      if (!eof) return InvokeResult::Waiting;
-      ProfileScope phase(output_->op);
-      if (rank_positions_.empty()) {
-        fetch_channel_->stopped = true;
-        phase_ = Phase::Emit;
-        return InvokeResult::Ready;
-      }
-      auto pos_resource = std::make_shared<BudgetResource>(budget_);
-      auto holder = std::allocate_shared<BudgetedPositions>(
-          ResourceAllocator<BudgetedPositions>(pos_resource), pos_resource);
-      holder->positions.reserve(rank_positions_.size());
-      holder->positions.assign(rank_positions_.begin(), rank_positions_.end());
-      std::sort(holder->positions.begin(), holder->positions.end());
-      if (std::adjacent_find(holder->positions.begin(), holder->positions.end()) != holder->positions.end())
-        throw EngineError(ErrorCode::Internal, "duplicate source position in late top-K");
-      std::shared_ptr<const std::pmr::vector<uint64_t>> published(holder, &holder->positions);
-      sorted_positions_ = published;
-      {
-        std::lock_guard lock(shared_positions_->mutex);
-        shared_positions_->positions = std::move(published);
-      }
+      const auto result = start_.Invoke(query, output_->op);
+      if (result != InvokeResult::Finished) return result;
       phase_ = Phase::CollectPayload;
-      fetch_gate_->store(true, std::memory_order_release);
-      // All have to come to this scan, because it ends only when each has seen its end.
-      query.Wake();
       return InvokeResult::Waiting;
     }
     if (phase_ == Phase::CollectPayload) {
@@ -7108,7 +7128,7 @@ class RankGatherState {
       }
       if (!eof) return InvokeResult::Waiting;
       ProfileScope phase(output_->op);
-      if (total_fetched_ != sorted_positions_->size())
+      if (total_fetched_ != start_.sorted->size())
         throw EngineError(ErrorCode::Internal, "late top-K fetch row count mismatch");
       if (fetched_unordered_ && fetched_batches_.size() > 1) {
         std::pmr::vector<size_t> order(fetched_batches_.size(), resource_.get());
@@ -7128,27 +7148,27 @@ class RankGatherState {
         batch_offsets_.push_back(offset);
         offset += b.num_rows();
       }
-      rank_rows_.reserve(rank_positions_.size());
+      rank_rows_.reserve(start_.ranked.size());
       phase_ = Phase::ResolveRanks;
       return InvokeResult::Ready;
     }
     if (phase_ == Phase::ResolveRanks) {
       ProfileScope phase(output_->op);
       constexpr size_t tile = 4096;
-      const auto end = std::min(rank_positions_.size(), resolve_pos_ + tile);
+      const auto end = std::min(start_.ranked.size(), resolve_pos_ + tile);
       for (; resolve_pos_ < end; ++resolve_pos_) {
-        const auto pos = rank_positions_[resolve_pos_];
-        const auto it = std::lower_bound(sorted_positions_->begin(), sorted_positions_->end(), pos);
-        if (it == sorted_positions_->end() || *it != pos)
+        const auto pos = start_.ranked[resolve_pos_];
+        const auto it = std::lower_bound(start_.sorted->begin(), start_.sorted->end(), pos);
+        if (it == start_.sorted->end() || *it != pos)
           throw EngineError(ErrorCode::Internal, "late top-K position lookup failed");
-        const auto fetched_idx = static_cast<uint64_t>(it - sorted_positions_->begin());
+        const auto fetched_idx = static_cast<uint64_t>(it - start_.sorted->begin());
         const auto bit = std::upper_bound(batch_offsets_.begin(), batch_offsets_.end(), fetched_idx);
         const auto batch_idx = static_cast<size_t>((bit - batch_offsets_.begin()) - 1);
         rank_rows_.push_back({batch_idx, fetched_idx - batch_offsets_[batch_idx]});
       }
-      if (resolve_pos_ == rank_positions_.size()) {
-        std::pmr::vector<uint64_t>(resource_.get()).swap(rank_positions_);
-        sorted_positions_.reset();
+      if (resolve_pos_ == start_.ranked.size()) {
+        std::pmr::vector<uint64_t>(resource_.get()).swap(start_.ranked);
+        start_.sorted.reset();
         std::pmr::vector<uint64_t>(resource_.get()).swap(batch_offsets_);
         phase_ = Phase::Emit;
       }
@@ -7201,14 +7221,11 @@ class RankGatherState {
   enum class Phase { CollectKeys, CollectPayload, ResolveRanks, Emit };
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
-  std::shared_ptr<OutputState> key_channel_, fetch_channel_, output_;
+  std::shared_ptr<OutputState> fetch_channel_, output_;
   Schema schema_;
   bool collect_, fetched_unordered_, published_ = false;
-  std::shared_ptr<SharedFetchPositions> shared_positions_;
-  std::shared_ptr<std::atomic<bool>> fetch_gate_;
+  FetchStart start_;
   Phase phase_ = Phase::CollectKeys;
-  std::pmr::vector<uint64_t> rank_positions_;
-  std::shared_ptr<const std::pmr::vector<uint64_t>> sorted_positions_;
   std::pmr::vector<Batch> fetched_batches_;
   std::pmr::vector<uint64_t> fetched_ordinals_, batch_offsets_;
   std::pmr::vector<SortRow> rank_rows_;
@@ -7217,6 +7234,27 @@ class RankGatherState {
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
 };
+
+// For rows that another stage sorts.
+Invocation MakeFetchStartPipeline(std::shared_ptr<OutputState> keys, std::shared_ptr<OutputState> fetched,
+    std::shared_ptr<OutputState> output, std::shared_ptr<SharedFetchPositions> positions, std::shared_ptr<std::atomic<bool>> gate) {
+  return [keys = std::move(keys), fetched = std::move(fetched), output = std::move(output), positions = std::move(positions),
+          gate = std::move(gate), start = std::shared_ptr<FetchStart>{}](QueryState& query, std::size_t index) mutable {
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (index) return InvokeResult::Waiting;
+    if (!start) {
+      auto resource = std::make_shared<BudgetResource>(query.budget());
+      start = std::allocate_shared<FetchStart>(ResourceAllocator<FetchStart>(resource), resource, query.budget(), keys, fetched, positions, gate);
+    }
+    const auto result = start->Invoke(query, nullptr);
+    if (result == InvokeResult::Finished) {
+      std::lock_guard lock(output->mutex);
+      output->finished = true;
+      output->Notify();
+    }
+    return result;
+  };
+}
 
 Invocation MakeRankGatherPipeline(std::shared_ptr<OutputState> key_channel,
     std::shared_ptr<OutputState> fetch_channel, std::shared_ptr<OutputState> output,
@@ -7301,23 +7339,6 @@ bool ShortOfMemory(const ScanCosts& costs, uint64_t page, uint64_t best, size_t 
   return std::max(fetch, one_pass) > static_cast<double>(limit) / 4;
 }
 
-// Whether the fetched rows take little beside the limit. They stay in memory until they go out, and so do the keys and the places of
-// the best rows in each context. A query that may use the disk otherwise sorts whole rows, which can go there.
-bool FewToFetch(const Schema& schema, const std::optional<ScanCosts>& costs, uint64_t page, uint64_t best, size_t contexts, uint64_t limit) {
-  const auto rows = static_cast<double>(page), memory = static_cast<double>(limit);
-  if (std::ranges::none_of(schema.fields, [](const Field& field) { return field.type.has_byte_offsets() || field.type.is_nested(); })) {
-    double row = 32;
-    for (const auto& field : schema.fields) row += 2. * ((ValueBitWidth(field.type) + 7) / 8 + (field.nullable ? 1 : 0));
-    return rows * row <= memory / 4;
-  }
-  // The best rows can have by far the longest texts, which nobody knows before. So this is only for what is next to nothing by the
-  // usual length. A fetched value has buffers of its own, see ShortOfMemory().
-  constexpr double kLeast = 64 << 20, kLeastForThread = 4 << 20, kPlace = 64;
-  const auto threads = static_cast<double>(contexts);
-  return costs && memory >= std::max(kLeast, threads * kLeastForThread) && threads * static_cast<double>(best) * kPlace <= memory / 16 &&
-         rows * 2 * (costs->row_bytes + 160. * static_cast<double>(costs->columns.size())) <= memory / 256;
-}
-
 bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
     const std::shared_ptr<Input>& input, const std::shared_ptr<const BoundPlan>& scan_stage,
     const std::shared_ptr<const BoundPlan>& sort_stage,
@@ -7342,6 +7363,25 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (offset > UINT64_MAX - k) return false;
   const uint64_t total_k = k + offset;
   if (k > kLateTopKMaxRows) return false;
+  // RankGather retains fetched rows in memory until emission. When streaming (or
+  // feeding a downstream stage) with disk spilling enabled, they have to fit
+  // comfortably inside the query working budget. Nobody knows that of texts, so
+  // those rows go to another TopK, which can spill like the one of a single pass.
+  bool sorts_rows = false;
+  if (!last_collect && spill_enabled) {
+    WorkingBound gather_bound(limit);
+    for (const auto& field : scan_stage->schema.fields) {
+      if (field.type.has_byte_offsets() || field.type.is_nested()) {
+        sorts_rows = true;
+        break;
+      }
+      const uint64_t width = (ValueBitWidth(field.type) + 7) / 8 + (field.nullable ? 1 : 0);
+      gather_bound.Add(k, width * 2);
+    }
+    gather_bound.Add(k, 32);
+    if (!sorts_rows && gather_bound.bytes() > limit / 4) return false;
+  }
+
   const size_t num_outputs = scan_stage->values.size();
   std::vector<bool> needed_output(num_outputs, false);
   for (const auto& key : sort_stage->order) needed_output[key.column] = true;
@@ -7367,8 +7407,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (known == columns.size()) return false;
   auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
   const auto costs = input->scan->CostsOf(columns);
-  if (!last_collect && spill_enabled && !FewToFetch(scan_stage->schema, costs, k, total_k, contexts, limit)) return false;
-  if (costs && !ShortOfMemory(*costs, k, total_k, contexts, limit)) {
+  if (costs && (sorts_rows || !ShortOfMemory(*costs, k, total_k, contexts, limit))) {
     if (!FetchPays(*costs, known, k, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
   } else if (const auto rows = input->scan->EstimatedRows(); rows && k > *rows / kLateTopKMaxRatio) {
     return false;
@@ -7426,12 +7465,12 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
 
   const size_t idx_key_scan = stages.size();
   const size_t idx_key_topk = idx_key_scan + 1;
-  const size_t idx_fetch = idx_key_scan + 2;
-  const size_t idx_gather = idx_key_scan + 3;
+  const size_t idx_fetch = idx_key_topk + (sorts_rows ? 2 : 1);  // The stage between them opens the fetch.
+  const size_t idx_last = idx_fetch + 1;
 
   key_scan_ch->consumer = idx_key_topk;
-  key_topk_ch->consumer = idx_gather;
-  fetch_ch->consumer = idx_gather;
+  key_topk_ch->consumer = sorts_rows ? idx_key_topk + 1 : idx_last;
+  fetch_ch->consumer = idx_last;
   if (contexts > 1 && limit / contexts >= (64U << 20)) {
     key_scan_ch->max_buffered = std::min<size_t>(contexts, 32);
     key_scan_ch->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
@@ -7445,12 +7484,26 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   auto key_topk_input = std::make_shared<Input>(key_scan_plan->schema, key_scan_ch);
   auto key_topk_prepared = MakeStagePipeline(key_topk_input, key_topk_plan, key_topk_ch, false, contexts, limit, false);
   stages.push_back({std::move(key_topk_prepared.invoke), key_topk_ch, begin});
+  if (sorts_rows) {
+    auto opened = Channel(nullptr);
+    stages.push_back({MakeFetchStartPipeline(key_topk_ch, fetch_ch, opened, shared_positions, fetch_gate), opened, begin});
+  }
 
   auto fetch_prepared = MakeStagePipeline(fetch_input, fetch_plan, fetch_ch, false, contexts, limit, false);
   Stage fetch_stage{std::move(fetch_prepared.invoke), fetch_ch, idx_fetch, nullptr, std::move(fetch_prepared.cancel_sources)};
   fetch_stage.build_gates.push_back(fetch_gate);
   stages.push_back(std::move(fetch_stage));
 
+  if (sorts_rows) {
+    // Equal keys keep the order of the source, as in the first TopK.
+    auto rows_plan = std::make_shared<BoundPlan>(*sort_stage);
+    rows_plan->row_limit = k;
+    if (destination->profiler) Connect(key_topk_ch->op, fetch_ch->scan_op);
+    auto rows_prepared = MakeStagePipeline(std::make_shared<Input>(fetch_plan->schema, fetch_ch), std::move(rows_plan), destination,
+                                           last_collect, contexts, limit, false);
+    stages.push_back({std::move(rows_prepared.invoke), destination, begin});
+    return true;
+  }
   if (destination->profiler) {
     destination->op = destination->profiler->Operator("RankGather");
     Connect(key_topk_ch->op, destination->op);
