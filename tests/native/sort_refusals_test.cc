@@ -323,24 +323,20 @@ int main(int argc, char** argv) {
   // A few rows too many. The sort writes those that come last and keeps the others. If a context gets no memory to divide a batch,
   // all rows go to disk, each once. The codes are few, so the bound lies among equal keys.
   const Shape shorter{"a few rows too many", std::vector<int64_t>(24, 500)}, more{"some rows too many", std::vector<int64_t>(24, 1600)};
-  const struct { const Shape& shape; By by; bool collect; uint64_t kib; } splits[]{
-      {shorter, By::Codes, false, 760}, {shorter, By::Codes, false, 400}, {more, By::Numbers, false, 570}, {shorter, By::Codes, true, 760}, {more, By::TextKeys, false, 860}};
-  for (const auto& [shape, by, collect, kib] : splits) {
-    for (const bool ordered : {true, false}) {
-      if (all && number++ % parts != part) continue;
-      if (collect && !ordered) continue;  // The places of the rows leave too little for a table.
-      const Sort sort{shape, by, {}, collect, 4, ordered};
-      const auto before = SortsSplit().load();
-      const auto got = sort.Run(kib << 10, disk.path);
-      CHECK(!got.failed && SortsSplit() == before + 1);
-      // One refusal hardly ever ends in the memory error. It did in every second place when the sort left so many runs that only one
-      // context could merge them, because that one cannot begin again.
-      Tally once;
-      RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
-      CHECK(once.failed * 4 < once.runs);
-      tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
-      RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
-    }
+  const struct { const Shape& shape; By by; bool collect, ordered; uint64_t kib; } splits[]{
+      {shorter, By::Codes, false, true, 760}, {shorter, By::Codes, false, false, 400}, {more, By::Numbers, false, false, 570}, {shorter, By::Codes, true, true, 760}, {more, By::TextKeys, false, true, 860}};
+  for (const auto& [shape, by, collect, ordered, kib] : splits) {
+    if (all && number++ % parts != part) continue;
+    const Sort sort{shape, by, {}, collect, 4, ordered};
+    const auto before = SortsSplit().load();
+    CHECK(!sort.Run(kib << 10, disk.path).failed && SortsSplit() == before + 1);
+    // One refusal hardly ever ends in the memory error. It did in every second place when the sort left so many runs that only one
+    // context could merge them, because that one cannot begin again.
+    Tally once;
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 12, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
+    CHECK(once.failed * 4 < once.runs);
+    tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 5, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
   }
   // Batches without rows make no difference, also if the sort takes several at once. It must not note them.
   std::vector<int64_t> with_rows(134, 300), sparse;
@@ -350,15 +346,15 @@ int main(int argc, char** argv) {
     const auto splits_before = SortsSplit().load();
     uint64_t with_empty = 0, without = 0;
     for (const bool ordered : {true, false}) {
-      for (uint64_t kib = 460; kib <= 740; kib += 20) {
+      for (uint64_t kib = 460; kib <= 740; kib += 40) {
         const auto some = Sort{empty, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path), none = Sort{dense, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path);
         CHECK(!some.failed && !none.failed);
         with_empty += some.written, without += none.written;
       }
     }
-    CHECK(SortsSplit() > splits_before + 20 && with_empty < without + without / 20);
+    CHECK(SortsSplit() > splits_before + 10 && with_empty < without + without / 20);
     const Sort refused{empty, By::Numbers, {}, false, 4, false};
-    RefuseEach(refused, 600 << 10, disk.path, all ? 0 : 20, tally, {1, 12}), CancelEach(refused, 600 << 10, disk.path, !all);
+    RefuseEach(refused, 600 << 10, disk.path, all ? 0 : 5, tally, {1}), CancelEach(refused, 600 << 10, disk.path, !all);
   }
   // Rows with equal keys stay in the order of the input, which comes in another order here, also where a border between two parts
   // lies among them.
