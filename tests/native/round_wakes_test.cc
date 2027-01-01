@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,6 +24,7 @@
 #include "run_test.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "scan.h"
 #include "shared_subplan.h"
 
 using namespace quixote;
@@ -160,6 +163,77 @@ void RoundsThatGrowAndShrink() {
     }
 }
 
+// The number 1, as a scan. `ends` runs whenever a query lets go of its state, as a round of a recursion does when it is over.
+struct One : ScanPlan {
+  std::function<void()> ends;
+  Schema fields{{{"n", Type::Int64, false, {}}}, {}};
+  const Schema& schema() const override { return fields; }
+  std::optional<uint64_t> EstimatedRows() const override { return 1; }
+  struct State : ScanState {
+    explicit State(const One& plan) : plan(plan), output(FixtureBatch(plan.fields, {{1}})) {}
+    ~State() override { plan.ends(); }
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanResult Next(QueryState&, size_t, uint64_t, ScanWork&) override {
+      if (taken.exchange(true)) return {ScanStatus::Finished, {}, 0, 0};
+      return {ScanStatus::Ready, Columns(output), 1, 0};
+    }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { return {Columns(output), false}; }
+    const One& plan;
+    const Batch output;
+    std::atomic<bool> taken{false};
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                  std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(*this); }
+};
+
+// Whoever ends a round leaves the work before the next one to all, and goes on with it itself. But the stages after the recursion come
+// first, and one of them can stop it: if its own rows wait for room there, it sleeps at once. So it has to say that it owes the others
+// a wake. Those who got up for the last rows of the round have looked before, and found nothing yet. Here the first context takes the
+// steps of all, and the others only count how often they are woken.
+void WorkBetweenRoundsIsTold() {
+  constexpr size_t kRounds = 20;
+  const RowsPerContext all(1);
+  Fixture f;
+  const auto one = std::make_shared<One>();
+  f.session.RegisterQuery("one", QueryAccess::Make(f.session, std::make_shared<Input>(one)));
+  const auto sql = f.session.Sql("WITH RECURSIVE s(k) AS (SELECT n FROM one UNION ALL SELECT k + n FROM s JOIN one ON n <= k WHERE k < " + std::to_string(kRounds) + ") SELECT k FROM s");
+  auto plan = std::make_shared<IteratePlan>(*QueryAccess::Data(sql).input->iterate);
+  plan->round.root = {plan->step->input, plan->step->plan};
+  const auto seed = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  seed->internal_sink = output->internal_sink = true;
+  seed->PushBatch(FixtureBatch(one->fields, {{1}}));
+  seed->finished = true;
+  const auto recursion = std::make_shared<Iteration>(plan, seed, std::vector<SharedReader>{}, output, QueryAccess::Data(sql).input->schema, kContexts, kMemory, std::nullopt, false);
+  size_t steps = 0, came = 0, ended = 0, rounds = 0, silent = 0, rows = 0;
+  one->ends = [&] {
+    f.order->RunOthers();
+    came = 0;
+    ++ended;
+  };
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+    if (output->finished) return InvokeResult::Finished;
+    if (index) {
+      ++came;
+      return InvokeResult::Waiting;
+    }
+    ended = 0;
+    TakeOwedWake();
+    const auto result = recursion->Invoke(state, steps++ % kContexts);
+    const bool owes = TakeOwedWake();
+    if (ended) {
+      f.order->RunOthers();
+      ++rounds, silent += result == InvokeResult::Ready && !came && !owes;
+    }
+    while (const auto batch = output->TakeBatch(nullptr)) rows += batch->num_rows();
+    if (output->finished) state.Wake();
+    return output->finished ? InvokeResult::Finished : steps < 100 * kRounds * kContexts ? InvokeResult::Ready : InvokeResult::Waiting;
+  }, {}, [output] { output->Fail(); }, kContexts);
+  f.order->RunToEnd(*query);
+  one->ends = [] {};
+  if (rows != kRounds || rounds < kRounds / 2 || silent)
+    throw std::runtime_error(std::to_string(rows) + " rows, and nobody heard of " + std::to_string(silent) + " of " + std::to_string(rounds) + " rounds");
+}
+
 // A round of one or three contexts goes through 60,000 rows in many steps. That costs the others nothing. Only the step that takes
 // the row of the round wakes them, once.
 void SmallRoundsLeaveOthersAlone() {
@@ -198,5 +272,6 @@ int main() {
   RUN(AWakeForAFew());
   RUN(HandOverAmongAFew());
   RUN(RoundsThatGrowAndShrink());
+  RUN(WorkBetweenRoundsIsTold());
   RUN(SmallRoundsLeaveOthersAlone());
 }

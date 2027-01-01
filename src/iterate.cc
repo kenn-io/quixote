@@ -124,9 +124,13 @@ InvokeResult Iteration::Between(QueryState& query, size_t context) {
     case Phase::Emit: result = Emit(query); break;
     case Phase::Done: result = InvokeResult::Finished; break;
   }
-  const bool leave = context >= team_.load(std::memory_order_relaxed);
+  const auto team = team_.load(std::memory_order_relaxed);
   between_.store(true, std::memory_order_release);
-  if (!leave) return result;
+  if (context < team) {
+    // The next step is for whoever comes first, and that is mostly this context.
+    if (team > 1 && result == InvokeResult::Ready) OweWake();
+    return result;
+  }
   query.Wake();
   return InvokeResult::Waiting;
 }

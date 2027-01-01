@@ -752,7 +752,7 @@ struct GroupOutput {
   GroupPruning pruning;
 };
 // Set by a step that did not wake the others, because nothing that they can wait for has changed. The loop over the stages takes
-// it, see MakePipeline.
+// it, see MakePipeline. And see OweWake().
 thread_local bool owes_wake = false;
 
 class Pipeline final : public std::enable_shared_from_this<Pipeline>, public ScanOwner {
@@ -8268,6 +8268,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 
 std::size_t RunningContext(std::size_t index) { return running_context == SIZE_MAX ? index : running_context; }
 bool RunsAStep() { return running_context != SIZE_MAX; }
+void OweWake() { owes_wake = true; }
+bool TakeOwedWake() { return std::exchange(owes_wake, false); }
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
@@ -8414,7 +8416,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         return invoke(query, visits.empty() ? index : visits.back().seat);
       }();
       flush_deferred();
-      owes |= std::exchange(owes_wake, false);
+      owes |= TakeOwedWake();
       if (stage.producer) result = stage.producer->Publish(query, result);
       if (stage.output->limit_reached.exchange(false)) {
         StopStages(std::span(*stages).subspan(stage.begin, i - stage.begin));

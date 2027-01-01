@@ -1024,9 +1024,11 @@ order of the list says nothing about the order in which they happen:
 - **Conditions of `ON` on one table.** In `ON a.k = b.k AND a.x > 5`, the second
   condition is tested once for each row of `a`, and not for each pair of rows with equal
   keys. If rows that fail it still come out, as in a `LEFT JOIN`, `EXPLAIN` says
-  `partners only for left rows that pass a filter`. A condition that can stop the
-  query with an error, such as `a.x + 1 > 5` if the sum is too large, is still tested
-  for the pairs.
+  `partners only for left rows that pass a filter`. That takes some memory in each
+  thread. If the memory limit is below 4 MiB for each thread and each table with such a
+  condition, the pairs are tested, which can take several times as long. They are also
+  tested for a condition that can stop the query with an error, such as `a.x + 1 > 5`
+  if the sum is too large.
 - **Correlated subquery scoping and self-group rewrites.** Scopes correlated
   aggregate subqueries to matching outer keys when the outer side is smaller,
   and answers a subquery about a row's own group from the outer rows.
