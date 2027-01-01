@@ -257,6 +257,7 @@ class FooterReader {
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
 // With the columns of a `table`, every file must have those instead or a value for them.
+// With `each_whole`, and neither a projection nor a table, each file has its own columns, as if it was alone.
 struct TableFile {
   std::string_view name;  // for errors, also without a `table`
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
@@ -268,7 +269,7 @@ struct TableFile {
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false);
+                                        bool binary_as_string = false, bool each_whole = false);
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
