@@ -35,4 +35,8 @@ bool OffsetsAscend(const NestedColumns& dictionary);
 // those of each entry that a row names.
 Column ReadKey(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip, int64_t rows,
                const Lender& lend, std::shared_ptr<const NestedColumns> dictionary, bool offsets_checked);
+// Reads only the effective validity (combining index and dictionary-entry validity) without touching dictionary
+// offsets or text bytes. When `validated` is true, indices and non-nullability were already checked at registration.
+Column ReadKeyValidity(const ArrowSchema& field, const ArrowArray& column, const Field& target, int64_t skip,
+                       int64_t rows, const Lender& lend, bool validated);
 }  // namespace quixote::detail::interop

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "kernels.h"
+#include "string_ops_view.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include <array>
@@ -191,8 +192,10 @@ using Doubles = std::array<double, kLaneBlock>;
 void LoadDoubles(const Vector&, const Type&, const LaneRows&, Doubles& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
-  return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
-                           StringValue(v.string_literal);
+  if (!v.string_column) return StringValue(v.string_literal);
+  const uint64_t row = v.offset - v.string_column->offset + i;
+  return Dictionary(*v.string_column) ? StringColumnView(*v.string_column).Get(row)
+                                      : StringAt(*v.string_column, row);
 }
 inline bool NarrowAverage(const BoundExpr& e) {
   if (e.op != Op::Avg) return false;
