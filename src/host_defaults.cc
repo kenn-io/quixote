@@ -268,10 +268,9 @@ struct ProcessCgroups {
   CgroupPaths paths;
   CgroupMounts mounts;
   bool have_mountinfo = false;
-  std::optional<std::size_t> cpu_limit;
 };
 
-// Read /proc/self/cgroup, /proc/self/mountinfo, and the cgroup CPU limit once per process so
+// Read /proc/self/cgroup and /proc/self/mountinfo once per process so
 // HostDefaults(), PhysicalCores(), and AvailableMemory() do not each re-parse mountinfo.
 const ProcessCgroups& CurrentCgroups() {
   return MadeOnce([] {
@@ -283,7 +282,6 @@ const ProcessCgroups& CurrentCgroups() {
       out.mounts = ParseProcSelfMountinfo(*proc_mountinfo);
       out.have_mountinfo = true;
     }
-    out.cpu_limit = ReadCgroupCpuLimit(out.paths, out.mounts, out.have_mountinfo);
     return out;
   });
 }
@@ -382,28 +380,15 @@ std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> cac
 std::size_t CountCores(std::span<const std::size_t> cpus, const std::function<std::string(std::size_t)>& threads_of_core) {
   if (cpus.empty()) return 0;
   const std::size_t max_cpu = *std::ranges::max_element(cpus);
-  if (max_cpu < 65536) {
-    std::vector<uint8_t> covered(max_cpu + 1, 0);
-    std::size_t cores = 0;
-    for (const auto cpu : cpus) {
-      if (covered[cpu]) continue;
-      const auto threads = ParseCpuList(threads_of_core(cpu));
-      if (std::ranges::find(threads, cpu) == threads.end()) return 0;
-      ++cores;
-      for (const auto sibling : threads)
-        if (sibling <= max_cpu) covered[sibling] = 1;
-    }
-    return cores;
-  }
-  std::vector<std::size_t> covered;
+  std::vector<uint8_t> covered(max_cpu + 1, 0);
   std::size_t cores = 0;
   for (const auto cpu : cpus) {
-    if (std::ranges::binary_search(covered, cpu)) continue;
+    if (covered[cpu]) continue;
     const auto threads = ParseCpuList(threads_of_core(cpu));
     if (std::ranges::find(threads, cpu) == threads.end()) return 0;
     ++cores;
-    covered.insert(covered.end(), threads.begin(), threads.end());
-    std::ranges::sort(covered);
+    for (const auto sibling : threads)
+      if (sibling <= max_cpu) covered[sibling] = 1;
   }
   return cores;
 }
@@ -440,7 +425,9 @@ std::size_t PhysicalCores() {
   return MadeOnce([]() -> std::size_t {
 #ifdef __linux__
     // Where each core has one thread, one small file says so. Else it takes one for each core via openat.
-    return CountPhysicalCores("/sys/devices/system/cpu", AffinityCpus(), CurrentCgroups().cpu_limit);
+    const auto& cgroups = CurrentCgroups();
+    return CountPhysicalCores("/sys/devices/system/cpu", AffinityCpus(),
+                              ReadCgroupCpuLimit(cgroups.paths, cgroups.mounts, cgroups.have_mountinfo));
 #elif defined(__APPLE__)
     uint32_t cores = 0;
     std::size_t size = sizeof(cores);
@@ -763,7 +750,8 @@ RuntimeOptions RuntimeOptions::HostDefaults() {
   RuntimeOptions options;
 #ifdef __linux__
   const auto& cgroups = detail::CurrentCgroups();
-  options.cpu_threads = detail::DetectHostCpuThreads(cgroups.cpu_limit);
+  options.cpu_threads = detail::DetectHostCpuThreads(
+      detail::ReadCgroupCpuLimit(cgroups.paths, cgroups.mounts, cgroups.have_mountinfo));
 #else
   options.cpu_threads = detail::DetectHostCpuThreads();
 #endif
