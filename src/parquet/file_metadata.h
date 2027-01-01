@@ -286,7 +286,8 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
 bool ContradictoryRanges(const ScanProjection&);
 // A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
 Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
-std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
+// Of a column of this type. Nothing for UINT64 if it has numbers beyond INT64_MAX.
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding, const Type&);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,

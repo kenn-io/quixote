@@ -224,7 +224,7 @@ class State final : public ScanState {
     for (const auto& binding : runtime_filters) {
       const auto column = projection.filters[binding.column];
       keys_.push_back({filter_positions_[binding.column], 0,
-                       ValueBitWidth(files_->schema.fields[column].type) / 8, binding.filter});
+                       *KeyLanes::Of(files_->schema.fields[column].type), binding.filter});
     }
     PlanPushdown(projection, contexts);
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(resource_.get()));
@@ -378,7 +378,8 @@ class State final : public ScanState {
 
  private:
   struct JoinKey {
-    std::size_t position, pushed_position, width;
+    std::size_t position, pushed_position;
+    KeyLanes lanes;
     const RuntimeFilter* filter;
   };
 
@@ -651,7 +652,7 @@ class State final : public ScanState {
           for (const auto& key : keys_) {
             const auto& column = c.slice[c.pushed ? key.pushed_position : key.position];
             const auto offset = column.offset + row;
-            mask &= key.filter->Mask(column.values.data() + offset * key.width, key.width, lanes);
+            mask &= key.filter->Mask(column.values.data() + offset * key.lanes.width, key.lanes, lanes);
             if (column.validity.size())
               mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
             if (!mask) break;
