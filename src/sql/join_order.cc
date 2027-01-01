@@ -12,6 +12,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -96,6 +97,47 @@ bool HasThrowingMultiLeafPred(PlannerState& st,
     if (!IsNonThrowingBound(combined, pb.expr, detail::Overflow::MayHide)) return true;
   }
   return false;
+}
+
+namespace {
+bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
+  return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
+}
+// Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could.
+bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
+  detail::CheckStack();
+  detail::ChargePlanWork();
+  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get())
+    if (MayOverflow(plan->predicates) || MayOverflow(plan->values)) return true;
+  if (!part.input || !seen.insert(part.input.get()).second) return false;
+  if (part.input->iterate || part.input->shared) return true;
+  if (const auto& join = part.input->join)
+    return (join->filter && MayOverflow(join->filter->predicates)) || MayOverflow(join->left, seen) || MayOverflow(join->right, seen);
+  const auto& set_op = part.input->set_op;
+  return set_op && (MayOverflow(set_op->left, seen) || MayOverflow(set_op->right, seen));
+}
+bool MayOverflow(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  std::unordered_set<const detail::Input*> seen;
+  return MayOverflow({data.input, data.plan}, seen);
+}
+bool MayOverflow(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  Schema schema;
+  for (const auto& c : cols) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+  return MayOverflow(detail::BindSelect(detail::BindInput(schema), {expr}).values);
+}
+}  // namespace
+
+bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,
+              const std::vector<ColumnRef>& both, const std::optional<Expr>& condition) {
+  if (st.inferred_params || !(EstimateCardinality(left) < EstimateCardinality(right))) return false;
+  if (!condition || IsNonThrowingBound(both, *condition, detail::Overflow::MayHide)) return true;
+  switch (type) {
+    // Every row of `left` comes out, so nothing drops one before it is computed.
+    case JoinType::Left: case JoinType::Full: case JoinType::Cross: return true;
+    case JoinType::Inner: case JoinType::Right: return !MayOverflow(left);
+    default: return false;
+  }
 }
 
 JoinType FlipJoinType(JoinType type) {
@@ -331,7 +373,8 @@ bool RangesDecide(const std::vector<EquivClass>& equiv_classes, const std::vecto
 }
 
 // Preserves original FROM-clause connected left-deep join order when a multi-leaf
-// predicate can throw, so runtime error evaluation order stays unchanged.
+// predicate can throw, so runtime error evaluation order stays unchanged. Only the
+// side that a join keeps in memory can be either one, see KeepLeft.
 Relation ExecuteFromOrderInnerJoins(PlannerState& st,
                                     std::vector<Relation> leaves,
                                     std::vector<MultiLeafPred> multi,
@@ -382,6 +425,7 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
     std::vector<ExprAst> join_residuals;
     std::set<size_t> next_set = joined_set;
     next_set.insert(best_leaf);
+    auto& leaf = leaves[best_leaf];
     for (auto& pi : multi) {
       if (pi.consumed) continue;
       ExprAst l, r;
@@ -396,7 +440,13 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
         pi.consumed = true;
       }
     }
-    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, join_residuals);
+    const auto& columns = current.columns;
+    const auto key_may_overflow = [&](const auto& eq) { return MayOverflow(columns, BindExpr(st, eq.first, columns).expr); };
+    if (KeepLeft(st, current.query, leaf.query, JoinType::Inner) && !MayOverflow(current.query) && std::ranges::none_of(eqs, key_may_overflow)) {
+      for (auto& [l, r] : eqs) std::swap(l, r);
+      std::swap(current, leaf);
+    }
+    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaf), eqs, join_residuals);
     joined_set = std::move(next_set);
     used[best_leaf] = true;
   }

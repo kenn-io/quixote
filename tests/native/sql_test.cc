@@ -2981,13 +2981,13 @@ void JoinOrderingAndBuildFlipTests() {
     CHECK(IntValues(fj_tbl, 2) == (std::vector<std::optional<int64_t>>{500}));
     CHECK(max_join_build_rows(fj_prof) == 3);
 
-    // Throwing ON residual (integer % on unmatched row with sv = 0) prevents flipping and does not crash.
+    // An ON that fails for a row without a partner (integer % with sv = 0) is no error, whichever side is in memory.
     s.RegisterTable("osmall_zero", TwoIntTable("k", "sv", {1, 2, 99}, {10, 20, 0}));
     auto q_lj_throw = s.Sql(
         "SELECT osmall_zero.k FROM osmall_zero LEFT JOIN obig "
         "ON osmall_zero.k = obig.k AND 100 % osmall_zero.sv = 0 "
         "WHERE osmall_zero.k = 99");
-    CHECK(q_lj_throw.Explain().find("left join") != std::string::npos);
+    CHECK(q_lj_throw.Explain().find("right join") != std::string::npos);
     CHECK(IntValues(q_lj_throw.Collect(), 0) == (std::vector<std::optional<int64_t>>{99}));
   }
 
