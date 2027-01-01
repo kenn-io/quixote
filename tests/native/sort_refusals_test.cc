@@ -42,12 +42,14 @@ struct Refused {
   size_t first = SIZE_MAX, times = 0;
   uint64_t bytes = 0, most = UINT64_MAX;  // At least, and at most.
   size_t cancel = SIZE_MAX;  // Or the query is cancelled in that step.
+  uint64_t large = UINT64_MAX;  // And from the first refusal on, no request for at least so many bytes is granted until the last merge.
   bool plan = false;         // Or a sort cannot plan to merge its runs in parts. It says that it needs a quarter of the limit just then.
 };
 struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
     if (refused.plan && will_need.load() == limit / 4) throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
+    if (counts && asked >= refused.first && bytes >= refused.large && !sorts_on_disk.load()) throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     if (counts && bytes >= refused.bytes && bytes <= refused.most && ++asked >= refused.first && asked - refused.first < refused.times) {
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
@@ -67,6 +69,7 @@ struct Shape {  // The sizes are for codes, which the sort uses from 2,048 rows 
   const char* name;
   std::vector<int64_t> batches;
   Texts texts = Texts::Short;
+  size_t ahead = 1;  // How many of them can wait for the sort at once.
 };
 const std::vector<Shape> shapes{
     {"full batches", {300, 300, 300, 300, 300, 300, 300, 300}},
@@ -89,7 +92,14 @@ struct Sort {
   bool ordered;     // Batches in another order say where their rows belong.
   const std::vector<int64_t> expected = Expected();
 
-  struct Outcome { bool failed; uint64_t written; size_t asked, steps = 0; bool cancelled = false; uint64_t peak = 0; };  // `peak` is the most on disk at once.
+  struct Outcome {
+    bool failed;
+    uint64_t written;
+    size_t asked, steps = 0;
+    bool cancelled = false;
+    uint64_t peak = 0;              // The most on disk at once.
+    size_t last = 0, finished = 0;  // How many requests there were when the last batches came, and when it was clear that they were.
+  };
 
   int64_t Size(size_t batch) const { return by == By::Codes ? shape.batches[batch] : (shape.batches[batch] + 3) / 4; }
   int64_t RowsBefore(size_t batch) const {
@@ -145,11 +155,12 @@ struct Sort {
     steps->Seed(refused.first);
     std::shared_ptr<Refusing> state;
     bool failed = false, cancelled = false;
-    size_t count = 0;
+    size_t count = 0, last = 0, ended = 0;
     {
       Session session(runtime, memory);
       const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
       channel->ordered_output = ordered;
+      channel->max_buffered = shape.ahead;
       std::vector<size_t> order(shape.batches.size());
       std::iota(order.begin(), order.end(), size_t{0});
       std::mt19937 random(7);
@@ -180,14 +191,15 @@ struct Sort {
         bool wakes = false;  // The stages before and after the sort do that.
         if (!channel->batch && !channel->finished) {
           wakes = true;
-          if (given == order.size()) channel->finished = true;
-          else {
+          if (given == order.size()) channel->finished = true, ended = state->asked;
+          while (given < order.size() && channel->Count() < shape.ahead) {
             const auto b = order[given++];
             const auto start = RowsBefore(b);
             state->counts = false;
             channel->PushBatch(MakeInput(budget, schema, start, Size(b)), start);
             state->counts = true;
             channel->has_batch = true;
+            if (given == order.size()) last = state->asked;
           }
         }
         const auto result = invoke(query, index);
@@ -214,7 +226,7 @@ struct Sort {
     const auto stats = runtime->stats();
     CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(disk));
     CHECK(!state->Used() && !state->in_sorts && !state->will_need && !state->sorts_on_disk);
-    return {failed, stats.total_spilled_bytes, state->asked, count, cancelled, stats.peak_spilled_bytes};
+    return {failed, stats.total_spilled_bytes, state->asked, count, cancelled, stats.peak_spilled_bytes, last, ended};
   }
 
   // The least memory with which it works, or with which it writes nothing, to about 2 %.
@@ -317,6 +329,59 @@ int main(int argc, char** argv) {
       RefuseEach(sort, memory, disk.path, all ? 0 : 12, tally), CancelEach(sort, memory, disk.path, !all);
       CHECK(MergeParts::Divided() - divided > 20 && RunWriter::Shared() - shared > 20);
     }
+  }
+  // A few rows too many. The sort writes those that come last and keeps the others. If a context gets no memory to divide a batch,
+  // all rows go to disk, each once. The codes are few, so the bound lies among equal keys.
+  const Shape shorter{"a few rows too many", std::vector<int64_t>(24, 500)}, more{"some rows too many", std::vector<int64_t>(24, 1600)};
+  const struct { const Shape& shape; By by; bool collect, ordered; uint64_t kib; } splits[]{
+      {shorter, By::Codes, false, true, 760}, {shorter, By::Codes, false, false, 400}, {more, By::Numbers, false, false, 570}, {shorter, By::Codes, true, true, 760}, {more, By::TextKeys, false, true, 860}};
+  for (const auto& [shape, by, collect, ordered, kib] : splits) {
+    if (all && number++ % parts != part) continue;
+    const Sort sort{shape, by, {}, collect, 4, ordered};
+    const auto before = SortsSplit().load();
+    CHECK(!sort.Run(kib << 10, disk.path).failed && SortsSplit() == before + 1);
+    // One refusal hardly ever ends in the memory error. It did in every second place when the sort left so many runs that only one
+    // context could merge them, because that one cannot begin again.
+    Tally once;
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 12, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
+    CHECK(once.failed * 4 < once.runs);
+    tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 5, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
+  }
+  // Of several batches that are divided together, one gets no memory for it. Then none of their rows may stay, and with little memory
+  // they end up in different runs. Their many equal rows have to keep the order of the input all the same.
+  const struct { int64_t batches, rows; uint64_t kib, large; } ties[]{{196, 60, 860, 7000}, {100, 120, 820, 7700}};
+  for (const auto& [batches, rows, kib, large] : ties) {
+    if (all && number++ % parts != part) continue;
+    const Shape shape{"many short batches", std::vector<int64_t>(batches, rows), Texts::Short, 8};
+    const Sort sort{shape, By::Codes, {}, false, 4, true};
+    const auto before = SortsSplit().load();
+    const auto usual = sort.Run(kib << 10, disk.path);
+    CHECK(!usual.failed && SortsSplit() == before + 1 && usual.finished > usual.last);
+    for (auto first = usual.last + 1; first <= usual.finished; first += all ? 1 : 5) try {
+      (void)sort.Run(kib << 10, disk.path, {.first = first, .times = 1, .large = large});
+    } catch (...) {
+      std::cerr << sort.Show(kib << 10, {first, 1}) << ", and then none for " << large << " bytes" << std::endl;
+      throw;
+    }
+  }
+  // Batches without rows make no difference, also if the sort takes several at once. It must not note them.
+  std::vector<int64_t> with_rows(134, 300), sparse;
+  for (const auto rows : with_rows) sparse.insert(sparse.end(), {rows, 0, 0, 0, 0, 0, 0, 0});
+  const Shape dense{"batches with rows", with_rows, Texts::Short, 8}, empty{"most batches without rows", sparse, Texts::Short, 8};
+  if (!all || number++ % parts == part) {
+    const auto splits_before = SortsSplit().load();
+    uint64_t with_empty = 0, without = 0;
+    for (const bool ordered : {true, false}) {
+      for (uint64_t kib = 460; kib <= 740; kib += 40) {
+        const auto some = Sort{empty, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path), none = Sort{dense, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path);
+        CHECK(!some.failed && !none.failed);
+        with_empty += some.written, without += none.written;
+      }
+    }
+    CHECK(SortsSplit() > splits_before + 10 && with_empty < without + without / 20);
+    const Sort refused{empty, By::Numbers, {}, false, 4, false};
+    RefuseEach(refused, 600 << 10, disk.path, all ? 0 : 5, tally, {1}), CancelEach(refused, 600 << 10, disk.path, !all);
   }
   // Rows with equal keys stay in the order of the input, which comes in another order here, also where a border between two parts
   // lies among them.

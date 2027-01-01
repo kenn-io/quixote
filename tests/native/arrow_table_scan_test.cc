@@ -264,8 +264,8 @@ void AGroupingLooksAtItsKeys(const std::shared_ptr<Runtime>& runtime) {
   CHECK((run("WHERE text >= ''", true, 8000, 2) == Looks{{2}, {2}, {2}}));
   CHECK((run("WHERE twice >= 0", false, 8000, 1) == Looks{{1}}));
   // Only the rows tell how long the texts are, and those that it has not seen can be longer. So it counts them twice: 40 MB fit into half of the limit
-  // beside 134 MB for the tables, and 100 MB do not.
-  CHECK((run("", true, 8000, 2, &long_host) == Looks{{2}, {2}}) && (run("", true, 8000, 1, &longer_host) == Looks{{2}, {2}}));
+  // beside 134 MB for the tables, and 100 MB do not. Then it looks once more, all around the table, and finds that one step needs more.
+  CHECK((run("", true, 8000, 2, &long_host) == Looks{{2}, {2}}) && (run("", true, 8000, 2, &longer_host) == Looks{{2}, {2}, {2}, {2}}));
   // A part of a text is no longer than all of it, but any other expression can be.
   CHECK((run("", true, 8000, 2, nullptr, "substr(text, 1, 20)") == Looks{{2}, {2}}) && (run("", true, 8000, 1, nullptr, "text || ''") == Looks{{2}, {2}}));
   detail::RowsForGroupLook() = before;
