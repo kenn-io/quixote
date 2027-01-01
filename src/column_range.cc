@@ -9,7 +9,8 @@
 //
 // There are two exceptions, kCalendar, for times that no calendar has: the days of a time in seconds or milliseconds that a DATE cannot
 // have, and the first year, day or other step of date_trunc() in a type, which begins before the first value. For such a time the
-// function is an error, and here it is compared like every other. TRY_CAST is no exception, because it gives NULL there.
+// function is an error, and here it is compared like every other. TRY_CAST is no exception, because it gives NULL there. ORDER BY makes no
+// exception at all, as it is no condition that the user wrote on these times: see can_fail().
 #include "column_range.h"
 
 #include <algorithm>
@@ -121,6 +122,8 @@ class Conversion {
   bool turned() const { return std::ranges::count_if(steps_, [](const Step& step) { return step.kind == Kind::Times && step.number < 0; }) % 2; }
   bool one_to_one() const { return std::ranges::all_of(steps_, [](const Step& step) { return step.kind == Kind::Add || step.kind == Kind::Times; }); }
   std::optional<Wide> Last(Wide result, bool descending) const;
+  // Whether it needed one of the exceptions of the calendar.
+  bool can_fail() const { return can_fail_; }
 
  private:
   enum class Kind { Add, Times, Floor, Truncate, Year };
@@ -149,6 +152,7 @@ class Conversion {
   std::shared_ptr<const BoundExpr> column_;
   std::vector<Step> steps_;
   std::optional<Wide> first_;  // The first value of the type, if a start of date_trunc() can be before it.
+  bool can_fail_ = false;
   // All that comes out of the last step, or a little more. After one of the calendar also what its type does not have: there is a day
   // behind the last DATE, and a condition on that DATE does not mean it.
   Values results_;
@@ -174,7 +178,9 @@ bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, Bey
   steps_.push_back({kind, number, unit, results_});
   results_ = results;
   first_ = kind == Kind::Truncate && IsTime(*type) && !Holds(*type) ? std::optional(AllOf(*type)->least) : std::nullopt;
-  return !type || beyond == Beyond::kCalendar || Holds(*type);
+  if (!type || Holds(*type)) return true;
+  can_fail_ = true;
+  return beyond == Beyond::kCalendar;
 }
 
 std::optional<Conversion> Conversion::Of(const BoundExpr& e, const ColumnBounds* bounds) {
@@ -307,7 +313,6 @@ std::optional<Conversion::Wanted> Conversion::OfColumn(Wanted wanted, bool& none
 }
 
 std::optional<Wide> Conversion::Last(Wide result, bool descending) const {
-  if (first_ && result == *first_) return {};  // See Between().
   bool none = false;
   const auto wanted = OfColumn(descending ? Wanted{result, {}} : Wanted{{}, result}, none);
   if (!wanted) return {};
@@ -408,7 +413,7 @@ bool ConvertsColumn(const BoundExpr& value) {
 std::shared_ptr<const WayBack> WayBack::Of(const BoundExpr& value, const ColumnBounds& bounds) {
   if (value.op == Op::Column || value.op == Op::Literal) return {};
   auto found = Conversion::Of(value, &bounds);
-  if (!found) return {};
+  if (!found || found->can_fail()) return {};
   const auto conversion = std::make_shared<const Conversion>(std::move(*found));
   return std::make_shared<const WayBack>(WayBack{conversion->column().column, conversion->column().type, conversion->turned(), conversion->one_to_one(),
                                                  [conversion](Int128 result, bool descending) { return conversion->Last(result, descending); }});

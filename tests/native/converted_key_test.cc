@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -83,6 +84,12 @@ void TheLastValueOfEachResult() {
   const auto product = session.Sql("SELECT x * 1000 AS k FROM wide");
   const auto& key = *detail::QueryAccess::Data(product).plan->values.front();
   CHECK(!WayBack::Of(key, [](size_t) { return std::nullopt; }) && WayBack::Of(key, [](size_t) { return std::optional(std::pair<int64_t, int64_t>(0, 9)); }));
+  // The year of the first DATE begins before it, which is an error. The sort has to see such a row, so nothing may be left out.
+  session.Execute("CREATE TABLE days AS SELECT DATE '2000-01-01' AS x, TIMESTAMP_S '2000-01-01' AS s");
+  for (const auto& [value, first, fails] : std::vector<std::tuple<std::string, int64_t, bool>>{
+           {"date_trunc('year', x)", INT32_MIN, true}, {"date_trunc('year', x)", INT32_MIN + 366, false}, {"year(date_trunc('week', x))", INT32_MIN, true}, {"year(x)", INT32_MIN, false},
+           {"s::DATE", INT64_MIN, true}, {"s::DATE", 0, false}})
+    CHECK(!WayBack::Of(*detail::QueryAccess::Data(session.Sql("SELECT " + value + " AS k FROM days")).plan->values.front(), [&](size_t) { return std::optional(std::pair<int64_t, int64_t>(first, 20000)); }) == fails);
 }
 
 std::vector<std::string> Shown(const Table& table) {

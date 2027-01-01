@@ -359,6 +359,10 @@ conversions as for conditions. If several values of the column give the same key
 as with `date_trunc`, the scan keeps all of them that are as good as the bound, and
 the top-K drops the rest.
 
+The conversion must not fail for any value between the bounds that the file states
+for the column. Without statistics these are the first and the last value of the
+type, so `date_trunc` and products of a `BIGINT` get no bound there.
+
 No predicate or projected value may be able to raise an error, because
 skipping a row would hide it. While the worst row's key is null there is no
 bound. Floating-point keys never publish one. Scans that receive join filters or
