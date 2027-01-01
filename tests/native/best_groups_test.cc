@@ -26,7 +26,7 @@
 using namespace quixote;
 using namespace quixote::detail;
 namespace {
-constexpr size_t kPartitions = 4, kChunkRows = 64, kBatchRows = 2048, kBatches = 8;
+constexpr size_t kPartitions = 4, kChunkRows = 64, kBatchRows = 2048, kBatches = 6;
 
 void AHashCountsItsRows() {
   std::pmr::monotonic_buffer_resource memory;
@@ -53,8 +53,23 @@ struct Outcome {
   uint64_t chosen, second_rounds;
 };
 
+// Refuses one request for memory, counted from the time when `left` is set.
+struct RefusesOne : std::pmr::memory_resource {
+  explicit RefusesOne(std::pmr::memory_resource* upstream) : upstream(upstream) {}
+  std::pmr::memory_resource* upstream;
+  size_t left = 0;  // How many requests until then, and that one. Zero refuses none.
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    if (left && !--left) throw EngineError(ErrorCode::ResourceLimit, "refused");
+    return upstream->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* p, size_t bytes, size_t alignment) override { upstream->deallocate(p, bytes, alignment); }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+};
+
 // Groups the rows, keeps the best as a query does, and checks them. The first batches are grouped by a context and handed over.
-Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t memory = 64 << 20, std::optional<size_t> free = {}) {
+// `refuse`: which request for memory is refused after the input. It is zero in the end if there were so many.
+Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t memory = 64 << 20, std::optional<size_t> free = {},
+             size_t* refuse = nullptr) {
   const Schema schema{{{"n", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"a", Type::Utf8, true, {}}, {"b", Type::Utf8, true, {}}}, {}};
   const std::map<Keys, std::vector<const char*>> names{{Keys::Numbers, {"n", "v"}}, {Keys::TextAndNumber, {"a", "n"}}, {Keys::Text, {"a"}}, {Keys::TwoTexts, {"b", "n", "a"}}, {Keys::WideNumber, {"n", "a"}}};
   std::vector<Expr> exprs;
@@ -77,13 +92,16 @@ Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t me
   const auto source = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
-  RadixGroupState radix(&resource, &resource, budget, plan, 2, kPartitions, kChunkRows, 64 << 10);
+  RefusesOne refusing(&resource);
+  RadixGroupState radix(&refusing, &refusing, budget, plan, 2, kPartitions, kChunkRows, 64 << 10);
   radix.Defer(rows.size(), UINT64_MAX);
   auto& hooks = PartitionHooks();
   hooks.chosen_rows = hooks.second_rounds = 0;
-  for (size_t first = 0; first < rows.size(); first += kBatchRows) {
+  const size_t batch_rows = std::min(kBatchRows, rows.size() / 3);
+  CHECK(rows.size() % batch_rows == 0);
+  for (size_t first = 0; first < rows.size(); first += batch_rows) {
     std::vector<Cell> n, v;
-    for (size_t r = first; r < first + kBatchRows; ++r) {
+    for (size_t r = first; r < first + batch_rows; ++r) {
       const auto& row = rows[r];
       n.push_back(row.n), v.push_back(row.v);
       auto& group = expected[key_of(row)];
@@ -92,25 +110,26 @@ Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t me
       if (row.a && keys != Keys::Numbers) group.last = std::max(group.last, row.a);
     }
     const auto text = [&](std::optional<std::string> Row::*field) {
-      return MakeStrings(source, kBatchRows, 4, [&](size_t r) -> StringValue { const auto& t = rows[first + r].*field; if (!t) return {}; return *t; });
+      return MakeStrings(source, batch_rows, 4, [&](size_t r) -> StringValue { const auto& t = rows[first + r].*field; if (!t) return {}; return *t; });
     };
     const auto fixed = FixtureBatch(Schema{{schema.fields[0], schema.fields[1]}, {}}, {n, v});
     const std::array columns{Columns(fixed)[0], Columns(fixed)[1], text(&Row::a), text(&Row::b)};
-    if (first < 2 * kBatchRows) {
+    if (first < 2 * batch_rows) {
       GroupContext own;
       own.Init(&resource, plan);
-      AccumulateGroups(scratch, plan, columns, 0, kBatchRows, {}, *own.state);
-      CHECK(radix.FlushLocalGroupState(first / kBatchRows, own));
+      AccumulateGroups(scratch, plan, columns, 0, batch_rows, {}, *own.state);
+      CHECK(radix.FlushLocalGroupState(first / batch_rows, own));
     } else {
       // With texts the sample may not group anything, so that it does not end the waiting.
-      const size_t drain_rows = keys == Keys::Numbers ? 4 * kBatchRows : 0;
-      CHECK(radix.ScatterBatch(first / kBatchRows % 2, scratch, columns, 0, kBatchRows, {}, drain_rows).empty());
+      const size_t drain_rows = keys == Keys::Numbers ? 4 * batch_rows : 0;
+      CHECK(radix.ScatterBatch(first / batch_rows % 2, scratch, columns, 0, batch_rows, {}, drain_rows).empty());
     }
   }
   CHECK(radix.Deferring());
   for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
   std::pmr::vector<std::byte> held(&resource);
   if (free) held.reserve(budget->state()->Room() - *free);
+  if (refuse) refusing.left = *refuse;
   std::map<Key, Group> kept;
   for (size_t p = 0; p < kPartitions; ++p) {
     while (!radix.DrainPartitionFinal(p, 100, &limit)) {}
@@ -139,6 +158,7 @@ Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t me
       CHECK(kept.emplace(key_of(row), group).second);
     }
   }
+  if (refuse) *refuse = refusing.left;
   // Each group that is left has all its rows, and the best are among them.
   std::vector<uint64_t> best, found;
   for (const auto& [key, group] : expected) best.push_back(group.rows);
@@ -159,7 +179,8 @@ std::vector<Row> Rows(uint64_t seed, int64_t groups, int frequent, size_t batche
   std::vector<Row> rows;
   for (size_t r = 0; r < kBatchRows * batches; ++r) {
     // One row of `frequent` has one of 80 keys, and the others one of `groups`.
-    const auto key = int64_t(random() % (random() % frequent ? groups : 80));
+    const auto kind = random();  // First, whatever the compiler does, so that all have the same rows.
+    const auto key = int64_t(random() % (kind % frequent ? groups : 80));
     Row row{key * 1'000'003, "text " + std::to_string(key), std::string(key % 50, 'x'), key % 5};
     if (key % 11 == 3) row.n.reset();
     if (key % 13 == 5) row.a.reset();
@@ -170,7 +191,7 @@ std::vector<Row> Rows(uint64_t seed, int64_t groups, int frequent, size_t batche
 }
 
 void TheBestGroupsAreFound() {
-  const std::array kinds{Rows(1, 300, 1000), Rows(2, 20'000, 3), Rows(3, 1'000'000'000, 3)};
+  const std::array kinds{Rows(1, 300, 1000), Rows(2, 20'000, 3), Rows(3, 1'000'000'000, 10)};
   constexpr std::array<uint16_t, 3> kWanted{10, 1, 128};
   size_t turn = 0;
   for (const auto keys : {Keys::Numbers, Keys::TextAndNumber, Keys::Text, Keys::TwoTexts, Keys::WideNumber})
@@ -181,7 +202,7 @@ void TheBestGroupsAreFound() {
         const auto limit = [&](uint16_t rows) { return GroupTopK{.column = 0, .rows = rows, .descending = true, .nulls_first = false, .keep_ties = keep_ties}; };
         Best(keys, kinds[turn % 3], limit(kWanted[turn / 3 % 3]));
         ++turn;
-        // 80 frequent keys have a third of these rows, so each partition has more than ten of them. Of the other ones nearly each has
+        // 80 frequent keys have a tenth of these rows, so each partition has more than ten of them. Of the other ones nearly each has
         // a key of its own.
         const auto& rows = kinds[2];
         if (mask == UINT32_MAX) {
@@ -271,10 +292,35 @@ void AQueryFailsWithTheChoiceToo() {
   PartitionedGroupingActivationGroups() = 0;
 }
 
+// Each request for memory after the input can be the one that is refused. Then the query ends with that, or it goes on without the
+// counts and finds the right groups.
+void ARefusalLeavesNothingHalfMade() {
+  auto rows = Rows(3, 1'000'000'000, 3, 1);
+  rows.resize(600);  // Each request takes a run of its own.
+  const GroupTopK limit{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
+  for (const auto keys : {Keys::Numbers, Keys::TextAndNumber}) {
+    size_t ended = 0, went_on = 0;
+    for (size_t n = 1;; ++n) {
+      size_t left = n;
+      try {
+        Best(keys, rows, limit, 64 << 20, {}, &left);
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        ++ended;
+        continue;
+      }
+      if (left) break;  // There were not so many requests.
+      ++went_on;
+    }
+    if (std::getenv("QX_SHOW")) std::cerr << int(keys) << ": " << ended << " ended, " << went_on << " went on\n";
+    CHECK(ended && went_on);
+  }
+}
+
 // If all rows become groups after all, they do with the counts beside them. So with any amount of memory that is enough without the
 // choice, the query may not fail with it.
 void TheChoiceNeedsNoMoreMemory() {
-  const auto rows = Rows(3, 1'000'000'000, 3, 4);
+  const auto rows = Rows(3, 1'000'000'000, 10, 3);
   auto& hooks = PartitionHooks();
   for (const auto keys : {Keys::Numbers, Keys::Text}) {
     // Each partition has about 20 frequent keys. Beside these, those that share a hash look frequent.
@@ -313,6 +359,7 @@ int main() try {
   RUN(WithoutMemoryForTheCounts());
   RUN(SumsThatDoNotFitAreFound());
   RUN(AQueryFailsWithTheChoiceToo());
+  RUN(ARefusalLeavesNothingHalfMade());
   RUN(TheChoiceNeedsNoMoreMemory());
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';

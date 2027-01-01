@@ -1847,15 +1847,21 @@ uint32_t GroupState::MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid
 
 void RadixGroupState::EnsurePartitionInitialized(size_t p) {
   auto& part = partitions_[p];
+  // If there is no memory for one of these, all are made again the next time.
   if (!targets_[p].state) {
     targets_[p].Init(table_resource_, plan_);
-    if (has_dict_codes_) targets_[p].state->SetKeyDictionaries(key_dictionaries_);
+    if (has_dict_codes_) {
+      try {
+        targets_[p].state->SetKeyDictionaries(key_dictionaries_);
+      } catch (...) {
+        targets_[p].Reset();
+        throw;
+      }
+    }
   }
-  if (layout_.keys.size() == 1 && layout_.keys.front().kind == RadixGroupLayout::KeyKind::Text) return;
-  if (!part.swiss) {
-    part.swiss.emplace(table_resource_);
-    part.temp.emplace(table_resource_, 8 * SwissTable::kMiniBatchLength);
-  }
+  if (part.swiss || (layout_.keys.size() == 1 && layout_.keys.front().kind == RadixGroupLayout::KeyKind::Text)) return;
+  part.temp.emplace(table_resource_, 8 * SwissTable::kMiniBatchLength);
+  part.swiss.emplace(table_resource_);
 }
 
 void RadixGroupState::MergePartitionPartials(size_t p, const Batch& batch) {
@@ -2545,10 +2551,11 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
     MaterializeDirectPartition(p);
   } else if (CanChoose(p, limit)) {
     using Step = Partition::Choice::Step;
+    EnsurePartitionInitialized(p);
     try {
       if (!GroupTheBest(p, *limit, max_rows)) return false;
     } catch (const EngineError& error) {
-      // The counts are only an aid. While they are made, no row becomes a group.
+      // The counts are only an aid. While they are made, no row becomes a group. Whatever the partition needs in any case is there.
       if (error.code() != ErrorCode::ResourceLimit || (part.choice && (part.choice->step == Step::MergePartials || part.choice->step > Step::Mark))) throw;
       part.choice.reset();
       part.no_choice = true;
@@ -2603,7 +2610,6 @@ bool RadixGroupState::CanChoose(size_t p, const GroupTopK* limit) const {
 bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_rows) {
   auto& part = partitions_[p];
   using Step = Partition::Choice::Step;
-  EnsurePartitionInitialized(p);
   auto& state = *targets_[p].state;
   const size_t stride = layout_.row_stride;
   const uint32_t mask = PartitionHooks().choice_mask.load(std::memory_order_relaxed);
