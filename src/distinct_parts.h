@@ -83,6 +83,19 @@ class DistinctParts {
   uint64_t GrowthBytes(size_t context, size_t rows) const;
   // The rows of all blocks. While a context adds some, this can miss a few.
   uint64_t RowCount() const;
+  // Calls `visit(Rows)` for all of them, in which a row can come more than once. No context adds any then.
+  template <class Visit>
+  void EachRow(Visit visit) const {
+    for (size_t p = 0; p < parts_.size(); ++p)
+      for (const auto* blocks : {&parts_[p].kept, &parts_[p].waiting})
+        for (const auto& block : *blocks) visit(Rows{block.rows, block.count, p >= hashed_});
+    for (const auto& c : contexts_)
+      for (size_t p = 0; p < c.cursors.size(); ++p)
+        if (const auto& at = c.cursors[p]; at.end) {
+          const auto* const rows = at.end - block_rows_ * words();
+          visit(Rows{rows, static_cast<size_t>(at.next - rows) / words(), p >= hashed_});
+        }
+  }
 
   // When all contexts are done, each partition is a task, or some with few rows together are one. The functions below are for
   // these. The partitions of pairs without a key come after those of the others.

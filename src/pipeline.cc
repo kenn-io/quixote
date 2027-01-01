@@ -848,9 +848,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
       distinct_plan_->operands = DistinctOperands(*plan, *plan_);
-      const auto& value = *distinct_plan_->operands.front().expr;
-      sets_have_groups_ = distinct_plan_->operands.size() == 1 && (value.op == Op::Column || !value.nullable) &&
-          std::ranges::all_of(plan->values, [](const auto& e) { return IsDistinctAggregate(e->op); });
       distinct_plan_->input = std::move(plan);
     }
     if (!groups_.empty()) partition_limit_ = PartitionLimit(groups_.size());
@@ -925,6 +922,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_ = std::allocate_shared<DistinctState>(
           ResourceAllocator<DistinctState>(resource_), table_memory, budget_, InputPlan(),
           distinct_plan_->operands, contexts, input_rows_);
+      const auto& value = *distinct_plan_->operands.front().expr;
+      sets_have_groups_ = distinct_->KnowsGroups() && (value.op == Op::Column || !value.nullable) &&
+          std::ranges::all_of(InputPlan().values, [](const auto& e) { return IsDistinctAggregate(e->op); });
       // For texts and wide decimals the old share stays, as nobody adds up what they take.
       if (spill_ && contexts > 1 && !has_variable_groups_ && GrowthIsKnown()) distinct_->KeepFree(KeptFree());
     }
@@ -4566,6 +4566,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       states.push_back(&*group.state);
       sum += group.state->size();
       most = std::max<uint64_t>(most, group.state->size());
+    }
+    if (sets_have_groups_) {
+      // There are at most as many as pairs. To count them takes a while as well.
+      const auto pairs = distinct_->WorkToFinish().tuples;
+      const auto fewest = ContextsToAddUp(sum + pairs);
+      return fewest == locals_.size() ? fewest : ContextsToAddUp(sum + std::min<uint64_t>(pairs, distinct_->GroupCount() / 10 * 11 + 16));
     }
     const auto fewest = ContextsToAddUp(sum);
     if (most == sum || fewest == locals_.size() || ContextsToAddUp(most) == fewest) return fewest;

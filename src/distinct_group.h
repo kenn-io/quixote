@@ -344,6 +344,10 @@ class DistinctState {
   };
   // Call both only while no context runs.
   FinalWork WorkToFinish() const;
+  // Whether the sets can tell all groups with a value. Then nobody else needs to look them up. And about how many these are, within a
+  // few percent.
+  bool KnowsGroups() const { return operands_.size() == 1 && operands_[0].layout.kind == DistinctParts::Kind::Pair; }
+  uint64_t GroupCount() const;
   void StopAsking() {
     asks_ = false;
     for (auto& op : operands_) if (op.parts) op.parts->AskForRoom(nullptr);

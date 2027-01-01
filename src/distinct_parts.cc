@@ -294,6 +294,7 @@ uint64_t DistinctParts::RowCount() const {
 // once there are about as many of these. Nobody sees repeats before a pass, but the hash divides all rows evenly. So some
 // partitions are scouts, which make their passes early, and what they find is true for all.
 bool DistinctParts::IsDue(size_t p, size_t waiting) {
+  if (!waiting) return false;
   const size_t kept = KeptRows(p), share = Share(p);
   if (p < scouts_ && waiting >= std::max(pass_rows_ / 2, kept / (share > 1 ? share : 2))) return true;
   if (waiting < pass_rows_) return false;

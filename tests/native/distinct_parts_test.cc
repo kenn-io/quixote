@@ -185,6 +185,33 @@ void RepeatsDoNotPileUp() {
   }
 }
 
+// The same for a long input with few different numbers. Far more rows come than may wait, so this needs one pass after the other.
+void FewNumbersOfManyRows() {
+  for (const size_t pass_rows : {1, 64}) {
+    const Input input{"500 numbers", Kind::Number, 60'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i * 7919 % 500) - 1}; }};
+    Counted memory;
+    DistinctParts parts(&memory, Budget(), input.kind, false, input.contexts, input.partitions, 8, pass_rows);
+    for (size_t begin = 0; begin < input.rows; begin += input.batch) {
+      Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
+      // In each partition those that wait for a pass, and a block of each context.
+      CHECK(parts.RowCount() <= 3 * 500 + input.partitions * (4 * pass_rows + 8 * input.contexts) + input.batch);
+    }
+    for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+    Finish(input, parts);
+  }
+}
+
+// Each row is worth a pass here. The texts are all in the first partition, which looks the most often. When a pass is over and nothing
+// waits, there must not be another one.
+void EachTextIsWorthAPass() {
+  const Input input{"3 texts", Kind::Text, 3'000, [](size_t i) { return Row{{}, 0, std::to_string(i % 3), i % 3}; }};
+  Counted memory;
+  DistinctParts parts(&memory, Budget(), input.kind, false, input.contexts, input.partitions, 8, 1);
+  for (size_t begin = 0; begin < input.rows; begin += input.batch) Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
+  for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+  Finish(input, parts);
+}
+
 // 40 MB of texts, of which 2 MB differ. A block of them is free once no row that waits has its text there.
 void TextsThatRepeatAreFreed() {
   const Input input{"texts of 2 MB", Kind::Text, 20'000, [](size_t i) {
@@ -309,7 +336,7 @@ int main() {
       const char* name;
       void (*run)();
     };
-    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
+    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"few numbers of many rows", FewNumbersOfManyRows}, Test{"each text is worth a pass", EachTextIsWorthAPass}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
                                     Test{"without room", WithoutRoomRowsWait}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}}) {
       std::cerr << name << "\n";
       run();

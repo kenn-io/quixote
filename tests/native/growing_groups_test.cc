@@ -578,6 +578,15 @@ void SetsAreAddedUpAtAnyLimit() {
     rows.WrittenBy("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)", limit);
 }
 
+// The same where nobody reads the number of rows. Then the set is all that knows the groups until the input ends.
+void GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit() {
+  Rows rows(16, false);
+  size_t in_memory = 0, on_disk = 0;
+  for (uint64_t limit = 12 << 20; limit < 80 << 20; limit += limit / 4)
+    ++(rows.WrittenBy("SELECT sum(a), count(*), sum(b) + count(c) FROM (SELECT v // 5 AS k, count(DISTINCT u) AS a, sum(DISTINCT u) AS b, avg(DISTINCT u) AS c, count(*) AS n FROM t GROUP BY k)", limit) ? on_disk : in_memory);
+  CHECK(in_memory && on_disk);
+}
+
 // Each context that adds up sets can get most groups. So with little memory, only some of them do it at the same time: here
 // `most_contexts` is about one and a half times what there is room for.
 void FewContextsAddUpWithLittleMemory(size_t threads, uint64_t limit, int most_contexts) {
@@ -697,6 +706,7 @@ int main() {
     RUN(SetsReachTheDisk(4, true));
     RUN(SetsAreWrittenOnce());
     RUN(SetsAreAddedUpAtAnyLimit());
+    RUN(GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit());
     RUN(FewContextsAddUpWithLittleMemory(8, 16 << 20, 7));
     RUN(FewContextsAddUpWithLittleMemory(32, 60 << 20, 12));
     RUN(ThreadsWithTablesOfTheirOwn());
