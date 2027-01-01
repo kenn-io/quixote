@@ -7093,8 +7093,9 @@ uint64_t FirstRowsRead(const BoundPlan& plan) {
       *plan.row_limit > UINT64_MAX - plan.row_offset) return UINT64_MAX;
   return *plan.row_limit + plan.row_offset;
 }
+// Whether a left row without a partner never comes out of the join.
 bool CanFilterProbe(JoinType type) {
-  return type == JoinType::Inner || type == JoinType::LeftSemi ||
+  return type == JoinType::Inner || type == JoinType::Right || type == JoinType::LeftSemi ||
          type == JoinType::RightSemi || type == JoinType::RightAnti;
 }
 

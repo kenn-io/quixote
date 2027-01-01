@@ -118,6 +118,18 @@ Pass `--dir` to pick another directory in `ADBC_DRIVER_PATH`. Re-run after
 moving or recreating that Python environment, because the manifest points to it.
 Run `python -m quixote.adbc path` to print the library path for direct loading.
 
+After an upgrade of the Python package, a tool may say that it cannot find the
+file `libquixote_adbc.so`, or `libquixote_adbc.dylib` on a Mac:
+
+```text
+Could not load `.../quixote/libquixote_adbc.so`: dlopen() failed:
+.../quixote/libquixote_adbc.so: cannot open shared object file: No such file or directory
+```
+
+Older releases had the driver in that file. Now it is part of the package's Python
+module on Linux and macOS. Run `python -m quixote.adbc install` once more. If you
+wrote the path down yourself, replace it with what `python -m quixote.adbc path` prints.
+
 Query files, directories, or globs directly with `FROM 'data/*.parquet'` or
 `read_parquet(...)`, including bound `read_parquet(?)` parameters, or create
 tables with `CREATE TABLE ... AS`. A statement that is not a query, such as
@@ -214,4 +226,5 @@ C and C++ programs can load the driver three ways:
   includes `<arrow-adbc/adbc.h>`. Pass `QuixoteAdbcDriverInit` to the driver
   manager with `AdbcDriverManagerDatabaseSetInitFunc`.
 - **By shared library path.** Load `libquixote_adbc` from the SDK's library
-  directory.
+  directory. From the Python package, load the file that `quixote.adbc.driver_path()` names. On
+  Linux and macOS that is the package's own module, which also works in a program without Python.
