@@ -4339,19 +4339,24 @@ class GraceJoin {
             }
           }
           if (LeftOnly(plan_.type) && left_hits_[row] != std::byte{}) p.next = missing;
-          if (p.next != missing) {
+          if (p.next != missing && r.stop) {
+            // All that the order has for the row, as far as there is room.
+            const auto end = static_cast<uint32_t>(std::min<size_t>(r.stop, r.place + matches_.pairs - p.candidates.size()));
+            visited += end - r.place;
+            for (; r.place < end; ++r.place) {
+              const auto build_row = search_->RowAt(reading, r.place);
+              if (!skip_matched || !right_hits_.Test(build_row)) p.candidates.push_back({row, build_row});
+            }
+            r.last = search_->RowAt(reading, end - 1);
+            r.all_exact &= r.exact;
+            p.next = end < r.stop ? search_->RowAt(reading, end) : missing;
+          } else if (p.next != missing) {
             ++visited;
             const bool known = r.after && std::pair(KeyOf(p.next), p.next) <= *r.after;
             if (!known && (!skip_matched || !right_hits_.Test(p.next))) p.candidates.push_back({row, p.next});
-            if (r.stop) {
-              r.all_exact &= r.exact;
-              r.last = p.next;
-              p.next = ++r.place < r.stop ? search_->RowAt(reading, r.place) : missing;
-            } else {
-              r.all_ordered = false;
-              ++r.tested;
-              p.next = chunk_->Next(p.next);
-            }
+            r.all_ordered = false;
+            ++r.tested;
+            p.next = chunk_->Next(p.next);
           }
           if (p.next == missing) {
             if (r.tested >= RangeSearch::kFewest) key = head, tested = r.tested;
