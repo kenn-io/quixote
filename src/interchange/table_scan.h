@@ -23,6 +23,8 @@ struct DictFilterTestHooks {
   std::atomic<uint64_t> lazy_blocks{0};
   std::atomic<uint64_t> error_recovery_blocks{0};
   std::atomic<uint64_t> decode_slices{0};
+  std::atomic<uint64_t> char_len_texts{0};
+  std::atomic<uint64_t> char_len_caches{0};
 };
 DictFilterTestHooks& DictFilterHooks();
 // Record batches as a producer gave them. Nothing in them is checked or converted.
@@ -50,6 +52,8 @@ struct ForeignBatches {
 struct TableInMemory {
   Schema schema;
   uint64_t rows = 0;
+  // Per-column flag (1/0) indicating which columns have Arrow dictionaries.
+  std::vector<uint8_t> dictionary_columns;
   // All rows of these columns.
   std::function<std::shared_ptr<const ForeignBatches>(std::span<const std::size_t> columns)> open;
   // The same, or only `rows` rows from each of `begins`, up to the end of the table, if that takes less time. Null if it fails.

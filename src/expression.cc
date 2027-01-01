@@ -4335,7 +4335,7 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
 }
 
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types,
-                        bool include_char_lengths) {
+                        std::span<const uint8_t> char_length_columns) {
   // Direct projections and aggregate operands can use the same length slot.
   // Leave a slot alone if any key or other output needs the actual strings or mixes byte/char lengths.
   auto length = [&](const auto& expr) -> const BoundExpr* {
@@ -4345,7 +4345,10 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_by
       const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
       return ok ? arg : nullptr;
     }
-    if (include_char_lengths && arg->op == Op::Length && arg->left->type.is_text()) return arg;
+    if (arg->op == Op::Length && arg->left->type.is_text()) {
+      const size_t phys = projection.outputs[arg->left->column];
+      if (phys < char_length_columns.size() && char_length_columns[phys]) return arg;
+    }
     return nullptr;
   };
   if (std::ranges::none_of(plan.values, length)) return;

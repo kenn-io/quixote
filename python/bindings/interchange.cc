@@ -378,11 +378,14 @@ void TakeBatches(nb::handle table, detail::interop::ForeignBatches& out) {
 }
 
 // A PyArrow table or a Polars frame. `places` says where the columns of `schema` are among all of its columns.
-std::shared_ptr<const detail::interop::TableInMemory> TableOf(nb::handle table, Schema schema, std::vector<std::size_t> places) {
+std::shared_ptr<const detail::interop::TableInMemory> TableOf(nb::handle table, Schema schema,
+                                                              std::vector<std::size_t> places,
+                                                              std::vector<uint8_t> dictionary_columns) {
   using detail::interop::ForeignBatches;
   auto out = std::make_shared<detail::interop::TableInMemory>();
   out->schema = std::move(schema);
   out->rows = nb::len(table);
+  out->dictionary_columns = std::move(dictionary_columns);
   auto owner = std::make_shared<PythonOwner>(table);
   // To hand over a batch, PyArrow makes several objects for each column. So it is asked only for those that are needed.
   const bool arrow = IsInstanceOf(table, "pyarrow", "Table");
@@ -582,7 +585,8 @@ std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader rea
     // The scan divides large batches. A registered table keeps those of the application: some functions need no copy of a
     // column that is in one piece.
     if (selects && again.is_valid() && !keep_batches) {
-      auto table = TableOf(again, first->schema(), detail::PlacesOfOthers(&unread, first->schema().fields.size()));
+      auto table = TableOf(again, first->schema(), detail::PlacesOfOthers(&unread, first->schema().fields.size()),
+                           detail::interop::DictionaryColumns(*first->inner));
       return make(detail::interop::ScanTable(*session.value, std::move(table)));
     }
     // Once the plan is known, the stream gives only the columns that the query reads. It can do that for one execution.

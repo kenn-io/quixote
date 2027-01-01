@@ -61,6 +61,7 @@ struct DictFilterCache {
 
 // Cached UTF-8 character lengths for each entry of a Dictionary, built lock-free in 4,096-entry blocks.
 struct DictCharLenCache {
+  std::atomic<uint64_t> asked_rows{0};
   std::atomic<uint8_t> state{0};       // 0 = pending/running, 1 = ready, 2 = disabled
   std::atomic<uint8_t> init_state{0};  // 0 = uninitialized, 1 = initializing, 2 = allocated, 3 = disabled
   std::atomic<uint64_t> next_entry{0};
@@ -293,6 +294,7 @@ const int64_t* DictCharLenCache::EnsureReady(const QueryState* query, const Dict
       }
       try {
         lengths = MutableBuffer::Allocate(budget, bytes);
+        DictFilterHooks().char_len_caches.fetch_add(1, std::memory_order_relaxed);
       } catch (const EngineError& e) {
         lengths.reset();
         state.store(2, std::memory_order_release);
@@ -318,12 +320,19 @@ const int64_t* DictCharLenCache::EnsureReady(const QueryState* query, const Dict
     const uint64_t begin = next_entry.fetch_add(kDictFilterBlock, std::memory_order_relaxed);
     if (begin >= entries) break;
     const uint64_t len = std::min<uint64_t>(kDictFilterBlock, entries - begin);
+    uint64_t counted = 0;
     for (uint64_t i = 0; i < len; ++i) {
       const uint64_t idx = begin + i;
       const int64_t a = StringOffset(offsets, idx, width);
       const int64_t b = StringOffset(offsets, idx + 1, width);
-      dst[idx] = b > a ? static_cast<int64_t>(counter(std::string_view(raw + a, static_cast<size_t>(b - a)))) : 0;
+      if (b > a) {
+        dst[idx] = static_cast<int64_t>(counter(std::string_view(raw + a, static_cast<size_t>(b - a))));
+        ++counted;
+      } else {
+        dst[idx] = 0;
+      }
     }
+    if (counted) DictFilterHooks().char_len_texts.fetch_add(counted, std::memory_order_relaxed);
     if (done_blocks.fetch_add(1, std::memory_order_acq_rel) + 1 == total_blocks) {
       uint8_t expected = 0;
       state.compare_exchange_strong(expected, 1, std::memory_order_release, std::memory_order_relaxed);
@@ -456,20 +465,26 @@ Column DecodeByteLengths(const std::shared_ptr<QueryBudget>& budget, const Colum
 }
 
 Column DecodeCharLengths(const QueryState* query, const std::shared_ptr<QueryBudget>& budget,
-                         const Dictionary* dict_meta, uint64_t dict_rows, const Column& col, uint64_t count,
-                         std::optional<std::span<const uint32_t>> selection = {}) {
+                         const Dictionary* dict_meta, const Column& col, uint64_t count,
+                         std::optional<std::span<const uint32_t>> selection = {}, bool sparse = false) {
   const size_t n = selection ? selection->size() : static_cast<size_t>(count);
-  MutableBuffer values = MutableBuffer::Allocate(budget, n * sizeof(int64_t));
+  const size_t out_len = sparse ? static_cast<size_t>(count) : n;
+  MutableBuffer values = MutableBuffer::Allocate(budget, out_len * sizeof(int64_t));
   auto* out = reinterpret_cast<int64_t*>(values.data());
+  if (sparse && out_len) std::memset(out, 0, out_len * sizeof(int64_t));
   const auto* dict = detail::Dictionary(col);
   const auto* validity = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
   const Utf8Counter counter = NativeUtf8Counter();
   const int64_t* cached = nullptr;
   std::optional<MutableBuffer> local_cache;
   if (dict) {
-    if (dict_meta && dict_rows >= dict_meta->entries->length) {
-      cached = dict_meta->char_len_cache.EnsureReady(query, *dict_meta, budget);
-    } else if (!dict_meta && col.children && col.children->length && n >= col.children->length &&
+    if (dict_meta) {
+      const uint64_t entries = dict_meta->entries->length;
+      const uint64_t asked = dict_meta->char_len_cache.asked_rows.fetch_add(n, std::memory_order_relaxed) + n;
+      if (entries && asked >= entries) {
+        cached = dict_meta->char_len_cache.EnsureReady(query, *dict_meta, budget);
+      }
+    } else if (col.children && col.children->length && n >= col.children->length &&
                OffsetsAscend(*col.children)) {
       const uint64_t entries = col.children->length;
       const uint64_t bytes = entries * sizeof(int64_t);
@@ -477,15 +492,23 @@ Column DecodeCharLengths(const QueryState* query, const std::shared_ptr<QueryBud
       if ((!end || dict->values.size() >= end) && budget->state()->Available() >= bytes * 4) {
         try {
           local_cache = MutableBuffer::Allocate(budget, bytes);
+          DictFilterHooks().char_len_caches.fetch_add(1, std::memory_order_relaxed);
           auto* dst = reinterpret_cast<int64_t*>(local_cache->data());
           const auto* offsets = dict->offsets.data();
           const uint8_t width = dict->offset_width;
           const auto* raw = reinterpret_cast<const char*>(dict->values.data());
+          uint64_t counted = 0;
           for (uint64_t idx = 0; idx < entries; ++idx) {
             const int64_t a = StringOffset(offsets, idx, width);
             const int64_t b = StringOffset(offsets, idx + 1, width);
-            dst[idx] = b > a ? static_cast<int64_t>(counter(std::string_view(raw + a, static_cast<size_t>(b - a)))) : 0;
+            if (b > a) {
+              dst[idx] = static_cast<int64_t>(counter(std::string_view(raw + a, static_cast<size_t>(b - a))));
+              ++counted;
+            } else {
+              dst[idx] = 0;
+            }
           }
+          if (counted) DictFilterHooks().char_len_texts.fetch_add(counted, std::memory_order_relaxed);
           cached = dst;
         } catch (const EngineError& e) {
           local_cache.reset();
@@ -494,22 +517,25 @@ Column DecodeCharLengths(const QueryState* query, const std::shared_ptr<QueryBud
       }
     }
   }
+  uint64_t direct_counted = 0;
   auto eval_entry = [&](uint32_t code) noexcept -> int64_t {
     if (cached) return cached[code];
     const int64_t a = StringOffset(dict->offsets.data(), code, dict->offset_width);
     const int64_t b = StringOffset(dict->offsets.data(), code + 1, dict->offset_width);
-    return b > a ? static_cast<int64_t>(
-                       counter(std::string_view(reinterpret_cast<const char*>(dict->values.data()) + a,
-                                                static_cast<size_t>(b - a))))
-                 : 0;
+    if (b <= a) return 0;
+    ++direct_counted;
+    return static_cast<int64_t>(
+        counter(std::string_view(reinterpret_cast<const char*>(dict->values.data()) + a,
+                                 static_cast<size_t>(b - a))));
   };
   auto eval_flat = [&](uint64_t row_idx) noexcept -> int64_t {
     const int64_t a = StringOffset(col.offsets.data(), row_idx, col.offset_width);
     const int64_t b = StringOffset(col.offsets.data(), row_idx + 1, col.offset_width);
-    return b > a ? static_cast<int64_t>(
-                       counter(std::string_view(reinterpret_cast<const char*>(col.values.data()) + a,
-                                                static_cast<size_t>(b - a))))
-                 : 0;
+    if (b <= a) return 0;
+    ++direct_counted;
+    return static_cast<int64_t>(
+        counter(std::string_view(reinterpret_cast<const char*>(col.values.data()) + a,
+                                 static_cast<size_t>(b - a))));
   };
   if (!validity && !selection) {
     if (dict) {
@@ -522,13 +548,14 @@ Column DecodeCharLengths(const QueryState* query, const std::shared_ptr<QueryBud
     } else {
       for (size_t i = 0; i < n; ++i) out[i] = eval_flat(col.offset + i);
     }
+    if (direct_counted) DictFilterHooks().char_len_texts.fetch_add(direct_counted, std::memory_order_relaxed);
     return {std::move(values).Freeze(), {}, 0, 0};
   }
   Buffer out_validity;
   std::byte* out_valid_bytes = nullptr;
   MutableBuffer vb;
   if (validity) {
-    vb = MutableBuffer::Allocate(budget, (n + 7) / 8);
+    vb = MutableBuffer::Allocate(budget, (out_len + 7) / 8);
     std::memset(vb.data(), 0, vb.size());
     out_valid_bytes = vb.data();
   }
@@ -536,26 +563,29 @@ Column DecodeCharLengths(const QueryState* query, const std::shared_ptr<QueryBud
     const auto* numbers = col.values.data() + col.offset * sizeof(uint32_t);
     for (size_t i = 0; i < n; ++i) {
       const uint64_t r = selection ? (*selection)[i] : i;
+      const size_t dst = sparse ? static_cast<size_t>(r) : i;
       if (validity && !bits::GetBit(validity, col.offset + r)) {
-        out[i] = 0;
+        out[dst] = 0;
         continue;
       }
-      if (out_valid_bytes) out_valid_bytes[i / 8] |= std::byte(1u << (i % 8));
+      if (out_valid_bytes) out_valid_bytes[dst / 8] |= std::byte(1u << (dst % 8));
       uint32_t code;
       std::memcpy(&code, numbers + r * sizeof(uint32_t), sizeof(uint32_t));
-      out[i] = eval_entry(code);
+      out[dst] = eval_entry(code);
     }
   } else {
     for (size_t i = 0; i < n; ++i) {
       const uint64_t r = selection ? (*selection)[i] : i;
+      const size_t dst = sparse ? static_cast<size_t>(r) : i;
       if (validity && !bits::GetBit(validity, col.offset + r)) {
-        out[i] = 0;
+        out[dst] = 0;
         continue;
       }
-      if (out_valid_bytes) out_valid_bytes[i / 8] |= std::byte(1u << (i % 8));
-      out[i] = eval_flat(col.offset + r);
+      if (out_valid_bytes) out_valid_bytes[dst / 8] |= std::byte(1u << (dst % 8));
+      out[dst] = eval_flat(col.offset + r);
     }
   }
+  if (direct_counted) DictFilterHooks().char_len_texts.fetch_add(direct_counted, std::memory_order_relaxed);
   if (validity) out_validity = std::move(vb).Freeze();
   return {std::move(values).Freeze(), std::move(out_validity), 0, 0};
 }
@@ -741,6 +771,7 @@ class State final : public ScanState {
  public:
   State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
       : table_(std::move(table)), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
+        end_row_(projection.end_row),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
         coded_filters_(projection.coded_filters), byte_lengths_(projection.byte_lengths),
         char_lengths_(projection.char_lengths),
@@ -847,6 +878,15 @@ class State final : public ScanState {
       return {ScanStatus::Ready, {}, c.count, c.current.ordinal + c.row, selected.first(take)};
     }
     c.count = std::min(max_rows, c.rows - c.begin);
+    if (!filtering_ && end_row_ != UINT64_MAX) {
+      const uint64_t pos = c.current.ordinal + c.begin;
+      if (pos >= end_row_) {
+        c.begin = c.rows;
+        c.part = c.last;
+        return {ScanStatus::Finished, {}, 0};
+      }
+      c.count = std::min(c.count, end_row_ - pos);
+    }
     c.compact = false;
     if (has_decode_selected_) {
       if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
@@ -910,7 +950,7 @@ class State final : public ScanState {
         } else if (out.is_char_length) {
           uint64_t dict_rows = 0;
           const Dictionary* dict_meta = char_len_keys_[i] ? char_len_keys_[i]->DictOfBatch(c.current.batch, dict_rows) : nullptr;
-          c.output.push_back(DecodeCharLengths(c.query, budget_, dict_meta, dict_rows, src, c.count,
+          c.output.push_back(DecodeCharLengths(c.query, budget_, dict_meta, src, c.count,
                                                all ? std::nullopt : std::optional(selection)));
         } else if (all) {
           c.output.push_back(src);
@@ -922,7 +962,7 @@ class State final : public ScanState {
       }
       return {c.output, true};
     }
-    Outputs(c);
+    Outputs(c, selection.size() == rows ? std::nullopt : std::optional(selection));
     return {c.output, selection.size() == rows};
   }
   std::vector<std::shared_ptr<const NestedColumns>> SharedOutputDictionaries() override {
@@ -1620,7 +1660,7 @@ class State final : public ScanState {
   }
   // Without any column the table is not opened.
   bool ReadsLater() const { return later_columns_ && later_columns_->size; }
-  void Outputs(Context& c) {
+  void Outputs(Context& c, std::optional<std::span<const uint32_t>> selection = {}) {
     if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later);
     c.output.clear();
     for (size_t i = 0; i < outputs_.size(); ++i) {
@@ -1631,7 +1671,7 @@ class State final : public ScanState {
       } else if (output.is_char_length) {
         uint64_t dict_rows = 0;
         const Dictionary* dict_meta = char_len_keys_[i] ? char_len_keys_[i]->DictOfBatch(c.current.batch, dict_rows) : nullptr;
-        c.output.push_back(DecodeCharLengths(c.query, budget_, dict_meta, dict_rows, col, c.count));
+        c.output.push_back(DecodeCharLengths(c.query, budget_, dict_meta, col, c.count, selection, selection.has_value()));
       } else if (output.decode_selected && detail::Dictionary(col)) {
         const auto* dict = detail::Dictionary(col);
         const StringColumnView view(col);
@@ -1647,6 +1687,7 @@ class State final : public ScanState {
   const std::shared_ptr<QueryBudget> budget_;
   BudgetResource resource_;
   const bool filtering_;
+  const uint64_t end_row_;
   std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_, char_lengths_;  // See ScanProjection.
   std::vector<std::shared_ptr<const BoundExpr>> predicates_;
   std::vector<EntryFilter> entry_filters_;
@@ -1682,7 +1723,7 @@ class Plan final : public ScanPlan {
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
-    detail::ProjectByteLengths(plan, projection, true, true);
+    detail::ProjectByteLengths(plan, projection, true, table_->dictionary_columns);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectCodedText(plan, projection, true);
@@ -1861,6 +1902,11 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   auto table = std::make_shared<TableInMemory>();
   table->schema = schema;
   table->rows = total_rows;
+  table->dictionary_columns.resize(schema.fields.size(), 0);
+  for (size_t c = 0; c < schema.fields.size(); ++c) {
+    const auto* child = batches->schema.value.children[batches->places[c]];
+    if (child && child->dictionary) table->dictionary_columns[c] = 1;
+  }
   table->open = [batches = std::move(batches)](std::span<const size_t> columns) {
     auto view = std::make_shared<ForeignBatches>();
     // Install cleanup first so any subsequent copy/allocation failure never frees borrowed arrays.

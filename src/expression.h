@@ -763,10 +763,10 @@ struct ScanProjection {
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
-// Turn each ByteLength (and optionally Length on text) of a string/binary column that nothing else
-// reads into an Int64 column, and list the columns whose output slots must then receive lengths.
+// Turn each ByteLength (and optionally Length on dictionary text columns) of a string/binary column that
+// nothing else reads into an Int64 column, and list the columns whose output slots must then receive lengths.
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types = false,
-                        bool include_char_lengths = false);
+                        std::span<const uint8_t> char_length_columns = {});
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`. With `distinct` also those whose
 // different values an aggregate counts, with or without keys.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct = false);
