@@ -13,7 +13,6 @@
 #include <set>
 #include <span>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -64,7 +63,8 @@ struct Watched {
   std::function<void(size_t group, size_t column)> on_read;
   bool slow = false;  // Each read takes longer than one from memory may take.
   void Read(int64_t offset, std::span<std::byte> to) const {
-    if (slow) std::this_thread::sleep_for(std::chrono::microseconds(70));
+    // Not asleep: Windows would take many milliseconds.
+    for (const auto began = std::chrono::steady_clock::now(); slow && std::chrono::steady_clock::now() - began < std::chrono::microseconds(70);) {}
     if (on_read)
       for (size_t g = 0; g < chunks.size(); ++g)
         for (size_t c = 0; c < chunks[g].size(); ++c)
