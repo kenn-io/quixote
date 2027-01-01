@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -15,10 +16,12 @@ namespace quixote::detail {
 class QueryBudget;
 
 // The row of the smaller side of a join, if there turns out to be just one, such as that of a subquery whose value is compared with a
-// column. Each run of a query has its own. The join sets it before it opens the gate that its other side waits for, and nobody
-// reads it before.
+// column. Each run of a query has its own. The join sets it before it opens the gate, and nobody reads it before.
 class OnlyRow {
  public:
+  explicit OnlyRow(std::shared_ptr<std::atomic<bool>> gate) : gate_(std::move(gate)) {}
+  // What a scan that tests its rows with the value waits for. The left side of the join waits for it in any case.
+  const std::shared_ptr<std::atomic<bool>>& gate() const { return gate_; }
   // Tells which columns are wanted. While the stages of a run are made.
   void Want(size_t column) { values_.emplace_back(column, nullptr); }
   void Set(const Schema& schema, std::span<const Column> columns);
@@ -26,6 +29,7 @@ class OnlyRow {
   std::shared_ptr<const BoundExpr> Value(size_t column) const;
 
  private:
+  std::shared_ptr<std::atomic<bool>> gate_;
   std::vector<std::pair<size_t, std::shared_ptr<const BoundExpr>>> values_;
 };
 
@@ -45,6 +49,8 @@ struct WaitingConditions {
   bool closed = false;  // Nothing comes behind these.
 
   bool empty() const { return exprs.empty(); }
+  // The gates of the values that the conditions read.
+  std::vector<std::shared_ptr<std::atomic<bool>>> Gates() const;
   // Adds the next condition, or what it says about other rows. Everything that gets into the list, on the way down and when the
   // values are known, comes through here.
   enum class Copy { Complete, Weaker };
@@ -52,6 +58,8 @@ struct WaitingConditions {
   // The conditions with constants in place of the values. Nothing if no row can pass, because a value is NULL or does not pass itself.
   std::optional<std::vector<std::shared_ptr<const BoundExpr>>> WithConstants(const std::shared_ptr<QueryBudget>& budget) const;
 };
+// Whether a condition with such columns is false or NULL if every other column in it is NULL. False if that is not certain.
+bool RefusesNulls(const std::shared_ptr<const BoundExpr>& condition);
 // Whether a condition with such columns cannot fail on a row if what it computes of the values alone does not fail. A conversion of a
 // column that is compared with a value counts as the column: see OnColumn(). WithConstants() finds out if that is so for the value.
 bool FailsOnlyByValues(const std::shared_ptr<const BoundExpr>& condition);

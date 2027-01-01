@@ -219,17 +219,24 @@ void StopsAfterADictionaryWithoutAMatch(Fixture& f) {
   }
 }
 
-// A limit may need only a few of the rows. A sort or an aggregate below it needs all.
-void AsksForNothingUnderALimit(Fixture& f) {
-  const auto rows = [](const Query& scan) { return scan.Filter(Col("other").GreaterEqual(Lit(int64_t{0}))).Select({Col("value")}); };
-  CHECK(f.Run([&](const Query& scan) { return rows(scan).Limit(kRows - 1); }).num_rows() == kRows - 1);
-  CHECK(f.file->asked.empty());
-  CHECK(f.Run([&](const Query& scan) { return rows(scan).Limit(kRows - 1).Select({Col("value").Sum()}); }).num_rows() == 1);
-  CHECK(f.file->asked.empty());
-  CHECK(f.Run([&](const Query& scan) { return rows(scan).Sort({{"value"}}).Limit(3); }).num_rows() == 3);
-  CHECK(f.file->asked.empty() != kAsks);
-  CHECK(f.Run([&](const Query& scan) { return rows(scan).Select({Col("value").Sum()}).Limit(1); }).num_rows() == 1);
-  CHECK(f.file->asked.empty() != kAsks);
+// The limit ends on the second page of the second row group. The scan knows that from the start, or behind a filter once
+// enough rows have passed it. From then on, it asks for no more than what it reads.
+void AsksForTheRowsOfALimit(Fixture& f) {
+  constexpr uint64_t rows = kGroup + kPage * 3 / 2;
+  const auto filtered = [](const Query& scan) { return scan.Filter(Col("other").GreaterEqual(Lit(int64_t{0}))).Select({Col("value")}); };
+  for (const bool filter : {false, true}) {
+    CHECK(f.Run([&](const Query& scan) { return (filter ? filtered(scan) : scan.Select({Col("value")})).Limit(rows); }).num_rows() == rows);
+    const auto asked = Inside(f.file->asked, f.Chunk(1, 1)), read = Inside(f.file->read, f.Chunk(1, 1));
+    CHECK(Length(read) >= 2 * int64_t(kPage) * 8 && asked.empty() != kAsks);
+    if (kAsks && !filter) CHECK(std::ranges::max(asked, {}, &Range::end).end <= std::ranges::max(read, {}, &Range::end).end);
+    CHECK(Inside(f.file->asked, {f.Chunk(2, 0).begin, f.file->size()}).empty());
+  }
+  // A sort and an aggregate below the limit need all.
+  for (const auto& all : std::vector<std::function<Query(const Query&)>>{[&](const Query& scan) { return filtered(scan).Sort({{"value"}}).Limit(3); },
+                                                                         [&](const Query& scan) { return filtered(scan).Select({Col("value").Sum()}).Limit(1); }}) {
+    CHECK(f.Run(all).num_rows());
+    for (size_t g = 1; kAsks && g < kGroups; ++g) CHECK(Length(Inside(f.file->asked, f.Chunk(g, 1))) == Length({f.Chunk(g, 1)}));
+  }
 }
 // Somebody can set a disk to read far ahead by itself.
 void LeavesItToTheSystem(Fixture& f) {
@@ -251,7 +258,7 @@ int main() {
     GoesOnFromPageToPage(f);
     LearnsFromTheLastRowGroup(f);
     StopsAfterADictionaryWithoutAMatch(f);
-    AsksForNothingUnderALimit(f);
+    AsksForTheRowsOfALimit(f);
     LeavesItToTheSystem(f);
     CHECK(f.runtime->stats().working_live_bytes == 0);
   }

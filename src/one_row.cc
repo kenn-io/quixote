@@ -140,6 +140,15 @@ ExprPtr OnlyRow::Value(size_t column) const {
   return found == values_.end() ? nullptr : found->second;
 }
 
+std::vector<std::shared_ptr<std::atomic<bool>>> WaitingConditions::Gates() const {
+  std::vector<std::shared_ptr<std::atomic<bool>>> gates;
+  for (const auto& expr : exprs)
+    VisitColumnRefs(*expr, [&](size_t c) {
+      if (c >= kFirstValue && std::ranges::find(gates, values[c - kFirstValue].row->gate()) == gates.end()) gates.push_back(values[c - kFirstValue].row->gate());
+    });
+  return gates;
+}
+
 void WaitingConditions::Add(const BoundExpr& condition, ExprPtr copy, Copy says) {
   if (closed) return;
   closed = (!copy || says == Copy::Weaker) && !IsNonThrowingScanExpr(condition);
@@ -171,6 +180,25 @@ std::optional<std::vector<ExprPtr>> WaitingConditions::WithConstants(const std::
   // What is left of a condition on the values alone says nothing about the rows.
   std::erase_if(known.exprs, [](const auto& condition) { return condition->op == Op::Literal; });
   return std::move(known.exprs);
+}
+
+bool RefusesNulls(const ExprPtr& condition) {
+  CheckStack();
+  const auto& e = *condition;
+  // A conversion of a NULL is NULL.
+  const auto null = [](const ExprPtr& operand) {
+    if (!operand || (operand->op != Op::Column && !ConvertsColumn(*operand))) return false;
+    bool of_row = true;
+    VisitColumnRefs(*operand, [&](size_t c) { of_row = of_row && c < WaitingConditions::kFirstValue; });
+    return of_row;
+  };
+  switch (e.op) {
+    case Op::And: return RefusesNulls(e.left) || RefusesNulls(e.right);
+    case Op::Or: return RefusesNulls(e.left) && RefusesNulls(e.right);
+    case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::Between:
+      return null(e.left) || null(e.right) || null(e.otherwise);
+    default: return false;
+  }
 }
 
 bool FailsOnlyByValues(const ExprPtr& condition) {
