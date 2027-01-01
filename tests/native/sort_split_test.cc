@@ -6,6 +6,7 @@
 //   sort_split_test FROM TO    those with these seeds
 #include <algorithm>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <random>
 #include <string>
@@ -16,6 +17,7 @@
 #include "chosen_order.h"
 #include "nobody_asks.h"
 #include "query.h"
+#include "shared_subplan.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime.h"
@@ -64,14 +66,18 @@ std::vector<std::string> InMemory(const std::string& sql) {
 
 struct Outcome { std::vector<std::string> rows; uint64_t written = 0, splits = 0, added_up = 0; bool failed = false; };
 
-// Runs a query. For a stream, `seed` decides in which order the steps come. A table is made by threads.
+// Runs a query. `seed` decides in which order the steps come, and also whether all others go on as far as they can while the context
+// that shares out the sorted rows stands still. Half of the tables are made by threads.
 Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigned seed, bool collect, const std::filesystem::path& disk,
                const Table& numbers = Numbers(), size_t divided = 0) {
   const SmallSteps small(divided);
   auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
-  if (collect) runtime = MakeTestRuntime({contexts, 2, 256 << 20, disk});
+  const bool by_threads = collect && seed % 4 < 2;
+  if (by_threads) runtime = MakeTestRuntime({contexts, 2, 256 << 20, disk});
   else order->Seed(seed);
-  if (!collect && seed % 3 == 0) order->LetSomeWait(8);
+  if (!by_threads && seed % 3 == 0) order->LetSomeWait(8);
+  const std::function<void()> others = [order = order] { order->RunOthers(); };
+  if (!by_threads && seed % 2) sort_step_rows.shared_out = &others;
   Outcome out;
   const auto splits = SortsSplit().load(), added_up = BatchesAddedUp().load();
   const auto add = [&](const Batch& batch) { for (uint64_t i = 0; i < batch.num_rows(); ++i) out.rows.push_back(ShowRow(batch, i)); };
@@ -79,9 +85,26 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
     Session session(runtime, memory);
     session.RegisterTable("numbers", numbers);
     try {
-      if (collect) {
+      if (by_threads) {
         const auto table = session.Sql(sql).Collect();
         for (const auto& batch : table.batches()) add(batch);
+      } else if (collect) {
+        const auto query = session.Sql(sql);
+        const auto output = std::make_shared<OutputState>();
+        const auto invoke = PrepareQuery(QueryAccess::Data(query), output, true, contexts, memory).invoke;
+        const auto state = RuntimeAccess::Start(session, [output, invoke](QueryState& query, size_t index) {
+          const auto ended = [&] {
+            std::lock_guard lock(output->mutex);
+            return output->table.has_value();
+          };
+          if (ended()) return InvokeResult::Finished;
+          const auto result = invoke(query, index);
+          if (!ended()) return result;
+          query.Wake();  // Usually whoever takes the table ends the query.
+          return InvokeResult::Finished;
+        }, memory, [output] { output->Fail(); }, contexts);
+        order->RunToEnd(*state);
+        for (const auto& batch : output->table->batches()) add(batch);
       } else {
         auto stream = session.Sql(sql).Stream();
         for (;;) {
@@ -96,7 +119,7 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
       if (error.code() != ErrorCode::ResourceLimit) throw;
       out.failed = true;
     }
-    if (!collect) order->RunAll();
+    if (!by_threads) order->RunAll();
   }
   const auto stats = runtime->stats();
   CHECK(!stats.working_live_bytes && !stats.active_reserved_bytes && !stats.spilled_bytes && std::filesystem::is_empty(disk));
@@ -151,6 +174,19 @@ void TheRestGoesToDiskToo(const std::filesystem::path& disk) {
   }
 }
 
+// The context that shares out the rows in memory can stand still until the others have put out all of them. Then it must read those in the
+// files, and not put out the rows again that are gone. Of a stream, only another stage of the query takes the rows meanwhile.
+void TheOthersPutOutAllRows(const std::filesystem::path& disk) {
+  const std::string from = " FROM (SELECT i + 0 AS i, i * 7919 % 100003 AS a FROM numbers) AS t";
+  for (const auto& [sql, collect] : {std::pair("SELECT i, a" + from + " ORDER BY a", true), std::pair("SELECT i, a, lag(i) OVER (ORDER BY a) AS b" + from, false)}) {
+    const auto want = InMemory(sql);
+    for (const unsigned seed : {3, 7, 11, 15}) {
+      const auto got = OnDisk(sql, 4, 3000 << 10, seed, collect, disk);
+      CHECK(got.splits == 1 && got.rows == want);
+    }
+  }
+}
+
 // How many rows come decides what the sort writes. It knows that number for a table without a condition.
 void ItWritesFewerRows(const std::filesystem::path& disk) {
   const auto sort = [](const std::string& where) {
@@ -192,6 +228,7 @@ int main(int argc, char** argv) {
   const NobodyAsksTheSystem quiet;
   const Directory disk;
   if (argc == 3) return RandomSorts(disk.path, unsigned(std::stoul(argv[1])), unsigned(std::stoul(argv[2]))), 0;
+  RUN(TheOthersPutOutAllRows(disk.path));
   RUN(RandomSorts(disk.path, 0, 60));
   RUN(TheRestGoesToDiskToo(disk.path));
   RUN(ItWritesFewerRows(disk.path));
