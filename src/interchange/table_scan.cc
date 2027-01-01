@@ -1542,7 +1542,7 @@ class State final : public ScanState {
       }
     }
 
-    // Lazy fallback: for WorksOnDictionary (= / <>), SelectRows evaluates directly on coded columns zero-copy.
+    // Lazy fallback: for WorksOnDictionary, SelectRows evaluates directly on coded columns zero-copy.
     if (entry.works_on_dict) {
       return SelectRows(scratch, entry.plan, {&col, 1}, 0, count, selection, nullptr,
                         all ? std::nullopt : std::optional(SelectedPrefix{0, active}))
