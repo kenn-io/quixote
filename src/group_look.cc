@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory_resource>
+#include <random>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -26,12 +27,6 @@ constexpr size_t kPieces = 8, kFewestPieces = 4;
 // So many rows for each of eight pieces, but fewer of a small table: the look must not take long beside the query.
 uint64_t PieceRows(uint64_t all) { return std::clamp<uint64_t>(all / 1024, 1 << 12, 1 << 14); }
 
-uint64_t Scatter(uint64_t i) {
-  i = (i + 1) * 0x9e3779b97f4a7c15;
-  i = (i ^ i >> 30) * 0xbf58476d1ce4e5b9;
-  return i ^ i >> 31;
-}
-
 uint64_t RowsOf(const Input& input) {
   if (IsInMemory(input)) return RowsInMemory(input);
   return input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
@@ -42,19 +37,8 @@ void ChoosePieces(GroupLook& look, const Input& input, std::span<const uint64_t>
   const auto all = look.all_rows;
   auto rows = PieceRows(all);
   if (IsInMemory(input)) {
-    // As many rows, but from many places, which costs little here. The same keys often come again and again in the same order,
-    // such as one row for each of many devices. At a few places, or at regular ones, they would all look different.
-    constexpr uint64_t kTogether = 32;
-    look.piece_rows = std::min(kTogether, std::max<uint64_t>(1, all / kPieces));
-    const auto count = kPieces * rows / look.piece_rows;
-    const bool whole = count * look.piece_rows >= all;
-    for (uint64_t i = 0; i < (whole ? all / look.piece_rows : count); ++i)
-      look.begins.push_back(whole ? i * look.piece_rows : Scatter(i) % (all - look.piece_rows + 1));
-    std::ranges::sort(look.begins);
-    // No row twice.
-    uint64_t end = 0;
-    std::erase_if(look.begins, [&](uint64_t begin) { return begin < end || (end = begin + look.piece_rows, false); });
-    if (look.begins.size() % 2) look.begins.pop_back();
+    look.piece_rows = std::min(rows, all / kPieces);
+    for (size_t i = 0; i < kPieces; ++i) look.begins.push_back((all - look.piece_rows) * i / (kPieces - 1));
     return;
   }
   if (begins.size() < kFewestPieces) return;
@@ -245,16 +229,36 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
   // With twice the rows there are so many times the groups, and for the rest of the rows it goes on like that.
   const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
   guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
-  // If each half meets a group with a chance of its own, both meet first * second / groups of them. Keys that come again and again in
-  // the same order meet a piece at a time. So two standard errors more are those of pieces, and if they meet none, that could still be
-  // chance for three pieces that overlap by a half.
-  const double both = static_cast<double>(first + second - groups), piece = static_cast<double>(look.piece_rows);
   guess.density = different / part;
+  // If each half meets a group with a chance of its own, both meet first * second / groups of them. Rows that lie together meet others
+  // that do so. So two standard errors more are those of pieces, and three pieces that overlap by a half could be missing by chance.
+  const double both = static_cast<double>(first + second - groups), piece = static_cast<double>(look.piece_rows);
   guess.least = static_cast<double>(first) * static_cast<double>(second) / (both + 2 * std::sqrt(both * piece) + 1.5 * piece);
   const auto fields = std::span(result.schema().fields).first(keys);
   const bool nested = std::ranges::any_of(fields, [](const Field& field) { return field.type.is_nested(); });
   guess.key_bytes = nested ? HUGE_VAL : static_cast<double>(text) / part;
   return guess;
+}
+
+std::shared_ptr<const GroupLook> LookAround(const GroupLook& look) {
+  constexpr uint64_t kTogether = 32;
+  const auto seen = look.begins.size() * look.piece_rows;
+  if (!IsInMemory(*look.rows->input) || seen < 2 * kTogether || look.all_rows < kTogether) return {};
+  auto around = std::make_shared<GroupLook>(look);
+  around->piece_rows = kTogether;
+  around->begins.clear();
+  std::mt19937_64 random(seen);  // The same places each time, so that a query does not change its mind.
+  while (around->begins.size() < seen / kTogether) around->begins.push_back(random() % (look.all_rows - kTogether + 1));
+  std::ranges::sort(around->begins);
+  uint64_t end = 0;
+  std::erase_if(around->begins, [&](uint64_t begin) { return begin < end || (end = begin + kTogether, false); });  // No row twice.
+  if (around->begins.size() % 2) around->begins.pop_back();
+  return around;
+}
+
+double NewInEachTable(const GroupGuess& first, const GroupGuess& around, size_t contexts) {
+  const double rows = first.rows / static_cast<double>(contexts), least = around.least;
+  return rows > 0 && least > 0 ? -std::expm1(-std::min(first.density, around.density) * rows / least) * least / rows : 0;
 }
 
 namespace {
@@ -370,25 +374,30 @@ class Looks {
   InvokeResult Between(QueryState& query) {
     if (look_output_) {
       const auto& at = looks_[next_];
-      bool steps = at.many;
+      bool steps = at.many, looks_around = false;
       try {
         if (!failed_.exchange(false)) {
           if (counts_) counted_ = !IsSmall(CountedRows(*at.look, *look_output_->table));
-          else steps = TwoSteps(at, Guess(*at.look, *look_output_->table));
+          else if (around_) steps = NewInEachTable(guess_, Guess(*around_, *look_output_->table), invocations_.size()) >= kMostStart;
+          else if (const auto sure = TwoSteps(at, guess_ = Guess(*at.look, *look_output_->table)); sure) steps = *sure;
+          else if ((around_ = LookAround(*at.look))) looks_around = true;
+          else steps = false;
+        } else if (around_) {
+          steps = false;
         }
       } catch (...) {
         if (query.IsTerminal()) throw;
       }
       EndLook();
-      if (!counted_) Decide(steps);
+      if (!counted_ && !looks_around) Decide(steps);
     }
     while (next_ < looks_.size()) {
       try {
-        PrepareLook(*looks_[next_].look);
+        PrepareLook(around_ ? *around_ : *looks_[next_].look);
       } catch (...) {
         if (query.IsTerminal()) throw;
         EndLook();
-        Decide(looks_[next_].many);
+        Decide(!around_ && looks_[next_].many);
         continue;
       }
       query.ForgiveReads(&failed_);
@@ -408,10 +417,13 @@ class Looks {
   void PrepareLook(const GroupLook& look) {
     look_output_ = std::make_shared<OutputState>();
     look_output_->internal_sink = true;
-    counts_ = !std::exchange(counted_, false) && look.filtered;
+    counts_ = !std::exchange(counted_, false) && look.filtered && !around_;
     SetPipeline(look_, PrepareQuery(counts_ ? *CountQuery(look) : *LookQuery(look), look_output_, true, looking_.size(), limit_));
   }
-  void Decide(bool two_steps) { two_steps_.emplace(looks_[next_++].look.get(), two_steps); }
+  void Decide(bool two_steps) {
+    two_steps_.emplace(looks_[next_++].look.get(), two_steps);
+    around_.reset();
+  }
   void EndLook() {
     std::ranges::fill(looking_, Invocation());
     SetPipeline(look_, {});
@@ -439,8 +451,14 @@ class Looks {
   // around, and two steps take up to three times the memory. That can go to disk. If it cannot, half of the limit has to be
   // enough even if no two rows are alike, for all groupings of the query together. That goes by all rows that the statistics
   // leave, and by the length of all texts: the filter can keep, and the keys can have, much more where the look has not been.
-  // Or one step needs as much anyway, see OneStepNeedsMore.
-  bool TwoSteps(const LookAt& at, const GroupGuess& guess) {
+  //
+  // Nothing if they may need more than that, but one step could need even more. In one step each thread has a table of its own. If most of
+  // its rows start a group there, nearly every group is in the tables of several threads, each time with its key, its aggregates and
+  // a set. By measurement with 2 to 32 threads, two steps then take a quarter to all of that. But beside long texts all the rest
+  // does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows are left, the
+  // looks may have seen others.
+  static constexpr double kMostStart = 2.0 / 3, kShortTexts = 170;
+  std::optional<bool> TwoSteps(const LookAt& at, const GroupGuess& guess) {
     if (IsSmall(guess.rows)) return at.many;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
     const bool alone = invocations_.size() == 1;
@@ -454,21 +472,13 @@ class Looks {
       if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
       const auto bytes = uses * (kTables + kTextRoom * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
-      if (bytes > static_cast<double>(room_)) return OneStepNeedsMore(at, guess);
+      if (bytes > static_cast<double>(room_)) {
+        if (at.look->filtered || !std::isfinite(guess.key_bytes) || *at.texts > kShortTexts * guess.rows) return false;
+        return {};
+      }
       room_ -= static_cast<uint64_t>(bytes);
     }
     return true;
-  }
-
-  // Whether one step needs more memory than two, whatever the limit is. In one step each thread has a table of its own. If most
-  // of its rows start a group there, nearly every group is in the tables of several threads, each time with its key, its
-  // aggregates and a set. By measurement with 2 to 32 threads, two steps then need a quarter to all of that. But beside long
-  // texts the rest does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows
-  // are left, the look may have seen others.
-  bool OneStepNeedsMore(const LookAt& at, const GroupGuess& guess) const {
-    constexpr double kMostStart = 2.0 / 3, kShortTexts = 170;
-    const auto of_thread = guess.rows / static_cast<double>(invocations_.size());
-    return !at.look->filtered && std::isfinite(guess.key_bytes) && guess.NewGroups(of_thread) >= kMostStart * of_thread && *at.texts <= kShortTexts * guess.rows;
   }
 
   const std::vector<LookAt> looks_;
@@ -479,6 +489,8 @@ class Looks {
   std::function<PreparedPipeline(const StageChoices&)> prepare_;
   std::unordered_map<const GroupLook*, bool> two_steps_;
   size_t next_ = 0;
+  GroupGuess guess_;
+  std::shared_ptr<const GroupLook> around_;  // the second look at the same grouping, if there is one
   bool counts_ = false, counted_ = false;  // Whether the look that runs only counts, and whether that has come before this one.
   std::atomic<bool> failed_{false};        // The look that runs.
   std::atomic<bool> begun_{false};

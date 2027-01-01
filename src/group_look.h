@@ -47,12 +47,15 @@ struct GroupGuess {
   double rows = 0;       // that the grouping reads, after its filters,
   double groups = 0;     // that it makes of them,
   double key_bytes = 0;  // and what the texts of the keys of a row take. Without end for lists, structs and maps: nobody has counted.
-  double density = 0;    // How many groups it has found for each of the few rows, and
-  double least = 0;      // so many groups at least in all. Both halves of the rows have some groups, and the fewer these are, the more there are.
-  // Of so many rows, how many start a group. Less rather than more: if some keys are more frequent than others, it counts too few.
-  double NewGroups(double rows) const { return least ? -least * std::expm1(-density * rows / least) : 0; }
+  double density = 0;    // How many groups there are for each of the few rows that it has seen.
+  double least = 0;      // So many groups there are at least, if they have about as many rows each.
 };
 GroupGuess Guess(const GroupLook& look, const Table& result);
+// Another look at as many rows of a table in memory, from a thousand random places. Null for a file. The same keys often come again and
+// again in the same order, such as one row for each of many devices. At a few places, or at regular ones, they all look different.
+std::shared_ptr<const GroupLook> LookAround(const GroupLook& look);
+// In one step each thread has a table of its own. Which part of its rows starts a group there, by both looks. Less rather than more.
+double NewInEachTable(const GroupGuess& first, const GroupGuess& around, size_t contexts);
 // Fewer rows are grouped before a better plan could save the time of the look. Tests set less.
 std::atomic<uint64_t>& RowsForGroupLook();
 
