@@ -15,6 +15,7 @@
 #include <latch>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -564,6 +565,92 @@ void CancelAndConcurrentStress() {
   for (auto& th : threads) th.join();
   CHECK(failures.load() == 0);
 }
+
+// 6. Randomized equivalence: hide the exact same random set of rows once as explicit ranges,
+//    once as a RowMask, and once split across both (including overlapping rows), and verify
+//    identical results across filters, LIMIT, text columns, lists, split row groups, and threads.
+void RandomRangeMaskEquivalence() {
+  auto rt = MakeTestRuntime({4, 2, 128 * MiB});
+  Session session(rt, 64 * MiB);
+  constexpr int64_t kRows = 12'000;  // 10,000-row split RG + 2,000-row RG (> 4096 cache window).
+  auto bytes = MakeFixture(session, 0, kRows, 10'000);
+  auto f = MemoryFile(bytes, std::make_shared<std::vector<std::byte>>(bytes), "rand_equiv.parquet");
+
+  auto to_ranges = [](const std::vector<uint8_t>& bits) {
+    std::vector<RowRange> out;
+    for (uint64_t i = 0; i < bits.size();) {
+      if (!bits[i]) {
+        ++i;
+        continue;
+      }
+      uint64_t j = i + 1;
+      while (j < bits.size() && bits[j]) ++j;
+      out.push_back({i, j});
+      i = j;
+    }
+    return out;
+  };
+
+  std::mt19937_64 rng(0x12132027ULL);
+  for (int trial = 0; trial < 3; ++trial) {
+    std::vector<uint8_t> all_hidden(kRows, 0);
+    // Mix random singletons and bursty runs of varying lengths (1..600 rows).
+    const int prob = trial == 0 ? 15 : (trial == 1 ? 50 : 80);
+    for (int64_t i = 0; i < kRows; ++i) all_hidden[i] = (rng() % 100) < static_cast<uint64_t>(prob) ? 1 : 0;
+    for (int burst = 0; burst < 12; ++burst) {
+      const uint64_t start = rng() % kRows;
+      const uint64_t len = 1 + (rng() % 600);
+      const uint8_t val = (rng() & 1) ? 1 : 0;
+      for (uint64_t i = start; i < std::min<uint64_t>(kRows, start + len); ++i) all_hidden[i] = val;
+    }
+
+    // Split hidden rows across ranges-only, mask-only, and both (overlapping) for the combined scan.
+    std::vector<uint8_t> split_ranges_bits(kRows, 0), split_mask_bits(kRows, 0);
+    for (int64_t i = 0; i < kRows; ++i) {
+      if (!all_hidden[i]) continue;
+      const uint64_t bucket = rng() % 3;
+      if (bucket == 0 || bucket == 2) split_ranges_bits[i] = 1;
+      if (bucket == 1 || bucket == 2) split_mask_bits[i] = 1;
+    }
+
+    const bool provide_count = (trial % 2) == 0;
+    auto full_ranges = to_ranges(all_hidden);
+    auto full_mask = std::make_shared<FnMask>(
+        kRows, [all_hidden](uint64_t r) { return all_hidden[r] != 0; }, provide_count);
+    auto part_ranges = to_ranges(split_ranges_bits);
+    auto part_mask = std::make_shared<FnMask>(
+        kRows, [split_mask_bits](uint64_t r) { return split_mask_bits[r] != 0; }, !provide_count);
+
+    session.RegisterQuery("as_ranges", ScanParquet(session, {{.file = f, .hidden = full_ranges}}));
+    session.RegisterQuery("as_mask", ScanParquet(session, {{.file = f, .hidden_mask = full_mask}}));
+    session.RegisterQuery("as_both",
+                          ScanParquet(session, {{.file = f, .hidden = part_ranges, .hidden_mask = part_mask}}));
+
+    const char* templates[]{
+        "SELECT count(*), count(id) FROM %s",
+        "SELECT id, txt, list_length(tags) FROM %s WHERE opt_v IS NOT NULL AND id %% 5 < 3 ORDER BY id",
+        "SELECT id, txt FROM %s WHERE txt LIKE '%%2%%' ORDER BY id DESC LIMIT 25",
+        "SELECT id, txt, tags[1] FROM %s ORDER BY id LIMIT 40 OFFSET 15",
+        "SELECT id %% 17 AS g, count(*), sum(id), count(opt_v), sum(list_length(tags)) FROM %s GROUP BY g ORDER BY g",
+        "SELECT id, txt FROM %s WHERE id >= 2500 AND id < 8500 ORDER BY id LIMIT 10",
+    };
+    const ExecutionOptions opts{.max_contexts = 4};
+    for (const char* tmpl : templates) {
+      auto format = [&](const char* tbl) {
+        std::string s = tmpl;
+        const auto pos = s.find("%s");
+        s.replace(pos, 2, tbl);
+        for (size_t pp; (pp = s.find("%%")) != std::string::npos;) s.replace(pp, 2, "%");
+        return s;
+      };
+      const auto r_ranges = RowsOf(session.Sql(format("as_ranges")).Collect(opts));
+      const auto r_mask = RowsOf(session.Sql(format("as_mask")).Collect(opts));
+      const auto r_both = RowsOf(session.Sql(format("as_both")).Collect(opts));
+      CHECK(r_mask == r_ranges);
+      CHECK(r_both == r_ranges);
+    }
+  }
+}
 }  // namespace
 
 int main() {
@@ -573,6 +660,7 @@ int main() {
       {"self-join different masks", SelfJoinDifferentMasks},
       {"errors and validation", ErrorsAndValidation},
       {"cancel and concurrent stress", CancelAndConcurrentStress},
+      {"random range/mask equivalence", RandomRangeMaskEquivalence},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
