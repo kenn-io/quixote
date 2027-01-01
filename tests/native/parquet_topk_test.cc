@@ -652,6 +652,68 @@ void FetchedRowsLeaveTheirPages() {
   CHECK(Find(profile, "Fetch"));
   for (int c = 0; c < 5; ++c) CHECK(Values(result, c) == expected[c]);
 }
+// Fetched rows cannot go to disk. So with a directory, a query fetches few rows, texts or not, and sorts whole rows if they are
+// many, or if it has little memory. A collected result that is just these rows has them in memory anyway.
+void WithADirectoryItFetchesFewRows() {
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  Session memory(MakeTestRuntime({4, 2, 1 << 30}));
+  Session session(MakeTestRuntime({.cpu_threads = 4, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"}), 512 << 20);
+  EnableParquetSql(session);
+  // The second file has its columns in another order, one more, and one less.
+  const std::string first = "SELECT range AS id, range * 7919 % 20000 AS k, 'row ' || range || repeat('x', range % 40) AS text, [range, 7] AS l, range * 0.5e0 AS x FROM range(12000)",
+                    second = "SELECT 'late' AS more, 'row ' || range AS text, range AS id, [range] AS l, range * 7919 % 20000 AS k FROM range(12000, 20000)";
+  const ParquetWriteOptions pages{.row_group_rows = 2000, .page_rows = 50};
+  WriteParquet(memory.Sql(first), folder / "a.parquet", pages);
+  WriteParquet(memory.Sql(second), folder / "b.parquet", pages);
+  memory.Execute("CREATE TABLE t AS " + first + " UNION ALL BY NAME " + second);
+  session.Execute("CREATE VIEW t AS SELECT * FROM read_parquet(['" + folder / "a.parquet" + "', '" + folder / "b.parquet" + "'], union_by_name = true)");
+  struct Case { std::string sql; uint64_t memory_limit; bool fetch; };
+  const auto few = [](const std::string& columns, const std::string& rows) { return "SELECT " + columns + " FROM (SELECT * FROM t WHERE id >= 100 ORDER BY k " + rows + ") AS u"; };
+  for (const auto& [sql, limit, fetch] : std::vector<Case>{
+           {few("id + 1 AS next, text, more, l, x", "LIMIT 10"), 256 << 20, true}, {few("*", "DESC LIMIT 20 OFFSET 15"), 256 << 20, true},
+           {few("upper(text) AS big, id", "LIMIT 7 OFFSET 19890"), 256 << 20, true}, {few("id, k * 2 AS twice", "LIMIT 10"), 256 << 20, false},  // Only numbers, which one pass reads as well.
+           {few("id + 1 AS next, text, more, l, x", "LIMIT 10"), 16 << 20, true}, {few("id + 1 AS next, text, more, l, x", "LIMIT 10"), 8 << 20, false}, {few("id + 1 AS next, text, more, l, x", "LIMIT 5000"), 256 << 20, false},
+           {few("*", "LIMIT 3 OFFSET 30000"), 256 << 20, true}, {"SELECT * FROM (SELECT * FROM t WHERE id < 0 ORDER BY k LIMIT 10) AS u", 256 << 20, true},
+           {"SELECT id + 1 AS next, s, r, x, more, l FROM (SELECT *, repeat('z', 50) AS s, text AS r FROM t ORDER BY k LIMIT 10) AS u", 256 << 20, true}}) {
+    const auto expected = Shown(memory.Sql(sql).Collect());
+    const auto collected = session.Sql(sql).Collect({.memory_limit = limit, .max_contexts = 4, .profile = true});
+    auto stream = session.Sql(sql).Stream({.memory_limit = limit, .max_contexts = 4, .profile = true});
+    std::vector<std::string> streamed;
+    while (const auto batch = stream.Next())
+      for (uint64_t row = 0; row < batch->num_rows(); ++row) streamed.push_back(detail::ShowRow(*batch, row));
+    for (const auto& profile : {*collected.profile(), *stream.profile()})
+      if (bool(Find(profile, "Fetch")) != fetch) throw std::runtime_error(sql);
+    CHECK(Shown(collected) == expected && streamed == expected);
+  }
+}
+// The few best rows have by far the longest texts, which nobody knows before. Together they do not fit into the memory of the query. So
+// they have to go to disk, or share a text that is there once, and go out one after the other.
+void LongTextsGoToDisk(const std::string& text, const std::string& column, bool sizes, bool shared) {
+  constexpr int64_t kBest = 100, kLength = 256 << 10;
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  Session session(MakeTestRuntime({.cpu_threads = 2, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"}), 512 << 20);
+  const auto path = folder / "t.parquet";
+  WriteParquet(session.Sql("SELECT k, CASE WHEN k < 100 THEN " + text + " ELSE 'short' END AS s, sqrt(k) AS a, sqrt(k + 0.1e0) AS b "
+                           "FROM (SELECT range * 7 % 10000 AS k FROM range(10000))"), path, {.row_group_rows = 10000, .page_rows = 20});
+  if (!sizes) EditFooter(path, [](format::FileMetaData& file) {
+    for (auto& group : file.row_groups)
+      for (auto& part : group.columns) part.meta_data.__isset.size_statistics = false;
+  });
+  session.RegisterQuery("t", ScanParquet(session, path));
+  auto stream = session.Sql("SELECT k, " + column + " AS s, a, b FROM t ORDER BY k LIMIT " + std::to_string(kBest)).Stream({.memory_limit = 16 << 20, .max_contexts = 2, .profile = true});
+  int64_t next = 0;
+  while (const auto batch = stream.Next())
+    for (uint64_t row = 0; row < batch->num_rows(); ++row, ++next) {
+      const auto columns = detail::Columns(*batch);
+      CHECK(reinterpret_cast<const int64_t*>(columns[0].values.data())[columns[0].offset + row] == next);
+      CHECK(detail::StringAt(columns[1], row)->size() >= kLength);
+    }
+  CHECK(next == kBest);
+  const auto profile = *stream.profile();
+  CHECK(Find(profile, "Fetch") && (shared || profile.total_spilled_bytes > 0));
+}
 }  // namespace
 
 int main() {
@@ -671,6 +733,10 @@ int main() {
   RUN(AnErrorInARowThatLoses());
   RUN(ASecondPassFetchesTheOtherColumns());
   RUN(FetchedRowsLeaveTheirPages());
+  RUN(WithADirectoryItFetchesFewRows());
+  for (const bool sizes : {true, false}) RUN(LongTextsGoToDisk("repeat('y', 262144 + k)", "s", sizes, false));
+  RUN(LongTextsGoToDisk("repeat('y', 262144)", "s", false, true));
+  RUN(LongTextsGoToDisk("'short'", "repeat('z', 262144)", true, true));
   RUN(ThreadsShareTheRowsToFetch());
   RUN(BestRowsNearTheMemoryLimit(10, 625, 4 << 20));
   RUN(BestRowsNearTheMemoryLimit(5000, 225, 5 << 20));
