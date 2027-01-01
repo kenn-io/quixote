@@ -285,6 +285,7 @@ struct GroupSpill {
     uint64_t begin = 0, rows = 0;
     Selection selection;
     uint64_t place = 0;  // Of the first row of the columns. See KernelScratch, which a flush replaces.
+    uint64_t new_read = 0;  // See GroupContext. The whole batch counts once its last rows are in the groups.
   };
   GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit, const BoundPlan& plan,
              size_t distinct_operands = 0)
@@ -1618,6 +1619,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       count = tail.rows;
       selection = tail.selection;
       local.scratch.place = tail.place;
+      if (tail.new_read) groups_[index].new_read = tail.new_read;
       remaining = 0;
     } else if (scan_) {
       if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
@@ -1783,6 +1785,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           tail = {columns, begin + n, count - n, {}, local.scratch.place};
           count = n;
         }
+        if (!plan_->keys.empty()) tail.new_read = std::exchange(groups_[index].new_read, 0);
         remaining = 0;
       }
     }

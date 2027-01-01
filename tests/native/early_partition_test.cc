@@ -13,9 +13,11 @@
 #include "runtime_factory.h"
 #include "scan.h"
 #include "test_platform.h"
+#include "utf8.h"
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <filesystem>
 #include <iostream>
 
 using namespace quixote;
@@ -323,6 +325,48 @@ void AnyContextDecidesAlike() {
   }
 }
 
+// 1,000 rows with the same text, and then a batch of 200 long ones.
+struct LongTextsAtTheEnd : ScanPlan {
+  static constexpr uint64_t kShort = 1000, kLong = 200, kBytes = 100'000;
+  Schema fields{{{"t", Type::Utf8, false, {}}}, {}};
+  const Schema& schema() const override { return fields; }
+  std::optional<uint64_t> EstimatedRows() const override { return kShort + kLong; }
+  struct State : ScanState {
+    uint64_t row = 0;
+    std::optional<Column> output;
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanResult Next(QueryState& query, size_t context, uint64_t, ScanWork&) override {
+      if (context || row == kShort + kLong) return {ScanStatus::Finished, {}, 0, 0};
+      const auto first = std::exchange(row, row ? kShort + kLong : kShort), rows = row - first;
+      std::string text(first ? kBytes : 1, 'x');
+      output = MakeStrings(query.budget(), rows, 4, [&](size_t i) {
+        if (first) text.replace(0, 3, std::to_string(100 + i));
+        return StringValue(text);
+      });
+      return {ScanStatus::Ready, {&*output, 1}, rows, first};
+    }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { return {{&*output, 1}, false}; }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                  std::span<const ScanKeyFilter>) const override { return std::make_unique<State>(); }
+};
+
+// With a directory for the disk, a context takes only as many long texts at once as it has room for. The others are not in its
+// groups yet, so after the first of them the end is not as near as it looks.
+void RowsThatAreLeftOfABatchDoNotCount() {
+  const auto path = MakeTestDirectory("quixote-early-partition");
+  {
+    auto runtime = MakeTestRuntime({2, 1, 512 << 20, path});
+    PartitionedGroupingActivationGroups() = 64;
+    Session session(runtime, 384 << 20);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<LongTextsAtTheEnd>())));
+    const auto result = session.Sql("SELECT t, count(*) AS n FROM t GROUP BY t").Collect({.max_contexts = 2, .profile = true});
+    PartitionedGroupingActivationGroups() = 0;
+    CHECK(result.num_rows() == 1 + LongTextsAtTheEnd::kLong && MadePartitions(result.profile()));
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 // A key that needs the same part several times. Partitions compute it once for the rows of a tile, and once more for the
 // first rows of its runs. Each group has to get all rows of its key. More rows come than the scan has said, so that keys in
 // runs of four make partitions too.
@@ -555,6 +599,7 @@ int main() try {
   QueriesPartitionWhenItPays();
   ContextsKeepTheirTablesNearTheEnd();
   AnyContextDecidesAlike();
+  RowsThatAreLeftOfABatchDoNotCount();
   PartitionsKeepRepeatedPartsForTheirRows();
   RowsThatAScanDropsDoNotCount();
   AllContextsGroupTheRowsOfTheLastReader();
