@@ -6197,13 +6197,20 @@ class JoinState {
       return true;
     }
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
-    // The partner of each row, or `missing`. But without `pieces` only the partners that there are, and their rows in `left_rows`.
+    // The partner of each row, or `missing`. But without `pieces`, from the first row without one on, only the partners that there are, and
+    // then their rows are listed in `left_rows`. Most joins find a partner for each row, and need no list.
     p.selection.resize(all);
-    if (!p.pieces) p.left_rows.resize(all);
-    uint32_t found = 0;
+    uint32_t found = 0;  // how many are listed
+    bool listed = false, misses = false;
+    const auto list = [&](uint32_t first) {
+      if (std::exchange(listed, true)) return;
+      p.left_rows.resize(all);
+      std::iota(p.left_rows.begin(), p.left_rows.begin() + first, 0u);
+      found = first;
+    };
     const auto fallback = [&](uint32_t probed_rows) {
       // The pairs want the partner of each row. None has to move to a place before its own.
-      if (!p.pieces)
+      if (listed)
         for (uint32_t row = probed_rows; row-- > 0;) p.selection[row] = found && p.left_rows[found - 1] == row ? p.selection[--found] : missing;
       p.whole_batch = false;
       p.taken = 0;
@@ -6214,23 +6221,30 @@ class JoinState {
     for (uint32_t pos = 0; pos < all; pos += kLookup) {
       const uint32_t n = std::min(kLookup, all - pos);
       const bool any = store_->ProbePartners(*p.left, pos, n, p.lookup);
-      if (!any && p.pieces) std::fill_n(p.selection.data() + pos, n, missing);
+      if (!any) {
+        misses = true;
+        if (p.pieces) std::fill_n(p.selection.data() + pos, n, missing);
+        else list(pos);
+      }
       for (uint32_t off = 0; any && off < n; off += 64) {
         const uint32_t wlen = std::min(64u, n - off);
         const uint64_t full = wlen == 64 ? ~uint64_t{0} : ((uint64_t{1} << wlen) - 1);
         const uint64_t word = p.lookup.partners[off / 64] & full;
         const auto* const partners = p.lookup.groups.data() + off;
-        if (!p.pieces) {
+        if (word != full) {
+          misses = true;
+          if (!p.pieces) list(pos + off);
+        }
+        if (listed) {
           if (word) found += KeepPartners(partners, word, pos + off, wlen, p.selection.data() + found, p.left_rows.data() + found);
           continue;
         }
-        found += static_cast<uint32_t>(std::popcount(word));
         if (!word) std::fill_n(p.selection.data() + pos + off, wlen, missing);
         else std::memcpy(p.selection.data() + pos + off, partners, wlen * sizeof(uint32_t));
       }
-      if (!keep_left && p.pieces && found < pos + n) return fallback(pos + n);
+      if (!keep_left && p.pieces && misses) return fallback(pos + n);
     }
-    if (!keep_left && found < all) {
+    if (listed) {
       const auto left_rows = std::span<const uint32_t>(p.left_rows).first(found), matches = std::span<const uint32_t>(p.selection).first(found);
       const uint64_t beside = uint64_t{found} * (copied_.fixed + copied_.text_nulls);
       std::optional<Batch> batch;
