@@ -422,6 +422,7 @@ bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selec
       const auto n = CountPresent(values.validity, values.offset, rows, selection);
       if (!n) return true;
       auto& out = CollectedBytes(*to.states, to.storage);
+      MakeRoom(out, n * Width);
       if (!selection && n == rows) out.append(data, n * Width);
       else {
         const auto begin = out.size();

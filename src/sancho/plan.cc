@@ -1125,17 +1125,10 @@ class Planner {
         const auto begins = [&] { return lookup.from ? time.GreaterEqual(Col(other.lower)) : time.Greater(Col(other.lower)); };
         if (lookup.lower && !lookup.valid) conditions.push_back(begins());
         if (lookup.valid) {
-          const auto [number, since] = ValidAt(work, lookup, other, rows, number_of_row);
-          // None is earlier than the valid one. The condition behind that says which of them count, and the join cannot look up an `or`.
-          conditions.push_back(time.GreaterEqual(Coalesce({Col(since), Col(other.lower)})));
-          auto valid = Col(number_of_row).Equal(Col(number));
-          if (lookup.upper) valid = valid.And(Col(other.lower).LessEqual(Col(other.upper)));
-          if (lookup.valid_for) {
-            // A beginning that has no earlier time so far away lets in all rows before it.
-            const auto least = LitTicks(std::numeric_limits<int64_t>::min() + *lookup.valid_for, quixote::Type::Timestamp(TimeUnit::Nano, "UTC"));
-            valid = valid.And(time.GreaterEqual(Earlier(Greatest({Col(other.lower), least}), *lookup.valid_for)));
-          }
-          conditions.push_back(begins().Or(std::move(valid)));
+          const auto [valid, first] = ValidAt(work, lookup, other, rows, number_of_row);
+          // None is earlier than `first`. The condition behind that says which of them count, and the join cannot look up an `or`.
+          conditions.push_back(time.GreaterEqual(Col(first)));
+          conditions.push_back(begins().Or(Col(number_of_row).Equal(Col(valid))));
         }
       }
       for (const auto* condition : other.both) conditions.push_back(Compile(work, *condition));
@@ -1192,7 +1185,8 @@ class Planner {
     work.query = work.query.WindowJoin(rows.Sort(std::move(in_order)), {work.row}, {row}, other.upper, time, std::move(means), std::move(range));
   }
 
-  // Adds two columns, with the number and the time of the row that is valid where a cut begins: the last one up to then that is known. `rows` are in their order.
+  // Adds two columns. One has the number of the row that is valid where a cut begins: the last one up to then that is known. The other one has its time, or that
+  // where the cut begins if there is no such row or it does not count. This way the join computes nothing of it for each pair. `rows` are in their order.
   std::pair<std::string, std::string> ValidAt(Work& work, const Lookup& lookup, const Other& other, const Query& rows, const std::string& number) {
     const auto& table = core_[lookup.table];
     auto start = Col(other.lower);
@@ -1211,7 +1205,16 @@ class Planner {
     for (const auto& key : other.right) columns.push_back(Col(key).Alias(keys.emplace_back(Fresh())));
     const auto until = Add(work.query, std::move(start));
     work.query = work.query.AsofJoin(rows.Select(std::move(columns)), other.left, std::move(keys), until, time);
-    return {valid, time};
+    std::optional<Expr> counts;
+    if (lookup.upper) counts = Col(other.lower).LessEqual(Col(other.upper));
+    if (lookup.valid_for) {
+      // A beginning that has no earlier time so far away lets in all rows before it.
+      const auto least = LitTicks(std::numeric_limits<int64_t>::min() + *lookup.valid_for, quixote::Type::Timestamp(TimeUnit::Nano, "UTC"));
+      auto is_new = Col(time).GreaterEqual(Earlier(Greatest({Col(other.lower), least}), *lookup.valid_for));
+      counts = counts ? counts->And(std::move(is_new)) : std::move(is_new);
+    }
+    const auto since = Coalesce({Col(time), Col(other.lower)});
+    return {valid, Add(work.query, counts ? IfElse(std::move(*counts), since, Col(other.lower)) : since)};
   }
 
   // Adds a column, and gives its name.
