@@ -299,6 +299,9 @@ void RowsInOnePlace() {
   CHECK(run(scan.Filter(Col("zone").Less(number(10))), [](auto, auto) { return true; }) == kThreads);
   CHECK(run(scan.Filter(Col("zone").Less(number(10))).Filter(Col("mixed").Less(number(5))), [](auto, auto mixed) { return mixed < 5; }) == kThreads);
   CHECK(run(scan, [](auto, auto) { return true; }) == kThreads);
+  // Two threads have nothing to gain from more parts.
+  const auto with_two = scan.Filter(Col("zone").Equal(number(3))).Select({Col("v").Sum().Alias("s")}).Collect({.max_contexts = 2, .profile = true});
+  CHECK(std::ranges::count(with_two.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) == 2);
   std::filesystem::remove_all(directory);
 }
 
