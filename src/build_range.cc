@@ -29,7 +29,9 @@ std::shared_ptr<BuildRange> BuildRange::Make(const JoinPlan& join, std::shared_p
     if (!IsPlainNumber(right->type) || !IsPlainNumber(value->type) || !bound.is_exact()) return;
     Int128 shift = 0;
     if (bound.shift) {
-      if (bound.shift->op != Op::Literal || !IsPlainNumber(bound.shift->type)) return;
+      // A whole number, or a length of time in the unit of both times.
+      const auto& type = bound.shift->type;
+      if (bound.shift->op != Op::Literal || type.is_floating() || type.id() == TypeId::Decimal128) return;
       shift = bound.minus ? -Int128{bound.shift->value} : Int128{bound.shift->value};
     }
     auto& values = out->right_.values;
@@ -51,6 +53,7 @@ std::shared_ptr<BuildRange> BuildRange::Make(const JoinPlan& join, std::shared_p
 }
 
 void BuildRange::AddTo(WaitingConditions& conditions) const {
+  std::vector<std::shared_ptr<const BoundExpr>> own;
   for (size_t i = 0; i < bounds_.size(); ++i) {
     const auto& bound = bounds_[i];
     conditions.values.push_back({values_, i});
@@ -58,8 +61,10 @@ void BuildRange::AddTo(WaitingConditions& conditions) const {
     auto condition = std::make_shared<BoundExpr>(BoundExpr{Op::LessEqual, Type::Boolean, true});
     condition->left = bound.upper ? bound.left : value;
     condition->right = bound.upper ? value : bound.left;
-    conditions.Add(*condition, condition, WaitingConditions::Copy::Complete);
+    own.push_back(std::move(condition));
   }
+  // They say what the join's own condition does, and a left row comes to that before anything else.
+  conditions.exprs.insert(conditions.exprs.begin(), own.begin(), own.end());
 }
 
 void BuildRange::Set(std::span<const Batch> rows, uint64_t count, const std::shared_ptr<QueryBudget>& budget) {
