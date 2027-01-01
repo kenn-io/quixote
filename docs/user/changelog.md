@@ -65,6 +65,9 @@ Each change was measured against the code right before it, mostly on workstation
   taxi trips joined with one zone takes 38 % less time, and a month that is sorted by the zone 74 % less (#1695).
 - **`count(DISTINCT x)`** of large columns takes about half the processor time or less for numbers, and 20 to 30 % less for short texts. ClickBench's
   queries 4, 5, 8 and 9 take 43, 76, 48 and 66 % of their former time with 32 threads (#1678).
+- **Groupings by text with little memory stay in memory if they fit,** and no longer write hundreds of MiB to the directory for temporary files. With 3
+  million rows, 1,000 different texts, 16 threads and a limit of 16 MiB, that takes 24 ms and not 2.4 seconds for a category, and 58 ms and not 2.6 seconds
+  for plain texts (#1664).
 - **Large groupings by text that do not fit into memory** are written to disk by all threads, from 32 MiB for each on. Below 128 MiB one thread did it
   alone. With 8 threads and a limit of 1,000 MiB, 12 million texts take 1.2 and not 3.0 seconds. This is the work of
   [@deepyaman](https://github.com/deepyaman), thank you (#1662).
@@ -95,6 +98,8 @@ Each change was measured against the code right before it, mostly on workstation
 | `UNION ALL` of `d` and `upper(d)`, grouped, the same | 20 ms | 94 ms | 23 ms | #1696 |
 | A sort above `EXISTS` on a category, 32 threads, 6 MiB | 27 ms | 2,780 ms | 85 ms | #1682 |
 | `SELECT i, d, e … ORDER BY v, i LIMIT 40` with categories, 16 threads, 64 MiB | 1.6 ms | 5.6 ms | 2.0 ms | #1614, #1670 |
+| `GROUP BY` of 1,000 plain texts, 3 million rows, 16 threads, 24 MiB | 56 ms | 558 ms | 43 ms | #1664 |
+| The same with short texts and 8 MiB | 73 ms | 1,275 ms | 61 ms | #1664 |
 | `LIMIT 45000 OFFSET 300000` over pieces of 100 rows, 60 MiB | 0.10 s | 3.80 s | 0.12 s | #1665 |
 | Memory of ClickBench query 8 over a tenth of the files | 77 MiB | 176 MiB | 54 MiB | #1678 |
 
