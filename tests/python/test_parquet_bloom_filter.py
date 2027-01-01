@@ -91,6 +91,7 @@ def test_all_integer_types_edge_values_and_strings(tmp_path):
         "s": pa.array(s, type=pa.string()),
         "ls": pa.array(s, type=pa.large_string()),
         "b": pa.array(b, type=pa.binary()),
+        "lb": pa.array(b, type=pa.large_binary()),
     })
     path = tmp_path / "types.parquet"
     _write_pyarrow_plain(path, table, rg, list(table.column_names))
@@ -116,29 +117,33 @@ def test_all_integer_types_edge_values_and_strings(tmp_path):
             ("SELECT count(*) FROM t WHERE ls = ''", s.count("")),
             ("SELECT count(*) FROM t WHERE b = ''::BLOB", b.count(b"")),
             ("SELECT count(*) FROM t WHERE b = '\\x61\\x00\\x7a'::BLOB", b.count(b"a\x00z")),
+            ("SELECT count(*) FROM t WHERE lb = '\\x61\\x00\\x7a'::BLOB", b.count(b"a\x00z")),
         ]:
             res = sess.sql(sql).collect()
             assert res.to_arrow().column(0).to_pylist() == [expected], sql
 
-        # Absent odd values inside [min, max] must be pruned by Bloom!
-        # Use ndv-appropriate files (here 32-bit PLAIN chunks are 32 KiB vs 16 KiB Bloom,
-        # so select payload columns or check 64-bit & text where Bloom << chunk).
+        # Absent odd values inside [min, max] must be pruned by Bloom on 64-bit, text, and binary columns.
         for col, lit in [
             ("i64", "1001"), ("u64", "1001"), ("s", "'k_1001'"), ("ls", "'k_1001'"),
+            ("b", "'b_1001'::BLOB"), ("lb", "'b_1001'::BLOB"),
         ]:
             res = sess.sql(f"SELECT count(*) FROM t WHERE {col} = {lit}").collect(profile=True)
             assert res.to_arrow().column(0).to_pylist() == [0], col
             assert _scan_op(res.profile)["bloom_filter_row_groups_pruned"] == 2, col
 
-        # Also verify INT8/16/32 and UINT8/16/32 prune when Bloom is smaller than half the chunk.
+        # Verify INT8/16/32 and UINT8/16/32 prune AND keep all present edge values when Bloom is active.
         small_bloom_path = tmp_path / "small_int_types.parquet"
+        si16 = [-32768 if i % rg == 0 else (32767 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)]
+        si32 = [-(1 << 31) if i % rg == 0 else ((1 << 31) - 1 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)]
+        su16 = [0 if i % rg == 0 else (65535 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)]
+        su32 = [0 if i % rg == 0 else ((1 << 32) - 1 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)]
         small_table = pa.table({
             "i8": pa.array(i8, type=pa.int8()),
-            "i16": pa.array([-32768 if i % rg == 0 else (32767 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)], type=pa.int16()),
-            "i32": pa.array([-(1 << 31) if i % rg == 0 else ((1 << 31) - 1 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)], type=pa.int32()),
+            "i16": pa.array(si16, type=pa.int16()),
+            "i32": pa.array(si32, type=pa.int32()),
             "u8": pa.array(u8, type=pa.uint8()),
-            "u16": pa.array([0 if i % rg == 0 else (65535 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)], type=pa.uint16()),
-            "u32": pa.array([0 if i % rg == 0 else ((1 << 32) - 1 if i % rg == 1 else ((i * 13) % 500) * 2) for i in range(n)], type=pa.uint32()),
+            "u16": pa.array(su16, type=pa.uint16()),
+            "u32": pa.array(su32, type=pa.uint32()),
         })
         pq.write_table(
             small_table,
@@ -149,10 +154,27 @@ def test_all_integer_types_edge_values_and_strings(tmp_path):
             bloom_filter_options={c: {"ndv": 600, "fpp": 0.001} for c in small_table.column_names},
         )
         sess.register("ts", sess.scan_parquet(str(small_bloom_path)))
-        for col, lit in [("i8", "1"), ("i16", "501"), ("i32", "501"), ("u8", "1"), ("u16", "501"), ("u32", "501")]:
+        for col, lit in [
+            ("i8", "1"), ("i16", "501"), ("i32", "501"),
+            ("u8", "1"), ("u16", "501"), ("u32", "501"),
+        ]:
             res = sess.sql(f"SELECT count(*) FROM ts WHERE {col} = {lit}").collect(profile=True)
             assert res.to_arrow().column(0).to_pylist() == [0], col
             assert _scan_op(res.profile)["bloom_filter_row_groups_pruned"] == 2, col
+        for sql, expected in [
+            ("SELECT count(*) FROM ts WHERE i8 = -128", i8.count(-128)),
+            ("SELECT count(*) FROM ts WHERE i8 = 127", i8.count(127)),
+            ("SELECT count(*) FROM ts WHERE i16 = -32768", si16.count(-32768)),
+            ("SELECT count(*) FROM ts WHERE i16 = 32767", si16.count(32767)),
+            ("SELECT count(*) FROM ts WHERE i32 = -2147483648", si32.count(-(1 << 31))),
+            ("SELECT count(*) FROM ts WHERE i32 = 2147483647", si32.count((1 << 31) - 1)),
+            ("SELECT count(*) FROM ts WHERE u8 = 0", u8.count(0)),
+            ("SELECT count(*) FROM ts WHERE u8 = 255", u8.count(255)),
+            ("SELECT count(*) FROM ts WHERE u16 = 65535", su16.count(65535)),
+            ("SELECT count(*) FROM ts WHERE u32 = 4294967295", su32.count((1 << 32) - 1)),
+        ]:
+            res = sess.sql(sql).collect()
+            assert res.to_arrow().column(0).to_pylist() == [expected], sql
 
 
 def test_predicates_nulls_negation_or_casts_and_error_fence(tmp_path):
@@ -212,6 +234,40 @@ def test_predicates_nulls_negation_or_casts_and_error_fence(tmp_path):
         # Error ordering: a failing arm in OR must NOT be hidden by the Bloom predicate!
         with pytest.raises(ValueError):
             s.sql("SELECT count(*) FROM t WHERE k = 1001 OR CAST(bad AS BIGINT) = 1").collect()
+
+        # Excluded types (date, timestamp, decimal, fixed-size binary) and lossy casts must NEVER use Bloom.
+        import datetime
+        from decimal import Decimal
+        excl_path = tmp_path / "excluded_types.parquet"
+        excl_tbl = pa.table({
+            "d": pa.array([datetime.date(2020, 1, 1) + datetime.timedelta(days=(i % 100) * 2) for i in range(rg)], type=pa.date32()),
+            "ts": pa.array([datetime.datetime(2020, 1, 1) + datetime.timedelta(seconds=(i % 100) * 2) for i in range(rg)], type=pa.timestamp("us")),
+            "dec": pa.array([Decimal(f"{(i % 100) * 2}.00") for i in range(rg)], type=pa.decimal128(10, 2)),
+            "fb": pa.array([f"{(i % 100) * 2:08d}".encode() for i in range(rg)], type=pa.binary(8)),
+            "i64": pa.array([((i % 100) * 2) + (1 << 33) for i in range(rg)], type=pa.int64()),
+        })
+        pq.write_table(
+            excl_tbl,
+            excl_path,
+            row_group_size=rg,
+            use_dictionary=False,
+            compression="none",
+            bloom_filter_options={c: {"ndv": 200, "fpp": 0.001} for c in excl_tbl.column_names},
+        )
+        s.register("te", s.scan_parquet(str(excl_path)))
+        for sql in [
+            "SELECT count(*) FROM te WHERE d = DATE '2020-01-04'",
+            "SELECT count(*) FROM te WHERE ts = TIMESTAMP '2020-01-01 00:00:03'",
+            "SELECT count(*) FROM te WHERE dec = CAST(3.00 AS DECIMAL(10, 2))",
+            "SELECT count(*) FROM te WHERE fb = '00000003'::BLOB",
+        ]:
+            r = s.sql(sql).collect(profile=True)
+            assert r.to_arrow().column(0).to_pylist() == [0], sql
+            assert _scan_op(r.profile)["bloom_filter_row_groups_pruned"] == 0, sql
+        # Lossy narrowing cast must not prune rows that match after truncation/wrap or fail cleanly.
+        r = s.sql("SELECT count(*) FROM te WHERE CAST(i64 AS DOUBLE) = CAST(8589934592 AS DOUBLE)").collect(profile=True)
+        assert r.to_arrow().column(0).to_pylist() == [excl_tbl["i64"].to_pylist().count(1 << 33)]
+        assert _scan_op(r.profile)["bloom_filter_row_groups_pruned"] == 0
 
 
 def test_multifile_widened_schemas_and_mixed_writers(tmp_path):

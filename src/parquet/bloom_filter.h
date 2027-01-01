@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -86,30 +87,45 @@ class BloomCache {
     return it == entries_.end() ? std::nullopt : std::optional(it->second);
   }
 
-  void Put(size_t group, size_t leaf_slot, std::shared_ptr<const uint8_t[]> bitset, uint32_t num_bytes) {
-    Store(group, leaf_slot, {std::move(bitset), num_bytes, false});
+  void Put(size_t group, size_t leaf_slot, std::span<const std::byte> data) {
+    if (data.empty() || data.size() > static_cast<size_t>(kMaxBloomBytes)) return;
+    const uint32_t num_bytes = static_cast<uint32_t>(data.size());
+    const uint64_t cost = kEntryOverhead + num_bytes;
+    std::lock_guard lock(mutex_);
+    const auto key = Key(group, leaf_slot);
+    if (entries_.contains(key) || cost > max_bytes_ || used_bytes_ > max_bytes_ - cost) return;
+    if (ledger_ && ledger_->memory_limit) {
+      const auto cap = ledger_->memory_limit / 4;
+      const auto cur = ledger_->metadata_logical.load(std::memory_order_relaxed);
+      if (cost > cap || cur > cap - cost) return;
+    }
+    std::shared_ptr<uint8_t[]> owned(new uint8_t[num_bytes]);
+    std::memcpy(owned.get(), data.data(), num_bytes);
+    entries_.emplace(key, Entry{std::shared_ptr<const uint8_t[]>(std::move(owned)), num_bytes, false});
+    used_bytes_ += cost;
+    if (ledger_) {
+      if (charge_) charge_->Resize(used_bytes_);
+      else charge_.emplace(ledger_, used_bytes_);
+    }
   }
 
   void PutUnusable(size_t group, size_t leaf_slot) {
-    Store(group, leaf_slot, {{}, 0, true});
+    const uint64_t cost = kEntryOverhead;
+    std::lock_guard lock(mutex_);
+    const auto key = Key(group, leaf_slot);
+    if (entries_.contains(key) || cost > max_bytes_ || used_bytes_ > max_bytes_ - cost) return;
+    entries_.emplace(key, Entry{{}, 0, true});
+    used_bytes_ += cost;
+    if (ledger_) {
+      if (charge_) charge_->Resize(used_bytes_);
+      else charge_.emplace(ledger_, used_bytes_);
+    }
   }
 
  private:
   static constexpr uint64_t kEntryOverhead = 64;
   static uint64_t Key(size_t group, size_t leaf_slot) noexcept {
     return (static_cast<uint64_t>(group) << 32) | static_cast<uint32_t>(leaf_slot);
-  }
-  void Store(size_t group, size_t leaf_slot, Entry entry) {
-    const uint64_t cost = kEntryOverhead + entry.num_bytes;
-    std::lock_guard lock(mutex_);
-    const auto key = Key(group, leaf_slot);
-    if (entries_.contains(key) || cost > max_bytes_ || used_bytes_ > max_bytes_ - cost) return;
-    entries_.emplace(key, std::move(entry));
-    used_bytes_ += cost;
-    if (ledger_) {
-      if (charge_) charge_->Resize(used_bytes_);
-      else charge_.emplace(ledger_, used_bytes_);
-    }
   }
 
   const uint64_t max_bytes_;

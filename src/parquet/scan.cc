@@ -3185,6 +3185,7 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
       return std::nullopt;
     }
     auto* cache = layout.columns->bloom_cache();
+    auto sat_add = [](int64_t a, int64_t b) noexcept { return b > INT64_MAX - a ? INT64_MAX : a + b; };
     bool need_io = false;
     int64_t batch_lo = INT64_MAX, batch_hi = 0, claimed_avoidable = 0;
     for (const auto& clause : bloom_clauses_) {
@@ -3201,7 +3202,7 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
           if (cached->unusable) continue;
           if (!ClauseMayMatchBloom(clause, layout, c, {cached->bitset.get(), cached->num_bytes})) {
             uint8_t expected = kBloomUnchecked;
-            bloom_states_[g].compare_exchange_strong(expected, kBloomPrunedUncounted, std::memory_order_release);
+            if (!bloom_states_[g].compare_exchange_strong(expected, kBloomPrunedUncounted, std::memory_order_release)) continue;
             CountBloomPruned(g);
             return ScanResult{ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin),
                               group.ordinal + context.begin};
@@ -3210,16 +3211,17 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
         }
       }
       const auto chunk = context.stats.Column(c);
-      if (chunk.length <= 0) continue;
+      const int64_t chunk_len = std::min<int64_t>(chunk.length, layout.footer_start);
+      if (chunk_len <= 0) continue;
       // Smaller read comes first when a complete dictionary could also rule out the group.
       if (SkipsRejectedPages(clause.slot) && chunk.full_dictionary && chunk.dictionary_bytes > 0) {
         if (desc.has_length && desc.length >= chunk.dictionary_bytes) continue;
         if (!desc.has_length && static_cast<int64_t>(kBloomHeaderProbeBytes) >= chunk.dictionary_bytes) continue;
       }
       const int64_t min_read = desc.has_length ? desc.length : static_cast<int64_t>(kBloomHeaderProbeBytes);
-      if (min_read * 2 > chunk.length) continue;
+      if (min_read * 2 > chunk_len) continue;
       need_io = true;
-      claimed_avoidable = std::max(claimed_avoidable, chunk.length);
+      claimed_avoidable = std::max(claimed_avoidable, chunk_len);
       if (desc.has_length) {
         batch_lo = std::min(batch_lo, desc.offset);
         batch_hi = std::max(batch_hi, desc.offset + desc.length);
@@ -3227,14 +3229,14 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
     }
     if (!need_io || !BloomPays()) {
       uint8_t expected = kBloomUnchecked;
-      bloom_states_[g].compare_exchange_strong(expected, kBloomKeep, std::memory_order_release);
+      if (!bloom_states_[g].compare_exchange_strong(expected, kBloomKeep, std::memory_order_release)) continue;
       return std::nullopt;
     }
     {
       std::lock_guard lock(bloom_claim_mutex_);
       if (!BloomPays()) {
         uint8_t exp = kBloomUnchecked;
-        bloom_states_[g].compare_exchange_strong(exp, kBloomKeep, std::memory_order_release);
+        if (!bloom_states_[g].compare_exchange_strong(exp, kBloomKeep, std::memory_order_release)) continue;
         return std::nullopt;
       }
       const bool proven = bloom_paid_.load(std::memory_order_relaxed) > 0;
@@ -3251,17 +3253,19 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
       // Claim nearby contiguous groups in the same file (backward and forward) so concurrent workers coalesce into one read.
       if (batch_lo < batch_hi) {
         constexpr int64_t kBloomGap = 64 << 10, kMaxBatch = 2 << 20;
+        constexpr size_t kMaxNeighborSteps = 64;
         const bool slow = times_ && times_->AreLong();
         const int64_t rt_target = slow ? HostReadAhead().cheap.load(std::memory_order_relaxed) / 2 : 0;
         const auto can_claim_more = [&]() {
           if (proven) return context.bloom_claimed_count < (caller_may_stop_ ? 8u : 64u);
           return context.bloom_claimed_count < 8u || (slow && claimed_avoidable < rt_target && context.bloom_claimed_count < 16u);
         };
-        auto try_claim = [&](size_t gg) {
+        // Returns false when `gg` has a valid sized filter that already lies beyond kBloomGap/kMaxBatch.
+        auto try_claim = [&](size_t gg) -> bool {
           const auto& rg = plan_.metadata.groups[gg];
-          if (bloom_states_[gg].load(std::memory_order_relaxed) != kBloomUnchecked) return;
+          if (bloom_states_[gg].load(std::memory_order_relaxed) != kBloomUnchecked) return true;
           int64_t next_lo = batch_lo, next_hi = batch_hi, rg_avoidable = 0;
-          bool near = false;
+          bool near = false, saw_far = false;
           for (const auto& clause : bloom_clauses_) {
             const size_t c = selected_[clause.slot];
             if (rg.MadeUp(c)) continue;
@@ -3270,32 +3274,41 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
             const auto desc = rg.Bloom(c);
             if (!desc.valid(layout.footer_start) || !desc.has_length) continue;
             if (cache && cache->Find(rg.index, source.leaves.front().slot)) continue;
+            const auto chunk = rg.Column(c);
+            const int64_t chunk_len = std::min<int64_t>(chunk.length, layout.footer_start);
+            if (chunk_len <= 0 || static_cast<int64_t>(desc.length) * 2 > chunk_len) continue;
+            if (SkipsRejectedPages(clause.slot) && chunk.full_dictionary && chunk.dictionary_bytes > 0 &&
+                desc.length >= chunk.dictionary_bytes) continue;
             const auto end = desc.offset + desc.length;
             const int64_t lo = std::min(next_lo, desc.offset), hi = std::max(next_hi, end);
             const int64_t gap = desc.offset > next_hi ? desc.offset - next_hi : (end < next_lo ? next_lo - end : 0);
             if (gap <= kBloomGap && hi - lo <= kMaxBatch) {
               next_lo = lo;
               next_hi = hi;
-              rg_avoidable = std::max(rg_avoidable, rg.Column(c).length);
+              rg_avoidable = std::max(rg_avoidable, chunk_len);
               near = true;
+            } else {
+              saw_far = true;
             }
           }
-          if (!near || !MayMatch(layout, rg, selected_, predicates_)) return;
+          if (!near) return !saw_far;
+          if (!MayMatch(layout, rg, selected_, predicates_)) return true;
           uint8_t exp = kBloomUnchecked;
           if (bloom_states_[gg].compare_exchange_strong(exp, kBloomLoading, std::memory_order_acq_rel)) {
             context.bloom_claimed[context.bloom_claimed_count++] = gg;
             batch_lo = next_lo;
             batch_hi = next_hi;
-            claimed_avoidable += rg_avoidable;
+            claimed_avoidable = sat_add(claimed_avoidable, rg_avoidable);
           }
+          return true;
         };
-        for (size_t gg = g; gg > 0 && can_claim_more(); --gg) {
+        for (size_t gg = g, steps = 0; gg > 0 && steps < kMaxNeighborSteps && can_claim_more(); --gg, ++steps) {
           if (plan_.metadata.groups[gg - 1].file_index != group.file_index) break;
-          try_claim(gg - 1);
+          if (!try_claim(gg - 1)) break;
         }
-        for (size_t gg = g + 1; gg < plan_.metadata.groups.size() && can_claim_more(); ++gg) {
+        for (size_t gg = g + 1, steps = 0; gg < plan_.metadata.groups.size() && steps < kMaxNeighborSteps && can_claim_more(); ++gg, ++steps) {
           if (plan_.metadata.groups[gg].file_index != group.file_index) break;
-          try_claim(gg);
+          if (!try_claim(gg)) break;
         }
       }
     }
@@ -3320,7 +3333,6 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
 }
 
 void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup& group) {
-  const auto g = context.group;
   const uint8_t claimed_count = context.bloom_claimed_count;
   const bool is_probe = context.bloom_is_probe;
   context.bloom_is_probe = false;
@@ -3350,10 +3362,11 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
   auto* cache = layout.columns->bloom_cache();
   const bool slow = context.host && times_ && times_->AreLong();
   const int64_t rt_bytes = slow ? HostReadAhead().cheap.load(std::memory_order_relaxed) / 4 : 0;
+  auto sat_add = [](int64_t a, int64_t b) noexcept { return b > INT64_MAX - a ? INT64_MAX : a + b; };
 
   struct Item {
     uint8_t claim_idx;
-    size_t global_group, group_index, clause_idx, column, leaf_slot;
+    size_t global_group, group_index, column, leaf_slot, clause_slot;
     BloomDescriptor desc;
     int64_t chunk_length;
     int64_t dict_bytes;
@@ -3376,30 +3389,52 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
       if (!desc.valid(layout.footer_start)) continue;
       if (cache && cache->Find(rg.index, leaf.slot)) continue;
       const auto chunk = rg.Column(c);
-      if (chunk.length <= 0) continue;
+      const int64_t chunk_len = std::min<int64_t>(chunk.length, layout.footer_start);
+      if (chunk_len <= 0) continue;
       if (SkipsRejectedPages(clause.slot) && chunk.full_dictionary && chunk.dictionary_bytes > 0) {
         if (desc.has_length && desc.length >= chunk.dictionary_bytes) continue;
         if (!desc.has_length && static_cast<int64_t>(kBloomHeaderProbeBytes) >= chunk.dictionary_bytes) continue;
       }
+      // Deduplicate by (global_group, column) when multiple clauses reference the same column.
+      auto already = [&](const std::vector<Item>& list) {
+        return std::ranges::any_of(list, [&](const Item& it) { return it.global_group == gg && it.column == c; });
+      };
       if (desc.has_length) {
-        if (static_cast<int64_t>(desc.length) * 2 > chunk.length) continue;
-        sized.push_back({idx, gg, rg.index, ci, c, leaf.slot, desc, chunk.length, chunk.dictionary_bytes, chunk.full_dictionary});
+        if (static_cast<int64_t>(desc.length) * 2 > chunk_len || already(sized)) continue;
+        sized.push_back({idx, gg, rg.index, c, leaf.slot, clause.slot, desc, chunk_len, chunk.dictionary_bytes, chunk.full_dictionary});
       } else if (idx == 0) {
-        if (static_cast<int64_t>(kBloomHeaderProbeBytes) * 2 > chunk.length) continue;
-        unsized.push_back({idx, gg, rg.index, ci, c, leaf.slot, desc, chunk.length, chunk.dictionary_bytes, chunk.full_dictionary});
+        if (static_cast<int64_t>(kBloomHeaderProbeBytes) * 2 > chunk_len || already(unsized)) continue;
+        unsized.push_back({idx, gg, rg.index, c, leaf.slot, clause.slot, desc, chunk_len, chunk.dictionary_bytes, chunk.full_dictionary});
       }
     }
   }
 
-  struct LocalFilter { uint8_t claim_idx; size_t clause_idx; std::shared_ptr<const uint8_t[]> bitset; uint32_t num_bytes; };
-  std::vector<LocalFilter> local;
+  std::array<bool, 65> pruned_group{};
   std::array<bool, 65> has_uncovered{};
   std::array<bool, 65> touched{};
 
-  auto copy_bitset = [](const std::byte* src, uint32_t num_bytes) {
-    std::shared_ptr<uint8_t[]> owned(new uint8_t[num_bytes]);
-    std::memcpy(owned.get(), src, num_bytes);
-    return std::shared_ptr<const uint8_t[]>(std::move(owned));
+  // Probes all clauses targeting item.column directly from the budgeted read buffer, and caches if within limits.
+  auto probe_and_cache = [&](const Item& item, std::span<const std::byte> bitset_bytes) {
+    touched[item.claim_idx] = true;
+    if (cache) cache->Put(item.group_index, item.leaf_slot, bitset_bytes);
+    const std::span<const uint8_t> bitset(reinterpret_cast<const uint8_t*>(bitset_bytes.data()), bitset_bytes.size());
+    const auto bt = layout.columns->source(item.column).leaves.front().bloom_type;
+    for (const auto& clause : bloom_clauses_) {
+      if (selected_[clause.slot] != item.column || !HasInDomainCandidate(clause, bt)) continue;
+      if (!ClauseMayMatchBloom(clause, layout, item.column, bitset)) {
+        pruned_group[item.claim_idx] = true;
+        break;
+      }
+    }
+  };
+  auto store_item = [&](const Item& item, std::span<const std::byte> slice) {
+    touched[item.claim_idx] = true;
+    const auto hdr = ParseBloomHeader(slice);
+    if (!hdr || static_cast<int64_t>(hdr->header_bytes) + static_cast<int64_t>(hdr->num_bytes) != item.desc.length) {
+      if (cache) cache->PutUnusable(item.group_index, item.leaf_slot);
+      return;
+    }
+    probe_and_cache(item, slice.subspan(hdr->header_bytes, hdr->num_bytes));
   };
 
   if (!sized.empty()) {
@@ -3413,7 +3448,7 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
     constexpr int64_t kBloomGap = 64 << 10, kMaxBatch = 2 << 20;
     const int64_t max_req = std::max<int64_t>(kMaxBatch, max_item);
     auto requests = PlanRequests(std::move(wanted), slow ? kBloomGap : 0, kBloomGap, max_req);
-    const int64_t room = static_cast<int64_t>(budget_->state()->Room());
+    const int64_t room = static_cast<int64_t>(std::min<uint64_t>(budget_->state()->Room(), static_cast<uint64_t>(INT64_MAX)));
     const int64_t batch_cap = std::max<int64_t>(max_req, room / 4);
     int64_t total_read = 0;
     for (const auto& req : requests) {
@@ -3431,36 +3466,18 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
         for (const size_t i : covered) has_uncovered[sized[i].claim_idx] = true;
         continue;
       }
-      // Sum avoidable chunk bytes once per distinct (group, column) in this request.
-      for (size_t idx = 0; idx < covered.size(); ++idx) {
-        const auto& a = sized[covered[idx]];
-        bool dup = false;
-        for (size_t prev = 0; prev < idx; ++prev)
-          if (sized[covered[prev]].global_group == a.global_group && sized[covered[prev]].column == a.column) { dup = true; break; }
-        if (!dup) batch_avoidable += a.chunk_length;
-      }
-      auto store_item = [&](const Item& item, std::span<const std::byte> slice) {
-        touched[item.claim_idx] = true;
-        const auto hdr = ParseBloomHeader(slice);
-        if (!hdr || static_cast<int64_t>(hdr->header_bytes) + static_cast<int64_t>(hdr->num_bytes) != item.desc.length) {
-          if (cache) cache->PutUnusable(item.group_index, item.leaf_slot);
-          return;
-        }
-        auto bitset = copy_bitset(slice.data() + hdr->header_bytes, hdr->num_bytes);
-        if (cache) cache->Put(item.group_index, item.leaf_slot, bitset, hdr->num_bytes);
-        local.push_back({item.claim_idx, item.clause_idx, std::move(bitset), hdr->num_bytes});
-      };
-      if (req.size() * 2 > batch_avoidable || req.size() + rt_bytes > batch_avoidable ||
-          (total_read && total_read + req.size() > batch_cap)) {
-        if (covered.size() > 1) {
+      for (const size_t i : covered) batch_avoidable = sat_add(batch_avoidable, sized[i].chunk_length);
+      const bool gap_too_big = req.size() * 2 > batch_avoidable;
+      const bool rtt_too_big = req.size() + rt_bytes > batch_avoidable;
+      const bool over_cap = total_read && total_read + req.size() > batch_cap;
+      if (gap_too_big || rtt_too_big || over_cap) {
+        if (covered.size() > 1 && gap_too_big) {
+          // Wasted gap bytes in a coalesced span made the batch fail the 2x gate; fall back to group 0's own filters.
           for (const size_t i : covered) {
             const auto& item = sized[i];
             if (item.claim_idx != 0) { has_uncovered[item.claim_idx] = true; continue; }
-            if (static_cast<int64_t>(item.desc.length) + rt_bytes > item.chunk_length) {
-              touched[0] = true;
-              continue;
-            }
-            if (total_read && total_read + item.desc.length > batch_cap) {
+            if (static_cast<int64_t>(item.desc.length) + rt_bytes > item.chunk_length ||
+                (total_read && total_read + item.desc.length > batch_cap)) {
               touched[0] = true;
               continue;
             }
@@ -3515,13 +3532,10 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
       if (cache) cache->PutUnusable(item.group_index, item.leaf_slot);
       continue;
     }
-    if (SkipsRejectedPages(bloom_clauses_[item.clause_idx].slot) &&
-        item.full_dictionary && item.dict_bytes > 0 && total >= item.dict_bytes) continue;
+    if (SkipsRejectedPages(item.clause_slot) && item.full_dictionary && item.dict_bytes > 0 && total >= item.dict_bytes) continue;
     if (total * 2 > item.chunk_length) continue;
     if (static_cast<uint64_t>(total) <= probe_len) {
-      auto bitset = copy_bitset(prefix.data() + hdr->header_bytes, hdr->num_bytes);
-      if (cache) cache->Put(item.group_index, item.leaf_slot, bitset, hdr->num_bytes);
-      local.push_back({item.claim_idx, item.clause_idx, std::move(bitset), hdr->num_bytes});
+      probe_and_cache(item, std::span(prefix).subspan(hdr->header_bytes, hdr->num_bytes));
       continue;
     }
     if (slow && total + rt_bytes * 2 > item.chunk_length) continue;
@@ -3537,44 +3551,17 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
     const size_t need = hdr->num_bytes - have;
     if (need) context.file->Read(item.desc.offset + static_cast<int64_t>(hdr->header_bytes + have),
                                  std::span(buffer.data() + have, need));
-    auto bitset = copy_bitset(buffer.data(), hdr->num_bytes);
-    if (cache) cache->Put(item.group_index, item.leaf_slot, bitset, hdr->num_bytes);
-    local.push_back({item.claim_idx, item.clause_idx, std::move(bitset), hdr->num_bytes});
+    probe_and_cache(item, {buffer.data(), hdr->num_bytes});
   }
 
   uint32_t batch_paid = 0, batch_in_vain = 0;
   for (uint8_t idx = 0; idx < claimed_count; ++idx) {
-    const size_t gg = context.bloom_claimed[idx];
-    const auto& rg = plan_.metadata.groups[gg];
-    bool pruned = false, probed = false;
-    for (size_t ci = 0; ci < bloom_clauses_.size(); ++ci) {
-      const auto& clause = bloom_clauses_[ci];
-      const size_t c = selected_[clause.slot];
-      const auto& source = layout.columns->source(c);
-      if (rg.MadeUp(c) || source.leaves.size() != 1) continue;
-      std::span<const uint8_t> bitset;
-      std::optional<BloomCache::Entry> held;
-      for (const auto& f : local) {
-        if (f.claim_idx == idx && f.clause_idx == ci) { bitset = {f.bitset.get(), f.num_bytes}; break; }
-      }
-      if (bitset.empty() && cache) {
-        held = cache->Find(rg.index, source.leaves.front().slot);
-        if (held && !held->unusable) bitset = {held->bitset.get(), held->num_bytes};
-      }
-      if (!bitset.empty()) {
-        probed = true;
-        if (!ClauseMayMatchBloom(clause, layout, c, bitset)) {
-          pruned = true;
-          break;
-        }
-      }
-    }
-    if (pruned) {
+    if (pruned_group[idx]) {
       final_states[idx] = kBloomPrunedUncounted;
       ++batch_paid;
     } else if (idx == 0 || (touched[idx] && !has_uncovered[idx])) {
       final_states[idx] = kBloomKeep;
-      if (probed) ++batch_in_vain;
+      ++batch_in_vain;
     }
   }
   if (batch_paid) bloom_paid_.fetch_add(batch_paid, std::memory_order_relaxed);

@@ -461,7 +461,7 @@ files are unsupported.
 - If no entry of a dictionary passes the filter, the scan skips the pages that
   use it and the same rows in the other columns. This makes a search for a rare
   value fast, for example `WHERE user_id = 42`, also when statistics cannot help.
-- For equality and `IN` conditions on whole numbers and texts, the scan can also
+- For equality and `IN` conditions on whole numbers, texts and bytes, the scan can also
   check Parquet split-block Bloom filters to skip whole row groups before reading
   their pages, choosing the smaller read first when a complete dictionary is
   present too. A filter written with wrong bits loses rows just as wrong

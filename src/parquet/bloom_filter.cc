@@ -87,7 +87,7 @@ uint64_t BloomHashBytes(std::string_view value) noexcept {
 }
 
 bool ProbeSplitBlockBloom(std::span<const uint8_t> bitset, uint64_t hash) noexcept {
-  if (bitset.size() < 32 || (bitset.size() % 32) != 0) return true;
+  if (bitset.size() < 32 || bitset.size() > static_cast<size_t>(kMaxBloomBytes) || (bitset.size() % 32) != 0) return true;
   static constexpr uint32_t kSalt[8] = {
       0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
       0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U,

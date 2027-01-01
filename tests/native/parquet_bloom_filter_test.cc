@@ -99,6 +99,7 @@ struct BloomSpec {
   bool omit_length = false;
   std::optional<int64_t> override_offset;
   std::optional<int32_t> override_length;
+  std::optional<int64_t> override_compressed_bytes;
 };
 
 // Rewrites a Quixote-written Parquet file by inserting Bloom filter payloads right before the footer.
@@ -128,6 +129,7 @@ std::shared_ptr<Bytes> AttachBloomFilters(const Bytes& base, const std::vector<B
     col.__set_bloom_filter_offset(offset);
     if (!s.omit_length) col.__set_bloom_filter_length(s.override_length.value_or(static_cast<int32_t>(s.payload.size())));
     else col.__isset.bloom_filter_length = false;
+    if (s.override_compressed_bytes) col.total_compressed_size = *s.override_compressed_bytes;
   }
   auto buf = std::make_shared<thrift::transport::TMemoryBuffer>();
   thrift::protocol::TCompactProtocolT<thrift::transport::TMemoryBuffer> proto(buf);
@@ -236,17 +238,23 @@ void ParseAndProbeContract() {
     CHECK(!ParseBloomHeader(std::as_bytes(std::span(bytes))));
   }
 
-  // Unknown union member (field 2 instead of field 1) inside algorithm/hash/compression.
+  // Unknown union member (field 2 instead of field 1) inside algorithm/hash/compression, plus unknown outer field.
   {
-    auto bad = valid_hdr;
-    // Replace first inner struct field-1 header (0x1c) with field-2 header (0x2c).
-    for (size_t i = 0; i < bad.size(); ++i) {
-      if (bad[i] == 0x1c && i + 1 < bad.size() && bad[i + 1] == 0x1c) {
+    int mutated = 0;
+    for (size_t i = 0; i + 1 < valid_hdr.size(); ++i) {
+      if (valid_hdr[i] == 0x1c && valid_hdr[i + 1] == 0x1c) {
+        auto bad = valid_hdr;
         bad[i + 1] = 0x2c;
-        break;
+        CHECK(!ParseBloomHeader(std::as_bytes(std::span(bad))));
+        ++mutated;
       }
     }
-    CHECK(!ParseBloomHeader(std::as_bytes(std::span(bad))));
+    CHECK(mutated == 3);  // algorithm, hash, and compression unions each verified.
+    auto extra_field = valid_hdr;
+    extra_field.back() = 0x15;  // Replace trailing Stop (0x00) with outer field 5 (delta 1, I32).
+    extra_field.push_back(0x02);
+    extra_field.push_back(0x00);
+    CHECK(!ParseBloomHeader(std::as_bytes(std::span(extra_field))));
   }
 
   // Probe contract for empty strings, embedded NUL, negative int32, and uint64 max.
@@ -262,11 +270,11 @@ void ParseAndProbeContract() {
   CHECK(ProbeSplitBlockBloom(bits, BloomHashBytes(with_nul)));
   CHECK(ProbeSplitBlockBloom(bits, BloomHashInt32(static_cast<uint32_t>(INT32_MIN))));
   CHECK(ProbeSplitBlockBloom(bits, BloomHashInt64(UINT64_MAX)));
+  CHECK(!ProbeSplitBlockBloom(bits, BloomHashBytes(prefix)));
   // Absent values should mostly be excluded (check a batch so no single FP can flake).
   int excluded = 0;
   for (int i = 1; i <= 50; ++i) excluded += !ProbeSplitBlockBloom(bits, BloomHashInt64(static_cast<uint64_t>(i)));
   CHECK(excluded >= 45);
-  CHECK(!ProbeSplitBlockBloom(bits, BloomHashBytes(prefix)) || excluded >= 45);
 }
 
 // 2. RandomAccessFile read counts: Option B (smaller of Bloom vs dictionary), coalescing, no-filter parity.
@@ -354,12 +362,20 @@ void RandomAccessReadsAndOptionB() {
 
   // Oversized 16384 B Bloom > ~8 KB dictionary -> Option B prefers smaller complete dictionary!
   const auto big_bloom_dict = AttachBloomFilters(*raw_dict, {{0, 0, BuildInt64Bloom(dict_vals, 16384)}});
+  uint32_t bd_flen = 0;
+  for (int i = 0; i < 4; ++i)
+    bd_flen |= static_cast<uint32_t>(std::to_integer<uint8_t>((*big_bloom_dict)[big_bloom_dict->size() - 8 + i])) << (8 * i);
+  const uint64_t bd_bloom_start = big_bloom_dict->size() - 8 - bd_flen - 16500;
   auto blog = std::make_shared<ReadLog>();
   session.RegisterQuery("t_dict_big", ScanParquet(session, {{.file = std::make_shared<CountingFile>(big_bloom_dict, blog)}}));
   blog->Clear();
   const auto rd2 = session.Sql("SELECT count(*) FROM t_dict_big WHERE k = 1001").Collect({.profile = true});
   CHECK(Rows(rd2) == std::vector<std::string>{"0"});
   CHECK(ScanOp(*rd2.profile()).bloom_filter_row_groups_pruned == 0);
+  {
+    std::lock_guard lock(blog->mutex);
+    for (const auto& [off, len] : blog->reads) CHECK(off < bd_bloom_start);  // Bloom region was NOT read!
+  }
 
   // File without Bloom filters: zero Bloom reads and zero bloom_filter_row_groups_pruned.
   auto nlog = std::make_shared<ReadLog>();
@@ -428,6 +444,25 @@ void DamagedAndInvalidFilters() {
     const auto r2 = session.Sql("SELECT count(*) FROM t_bad WHERE k = 1001").Collect({.profile = true});
     CHECK(Rows(r2) == std::vector<std::string>{"0"});
     CHECK(ScanOp(*r2.profile()).bloom_filter_row_groups_pruned == 0);
+  }
+
+  // Untrusted total_compressed_size = INT64_MAX across 2 row groups must not trigger signed overflow UB.
+  {
+    const auto p2 = (tmp.dir / "ovf2.parquet").string();
+    WriteParquet(session.Sql("SELECT ((range * 2654435761) % 1000000000) * 2 AS k FROM range(0, 16384)"),
+                 p2, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 8192, .page_rows = 4096});
+    const auto raw2 = Load(p2);
+    std::vector<int64_t> ks;
+    for (int64_t r = 0; r < 8192; ++r) ks.push_back(((r * 2654435761LL) % 1000000000LL) * 2);
+    const auto bf = BuildInt64Bloom(ks, 8192);
+    const auto ovf = AttachBloomFilters(*raw2, {
+        {.group = 0, .column = 0, .payload = bf, .override_compressed_bytes = INT64_MAX},
+        {.group = 1, .column = 0, .payload = bf, .override_compressed_bytes = INT64_MAX},
+    });
+    session.RegisterQuery("t_ovf", ScanParquet(session, {InMemory(ovf, "ovf.parquet")}));
+    const auto r_ovf = session.Sql("SELECT count(*) FROM t_ovf WHERE k = 1000000001").Collect({.profile = true});
+    CHECK(Rows(r_ovf) == std::vector<std::string>{"0"});
+    CHECK(ScanOp(*r_ovf.profile()).bloom_filter_row_groups_pruned == 2);
   }
 }
 
@@ -498,7 +533,7 @@ void HostErrorsAndCancellation() {
     Fails(ErrorCode::Cancelled, [&] { while (stream.Next()) {} });
   }
 
-  // 5d. Error ordering fence: a failing arm in OR must NOT be hidden by Bloom pruning.
+  // 5d. Error ordering fence & tight-budget fallback + duplicate clauses on the same column.
   {
     const auto ferr_path = (tmp.dir / "err_fence.parquet").string();
     WriteParquet(session.Sql("SELECT ((range * 2654435761) % 1000000000) * 2 AS k, "
@@ -512,6 +547,14 @@ void HostErrorsAndCancellation() {
     Fails(ErrorCode::Invalid, [&] {
       (void)session.Sql("SELECT count(*) FROM t_ef WHERE k = 1000000001 OR CAST(bad AS BIGINT) = 1").Collect();
     });
+    // Duplicate clauses on the same column must deduplicate and read the filter only once.
+    auto dlog = std::make_shared<ReadLog>();
+    session.RegisterQuery("t_dup", ScanParquet(session, {{.file = std::make_shared<CountingFile>(with_bloom, dlog)}}));
+    dlog->Clear();
+    const auto r_dup = session.Sql("SELECT count(*) FROM t_dup WHERE k = 1000000001 AND k IN (1000000001, 1000000003)").Collect({.profile = true});
+    CHECK(Rows(r_dup) == std::vector<std::string>{"0"});
+    CHECK(ScanOp(*r_dup.profile()).bloom_filter_row_groups_pruned == 1);
+    CHECK(dlog->Count() == 1);
   }
 }
 
@@ -604,6 +647,14 @@ void OrderedExecutionSummariesAndSplitGroups() {
       CHECK(order->RunForASlowCaller(csession, csession.Sql(sql), 64 * MiB) == expected_rows);
     }
   }
+  // Verify exact aggregate values and actual Bloom pruning on mixed4 (RG0 & RG2 pruned, RG1 & RG3 scanned).
+  setup.RegisterQuery("t_val", ScanParquet(setup, {{.file = std::make_shared<Remote>(mixed_bytes)}}));
+  const auto r_agg = setup.Sql("SELECT count(*), min(id), max(id) FROM t_val WHERE k = 1000000001").Collect({.profile = true});
+  CHECK(Rows(r_agg) == std::vector<std::string>{"10|4096|12292"});
+  CHECK(ScanOp(*r_agg.profile()).bloom_filter_row_groups_pruned == 2);
+  const auto r_top = setup.Sql("SELECT id FROM t_val WHERE k = 1000000001 ORDER BY id DESC LIMIT 4").Collect({.profile = true});
+  CHECK(Rows(r_top) == (std::vector<std::string>{"12292", "12291", "12290", "12289"}));
+  CHECK(ScanOp(*r_top.profile()).bloom_filter_row_groups_pruned >= 1);
 
   // Exact results & exact pruning count on split row groups (1 group of 262,144 rows > range_rows=65,536, split across 4 contexts).
   const auto split_path = (tmp.dir / "split1.parquet").string();
