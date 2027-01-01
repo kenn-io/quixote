@@ -89,11 +89,6 @@ QUIXOTE_BUILD_PARQUET = true
 BUILD_TESTING = false
 
 [[tool.scikit-build.overrides]]
-if.platform-system = "^linux"
-inherit.cmake.define = "append"
-cmake.define.QUIXOTE_START_TOGETHER = true
-
-[[tool.scikit-build.overrides]]
 if.platform-system = "^darwin"
 inherit.cmake.define = "append"
 cmake.define.CMAKE_OSX_DEPLOYMENT_TARGET = "15.0"

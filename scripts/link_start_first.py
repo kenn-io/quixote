@@ -2,12 +2,17 @@
 
     link_start_first.py OBJCOPY OBJDUMP PACKAGE LINK-COMMAND...
 
-CMake calls this in place of the linker, for Linux. The first import and query after a machine has started read the library from
-the disk. Linux reads 128 KB around each place that is touched, and the functions of a start are all over the file.
+CMake calls this in place of the linker if QUIXOTE_START_TOGETHER is on, as in the Linux wheels. The first import and query after a
+machine has started read the library from the disk. Linux reads 128 KB around each place that is touched, and the functions of a start
+are all over the file.
 
 So this links once and runs a few typical queries, with a breakpoint on each function. Then it gives the sections of the
 functions that ran a name that linkers keep together, in copies of the object files, and links those. The code is the same, only
-its place is another. Where a process may not trace another one, it links as usual.
+its place is another. If that does not work, the build fails: a wheel without the order would look like any other.
+
+The benchmarks of pull requests build without this, because they compare two sources. But the addresses alone can change the time of a
+query by 3 %. So compare the wheel with their build of the same commit once for each release, with everything in memory and on a quiet
+machine.
 """
 import concurrent.futures
 import ctypes
@@ -55,7 +60,7 @@ with qe.Runtime(cpu_threads=1, spill_directory=".") as runtime, qe.Session(runti
 
 
 class Unable(Exception):
-    """The functions of a start cannot be found here."""
+    """Why the functions of a start cannot be found."""
 
 
 class Tracer:
@@ -176,6 +181,8 @@ def record(library, package):
             raise Unable("the package does not work here: " + written.stderr.strip()[-500:])
         places = functions(library)
         reached = Tracer().run([*command, "read"], environment, module, places)
+        if not reached:
+            raise Unable("no function of the library has run")
         return sorted(set().union(*(places[place] for place in reached)))
 
 
@@ -202,19 +209,16 @@ def main():
         if word.endswith(".a"):
             key.update(Path(word).read_bytes())
     known = library.parent / "start_functions.txt"
-    first, *names = known.read_text().splitlines() if known.is_file() else [""]
-    try:
-        if first != key.hexdigest():
-            names = record(library, Path(package))
-            known.write_text("\n".join([key.hexdigest(), *names]) + "\n")
-    except (Unable, OSError) as error:
-        print(f"The functions of a start stay where they are: {error}", file=sys.stderr)
-        subprocess.run(command, check=True)
-        return
+    first, *names = (known.read_text().splitlines() if known.is_file() else None) or [""]
+    if first != key.hexdigest():
+        names = record(library, Path(package))
+        known.write_text("\n".join([key.hexdigest(), *names]) + "\n")
     with tempfile.TemporaryDirectory(prefix="start-", dir=library.parent) as folder:
         folder = Path(folder)
         renames = folder / "renames"
         found = sections_of(objdump, inputs, names)
+        if not found:
+            raise Unable("none of the functions has a section of its own")
         renames.write_text("".join(f"--rename-section {name}=.text.hot.{name[6:]}\n" for name in found))
         copies = {word: str(folder / f"{i}-{Path(word).name}") for i, word in enumerate(inputs)}
         with concurrent.futures.ThreadPoolExecutor() as threads:
@@ -229,4 +233,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Unable as error:
+        sys.exit(f"link_start_first.py: {error}")

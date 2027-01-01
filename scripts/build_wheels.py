@@ -74,6 +74,7 @@ def main():
             "CMAKE_CXX_COMPILER_LAUNCHER=ccache", f'CFLAGS="{baseline}"',
             f'CXXFLAGS="{baseline}"',
             'LDFLAGS="-B/quixote-tools/mold -fuse-ld=mold -Wl,--strip-debug"',
+            "SKBUILD_CMAKE_DEFINE=QUIXOTE_START_TOGETHER=ON",  # See scripts/link_start_first.py.
         ])
         if DISPOSABLE_CI:
             env["CIBW_ENVIRONMENT_LINUX"] += " GITHUB_ACTIONS=true"

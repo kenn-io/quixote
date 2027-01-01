@@ -91,22 +91,31 @@ def test_the_list_is_made_again_only_for_another_library(link, script, monkeypat
         link()
 
 
-@pytest.mark.parametrize("reason", ["ptrace: Operation not permitted", "the package does not work here"])
-def test_it_links_as_usual_if_nothing_can_be_recorded(link, script, monkeypatch, capfd, reason):
-    def fails(*_):
-        raise script.Unable(reason)
-    monkeypatch.setattr(script, "record", fails)
-    library = link("-s")
-    assert reason in capfd.readouterr().err
-    assert not subprocess.run(["nm", library], capture_output=True, text=True).stdout
-    at = places(library)
-    assert at["f51"] - at["f7"] > 40 * 5000  # Here the functions are where they were.
-    check_all_functions(library)
-
-
-@pytest.mark.parametrize("does, error", [("os.abort()", "ended with status"), ("os.kill(os.getppid(), signal.SIGALRM); time.sleep(60)", "does not end")])
-def test_a_program_that_fails_is_no_start(script, tmp_path, link, does, error):
-    library = link()
+@pytest.mark.parametrize("does, error", [
+    ("os.abort()", "ended with status"),
+    ("os.kill(os.getppid(), signal.SIGALRM); time.sleep(60)", "does not end"),
+    ("pass", "no function of the library has run"),
+])
+def test_the_build_fails_if_nothing_is_recorded(script, tmp_path, link, does, error):
     script.PROGRAM = f"import os, signal, sys, time\nif sys.argv[2] == 'read': {does}"
     with pytest.raises(script.Unable, match=error):
-        script.record(library, tmp_path / "package")
+        link()
+    assert not (tmp_path / "start_functions.txt").exists()
+    at = places(tmp_path / "small.so")
+    assert at["f51"] - at["f7"] > 40 * 5000  # Without the order, the functions are far apart.
+
+
+def test_the_build_fails_if_the_functions_have_no_sections(link, script, tmp_path):
+    for source in tmp_path.glob("*.c"):
+        subprocess.run(["gcc", "-O1", "-fPIC", "-c", source, "-o", source.with_suffix(".o")], check=True)
+    subprocess.run(["ar", "rcs", tmp_path / "libparts.a", *sorted(tmp_path.glob("part*.o"))], check=True)
+    with pytest.raises(script.Unable, match="section of its own"):
+        link()
+
+
+def test_the_command_says_why_it_fails(link, tmp_path):
+    (tmp_path / "start_functions.txt").write_text("")
+    command = [sys.executable, SCRIPT, "objcopy", "objdump", tmp_path / "package", "gcc", "-shared", "-o", tmp_path / "small.so",
+               tmp_path / "start.o", tmp_path / "libparts.a"]
+    failed = subprocess.run(command, capture_output=True, text=True)
+    assert failed.returncode == 1 and failed.stderr.startswith("link_start_first.py: the package does not work here: ")

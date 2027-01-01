@@ -24,7 +24,7 @@ include(CTest)
 find_package(Threads REQUIRED)
 
 option(QUIXOTE_BUILD_PYTHON "Build the Python extension" OFF)
-option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package runs side by side (Linux)" OFF)
+option(QUIXOTE_START_TOGETHER "Lay the functions that a start of the Python package runs side by side, as the Linux wheels do" OFF)
 option(QUIXOTE_BUILD_ARROW_ADAPTER "Build the optional official Arrow C++ adapter" OFF)
 option(QUIXOTE_BUILD_TBB "Build the optional shared-oneTBB CPU executor" OFF)
 option(QUIXOTE_BUILD_PARQUET "Build the optional scheduled Parquet scan" OFF)
@@ -836,7 +836,7 @@ if(QUIXOTE_BUILD_PYTHON)
     target_compile_definitions(_native PRIVATE QUIXOTE_WITH_TBB=1)
   endif()
   target_compile_definitions(_native PRIVATE QUIXOTE_VERSION="${quixote_python_version}")
-  if(QUIXOTE_START_TOGETHER AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
+  if(QUIXOTE_START_TOGETHER)
     # This links twice. In between it runs a few queries with the library, to see which functions they need.
     set(quixote_start_first "${CMAKE_CURRENT_SOURCE_DIR}/scripts/link_start_first.py")
     set_property(TARGET _native PROPERTY CXX_LINKER_LAUNCHER "${Python_EXECUTABLE}" "${quixote_start_first}"
