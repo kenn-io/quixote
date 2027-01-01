@@ -450,7 +450,7 @@ class Looks {
   bool OneStepNeedsMore(const LookAt& at, const GroupGuess& guess) const {
     constexpr double kMostStart = 0.8, kShortTexts = 170;
     const auto of_thread = guess.rows / static_cast<double>(invocations_.size());
-    return !at.look->filtered && guess.NewGroups(of_thread) >= kMostStart * of_thread && *at.texts <= kShortTexts * guess.rows;
+    return !at.look->filtered && std::isfinite(guess.key_bytes) && guess.NewGroups(of_thread) >= kMostStart * of_thread && *at.texts <= kShortTexts * guess.rows;
   }
 
   const std::vector<LookAt> looks_;

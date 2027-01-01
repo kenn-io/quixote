@@ -285,7 +285,7 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
 void WhatNobodySawNeedsMemory(const Folder& folder) {
   const Looks looks(true);
   Session maker(MakeTestRuntime({4, 2, uint64_t{4} << 30}), uint64_t{1} << 30);
-  const auto rows = maker.Sql("SELECT range AS r, rpad(range::VARCHAR, 400, '.') AS k, range * range % 1009 AS x FROM range(100000)").Collect();
+  const auto rows = maker.Sql("SELECT range AS r, rpad((range // 4)::VARCHAR, 400, '.') AS k, range * range % 1009 AS x FROM range(100000)").Collect();
   const auto groupings = [&](uint64_t limit) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
     session.RegisterTable("t", rows);
@@ -299,7 +299,7 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
   // Here the keys are short where it looks, in a table and in a file with eight row groups. In all they have 28 MB.
   maker.RegisterTable("t", rows);
   for (const std::string apart : {"13700", "12500"}) {
-    const auto keys = maker.Sql("SELECT CASE WHEN r % " + apart + " < 4200 THEN 'k' || r ELSE k END AS k, x FROM t").Collect();
+    const auto keys = maker.Sql("SELECT CASE WHEN r % " + apart + " < 4200 THEN 'k' || r // 4 ELSE k END AS k, x FROM t").Collect();
     const bool file = apart == "12500";
     if (file) {
       maker.RegisterTable("keys", keys);
