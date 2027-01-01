@@ -178,9 +178,9 @@ void PagesOfTinyBatches() {
     CHECK(steps("Sort.Order") > 0 && steps("TopK.Order") == 0);
   }
   // Behind a filter nobody knows how many rows come, and all batches may be too many. A heap for a few rows lets go of most of them.
-  session.RegisterTable("t", InBatchesOf(15, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s FROM range(90000)").Collect()));
-  const std::string first = "SELECT i, s FROM t WHERE i >= 0 ORDER BY s, i LIMIT 2100";
-  CHECK(Values(session.Sql(first).Collect({.memory_limit = 1000 << 10})) == Values(session.Sql(first).Collect()));
+  session.RegisterTable("t", InBatchesOf(15, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s, range / 3.0 AS d FROM range(90000)").Collect()));
+  const std::string first = "SELECT i, d FROM t WHERE i >= 0 ORDER BY s, i LIMIT 2100";
+  CHECK(Values(session.Sql(first).Collect({.memory_limit = 1100 << 10})) == Values(session.Sql(first).Collect()));
 }
 }  // namespace
 
