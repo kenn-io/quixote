@@ -1018,7 +1018,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // A filter can leave a few rows of each batch of a table, as of each page of a file. See Gathered.
     direct_table_rows_ = input_->table && !plan_->aggregate && !collect_ && contexts > 1 && !plan_->predicates.empty() && !plan_->row_limit &&
                          !plan_->ExtendsRows() && !plan_->emit_row_position && !output_->ordered_output && output_->internal_sink && !output_->cutoff &&
-                         (!texts_ || !texts_->made) && !replay_ && !spill_ && !eof_ && GathersRows();
+                         HandsOnTexts() && !replay_ && !spill_ && !eof_ && GathersRows();
     if ((direct_table_agg_ || direct_table_rows_) && !SliceTable()) direct_table_agg_ = direct_table_rows_ = false;
     if (direct_table_rows_) {
       MakeGathered(contexts);
@@ -2491,6 +2491,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     bool large = false;
     for (uint32_t i = 0; i < slice.batch_count; ++i) {
       Work work{batches[slice.batch + i], i ? 0 : slice.begin, i ? batches[slice.batch + i].num_rows() : slice.count};
+      if (!work.count) continue;
       Bind(work);
       std::optional<ProfileScope> work_phase;
       if (output_->op) work_phase.emplace(output_->op);
@@ -2560,6 +2561,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     bool publishing = false, ended = false;
   };
 
+  // Whether the texts that come out are those of the input, each at most once. Then they are no longer than what the stage reads.
+  bool HandsOnTexts() const {
+    if (texts_ && texts_->made) return false;
+    std::vector<bool> seen(input_->schema.fields.size());
+    return std::ranges::all_of(plan_->values, [&](const auto& value) {
+      if (!HoldsText(value->type)) return true;
+      if (value->op != Op::Column || seen[value->column]) return false;
+      seen[value->column] = true;
+      return true;
+    });
+  }
   // Whether the next step takes small batches as one, and there is memory for it.
   bool GathersRows() const {
     return output_->accepts_gathered && budget_->state()->limit / locals_.size() >= (64u << 20) &&
@@ -3323,6 +3335,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // The texts that the stage reads in these rows, and a little for each row that has none.
   uint64_t InputBytes(const Batch& input, uint64_t begin, uint64_t count) const {
+    if (!count) return 0;  // A batch without rows need not have any offsets.
     uint64_t bytes = count * sizeof(int32_t);
     for (const auto c : texts_->columns) {
       const auto& column = Columns(input)[c];

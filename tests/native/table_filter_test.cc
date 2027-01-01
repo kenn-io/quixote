@@ -207,6 +207,45 @@ void LongTexts() {
   Fixture f(2, 1, table, uint64_t{128} << 20);
   CHECK(f.Run("SELECT n, count(*), sum(length(s)) FROM t JOIN z ON k = id WHERE k = 1 GROUP BY n").first == std::vector<std::string>{"10 | 30 | 180000000"});
 }
+
+// An Arrow array without rows needs no buffers, so a text column of such a batch can have none.
+void BatchesWithoutBuffers() {
+  const auto some = Numbered({1000});
+  const auto none = MakeBatch(std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20), some.schema(), 0, std::vector<Column>(2));
+  const auto full = some.batches().front();
+  for (const auto& batches : std::vector<std::vector<Batch>>{{none, full}, {full, none, none, full}, {full, none}, {none, none}})
+    for (const uint64_t step : {100, 4000})
+      ForEachOrder("batches without buffers", [&](size_t contexts, uint64_t seed) {
+        const StepRows rows(step);
+        Fixture f(contexts, seed, Table::FromBatches(some.schema(), batches));
+        const auto copies = std::ranges::count_if(batches, [](const Batch& batch) { return batch.num_rows() > 0; });
+        const auto got = f.Run("SELECT s, n, count(*) FROM t JOIN z ON k % 5 = id WHERE k IN (3, 23) AND s IS DISTINCT FROM 'text 1' GROUP BY ALL").first;
+        // The text of row 23 is missing.
+        CHECK(got == (copies ? std::vector<std::string>{"'text 3' | 30 | " + std::to_string(copies), "NULL | 30 | " + std::to_string(copies)} : std::vector<std::string>{}));
+      }, 2);
+}
+
+// Texts that the query itself has, or has several times, are longer than all that it reads of the table. Then a step has to be able to
+// take fewer rows.
+void OutputsLargerThanTheInput() {
+  const auto table = Numbered({8000});
+  const std::string text(50000, 'x');
+  for (const auto& [value, length] : std::vector<std::pair<std::string, std::string>>{
+           {"'" + text + "'", "50000 | 50000"}, {"CASE WHEN k % 4 = 0 THEN '" + text + "' ELSE 'y' END", "1 | 50000"}, {"CASE WHEN k >= 0 THEN '" + text + "' ELSE s END", "50000 | 50000"}}) {
+    Fixture f(2, 1, table, uint64_t{128} << 20);
+    const auto got = f.Run("SELECT count(*), min(length(l)), max(length(l)) FROM (SELECT k, " + value + " AS l FROM t WHERE k % 2 = 0) AS t JOIN z ON k % 5 = id").first;
+    CHECK(got == std::vector<std::string>{"4000 | " + length});
+  }
+  // One text in many columns.
+  const auto texts = Session(Runtime::Make({.cpu_threads = 1})).Sql("SELECT range AS k, repeat('x', 1900) AS s FROM range(8000)").Collect();
+  std::string copies, lengths;
+  for (const std::string i : {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24"}) {
+    copies += ", s AS s" + i;
+    lengths += " + length(s" + i + ")";
+  }
+  Fixture f(2, 1, texts, uint64_t{128} << 20);
+  CHECK(f.Run("SELECT count(*), max(0" + lengths + ") FROM (SELECT k" + copies + " FROM t WHERE k % 2 = 0) AS t JOIN z ON k % 5 = id").first == std::vector<std::string>{"4000 | 45600"});
+}
 }  // namespace
 
 int main() {
@@ -216,4 +255,6 @@ int main() {
   RUN(ASlowCaller());
   RUN(AnEarlyEnd());
   RUN(LongTexts());
+  RUN(OutputsLargerThanTheInput());
+  RUN(BatchesWithoutBuffers());
 }
