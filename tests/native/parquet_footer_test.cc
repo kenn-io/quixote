@@ -855,13 +855,17 @@ void DictionariesTellTheNumberOfValues(const std::string& dir) {
   const auto file = ReadAll(path);
   const auto written = Reference(file);
   CHECK(written && written->row_groups.size() == 10);
-  struct Chunk { int64_t bytes, least, greatest; int plain_pages = 0; bool says_pages = true; };
+  // Besides page counts, a footer lists the encodings of a chunk: here that of the numbers of entries, and maybe others.
+  struct Chunk { int64_t bytes, least, greatest; int plain_pages = 0; bool says_pages = true; std::vector<format::Encoding::type> others = {format::Encoding::PLAIN}; int64_t unpacked = 0; };
   // What the scan believes if the chunks begin with dictionaries of these sizes.
   const auto most = [&](const std::function<Chunk(int64_t)>& chunk) {
     auto footer = *written;
     for (int64_t g = 0; g < 10; ++g) {
-      const auto [bytes, least, greatest, plain_pages, says_pages] = chunk(g);
+      const auto [bytes, least, greatest, plain_pages, says_pages, others, unpacked] = chunk(g);
       auto& column = footer.row_groups[static_cast<size_t>(g)].columns[0].meta_data;
+      column.encodings = others;
+      column.encodings.push_back(format::Encoding::RLE_DICTIONARY);
+      if (unpacked) column.__set_total_uncompressed_size(unpacked);
       const auto begin = column.data_page_offset;
       column.__isset.dictionary_page_offset = column.__isset.encoding_stats = false;
       if (bytes) {
@@ -895,8 +899,14 @@ void DictionariesTellTheNumberOfValues(const std::string& dir) {
   CHECK(most([](int64_t) { return Chunk{600, 1, 1'000'000}; }) == Most());
   CHECK(most([](int64_t g) { return Chunk{40, 1, 9, g == 9 ? 0 : 1}; }) == Most());
   CHECK(most([](int64_t) { return Chunk{0, 1, 9}; }) == Most());
-  // A small one is complete, also if the footer does not say so.
-  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false}; }) == Most(20));
+  // Without page counts, the list of encodings can say it. PLAIN is the encoding of the dictionary itself, or of pages that do not use it.
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {}}; }) == Most(20));
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::RLE}}; }) == Most(20));
+  // Then each group can have as many more values as its pages have room for, at four bytes each.
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::PLAIN}, 440}; }) == Most(1200));
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::PLAIN}, 8040}; }) == Most());
+  // Other encodings need less room for a value.
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::DELTA_BINARY_PACKED}, 440}; }) == Most());
 }
 
 // Bounds of the whole table and of the row groups that a predicate leaves. A row group

@@ -30,8 +30,8 @@ struct QueryStats {
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
   // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
   std::vector<std::optional<std::pair<double, double>>> col_range;
-  // About how many different values an output column has at most, if it has few. This is known for the same plans. It says something
-  // about a join only if it is known for both sides, see NdvOfKeys.
+  // About how many different values an output column has at most, if it has few. This is known for the same plans. See NdvOfKeys for what
+  // it says about a join.
   std::vector<std::optional<double>> col_most;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;
@@ -70,8 +70,9 @@ std::atomic<uint64_t>& RowsWorthALook();
 // as well, if two of the tables have so many pairs.
 inline constexpr double kPairsWorthALook = 1e8;
 
-// The NDVs of two columns that a join compares. If one of them is a text with few values and nobody knows anything about the other one, it
-// stays unknown: that can be the key of a table, and then each row has one partner, however few values there are.
+// The NDVs of two columns that a join compares. Bounds can be far too high, so they only make NDVs smaller than they are without them. The
+// larger one of the two counts. So a join gets more rows than without bounds if both columns have few values, and never fewer. If one of
+// them may be the key of a table, each row has one partner, however few values the other one has.
 std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column);
 
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).

@@ -72,7 +72,7 @@ std::string Show(Memory& memory, const BoundPlan& plan, GroupState& groups) {
 
 // The groups come out in the same order too, as the first row of each group is the same.
 void SameGroupsAsText() {
-  const std::vector<std::vector<Expr>> keys{{Col("s")}, {Col("s"), Col("n")}, {Col("s"), Col("u")}, {Col("n"), Col("u"), Col("s")}};
+  const std::vector<std::vector<Expr>> keys{{Col("s")}, {Col("s"), Col("n")}, {Col("s"), Col("u")}, {Col("n"), Col("u"), Col("s")}, {Col("s"), Col("v"), Col("u"), Col("n")}};
   size_t repeated = 0;
   for (uint32_t seed = 0; seed < 400; ++seed) {
     std::mt19937 random(seed);
@@ -87,6 +87,8 @@ void SameGroupsAsText() {
     }
     std::shared_ptr<const NestedColumns> entries[2];
     Texts texts[2];
+    // Keys with few values have a shortcut, see SmallKeys. Two dictionaries with hundreds of entries each have too many for it.
+    const int most_entries = pick(0, 3) ? 40 : 400;
     for (int batch = pick(2, 8); batch; --batch) {
       const int rows = pick(1, 300);
       std::vector<Column> with, without;
@@ -96,7 +98,8 @@ void SameGroupsAsText() {
           entries[c].reset();
           texts[c].clear();
           // Two entries can have the same text, and one can be empty.
-          for (int i = pick(1, 40); i; --i) texts[c].push_back(std::string(size_t(pick(0, 2)), 'x') + std::to_string(pick(0, 30)).substr(size_t(pick(0, 1))));
+          for (int i = pick(most_entries / 40, most_entries); i; --i)
+            texts[c].push_back(std::string(size_t(pick(0, 2)), 'x') + std::to_string(pick(0, most_entries * 3 / 4)).substr(size_t(pick(0, 1))));
           entries[c] = MakeEntries(memory, texts[c]);
         }
         Rows numbers;
@@ -165,17 +168,28 @@ void TextsThatAreTooLongTogether() {
 }
 
 void GroupsWithoutMemoryForTheTable() {
-  const auto plan = BindGroupBy(BindInput(Schema{{{"s", Type::Utf8}}}), {Col("s")}, {CountRows()});
-  Memory source, memory(64 << 10);
+  Memory source;
   const Texts texts{"x", "y", "x"};
   // As if a million entries followed.
   const auto entries = NestedColumns::MakeDictionary(source.budget, Type::Utf8, 1 << 20, MakeStrings(source.budget, 3, 4,
       [&](size_t i) { return StringValue(texts[i]); }));
-  const Column columns[]{Coded(source, entries, {0, 1, 2, std::nullopt, 0})};
-  KernelScratch scratch(&memory.resource);
-  GroupState groups(&memory.resource, plan, &memory.resource);
-  for (int i = 0; i < 2; ++i) AccumulateGroups(scratch, plan, columns, 0, 5, {}, groups);
-  CHECK(Show(memory, plan, groups) == "\"x\" 6\n\"y\" 2\nnull 2\n");
+  const auto small = MakeEntries(source, {"y", "z", "z"});
+  const auto coded = Coded(source, entries, {0, 1, 2, std::nullopt, 0});
+  const Column columns[]{coded, coded, coded};
+  const Schema schema{{{"s", Type::Utf8}, {"t", Type::Utf8}, {"u", Type::Utf8}}};
+  for (const auto& [keys, wanted] : std::vector<std::pair<std::vector<Expr>, std::string>>{
+           {{Col("s")}, "\"z\" 2\n\"y\" 3\n\"x\" 6\nnull 2\n"},
+           {{Col("s"), Col("t"), Col("u")}, "\"z\" \"z\" \"z\" 2\n\"y\" \"y\" \"y\" 3\n\"x\" \"x\" \"x\" 6\nnull null null 2\n"}}) {
+    Memory memory(64 << 10);
+    const auto plan = BindGroupBy(BindInput(schema), keys, {CountRows()});
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    // A small dictionary before it has a table, which is not for these entries.
+    const auto before = Coded(source, small, {2, 1, 0});
+    AccumulateGroups(scratch, plan, std::vector<Column>(3, before), 0, 3, {}, groups);
+    for (int i = 0; i < 2; ++i) AccumulateGroups(scratch, plan, columns, 0, 5, {}, groups);
+    CHECK(Show(memory, plan, groups) == wanted);
+  }
 }
 }  // namespace
 

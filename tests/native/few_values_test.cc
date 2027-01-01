@@ -45,8 +45,8 @@ int64_t Number(const Table& table) {
 // The condition on `c` leaves fewer rows. It must not make the planner join two tables over `c` alone, which would give millions of pairs.
 // Each table can be a file or in memory. All columns have 7 different values or fewer, in any order or sorted.
 const std::map<std::string, std::string> kColumns{
-    {"a text", "'zone ' || i * 31 % 7"}, {"a long text", "repeat('a long name of a zone ', 20) || i * 31 % 7"}, {"a text or NULL", "CASE WHEN i % 5 > 0 THEN 'zone ' || i * 31 % 7 END"},
-    {"a flag", "i * 31 % 7 > 2"}, {"a double", "i * 31 % 7 / 3"}, {"a sorted text", "'zone ' || i // 900"}};
+    {"a text", "'zone ' || i * 31 % 7"}, {"a long text", "repeat('a long name of a zone ', 3) || i * 31 % 7"}, {"a text or NULL", "CASE WHEN i % 5 > 0 THEN 'zone ' || i * 31 % 7 END"},
+    {"texts without a letter", "CASE WHEN i < 4000 THEN '' ELSE 'zone ' || i * 31 % 7 END"}, {"a flag", "i * 31 % 7 > 2"}, {"a double", "i * 31 % 7 / 3"}, {"a sorted text", "'zone ' || i // 900"}};
 // Our own files have no dictionaries for these.
 const std::map<std::string, std::string> kOnlyInMemory{{"integers far apart", "i * 31 % 7 * 1000000007"}, {"a decimal", "(i * 31 % 7 * 1000000007)::DECIMAL(30, 2)"}};
 std::string Rows(const std::string& value) { return "SELECT i * 7919 % 2000 AS k, i * 13 % 100 AS x, " + value + " AS c FROM range(6000) AS t(i)"; }
@@ -86,6 +86,7 @@ void InMemory(const Folder& folder, Session& session) {
   }
   look = usual;
 }
+
 // What the planner believes about a column of 60,000 rows in memory. It looks at 64 places that are spread over the table, and not only at
 // its first rows.
 void TheLookCountsValues(Session& session) {
@@ -103,9 +104,34 @@ void TheLookCountsValues(Session& session) {
     if (got.has_value() != least.has_value() || (got && (*got < *least || *got > *most))) throw std::runtime_error(name + ": " + (got ? std::to_string(*got) : "nothing"));
   }
 }
+
+// The bound of a column can be far too high. So it must not make a join smaller than it is without one: there the larger table has one
+// partner for each row.
+void BoundsOnlyMakeJoinsLarger() {
+  using Number = std::optional<double>;
+  const auto side = [](double rows, Number ndv, Number most) {
+    sql::QueryStats stats;
+    stats.rows = stats.base_rows = rows;
+    stats.col_ndv = {ndv};
+    stats.col_most = {most};
+    return stats;
+  };
+  const auto rows = [](const sql::QueryStats& left, const sql::QueryStats& right) {
+    const auto both = sql::EstimateEquiJoinCardinality(left.rows, left.base_rows, right.rows, right.base_rows, {sql::NdvOfKeys(left, 0, right, 0)}).rows;
+    CHECK(both == sql::EstimateEquiJoinCardinality(right.rows, right.base_rows, left.rows, left.base_rows, {sql::NdvOfKeys(right, 0, left, 0)}).rows);
+    return both;
+  };
+  CHECK(rows(side(200'000, {}, {}), side(300, {}, {})) == 200'000);
+  CHECK(rows(side(200'000, {}, 15'000), side(300, {}, 60)) == 200'000);
+  CHECK(rows(side(200'000, {}, 20), side(300, {}, {})) == 200'000);  // The smaller table can have a key there.
+  CHECK(rows(side(200'000, {}, 20), side(300, {}, 60)) == 1'000'000);
+  CHECK(rows(side(200'000, 1000, 2000), side(300, 300, {})) == 60'000);  // The range is tighter.
+  CHECK(rows(side(200'000, 200'000, 20), side(300, 300, 10)) == 3'000'000);  // Integers far apart.
+}
 }  // namespace
 
 int main() {
+  RUN(BoundsOnlyMakeJoinsLarger());
   const Folder folder;
   Session session(MakeTestRuntime({2, 2, 512 << 20}), 256 << 20);
   EnableParquetSql(session);
