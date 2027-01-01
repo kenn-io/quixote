@@ -828,7 +828,7 @@ class SortState {
         contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), addresses_(steps.addresses),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
-        buffered_(resource_.get()), buffered_numbers_(resource_.get()), split_(resource_.get()),
+        buffered_(resource_.get()), buffered_numbers_(resource_.get()), marks_(resource_.get()), split_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), position_(plan_->row_offset), offset_(plan_->row_offset),
@@ -972,7 +972,7 @@ class SortState {
       if (!eof) return InvokeResult::Waiting;
       ProfileScope phase(output_->op);
       input_finished_ = true;
-      cut_.bound.reset();  // Its keys can be large, and no row is compared with them any more.
+      ForgetBound();
       if (!split_.last.empty()) {
         WriteLast();
       } else if (external_ && !external_->runs.empty() && !Collected()) {
@@ -2153,6 +2153,15 @@ class SortState {
   };
   static constexpr uint64_t kCopyRows = 10;
 
+  // A sort that is short of memory can write a run each time before it has enough rows to look for a bound among them. So each run
+  // leaves marks: rows at even distances, which stand for themselves and for the rows since the mark before. Once all marks up to
+  // one stand for as many rows as the limit, no later row can be in the result.
+  struct Mark {
+    Bound row;
+    uint64_t rows = 0;
+  };
+  static constexpr uint64_t kMarksOfRun = 16;
+
   // A sort that just misses its memory. It writes the rows to disk that come last in the order, and keeps the others. These go
   // out as if nothing was on disk, and the files follow after them. All rows of a file come after those in memory, and equal
   // ones too, because the bound between them also has a place. If memory gets short once more and few rows after the bound
@@ -2293,17 +2302,24 @@ class SortState {
     const auto place = size_t(size * share + 3 * std::sqrt(size * share * (1 - share))) + 1;
     if (place >= sample.size()) return {};
     std::ranges::nth_element(sample, sample.begin() + place, [this](SortRow a, SortRow b) { return BeforeWinner(a, b); });
-    const auto [batch, row] = sample[place];
-    if (row > UINT32_MAX) return {};
-    const auto selected = static_cast<uint32_t>(row);
+    if (sample[place].row > UINT32_MAX) return {};
+    return BoundAt(sample[place]);
+  }
+
+  Bound BoundAt(SortRow at) const {
+    const auto selected = static_cast<uint32_t>(at.row);
     Bound found(resource_.get());
-    found.number = batch_numbers_[batch];
-    found.row = row;
+    found.number = batch_numbers_[at.batch];
+    found.row = at.row;
     found.keys.resize(plan_->schema.fields.size());
     for (const auto& key : plan_->order)
-      found.keys[key.column] = GatherColumn(budget_, plan_->schema.fields[key.column], Columns(batches_[batch])[key.column],
+      found.keys[key.column] = GatherColumn(budget_, plan_->schema.fields[key.column], Columns(batches_[at.batch])[key.column],
                                             std::span(&selected, 1), true);
     return found;
+  }
+
+  bool BeforeBound(const Bound& a, const Bound& b) const {
+    return Before(a.keys, 0, b.keys, 0, std::tie(a.number, a.row) < std::tie(b.number, b.row));
   }
 
   // Calls `visit` for each row of a batch that comes before the bound.
@@ -2432,7 +2448,7 @@ class SortState {
         StartCutPass(query, Cut::Phase::Count, batches_.size());
         return InvokeResult::Ready;
       }
-      cut_.bound.swap(cut_.candidate);
+      if (!cut_.bound || BeforeBound(*cut_.candidate, *cut_.bound)) cut_.bound.swap(cut_.candidate);
       if (auto* cutoff = input_->channel->cutoff.get())
         PublishCutoff(*cutoff, *plan_, cut_.bound->keys, 0, cut_.bound->number + cut_.bound->row);
       // To copy the rows that stay takes longer than to sort all, if they are many. The scan drops rows in any case.
@@ -2517,7 +2533,7 @@ class SortState {
       query.Wake();
       return InvokeResult::Ready;
     }
-    if (input_finished_) cut_.bound.reset();  // As at the end of the input.
+    if (input_finished_) ForgetBound();
     MaybeFlush(query);  // The search took the place of a look at the memory after the last batch.
     return InvokeResult::Ready;
   }
@@ -2919,10 +2935,51 @@ class SortState {
     return FinishRun();
   }
 
+  // At the end of the input. Its keys can be large, and no row is compared with them any more.
+  void ForgetBound() {
+    cut_.bound.reset();
+    marks_.clear();
+    marked_rows_ = 0;
+  }
+
+  // Keeps marks of the run that has been written, and the bound that follows from all of them.
+  void MarkRun() {
+    if (!plan_->row_limit || input_finished_) return;
+    const auto limit = *plan_->row_limit, rows = std::min<uint64_t>(keys_ ? keys_->size() : order_.rows.size(), limit);
+    // The sort can do without a bound, so the marks take little. If there is not room for many, each stands for more rows.
+    const uint64_t room = budget_->state()->limit / 128, each = sizeof(Mark) + plan_->schema.fields.size() * sizeof(Column);
+    const auto step = std::max<uint64_t>({1, rows / kMarksOfRun, std::min(rows, 2 * limit / std::max<uint64_t>(1, room / each))});
+    const auto later = [this](const Mark& a, const Mark& b) { return BeforeBound(a.row, b.row); };
+    GetsMemory([&] {
+      for (auto at = step; at <= rows; at += step) {
+        const auto row = WithRows(at - 1, 1, [](const auto& sorted) { return SortRow{sorted[0].batch, sorted[0].row}; });
+        auto bytes = each;
+        for (const auto& key : plan_->order)
+          if (const auto& column = Columns(batches_[row.batch])[key.column]; plan_->schema.fields[key.column].type.has_byte_offsets() && Valid(column, row.row))
+            bytes += StringAt(column, row.row)->size();
+        if (bytes * (marks_.size() + 1) > room || row.row > UINT32_MAX) return;  // A long text can be most of the memory.
+        marks_.push_back({BoundAt(row), step});
+        std::ranges::push_heap(marks_, later);
+        marked_rows_ += step;
+      }
+    });
+    // The last mark is not needed if the others stand for enough rows.
+    while (!marks_.empty() && marked_rows_ - marks_.front().rows >= limit) {
+      marked_rows_ -= marks_.front().rows;
+      std::ranges::pop_heap(marks_, later);
+      marks_.pop_back();
+    }
+    if (marks_.empty() || marked_rows_ < limit || (cut_.bound && !BeforeBound(marks_.front().row, *cut_.bound))) return;
+    if (!GetsMemory([&] { cut_.bound.emplace(marks_.front().row); })) return;
+    cut_.drops = true;
+    if (auto* cutoff = input_->channel->cutoff.get()) PublishCutoff(*cutoff, *plan_, cut_.bound->keys, 0, cut_.bound->number + cut_.bound->row);
+  }
+
   // `shared` says that several contexts have written the run.
   InvokeResult FinishRun(bool shared = false) {
     auto& ext = *external_;
     ext.flush = false;
+    MarkRun();
     ForgetOrder();
     ext.run_position = 0;
     // Nobody can read the blocks of several contexts without the list of them. So the rows go first, to make room for it.
@@ -3350,6 +3407,8 @@ class SortState {
   bool heap_ = false;
   std::optional<Batch> pending_;
   Cut cut_;
+  std::pmr::vector<Mark> marks_;  // A heap with the last one in the order on top. Together they stand for these rows:
+  uint64_t marked_rows_ = 0;
   Split split_;
   std::atomic<bool> split_refused_{false};
   // Of a pass over the batches: how many nobody has claimed yet, how many are not done, and the rows before the candidate.
