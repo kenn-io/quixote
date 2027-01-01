@@ -132,7 +132,8 @@ InvokeResult Iteration::Between(QueryState& query, size_t context) {
 }
 
 // A round asks for a kept part when it gets to it. Every context has to come to the stages of that part,
-// because a scan ends when all of them have seen its end.
+// because a scan ends when all of them have seen its end. They do so without this wake as well, only later: the size of a part is not
+// known until it is complete, so the round has all contexts until then, and each of them asks for the part itself.
 void Iteration::WakeForParts(QueryState& query) {
   if (asked_.load(std::memory_order_relaxed) == kept_.size()) return;
   const size_t asked = std::ranges::count_if(kept_, [](const SharedReader& kept) { return kept.part().requested.load(); });
@@ -199,6 +200,8 @@ void Iteration::Open(QueryState& query, size_t context) {
   round_ = std::move(round);
   phase_ = Phase::Run;
   gate_.Open();
+  // This only saves time. The rows of the round wait for nothing, so the context that comes first reads them at once, and their end
+  // wakes the others.
   if (others) query.Wake();
 }
 

@@ -3551,6 +3551,8 @@ struct RangeProbe {
   uint32_t last = missing;        // the last build row that it got from the order
   uint32_t from = 0;              // It had all build rows before this one when it turned to the order.
   std::optional<std::pair<int64_t, uint32_t>> after;  // Once the order is gone, leave out what was before this: key and row.
+  // On disk: whether all candidates so far come from an order, and whether none of them needs a test for the end.
+  bool all_ordered = true, all_exact = true;
 };
 
 struct ProbeContext {
@@ -3651,25 +3653,36 @@ class GraceJoin {
     std::pmr::vector<FrameRows> rows;
     bool build = false;
   };
+  // Rows by a part of the hash of their key.
+  using KeyCounts = std::array<uint32_t, 32>;
   struct Partition {
     std::optional<SpillFile> build, probe;
     uint64_t build_rows = 0;
     std::optional<uint64_t> first_hash;
     bool different_hashes = false, null_keys = false;
     uint8_t depth = 0;
+    KeyCounts keys{};  // of the build rows, if the join has a range
+    // Among how many rows with its key a build row stands, on average. One key with half of the rows counts for much, and many others
+    // beside it change little. This is a guess that can be wrong by a third.
+    double RowsOfAKey() const {
+      double rows = 0, squares = 0;
+      for (const double count : keys) rows += count, squares += count * count;
+      constexpr double m = std::tuple_size_v<KeyCounts>;
+      return rows ? (m * squares - rows * rows) / (m - 1) / rows : 0;
+    }
   };
  public:
   // With `order` the rows come out with the number of their left row in one more column. The left rows get it when they are
   // read, and take it with them to disk.
-  GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts,
+  GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<BudgetResource>& resource, size_t contexts,
             const RestoredOrder* order, JoinReplaySteps steps)
-      : plan_(plan), budget_(budget), r_(r), order_(order), left_schema_(plan.left.plan->schema), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
+      : plan_(plan), budget_(budget), resource_(resource), r_(resource.get()), order_(order), left_schema_(plan.left.plan->schema), probe_bytes_(std::min<uint64_t>(budget->state()->limit / 8, 1 << 20)),
         contexts_(budget->state()->limit / contexts >= steps.context_bytes ? contexts : 1), steps_(steps),
         filter_non_throwing_(FilterNeverThrows(plan)),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
-        roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
-        buffer_(r), flush_(r), matches_(r), others_(r), emitted_(plan, r), parts_(r),
-        left_hits_(r), read_hits_(r), right_hits_(r) {
+        roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r_),
+        buffer_(r_), flush_(r_), matches_(r_), others_(r_), emitted_(plan, r_), parts_(r_),
+        left_hits_(r_), read_hits_(r_), right_hits_(r_) {
     const auto nleft = plan.left.plan->schema.fields.size();
     matches_.AddMatches(plan);
     if (order_) {
@@ -3802,7 +3815,7 @@ class GraceJoin {
       }
       return InvokeResult::Ready;
     }
-    if (probing_) return ProbeRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
+    if (probing_) return ProbeRange(q, contexts_ == 1 ? 0 : index, local(contexts_ == 1 ? 0 : index), out, lock);
     if (emitting_) return EmitRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
     if (JoinFlush(q, index)) return InvokeResult::Ready;
     if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
@@ -3889,6 +3902,10 @@ class GraceJoin {
       left_hits_.swap(read_hits_);
       position_ = published_ = unmatched_ = 0;
       SizePairs(matches_);
+      if (std::exchange(wants_order_, false)) {
+        search_.emplace(plan_, *terms_, resource_, budget_, contexts_);
+        if (!search_->PrepareNow(chunk_->batches(), static_cast<uint32_t>(chunk_->row_count()), budget_->state()->Room(), q)) search_.reset();
+      }
       probing_ = true;
       q.Wake();
       if (contexts_ > 1 && !Pressure(0)) return ReadProbe(q, index, part);
@@ -3900,6 +3917,7 @@ class GraceJoin {
       q.Wake();
       return InvokeResult::Ready;
     }
+    search_.reset();
     chunk_.reset();
     ++pass_;
     chunk_ready_ = probe_done_ = false;
@@ -4171,6 +4189,8 @@ class GraceJoin {
         budget_->state()->StaysShort([&] { return split_ ? Full(buffered_bytes_) : Pressure(buffered_bytes_); })) flush_due_ = true;
     const auto depth = parts_.back().depth;
     auto* filter = build && !split_ ? filter_.get() : nullptr;
+    if (build && !terms_known_) terms_ = RangeTerms::Find(plan_), terms_known_ = true;
+    const bool counts_keys = build && terms_;
     ++assigning_;
     if (contexts_ > 1) {
       if (!flush_due_ && (!staged_.empty() || !(build ? build_eof_ : probe_eof_))) q.Wake();
@@ -4183,6 +4203,7 @@ class GraceJoin {
     std::array<uint32_t, kPartitions + 2> counts{};
     std::array<uint64_t, kPartitions> first_hash{};
     std::array<bool, kPartitions> different{};
+    std::array<KeyCounts, kPartitions> of_keys{};
     std::pmr::vector<uint8_t> buckets(n, r_);
     const auto assign = [&](uint32_t i, uint64_t hash, bool valid) {
       size_t bucket = keep_nulls ? kPartitions : kPartitions + 1;
@@ -4190,6 +4211,7 @@ class GraceJoin {
         bucket = (depth ? Mix(hash + depth) : hash) % kPartitions;
         if (!counts[bucket]) first_hash[bucket] = hash;
         else different[bucket] |= first_hash[bucket] != hash;
+        if (counts_keys) ++of_keys[bucket][(hash >> 16) % of_keys[bucket].size()];
       }
       buckets[i] = static_cast<uint8_t>(bucket);
       ++counts[bucket];
@@ -4245,6 +4267,7 @@ class GraceJoin {
       auto& part = parts_[partition_base_ + kPartitions - i];
       if (!part.first_hash) part.first_hash = first_hash[i];
       part.different_hashes |= different[i] || *part.first_hash != first_hash[i];
+      if (counts_keys) std::ranges::transform(part.keys, of_keys[i], part.keys.begin(), std::plus<>());
     }
     --assigning_;
     // The next step does a flush that is due. Another thread begins to write at once then, and needs the memory that this
@@ -4421,6 +4444,7 @@ class GraceJoin {
     if (!chunk_) {
       part.different_hashes = false;  // Subsequent chunks share one probe match history.
       chunk_begin_ = build_reader_.offset();
+      wants_order_ = terms_ && part.RowsOfAKey() >= RangeSearch::kMany;
       chunk_.emplace(plan_, r_, budget_->state());
       matches_.build_largest = matches_.build_bytes = 0;
     }
@@ -4436,7 +4460,8 @@ class GraceJoin {
       chunk_rows_ += frame_->num_rows();
       frame_.reset();
     }
-    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * BuildStore::kIndexRow, build_reader_.offset() - chunk_begin_))) {
+    const auto row_bytes = BuildStore::kIndexRow + (wants_order_ ? RangeSearch::kRowBytes : 0);
+    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * row_bytes, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
         frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
         if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
@@ -4489,10 +4514,86 @@ class GraceJoin {
   uint32_t ProbeRows() const {
     if (!probed_rows_) return steps_.rows;
     const auto rows = matches_.pairs * probed_rows_ / std::max(probed_pairs_, probed_rows_);
-    return std::max<uint64_t>(rows / steps_.rows, 1) * steps_.rows;
+    // Where a row has many partners, few of them make a batch. The other contexts would wait for each further batch of a longer range.
+    return rows < steps_.rows ? std::max<uint64_t>(rows, std::min<uint32_t>(steps_.rows, 16)) : rows / steps_.rows * steps_.rows;
   }
 
-  InvokeResult ProbeRange(QueryState& q, ProbeContext& p, OutputState& out,
+  // Finds the next candidates in a chunk whose keys can have an order. A row whose key has one only gets the build rows in its range.
+  void SearchRange(QueryState& q, size_t context, ProbeContext& p) {
+    const bool skip_matched = RightOnly(plan_.type) && filter_non_throwing_;
+    // One match settles a row of a semi or anti join.
+    const bool one_is_enough = LeftOnly(plan_.type) && search_->rest(true).predicates.empty();
+    auto& r = *p.range;
+    if (p.candidates.empty()) r.all_ordered = r.all_exact = true;
+    p.candidates.reserve(matches_.pairs);  // Nothing may allocate while there is a Reading.
+    size_t visited = 0;
+    const auto goes_on = [&] { return p.candidates.size() < matches_.pairs && visited < kPairs * 4; };
+    while (p.lane < p.count && goes_on()) {
+      if (p.lane == p.probed) {
+        const auto n = std::min(kLookup, p.count - p.lane);
+        chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
+        p.probed += n;
+        r.bound = search_->Bind(context, *p.left, p.begin + p.lane, n);
+        r.enters = true;
+      }
+      uint32_t key = missing, tested = 0;  // that ended with so many rows tested one by one
+      {
+        const auto reading = search_->Read(context);
+        if (!reading && !r.enters && r.stop) {
+          // The query took the memory of the order back in the middle of this row. Go through all rows of the key, without those before.
+          r.after = {KeyOf(r.last), r.last};
+          r.place = r.stop = 0;
+          p.next = p.lookup.groups[p.lane % kLookup];
+        }
+        while (p.lane < p.probed && !tested && goes_on()) {
+          const auto row = p.begin + p.lane, lane = p.lane % kLookup, head = p.lookup.groups[lane];
+          if (std::exchange(r.enters, false)) {
+            r.place = r.stop = r.tested = 0;
+            r.after.reset();
+            p.next = head;
+            if (const auto found = reading && head != missing && *r.bound ? search_->Find(reading, head, lane) : std::nullopt) {
+              r.place = found->begin, r.stop = found->end, r.exact = found->exact;
+              if (r.place < r.stop && one_is_enough && r.exact) r.stop = r.place + 1;
+              p.next = r.place < r.stop ? search_->RowAt(reading, r.place) : missing;
+            }
+          }
+          if (LeftOnly(plan_.type) && left_hits_[row] != std::byte{}) p.next = missing;
+          if (p.next != missing && r.stop) {
+            // All that the order has for the row, as far as there is room.
+            const auto end = static_cast<uint32_t>(std::min<size_t>(r.stop, r.place + matches_.pairs - p.candidates.size()));
+            visited += end - r.place;
+            for (; r.place < end; ++r.place) {
+              const auto build_row = search_->RowAt(reading, r.place);
+              if (!skip_matched || !right_hits_.Test(build_row)) p.candidates.push_back({row, build_row});
+            }
+            r.last = search_->RowAt(reading, end - 1);
+            r.all_exact &= r.exact;
+            p.next = end < r.stop ? search_->RowAt(reading, end) : missing;
+          } else if (p.next != missing) {
+            ++visited;
+            const bool known = r.after && std::pair(KeyOf(p.next), p.next) <= *r.after;
+            if (!known && (!skip_matched || !right_hits_.Test(p.next))) p.candidates.push_back({row, p.next});
+            r.all_ordered = false;
+            ++r.tested;
+            p.next = chunk_->Next(p.next);
+          }
+          if (p.next == missing) {
+            if (r.tested >= RangeSearch::kFewest) key = head, tested = r.tested;
+            r.enters = true;
+            ++p.lane;
+          }
+        }
+      }
+      if (tested) search_->TestedKey(context, key, tested, q, [&](uint32_t build_row) { return chunk_->Next(build_row); });
+    }
+  }
+  // By what the order goes, for a row of the chunk.
+  int64_t KeyOf(uint32_t build_row) const {
+    const auto [batch, row] = chunk_->RowOf(build_row);
+    return search_->KeyOf(chunk_->BatchAt(batch), row);
+  }
+
+  InvokeResult ProbeRange(QueryState& q, size_t context, ProbeContext& p, OutputState& out,
                           std::unique_lock<std::mutex>& lock) {
     if (p.left && (p.pending || (p.lane == p.count && p.candidates.empty()))) {
       if (p.begin != published_) return InvokeResult::OutputBlocked;
@@ -4526,6 +4627,8 @@ class GraceJoin {
       p.pairs = 0;
       p.next = missing;
       p.candidates.clear();
+      p.range.reset();
+      if (search_ && search_->ready()) p.range.emplace();
     }
     // Each range owns its lookup scratch and left-hit bytes through publication.
     // With one scratch context, any executor context may drive it under the lock.
@@ -4540,7 +4643,8 @@ class GraceJoin {
     const auto kept = p.candidates.size();  // Pairs that the last batch had no room for.
     const bool skip_matched = right_only && filter_non_throwing_;
     size_t visited = 0;
-    while (p.lane < p.count && p.candidates.size() < matches_.pairs && visited < kPairs * 4) {
+    if (p.range) SearchRange(q, context, p);
+    else while (p.lane < p.count && p.candidates.size() < matches_.pairs && visited < kPairs * 4) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
         chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
@@ -4564,16 +4668,33 @@ class GraceJoin {
     p.pairs += p.candidates.size() - kept;
     if (p.candidates.empty()) return InvokeResult::Ready;
     const bool emits = !LeftOnly(plan_.type) && !right_only;
+    // What the order has not settled.
+    const BoundPlan* filter = plan_.filter ? &*plan_.filter : nullptr;
+    if (p.range && p.range->all_ordered) filter = &search_->rest(p.range->all_exact);
+    if (filter && filter->predicates.empty()) filter = nullptr;
     std::span<const Pair> pairs = p.candidates;
-    if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *chunk_, *p.left, pairs, PairShare(), matches_.largest));
-    const auto taken = pairs.size();
-    if (plan_.filter) {
-      const auto columns = *chunk_->GatherTested(budget_, *r_, *p.left, pairs, q);
-      auto selected = SelectRows(p.scratch, *plan_.filter, columns, 0, pairs.size(), p.selection, nullptr);
+    if (emits || filter) pairs = pairs.first(FitPairs(matches_, *chunk_, *p.left, pairs, PairShare(), matches_.largest));
+    if (filter) {
+      std::span<const uint32_t> selected;
+      for (bool tested = false; !tested;) {
+        try {
+          const auto columns = *chunk_->GatherTested(budget_, *r_, *p.left, pairs, q);
+          selected = SelectRows(p.scratch, *filter, columns, 0, pairs.size(), p.selection, nullptr);
+          tested = true;
+        } catch (const EngineError& error) {
+          // All pairs in a range reach the other conditions at once, and of those tested one by one only a few do. What these conditions
+          // compute can be long texts. So test fewer pairs at a time if there is no memory for that.
+          if (error.code() != ErrorCode::ResourceLimit || pairs.size() == 1) throw;
+          pairs = pairs.first(pairs.size() / 2);
+        }
+        // The next step needs the memory of these texts, too, such as for the rows that it reads.
+        for (auto& slot : p.scratch.slots) slot.ResetBuilt();
+      }
       p.result.clear();
       for (auto i : selected) p.result.push_back(pairs[i]);
-      pairs = p.result;
     }
+    const auto taken = pairs.size();
+    if (filter) pairs = p.result;
     if (!left_hits_.empty())
       for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
     if (!pairs.empty() && emits)
@@ -4639,6 +4760,7 @@ class GraceJoin {
 
   const JoinPlan& plan_;
   std::shared_ptr<QueryBudget> budget_;
+  const std::shared_ptr<BudgetResource> resource_;
   BudgetResource* r_;
   const RestoredOrder* const order_;
   Schema left_schema_;    // of the files, with the number if there is one
@@ -4700,6 +4822,10 @@ class GraceJoin {
   uint64_t tail_bytes_ = 0;
   bool emitting_ = false;
   std::optional<BuildStore> chunk_;
+  // Of a join with a range of a value: the order of the rows of each key in the chunk. Without it the join tests all rows of a key.
+  std::optional<RangeTerms> terms_;
+  std::optional<RangeSearch> search_;
+  bool terms_known_ = false, wants_order_ = false;
   std::optional<Batch> frame_;
   SpillReader build_reader_, probe_reader_;
   std::pmr::vector<std::byte> left_hits_, read_hits_;
@@ -6224,7 +6350,7 @@ class SpillableJoinState final : public JoinState {
       : JoinState(r, budget, plan, contexts),
         order_(plan.KeepsLeftOrder() && output.ordered_output
                    ? std::make_unique<RestoredOrder>(r, budget, plan.schema, output.wanted_rows, contexts) : nullptr),
-        grace_(plan, budget, r.get(), contexts, order_.get(), steps) {
+        grace_(plan, budget, r, contexts, order_.get(), steps) {
     if (order_) order_->rows().op = output.op;
   }
 

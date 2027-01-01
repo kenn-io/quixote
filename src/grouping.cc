@@ -2741,14 +2741,51 @@ size_t GroupState::KeyTextBytes() const {
   return count ? bytes / count : 0;
 }
 
+size_t GroupState::AverageKeyText() const {
+  constexpr size_t kGroups = 1024;
+  const size_t groups = hashes_.size(), step = std::max<size_t>(1, groups / kGroups);
+  size_t bytes = 0, count = 0;
+  for (size_t id = 0; id < groups; id += step, ++count)
+    for (size_t c = 0; c < key_count_; ++c)
+      if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += KeyText(c, Key(id)[c]).size();
+  return count ? (bytes + count - 1) / count : 0;
+}
+
+uint64_t GroupState::FilledBytes() const {
+  constexpr size_t kLookup = 8, kString = 24;  // A string has an entry in its pool, and a place in the lookup of that.
+  return size() * (kLookup + key_count_ * (sizeof(int64_t) + 1) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
+      strings.size() * kString + strings.bytes();
+}
+
 size_t GroupState::ReservedBytes() const {
   return keys_.capacity() * sizeof(int64_t) + valid_.capacity() + accumulators_.capacity() * sizeof(Accumulator) +
       decimal_sums_.capacity() * sizeof(DecimalSum);
 }
 
-void GroupState::ShrinkToFit() {
+void GroupState::ReleaseTexts(size_t most_groups) {
+  const auto pooled = [&](size_t c) { return InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c); };
+  size_t texts = 0;
+  for (size_t c = 0; c < key_count_; ++c) texts += size() * pooled(c);
+  if (size() > most_groups || strings.size() / 2 <= texts) return;
+  try {
+    auto kept = strings.Empty();
+    std::pmr::vector<int64_t> keys(keys_, resource_);
+    for (size_t c = 0; c < key_count_; ++c)
+      if (pooled(c))
+        for (size_t id = 0; id < size(); ++id)
+          if (Valid(id)[c]) keys[id * key_count_ + c] = kept.Intern(strings, static_cast<size_t>(Key(id)[c]));
+    strings = std::move(kept);
+    keys_ = std::move(keys);
+  } catch (const EngineError& error) {
+    // Without memory for a copy the texts stay as they are.
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
+void GroupState::ShrinkToFit(size_t most_groups) {
+  ReleaseTexts(most_groups);
   auto shrink = [](auto& data) {
-    if (data.capacity() / 2 > data.size()) data.shrink_to_fit();
+    if (data.capacity() / 2 > data.size()) ShrinkIfPossible(data);
   };
   shrink(keys_);
   shrink(valid_);
