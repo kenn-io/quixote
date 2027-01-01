@@ -282,7 +282,8 @@ No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
 column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
 instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
 If the program crashes, neither these addresses nor the rows in them are in its
-core dump on Linux.
+core dump on Linux. Small blocks of query data and the data of your own program
+still can be, so treat a dump as if it had your rows.
 
 ## Match rows by time
 
