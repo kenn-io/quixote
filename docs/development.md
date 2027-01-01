@@ -24,39 +24,30 @@ The wheel workflow selects Xcode 26.3 explicitly for SDK and wheel qualification
 The macOS 15 runner's default Xcode 16.4 lacks `std::jthread`, which the native
 tests use. The compiler version and macOS deployment target are separate settings.
 
-CMake uses ccache when it is on `PATH` or installed as `prefix/ccache/ccache`.
+CMake uses ccache when it is on `PATH`.
 The launcher caps the shared host cache at 8 GiB and hashes compiler contents.
 Use the same launcher for research configurations; do not create a cache per
-experiment. Check actual hits with `prefix/ccache/ccache --show-stats` after a
-rebuild. Optimization flags and debug paths are unchanged. C++ module scanning
-is disabled by default: the project has no modules, and GCC's scan flags bypass
+experiment. Check actual hits with `ccache --show-stats` after a rebuild.
+Optimization flags and debug paths are unchanged. C++ module scanning is
+disabled by default: the project has no modules, and GCC's scan flags bypass
 the cache. The standalone consumer fixture sets this explicitly because it
 does not inherit development settings from the installed SDK.
 
-For a local Linux x86-64 installation of the qualified ccache 4.14.2 binary:
+[mise](https://mise.jdx.dev) installs CMake, Ninja, ccache and, on Linux, mold.
+`mise.lock` holds their versions and hashes, and CI uses the same ones.
+`MISE_DATA_DIR` keeps them in this checkout:
 
 ```sh
-mkdir -p prefix/ccache
-curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/ccache.tar.xz
-printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/ccache.tar.xz | sha256sum --check
-tar -xJf prefix/ccache/ccache.tar.xz -C prefix/ccache --strip-components=1
-export PATH="$PWD/prefix/ccache:$PATH"
+export MISE_DATA_DIR="$PWD/prefix/mise"
+mise trust
+mise install
+eval "$(mise env)"
 ```
 
-On macOS use the upstream Darwin universal binary in the same local layout.
 The compiler cache is a development tool, not a library or wheel dependency.
+Linux development presets use mold with GCC/Clang.
 
-Linux development presets use mold with GCC/Clang. Install the pinned upstream
-[mold 3.0.0 binary](https://github.com/rui314/mold/releases/tag/v3.0.0) locally:
-
-```sh
-mkdir -p prefix/mold
-curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold-3.0.0-x86_64-linux.tar.gz
-printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold-3.0.0-x86_64-linux.tar.gz | sha256sum --check
-tar -xzf prefix/mold-3.0.0-x86_64-linux.tar.gz -C prefix/mold --strip-components=1
-```
-
-CMake finds `ld.mold` on `PATH` or in `prefix/mold/bin` and passes its directory
+CMake finds `ld.mold` on `PATH` and passes its directory
 to the compiler driver at link time. Verify the actual linker with
 `readelf -p .comment build/dev/error_test`. An explicit `CMAKE_LINKER_TYPE`
 overrides this development default. macOS keeps its native linker, and normal
@@ -69,7 +60,7 @@ programs together take 13 GB. For a debugger configure with
 `-DQUIXOTE_LINK_DEBUG_INFO=ON`; only the programs link again.
 
 ```sh
-uv python install --install-dir prefix/python --no-bin 3.14.4
+uv python install --install-dir prefix/python --no-bin
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv sync --managed-python --locked --no-install-project --group dev --group interop
 uv run --no-sync python scripts/workspace.py check
 cmake --preset dev
@@ -176,7 +167,7 @@ Build a local wheel using the locked environment and installed CMake/Ninja:
 
 ```sh
 uv build --wheel --no-build-isolation --python .venv/bin/python
-uv venv build/wheel-check --python 3.14.4
+uv venv build/wheel-check
 uv pip install --python build/wheel-check/bin/python --no-deps dist/quixote_engine-*.whl
 uv run --no-project --python build/wheel-check/bin/python python -I -c 'import quixote; print(quixote.__version__)'
 ```
@@ -219,22 +210,16 @@ Native CTest continues to use the ordinary sanitizer preset.
 
 Windows builds use clang-cl with the MSVC runtime, because MSVC has no 128-bit
 integer type. Install the Visual Studio 2022 Build Tools (C++ workload and
-Windows SDK), then keep LLVM 23.1.6, ccache 4.14.2, CMake and Ninja in
-`prefix/`. From PowerShell in the checkout, on x86-64:
+Windows SDK). mise installs LLVM, ccache, CMake and Ninja. From PowerShell in the
+checkout, on x86-64:
 
 ```powershell
-New-Item -ItemType Directory -Force prefix\llvm, prefix\ccache | Out-Null
-curl.exe -fL -o prefix\llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz
-(Get-FileHash -Algorithm SHA256 prefix\llvm.tar.xz).Hash  # 16AF05919CF36958DFB4DDAA4FC4D9D4FF577F5DAEB76BC112EA49CD8CED82B2
-tar -xf prefix\llvm.tar.xz -C prefix\llvm --strip-components=1
-curl.exe -fL -o prefix\ccache\ccache.zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
-(Get-FileHash -Algorithm SHA256 prefix\ccache\ccache.zip).Hash  # 6993CE645E53192CEC592EE23186200B574AC4C59097ECDE8D9CFD681B47AE84
-tar -xf prefix\ccache\ccache.zip -C prefix\ccache --strip-components=1
-uv venv prefix\tools
-uv pip install --python prefix\tools cmake==4.4.5 ninja==1.13.2
-$env:PATH = "$PWD\prefix\llvm\bin;$PWD\prefix\ccache;$PWD\prefix\tools\Scripts;$env:PATH"
+$env:MISE_DATA_DIR = "$PWD\prefix\mise"
+mise trust
+mise install
+mise env -s pwsh | Out-String | Invoke-Expression
 $env:UV_PYTHON_INSTALL_DIR = "$PWD\prefix\python"
-uv python install --no-bin 3.14.4
+uv python install --no-bin
 uv sync --managed-python --locked --no-install-project --group dev --group interop
 cmake --preset windows
 cmake --build --preset windows
@@ -244,12 +229,9 @@ $env:QUIXOTE_TEST_PARQUET = "1"; $env:QUIXOTE_TEST_EXTENSION_DIR = "$PWD\build\w
 uv run --no-sync pytest tests/python
 ```
 
-On ARM64 hosts use the `aarch64-pc-windows-msvc` LLVM archive (SHA-256
-`fa5a25df6a1405fdfb9942f4d5cc73bfc3b8b31cfd43ee2fbd43bd2e3168be01`), the
-`windows-aarch64` ccache archive
-(`47ea5a0ed661bea53962d8fb8ee9a1769092d979a6f7c73d3081499b3305b2ab`) and
-`cpython-3.14.4-windows-aarch64-none`; uv otherwise installs the emulated x64
-interpreter, which cannot load an ARM64 extension. pyarrow publishes no Windows
+On ARM64 hosts mise picks the ARM64 archives of LLVM and ccache. Install Python with
+`uv python install --no-bin "cpython-$(Get-Content .python-version)-windows-aarch64-none"`;
+uv otherwise installs the emulated x64 interpreter, which cannot load an ARM64 extension. pyarrow publishes no Windows
 ARM64 wheels, so sync without `--group interop` there; the Python tests that use
 pyarrow run on x86-64. The `Windows` workflow builds and runs the native, Python
 and ADBC validation tests on x86-64.

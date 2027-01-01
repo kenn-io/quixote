@@ -20,11 +20,11 @@ target_compile_definitions(version_probe PRIVATE
   QUIXOTE_TEST_CMAKE_VERSION="${{PROJECT_VERSION}}")
 ''')
     build = tmp_path / "build"
-    ccache = shutil.which("ccache") or root / "prefix/ccache/ccache"
+    ccache = shutil.which("ccache")
     flags = [f"-DCMAKE_{language}_COMPILER_LAUNCHER={ccache};max_size=8GiB;compiler_check=content"
              for language in ["C", "CXX"]]
     if sys.platform == "linux":
-        mold = Path(shutil.which("ld.mold") or root / "prefix/mold/bin/ld.mold")
+        mold = Path(shutil.which("ld.mold"))
         flags.append(f"-DCMAKE_EXE_LINKER_FLAGS=-B{mold.parent} -fuse-ld=mold")
     subprocess.run(["cmake", "-S", source, "-B", build, "-G", "Ninja",
                     "-DQUIXOTE_BUILD_PYTHON=ON", "-DBUILD_TESTING=OFF",

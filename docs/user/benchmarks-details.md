@@ -1346,7 +1346,7 @@ The measurements behind this are
 
 This is not an audited TPC-H result. Every number on this page is written by
 [a script](https://github.com/kenn-io/quixote/blob/main/scripts/publish_benchmarks.py) from
-these results, and [`benchmarks.json`](assets/benchmarks.json) holds all of them:
+these results, and <!-- benchmarks: summary_file -->[`benchmarks.json`](https://github.com/kenn-io/quixote/blob/73da34e61e4b98b13568e89a564e472c253e26d3/benchmarks.json)<!-- /benchmarks --> holds all of them:
 
 <!-- benchmarks: sources -->
 
