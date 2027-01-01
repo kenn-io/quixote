@@ -364,14 +364,20 @@ void NoLargerLimitFails() {
   std::string columns;
   for (int c = 0; c < 40; ++c) columns += ", (i * " + std::to_string(c) + " * 0.01)::DECIMAL(9, 2) AS d" + std::to_string(c);
   const auto right = session.Sql("SELECT i AS t" + columns + " FROM range(450) AS r(i)").Collect();
-  const auto query = session.Sql("SELECT CAST(449 AS BIGINT) AS t").AsofJoin(session.FromTable(right), {}, {}, "t", "t");
-  size_t fail = 0, work = 0;
-  for (uint64_t limit = 102 << 10; limit <= 180 << 10; limit += 6 << 10) {
-    const auto got = Run(query, limit, *runtime);
-    if (work && !got) throw std::runtime_error(std::to_string(limit) + " bytes are not enough, although less is");
-    ++(got ? work : fail);
+  const auto one = session.Sql("SELECT CAST(449 AS BIGINT) AS t").AsofJoin(session.FromTable(right), {}, {}, "t", "t");
+  // Here the stage above the join makes lists of its own.
+  auto some = session.Sql("SELECT i * 44 AS t, i AS n FROM range(10) AS r(i)").AsofJoin(session.FromTable(right), {}, {}, "t", "t");
+  std::vector<Expr> doubled;
+  for (const auto& field : some.schema().fields) doubled.push_back(field.name[0] == 'd' ? Col(field.name).Add(Col(field.name)).Alias(field.name) : Col(field.name));
+  for (const auto& query : {one, some.Select(doubled)}) {
+    size_t fail = 0, work = 0;
+    for (uint64_t limit = 102 << 10; limit <= 180 << 10; limit += 6 << 10) {
+      const auto got = Run(query, limit, *runtime);
+      if (work && !got) throw std::runtime_error(std::to_string(limit) + " bytes are not enough, although less is");
+      ++(got ? work : fail);
+    }
+    CHECK(fail && work);
   }
-  CHECK(fail && work);
 }
 
 // A limit, a reader that has enough and a cancelled query leave nothing behind.

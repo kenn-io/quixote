@@ -71,6 +71,11 @@ AsofSpill::AsofSpill(std::shared_ptr<BudgetResource> resource, std::shared_ptr<Q
   auto by_number = std::make_shared<BoundPlan>(BindInput(matched_schema_));
   by_number->order.push_back({matched_schema_.fields.size() - 1, false, false});
   rows_->ordered_output = ordered;
+  // Each batch has a list of its columns. With many columns and little memory these lists take more than the rows. Match() has about
+  // eight of them at once, and Deliver() and a projection above it have a few. The sorts must not take the room for them: with a little
+  // more memory one more run fits into their last merge, and then the join would fail, although it works with less.
+  sorted_->reader_bytes = 10 * rows_schema_.fields.size() * sizeof(Column);
+  ordered_->reader_bytes = 4 * matched_schema_.fields.size() * sizeof(Column);
   // The sorts take their sizes from the thread that makes them.
   const auto before = std::exchange(sort_step_rows, steps);
   sort_rows_ = MakeSortPipeline(std::make_shared<Input>(rows_schema_, rows_), std::move(by_time), sorted_, false, contexts);

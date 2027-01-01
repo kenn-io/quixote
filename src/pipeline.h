@@ -206,6 +206,8 @@ struct OutputState {
   uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
   uint64_t wanted_rows = UINT64_MAX;
+  // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
+  uint64_t reader_bytes = 0;
   // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
   uint64_t ahead_bytes = UINT64_MAX;
   // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
