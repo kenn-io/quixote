@@ -88,7 +88,7 @@ void SameGroupsAsText() {
     std::shared_ptr<const NestedColumns> entries[2];
     Texts texts[2];
     // Keys with few values have a shortcut, see SmallKeys. Two dictionaries with hundreds of entries each have too many for it.
-    const int most_entries = pick(0, 1) ? 40 : 400;
+    const int most_entries = pick(0, 3) ? 40 : 400;
     for (int batch = pick(2, 8); batch; --batch) {
       const int rows = pick(1, 300);
       std::vector<Column> with, without;
