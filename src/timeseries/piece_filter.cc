@@ -123,7 +123,7 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
         earliest = std::min(earliest, first[i]), latest = std::max(latest, last[i]);
       }
     });
-  std::shared_ptr<PieceFilter> out(new PieceFilter(resource, ends.beyond, earliest, latest));
+  std::shared_ptr<PieceFilter> out(new PieceFilter(resource, ends.beyond, earliest, latest, right_rows));
   if (!ranges) return inside ? nullptr : out;
 
   // The time of all series together, in which the ranges lie, and how many pieces there should be of it. A piece is as long as the average
@@ -261,6 +261,19 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
   return some;
 }
 
+// The join takes the columns of a table in memory as they are, and a copy of them comes on top. Each row that goes saves its place in the index
+// of the join, about 20 bytes, and its values in the columns that belong to the query. If that is less, there has to be room for all rows.
+bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, uint64_t some) const {
+  constexpr double kIndexBytes = 20;
+  const auto columns = Columns(batch);
+  const auto rows = batch.num_rows();
+  double borrowed = 0, own = kIndexBytes;  // of a row
+  for (size_t c = 0; c < columns.size(); ++c)
+    (columns[c].ChargedTo(budget) ? own : borrowed) += static_cast<double>(ColumnRangeBytes(schema.fields[c].type, columns[c], 0, rows)) / static_cast<double>(rows);
+  return borrowed * static_cast<double>(some) <= own * static_cast<double>(rows - some) ||
+         (borrowed + kIndexBytes) * static_cast<double>(right_rows_) <= static_cast<double>(budget.state()->limit) / 4;
+}
+
 std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<BudgetResource>& resource, const Schema& schema,
                                          std::span<const size_t> keys, size_t time, const Batch& batch) const {
   // To test a row takes far less than to keep it and to sort it, so it is worth it if a quarter of the rows can go. Once it was not for some
@@ -270,7 +283,7 @@ std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& bud
   const auto rows = batch.num_rows();
   std::pmr::vector<uint32_t> chosen(rows + 1, resource.get());
   const auto some = Choose(resource, schema, keys, time, batch, chosen);
-  const bool drops = some && 4 * (rows - *some) >= rows;
+  const bool drops = some && 4 * (rows - *some) >= rows && MayCopy(*budget, schema, batch, *some);
   patience_.store(drops ? std::min(patience + 3, kPatience) : std::max(patience - 1, 0), std::memory_order_relaxed);
   if (!drops) return {};
   chosen.resize(*some);

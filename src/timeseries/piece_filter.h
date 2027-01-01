@@ -36,8 +36,10 @@ class PieceFilter {
                               std::span<const size_t> keys, size_t time, const Batch& batch) const;
 
  private:
-  PieceFilter(const std::shared_ptr<BudgetResource>& resource, Ends::Beyond beyond, int64_t earliest, int64_t latest)
-      : resource_(resource), beyond_(beyond), earliest_(earliest), latest_(latest), words_(resource_.get()) {}
+  PieceFilter(const std::shared_ptr<BudgetResource>& resource, Ends::Beyond beyond, int64_t earliest, int64_t latest, uint64_t right_rows)
+      : resource_(resource), beyond_(beyond), earliest_(earliest), latest_(latest), words_(resource_.get()), right_rows_(right_rows) {}
+  // Whether there is memory for a copy of `some` rows of the batch in its place.
+  bool MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, uint64_t some) const;
   // Chooses the rows that pass, in their order. Returns how many, or nothing if they are too many to be worth it.
   std::optional<size_t> Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time, const Batch& batch,
                 std::span<uint32_t> chosen) const;
@@ -50,6 +52,7 @@ class PieceFilter {
   // Two bits for each piece. Empty if the ranges touch most pieces: then every row from the earliest to the latest time passes.
   std::pmr::vector<uint64_t> words_;
   int word_shift_ = 0;
+  const uint64_t right_rows_;
   // How many more batches it tests although only few rows of the last ones could go. Each batch of which more could go adds some.
   mutable std::atomic<int> patience_{kPatience};
   mutable std::atomic<uint64_t> batches_{0};
