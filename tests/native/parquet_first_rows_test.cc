@@ -102,7 +102,6 @@ struct Fixture {
       auto& chunks = file->chunks.emplace_back();
       for (size_t c = 0; c < 6; ++c) chunks.push_back(group.Column(c));
     }
-    CHECK(file->chunks.size() == kGroups);
     if (of_application) {
       scan = ScanParquet(*session, std::vector<ParquetFile>{{.file = std::make_shared<WatchedObject>(file)}});
     } else {
@@ -207,11 +206,25 @@ void ASlowFirstRowGroupBelowAJoin(const TwelveGroups& table, uint64_t seed, bool
   CHECK(go_on > 1);
 }
 
+// One row group is all there is. Without an index it is not divided, so three of the four contexts have nothing to read.
+void MoreContextsThanRowGroups() {
+  const TwelveGroups table({.group_rows = kRows, .page_rows = 200});
+  for (uint64_t seed = 0; seed < 10; ++seed) {
+    Fixture f(table);
+    CHECK(f.file->chunks.size() == 1);
+    f.order->Seed(seed);
+    f.file->slow = seed % 2;
+    CHECK(f.Rows([&](const Query& scan) { return Partners(f, Matches(scan)).Limit(3); }) == Expected(3, 0, HasPartner));
+    CHECK(f.Rows([](const Query& scan) { return Matches(scan).Limit(3); }) == Expected(3));
+  }
+}
+
 // However many row groups the limit needs, those who wait for the first ones go on in time.
 void BelowAJoinInAnyOrder(const TwelveGroups& table) {
   for (uint64_t seed = 0; seed < 60; ++seed) {
     const size_t limit = std::array{1, 3, 6, 11, 12, 20}[seed % 6];
     Fixture f(table);
+    CHECK(f.file->chunks.size() == kGroups);
     f.order->Seed(seed);
     f.order->LetSomeWait(1 + seed % 5);
     f.file->slow = true;
@@ -269,6 +282,7 @@ void OnlyRightUnderTheLimit(const TwelveGroups& table) {
 
 int main() {
   parquet_scan::HostReadAhead().window = 0;  // Column by column, as without memory to read ahead.
+  MoreContextsThanRowGroups();
   for (const bool index : {false, true}) {
     const TwelveGroups table({.group_rows = kGroup, .page_rows = 200, .index = index});
     for (uint64_t seed = 0; seed < 20; ++seed) ASlowFirstRowGroupBelowAJoin(table, seed, seed % 2);

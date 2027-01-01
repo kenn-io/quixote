@@ -2545,6 +2545,7 @@ std::optional<uint64_t> State::NextOrdinal(size_t index) const {
 }
 
 std::optional<uint64_t> State::WaitsForRow(size_t index, uint64_t ordinal, size_t more) const {
+  if (index >= contexts_.size()) return {};
   const auto& context = contexts_[index];
   const bool has_part = context.stays != Context::Stays::No || (context.active && context.row != context.end);
   if (has_part || !context.blocking_io.preferred() || !order_.empty()) return {};
