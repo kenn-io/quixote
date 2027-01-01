@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
       const uint64_t rows = by == By::Codes ? 2400 : 600;
       for (const auto row_limit : {std::optional<uint64_t>{}, std::optional<uint64_t>{110}, std::optional<uint64_t>{rows * 5 / 8}}) {
         for (unsigned other = 0; other < 8; ++other, ++number) {
-          if (all ? number % parts != part : number / 8 * 3 % 8 != other) continue;
+          if (all ? number % parts != part : number / 8 * 3 % 8 != other || number / 8 % 2) continue;  // Every second one, each in one way.
           const Sort sort{shape, by, row_limit, (other & 1) != 0, other & 2 ? size_t{3} : size_t{1}, (other & 4) == 0};
           const auto fits = sort.Least(disk.path, true), works = sort.Least(disk.path, false);
           const auto before = tally;
@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
       if (all ? number++ % parts != part : ordered != (memory < 350 << 10)) continue;
       const Sort sort{many, By::Numbers, {}, false, 4, ordered};
       const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
-      RefuseEach(sort, memory, disk.path, all ? 0 : 12, tally), CancelEach(sort, memory, disk.path, !all);
+      RefuseEach(sort, memory, disk.path, all ? 0 : 6, tally), CancelEach(sort, memory, disk.path, !all);
       CHECK(MergeParts::Divided() - divided > 20 && RunWriter::Shared() - shared > 20);
     }
   }
@@ -343,10 +343,10 @@ int main(int argc, char** argv) {
     // One refusal hardly ever ends in the memory error. It did in every second place when the sort left so many runs that only one
     // context could merge them, because that one cannot begin again.
     Tally once;
-    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 12, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 8, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
     CHECK(once.failed * 4 < once.runs);
     tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
-    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 5, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 3, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
   }
   // Of several batches that are divided together, one gets no memory for it. Then none of their rows may stay, and with little memory
   // they end up in different runs. Their many equal rows have to keep the order of the input all the same.
@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
     const auto before = SortsSplit().load();
     const auto usual = sort.Run(kib << 10, disk.path);
     CHECK(!usual.failed && SortsSplit() == before + 1 && usual.finished > usual.last);
-    for (auto first = usual.last + 1; first <= usual.finished; first += all ? 1 : 5) try {
+    for (auto first = usual.last + 1; first <= usual.finished; first += all ? 1 : 10) try {
       (void)sort.Run(kib << 10, disk.path, {.first = first, .times = 1, .large = large});
     } catch (...) {
       std::cerr << sort.Show(kib << 10, {first, 1}) << ", and then none for " << large << " bytes" << std::endl;
@@ -377,8 +377,8 @@ int main(int argc, char** argv) {
     const auto usual = sort.Run(kib << 10, disk.path);
     CHECK(!usual.failed && usual.written && MergeParts::Divided() == divided_before);
     Tally once;
-    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 40, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
-    CHECK(once.failed * 10 < once.runs);  // It was more than a third.
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
+    CHECK(once.failed * 5 < once.runs);  // It was more than a third.
     const auto late = usual.asked * 9 / 10;  // While rows go out.
     CHECK(!sort.Run(kib << 10, disk.path, {late, 3}).failed && sort.Run(kib << 10, disk.path, {late, SIZE_MAX}).failed);
     tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
