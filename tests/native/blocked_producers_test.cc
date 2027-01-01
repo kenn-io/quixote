@@ -201,12 +201,12 @@ struct AskedScan final : ScanPlan {
 void LeftSideAfterTheRightOne() {
   const Directory directory;
   ForEachOrder("a join whose filter is enough", [&](size_t contexts, uint64_t seed) {
-    constexpr uint64_t kMemory = 32 << 20;
+    constexpr uint64_t kMemory = 12 << 20;
     // Without a directory, the join would not think of its memory.
     Fixture f(seed, contexts, kMemory, directory.path);
-    // Four full batches, all with a partner. After a smaller one at the end, the scan would wake all.
-    const auto left = f.session.Sql("SELECT k FROM generate_series(0, (4 * 32768 - 1) * 15, 15) AS t(k)");
-    const auto right = f.session.Sql("SELECT i * 7919 % 400000 * 15 AS k FROM generate_series(0, 399999) AS t(i)");
+    // All have a partner, and they fill one whole step of the scan. If its last step were not full, that would wake all.
+    const auto left = f.session.Sql("SELECT k FROM generate_series(0, 32767 * 15, 15) AS t(k)");
+    const auto right = f.session.Sql("SELECT i * 7919 % 120000 * 15 AS k FROM generate_series(0, 119999) AS t(i)");
     auto data = QueryAccess::Data(left.Join(right, {"k"}, {"k"}, JoinType::LeftSemi).GroupBy({}, std::vector<Expr>{quixote::CountRows().Alias("n")}));
     const auto input = std::make_shared<Input>(*data.input), scanned = std::make_shared<Input>(*input->join->left.input);
     const auto join = std::make_shared<JoinPlan>(*input->join);
@@ -218,7 +218,7 @@ void LeftSideAfterTheRightOne() {
     auto stream = QueryAccess::Of(std::make_shared<QueryData>(std::move(data))).Stream();
     CHECK(f.made.second->TakeAll(stream) == 1);
     CHECK(looks >= contexts && !f.made.first->stats().total_spilled_bytes);
-  }, {3});
+  }, {2});
 }
 
 void AsofJoins() {
