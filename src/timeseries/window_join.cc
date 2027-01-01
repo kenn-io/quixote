@@ -173,26 +173,35 @@ class WindowJoin final : public SeriesProbe {
     const auto place = [](const RangeFunctions::Stretch& s) { return std::pair{s.rows.begin, s.first}; };
     if (!std::ranges::is_sorted(stretches, {}, place)) std::ranges::sort(stretches, {}, place);
   }
-  // Which rows a function looks at: only those at the ends of its ranges, all in them, or also those between them, as a median does, which puts
-  // the rows in the order of their values.
-  enum class Reads { Ends, Ranges, Between };
-  static Reads RowsOf(const WindowFunction& function) {
-    switch (function.op) {
-      case Op::CountRows: return Reads::Ends;
-      case Op::FirstValue: case Op::LastValue: case Op::NthValue: return function.ignore_nulls ? Reads::Between : Reads::Ends;
-      case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct: case Op::QuantileCont: case Op::QuantileDisc: return Reads::Between;
-      default: return Reads::Ranges;
+  // What the functions do with the rows of their ranges, if they look at more than the two at the ends.
+  struct Reading {
+    bool any = false;
+    bool prepares = false;  // Whether one first looks at all rows that the ranges of a stretch have or that lie between them, as a median does.
+    bool walks = false;     // Whether one goes from a range to the next through all rows between them, to count the values that are there.
+  };
+  Reading WhatFunctionsRead() const {
+    Reading read;
+    for (const auto& function : aggregates_.functions) {
+      switch (function.op) {
+        case Op::CountRows: break;
+        case Op::FirstValue: case Op::LastValue: case Op::NthValue:
+          if (function.ignore_nulls) read = {true, true, true};
+          break;
+        case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct: case Op::QuantileCont: case Op::QuantileDisc: read.any = read.prepares = true; break;
+        default: read.any = true;
+      }
     }
+    return read;
   }
 
   // A function steps through all rows that only one of two neighboring ranges of a series has. If the left rows are not in
   // the order of time, or some have no time, that can be most rows of the series for each of them. Then this puts the
-  // ranges of each series together and in order, empty ones first, and `places` says where each left row has its result.
+  // ranges of each series together and in order, empty ones first, and `places` says where each left row has its result. Where a range shares
+  // no row with those before it, a new stretch begins, so nothing looks at the rows between them.
   void OrderRanges(std::pmr::vector<RowRange>& ranges, std::pmr::vector<RangeFunctions::Stretch>& stretches,
                    std::pmr::vector<uint32_t>& places, Held& held) const {
-    auto reads = Reads::Ends;
-    for (const auto& function : aggregates_.functions) reads = std::max(reads, RowsOf(function));
-    if (reads == Reads::Ends) return;
+    const auto read = WhatFunctionsRead();
+    if (!read.any) return;
     // The stretches of a series stand side by side.
     const auto begins = [&](size_t s) { return !s || stretches[s - 1].rows.begin != stretches[s].rows.begin; };
     const auto for_neighbors = [&](auto visit) {
@@ -202,26 +211,41 @@ class WindowJoin final : public SeriesProbe {
         for (size_t i = first + 1; i < first + count; ++i) visit(ranges[i - 1], ranges[i]);
       }
     };
-    bool back = false;
-    for_neighbors([&](const RowRange& a, const RowRange& b) { back |= (b.begin < a.begin) | (b.end < a.end); });
-    if (!back) return;  // Each end moves over the rows of a series once.
+    bool back = false, apart = false;
+    for_neighbors([&](const RowRange& a, const RowRange& b) {
+      back |= (b.begin < a.begin) | (b.end < a.end);
+      apart |= b.begin >= a.end;
+    });
+    if (!back) {  // Each end moves over the rows of a series once.
+      if (read.prepares && apart && held.spans.empty()) SplitWhereApart(ranges, stretches);
+      return;
+    }
     const auto distance = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
     uint64_t steps = 0, rows = ranges.size();
-    // From a range to another one without a common row it is no further than through both of them, unless a function reads what lies between.
+    // From a range to another one without a common row it is no further than through both of them, unless a function walks.
     for_neighbors([&](const RowRange& a, const RowRange& b) {
       const auto between = distance(a.begin, b.begin) + distance(a.end, b.end);
-      steps += reads == Reads::Between ? between : std::min(between, a.end - a.begin + (b.end - b.begin));
+      steps += read.walks ? between : std::min(between, a.end - a.begin + (b.end - b.begin));
     });
-    // In order, they step through the rows that they cover together. These can be a small part of a long series.
+    // In order, they step through the rows that they have together. These can be a small part of a long series.
     for (size_t s = 0; s < stretches.size();) {
-      RowRange all{SIZE_MAX, 0};
+      RowRange all{SIZE_MAX, 0}, prepared{SIZE_MAX, 0};
       uint64_t each = 0;
       do {
+        RowRange own{SIZE_MAX, 0};
         for (const auto& [begin, end] : std::span(ranges).subspan(stretches[s].first, stretches[s].count)) {
           if (begin == end) continue;
-          all = {std::min(all.begin, begin), std::max(all.end, end)};
+          own = {std::min(own.begin, begin), std::max(own.end, end)};
           each += end - begin;
         }
+        if (own.begin >= own.end) continue;
+        all = {std::min(all.begin, own.begin), std::max(all.end, own.end)};
+        if (!read.prepares || (own.begin >= prepared.begin && own.end <= prepared.end)) continue;
+        // As FrameFunction::ForEachPreparedRow() does it: each time three times as many rows, up to the whole series. That takes longer than a step.
+        const auto more = prepared.begin < prepared.end ? prepared.end - prepared.begin : 0;
+        const auto& whole = stretches[s].rows;
+        prepared = {own.begin - std::min(more, own.begin - whole.begin), own.end + std::min(more, whole.end - own.end)};
+        steps += 4 * (prepared.end - prepared.begin);
       } while (++s < stretches.size() && !begins(s));
       if (each) rows += std::min<uint64_t>(each, all.end - all.begin);
     }
@@ -258,12 +282,49 @@ class WindowJoin final : public SeriesProbe {
     }
     if (put_in_order_) *put_in_order_ += together.size();
     ranges.swap(ordered);
+    // A mean over time has its own ranges, which also take the row before.
+    if (held.spans.empty()) SplitWhereApart(ranges, together);
     if (!held.spans.empty()) {
       Held in_order(resource_.get());
       for (const auto i : order) in_order.ranges.push_back(held.ranges[i]), in_order.spans.push_back(held.spans[i]);
       held.ranges.swap(in_order.ranges), held.spans.swap(in_order.spans);
     }
     stretches.swap(together);
+  }
+
+  // Where a range of a series shares no row with those before it, this begins a new stretch. All stretches then tell only the rows that their ranges
+  // have or that lie between two of them with common rows. The ranges of each series are in order.
+  void SplitWhereApart(std::span<const RowRange> ranges, std::pmr::vector<RangeFunctions::Stretch>& stretches) const {
+    std::pmr::vector<RangeFunctions::Stretch> parts(resource_.get());
+    std::optional<RowRange> rows;  // of the last parts, from `open` on
+    size_t open = 0;
+    const auto close = [&] {
+      for (; open < parts.size(); ++open) if (rows) parts[open].rows = *rows;
+      rows.reset();
+    };
+    for (size_t s = 0; s < stretches.size(); ++s) {
+      const auto& stretch = stretches[s];
+      if (s && stretches[s - 1].rows.begin != stretch.rows.begin) close();
+      parts.push_back({stretch.first, 0, stretch.rows});
+      for (size_t i = stretch.first; i < stretch.first + stretch.count; ++i) {
+        const auto& range = ranges[i];
+        if (range.begin != range.end) {
+          if (rows && range.begin >= rows->end) {
+            auto next = parts.back();
+            const bool whole = !next.count;  // All of this stretch lies apart.
+            if (whole) parts.pop_back();
+            close();
+            next.first = i, next.count = 0;
+            parts.push_back(next);
+          }
+          if (!rows) rows = range;
+          rows->end = std::max(rows->end, range.end);
+        }
+        ++parts.back().count;
+      }
+    }
+    close();
+    stretches.swap(parts);
   }
 
   // Whether the row before the first one of a range is the one that was valid at its start.

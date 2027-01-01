@@ -287,8 +287,9 @@ void AgreesWithAllPairs() {
 }
 
 // The windows of a series are put in order if their rows come in any order, alone or in turn with those of other series. Rows
-// in the order of time stay as they are, and so do windows that are so short that the order is no gain, but not for a median,
-// which also looks at the rows between them. Nor does a count need an order. It does not matter how long the series is beside the part with the windows.
+// in the order of time stay as they are, and so do windows that are so short that the order is no gain. It is one for a count of different
+// values, which then need not look at the rows between the windows. A count of rows needs no order. It does not matter how long the series is
+// beside the part with the windows.
 void OrdersWindows() {
   constexpr int64_t kLeft = 60;
   std::atomic<size_t> ordered{0};
@@ -433,6 +434,19 @@ void PreparesFewRows() {
   CHECK(prepared(24) <= 6);
   std::ranges::fill(left[0], 0);  // One series from its start to its end.
   CHECK(prepared(5) <= 6);
+
+  // Long series, and windows that lie far apart. Nobody looks at the rows between them, also if the left rows come in another order than that of time.
+  right = Rows(3);
+  for (int64_t i = 0; i < 6000; ++i) right[0].push_back(i % 3), right[1].push_back(i / 3), right[2].push_back(i);
+  for (const int64_t series : {1, 3})
+    for (const bool mixed : {false, true}) {
+      for (int64_t i = 0; i < 24; ++i) left[0][i] = i % series, left[1][i] = 80 * (mixed ? i * 7 % 24 : i) + 5;
+      CHECK(prepared(24) == 2);
+      CHECK(prepared(5) <= 6);  // To put so few in order is no gain.
+    }
+  // But two windows with common rows are looked at together.
+  for (int64_t i = 0; i < 24; ++i) left[0][i] = 0, left[1][i] = 80 * (i / 2) + 5 + i % 2;
+  CHECK(prepared(24) < 2);
 }
 
 // The planner runs a repeated input once and builds the join again on its result.
