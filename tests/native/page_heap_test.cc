@@ -75,7 +75,16 @@ MemoryStats Idle(const Runtime& runtime) {
 }
 
 // The engine asks for large pages only here.
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(MADV_HUGEPAGE)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+static_assert(
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
+    true
+#else
+    false
+#endif
+    , "Linux x86_64 and ARM64 builds must define QUIXOTE_LINUX_LARGE_PAGES");
+#endif
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
 // Whether the system keeps this flag with the address: "hg" where it has been asked for large pages, and "nh"
 // where it has been told to give none.
 bool HasFlag(const void* data, const std::string& flag) {
@@ -136,12 +145,45 @@ void TouchedMemoryIsSeen() {
   resource.deallocate(block, kArray, 64);
 }
 
+// Counts VMA bytes carrying `flag` inside [lo, hi) in /proc/self/smaps.
+uint64_t FlaggedBytesInRange(uintptr_t lo, uintptr_t hi, const std::string& flag) {
+  std::ifstream smaps("/proc/self/smaps");
+  uint64_t total = 0;
+  uintptr_t cur_lo = 0, cur_hi = 0;
+  bool in_range = false;
+  for (std::string line; std::getline(smaps, line);) {
+    const auto dash = line.find('-'), space = line.find(' ');
+    if (dash != line.npos && space != line.npos && dash < space) {
+      cur_lo = std::stoull(line.substr(0, dash), nullptr, 16);
+      cur_hi = std::stoull(line.substr(dash + 1, space - dash - 1), nullptr, 16);
+      in_range = cur_lo < hi && cur_hi > lo;
+    } else if (in_range && line.starts_with("VmFlags:")) {
+      const auto at = line.find(" " + flag);
+      if (at != line.npos && (at + 1 + flag.size() == line.size() || line[at + 1 + flag.size()] == ' ')) {
+        const auto overlap_lo = std::max(lo, cur_lo);
+        const auto overlap_hi = std::min(hi, cur_hi);
+        if (overlap_hi > overlap_lo) total += overlap_hi - overlap_lo;
+      }
+      in_range = false;
+    }
+  }
+  return total;
+}
+
 // Per-shard large pages skip the first kShardLargePageFloor bytes of each shard, avoid MADV_NOHUGEPAGE while
-// blocks stay kept, and clear the hint once ShrinkPart returns the pages to the OS.
+// blocks stay kept, clear the hint on ShrinkPart, re-advise reused empty space past the floor, and never
+// create duplicate or overlapping records in large_page_account across reuse -> grow -> shrink.
 void ShardLargePagesSkipSmallAndClearOnShrink() {
+  if (::sysconf(_SC_PAGESIZE) != 4096) {
+    CHECK(!LargePagesAvailable());
+    return;
+  }
   // A container-sized cap relative to shards leaves shard large pages off.
   auto small_cap = PageHeap::Make(Manual(64 * MiB, 256 * MiB, 64));
   CHECK(small_cap && !small_cap->UsesShardLargePages());
+
+  const auto base_blocks = large_page_account.TrackedBlocks();
+  const auto base_bytes = large_page_account.TrackedBytes();
 
   auto heap = PageHeap::Make(Manual(64 * MiB, uint64_t{1} << 30, 1));
   CHECK(heap);
@@ -155,19 +197,50 @@ void ShardLargePagesSkipSmallAndClearOnShrink() {
     small_blocks.push_back(p);
     CHECK(!HasFlag(p, "hg"));
   }
+  const auto heap_lo = reinterpret_cast<uintptr_t>(small_blocks.front());
+  const auto heap_hi = heap_lo + (uint64_t{1} << 30);
+  CHECK(large_page_account.TrackedBlocks() == base_blocks);
+
   // Growing past the floor asks for an aligned chunk of large pages (if the system has free 2 MiB blocks).
   std::vector<std::byte*> large_blocks;
   for (int i = 0; i < 24; ++i) large_blocks.push_back(Take(*heap, kSmall, true));
   const auto* probe = large_blocks.back() + kSmall / 2;
   const bool got_huge = HasFlag(probe, "hg");
+  if (got_huge) {
+    CHECK(large_page_account.TrackedBlocks() == base_blocks + 1);
+    CHECK(large_page_account.TrackedBytes() - base_bytes == FlaggedBytesInRange(heap_lo, heap_hi, "hg"));
+  }
   // Freeing into `kept` keeps the pages resident and does not mark them MADV_NOHUGEPAGE.
   for (auto* p : large_blocks) heap->Free(p, kSmall);
   for (auto* p : small_blocks) heap->Free(p, kSmall);
   if (got_huge) CHECK(HasFlag(probe, "hg"));
-  // Returning pages to the OS via MakeRoom clears VM_HUGEPAGE so future faults do not stall if memory fragments.
+  // Returning pages to the OS via MakeRoom clears VM_HUGEPAGE and releases all account entries.
   heap->MakeRoom(uint64_t{1} << 30);
   CHECK(heap->kept() == 0);
-  if (got_huge) CHECK(!HasFlag(probe, "hg"));
+  CHECK(large_page_account.TrackedBlocks() == base_blocks);
+  CHECK(large_page_account.TrackedBytes() == base_bytes);
+  CHECK(FlaggedBytesInRange(heap_lo, heap_hi, "hg") == 0);
+
+  // Reuse from `empty`, then grow fresh space past `huge_end`, then shrink:
+  // every advised byte is tracked once (account bytes == smaps `hg` bytes) and clears completely on shrink.
+  std::vector<std::pair<std::byte*, std::size_t>> held;
+  // Re-fill the floor + past-floor space from `empty` (small blocks) so empty re-advise runs.
+  for (int i = 0; i < 80; ++i) held.emplace_back(Take(*heap, kSmall, true), kSmall);
+  const auto reused_bytes = large_page_account.TrackedBytes() - base_bytes;
+  CHECK(reused_bytes == FlaggedBytesInRange(heap_lo, heap_hi, "hg"));
+  // Also grow further with a kLargePagesFrom block and more small blocks past the reused area.
+  held.emplace_back(Take(*heap, kLargePagesFrom, true), kLargePagesFrom);
+  for (int i = 0; i < 32; ++i) held.emplace_back(Take(*heap, kSmall, true), kSmall);
+  const auto grown_bytes = large_page_account.TrackedBytes() - base_bytes;
+  CHECK(grown_bytes == FlaggedBytesInRange(heap_lo, heap_hi, "hg"));
+  if (got_huge) CHECK(grown_bytes > 0);
+  // Free and shrink everything: both account and smaps `hg` must return to baseline.
+  for (const auto& [p, sz] : held) heap->Free(p, sz);
+  heap->MakeRoom(uint64_t{1} << 30);
+  CHECK(heap->kept() == 0);
+  CHECK(large_page_account.TrackedBlocks() == base_blocks);
+  CHECK(large_page_account.TrackedBytes() == base_bytes);
+  CHECK(FlaggedBytesInRange(heap_lo, heap_hi, "hg") == 0);
 }
 #endif
 
@@ -889,7 +962,7 @@ int main() {
     RUN(ClosedHeapKeepsNothingThatIsFreedMeanwhile());
     RUN(MakingRoomWaitsForOtherThreads());
     RUN(ReleasedPagesLeaveTheProcess());
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(MADV_HUGEPAGE)
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
     RUN(AddressesForgetThatTheyAskedForLargePages());
     RUN(TouchedMemoryIsSeen());
     RUN(ShardLargePagesSkipSmallAndClearOnShrink());

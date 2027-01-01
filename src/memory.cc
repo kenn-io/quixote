@@ -12,12 +12,6 @@
 #include <span>
 #include <string_view>
 #include <utility>
-#if defined(__linux__) && defined(__x86_64__)
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -25,6 +19,11 @@
 #include "host_defaults.h"
 #include "large_pages.h"
 #include "quixote/error.h"
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace quixote::detail {
 constinit LargePageAccount large_page_account;
@@ -583,8 +582,7 @@ std::size_t CheckedSize(std::size_t count, std::size_t width) {
 }
 
 namespace {
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(MADV_HUGEPAGE)
-#define QUIXOTE_LINUX_LARGE_PAGES 1
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
 // Empty if the file cannot be read, as in some containers.
 std::string_view ReadSystemFile(const char* name, std::span<char> text) noexcept {
   const int file = ::open(name, O_RDONLY | O_CLOEXEC);

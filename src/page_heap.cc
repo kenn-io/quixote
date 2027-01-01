@@ -262,59 +262,96 @@ PageHeap::Block PageHeap::Allocate(std::size_t bytes) {
   {
     std::lock_guard lock(shard.mutex);
     shard.uses.fetch_add(1, std::memory_order_relaxed);
+    const auto trim_against_recorded = [&](uintptr_t from, std::size_t want) -> std::size_t {
+      for (const auto [r_from, r_len] : shard.huge_ranges) {
+        if (r_from <= from && r_from + r_len > from) return 0;
+        if (r_from > from && r_from < from + want) want = r_from - from;
+      }
+      return want & ~(kLargePage - 1);
+    };
+    const auto start_aligned = (shard.start + kLargePage - 1) & ~(kLargePage - 1);
+    const auto floor_end = (shard.start + kShardLargePageFloor + kLargePage - 1) & ~(kLargePage - 1);
+    const auto limit = shard.end & ~(kLargePage - 1);
     at = shard.empty.Take(size);
     if (!at) {
       if (shard.end - shard.next < size) return {};
       at = std::exchange(shard.next, shard.next + size);
       Forbid(at, size);
-      if (shard_large_pages_ && at + size > shard.huge_end &&
+      if (shard_large_pages_ && !shard.huge_advising && at + size > shard.huge_end &&
           (at + size > shard.start + kShardLargePageFloor || size >= kLargePagesFrom)) {
-        const auto floor = size >= kLargePagesFrom ? shard.start : shard.start + kShardLargePageFloor;
-        const auto from = std::max(shard.huge_end, (floor + kLargePage - 1) & ~(kLargePage - 1));
-        const auto limit = shard.end & ~(kLargePage - 1);
+        const auto base = size >= kLargePagesFrom ? start_aligned : floor_end;
+        const auto from = std::max(shard.huge_end, base);
         if (at + size > from && from < limit) {
           const auto need = ((at + size + kLargePage - 1) & ~(kLargePage - 1)) - from;
-          const auto want = std::min<std::size_t>(std::max(shard.huge_step, need), limit - from);
+          const auto raw = std::min<std::size_t>(std::max(shard.huge_step, need), limit - from);
+          const auto want = trim_against_recorded(from, raw);
           if (want >= kLargePage) {
             advise_from = from;
             advise_want = want;
             advise_epoch = shard.shrink_epoch;
-            shard.huge_end = from + want;
+            shard.huge_advising = true;
+            shard.huge_end = std::max(shard.huge_end, from + want);
             shard.huge_step = std::min(shard.huge_step * 2, kShardLargePageMaxStep);
           }
         }
       }
-    } else if (shard_large_pages_ && size >= kShardLargePageStep) {
-      const auto from = (at + kLargePage - 1) & ~(kLargePage - 1);
-      const auto to = (at + size) & ~(kLargePage - 1);
-      if (to > from && to - from >= kLargePage) {
-        advise_from = from;
-        advise_want = to - from;
-        advise_epoch = shard.shrink_epoch;
+    } else if (shard_large_pages_ && !shard.huge_advising) {
+      shard.empty_reused += size;
+      if (size >= kLargePagesFrom || shard.empty_reused >= kShardLargePageStep) {
+        const auto base = size >= kLargePagesFrom ? start_aligned : floor_end;
+        uintptr_t from = 0;
+        std::size_t raw = 0;
+        if (at >= base) {
+          const auto slot = base + ((at - base) / kShardLargePageStep) * kShardLargePageStep;
+          from = slot;
+          const auto end_need = std::max(slot + kShardLargePageStep,
+                                         (at + size + kLargePage - 1) & ~(kLargePage - 1));
+          const auto cap_end = std::min(limit, (shard.next + kLargePage - 1) & ~(kLargePage - 1));
+          if (cap_end > from) raw = std::min<std::size_t>(end_need - from, cap_end - from);
+        } else if (size >= kLargePagesFrom) {
+          const auto up = (at + kLargePage - 1) & ~(kLargePage - 1);
+          const auto down = (at + size) & ~(kLargePage - 1);
+          if (down > up) {
+            from = up;
+            raw = down - up;
+          }
+        }
+        const auto want = raw >= kLargePage ? trim_against_recorded(from, raw) : 0;
+        if (want >= kLargePage) {
+          advise_from = from;
+          advise_want = want;
+          advise_epoch = shard.shrink_epoch;
+          shard.huge_advising = true;
+          shard.empty_reused = 0;
+          shard.huge_end = std::max(shard.huge_end, from + want);
+        } else if (shard.empty_reused >= kShardLargePageStep) {
+          shard.empty_reused = 0;
+        }
       }
     }
   }
   if (advise_want) {
-    if (const auto taken = RequestLargePages(reinterpret_cast<void*>(advise_from), advise_want))
-      RecordHugeRange(shard, advise_from, taken, advise_epoch);
+    const auto taken = RequestLargePages(reinterpret_cast<void*>(advise_from), advise_want);
+    FinishHugeAdvise(shard, advise_from, taken, advise_epoch);
   }
   Allow(at, bytes);
   return {reinterpret_cast<void*>(at), true};
 }
 
-void PageHeap::RecordHugeRange(Shard& shard, uintptr_t from, std::size_t length, uint64_t epoch) noexcept {
+void PageHeap::FinishHugeAdvise(Shard& shard, uintptr_t from, std::size_t length, uint64_t epoch) noexcept {
   bool keep = false;
   {
     std::lock_guard lock(shard.mutex);
+    shard.huge_advising = false;
     // Reject if the heap closed or the shard returned pages to the OS while we advised outside the lock.
-    if (!closed_.load(std::memory_order_seq_cst) && shard.shrink_epoch == epoch) {
+    if (length && !closed_.load(std::memory_order_seq_cst) && shard.shrink_epoch == epoch) {
       try {
         shard.huge_ranges.emplace_back(from, length);
         keep = true;
       } catch (...) {}
     }
   }
-  if (!keep) ReleaseLargePages(reinterpret_cast<void*>(from), true);
+  if (length && !keep) ReleaseLargePages(reinterpret_cast<void*>(from), true);
 }
 
 void PageHeap::ReleaseOverlappingHuge(Shard& shard, uintptr_t at, std::size_t bytes) noexcept {

@@ -9,6 +9,12 @@
 #include <optional>
 #include <string_view>
 #include <type_traits>
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <sys/mman.h>
+#if defined(MADV_HUGEPAGE)
+#define QUIXOTE_LINUX_LARGE_PAGES 1
+#endif
+#endif
 
 // A program can ask Linux for pages of 2 MiB. If no free block of that size is left, Linux by default
 // stops the thread that touches the memory and moves other pages until there is one. That can take a
@@ -107,6 +113,21 @@ class LargePageAccount {
       return taken;
     }
     return 0;
+  }
+  std::size_t TrackedBlocks() const noexcept {
+    std::size_t count = 0;
+    for (const auto& block : blocks_) {
+      if (block.data.load(std::memory_order_acquire) != nullptr) ++count;
+    }
+    return count;
+  }
+  uint64_t TrackedBytes() const noexcept {
+    uint64_t total = 0;
+    for (const auto& block : blocks_) {
+      if (block.data.load(std::memory_order_acquire) != nullptr)
+        total += block.bytes.load(std::memory_order_relaxed);
+    }
+    return total;
   }
 
  private:
