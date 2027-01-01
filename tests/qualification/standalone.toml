@@ -218,6 +218,7 @@ group_model_test = [
   "group_model_large_8", "group_model_large_9", "group_model_large_10", "group_model_large_11",
 ]
 distinct_group_test = ["distinct_group"]
+distinct_parts_test = ["distinct_parts"]
 coded_text_test = ["coded_text"]
 short_text_test = ["short_text"]
 early_partition_test = ["early_partition"]
