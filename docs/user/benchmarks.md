@@ -14,8 +14,8 @@ These are the versions of Quixote on this page. We measure a machine again when 
 
 | Machine | TPC-H | ClickBench |
 | --- | --- | --- |
-| Server | 0.8.0, and 0.6.0 in first runs | 0.6.0 |
-| Mini-PC | 0.8.0, and 0.6.0 at SF 100 | 0.8.0 |
+| Server | 0.6.0 | 0.6.0 |
+| Mini-PC | 0.8.0, and 0.6.0 in first runs and at SF 100 | 0.8.0, and 0.6.0 in first runs |
 | Laptop | 0.7.2 | 0.7.2 |
 
 The other engines are in their newest releases of 29 December 2026, or of the 27th beside Quixote 0.6.0.
@@ -37,8 +37,8 @@ Quixote SQL has the lowest total on all three machines, with every number of thr
 ![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines and with 8 to 64 threads on the server](assets/tpch-next-fastest-light.svg#only-light)
 ![TPC-H: total time of Quixote SQL and of the next fastest engine, on three machines and with 8 to 64 threads on the server](assets/tpch-next-fastest-dark.svg#only-dark)
 
-With 64 threads on the server, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->2.01<!-- /benchmarks --> times as long as Quixote SQL on V1 files and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache quixote-sql-open -->2.45<!-- /benchmarks --> times on V2 files. The development
-build of DuckDB 2.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-dev-metadata-cache quixote-sql-open -->1.80<!-- /benchmarks --> and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-dev-metadata-cache quixote-sql-open -->2.00<!-- /benchmarks --> times as long. These are not audited TPC-H results.
+With 64 threads on the server, DuckDB 2.0.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache quixote-sql-open -->1.93<!-- /benchmarks --> times as long as Quixote SQL on V1 files and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache quixote-sql-open -->2.43<!-- /benchmarks --> times on V2 files. The development
+build of DuckDB 2.1 takes <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v1 64 duckdb-dev-metadata-cache quixote-sql-open -->1.72<!-- /benchmarks --> and <!-- benchmarks: factor tpch-100/epyc-7763/warm-session/v2 64 duckdb-dev-metadata-cache quixote-sql-open -->1.97<!-- /benchmarks --> times as long. These are not audited TPC-H results.
 
 All tables: [server](benchmarks-details.md#tpc-h-sf-100-on-a-server), [mini-PC](benchmarks-details.md#tpc-h-on-a-mini-pc),
 [laptop](benchmarks-details.md#tpc-h-on-a-laptop).
@@ -77,8 +77,8 @@ gave 30.15 s for DuckDB 2.0.1. Our script made DuckDB plan every query twice. We
 DuckDB's cache for footers, and did not say so. A reader's advice in
 [#357](https://github.com/kenn-io/quixote/issues/357) led us to both, and we [withdrew the numbers](https://github.com/kenn-io/quixote/pull/404).
 
-With the corrected script DuckDB takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb -->24.33 s<!-- /benchmarks --> with its default
-settings, <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.69 s<!-- /benchmarks --> with the cache, and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache -->13.55 s<!-- /benchmarks --> on the V2 files. We now compare our script with [each engine's own client](benchmarks-details.md#settings) before we publish a time.
+With the corrected script DuckDB takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb -->24.20 s<!-- /benchmarks --> with its default
+settings, <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 duckdb-metadata-cache -->18.58 s<!-- /benchmarks --> with the cache, and <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v2 64 duckdb-metadata-cache -->13.65 s<!-- /benchmarks --> on the V2 files. We now compare our script with [each engine's own client](benchmarks-details.md#settings) before we publish a time.
 
 ## Run it yourself
 

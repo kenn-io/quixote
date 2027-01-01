@@ -74,7 +74,7 @@ uv and pip install the Python package. [dbc](https://docs.columnar.tech/dbc/) in
     ![TPC-H SF 100 on the server with 64 threads: total time of the 22 queries, for each engine and both sets of files](assets/tpch-on-the-server-light.svg#only-light)
     ![TPC-H SF 100 on the server with 64 threads: total time of the 22 queries, for each engine and both sets of files](assets/tpch-on-the-server-dark.svg#only-dark)
 
-    Quixote has the lowest total on all three machines we measured: with 0.8.0 on this server and on a mini-PC, and with 0.7.2 on a laptop. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [How we measure](benchmarks.md)
+    Quixote has the lowest total on all three machines we measured, with versions 0.6.0 to 0.8.0. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [How we measure](benchmarks.md)
 
 === "ClickBench"
 

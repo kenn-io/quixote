@@ -267,6 +267,12 @@ ReadAheadLimits& ReadAheadSettings();
 std::size_t RunningContext(std::size_t index);
 // Whether this thread runs a step of a query now. A read that is done runs on another one.
 bool RunsAStep();
+// For a step that leaves work which any context can do, and wakes nobody since this one comes back and does it itself. Other stages
+// come first then, and one of them can stop it, for example because its own rows wait for room. Then the loop over the stages wakes
+// the others, see MakePipeline.
+void OweWake();
+// Whether a step on this thread has called that since somebody last asked.
+bool TakeOwedWake();
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 
