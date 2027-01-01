@@ -271,7 +271,7 @@ void TheChoiceNeedsNoMoreMemory() {
       size_t least = 48 << 10;
       while (!fits(least)) least += least / 8;
       hooks.group_all = false;
-      for (size_t free = least; free < 4 * least; free += free / 8) CHECK(fits(free));
+      for (size_t free = least; free < 8 * least; free += free / 6) CHECK(fits(free));
       CHECK(hooks.chosen_rows && bool(hooks.second_rounds) == second_round);
     }
   hooks.choice_mask = UINT32_MAX;
