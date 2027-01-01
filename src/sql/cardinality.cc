@@ -811,6 +811,12 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   QueryStats stats;
   const size_t ncols = input.schema.fields.size();
   stats.col_ndv.resize(ncols);
+  stats.col_most.resize(ncols);
+  for (size_t c = 0; c < std::min(ncols, wanted.size()); ++c) {
+    if (!wanted[c]) continue;
+    if (input.schema.fields[c].type == Type::Boolean) stats.col_most[c] = 2.0;
+    else if (input.scan) stats.col_most[c] = input.scan->MostValues(c);
+  }
 
   if (detail::IsInMemory(input)) {
     stats.rows = static_cast<double>(detail::RowsInMemory(input));
@@ -869,9 +875,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
     key_ndvs.reserve(j.left_keys.size());
     for (size_t i = 0; i < j.left_keys.size(); ++i) {
-      std::optional<double> nl = j.left_keys[i] < left.col_ndv.size() ? left.col_ndv[j.left_keys[i]] : std::nullopt;
-      std::optional<double> nr = j.right_keys[i] < right.col_ndv.size() ? right.col_ndv[j.right_keys[i]] : std::nullopt;
-      key_ndvs.emplace_back(nl, nr);
+      key_ndvs.push_back(NdvOfKeys(left, j.left_keys[i], right, j.right_keys[i]));
     }
 
     JoinCardEstimate inner = EstimateEquiJoinCardinality(
@@ -1085,6 +1089,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 
     if (stage.single_row || stage.row_limit || stage.unnest || stage.host_groups || stage.aggregate || stage.ExtendsRows() || !stage.order.empty()) {
       stats.col_range.clear();
+      stats.col_most.clear();
       stats.looked_at = false;
     }
 
@@ -1205,15 +1210,18 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     // Project / Select stage: propagate column NDV through column passthroughs.
     std::vector<std::optional<double>> next_ndv(stage.values.size(), std::nullopt);
     std::vector<std::optional<std::pair<double, double>>> next_range(stats.col_range.empty() ? 0 : stage.values.size());
+    std::vector<std::optional<double>> next_most(stats.col_most.empty() ? 0 : stage.values.size());
     for (size_t i = 0; i < stage.values.size(); ++i) {
       const auto* col = UnwrapLosslessCol(stage.values[i].get());
       if (col && col->column < stats.col_ndv.size()) {
         next_ndv[i] = stats.col_ndv[col->column];
       }
       if (col && col->op == Op::Column && col->column < stats.col_range.size()) next_range[i] = stats.col_range[col->column];
+      if (col && col->op == Op::Column && col->column < stats.col_most.size()) next_most[i] = stats.col_most[col->column];
     }
     stats.col_ndv = std::move(next_ndv);
     stats.col_range = std::move(next_range);
+    stats.col_most = std::move(next_most);
     KeepUnique(stage, stats.unique);
   }
 
@@ -1222,6 +1230,14 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 }
 
 }  // namespace
+
+std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column) {
+  const auto known = [](const std::vector<std::optional<double>>& values, size_t c) { return c < values.size() ? values[c] : std::nullopt; };
+  auto l = known(left.col_ndv, left_column), r = known(right.col_ndv, right_column);
+  const auto most_l = known(left.col_most, left_column), most_r = known(right.col_most, right_column);
+  if ((!l && !most_l) || (!r && !most_r)) return {l, r};
+  return {std::min(l.value_or(kMaxEstimate), most_l.value_or(kMaxEstimate)), std::min(r.value_or(kMaxEstimate), most_r.value_or(kMaxEstimate))};
+}
 
 JoinCardEstimate EstimateEquiJoinCardinality(
     double left_rows, double left_base_rows,

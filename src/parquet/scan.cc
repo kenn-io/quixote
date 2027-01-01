@@ -1690,6 +1690,55 @@ class Plan final : public ScanPlan {
     }
     return true;
   }
+  std::optional<double> MostValues(size_t c) const override {
+    // A few row groups stand for all. A value takes two bytes of a dictionary or more, however well it is compressed. Without a word about its
+    // pages, a chunk has all its values in the dictionary if that is small: a writer only gives up one that has become too large.
+    constexpr size_t kSample = 8;
+    constexpr double kValueBytes = 2, kRowsInGroup = 16, kRows = 4;  // The last two are for each value.
+    constexpr int64_t kSmall = 64 << 10;
+    const auto& groups = metadata.groups;
+    if (metadata.schema.fields[c].type.is_nested()) return {};
+    double most = 0, sum = 0, sampled = 0, all_rows = 0;
+    // Whether the groups seem to have the same values: each value has many rows in a group, and the values of no group all come after
+    // those of another one.
+    bool alike = true;
+    std::optional<std::pair<int64_t, int64_t>> numbers;  // The largest least value, and the least largest one.
+    std::optional<std::pair<std::string_view, std::string_view>> texts;
+    for (const auto& group : groups) all_rows += static_cast<double>(group.rows);
+    for (size_t g = 0; g < groups.size(); g += std::max<size_t>(1, groups.size() / kSample)) {
+      const auto& group = groups[g];
+      const auto rows = static_cast<double>(group.rows);
+      if (!group.rows) continue;
+      sampled += rows;
+      if (const auto* made_up = group.MadeUp(c)) {
+        if (!made_up->constant()) return {};
+        sum += 1;
+        most = std::max(most, 1.0);
+        alike = false;
+        continue;
+      }
+      const auto chunk = group.Column(c);
+      if (chunk.null_count == group.rows) continue;
+      if (!chunk.dictionary_bytes || !(chunk.data_pages ? chunk.all_coded : chunk.dictionary_bytes <= kSmall)) return {};
+      const auto values = static_cast<double>(chunk.dictionary_bytes) / kValueBytes;
+      most = std::max(most, values);
+      sum += std::min(values, rows);
+      alike = alike && values * kRowsInGroup <= rows;
+      const auto& layout = Layout(group);
+      if (const auto bounds = IntegerBounds(chunk, layout.encodings[c])) {
+        numbers = numbers ? std::pair{std::max(numbers->first, bounds->first), std::min(numbers->second, bounds->second)} : *bounds;
+      } else if (chunk.lower && chunk.upper && metadata.schema.fields[c].type.has_byte_offsets()) {
+        texts = texts ? std::pair{std::max(texts->first, *chunk.lower), std::min(texts->second, *chunk.upper)} : std::pair{*chunk.lower, *chunk.upper};
+      } else {
+        alike = false;
+      }
+    }
+    if (!sampled) return {};
+    alike = alike && !(numbers && numbers->first > numbers->second) && !(texts && texts->first > texts->second);
+    const double values = std::max(1.0, alike ? most : sum * all_rows / sampled);
+    if (values * kRows > all_rows) return {};
+    return values;
+  }
   std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
     // A few row groups stand for all. A wide table has too many chunks to look at each.
     constexpr size_t kSample = 4;

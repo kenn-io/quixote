@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -843,6 +844,61 @@ void ColumnsOnDemand(const std::vector<std::byte>& file) {
   }
 }
 
+// The size of its dictionaries says about how many values a column has: two bytes for each, or more.
+void DictionariesTellTheNumberOfValues(const std::string& dir) {
+  const auto path = (std::filesystem::path(dir) / "dictionaries.parquet").string();
+  const Schema schema{{{"n", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> numbers;
+  for (int64_t i = 0; i < 10'000; ++i) numbers.emplace_back(i * i * 7'919 % 1'000'000'007);  // They need more room than the dictionaries below.
+  Session session(MakeTestRuntime({1, 1, 16 << 20}), 8 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {numbers})})), path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 1000, .page_rows = 1000});
+  const auto file = ReadAll(path);
+  const auto written = Reference(file);
+  CHECK(written && written->row_groups.size() == 10);
+  struct Chunk { int64_t bytes, least, greatest; int plain_pages = 0; bool says_pages = true; };
+  // What the scan believes if the chunks begin with dictionaries of these sizes.
+  const auto most = [&](const std::function<Chunk(int64_t)>& chunk) {
+    auto footer = *written;
+    for (int64_t g = 0; g < 10; ++g) {
+      const auto [bytes, least, greatest, plain_pages, says_pages] = chunk(g);
+      auto& column = footer.row_groups[static_cast<size_t>(g)].columns[0].meta_data;
+      const auto begin = column.data_page_offset;
+      column.__isset.dictionary_page_offset = column.__isset.encoding_stats = false;
+      if (bytes) {
+        column.__set_dictionary_page_offset(begin);
+        column.__set_data_page_offset(begin + bytes);
+      }
+      if (says_pages) {
+        std::vector<format::PageEncodingStats> pages(plain_pages ? 2 : 1);
+        for (size_t i = 0; i < pages.size(); ++i) {
+          pages[i].__set_page_type(format::PageType::DATA_PAGE);
+          pages[i].__set_encoding(i ? format::Encoding::PLAIN : format::Encoding::RLE_DICTIONARY);
+          pages[i].__set_count(1);
+        }
+        column.__set_encoding_stats(pages);
+      }
+      format::Statistics stats;
+      stats.__set_null_count(0);
+      stats.__set_min_value(std::string(reinterpret_cast<const char*>(&least), 8));
+      stats.__set_max_value(std::string(reinterpret_cast<const char*>(&greatest), 8));
+      column.__set_statistics(stats);
+    }
+    return MakeScan(std::make_shared<MemoryFile>(WithFooter(file, footer, {1, 2, 3, 4, 5, 7})), std::make_shared<quixote::detail::MemoryLedger>())->MostValues(0);
+  };
+  using Most = std::optional<double>;
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9}; }) == Most(20));
+  // The groups have the same values, although some lack the least or the greatest one. The largest dictionary counts.
+  CHECK(most([](int64_t g) { return Chunk{g == 4 ? 60 : 40, 1 + g % 3, 9 - g % 2}; }) == Most(30));
+  // Each group has values of its own.
+  CHECK(most([](int64_t g) { return Chunk{40, g * 10, g * 10 + 9}; }) == Most(200));
+  // Many values, each with few rows. Or nobody knows how many: a writer has given up a dictionary, or there is none.
+  CHECK(most([](int64_t) { return Chunk{600, 1, 1'000'000}; }) == Most());
+  CHECK(most([](int64_t g) { return Chunk{40, 1, 9, g == 9 ? 0 : 1}; }) == Most());
+  CHECK(most([](int64_t) { return Chunk{0, 1, 9}; }) == Most());
+  // A small one is complete, also if the footer does not say so.
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false}; }) == Most(20));
+}
+
 // Bounds of the whole table and of the row groups that a predicate leaves. A row group
 // without statistics spoils only the bounds it belongs to, and one of nulls spoils none.
 void EstimatesPrunedGroups(const std::string& dir) {
@@ -951,6 +1007,7 @@ int main(int argc, char** argv) {
   const auto scratch = MakeTestDirectory("quixote-footer");
   const auto groups = ManyGroups(scratch.string());
   RUN(EstimatesPrunedGroups(scratch.string()));
+  RUN(DictionariesTellTheNumberOfValues(scratch.string()));
   std::filesystem::remove_all(scratch);
   const auto reference = Reference(groups);
   CHECK(reference && reference->row_groups.size() == 16);

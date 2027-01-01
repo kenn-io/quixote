@@ -30,6 +30,9 @@ struct QueryStats {
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
   // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
   std::vector<std::optional<std::pair<double, double>>> col_range;
+  // About how many different values an output column has at most, if it has few. This is known for the same plans. It says something
+  // about a join only if it is known for both sides, see NdvOfKeys.
+  std::vector<std::optional<double>> col_most;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;
 };
@@ -63,6 +66,10 @@ double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_p
 // Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
 // less.
 std::atomic<uint64_t>& RowsWorthALook();
+
+// The NDVs of two columns that a join compares. If one of them is a text with few values and nobody knows anything about the other one, it
+// stays unknown: that can be the key of a table, and then each row has one partner, however few values there are.
+std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column);
 
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
 JoinCardEstimate EstimateEquiJoinCardinality(

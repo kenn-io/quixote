@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -300,6 +301,11 @@ size_t LeafField(const Relation& leaf, size_t col_idx) {
 std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
   const auto field = LeafField(leaf, col_idx);
   return field < stats.col_ndv.size() ? stats.col_ndv[field] : std::nullopt;
+}
+
+std::optional<double> LookupLeafColMost(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+  const auto field = LeafField(leaf, col_idx);
+  return field < stats.col_most.size() ? stats.col_most[field] : std::nullopt;
 }
 
 std::optional<Range> LookupLeafColRange(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
@@ -655,9 +661,16 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
 
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();
+    const auto most = [&](const EquivMember& m) { return LookupLeafColMost(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx); };
     for (auto& m : ec.members) {
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
+    }
+    // As in NdvOfKeys.
+    if (std::ranges::all_of(ec.members, [&](const auto& m) { return m.ndv || most(m); }))
+      for (auto& m : ec.members)
+        if (const auto few = most(m)) m.ndv = std::min(m.ndv.value_or(*few), *few);
+    for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
       ec_min_domain = std::min(ec_min_domain, dom);
     }
@@ -706,6 +719,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       de.rhs = c1;
       if (c0) de.lhs_ndv = LookupLeafColNdv(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
       if (c1) de.rhs_ndv = LookupLeafColNdv(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
+      if (c0 && c1)
+        std::tie(de.lhs_ndv, de.rhs_ndv) = NdvOfKeys(leaf_stats[c0->leaf], LeafField(leaves[c0->leaf], c0->col_idx),
+                                                     leaf_stats[c1->leaf], LeafField(leaves[c1->leaf], c1->col_idx));
       direct_eqs.push_back(de);
     } else if (!pi.synthetic_key_only) {
       ResidualInfo ri;
