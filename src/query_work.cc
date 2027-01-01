@@ -59,7 +59,7 @@ constexpr double kManyGroups = 1 << 20;
 constexpr double kText = 80;          // more for a text in a key, to hash it and to compare it, and for each of its bytes:
 constexpr double kTextByte = 3;
 constexpr double kBuiltRow = 50, kProbedRow = 20, kPair = 10, kSortedRow = 60, kSortedColumn = 10, kBestRow = 1;
-constexpr double kRowsOfFewValues = 256;  // See ScanPlan::HasFewValues().
+constexpr double kRowsOfFewValues = 256;  // for each value. See ScanPlan::HasFewValues().
 
 struct Part {
   double rows = 0, seconds = 0;
@@ -265,9 +265,12 @@ class Work {
     constexpr double kGaps = 10;  // The numbers of the orders in TPC-H are a quarter of all.
     const auto values = static_cast<double>(found.max_int) - static_cast<double>(found.min_int) + 1;
     const auto range = found.has_int_bounds && (!all || values <= kGaps * rows) ? std::optional(values) : std::nullopt;
-    // The dictionaries of a file only tell a bound.
-    if (all || IsInMemory(input) || !input.scan->HasFewValues(column)) return range;
-    return std::min(range.value_or(rows), std::max(1.0, rows / kRowsOfFewValues));
+    if (all || IsInMemory(input)) return range;
+    // The dictionaries of a file tell two bounds. The first one is good if there are many small pages, the other if there are none.
+    const auto few = input.scan->HasFewValues(column) ? std::optional(std::max(1.0, rows / kRowsOfFewValues)) : std::nullopt;
+    auto most = range;
+    for (const auto& bound : {few, input.scan->MostValues(column)}) if (bound) most = std::min(most.value_or(*bound), *bound);
+    return most;
   }
   // The same for what an expression gives for the rows of a step.
   std::optional<double> Values(const Input& input, const BoundPlan* step, const BoundExpr& e, bool all) {
