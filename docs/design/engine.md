@@ -352,6 +352,20 @@ the file or the table, because the texts that the look does not see can be longe
 knows the length of a text that an expression makes, or that comes from a dictionary in a
 file without the sizes of its texts. Beside the keys, such a text means one step.
 
+If half of the limit may not be enough, one step can still need more than two. Each thread has
+a table of its own there, so a group with many rows is in all of them, each time with a set.
+What counts is the part of a thread's rows that start a group in its table. If that is two
+fifths or more, two steps take a fifth to two thirds of the memory of one step, by measurement
+with 2 to 128 threads. With texts in `x`, `min()` or `max()` it has to be half, and then they
+take up to as much. With a third or less they can take up to four times as much.
+
+The keys of the rows that a look reads can all differ and come again elsewhere, for instance if
+each of many devices has a row for each minute. So the query looks once more, at a thousand or
+more random places of 32 rows, and takes the lower of the two answers. That works only for a
+table in memory: in a file it would read too much. With a filter, with nested keys, and with
+texts of more than about 170 bytes for a row in `x`, `min()` and `max()` together, it stays
+with one step.
+
 Two steps must give exactly what one step gives. The sum of a part can leave 64 bits where
 the whole does not, so the first step can keep it in 128 (`BoundExpr::exact_sum`). The
 second one checks the whole, with the same error as in one step. An average divides the
@@ -471,6 +485,18 @@ since the first one is still free. If not, it writes the rows that are left as o
 run and reads that. A sort that never had more than a third of Q does not do that.
 A run takes the memory to order it in one step, and if there is not enough, a part
 of the rows goes first.
+
+A sort that just misses its memory writes only the rows that come last in the
+order. When the memory gets short for the first time, it takes a row from a sample
+as a bound, like one with a large limit does. All contexts divide the batches there:
+the rows after the bound go to disk, and the others stay. Later batches are divided
+in the same way. At the end the rows in memory go out as if nothing was on disk, and
+the files follow. So these rows can still go to disk too while they go out. If the
+memory gets short once more and few rows after the bound are there, the sort writes
+all rows. It keeps half of them at first. But if the source says how many rows will
+come (`OutputState::all_rows`), it keeps as many as will fit, and with more than twice
+as many it does not divide them at all. A sort with a limit does not do this, nor one
+with rows of a table, which take no memory of the query.
 
 A merge compares rows by a 64-bit word for each of their first four keys
 (`KeyWords`), whose order is that of the keys. It makes the words only for the row

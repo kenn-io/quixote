@@ -1473,6 +1473,8 @@ struct ChunkStatistics {
 struct Chunk {
   bool encrypted = false, external = false;
   bool supported_encodings = true, literal_strings = false;
+  // No value has another encoding than a dictionary's, or than that and PLAIN, as far as the list of encodings tells.
+  bool only_coded = false, plain_or_coded = false;
   int32_t type = 0, codec = 0;
   int64_t num_values = 0, uncompressed_bytes = 0, compressed_bytes = 0, data_page_offset = 0;
   std::optional<int64_t> index_page_offset, dictionary_page_offset;
@@ -1727,6 +1729,9 @@ class GroupDecoder {
       default:
         chunk.supported_encodings = only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY});
     }
+    const bool coded = encodings & (uint32_t{1} << E::RLE_DICTIONARY | uint32_t{1} << E::PLAIN_DICTIONARY);
+    chunk.only_coded = coded && only({E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY});
+    chunk.plain_or_coded = coded && only({E::PLAIN, E::RLE, E::BIT_PACKED, E::RLE_DICTIONARY, E::PLAIN_DICTIONARY});
     // Literal and delta-length pages store every byte. Dictionary IDs and
     // delta prefixes can expand beyond the uncompressed page size.
     chunk.literal_strings = physical == format::Type::BYTE_ARRAY && encodings &&
@@ -2242,7 +2247,10 @@ ColumnRange MakeRange(const Chunk& chunk) {
   // Nobody has checked these numbers yet.
   if (const auto from = chunk.dictionary_page_offset.value_or(-1); from >= 0 && chunk.data_page_offset > from)
     range.dictionary_bytes = std::max<int64_t>(std::min(chunk.data_page_offset - from, chunk.compressed_bytes), 0);
-  range.all_coded = range.dictionary_bytes && chunk.dictionary_page_offset == offset && chunk.data_pages && chunk.coded_pages == chunk.data_pages;
+  const bool begins = range.dictionary_bytes && chunk.dictionary_page_offset == offset;
+  range.all_coded = begins && chunk.data_pages && chunk.coded_pages == chunk.data_pages;
+  range.full_dictionary = range.all_coded || (begins && !chunk.data_pages && chunk.only_coded);
+  range.plain_or_dictionary = begins && !chunk.data_pages && chunk.plain_or_coded && !chunk.only_coded;
   return range;
 }
 

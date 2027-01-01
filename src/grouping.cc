@@ -141,11 +141,37 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
       const auto* bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
       const IntegerKeyLanes lanes{column.values.data(), bitmap, begin + column.offset,
                                   type == Type::Int64 ? 8u : 4u};
+      const auto row = [&](size_t i) { return selection ? (*selection)[first + i] : first + i; };
+      const auto add = [&](size_t i, bool present, int64_t value) {
+        keys[i][c] = value;
+        valid[i][c] = present;
+        if constexpr (DeferDistinct) {
+          fits &= !present || uint64_t(value) < layout.masks[c];
+          packed[i] = (packed[i] << layout.bits[c]) | (present ? uint64_t(value) : layout.masks[c]);
+        } else hashes[i] = HashGroupKey(hashes[i], value, present);
+      };
+      const auto* const dictionary = Dictionary(column);
+      if (auto* const known = dictionary ? group.scratch.KnownEntries(c, column) : nullptr) {
+        const StringColumnView texts(*dictionary);
+        for (size_t i = 0; i < n; ++i) {
+          const auto at = lanes.offset + row(i);
+          if (column.validity.size() && !bits::GetBit(bitmap, at)) {
+            add(i, false, 0);
+            continue;
+          }
+          uint32_t entry;
+          std::memcpy(&entry, lanes.data + at * sizeof(entry), sizeof(entry));
+          auto& id = known->ids[entry];
+          if (!id) id = static_cast<uint32_t>(group.InternKey(*texts.Get(entry)) + 1);
+          add(i, true, int64_t{id} - 1);
+        }
+        continue;
+      }
       const StringColumnView strings(column);
       StringValue previous;
       int64_t previous_id = 0;
       for (size_t i = 0; i < n; ++i) {
-        const auto r = selection ? (*selection)[first + i] : first + i;
+        const auto r = row(i);
         bool present;
         int64_t value = 0;
         if (type.has_byte_offsets()) {
@@ -162,12 +188,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
           present = !column.validity.size() || bits::GetBit(bitmap, lanes.offset + r);
           if (present) value = lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r);
         }
-        keys[i][c] = value;
-        valid[i][c] = present;
-        if constexpr (DeferDistinct) {
-          fits &= !present || uint64_t(value) < layout.masks[c];
-          packed[i] = (packed[i] << layout.bits[c]) | (present ? uint64_t(value) : layout.masks[c]);
-        } else hashes[i] = HashGroupKey(hashes[i], value, present);
+        add(i, present, value);
       }
     }
     size_t i = 0;
@@ -995,6 +1016,7 @@ void GroupState::PruneOrderedRange(size_t begin, const SumFilter& filter) {
 }
 
 void GroupState::ExpandOrderedSums() {
+  if (compact_sums_ && before_expanding) (*before_expanding)();
   if (!compact_sums_) return;
   valid_.resize(keys_.size(), 1);
   hashes_.reserve(keys_.size());
@@ -1151,7 +1173,13 @@ void GroupState::FinishDistinctRange(size_t added, const DenseCarries& carries) 
   for (const auto& [offset, amount] : carries) count_carries_[offset] += amount;
 }
 
-void GroupState::MoveBitmapTo(GroupState& empty) {
+void GroupState::PutAside(GroupState& empty) {
+  if (compact_sums_) {
+    empty.keys_.swap(keys_);
+    empty.accumulators_.swap(accumulators_);
+    std::swap(empty.compact_sums_, compact_sums_);
+    return;
+  }
   empty.distinct_bits_.swap(distinct_bits_);
   empty.dense_counts_.swap(dense_counts_);
   empty.count_carries_.swap(count_carries_);

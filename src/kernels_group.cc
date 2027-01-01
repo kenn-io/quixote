@@ -100,8 +100,8 @@ void InternText(StringPool& pool, const StringColumnView& strings, uint64_t begi
 EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, const Column& column) {
   auto& all = scratch.entries;
   while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  if (auto* const same = scratch.KnownEntries(key, column)) return same;
   auto& known = all[key];
-  if (!known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary)) return &known;
   known.dictionary.reset();
   if (known.ids.capacity() < column.children->length && !TakesLittle(kernels, column.children->length)) return nullptr;
   try {
@@ -273,6 +273,8 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
   const bool observe = groups.MayAppend() && !groups.Appending();
   const auto has_dictionary = [&](const auto& key) { return key->op == Op::Column && Dictionary(input[key->column]); };
   const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
+  // For MapFixedKeys. The other ways ask for them themselves.
+  if (!groups.Appending() && (keys == 3 || keys == 4)) PrepareEntries(scratch, plan, input, groups);
   if (groups.Appending()) {
     AppendGroups(scratch, plan, input, begin, count, selection, groups);
   } else if (keys == 2 && (work.fast_pairs = std::ranges::none_of(plan.keys, has_dictionary) &&
@@ -485,6 +487,11 @@ void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Co
 [[gnu::noinline]] static void CountEachRow(std::span<const uint32_t> ids, Accumulator* states, size_t stride) {
   if (stride == 1) for (const auto id : ids) ++states[id].count;
   else for (const auto id : ids) ++states[id * stride].count;
+}
+
+void PrepareEntries(const KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, GroupState& groups) {
+  for (size_t c = 0; c < plan.keys.size(); ++c)
+    if (const auto& key = *plan.keys[c]; key.op == Op::Column && Dictionary(input[key.column])) EntriesOf(scratch, groups.scratch, c, input[key.column]);
 }
 
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
