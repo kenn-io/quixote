@@ -351,7 +351,15 @@ two-phase plan, so it also helps queries that filter on their only payload.
 
 The bound applies when the first sort key is a plain integer, date, timestamp,
 text or binary column, or a decimal of up to 18 digits stored in at most eight
-bytes. No predicate or projected value may be able to raise an error, because
+bytes. It also applies when the key is a conversion of such a column that never
+goes down when the column goes up, or never goes up: `epoch_ms(t * 1000)`, a cast
+to a wider type, `-x`, `date_trunc`, a time to its day. `WayBack` in
+`src/column_range.h` takes each new bound back to the column, by the same list of
+conversions as for conditions. If several values of the column give the same key,
+as with `date_trunc`, the scan keeps all of them that are as good as the bound, and
+the top-K drops the rest.
+
+No predicate or projected value may be able to raise an error, because
 skipping a row would hide it. While the worst row's key is null there is no
 bound. Floating-point keys never publish one. Scans that receive join filters or
 share pages with another scan ignore the bound, and so does the Vortex scan.
@@ -372,7 +380,7 @@ but it reads the sort key again. `FetchPays` compares the two:
 - **Cost of a column.** Its compressed size, which has to be decompressed, plus
   its size without compression, which has to be decoded.
 - **Rows that the top-K gets.** Each costs about half of decoding it. That
-  matters if the scan cannot leave out rows, as with a computed sort key: then
+  matters if the scan cannot leave out rows, as with a key that is a `DOUBLE`: then
   one pass hands on all of them. A text key only excludes row groups.
 - **Filters.** Each is taken to keep a fifth of the rows. Only the logarithm of
   that counts.

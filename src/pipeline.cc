@@ -7603,9 +7603,21 @@ std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan
       !IsPassThroughValues(sort, scan.schema)) return {};
   const auto& key = sort.order.front();
   const auto& value = *scan.values[key.column];
-  if (value.op != Op::Column || !TopKCutoff::Supports(value.type) || !input.scan->CanUseCutoff(value.column)) return {};
-  auto safe = [](const auto& expr) { return IsNonThrowingScanExpr(*expr, Overflow::MayHide); };
+  // A conversion such as epoch_ms(t * 1000) gives a bound of its column. Most can only fail for values that the file does not have.
+  const ColumnBounds bounds = [&](size_t c) -> std::optional<std::pair<int64_t, int64_t>> {
+    std::vector<bool> wanted(input.scan->schema().fields.size());
+    wanted[c] = true;
+    const auto known = input.scan->EstimateScan({}, wanted);
+    if (!known || !known->columns.at(c).has_total_bounds) return {};
+    return std::pair(known->columns[c].total_min_int, known->columns[c].total_max_int);
+  };
+  const auto back = WayBack::Of(value, bounds);
+  if (value.op != Op::Column && !back) return {};
+  const auto column = back ? back->column : value.column;
+  if (!TopKCutoff::Supports(input.scan->schema().fields[column].type) || !input.scan->CanUseCutoff(column)) return {};
+  auto safe = [&](const auto& expr) { return IsNonThrowingScanExpr(*expr, Overflow::MayHide) || WayBack::Of(*expr, bounds); };
   if (!std::ranges::all_of(scan.predicates, safe) || !std::ranges::all_of(scan.values, safe)) return {};
+  if (back) return std::make_shared<TopKCutoff>(back, key, sort.order.size() == 1);
   return std::make_shared<TopKCutoff>(value.column, value.type, key, sort.order.size() == 1);
 }
 
