@@ -1501,6 +1501,21 @@ uint64_t WriterWorkingBytes(const Schema& schema, const EncodingOptions& options
   return total.bytes();
 }
 
+// Grow geometrically only when `out` cannot hold `extra` more elements or bytes, so callers
+// can reserve ahead of non-throwing appends without triggering O(N^2) exact-size copies.
+template <class Container>
+void ReserveMore(Container& out, size_t extra) {
+  const size_t size = out.size();
+  const size_t cap = out.capacity();
+  if (extra <= cap - size) return;
+  const size_t max_cap = out.max_size();
+  if (extra > max_cap - size)
+    throw EngineError(ErrorCode::ResourceLimit, "Parquet writer metadata exceeds capacity limit");
+  const size_t need = size + extra;
+  const size_t doubled = cap <= max_cap / 2 ? cap * 2 : max_cap;
+  out.reserve(std::max(need, doubled));
+}
+
 class Writer final : public QuerySink {
  public:
   Writer(std::shared_ptr<BudgetResource> resource, std::shared_ptr<BudgetState> budget, Schema schema,
@@ -1678,8 +1693,9 @@ class Writer final : public QuerySink {
             indexes = ByteBuffer(resource_.get());
             summary.locations_size = summary.bounds_size = 0;
             AppendIndexes(indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
-            bounds_.reserve(bounds_.size() + found->chunk_bound_bytes.size());
-            summaries_.reserve(summaries_.size() + 1);
+            ReserveMore(bounds_, found->chunk_bound_bytes.size());
+            ReserveMore(summaries_, 1);
+            if (next_write_ + 1 == layout_.leaves.size()) ReserveMore(group_rows_, 1);
             chunk = TakeChunk(*found, false);
             break;
           } catch (const EngineError& error) {
@@ -1976,7 +1992,8 @@ std::atomic<uint64_t>& PageBytes() {
 
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          ParquetWriteOptions options, ExecutionOptions execution, std::shared_ptr<ParquetFileInfo> info,
-                         std::function<void(QueryBudget&)> before_step) {
+                         std::function<void(QueryBudget&)> before_step,
+                         std::shared_ptr<std::pmr::memory_resource> upstream) {
   const auto& schema = QueryAccess::OutputSchema(query);
   if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
@@ -1996,8 +2013,10 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
   const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows, options.compression_level.value_or(1)};
   const bool calls_application = file->CallsApplication();
-  return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer), bloom](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
-    auto resource = std::make_shared<BudgetResource>(budget);
+  auto backing = upstream ? std::move(upstream) : NewDeleteResource();
+  return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer), bloom,
+                                        backing = std::move(backing)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
+    auto resource = std::make_shared<BudgetResource>(budget, backing);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer, bloom);
   }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
       [&schema, encoding, bloom](const SinkProducerBound& input, size_t workers, uint64_t limit) {

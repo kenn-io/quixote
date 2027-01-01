@@ -546,6 +546,66 @@ void CancellationAndHostError() {
   CHECK(!std::filesystem::exists(cancel_path));
   CHECK(rt->stats().working_live_bytes == 0);
 }
+
+// 7. Writer metadata growth (summaries_ and bounds_) scales geometrically across many small row groups,
+//    both with Bloom filters disabled and enabled. Regression test against per-chunk exact reserve().
+void MetadataGrowthIsLinear() {
+  struct CountingResource final : std::pmr::memory_resource {
+    std::atomic<uint64_t> allocs{0};
+    std::atomic<uint64_t> over_16k{0};
+    std::atomic<uint64_t> total_bytes{0};
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+      allocs.fetch_add(1, std::memory_order_relaxed);
+      if (bytes > 16384) over_16k.fetch_add(1, std::memory_order_relaxed);
+      total_bytes.fetch_add(bytes, std::memory_order_relaxed);
+      return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    }
+    void do_deallocate(void* p, std::size_t bytes, std::size_t alignment) override {
+      std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  };
+
+  struct MemoryWriteFile final : detail::parquet_write::WriteFile {
+    std::vector<std::byte> bytes;
+    void Write(std::span<const std::byte> data) override { bytes.insert(bytes.end(), data.begin(), data.end()); }
+    void Finish() override {}
+    void RequestCancel() noexcept override {}
+  };
+
+  auto rt = MakeTestRuntime({2, 1, 256 * MiB});
+  Session session(rt, 128 * MiB);
+
+  auto measure = [&](int64_t groups, bool bloom) {
+    auto counter = std::make_shared<CountingResource>();
+    auto out = std::make_shared<MemoryWriteFile>();
+    const auto q = session.Sql(
+        "SELECT range AS a, 'val-' || CAST(range + 100000 AS VARCHAR) AS s, "
+        "CAST(range AS INTEGER) AS b, 'tag-' || CAST(range + 200000 AS VARCHAR) AS t "
+        "FROM range(0, " + std::to_string(groups) + ")");
+    ParquetWriteOptions opts{
+        .compression = ParquetCompression::Uncompressed,
+        .row_group_rows = 1,
+        .page_rows = 1,
+    };
+    if (bloom) opts.bloom_filter_columns = {"a", "s"};
+    (void)detail::parquet_write::StartWrite(q, out, opts, {.max_contexts = 1}, nullptr, {}, counter).Finish();
+    CHECK(ReadFooter(out->bytes).row_groups.size() == static_cast<size_t>(groups));
+    return std::tuple{counter->allocs.load(), counter->over_16k.load(), counter->total_bytes.load()};
+  };
+
+  for (bool bloom : {false, true}) {
+    const auto [a128, l128, b128] = measure(128, bloom);
+    const auto [a512, l512, b512] = measure(512, bloom);
+    // 512 row groups x 4 columns = 2,048 chunks. Exact reserve(size + 1) triggers > 1,800
+    // allocations over 16 KiB and ~15x total allocated bytes vs 128 groups. Geometric doubling
+    // keeps allocations over 16 KiB O(log N) and total bytes/allocations linear (~4x).
+    CHECK(l512 <= 32);
+    CHECK(b512 <= b128 * 5);
+    CHECK(a512 <= a128 * 5);
+    (void)l128;
+  }
+}
 }  // namespace
 
 int main() {
@@ -555,5 +615,6 @@ int main() {
   RUN(AllNullsLayoutAndOutputFile());
   RUN(TightMemoryOmitsBloomAndReports());
   RUN(CancellationAndHostError());
+  RUN(MetadataGrowthIsLinear());
   return 0;
 }
