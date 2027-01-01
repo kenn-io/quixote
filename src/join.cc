@@ -5147,7 +5147,10 @@ class JoinState {
       auto complete_publish = [&] {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
-          store_->FinishBuild(budget_, coded_mask_, KnownRows(*plan_.left.input), locals_.size());
+          const uint64_t known_probe_rows = KnownRows(*plan_.left.input);
+          store_->FinishBuild(budget_, coded_mask_,
+                              known_probe_rows ? std::optional<uint64_t>(known_probe_rows) : std::nullopt,
+                              locals_.size());
           active_coded_ = store_->ActiveCodedMask(coded_mask_);
           if (active_coded_) RebuildOutputSizing();
           if (store_->row_count() >= RangeSearch::kFewest)

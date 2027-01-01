@@ -226,18 +226,22 @@ void MultiBatchBuildAndNonAggregateConsumers() {
   auto runtime = Runtime::Make(opts);
   Session session(runtime);
 
-  // Multi-batch build table (explicitly two batches via INSERT) with duplicate texts and NULLs,
-  // small enough that FinishBuild concatenates both batches into a shared build dictionary.
-  session.Execute(
-      "CREATE TABLE b2k AS "
+  // Multi-batch build table via Table::FromBatches (distinct texts in batch 0 vs batch 1)
+  // so FinishBuild must concatenate both batches into one shared build dictionary.
+  const auto part0 = session.Sql(
       "SELECT range::INTEGER AS id, "
       "  CASE WHEN range % 13 = 0 THEN NULL ELSE 'dept_' || (range % 11) END AS name "
-      "FROM range(1000)");
-  session.Execute(
-      "INSERT INTO b2k "
+      "FROM range(1000)").Collect();
+  const auto part1 = session.Sql(
       "SELECT (range + 1000)::INTEGER AS id, "
-      "  CASE WHEN (range + 1000) % 13 = 0 THEN NULL ELSE 'dept_' || ((range + 1000) % 11) END AS name "
-      "FROM range(1000)");
+      "  CASE WHEN (range + 1000) % 13 = 0 THEN NULL ELSE 'team_' || ((range + 1000) % 11) END AS name "
+      "FROM range(1000)").Collect();
+  std::vector<Batch> build_batches;
+  build_batches.insert(build_batches.end(), part0.batches().begin(), part0.batches().end());
+  build_batches.insert(build_batches.end(), part1.batches().begin(), part1.batches().end());
+  const auto b2k_table = Table::FromBatches(part0.schema(), std::move(build_batches));
+  CHECK(b2k_table.batches().size() >= 2u);
+  session.RegisterQuery("b2k", session.FromTable(b2k_table));
   session.Execute(
       "CREATE TABLE p50k AS "
       "SELECT (range * 7919 % 2500)::INTEGER AS k, (range % 7)::BIGINT AS v "
@@ -250,6 +254,21 @@ void MultiBatchBuildAndNonAggregateConsumers() {
                   "FROM p50k p LEFT JOIN b2k b ON p.k = b.id GROUP BY 1").Collect());
   CHECK(got == want);
 
+  // Three-table join: the outer join's left input is another join (KnownRows == 0 -> unknown),
+  // so it must still build coded dictionaries and match the plain-text reference.
+  session.Execute(
+      "CREATE TABLE a_mid AS "
+      "SELECT range::INTEGER AS id, (range % 2000)::INTEGER AS bid, "
+      "  CASE WHEN range % 9 = 0 THEN NULL ELSE 'mid_' || (range % 7) END AS label "
+      "FROM range(2500)");
+  const auto three_b_got = CollectTextSums(
+      session.Sql("SELECT b.name, sum(p.v) FROM p50k p "
+                  "JOIN a_mid a ON p.k = a.id LEFT JOIN b2k b ON a.bid = b.id GROUP BY 1").Collect());
+  const auto three_b_want = CollectTextSums(
+      session.Sql("SELECT CASE WHEN b.name IS NULL THEN NULL ELSE b.name || '' END, sum(p.v) FROM p50k p "
+                  "JOIN a_mid a ON p.k = a.id LEFT JOIN b2k b ON a.bid = b.id GROUP BY 1").Collect());
+  CHECK(three_b_got == three_b_want);
+
   // Non-aggregate / unsafe consumers must receive canonical plain text (never dictionary codes).
   const auto plain = session.Sql("SELECT b.name FROM p50k p JOIN b2k b ON p.k = b.id LIMIT 50").Collect();
   for (const auto& batch : plain.batches()) CHECK(!Dictionary(Columns(batch)[0]));
@@ -258,7 +277,7 @@ void MultiBatchBuildAndNonAggregateConsumers() {
       session.Sql("SELECT b.name, count(*) FROM p50k p JOIN b2k b ON p.k = b.id "
                   "WHERE b.name IS NOT NULL GROUP BY 1").Collect());
   CHECK(filtered.find(std::nullopt) == filtered.end());
-  CHECK(filtered.size() == 11u);
+  CHECK(filtered.size() == 22u);
 }
 
 void CountedOnlySkipsLongTextCopies() {
