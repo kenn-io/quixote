@@ -1247,7 +1247,7 @@ void RadixGroupState::ScatterText(WorkerState& w, const Column& column, uint64_t
       auto* staged = st.rows.data() + (place - 1) * stride;
       const size_t repeats = static_cast<uint8_t>(staged[kRepeatOffset]) + (r - first);
       if (!((LoadWord(staged) ^ head) & (kRepeat - 1)) && LoadWord(staged + offset) == lane && repeats <= kMaxRepeats) {
-        const auto [from, to] = HashedTextRange(st, place - 1);
+        const auto [from, to] = HashedTextRange(st.view(), place - 1);
         if (to - from == text.size() && (text.empty() || std::memcmp(st.text.data() + from, text.data(), text.size()) == 0)) {
           staged[kRepeatOffset] = static_cast<std::byte>(repeats);
           continue;
