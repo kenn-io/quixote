@@ -28,7 +28,7 @@ uv run --no-project --python .venv/bin/python python -I -c 'import quixote; prin
 For the examples, install the optional PyArrow consumer:
 
 ```sh
-uv pip install --python .venv/bin/python pyarrow==26.0.0
+uv pip install --python .venv/bin/python pyarrow==26.0.1
 uv run --no-project --python .venv/bin/python python -I examples/getting_started.py
 uv run --no-project --python .venv/bin/python python -I examples/parquet_roundtrip.py
 uv run --no-project --python .venv/bin/python python -I examples/tpch/q6.py data/tpch_q6.parquet

@@ -215,7 +215,7 @@ class ChosenOrder : public quixote::detail::Executor {
           if (batch) rows += batch->num_rows();
           ended = !batch;
         }
-        if (!ended) state->Wake();
+        if (!ended) state->WakeBusy(true);  // As ResultStream::Next does.
       }
     } catch (...) {
       state->Cancel();
