@@ -15,6 +15,7 @@
 #endif
 
 #include "host_defaults.h"
+#include "large_pages.h"
 #include "memory.h"
 
 namespace quixote::detail {
@@ -166,7 +167,7 @@ std::unique_ptr<PageHeap> PageHeap::Make(const Options& options) {
   // Twice the limit for each: a thread can then fill the budget from its own part, also when
   // the space of earlier queries lies in pieces.
   const uint64_t wanted = std::max<uint64_t>(uint64_t{1} << 30, std::min(options.memory_limit, kAddressSpace) * 2);
-  const auto shard_bytes = static_cast<std::size_t>(std::min(kAddressSpace / shards, wanted)) & ~(kPage - 1);
+  const auto shard_bytes = static_cast<std::size_t>(std::min(kAddressSpace / shards, wanted)) & ~(kLargePage - 1);
   void* space = ::mmap(nullptr, shards * shard_bytes, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (space == MAP_FAILED) return nullptr;
@@ -186,11 +187,14 @@ std::unique_ptr<PageHeap> PageHeap::Make(const Options& options) {
 PageHeap::PageHeap(const Options& options, uintptr_t begin, std::size_t shards, std::size_t shard_bytes)
     : cap_(options.cap), memory_limit_(options.memory_limit), begin_(begin), end_(begin + shards * shard_bytes),
       shard_count_(shards), shard_bytes_(shard_bytes), fork_epoch_(CurrentForkEpoch()),
+      shard_large_pages_(!kSanitized &&
+                         cap_ >= std::max<uint64_t>(kShardLargePageMinCap, uint64_t{shards} * kLargePage) &&
+                         LargePagesAvailable()),
       shards_(std::make_unique<Shard[]>(shards)),
       watch_(options.idle.count() ? std::make_unique<Watcher>(options.idle / kQuietTicks) : nullptr) {
   for (std::size_t i = 0; i < shards; ++i) {
-    shards_[i].next = begin + i * shard_bytes;
-    shards_[i].end = shards_[i].next + shard_bytes;
+    shards_[i].start = shards_[i].next = begin + i * shard_bytes;
+    shards_[i].end = shards_[i].start + shard_bytes;
   }
 }
 
@@ -204,6 +208,7 @@ PageHeap::~PageHeap() {
   }
   closed_.store(true, std::memory_order_seq_cst);
   StopWatching();
+  ReleaseAllHuge(false);
 #if defined(__linux__)
   for (std::size_t i = 0; i < shard_count_; ++i) {
     const auto begin = begin_ + i * shard_bytes_;
@@ -251,6 +256,9 @@ PageHeap::Block PageHeap::Allocate(std::size_t bytes) {
   }
   auto& shard = shards_[home];
   uintptr_t at;
+  uintptr_t advise_from = 0;
+  std::size_t advise_want = 0;
+  uint64_t advise_epoch = 0;
   {
     std::lock_guard lock(shard.mutex);
     shard.uses.fetch_add(1, std::memory_order_relaxed);
@@ -259,10 +267,89 @@ PageHeap::Block PageHeap::Allocate(std::size_t bytes) {
       if (shard.end - shard.next < size) return {};
       at = std::exchange(shard.next, shard.next + size);
       Forbid(at, size);
+      if (shard_large_pages_ && at + size > shard.huge_end &&
+          (at + size > shard.start + kShardLargePageFloor || size >= kLargePagesFrom)) {
+        const auto floor = size >= kLargePagesFrom ? shard.start : shard.start + kShardLargePageFloor;
+        const auto from = std::max(shard.huge_end, (floor + kLargePage - 1) & ~(kLargePage - 1));
+        const auto limit = shard.end & ~(kLargePage - 1);
+        if (at + size > from && from < limit) {
+          const auto need = ((at + size + kLargePage - 1) & ~(kLargePage - 1)) - from;
+          const auto want = std::min<std::size_t>(std::max(shard.huge_step, need), limit - from);
+          if (want >= kLargePage) {
+            advise_from = from;
+            advise_want = want;
+            advise_epoch = shard.shrink_epoch;
+            shard.huge_end = from + want;
+            shard.huge_step = std::min(shard.huge_step * 2, kShardLargePageMaxStep);
+          }
+        }
+      }
+    } else if (shard_large_pages_ && size >= kShardLargePageStep) {
+      const auto from = (at + kLargePage - 1) & ~(kLargePage - 1);
+      const auto to = (at + size) & ~(kLargePage - 1);
+      if (to > from && to - from >= kLargePage) {
+        advise_from = from;
+        advise_want = to - from;
+        advise_epoch = shard.shrink_epoch;
+      }
     }
+  }
+  if (advise_want) {
+    if (const auto taken = RequestLargePages(reinterpret_cast<void*>(advise_from), advise_want))
+      RecordHugeRange(shard, advise_from, taken, advise_epoch);
   }
   Allow(at, bytes);
   return {reinterpret_cast<void*>(at), true};
+}
+
+void PageHeap::RecordHugeRange(Shard& shard, uintptr_t from, std::size_t length, uint64_t epoch) noexcept {
+  bool keep = false;
+  {
+    std::lock_guard lock(shard.mutex);
+    // Reject if the heap closed or the shard returned pages to the OS while we advised outside the lock.
+    if (!closed_.load(std::memory_order_seq_cst) && shard.shrink_epoch == epoch) {
+      try {
+        shard.huge_ranges.emplace_back(from, length);
+        keep = true;
+      } catch (...) {}
+    }
+  }
+  if (!keep) ReleaseLargePages(reinterpret_cast<void*>(from), true);
+}
+
+void PageHeap::ReleaseOverlappingHuge(Shard& shard, uintptr_t at, std::size_t bytes) noexcept {
+  if (!shard_large_pages_) return;
+  std::vector<uintptr_t> to_release;
+  {
+    std::lock_guard lock(shard.mutex);
+    auto& ranges = shard.huge_ranges;
+    for (std::size_t i = 0; i < ranges.size();) {
+      const auto [from, length] = ranges[i];
+      if (from < at + bytes && from + length > at) {
+        try { to_release.push_back(from); } catch (...) { ReleaseLargePages(reinterpret_cast<void*>(from), true); }
+        ranges[i] = ranges.back();
+        ranges.pop_back();
+      } else {
+        ++i;
+      }
+    }
+  }
+  for (const auto from : to_release) ReleaseLargePages(reinterpret_cast<void*>(from), true);
+}
+
+void PageHeap::ReleaseAllHuge(bool unadvise) noexcept {
+  if (!shard_large_pages_) return;
+  for (std::size_t i = 0; i < shard_count_; ++i) {
+    std::vector<std::pair<uintptr_t, std::size_t>> ranges;
+    {
+      std::lock_guard lock(shards_[i].mutex);
+      ranges.swap(shards_[i].huge_ranges);
+    }
+    for (const auto [from, length] : ranges) {
+      (void)length;
+      ReleaseLargePages(reinterpret_cast<void*>(from), unadvise);
+    }
+  }
 }
 
 void PageHeap::Free(void* data, std::size_t bytes) noexcept {
@@ -282,11 +369,16 @@ void PageHeap::Free(void* data, std::size_t bytes) noexcept {
       } catch (...) {}  // No memory to note the space.
     }
     if (stored) NoteLargest(shard);
+    else ++shard.shrink_epoch;
     (stored ? stored_ : leaving_).fetch_add(size, std::memory_order_seq_cst);
     shard.uses.fetch_add(1, std::memory_order_relaxed);
   }
   // Then its pages go back at once, and its addresses stay unused.
-  if (!stored) return Return(at, size);
+  if (!stored) {
+    Return(at, size);
+    ReleaseOverlappingHuge(shard, at, size);
+    return;
+  }
   if (stored_.load(std::memory_order_seq_cst) > cap_) Shrink(WithSlack(cap_));
   // Only one thread sees the count end. The others go on while it asks.
   const auto until = until_question_.fetch_sub(static_cast<int64_t>(size), std::memory_order_relaxed);
@@ -310,6 +402,7 @@ void PageHeap::Close() noexcept {
     Shrink(0);
     if (leaving_.load(std::memory_order_seq_cst) != returned) returned_.wait(returned, std::memory_order_seq_cst);
   }
+  ReleaseAllHuge(true);
 }
 
 void PageHeap::MakeRoomSlow(uint64_t others) noexcept {
@@ -337,11 +430,13 @@ uint64_t PageHeap::ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexce
     const auto bytes = std::min({uint64_t{kPiece}, most, shard.kept.total - std::min(shard.kept.total, keep)});
     piece = shard.kept.TakeUpTo(static_cast<std::size_t>((bytes + kPage - 1) & ~uint64_t{kPage - 1}));
     if (!piece.second) return 0;
+    ++shard.shrink_epoch;
     NoteLargest(shard);
     leaving_.fetch_add(piece.second, std::memory_order_seq_cst);
     stored_.fetch_sub(piece.second, std::memory_order_seq_cst);
   }
   Return(piece.first, piece.second);
+  ReleaseOverlappingHuge(shard, piece.first, piece.second);
   std::lock_guard lock(shard.mutex);
   // Without memory to note them, the addresses stay unused.
   try { shard.empty.Add(piece.first, piece.second); } catch (...) {}

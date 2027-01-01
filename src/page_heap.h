@@ -15,6 +15,7 @@
 #include <set>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(__SANITIZE_ADDRESS__)
 #define QUIXOTE_ADDRESS_SANITIZER 1
@@ -111,6 +112,14 @@ class PageHeap {
     const auto stored = stored_.load(std::memory_order_seq_cst), returned = returned_.load(std::memory_order_seq_cst);
     return stored + (leaving_.load(std::memory_order_seq_cst) - returned);
   }
+  // First bytes of each shard stay on 4 KiB pages so small queries never round up to 2 MiB.
+  // Once a shard grows past this floor (and the heap cap is at least kShardLargePageMinCap),
+  // fresh shard space asks for MADV_HUGEPAGE in aligned geometric chunks (8 -> 16 -> 32 -> 64 MiB).
+  static constexpr std::size_t kShardLargePageFloor = std::size_t{8} << 20;
+  static constexpr std::size_t kShardLargePageStep = std::size_t{8} << 20;
+  static constexpr std::size_t kShardLargePageMaxStep = std::size_t{64} << 20;
+  static constexpr uint64_t kShardLargePageMinCap = uint64_t{32} << 20;
+  bool UsesShardLargePages() const noexcept { return shard_large_pages_; }
   uint64_t cap() const noexcept { return cap_; }
 
  private:
@@ -133,7 +142,11 @@ class PageHeap {
   // query.
   struct alignas(64) Shard {
     std::mutex mutex;
-    uintptr_t next = 0, end = 0;  // Space that was never used.
+    uintptr_t start = 0, next = 0, end = 0;  // Space that was never used.
+    uintptr_t huge_end = 0;                  // End of shard space already considered for MADV_HUGEPAGE.
+    std::size_t huge_step = kShardLargePageStep;
+    uint64_t shrink_epoch = 0;               // Bumped whenever pages are returned to the OS from this shard.
+    std::vector<std::pair<uintptr_t, std::size_t>> huge_ranges;  // Advised [begin, length) chunks.
     Extents kept, empty;          // With and without pages.
     std::atomic<uint64_t> uses{0};
     // What was left over all the time between two ticks, for the last few. Only Tick uses it.
@@ -172,10 +185,15 @@ class PageHeap {
   void StopWatching() noexcept;
   void Run() noexcept;
 
+  void RecordHugeRange(Shard& shard, uintptr_t from, std::size_t length, uint64_t epoch) noexcept;
+  void ReleaseOverlappingHuge(Shard& shard, uintptr_t at, std::size_t bytes) noexcept;
+  void ReleaseAllHuge(bool unadvise) noexcept;
+
   const uint64_t cap_, memory_limit_;
   const uintptr_t begin_, end_;
   const std::size_t shard_count_, shard_bytes_;
   const uint64_t fork_epoch_;
+  const bool shard_large_pages_;
   std::unique_ptr<Shard[]> shards_;
   alignas(64) std::atomic<uint64_t> stored_{0};  // In the parts now.
   std::atomic<int64_t> until_question_{kAskAfter};  // The bytes that may still come before the next one.

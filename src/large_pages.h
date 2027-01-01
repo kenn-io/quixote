@@ -144,4 +144,12 @@ extern constinit LargePageAccount large_page_account;
 // About how many bytes of the large pages, for which the block at `data` has asked, nobody has touched yet.
 // It looks at a few places only.
 uint64_t UntouchedBytes(const void* data, uint64_t bytes) noexcept;
+
+// Whether this host gives 2 MiB large pages on MADV_HUGEPAGE (4 KiB base pages, 2 MiB huge pages, THP "madvise").
+bool LargePagesAvailable() noexcept;
+// Requests MADV_HUGEPAGE on up to `bytes` of 2 MiB-aligned memory at `aligned`, bounded by `large_page_account`
+// and free large blocks in /proc/buddyinfo. Returns the exact advised length (a multiple of 2 MiB, or 0).
+uint64_t RequestLargePages(void* aligned, uint64_t bytes) noexcept;
+// Releases the accounting slot for a region returned by RequestLargePages(), and optionally clears VM_HUGEPAGE.
+void ReleaseLargePages(void* aligned, bool unadvise = true) noexcept;
 }  // namespace quixote::detail

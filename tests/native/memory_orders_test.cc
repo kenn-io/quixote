@@ -63,6 +63,7 @@ class PageHeap {
   static std::byte* Fresh() { return reinterpret_cast<std::byte*>(64); }  // Nobody looks at the memory.
   static bool Serves(std::size_t, std::size_t) { return true; }
   bool Owns(const void*) const { return true; }
+  bool UsesShardLargePages() const noexcept { return false; }
   // The caller counts a fresh block itself, when it starts to use it.
   Block Allocate(std::size_t bytes) {
     orders::Explorer::Get().Step();

@@ -75,7 +75,7 @@ MemoryStats Idle(const Runtime& runtime) {
 }
 
 // The engine asks for large pages only here.
-#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(MADV_HUGEPAGE)
 // Whether the system keeps this flag with the address: "hg" where it has been asked for large pages, and "nh"
 // where it has been told to give none.
 bool HasFlag(const void* data, const std::string& flag) {
@@ -134,6 +134,40 @@ void TouchedMemoryIsSeen() {
   std::memset(block, 1, kArray);
   CHECK(UntouchedBytes(block, 32 * MiB) == 0);
   resource.deallocate(block, kArray, 64);
+}
+
+// Per-shard large pages skip the first kShardLargePageFloor bytes of each shard, avoid MADV_NOHUGEPAGE while
+// blocks stay kept, and clear the hint once ShrinkPart returns the pages to the OS.
+void ShardLargePagesSkipSmallAndClearOnShrink() {
+  // A container-sized cap relative to shards leaves shard large pages off.
+  auto small_cap = PageHeap::Make(Manual(64 * MiB, 256 * MiB, 64));
+  CHECK(small_cap && !small_cap->UsesShardLargePages());
+
+  auto heap = PageHeap::Make(Manual(64 * MiB, uint64_t{1} << 30, 1));
+  CHECK(heap);
+  if (!heap->UsesShardLargePages()) return;
+
+  // Allocations within the first kShardLargePageFloor bytes of the shard stay on 4 KiB pages.
+  constexpr std::size_t kSmall = 256 << 10;
+  std::vector<std::byte*> small_blocks;
+  for (std::size_t total = 0; total + kSmall <= PageHeap::kShardLargePageFloor; total += kSmall) {
+    auto* p = Take(*heap, kSmall, true);
+    small_blocks.push_back(p);
+    CHECK(!HasFlag(p, "hg"));
+  }
+  // Growing past the floor asks for an aligned chunk of large pages (if the system has free 2 MiB blocks).
+  std::vector<std::byte*> large_blocks;
+  for (int i = 0; i < 24; ++i) large_blocks.push_back(Take(*heap, kSmall, true));
+  const auto* probe = large_blocks.back() + kSmall / 2;
+  const bool got_huge = HasFlag(probe, "hg");
+  // Freeing into `kept` keeps the pages resident and does not mark them MADV_NOHUGEPAGE.
+  for (auto* p : large_blocks) heap->Free(p, kSmall);
+  for (auto* p : small_blocks) heap->Free(p, kSmall);
+  if (got_huge) CHECK(HasFlag(probe, "hg"));
+  // Returning pages to the OS via MakeRoom clears VM_HUGEPAGE so future faults do not stall if memory fragments.
+  heap->MakeRoom(uint64_t{1} << 30);
+  CHECK(heap->kept() == 0);
+  if (got_huge) CHECK(!HasFlag(probe, "hg"));
 }
 #endif
 
@@ -855,9 +889,10 @@ int main() {
     RUN(ClosedHeapKeepsNothingThatIsFreedMeanwhile());
     RUN(MakingRoomWaitsForOtherThreads());
     RUN(ReleasedPagesLeaveTheProcess());
-#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(MADV_HUGEPAGE)
     RUN(AddressesForgetThatTheyAskedForLargePages());
     RUN(TouchedMemoryIsSeen());
+    RUN(ShardLargePagesSkipSmallAndClearOnShrink());
 #endif
     RUN(IdleMemoryGoesBack());
     RUN(WhatNobodyNeedsGoesBack());

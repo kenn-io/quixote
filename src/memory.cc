@@ -583,7 +583,8 @@ std::size_t CheckedSize(std::size_t count, std::size_t width) {
 }
 
 namespace {
-#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(MADV_HUGEPAGE)
+#define QUIXOTE_LINUX_LARGE_PAGES 1
 // Empty if the file cannot be read, as in some containers.
 std::string_view ReadSystemFile(const char* name, std::span<char> text) noexcept {
   const int file = ::open(name, O_RDONLY | O_CLOEXEC);
@@ -611,9 +612,23 @@ bool SystemGivesLargePagesOnRequest() noexcept {
   // Two threads may both ask the system at first. See MadeOnce() for why none waits for the other.
   static constinit std::atomic<int> known{-1};
   if (const int on_request = known.load(std::memory_order_relaxed); on_request >= 0) return on_request;
-  char text[64];
-  const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
-  const bool on_request = enabled.empty() || LargePagesOnRequest(enabled);
+  bool on_request = ::sysconf(_SC_PAGESIZE) == 4096;
+  if (on_request) {
+    char pmd_text[32];
+    const auto pmd = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", pmd_text);
+    if (!pmd.empty()) {
+      uint64_t pmd_bytes = 0;
+      const auto* end = pmd.data() + pmd.size();
+      while (end > pmd.data() && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) --end;
+      const auto [parsed, err] = std::from_chars(pmd.data(), end, pmd_bytes);
+      if (err != std::errc{} || parsed != end || pmd_bytes != kLargePage) on_request = false;
+    }
+  }
+  if (on_request) {
+    char text[64];
+    const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
+    on_request = enabled.empty() || LargePagesOnRequest(enabled);
+  }
   known.store(on_request, std::memory_order_relaxed);
   return on_request;
 }
@@ -625,7 +640,7 @@ bool SystemGivesLargePagesOnRequest() noexcept {
 // free blocks of 2 MiB, only the first part of the array gets the hint. If the system does
 // not say how many there are, all of it does.
 void PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t bytes) noexcept {
-#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
   if (bytes < kLargePagesFrom || !SystemGivesLargePagesOnRequest()) return;
   const auto first = NextLargePage(ptr), last = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~(kLargePage - 1);
   const int saved_errno = errno;
@@ -641,7 +656,7 @@ void PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t b
 // asked: the system has a limit for the number of address ranges that differ in this, and every small
 // piece that goes back between blocks in use would be one more.
 void ForgetLargePages([[maybe_unused]] void* ptr) noexcept {
-#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
   const auto length = large_page_account.GiveBack(ptr);
   if (!length) return;
   const int saved_errno = errno;
@@ -683,7 +698,7 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
     const auto block = pages->Allocate(bytes);
     if (block.data) {
       ledger.MakeRoom(working);
-      if (block.fresh && array) PreferLargePages(block.data, bytes);
+      if (block.fresh && array && !pages->UsesShardLargePages()) PreferLargePages(block.data, bytes);
       return block.data;
     }
   }
@@ -699,17 +714,17 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
 // the caller then calls MakeRoom.
 bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void* ptr,
                  std::size_t bytes, std::size_t alignment) noexcept {
-  if (bytes >= kLargePagesFrom) ForgetLargePages(ptr);
   auto* const pages = ledger.pages.get();
   const bool kept = pages && pages->Owns(ptr);
+  if (bytes >= kLargePagesFrom && (!kept || !pages->UsesShardLargePages())) ForgetLargePages(ptr);
   if (kept) pages->Free(ptr, bytes);
   else upstream.deallocate(ptr, bytes, alignment);
   return kept;
 }
 }  // namespace
 
-uint64_t UntouchedBytes([[maybe_unused]] const void* data, uint64_t bytes) noexcept {
-#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+uint64_t UntouchedBytes([[maybe_unused]] const void* data, [[maybe_unused]] uint64_t bytes) noexcept {
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
   constexpr uint64_t kPlaces = 8;
   const int saved_errno = errno;
   uint64_t untouched = 0;
@@ -723,6 +738,44 @@ uint64_t UntouchedBytes([[maybe_unused]] const void* data, uint64_t bytes) noexc
   return bytes / kPlaces * untouched;
 #else
   return bytes;
+#endif
+}
+
+bool LargePagesAvailable() noexcept {
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
+  return SystemGivesLargePagesOnRequest();
+#else
+  return false;
+#endif
+}
+
+uint64_t RequestLargePages([[maybe_unused]] void* aligned, [[maybe_unused]] uint64_t bytes) noexcept {
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
+  if (bytes < kLargePage || !SystemGivesLargePagesOnRequest()) return 0;
+  const auto free = FreeLargeBlocks();
+  if (!free) return 0;
+  const auto length = bytes & ~(kLargePage - 1);
+  const int saved_errno = errno;
+  const auto taken = large_page_account.Take(aligned, length, *free, UntouchedBytes);
+  if (taken && ::madvise(aligned, taken, MADV_HUGEPAGE) != 0) {
+    (void)large_page_account.GiveBack(aligned);
+    errno = saved_errno;
+    return 0;
+  }
+  errno = saved_errno;
+  return taken;
+#else
+  return 0;
+#endif
+}
+
+void ReleaseLargePages([[maybe_unused]] void* aligned, [[maybe_unused]] bool unadvise) noexcept {
+#if defined(QUIXOTE_LINUX_LARGE_PAGES)
+  const auto length = large_page_account.GiveBack(aligned);
+  if (!length || !unadvise) return;
+  const int saved_errno = errno;
+  (void)::madvise(aligned, length, MADV_NOHUGEPAGE);
+  errno = saved_errno;
 #endif
 }
 
