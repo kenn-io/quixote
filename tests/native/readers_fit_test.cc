@@ -518,8 +518,9 @@ struct HalfInCache final : parquet_scan::File {
   void Read(int64_t offset, std::span<std::byte> to) const override { std::memcpy(to.data(), file.bytes.data() + offset, to.size()); }
   const InMemory file;
 };
-// One context has read the first row group, and its last rows wait behind those that the caller has. With much memory, several batches can. The only other one that is not
-// at rest waits for the disk. So one that rests has to hand these rows on. Otherwise the caller waits for a read that they do not need.
+// One context has read the first row group and rests. With much memory, several of its batches still wait behind those that the caller
+// has. The other context waits for the disk, so it cannot hand them on. If nobody did, the caller would wait for a read that these rows
+// do not need.
 void RowsGoOutWhileAnotherOneReads(const std::filesystem::path& dir) {
   constexpr uint32_t kRows = 50'000;
   const auto path = (dir / "half.parquet").string();
