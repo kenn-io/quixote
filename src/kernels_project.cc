@@ -434,6 +434,45 @@ std::optional<Column> StoredField(const BoundExpr& expr, std::span<const Column>
 }
 }  // namespace
 
+// For ChosenText(). `handed_on` tells whether the text is that of the input.
+static Column HandOnText(const std::shared_ptr<QueryBudget>& budget, KernelScratch& scratch, const Field& field, const BoundExpr& expr,
+                         std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection, bool& handed_on) {
+  scratch.next = 0;
+  Vector holds;
+  if (!EvaluateCondition(scratch, *expr.left, input, begin, count, selection, holds)) holds = Evaluate(scratch, *expr.left, input, begin, count, selection);
+  if (const auto row = FirstError(holds, {}, count, selection, false)) ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+  auto column = input[expr.right->column];
+  column.offset += begin;
+  const auto rows = selection ? selection->size() : count;
+  const auto row_at = [&](uint64_t i) -> uint64_t { return selection ? (*selection)[i] : i; };
+  auto validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+  auto* kept = reinterpret_cast<uint8_t*>(validity.data());
+  std::memset(kept, 0, validity.size());
+  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  uint64_t all = 0;
+  VisitValues(holds, [&](auto get) {
+    for (uint64_t i = 0; i < rows; ++i) {
+      const auto row = row_at(i);
+      const bool keep = get(row) && IsValid(holds, row) && (!valid || bits::GetBit(valid, column.offset + row));
+      kept[i / 8] |= static_cast<uint8_t>(keep << (i % 8));
+      all += keep;
+    }
+  });
+  const bool coded = Dictionary(column);
+  // The text of all rows stays in memory with the column. For few of them a copy takes less, and hardly any time. That of a table is there
+  // anyway.
+  handed_on = coded || (!selection && all >= rows - rows / (column.ChargedTo(*budget) ? 4 : 2));
+  if (!handed_on)
+    return MakeStrings(budget, rows, field.type.offset_width(), [&](size_t i) { return bits::GetBit(kept, i) ? StringAt(column, row_at(i)) : std::nullopt; });
+  // The bits begin at the first row, so the rest has to as well.
+  if (selection) column = GatherColumn(budget, field, column, *selection, true);
+  if (coded) column.values = column.values.Slice(column.offset * sizeof(uint32_t), rows * sizeof(uint32_t));
+  else if (rows) column.offsets = column.offsets.Slice(column.offset * column.offset_width, (rows + 1) * column.offset_width);
+  column.offset = 0;
+  column.validity = all < rows ? std::move(validity).Freeze() : Buffer{};
+  return column;
+}
+
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage,
@@ -487,6 +526,12 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       columns.push_back(packed ? std::move(*packed) : PackCells(budget, expr.type, rows, [&](size_t i) {
         return CellAt(expr.type, value, filtered ? (*selection)[i] : i);
       }));
+      continue;
+    }
+    if (ChosenText(expr)) {
+      bool handed_on = false;
+      columns.push_back(HandOnText(budget, scratch, plan.schema.fields[c], expr, input, begin, count, selection, handed_on));
+      passed[c] = handed_on;
       continue;
     }
     if (expr.type.has_byte_offsets() && expr.op != Op::Column) {
