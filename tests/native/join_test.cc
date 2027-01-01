@@ -556,6 +556,95 @@ void LimitedBuildWithOutstandingIO() {
   CHECK(left->calls == 2 && runtime->stats().working_live_bytes == 0);
 }
 
+void UnorderedJoinReleasesForeignBatchWithoutHoldingNextRange() {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto input = std::make_shared<BoundPlan>(BindInput(schema));
+  auto join_plan = BindJoin({std::make_shared<Input>(schema, std::shared_ptr<OutputState>{}), input},
+      {std::make_shared<Input>(schema, std::shared_ptr<OutputState>{}), input},
+      {"k"}, {"k"}, JoinType::Inner, {}, "_right");
+  auto left = std::make_shared<OutputState>();
+  auto right = std::make_shared<OutputState>();
+  auto output = std::make_shared<OutputState>();
+  left->max_buffered = 4;
+  output->ordered_output = false;
+  output->max_buffered = 4;
+  auto built = std::make_shared<std::atomic<bool>>(false);
+
+  std::latch in_release{1};
+  std::latch last_row_seen{1};
+  std::once_flag unblocked;
+  auto allow_release = [&] { std::call_once(unblocked, [&] { last_row_seen.count_down(); }); };
+  std::atomic<int> released{0};
+  int64_t val0 = 1, val1 = 1;
+
+  bool stalled = false;
+  uint64_t total_rows = 0;
+  auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(join_plan, left, right, output, built, 2, nullptr)](
+      QueryState& state, size_t) -> InvokeResult {
+    auto ledger = state.budget()->state()->ledger;
+    auto foreign_batch = [&](int64_t* value, bool wait_for_last) {
+      std::shared_ptr<void> owner(value, [&, wait_for_last](void*) noexcept {
+        if (wait_for_last) {
+          in_release.count_down();
+          last_row_seen.wait();
+        }
+        ++released;
+      });
+      Column col(Buffer::Import(ledger, std::move(owner), std::as_bytes(std::span(value, 1))));
+      return MakeBatch(state.budget(), schema, 1, {&col, 1});
+    };
+    {
+      std::lock_guard rlock(right->mutex);
+      right->PushBatch(FixtureBatch(schema, {{1, 1}}));
+      right->finished = true;
+    }
+    {
+      std::lock_guard llock(left->mutex);
+      left->PushBatch(foreign_batch(&val0, true));
+      left->PushBatch(foreign_batch(&val1, false));
+      left->finished = true;
+    }
+    while (!*built) CHECK(join(state, 0) == InvokeResult::Ready);
+    // Context 0 probes batch 0 and publishes its 2 output rows directly.
+    CHECK(join(state, 0) == InvokeResult::Ready);
+    // Context 0's next call retires batch 0 and drops the last reference to it.
+    // Its foreign release callback waits until the second batch's output arrives.
+    std::thread ctx0([&] { CHECK(join(state, 0) == InvokeResult::Ready); });
+    in_release.wait();
+    auto drain = [&] {
+      std::lock_guard olock(output->mutex);
+      while (auto b = output->TakeBatch()) total_rows += b->num_rows();
+    };
+    while (!output->finished) {
+      drain();
+      const auto r = join(state, 1);
+      drain();
+      if (r == InvokeResult::Finished || output->finished) break;
+      if (r == InvokeResult::Waiting) {
+        stalled = true;
+        allow_release();
+        break;
+      }
+    }
+    allow_release();
+    ctx0.join();
+    // Finish if stalled so the query tears down cleanly.
+    while (!output->finished) {
+      drain();
+      if (join(state, 0) == InvokeResult::Finished) break;
+    }
+    drain();
+    return InvokeResult::Finished;
+  }, {}, {}, 1);
+  query->Wait();
+  CHECK(!stalled);
+  CHECK(total_rows == 4);
+  CHECK(released == 2);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
 void DuplicateChainBeforeLeftEOF(std::size_t workers, std::size_t contexts,
                                  std::size_t left_rows, std::size_t duplicates) {
   struct LeftSource final : BatchSource {
@@ -1511,6 +1600,7 @@ int main() {
   RUN(RepeatedSubplanEvaluatedOnce(1));
   RUN(RepeatedSubplanEvaluatedOnce(8));
   RUN(LimitedBuildWithOutstandingIO());
+  RUN(UnorderedJoinReleasesForeignBatchWithoutHoldingNextRange());
   RUN(DuplicateChainBeforeLeftEOF(1, 1, 2, 12000));
   // Two contexts take turns on the worker. The later range must wait while
   // the earlier range emits several batches of matches.

@@ -5269,10 +5269,12 @@ class JoinState {
             return leave(InvokeResult::OutputBlocked);
         }
         bool ordered_published = false;
+        bool foreign_probed = false;
         if (local.Done()) {
           reserved_ -= local.share;
           probed.swap(local.left);
-          wake |= probed && IsForeign(*probed, *budget_);
+          foreign_probed = probed && IsForeign(*probed, *budget_);
+          wake |= foreign_probed;
           local.tail = false;
           publisher_.Finish(local.ordinal, ordered);
           if (ordered) {
@@ -5288,7 +5290,7 @@ class JoinState {
           assigned = false;
         }
         wake |= !current_ && left.finished && publisher_.Idle();
-        if (had_pending || ordered_published || assigned) return leave(InvokeResult::Ready);
+        if (had_pending || ordered_published || assigned || foreign_probed) return leave(InvokeResult::Ready);
       }
       if (publisher_.Full(ordered)) return leave(InvokeResult::OutputBlocked);
       if (!current_ && !tail_) {
