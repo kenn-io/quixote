@@ -59,6 +59,8 @@ class PageHeap {
 
   struct Options {
     uint64_t cap = 0;           // The most to keep.
+    // Also if that is too little for one block. Then each block goes back to the system when it is freed. glibc would keep it.
+    bool always = false;
     uint64_t memory_limit = 0;  // For used, held and kept memory together.
     std::size_t threads = 1;
     // Zero leaves it to the caller to call Tick.
@@ -71,7 +73,7 @@ class PageHeap {
   // which is off, under the address sanitizer, which finds a use after free only while
   // nobody reuses the memory, and the C++ allocator sees to that.
   static uint64_t DefaultCap(uint64_t memory_limit) noexcept;
-  // Nothing if `cap` is too small for one block, or if this system or process cannot reserve
+  // Nothing if `cap` is too small for one block and nobody asked for that, or if this system or process cannot reserve
   // the address space or give back single pages. Everything then works without the heap.
   static std::unique_ptr<PageHeap> Make(const Options& options);
   ~PageHeap();

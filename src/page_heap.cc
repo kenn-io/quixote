@@ -160,7 +160,7 @@ uint64_t PageHeap::DefaultCap(uint64_t memory_limit) noexcept {
 
 std::unique_ptr<PageHeap> PageHeap::Make(const Options& options) {
 #if defined(__linux__)
-  if (options.cap < kSmallest || !GivesBackSinglePages() || !AddressesAreFree()) return nullptr;
+  if ((options.cap < kSmallest && !options.always) || !GivesBackSinglePages() || !AddressesAreFree()) return nullptr;
   // More than threads: those of the I/O pool and of the caller ask for memory too.
   const auto shards = std::min(kMostShards, 2 * std::bit_ceil(std::clamp<std::size_t>(options.threads, 1, kMostShards)));
   // Twice the limit for each: a thread can then fill the budget from its own part, also when
@@ -188,7 +188,7 @@ std::unique_ptr<PageHeap> PageHeap::Make(const Options& options) {
 }
 
 PageHeap::PageHeap(const Options& options, uintptr_t begin, std::size_t shards, std::size_t shard_bytes)
-    : cap_(options.cap), memory_limit_(options.memory_limit), begin_(begin), end_(begin + shards * shard_bytes),
+    : cap_(options.cap < kSmallest ? 0 : options.cap), memory_limit_(options.memory_limit), begin_(begin), end_(begin + shards * shard_bytes),
       shard_count_(shards), shard_bytes_(shard_bytes), fork_epoch_(CurrentForkEpoch()),
       shards_(std::make_unique<Shard[]>(shards)),
       watch_(options.idle.count() ? std::make_unique<Watcher>(options.idle / kQuietTicks) : nullptr) {
@@ -275,6 +275,14 @@ void PageHeap::Free(void* data, std::size_t bytes) noexcept {
   const auto size = Pages(bytes);
   Forbid(at, size);
   auto& shard = ShardOf(at);
+  if (!cap_) {
+    // Nothing counts these pages as kept, since the caller still counts them as used.
+    GiveBack(at, size);
+    std::lock_guard lock(shard.mutex);
+    // Without memory to note them, the addresses stay unused.
+    try { shard.empty.Add(at, size); } catch (...) {}
+    return;
+  }
   bool stored = false;
   {
     std::lock_guard lock(shard.mutex);
