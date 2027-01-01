@@ -1703,27 +1703,34 @@ class Writer final : public QuerySink {
         const auto type = layout_.leaves[next_write_].type;
         summary.bounds = found->chunk_bounds;
         summary.bounds.start = bounds_.size();
-        // Prepare mandatory metadata/chunk allocations before committing any state so an
-        // optional Bloom filter can be dropped if its buffer crowds out page indexes or headers.
-        ByteBuffer indexes(resource_.get());
-        for (;;) {
-          try {
-            indexes = ByteBuffer(resource_.get());
-            summary.locations_size = summary.bounds_size = 0;
-            AppendIndexes(indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
-            ReserveMore(bounds_, found->chunk_bound_bytes.size());
-            ReserveMore(summaries_, 1);
-            if (next_write_ + 1 == layout_.leaves.size()) ReserveMore(group_rows_, 1);
-            chunk = TakeChunk(*found, false);
-            break;
-          } catch (const EngineError& error) {
-            if (error.code() != ErrorCode::ResourceLimit || !found->bloom.total_size()) throw;
-            found->bloom.Release();
-            found->bloom.omitted = true;
+        // When a chunk carries an optional Bloom filter, prepare mandatory metadata/chunk
+        // allocations before committing state so the filter can be dropped on ResourceLimit.
+        // Without a filter, take the direct path with unchanged allocation sequence.
+        if (found->bloom.total_size()) {
+          ByteBuffer indexes(resource_.get());
+          for (;;) {
+            try {
+              indexes = ByteBuffer(resource_.get());
+              summary.locations_size = summary.bounds_size = 0;
+              AppendIndexes(indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
+              ReserveMore(bounds_, found->chunk_bound_bytes.size());
+              ReserveMore(summaries_, 1);
+              if (next_write_ + 1 == layout_.leaves.size()) ReserveMore(group_rows_, 1);
+              chunk = TakeChunk(*found, false);
+              break;
+            } catch (const EngineError& error) {
+              if (error.code() != ErrorCode::ResourceLimit || !found->bloom.total_size()) throw;
+              found->bloom.Release();
+              found->bloom.omitted = true;
+            }
           }
+          bounds_.append(found->chunk_bound_bytes);
+          chunk->indexes = std::move(indexes);
+        } else {
+          bounds_.append(found->chunk_bound_bytes);
+          chunk = TakeChunk(*found, false);
+          AppendIndexes(chunk->indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
         }
-        bounds_.append(found->chunk_bound_bytes);
-        chunk->indexes = std::move(indexes);
         if (found->bloom.omitted) {
           ++bloom_filters_omitted_;
           if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.bloom_filters_omitted, 1);
