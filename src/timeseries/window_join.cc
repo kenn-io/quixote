@@ -192,9 +192,23 @@ class WindowJoin final : public SeriesProbe {
     if (!back) return;  // Each end moves over the rows of a series once.
     const auto distance = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
     uint64_t steps = 0, rows = ranges.size();
-    for_neighbors([&](const RowRange& a, const RowRange& b) { steps += distance(a.begin, b.begin) + distance(a.end, b.end); });
-    for (size_t s = 0; s < stretches.size(); ++s)
-      if (begins(s)) rows += stretches[s].rows.end - stretches[s].rows.begin;
+    // Between two ranges without a common row, a function leaves the one and enters the other, however far apart they are.
+    for_neighbors([&](const RowRange& a, const RowRange& b) {
+      steps += std::min(distance(a.begin, b.begin) + distance(a.end, b.end), a.end - a.begin + (b.end - b.begin));
+    });
+    // In order, they step through the rows that they cover together. These can be a small part of a long series.
+    for (size_t s = 0; s < stretches.size();) {
+      RowRange all{SIZE_MAX, 0};
+      uint64_t each = 0;
+      do {
+        for (const auto& [begin, end] : std::span(ranges).subspan(stretches[s].first, stretches[s].count)) {
+          if (begin == end) continue;
+          all = {std::min(all.begin, begin), std::max(all.end, end)};
+          each += end - begin;
+        }
+      } while (++s < stretches.size() && !begins(s));
+      if (each) rows += std::min<uint64_t>(each, all.end - all.begin);
+    }
     if (steps <= 4 * rows) return;
     std::pmr::vector<uint32_t> order(resource_.get());
     order.reserve(ranges.size());

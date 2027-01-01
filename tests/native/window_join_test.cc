@@ -287,28 +287,29 @@ void AgreesWithAllPairs() {
 }
 
 // The windows of a series are put in order if their rows come in any order, alone or in turn with those of other series. Rows
-// in the order of time stay as they are.
+// in the order of time stay as they are, and so do windows that are so short that the order is no gain. It does not matter how
+// long the series is beside the part with the windows.
 void OrdersWindows() {
-  constexpr int64_t kLeft = 60, kRight = 300;
+  constexpr int64_t kLeft = 60;
   std::atomic<size_t> ordered{0};
-  const SmallSteps steps(kLeft, kRight, 3);
+  const SmallSteps steps(kLeft, 300, 3);
   detail::series_step_rows.ordered = &ordered;
-  for (const int64_t series : {1, 2, 3})
+  for (const auto [series, length, rows] : {std::array<int64_t, 3>{1, 100, 300}, {2, 100, 300}, {3, 100, 300}, {1, 100, 6000}, {3, 100, 6000}, {1, 2, 300}, {1, 2, 6000}})
     for (const bool by_time : {false, true}) {
       Rows left(3), right(3), expected(2);
-      for (int64_t i = 0; i < kRight; ++i) right[0].push_back(i % series), right[1].push_back(i), right[2].push_back(i);
+      for (int64_t i = 0; i < rows; ++i) right[0].push_back(i % series), right[1].push_back(i), right[2].push_back(i);
       for (int64_t i = 0; i < kLeft; ++i) {
         const auto sym = i % series, ts = by_time ? 5 * i : 5 * (i * 37 % kLeft);
         left[0].push_back(sym), left[1].push_back(ts), left[2].push_back(i);
         int64_t count = 0, sum = 0;
-        for (auto at = std::max<int64_t>(0, ts - 100); at <= ts; ++at)
+        for (auto at = std::max<int64_t>(0, ts - length); at <= ts; ++at)
           if (at % series == sym) ++count, sum += at;
         expected[0].push_back(count), expected[1].push_back(count ? Cell{sum} : Cell{});
       }
       ordered = 0;
       const std::vector<Expr> aggregates{CountRows().Alias("n"), Col("v").Sum().Alias("sum")};
-      CHECK(Aggregates(left, right, {-100, 0}, kRight, 1, aggregates) == expected);
-      CHECK(ordered == (by_time ? 0 : size_t(series)));
+      CHECK(Aggregates(left, right, {-length, 0}, size_t(rows), 1, aggregates) == expected);
+      CHECK(ordered == (by_time || length == 2 ? 0 : size_t(series)));
     }
 }
 
