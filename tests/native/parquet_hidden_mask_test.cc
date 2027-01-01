@@ -338,7 +338,8 @@ void OverlappingRangesAndMultiFile() {
 }
 
 // 3. ReusePagesWith isolation: flat local-file grouped semi-join self-join (the exact shape
-//    ReuseGroupedProbePages recognizes) with two different RowMasks must NOT share pages.
+//    ReuseGroupedProbePages recognizes, with both joins filtering on the same sparse key column)
+//    must allow page/row reuse for identical masks and forbid it for different masks.
 void SelfJoinDifferentMasks() {
   auto rt = MakeTestRuntime({4, 2, 128 * MiB});
   Session session(rt, 64 * MiB);
@@ -350,40 +351,52 @@ void SelfJoinDifferentMasks() {
     std::filesystem::path p;
     ~RemoveFile() { std::error_code ec; std::filesystem::remove(p, ec); }
   } guard{path};
+  // Odd modulus 509 ensures every key value `k` appears at both even and odd row positions,
+  // while the small sparse key set {0, 100, 200, 300, 400} qualifies for SelectedRows replay.
   (void)WriteParquet(
-      session.Sql("SELECT range AS id, range % 64 AS k, range * 2 AS v FROM range(0, " + std::to_string(kRows) + ")"),
+      session.Sql("SELECT range AS id, range % 509 AS k, range + 1 AS v FROM range(0, " + std::to_string(kRows) + ")"),
       path.string(), {.compression = ParquetCompression::Snappy, .row_group_rows = 2048, .page_rows = 512});
 
   auto hide_odd = std::make_shared<FnMask>(kRows, [](uint64_t r) { return (r & 1) == 1; });
   auto hide_even = std::make_shared<FnMask>(kRows, [](uint64_t r) { return (r & 1) == 0; });
-  const auto keys = session.Sql("SELECT range * 4 AS id FROM range(0, 500)");
+  const auto keys = session.Sql("SELECT range * 100 AS k FROM range(0, 5)");
 
-  // Build the exact grouped-probe join shape that triggers ReuseGroupedProbePages on a local flat file:
-  // outer = left.Join(inner.GroupBy(...), ...) where inner = right.Join(keys, ..., LeftSemi).
+  // Build the exact grouped-probe join shape that triggers ReuseGroupedProbePages and SelectedRows
+  // replay on a local flat file: both joins filter on the same sparse stored key column `k` and
+  // project the same non-string columns `{k, v}`.
   const auto run_reuse_shape = [&](const std::shared_ptr<const RowMask>& left_mask,
                                    const std::shared_ptr<const RowMask>& right_mask) {
     auto left = ScanParquet(session, {{.path = path.string(), .hidden_mask = left_mask}});
     auto right = ScanParquet(session, {{.path = path.string(), .hidden_mask = right_mask}});
-    auto grouped = right.Join(keys, {"id"}, {"id"}, JoinType::LeftSemi)
+    auto grouped = right.Join(keys, {"k"}, {"k"}, JoinType::LeftSemi)
                         .GroupBy({Col("k")}, {Col("v").Sum().Alias("sv")});
     return left.Join(grouped, {"k"}, {"k"}, JoinType::Inner)
                .GroupBy({}, {Col("v").Count().Alias("c"), Col("v").Sum().Alias("s")})
                .Collect();
   };
 
-  // `keys` has only even ids (range * 4).
-  // When right hides even rows (hide_even), right.Join(keys, LeftSemi) is EMPTY -> outer join has 0 rows.
-  CHECK(RowsOf(run_reuse_shape(hide_odd, hide_even)) == std::vector<std::string>{"0|null"});
-  // When both hide odd rows (same mask -> ReusePagesWith allowed), every even key matches!
-  // Compare against a plain SQL reference on the file.
   session.RegisterQuery("ref_flat", ScanParquet(session, {{.path = path.string()}}));
-  const auto ref_same = session.Sql(
-      "SELECT count(*), sum(a.v) FROM ref_flat a "
-      "JOIN (SELECT b.k FROM ref_flat b WHERE b.id % 2 = 0 AND b.id IN (SELECT range * 4 FROM range(0, 500)) GROUP BY b.k) g "
-      "ON a.k = g.k WHERE a.id % 2 = 0").Collect();
-  CHECK(RowsOf(run_reuse_shape(hide_odd, hide_odd)) == RowsOf(ref_same));
-  // Left hides even (odd rows survive), right hides odd (even keys match): disjoint k -> 0 rows.
-  CHECK(RowsOf(run_reuse_shape(hide_even, hide_odd)) == std::vector<std::string>{"0|null"});
+  const auto ref_sql = [&](const char* left_pred, const char* right_pred) {
+    return RowsOf(session.Sql(
+        std::string("SELECT count(*), sum(a.v) FROM ref_flat a "
+                    "JOIN (SELECT b.k FROM ref_flat b WHERE ") +
+        right_pred + " AND b.k IN (0, 100, 200, 300, 400) GROUP BY b.k) g ON a.k = g.k WHERE " + left_pred)
+                      .Collect());
+  };
+
+  // Same mask pointer on both sides (ReusePagesWith / SelectedRows replay allowed).
+  const auto want_even_even = ref_sql("a.id % 2 = 0", "b.id % 2 = 0");
+  CHECK(RowsOf(run_reuse_shape(hide_odd, hide_odd)) == want_even_even);
+
+  // Different masks on the two sides: right keeps even rows (emitting all 5 keys), while left
+  // keeps odd rows (different `v` values for those same 5 keys). If ReusePagesWith ignored mask
+  // identity, left would replay right's even rows and match `want_even_even` instead of `want_odd_even`.
+  const auto want_odd_even = ref_sql("a.id % 2 = 1", "b.id % 2 = 0");
+  CHECK(want_odd_even != want_even_even);
+  CHECK(RowsOf(run_reuse_shape(hide_even, hide_odd)) == want_odd_even);
+
+  const auto want_even_odd = ref_sql("a.id % 2 = 0", "b.id % 2 = 1");
+  CHECK(RowsOf(run_reuse_shape(hide_odd, hide_even)) == want_even_odd);
 }
 
 // 4. Error propagation: throwing in Mark, Count, on the 3rd call, ResourceLimit inside SelectPages,
@@ -546,7 +559,31 @@ void CancelAndConcurrentStress() {
       ExpectError(ErrorCode::Cancelled, "", [&] { (void)s.Sql("SELECT sum(id) FROM big").Collect({.max_contexts = 1}); });
       CHECK(m->calls.load() == 2);
     }
-    // NestedReader constructor Count walk on a nested column (would take 25 windows unless interrupted at call 2).
+    // Consistent visible-all mask that records requested intervals and cancels on the Nth call
+    // matching a minimum `begin` offset, ensuring initial NextVisible succeeds on row 0 before the
+    // targeted Count walk runs.
+    struct VisibleCancelMask final : RowMask {
+      Session* target;
+      uint64_t min_begin;
+      uint64_t cancel_on_match;
+      mutable std::mutex mu;
+      mutable std::vector<std::pair<uint64_t, uint64_t>> intervals;
+      mutable uint64_t matched{0};
+      VisibleCancelMask(Session* s, uint64_t min_b, uint64_t on_match)
+          : target(s), min_begin(min_b), cancel_on_match(on_match) {}
+      void Mark(uint64_t begin, uint64_t end, std::span<uint64_t>) const override {
+        bool cancel = false;
+        {
+          std::lock_guard lock(mu);
+          intervals.emplace_back(begin, end);
+          if (begin >= min_begin && ++matched == cancel_on_match) cancel = true;
+        }
+        if (cancel) target->Cancel();
+      }
+    };
+    // NestedReader constructor Count walk on a nested column: row 0 is visible so NextVisible returns
+    // immediately after one [0, 4096) probe; NestedReader's Count(0, 100000) then walks chunks starting
+    // at 0 and must stop as soon as the 2nd Count chunk (begin >= 4096) cancels the session.
     {
       auto nested_out = std::make_shared<MemoryOutput>();
       (void)WriteParquet(
@@ -556,14 +593,18 @@ void CancelAndConcurrentStress() {
       auto f_nested = MemoryFile(nested_out->bytes, std::make_shared<std::vector<std::byte>>(nested_out->bytes),
                                  "big_nested.parquet");
       Session s(rt, 64 * MiB);
-      auto m = std::make_shared<CancelOnSecondMark>(&s);
+      auto m = std::make_shared<VisibleCancelMask>(&s, 4096, 1);
       s.RegisterQuery("nested_big", ScanParquet(s, {{.file = f_nested, .hidden_mask = m}}));
       ExpectError(ErrorCode::Cancelled, "",
                   [&] { (void)s.Sql("SELECT count(list_length(tags)) FROM nested_big").Collect({.max_contexts = 1}); });
-      CHECK(m->calls.load() == 2);
+      CHECK(m->matched == 1);
+      CHECK(m->intervals.size() >= 2);
+      CHECK(m->intervals.size() <= 3);
+      CHECK(m->intervals.back().first == 4096);
     }
-    // SelectPages Count walk when runtime key filter prunes a 20,000-row page under profiling
-    // (would take 5+ windows across pruned pages unless interrupted at call 2).
+    // SelectPages Count walk when runtime key filter prunes 20,000-row pages [20000, 40000)..[80000, 100000)
+    // under profiling: row 0 is visible so NextVisible finishes in [0, 4096), and SelectPages must stop on
+    // the 2nd chunk inside pruned page 1 rather than scanning the remaining pruned pages.
     {
       auto paged_out = std::make_shared<MemoryOutput>();
       (void)WriteParquet(
@@ -574,27 +615,34 @@ void CancelAndConcurrentStress() {
       auto f_paged = MemoryFile(paged_out->bytes, std::make_shared<std::vector<std::byte>>(paged_out->bytes),
                                 "big_paged.parquet");
       Session s(rt, 64 * MiB);
-      auto m = std::make_shared<CancelOnSecondMark>(&s);
+      // Pruned page 1 starts at row 20,000 (word-aligned begin = 19,968). Cancel on its 2nd chunk.
+      auto m = std::make_shared<VisibleCancelMask>(&s, 19'968, 2);
       s.RegisterQuery("paged_big", ScanParquet(s, {{.file = f_paged, .hidden_mask = m}}));
       ExpectError(ErrorCode::Cancelled, "", [&] {
         (void)s.Sql("SELECT sum(b.v) FROM paged_big b JOIN (SELECT 0 AS id) p ON b.id = p.id")
             .Collect({.max_contexts = 1, .profile = true});
       });
-      CHECK(m->calls.load() == 2);
+      CHECK(m->matched == 2);
+      CHECK(m->intervals.back().first >= 19'968);
+      CHECK(m->intervals.back().second < 40'000);
     }
   }
 
-  // 5c. Large single row group (> 4096 rows): multi-window cache refills, 10,000-row hidden run, and split execution.
+  // 5c. Large single row group (> 4096 rows): multi-window cache refills with many explicit ranges +
+  //     RowMask (exercising cursor.at progression), 10,000-row hidden run, and split execution.
   {
     constexpr int64_t kLarge = 20'000;
     auto large_bytes = std::make_shared<std::vector<std::byte>>(MakeFixture(session, 0, kLarge, kLarge));
+    std::vector<RowRange> many_ranges;
+    for (uint64_t r = 10; r + 3 < static_cast<uint64_t>(kLarge); r += 100) many_ranges.push_back({r, r + 3});
     auto large_mask = std::make_shared<FnMask>(
         kLarge, [](uint64_t r) { return (r >= 2000 && r < 12000) || (r % 11 == 0); }, true);
-    session.RegisterQuery("large", ScanInParts(session, large_bytes, "large.parquet", {}, large_mask, 2000));
+    session.RegisterQuery("large", ScanInParts(session, large_bytes, "large.parquet", many_ranges, large_mask, 2000));
+    auto in_ranges = [&](uint64_t u) { return u >= 10 && ((u - 10) % 100) < 3 && (u - ((u - 10) % 100)) + 3 < kLarge; };
     int64_t want_c = 0, want_s = 0, want_t = 0;
     for (int64_t r = 0; r < kLarge; ++r) {
       const uint64_t u = static_cast<uint64_t>(r);
-      if ((u >= 2000 && u < 12000) || (u % 11 == 0)) continue;
+      if (in_ranges(u) || (u >= 2000 && u < 12000) || (u % 11 == 0)) continue;
       ++want_c;
       want_s += r;
       if (u % 5 != 0) ++want_t;

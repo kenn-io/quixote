@@ -280,6 +280,7 @@ class HiddenRows {
                     ? cursor.at
                     : From(row);
     Advance(at, row);
+    cursor.at = at;
     const uint64_t end = std::min(limit, row + kCacheRows);
     const uint32_t count = static_cast<uint32_t>(end - row);
     cursor.cache.assign((count + 63) / 64, 0);
