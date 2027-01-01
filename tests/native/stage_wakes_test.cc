@@ -462,29 +462,32 @@ void LockFreeTableAggregateEndsCleanly() {
     }
   }
 
-  // 5. Large single batch split with step_rows = 2 across 5 contexts.
+  // 5. Large single batch split and exact-multiple-of-step_rows tables (both split, grouped small batches, and exact-size).
   {
     const struct ResetStep {
       ~ResetStep() { ReadAheadSettings().step_rows = rows; }
-      const uint64_t rows = ReadAheadSettings().step_rows.exchange(2);
+      const uint64_t rows = ReadAheadSettings().step_rows.exchange(4);
     } reset;
-    const Table table = make_table(1, 11, 7);
-    for (const size_t threads : {size_t{1}, size_t{3}}) {
-      for (uint64_t seed = 0; seed < 4; ++seed) {
-        Fixture f(kContexts, {}, kLimit);
-        f.order->Seed(seed);
-        const auto plan = std::make_shared<BoundPlan>(sum_plan);
-        const auto output = std::make_shared<OutputState>();
-        auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
-        const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-          if (output->table) return InvokeResult::Finished;
-          const auto result = invoke(state, index);
-          if (output->table) state.Wake();
-          return output->table ? InvokeResult::Finished : result;
-        }, {}, [output] { output->Fail(); }, kContexts);
-        f.order->RunToEnd(*query, threads);
-        CHECK(output->table && Values(*output->table, 0) == Cells{int64_t{77}} &&
-              Values(*output->table, 1) == Cells{int64_t{11}});
+    for (const auto& [nb, rpb] : std::vector<std::pair<size_t, size_t>>{{1, 11}, {1, 12}, {6, 2}, {4, 4}}) {
+      const Table table = make_table(nb, rpb, 7);
+      const int64_t total_rows = static_cast<int64_t>(nb * rpb);
+      for (const size_t threads : {size_t{1}, size_t{3}}) {
+        for (uint64_t seed = 0; seed < 4; ++seed) {
+          Fixture f(kContexts, {}, kLimit);
+          f.order->Seed(seed);
+          const auto plan = std::make_shared<BoundPlan>(sum_plan);
+          const auto output = std::make_shared<OutputState>();
+          auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
+          const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+            if (output->table) return InvokeResult::Finished;
+            const auto result = invoke(state, index);
+            if (output->table) state.Wake();
+            return output->table ? InvokeResult::Finished : result;
+          }, {}, [output] { output->Fail(); }, kContexts);
+          f.order->RunToEnd(*query, threads);
+          CHECK(output->table && Values(*output->table, 0) == Cells{total_rows * 7} &&
+                Values(*output->table, 1) == Cells{total_rows});
+        }
       }
     }
   }

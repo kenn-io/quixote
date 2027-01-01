@@ -1016,15 +1016,48 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (direct_table_agg_) {
       const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
       const auto batches = input_->table->batches();
-      if (std::ranges::any_of(batches, [&](const Batch& b) { return b.num_rows() > step; })) {
-        for (size_t b = 0; b < batches.size(); ++b) {
-          const uint64_t n = batches[b].num_rows();
-          if (!n) {
-            table_slices_.push_back({b, 0, 0});
-            continue;
+      bool needs_slices = false;
+      for (size_t b = 0; b < batches.size(); ++b) {
+        const uint64_t n = batches[b].num_rows();
+        if (n > step) {
+          needs_slices = true;
+          break;
+        }
+        if (n && b + 1 < batches.size()) {
+          const uint64_t next_n = batches[b + 1].num_rows();
+          if (next_n && n + next_n <= step) {
+            needs_slices = true;
+            break;
           }
-          for (uint64_t off = 0; off < n; off += step) {
-            table_slices_.push_back({b, off, std::min(step, n - off)});
+        }
+      }
+      if (needs_slices) {
+        const uint64_t total_rows = input_->table->num_rows();
+        const size_t est_by_rows = static_cast<size_t>((total_rows + step - 1) / step);
+        const size_t est_by_batches = (batches.size() + 32) / 33;
+        table_slices_.reserve(std::max<size_t>({size_t{1}, est_by_rows, est_by_batches}));
+        for (size_t b = 0; b < batches.size();) {
+          const uint64_t n = batches[b].num_rows();
+          if (n > step) {
+            for (uint64_t off = 0; off < n; off += step) {
+              table_slices_.push_back({b, 1, off, std::min(step, n - off)});
+            }
+            ++b;
+          } else if (!n) {
+            table_slices_.push_back({b, 1, 0, 0});
+            ++b;
+          } else {
+            const size_t first = b;
+            uint64_t left = step - n;
+            ++b;
+            // Group adjacent whole small batches up to `step` rows (at most 32 following, matching Acquire).
+            while (b < batches.size() && (b - first) <= 32) {
+              const uint64_t next_n = batches[b].num_rows();
+              if (!next_n || next_n > left) break;
+              left -= next_n;
+              ++b;
+            }
+            table_slices_.push_back({first, static_cast<uint32_t>(b - first), 0, n});
           }
         }
       }
@@ -2192,42 +2225,48 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto batches = input_->table->batches();
       Work work = table_slices_.empty()
           ? Work{batches[slot], 0, batches[slot].num_rows(), 0, {}, true}
-          : Work{batches[table_slices_[slot].batch], table_slices_[slot].begin, table_slices_[slot].count, 0, {}, true};
+          : Work{batches[table_slices_[slot].batch], table_slices_[slot].begin, table_slices_[slot].count, 0,
+                 table_slices_[slot].batch_count > 1
+                     ? batches.subspan(table_slices_[slot].batch + 1, table_slices_[slot].batch_count - 1)
+                     : std::span<const Batch>{},
+                 true};
       Bind(work);
-      const uint64_t begin = work.begin;
-      const uint64_t count = work.count;
-      std::optional<ProfileScope> work_phase;
-      if (output_->op) work_phase.emplace(output_->op);
-      const auto columns = Columns(work.input);
-      local.scratch.place = 0;
-      if (output_->scan_op) {
-        output_->scan_op->Input(count);
-        output_->scan_op->Output(count);
-      }
-      remaining -= std::min(remaining, count);
-      bool reduced = false;
-      uint64_t reduction_rows = 0;
       Selection selection;
-      if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index, reduction_rows);
-      else if (masked_reduction_) reduced = ReduceMasked(local, columns, columns, begin, count, reduction_rows);
-      if (!reduced) {
-        const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection,
-                                         output_->filter_op);
-        if (!plan_->predicates.empty() && selected.size() != count) selection = selected;
-      }
-      if (output_->op) {
-        const auto n = reduced ? reduction_rows : selection ? selection->size() : count;
-        if (output_->filter_op && count) {
-          output_->filter_op->Input(count);
-          if (n) output_->filter_op->Output(n);
+      do {
+        const uint64_t begin = work.begin;
+        const uint64_t count = work.count;
+        std::optional<ProfileScope> work_phase;
+        if (output_->op) work_phase.emplace(output_->op);
+        const auto columns = Columns(work.input);
+        local.scratch.place = 0;
+        if (output_->scan_op) {
+          output_->scan_op->Input(count);
+          output_->scan_op->Output(count);
         }
-        if (n) output_->op->Input(n);
-      }
-      if (!reduced) {
-        SizeScalarState(local);
-        Accumulate(local.scratch, InputPlan(), columns, begin, count,
-                   selection, local.accumulators, local.decimals, collections_);
-      }
+        remaining -= std::min(remaining, count);
+        bool reduced = false;
+        uint64_t reduction_rows = 0;
+        if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index, reduction_rows);
+        else if (masked_reduction_) reduced = ReduceMasked(local, columns, columns, begin, count, reduction_rows);
+        if (!reduced) {
+          const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection,
+                                           output_->filter_op);
+          if (!plan_->predicates.empty() && selected.size() != count) selection = selected;
+        }
+        if (output_->op) {
+          const auto n = reduced ? reduction_rows : selection ? selection->size() : count;
+          if (output_->filter_op && count) {
+            output_->filter_op->Input(count);
+            if (n) output_->filter_op->Output(n);
+          }
+          if (n) output_->op->Input(n);
+        }
+        if (!reduced) {
+          SizeScalarState(local);
+          Accumulate(local.scratch, InputPlan(), columns, begin, count,
+                     selection, local.accumulators, local.decimals, collections_);
+        }
+      } while (NextOfTable(work, selection));
     }
     guard.armed = false;
     const uint64_t prev = table_state_.fetch_sub(kTableActiveOne, std::memory_order_acq_rel);
@@ -5998,6 +6037,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::atomic<bool> broken_{false};
   struct TableSlice {
     size_t batch;
+    uint32_t batch_count;
     uint64_t begin, count;
   };
   bool direct_table_agg_ = false;
