@@ -549,6 +549,9 @@ uv pip install --no-build-isolation --no-deps -e . \
 QUIXOTE_TEST_LANCE=1 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
 ```
 
+CI builds the component once a day, for pull requests that change its files, and for
+those with the label `run-lance`.
+
 To upgrade Lance, change the commit in `Cargo.toml` and the version in `src/lib.rs`,
 start again from the `Cargo.lock` of that version of Lance, write the
 [test tables](../tests/fixtures/lance/README.md) again, and run the `lance` tests. The old

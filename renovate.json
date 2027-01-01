@@ -24,6 +24,11 @@
   },
   "packageRules": [
     {
+      "description": ["The crates of the Lance library come from the lock file of Lance itself. See docs/development.md."],
+      "matchFileNames": ["rust/**"],
+      "enabled": false
+    },
+    {
       "description": ["Pull requests build wheels, SDKs and Windows only with this label. kennlint and the benchmarks are in none of them."],
       "matchPackageNames": ["!go.kenn.io/**"],
       "matchFileNames": ["!benchmarks/**"],

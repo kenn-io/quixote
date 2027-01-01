@@ -1,0 +1,94 @@
+name: Lance
+
+# Builds the optional Lance component with its Rust library and runs its tests. No other job does, and it compiles about 390
+# crates, so it runs once a day, for a pull request that changes the files of the component, and by the label run-lance (see
+# lance-label.yml). Cargo.toml, Cargo.lock and rust-toolchain.toml in rust/quixote_lance pin everything that it downloads.
+on:
+  workflow_dispatch:
+  workflow_call:
+  schedule:
+    - cron: "47 8 * * *"
+  pull_request:
+    paths:
+      - .github/workflows/lance.yml
+      - .github/workflows/lance-label.yml
+      - cmake/Lance.cmake
+      - include/quixote/lance.h
+      - rust/quixote_lance/**
+      - src/interchange/file_columns.*
+      - src/lance/**
+      - tests/fixtures/lance/**
+      - tests/native/lance_scan_test.cc
+      - tests/python/test_lance.py
+
+concurrency:
+  # A new push to a pull request replaces its unfinished run, and so does a run by the label.
+  group: lance-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON_INSTALL_DIR: ${{ github.workspace }}/prefix/python
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+      RUSTUP_HOME: ${{ github.workspace }}/build/deps/rustup
+      CARGO_HOME: ${{ github.workspace }}/build/deps/cargo
+    steps:
+      # The build runs code of many crates. It finds no token in the checkout.
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.14.0"
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.16
+          add_shims_to_path: false
+          cache: false
+      - name: Prepare workspace-local tools
+        run: |
+          uv python install --no-bin
+          uv sync --locked --no-install-project --group dev --group interop
+          version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust/quixote_lance/rust-toolchain.toml)
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          echo "QUIXOTE_LANCE_CARGO=$(rustup which --toolchain "$version" cargo)" >> "$GITHUB_ENV"
+      - name: Build and run native tests
+        run: |
+          uv run --no-sync python scripts/workspace.py check
+          cmake --preset parquet \
+            -DQUIXOTE_BUILD_LANCE=ON \
+            -DQUIXOTE_LANCE_CARGO="$QUIXOTE_LANCE_CARGO" \
+            -DCMAKE_C_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g0 -DNDEBUG"
+          cmake --build --preset parquet --target lance_scan_test
+          ctest --preset parquet -L lance --no-tests=error
+      - name: Run the tests of the Rust library
+        working-directory: rust/quixote_lance
+        run: |
+          PATH="$(dirname "$QUIXOTE_LANCE_CARGO"):$PATH" \
+            cargo test --release --locked --lib --target-dir "$GITHUB_WORKSPACE/build/parquet/lance-target"
+      - name: Run Python tests
+        env:
+          QUIXOTE_TEST_LANCE: "1"
+          QUIXOTE_TEST_PARQUET: "1"
+        run: |
+          uv pip install --no-build-isolation --no-deps \
+            -C build-dir=build/parquet \
+            -C cmake.build-type=RelWithDebInfo \
+            -C cmake.define.CMAKE_C_COMPILER=gcc \
+            -C cmake.define.CMAKE_CXX_COMPILER=g++ \
+            -C "cmake.define.CMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C "cmake.define.CMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C cmake.define.QUIXOTE_BUILD_LANCE=ON \
+            -C cmake.define.QUIXOTE_LANCE_CARGO="$QUIXOTE_LANCE_CARGO" \
+            -C cmake.define.BUILD_TESTING=false \
+            -e .
+          uv run --no-sync pytest tests/python/test_lance.py tests/python/test_fixed_size_lists.py -q -rfEs

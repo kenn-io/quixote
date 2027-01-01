@@ -1,0 +1,14 @@
+name: Lance by label
+
+# A trigger with paths does not see a label on a pull request that changes other files. So the label has this file.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  lance:
+    if: github.event.label.name == 'run-lance'
+    uses: ./.github/workflows/lance.yml
