@@ -2,7 +2,7 @@
 type: Reference
 title: "Sancho reference"
 description: "Complete language rules for Sancho: grammar, types, roles, tables, lookups, windows, operators, missing values, and calling from Python, C++, and ADBC."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T08:00:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
 ---
 
 # Sancho reference
@@ -356,7 +356,8 @@ another order.
 | a float and a `decimal` column | refused: write `float(x)` for the decimal | refused as well |
 
 - **A whole number or a decimal that does not fit is an error,** and never a wrong number. A float
-  that is too large is infinite, as in IEEE 754.
+  that is too large is infinite, as in IEEE 754. The error comes only if somebody asks for the row: in
+  `sum(near.size * near.size)` a size of another symbol, or outside of the times of `near`, can be as large as it likes.
 - **`/` divides exactly:** `7 / 2` is 3.5. Dividing by 0 is missing. So the result has a `?`, unless
   the divisor is a number that is written out, as in `price / 2`.
 - **A calculation of decimals beside a float needs `float(…)`:** `price * 0.75` is fine, but

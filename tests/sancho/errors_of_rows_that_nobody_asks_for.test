@@ -1,0 +1,272 @@
+# A number that does not fit is an error only for a row that somebody asks for. The fills of B, and the one of A at 09:10, are too large to be squared.
+statement ok
+CREATE TABLE fills AS SELECT * FROM (VALUES ('A', TIMESTAMPTZ '2026-01-05 09:00:00+00', 100, 1.0::DOUBLE), ('A', TIMESTAMPTZ '2026-01-05 09:01:00+00', 200, 2.0), ('B', TIMESTAMPTZ '2026-01-05 09:02:00+00', 4000000000, 3.0),
+  ('A', TIMESTAMPTZ '2026-01-05 09:10:00+00', -9223372036854775808, 4.0), ('C', TIMESTAMPTZ '2026-01-05 09:03:00+00', NULL, 5.0)) AS t(sym, ts, size, price)
+
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (1, 'A', TIMESTAMPTZ '2026-01-05 09:05:00+00'), (2, 'C', TIMESTAMPTZ '2026-01-05 09:05:00+00'), (3, 'D', TIMESTAMPTZ '2026-01-05 09:05:00+00')) AS t(id, sym, ts)
+
+statement ok
+CREATE TABLE late AS SELECT 4 AS id, 'B' AS sym, TIMESTAMPTZ '2026-01-05 09:05:00+00' AS ts
+
+program
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+  price : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  let mine = fills of sym before ts
+  let valid = fills of sym valid from ts - 4 min through ts
+  let all_ = fills as f before ts where f.sym == sym and f.size * f.size > 5
+  squares = sum(mine.size * mine.size)
+  large   = count(mine where mine.size * mine.size > 10000)
+  some    = sum(mine.price where mine.size * mine.size > 10000)
+  last_   = last(abs(mine.size))
+  best    = arg_max(mine.price, mine.size * mine.size)
+  held    = time_mean(valid.size * valid.size)
+  n       = count(all_)
+  cubes   = max(all_.size * all_.size * all_.size)
+  keep only id, squares, large, some, last_, best, held, n, cubes
+----
+id int64  squares int64  large int64  some float64  last_ int64?  best float64?  held float64?  n int64  cubes int64?
+1         50000          1            2.0           200           2.0            40000.0        2        8000000
+2         0              0            0.0           NULL          NULL           NULL           0        NULL
+3         0              0            0.0           NULL          NULL           NULL           0        NULL
+
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+  price : float
+
+input late
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of late
+  let mine = fills of sym before ts
+  x = sum(mine.size * mine.size)
+----
+line 14, column 21: integer overflow: a result of * does not fit into an int
+
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+  price : float
+
+input late
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of late
+  let mine = fills of sym before ts
+  x = count(mine where mine.size * mine.size > 10000)
+----
+line 14, column 34: integer overflow: a result of * does not fit into an int
+
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+  price : float
+
+input late
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of late
+  let mine = fills of sym before ts
+  x = last(abs(mine.size) * mine.size)
+----
+line 14, column 27: integer overflow: a result of * does not fit into an int
+
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+  price : float
+
+input late
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of late
+  let mine = fills of sym before ts
+  x = arg_max(mine.price, mine.size * mine.size)
+----
+line 14, column 37: integer overflow: a result of * does not fit into an int
+
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+
+input late
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of late
+  x = count(fills as f before ts where f.sym == sym and f.size * f.size > 5)
+----
+line 12, column 64: integer overflow: a result of * does not fit into an int
+
+# The fill of A that is too large comes after each trade, and here the trade asks for it, too.
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  hindsight x = last(abs((fills of sym).size))
+----
+line 12, column 22: expression overflow
+
+# Without a time, a group that nobody asks for.
+program
+input fills
+  sym : text
+  size : int?
+
+input trades
+  key id : int
+  sym : text
+
+table result: each row of trades where sym != "A"
+  let mine = fills as f where f.sym == sym
+  let same = fills as f where f.sym == sym and f.size * 2 > 0
+  squares = sum(mine.size * mine.size)
+  n = count(same)
+  keep only id, squares, n
+----
+id int64  squares int64  n int64
+2         0              0
+3         0              0
+
+program error Invalid
+input fills
+  sym : text
+  size : int?
+
+input late
+  key id : int
+  sym : text
+
+table result: each row of late
+  n = max((fills as f where f.sym == sym).size * 3000000000)
+----
+line 10, column 48: integer overflow: a result of * does not fit into an int
+
+# Conditions that read the current row, too. The fill of B is one that the trade of B does not ask for, as its price is the same as the number of the trade.
+program
+input fills
+  sym : text
+  size : int?
+  price : float
+
+input late
+  key id : int
+  sym : text
+
+table result: each row of late
+  let others = fills as f where f.sym == sym and f.price != float(id) - 1.0 and f.size * f.size > 5
+  n = count(others)
+  s = sum(others.size * others.size)
+----
+id int64  n int64  s int64
+4         0        0
+
+program error Invalid
+input fills
+  sym : text
+  size : int?
+  price : float
+
+input late
+  key id : int
+  sym : text
+
+table result: each row of late
+  let others = fills as f where f.sym == sym and f.price != float(id) and f.size * f.size > 5
+  n = count(others)
+----
+line 11, column 82: integer overflow: a result of * does not fit into an int
+
+# Two values that can fail. The second one is the one that does.
+program error Invalid
+input fills
+  sym : text
+  size : int?
+
+input late
+  key id : int
+  sym : text
+
+table result: each row of late
+  let all_ = fills as f where f.sym == sym and f.size + 1 > 0
+  x = max(all_.size + 2)
+  y = max(all_.size * 3000000000)
+----
+line 12, column 21: integer overflow: a result of * does not fit into an int
+
+# What is found at the beginning of `valid from`, and the same for a mean over time. The fill of A at 09:10 comes after the end.
+program
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  let valid = fills of sym as f valid from ts - 4 min through ts where f.size * f.size > 5
+  n = count(valid)
+  mean_ = time_mean(valid.size * valid.size)
+  keep only id, n, mean_
+----
+id int64  n int64  mean_ float64?
+1         1        40000.0
+2         0        NULL
+3         0        NULL
+
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+
+input late
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of late
+  mean_ = time_mean((fills of sym from ts - 1 min through ts).size * 3000000000)
+----
+line 12, column 68: integer overflow: a result of * does not fit into an int

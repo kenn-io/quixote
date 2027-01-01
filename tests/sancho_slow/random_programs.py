@@ -31,6 +31,7 @@ from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
 from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, random_files, random_names, random_rows, random_tables, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
+from sancho_slow.random_errors import error_programs  # noqa: E402
 from sancho_slow.random_statistics import statistic, steady_programs  # noqa: E402
 from sancho_slow.random_valid import valid_programs  # noqa: E402
 
@@ -1221,6 +1222,35 @@ def adds_floats(core):
     return isinstance(core, dict) and (core.get("op") in ("sum", "mean", "std", "corr") and core["parts"][0]["type"] == "float" or any(map(adds_floats, core.values())))
 
 
+def write_errors(sqltest, file, count, counts):
+    """Programs about numbers that do not fit. Each has its answer in the file, or has to end with an error, as the interpreter says. Returns how many end the process."""
+    inputs, programs = error_programs(file.random, 3 * count)
+    for table in inputs:
+        file.statement(f"CREATE {table.create}")
+        file.insert(table.name, zip(*table.values.values(), strict=True))
+    texts = [text for text, _ in programs]
+    wrong = faults(sqltest, file.path, texts, file.parts)
+    for program, difference in wrong.items():
+        print(f"{file.path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
+    file.path.write_text(as_tests(file.parts, [text if text not in wrong else "It is at fault." for text in texts]), encoding="utf-8")
+    data = {table.name: file.duckdb.table(table.name).to_arrow_table() for table in inputs}
+    for (text, settled), core in zip(programs, cores(sqltest, file.path), strict=True):
+        if not core:
+            continue
+        try:
+            write_answers(file, [text], [answer(core, data)])
+            counts["with an error that nobody asks for, or none"] += 1
+        except ProgramFails:
+            # Where it is open, the interpreter goes on, so this is an error that counts.
+            if settled:
+                file.parts.append(f"program error Invalid\n{text}\n----\nSancho error at line\n")
+                counts["with an error that somebody asks for"] += 1
+        except Unsettled:
+            counts["of which it is open"] += 1
+    file.path.write_text("\n".join(file.parts), encoding="utf-8")
+    return len(wrong)
+
+
 def write_answers(file, programs, answers):
     for program, result in zip(programs, answers, strict=True):
         if result is None:
@@ -1232,6 +1262,8 @@ def write_answers(file, programs, answers):
 
 def write_file(sqltest, path, seed, count, counts):
     file = File(path.stem, seed, duckdb, path)
+    if path.stem.startswith("errors"):
+        return write_errors(sqltest, file, count, counts)
     random = file.random
     inputs, lines, pairs, wrong = [], [], [], {}
 
@@ -1343,7 +1375,7 @@ def write_file(sqltest, path, seed, count, counts):
     return len(wrong)
 
 
-KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions", "tables", "valid", "steady"]  # Of the files.
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions", "tables", "valid", "steady", "early_or_late", "errors"]  # Of the files.
 
 
 def main():

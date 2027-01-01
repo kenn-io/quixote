@@ -60,6 +60,11 @@ def of_row_only(e: Expr, name: str) -> bool:
     return e.info[0] == name if e.op == "column" else e.op not in ("pick", "there", "aggregate", "shift", "line", "at") and all(of_row_only(part, name) for part in e.parts)
 
 
+def without_row(e: Expr, name: str) -> bool:
+    """Whether an expression can be computed before this walked row is there."""
+    return (e.op != "column" or e.info[0] != name) and e.op not in ("pick", "there", "aggregate", "shift", "at") and all(without_row(part, name) for part in e.parts)
+
+
 def in_parts(e: Expr | None) -> list[Expr]:
     """A condition as its parts, all of which have to be true."""
     return [] if e is None else [part for one in e.parts for part in in_parts(one)] if e.op == "and" else [e]
@@ -162,7 +167,9 @@ class Making:
                 self.value(e, row, {})
             return
         if isinstance(line, Rows) and e.op == "aggregate":
-            self.look_at_other_rows(e)
+            self.look_at_keys(e)
+            if line.valid:
+                self.look_before(e)
         inner = [*e.parts, *([e.info.condition] if line and e.info.condition else [])]
         inner += line.within if isinstance(line, Own) else [*(part for _, part in (*line.keys, *line.cut)), *([line.condition] if line.condition else [])] if isinstance(line, Rows) else []
         for part in inner:
@@ -181,23 +188,29 @@ class Making:
             else:
                 self.value(e, row, {})
 
-    def look_at_other_rows(self, e: Expr) -> None:
-        """What an aggregate over another table computes from a row of that table alone can be computed for all of its rows, before anybody chooses some. So it
-        is open whether an error in a row that nobody asks for counts."""
-        name, chooses = e.info.line.row, in_parts(e.info.condition)
-        guards = [part for part in chooses if of_row_only(part, name)]
-        for row in self.program.rows(e.info.line.table):
-            walked = {name: row}
-            try:
-                for part in in_parts(e.info.line.condition):
-                    if of_row_only(part, name):
-                        self.value(part, row, walked)
-                if all(self.holds(part, row, walked) for part in guards):
-                    for part in e.parts:
-                        if of_row_only(part, name):
-                            self.value(part, row, walked)
-            except ProgramFails as error:
-                self.program.open = str(error)
+    def look_at_keys(self, e: Expr) -> None:
+        """Where a condition wants two values to be equal, one of the other row and one of this one, they can be computed for all rows of each table, to look for
+        the same ones. So it is open whether an error in a row counts that another condition leaves out."""
+        name = e.info.line.row
+        for part in in_parts(e.info.line.condition):
+            theirs, mine = ([side for side in part.parts if only(side, name)] for only in (of_row_only, without_row))
+            if part.op != "==" or len(theirs) != 1 or len(mine) != 1:
+                continue
+            for side, rows in ((theirs[0], self.program.rows(e.info.line.table)), (mine[0], self.rows)):
+                try:
+                    for row in rows:
+                        self.value(side, row, {name: row})
+                except ProgramFails as error:
+                    self.program.open = str(error)
+
+    def look_before(self, e: Expr) -> None:
+        """Somebody has to look for the row that is valid where a cut begins, so it is open whether an error counts in the rows before that, of the same series."""
+        line = replace(e.info.line, valid=False, cut=[(word, bound) for word, bound in e.info.line.cut if word not in ("from", "after")])
+        try:
+            for row in self.rows:
+                self.aggregated(replace(e.info, line=line, function="count"), e.parts, Type("int"), row, {})
+        except ProgramFails as error:
+            self.program.open = str(error)
 
     def series_values(self, row: Row) -> list:
         return [row.values[name] for name in self.table.lines.series]
@@ -349,13 +362,16 @@ class Making:
         ends, most = bounds.get("through", bounds.get("before")), None if isinstance(a.line.valid, bool) else a.line.valid
         begins = bounds.get("from", bounds.get("after", time(rows[0])))
 
-        def holds(moment, still) -> object:
-            last = [r for r in rows if time(r) <= moment][-1:]
-            if not last or most is not None and not still(moment - time(last[0]), most):
-                return None
-            rows_then = {**walked, a.line.row: last[0]}
+        def of(other: Row) -> object:
+            rows_then = {**walked, a.line.row: other}
             return None if a.condition is not None and not self.holds(a.condition, row, rows_then) else self.value(arg, row, rows_then)
 
+        def holds(moment, still) -> object:
+            last = [r for r in rows if time(r) <= moment][-1:]
+            return None if not last or most is not None and not still(moment - time(last[0]), most) else of(last[0])
+
+        for other in rows:  # An error counts also in a value that holds for no time.
+            of(other)
         changes = [begins, ends, *(time(r) for r in rows), *(time(r) + most for r in rows if most is not None)]
         moments = sorted({moment for moment in changes if begins <= moment <= ends})
         stretches = [(holds(start, operator.lt), end - start) for start, end in zip(moments, moments[1:])]
@@ -376,14 +392,15 @@ class Making:
             return rows, line.full and len(rows) < line.count
         table = line.table
         rows = self.program.rows_with(table, [name for name, _ in line.keys], [self.value(e, row, walked) for _, e in line.keys])
-        chosen, valid = rows, None
-        if line.valid:  # The condition says first which rows there are.
-            chosen = [r for r in rows if line.condition is None or self.holds(line.condition, row, {**walked, line.row: r})]
+        valid = None
         if line.cut:
             time, clock = table.seen.order[0][0], table.seen.clock
-            cut = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: end_of_time(r.values[time], clock) + table.delay
-            rows = cut_rows(rows, *cut)
-            valid = valid_row(chosen, *cut, None if line.valid is True else line.valid) if line.valid else None
+            bounds, *of_row = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: end_of_time(r.values[time], clock) + table.delay
+            if line.valid:  # The condition says first which rows there are, and nobody asks for those behind the end.
+                chosen = [r for r in cut_rows(rows, [bound for bound in bounds if bound[0] not in ("from", "after")], *of_row)
+                          if line.condition is None or self.holds(line.condition, row, {**walked, line.row: r})]
+                valid = valid_row(chosen, bounds, *of_row, None if line.valid is True else line.valid)
+            rows = cut_rows(rows, bounds, *of_row)
         if line.condition is not None:
             rows = [r for r in rows if self.holds(line.condition, row, {**walked, line.row: r})]
         if valid and all(r is not valid for r in rows):
