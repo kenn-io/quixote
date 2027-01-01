@@ -103,7 +103,8 @@ Interrupt::~Interrupt() {
 std::size_t Interrupt::Writable(std::size_t wanted) const noexcept {
   if (happened()) return 0;
   if (!state_->output_is_pipe) return wanted;
-  pollfd ends[] = {{STDOUT_FILENO, POLLOUT, 0}, {state_->told[0], 0, 0}};
+  // macOS says nothing about an end that is asked for no event.
+  pollfd ends[] = {{STDOUT_FILENO, POLLOUT, 0}, {state_->told[0], POLLIN, 0}};
   while (::poll(ends, 2, -1) < 0 && errno == EINTR) {}
   // So many bytes fit into a pipe that is ready.
   return happened() || ends[1].revents ? 0 : std::min<std::size_t>(wanted, PIPE_BUF);
