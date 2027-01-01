@@ -558,12 +558,35 @@ void SetsReachTheDisk(size_t threads, bool source) {
 }
 
 // A sort sees that the memory in use is that of the waiting rows, and does not begin to write its own few rows to disk.
+// There are so many files that each set fits into memory when it comes back. A file that does not fit is divided and written
+// once more. A number takes 13 bytes on disk, and a pair 18 and up to 9 for the groups beside it.
+void SetsAreWrittenOnce() {
+  constexpr size_t count = 400'000;
+  Rows rows(4, false, count);
+  // With another aggregate beside it, there is one set of pairs and not a grouping by both first.
+  const std::string by = "SELECT sum(a), count(*), max(n) FROM (SELECT v % 1000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)";
+  for (const uint64_t limit : {2 << 20, 3 << 20, 4 << 20})
+    for (const auto& sql : {kDistinct, by}) {
+      const auto written = rows.WrittenBy(sql, limit);
+      if (!written || written > (sql == kDistinct ? 18 : 33) * count) throw std::runtime_error(sql + " wrote " + std::to_string(written) + " bytes with " + std::to_string(limit));
+    }
+}
+
 // At the end each context can get most groups of the others into its own table. That can take far more than the sets, which are
 // small here.
 void SetsAreAddedUpAtAnyLimit() {
   Rows rows(16, false);
   for (uint64_t limit = 12 << 20; limit < 80 << 20; limit += limit / 4)
     rows.WrittenBy("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)", limit);
+}
+
+// The same where nobody reads the number of rows. Then the set is all that knows the groups until the input ends.
+void GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit() {
+  Rows rows(16, false);
+  size_t in_memory = 0, on_disk = 0;
+  for (uint64_t limit = 12 << 20; limit < 80 << 20; limit += limit / 4)
+    ++(rows.WrittenBy("SELECT sum(a), count(*), sum(b) + count(c) FROM (SELECT v // 5 AS k, count(DISTINCT u) AS a, sum(DISTINCT u) AS b, avg(DISTINCT u) AS c, count(*) AS n FROM t GROUP BY k)", limit) ? on_disk : in_memory);
+  CHECK(in_memory && on_disk);
 }
 
 // Each context that adds up sets can get most groups. So with little memory, only some of them do it at the same time: here
@@ -683,9 +706,11 @@ int main() {
     RUN(SetsThatFitStayInMemory());
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
+    RUN(SetsAreWrittenOnce());
     RUN(SetsAreAddedUpAtAnyLimit());
-    RUN(FewContextsAddUpWithLittleMemory(8, 20 << 20, 6));
-    RUN(FewContextsAddUpWithLittleMemory(32, 108 << 20, 18));
+    RUN(GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit());
+    RUN(FewContextsAddUpWithLittleMemory(8, 16 << 20, 7));
+    RUN(FewContextsAddUpWithLittleMemory(32, 60 << 20, 12));
     RUN(ThreadsWithTablesOfTheirOwn());
     RUN(LaterRowsTakeMore(2, true));
     RUN(LaterRowsTakeMore(4, false));

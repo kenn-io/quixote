@@ -261,6 +261,9 @@ struct GroupSpill {
 #else
   static constexpr size_t most_files = 64;
 #endif
+  // The least memory for each context with which all of them write groups by text at once. With 16 MiB that was faster or
+  // much slower, depending on the texts.
+  static constexpr uint64_t text_flush_bytes = 32 << 20;
   using Files = std::pmr::vector<std::optional<SpillFile>>;
   struct BufferedRun {
     explicit BufferedRun(std::pmr::memory_resource* resource) : frames(resource) {}
@@ -453,6 +456,7 @@ struct GroupSpill {
   void Write(QueryState& query, const std::shared_ptr<QueryBudget>& budget, Files& files,
              std::optional<Batch>& frame, unsigned level, BudgetResource* resource, size_t context = 0) {
     if (!frame->num_rows()) return;
+    if (context) ParallelSpillFrames().fetch_add(1, std::memory_order_relaxed);
     std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
     GroupState::Buckets buckets(files.size(), resource);
     GroupState::PartitionPartials(*frame, level, buckets);
@@ -898,14 +902,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
       const auto per_context = budget_->state()->limit / contexts;
-      if (!has_distinct_ && has_variable_groups_ && contexts > 1 && per_context >= (128u << 20) &&
+      if (!has_distinct_ && has_variable_groups_ && contexts > 1 &&
           std::ranges::all_of(plan_->keys, [](const auto& e) {
             return !InternedGroupKey(e->type) || e->op == Op::Column;
           }) &&
           std::ranges::all_of(plan_->values, [](const auto& e) {
             return !e->type.has_byte_offsets() && !e->type.is_nested();
           })) {
-        // Even repeated copies of a direct key fit inside half a flush frame.
+        // Even repeated copies of a direct key fit inside a small part of a flush frame.
         spill_->long_key_bytes = LongestText();
       }
       BindLargeTable(projection);
@@ -940,6 +944,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       distinct_ = std::allocate_shared<DistinctState>(
           ResourceAllocator<DistinctState>(resource_), table_memory, budget_, InputPlan(),
           distinct_plan_->operands, contexts, input_rows_);
+      const auto& value = *distinct_plan_->operands.front().expr;
+      sets_have_groups_ = distinct_->KnowsGroups() && (value.op == Op::Column || !value.nullable) &&
+          std::ranges::all_of(InputPlan().values, [](const auto& e) { return IsDistinctAggregate(e->op); });
       // For texts and wide decimals the old share stays, as nobody adds up what they take.
       if (spill_ && contexts > 1 && !has_variable_groups_ && GrowthIsKnown()) distinct_->KeepFree(KeptFree());
     }
@@ -1239,11 +1246,32 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return 2 * static_cast<double>(spill_->context_memory[context].size()) / static_cast<double>(std::bit_ceil(state->size()));
   }
 
+  // The same for the sets of distinct aggregates. One of them comes back as a table with nothing else beside it.
+  void ChooseSetFiles() {
+    auto& spill = *spill_;
+    const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
+    const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
+    if (tuples < 1 || read < 1 || !input_rows_known_) return;
+    const auto expected = tuples * std::max(1.0, static_cast<double>(input_rows_) / read) / static_cast<double>(distinct_->num_operands());
+    // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
+    // it is what they take now.
+    const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;
+    const auto room = static_cast<double>(budget_->state()->limit) / (has_variable_groups_ ? 4 : 3);  // See DistinctMemoryPressure.
+    const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
+                                          std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
+    try {
+      for (auto& set : spill.distinct_files) if (files > set.size()) set.resize(files);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;  // As below.
+    }
+  }
+
   // Before the first group goes to disk: into how many files. If the groups of a file do not fit into a table later, the
   // file is read, divided and written once more by a single context. The files are about as large as each other, so a
   // little less memory can be the difference between none of them and all.
   void ChooseSpillFiles() {
     auto& spill = *spill_;
+    if (distinct_) ChooseSetFiles();
     // Without keys only the sets of distinct values go to disk. The numeric partitions have divided their groups already.
     if (groups_.empty() || !spill.numeric.empty()) return;
     auto& sample = spill.sample;
@@ -1280,7 +1308,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // are not enough, each has to be divided again in any case, and few files are better.
     const uint64_t frame = spill.parallel_flush ? ParallelFlushFrameBytes() : SerialFlushFrameBytes();
     const auto most = std::min<uint64_t>(GroupSpill::most_files, frame / 1024);
-    const auto files = FilesNeeded(at_most);
+    auto files = FilesNeeded(at_most);
+    // Contexts that merge texts at the same time share the memory, so more of them can do that if the files are smaller.
+    if (files <= most && spill.parallel_flush && spill.long_key_bytes)
+      files = std::max(files, std::min<uint64_t>(64, std::bit_floor((budget_->state()->limit / groups_.size()) >> 20)));
     if (files > most || files <= spill.partitions.size()) return;
     spill.usual_files = spill.partitions.size();
     try {
@@ -1948,7 +1979,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             // The stored plan shows a distinct aggregate as its plain reduction. The
             // shortcuts below read that plan and would add every row, where only the
             // sets may add: they are for a plan without distinct aggregates.
-            if (has_distinct_ ||
+            if (sets_have_groups_) {
+              // A group is in the set as soon as one of its rows has a value.
+              if (const auto missing = distinct_->RowsWithoutValue(index, columns, begin, count, selection); !missing.empty())
+                AccumulateGroups(local.scratch, InputPlan(), columns, begin, count, missing, group);
+            } else if (has_distinct_ ||
                 !group.AccumulateDense(columns, begin, count, selection,
                                        std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
                                        groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider)) {
@@ -4613,6 +4648,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       sum += group.state->size();
       most = std::max<uint64_t>(most, group.state->size());
     }
+    if (sets_have_groups_) {
+      // There are at most as many as pairs. To count them takes a while as well.
+      const auto pairs = distinct_->WorkToFinish().tuples;
+      const auto with = [&](uint64_t groups) { return ContextsToAddUp(sum + std::min(pairs, groups / 10 * 11 + 16)); };
+      const auto stop = [&] { return query.IsTerminal(); };
+      if (with(pairs) == locals_.size() || with(distinct_->GroupCount(true, stop)) == locals_.size()) return locals_.size();
+      return with(distinct_->GroupCount(false, stop));
+    }
     const auto fewest = ContextsToAddUp(sum);
     if (most == sum || fewest == locals_.size() || ContextsToAddUp(most) == fewest) return fewest;
     return ContextsToAddUp(DifferentGroups(states, GroupHeadroom() / 8, resource_.get(), [&] { return query.IsTerminal(); }));
@@ -5191,13 +5234,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto texts = std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }) +
         std::ranges::count_if(plan_->values, [](const auto& e) { return e->type.has_byte_offsets(); });
     const auto per_context = budget_->state()->limit / locals_.size();
-    return per_context < (128u << 20) ? 0 : std::min<uint64_t>(8 << 20, per_context / 64) / 2 / std::max<size_t>(1, texts);
+    return per_context < GroupSpill::text_flush_bytes ? 0 : std::min<uint64_t>(8 << 20, per_context / 64) / 2 / std::max<size_t>(1, texts);
   }
 
   // Whether GroupState::GrowthOfPartition knows all that the groups of this plan take. It does not see the bytes that some
-  // aggregates store.
+  // aggregates store. With texts, only from 128 MiB for each context: with less, a single long text would often find too little
+  // memory free if the groups had stayed until then.
   bool GrowthIsKnown() const {
-    return (!has_variable_groups_ || (LongestText() && !spill_->oversized_keys.load(std::memory_order_relaxed))) &&
+    return (!has_variable_groups_ || (budget_->state()->limit / locals_.size() >= (128u << 20) && LongestText() &&
+                                      !spill_->oversized_keys.load(std::memory_order_relaxed))) &&
            std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op) || e->type.is_nested(); });
   }
 
@@ -5522,7 +5567,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   size_t ParallelFlushFrameBytes() const {
     const auto free_bytes = GroupHeadroom();
     const auto per_context = budget_->state()->limit / groups_.size();
-    const uint64_t target = per_context >= (128u << 20)
+    const uint64_t target = per_context >= (128u << 20) || spill_->long_key_bytes
         ? std::min<uint64_t>(16 << 20, per_context / 16)
         : std::min<uint64_t>(8 << 20, per_context / 64);
     const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
@@ -5921,6 +5966,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       try {
         ProfileScope drain(output_->op, "Distinct.Drain", ProfilePhase::Probe);
         if (frame) {
+          // A list that doubles can take twice what it needs. If it does not fit for that reason, the file is divided and written again.
+          table.ReserveMore(frame->num_rows());
           table.MergeKeyFrame(*frame);
           drain.rows = frame->num_rows();
           split = table.size() > 1 && DistinctMemoryPressure();
@@ -6477,6 +6524,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // without them than arrays of the size that so many rows allow can cost.
   static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
+  // Whether the set of a distinct aggregate knows all groups but those without a value, and nothing else needs them.
+  bool sets_have_groups_ = false;
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
   bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
