@@ -825,7 +825,7 @@ class SortState {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), addresses_(steps.addresses),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), divided_bytes_(steps.divided), addresses_(steps.addresses),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_numbers_(resource_.get()), split_(resource_.get()),
@@ -1383,6 +1383,7 @@ class SortState {
   }
 
   uint64_t OwnBytes(std::span<const Batch> batches) const {
+    BatchesAddedUp().fetch_add(batches.size(), std::memory_order_relaxed);
     uint64_t bytes = 0;
     for (const auto& batch : batches) bytes += OwnBytes(batch);
     return bytes;
@@ -2114,6 +2115,7 @@ class SortState {
   // The batches that are ordered now.
   std::span<const Batch> RunBatches() const { return std::span(batches_).first(external_ && external_->flush ? run_batches_ : batches_.size()); }
   static uint64_t RowsOf(std::span<const Batch> batches) {
+    BatchesAddedUp().fetch_add(batches.size(), std::memory_order_relaxed);
     uint64_t rows = 0;
     for (const auto& batch : batches) rows += batch.num_rows();
     return rows;
@@ -2596,11 +2598,14 @@ class SortState {
     const auto all = double(input_->channel->all_rows), have = double(cut_.rows);
     if (all > kMostToSplit * have) return false;
     const auto stays = uint64_t(have * (all ? std::min(0.75, 0.75 * have / all) : 0.5));
-    uint64_t largest = 0;
+    uint64_t largest = 0, bytes = 0;
     for (const auto& batch : batches_) {
       if (!std::ranges::all_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(*budget_); })) return false;
-      largest = std::max(largest, OwnBytes(batch));
+      const auto own = OwnBytes(batch);
+      largest = std::max(largest, own);
+      bytes += own;
     }
+    if (bytes < divided_bytes_ * batches_.size()) return false;
     ForgetOrder();
     std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
     if (2 * contexts_ * largest > SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed())) return false;
@@ -2672,19 +2677,21 @@ class SortState {
     query.Wake();
     if (takes && !refused) {
       auto kept = cut_.first;
+      uint64_t bytes = 0;
       for (std::size_t b = 0; b < passed; ++b) {
         auto& batch = batches_[cut_.first + b];
         const auto number = batch_numbers_[cut_.first + b];
         const auto part = std::exchange(split_.parts[b], {});
-        if (part.rows) split_.last.push_back(*part.rows), split_.last_numbers.push_back(part.number);
+        if (part.rows) split_.last.push_back(*part.rows), split_.last_numbers.push_back(part.number), bytes += OwnBytes(*part.rows);
         if (part.whole) continue;
         cut_.rows += batch.num_rows();
+        bytes += OwnBytes(batch);
         if (kept < cut_.first + b) batches_[kept] = std::move(batch);
         batch_numbers_[kept++] = number;
       }
       batches_.erase(batches_.begin() + std::ptrdiff_t(kept), batches_.end());
       batch_numbers_.resize(kept);
-      claims_.Has(OwnBytes(batches_) + OwnBytes(split_.last));
+      claims_.Has(claims_.has() + bytes);
       TakeIndex();
       MaybeFlush(query);
       return InvokeResult::Ready;
@@ -3318,7 +3325,7 @@ class SortState {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
-  const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_;
+  const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_, divided_bytes_;
   const double addresses_;
   // What a sort that can write to disk leaves free while it takes in rows, for the stages below it.
   const uint64_t kept_free_;
@@ -5670,6 +5677,10 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     if (lazy->parallel) return lazy->parallel->Invoke(query, index);
     return lazy->serial->Invoke(query, index);
   };
+}
+std::atomic<uint64_t>& BatchesAddedUp() {
+  static constinit std::atomic<uint64_t> count{0};
+  return count;
 }
 std::atomic<uint64_t>& SortsSplit() {
   static constinit std::atomic<uint64_t> count{0};
