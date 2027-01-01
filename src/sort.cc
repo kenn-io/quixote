@@ -853,7 +853,7 @@ class SortState {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), divided_bytes_(steps.divided), addresses_(steps.addresses), shared_out_(steps.shared_out),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), little_(steps.little), piece_bytes_(steps.piece), divided_bytes_(steps.divided), addresses_(steps.addresses), shared_out_(steps.shared_out),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         buffered_(resource_.get()), buffered_numbers_(resource_.get()), marks_(resource_.get()), split_(resource_.get()),
@@ -983,7 +983,7 @@ class SortState {
         cut_.rows += batch->num_rows();
         batches_.push_back(*batch);
         batch_numbers_.push_back(batch_ordinal);
-        if (external_) claims_.Has(claims_.has() + OwnBytes(*batch));
+        if (external_) claims_.Has(claims_.has() + OwnBytes(*batch)), Keeps(*batch);
         // Before the sort makes anything else for these rows.
         if (plan_->row_limit && MakeRoom(query)) return InvokeResult::Ready;
         // KeyOrder builds its index in source order from the batches.
@@ -2071,6 +2071,56 @@ class SortState {
     return false;
   }
 
+  // What a batch takes beside its buffers.
+  uint64_t NoteBytes() const { return 64 + plan_->schema.fields.size() * sizeof(Column); }
+
+  // Calls `visit` with each buffer of a batch that counts towards the memory of the query.
+  template <class Visit>
+  void VisitBuffers(std::span<const Column> columns, const Visit& visit) const {
+    for (const auto& column : columns) {
+      for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
+        if (buffer->size() && buffer->ChargedTo(*budget_)) visit(*buffer);
+      if (column.children) VisitBuffers(column.children->columns, visit);
+    }
+  }
+
+  // Notes what a new batch keeps in memory. That can be much more than its rows: a few of them can be a part of a large page.
+  void Keeps(const Batch& batch) {
+    if (!external_ || !plan_->row_limit) return;
+    kept_most_ += NoteBytes();
+    VisitBuffers(Columns(batch), [&](const Buffer& buffer) { kept_most_ += buffer.capacity(); });
+  }
+
+  // Whether hardly more memory would be free if the rows went to disk. The pages of a scan can take most of the memory of a query, and
+  // then a sort with a limit wrote each batch as a run, although all its rows took less than a megabyte.
+  bool FreesLittle() {
+    if (!plan_->row_limit || split_.active) return false;
+    const auto little = uint64_t(little_ * double(SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed())));
+    const auto index = IndexBytes() + (ranks_ ? ranks_->bytes() : 0) + BytesToOrder();
+    // With so little memory that this is only a few blocks of a run, a query can fail for it.
+    if (index > little || little < 4 * piece_bytes_) return false;
+    // While a heap is in the middle of a batch, that stays in memory anyway.
+    if (index + kept_most_ <= little || (heap_ && pending_)) return true;
+    // Two batches can share a page, and the heap can have let go of others. To count takes a while, so there has to be room for more
+    // batches after that.
+    return GetsMemory([&] {
+      std::pmr::vector<std::pair<const void*, uint64_t>> buffers(resource_.get());
+      uint64_t lists = 0;
+      const Batch* last = nullptr;
+      for (const auto& batch : batches_) {
+        if (last && Columns(*last).data() == Columns(batch).data()) continue;  // A heap has a batch once for each row.
+        last = &batch;
+        lists += NoteBytes();
+        VisitBuffers(Columns(batch), [&](const Buffer& buffer) { buffers.emplace_back(buffer.storage().origin, buffer.capacity()); });
+      }
+      BatchesAddedUp().fetch_add(batches_.size(), std::memory_order_relaxed);
+      std::ranges::sort(buffers);
+      kept_most_ = lists;
+      for (std::size_t i = 0; i < buffers.size(); ++i)
+        if (!i || buffers[i].first != buffers[i - 1].first) kept_most_ += buffers[i].second;
+    }) && index + kept_most_ <= little / 2;
+  }
+
   // What the stages below hold, apart from the batches that wait for this one.
   uint64_t Below() const {
     const auto index = IndexBytes() + (ranks_ ? ranks_->bytes() : 0) + (keys_ ? keys_->bytes() : 0);
@@ -2232,8 +2282,8 @@ class SortState {
 
   // Lets go of rows after the limit if memory is short. Then a pass of all contexts has begun, or the rest of the rows goes
   // through a heap, after those that the sort has. That can take many times as long as to sort all rows, so it is only for the
-  // case that nothing else helps. A sort that can write to disk does that, unless the heap is small. The last batch has no index
-  // yet.
+  // case that nothing else helps. A sort that can write to disk only does it for a limit that is not too large, as the heap is small
+  // then. The last batch has no index yet.
   bool MakeRoom(QueryState& query) {
     const auto limit = *plan_->row_limit;
     if (cut_.rows <= limit || cut_.rows - limit <= limit) return false;
@@ -2241,6 +2291,7 @@ class SortState {
     if (external_) {
       const auto more = batches_.back().num_rows() * (sizeof(SortRow) + (ranks_ ? sizeof(uint64_t) : 0));
       if (limit > spill_heap_ || !budget_->state()->StaysShort([&] { return GoesToDisk(more); })) return false;
+      if (StartCutForRoom(query)) return true;
     } else {
       // The codes of the keys and the index take up to 96 bytes for a row while they grow and at the end. Without them the
       // sort needs no more than the batches until it has all rows.
@@ -2248,7 +2299,7 @@ class SortState {
       // The batches of a table take little themselves, but there can be so many that what the sort notes about them fills
       // the memory. It has all of them until it looks for a bound. Then up to one for each row of the limit has a row that
       // can win, and more than twice as many until it looks again.
-      const auto note = double(64 + plan_->schema.fields.size() * sizeof(Column)), batches = double(batches_.size());
+      const auto note = double(NoteBytes()), batches = double(batches_.size());
       const auto expected = note * double(limit) * std::max(1.0, double(cut_times_) * batches / double(cut_.rows));
       const bool many = batches * note >= double(state.limit) / 16 && expected > double(state.limit) / 4;
       if (!many && (state.Used() < state.limit / 3 ||
@@ -2636,6 +2687,7 @@ class SortState {
     if (!external_ || (!Collected() && split_.last.empty())) return;
     if (!(heap_ ? SortMemory{*budget_, input_->channel.get()}.StaysShort(order_.rows.size())
                 : budget_->state()->StaysShort([&] { return GoesToDisk(); }))) return;
+    if (FreesLittle()) return;
     if (!split_.last.empty() && 16 * RowsOf(split_.last) >= cut_.rows) WriteLast();
     else if (!StartSplit(query)) WriteAll();
   }
@@ -3077,6 +3129,7 @@ class SortState {
     split_.writes = 0;
     run_batches_ = 0;
     beyond_third_ = false;
+    kept_most_ = 0;
     claims_.Has(0);
     output_->ReleaseBatches();
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
@@ -3347,6 +3400,7 @@ class SortState {
     const auto columns = Columns(batch);
     const auto before = [this](SortRow a, SortRow b) { return BeforeWinner(a, b); };
     auto& heap = order_.rows;
+    bool takes = false;  // any row of this batch
     const auto comes_before = [&](uint64_t row, SortRow kept) {
       return std::tie(batch_number_, row) < std::tie(batch_numbers_[kept.batch], kept.row);
     };
@@ -3371,8 +3425,10 @@ class SortState {
       batches_.push_back(batch);
       batch_numbers_.push_back(batch_number_);
       std::push_heap(heap.begin(), heap.end(), before);
+      takes = true;
     }
     const auto replace = [&](uint64_t row) {
+      takes = true;
       std::pop_heap(heap.begin(), heap.end(), before);
       const auto slot = heap.back().batch;
       batches_[slot] = batch;
@@ -3397,8 +3453,10 @@ class SortState {
       const auto worst = heap.front();
       PublishCutoff(*cutoff, *plan_, Columns(batches_[worst.batch]), worst.row, batch_numbers_[worst.batch] + worst.row);
     }
+    if (takes && !std::exchange(pending_kept_, true)) Keeps(batch);
     next_row_ += end - step.begin;
     if (next_row_ == rows) {
+      pending_kept_ = false;
       pending_.reset();
       next_row_ = 0;
     }
@@ -3433,12 +3491,13 @@ class SortState {
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
   const std::size_t contexts_, order_rows_, sample_rows_, cut_times_, spill_heap_, piece_bytes_, divided_bytes_;
-  const double addresses_;
+  const double little_, addresses_;
   const std::function<void()>* const shared_out_;
   // What a sort that can write to disk leaves free while it takes in rows, for the stages below it.
   const uint64_t kept_free_;
   SortClaims claims_;
   uint64_t most_below_ = 0;  // The most that these stages have taken.
+  uint64_t kept_most_ = 0;   // What the batches keep in memory at most, of a sort with a limit. See Keeps().
   // Whether it has stayed in memory with more than a third of it. And what the query used when the output began.
   bool beyond_third_ = false;
   size_t run_batches_ = 0;  // How many of the batches the run has that goes to disk.
@@ -3464,6 +3523,7 @@ class SortState {
   size_t buffered_index_ = 0;
   bool heap_ = false;
   std::optional<Batch> pending_;
+  bool pending_kept_ = false;  // Whether the heap has a row of it.
   Cut cut_;
   std::pmr::vector<Mark> marks_;  // A heap with the last one in the order on top. Together they stand for these rows:
   uint64_t marked_rows_ = 0, marked_bytes_ = 0;

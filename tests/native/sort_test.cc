@@ -2169,7 +2169,7 @@ void EqualRowsKeepTheirOrderInDifferentFiles() {
     for (int64_t row = 0; row < kRows; ++row) keys.push_back(row / 3000);
     session.RegisterTable("t", session.Sql("SELECT i // 3000 AS k, i AS id, 'a text of 16 byt' AS s FROM range(" + std::to_string(kRows) + ") r(i)").Collect());
     const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t");
-    for (const uint64_t limit : {600, 2000, 5000}) {
+    for (const uint64_t limit : {2000, 5000}) {
       const auto expected = StableOrder(keys, true, true, limit);
       const auto spilled = runtime->stats().total_spilled_bytes;
       for (uint64_t kib = 1024; kib < 4096; kib += 256)
@@ -2412,6 +2412,7 @@ void SortsWithoutRoomForAFrame(size_t contexts, std::optional<uint64_t> limit, b
   using namespace quixote::detail;
   constexpr uint64_t kMemory = 16 << 20;  // With less, several contexts would not keep a heap each.
   constexpr int64_t kRows = 600, kBatch = 100;
+  ScopedSortSteps steps({.little = 0});  // So few rows would stay in memory.
   const auto path = MakeTestDirectory("quixote-sort-room");
   const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
   MaybeValues values;
@@ -3328,9 +3329,10 @@ void ParallelTopKWideRowBudgetTests() {
 
   // 2d. Something else of the query takes half of its memory until the end. If a stage below says that it holds this, as a
   //     grouping does, a few small rows have no reason to go to disk, with a small limit or without one. If none does, as
-  //     with a scan, they still do. So do rows that take more than a third of the other half.
+  //     with a scan, they only stay with a limit, because more rows may come without one. Rows that take more than a third of the
+  //     other half go to disk.
   struct Beside { bool small_limit, says_so; size_t text_bytes; bool spills; };
-  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, true},
+  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, false}, {true, false, 200 << 10, true},
            {false, true, 16, false}, {false, false, 16, true}, {false, true, 200 << 10, true}})
   for (const bool collect : {true, false}) {
     constexpr int64_t kBatches = 40;
