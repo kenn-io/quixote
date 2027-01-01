@@ -17,17 +17,14 @@ std::string LocalPath(const std::string& path) {
   if (path.find("://") != std::string::npos)
     throw EngineError(ErrorCode::NotImplemented, "Lance tables can only be read from a local path: " + path);
   std::error_code error;
-  const auto full = std::filesystem::absolute(PathFromText(path), error).lexically_normal();
+  // Lance takes ".." out of a path without a look at the links before it, which can lead to another table.
+  const auto full = std::filesystem::canonical(PathFromText(path), error);
+  if (error == std::errc::no_such_file_or_directory) throw FileError(std::errc::no_such_file_or_directory, "no Lance table", path);
   if (error) throw FileError(error, path);
-  const auto status = std::filesystem::status(full, error);
-  if (status.type() == std::filesystem::file_type::not_found)
-    throw FileError(std::errc::no_such_file_or_directory, "no Lance table", path);
+  const bool directory = std::filesystem::is_directory(full, error);
   if (error) throw FileError(error, path);
-  if (!std::filesystem::is_directory(status))
-    throw FileError(std::errc::not_a_directory, "a Lance table is a directory", path);
-  auto text = PathText(full);
-  while (text.size() > 1 && text.back() == '/') text.pop_back();
-  return text;
+  if (!directory) throw FileError(std::errc::not_a_directory, "a Lance table is a directory", path);
+  return PathText(full);
 }
 // For a blob, Lance returns where it is and not what is in it. The schema does not say that by a type.
 bool HasBlob(const ArrowSchema& field) {

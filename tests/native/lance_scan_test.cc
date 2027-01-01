@@ -242,6 +242,13 @@ void NamesOfDirectories() {
     std::filesystem::copy(fixtures / kTables[0], root / name, std::filesystem::copy_options::recursive);
     CHECK(ScanLance(e.session, (root / name).string() + "/", {{"id"}}).Collect().num_rows() == Ids(4).size());
   }
+  // A ".." behind a link goes up from where the link leads to.
+  std::filesystem::create_directories(root / "far" / "inner");
+  std::filesystem::create_directory_symlink(root / "far" / "inner", root / "link");
+  std::filesystem::copy(fixtures / kTables[0], root / "t.lance", std::filesystem::copy_options::recursive);
+  std::filesystem::copy(fixtures / "empty.lance", root / "far" / "t.lance", std::filesystem::copy_options::recursive);
+  CHECK(ScanLance(e.session, (root / "link" / ".." / "t.lance").string()).Collect().num_rows() == 0);
+  CHECK(ScanLance(e.session, (root / "far" / ".." / "t.lance").string(), {{"id"}}).Collect().num_rows() == Ids(4).size());
   std::filesystem::remove_all(root);
 }
 

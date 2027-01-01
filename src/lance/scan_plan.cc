@@ -287,7 +287,6 @@ class State final : public ScanState {
     auto& reader = ReaderFor(c.filters, filters_);
     reader.Start(c.row, c.end, BatchRows(filters_));
     uint64_t seen = c.row;
-    std::vector<Column> input(filters_in_probe_.size());
     while (auto batch = reader.Next(Available())) {
       if (query.IsTerminal()) return false;
       const auto columns = Columns(*batch);
@@ -296,6 +295,7 @@ class State final : public ScanState {
       HeldCharge charge;
       charge.Charge(budget_->state(), BatchBytes(columns));
       Record(filters_, columns, rows);
+      std::vector<Column> input(filters_in_probe_.size());  // Ends with the charge, as it keeps the batch in memory.
       for (uint64_t begin = 0; begin < rows;) {
         const auto count = std::min<uint64_t>(rows - begin, 8192);
         for (size_t i = 0; i < input.size(); ++i) {
