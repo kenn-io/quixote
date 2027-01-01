@@ -49,6 +49,10 @@ def main():
         python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
         run(*python, ROOT / "examples/rows.py")
+        # The command that the installer has made beside this Python.
+        command = Path(sys.executable).with_name("quixote.exe" if sys.platform == "win32" else "quixote")
+        answer = subprocess.run([command, "--format", "jsonl", "SELECT 1 AS a"], capture_output=True, text=True, check=True).stdout
+        assert json.loads(answer) == {"a": 1}, answer
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
             forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",

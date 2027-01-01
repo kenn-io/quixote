@@ -30,6 +30,9 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 
+[project.scripts]
+quixote = "quixote._command:main"
+
 [project.urls]
 Homepage = "https://quixote.sh/"
 Documentation = "https://quixote.sh/"
