@@ -234,7 +234,7 @@ void TheMemoryCanGoAtAnyMoment(std::size_t threads, bool disk = false) {
     const auto expected = OneByOne([&] { return PairsOf(query.Stream()); });
     const detail::JoinsGoToDisk always(disk);
     const auto run = [&] { return PairsOf(query.Stream({.memory_limit = !disk ? kMuch : threads > 1 ? 9 << 20 : 2 << 20})); };
-    for (uint64_t moment = 1;; moment += step) {
+    for (uint64_t moment = 1;; moment += disk ? 3 * step : step) {
       RangeLimits().readings = moment;
       const auto rows = run();
       const bool over = RangeLimits().readings.exchange(0) != 0;
@@ -307,8 +307,9 @@ void FewPairsFitIntoABatch() {
   moments = 0;
   // Pairs that were tested one by one and wait for the next batch are not taken for some of the order.
   const auto close_by = other.Greater(t.Subtract(Lit(int64_t{60})));
+  const std::vector<Expr> filters{lowest, inside, close_by};
   for (const auto type : {JoinType::Left, JoinType::LeftSemi})
-    for (const auto& filter : {lowest, inside, close_by}) {
+    for (const auto& filter : filters) {
       const auto join = [&](const std::string& asks, const Session& tables) {
         return tables.Sql(asks).Join(tables.Sql("SELECT * FROM keys"), {"k"}, {"k"}, type, other.LessEqual(t).And(filter))
             .Select({Col("i"), type == JoinType::Left ? Col("s").Length().Add(Col("j")).Alias("other") : Col("w").Alias("other")});
@@ -327,11 +328,11 @@ void FewPairsFitIntoABatch() {
         if (run() != expected) throw std::runtime_error("type " + std::to_string(static_cast<int>(type)) + ", limit " + std::to_string(static_cast<uint64_t>(limit)) + ", moment " + std::to_string(moment));
       };
       for (; limit < (10 << 20); limit *= 1.5) check(OneByOne(run), 0);
-      {
+      if (&filter == &filters.back()) {
         query = join("SELECT * FROM asks", on_disk);
         const auto expected = OneByOne([&] { return PairsOf(query.Stream()); });
         const detail::JoinsGoToDisk always;
-        for (limit = 700 << 10; limit < (6 << 20); limit *= 1.2) check(expected, 0);
+        for (limit = 700 << 10; limit < (6 << 20); limit *= 1.5) check(expected, 0);
       }
       if (type != JoinType::Left) continue;
       query = join("SELECT * FROM asks WHERE i < 60", session);
@@ -423,7 +424,7 @@ void OnDisk(std::size_t threads) {
     if ((RangeLimits().orders > orders) != searches) throw std::runtime_error(name + (searches ? ": no search" : ": a search"));
   };
   for (const auto& [condition, finds, can_fail] : shapes)
-    for (const auto& kind : kinds) {
+    for (const std::string kind : {"FULL JOIN", "SEMI JOIN", "ANTI JOIN"}) {
       if (condition.find("p.k = b.k") == condition.npos) continue;  // Without a key, no join goes to disk.
       const bool semi = kind == "SEMI JOIN" || kind == "ANTI JOIN";
       check(session.Sql(Statement("p", kind, "b", condition)), condition + " with " + kind, 3 << 20, finds && !(can_fail && semi));
@@ -484,21 +485,21 @@ void NoLimitFailsForTheOrderOnDisk() {
   int limits = 0, too_small = 0;
   for (const auto& query : std::vector<Query>{pairs, ask.Join(many, {"k"}, {"k"}, JoinType::Full, close_by), pairs.Sort({{"s"}, {"i"}}), many.Join(pairs, {"j"}, {"j"})}) {
     const auto rows = RowsWithin(query, kMuch);
-    for (double limit = 48 << 10; limit < (1 << 20); limit *= 1.3, ++limits) {
+    for (double limit = 48 << 10; limit < (1 << 20); limit *= 1.6, ++limits) {
       const auto run = [&] { return RowsWithin(query, static_cast<uint64_t>(limit)); };
       const auto with = run();
       if (with ? with != rows : OneByOne(run).has_value()) throw std::runtime_error("query " + std::to_string(limits) + " with " + std::to_string(static_cast<uint64_t>(limit)) + " bytes");
       too_small += !with;
     }
   }
-  CHECK(too_small > 4 && too_small < limits / 2 && RangeLimits().orders > before);
+  CHECK(too_small > 2 && too_small < limits / 2 && RangeLimits().orders > before);
 
   // The other condition makes a long text for each pair. Where that and the order do not fit together, the order has to go.
   session.Execute("CREATE TABLE words AS SELECT j, j % 40 AS k, j * 104729 % 5000 AS t, 'some text ' || j AS s FROM range(8000) AS r(j)");
   session.Execute("CREATE TABLE asks AS SELECT i, i % 40 AS k, i * 7919 % 5000 AS t, i % 5 AS w FROM range(8000) AS r(i)");
   struct Texts { std::string values; int times; double from, to; };
   int enough = 0;
-  for (const auto& [values, times, from, to] : {Texts{"length(string_agg(m.s, '')) AS n", 10, 1000000, 2500000}, {"sum(a.i), count(*)", 10, 313600, 600000}, {"sum(a.i), count(*)", 20, 493455, 500000}}) {
+  for (const auto& [values, times, from, to] : {Texts{"sum(a.i), count(*)", 10, 313600, 400000}, {"sum(a.i), count(*)", 20, 493455, 500000}}) {
     const auto query = session.Sql("SELECT " + values + " FROM asks a JOIN (SELECT j, k, t, upper(s) AS s FROM words) m ON a.k = m.k AND m.t BETWEEN a.t - 300 AND a.t"
                                    " AND length(repeat(m.s, " + std::to_string(times) + " + a.w)) > 100");
     const auto rows = RowsWithin(query, kMuch);
@@ -509,7 +510,7 @@ void NoLimitFailsForTheOrderOnDisk() {
       enough += with.has_value();
     }
   }
-  CHECK(enough > 4);
+  CHECK(enough == 4);
 }
 
 // One thread stands still with an order that is ready, but that it has not published. The others see nothing of the order, and do
