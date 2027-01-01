@@ -721,6 +721,9 @@ class State final : public ScanState {
     return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
   }
   bool HasToRest(const QueryState&, std::size_t) const override;
+  bool HasNoRoom(std::size_t index) const override {
+    return index < contexts_.size() && contexts_[index].rests && contexts_[index].rests == counts_->room.load(std::memory_order_seq_cst);
+  }
   bool OneMoreCanWait(std::size_t index, uint64_t rows) const override;
   void CallerMayStop() override { caller_may_stop_ = true; }
   size_t Readers(const QueryState&) const;

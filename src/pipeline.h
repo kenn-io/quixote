@@ -71,6 +71,8 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  // Set during planning. The query has no other stage, and the result goes to the caller.
+  bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;

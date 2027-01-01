@@ -17,7 +17,8 @@ namespace quixote {
 class Batch;
 namespace detail {
 class ActiveStatements;
-enum class InvokeResult { Ready, Waiting, OutputBlocked, Finished, Cancelled };
+// A context that is Resting waits too, but not for the caller to take rows. See QueryState::WakeForRows.
+enum class InvokeResult { Ready, Waiting, Resting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
 struct QueryQueueLink {
@@ -49,6 +50,7 @@ struct ExecutionContext {
   ProfileSlot* io_profile = nullptr;
   Phase phase = Phase::Ready;
   bool io_pending = false, io_running = false;
+  bool rests = false;  // Its last result was Resting. Only while it waits.
   uint32_t begun_io = 0;  // See QueryState::BegunIO(). Only the thread that runs the context looks at it.
   // Set by I/O completion while its CPU callback is still running.
   bool io_wake = false;
@@ -73,7 +75,10 @@ class QueryState {
   void RestrictWorkingMemory(uint64_t additional_bytes);
   // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
   // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
-  void Wake() noexcept;
+  void Wake() noexcept { WakeWaiting(true); }
+  // The caller has taken rows. This leaves those alone that rest. Only if nobody else waits, it starts one of them, because rows can
+  // be ready that somebody has to hand on.
+  void WakeForRows() noexcept { WakeWaiting(false); }
   // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
   // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
   // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
@@ -166,6 +171,7 @@ class QueryState {
  private:
   friend struct RuntimeState;
   void WakeTeam(std::size_t size) noexcept;
+  void WakeWaiting(bool resting) noexcept;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;

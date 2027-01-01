@@ -1541,6 +1541,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         }
         Finish(query);
         if (!finished_) return InvokeResult::OutputBlocked;
+        if (output_->only_stage) wake_after_lock = true;  // Those that rest end now, too.
       }
       if (finished_) {
         std::lock_guard output_lock(output_->mutex);
@@ -1553,6 +1554,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         output_->Notify();
         return InvokeResult::Finished;
       }
+      // One that has read its last rows, or has no room for more, can only hand on those of others. One is enough for that.
+      if (scan_ && output_->only_stage && !held_ && (locals_[index].finished || scan_->HasNoRoom(index))) {
+        std::lock_guard output_lock(output_->mutex);
+        if (ordered_.front_ready()) (void)output_->BlockProducer();
+        return InvokeResult::Resting;
+      }
       // It gave up its place in this stage when the read began. If it took one again, it would wake contexts that wait
       // for room, although there is none, and they would wake it, for as long as the read takes.
       if (scan_ && (scan_->IsReading(index) || scan_->HasToRest(query, index)) && !(held_ && (*held_)[index].due))
@@ -1560,7 +1567,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A context that has not taken a batch yet may miss this. It is then the
       // same as before the first batch, and its slot is free.
       const bool pass = PassesGroups();
-      if (!plan_->aggregate || pass) {
+      // It only has to find out that nothing is left for it, and needs no slot for that.
+      const bool ends = scan_ && !held_ && !locals_[index].finished && scan_->NextOrdinal(index) == ScanState::no_more_rows;
+      if ((!plan_->aggregate || pass) && !ends) {
         std::lock_guard output_lock(output_->mutex);
         // Rows that it still holds back can be the next ones.
         if (near_ && !(held_ && (*held_)[index].due))
@@ -8710,6 +8719,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   }
   // A single stage sizes the memory reservation of its query. A round has none of its own.
   if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate && !input->shared) {
+    output->only_stage = !output->internal_sink;
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();

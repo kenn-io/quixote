@@ -141,6 +141,8 @@ class ScanState {
   // Whether Next has nothing for this context for now, until another one or the caller goes on. The query is woken then.
   // A stage asks before it gives the context a place for its rows, which others may wait for.
   virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
+  // The same, and the only reason is that there is no room. Then the scan wakes the query as soon as there is.
+  virtual bool HasNoRoom(std::size_t /*context*/) const { return false; }
   // Whether `rows` rows that this context and others have read can wait for their turn, and one more batch, beside all that the
   // readers need. Only the context itself asks.
   virtual bool OneMoreCanWait(std::size_t /*context*/, uint64_t /*rows*/) const { return true; }
