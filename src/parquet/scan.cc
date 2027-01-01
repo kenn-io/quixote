@@ -694,6 +694,19 @@ struct Context {
   uint64_t starting = 0;
   ReaderNeeds needs;
   std::optional<uint32_t> rests;
+  // Nothing more comes from here. A sort or a join further up can need the memory long before the query ends.
+  void LetGo(const std::shared_ptr<QueryBudget>& budget) {
+    const auto empty = [](auto&... lists) { (std::remove_reference_t<decltype(lists)>(lists.get_allocator()).swap(lists), ...); };
+    decoder = ZstdDecoder(budget);
+    empty(columns, chunks, needed_all, levels, indices, position_matches, mask, answers, entry_pauses, new_entries, passing_entries, unused_mask,
+          candidates, filters, output, entries);
+    key = key_values = {};
+    selection.reset();
+    located.reset();
+#if defined(__APPLE__)
+    group_buffer = {};
+#endif
+  }
 #if defined(__APPLE__)
   bool initial_prepare = true, range_read = false, has_body = false;
   MutableBuffer group_buffer;
@@ -3944,7 +3957,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         if (part->range && caller_may_stop_) query.BeginsPart();
         if (part->range && !NextPart(false).range) query.Wake();  // Those that are too many can finish now.
       }
-      if (!part->range) return {ScanStatus::Finished, {}, 0};
+      if (!part->range) {
+        context.LetGo(budget_);
+        return {ScanStatus::Finished, {}, 0};
+      }
     } while (!context.end);
     if (context.located && (context.located != context.group || !context.split)) {
       context.located.reset();

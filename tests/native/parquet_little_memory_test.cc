@@ -2,13 +2,21 @@
 // Queries whose memory is enough for what they need, but not for all that they could take: the rows that a filter leaves and not the
 // whole column, one winner and not each that there was, a constant and not one for each row.
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "parquet_kinds.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "runtime.h"
 #include "runtime_factory.h"
+#include "scan.h"
+#include "shared_subplan.h"
 #include "show_row.h"
 
 using namespace quixote;
@@ -126,6 +134,42 @@ void GroupsOfTextsWithTooLittleMemory() {
   for (uint64_t kib = 32; kib < 256; kib += 8) one.NeedsMore(query, kib);
   CHECK(one.Run(query, 16384).size() == 4096);
 }
+
+// A scan that has ended holds nothing of what it has read with, also while the query goes on. A sort above it can need that memory: an as-of
+// join on disk failed for it, but only if enough of the threads had read a page.
+void AnEndedScanHoldsNothing() {
+  constexpr size_t kContexts = 3;
+  const Directory directory;
+  const auto path = (directory.dir / "t.parquet").string();
+  const auto runtime = MakeTestRuntime({.cpu_threads = kContexts, .io_threads = 1});
+  Session session(runtime);
+  WriteParquet(session.Sql("SELECT i * 7919 % 1000 AS a, 'text ' || i % 300 AS b FROM range(3000) AS r(i)"), path, {.row_group_rows = 500, .page_rows = 100});
+  const auto plan = detail::QueryAccess::Data(ScanParquet(session, path)).input->scan;
+  std::once_flag once;
+  std::unique_ptr<detail::ScanState> scan;
+  std::atomic<uint64_t> opened{0}, reading{0}, ended{0}, rows{0}, done{0};
+  const auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, size_t index) {
+    const auto& memory = *state.budget()->state();
+    std::call_once(once, [&] {
+      const auto before = memory.Used();
+      scan = plan->Open(state.budget(), {.filtering = false, .outputs = {0, 1}}, kContexts, {});
+      opened = memory.Used() - before;
+    });
+    detail::ScanWork work;
+    const auto next = scan->Next(state, index, 100, work);
+    if (next.status == detail::ScanStatus::Waiting) return detail::InvokeResult::Waiting;
+    if (next.status != detail::ScanStatus::Finished) {
+      rows += next.rows;
+      reading = std::max<uint64_t>(reading, memory.Used());
+      return detail::InvokeResult::Ready;
+    }
+    if (++done == kContexts) ended = memory.Used();
+    return detail::InvokeResult::Finished;
+  }, 64 << 20, {}, kContexts);
+  query->Wait();
+  CHECK(rows == 3000 && reading > opened + 90 * kKiB);  // The decompressor alone takes so much.
+  if (ended > opened + kKiB) throw std::runtime_error("the scan took " + std::to_string(opened) + " bytes when it began, and has " + std::to_string(ended) + " at its end");
+}
 }  // namespace
 
 int main() {
@@ -136,4 +180,5 @@ int main() {
   RUN(AveragesInTheMemoryOfSums());
   RUN(OrderOfTheRowsOfALimit());
   RUN(GroupsOfTextsWithTooLittleMemory());
+  RUN(AnEndedScanHoldsNothing());
 }
