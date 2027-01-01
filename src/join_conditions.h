@@ -7,10 +7,10 @@
 namespace quixote::detail {
 // What becomes of the conditions of a join. One that reads one table alone, or none, has the same answer for all partners of a row. So
 // it is tested once for each row, and not for each pair, unless it can fail: a row without a partner must not make a query fail that
-// works today.
+// works today. Nor may an error go: where the side itself computes something that can fail, its conditions stay with the pairs as well.
 struct JoinConditions {
   using Exprs = std::vector<std::shared_ptr<const BoundExpr>>;
-  // On the columns of a side. A row that does not pass cannot come out, so it goes before the join, unless the side itself can fail for it.
+  // On the columns of a side. A row that does not pass cannot come out, so it goes before the join.
   Exprs left_filter, right_filter;
   // The same for a side of which each row comes out. One that does not pass gets a missing key in the join, and so it has no partner:
   // no join takes two missing keys for equal ones. SQL says IS NOT DISTINCT FROM with other keys.

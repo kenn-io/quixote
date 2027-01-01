@@ -179,6 +179,12 @@ SELECT count(*) AS n FROM (SELECT * FROM still WHERE 100 // miles > 3) s SEMI JO
 ----
 division by zero
 
+# The same for a key that nobody reads. It is computed for each row, also for one without a partner.
+statement error Invalid
+SELECT s.id FROM (SELECT id, miles, 100 // miles AS key FROM still) s LEFT JOIN zones z ON z.borough = s.key AND s.miles > 0
+----
+division by zero
+
 statement error Invalid
 SELECT s.id, z.borough FROM still s LEFT JOIN zones z ON z.borough = s.id AND 100 // s.miles > 3
 ----

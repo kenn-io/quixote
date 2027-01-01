@@ -179,14 +179,20 @@ void WhichStageTakesIt(const Session& session) {
            {"a computed column", rows.Select({Col("k"), Col("x").Add(Lit(int64_t{1})).Alias("x")}), Same}, {"a filter that divides", rows.Filter(divides), Pairs},
            {"a column that divides", rows.Select({Col("k"), Col("x"), Lit(int64_t{100}).IntDivide(Col("x")).Alias("y")}), Pairs},
            {"groups", rows.GroupBy({Col("k")}, {Col("x").Max().Alias("x")}), Behind}, {"a limit", rows.Limit(50), Behind}}) {
-    const auto query = side.Join(b, {"k"}, {"l"}, JoinType::LeftSemi, x);
-    const auto& data = detail::QueryAccess::Data(query);
-    detail::JoinChild root{data.input, data.plan};
-    std::vector<detail::SharedProducer> none;
-    detail::FilterBelowJoins(root, none);
-    const auto &before = *data.input->join, &now = *root.input->join;
-    const auto got = now.filter ? Pairs : now.left.plan->upstream == before.left.plan ? Behind : Same;
-    if (got != place || (got == Same && now.left.plan->predicates.size() != before.left.plan->predicates.size() + 1)) throw std::runtime_error(name + " has it in another place");
+    for (const auto type : {JoinType::LeftSemi, JoinType::Left}) {
+      const auto query = side.Join(b, {"k"}, {"l"}, type, x);
+      const auto& data = detail::QueryAccess::Data(query);
+      detail::JoinChild root{data.input, data.plan};
+      std::vector<detail::SharedProducer> none;
+      detail::FilterBelowJoins(root, none);
+      detail::LeaveKeysOut(root, none);
+      const auto &before = *data.input->join, &now = *root.input->join;
+      const auto got = now.filter ? Pairs : now.left.plan->upstream == before.left.plan ? Behind : Same;
+      // The key of a row that stays is computed behind a column that the condition reads. No scan has to be reached there.
+      const bool drops = type == JoinType::LeftSemi, computed = name == "a computed column";
+      if (got != (!drops && computed ? Behind : place) || (drops && got == Same && now.left.plan->predicates.size() != before.left.plan->predicates.size() + 1))
+        throw std::runtime_error(name + " has it in another place, " + kTypes.at(type) + " join");
+    }
   }
 }
 
@@ -260,6 +266,18 @@ void TheErrorsStay(const Session& session) {
     };
     CHECK(fails_below(a.Filter(divides("x")), b, Col("x").Greater(Lit(int64_t{0}))) && fails_below(a, b.Filter(divides("y")), Col("y").Greater(Lit(int64_t{0}))));
     CHECK(!fails_below(no_two.Filter(Col("k").NotEqual(Lit(int64_t{3}))).Filter(divides("x")), b, Col("x").Greater(Lit(int64_t{0}))));
+    // So does a key that the join computes for all rows, also if nobody reads it. The row with a zero is there on both sides.
+    const auto keyed = [&](const Query& side, const std::string& by, const std::string& key) { return side.Select({Lit(int64_t{100}).IntDivide(Col(by)).Alias(key), Col(by)}); };
+    const auto counts = [&](const Query& left, const Query& right, const Expr& condition) {
+      try { (void)left.Join(right, {"k"}, {"l"}, type, condition).Select({CountRows().Alias("n")}).Collect(); }
+      catch (const EngineError&) { return true; }
+      return false;
+    };
+    for (const bool counted : {false, true}) {
+      const auto any = [&](const Query& left, const Query& right, const Expr& condition) { return counted ? counts(left, right, condition) : fails_below(left, right, condition); };
+      if (!any(keyed(a, "x", "k"), b, Col("x").Greater(Lit(int64_t{0})))) throw std::runtime_error(name + " join lost the error of a left key");
+      if (!any(a, keyed(b, "y", "l"), Col("y").Greater(Lit(int64_t{0})))) throw std::runtime_error(name + " join lost the error of a right key");
+    }
     // This number can leave its type, so nobody computes it for a row without a partner.
     const auto most = session.Sql("SELECT * FROM (VALUES (1::BIGINT, 5::BIGINT), (3, 9223372036854775807)) AS v(k, x)");
     CHECK(!fails(most, Col("x").Add(Lit(int64_t{1})).Greater(Lit(int64_t{3})), type));

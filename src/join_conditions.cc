@@ -45,10 +45,11 @@ bool IsPlain(const BoundPlan& stage) {
          stage.distinct == BoundPlan::Distinct::None;
 }
 
-// Whether a side can drop rows before the join. A plain stage takes the condition itself: the join hands its keys down to a scan through
-// one stage, but not through another one behind it. But then nothing in the stage may fail, as the row that is dropped would take the error
-// along. Only an integer that overflows may go, like everywhere.
-bool TakesFilter(const BoundPlan& stage) {
+// Whether a side may get a condition at all. A plain stage takes it itself, as its filter or in its key: the join hands its keys down to a
+// scan through one stage, but not through another one behind it. So whatever the stage computes comes after the condition then, or only for
+// the rows that pass, and a column that nobody reads goes. Nothing of that may fail, or the error would go along. Only an integer that
+// overflows may, like everywhere. What another stage computes is there before the condition.
+bool TakesCondition(const BoundPlan& stage) {
   const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); };
   return !IsPlain(stage) || (std::ranges::all_of(stage.values, safe) && std::ranges::all_of(stage.predicates, safe));
 }
@@ -228,7 +229,7 @@ JoinConditions SortConditions(const JoinPlan& join) {
   // The sides of which no row comes out alone.
   const bool left_drops = type != JoinType::Left && type != JoinType::Full && type != JoinType::LeftAnti;
   const bool right_drops = type != JoinType::Right && type != JoinType::Full && type != JoinType::RightAnti;
-  const bool left_takes = !left_drops || TakesFilter(*join.left.plan), right_takes = !right_drops || TakesFilter(*join.right.plan);
+  const bool left_takes = TakesCondition(*join.left.plan), right_takes = TakesCondition(*join.right.plan);
   const size_t left_columns = join.left.plan->schema.fields.size();
   for (auto& condition : all) {
     bool left = false, right = false;
