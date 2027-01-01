@@ -908,7 +908,7 @@ class SortState {
           if (batch && output_->op) output_->op->Input(batch->num_rows());
           eof = !batch && source.finished;
           together = batch && source.has_batch.load(std::memory_order_relaxed) && DropsTogether();
-          if (together) TakeAll(source, std::move(*batch), batch_ordinal, &wake_producer);
+          if (together) TakeAll(source, std::move(batch), batch_ordinal, &wake_producer);
         }
         if (together) {
           DropTogether(query);
@@ -2474,17 +2474,19 @@ class SortState {
     return cut_.drops && !external_ && contexts_ > 1 && !ScanDropped() && !SortMemory{*budget_, input_->channel.get()}.Short();
   }
 
-  // Adds a batch and those that wait behind it, one for each context at most. The caller has the lock of the source.
-  void TakeAll(OutputState& source, Batch first, uint64_t ordinal, bool* wake_producer) {
+  // Adds a batch and those that wait behind it, one for each context at most, but none without rows: a run must not get one. The
+  // caller has the lock of the source.
+  void TakeAll(OutputState& source, std::optional<Batch> batch, uint64_t ordinal, bool* wake_producer) {
     cut_.first = batches_.size();
-    batches_.push_back(std::move(first));
-    batch_numbers_.push_back(ordinal);
-    while (batches_.size() - cut_.first < contexts_) {
-      auto batch = source.TakeBatch(wake_producer, &ordinal);
+    for (std::size_t taken = 1;; ++taken) {
+      if (batch->num_rows()) {
+        batches_.push_back(std::move(*batch));
+        batch_numbers_.push_back(ordinal);
+      }
+      if (taken == contexts_) return;
+      batch = source.TakeBatch(wake_producer, &ordinal);
       if (!batch) return;
       if (output_->op) output_->op->Input(batch->num_rows());
-      batches_.push_back(std::move(*batch));
-      batch_numbers_.push_back(ordinal);
     }
   }
 

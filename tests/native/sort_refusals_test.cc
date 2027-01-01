@@ -67,6 +67,7 @@ struct Shape {  // The sizes are for codes, which the sort uses from 2,048 rows 
   const char* name;
   std::vector<int64_t> batches;
   Texts texts = Texts::Short;
+  size_t ahead = 1;  // How many of them can wait for the sort at once.
 };
 const std::vector<Shape> shapes{
     {"full batches", {300, 300, 300, 300, 300, 300, 300, 300}},
@@ -150,6 +151,7 @@ struct Sort {
       Session session(runtime, memory);
       const auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
       channel->ordered_output = ordered;
+      channel->max_buffered = shape.ahead;
       std::vector<size_t> order(shape.batches.size());
       std::iota(order.begin(), order.end(), size_t{0});
       std::mt19937 random(7);
@@ -181,7 +183,7 @@ struct Sort {
         if (!channel->batch && !channel->finished) {
           wakes = true;
           if (given == order.size()) channel->finished = true;
-          else {
+          while (given < order.size() && channel->Count() < shape.ahead) {
             const auto b = order[given++];
             const auto start = RowsBefore(b);
             state->counts = false;
@@ -339,6 +341,24 @@ int main(int argc, char** argv) {
       tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
       RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
     }
+  }
+  // Batches without rows make no difference, also if the sort takes several at once. It must not note them.
+  std::vector<int64_t> with_rows(134, 300), sparse;
+  for (const auto rows : with_rows) sparse.insert(sparse.end(), {rows, 0, 0, 0, 0, 0, 0, 0});
+  const Shape dense{"batches with rows", with_rows, Texts::Short, 8}, empty{"most batches without rows", sparse, Texts::Short, 8};
+  if (!all || number++ % parts == part) {
+    const auto splits_before = SortsSplit().load();
+    uint64_t with_empty = 0, without = 0;
+    for (const bool ordered : {true, false}) {
+      for (uint64_t kib = 460; kib <= 740; kib += 20) {
+        const auto some = Sort{empty, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path), none = Sort{dense, By::Numbers, {}, false, 4, ordered}.Run(kib << 10, disk.path);
+        CHECK(!some.failed && !none.failed);
+        with_empty += some.written, without += none.written;
+      }
+    }
+    CHECK(SortsSplit() > splits_before + 20 && with_empty < without + without / 20);
+    const Sort refused{empty, By::Numbers, {}, false, 4, false};
+    RefuseEach(refused, 600 << 10, disk.path, all ? 0 : 20, tally, {1, 12}), CancelEach(refused, 600 << 10, disk.path, !all);
   }
   // Rows with equal keys stay in the order of the input, which comes in another order here, also where a border between two parts
   // lies among them.
