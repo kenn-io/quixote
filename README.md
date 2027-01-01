@@ -27,7 +27,7 @@ ADBC, or C++. Your agents can also query the same tables in
 series that catches many mistakes before it reads a row.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kenn-io/quixote/75dda29ccfc0b3d0aa03655a770cd5576433e7cf/.github/assets/sql-and-sancho.png" width="728" alt="SQL and Sancho queries side by side computing five-minute open, high, low, close, volume, and VWAP bars over the same trades table, with their identical four-row result underneath.">
+  <img src="https://raw.githubusercontent.com/kenn-io/quixote/820147d480ba1bf6b8636fe02a610c02ea6fb0a4/.github/assets/sql-and-sancho.png" width="728" alt="SQL and Sancho queries side by side computing five-minute open, high, low, close, volume, and VWAP bars over the same trades table, with their identical four-row result underneath.">
 </p>
 
 > **Alpha software.** Quixote `0.9.0` can change its Python, C++, SQL, and
