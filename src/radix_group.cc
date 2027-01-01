@@ -2228,7 +2228,7 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   if (!chunks.empty()) {
     std::lock_guard lock(part.mu);
     for (auto& ch : chunks) {
-      if (part.free_chunks.size() < max_recycled_chunks_ && ch.rows.size() == chunk_rows_ * layout_.row_stride &&
+      if (part.free_chunks.size() < max_recycled_chunks_ && !ch.packed && ch.rows.size() == chunk_rows_ * layout_.row_stride &&
           ch.text.capacity() <= kChunkTextBytes * 2) {
         part.free_chunks.push_back(std::move(ch));
       }
