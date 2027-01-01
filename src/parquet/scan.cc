@@ -701,6 +701,7 @@ class State final : public ScanState {
         const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys);
   ScanResult Next(QueryState&, std::size_t, uint64_t max_rows, ScanWork&) override;
   std::optional<uint64_t> NextOrdinal(std::size_t) const override;
+  std::optional<uint64_t> WaitsForRow(std::size_t, uint64_t, std::size_t) const override;
   std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override;
   std::optional<std::span<const Column>> ReadNarrowDecimalOutput(std::size_t, uint32_t) override;
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
@@ -2541,6 +2542,20 @@ std::optional<uint64_t> State::NextOrdinal(size_t index) const {
   if (!range) return no_more_rows;
   const auto ordinal = plan_.metadata.groups[range->group].ordinal + range->begin;
   return wanted_rows_ != UINT64_MAX && ordinal >= end_row_.load(std::memory_order_relaxed) ? no_more_rows : ordinal;
+}
+
+std::optional<uint64_t> State::WaitsForRow(size_t index, uint64_t ordinal, size_t more) const {
+  if (index >= contexts_.size()) return {};
+  const auto& context = contexts_[index];
+  const bool has_part = context.stays != Context::Stays::No || (context.active && context.row != context.end);
+  if (has_part || !context.blocking_io.preferred() || !order_.empty()) return {};
+  const auto taken = next_ticket_.load(std::memory_order_relaxed);
+  if (taken < more || !RangeAt(taken)) return {};
+  // If `ended` parts have ended, it goes on with taken - ended < more + ended.
+  const auto ended = (taken - more) / 2 + 1;
+  const auto first_open = RangeAt(ended);
+  const auto row = plan_.metadata.groups[first_open->group].ordinal + first_open->begin;
+  return row > ordinal ? std::optional(row) : std::nullopt;
 }
 
 // A file without rows has nothing to claim, but may have got some. The first context at the

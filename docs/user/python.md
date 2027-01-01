@@ -180,8 +180,8 @@ its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill
 All queries of a runtime share its `cpu_threads`. With 32 cores or fewer, a query takes all of
 them. On a larger machine, one query leaves some idle, and is faster for it:
 
-- **It takes at most one thread for each core.** The memory cannot keep up with more, so the second
-  thread of a core makes most queries slower there. Several queries at once still use all threads.
+- **It takes at most one thread for each core.** With a second thread on each core, most queries
+  were slower there when we measured it. Several queries at once still use all threads.
 - **A small query takes fewer, but at least 32.** Each thread has to be woken and its groups have to
   be merged at the end, so a query of a tenth of a second is slower with 192 threads than with 32.
   Quixote estimates the work of a query over Parquet files or tables before it runs. If it cannot

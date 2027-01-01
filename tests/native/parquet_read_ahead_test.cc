@@ -11,7 +11,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -50,7 +49,8 @@ struct SlowFile final : parquet_scan::VectoredFile {
   bool CanReadAvailable() const noexcept override { return false; }
   std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
   void Read(int64_t offset, std::span<std::byte> to) const override {
-    std::this_thread::sleep_for(std::chrono::microseconds(100));  // Longer than a read from memory may take.
+    // Longer than a read from memory may take. Not asleep: Windows would take many milliseconds.
+    for (const auto began = std::chrono::steady_clock::now(); std::chrono::steady_clock::now() - began < std::chrono::microseconds(100);) {}
     std::memcpy(to.data(), bytes->data() + offset, to.size());
     std::lock_guard lock(mutex);
     read.push_back({offset, offset + static_cast<int64_t>(to.size())});
