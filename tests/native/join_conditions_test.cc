@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "array_fixture.h"
@@ -167,6 +168,28 @@ void WhereEachGoes(const Session& session) {
     }
 }
 
+// A join hands its keys down to a scan through one stage. So a select list and a filter take the condition themselves, and no stage may come
+// between. Where a part of them can fail, nothing changes, because it could fail for other rows then. Behind a grouping there is no scan to reach.
+void WhichStageTakesIt(const Session& session) {
+  const auto rows = session.Sql("SELECT range AS k, range AS x FROM range(100)"), b = session.Sql("SELECT range AS l FROM range(9)");
+  const auto x = Col("x").Greater(Lit(int64_t{5})), divides = Lit(int64_t{100}).IntDivide(Col("x").Add(Lit(int64_t{1}))).Greater(Lit(int64_t{3}));
+  enum Place { Same, Behind, Pairs };
+  for (const auto& [name, side, place] : std::vector<std::tuple<std::string, Query, Place>>{
+           {"a table", rows, Same}, {"a filter", rows.Filter(Col("x").Less(Lit(int64_t{90}))), Same}, {"a filter that can overflow", rows.Filter(Col("x").Add(Col("k")).Greater(Lit(int64_t{7}))), Same},
+           {"a computed column", rows.Select({Col("k"), Col("x").Add(Lit(int64_t{1})).Alias("x")}), Same}, {"a filter that divides", rows.Filter(divides), Pairs},
+           {"a column that divides", rows.Select({Col("k"), Col("x"), Lit(int64_t{100}).IntDivide(Col("x")).Alias("y")}), Pairs},
+           {"groups", rows.GroupBy({Col("k")}, {Col("x").Max().Alias("x")}), Behind}, {"a limit", rows.Limit(50), Behind}}) {
+    const auto query = side.Join(b, {"k"}, {"l"}, JoinType::LeftSemi, x);
+    const auto& data = detail::QueryAccess::Data(query);
+    detail::JoinChild root{data.input, data.plan};
+    std::vector<detail::SharedProducer> none;
+    detail::FilterBelowJoins(root, none);
+    const auto &before = *data.input->join, &now = *root.input->join;
+    const auto got = now.filter ? Pairs : now.left.plan->upstream == before.left.plan ? Behind : Same;
+    if (got != place || (got == Same && now.left.plan->predicates.size() != before.left.plan->predicates.size() + 1)) throw std::runtime_error(name + " has it in another place");
+  }
+}
+
 // A recursion has plans of its own: its first part, what each round reads again, and the repeated part with the parts that it shares. None
 // of their joins may be left with a condition for its pairs.
 void AlsoInRecursions(Session& session) {
@@ -229,6 +252,14 @@ void TheErrorsStay(const Session& session) {
     CHECK(fails(a, divides("x"), type) && !fails(no_two, divides("x"), type) && !fails(a, divides("y"), type));
     CHECK(!fails(a, Col("x").Greater(Lit(int64_t{0})).And(divides("x")), type) && !fails(a, divides("x").And(Col("x").Greater(Lit(int64_t{0}))), type));
     CHECK(!fails(a, Col("y").NotEqual(Lit(int64_t{4})).And(divides("x")), type));
+    // A filter below the join fails before the join can drop the row, on either side.
+    const auto fails_below = [&](const Query& left, const Query& right, const Expr& condition) {
+      try { (void)left.Join(right, {"k"}, {"l"}, type, condition).Collect(); }
+      catch (const EngineError&) { return true; }
+      return false;
+    };
+    CHECK(fails_below(a.Filter(divides("x")), b, Col("x").Greater(Lit(int64_t{0}))) && fails_below(a, b.Filter(divides("y")), Col("y").Greater(Lit(int64_t{0}))));
+    CHECK(!fails_below(no_two.Filter(Col("k").NotEqual(Lit(int64_t{3}))).Filter(divides("x")), b, Col("x").Greater(Lit(int64_t{0}))));
     // This number can leave its type, so nobody computes it for a row without a partner.
     const auto most = session.Sql("SELECT * FROM (VALUES (1::BIGINT, 5::BIGINT), (3, 9223372036854775807)) AS v(k, x)");
     CHECK(!fails(most, Col("x").Add(Lit(int64_t{1})).Greater(Lit(int64_t{3})), type));
@@ -254,6 +285,7 @@ int main() {
   Session session(MakeTestRuntime({2, 1, 64 << 20}), 32 << 20);
   RUN(TheRowsStay());
   RUN(WhereEachGoes(session));
+  RUN(WhichStageTakesIt(session));
   RUN(AlsoInRecursions(session));
   RUN(TheErrorsStay(session));
   RUN(NoPairIsTested());

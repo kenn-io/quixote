@@ -39,21 +39,32 @@ bool Holds(const ExprPtr& condition) {
   return SelectRows(scratch, test, {}, 0, 1, selection, nullptr).size() == 1;
 }
 
-// Whether the stage can test a condition on its columns, or compute one more, together with what it does already.
-bool TakesMore(const BoundPlan& stage, const Exprs& conditions) {
-  if (stage.aggregate || stage.ExtendsRows() || stage.single_row || stage.row_limit || stage.emit_row_position || !stage.order.empty() ||
-      stage.distinct != BoundPlan::Distinct::None || !std::ranges::all_of(stage.values, [](const auto& e) { return IsNonThrowingScanExpr(*e); }))
-    return false;
-  bool simple = true;
+// Whether the stage only drops rows and computes columns of each row that is left.
+bool IsPlain(const BoundPlan& stage) {
+  return !stage.aggregate && !stage.ExtendsRows() && !stage.single_row && !stage.row_limit && !stage.emit_row_position && stage.order.empty() &&
+         stage.distinct == BoundPlan::Distinct::None;
+}
+
+// Whether a side can drop rows before the join. A plain stage takes the condition itself: the join hands its keys down to a scan through
+// one stage, but not through another one behind it. But then nothing in the stage may fail, as the row that is dropped would take the error
+// along. Only an integer that overflows may go, like everywhere.
+bool TakesFilter(const BoundPlan& stage) {
+  const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); };
+  return !IsPlain(stage) || (std::ranges::all_of(stage.values, safe) && std::ranges::all_of(stage.predicates, safe));
+}
+
+// Whether the conditions read no column that the stage computes. It would compute it twice.
+bool ReadStored(const BoundPlan& stage, const Exprs& conditions) {
+  bool stored = true;
   for (const auto& condition : conditions)
-    VisitColumnRefs(*condition, [&](size_t c) { simple = simple && (stage.values[c]->op == Op::Column || stage.values[c]->op == Op::Literal); });
-  return simple;
+    VisitColumnRefs(*condition, [&](size_t c) { stored = stored && (stage.values[c]->op == Op::Column || stage.values[c]->op == Op::Literal); });
+  return stored;
 }
 
 // The last stage of a side, or a new one behind it, and how it computes the columns that it gives.
 struct LastStage {
-  LastStage(const JoinChild& side, const Exprs& conditions) {
-    if (TakesMore(*side.plan, conditions)) {
+  LastStage(const JoinChild& side, bool behind) {
+    if (!behind) {
       plan = std::make_shared<BoundPlan>(*side.plan);
     } else {
       plan = std::make_shared<BoundPlan>(BindInput(side.plan->schema));
@@ -71,7 +82,7 @@ struct LastStage {
 
 JoinChild WithFilter(const JoinChild& side, const Exprs& conditions) {
   if (conditions.empty()) return side;
-  LastStage last(side, conditions);
+  LastStage last(side, !IsPlain(*side.plan));
   for (const auto& condition : conditions) last.plan->predicates.push_back(last.Over(condition));
   return {side.input, std::move(last.plan)};
 }
@@ -99,7 +110,7 @@ void ChangeKey(JoinPlan& join, bool left, const Exprs& conditions) {
   auto& key = keys[KeyFor(side.plan->schema, keys)];
   const size_t old_left = join.left.plan->schema.fields.size(), added = side.plan->schema.fields.size();
   const Field field{UnusedName(join.combined, side.plan->schema), side.plan->schema.fields[key].type, true, {}};
-  LastStage last(side, conditions);
+  LastStage last(side, !IsPlain(*side.plan) || !ReadStored(*side.plan, conditions));
   auto chosen = std::make_shared<BoundExpr>(BoundExpr{Op::IfElse, field.type, true});
   chosen->left = last.Over(AllOf(conditions));
   chosen->right = last.columns[key];
@@ -217,6 +228,7 @@ JoinConditions SortConditions(const JoinPlan& join) {
   // The sides of which no row comes out alone.
   const bool left_drops = type != JoinType::Left && type != JoinType::Full && type != JoinType::LeftAnti;
   const bool right_drops = type != JoinType::Right && type != JoinType::Full && type != JoinType::RightAnti;
+  const bool left_takes = !left_drops || TakesFilter(*join.left.plan), right_takes = !right_drops || TakesFilter(*join.right.plan);
   const size_t left_columns = join.left.plan->schema.fields.size();
   for (auto& condition : all) {
     bool left = false, right = false;
@@ -231,6 +243,10 @@ JoinConditions SortConditions(const JoinPlan& join) {
     }
     // One that reads no table can go to either. Without the right rows, nobody has to read the left ones.
     const bool to_right = right || (!left && (right_drops || !left_drops));
+    if (!(to_right ? right_takes : left_takes)) {
+      out.pairs.push_back(std::move(condition));
+      continue;
+    }
     if (right) condition = RemapColumns(condition, [&](size_t c) { return c - left_columns; });
     (to_right ? right_drops ? out.right_filter : out.right_key : left_drops ? out.left_filter : out.left_key).push_back(std::move(condition));
   }

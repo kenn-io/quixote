@@ -10,7 +10,7 @@ namespace quixote::detail {
 // works today.
 struct JoinConditions {
   using Exprs = std::vector<std::shared_ptr<const BoundExpr>>;
-  // On the columns of a side. A row that does not pass cannot come out, so it goes before the join.
+  // On the columns of a side. A row that does not pass cannot come out, so it goes before the join, unless the side itself can fail for it.
   Exprs left_filter, right_filter;
   // The same for a side of which each row comes out. One that does not pass gets a missing key in the join, and so it has no partner:
   // no join takes two missing keys for equal ones. SQL says IS NOT DISTINCT FROM with other keys.

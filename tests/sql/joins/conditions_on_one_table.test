@@ -172,6 +172,13 @@ id int64  borough int64
 1         1
 2         NULL
 
+# A filter below the join fails as well, although the join would drop the row. DuckDB drops it first.
+skipif duckdb
+statement error Invalid
+SELECT count(*) AS n FROM (SELECT * FROM still WHERE 100 // miles > 3) s SEMI JOIN zones z ON s.zone = z.zone AND s.miles > 0
+----
+division by zero
+
 statement error Invalid
 SELECT s.id, z.borough FROM still s LEFT JOIN zones z ON z.borough = s.id AND 100 // s.miles > 3
 ----
