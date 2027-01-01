@@ -271,6 +271,8 @@ void RangesOfKeys(const std::shared_ptr<Runtime>& runtime, const std::string& fo
       // The year has 1,000 sales. Spread over all twenty years it would have 100, fewer than there are customers.
       {"SELECT count(*) FROM sales, days, customers WHERE sales.day = days.day AND sales.customer = customers.customer AND days.year = 10", {}, {{100, 150}}},
       {"SELECT count(*) FROM sales JOIN days ON sales.day = days.day JOIN customers ON sales.customer = customers.customer WHERE days.year = 10", {}, {{100, 150}}},
+      // The same in a subquery. So the next join keeps the customers, and not the 1,000 sales.
+      {"SELECT count(*) FROM (SELECT DISTINCT sales.day, customer FROM sales JOIN days ON sales.day = days.day WHERE days.year = 10) AS s JOIN customers ON s.customer = customers.customer", {}, {{100, 150}}},
       // Keys of two types: 253 visits lie in the year, and 1,000 sales.
       {"SELECT count(*) FROM narrow_sales, days, visits WHERE narrow_sales.day = days.day AND visits.day = days.day AND days.year = 10", {}, {{100, 253}}},
       // A key without a known range. Ten of the cheap parts are left after the join with the orders, and the maker has a hundred.

@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Four things need more than a new number, so no manager reads them. The code in third_party/ and src/vendor/ and the tables of time zones and letters are copied or generated, and third_party/provenance.json has their hashes. cmake/Vortex.cmake needs a checkout with the same hashes, and CI does not build it. The oneTBB of mise.toml is the oldest that the TBB executor promises to accept. tests/fixtures/parquet/generate.py names the versions that wrote the files beside it."
+    "Four things need more than a new number, so no manager reads them. The code in third_party/ and src/vendor/ and the tables of time zones and letters are copied or generated, and third_party/provenance.json has their hashes. cmake/Vortex.cmake needs a new commit, a new hash of its header and a new Rust version together. The oneTBB of mise.toml is the oldest that the TBB executor promises to accept. tests/fixtures/parquet/generate.py names the versions that wrote the files beside it."
   ],
   "addLabels": ["dependencies"],
   "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],

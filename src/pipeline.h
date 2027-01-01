@@ -203,8 +203,9 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
-  // Set during planning. The next stage is a sort. It writes such texts out only for the rows that it returns.
-  bool before_sort = false;
+  // Set during planning. The consumer never writes out the texts of a whole batch that come as numbers: a sort or a grouping, or a join that
+  // hands them on to such a step. Then such a text counts as the number that it is.
+  bool keeps_numbers = false;
   // Bitmask of output columns with texts that the consumer does not read,
   // except for whether they are NULL.
   uint64_t counted_text = 0;
@@ -217,6 +218,8 @@ struct OutputState {
   std::atomic<bool> complete{false};
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
+  // Set during planning. The rows go on to the caller, and all steps on the way hand them on as they come.
+  bool for_caller = false;
   // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch
   // comes that does not count against its limit. Then the batches cannot wait here until memory is short, since nothing
   // would show that. OwnIfRoom copies them where that is possible. It counts in `copying` the bytes that contexts copy now.

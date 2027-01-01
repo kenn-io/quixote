@@ -12,6 +12,7 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
         "QUIXOTE_DEVELOPER_MODE": true,
         "BUILD_TESTING": true,
+        "QUIXOTE_BUILD_COMMAND": true,
         "QUIXOTE_BUILD_PYTHON": true,
         "Python_EXECUTABLE": "${sourceDir}/.venv/bin/python"
       }
@@ -30,6 +31,7 @@
         "CMAKE_C_FLAGS_DEBUG": "-O1 -g1",
         "QUIXOTE_DEVELOPER_MODE": true,
         "BUILD_TESTING": true,
+        "QUIXOTE_BUILD_COMMAND": true,
         "QUIXOTE_BUILD_PYTHON": false
       }
     },
@@ -75,6 +77,7 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
         "QUIXOTE_DEVELOPER_MODE": true,
         "BUILD_TESTING": true,
+        "QUIXOTE_BUILD_COMMAND": true,
         "QUIXOTE_BUILD_PYTHON": true,
         "QUIXOTE_BUILD_PARQUET": true,
         "Python_EXECUTABLE": "${sourceDir}/.venv/Scripts/python.exe"

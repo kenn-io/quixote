@@ -104,14 +104,15 @@ class PartitionedKeys {
     }
   }
 
-  void BeginMerge(SwissTable& table, RawArray<Chain>& chains) {
+  // See SwissTable::init_for_merge.
+  void BeginMerge(SwissTable& table, RawArray<Chain>& chains, uint64_t most_bytes) {
     entries_.Release();
     uint32_t groups = 0;
     for (auto& part : parts_) {
       part.first_group = groups;
       groups += part.table.num_inserted();
     }
-    table.init_for_merge(groups, bits_);
+    table.init_for_merge(groups, bits_, most_bytes);
     chains.resize_uninitialized(groups);
   }
   void Merge(size_t index, SwissTable& table, RawArray<Chain>& chains) {
