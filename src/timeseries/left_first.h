@@ -26,8 +26,8 @@ FewRowsLimits& FewRows();
 // scan starts without the conditions. Either way the join then takes all left rows from their channel, as always.
 class LeftFirst {
  public:
-  // Nothing if the left rows say nothing about the right ones.
-  static std::shared_ptr<LeftFirst> Make(const JoinPlan& join);
+  // Nothing if the left rows say nothing about the right ones, or if the two sides together could need most of `limit`, the memory of the query.
+  static std::shared_ptr<LeftFirst> Make(const JoinPlan& join, uint64_t limit);
 
   // For the rows of the right side. A scan that gets any of them waits for gate().
   const WaitingConditions& conditions() const { return conditions_; }
