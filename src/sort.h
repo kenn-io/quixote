@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -46,6 +47,9 @@ struct SortStepRows {
   std::size_t piece = 256 << 10;
   // The addresses of all input batches, for the output, take this part of the free memory at most. Zero makes no list of them.
   double addresses = 1.0 / 16;
+  // If a test sets this, a sort calls it right after it has woken the other contexts to put out the sorted rows with it. They can be done
+  // before the first one goes on.
+  const std::function<void()>* shared_out = nullptr;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
