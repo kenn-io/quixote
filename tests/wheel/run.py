@@ -71,7 +71,9 @@ def main():
         run("cmake", "-S", ROOT, "-B", build, "-DBUILD_TESTING=ON",
             f"-DPython_EXECUTABLE={Path(sys.executable).as_posix()}",
             f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}")
-        run("cmake", "--build", build, "--target", "_quixote_test", "sqltest", "-j4")
+        run("cmake", "--build", build, "--target", "_quixote_test", "sqltest", "adbc_dlopen_test", "-j4")
+        import quixote.adbc
+        run(build / ("adbc_dlopen_test.exe" if sys.platform == "win32" else "adbc_dlopen_test"), quixote.adbc.driver_path())  # Without Python.
         shutil.copytree(ROOT / "tests/python", "tests/python")
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
         shutil.copytree(ROOT / "tests/sql_templates", "tests/sql_templates")  # Some tests run the queries of a template.
