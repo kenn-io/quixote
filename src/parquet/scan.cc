@@ -272,9 +272,10 @@ class LocalFile final : public VectoredFile {
     io.bytes = got;
     return static_cast<std::size_t>(got);
 #elif defined(__APPLE__)
-    // Only the small reads, such as of a page header. To hand one of these to another thread takes longer than to read it. Larger ones
-    // are for the I/O threads, which copy while the others decode: with all reads here, a query with 4 threads took up to a third longer.
-    if (bytes.size() > PageInput::kLookahead) return 0;
+    // Only the smallest reads, which are those of page headers and of the ends of files. To hand one of these to another thread takes longer
+    // than to read it. All others are for the I/O threads, which copy while the rest decodes. With all reads here, a query with 4 threads
+    // took up to a third longer, and with the first look at each column here, an I/O thread does not widen that to the whole column.
+    if (bytes.size() > 4096) return 0;
     bytes = bytes.first(InMemory(offset, bytes.size()));
     if (bytes.empty()) return 0;
     ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
