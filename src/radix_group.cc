@@ -753,10 +753,6 @@ void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
     CheckPartition(p, queued);
 }
 
-// A group in its table takes as much memory as about two queued rows. So queued rows
-// take less only while clearly more than half of them start a group.
-bool RadixGroupState::MostlyNew(size_t groups, size_t rows) { return groups >= rows / 3 * 2; }
-
 // Groups the latest block of a partition whose rows wait. If its rows repeat groups, the
 // partition drains from now on. Else its input only comes in another order than that
 // of the sampled one, as the output of another partitioned grouping does.
@@ -764,10 +760,10 @@ void RadixGroupState::CheckPartition(size_t p, size_t queued) {
   auto& part = partitions_[p];
   if (part.draining.exchange(true, std::memory_order_acquire)) return;
   part.drains.store(true, std::memory_order_relaxed);
-  const size_t before = targets_[p].state ? targets_[p].state->size() : 0;
+  const uint64_t rows_before = part.grouped_bytes, groups_before = part.added_bytes;
   // A pass takes whole blocks. Those of rows with text are small, and a context has joined the rows of each group in them.
   const size_t rows = DrainPartitionPass(p, layout_.text_offsets.empty() ? 1 : kFewestPassRows);
-  if (!rows || MostlyNew(targets_[p].state->size() - before, rows)) {
+  if (!rows || part.added_bytes - groups_before >= part.grouped_bytes - rows_before) {
     part.checked_rows.store(queued, std::memory_order_relaxed);
     part.drains.store(false, std::memory_order_relaxed);
   }
@@ -2211,13 +2207,13 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   }
   partials.clear();
   const bool sample = p == kSampledPartition && deferring_.load(std::memory_order_relaxed);
-  size_t sampled_bytes = 0;
-  const uint64_t groups_before = sample && targets_[p].state ? targets_[p].state->FilledBytes() : 0;
+  const uint64_t filled_before = targets_[p].state->FilledBytes();
   for (size_t i = 0; i < chunks.size(); ++i) {
     auto& ch = chunks[i];
     const auto room = MakeRoom(p, ch.count, ch.text_bytes());
     if (!room) return put_back(0, i);
-    if (sample) sampled_input_rows_.fetch_add(ch.count, std::memory_order_relaxed), sampled_bytes += DataBytes(ch);
+    if (sample) sampled_input_rows_.fetch_add(ch.count, std::memory_order_relaxed);
+    part.grouped_bytes += DataBytes(ch);
     IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
     ch.count = 0;
     ch.queued_bytes = 0;
@@ -2235,20 +2231,18 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
     }
   }
   chunks.clear();
-  if (p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) {
-    SampleGroups(rows, sampled_bytes, sampled_bytes ? targets_[p].state->FilledBytes() - groups_before : 0);
-  }
+  part.added_bytes += targets_[p].state->FilledBytes() - filled_before;
+  if (p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows);
   return rows;
 }
 
-void RadixGroupState::SampleGroups(size_t rows, uint64_t bytes, uint64_t new_bytes) {
+void RadixGroupState::SampleGroups(size_t rows) {
+  const auto& part = partitions_[kSampledPartition];
   sampled_rows_ += rows;
-  sampled_bytes_ += bytes;
-  sampled_new_bytes_ += new_bytes;
-  if (sampled_rows_ < kSampleRows && sampled_bytes_ < kSampleBytes) return;
+  if (sampled_rows_ < kSampleRows && part.grouped_bytes < kSampleBytes) return;
   const auto& groups = *targets_[kSampledPartition].state;
   groups_per_row_.store(double(groups.size()) / double(sampled_rows_), std::memory_order_relaxed);
-  if (!sampled_bytes_) return;
+  if (!part.grouped_bytes) return;
   // A row copies its text, so it takes longer to wait than to find its group in the table. Then only the groups that the rows have
   // added speak for that, and not those that the contexts had before. And the first look counts however late it comes: the first
   // batches of many contexts can be a quarter of a small input. Without a text it is faster to wait in both cases.
@@ -2257,7 +2251,7 @@ void RadixGroupState::SampleGroups(size_t rows, uint64_t bytes, uint64_t new_byt
   // Texts can get longer than the first ones, so that there is no longer memory for all rows.
   const bool decided = !first && expected_rows_ && rows_so_far > *expected_rows_ / 4 && rows_so_far <= *expected_rows_ &&
       queued_bytes_.load(std::memory_order_relaxed) <= FreeBytes();
-  if ((text ? sampled_new_bytes_ : groups.FilledBytes()) < sampled_bytes_ && !decided) deferring_.store(false, std::memory_order_relaxed);
+  if ((text ? part.added_bytes : groups.FilledBytes()) < part.grouped_bytes && !decided) deferring_.store(false, std::memory_order_relaxed);
 }
 
 // An eighth more than the sample has, because the partitions differ. A table that is too small still grows.

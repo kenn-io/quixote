@@ -566,6 +566,9 @@ class RadixGroupState {
     bool direct_materialized = false;
     std::atomic<size_t> queued_rows{0};
     size_t waiting_bytes = 0;  // DataBytes of the queue while input arrives. Guarded by mu.
+    // DataBytes of the rows that are grouped, and what the groups take that they have added. Not of groups that a context had made
+    // before and handed over. Only for the context that drains the partition.
+    uint64_t grouped_bytes = 0, added_bytes = 0;
     // The rows queued since the last pass over this partition began, without
     // those that were deferred. Guarded by mu.
     size_t arrived_rows = 0;
@@ -644,9 +647,8 @@ class RadixGroupState {
   std::pair<size_t, size_t> HashedTextRange(const StagedRows& chunk, size_t place) const;
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
-  // After the sampled partition has grouped so many rows. Those that came as groups, which a context had made before, have no
-  // bytes. The others say how many they took while they waited, and how many the groups take that they have added.
-  void SampleGroups(size_t rows, uint64_t bytes = 0, uint64_t new_bytes = 0);
+  // After the sampled partition has grouped so many rows, or groups that a context has handed over.
+  void SampleGroups(size_t rows);
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
   bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
@@ -655,7 +657,6 @@ class RadixGroupState {
   // row in `tile_rows`, without its key and hash, and returns how many there are. Else returns zero.
   size_t FoldRuns(WorkerState&, KernelScratch&, std::span<const Column> input, uint64_t begin, uint64_t count,
                   Selection, size_t rows);
-  static bool MostlyNew(size_t groups, size_t rows);
   void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
   // Adds the rows of a chunk to the block where they wait, and empties the chunk. Returns whether the block is full.
@@ -740,7 +741,6 @@ class RadixGroupState {
   std::atomic<size_t> sampled_input_rows_{0};
   // See SampleGroups. Only the context that drains the sampled partition uses this.
   size_t sampled_rows_ = 0;
-  uint64_t sampled_bytes_ = 0, sampled_new_bytes_ = 0;
   bool sample_decides_ = false;  // Whether it has looked at rows yet.
   // How many groups it has for each of them.
   std::atomic<double> groups_per_row_{1};
