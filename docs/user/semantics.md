@@ -779,7 +779,8 @@ where you can.
 its symbol at or before the trade's time. It keeps every left row once, in its
 order, and the right columns are null where there is no such row. The keys in `by`
 are there once. The time of the right row is a column too, with the suffix if it
-has the same name, so that you can tell how old the match is.
+has the same name, so that you can tell how old the match is. In SQL, write
+[`ASOF JOIN`](sql.md#the-nearest-row-in-time).
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
@@ -844,6 +845,12 @@ Keys, times and nulls follow the rules of `asof_join`, but the right input has t
 into memory. The last digits of a
 floating-point sum or average can depend on the order of the left rows and on how they
 are divided into batches.
+
+**With few left rows, a long table on the right costs little.** Up to about a million of them, the join reads the left side
+first. Of the right one it then takes only the times and keys that these rows need. Of a file that says which times each of
+its row groups has, it reads only those row groups. The same holds for `asof_join()`, and most of all with `within`: without
+that, the match can be as old as you like, so only the later rows are left out. `valid_at_start=True` and `time_mean()` also
+need an older row.
 
 **`valid_at_start=True` also takes the row that was still valid when the range begins:** the last one before the
 start, unless one lies exactly there. A quote holds until the next one comes, so a range in which
@@ -990,10 +997,10 @@ RuntimeOptions::DefaultQueryMemoryLimit(runtime->memory_limit()))`.
   the caller. Keeping earlier batches does not block the next pull.
 - A stream keeps the rows of a file in order, and its threads read ahead for
   that. If you take batches faster than one thread reads them, this uses up to
-  16 MiB for each thread. If you take them slowly, little is read ahead. Nothing
-  is read ahead if the budget has less than 64 MiB for each thread. Then a
-  stream or `collect()` of a file with large row groups hardly gets faster with
-  more threads.
+  16 MiB for each thread, and together at most a quarter of the budget. If you
+  take them slowly, little is read ahead. With less than 64 MiB for each thread,
+  a file with large row groups gets faster with more threads only up to a point.
+  The same is true of a `collect()` whose result takes most of the budget.
 - `to_arrow()` hands over the buffers without copying, so an Arrow table still counts
   toward `held_bytes` until you release it. `to_polars()` does the same where Polars
   can use the buffers, as for integers. Polars copies the types that it stores in

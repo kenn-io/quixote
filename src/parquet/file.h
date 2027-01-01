@@ -180,10 +180,9 @@ std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>&, std::shared_ptr
 // ScanParquet of paths and patterns, with options of ParquetScanOptions.
 Query ScanParquetPaths(const Session&, const std::vector<std::string>& paths,
                        std::optional<std::vector<std::string>> columns, FileScanOptions options);
-// RegisterParquet at another time than now. The first statement gets the footers of files that have
-// not changed for a while, and a test cannot wait for that.
-void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,
-                       std::chrono::system_clock::time_point now);
+// A session keeps the footers only of files that have not changed for a while. A test cannot wait for that, so it sets this clock ahead
+// on its thread.
+inline thread_local std::chrono::seconds footer_clock_ahead{0};
 // RegisterParquet with a declared primary key, in one step. A wrong key changes nothing.
 void RegisterParquetWithKey(Session&, std::string name, const std::vector<std::string>& paths,
                             const std::vector<std::string>& primary_key);

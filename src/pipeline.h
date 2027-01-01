@@ -71,6 +71,8 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  // Set during planning. The query has no other stage, and the result goes to the caller.
+  bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
@@ -121,6 +123,12 @@ struct OutputState {
   }
   std::optional<Batch> TakeBatch(bool* wake_producer = nullptr, uint64_t* ordinal = nullptr) {
     std::optional<Batch> first;
+    if (next_returned < returned.size()) {
+      first.emplace(std::move(returned[next_returned++]));
+      if (next_returned == returned.size()) returned.clear(), next_returned = 0;
+      has_batch.store(batch.has_value() || !returned.empty(), std::memory_order_release);
+      return first;
+    }
     first.swap(batch);
     if (ordinal) *ordinal = batch_ordinal;
     if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
@@ -135,6 +143,12 @@ struct OutputState {
     if (wake_producer && first && 2 * Count() <= max_buffered && (!max_buffered_rows || 2 * buffered_rows <= max_buffered_rows))
       *wake_producer |= std::exchange(producer_blocked, false);
     return first;
+  }
+  // For a consumer that has looked at some batches first. It gets them again, before all others. They take none of the producer's room.
+  // They have no place number any more: TakeBatch() leaves `ordinal` as it is. So this is only for a consumer that does not ask for one.
+  void GiveBack(std::pmr::vector<Batch> batches) {
+    returned = std::move(batches);
+    if (!returned.empty()) has_batch.store(true, std::memory_order_release);
   }
   // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the
   // next stage takes rows. The stage before this one calls Hold() once it has got that far. `batches` is what it holds
@@ -168,6 +182,8 @@ struct OutputState {
   std::vector<std::optional<Batch>> extra;
   std::vector<uint64_t> extra_ordinals;
   size_t extra_head = 0, extra_count = 0;
+  std::pmr::vector<Batch> returned;
+  size_t next_returned = 0;
   std::atomic<bool> has_batch{false};
   std::atomic<bool> caller_waits{false};  // The caller of a stream has asked for rows, and there are none yet.
   size_t max_buffered = 1;
@@ -187,8 +203,9 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
-  // Set during planning. The next stage is a sort. It writes such texts out only for the rows that it returns.
-  bool before_sort = false;
+  // Set during planning. The consumer never writes out the texts of a whole batch that come as numbers: a sort or a grouping, or a join that
+  // hands them on to such a step. Then such a text counts as the number that it is.
+  bool keeps_numbers = false;
   // Bitmask of output columns with texts that the consumer does not read,
   // except for whether they are NULL.
   uint64_t counted_text = 0;
@@ -213,6 +230,8 @@ struct OutputState {
   // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
   // next stages. Copies of them share the memory, see CopiesFit.
   uint32_t kept_tables = 0;
+  // The rows become a stored table, which later queries group by its columns: see TextEntries. Null for other results.
+  std::shared_ptr<StoredNumbers> stored;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
@@ -225,15 +244,12 @@ struct OutputState {
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
   uint64_t reader_bytes = 0;
-  // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
-  uint64_t ahead_bytes = UINT64_MAX;
   // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
   bool rows_stay = false;
   // Set during planning. Who can end the query before all of these rows are read, if anybody: a limit further up, or a
   // caller that takes the rows as they come.
   enum Stops : uint8_t { kLimit = 1, kCaller = 2 };
   uint8_t may_stop = 0;
-  std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;
   // Set during planning on a channel from a sort to a window that wants the totals of all rows.
@@ -259,10 +275,11 @@ struct OutputState {
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
-  // The memory for each context that batches can take which wait for their turn. With large row groups,
-  // more would be faster but take much more memory.
+  // The memory for each context that batches can take which wait for their turn, but all together at most a quarter of the limit.
+  // With large row groups, more would be faster but take much more memory.
   std::atomic<uint64_t> ahead_bytes{16 << 20};
-  // A query with less memory for each context does not read ahead. It needs all of it to get by.
+  // A query with less memory for each context needs all of it to get by. So it reads ahead only for the caller, and the branches of a
+  // union and the parts of a row group wait for each other.
   std::atomic<uint64_t> query_bytes{64 << 20};
   // A row group that several contexts share has parts of 65,536 rows, or smaller ones if each of them still has
   // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
@@ -296,6 +313,8 @@ void OweWake();
 bool TakeOwedWake();
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
+// Whether a query has memory for more than it needs to get by. See ReadAheadLimits::query_bytes.
+bool HasPlenty(size_t contexts, uint64_t limit);
 
 // Per execution. The output mutex guards publication and the readers.
 struct StoredRows;
@@ -362,6 +381,10 @@ class OrderedBatches {
     return total.bytes();
   }
   bool available(std::size_t slot) const { return !At(slot).reserved; }
+  // How many of the first `contexts` slots are free. Each context can fill its own at any time.
+  std::size_t FreeFirstSlots(std::size_t contexts) const {
+    return static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.begin() + static_cast<std::ptrdiff_t>(contexts), [](const Slot& slot) { return !slot.reserved; }));
+  }
   // A slot `context` may fill next, or SIZE_MAX. Its first slot is always
   // eligible. Another one is while fewer than `ahead_rows` rows are waiting.
   std::size_t FreeSlot(std::size_t context, uint64_t ahead_rows) const {
