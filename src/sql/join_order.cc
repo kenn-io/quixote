@@ -18,6 +18,7 @@
 
 #include "expression.h"
 #include "query.h"
+#include "scan.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "sql/cardinality.h"
@@ -103,12 +104,60 @@ namespace {
 bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
   return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
 }
+// The steps over a scan, with the numbers that it says its columns have. A series knows them, and so does a file with statistics. Nothing is
+// known behind a step that does more than filter and compute columns.
+class StepsOverScan {
+ public:
+  StepsOverScan(const detail::BoundPlan& last, const detail::ScanPlan& scan) : scan_(scan) {
+    for (const auto* step = &last; step; step = step->upstream.get()) steps_.push_back({step, {}});
+    std::ranges::reverse(steps_);
+  }
+  bool MayOverflow() {
+    for (size_t i = 0; i < steps_.size(); ++i) {
+      const auto& plan = *steps_[i].plan;
+      const auto may = [&](const auto& e) { return Computes(plan) ? detail::MayOverflow(*e, Before(i)) : detail::MayOverflow(*e); };
+      if (std::ranges::any_of(plan.predicates, may) || std::ranges::any_of(plan.values, may)) return true;
+    }
+    return false;
+  }
+
+ private:
+  using Bounds = std::optional<std::pair<int64_t, int64_t>>;
+  struct Step {
+    const detail::BoundPlan* plan;
+    std::unordered_map<size_t, Bounds> read;  // of the columns that it reads
+  };
+  static bool Computes(const detail::BoundPlan& plan) { return !plan.aggregate && !plan.ExtendsRows(); }
+  detail::ColumnBounds Before(size_t step) {
+    return [this, step](size_t column) { return Read(step, column); };
+  }
+  Bounds Read(size_t step, size_t column) {
+    detail::CheckStack();
+    if (const auto known = steps_[step].read.find(column); known != steps_[step].read.end()) return known->second;
+    Bounds bounds;
+    if (!step) {
+      std::vector<bool> wanted(scan_.schema().fields.size());
+      wanted[column] = true;
+      const auto known = scan_.EstimateScan({}, wanted);
+      if (known && known->columns.at(column).has_total_bounds) bounds.emplace(known->columns[column].total_min_int, known->columns[column].total_max_int);
+    } else if (Computes(*steps_[step - 1].plan)) {
+      bounds = detail::BoundsOf(*steps_[step - 1].plan->values[column], Before(step - 1));
+    }
+    return steps_[step].read.emplace(column, bounds).first->second;
+  }
+
+  const detail::ScanPlan& scan_;
+  std::vector<Step> steps_;
+};
 // Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could.
 bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
   detail::CheckStack();
   detail::ChargePlanWork();
-  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get())
-    if (MayOverflow(plan->predicates) || MayOverflow(plan->values)) return true;
+  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get()) {
+    if (!MayOverflow(plan->predicates) && !MayOverflow(plan->values)) continue;
+    if (!part.input || !part.input->scan || StepsOverScan(*part.plan, *part.input->scan).MayOverflow()) return true;
+    break;
+  }
   if (!part.input || !seen.insert(part.input.get()).second) return false;
   if (part.input->iterate || part.input->shared) return true;
   if (const auto& join = part.input->join)
@@ -204,29 +253,14 @@ std::optional<ResolvedLeafCol> ResolveUniqueLeafColumn(const ExprAst& ast,
   return found;
 }
 
-using Range = std::pair<double, double>;
+using Range = ValueRange;
 
 struct EquivMember {
   size_t leaf = 0;
   size_t col_idx = 0;
   std::optional<double> ndv;
   std::optional<Range> range;
-};
-
-// What is known of a key in the join of some leaves.
-struct SideKey {
-  std::optional<double> ndv;
-  std::optional<Range> range;
-  // Only the values in the other range are left, at least one. Returns which part of all it is.
-  double Narrow(const std::optional<Range>& other) {
-    if (!range || !other) return 1.0;
-    const double low = std::max(range->first, other->first), high = std::max(low, std::min(range->second, other->second));
-    const double part = (high - low + 1.0) / (range->second - range->first + 1.0);
-    if (part >= 1.0) return 1.0;
-    if (ndv) ndv = std::max(1.0, *ndv * part);
-    range = {low, high};
-    return part;
-  }
+  bool repeats = false;  // Whether neighbours often have the same value, see QueryStats::col_run.
 };
 
 struct LookupFilter {
@@ -737,6 +771,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     for (auto& m : ec.members) {
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
+      const auto field = LeafField(leaves[m.leaf], m.col_idx);
+      m.repeats = field < leaf_stats[m.leaf].col_run.size() && leaf_stats[m.leaf].col_run[field].value_or(1.0) > 1.1;
     }
     for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
@@ -996,10 +1032,11 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (leaf.looked_at && filtered(leaf)) with_condition |= uint32_t{1} << li;
       }
       // What a row costs on the side that a join keeps.
-      const auto cost_to_keep = [&](uint32_t side, const DpEntry& kept, const std::optional<Range>& keys, double probe_rows) {
-        if (!keys || !std::has_single_bit(side) || !(side & looked_at)) return kBuildCost;
+      const auto cost_to_keep = [&](uint32_t side, const DpEntry& kept, const std::optional<Range>& keys, bool repeats, double probe_rows) {
+        // The lines of orders can have as many rows as there are places between the first and the last order, and still leave most of these empty.
+        if (!keys || repeats || !std::has_single_bit(side) || !(side & looked_at)) return kBuildCost;
         const double places = keys->second - keys->first + 1.0;
-        // With as many rows as places, hardly any key is there twice. The rest is what the join asks.
+        // With as many rows as places, hardly any key is there twice then. The rest is what the join asks.
         const bool array = kept.base_rows >= 0.9 * places && kept.base_rows <= 1.1 * places &&
                            (places <= 2.0 * kept.rows || 4.0 * places <= std::min(probe_rows, kMaxArrayBytes));
         return array ? kArrayBuildCost : kBuildCost;
@@ -1019,6 +1056,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         key_ndvs.clear();
         double part1 = 1.0, part2 = 1.0;
         std::optional<Range> range1, range2;
+        bool repeats1 = false, repeats2 = false;
         for (const auto& ec : equiv_classes) {
           if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
             SideKey key1, key2;
@@ -1026,6 +1064,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
               const bool first = g1 & (uint32_t{1} << m.leaf);
               if (!first && !(g2 & (uint32_t{1} << m.leaf))) continue;
               auto& key = first ? key1 : key2;
+              (first ? repeats1 : repeats2) |= m.repeats;
               if (!key.ndv) key = {m.ndv, m.range};
               else if (in_shared_range) key.Narrow(m.range);
             }
@@ -1069,8 +1108,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         out.bounded = P.bounded && B.bounded && (one1 || one2);
         if (key_ndvs.size() == 1) {
-          out.keep_first = cost_to_keep(s1, P, range1, B.rows);
-          out.keep_second = cost_to_keep(s2, B, range2, P.rows);
+          out.keep_first = cost_to_keep(s1, P, range1, repeats1, B.rows);
+          out.keep_second = cost_to_keep(s2, B, range2, repeats2, P.rows);
         }
         return out;
       };

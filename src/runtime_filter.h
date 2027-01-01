@@ -4,10 +4,23 @@
 #include <cstddef>
 #include <cstring>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <vector>
 
+namespace quixote {
+class Type;
+}
 namespace quixote::detail {
+// How a column stores the keys that a filter tests. Only types whose values all fit into the 64 bits and the sign of a filter have
+// lanes: integers but for UBIGINT, dates and times. So a small key never looks like a larger one of the other side.
+struct KeyLanes {
+  uint8_t width;  // in bytes: 1, 2, 4 or 8
+  bool has_sign;
+  static std::optional<KeyLanes> Of(const Type& type);
+  int64_t Load(const std::byte* value) const;
+};
+
 // Immutable after publication through the join build gate. Exact signed bounds
 // surround an exact bitmap, a folded bitmap or a two-bit blocked Bloom filter.
 class RuntimeFilter {
@@ -35,7 +48,10 @@ class RuntimeFilter {
   void SetPruningKeys(std::span<const int64_t> complete_keys);
   bool MayMatchRange(int64_t first, int64_t last) const;
   bool Contains(int64_t key) const;
+  // `width` is 4 or 8, and the values have a sign.
   uint64_t Mask(const std::byte* values, unsigned width, unsigned count) const;
+  // For at most 64 values of any kind.
+  uint64_t Mask(const std::byte* values, KeyLanes lanes, unsigned count) const;
   bool empty() const { return low > high; }
   bool sparse_exact() const { return dense_ && distinct_ <= (uint64_t(high) - uint64_t(low)) / 8; }
   void KeepBoundsIfNearlyFull() {

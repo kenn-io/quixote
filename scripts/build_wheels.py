@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tomllib
 
+from command_archive import pack_command
 from workspace import CCACHE_MAX_SIZE, DISPOSABLE_CI, check
 from wheel_manifest import retire_images
 
@@ -23,6 +24,12 @@ def tool(name):
     if not found:
         raise SystemExit(f"missing {name}; see docs/development.md")
     return Path(found).resolve()
+
+
+def finish(output):
+    command = pack_command(output)
+    print(f"QUIXOTE_COMMAND {command.name}" if command else "no program was built", flush=True)
+    retire_images(output)
 
 
 def main():
@@ -74,6 +81,7 @@ def main():
             "CMAKE_CXX_COMPILER_LAUNCHER=ccache", f'CFLAGS="{baseline}"',
             f'CXXFLAGS="{baseline}"',
             'LDFLAGS="-B/quixote-tools/mold -fuse-ld=mold -Wl,--strip-debug"',
+            'SKBUILD_CMAKE_DEFINE="QUIXOTE_START_TOGETHER=ON"',  # See scripts/link_start_first.py.
         ])
         if DISPOSABLE_CI:
             env["CIBW_ENVIRONMENT_LINUX"] += " GITHUB_ACTIONS=true"
@@ -84,7 +92,7 @@ def main():
                   args.python, args.only, ccache)
         except ValueError as error:
             parser.error(str(error))
-        retire_images(args.output_dir.absolute())
+        finish(args.output_dir.absolute())
         return
     elif sys.platform == "win32":
         from windows_wheels import build
@@ -93,7 +101,7 @@ def main():
                   args.python, args.only, ccache)
         except ValueError as error:
             parser.error(str(error))
-        retire_images(args.output_dir.absolute())
+        finish(args.output_dir.absolute())
         return
     else:
         parser.error(f"unsupported wheel build platform: {sys.platform}")
@@ -103,7 +111,7 @@ def main():
     if args.only:
         command += ["--only", args.only]
     subprocess.run(command, cwd=ROOT, env=env, check=True)
-    retire_images(args.output_dir.absolute())
+    finish(args.output_dir.absolute())
 
 
 if __name__ == "__main__":

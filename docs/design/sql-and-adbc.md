@@ -607,10 +607,12 @@ correlated subquery is not checked for the rows they remove.
     `AdbcDriverInit` and `QuixoteAdbcDriverInit` (all internal dispatch
     functions stay hidden so loading beside a driver manager or a second ADBC
     driver cannot interpose `Adbc*` symbols!). Installed under the `Development`
-    CMake component, and on Windows under `Python` too. On Linux and macOS the
-    Python module `_native` is the driver as well: it exports the same two entry
-    points and refers to Python only weakly, so a program without Python can
-    load it, and the package holds the engine once.
+    CMake component. The Python module `_native` is the driver as well: it
+    exports the same two entry points, and a program without Python can load it,
+    so the package holds the engine once. For that its references to Python are
+    weak on Linux and macOS. Windows has no weak references, so there they are
+    pointers of our own, which the module fills when it is loaded into a process
+    that has Python (`python/bindings/python_names.cc`).
 
 ### 4.2 ABI version negotiation, error handling, and cancellation
 
@@ -694,8 +696,7 @@ correlated subquery is not checked for the rows they remove.
 - Keep `pyproject.toml` `dependencies = []`; add `adbc-driver-manager` to the
   `interop` dependency group (and lock in `uv.lock`).
 - `python/quixote/adbc.py`:
-  - `driver_path() -> pathlib.Path` returning the compiled `_native` extension, or on Windows
-    `quixote_adbc.dll` beside it (also for editable installs).
+  - `driver_path() -> pathlib.Path` returning the compiled `_native` extension.
   - `connect(*, db_kwargs=None, conn_kwargs=None)` wrapping
     `adbc_driver_manager.dbapi.connect(..., autocommit=True)`; autocommit is the
     only mode. Low-level access uses `adbc_driver_manager.AdbcDatabase` with

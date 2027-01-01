@@ -13,6 +13,7 @@ from wheel_manifest import digest, require, write_manifest
 from workspace import check
 
 ROOT = Path(__file__).resolve().parents[1]
+COMMANDS = {"linux": "linux-x86_64", "linux-aarch64": "linux-aarch64", "macos": "macos-arm64", "windows": "windows-x86_64"}
 
 
 def verify_native_tests(record_path):
@@ -49,6 +50,15 @@ def build_bundle(artifacts, output, *, revision, run_url):
                             ignore=shutil.ignore_patterns("relocated-*"))
         write_manifest(source, staged / "wheels", staged / "wheel-manifest.json")
         manifest = json.loads((staged / "wheel-manifest.json").read_text())
+        # The program quixote for each system. These and their checksums are the files of a release on GitHub.
+        programs = staged / "command"
+        programs.mkdir()
+        for folder, platform in COMMANDS.items():
+            name = f"quixote-{platform}" + (".zip" if folder == "windows" else ".tar.gz")
+            found = sorted((staged / "wheels" / folder).glob("quixote-*.tar.gz")) + sorted((staged / "wheels" / folder).glob("quixote-*.zip"))
+            require([path.name for path in found] == [name], f"not one program for {folder}: {found}")
+            found[0].rename(programs / found[0].name)
+        (programs / "SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in sorted(programs.iterdir())))
         guide = (artifacts / "quixote-release-docs" / source.name.removesuffix(".tar.gz")
                  / "build/docs/site")
         require((guide / "index.html").is_file(), "missing user guide")
