@@ -136,10 +136,13 @@ void APageNeedsNoOtherRows() {
       "(SELECT i + n * 12000 AS i, k + 0 AS k FROM t, " + values + " WHERE n < 2 UNION ALL SELECT i + n * 12000, k + 0 FROM t, " + values + " WHERE n > 1) AS t",
       "(SELECT i, max(k) AS k FROM t GROUP BY i UNION ALL SELECT i + n * 12000, k + 0 FROM t, " + values + " WHERE n > 0) AS t",
   };
-  const std::vector<std::pair<std::string, uint64_t>> sorts{{inputs[0] + " ORDER BY k, i", 1500}, {inputs[1] + " ORDER BY k, i", 1500}, {inputs[0] + " ORDER BY [k], i", 2700}};
-  for (const auto& [from, kib] : sorts)
+  const std::string rows = "SELECT i, k, i + 1 AS j FROM ";
+  const std::vector<std::pair<std::string, uint64_t>> sorts{
+      {rows + inputs[0] + " ORDER BY k, i", 1500}, {rows + inputs[1] + " ORDER BY k, i", 1500}, {rows + inputs[0] + " ORDER BY [k], i", 2700},
+      // A selection of columns stands between the sort and the limit.
+      {"SELECT i, j FROM (" + rows + inputs[0] + " ORDER BY k, i) AS s", 1500}};
+  for (const auto& [sorted, kib] : sorts)
     for (const size_t contexts : {1, 4}) {
-      const auto sorted = "SELECT i, k, i + 1 AS j FROM " + from;
       const auto all = Run(sorted, contexts, 32 << 20, 1).rows;
       CHECK(all.size() == size_t(4 * kRows));
       bool fits = true;

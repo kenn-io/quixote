@@ -103,11 +103,11 @@ def test_no_name_finds_the_columns_of_the_keys(session):
     assert sorted(tuple(row.values()) for row in got.to_pylist()) == [([1], [5], 1, 7, 1), ([1], [6], 1, 8, 1), ([2], [6], 2, 9, 1)]
 
 
-def test_a_limit_goes_to_the_sort_only_where_that_pays():
+def test_a_limit_goes_to_the_sort_below_a_selection():
     assert "sort [_key_2 asc nulls last] -> limit 3 -> select [id]" in qe.Session(make_runtime()).sql("SELECT id FROM t ORDER BY l LIMIT 3", tables={"t": T.select(["id", "l"])}).explain()
     table = pa.table({"i": range(50), "k": [i * 7 % 50 for i in range(50)], "l": [[i * 7 % 50, i] for i in range(50)]})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        for key, limit, operators in (("l", 10, {"TopK"}), ("l", 2048, {"TopK"}), ("l", 2049, {"Sort", "Limit"}), ("k", 10, {"Sort", "Limit"})):
+        for key, limit, operators in (("l", 10, {"TopK"}), ("l", 2049, {"TopK"}), ("k", 10, {"TopK"})):
             result = session.sql(f"SELECT i FROM (SELECT i, {key} FROM t ORDER BY {key}) q LIMIT {limit}", tables={"t": table}).collect(profile=True)
             assert pa.table(result)["i"].to_pylist() == sorted(range(50), key=lambda i: i * 7 % 50)[:limit]
             assert {op["name"] for op in result.profile.operators} & {"Sort", "TopK", "Limit"} == operators, (key, limit)
