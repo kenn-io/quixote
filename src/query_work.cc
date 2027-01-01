@@ -24,7 +24,7 @@ std::optional<double> CountedOperation(Op op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: case Op::Alias: return 0;
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: case Op::Cast:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::Between: case Op::IsIn:
-    case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull: case Op::IfElse: case Op::NullIf: case Op::Coalesce:
+    case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull: case Op::IfElse: case Op::NullIf: case Op::Coalesce: case Op::LookUpKey:
     case Op::CountRows: case Op::Count: case Op::Sum: case Op::Avg: case Op::Min: case Op::Max:
     case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct: return 2;
     case Op::Divide: case Op::IntDivide: case Op::Modulo: case Op::Round: case Op::DateAddDays: case Op::DateAddInterval:
@@ -143,7 +143,7 @@ class Work {
   // Whether a sort only finds the first rows, because itself or the next step has a limit. Otherwise it has to sort all.
   static bool OnlyFirstRows(const BoundPlan& stage, const BoundPlan* next) {
     const auto* limit = stage.row_limit ? &stage : next && next->row_limit && next->order.empty() && !next->aggregate && next->predicates.empty() ? next : nullptr;
-    return limit && FusesTopK(stage, *limit) && *limit->row_limit <= kLateTopKMaxRows;
+    return limit && FusesTopK(stage, *limit) && *limit->row_limit + limit->row_offset <= kLateTopKMaxRows;
   }
   // The columns that the lowest step reads. For the first rows of an order, the engine can read some of them only for these rows,
   // but whether that pays shows only later.

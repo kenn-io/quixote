@@ -7,6 +7,7 @@
 #include "decimal_reduce.h"
 #include "masked_reduce.h"
 #include "simd_filter.h"
+#include "string_ops_view.h"
 
 #include <algorithm>
 #include <array>
@@ -235,6 +236,23 @@ bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
                     uint64_t begin, uint64_t count, Accumulator& state, bool exact) {
   if (branch.op != Op::IfElse || branch.otherwise->op != Op::Literal ||
       branch.otherwise->value != 0) return false;
+  if (branch.right->op == Op::Literal && branch.right->type.integer_bits()) {
+    PredicateMask predicate;
+    if (!predicate.Bind(*branch.left, input, begin)) return false;
+    uint64_t hits = 0;
+    for (uint64_t base = 0; base < count; base += 64) {
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
+      hits += static_cast<uint64_t>(std::popcount(predicate.Mask(base, n)));
+    }
+    const Int128 total = Int128(hits) * Int128(branch.right->value);
+    if (exact) {
+      AddExact(state, total, count != 0);
+      return true;
+    }
+    state.sum += static_cast<uint64_t>(total);
+    state.count += count;
+    return true;
+  }
   size_t index;
   Type type;
   if (!UnwrapIntColumn(*branch.right, index, type)) return false;
@@ -271,6 +289,105 @@ bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
   return true;
 }
 
+bool ConditionalCount(const BoundExpr& branch, std::span<const Column> input,
+                      uint64_t begin, uint64_t count, Selection selection, Accumulator& state) {
+  if (branch.op != Op::IfElse || !branch.left || !branch.right || !branch.otherwise) return false;
+  if (branch.right->op != Op::Literal || branch.otherwise->op != Op::TypedNull) return false;
+  PredicateMask predicate;
+  if (!predicate.Bind(*branch.left, input, begin)) return false;
+  uint64_t hits = 0;
+  if (selection) {
+    const auto& sel = *selection;
+    for (size_t i = 0; i < sel.size();) {
+      const uint64_t base = sel[i] & ~uint64_t{63};
+      uint64_t open = 0;
+      do { open |= uint64_t{1} << (sel[i++] - base); } while (i < sel.size() && sel[i] < base + 64);
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
+      hits += static_cast<uint64_t>(std::popcount(predicate.Mask(base, n, open)));
+    }
+  } else {
+    for (uint64_t base = 0; base < count; base += 64) {
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
+      hits += static_cast<uint64_t>(std::popcount(predicate.Mask(base, n)));
+    }
+  }
+  state.count += hits;
+  return true;
+}
+
+void DictStringExtremes(const BoundExpr* min_expr, Accumulator* minimum,
+                        const BoundExpr* max_expr, Accumulator* maximum,
+                        const Column& col, uint64_t begin, uint64_t count, Selection selection,
+                        AggregateStorage& storage) {
+  const auto* dict = Dictionary(col);
+  const uint64_t entries = col.children->length;
+  const uint64_t rows = selection ? selection->size() : count;
+  if (!entries || !rows) return;
+  auto dict_text = [&](uint32_t code) -> std::optional<std::string_view> {
+    if (dict->validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(dict->validity.data()), code))
+      return std::nullopt;
+    const int64_t a = StringOffset(*dict, code);
+    const int64_t b = StringOffset(*dict, code + 1);
+    return b > a ? std::string_view(reinterpret_cast<const char*>(dict->values.data()) + a, static_cast<size_t>(b - a))
+                 : std::string_view{};
+  };
+  constexpr uint64_t kMaxBitsetEntries = 65536;
+  std::optional<std::string_view> best_min, best_max;
+  if (entries <= kMaxBitsetEntries && rows > 64) {
+    const size_t words = static_cast<size_t>((entries + 63) / 64);
+    std::array<uint64_t, kMaxBitsetEntries / 64> seen;
+    std::memset(seen.data(), 0, words * sizeof(uint64_t));
+    const auto* numbers = col.values.data() + (col.offset + begin) * sizeof(uint32_t);
+    const auto* valid = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+    const uint64_t base = col.offset + begin;
+    if (!selection) {
+      if (!valid) {
+        for (uint64_t i = 0; i < count; ++i) {
+          uint32_t code;
+          std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+          seen[code >> 6] |= uint64_t{1} << (code & 63);
+        }
+      } else {
+        for (uint64_t i = 0; i < count; ++i) {
+          if (!bits::GetBit(valid, base + i)) continue;
+          uint32_t code;
+          std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+          seen[code >> 6] |= uint64_t{1} << (code & 63);
+        }
+      }
+    } else {
+      for (const uint32_t row : *selection) {
+        if (valid && !bits::GetBit(valid, base + row)) continue;
+        uint32_t code;
+        std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+        seen[code >> 6] |= uint64_t{1} << (code & 63);
+      }
+    }
+    for (size_t w = 0; w < words; ++w) {
+      uint64_t word = seen[w];
+      while (word) {
+        const uint32_t code = static_cast<uint32_t>(w * 64 + static_cast<size_t>(std::countr_zero(word)));
+        word &= word - 1;
+        if (const auto s = dict_text(code)) {
+          if (minimum && (!best_min || *s < *best_min)) best_min = *s;
+          if (maximum && (!best_max || *s > *best_max)) best_max = *s;
+        }
+      }
+    }
+  } else {
+    const StringColumnView view(col);
+    for (uint64_t r = 0; r < rows; ++r) {
+      const uint64_t row = selection ? (*selection)[r] : r;
+      if (const auto s = view.Get(begin + row)) {
+        if (minimum && (!best_min || *s < *best_min)) best_min = *s;
+        if (maximum && (!best_max || *s > *best_max)) best_max = *s;
+      }
+    }
+  }
+  if (minimum && best_min) AccumulateExtended(*min_expr, Vector{.string_literal = *best_min}, 0, *minimum, nullptr, storage);
+  if (maximum && best_max) AccumulateExtended(*max_expr, Vector{.string_literal = *best_max}, 0, *maximum, nullptr, storage);
+}
+
 uint64_t CountPresent(const uint8_t* valid, uint64_t offset, uint64_t count, Selection selection) {
   if (!valid) return selection ? selection->size() : count;
   uint64_t total = 0;
@@ -305,6 +422,7 @@ bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selec
       const auto n = CountPresent(values.validity, values.offset, rows, selection);
       if (!n) return true;
       auto& out = CollectedBytes(*to.states, to.storage);
+      MakeRoom(out, n * Width);
       if (!selection && n == rows) out.append(data, n * Width);
       else {
         const auto begin = out.size();
@@ -459,7 +577,40 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         });
         continue;
       }
+      if ((expr.op == Op::Min || expr.op == Op::Max) && type.has_byte_offsets() && Dictionary(col)) {
+        const BoundExpr* min_expr = &expr;
+        const BoundExpr* max_expr = nullptr;
+        Accumulator* minimum = &state[c];
+        Accumulator* maximum = nullptr;
+        if (c + 1 < plan.values.size()) {
+          const auto& next = *plan.values[c + 1];
+          if (next.op == (expr.op == Op::Min ? Op::Max : Op::Min) && next.left->op == Op::Column &&
+              next.left->column == expr.left->column) {
+            max_expr = &next;
+            maximum = &state[++c];
+          }
+        }
+        if (expr.op == Op::Max) {
+          std::swap(min_expr, max_expr);
+          std::swap(minimum, maximum);
+        }
+        DictStringExtremes(min_expr, minimum, max_expr, maximum, col, begin, count, selection, scratch.aggregate_storage);
+        continue;
+      }
+      if (expr.op == Op::AnyValue && type.has_byte_offsets()) {
+        if (state[c].count) continue;
+        const StringColumnView view(col);
+        for (uint64_t r = 0; r < rows; ++r) {
+          const uint64_t row = selection ? (*selection)[r] : r;
+          if (const auto s = view.Get(begin + row)) {
+            AccumulateExtended(expr, Vector{.string_literal = *s}, 0, state[c], nullptr, scratch.aggregate_storage);
+            break;
+          }
+        }
+        continue;
+      }
     }
+    if (expr.op == Op::Count && ConditionalCount(*expr.left, input, begin, count, selection, state[c])) continue;
     if (!selection && expr.op == Op::Sum && expr.type == Type::Int64 &&
         ConditionalSum(*expr.left, input, begin, count, state[c], expr.exact_sum)) continue;
     std::size_t col_idx = 0;

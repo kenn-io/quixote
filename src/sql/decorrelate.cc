@@ -6084,8 +6084,9 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
     auto ob = BindExpr(st, o_ast, rel.columns);
     auto ib = BindExpr(st, i_ast, inner.columns);
     auto [ou, iu] = UnifyPair(st, std::move(ob), std::move(ib), o_ast.pos);
-    outer_key_exprs.emplace_back(std::move(ou.expr), ou.type);
-    inner_key_exprs.emplace_back(std::move(iu.expr), iu.type);
+    auto [outer_key, inner_key] = LookUpKeys(rel.columns, std::move(ou.expr), inner.columns, std::move(iu.expr));
+    outer_key_exprs.emplace_back(std::move(outer_key), ou.type);
+    inner_key_exprs.emplace_back(std::move(inner_key), iu.type);
   }
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
@@ -6667,8 +6668,9 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
     auto ob = BindExpr(st, o_ast, rel.columns);
     auto ib = BindExpr(st, i_ast, inner.columns);
     auto [ou, iu] = UnifyPair(st, std::move(ob), std::move(ib), o_ast.pos);
-    outer_key_exprs.emplace_back(std::move(ou.expr), ou.type);
-    inner_key_exprs.emplace_back(std::move(iu.expr), iu.type);
+    auto [outer_key, inner_key] = LookUpKeys(rel.columns, std::move(ou.expr), inner.columns, std::move(iu.expr));
+    outer_key_exprs.emplace_back(std::move(outer_key), ou.type);
+    inner_key_exprs.emplace_back(std::move(inner_key), iu.type);
   }
 
   std::optional<Expr> residual;

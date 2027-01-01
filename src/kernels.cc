@@ -338,6 +338,30 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     }
     return result;
   }
+  if (expr.op == Op::LookUpKey) {
+    const auto& key = *expr.left;
+    auto result = Evaluate(scratch, key, batch, begin, count, selection, narrow_decimals);
+    if (!result.errors) return result;
+    // Only the last step may leave the type. An operand that failed has no value at all, and the key could fit again after it. A pass over the
+    // plan can have put more into an operand than there was when the key was made, so this looks at what is there now.
+    const auto a = Evaluate(scratch, *key.left, batch, begin, count, selection, narrow_decimals);
+    const auto b = key.right ? Evaluate(scratch, *key.right, batch, begin, count, selection, narrow_decimals) : Vector{};
+    auto& out = scratch.slots[slot];
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    bool failed = false;
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const bool no_value = HasError(a, row) || HasError(b, row);
+      bits::SetBitTo(out.errors.data(), row, no_value);
+      bits::SetBitTo(out.validity.data(), row, no_value || (IsValid(result, row) && !HasError(result, row)));
+      failed |= no_value;
+    }
+    result.validity = out.validity.data();
+    result.offset = 0;
+    result.errors = failed ? out.errors.data() : nullptr;
+    return result;
+  }
   if (expr.op == Op::InExprs) {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     std::pmr::vector<Vector> candidates(scratch.slots.get_allocator().resource());

@@ -321,6 +321,24 @@ void LongRowsKeepTheirPlaces(const std::filesystem::path& disk) {
     CHECK(sort.Run() > 48 * 40'000);
   }
 }
+// With so many columns, the lists of them take more than the rows. A sort does not merge fewer runs at a time for that, or it would
+// write the rows many times.
+void ManyColumnsAreNotWrittenOften(const std::filesystem::path& disk) {
+  const auto runtime = MakeTestRuntime({1, 1, 64 << 20, disk});
+  Session session(runtime, 32 << 20);
+  sort_step_rows.output = 25;
+  session.RegisterTable("few", session.Sql("SELECT i FROM range(600) AS r(i) ORDER BY i * 7919 % 601").Collect());
+  sort_step_rows = {};
+  std::string sql = "SELECT i";
+  for (int c = 0; c < 300; ++c) sql += ", i + " + std::to_string(c) + " AS d" + std::to_string(c);
+  auto stream = session.Sql(sql + " FROM few ORDER BY i").Stream({.memory_limit = 600 << 10});
+  uint64_t count = 0;
+  while (const auto batch = stream.Next()) count += batch->num_rows();
+  const auto written = runtime->stats().total_spilled_bytes, once = count * 301 * sizeof(int64_t);
+  std::cout << "  " << written << " bytes written for " << once << std::endl;
+  CHECK(count == 600 && written > once && written < 4 * once);
+}
+
 // A sorted table stands beside the rows that it is made of. The sort knows how large it will be.
 // A sort that just misses its memory has nearly as many rows as fit. One context alone must not order them all, so the sort takes
 // fewer of them at once. A context that orders alone does that in many steps. The others share out larger parts.
@@ -402,6 +420,7 @@ int main(int argc, char** argv) {
   RUN(NoRowsAndNoMemory(disk.path));
   RUN(LongTextsOfTheCaller(disk.path));
   RUN(LongRowsKeepTheirPlaces(disk.path));
+  RUN(ManyColumnsAreNotWrittenOften(disk.path));
   RUN(AllContextsOrderARun(queries, disk.path));
   RUN(ATableOfTheRows(queries, disk.path));
   RUN(MoreMemoryNeverFails(queries, disk.path));

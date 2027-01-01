@@ -282,8 +282,9 @@ the current row. The same holds for an argument by itself, as in `arg_max(q.bid,
 A lookup finds the rows with the same series, those within its cut, and those that a `==` or a range of numbers and times in its `where` allows. It goes through these for
 each row of the table, and through no others. So with many rows two things take long:
 
-- **A condition of another kind compares every row with every row:** `o.a == a or o.b == b`, a range of texts such as `o.name > name`, or `abs(o.price - price) < 5`. With
-  20,000 rows on both sides that takes seconds. Write the last one as `o.price > price - 5 and o.price < price + 5`, which takes milliseconds.
+- **A condition of another kind compares every row with every row:** `o.a == a or o.b == b`, or a range of texts such as `o.name > name`. With 20,000 rows on both
+  sides that takes seconds. A distance is a range and takes milliseconds: `abs(o.price - price) < 5` or `ts - o.ts < 5 min`. Only if both numbers are decimals, write
+  `o.price > price - 5 and o.price < price + 5`.
 - **A long range together with the current row:** `count(near where near.price > price)` and `sum(near.price - price)` go through the whole range again for each row. A few
   minutes are quick, also for a million rows. A range that has half of a long series is not. Aggregates that read only the other table, such as `mean(near.price)`,
   `median(near.price)` or `arg_max(near.price, near.size)`, mostly need no second look at a row.

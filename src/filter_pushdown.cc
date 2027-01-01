@@ -861,11 +861,13 @@ WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, cons
   if (join.filter) for (const auto& condition : join.filter->predicates) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
   for (const auto& condition : above.predicates) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
   const auto &left = join.left.plan->schema.fields, &right = join.right.plan->schema.fields;
-  // A key can be a copy of a column beside it.
+  // A key can be a copy of a column beside it, or that column for some rows and missing for the others, which have no partner.
   const auto same = [&](size_t a, size_t b) {
     const auto& values = join.left.plan->values;
-    return a == b || (!join.left.plan->aggregate && std::max(a, b) < values.size() && values[a]->op == Op::Column && values[b]->op == Op::Column &&
-                      values[a]->column == values[b]->column);
+    if (a == b) return true;
+    if (join.left.plan->aggregate || std::max(a, b) >= values.size()) return false;
+    const auto& key = values[a]->op == Op::IfElse && values[a]->otherwise->op == Op::TypedNull ? *values[a]->right : *values[a];
+    return key.op == Op::Column && values[b]->op == Op::Column && key.column == values[b]->column;
   };
   for (const auto& condition : Pusher(false).Through(above, later).exprs) {
     // A key of the left row is that of each right row that it meets. Zeros are equal and differ.

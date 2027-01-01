@@ -202,8 +202,12 @@ struct OutputState {
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
+  // The same. What a sink needs to work on a half of them, beside a copy.
+  uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
   uint64_t wanted_rows = UINT64_MAX;
+  // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
+  uint64_t reader_bytes = 0;
   // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
   uint64_t ahead_bytes = UINT64_MAX;
   // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
@@ -265,6 +269,12 @@ ReadAheadLimits& ReadAheadSettings();
 std::size_t RunningContext(std::size_t index);
 // Whether this thread runs a step of a query now. A read that is done runs on another one.
 bool RunsAStep();
+// For a step that leaves work which any context can do, and wakes nobody since this one comes back and does it itself. Other stages
+// come first then, and one of them can stop it, for example because its own rows wait for room. Then the loop over the stages wakes
+// the others, see MakePipeline.
+void OweWake();
+// Whether a step on this thread has called that since somebody last asked.
+bool TakeOwedWake();
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 
@@ -409,6 +419,7 @@ class OrderedBatches {
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
   uint64_t waiting_bytes() const { return ahead_ ? ahead_->waiting_bytes : 0; }
+  uint64_t waiting_rows() const { return ahead_ ? ahead_->waiting_rows : 0; }
   bool ordered() const { return ordered_; }
   uint64_t next() const { return next_; }
   // The rows from next() on went out without a slot.

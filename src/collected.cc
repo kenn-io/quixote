@@ -12,15 +12,20 @@
 
 namespace quixote::detail {
 namespace {
+void Append(std::pmr::string& out, std::string_view bytes) {
+  MakeRoom(out, bytes.size());
+  out.append(bytes);
+}
+
 template <class T>
 void AppendBytes(std::pmr::string& out, const T& value) {
-  out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+  Append(out, {reinterpret_cast<const char*>(&value), sizeof(value)});
 }
 
 void AppendSized(std::pmr::string& out, std::string_view bytes) {
   if (bytes.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "value too long to collect");
   AppendBytes(out, static_cast<uint32_t>(bytes.size()));
-  out.append(bytes);
+  Append(out, bytes);
 }
 
 // Calls put with the number as the C++ value that it is stored as.
@@ -51,10 +56,10 @@ class SmallWriter {
     if (bytes.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "value too long to collect");
     Put(static_cast<uint32_t>(bytes.size()));
     Flush();
-    out_.append(bytes);
+    Append(out_, bytes);
   }
   void Flush() {
-    out_.append(buffer_, used_);
+    Append(out_, {buffer_, used_});
     used_ = 0;
   }
 
@@ -458,9 +463,38 @@ void AddPairs(const BoundExpr& aggregate, const Vector& values, uint64_t rows, S
   }
 }
 
+std::optional<size_t> MostCollected(const Type& type) {
+  const auto number = [](const Type& t) { return !t.has_byte_offsets() && !t.is_nested(); };
+  const auto width = [](const Type& t) { return VisitCollectedType(t, [](auto value) { return sizeof(value); }); };
+  if (number(type)) return width(type);
+  if (type.fields().empty() || !std::ranges::all_of(type.fields(), number, &Field::type)) return {};
+  size_t bytes = sizeof(uint32_t);
+  for (const auto& field : type.fields()) bytes += 1 + width(field.type);
+  return bytes;
+}
+
+void GrowCollected(std::pmr::string& values, size_t more) {
+  const size_t needed = values.size() + more;
+  // Not reserve(), which doubles with some libraries.
+  const auto grow = [&](size_t capacity) {
+    std::pmr::string next(values.get_allocator());
+    next.reserve(capacity);
+    next.append(values);
+    values.swap(next);
+  };
+  for (const size_t capacity : {2 * values.capacity(), values.capacity() / 2 * 3, needed + needed / 8, needed}) {
+    if (capacity < needed) continue;
+    try {
+      return grow(capacity);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit || capacity == needed) throw;
+    }
+  }
+}
+
 void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::string& state) {
   if (aggregate.op == Op::Collect) {
-    state.append(other);
+    Append(state, other);
   } else if (state.empty()) {
     state.assign(other);
   } else if (aggregate.op == Op::CoMoments) {

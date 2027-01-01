@@ -583,8 +583,7 @@ of its own first. `window()` and `window_join()` need an `alias()` for each resu
 Equal keys keep incoming order. Nulls come last by default in either direction;
 use `nulls_first=True` to put them first. With a positive limit immediately
 after the sort, Quixote scans all rows but keeps only the best candidates and
-the batches they reference. With an offset, Quixote uses this bounded sort when
-the offset plus the requested rows is at most 2048. Larger offset pages use the full sort.
+the batches they reference. With an offset, these are the rows up to the end of the page.
 Set a spill directory to sort inputs larger than the working budget.
 
 ## Window functions
@@ -748,8 +747,8 @@ the missing side is null.
 
 Other right fields that share a left name get `suffix` (default `"_right"`).
 The resulting names must be unique. A cross join takes no keys and considers
-every pair. Hash joins can spill to disk when the runtime has a spill
-directory; cross joins keep their build input in memory.
+every pair. Joins with keys, or with a range in `filter`, can spill to disk when the
+runtime has a spill directory. Other joins without keys keep their build input in memory.
 
 Use `how="semi"` to keep left rows with a match or `how="anti"` to keep
 those without one, and `how="right_semi"` or `how="right_anti"` to filter right
@@ -1069,7 +1068,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 
 ## Disk spilling
 
-Sorts, the sorts of [windows](#window-functions), hash joins, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. Without a directory, the parts that are kept only to save time get a quarter of the memory limit together. A join or a filter with more rows than that is computed again for each of its readers, if there are at most four, and `explain()` says so in its last lines. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, the sorts of [windows](#window-functions), hash joins, joins by a range, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. Without a directory, the parts that are kept only to save time get a quarter of the memory limit together. A join or a filter with more rows than that is computed again for each of its readers, if there are at most four, and `explain()` says so in its last lines. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Sorts, grouped aggregates and `count(DISTINCT)` go to disk only when their next step does not fit into the budget. A hash join keeps the rows of one side until its end,
 so it leaves room for the rest of the query and goes to disk a little earlier. `count(DISTINCT)` over texts or with texts as group keys goes there from a quarter of the budget on. On disk

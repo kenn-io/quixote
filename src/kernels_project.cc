@@ -125,13 +125,96 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
           }
         }
       }
+      const auto* dict = Dictionary(column);
+      const bool want_eq = predicate.op == Op::Equal;
+      const auto lit_len = static_cast<int64_t>(test->literal.size());
+      const char* lit_data = test->literal.data();
+      if (dict->offset_width == 4 && !column.validity.size() && !dict->validity.size()) {
+        const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
+        const auto* offsets = dict->offsets.data();
+        const auto* bytes = reinterpret_cast<const char*>(dict->values.data());
+        const auto match_codes = [&](auto&& eq_bytes) -> std::pair<uint32_t, uint32_t> {
+          const uint64_t entries = column.children->length;
+          if (!entries || entries > active * 2 || !column.children->dictionary_identity ||
+              !column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire))
+            return {2, 0};
+          const int64_t total_end = StringOffset(offsets, entries, 4);
+          if (total_end < 0 || static_cast<uint64_t>(total_end) > dict->values.size()) return {2, 0};
+          uint32_t count_found = 0, found_code = 0;
+          int32_t start;
+          std::memcpy(&start, offsets, sizeof(int32_t));
+          for (uint64_t i = 0; i < entries; ++i) {
+            int32_t end;
+            std::memcpy(&end, offsets + (i + 1) * sizeof(int32_t), sizeof(int32_t));
+            if (static_cast<int64_t>(end) - start == lit_len && eq_bytes(bytes + start)) {
+              found_code = static_cast<uint32_t>(i);
+              if (++count_found > 1) return {2, 0};
+            }
+            start = end;
+          }
+          return {count_found, found_code};
+        };
+        auto run = [&](auto&& eq_bytes) {
+          const auto [found_count, found_code] = match_codes(eq_bytes);
+          if (found_count == 0) {
+            if (want_eq) return uint64_t{0};
+            if (all) std::iota(rows, rows + active, uint32_t{0});
+            return active;
+          }
+          if (found_count == 1) {
+            uint64_t selected = 0;
+            for (uint64_t j = 0; j < active; ++j) {
+              const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+              uint32_t code;
+              std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+              rows[selected] = row;
+              selected += ((code == found_code) == want_eq);
+            }
+            return selected;
+          }
+          uint64_t selected = 0;
+          for (uint64_t j = 0; j < active; ++j) {
+            const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+            uint32_t code;
+            std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+            int32_t start, end;
+            std::memcpy(&start, offsets + code * sizeof(int32_t), sizeof(int32_t));
+            std::memcpy(&end, offsets + (code + 1) * sizeof(int32_t), sizeof(int32_t));
+            const bool eq = (static_cast<int64_t>(end) - start == lit_len) && eq_bytes(bytes + start);
+            rows[selected] = row;
+            selected += (eq == want_eq);
+          }
+          return selected;
+        };
+        if (lit_len == 0) return run([](const char*) { return true; });
+        if (lit_len == 1) {
+          const char c = lit_data[0];
+          return run([c](const char* p) { return p[0] == c; });
+        }
+        if (lit_len == 2) {
+          uint16_t lit;
+          std::memcpy(&lit, lit_data, 2);
+          return run([lit](const char* p) { uint16_t v; std::memcpy(&v, p, 2); return v == lit; });
+        }
+        if (lit_len == 4) {
+          uint32_t lit;
+          std::memcpy(&lit, lit_data, 4);
+          return run([lit](const char* p) { uint32_t v; std::memcpy(&v, p, 4); return v == lit; });
+        }
+        if (lit_len == 8) {
+          uint64_t lit;
+          std::memcpy(&lit, lit_data, 8);
+          return run([lit](const char* p) { uint64_t v; std::memcpy(&v, p, 8); return v == lit; });
+        }
+        return run([lit_data, n = static_cast<size_t>(lit_len)](const char* p) { return std::memcmp(p, lit_data, n) == 0; });
+      }
       const StringColumnView texts(column);
       uint64_t selected = 0;
       for (uint64_t j = 0; j < active; ++j) {
         const auto row = all ? static_cast<uint32_t>(j) : rows[j];
         const auto text = texts.Get(begin + row);
         rows[selected] = row;
-        selected += text && ((*text == test->literal) == (predicate.op == Op::Equal));
+        selected += text && ((*text == test->literal) == want_eq);
       }
       return selected;
     }

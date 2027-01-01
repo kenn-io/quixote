@@ -216,6 +216,9 @@ std::vector<std::pair<size_t, size_t>> FoldJoinKeys(const JoinPlan& join, const 
   return aliases;
 }
 
+// Which column of both sides comes out of a join as this one. They are the same unless a side has a column that only the join reads.
+size_t OfBothSides(const JoinPlan& join, size_t c) { return join.output_columns.empty() ? c : join.output_columns[c]; }
+
 void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& need_left, ColMask& need_right) {
   const size_t nleft = join.left.plan->schema.fields.size();
   const size_t nright = join.right.plan->schema.fields.size();
@@ -245,8 +248,9 @@ void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& ne
   } else {
     for (size_t i = 0; i < out_needed.size(); ++i) {
       if (!out_needed[i]) continue;
-      if (i < nleft) need_left[i] = 1;
-      else need_right[i - nleft] = 1;
+      const auto c = OfBothSides(join, i);
+      if (c < nleft) need_left[c] = 1;
+      else need_right[c - nleft] = 1;
     }
   }
   if (join.asof && join.asof->aggregates) NeedSecondColumns(*join.asof->aggregates, need_right);
@@ -715,7 +719,8 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       for (auto c : input_map.cols) {
         if (LeftOnly(join.type)) new_join->output_columns.push_back(lmap.slots[c]);
         else if (RightOnly(join.type)) new_join->output_columns.push_back(rmap.slots[c]);
-        else new_join->output_columns.push_back(c < old_nleft ? lmap.slots[c] : new_nleft + rmap.slots[c - old_nleft]);
+        else if (const auto of = OfBothSides(join, c); of < old_nleft) new_join->output_columns.push_back(lmap.slots[of]);
+        else new_join->output_columns.push_back(new_nleft + rmap.slots[of - old_nleft]);
       }
     }
     pruned_input = std::make_shared<Input>(new_join->schema, std::move(new_join));
