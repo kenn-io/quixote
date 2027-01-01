@@ -276,6 +276,28 @@ void TheSameRowsAsPlainTexts(size_t threads) {
   }
 }
 
+// A table made of these rows has the texts, and the numbers beside them. Batches with dictionaries of their own keep these.
+void TablesKeepTheNumbers() {
+  auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
+  uint32_t seed = 50;
+  for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .registered = true}, Shape{.empty = 0, .small_numbers = true}}) {
+    const Coded coded(shape, ++seed);
+    const Both both(coded, runtime);
+    const auto run = [&](const std::string& sql) {
+      for (const auto* session : {&both.numbers, &both.texts}) (void)const_cast<Session*>(session)->Execute(sql);
+    };
+    run("CREATE TABLE s AS SELECT * FROM t");
+    const auto stored = std::get<detail::TableCatalogEntry>(detail::CatalogAccess::Get(both.numbers)->database->Lookup("main", "s")->payload).table;
+    size_t numbered = 0;
+    for (const auto& batch : stored.batches()) numbered += detail::TextEntriesOf(detail::Columns(batch)[0]) != nullptr;
+    CHECK(numbered + 1 >= stored.batches().size());  // One has no texts.
+    run("INSERT INTO s SELECT * FROM t WHERE i < 150; DELETE FROM s WHERE i % 11 = 3; UPDATE s SET d = e WHERE v % 7 = 2");
+    for (const std::string sql : {"SELECT * FROM s", "SELECT d, e, count(*) AS n FROM s GROUP BY d, e", "SELECT max(d) AS a, min(e) AS b, count(d) AS c FROM s",
+                                  "SELECT s.d, count(*) AS n FROM s JOIN u ON s.d = u.name WHERE s.e <> 'x' GROUP BY s.d", "SELECT d, e, i FROM s ORDER BY d, e, i, v LIMIT 30"})
+      both.Check(sql, true);
+  }
+}
+
 // Some rows are longer than a block of a file, and those go to disk without a copy of their texts. With `heaps`, each thread has best rows
 // of its own, and with a full sort or one thread they are all together.
 void SortsThatWriteToDisk(size_t threads, bool heaps) {
@@ -357,6 +379,7 @@ int main() {
   try {
     RUN(TheSameRowsAsPlainTexts(1));
     RUN(TheSameRowsAsPlainTexts(4));
+    RUN(TablesKeepTheNumbers());
     RUN(SortsThatWriteToDisk(1, false));
     RUN(SortsThatWriteToDisk(4, false));
     RUN(SortsThatWriteToDisk(4, true));
