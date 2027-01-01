@@ -13,6 +13,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -29,6 +31,7 @@
 #include "runtime_factory.h"
 #include "show_row.h"
 #include "test_platform.h"
+#include "utf8.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -101,18 +104,21 @@ struct Setting {
   size_t broken = SIZE_MAX, cancel = SIZE_MAX;  // The call of the file that fails, and after how many steps somebody cancels.
   uint32_t group_rows = 500, page_rows = 128;
   std::filesystem::path disk = {};  // For a sort that does not fit.
+  const Table* table = nullptr;     // Instead of Rows().
+  size_t odds = 1;                  // See ChosenOrder::LetSomeWait().
 };
 
 Outcome Write(const std::string& sql, const Setting& setting) {
   Outcome out;
   auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk});
   order->Seed(setting.seed);
+  order->LetSomeWait(setting.odds);
   std::shared_ptr<Refusing> state;
   auto file = std::make_shared<File>();
   file->broken = setting.broken;
   {
     Session session(runtime, 128 << 20);
-    session.RegisterTable("t", Rows());
+    session.RegisterTable("t", setting.table ? *setting.table : Rows());
     ParquetWriteOptions options;
     options.row_group_rows = setting.group_rows;
     options.page_rows = std::min(setting.group_rows, setting.page_rows);
@@ -297,6 +303,30 @@ void BackToManyGroups() {
   }
 }
 
+// Row groups of 64 KiB and then two of 2 MiB, whose texts no codec makes smaller. One thread needs nearly 7 MiB for them. When the
+// first large one is refused memory, the one before it can still be on its way to the file, and threads that have nothing to do
+// have the buffers of the last column. All of that has to come back before the write may fail.
+void LongTextsAfterShort() {
+  std::vector<size_t> ends{0};
+  for (size_t row = 0; row < 112; ++row) ends.push_back(ends.back() + (row < 96 ? 8 << 10 : 256 << 10));
+  std::vector<uint64_t> words(ends.back() / 8);
+  std::mt19937_64 random(7);
+  for (auto& word : words) word = random();
+  const std::string_view bytes(reinterpret_cast<const char*>(words.data()), ends.back());
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+  const auto texts = MakeStrings(budget, ends.size() - 1, 4, [&](size_t row) { return StringValue(bytes.substr(ends[row], ends[row + 1] - ends[row])); });
+  const Schema schema{{{"x", Type::Binary(), true, {}}}, {}};
+  const auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, ends.size() - 1, std::span(&texts, 1))});
+  const std::string sql = "SELECT * FROM t";
+  const auto expected = Write(sql, {.group_rows = 8, .table = &table}).bytes;
+  CHECK(expected.size() > ends.back());
+  for (const uint64_t limit : {15 << 19, 9 << 20, 12 << 20})
+    for (const size_t threads : all ? std::vector<size_t>{1, 2, 8, 16} : std::vector<size_t>{8})
+      for (uint64_t seed = 0; seed < (all ? 60 : 8); ++seed)
+        CHECK(Same(sql, {.threads = threads, .seed = seed, .limit = limit, .group_rows = 8, .table = &table, .odds = seed % 2 ? size_t{100} : 1}, expected,
+                   {ErrorCode::ResourceLimit}));
+}
+
 // Rows cannot be given back. So a further group must not begin if the stages before the writer, or the encoders of the groups that
 // are there, could need its memory. Each of these queries fails if the writer counts too little.
 void RoomForTheRows() {
@@ -386,6 +416,7 @@ int main(int argc, char** argv) {
   if (mine()) RUN(SameBytes());
   if (mine()) RUN(LastColumns());
   if (mine()) RUN(BackToManyGroups());
+  if (mine()) RUN(LongTextsAfterShort());
   if (mine()) RUN(RoomForTheRows());
   if (mine()) RUN(RoomForTheFooter());
   if (mine()) RUN(WideTable());
