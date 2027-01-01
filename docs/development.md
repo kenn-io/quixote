@@ -70,6 +70,9 @@ uv pip install --no-build-isolation --no-deps -e .
 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile --max-worker-restart 0
 ```
 
+The build also has the program `quixote`, which runs SQL from a shell: see `build/dev/quixote --help`. It
+reads Parquet files only if the build has Parquet, as with the preset `parquet`.
+
 `-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
 of them. Without `--max-worker-restart 0`, a file that crashes is started again up to 16
 times. Leave all three out to stop in a debugger.
