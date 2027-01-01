@@ -102,6 +102,33 @@ def test_the_table_keeps_the_column(session):
     assert rows(session, "SELECT count(*) AS c FROM t") == [{"c": 3}]
 
 
+# An empty table of pandas or Polars of which only the names are known has such columns, and so has one without any value.
+@pytest.mark.parametrize("make", [lambda t: t, lambda t: pa.concat_tables([t, t.slice(1)]), lambda t: t.slice(1), lambda t: t.slice(0, 0), lambda t: t.to_batches()[0]],
+                         ids=["table", "parts", "slice", "no rows", "batch"])
+@pytest.mark.parametrize("name", ["interval", "null"])
+def test_a_table_with_no_other_column_has_rows(session, name, make):
+    x, shown = UNREAD[name]
+    data = make(pa.table({"x": x, "y": x}))
+    for source, options in sources(session, data):
+        assert rows(session, f"SELECT count(*) AS c FROM {source}", **options) == [{"c": data.num_rows}]
+        assert rows(session, f"SELECT 7 AS a FROM {source}", **options) == [{"a": 7}] * data.num_rows
+        assert rows(session, f"SELECT k, count(*) AS c FROM (VALUES (1), (2)) AS v(k), {source} GROUP BY k ORDER BY k", **options) == [{"k": k, "c": data.num_rows} for k in (1, 2) if data.num_rows]
+        for query in (f"SELECT x FROM {source}", f"SELECT * FROM {source}", f"SELECT count(y) FROM {source}"):
+            with pytest.raises(NotImplementedError) as error:
+                rows(session, query, **options)
+            assert "cannot read the Arrow column" in str(error.value) and shown in str(error.value)
+
+
+def test_a_stream_and_a_changed_table_with_no_other_column(session):
+    data = pa.table({"x": pa.nulls(3)})
+    session.register("t", data.to_reader())
+    assert rows(session, "SELECT count(*) AS c FROM t") == rows(session, "SELECT count(*) AS c FROM given", tables={"given": data.to_reader()}) == [{"c": 3}]
+    for change in ("DELETE FROM t", "UPDATE t SET x = 0", "INSERT INTO t VALUES (1)", "CREATE TABLE w AS SELECT * FROM t"):
+        with pytest.raises(NotImplementedError, match="cannot read the Arrow column 'x'"):
+            session.execute(change)
+    assert rows(session, "SELECT count(*) AS c FROM t") == [{"c": 3}]
+
+
 def test_a_query_over_the_table_has_its_own_columns(session):
     given = {"tables": {"t": table(UNREAD["interval"][0])}}
     session.register("part", session.sql("SELECT i, s FROM t WHERE i < 3", **given))
@@ -130,6 +157,4 @@ def test_adbc_names_the_column():
 def test_a_query_of_the_whole_table_fails_at_once(session):
     with pytest.raises(NotImplementedError, match=r"cannot read the Arrow column 'x': the type interval_month_day_nano is not supported. Leave it out"):
         session.from_arrow(table(UNREAD["interval"][0]))
-    with pytest.raises(NotImplementedError, match="cannot read the Arrow column 'x'"):
-        session.register("t", pa.table({"x": UNREAD["interval"][0]}))
     assert session.tables() == []
