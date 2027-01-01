@@ -892,8 +892,9 @@ void CheckBatches(const ForeignBatches& batches, const Schema& table, std::span<
   }
 }
 
-// Checks and converts some rows of a batch. The result keeps the memory of the producer.
-Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selected& columns, size_t index, uint64_t begin, uint64_t rows) {
+// Checks and converts some rows of a batch. The result keeps the memory of the producer. What it converts can take `most_bytes`.
+Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selected& columns, size_t index, uint64_t begin, uint64_t rows,
+               uint64_t most_bytes = UINT64_MAX) {
   struct Part {
     std::shared_ptr<const ForeignBatches> batches;
     std::vector<ArrowArray*> children;
@@ -916,7 +917,7 @@ Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selec
   part.value.private_data = state.release();
   // Lists and records have all of their items and fields. Each part would check those of the others again.
   const bool cut = begin || static_cast<int64_t>(rows) != whole.length;
-  return ReadArray(&columns.schema, &part.value, nullptr, true, cut);
+  return ReadArray(&columns.schema, &part.value, nullptr, true, cut, most_bytes);
 }
 
 class State final : public ScanState {
@@ -1961,6 +1962,15 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  NoValues HasNoValues(size_t column) const override {
+    const auto batches = table_->open(std::span(&column, 1));
+    CheckBatches(*batches, table_->schema, std::span(&column, 1));
+    const auto only_nulls = [&](const auto& batch) {
+      const auto& values = *batch.children[batches->places[0]];
+      return values.null_count == values.length;  // PyArrow and Polars always count them.
+    };
+    return std::ranges::all_of(batches->arrays, only_nulls) ? NoValues::InRows : NoValues::Unknown;
+  }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection, true, table_->dictionary_columns);
   }
@@ -2016,7 +2026,8 @@ class Plan final : public ScanPlan {
       }
       FindPieces(batches->arrays.size(), places_of_pieces, length, [&](size_t i) { return static_cast<uint64_t>(batches->arrays[i].length); },
                  [&](size_t piece, size_t i, uint64_t row, uint64_t count) {
-        const auto batch = ReadRows(batches, selected, i, row, count);
+        // Texts of a dictionary are written out here. If they are long, that takes longer than a look is worth.
+        const auto batch = ReadRows(batches, selected, i, row, count, std::max<uint64_t>(1 << 20, count * 4096));
         std::vector<Column> all(table_->schema.fields.size());
         for (size_t c = 0; c < columns.size(); ++c) all[columns[c]] = Columns(batch)[c];
         out.push_back({piece, MakeUncheckedBatch(budget, table_->schema, count, all)});

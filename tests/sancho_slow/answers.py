@@ -54,7 +54,9 @@ def must_fit(printed: dict, data: pa.Table) -> None:
         name, kind = column["name"], type_of(column)
         if name not in data.column_names:
             raise ProgramFails(f"the table {printed['name']} has no column {name}")
-        if not holds(kind, data.schema.field(name).type):
+        # The type "null" says nothing about the values, and another one only if there is a value. But a type that allows none to be missing has to fit.
+        have = data.schema.field(name).type
+        if not holds(kind, have) and not pa.types.is_null(have) and not (kind.optional and data.column(name).null_count == len(data)):
             raise ProgramFails(f"{printed['name']}.{name} is {data.schema.field(name).type} in the data, which is no {kind}")
 
 
@@ -78,7 +80,9 @@ def holds(kind: Type, have: pa.DataType) -> bool:
 
 
 def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
-    if kind.name == "date":
+    if column.null_count == len(column):
+        found = [None] * len(column)
+    elif kind.name == "date":
         found = column.cast(pa.date32()).cast(pa.int32()).to_pylist()
     elif column.type == pa.month_day_nano_interval():  # What DuckDB has. The difference of two times has no months.
         found = [None if value is None else value.days * 86_400 * 10**9 + value.nanoseconds for value in column.to_pylist()]
@@ -117,7 +121,7 @@ class Reader:
         name = [column["name"] for column in printed["columns"]]
         order = [*([printed["time"]] if "time" in printed else []), *printed["ties"]]
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], type_of(printed["columns"][printed["time"]]) if printed["clock"] else None)
-        made.timed, made.delay = "time" in printed, printed.get("delay", 0)
+        made.timed, made.delay, made.period = "time" in printed, printed.get("delay", 0), period_of(printed)
         keys = printed["keys"] if made.kind == "group" else []
         columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}
@@ -219,6 +223,14 @@ def type_of(printed: dict) -> Type:
     name, _, zone = printed["type"].partition(" in ")
     name, *digits = re.findall(r"\w+", name)
     return Type(name, printed["optional"], *map(int, digits), **({"zone": zone.strip('"')} if zone else {}))
+
+
+def period_of(printed: dict) -> tuple[int, int, str] | None:
+    """The months, the days and the time zone of the periods that the times of a table begin."""
+    if "period" not in printed:
+        return None
+    length, zone = printed["period"]
+    return (*literal(length, Type("period")), zone)
 
 
 def literal(text: str, kind: Type):

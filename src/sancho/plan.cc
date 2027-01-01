@@ -230,19 +230,13 @@ class Planner {
   }
 
   // Whether each value of the type has the same value in the type of the input. Nothing is rounded.
-  static bool Fits(const quixote::Type& type, const Column& column, const std::string& shown) {
+  static bool Fits(const quixote::Type& type, const Column& column) {
     switch (column.type.kind) {
       case Kind::Bool: return type == quixote::Type::Boolean;
       case Kind::Int: return type.integer_bits() != 0;
       case Kind::Float: return type.is_floating() || (type.integer_bits() && type.integer_bits() <= 32);
       case Kind::Text: return type.is_text();
-      case Kind::Instant:
-        if (type.id() != TypeId::Timestamp) return false;
-        if (type.timezone().empty())
-          // Not a CAST: that has microseconds, and then a row can find another one that is only later.
-          Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
-                 "if it is UTC, a view in SQL can say so: `\"" + column.name + "\" AT TIME ZONE 'UTC'`", ErrorCode::Type);
-        return true;
+      case Kind::Instant: return type.id() == TypeId::Timestamp && !type.timezone().empty();
       case Kind::Decimal: {
         const auto before = column.type.precision - column.type.scale;
         if (type.id() == TypeId::Decimal128) return type.scale() <= column.type.scale && type.precision() - type.scale() <= before;
@@ -255,6 +249,16 @@ class Planner {
       case Kind::Period: case Kind::Missing: break;
     }
     return false;
+  }
+
+  [[noreturn]] static void RefuseType(const quixote::Type& type, const Column& column, const std::string& shown, bool no_values) {
+    if (no_values)
+      Refuse(column.place, shown + " is a " + type.ToString() + " without any value in the data, which is no " + Name(column.type), "write `" + Name(column.type) + "?` if the values can be missing", ErrorCode::Type);
+    if (column.type.kind == Kind::Instant && type.id() == TypeId::Timestamp)
+      // Not a CAST: that has microseconds, and then a row can find another one that is only later.
+      Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
+             "if it is UTC, a view in SQL can say so: `\"" + column.name + "\" AT TIME ZONE 'UTC'`", ErrorCode::Type);
+    Refuse(column.place, shown + " is a " + type.ToString() + " in the data, which is no " + Name(column.type), OtherType(type, column), ErrorCode::Type);
   }
 
   // Nanoseconds since midnight. The engine has no number for a time of day, but for a difference in microseconds.
@@ -291,10 +295,22 @@ class Planner {
       if (same->second.size() > 1)
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
       const auto* const at = same->second.front();
-      if (at->unreadable) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
-      if (!Fits(at->type, column, shown))
-        Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type), OtherType(at->type, column), ErrorCode::Type);
+      // The type of a column without any value says nothing. PyArrow has one for that, and pandas makes numbers of it.
+      using detail::NoValues;
+      auto known = at->untyped_null || (at->unreadable && at->unreadable->no_values) ? NoValues::OfType : NoValues::Unknown;
+      if (at->unreadable && known == NoValues::Unknown) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
+      const bool fits = known == NoValues::Unknown && Fits(at->type, column);
+      if (!fits && known == NoValues::Unknown) known = detail::QueryAccess::HasNoValues(found->query, at->physical);
+      if (!fits && known != NoValues::OfType && !(known == NoValues::InRows && column.type.optional)) RefuseType(at->type, column, shown, known == NoValues::InRows);
       if (!needs.columns[c]) continue;
+      if (!fits) {
+        if (!column.type.optional)  // Then there may be no row.
+          checks.push_back(detail::ExprAccess::Assert(Lit(false), Message(column.place, shown + " has no value in the data, and its type allows none to be missing",
+                                                                          needed[c] ? "" : "write `" + Name(column.type) + "?`")));
+        out.names[c] = Fresh();
+        columns.push_back(LitNull(TypeOf(column.type)).Alias(out.names[c]));
+        continue;
+      }
       auto value = Col(at->physical);  // The texts of these checks say their place themselves.
       if (at->nullable && !column.type.optional && !detail::QueryAccess::HasNoNulls(found->query, at->physical))
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
@@ -918,6 +934,7 @@ class Planner {
   static Expr LatestKnown(const TableCore& table, const Expr& by) {
     const auto& type = table.columns[*table.time].type;
     const auto end = Earlier(by, table.delay);
+    if (table.period) return LastEndedPeriod(end, *table.period, type.kind == Kind::Instant);
     return type.kind == Kind::Date ? LastEndedDay(end, type.zone) : end;
   }
 
@@ -1005,7 +1022,7 @@ class Planner {
   std::optional<Around> AroundOne(const Work& work, const Lookup& lookup) const {
     Around out;
     int64_t start = 0;
-    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date) return {};
+    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date || (other.period && lookup.known)) return {};
     const auto same = [&](const Value* a) {
       if (!out.moment) out.moment = a;
       const auto& b = *out.moment;

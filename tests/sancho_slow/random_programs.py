@@ -762,14 +762,22 @@ def make_early_or_late(random, inputs, input_lines):
         column, by = pick(sorted(table.columns)), pick(sorted(table.columns))
         chosen = f"{pick(['arg_min', 'arg_max'])}(many.{column}, many.{by})"
         text.append(f"  m = {pick(['count(many)', 'exists(many)', f'last(many.{column})', f'max(many.{column})', f'count(many.{column} where many.{table.time} < {time})', chosen, chosen])}")
+    if chance() < 0.25:
+        # A list without a time is known from the beginning. What decides which of its rows count can still come later.
+        late, row = lines.lookup(early=chance() < 0.5)
+        text.append(f"  let limit = {row}")
+        moment = pick([time, f"limit.{late.time}", "later" if source.name == "marked" else time])
+        text.append(f"  let some = fixed as f where f.since {pick('<>')} {moment}")
+        text.append(f"  listed = {pick(['count(some)', 'exists(some)', 'max(some.n)'])}")
     lines.looking = True
     for number in range(pick([0, 1, 1])):
         if value := lines.along(pick(["int", "float", "text"]), 1, early=chance() < 0.4):
             text.append(f"  a{number} = {value[0]}")
-    marked = chance() < 0.35
+    marked = chance() < 0.5
     if marked:
         table, found = lines.lookup(early=False)
-        text.append(f"  hindsight later_on = {found}.{pick(sorted(table.columns))}")
+        # The next row always comes later. So some marks hide a difference in each run, and a checker that forgets one is noticed.
+        text.append(f"  hindsight later_on = {pick([f'{found}.{pick(sorted(table.columns))}', f'next({time})', f'next({pick(sorted(source.columns))})'])}")
     # What decides which rows there are, and in which order.
     late = lines.along(pick(["int", "float", "text"]), 1, early=False) if chance() < 0.25 else None
     if late and (has := chance() < 0.5):
@@ -1273,7 +1281,7 @@ def write_file(sqltest, path, seed, count, counts):
         wrong.update(found)
 
     late, days, anywhere, chains, places, definitions, made, valid, steady = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions", "tables", "valid", "steady"))
-    many = 21 * count if anywhere or places or valid else count
+    many = 21 * count if anywhere or places or valid else 3 * count if late else count  # Most of those with early and late values are refused.
     if days or places or valid or steady:
         if days:
             place, inputs, programs = random_days.day_programs(random, many)
@@ -1287,6 +1295,10 @@ def write_file(sqltest, path, seed, count, counts):
             table, text = make_input(file, name, timed=late or anywhere or definitions or made)
             inputs.append(table)
             lines += [*text, ""]
+        if late:
+            file.statement("CREATE TABLE fixed AS SELECT * FROM (VALUES (1, TIMESTAMPTZ '2026-01-05 14:30:02+00'), (2, TIMESTAMPTZ '2026-01-05 14:30:05.5+00'), (3, NULL), "
+                           "(4, TIMESTAMPTZ '2026-01-05 14:30:09+00')) AS t(n, since)")
+            lines += ["input fixed", "  n : int", "  since : instant?", ""]
         if definitions or made:  # Whether both texts of a pair mean the same is known soon, so that is asked of many more.
             pairs = [(random_tables if made else random_definitions).a_pair(random, inputs, lines) for _ in range(20 * count)]
             if made:

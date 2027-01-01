@@ -69,6 +69,9 @@ is rounded or converted from text.
   a trade could then find a quote that came just after it.
 - **`?` behind a type says that values can be missing**, as in `int?`. It does no harm if none is. Without it, a missing
   value is an error when the program runs, but only if the result needs that column.
+- **A column that has no value at all fits every type with `?`,** whatever its own type is. PyArrow and Polars give such
+  a column the type `null`, and pandas reads it from a CSV file as numbers. So a program does not stop because a
+  column is empty for a day. A wrong type in the program can therefore go unnoticed until the first value comes. `NaN` is a value.
 - An `int` above 9223372036854775807 and an instant outside of the years 1677 to 2262 are
   errors too.
 

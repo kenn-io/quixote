@@ -213,6 +213,7 @@ group_model_test = [
 ]
 distinct_group_test = ["distinct_group"]
 coded_text_test = ["coded_text"]
+short_text_test = ["short_text"]
 early_partition_test = ["early_partition"]
 query_alone_test = ["query_alone"]
 growing_groups_test = ["growing_groups"]

@@ -454,8 +454,9 @@ Each table has one of three states.
   constant ones. It counts as known from the beginning. That is an *assumption*: a list of today's
   companies was not known ten years ago.
 - **Timed,** with a delay `d`: a row is known at its time plus `d`, and at the
-  [end](#days-and-time-zones) of its time if that is a date. An input has the delay that its line
-  `known ts + 2 h` states, or 0. That is an assumption too: no row comes later than that.
+  [end](#days-and-time-zones) of its time if that is a date. If its time is the beginning of a
+  [period](#periods), a row is known at the end of that, plus `d`. An input has the delay that its
+  line `known ts + 2 h` states, or 0. That is an assumption too: no row comes later than that.
 - **Open:** everything else, such as a total of all trades. It is complete only when the data end.
 
 **Nothing leads back from an open table.** If a table has a clock, it can use an open one only
@@ -585,6 +586,50 @@ The end of the cut `before b` into a table whose time is a date is high(b - 1 da
 and if `b` is `floor(d, …)`, that of `before d`. So `last(daily of sym before date(ts, Z))` is
 accepted for New York, and `through date(ts, Z)` is not.
 
+### Periods
+
+`floor(…, 1 month)` is the beginning of a period of the calendar, as a date or as a moment in a
+zone. The others are a day, a week, a quarter and a year. **A table that is grouped by the
+beginning of a period of its source's time has this period,** and so has every table of its rows.
+A row is known when the last day of its period has ended for good, plus the delay. All numbers
+above are measured from there for such a table. No other time is the beginning of a period for the
+rule: an input does not say it, no table has the rows of two others, and none calculates a new
+time for its rows.
+
+A period `P` **divides** a period `Q` if both are in one zone and each `P` lies within one `Q`: a
+day in all others, a month in a quarter and a year, a quarter in a year. A week divides no other
+one.
+
+- **rest** of a period is how much later it ends than its first day, at most: the most days that
+  it can have, less one, times step. If its beginning is a moment, it is that plus longest.
+- **least rest** is the same, at least: 24 h for each of the least days that it can have, less
+  one, minus the difference between the smallest and the largest distance of the clocks in the
+  zone from UTC. If its beginning is a moment, 24 h more.
+
+| `e` | high(e) |
+| --- | --- |
+| the time of the row, or of a member, if its table has a period | what the lines above say, minus the least rest |
+| the first day of the period of the row, plus `n` days, if the shortest period has more than `n` days | 0 if that is less |
+| `prior` of the time | as the time |
+
+A bound **begins a `P`** if it is the `floor` to a period that `P` divides, the time of this table
+or of its source and that has such a period, the day of one of these in the same zone, or a date
+that is one of these plus or minus a whole number of `P`. If `U` has the period `P` and the delay
+`d`, the end of a cut into it is:
+
+| Cut | End |
+| --- | --- |
+| `before b`, and `b` begins a `P` | high(`b` - 1 day) + `d`. For a moment high(b) + return + `d` |
+| `before b` else | high(`b` - 1 day) + rest + `d`. For a moment high(b) + rest + `d` |
+| `through b`, `at b`, or the time of `U` among the values of a key, if `b` is the time of this table or of its source and begins a `P` | 0 + `d`, or for a member the delay of this table minus that of the source, plus `d` |
+| the same, if `b` is a date that begins a `P`, minus one or more days or months | as `before` that date |
+| the same else | high(b) + rest + `d` |
+| `known by c` | high(c) |
+
+And high(`b` - 1 day) is 0 if `b` is the first day of the period of the row plus this period: that
+day is the last one of it. So `last(daily of sym before month + 1 month)` is the last day of the
+month.
+
 These lines need two facts about the zones. **A date that is skipped does not come later,** and
 **no date comes back after a whole other day.** They are true for all zones in the years 1970 to
 2199, and a test has to keep them true when the rules of the zones are updated.
@@ -592,14 +637,16 @@ These lines need two facts about the zones. **A date that is skipped does not co
 ### The delay of a table
 
 - `each row of T` has the delay of `T`.
-- `each group of T` by the time of `T` itself has it, too.
+- `each group of T` by the time of `T` itself has it, too, and its period.
 - `each group of T by start = floor(ts, w)` has the delay of `T` plus `w`: the last member can
   come `w` after the start.
 - `each group of T` by `day = date(ts, Z)` has the delay of `T`, because a date counts from its
-  end. By the first day of a period of at most `n` days it has that plus `n - 1` times step, and
-  by the beginning of such a period, `floor(ts, 1 month, Z)`, that plus longest too. So all
-  periods of a kind count as long as the longest one. A shorter one is known later than it could
-  be, February by more than four days, but never too early.
+  end.
+- `each group of T` by the beginning of a period has this [period](#periods) and the delay of `T`.
+- If `T` has a period itself, its rows are known so much after their time as the rest of that. So
+  the last three add this rest, but for a period that the one of `T` divides. Quarters that are
+  made from months are known when they have ended. Months that are made from weeks are known up to
+  six days later, because a week can begin in one and end in the next.
 - Without such a key a table of groups has no clock, and is constant or open.
 
 **A table with a clock is accepted** if its source is not open, and until(e) is at most
@@ -646,14 +693,24 @@ induction over `e`:
   so `midnight(d, Z)` is no later than that, and `instant(d, c, Z)` no later than the end of `d`.
   The beginning of a period is the beginning of the date of `at` or of an earlier one, which has
   begun by `at` because of the two facts.
+- *Periods.* Of two periods of one kind the one that begins later ends later. So the time of a row
+  before this one begins no period that ends after that of this row. If `b` begins a `P`, every
+  day before `b` lies in a `P` that ends before `b`, so `before b` lets through only periods whose
+  last day is at most `b - 1 day`. Otherwise the last one that gets through has begun by `b`, and
+  ends at most its rest after that. If `P` divides the period of this row, the `P` that begins
+  with it ends with it at the latest. *The least rest:* let `o` and `p` be the distances of the
+  clocks from UTC just before the first day ends and when the last one has ended. Then the first
+  ends at most at its midnight minus `o`, and the last one at least at its own minus `p`. Between
+  the two midnights are 24 h for each day.
 
 **The same rows are there.** The due rows of the source match. In a table of rows a due row has a
 due source row with the same time and the same delay, and `where` has the same value. In a table
 of groups, `where` and the keys have the same value for each due row of the source. A member comes
 after the time of its group by at most the delay of this table minus that of the source, because
-that is how the delay was made. So if the group is due, all its members are. The group in the
-other run has the same members: one more would have the same key, so it would be due and would
-match.
+that is how the delay was made. With periods this holds for the ends of them: that of the member
+is at most that of the group, or its rest later. So if the group is due, all its members are. The
+group in the other run has the same members: one more would have the same key, so it would be due
+and would match.
 
 **In the same order.** The rows stand by series, time and the order before, or below a `sort by`
 as the source gives them. All of these are the same for due rows. `having` and `sort by` read only

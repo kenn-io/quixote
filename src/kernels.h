@@ -298,9 +298,9 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const QueryState* query = nullptr, std::span<CollectedColumn> collected = {});
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
-// Makes a table from the dictionary entries of each text key that comes as their numbers to the strings of the groups, for the functions
-// of GroupState that map three or four keys, or tuples to count.
-void PrepareEntries(const KernelScratch&, const BoundPlan&, std::span<const Column>, GroupState&);
+// For the functions of GroupState that map three or four keys, or tuples to count: makes a table from the dictionary entries of each text
+// key that comes as their numbers to the strings of the groups, and offers what is known of short texts to the others.
+void PrepareTexts(const KernelScratch&, const BoundPlan&, std::span<const Column>, size_t rows, GroupState&);
 // Rows for a count of distinct tuples: the keys of the count, and one or zero
 // for each tuple.
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const BoundPlan& count_plan,

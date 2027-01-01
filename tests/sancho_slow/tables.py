@@ -9,7 +9,7 @@ import operator
 from . import functions, zones
 from .aggregates import Options, Step, aggregate, mean
 from .core import Aggregate, Expr, Members, Own, Pick, Rows, Table
-from .lines import (cut_rows, end_of_time, first_for_each, groups, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
+from .lines import (cut_rows, end_of_time, first_for_each, groups, known_at, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
                     stretches, valid_row, with_keys)
 from .values import (EPOCH, NeverMissing, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
                      stably_sorted, to_float)
@@ -395,7 +395,7 @@ class Making:
         valid = None
         if line.cut:
             time, clock = table.seen.order[0][0], table.seen.clock
-            bounds, *of_row = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: end_of_time(r.values[time], clock) + table.delay
+            bounds, *of_row = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: known_at(r.values[time], clock, table.period) + table.delay
             if line.valid:  # The condition says first which rows there are, and nobody asks for those behind the end.
                 chosen = [r for r in cut_rows(rows, [bound for bound in bounds if bound[0] not in ("from", "after")], *of_row)
                           if line.condition is None or self.holds(line.condition, row, {**walked, line.row: r})]
