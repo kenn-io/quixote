@@ -47,9 +47,15 @@ const Term& WithoutSameNumbers(const Term& e) {
   return wider || (from == Type::Int64 && has_ticks(to)) || (has_ticks(from) && to == Type::Int64) ? WithoutSameNumbers(e->left) : e;
 }
 
+// The same for what is compared with a distance. A floating-point number of 32 bits is the same one with 64.
+const Term& WithoutSameDistance(const Term& e) {
+  const auto& number = WithoutSameNumbers(e);
+  return number->op == Op::Cast && number->type == Type::Float64 && number->left->type == Type::Float32 ? number->left : number;
+}
+
 // Whether it is the left number minus the right one.
 bool IsDifference(const BoundExpr& e) {
-  return (e.op == Op::Subtract && ((e.type.integer_bits() && !e.type.is_unsigned_integer()) || e.type == Type::Float64)) ||
+  return (e.op == Op::Subtract && ((e.type.integer_bits() && !e.type.is_unsigned_integer()) || e.type.is_floating())) ||
          (e.op == Op::DateDiffDays && e.left->type == Type::Date32 && e.right->type == Type::Date32);
 }
 
@@ -124,10 +130,11 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
   };
   // Of a difference between both sides that is compared with something from the probe side: the build value and what it has to be at most
   // or at least. p - b <= c is b >= p - c, and b - p <= c is b <= p + c.
-  const auto compare_difference = [&](const Term& e, const Term& with, bool is_less, bool inclusive, unsigned half) {
+  const auto compare_difference = [&](const Term& distance, const Term& with, bool is_less, bool inclusive, unsigned half) {
+    const auto& e = WithoutSameDistance(distance);
     if (!IsDifference(*e)) return false;
     // A NaN is greater than all numbers. So with one of them a difference can be at least as large as anything.
-    if (e->type == Type::Float64 && !is_less) return false;
+    if (e->type.is_floating() && !is_less) return false;
     const auto &x = WithoutSameNumbers(e->left), &y = WithoutSameNumbers(e->right);
     const auto a = reads(*x), b = reads(*y);
     const bool minus = b.second && !b.first && !a.second;
@@ -145,10 +152,10 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
     else if (of_greater.second && !of_greater.first && !of_less.second) comparisons.push_back({greater, {less, inclusive}, false, terms.size(), half});
     else if (of_less.second && of_greater.second) return 1;
     else if (of_greater.second) compare_difference(greater, less, false, inclusive, half);
-    else if (of_less.second && !compare_difference(less, greater, true, inclusive, half) && !part && less->op == Op::Abs) {
+    else if (of_less.second && !compare_difference(less, greater, true, inclusive, half) && !part) {
       // abs(p - b) <= c is b >= p - c and b <= p + c.
-      const auto& e = WithoutSameNumbers(less->left);
-      if (less->type != e->type || !compare_difference(e, greater, true, inclusive, 1)) return 1;
+      const auto& size = WithoutSameDistance(less);
+      if (size->op != Op::Abs || !compare_difference(size->left, greater, true, inclusive, 1)) return 1;
       auto other = comparisons.back();
       other.upper = !other.upper, other.probe.minus = !other.probe.minus, other.half = 2;
       comparisons.push_back(std::move(other));
@@ -273,20 +280,29 @@ bool RangeSearch::Bind(size_t context, const Batch& probe, uint64_t begin, uint3
       const auto& column = read(bound);
       const auto nothing = [&](size_t i) { bounds.low[i] = INT64_MAX, bounds.high[i] = INT64_MIN; };
       if (term.shift && !term.is_exact()) {
-        const auto* values_of = reinterpret_cast<const std::byte*>(column.values.data()) + column.offset * sizeof(double);
-        const auto& by = Columns(values)[at++];
-        const auto* shifts = reinterpret_cast<const std::byte*>(by.values.data()) + by.offset * sizeof(double);
+        const auto& by = Columns(values)[at];
+        const auto number = [&](const Column& from, size_t field, size_t i) -> double {
+          const auto get = [&]<class T>(T value) {
+            std::memcpy(&value, from.values.data() + (from.offset + i) * sizeof(T), sizeof(T));
+            return value;
+          };
+          return bounds_.schema.fields[field].type == Type::Float32 ? get(0.0F) : get(0.0);
+        };
+        // The build value has the type of the probe value.
+        const bool single = bounds_.schema.fields[at - 1].type == Type::Float32;
+        constexpr double most = std::numeric_limits<float>::max();
         for (uint32_t i = 0; i < count; ++i) {
-          double value, add;
-          std::memcpy(&value, values_of + i * sizeof(value), sizeof(value));
-          std::memcpy(&add, shifts + i * sizeof(add), sizeof(add));
+          const auto value = number(column, at - 1, i), add = number(by, at, i);
           if (!std::isfinite(value) || !std::isfinite(add)) continue;  // The pairs tell.
           // The difference of the pair is rounded, and so is this sum. Both errors are less than the last bits of the two numbers.
-          const double sum = term.minus ? value - add : value + add, more = std::scalbn(std::abs(value) + std::abs(add), -50);
-          const auto wide = upper ? std::nextafter(sum + more, INFINITY) : std::nextafter(sum - more, -INFINITY);
+          const double sum = term.minus ? value - add : value + add, more = std::scalbn(std::abs(value) + std::abs(add), single ? -21 : -50);
+          const double wide = upper ? sum + more : sum - more, end = upper ? HUGE_VAL : -HUGE_VAL;
           if (wide != wide) continue;
-          out[i] = upper ? std::min(out[i], OrderOf(wide)) : std::max(out[i], OrderOf(wide));
+          const auto order = single ? OrderOf(std::nextafter(static_cast<float>(std::clamp(wide, -most, most)), static_cast<float>(end)))
+                                    : OrderOf(std::nextafter(wide, end));
+          out[i] = upper ? std::min(out[i], order) : std::max(out[i], order);
         }
+        ++at;
         VisitNulls(column, count, nothing);
         VisitNulls(by, count, nothing);
         return;
