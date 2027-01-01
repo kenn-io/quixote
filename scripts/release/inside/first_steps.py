@@ -4,7 +4,6 @@ from __future__ import annotations
 import importlib.util
 from importlib import metadata
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -120,12 +119,15 @@ def _():
 
 @step("the ADBC driver by its path, without the Python package", "adbc_driver_manager", "pyarrow")
 def _():
-    import adbc_driver_manager.dbapi
+    import quixote.adbc
 
-    driver, = (file for file in Path(qe.__file__).parent.iterdir() if "quixote_adbc" in file.name)
-    with adbc_driver_manager.dbapi.connect(driver=str(driver), autocommit=True) as connection, connection.cursor() as cursor:
-        cursor.execute("SELECT 1 AS x")
-        assert cursor.fetchall() == [(1,)]
+    subprocess.run([sys.executable, "-c", """
+import sys
+from adbc_driver_manager import dbapi
+with dbapi.connect(driver=sys.argv[1], autocommit=True) as connection, connection.cursor() as cursor:
+    cursor.execute("SELECT 1 AS x")
+    assert cursor.fetchall() == [(1,)] and "quixote" not in sys.modules
+""", str(quixote.adbc.driver_path())], check=True)
 
 
 @step("a missing library is named")

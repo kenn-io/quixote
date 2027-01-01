@@ -1736,7 +1736,7 @@ class Plan final : public ScanPlan {
       if (!group.rows) continue;
       sampled += rows;
       if (const auto* made_up = group.MadeUp(c)) {
-        if (!made_up->constant()) return {};
+        if (!made_up->constant()) return all_rows;
         sum += 1;
         most = std::max(most, 1.0);
         alike = false;
@@ -1749,7 +1749,7 @@ class Plan final : public ScanPlan {
       if (!chunk.full_dictionary) {
         // Some pages may not use the dictionary, and nobody says so. Each value that is only there takes four bytes in them, or for a text
         // four for its length and one more. They can have no more values than that leaves room for.
-        if (!chunk.plain_or_dictionary || chunk.uncompressed_bytes < 0) return {};
+        if (!chunk.plain_or_dictionary || chunk.uncompressed_bytes < 0) return all_rows;
         values += static_cast<double>(std::max<int64_t>(chunk.uncompressed_bytes - chunk.dictionary_bytes, 0)) / (text ? 5 : 4);
       }
       most = std::max(most, values);
@@ -1767,8 +1767,7 @@ class Plan final : public ScanPlan {
     if (!sampled) return {};
     alike = alike && !(numbers && numbers->first > numbers->second) && !(texts && texts->first > texts->second);
     const double values = std::max(1.0, alike ? most : sum * all_rows / sampled);
-    if (values * kRows > all_rows) return {};
-    return values;
+    return values * kRows > all_rows ? all_rows : values;
   }
   std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
     // A few row groups stand for all. A wide table has too many chunks to look at each.
@@ -2638,9 +2637,39 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   for (const auto& group : groups)
     if (survives(group) && ++survivors > contexts / 2) return split_ahead(survives);
   if (!survivors) return;
+  // Whether the rows that pass may all lie in one place. That is so if a condition chooses by a column with long runs of equal values, as in
+  // a file that is sorted by it. Of parts with equally many rows, most have next to nothing to do then, and the others decide how long it
+  // takes.
+  const auto in_one_place = [&](const RowGroup& group) {
+    bool runs = false;
+    const auto look = [&](size_t column) {
+      if (group.MadeUp(selected_[column])) return;
+      const auto range = group.Column(selected_[column]);
+      runs |= range.length > 0 && range.length * 64 < group.rows && range.lower != range.upper;
+    };
+    for (const auto& key : keys) {
+      const auto c = selected_[key.column];
+      const auto range = group.Column(c);
+      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c]);
+      const bool all_pass = range.null_count == 0 && bounds && key.filter->covers(bounds->first, bounds->second);
+      if (!all_pass) look(key.column);
+    }
+    for (const auto& predicate : predicates_) {
+      if (runs) break;
+      const auto negation = Negation(predicate);
+      if (!negation || !NoneMatches(plan_.Layout(group), group, selected_, *negation)) VisitColumnRefs(*predicate, look);
+    }
+    return runs;
+  };
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   split_all(survives, [&](const RowGroup& group, bool located) {
-    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes, located), contexts / survivors);
+    uint64_t most = contexts / survivors;
+    // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead. With pages of
+    // 1 MiB that is up to a third more CPU time for little. A boundary for eight pages would avoid half of these cases, but files with
+    // small pages lost about half of what they gain. With one or two contexts there is next to nothing to share out, and the parts took up
+    // to 13 % longer.
+    if (contexts > 2 && in_one_place(group)) most = std::clamp(1 + plan_.PagingOf(group, selected_).pages / 3, most, 3 * most);
+    const auto count = std::min(plan_.PartsShared(group, selected_, shared_bytes, located), most);
     // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
     return part_bytes && !projection.keeps_rows ? std::max(count, parts_of(group, located)) : count;
   });
@@ -5039,7 +5068,9 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
   auto& first = context.columns[a].input;
   auto& second = context.columns[b].input;
   if (first.read_offset() + static_cast<int64_t>(first.read_size()) != left_end) return false;
-  const auto gap = static_cast<size_t>(second.read_offset() - left_end);
+  const int64_t raw_gap = second.read_offset() - left_end;
+  if (raw_gap < 0 || static_cast<uint64_t>(raw_gap) > std::numeric_limits<size_t>::max()) return false;
+  const auto gap = static_cast<size_t>(raw_gap);
   if (left_end == right.offset) {
     // Preserve the smaller overlap allowance for an already-consumed prefix.
     if (gap > 2 * PageInput::kLookahead ||

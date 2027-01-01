@@ -54,7 +54,7 @@ A query has to give the same answer under all of them, and a file needs nothing 
 |---|---|---|
 | `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. A third run has one thread for all steps, in an order that is the same each time: whoever wakes the others can stand still then until they have gone as far as they can, as on a busy machine (only on Linux). `--order N` takes another order. The planner looks at rows of even the smallest tables. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
 | `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. The template `shapes_on_disk.py` has queries that write to disk and still have an answer. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
-| Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. | `check_sql_tests.py quixote-parquet` in CI |
+| Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. Then loads such files into tables and reads these. | `check_sql_tests.py quixote-parquet` in CI |
 | Arrow layouts | Reads each table from Arrow batches of 0 to 500 rows: from values that begin later in their buffers and at odd addresses, from types with 64-bit offsets, and from texts in a dictionary that has a NULL. | `check_sql_tests.py quixote-arrow` in CI |
 
 `--little-memory` can hang in a build with the thread sanitizer, which does not support a `std::call_once` that throws.
