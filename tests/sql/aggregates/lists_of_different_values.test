@@ -119,6 +119,78 @@ SELECT k, list(DISTINCT x) AS xs FROM t WHERE id > 10 GROUP BY k
 ----
 k utf8  xs list<item: int64>
 
+# What is made of x can be the same for two different x, also beside a count or a list of x itself.
+foreach keys "" "GROUP BY one"
+
+query
+SELECT count(DISTINCT x) AS n, list(DISTINCT x % 2 ORDER BY x % 2) AS odd, string_agg(DISTINCT (x % 2)::VARCHAR, ',' ORDER BY (x % 2)::VARCHAR) AS joined, list(DISTINCT CASE WHEN x > 2 THEN x END ORDER BY x) AS large FROM (VALUES (1, 1), (1, 3), (1, 1), (1, 2), (1, 5)) AS v(one, x) ${keys}
+----
+n int64  odd list<item: int64>  joined utf8  large list<item: int64>
+4        [0, 1]                 0,1          [NULL, 3, 5]
+
+query
+SELECT list(DISTINCT x ORDER BY x) AS xs, list(DISTINCT x % 2 ORDER BY x % 2) AS odd, list(DISTINCT x % 2 ORDER BY x % 2) FILTER (WHERE x > 1) AS odd_above, len(list(DISTINCT x // 3)) AS thirds FROM (VALUES (1, 1), (1, 3), (1, 1), (1, 2), (1, 5)) AS v(one, x) ${keys}
+----
+xs list<item: int64>  odd list<item: int64>  odd_above list<item: int64>  thirds int64
+[1, 2, 3, 5]          [0, 1]                 [0, 1]                       2
+
+endloop
+
+# A value made of a key of the grouping.
+query
+SELECT k, list(DISTINCT k) AS l, count(DISTINCT k) AS n, list(DISTINCT length(k)) AS lengths FROM t GROUP BY k ORDER BY k
+----
+k utf8  l list<item: utf8>  n int64  lengths list<item: int64>
+a       ["a"]               1        [1]
+b       ["b"]               1        [1]
+c       ["c"]               1        [1]
+NULL    [NULL]              0        [NULL]
+
+# Zero and minus zero are equal, but a text of them is not, nor is a condition or an order that tells them apart.
+foreach keys "" "GROUP BY one"
+
+# DuckDB orders only by the value.
+skipif duckdb
+query
+SELECT list(DISTINCT d ORDER BY d::VARCHAR)[1]::VARCHAR AS first FROM (VALUES (1, 0.0::DOUBLE), (1, '-0.0'::DOUBLE), (1, 0.0::DOUBLE), (1, 1.5::DOUBLE)) AS v(one, d) ${keys}
+----
+first utf8
+-0.0
+
+query
+SELECT (list(DISTINCT d) FILTER (WHERE d::VARCHAR = '-0.0'))[1]::VARCHAR AS minus, (list(DISTINCT d) FILTER (WHERE d::VARCHAR = '0.0'))[1]::VARCHAR AS plus FROM (VALUES (1, 0.0::DOUBLE), (1, '-0.0'::DOUBLE), (1, 0.0::DOUBLE), (1, 1.5::DOUBLE)) AS v(one, d) ${keys}
+----
+minus utf8  plus utf8
+-0.0        0.0
+
+query
+SELECT count(DISTINCT d) AS n, list_sort(list(DISTINCT d::VARCHAR)) AS texts, len(list(DISTINCT d)) AS different, list(DISTINCT d ORDER BY d) FILTER (WHERE d > 0) AS above, len(list(DISTINCT d) FILTER (WHERE d IS NOT NULL AND d <= 0)) AS zeros FROM (VALUES (1, 0.0::DOUBLE), (1, '-0.0'::DOUBLE), (1, 0.0::DOUBLE), (1, 1.5::DOUBLE), (1, NULL)) AS v(one, d) ${keys}
+----
+n int64  texts list<item: utf8>        different int64  above list<item: float64>  zeros int64
+2        ["-0.0", "0.0", "1.5", NULL]  3                [1.5]                      1
+
+query
+SELECT count(DISTINCT d) AS n, len(list(DISTINCT d)) AS different, list(DISTINCT d::VARCHAR) AS texts FROM (VALUES (1, 'nan'::DOUBLE), (1, 'nan'::DOUBLE), (1, '-nan'::DOUBLE)) AS v(one, d) ${keys}
+----
+n int64  different int64  texts list<item: utf8>
+1        1                ["nan"]
+
+endloop
+
+# A text that is no number fails only if its row counts.
+query
+SELECT list(DISTINCT s::INTEGER ORDER BY s::INTEGER) FILTER (WHERE s <> 'bad') AS l FROM (VALUES ('1'), ('bad'), ('2'), ('1')) AS v(s)
+----
+l list<item: int32>
+[1, 2]
+
+# The filter reads the same value, but nobody needs it.
+query
+SELECT list(DISTINCT s::INTEGER) FILTER (WHERE 1 = 0 AND s::INTEGER > 0) AS l FROM (VALUES ('1'), ('bad'), ('2'), ('1')) AS v(s)
+----
+l list<item: int32>
+NULL
+
 # A sum can leave 64 bits on the way, but not at the end.
 foreach keys "" "GROUP BY one"
 

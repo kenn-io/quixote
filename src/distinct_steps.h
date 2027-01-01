@@ -17,7 +17,8 @@ struct Input;
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input);
 // Whether two steps are better however many groups there are: a list of each x once would else keep all rows until the end.
 bool AlwaysInTwoSteps(const BoundPlan& stage);
-// For the stage above, if its input has become two steps: an aggregate that reads such a list need not look for equal values again.
+// For the stage above, if its input has become two steps: an aggregate that reads a list of the different x themselves need not look for
+// equal values again. One of something made of x must, since two x can give the same.
 std::shared_ptr<const BoundPlan> ReadingEachOnce(const std::shared_ptr<const BoundPlan>& above, const BoundPlan& stage);
 struct TwoStepCosts {
   // About what each row takes at most, if several threads share the work and no two rows have the same keys and x. The bytes of

@@ -21,7 +21,7 @@ using namespace quixote::detail;
 namespace {
 constexpr uint64_t kRows = 30'000;
 // 100 groups with 300 rows each, 7 different `x` and 5 different `s` in each.
-const std::string kMade = "SELECT r % 100 AS k, r // 100 % 7 AS x, 'text ' || r // 100 % 5 AS s, r AS y, r::DOUBLE / 7 AS d FROM (SELECT range AS r FROM range(30000)) AS q";
+const std::string kMade = "SELECT r % 100 AS k, r // 100 % 7 AS x, 'text ' || r // 100 % 5 AS s, r AS y, r::DOUBLE / 7 AS d, (r // 100 % 7)::DOUBLE AS z FROM (SELECT range AS r FROM range(30000)) AS q";
 
 // The rows that each grouping hands on, the largest number first. Explain() has to say the same.
 std::vector<uint64_t> Groupings(Session& session, const std::string& values, const std::string& rest = " GROUP BY k") {
@@ -46,13 +46,17 @@ void EachValueGoesOnOnce() {
                                    "k, list(DISTINCT x) FILTER (WHERE x IS NOT NULL)", "k, list(DISTINCT x + 1)"})
       check(list, {700, 100});
     check("k, string_agg(DISTINCT s, '|')", {500, 100});
+    // What is made of x, beside a count or a list of x: one row for each x is enough, but the list has to look for equal values.
+    for (const std::string list : {"k, count(DISTINCT x), list(DISTINCT x % 2)", "k, list(DISTINCT x), list(DISTINCT x % 2), string_agg(DISTINCT (x % 3)::VARCHAR, ',')", "k, list(DISTINCT z), list(DISTINCT z) FILTER (WHERE z > 1)", "k, count(DISTINCT z), list(DISTINCT z > 2)"})
+      check(list, {700, 100});
     check("k, string_agg(DISTINCT s, '|' ORDER BY s), list(DISTINCT s)", {500, 100});
     check("list(DISTINCT x)", {7, 1}, "");
     check("string_agg(DISTINCT s, '|'), count(*), sum(y), avg(y), max(y)", {5, 1}, "");
     check("k, list(DISTINCT x)", {700, 100}, " GROUP BY k HAVING len(list(DISTINCT x)) > 3");
     // These need more than one row for each value, or two steps could give something else.
     for (const std::string list : {"k, list(x)", "k, list(DISTINCT x), list(x)", "k, list(DISTINCT x ORDER BY y)", "k, list(DISTINCT x) FILTER (WHERE y > 10)", "k, list(DISTINCT x), list(DISTINCT s)",
-                                   "k, list(DISTINCT x), sum(d)", "k, list(DISTINCT x), count(DISTINCT s)", "k, list(DISTINCT x), median(y)"})
+                                   "k, list(DISTINCT x), sum(d)", "k, count(DISTINCT z), list(DISTINCT z::VARCHAR)", "k, list(DISTINCT z) FILTER (WHERE z::VARCHAR <> '-0.0')", "k, list(DISTINCT z ORDER BY z::VARCHAR)",
+                                   "k, list(DISTINCT x), count(DISTINCT s)", "k, list(DISTINCT x), median(y)"})
       check(list, {100});
     check("list(DISTINCT x), list(DISTINCT s)", {1}, "");
   }

@@ -374,12 +374,16 @@ numbers depend on the order of the rows and stay in one step.
 
 A list such as `list(DISTINCT x)` or `string_agg(DISTINCT x, ',')` always takes the two steps,
 whatever the number of groups, because one step keeps every row of a group until the end
-(`CollectsEachOnce`). The first step leaves one row for each value, the second one collects
-these, and what makes the list need not look for equal values again (`ReadingEachOnce`).
-Without keys the two steps are a grouping by `x` and a reduction. A list stays in one step if
-it needs more than its value, such as an order or a filter by another column, or if there is a
-second distinct argument beside it. If there are very many small groups and nearly all values
-differ, two steps take up to a quarter longer. Nobody knows that before.
+(`CollectsEachOnce`). The first step leaves one row for each value, and the second one collects
+these. What makes the list then need not look for equal values again, if it takes `x` itself.
+Something made of `x`, as in `count(DISTINCT x), list(DISTINCT x % 2)`, can be the same for two
+of them (`TakesArgument`). Without keys the two steps are a grouping by `x` and a reduction.
+
+A list stays in one step if it needs more than `x`, such as an order or a filter by another
+column, or if there is a second distinct argument beside it. The same goes for a filter, an
+order or a value that differs for equal `x` (`SameForEqual`): the first step keeps one of 0.0
+and -0.0, and their texts are not the same. If there are very many small groups and nearly all
+values differ, two steps take up to a third longer. Nobody knows that before.
 
 If `count(DISTINCT x)` is the only aggregate, the first step makes the pairs of keys and `x`
 distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
