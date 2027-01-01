@@ -52,6 +52,8 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join) {
   if (!FewRows().rows) return nullptr;
   const auto& match = *join.asof;
   std::shared_ptr<LeftFirst> out(new LeftFirst(join));
+  const auto& right = *join.right.input;
+  out->right_rows_ = right.table ? right.table->num_rows() : right.scan ? right.scan->EstimatedRows().value_or(0) : 0;
   if (const auto& all = match.aggregates) {
     // The last row before a range can count for it, too. Then the range says nothing about its time, unless that row has to be of some age.
     auto first = all->start;
@@ -60,11 +62,13 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join) {
     const auto from = match.left_start.value_or(match.left_time), to = match.left_end.value_or(match.left_time);
     out->AddNumbers(from, match.right_time, first, from == to ? all->end : std::nullopt);
     if (from != to) out->AddNumbers(to, match.right_time, {}, all->end);
+    if (first && all->end) out->ends_ = PieceFilter::Ends{from, to, *first, *all->end};
   } else {
     // Nothing on this side of the time counts, and on the other one only what is near enough, if the join says how near.
     const auto within = match.within ? std::optional(Int128{*match.within}) : std::nullopt;
     if (match.forward) out->AddNumbers(match.left_time, match.right_time, 0, within);
     else out->AddNumbers(match.left_time, match.right_time, within ? std::optional(-*within) : std::nullopt, 0);
+    if (within) out->ends_ = PieceFilter::Ends{match.left_time, match.left_time, match.forward ? Int128{0} : -*within, match.forward ? *within : Int128{0}};
   }
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
     const auto left = join.left_keys[k], right = join.right_keys[k];
@@ -103,7 +107,10 @@ bool LeftFirst::Look(QueryState& query, OutputState& left) {
       return false;
     }
   }
-  if (all) SetValues();
+  if (all) {
+    SetValues();
+    MakePieces(query);
+  }
   {
     std::lock_guard lock(left.mutex);
     left.GiveBack(std::move(batches_));
@@ -144,6 +151,20 @@ void LeftFirst::Add(const Batch& batch) {
       if (!text.value && value->size() <= kMostText) text.value = *value;
       else text.differ = !text.value || *text.value != *value;
     }
+  }
+}
+
+void LeftFirst::MakePieces(QueryState& query) {
+  // To put a left row in takes about as long as to test some right ones.
+  constexpr uint64_t kRightRows = 16;
+  const auto &left = join_.left.plan->schema.fields, &right = join_.right.plan->schema.fields;
+  if (!ends_ || right_rows_ / kRightRows < rows_) return;
+  for (const auto end : {ends_->first, ends_->last}) if (left[end].type != right[join_.asof->right_time].type) return;
+  for (size_t k = 0; k < join_.left_keys.size(); ++k) if (left[join_.left_keys[k]].type != right[join_.right_keys[k]].type) return;
+  try {
+    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, scan_waits_);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
   }
 }
 

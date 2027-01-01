@@ -10,6 +10,7 @@
 
 #include "../join.h"
 #include "../one_row.h"
+#include "piece_filter.h"
 
 namespace quixote::detail {
 // How many left rows are few. Tests set less.
@@ -31,6 +32,13 @@ class LeftFirst {
   // For the rows of the right side. A scan that gets any of them waits for gate().
   const WaitingConditions& conditions() const { return conditions_; }
   const std::shared_ptr<std::atomic<bool>>& gate() const { return values_->gate(); }
+  // Whether pieces() can have something. Then the join begins with the left rows even if no scan waits for them. The right side is a table or a
+  // scan, so it has no part that the left side needs, too.
+  bool MakesPieces() const { return ends_ && right_rows_; }
+  // Says that a scan waits and then leaves out the right rows before and after the time of all left ones.
+  void ScanWaits() { scan_waits_ = true; }
+  // After Look() has said so: tells more about single right rows, if the left ones are few beside them and each has a range.
+  const PieceFilter* pieces() const { return pieces_.get(); }
   // Looks at the rows that have come. Returns whether it is known if they are few. All contexts call this until then.
   bool Look(QueryState& query, OutputState& left);
 
@@ -56,6 +64,7 @@ class LeftFirst {
   std::shared_ptr<const BoundExpr> ValueAt(size_t place, const Type& type);
   void Add(const Batch& batch);
   void SetValues();
+  void MakePieces(QueryState& query);
 
   const JoinPlan& join_;
   std::shared_ptr<OnlyRow> values_ = std::make_shared<OnlyRow>(std::make_shared<std::atomic<bool>>(false));
@@ -63,6 +72,10 @@ class LeftFirst {
   std::vector<Numbers> numbers_;
   std::vector<Text> texts_;
   size_t places_ = 0;
+  std::optional<PieceFilter::Ends> ends_;
+  uint64_t right_rows_ = 0;  // of a table or a scan
+  bool scan_waits_ = false;
+  std::shared_ptr<const PieceFilter> pieces_;
   std::atomic<bool> known_{false}, looks_{false};
   // Of the context that looks.
   std::pmr::vector<Batch> batches_;

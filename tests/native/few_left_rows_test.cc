@@ -111,6 +111,35 @@ void TheRightSideGivesWhatCounts(Session& session) {
     }
   }
 }
+
+// Ten trades over all of the time. One range of time for all of them says little, but the join leaves out most quotes before it sorts them.
+void TradesFarApart(Session& session) {
+  session.Execute("CREATE TABLE apart AS SELECT range % 2 AS k, 's' || range % 2 AS sym, TIMESTAMP '2026-01-05 10:02:00' + range * INTERVAL 5 MINUTE AS at FROM range(10)");
+  const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("bid").FirstValue().Alias("first")};
+  const auto trades = session.Sql("SELECT * FROM apart"), ends = session.Sql("SELECT k, sym, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM apart"),
+             gaps = session.Sql("SELECT k, NULLIF(sym, 's1') AS sym, if(at < TIMESTAMP '2026-01-05 10:20:00', NULL, at) AS at FROM apart");
+  // No condition reaches the scan of the last one, because its time can overflow.
+  for (const std::string source : {"memory", "file", "(SELECT k, sym, ts - INTERVAL 1 HOUR + INTERVAL 1 HOUR AS ts, bid FROM file)"}) {
+    const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM " + source);
+    const auto check = [&](const std::string& name, const Query& query) {
+      const auto all = [&] { const Few none(0); return Run(query); }();
+      const auto some = Run(query);
+      if (some.rows != all.rows || some.rows.size() != 10) throw std::runtime_error(name + " over " + source + ": another answer");
+      // A batch of which more than half can count stays whole.
+      if (all.taken != 3000 || some.taken > 1500) throw std::runtime_error(name + " over " + source + ": the join got " + std::to_string(some.taken) + " rows");
+    };
+    const std::vector<std::string> number{"k"}, text{"sym"}, both{"sym", "k"};
+    for (const auto& by : {number, text, both, std::vector<std::string>{}}) {
+      const auto name = std::to_string(by.size()) + " keys";
+      check("a window, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", sums, {Seconds(-30), Seconds(0)}));
+      check("the last quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.within = Seconds(10)}));
+      check("the next quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true, .within = Seconds(10)}));
+    }
+    check("a quote at the same time", trades.AsofJoin(quotes, number, number, "at", "ts", {.within = Seconds(0)}));
+    check("a window whose ends are columns", ends.WindowJoin(quotes, number, number, "", "ts", sums, {Col("a"), Col("b")}));
+    check("rows without a time or a key", gaps.WindowJoin(quotes, text, text, "at", "ts", sums, {Seconds(-30), Seconds(30)}));
+  }
+}
 }  // namespace
 
 int main() {
@@ -118,4 +147,5 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   Tables tables(dir.generic_string());
   RUN(TheRightSideGivesWhatCounts(tables.session));
+  RUN(TradesFarApart(tables.session));
 }

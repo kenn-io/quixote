@@ -8560,10 +8560,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     const auto right_begin = stages.size();
     AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices, std::move(right_waiting));
-    // It is no use to begin with the left rows if no scan on the right wants to know anything of them.
-    if (left_first && std::ranges::none_of(stages.begin() + static_cast<std::ptrdiff_t>(right_begin), stages.end(), [&](const Stage& stage) {
-          return std::ranges::find(stage.build_gates, left_first->gate()) != stage.build_gates.end();
-        })) left_first = nullptr;
+    if (left_first) {
+      const bool waits = std::ranges::any_of(stages.begin() + static_cast<std::ptrdiff_t>(right_begin), stages.end(), [&](const Stage& stage) {
+        return std::ranges::find(stage.build_gates, left_first->gate()) != stage.build_gates.end();
+      });
+      // It is no use to begin with the left rows if neither the join nor a scan on the right wants to know anything of them.
+      if (waits) left_first->ScanWaits();
+      else if (!left_first->MakesPieces()) left_first = nullptr;
+    }
     if (!left_first && !join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
     if (output->profiler) {
