@@ -143,6 +143,7 @@ struct OutputState {
     return first;
   }
   // For a consumer that has looked at some batches first. It gets them again, before all others. They take none of the producer's room.
+  // They have no place number any more: TakeBatch() leaves `ordinal` as it is. So this is only for a consumer that does not ask for one.
   void GiveBack(std::pmr::vector<Batch> batches) {
     returned = std::move(batches);
     if (!returned.empty()) has_batch.store(true, std::memory_order_release);
