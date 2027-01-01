@@ -366,6 +366,188 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
 }
+
+// Lock-free scalar aggregate over an in-memory table: exercise end-of-input transitions under
+// ChosenOrder across last batch vs last context, empty tables, more contexts than batches,
+// sliced batches, errors in one context, and cancellation.
+void LockFreeTableAggregateEndsCleanly() {
+  constexpr uint64_t kLimit = 64 << 20;
+  const auto sum_plan = BindGroupBy(BindInput(kPairs), {}, {Col("b").Sum(), Col("a").Count()});
+  const auto make_table = [](size_t num_batches, size_t rows_per_batch, int64_t val = 3) {
+    std::vector<Batch> batches;
+    for (size_t i = 0; i < num_batches; ++i) {
+      batches.push_back(FixtureBatch(kPairs, {Cells(rows_per_batch, Cell(int64_t{1})),
+                                              Cells(rows_per_batch, Cell(val))}));
+    }
+    return Table::FromBatches(kPairs, std::move(batches));
+  };
+
+  // 1. Empty table (0 batches and 1 empty batch), 2. more contexts than batches (1 and 2 batches on 5 contexts),
+  // and 3. many batches (9 batches on 5 contexts), both collect and streaming, 1 and 3 threads.
+  for (const auto& [num_batches, rows_per_batch] : std::vector<std::pair<size_t, size_t>>{{0, 0}, {1, 0}, {1, 5}, {2, 4}, {9, 3}}) {
+    const Table table = make_table(num_batches, rows_per_batch, 3);
+    const int64_t total_rows = static_cast<int64_t>(num_batches * rows_per_batch);
+    const Cell want_sum = total_rows ? Cell(total_rows * 3) : Cell{};
+    for (const bool collect : {true, false}) {
+      for (const size_t threads : {size_t{1}, size_t{3}}) {
+        for (uint64_t seed = 0; seed < 4; ++seed) {
+          Fixture f(kContexts, {}, kLimit);
+          f.order->Seed(seed);
+          const auto plan = std::make_shared<BoundPlan>(sum_plan);
+          const auto output = std::make_shared<OutputState>();
+          if (!collect) {
+            output->internal_sink = true;
+            output->max_buffered = 4;
+          }
+          auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, collect, kContexts, kLimit).invoke;
+          std::optional<Batch> streamed;
+          const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+            if (collect) {
+              if (output->table) return InvokeResult::Finished;
+              const auto result = invoke(state, index);
+              if (output->table) state.Wake();
+              return output->table ? InvokeResult::Finished : result;
+            }
+            {
+              std::lock_guard lock(output->mutex);
+              while (output->batch) {
+                bool wake = false;
+                streamed = output->TakeBatch(&wake);
+                if (wake) state.Wake();
+              }
+              if (output->finished) return InvokeResult::Finished;
+            }
+            return invoke(state, index);
+          }, {}, [output] { output->Fail(); }, kContexts);
+          f.order->RunToEnd(*query, threads);
+          if (collect) {
+            CHECK(output->table && Values(*output->table, 0) == Cells{want_sum} &&
+                  Values(*output->table, 1) == Cells{total_rows});
+          } else {
+            {
+              std::lock_guard lock(output->mutex);
+              while (output->batch) {
+                bool wake = false;
+                streamed = output->TakeBatch(&wake);
+              }
+            }
+            CHECK(streamed);
+            const auto out_table = Table::FromBatches(streamed->schema(), {*streamed});
+            CHECK(Values(out_table, 0) == Cells{want_sum} && Values(out_table, 1) == Cells{total_rows});
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Last context finishes after the last batch (context 0 is withheld until others finish, and vice versa).
+  for (const bool skip_first : {true, false}) {
+    const Table table = make_table(6, 4, 5);
+    for (uint64_t seed = 0; seed < 5; ++seed) {
+      Fixture f(kContexts, {}, kLimit);
+      f.order->Seed(seed);
+      const auto plan = std::make_shared<BoundPlan>(sum_plan);
+      const auto output = std::make_shared<OutputState>();
+      auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
+      const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+        if (output->table) return InvokeResult::Finished;
+        if (skip_first && index == 0) return InvokeResult::Waiting;
+        const auto result = invoke(state, index);
+        if (output->table) state.Wake();
+        return output->table ? InvokeResult::Finished : result;
+      }, {}, [output] { output->Fail(); }, kContexts);
+      f.order->RunToEnd(*query, 3);
+      CHECK(output->table && Values(*output->table, 0) == Cells{int64_t{120}} &&
+            Values(*output->table, 1) == Cells{int64_t{24}});
+    }
+  }
+
+  // 5. Large single batch split with step_rows = 2 across 5 contexts.
+  {
+    const struct ResetStep {
+      ~ResetStep() { ReadAheadSettings().step_rows = rows; }
+      const uint64_t rows = ReadAheadSettings().step_rows.exchange(2);
+    } reset;
+    const Table table = make_table(1, 11, 7);
+    for (const size_t threads : {size_t{1}, size_t{3}}) {
+      for (uint64_t seed = 0; seed < 4; ++seed) {
+        Fixture f(kContexts, {}, kLimit);
+        f.order->Seed(seed);
+        const auto plan = std::make_shared<BoundPlan>(sum_plan);
+        const auto output = std::make_shared<OutputState>();
+        auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
+        const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+          if (output->table) return InvokeResult::Finished;
+          const auto result = invoke(state, index);
+          if (output->table) state.Wake();
+          return output->table ? InvokeResult::Finished : result;
+        }, {}, [output] { output->Fail(); }, kContexts);
+        f.order->RunToEnd(*query, threads);
+        CHECK(output->table && Values(*output->table, 0) == Cells{int64_t{77}} &&
+              Values(*output->table, 1) == Cells{int64_t{11}});
+      }
+    }
+  }
+
+  // 6. Error in one batch (int64 overflow in sum(b)) propagates cleanly without hanging peers.
+  {
+    std::vector<Batch> batches;
+    batches.push_back(FixtureBatch(kPairs, {{int64_t{1}, int64_t{2}}, {int64_t{10}, int64_t{20}}}));
+    batches.push_back(FixtureBatch(kPairs, {{int64_t{3}, int64_t{4}}, {INT64_MAX, int64_t{1}}}));
+    batches.push_back(FixtureBatch(kPairs, {{int64_t{5}, int64_t{6}}, {int64_t{30}, int64_t{40}}}));
+    batches.push_back(FixtureBatch(kPairs, {{int64_t{7}, int64_t{8}}, {int64_t{50}, int64_t{60}}}));
+    const Table table = Table::FromBatches(kPairs, std::move(batches));
+    for (const size_t threads : {size_t{1}, size_t{3}}) {
+      for (uint64_t seed = 0; seed < 5; ++seed) {
+        Fixture f(kContexts, {}, kLimit);
+        f.order->Seed(seed);
+        const auto plan = std::make_shared<BoundPlan>(sum_plan);
+        const auto output = std::make_shared<OutputState>();
+        auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
+        const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+          if (output->table) return InvokeResult::Finished;
+          const auto result = invoke(state, index);
+          if (output->table) state.Wake();
+          return output->table ? InvokeResult::Finished : result;
+        }, {}, [output] { output->Fail(); }, kContexts);
+        bool overflowed = false;
+        try {
+          f.order->RunToEnd(*query, threads);
+        } catch (const EngineError& error) {
+          overflowed = error.code() == ErrorCode::Invalid;
+        }
+        CHECK(overflowed);
+      }
+    }
+  }
+
+  // 7. Cancellation after one step ends cleanly across all contexts.
+  {
+    const Table table = make_table(20, 4, 2);
+    for (const size_t threads : {size_t{1}, size_t{3}}) {
+      for (uint64_t seed = 0; seed < 4; ++seed) {
+        Fixture f(kContexts, {}, kLimit);
+        f.order->Seed(seed);
+        const auto plan = std::make_shared<BoundPlan>(sum_plan);
+        const auto output = std::make_shared<OutputState>();
+        auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
+        std::atomic<int> steps{0};
+        const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+          const auto result = invoke(state, index);
+          if (steps.fetch_add(1, std::memory_order_relaxed) == 2) state.Cancel();
+          return result;
+        }, {}, [output] { output->Fail(); }, kContexts);
+        bool cancelled = false;
+        try {
+          f.order->RunToEnd(*query, threads);
+        } catch (const EngineError& error) {
+          cancelled = error.code() == ErrorCode::Cancelled;
+        }
+        CHECK(cancelled);
+      }
+    }
+  }
+}
 // A step takes two rows of a table or a stage, and all threads take part in each round of a recursion.
 struct SmallSteps {
   ~SmallSteps() { ReadAheadSettings().step_rows = rows, RoundRowsPerContext() = round_rows; }
@@ -626,6 +808,7 @@ int main() {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
       {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
+      {"LockFreeTableAggregateEndsCleanly", LockFreeTableAggregateEndsCleanly},
       {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"NobodySleepsBesideWork", NobodySleepsBesideWork}, {"AWriteTellsTheOthers", AWriteTellsTheOthers}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
