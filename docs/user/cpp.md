@@ -129,6 +129,19 @@ much it may keep, or to zero to keep none. See
 [memory between queries](python.md#memory-between-queries) for the default and
 for when the memory goes back.
 
+## Share an in-memory database
+
+Use `Database::Make(runtime)` and `db->Connect()` to open several sessions
+against the same in-memory `main` schema on one runtime. Ordinary tables and
+views survive after all sessions close while the database handle stays alive;
+temporary objects, registered queries, host functions, external catalogs,
+file-format SQL hooks and `Session::Cancel()` remain per session. Materialize
+remote or expensive inputs once with `CREATE TABLE ... AS SELECT`: stored
+tables stay in `held_bytes` until dropped or until the database and its
+sessions are destroyed. Another session reading a shared file registered with
+`RegisterParquet` or `RegisterVortex` still needs `EnableParquetSql` or
+`EnableVortexSql` on that session.
+
 ## Exchange Arrow data
 
 Link `Quixote::interchange` and include `<quixote/interchange.h>` for the functions below. They
