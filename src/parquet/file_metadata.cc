@@ -2450,7 +2450,8 @@ Footer FooterReader::Read(const File& file) {
 
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
-                                        const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string) {
+                                        const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string,
+                                        bool each_whole) {
   const bool require_all = !columns && !table;
   // Of the file that comes next.
   const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
@@ -2471,48 +2472,75 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
   };
   std::vector<FileMetadata> files;
   files.reserve(footers.size());
+  // The files of a data set have one schema, or a few if it is some years old or has several writers. These are the ones so far, the last one
+  // used first. To resolve one takes many times as long as to recognize it.
+  struct Known {
+    FooterSchema schema;
+    size_t file;  // that had it first
+  };
+  constexpr size_t kMostKnown = 16;  // Each holds a part of a footer.
+  std::vector<std::unique_ptr<Known>> known;
+  const auto match = [&](size_t f, int64_t& rows) -> std::pair<const FooterSchema*, std::optional<SplitList>> {
+    for (auto place = known.begin(); place != known.end(); ++place) {
+      const auto& [schema, first] = **place;
+      if (ids_of(f) != ids_of(first) || !same_names(f, first)) continue;  // The same names can mean other columns.
+      auto list = schema.Match(footers[f], rows, share);
+      if (!list) continue;
+      std::rotate(known.begin(), place, place + 1);
+      return {&schema, std::move(list)};
+    }
+    return {};
+  };
   auto most = footers.size();
   while (files.size() < footers.size()) {
+    // Read the row groups of all that follow with a known schema together. If one turns out to have another, what was read of those
+    // after it is lost. Then take only a few next time.
+    std::vector<SplitList> lists;
+    std::vector<std::pair<const FooterSchema*, int64_t>> of_lists;
+    const auto together = files.size();
+    for (size_t f = together; f < footers.size() && lists.size() < most; ++f) {
+      int64_t rows = 0;
+      auto [schema, list] = match(f, rows);
+      if (!schema) break;
+      lists.push_back(std::move(*list));
+      of_lists.emplace_back(schema, rows);
+    }
+    if (!lists.empty()) {
+      ReadPieces(lists, share);
+      for (size_t i = 0; i < lists.size(); ++i) {
+        auto& next = footers[files.size()];
+        const auto& schema = *of_lists[i].first;
+        const auto rows = of_lists[i].second;
+        GroupList groups;
+        CompactReader in(next.bytes.get(), next.bytes.get() + next.length);
+        try {
+          groups = lists[i].Finish(in);
+        } catch (const EngineError&) { break; }
+        // Fields between the row groups and the matching suffix may replace the schema.
+        if (in.remaining() != schema.suffix) break;
+        files.push_back(named(files.size(), [&] {
+          return Assemble(std::move(next), std::move(groups), schema, rows, ledger, table, file_of(files.size()));
+        }));
+      }
+      const auto read = files.size() - together;
+      most = read < lists.size() ? 2 * read + 1 : std::max(most, 2 * read + 1);
+      if (read == lists.size()) continue;
+    }
+    // The next one has a schema of its own.
     auto& footer = footers[files.size()];
-    FooterSchema schema;
+    auto fresh = std::unique_ptr<Known>(new Known{{}, files.size()});
     files.push_back(named(files.size(), [&] {
-      auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share, table,
-                                  ids_of(files.size()), files.empty() ? nullptr : files.front().unread.get(), binary_as_string,
-                                  names_of(files.size()));
-      return Assemble(std::move(footer), std::move(decoded), schema, schema.rows, ledger, table, file_of(files.size()));
+      const auto* unread = files.empty() || each_whole ? nullptr : files.front().unread.get();
+      auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, fresh->schema, share, table,
+                                  ids_of(files.size()), unread, binary_as_string, names_of(files.size()));
+      return Assemble(std::move(footer), std::move(decoded), fresh->schema, fresh->schema.rows, ledger, table, file_of(files.size()));
     }));
-    GroupList groups;
-    if (!columns && !table) {
+    if (known.size() == kMostKnown) known.pop_back();
+    known.insert(known.begin(), std::move(fresh));
+    if (!columns && !table && !each_whole) {
       columns.emplace();
       for (const auto& field : files.front().schema.fields) columns->push_back(field.name);
     }
-    // The files of a data set mostly have one schema. Read the row groups of all that follow
-    // with the same one together. If one turns out to have another, what was read of those
-    // after it is lost. Then take only a few next time.
-    std::vector<SplitList> lists;
-    std::vector<int64_t> rows;
-    const auto together = files.size();
-    for (size_t f = together; f < footers.size() && lists.size() < most; ++f) {
-      if (ids_of(f) != ids_of(together - 1) || !same_names(f, together - 1)) break;  // The same names can mean other columns.
-      auto list = schema.Match(footers[f], rows.emplace_back(), share);
-      if (!list) break;
-      lists.push_back(std::move(*list));
-    }
-    if (lists.empty()) continue;
-    ReadPieces(lists, share);
-    for (size_t i = 0; i < lists.size(); ++i) {
-      auto& next = footers[files.size()];
-      CompactReader in(next.bytes.get(), next.bytes.get() + next.length);
-      try {
-        groups = lists[i].Finish(in);
-      } catch (const EngineError&) { break; }
-      // Fields between the row groups and the matching suffix may replace the schema.
-      if (in.remaining() != schema.suffix) break;
-      files.push_back(named(files.size(), [&] {
-        return Assemble(std::move(next), std::move(groups), schema, rows[i], ledger, table, file_of(files.size()));
-      }));
-    }
-    most = 2 * (files.size() - together) + 1;
   }
   return files;
 }

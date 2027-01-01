@@ -1067,8 +1067,8 @@ struct BoundMetadata {
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
     const auto decode = [&](std::vector<Footer> some, std::optional<std::vector<std::string>> names, const TableColumns* as,
-                            std::span<const TableFile> of) {
-      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, of, options.binary_as_string);
+                            bool each_whole = false) {
+      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole);
     };
     std::vector<FileMetadata> decoded;
     // The types and rules for NULL of all files. False if a column has none for all. `noted` has the same types, but lengths of time
@@ -1094,7 +1094,7 @@ struct BoundMetadata {
     std::exception_ptr differs;
     const bool compare = !table && files.size() > 1;  // Files with the same columns need no more than this first look.
     try {
-      decoded = decode(compare ? footers : std::move(footers), columns, table, table_files);
+      decoded = decode(compare ? footers : std::move(footers), columns, table);
     } catch (const EngineError& error) {
       if (!compare || (error.code() != ErrorCode::Invalid && error.code() != ErrorCode::NotImplemented)) throw;
       differs = std::current_exception();
@@ -1102,13 +1102,13 @@ struct BoundMetadata {
     if (differs || !join(table)) {
       if (!compare) throw EngineError(ErrorCode::Internal, "a Parquet file does not have the types of its table");
       decoded.clear();
-      auto common = Compare(footers, table_files, columns, options.union_by_name, differs, decode);
+      auto common = Compare(decode(footers, std::nullopt, nullptr, true), table_files, columns, options.union_by_name, differs);
       std::vector<std::string> names;
       for (const auto& column : common.columns) names.push_back(column.name);
       std::optional<TableColumns> all;
       if (options.union_by_name) all = TableColumns::OfFiles(std::move(common.columns), ledger);
       for (size_t f = 0; f < files.size(); ++f) table_files[f].names = &common.names[f];
-      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr, table_files);
+      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr);
       if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
       data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
     }
@@ -1132,15 +1132,10 @@ struct BoundMetadata {
   }
 
   // What the files have in common, or those of `columns`. `differs` is why they are not all the same, if there is an error for that.
-  template <class Decode>
-  static CommonColumns Compare(const std::vector<Footer>& footers, std::span<const TableFile> files, const std::optional<std::vector<std::string>>& columns,
-                               bool union_by_name, const std::exception_ptr& differs, const Decode& decode) {
-    std::vector<FileMetadata> whole;
+  static CommonColumns Compare(const std::vector<FileMetadata>& whole, std::span<const TableFile> files,
+                               const std::optional<std::vector<std::string>>& columns, bool union_by_name, const std::exception_ptr& differs) {
     std::vector<std::string_view> names;
-    for (size_t f = 0; f < files.size(); ++f) {
-      whole.push_back(std::move(decode({footers[f]}, std::nullopt, nullptr, files.subspan(f, 1)).front()));
-      names.push_back(files[f].name);
-    }
+    for (const auto& file : files) names.push_back(file.name);
     auto common = CompareFiles(whole, names, union_by_name);
     if (!columns) return common;
     CommonColumns chosen;
