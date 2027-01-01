@@ -2735,35 +2735,39 @@ std::pair<std::optional<double>, double> MostValues(const Relation& rel, const s
   return {column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows};
 }
 
-// Whether the only key, a column of whole numbers, has very many values. Nothing if nobody knows. With fewer, one set of the
-// different (key, value) pairs is faster than to group by both first, and takes a fraction of the memory.
-std::optional<bool> HasManyGroups(const Relation& rel, const GroupEnv& group) {
+// Whether the only key, a column of whole numbers, has very many values: more than one for each `rows_each` rows. Nothing if
+// nobody knows. With fewer, one set of the different (key, value) pairs is faster than to group by both first, and takes a
+// fraction of the memory.
+std::optional<bool> HasManyGroups(const Relation& rel, const GroupEnv& group, double rows_each) {
   if (group.keys.size() != 1) return {};
   const auto& key = group.keys.front();
   const auto* column = GroupKeyColumn(rel, *key.ast);
   if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return {};
-  constexpr double kFewKeys = 1.0 / 256;  // For each row. To group by both was faster with 1 / 100, also for sorted rows.
   const auto [keys, rows] = MostValues(rel, column->physical);
-  return keys ? std::optional(*keys > rows * kFewKeys) : std::nullopt;
+  return keys ? std::optional(*keys * rows_each > rows) : std::nullopt;
 }
 
-// DistinctState can skip adjacent equal (key, value) pairs for these
-// integer columns. Text tuples are cheaper to deduplicate separately.
-// So are pairs with very many keys: each thread has a part of nearly every group then, and to put these together takes
-// longer than a step of its own.
+// Whether the sets of DistinctParts are the fastest way for the only aggregate, a count(DISTINCT). Without a key they nearly
+// always are. With very many keys each thread has a part of nearly every group, and to put these together takes longer than a
+// step of its own.
 bool PreferSingleStageDistinctCount(const Relation& rel, const GroupEnv& group) {
   using detail::Op;
   if (group.aggs.size() != 1 || group.keys.size() > 1) return false;
   const auto& count = detail::ExprAccess::Get(group.aggs.front().agg_expr).left;  // beneath Alias
-  if (!count || count->op != Op::CountDistinct || count->left->op != Op::Column) return false;
-  const auto& fields = rel.query.schema().fields;
-  const auto value = std::ranges::find(fields, count->left->name, &Field::name);
-  if (value == fields.end() || value->type != Type::Int64) return false;
-  if (!group.keys.empty()) return HasManyGroups(rel, group) == false;
-
-  // A global DISTINCT can use one bit per value for dense integers. Keep
-  // that plan when the column's range is smaller than the input row count.
-  const auto [values, rows] = MostValues(rel, value->name);
+  if (!count || count->op != Op::CountDistinct) return false;
+  const auto type = detail::BindSelect(detail::BindInput(rel.query.schema()), {detail::ExprAccess::Make(*count->left)}).schema.fields.front().type;
+  // Few values are possible, or the sets do not take them.
+  if (type == Type::Boolean || (type.integer_bits() && type.integer_bits() <= 16) || type.is_nested()) return false;
+  if (!group.keys.empty()) {
+    const bool wide = type.id() == TypeId::Decimal128 && type.precision() > 18;
+    // One set was up to twice as fast with up to a group for 64 rows, but for pairs that all differ on 64 threads. With a group
+    // for 20 rows it can take twice as long.
+    return !type.has_byte_offsets() && !wide && HasManyGroups(rel, group, 64) == false;
+  }
+  if (count->left->op != Op::Column) return true;
+  // A grouping can use one bit per value for dense integers. Keep that plan when the column's range is smaller than the input
+  // row count.
+  const auto [values, rows] = MostValues(rel, count->left->name);
   return !values || *values >= rows;
 }
 
@@ -3962,10 +3966,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       // GroupBy binds a lone distinct aggregate in two stages. A companion
       // row count selects its native distinct plan. No projection reads the
       // count, so column pruning drops it before execution.
-      if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv)) {
-        gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
-      }
-      const auto many = has_distinct_agg && gb_aggs.size() > 1 ? HasManyGroups(rel, genv) : std::nullopt;
+      const bool single = gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv);
+      if (single) gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
+      const auto many = single ? std::optional(false) : has_distinct_agg && gb_aggs.size() > 1 ? HasManyGroups(rel, genv, 256) : std::nullopt;
       rel.query = many ? detail::QueryAccess::GroupBy(rel.query, std::move(gb_keys), std::move(gb_aggs), many)
                        : GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
     }

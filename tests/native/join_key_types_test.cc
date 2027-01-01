@@ -101,7 +101,8 @@ void EveryPairOfIntegers(bool sorted) {
       f.Memory("s", right.name, Texts(keys));
       int64_t count = 0, sum = 0, without = 0;
       for (size_t i = 0; i < rows.size(); ++i) if (std::ranges::binary_search(keys, rows[i])) ++count, sum += static_cast<int64_t>(i);
-      for (const auto key : keys) without += std::ranges::find(rows, key) == rows.end();
+      // With a predicate: the C++ library of Windows does not compile a search for a number of 128 bits.
+      for (const auto key : keys) without += std::ranges::none_of(rows, [&](Int128 n) { return n == key; });
       const auto expected = std::to_string(count) + "|" + std::to_string(sum);
       for (const bool disk : {false, true}) {
         if (disk && sorted) continue;  // Its filter does not depend on the order.
@@ -114,7 +115,7 @@ void EveryPairOfIntegers(bool sorted) {
       // Few keys, so that only their rows come from the scan. UBIGINT has numbers that no filter can have.
       f.Memory("s", right.name, {"5", "44"});
       const auto [few, rows_out] = f.Run("SELECT count(*), CAST(min(t.k) AS BIGINT) FROM t JOIN s ON t.k = s.k");
-      const auto wanted = std::ranges::count(rows, Int128{5}) + std::ranges::count(rows, Int128{44});
+      const auto wanted = std::ranges::count_if(rows, [](Int128 n) { return n == 5 || n == 44; });
       CHECK(few == std::to_string(wanted) + "|5");
       const bool filters = left.name != "UBIGINT" && right.name != "UBIGINT";
       if (filters != (rows_out == static_cast<uint64_t>(wanted))) std::fprintf(stderr, "%s with %s: %zu rows from the scan\n", left.name.c_str(), right.name.c_str(), static_cast<size_t>(rows_out));
