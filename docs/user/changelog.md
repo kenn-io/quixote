@@ -34,8 +34,9 @@ it has ended. **Two kinds of programs in Sancho have to change: look at the list
 - **A single text that is larger than the memory limit of a query** is an error now also where only something computed from it is wanted, as in
   `SELECT i, octet_length(d) FROM t ORDER BY i LIMIT 1`. To return or to change such a text has always needed the memory (#1590).
 - **A registered table keeps the short form of repeated texts,** such as the categories of pandas and Polars. So a query that returns all of them, such as
-  `SELECT * FROM t`, now writes them out itself and needs the memory for that. With a small `query_memory_limit` it can be refused where it worked. Use
-  `stream()` or a higher limit (#1484).
+  `SELECT * FROM t`, now writes them out itself. That takes time, 5 ms for a million rows and 17 with a limit of 256 MiB, and it needs the memory for the
+  texts. With a small `query_memory_limit` it can be refused where it worked. Use `stream()` or a higher limit (#1484). With little memory,
+  [some other queries](#disappoint-090) take longer, too.
 - **On Linux, the dump of a crashed program leaves out the memory that Quixote reserves,** and with it most rows of its queries. Small blocks and the data
   of your own program can still be in it, so treat a dump as before. In return the program ends at once. Until now that took minutes on some systems
   (#1536).
@@ -112,11 +113,26 @@ Each change was measured against the code right before it, mostly on workstation
 
 ### What can disappoint { #disappoint-090 }
 
-- **Registered tables with categories are slower in two cases.** `SELECT *` of everything takes some milliseconds each time, 5 for 2 million rows, because
-  it writes the texts out. And with many threads and only a few megabytes of memory for each of them, the threads can wait for each other most of the time.
-  `GROUP BY upper(d)` over a million rows takes 110 and not 9 ms, with 16 threads and 40 MiB. The worst that we found is a sort above `EXISTS` on such a
-  text: 300,000 rows take 3 seconds and not 0.03 with 32 threads and 6 MiB, and about as long as before with 8 threads. A higher `query_memory_limit` or
-  fewer threads help, and with enough memory the sort takes as long as before, and the grouping up to a third longer (#1484, to be repaired with #1256).
+**Registered tables with categories take longer where a query needs the text of every row,** to return it or to compute from it. They behave like a Parquet
+file there now. In 0.8.0 the texts were written out at registration, which took about 80 ms for a million rows. Now that takes less than 1 ms, and each
+such query writes them out. With less than about 64 MiB of memory for each thread, the threads also wait for their turn, as they always have over a Parquet
+file. A million rows with 16 threads, in milliseconds:
+
+| Query | 0.8.0 | 0.9.0, limit of 256 MiB | 0.9.0, no limit |
+|---|---:|---:|---:|
+| `SELECT *` | 0.3 | 17 | 5 |
+| `SELECT upper(d)` | 10 | 67 | 10 |
+| `LEFT JOIN u ON upper(t.d) = u.k` | 17 | 82 | 14 |
+| `UNION ALL` of `d` and `upper(d)`, grouped | 16 | 97 | 19 |
+
+A higher `query_memory_limit` or fewer threads help: with 1 GiB, 16 threads take as long as without a limit. Or register the table with plain texts, and
+all is as in 0.8.0: `table.set_column(0, "d", table["d"].cast("string"))`. A `GROUP BY` of a computed text takes up to a third longer with one to four
+threads (#1484, #1657, to be repaired with #1256).
+
+- **A sort above `EXISTS` on a category** takes a hundred times as long with many threads and very little memory: 300,000 rows take 3 to 6 seconds and not
+  0.03, with 32 threads and 6 MiB. With 16 threads it takes 0.15 seconds. With 8 threads, or with enough memory, it takes about as long as before (#1256).
+- **`ORDER BY` something computed from a category, with a `LIMIT`,** can need a few MiB more than before if there is no directory for temporary files. That
+  matters only with limits of up to about 16 MiB (#1657).
 - **A filter on the key of a grouping whose values can fail** is tested for each row and not for each group. Mostly that is faster. In the worst case that
   we found it costs 2.3 times the work (#1574).
 - **Counts of different values beside the `min` or `max` of a text** take 1.2 to 1.4 times as long in a few cases, mostly with 64 threads and more (#1547).

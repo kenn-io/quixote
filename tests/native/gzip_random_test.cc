@@ -169,9 +169,9 @@ class SlowDecoder {
       if (symbol > 285) throw Bad();
       const auto [length, length_bits] = kLengths[symbol - 257];
       const auto size = length + Bits(length_bits);
-      const auto far = Symbol(distance_tree);
-      if (far > 29) throw Bad();
-      const auto [least, distance_bits] = kDistances[far];
+      const auto back = Symbol(distance_tree);
+      if (back > 29) throw Bad();
+      const auto [least, distance_bits] = kDistances[back];
       const auto distance = least + Bits(distance_bits);
       if (distance > out_.size() - first_) throw Bad();
       for (unsigned i = 0; i < size; ++i) Write(out_[out_.size() - distance]);
@@ -341,18 +341,18 @@ class Writer {
     Tokens(literals, literal_codes, distances, distance_codes);
   }
   void Tokens(const Bytes& literals, const std::vector<unsigned>& literal_codes, const Bytes& distances, const std::vector<unsigned>& distance_codes) {
-    std::vector<size_t> bytes, lengths, far;
+    std::vector<size_t> bytes, lengths, backs;
     for (size_t i = 0; i < 256; ++i) if (literals[i]) bytes.push_back(i);
     for (size_t i = 257; i < 286; ++i) if (literals[i]) lengths.push_back(i);
-    for (size_t i = 0; i < 30; ++i) if (distances[i]) far.push_back(i);
+    for (size_t i = 0; i < 30; ++i) if (distances[i]) backs.push_back(i);
     const auto copies = Below(5);
     for (auto count = Below(Chance(30) ? 3000 : 100); count--;) {
       auto room = text_.size() - first_;
       // A copy out of the member before is not allowed, although all bytes and the checksum are right.
       if (first_ && Chance(1000)) room = text_.size();
-      const auto near = static_cast<size_t>(std::ranges::count_if(far, [&](size_t symbol) { return kDistances[symbol].first <= room; }));
-      if (!lengths.empty() && near && (bytes.empty() || Below(5) < copies)) {
-        const auto symbol = lengths[Below(lengths.size())], place = far[Below(near)];
+      const auto possible = static_cast<size_t>(std::ranges::count_if(backs, [&](size_t symbol) { return kDistances[symbol].first <= room; }));
+      if (!lengths.empty() && possible && (bytes.empty() || Below(5) < copies)) {
+        const auto symbol = lengths[Below(lengths.size())], place = backs[Below(possible)];
         const auto [least, length_bits] = kLengths[symbol - 257];
         const auto [nearest, distance_bits] = kDistances[place];
         const auto more = Below(size_t{1} << length_bits), further = Below(std::min<size_t>(size_t{1} << distance_bits, room - nearest + 1));
