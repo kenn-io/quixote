@@ -23,12 +23,14 @@ ExprPtr LessEqual(ExprPtr a, ExprPtr b) {
   return out;
 }
 
-// About how many rows a part of the query gives at most, as far as that is known.
+// About how many rows a part of the query gives at most. What nobody knows, such as the rows of a stream, counts as very many.
 uint64_t RowsOf(const Input& input) {
   CheckStack();
+  constexpr uint64_t kUnknown = uint64_t{1} << 40;
   if (input.join) return std::max(RowsOf(*input.join->left.input), RowsOf(*input.join->right.input));
   if (input.set_op) return RowsOf(*input.set_op->left.input) + RowsOf(*input.set_op->right.input);
-  return input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
+  if (input.table) return input.table->num_rows();
+  return (input.scan ? input.scan->EstimatedRows() : input.estimated_rows).value_or(kUnknown);
 }
 // How many rows a part may keep in memory until it has given its last one: the right side of a join, and what a step groups or puts in order.
 uint64_t RowsKept(const JoinChild& part) {
