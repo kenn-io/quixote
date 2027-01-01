@@ -1007,12 +1007,13 @@ void LeavesRoomForBatchesOfTheNextStep() {
     }
 }
 
-// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight.
+// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight. The result takes more memory
+// than the limit, so the next step keeps as many batches as it may.
 void LeavesRoomBehindAJoinOnDisk() {
   const auto directory = MakeTestDirectory("quixote-join-room");
   enum class Where { Memory, Disk, TooLittle };
   // All rows or the error for too little memory, but never fewer rows, and nothing stays behind.
-  const auto run = [&](int columns, std::size_t kept, uint64_t kib) {
+  const auto run = [&](int columns, std::size_t kept, uint64_t kib, int64_t probe_rows = 5000) {
     Schema schema;
     for (int c = 0; c < columns; ++c) schema.fields.push_back({c ? "c" + std::to_string(c) : "k", Type::Int64, true, {}});
     const auto rows_of = [&](int64_t step, int64_t count) {
@@ -1029,9 +1030,9 @@ void LeavesRoomBehindAJoinOnDisk() {
       Session session(runtime, kib << 10);
       uint64_t rows = 0;
       try {
-        QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
+        QueryAccess::StartSink(session.FromTable(rows_of(7, probe_rows)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
             [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(kept, rows); }, 1).Finish();
-        CHECK(rows == 80000);
+        CHECK(rows == static_cast<uint64_t>(8 * probe_rows));
       } catch (const EngineError& error) {
         CHECK(error.code() == ErrorCode::ResourceLimit);
         enough = false;
@@ -1049,8 +1050,8 @@ void LeavesRoomBehindAJoinOnDisk() {
   CHECK(kib > 3008 && kib < 4096);
   CHECK(run(8, 127, 8192) == Where::Memory);
   // Without any row, a batch of 24 columns takes 3 KiB. The next step keeps so many that this is more than an eighth
-  // of the limit.
-  CHECK(run(12, 180, 2400) == Where::Disk);
+  // of the limit. It takes more rows until it has as many.
+  CHECK(run(12, 180, 2400, 10000) == Where::Disk);
   std::filesystem::remove(directory);
 }
 
