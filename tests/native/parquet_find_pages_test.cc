@@ -10,6 +10,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "parquet/file.h"
@@ -194,7 +195,8 @@ void Forget(const std::filesystem::path& path, bool first = false) {
 
 // A file on a disk, of which all, nothing or some pieces are in memory.
 void OnADisk(const KindRows& rows, const PageLayout& layout) {
-  const auto file = MakeFile(rows.columns, layout);
+  Places places;
+  const auto file = MakeFile(rows.columns, layout, &places);
   const auto expected = Ask(file, 0, Most);
   const auto folder = MakeTestDirectory("quixote-find-pages");
   const auto path = folder / "rows.parquet";
@@ -207,8 +209,22 @@ void OnADisk(const KindRows& rows, const PageLayout& layout) {
   const auto parts = ask();
 #if defined(__APPLE__)  // On Linux, this depends on the file system.
   CHECK(parts > 0);
+  // And the contexts find the pages that the file was made of, also behind long headers.
+  const auto local = parquet_scan::OpenFile(path.string());
+  const auto metadata = parquet_scan::ReadMetadata(*local, {}, nullptr, {});
+  for (size_t g = 0; g < metadata.groups.size(); ++g)
+    for (size_t c = 0; c < rows.columns.size(); ++c) {
+      std::pmr::vector<parquet_scan::PageLocation> pages;
+      CHECK(parquet_scan::FindPages(*local, metadata.groups[g].Column(c), metadata.groups[g].rows, 0, metadata.groups[g].rows, {}, pages));
+      const auto made = std::ranges::count_if(places, [&](const auto& place) { return place.group == g && place.column == c; });
+      CHECK(std::cmp_equal(pages.size(), made));
+    }
 #endif
   Forget(path, true);
+#if defined(__APPLE__)
+  std::byte one;
+  CHECK(!local->ReadAvailable(0, {&one, 1}));
+#endif
   const auto none = ask();
   CHECK(none <= parts);
   std::minstd_rand random(2);
@@ -297,6 +313,11 @@ int main() {
 #endif
     layout.page = [](PageParts& page, size_t) { page.greatest.assign(1500, 'x'); };
     RUN(AllPages(rows, layout, 2));
+#if defined(__linux__) || defined(__APPLE__)
+    RUN(OnADisk(rows, layout));
+#endif
+    layout.page = [](PageParts& page, size_t) { page.greatest.assign(6000, 'x'); };
+    RUN(AllPages(rows, layout, 3));
   }
   auto rows = ShortPages(true, 7);
   std::vector<PageColumn> few;
