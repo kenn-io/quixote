@@ -1,24 +1,38 @@
 // SPDX-License-Identifier: MIT
 // Join build-side coded text dictionaries and counted-only text outputs:
 // duplicate build texts, NULLs in LEFT/RIGHT/FULL/CROSS joins, multi-batch builds,
-// spill safety (no coded column reaches disk), and non-aggregate consumers.
+// spill safety (no coded column reaches disk), non-aggregate consumers, and texts
+// that go through several joins.
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <map>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "batch.h"
 #include "check.h"
+#include "join.h"
 #include "memory.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/query.h"
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "runtime_factory.h"
+#include "scan.h"
+#include "show_row.h"
 #include "spill.h"
 #include "string_ops_view.h"
 #include "test_platform.h"
@@ -280,6 +294,210 @@ void MultiBatchBuildAndNonAggregateConsumers() {
   CHECK(filtered.size() == 22u);
 }
 
+// A table `f` whose texts come as numbers of dictionary entries wherever the query lets them. Two entries have the same text. After
+// some rows comes another dictionary, as in the next part of a file.
+struct TextScan final : ScanPlan {
+  static constexpr uint64_t kStep = 500, kDictionaryRows = 10 * kStep;
+  static constexpr std::array<std::string_view, 5> kTexts = {"one", "two", "a text of more than twelve bytes", "one", ""};
+  const uint64_t rows;
+  const Schema fields{{{"k", Type::Int64, false, {}}, {"j", Type::Int64, false, {}}, {"v", Type::Int64, false, {}},
+                       {"s", Type::Utf8, true, {}}, {"u", Type::Utf8, true, {}}}, {}};
+  mutable std::set<std::string> coded;  // the texts that the last query has taken like that
+  explicit TextScan(uint64_t rows) : rows(rows) {}
+  const Schema& schema() const override { return fields; }
+  std::optional<uint64_t> EstimatedRows() const override { return rows; }
+  void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override { quixote::detail::ProjectCodedText(plan, projection); }
+  struct State : ScanState {
+    const TextScan& plan;
+    const std::shared_ptr<QueryBudget> budget;
+    const std::vector<size_t> filters, outputs, coded;
+    const bool filtering;
+    std::vector<std::shared_ptr<const NestedColumns>> dictionaries;
+    std::atomic<uint64_t> next = 0;
+    struct Reader { std::vector<Column> made; uint64_t begin = 0; };
+    std::vector<Reader> readers;
+    State(const TextScan& plan, const std::shared_ptr<QueryBudget>& budget, const ScanProjection& projection, size_t contexts)
+        : plan(plan), budget(budget), filters(projection.filters), outputs(projection.outputs), coded(projection.coded_text),
+          filtering(projection.filtering), readers(contexts) {
+      for (uint64_t row = 0; row < plan.rows; row += kDictionaryRows)
+        dictionaries.push_back(NestedColumns::MakeDictionary(budget, Type::Utf8, kTexts.size(), MakeStrings(budget, kTexts.size(), 4, [&](size_t i) {
+          return StringValue(kTexts[(i + dictionaries.size()) % kTexts.size()]);
+        })));
+    }
+    Column Make(size_t column, uint64_t begin, uint64_t count) const {
+      if (column < 3) {
+        auto values = MutableBuffer::Allocate(budget, count * sizeof(int64_t));
+        for (uint64_t i = 0; i < count; ++i)
+          reinterpret_cast<int64_t*>(values.data())[i] = static_cast<int64_t>(column == 0 ? (begin + i) * 37 % 110 : column == 1 ? (begin + i) % 23 : begin + i);
+        return Column(std::move(values).Freeze(), {});
+      }
+      const auto is_null = [&](uint64_t i) { return (begin + i) % (column + 4) == 1; };
+      const auto text = [&](uint64_t i) { return (begin + i) / column % kTexts.size(); };
+      if (std::ranges::find(coded, column) == coded.end())
+        return MakeStrings(budget, count, 4, [&](size_t i) { return is_null(i) ? StringValue() : StringValue(kTexts[text(i)]); });
+      const auto place = begin / kDictionaryRows;  // where its texts are in this dictionary: that many places earlier
+      auto codes = MutableBuffer::Allocate(budget, count * sizeof(uint32_t)), valid = MutableBuffer::Allocate(budget, (count + 7) / 8);
+      std::memset(valid.data(), 0, (count + 7) / 8);
+      for (uint64_t i = 0; i < count; ++i) {
+        reinterpret_cast<uint32_t*>(codes.data())[i] = static_cast<uint32_t>((text(i) + kTexts.size() - place % kTexts.size()) % kTexts.size());
+        if (!is_null(i)) valid.data()[i / 8] |= std::byte(1 << (i % 8));
+      }
+      Column result(std::move(codes).Freeze(), std::move(valid).Freeze());
+      result.children = dictionaries[place];
+      return result;
+    }
+    std::span<const Column> Fill(Reader& reader, const std::vector<size_t>& columns, uint64_t count) const {
+      reader.made.clear();
+      for (const auto column : columns) reader.made.push_back(Make(column, reader.begin, count));
+      return reader.made;
+    }
+    ScanResult Next(QueryState&, size_t context, uint64_t max_rows, ScanWork&) override {
+      const auto step = std::min(kStep, max_rows);
+      auto& reader = readers[context];
+      reader.begin = next.fetch_add(step);
+      if (reader.begin >= plan.rows) return {ScanStatus::Finished, {}, 0, 0};
+      const auto count = std::min(step, plan.rows - reader.begin);
+      return {ScanStatus::Ready, Fill(reader, filtering ? filters : outputs, count), count, reader.begin};
+    }
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanOutput Hydrate(size_t context, uint32_t rows, std::span<const uint32_t>) override { return {Fill(readers[context], outputs, rows), false}; }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts,
+                                  std::span<const ScanKeyFilter>) const override {
+    coded.clear();
+    for (const auto column : projection.coded_text) coded.insert(fields.fields[column].name);
+    return std::make_unique<State>(*this, budget, projection, contexts);
+  }
+};
+
+std::vector<std::string> SortedRows(const Table& table) {
+  std::vector<std::string> rows;
+  for (const auto& batch : table.batches())
+    for (uint64_t row = 0; row < batch.num_rows(); ++row) rows.push_back(ShowRow(batch, row));
+  std::ranges::sort(rows);
+  return rows;
+}
+
+// A join hands on the texts of its left side as they come if the grouping behind it can read codes, and if it does not read them
+// itself. That goes through several joins.
+void TextsThroughJoins() {
+  auto runtime = MakeTestRuntime({.cpu_threads = 3});
+  Session session(runtime);
+  const auto scan = std::make_shared<TextScan>(1100);
+  session.RegisterQuery("f", QueryAccess::Make(session, std::make_shared<Input>(scan)));
+  session.Execute("CREATE TABLE a AS SELECT i AS aid, CASE WHEN i % 10 <> 4 THEN 'name ' || i % 8 END AS name, CASE WHEN i % 3 > 0 THEN 'one' END AS other "
+                  "FROM range(100) AS t(i)");
+  session.Execute("CREATE TABLE b AS SELECT i AS bid, CASE WHEN i % 7 <> 2 THEN 'label ' || i % 3 END AS label FROM range(4, 30) AS t(i)");
+  using Names = std::set<std::string>;
+  // Groups the result of a join by some columns, and says which texts of `f` come as codes for that. The rows have to be those of
+  // the same grouping of a table that has the result of the join, and so no codes.
+  const auto check = [&](const std::string& from, const std::vector<std::pair<std::string, Names>>& groupings) {
+    session.RegisterTable("joined", session.Sql("SELECT * FROM " + from).Collect());
+    for (const auto& [columns, coded] : groupings) {
+      const auto wanted = SortedRows(session.Sql("SELECT " + columns + " FROM joined GROUP BY ALL").Collect());
+      const auto rows = SortedRows(session.Sql("SELECT " + columns + " FROM " + from + " GROUP BY ALL").Collect());
+      if (rows != wanted || rows.size() < 2 || scan->coded != coded) std::cerr << columns << " FROM " << from << "\n";
+      CHECK(rows == wanted && rows.size() > 1 && scan->coded == coded);
+    }
+  };
+  for (const std::string first : {"", "LEFT ", "RIGHT ", "FULL "}) {
+    const auto one = "f " + first + "JOIN a ON k = aid";
+    check(one, {{"s, sum(v)", {"s"}}, {"s, u, name, count(other)", {"s", "u"}}});
+    for (const std::string second : {"", "LEFT ", "RIGHT ", "FULL "})
+      check(one + " " + second + "JOIN b ON j = bid", {{"s, name, other, label, sum(v)", {"s"}}, {"label, count(name), count(u), count(s)", {}}});
+  }
+  // The second join reads a text in its condition, or the grouping needs it as it is.
+  for (const std::string type : {"", "LEFT ", "FULL "}) {
+    const auto two = "f LEFT JOIN a ON k = aid " + type + "JOIN b ON j = bid";
+    check(two + " AND name <> label", {{"other, s, count(*)", {"s"}}, {"name, max(name), other", {}}});
+    check(two + " AND (other < label OR s < 'two')", {{"other, s, count(*)", {}}});
+  }
+  // The same for keys, and for the step between two joins.
+  check("f JOIN a ON s = other", {{"s, u, sum(v)", {"s", "u"}}});
+  check("f JOIN a ON s = other AND k = aid", {{"s, u, sum(v)", {"u"}}});
+  check("a JOIN b ON aid = bid JOIN f ON other = s AND bid = j", {{"name, other, label", {}}});
+  check("f LEFT JOIN a ON k = aid LEFT JOIN b ON 'label ' || length(s) = label", {{"s, u, name, label", {"u"}}});
+  check("(SELECT s AS x, s AS y, j FROM f LEFT JOIN a ON k = aid) AS q LEFT JOIN b ON j = bid", {{"x, max(y), label", {}}, {"x, y, label", {"s"}}});
+  check("(SELECT s AS x, s AS y, k FROM f) AS q LEFT JOIN a ON k = aid AND x <> name", {{"x, y, count(*)", {}}});
+  // Rows of one side only.
+  check("f WHERE k IN (SELECT aid FROM a WHERE other IS NULL)", {{"s, u, sum(v)", {"s", "u"}}});
+  check("f WHERE NOT EXISTS (SELECT 1 FROM a WHERE aid = k AND other = s)", {{"s, u, sum(v)", {"u"}}});
+  check("f JOIN a ON k = aid WHERE j IN (SELECT bid FROM b)", {{"s, name, sum(v)", {"s"}}});
+  // Nobody knows before the second join which rows have partners, and some have two.
+  check("f JOIN a ON k = aid JOIN b ON (j + aid) % 14 = bid // 2", {{"s, name, label, sum(v)", {"s"}}});
+  check("f JOIN a ON k = aid WHERE (j + aid) % 14 IN (SELECT bid FROM b)", {{"s, name, sum(v)", {"s"}}});
+  check("f LEFT JOIN a ON k = aid WHERE NOT EXISTS (SELECT 1 FROM b WHERE bid = (j + aid) % 14)", {{"s, name, sum(v)", {"s"}}});
+  // One row on the other side, and the last one before a time.
+  check("f JOIN a ON k = aid CROSS JOIN (SELECT max(label) AS label FROM b) AS m", {{"s, name, label", {"s"}}});
+  session.RegisterQuery("latest", session.Sql("SELECT * FROM f").AsofJoin(session.Sql("SELECT * FROM a"), {}, {}, "k", "aid"));
+  check("latest", {{"s, name, sum(v)", {}}});
+}
+
+// A join makes batches of up to some bytes, and of up to some rows if its texts are codes.
+void LongTextsTakeNoRoom() {
+  auto runtime = MakeTestRuntime({.cpu_threads = 2});
+  Session session(runtime, 32 << 20);
+  session.Execute("CREATE TABLE a AS SELECT i AS aid, repeat('x', 16000) || i AS name FROM range(50) AS t(i)");
+  session.Execute("CREATE TABLE b AS SELECT i AS bid, 'label ' || i AS label FROM range(25) AS t(i)");
+  session.Execute("CREATE TABLE f AS SELECT i * 37 % 55 AS k, i % 23 AS j FROM range(5000) AS t(i)");
+  const auto most_batches = [&](const std::string& key, const std::string& from) {
+    const auto groups = session.Sql("SELECT " + key + ", count(*) FROM " + from + " GROUP BY 1").Collect({.profile = true});
+    CHECK(groups.num_rows() >= 50 && groups.num_rows() <= 51);
+    uint64_t most = 0;
+    const auto profile = groups.profile();
+    for (const auto& op : profile->operators) if (op.name == "HashJoin") most = std::max(most, op.batches_out);
+    return most;
+  };
+  // If each row stays one row, the batch of the table goes through the joins as it is.
+  for (const std::string from : {"f LEFT JOIN a ON k = aid LEFT JOIN b ON j = bid", "f LEFT JOIN a ON k = aid RIGHT JOIN b ON j = bid FULL JOIN b AS c ON j = c.bid WHERE k >= 0"})
+    CHECK(most_batches("name", from) == 1);
+  // Rows get several partners or none, which nobody knows before the join.
+  const std::string some = "f JOIN a ON k = aid JOIN b ON (j + aid) % 14 = bid // 2";
+  CHECK(most_batches("name", some) < 6);
+  CHECK(most_batches("name", "f JOIN a ON k = aid WHERE (j + aid) % 5 IN (SELECT bid FROM b WHERE bid <> 3)") < 6);
+  CHECK(most_batches("name", "f JOIN a ON k = aid CROSS JOIN (SELECT max(label) FROM b) AS m") < 6);
+  CHECK(most_batches("name || ''", some) > 12);
+}
+
+// A filter can leave a few rows of each batch. The scan puts them together before it hands them on, also if their texts are codes, of
+// one dictionary or of several.
+void FewRowsOfEachBatch() {
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .memory_limit = 1 << 30});
+  Session session(runtime);
+  const auto scan = std::make_shared<TextScan>(60 * TextScan::kStep);
+  session.RegisterQuery("f", QueryAccess::Make(session, std::make_shared<Input>(scan)));
+  session.Execute("CREATE TABLE a AS SELECT i AS aid, 'name ' || i % 8 AS name FROM range(100) AS t(i)");
+  const std::string from = "f LEFT JOIN a ON k = aid WHERE v % 100 BETWEEN 7 AND 9";
+  session.RegisterTable("joined", session.Sql("SELECT * FROM " + from).Collect());
+  for (const std::string columns : {"s, sum(v)", "s, u, name, count(*), sum(v)"}) {
+    const auto groups = session.Sql("SELECT " + columns + " FROM " + from + " GROUP BY ALL").Collect({.profile = true});
+    CHECK(scan->coded.contains("s"));
+    CHECK(SortedRows(groups) == SortedRows(session.Sql("SELECT " + columns + " FROM joined GROUP BY ALL").Collect()));
+    const auto profile = groups.profile();
+    for (const auto& op : profile->operators) if (op.name == "HashJoin") CHECK(op.batches_in < 20);
+  }
+}
+
+// The left rows of a join that does not fit into memory wait on disk, as texts. What comes out of it can go on through another join.
+void LeftTextsOnDisk() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 2, .spill_directory = directory.path});
+  Session session(runtime);
+  const auto scan = std::make_shared<TextScan>(6000);
+  session.RegisterQuery("f", QueryAccess::Make(session, std::make_shared<Input>(scan)));
+  session.Execute("CREATE TABLE w AS SELECT i AS wid, 'w' || i % 3 AS wide FROM range(1500, 7500) AS t(i)");
+  session.Execute("CREATE TABLE a AS SELECT i AS aid, 'name ' || i % 8 AS name FROM range(100) AS t(i)");
+  for (const std::string type : {"", "LEFT ", "FULL "}) {
+    const auto query = session.Sql("SELECT s, wide, name, count(*), sum(v) FROM f " + type + "JOIN w ON v = wid LEFT JOIN a ON k = aid GROUP BY ALL");
+    const auto wanted = SortedRows(query.Collect());
+    const JoinsGoToDisk always;
+    const auto groups = query.Collect({.profile = true});
+    CHECK(scan->coded == std::set<std::string>{"s"});
+    CHECK(groups.profile()->total_spilled_bytes > 0);
+    CHECK(SortedRows(groups) == wanted);
+  }
+}
+
 void CountedOnlySkipsLongTextCopies() {
   RuntimeOptions opts;
   opts.cpu_threads = 2;
@@ -315,6 +533,10 @@ int main() {
   RUN(SpilledJoinWritesNoCodedColumns());
   RUN(DuplicateTextsNullsAndJoinTypes());
   RUN(MultiBatchBuildAndNonAggregateConsumers());
+  RUN(TextsThroughJoins());
+  RUN(LongTextsTakeNoRoom());
+  RUN(FewRowsOfEachBatch());
+  RUN(LeftTextsOnDisk());
   RUN(CountedOnlySkipsLongTextCopies());
   return 0;
 }
