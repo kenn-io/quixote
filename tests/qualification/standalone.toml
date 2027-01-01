@@ -231,6 +231,7 @@ long_text_groups_test = [
 ]
 partitioned_join_test = ["partitioned_join"]
 join_rows_test = ["join_rows"]
+join_coded_text_test = ["join_coded_text"]
 join_pairs_test = ["join_pairs"]
 join_batches_test = ["join_batches"]
 join_order_test = ["join_order"]
