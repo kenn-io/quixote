@@ -1224,11 +1224,31 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return 2 * static_cast<double>(spill_->context_memory[context].size()) / static_cast<double>(std::bit_ceil(state->size()));
   }
 
+  // The same for the sets of distinct aggregates. One of them comes back as a table with nothing else beside it.
+  void ChooseSetFiles() {
+    auto& spill = *spill_;
+    const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
+    const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
+    if (tuples < 1 || read < 1 || !input_rows_known_) return;
+    const auto expected = tuples * std::max(1.0, static_cast<double>(input_rows_) / read) / static_cast<double>(distinct_->num_operands());
+    // A number or a pair takes up to so much there, as its arrays grow in steps. With texts it is what they take now.
+    const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 40.0;
+    const auto room = static_cast<double>(budget_->state()->limit) / (has_variable_groups_ ? 4 : 3);  // See DistinctMemoryPressure.
+    const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
+                                          std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
+    try {
+      for (auto& set : spill.distinct_files) if (files > set.size()) set.resize(files);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;  // As below.
+    }
+  }
+
   // Before the first group goes to disk: into how many files. If the groups of a file do not fit into a table later, the
   // file is read, divided and written once more by a single context. The files are about as large as each other, so a
   // little less memory can be the difference between none of them and all.
   void ChooseSpillFiles() {
     auto& spill = *spill_;
+    if (distinct_) ChooseSetFiles();
     // Without keys only the sets of distinct values go to disk. The numeric partitions have divided their groups already.
     if (groups_.empty() || !spill.numeric.empty()) return;
     auto& sample = spill.sample;
@@ -5854,6 +5874,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       try {
         ProfileScope drain(output_->op, "Distinct.Drain", ProfilePhase::Probe);
         if (frame) {
+          // A list that doubles can take twice what it needs. If it does not fit for that reason, the file is divided and written again.
+          table.ReserveMore(frame->num_rows());
           table.MergeKeyFrame(*frame);
           drain.rows = frame->num_rows();
           split = table.size() > 1 && DistinctMemoryPressure();

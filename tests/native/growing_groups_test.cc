@@ -558,6 +558,18 @@ void SetsReachTheDisk(size_t threads, bool source) {
 }
 
 // A sort sees that the memory in use is that of the waiting rows, and does not begin to write its own few rows to disk.
+// There are so many files that each set fits into memory when it comes back. A file that does not fit is divided and written
+// once more. A row takes at most 20 bytes on disk.
+void SetsAreWrittenOnce() {
+  constexpr size_t count = 400'000;
+  Rows rows(4, false, count);
+  for (const uint64_t limit : {2 << 20, 3 << 20, 4 << 20})
+    for (const auto& sql : {kDistinct, kDistinctBy}) {
+      const auto written = rows.WrittenBy(sql, limit);
+      CHECK(written && written < 20 * count);
+    }
+}
+
 // At the end each context can get most groups of the others into its own table. That can take far more than the sets, which are
 // small here.
 void SetsAreAddedUpAtAnyLimit() {
@@ -683,6 +695,7 @@ int main() {
     RUN(SetsThatFitStayInMemory());
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
+    RUN(SetsAreWrittenOnce());
     RUN(SetsAreAddedUpAtAnyLimit());
     RUN(FewContextsAddUpWithLittleMemory(8, 16 << 20, 7));
     RUN(FewContextsAddUpWithLittleMemory(32, 60 << 20, 12));
