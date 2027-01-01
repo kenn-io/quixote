@@ -2157,8 +2157,8 @@ void OffsetsOfLongLimits() {
 }
 
 // The projection makes a text of its own, which counts towards the memory limit, and hands on its rows in order. So the memory
-// runs short in the middle of a batch, and equal rows end up in different files. A value made from numbers alone would be
-// computed only after the sort.
+// runs short in the middle of a batch, and equal rows end up in different files. Without the filter, or from numbers alone, the
+// value would be computed only after the sort.
 void EqualRowsKeepTheirOrderInDifferentFiles() {
   constexpr int64_t kRows = 40'000;
   const auto folder = MakeTestDirectory("quixote-sort-equal-rows");
@@ -2168,8 +2168,8 @@ void EqualRowsKeepTheirOrderInDifferentFiles() {
     std::vector<Cell> keys;
     for (int64_t row = 0; row < kRows; ++row) keys.push_back(row / 3000);
     session.RegisterTable("t", session.Sql("SELECT i // 3000 AS k, i AS id, 'a text of 16 byt' AS s FROM range(" + std::to_string(kRows) + ") r(i)").Collect());
-    const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t");
-    for (const uint64_t limit : {2000, 5000}) {
+    const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t WHERE id >= 0");
+    for (const uint64_t limit : {600, 2000, 5000}) {
       const auto expected = StableOrder(keys, true, true, limit);
       const auto spilled = runtime->stats().total_spilled_bytes;
       for (uint64_t kib = 1024; kib < 4096; kib += 256)
@@ -2412,7 +2412,6 @@ void SortsWithoutRoomForAFrame(size_t contexts, std::optional<uint64_t> limit, b
   using namespace quixote::detail;
   constexpr uint64_t kMemory = 16 << 20;  // With less, several contexts would not keep a heap each.
   constexpr int64_t kRows = 600, kBatch = 100;
-  ScopedSortSteps steps({.little = 0});  // So few rows would stay in memory.
   const auto path = MakeTestDirectory("quixote-sort-room");
   const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
   MaybeValues values;

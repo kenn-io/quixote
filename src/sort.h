@@ -41,8 +41,6 @@ struct SortStepRows {
   std::size_t cut = 16;
   // The largest limit for which a sort uses a heap to stay off the disk.
   std::size_t spill_heap = 16384;
-  // A sort with a limit goes to disk only if that frees more than this part of the free memory.
-  double little = 1.0 / 8;
   // The bytes for each context that a sort leaves free while it takes in rows, if it can write to disk.
   std::size_t free = 16 << 20;
   // The most bytes that a sort copies and writes to disk at once. That is a block of a run.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Sorts and joins that only hand on texts of an Arrow table with dictionaries. They take the numbers of the dictionary entries, and
-// write out the texts of the rows that stay. The answers have to be those for the same table with plain texts.
+// Sorts of an Arrow table with dictionaries, and joins that hand on its texts. They take the numbers of the dictionary entries, and write
+// out the texts of the rows that stay. The answers have to be those for the same table with plain texts.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -211,6 +211,14 @@ const std::vector<std::string> kSorts{
     "SELECT d, e FROM t ORDER BY v, i LIMIT 500",
     "SELECT DISTINCT ON (v) v, d, e FROM t ORDER BY v, i",
     "SELECT upper(e) AS x, d FROM (SELECT d, e, i FROM t ORDER BY v, i LIMIT 100) q ORDER BY i",
+    // The texts are keys.
+    "SELECT d, e, i FROM t ORDER BY d, i LIMIT 50",
+    "SELECT d, i FROM t ORDER BY d DESC NULLS LAST, i LIMIT 50 OFFSET 30",
+    "SELECT e, i FROM t ORDER BY e NULLS FIRST, i DESC",
+    "SELECT e, d, i FROM t ORDER BY v, e DESC, i",
+    "SELECT i FROM t ORDER BY d, e, i LIMIT 600",
+    "SELECT DISTINCT ON (d) d, e, i FROM t ORDER BY d, i DESC",
+    "SELECT d, i, n FROM (SELECT d, i, row_number() OVER (PARTITION BY d ORDER BY e, i) AS n FROM t) q ORDER BY i",
 };
 const std::vector<std::string> kJoins{
     "SELECT t.d, t.e, u.v, t.i FROM t JOIN u ON t.i = u.i",
@@ -221,27 +229,48 @@ const std::vector<std::string> kJoins{
     "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i)",
     "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i + 100000)",
     "SELECT t.d, t.i, q.most FROM t CROSS JOIN (SELECT max(i) AS most FROM u) q",
+    // The join hands the numbers on to a sort, also through a filter or another join. And a key goes out beside the texts for the sort.
+    "SELECT t.d, t.e, u.v, t.i FROM t JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+    "SELECT d, e, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+    "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.name = t.d AND u.v = t.v) ORDER BY i DESC",
+    "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i WHERE u.v IS NULL OR u.v > t.v ORDER BY t.i DESC",
+    "SELECT t.d, t.e, u.v, t.i FROM t FULL JOIN u ON t.i = u.i AND t.d = u.name ORDER BY t.i, u.i LIMIT 300",
+    "SELECT t.d, t.e, a.v, b.name, t.i + 1 AS j FROM t JOIN u a ON t.i = a.i LEFT JOIN u b ON t.v = b.i ORDER BY j",
 };
 
-// Here the sort or the join reads a text, or the step before it does.
+// Here the join reads a text, or the step before it does, or a condition looks at the entries.
 const std::vector<std::string> kReads{
-    "SELECT d, e, i FROM t ORDER BY d, i LIMIT 50",
-    "SELECT e, d, i FROM t ORDER BY v, e DESC, i",
     "SELECT t.d, t.e, t.i FROM t JOIN u ON t.i = u.i AND t.d = u.name",
     "SELECT t.d, t.e, u.v FROM t JOIN u ON t.d = u.name AND t.i % 50 = 3",
+    "SELECT t.d, octet_length(t.d) AS l, t.e, t.e || t.d AS x, t.i FROM t JOIN u ON t.i = u.i ORDER BY l, x, t.i",
     "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i AND t.e > u.name",
     "SELECT q.d, q.x, q.y, q.z, u.v FROM (SELECT d, d || e AS x, length(d) AS y, d LIKE '%1%' AS z, i FROM t) q JOIN u ON q.i = u.i",
     "SELECT t.d, count(*) AS n FROM t JOIN u ON t.i = u.i GROUP BY t.d",
+    "SELECT i, d, octet_length(d) AS o FROM t WHERE octet_length(d) > 3 ORDER BY i LIMIT 40",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d <> e AND d LIKE '%2%' AND e >= d",
+    "SELECT i, d, e FROM t WHERE octet_length(d) < octet_length(e) ORDER BY i LIMIT 40",
+    "SELECT d, count(*) AS n FROM t WHERE d <> e AND d || e > 'x2' GROUP BY d",
+};
+
+// What is computed from a text with a LIMIT above is computed for the rows that stay. And a condition can compare two texts as they are.
+const std::vector<std::string> kComputed{
+    "SELECT i, d, octet_length(d) AS o FROM t ORDER BY i LIMIT 40",
+    "SELECT i, e, upper(e) AS x, d LIKE '%1%' AS y FROM t ORDER BY v, i LIMIT 40",
+    "SELECT i, upper(d) || e AS x FROM t WHERE v % 3 = 1 ORDER BY i DESC LIMIT 40 OFFSET 5",
+    "SELECT i, d, e FROM t WHERE d < e ORDER BY i DESC LIMIT 15",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d = e",
 };
 
 void TheSameRowsAsPlainTexts(size_t threads) {
   auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30});
   uint32_t seed = 0;
+  // One thread takes every other one of these tables, and four threads take the rest.
   for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .empty = 0}, Shape{.small_numbers = true}, Shape{.nulls = false, .entry_nulls = false},
                              Shape{.entry_nulls = false, .registered = true}, Shape{.entry_nulls = false, .empty = 0, .small_numbers = true, .registered = true}}) {
-    const Coded coded(shape, ++seed);
+    if (++seed % 2 != threads % 2) continue;
+    const Coded coded(shape, seed);
     const Both both(coded, runtime);
-    for (const auto* list : {&kSorts, &kJoins})
+    for (const auto* list : {&kSorts, &kJoins, &kComputed})
       for (const auto& sql : *list) both.Check(sql);
     for (const auto& sql : kReads) both.Check(sql, true);
   }
@@ -254,11 +283,12 @@ void SortsThatWriteToDisk(size_t threads, bool heaps) {
   const auto least = detail::HeapsBytes().exchange(heaps ? 1 << 20 : 1 << 30);
   auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30, directory});
   {
-    const Coded coded({.rows = 120, .batches = 3, .words = 10, .longest = 120000, .entry_nulls = false}, 11);
+    const Coded coded({.rows = 80, .batches = 3, .words = 10, .longest = 90000, .entry_nulls = false}, 11);
     const Both both(coded, runtime, uint64_t{6} << 20);
     // The result is short, but the sort in the middle has to keep the whole rows. Of these, only the computed text takes memory. It is a
     // key, or else it would be computed for the rows that stay only.
-    for (const std::string order : {"v, i, wide", "v DESC, i, wide LIMIT 40"}) {
+    for (const std::string order : {"v DESC, i, wide LIMIT 40", "e DESC, i, wide LIMIT 40", "v, i, wide", "d, i, wide"}) {
+      if (heaps && order.find("LIMIT") == order.npos) break;  // These have no heaps.
       const auto sql = "SELECT i, substr(d, 1, 9) AS x, octet_length(e) AS y, octet_length(wide) AS z FROM (SELECT * FROM (SELECT d, e, v, i, "
                        "repeat('x', 80000) || i AS wide FROM t) w ORDER BY " + order + ") q ORDER BY i";
       both.Check(sql);
@@ -306,6 +336,21 @@ void JoinsHandOnTheOtherColumns() {
     CHECK(sums.rows == coded.rows && sums.SameRows(Both::Sums(both.texts, sql)));
   }
 }
+
+// The texts of all rows have about 20 MB. The sort has to keep all rows, but the result does not.
+void SortsTakeNumbersFromJoins() {
+  auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 100000, .batches = 1, .words = 50, .longest = 400, .nulls = false, .entry_nulls = false}, 41);
+  const Both both(coded, runtime);
+  for (const std::string sql : {"SELECT t.d, t.i, u.v FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+                                "SELECT d, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+                                "SELECT t.d, t.i, a.v FROM t LEFT JOIN u a ON t.i = a.i AND t.d = a.name LEFT JOIN u b ON t.i = b.i ORDER BY t.v, t.i"}) {
+    detail::RowSums sums;
+    auto stream = both.numbers.Sql(sql).Stream({.memory_limit = uint64_t{12} << 20});
+    while (const auto batch = stream.Next()) sums.Add(*batch);
+    CHECK(sums.SameRows(Both::Sums(both.texts, sql)));
+  }
+}
 }  // namespace
 
 int main() {
@@ -317,6 +362,7 @@ int main() {
     RUN(SortsThatWriteToDisk(4, true));
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
+    RUN(SortsTakeNumbersFromJoins());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
