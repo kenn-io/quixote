@@ -457,7 +457,7 @@ void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
 }
 // Most contexts have nothing to do here: the file has fewer parts than there are contexts, or only a few of them have room to read at
 // once. They rest, and do not get up for each batch that goes out. Otherwise nearly all steps would be such looks. But they must hear
-// of everything else: room, the end of the stage, and that the caller gives up.
+// of everything else: room, and the end of the stage. And a query that the caller cancels, or that fails, ends with them asleep.
 void TheOthersRestWhileAFewRead(const std::filesystem::path& dir) {
   constexpr size_t kContexts = 16;
   constexpr uint64_t kRows = 6'000, kMemory = 1'280 << 10;
@@ -496,10 +496,15 @@ void TheOthersRestWhileAFewRead(const std::filesystem::path& dir) {
         for (const auto taken = batches = 0; batches < taken + 1 + 40 * seed;) CHECK(take());
         QueryAccess::CancelHandle(stream)();
         order->RunAll();
-        bool cancelled = false;
-        try { while (stream.Next()) {} }
-        catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
-        CHECK(cancelled);
+        const auto ends_with = [&] {
+          try { while (take()) {} }
+          catch (const EngineError& error) { return std::optional(error.code()); }
+          return std::optional<ErrorCode>();
+        };
+        CHECK(ends_with() == ErrorCode::Cancelled);
+        // The last two rows fail, and the filter leaves one of them.
+        stream = query.Select({Col("i").Add(Lit(INT64_MAX - static_cast<int64_t>(kRows) + 3)).Alias("x"), Col("s")}).Stream();
+        CHECK(ends_with() == ErrorCode::Invalid);
       }
     }
   }
