@@ -5778,7 +5778,7 @@ class JoinState {
     }
     if (output.op) phase.rows = local.count - local.lane;
     if (!plan_.filter) {
-      ExpandUnfiltered(local, query, output.keeps_rows);
+      ExpandUnfiltered(local, query, output);
       return publish_unordered();
     }
     const bool start = local.lane == 0 && local.next == missing;
@@ -6117,10 +6117,10 @@ class JoinState {
       if (pair.right != missing) matched_build_.Set(pair.right);
   }
 
-  void ExpandUnfiltered(ProbeContext& p, const QueryState& query, bool keeps_rows) {
-    if (LeftOnly(plan_.type)) return ProbeMembership(p, keeps_rows);
+  void ExpandUnfiltered(ProbeContext& p, const QueryState& query, const OutputState& output) {
+    if (LeftOnly(plan_.type)) return ProbeMembership(p, output.keeps_rows);
     if (RightOnly(plan_.type)) return MarkPartners(*store_, matched_build_, p);
-    if (p.whole_batch && ExpandWholeBatch(p, query)) return;
+    if (p.whole_batch && ExpandWholeBatch(p, query, output.may_stop & OutputState::kLimit)) return;
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     if (p.taken < p.staying) {
       while (p.taken < p.staying && p.result.size() < p.most) {
@@ -6161,8 +6161,9 @@ class JoinState {
   // Whole-batch pass-through when each probe row has at most one partner: hands left columns through
   // unchanged for single-row keyless joins, unique-key LEFT/FULL joins, and unique-key INNER/RIGHT
   // joins where every row of the batch matches. If some do not, those joins copy the others at once: many small
-  // batches cost the next step more than the copy. Returns false if it falls back to normal pair emission.
-  bool ExpandWholeBatch(ProbeContext& p, const QueryState& query) {
+  // batches cost the next step more than the copy. But under a limit the first rows are worth more, and may be enough.
+  // Returns false if it falls back to normal pair emission.
+  bool ExpandWholeBatch(ProbeContext& p, const QueryState& query, bool under_limit) {
     const uint32_t all = p.count;
     const uint64_t right_beside = uint64_t{all} * (copied_.right_fixed + copied_.right_text_nulls);
     if (right_beside > p.share) {
@@ -6197,7 +6198,18 @@ class JoinState {
     p.selection.resize(all);
     if (!keep_left) p.left_rows.resize(all);
     uint32_t found = 0;
+    const auto fallback = [&](uint32_t probed_rows) {
+      // The pairs want the partner of each row. None has to move to a place before its own.
+      if (!keep_left)
+        for (uint32_t row = probed_rows; row-- > 0;) p.selection[row] = found && p.left_rows[found - 1] == row ? p.selection[--found] : missing;
+      p.whole_batch = false;
+      p.taken = 0;
+      p.staying = probed_rows;
+      p.lane = p.probed = probed_rows;
+      return false;
+    };
     for (uint32_t pos = 0; pos < all; pos += kLookup) {
+      if (!keep_left && under_limit && found < pos) return fallback(pos);
       const uint32_t n = std::min(kLookup, all - pos);
       if (!store_->ProbePartners(*p.left, pos, n, p.lookup)) {
         if (keep_left) std::fill_n(p.selection.data() + pos, n, missing);
@@ -6216,13 +6228,6 @@ class JoinState {
         }
       }
     }
-    auto fallback = [&](uint32_t probed_rows) {
-      p.whole_batch = false;
-      p.taken = 0;
-      p.staying = probed_rows;
-      p.lane = p.probed = probed_rows;
-      return false;
-    };
     if (!keep_left && found < all) {
       const auto left_rows = std::span<const uint32_t>(p.left_rows).first(found), matches = std::span<const uint32_t>(p.selection).first(found);
       const uint64_t beside = uint64_t{found} * (copied_.fixed + copied_.text_nulls);
@@ -6231,11 +6236,7 @@ class JoinState {
         batch = try_gather([&] {
           return store_->GatherMatches(budget_, *resource_, plan_.schema, *p.left, left_rows, matches, query, p.share - beside, active_coded_, counted_mask_);
         });
-      if (found && !batch) {
-        // The pairs want the partner of each row again. No partner has to move to a place before its own.
-        for (uint32_t row = all; row-- > 0;) p.selection[row] = found && p.left_rows[found - 1] == row ? p.selection[--found] : missing;
-        return fallback(all);
-      }
+      if (found && !batch) return fallback(all);
       if (!matched_build_.empty())
         for (const auto right : matches) matched_build_.Set(right);
       if (batch) p.pending = std::move(*batch);

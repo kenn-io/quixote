@@ -49,6 +49,7 @@ struct Case {
 // The tables that a case can name, and the rows in each of their batches.
 const std::map<std::string, std::pair<std::string, uint64_t>> kTables{
     {"numbers", {"SELECT i AS k FROM generate_series(0, 79999) AS g(i)", 2000}},
+    {"large", {"SELECT i * 7919 % 80000 AS k, 'row-' || i AS u FROM generate_series(0, 262143) AS g(i)", 32768}},
     {"repeated", {"SELECT i % 130 AS k FROM generate_series(0, 79999) AS g(i)", 2000}},
     {"wide", {"SELECT i AS k, repeat('x', 76800) AS s FROM generate_series(0, 129) AS g(i)", 1}},
     {"rest", {"SELECT i AS k, 'z' AS s FROM generate_series(130, 79999) AS g(i)", 2000}},
@@ -230,7 +231,11 @@ std::vector<Case> Cases() {
       // No split makes the part with the frequent key smaller, and its texts take far more than its index.
       {.name = "a frequent key with long texts", .left = "SELECT k FROM numbers WHERE k < 4000", .right = "SELECT k, lower(s) AS s FROM frequent ", .types = {Right}, .most = 80, .limit = 4900 << 10, .workers = {1}, .kept = true},
       {.name = "a result as large as half of the limit", .left = all + "once ", .right = all + "again ", .types = {Left, Right}, .most = 800, .limit = 1550 << 10, .workers = {4}, .kept = true},
-      // In memory.
+      // In memory. The first two join a batch of 32,768 rows as a whole, whether few or most of its rows have a partner.
+      {.name = "one in 64 without a partner", .left = all + "large ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k % 64 > 0", .types = {Inner, Left}, .most = 8, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true},
+      {.name = "one in 64 with a partner", .left = all + "large ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k % 64 = 0", .types = {Inner}, .most = 8, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true},
+      // The texts of a whole batch have no room, so it comes in pieces.
+      {.name = "one in 64 without a partner, long texts", .left = all + "large ", .right = "SELECT k, repeat('name', 100) || k AS s FROM numbers WHERE k % 64 > 0", .types = {Inner, Right}, .most = 900, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .shares = true, .ordered = true},
       {.name = "small batches", .left = "SELECT k * 7 - 1 AS k FROM numbers WHERE k < 2857", .right = all + "rows ", .types = {Right, Full, RightSemi, RightAnti}, .most = 10, .columns = {}, .workers = {1, 4}, .disk = false},
       {.name = "a wide text that nobody wants", .left = "SELECT k, repeat('x', 4096 * CAST(k AS INTEGER)) AS wide FROM numbers WHERE k < 2", .right = "SELECT k // 2048 AS k, k AS id FROM numbers WHERE k <= 2048", .types = {Right, Full}, .most = 10, .columns = {"id"}, .limit = 2 << 20, .workers = {1}, .disk = false},
       {.name = "a million integers in a row", .left = "SELECT CAST(k * 524287 AS INTEGER) AS k FROM numbers WHERE k < 4", .right = all + "million ", .types = {Inner, Left}, .most = 1, .columns = {"v", "k_right", "w", "x", "y", "z"}, .limit = 8 << 20, .workers = {4}, .disk = false, .rows = {of_million(""), of_million(", (NULL, NULL, NULL, NULL)")}},
