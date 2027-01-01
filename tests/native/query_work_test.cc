@@ -10,6 +10,7 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "host_defaults.h"
 #include "query.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
@@ -26,19 +27,34 @@ using detail::WorthThreads;
 
 namespace {
 void ThreadsGrowWithTheRootOfTheWork() {
-  const auto threads = [](double seconds, size_t all, size_t cores, bool merges = true) { return WorthThreads({seconds, merges}, all, cores); };
+  const auto threads = [](double seconds, size_t all, size_t cores, bool merges = true) { return WorthThreads(detail::QueryWork{seconds, merges}, all, cores); };
   // On 192 cores: a query of a tenth of a second, one of 2, one of 8, and one of a minute.
   CHECK(threads(0.1, 192, 192) == 32 && threads(2, 192, 192) == 50 && threads(8, 192, 192) == 100 && threads(60, 192, 192) == 192);
-  // The second thread of a core pays only for much work: on 32 cores for four seconds, on 128 for a minute.
-  CHECK(threads(0.02, 64, 32) == 32 && threads(3, 64, 32) == 32 && threads(10, 64, 32) == 64);
-  CHECK(threads(23, 256, 128) == 128 && threads(60, 256, 128) == 128 && threads(300, 256, 128) == 256);
   // If there is nothing to put together at the end, a further thread costs less.
   CHECK(threads(0.1, 192, 192, false) == 32 && threads(1, 192, 192, false) == 100 && threads(4, 192, 192, false) == 192);
-  // Few threads stay as they are, and so do all if nobody knows the cores and there is much to do.
-  for (const size_t few : {1, 4, 32}) CHECK(threads(0, few, few / 2) == few);
-  CHECK(threads(100, 256, 0) == 256 && threads(2, 256, 0) == 50);
-  // A runtime with fewer threads than cores.
-  CHECK(threads(100, 64, 128) == 64);
+  // No more than one for each core, also if nobody knows the work. A runtime can have fewer.
+  CHECK(threads(1000, 256, 128) == 128 && WorthThreads({}, 256, 128) == 128 && WorthThreads({}, 40, 128) == 40 && threads(1000, 40, 128) == 40);
+  CHECK(threads(0, 20, 128) == 20 && WorthThreads({}, 20, 128) == 20);
+  // All threads on a smaller machine, and if nobody knows the cores.
+  for (const size_t cores : {0, 1, 16, 32}) CHECK(threads(0, 64, cores) == 64 && WorthThreads({}, 64, cores) == 64);
+  CHECK(threads(0, 64, 33) == 32 && WorthThreads({}, 66, 33) == 33);
+}
+
+// A test machine with so many cores.
+struct Cores {
+  explicit Cores(size_t count) { detail::CoresForTests() = count; }
+  ~Cores() { detail::CoresForTests() = 0; }
+};
+
+void CountsTheCoresOfTheProcess() {
+  // Four cores with two threads each, as on most servers, and two with one.
+  const auto lists = [](size_t cpu) { return cpu < 8 ? std::to_string(cpu % 4) + "," + std::to_string(cpu % 4 + 4) : std::to_string(cpu); };
+  const auto count = [&](std::vector<size_t> cpus) { return detail::CountCores(cpus, lists); };
+  CHECK(count({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) == 6 && count({0, 4}) == 1 && count({1, 2, 6}) == 2 && count({8, 9}) == 2 && count({}) == 0);
+  // The system does not say, or what it says makes no sense.
+  for (const std::string list : {"", "x", "7"}) CHECK(detail::CountCores(std::vector<size_t>{0, 1}, [&](size_t) { return list; }) == 0);
+  const auto here = detail::PhysicalCores();
+  CHECK(here <= RuntimeOptions::HostDefaults().cpu_threads);
 }
 
 struct Files {
@@ -51,6 +67,7 @@ struct Files {
 
 void AQueryOverAFileTakesWhatItIsWorth() {
   Files files;
+  const Cores cores(40);
   auto runtime = MakeTestRuntime({48, 1, 1 << 30});
   const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
   Session session(runtime);
@@ -66,8 +83,10 @@ void AQueryOverAFileTakesWhatItIsWorth() {
   };
   const auto [few, estimate] = threads("SELECT k, count(*) FROM t GROUP BY k");
   CHECK(few == detail::kFewestThreads && estimate > 1'000'000 && estimate < 200'000'000);
+  // Without an estimate, here for a list, one for each core.
+  CHECK(threads("SELECT k, count(*) FROM (SELECT k, [id] AS l FROM t) AS u WHERE list_contains(l, 7) GROUP BY k") == std::pair(uint32_t{40}, uint64_t{0}));
   // What the caller asks for counts, and nothing was estimated.
-  CHECK(threads("SELECT k, count(*) FROM t GROUP BY k", {.max_contexts = 40}) == std::pair(uint32_t{40}, uint64_t{0}));
+  CHECK(threads("SELECT k, count(*) FROM t GROUP BY k", {.max_contexts = 48}) == std::pair(uint32_t{48}, uint64_t{0}));
   detail::RowsPerContext() = in_tests;
 }
 
@@ -173,6 +192,7 @@ void WhatIsNotOnTheListIsUnknown() {
 // The runtime has more threads than the query takes. Those that it does take come in any order, and wake each other.
 void SomeOfTheThreadsFinishAQuery() {
   Files files;
+  const Cores cores(40);
   auto [runtime, order] = ChosenOrder::Make({48, 1, 1 << 30});
   const uint64_t in_tests = detail::RowsPerContext();
   Session session(runtime);
@@ -196,6 +216,7 @@ void SomeOfTheThreadsFinishAQuery() {
 
 int main() {
   RUN(ThreadsGrowWithTheRootOfTheWork());
+  RUN(CountsTheCoresOfTheProcess());
   RUN(AQueryOverAFileTakesWhatItIsWorth());
   RUN(SomeOfTheThreadsFinishAQuery());
   RUN(OnlyKnownWorkIsEstimated());

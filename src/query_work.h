@@ -21,11 +21,13 @@ std::optional<QueryWork> EstimateWork(const QueryData& query);
 std::optional<double> CountedOperation(Op op);
 bool CountedType(const Type& type);
 
-// A query gets no fewer threads than this because of an estimate. It can be wrong, and few threads cost little: with 192 of them,
-// 32 were best for the shortest queries, and with 32, all were better than 16 for a scan of 20 milliseconds.
+// On a machine with no more cores than this, or if nobody knows how many it has, a query takes all threads. On a larger one it gets
+// no fewer than this, as the estimate can be wrong, and few threads cost little: with 192 of them, 32 were best for the shortest
+// queries, and with 32, all were better than 16 for a scan of 20 milliseconds.
 inline constexpr std::size_t kFewestThreads = 32;
-// How many of `threads` such a query is worth. Each further thread takes a fixed time to wake, to give tables, and to merge what
-// it found. So the best number grows with the square root of the work. The second thread of a core adds about a fifth of a
-// core, and pays only for much work. `cores` is 0 if nobody knows it.
-std::size_t WorthThreads(QueryWork work, std::size_t threads, std::size_t cores);
+// How many of `threads` a query is worth on a machine with so many cores. No more than one for each core, also if nobody knows its
+// work: the memory limits what so many cores can do, and the second thread of a core made three of 97 queries a little faster, and
+// most others slower. Each further thread takes a fixed time to wake, to give tables, and to merge what it found. So the best
+// number grows with the square root of the work.
+std::size_t WorthThreads(std::optional<QueryWork> work, std::size_t threads, std::size_t cores);
 }  // namespace quixote::detail

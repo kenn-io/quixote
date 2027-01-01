@@ -247,20 +247,10 @@ std::vector<std::size_t> DetectLastCaches() {
   return caches;
 }
 
-std::size_t DetectCores() {
-  std::vector<std::size_t> covered;
-  std::size_t cores = 0;
-  for (const auto cpu : AffinityCpus()) {
-    if (std::ranges::binary_search(covered, cpu)) continue;
-    std::string siblings;
-    if (!(std::ifstream("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list") >> siblings)) return 0;
-    const auto cpus = ParseCpuList(siblings);
-    if (std::ranges::find(cpus, cpu) == cpus.end()) return 0;
-    ++cores;
-    covered.insert(covered.end(), cpus.begin(), cpus.end());
-    std::ranges::sort(covered);
-  }
-  return cores;
+std::string ThreadsOfCore(std::size_t cpu) {
+  std::string list;
+  std::ifstream("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list") >> list;
+  return list;
 }
 #endif
 
@@ -354,10 +344,30 @@ std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> cac
   return all ? std::min(largest, all / std::max<std::size_t>(1, threads)) : std::size_t{4} << 20;
 }
 
+std::size_t CountCores(std::span<const std::size_t> cpus, const std::function<std::string(std::size_t)>& threads_of_core) {
+  std::vector<std::size_t> covered;
+  std::size_t cores = 0;
+  for (const auto cpu : cpus) {
+    if (std::ranges::binary_search(covered, cpu)) continue;
+    const auto threads = ParseCpuList(threads_of_core(cpu));
+    if (std::ranges::find(threads, cpu) == threads.end()) return 0;
+    ++cores;
+    covered.insert(covered.end(), threads.begin(), threads.end());
+    std::ranges::sort(covered);
+  }
+  return cores;
+}
+
+std::atomic<std::size_t>& CoresForTests() {
+  static std::atomic<std::size_t> cores{0};
+  return cores;
+}
+
 std::size_t PhysicalCores() {
+  if (const auto cores = CoresForTests().load(std::memory_order_relaxed)) return cores;
   return MadeOnce([]() -> std::size_t {
 #ifdef __linux__
-    return DetectCores();
+    return std::min(CountCores(AffinityCpus(), ThreadsOfCore), RuntimeOptions::HostDefaults().cpu_threads);
 #elif defined(__APPLE__)
     uint32_t cores = 0;
     std::size_t size = sizeof(cores);

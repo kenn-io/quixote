@@ -177,18 +177,21 @@ its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill
 
 ### How many threads a query takes
 
-On a machine with many cores, a query often leaves some of them idle. That is no fault. Each
-thread has to be woken and its groups have to be merged at the end, so a query of a tenth of a
-second is slower with 192 threads than with 32. Quixote estimates the work of a query over
-Parquet files or tables before it runs, and takes the number of threads that should be fastest:
-at least 32, more the more work there is, and the second thread of a core only for much work.
-A query that only filters or adds up rows has nothing to merge, so it gets more threads for the
-same work.
-It takes all threads if it cannot know the work, for a stream for example, and to write a file.
+All queries of a runtime share its `cpu_threads`. With 32 cores or fewer, a query takes all of
+them. On a larger machine, one query leaves some idle, and is faster for it:
 
-The [profile](profiling.md) has the number as `query_threads`, and as `estimated_cpu_ns` the estimate
-behind it, which is 0 if the query took all. To set the number yourself, pass `max_contexts` to
-`collect()`: it counts exactly.
+- **It takes at most one thread for each core.** The memory cannot keep up with more, so the second
+  thread of a core makes most queries slower there. Several queries at once still use all threads.
+- **A small query takes fewer, but at least 32.** Each thread has to be woken and its groups have to
+  be merged at the end, so a query of a tenth of a second is slower with 192 threads than with 32.
+  Quixote estimates the work of a query over Parquet files or tables before it runs. If it cannot
+  know the work, for a stream for example, it takes one thread for each core.
+
+Only the cores that the process may use count, for example after `taskset` or in a container. A
+query that writes a file takes all threads, as it takes much work to encode the rows.
+
+The [profile](profiling.md) and `EXPLAIN ANALYZE` say how many threads a query took. To set the number
+yourself, pass `max_contexts` to `collect()`: it counts exactly.
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.

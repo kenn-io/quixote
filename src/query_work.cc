@@ -372,15 +372,13 @@ class Work {
 };
 }  // namespace
 
-std::size_t WorthThreads(QueryWork work, std::size_t threads, std::size_t cores) {
-  if (threads <= kFewestThreads) return threads;
-  constexpr double kSecondThread = 0.2;
-  const double each = work.merges ? 0.0008 : 0.0001;
+std::size_t WorthThreads(std::optional<QueryWork> work, std::size_t threads, std::size_t cores) {
+  if (cores <= kFewestThreads) return threads;
+  const auto most = std::min(threads, cores);
+  if (!work || most <= kFewestThreads) return most;
   // With n threads a query takes seconds / n + n * each, which is least here:
-  auto best = std::sqrt(work.seconds / each);
-  const auto all = static_cast<double>(threads), real = static_cast<double>(cores ? std::min(cores, threads) : threads);
-  if (best > real) best = std::max(real, real + (std::sqrt(kSecondThread * work.seconds / each) - real) / kSecondThread);
-  return static_cast<std::size_t>(std::clamp(best, static_cast<double>(kFewestThreads), all));
+  const double each = work->merges ? 0.0008 : 0.0001;
+  return static_cast<std::size_t>(std::clamp(std::sqrt(work->seconds / each), static_cast<double>(kFewestThreads), static_cast<double>(most)));
 }
 
 std::optional<QueryWork> EstimateWork(const QueryData& query) {

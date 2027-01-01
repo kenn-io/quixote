@@ -403,12 +403,12 @@ struct Contexts {
 Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect, bool to_sink = false) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
-  if (usual > kFewestThreads && !options.max_contexts && !to_sink && RowsPerContext() == kRowsPerContext) {
-    if (const auto work = EstimateWork(data)) {
-      const auto worth = WorthThreads(*work, usual, PhysicalCores());
-      if (worth < usual) seconds = work->seconds;
-      usual = worth;
-    }
+  const auto cores = PhysicalCores();
+  if (usual > kFewestThreads && cores > kFewestThreads && !options.max_contexts && !to_sink && RowsPerContext() == kRowsPerContext) {
+    const auto work = EstimateWork(data);
+    const auto worth = WorthThreads(work, usual, cores);
+    if (work && worth < std::min(usual, cores)) seconds = work->seconds;
+    usual = worth;
   }
   if (!host_files_seen.load(std::memory_order_relaxed)) return {usual, usual, seconds};
   // A context that waits for the application holds no thread. With one for each thread, a slow store would mostly

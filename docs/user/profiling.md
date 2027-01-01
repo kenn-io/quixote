@@ -30,8 +30,9 @@ others for each operator.
 
 - Operator wall times sum across worker threads and can exceed elapsed query
   time.
-- `query_threads` is how many of the `cpu_threads` the query took at most. If that is fewer,
-  `estimated_cpu_ns` is [the estimate behind it](python.md#how-many-threads-a-query-takes).
+- `query_threads` is how many of the `cpu_threads` the query took at most. If it took fewer than one
+  for each core because it is small, `estimated_cpu_ns` is
+  [the estimate behind it](python.md#how-many-threads-a-query-takes), and otherwise 0.
 - An operator's memory peak records query working bytes while that operator
   allocates.
 - A Parquet scan records reads during execution. Footer reads used to construct
