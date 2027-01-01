@@ -211,7 +211,7 @@ struct EquivMember {
   size_t col_idx = 0;
   std::optional<double> ndv;
   std::optional<Range> range;
-  bool repeats = false;  // See QueryStats::col_repeats.
+  bool repeats = false;  // Whether neighbours often have the same value, see QueryStats::col_run.
 };
 
 // What is known of a key in the join of some leaves.
@@ -739,7 +739,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       const auto field = LeafField(leaves[m.leaf], m.col_idx);
-      m.repeats = field < leaf_stats[m.leaf].col_repeats.size() && leaf_stats[m.leaf].col_repeats[field];
+      m.repeats = field < leaf_stats[m.leaf].col_run.size() && leaf_stats[m.leaf].col_run[field].value_or(1.0) > 1.1;
     }
     for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
