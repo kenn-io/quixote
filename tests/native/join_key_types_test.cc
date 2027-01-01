@@ -160,6 +160,7 @@ void RandomJoins(unsigned seed) {
     const auto names = type_a.name + " " + type_b.name + " with " + table("one", a) + " " + table("two", b);
     const std::string answer = "SELECT count(*), coalesce(CAST(sum(t.v) AS BIGINT), 0), coalesce(CAST(sum(t.v * 7 % 1000) AS BIGINT), 0) FROM ";
     for (const std::string& joins : {answer + "%t AS t JOIN one ON t.a = one.k", answer + "%t AS t JOIN one ON t.a = one.k JOIN two ON t.b = two.k",
+                                     answer + "%t AS t RIGHT JOIN one ON t.a = one.k",
                                      answer + "%t AS t JOIN one ON t.a = one.k AND t.b = one.w", answer + "%t AS t WHERE a IN (SELECT k FROM one) AND b IN (SELECT k FROM two) AND v % 5 <> 2",
                                      answer + "(SELECT DISTINCT w AS v FROM one WHERE NOT EXISTS (SELECT 1 FROM %t AS x WHERE x.a = one.k)) AS t"}) {
       const auto with = [&](const std::string& name) {
