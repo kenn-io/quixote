@@ -206,9 +206,11 @@ To find out:
 
 1. Build each version three or four times, and move its code a little each time. One line at
    the end of `src/interchange/array.cc` does that, with another number for each build:
-   `asm(".text\n.skip 1088, 0x90\n");`. Use 1088, 2240 and 3392, which spread the code over
-   a page of 4096 bytes. In a file that is linked later, the line leaves the code before it
-   where it was, and in the Python bindings the linker drops it.
+   `asm(".section .text.shift,\"axR\",@progbits\n.skip 1088, 0x90\n.text");`. Use
+   1088, 2240 and 3392, which spread the code over a page of 4096 bytes. In a file that is
+   linked later, the line leaves the code before it where it was. Without the `R` the linker
+   drops the bytes, because nothing uses them. Compare the addresses with `nm`, to be sure.
+   On a Mac the line is `asm(".text\n.no_dead_strip _QxPad\n_QxPad:\n.skip 1088, 0x90\n.text");`.
 2. Run all builds in turns, in a new order every round, for 9 to 12 rounds. Four or five
    queries are enough.
 3. Compare the mean over the builds of one version with the mean over those of the other, in

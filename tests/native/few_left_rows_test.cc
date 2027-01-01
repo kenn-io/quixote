@@ -182,6 +182,21 @@ void ALeftSideThatNeedsMemoryWaits() {
     }
   }
 }
+
+// A limit ends the join before it has taken all the left rows that it looked at. They must go then, and not stay until the end of the query: here
+// that would be half a megabyte for each of forty joins, one after the other, in 16 MiB.
+void ALimitFreesTheLeftRows() {
+  Session session(Runtime::Make({1, 1, 256 << 20}), 16 << 20);
+  session.Execute("CREATE TABLE numbers AS SELECT range AS at FROM range(200000)");
+  const auto joined = [&](int part) {
+    const auto left = session.Sql("SELECT at, rpad(at::VARCHAR, 400, 'x') AS note FROM numbers WHERE at % 150 = " + std::to_string(part));
+    return left.WindowJoin(session.Sql("SELECT * FROM numbers"), {}, {}, "at", "at", {CountRows().Alias("n")}, {-1, 0}).Limit(1);
+  };
+  auto all = joined(0);
+  for (int part = 1; part < 40; ++part) all = all.UnionAll(joined(part));
+  const auto table = all.Collect();
+  if (table.num_rows() != 40) throw std::runtime_error(std::to_string(table.num_rows()) + " rows");
+}
 }  // namespace
 
 int main() {
@@ -192,4 +207,5 @@ int main() {
   RUN(TheScanOfAJoinGivesWhatCounts(tables.session));
   RUN(SmallBatchesCount(tables.session));
   RUN(ALeftSideThatNeedsMemoryWaits());
+  RUN(ALimitFreesTheLeftRows());
 }

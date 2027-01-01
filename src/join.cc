@@ -261,6 +261,15 @@ uint64_t MixKey(uint64_t hash, uint64_t value) {
   return Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + value);
 }
 
+// Not inline, so that plain texts pay no more than the test for it.
+[[gnu::noinline]] std::string_view TextOfEntry(const Column& col, uint64_t row) { return *StringColumnView(col).Get(row); }
+// The text of a key that is not null. On the left side it can come as the number of a dictionary entry.
+inline std::string_view KeyText(const Column& col, uint64_t row) {
+  if (col.children) [[unlikely]] return TextOfEntry(col, row);
+  const auto at = col.offset + row, start = static_cast<uint64_t>(StringOffset(col, at));
+  return {reinterpret_cast<const char*>(col.values.data()) + start, static_cast<uint64_t>(StringOffset(col, at + 1)) - start};
+}
+
 // `key(k)` is the column of the key k, and `type(k)` its type.
 template <class Key, class KeyType>
 uint64_t HashJoinKeys(size_t keys, uint32_t row, uint8_t& valid, Key key, KeyType type) {
@@ -271,7 +280,7 @@ uint64_t HashJoinKeys(size_t keys, uint32_t row, uint8_t& valid, Key key, KeyTyp
     if (!Valid(col, row)) { valid = false; break; }
     const Type& t = type(k);
     const UInt128 value = t.has_byte_offsets()
-        ? HashText(*StringAt(col, row))
+        ? HashText(KeyText(col, row))
         : static_cast<UInt128>(KeyValue(t, col, row));
     hash = MixKey(hash, static_cast<uint64_t>(value));
     if (t.id() == TypeId::Decimal128)
@@ -3245,7 +3254,7 @@ class BuildStore {
       const Column& a = key(k);
       const Column& b = BuildKey(build.batch, k);
       const auto& type = KeyType(k);
-      if (!Valid(a, row) || (type.has_byte_offsets() ? StringAt(a, row) != StringAt(b, build.offset) :
+      if (!Valid(a, row) || (type.has_byte_offsets() ? KeyText(a, row) != KeyText(b, build.offset) :
                              KeyValue(type, a, row) != KeyValue(type, b, build.offset))) return false;
     }
     return true;
@@ -5288,7 +5297,8 @@ class JoinState {
     const auto nleft = plan.left.plan->schema.fields.size();
     if (!RightOnly(plan.type))
       for (size_t out = 0; out < std::min<size_t>(64, plan.schema.fields.size()); ++out)
-        if ((plan.output_columns.empty() ? out : plan.output_columns[out]) < nleft) active_coded_ |= coded_mask_ & (uint64_t{1} << out);
+        if ((plan.output_columns.empty() ? out : plan.output_columns[out]) < nleft)
+          active_coded_ |= (coded_mask_ | ColumnMask(output.gathers_text)) & (uint64_t{1} << out);
     RebuildOutputSizing();
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&

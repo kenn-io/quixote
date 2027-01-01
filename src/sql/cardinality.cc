@@ -813,7 +813,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
   finish_piece();
   out.most.resize(fields.size());
   for (size_t c = 0; c < fields.size() && text_of_values <= kMostText; ++c)
-    if (values[c]) out.most[c] = values[c]->Most(static_cast<double>(all));
+    if (values[c]) out.most[c] = values[c]->Most(static_cast<double>(all)).value_or(static_cast<double>(all));
   for (auto& c : out.stats.columns) {
     c.has_total_bounds = c.has_int_bounds;
     c.total_min_int = c.min_int;

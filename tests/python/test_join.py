@@ -229,14 +229,14 @@ def test_shared_replay_with_spillable_probe(tmp_path, limit, spills):
     build = pa.record_batch({"k": [*range(4095), 10**12]})
     with make_runtime(cpu_threads=4, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         shared = session.from_arrow(reader)
-        right = session.from_arrow(pa.Table.from_batches([build] * 16))
+        right = session.from_arrow(pa.Table.from_batches([build] * 15))  # With 16, a step copies small ones into one.
         probe = shared.join(right, "k", how="semi")
         result = probe.join(shared, "k", how="semi").sort("k").collect(
             max_contexts=16, memory_limit=limit, profile=True
         )
-        # The first join takes 16 build batches and one combined probe batch.
+        # The first join takes 15 build batches and one combined probe batch.
         join = next(op for op in result.profile.operators if op["name"] == "HashJoin")
-        assert join["batches_in"] == 17
+        assert join["batches_in"] == 16
         assert (join["spill_bytes_written"] > 0) == spills
         assert pa.table(result)["k"].to_pylist() == [1, 3, 4, 5, 6, 9, 20, 100]
         assert runtime.stats()["spilled_bytes"] == runtime.stats()["working_live_bytes"] == 0
