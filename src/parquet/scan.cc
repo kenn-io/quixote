@@ -5039,7 +5039,9 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
   auto& first = context.columns[a].input;
   auto& second = context.columns[b].input;
   if (first.read_offset() + static_cast<int64_t>(first.read_size()) != left_end) return false;
-  const auto gap = static_cast<size_t>(second.read_offset() - left_end);
+  const int64_t raw_gap = second.read_offset() - left_end;
+  if (raw_gap < 0 || static_cast<uint64_t>(raw_gap) > std::numeric_limits<size_t>::max()) return false;
+  const auto gap = static_cast<size_t>(raw_gap);
   if (left_end == right.offset) {
     // Preserve the smaller overlap allowance for an already-consumed prefix.
     if (gap > 2 * PageInput::kLookahead ||

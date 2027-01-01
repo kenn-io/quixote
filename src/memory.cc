@@ -575,11 +575,11 @@ std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {
   return {std::shared_ptr<void>{}, std::pmr::new_delete_resource()};
 }
 
-std::size_t CheckedSize(std::size_t count, std::size_t width) {
+std::size_t CheckedSize(uint64_t count, uint64_t width) {
   if (width != 0 && count > std::numeric_limits<std::size_t>::max() / width) {
     throw EngineError(ErrorCode::ResourceLimit, "allocation size overflow");
   }
-  return count * width;
+  return static_cast<std::size_t>(count * width);
 }
 
 namespace {

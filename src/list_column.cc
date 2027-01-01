@@ -491,7 +491,7 @@ class Packer {
         }
       }
     });
-    auto values = MutableBuffer::Allocate(budget_, total);
+    auto values = MutableBuffer::Allocate(budget_, CheckedSize(total));
     auto* to = values.data();
     const auto copy = [&](const void* bytes, uint64_t size) {
       stop_.Add(size);

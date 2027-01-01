@@ -183,11 +183,17 @@ struct Records {
 bool IsHidden(const Records* records, int64_t row) {
   for (; records; records = records->outer) {
     const ArrowArray& array = *records->array;
-    if (array.offset < 0 || array.length < 0 || array.n_buffers != 1 || !array.buffers) return false;
+    if (array.offset < 0 || array.length < 0 || array.length > std::numeric_limits<int64_t>::max() - array.offset ||
+        array.n_buffers != 1 || !array.buffers)
+      return false;
     row = records->first + row / records->items;
     if (row < array.offset || row - array.offset >= array.length) return true;
     // The import does not read the bitmap either if there are no nulls.
     const auto* validity = array.null_count ? static_cast<const uint8_t*>(array.buffers[0]) : nullptr;
+    if (validity) {
+      const uint64_t rec_end = static_cast<uint64_t>(array.offset) + static_cast<uint64_t>(array.length);
+      (void)CheckedSize(rec_end / 8 + (rec_end % 8 != 0));
+    }
     if (validity && !(validity[row / 8] & (1u << (row % 8)))) return true;
     row -= array.offset;
   }
@@ -315,6 +321,19 @@ uint64_t ConvertColumn(const ArrowSchema* field, const ArrowArray* array, const 
   }
 
   // Reserve exactly what was charged, so appending never grows a buffer past it.
+  // Nanoarrow's reserve takes int64_t but allocates through malloc(size_t), so verify
+  // address-space bounds before reserving.
+  const uint64_t urows = static_cast<uint64_t>(rows);
+  (void)CheckedSize(urows / 8 + 1);
+  if (bytes) {
+    (void)CheckedSize(urows + 1, large ? 8 : 4);
+    uint64_t data_alloc = 0;
+    if (__builtin_add_overflow(data_bytes, padding, &data_alloc))
+      throw EngineError(ErrorCode::ResourceLimit, "converted Arrow column exceeds the memory limit");
+    (void)CheckedSize(data_alloc);
+  } else {
+    (void)CheckedSize(urows, 16);
+  }
   CheckCode(ArrowArrayReserve(&built.value, rows), "array");
   if (bytes) {
     CheckCode(ArrowBufferReserve(ArrowArrayBuffer(&built.value, 2), static_cast<int64_t>(data_bytes + padding)), "array");

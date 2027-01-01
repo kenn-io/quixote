@@ -338,13 +338,13 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Timestamp:
     case TypeId::kTime64:
     case TypeId::kDuration:
-    case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
+    case TypeId::Int64: bytes = CheckedSize(end, 8); break;
     case TypeId::UInt32:
     case TypeId::Float32:
     case TypeId::Int32:
     case TypeId::kTime32:
-    case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
-    case TypeId::Decimal128: bytes = CheckedSize(static_cast<std::size_t>(end), column.value_width ? column.value_width : 16); break;
+    case TypeId::Date32: bytes = CheckedSize(end, 4); break;
+    case TypeId::Decimal128: bytes = CheckedSize(end, column.value_width ? column.value_width : 16); break;
     case TypeId::kLargeUtf8:
     case TypeId::kLargeBinary:
     case TypeId::Binary:
@@ -354,7 +354,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
         if (!sink) throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be published");
         if (column.children->type != field.type || column.children->columns.size() != 1)
           throw EngineError(ErrorCode::Invalid, "dictionary column differs from schema");
-        bytes = CheckedSize(static_cast<std::size_t>(end), sizeof(uint32_t));
+        bytes = CheckedSize(end, sizeof(uint32_t));
         break;
       }
       if (column.offset_width != field.type.offset_width())
@@ -362,12 +362,14 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
       if (!rows && !end && !column.offsets.size()) break;
       if (column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
         throw EngineError(ErrorCode::Invalid, "truncated UTF-8 offsets");
-      bytes = check_offsets ? ValidateOffsets(column, end, false) : StringOffset(column, end);
+      const int64_t text_bytes = check_offsets ? ValidateOffsets(column, end, false) : StringOffset(column, end);
+      if (text_bytes < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 offset");
+      bytes = CheckedSize(static_cast<uint64_t>(text_bytes));
       break;
     }
-    case TypeId::Int8: case TypeId::UInt8: bytes = end; break;
+    case TypeId::Int8: case TypeId::UInt8: bytes = CheckedSize(end); break;
     case TypeId::Int16: case TypeId::UInt16: bytes = CheckedSize(end, 2); break;
-    case TypeId::Boolean: bytes = bitmap_size; break;
+    case TypeId::Boolean: bytes = CheckedSize(bitmap_size); break;
     default: throw EngineError(ErrorCode::Type, "unsupported column type");
   }
   if (column.values.size() < bytes ||

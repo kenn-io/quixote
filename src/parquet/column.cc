@@ -1352,7 +1352,7 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
       suffix_bytes += suffix;
     }
     if (uint64_t(suffix_bytes) != data.size()) Invalid("delta string payload size mismatch");
-    auto values = MutableBuffer::Allocate(budget_, ends[suffixes.size()]);
+    auto values = MutableBuffer::Allocate(budget_, CheckedSize(static_cast<uint64_t>(ends[suffixes.size()])));
     for (size_t i = 0; i < suffixes.size(); ++i) {
       const auto prefix = prefixes[i];
       if (prefix) std::memcpy(values.data() + ends[i], values.data() + ends[i - 1], prefix);

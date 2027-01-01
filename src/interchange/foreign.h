@@ -69,10 +69,27 @@ class Source {
     }
     if (array->null_count > 0 && !array->buffers[0]) Malformed("null count without a validity buffer");
     if (array->length > 0 && !array->buffers[1]) Malformed("missing value buffer");
+    const uint64_t uend = static_cast<uint64_t>(end_);
+    if (array->buffers[0]) (void)CheckedSize(uend / 8 + (uend % 8 != 0));
+    if (offsets) {
+      (void)CheckedSize(uend + 1, LargeOffsets() ? 8 : 4);
+    } else if (view) {
+      (void)CheckedSize(uend, 16);
+      if (variadic_ > 0) (void)CheckedSize(static_cast<uint64_t>(variadic_), sizeof(int64_t));
+    } else if (Type() == NANOARROW_TYPE_FIXED_SIZE_BINARY) {
+      if (schema_.fixed_size < 0) Malformed("negative fixed-size binary width");
+      (void)CheckedSize(uend, static_cast<uint64_t>(schema_.fixed_size));
+    } else if (Type() == NANOARROW_TYPE_BOOL) {
+      (void)CheckedSize(uend / 8 + (uend % 8 != 0));
+    } else if (bits > 0) {
+      (void)CheckedSize(uend, static_cast<uint64_t>(bits / 8));
+    }
     if (offsets && array->length > 0) {
-      if (FirstOffset() < 0 || LastOffset() < FirstOffset()) Malformed("invalid offsets");
+      const int64_t first = FirstOffset(), last = LastOffset();
+      if (first < 0 || last < first) Malformed("invalid offsets");
+      (void)CheckedSize(static_cast<uint64_t>(last));
       // Data is needed only when the offsets reference bytes; empty values use a static buffer.
-      if (!array->buffers[2] && LastOffset() > FirstOffset()) Malformed("missing data buffer");
+      if (!array->buffers[2] && last > first) Malformed("missing data buffer");
     }
   }
 

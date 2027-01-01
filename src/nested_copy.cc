@@ -204,7 +204,7 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
       return CopyRuns(budget, type.fields().front().type, inner, size, query);
     });
   } else {
-    auto values = MutableBuffer::Allocate(budget, size);
+    auto values = MutableBuffer::Allocate(budget, CheckedSize(size));
     auto* to = values.data();
     for (const auto& part : inner) {
       stop.Add(part.count);

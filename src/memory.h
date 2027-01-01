@@ -256,7 +256,15 @@ class QueryBudget {
 };
 
 std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept;
-std::size_t CheckedSize(std::size_t count, std::size_t width);
+inline std::size_t CheckedSize(uint64_t bytes) {
+  if constexpr (sizeof(std::size_t) < sizeof(uint64_t)) {
+    if (bytes > std::numeric_limits<std::size_t>::max()) {
+      throw EngineError(ErrorCode::ResourceLimit, "allocation size overflow");
+    }
+  }
+  return static_cast<std::size_t>(bytes);
+}
+std::size_t CheckedSize(uint64_t count, uint64_t width);
 
 // Unknown or overflowing bounds retain the caller's original query budget.
 class WorkingBound {
