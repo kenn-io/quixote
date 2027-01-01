@@ -580,26 +580,31 @@ DictCanonicalizer::StepResult DictCanonicalizer::Step(size_t context) {
 }
 
 namespace {
-// Copies numbers that fit into the other width. Compilers make vector code of a loop with a constant number of steps, if
+// Copies numbers that fit into the other width, from any address. Compilers make vector code of a loop with a constant number of steps, if
 // they know that a store changes no number that is still to be read.
 template <class From, class To>
-void CopyNumbers(const From* __restrict from, size_t count, To* __restrict to) {
+void CopyNumbers(const std::byte* __restrict from, size_t count, To* __restrict to) {
   constexpr size_t kBlock = 64;
+  const auto copy = [&](size_t i) {
+    From number;
+    std::memcpy(&number, from + i * sizeof(From), sizeof(From));
+    to[i] = static_cast<To>(number);
+  };
   size_t i = 0;
   for (; count - i >= kBlock; i += kBlock)
-    for (size_t k = 0; k < kBlock; ++k) to[i + k] = static_cast<To>(from[i + k]);
-  for (; i < count; ++i) to[i] = static_cast<To>(from[i]);
+    for (size_t k = 0; k < kBlock; ++k) copy(i + k);
+  for (; i < count; ++i) copy(i);
 }
 }  // namespace
 
-std::shared_ptr<const TextEntries> TextEntries::Make(const std::shared_ptr<QueryBudget>& budget, std::span<const uint32_t> numbers,
+std::shared_ptr<const TextEntries> TextEntries::Make(const std::shared_ptr<QueryBudget>& budget, const std::byte* numbers, uint64_t rows,
                                                      std::shared_ptr<const NestedColumns> dictionary) {
   const auto width = WidthFor(dictionary->length);
-  auto narrow = MutableBuffer::Allocate(budget, CheckedSize(numbers.size(), width));
-  if (width == 1) CopyNumbers(numbers.data(), numbers.size(), reinterpret_cast<uint8_t*>(narrow.data()));
-  else CopyNumbers(numbers.data(), numbers.size(), reinterpret_cast<uint16_t*>(narrow.data()));
+  auto narrow = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
+  if (width == 1) CopyNumbers<uint32_t>(numbers, rows, reinterpret_cast<uint8_t*>(narrow.data()));
+  else CopyNumbers<uint32_t>(numbers, rows, reinterpret_cast<uint16_t*>(narrow.data()));
   // Not allocated through the resource of the dictionary, which can be that of a query that has ended.
-  return std::make_shared<const TextEntries>(budget->state()->ledger, std::move(narrow).Freeze(), width, numbers.size(), std::move(dictionary));
+  return std::make_shared<const TextEntries>(budget->state()->ledger, std::move(narrow).Freeze(), width, rows, std::move(dictionary));
 }
 
 struct BatchData {
@@ -910,8 +915,8 @@ Column Numbers(const std::shared_ptr<QueryBudget>& budget, const Column& column,
   auto wide = MutableBuffer::Allocate(budget, CheckedSize(column.offset + rows, sizeof(uint32_t)));
   auto* out = reinterpret_cast<uint32_t*>(wide.data()) + column.offset;
   const auto* numbers = entries.numbers.data() + column.offset * entries.width;
-  if (entries.width == 1) CopyNumbers(reinterpret_cast<const uint8_t*>(numbers), rows, out);
-  else CopyNumbers(reinterpret_cast<const uint16_t*>(numbers), rows, out);
+  if (entries.width == 1) CopyNumbers<uint8_t>(numbers, rows, out);
+  else CopyNumbers<uint16_t>(numbers, rows, out);
   Column result(std::move(wide).Freeze(), std::move(validity), column.offset);
   result.children = entries.dictionary;
   return result;
@@ -919,6 +924,13 @@ Column Numbers(const std::shared_ptr<QueryBudget>& budget, const Column& column,
 }  // namespace
 
 StoredNumbers::~StoredNumbers() { if (budget_) budget_->RemoveSpare(this); }
+
+void StoredNumbers::Close() noexcept {
+  if (budget_) budget_->RemoveSpare(this);
+  budget_.reset();
+  for (const auto& entries : made_) entries->open = false;
+  made_.clear();
+}
 
 void StoredNumbers::GiveBack() noexcept {
   std::lock_guard lock(mutex_);
@@ -928,20 +940,26 @@ void StoredNumbers::GiveBack() noexcept {
   columns_.clear();
 }
 
-std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<QueryBudget>& budget, size_t column, std::span<const uint32_t> numbers,
+std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<QueryBudget>& budget, size_t column, const std::byte* numbers, uint64_t rows,
                                                        const std::shared_ptr<const NestedColumns>& given) {
-  if (numbers.empty() || given->length > TextEntries::kMost) return {};
+  if (!rows || given->length > TextEntries::kMost) return {};
+  return Keep(budget, [&] { return TextEntries::Make(budget, numbers, rows, Common(column, given)); });
+}
+
+std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<QueryBudget>& budget,
+                                                       const std::function<std::shared_ptr<const TextEntries>()>& make) {
   {
     std::lock_guard lock(mutex_);
     if (gave_back_) return {};
   }
   std::shared_ptr<const TextEntries> entries;
   try {
-    entries = TextEntries::Make(budget, numbers, Common(column, given));
+    entries = make();
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
-    return {};  // The texts alone have to do.
+    GiveBack();  // The texts alone have to do, and can need what the others have.
   }
+  if (!entries) return {};
   entries->open = true;
   bool first = false;
   {
@@ -999,11 +1017,18 @@ namespace {
 template <class Offset, class EntryOffset>
 Column TextsOfEntries(const std::shared_ptr<QueryBudget>& budget, const Column& column, uint64_t rows) {
   const auto& entries = *Dictionary(column);
-  const auto* const numbers = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
-  const auto* const starts = reinterpret_cast<const EntryOffset*>(entries.offsets.data()) + entries.offset;
+  // Both can begin anywhere if they come from an Arrow table.
+  const auto entry_of = [numbers = column.values.data() + column.offset * sizeof(uint32_t)](uint64_t row) -> uint64_t {
+    uint32_t number;
+    std::memcpy(&number, numbers + row * sizeof(number), sizeof(number));
+    return number;
+  };
+  const auto start_of = [starts = entries.offsets.data() + entries.offset * sizeof(EntryOffset)](uint64_t entry) {
+    return static_cast<uint64_t>(LoadOffset<EntryOffset>(starts, entry));
+  };
   const auto* const valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
   const auto size_of = [&](uint64_t row) -> uint64_t {
-    return valid && !bits::GetBit(valid, column.offset + row) ? 0 : static_cast<uint64_t>(starts[numbers[row] + 1] - starts[numbers[row]]);
+    return valid && !bits::GetBit(valid, column.offset + row) ? 0 : start_of(entry_of(row) + 1) - start_of(entry_of(row));
   };
   auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, sizeof(Offset)));
   auto* const ends = reinterpret_cast<Offset*>(offsets.data());
@@ -1024,7 +1049,7 @@ Column TextsOfEntries(const std::shared_ptr<QueryBudget>& budget, const Column& 
   for (uint64_t row = 0; row < rows; ++row) {
     const auto at = static_cast<uint64_t>(ends[row]), size = static_cast<uint64_t>(ends[row + 1]) - at;
     if (!size) continue;  // There can be anything under a null, and no entry at all.
-    const auto start = static_cast<uint64_t>(starts[numbers[row]]);
+    const auto start = start_of(entry_of(row));
     if (size <= kBlock && start + kBlock <= from_size && at + kBlock <= total) std::memcpy(to + at, from + start, kBlock);
     else std::memcpy(to + at, from + start, size);
   }
@@ -1056,7 +1081,7 @@ Batch StoreTexts(const std::shared_ptr<QueryBudget>& budget, const Batch& batch,
     const auto& column = given[c];
     if (!Dictionary(column)) return column;
     auto stored = TextsOfEntries(budget, batch.schema().fields[c].type, column, rows);
-    stored.children = numbers.Keep(budget, c, {reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset, rows}, column.children);
+    stored.children = numbers.Keep(budget, c, column.values.data() + column.offset * sizeof(uint32_t), rows, column.children);
     return stored;
   });
 }

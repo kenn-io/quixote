@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -316,6 +317,32 @@ void ATenthPartOfTheTable(const std::string& file) {
   REQUIRE(!Numbered(part, 0) && Numbered(part, 1) == part.batches().size() && Numbered(wide, 0) == wide.batches().size());
 }
 
+// A change needs as little memory for a table with numbers as for one without. What it has made of them goes when there is no more.
+void ChangesInLittleMemory(const std::string& file) {
+  const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  Session session(runtime, 256 << 20);
+  session.RegisterQuery("file", ScanParquet(session, file));
+  std::string few, texts;
+  for (int c = 0; c < 8; ++c) {
+    few += ", few AS few" + std::to_string(c);
+    texts += ", CASE WHEN i >= 0 THEN few END AS few" + std::to_string(c);
+  }
+  (void)session.Execute("CREATE TABLE numbered AS SELECT i, alone" + few + " FROM file; CREATE TABLE plain AS SELECT i, alone" + texts + " FROM file");
+  const auto stored = [&] { return std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", "t")->payload).table; };
+  for (const std::string change : {"DELETE FROM t WHERE i % 50 = 7", "UPDATE t SET few0 = alone WHERE i % 40 = 3"}) {
+    const auto works = [&](const std::string& table, uint64_t limit) {
+      (void)session.Execute("CREATE OR REPLACE TABLE t AS SELECT * FROM " + table);
+      try { (void)session.Execute(change, std::map<std::string, Query>{}, {.memory_limit = limit}); }
+      catch (const EngineError& error) { if (error.code() != ErrorCode::ResourceLimit) throw; return false; }
+      return true;
+    };
+    REQUIRE(works("numbered", 256 << 20) && Numbered(stored(), 4));
+    uint64_t limit = 256 << 10;
+    while (!works("plain", limit)) limit += limit / 64;
+    REQUIRE(works("numbered", limit + limit / 64) && !Numbered(stored(), 4));
+  }
+}
+
 // What comes out of a filter or of a join keeps the numbers. A sort writes texts.
 void RowsOfOtherSteps(const std::string& file) {
   Tables tables(file, {4, 1, uint64_t{1} << 30}, 256 << 20);
@@ -387,6 +414,7 @@ int main() {
     ATenthPartOfTheTable((folder.path / "tenth.parquet").string());
     RowsOfOtherSteps(file);
     PiecesOfABatch(file);
+    ChangesInLittleMemory(file);
     DeletedTextsGo((folder.path / "long.parquet").string());
     TightLimits((folder.path / "tight.parquet").string(), folder.path.string());
     joined_batch_bytes = 10000;

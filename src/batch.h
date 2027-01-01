@@ -138,8 +138,8 @@ struct TextEntries : NestedColumns {
   }
   // And all of this in a table together takes at most a tenth of the table, or this many bytes in a small one.
   static constexpr uint64_t kMostOfTable = 10, kSmall = 16384;
-  // For at least one row.
-  static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, std::span<const uint32_t> numbers,
+  // For at least one row. `numbers` are of 4 bytes, and can begin anywhere.
+  static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, const std::byte* numbers, uint64_t rows,
                                                  std::shared_ptr<const NestedColumns> dictionary);
   TextEntries(const std::shared_ptr<MemoryLedger>& ledger, Buffer numbers, uint8_t width, uint64_t dictionary_rows,
               std::shared_ptr<const NestedColumns> dictionary)
@@ -165,13 +165,17 @@ struct TextEntries : NestedColumns {
   mutable bool open = false;
   MetadataCharge metadata;  // The last member, because the numbers keep its ledger.
 };
-// What a query that makes the rows of a stored table keeps beside them.
+// The numbers that a query makes for the rows of a stored table. If it runs out of memory, all of them go.
 class StoredNumbers {
  public:
   ~StoredNumbers();
-  // Takes the numbers of a batch for this column, and returns what goes with its texts. If the query runs out of memory, all of them go.
-  std::shared_ptr<const TextEntries> Keep(const std::shared_ptr<QueryBudget>&, size_t column, std::span<const uint32_t> numbers,
+  // What goes with the texts of a batch in this column, which came as these numbers of `given`. Or null.
+  std::shared_ptr<const TextEntries> Keep(const std::shared_ptr<QueryBudget>&, size_t column, const std::byte* numbers, uint64_t rows,
                                           const std::shared_ptr<const NestedColumns>& given);
+  // The same for what `make` returns. It may run out of memory.
+  std::shared_ptr<const TextEntries> Keep(const std::shared_ptr<QueryBudget>&, const std::function<std::shared_ptr<const TextEntries>()>& make);
+  // Nothing goes any more, because others can have the rows now.
+  void Close() noexcept;
  private:
   // The parts of a row group each have a copy of the same dictionary. The table keeps one of them, and so a grouping meets its entries
   // only once.

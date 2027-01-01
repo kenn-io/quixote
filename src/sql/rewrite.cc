@@ -198,7 +198,7 @@ class NewVersion {
   bool new_storage() const { return new_storage_; }
 
   // The rows of one or more pieces with their changes, as one batch.
-  Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Piece> pieces) const {
+  Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Piece> pieces, detail::StoredNumbers& numbers) const {
     const auto& piece = pieces.front();
     const bool same = pieces.size() == 1 && !piece.removed;  // the rows are the same ones as before
     uint64_t rows = 0, changed = 0;
@@ -217,8 +217,10 @@ class NewVersion {
       for (size_t c = 0; c < at.size(); ++c) {
         columns[at[c].first] = detail::Columns(made)[c];
         if (!DictionaryOf(sources.front(), c)) continue;
-        if (runs.empty()) runs = RunsOf(from);
-        if (auto entries = JoinedEntries(budget, sources, c, runs, from.size())) columns[at[c].first].children = std::move(entries);
+        columns[at[c].first].children = numbers.Keep(budget, [&] {
+          if (runs.empty()) runs = RunsOf(from);
+          return JoinedEntries(budget, sources, c, runs, from.size());
+        });
       }
       sources.clear();
     };
@@ -527,13 +529,15 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
     }
     to_make.push_back(i);
   }
+  detail::StoredNumbers numbers;
   auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
     const auto& pieces = std::get<1>(parts[to_make[i]]);
     const auto& piece = pieces.front();
     if (piece.added) return version.NewRows(budget, piece);
     if (pieces.size() == 1 && !piece.changes && !piece.copy) return version.Unchanged(budget, piece);
-    return version.Changed(budget, pieces);
+    return version.Changed(budget, pieces, numbers);
   });
+  numbers.Close();
   for (size_t i = 0; i < to_make.size(); ++i) parts[to_make[i]] = std::move(made[i]);
   std::vector<Batch> out;
   out.reserve(parts.size());

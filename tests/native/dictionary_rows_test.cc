@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -50,6 +51,7 @@ struct Shape {
   size_t empty = 1;            // This batch has no entries, and no texts.
   bool small_numbers = false;  // The numbers have 8 bits, and the query makes wider ones from them.
   bool registered = false;     // All numbers are checked before the queries.
+  bool unaligned = false;      // Numbers and offsets begin at an odd address, as they may.
 };
 struct Coded {
   explicit Coded(const Shape& shape, uint32_t seed) : random(seed), registered(shape.registered) {
@@ -130,9 +132,15 @@ struct Coded {
         small.push_back(uint8_t(present ? numbers.back() : 255));
         row_valid[size_t(r) / 8] |= uint8_t(present << (r % 8));
       }
-      const auto* const number_bytes = shape.small_numbers ? add(std::move(small)) : add(std::move(numbers));
+      const auto add_numbers = [&](std::vector<int32_t> values) -> const void* {
+        if (!shape.unaligned) return add(std::move(values));
+        std::vector<char> bytes_of(values.size() * sizeof(int32_t) + 1);
+        std::memcpy(bytes_of.data() + 1, values.data(), bytes_of.size() - 1);
+        return static_cast<const char*>(add(std::move(bytes_of))) + 1;
+      };
+      const auto* const number_bytes = shape.small_numbers ? add(std::move(small)) : add_numbers(std::move(numbers));
       part->dictionaries[c] = ArrowArray{words, shape.entry_nulls ? -1 : 0, skipped, 3, 0,
-                                         lists({shape.entry_nulls ? add(std::move(valid)) : nullptr, add(std::move(offsets)), add(std::vector<char>(bytes.begin(), bytes.end()))}),
+                                         lists({shape.entry_nulls ? add(std::move(valid)) : nullptr, add_numbers(std::move(offsets)), add(std::vector<char>(bytes.begin(), bytes.end()))}),
                                          nullptr, nullptr, keep, nullptr};
       part->columns[c] = ArrowArray{count, shape.nulls ? -1 : 0, before, 2, 0, lists({shape.nulls ? add(std::move(row_valid)) : nullptr, number_bytes}),
                                     nullptr, &part->dictionaries[c], keep, nullptr};
@@ -280,7 +288,7 @@ void TheSameRowsAsPlainTexts(size_t threads) {
 void TablesKeepTheNumbers() {
   auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
   uint32_t seed = 50;
-  for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .registered = true}, Shape{.empty = 0, .small_numbers = true}}) {
+  for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .registered = true}, Shape{.empty = 0, .small_numbers = true}, Shape{.entry_nulls = false, .unaligned = true}}) {
     const Coded coded(shape, ++seed);
     const Both both(coded, runtime);
     const auto run = [&](const std::string& sql) {

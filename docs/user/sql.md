@@ -235,7 +235,8 @@ If the values of a text column repeat, a new table also keeps the numbers that t
 dictionary of their source: a Parquet file, an Arrow table with dictionaries, such as categories of
 pandas, or another table that has them. `GROUP BY`, `max` and joins on such a column are faster for it.
 The numbers take 1 to 3 bytes for each row of the column, and about a tenth of the table at most. Rows
-from `INSERT … VALUES`, from `ORDER BY` and with texts that the query computes have none.
+from `INSERT … VALUES`, from `ORDER BY` and with texts that the query computes have none, and neither have
+those of small `INSERT`s, which the table puts together.
 
 An option of `COPY` that is unknown, repeated or has a wrong value counts as a syntax
 error: nothing in the script runs, and a file that is there already stays as it is.
