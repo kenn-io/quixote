@@ -254,7 +254,8 @@ you already have an Arrow C Stream of the requested columns, return
   table has no key, or none within the filter of the query, it does not call `open`. A
   range comes under these conditions:
     - A row of your table counts only if it has a match, as in an inner join,
-      `IN (SELECT ...)` or `EXISTS`. A list such as `IN (2, 5)` is not a join.
+      `IN (SELECT ...)` or `EXISTS`, or if it comes second in a `LEFT JOIN` with a
+      smaller table. A list such as `IN (2, 5)` is not a join.
     - The keys are compared as `INTEGER`, `BIGINT` or `DATE`. Your column can have a smaller
       whole-number type if the other side has one of these.
     - The query reads your table only once, and the other side fits in memory.
