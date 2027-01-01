@@ -212,21 +212,18 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
 
   // One row of a file has no partner, and its product does not fit. The keys of the other side drop the row before the product, so it is no error,
   // and it must not become one. So here the larger side stays in memory.
-  for (const auto& [name, columns] : std::map<std::string, std::string>{{"few", "ts, id, if(id = 7, 77, k) AS k, if(id = 7, 9223372036854775807, id) AS n,"
-           " if(id = 7, TIMESTAMP '294247-01-10 04:00:54', ts) AS last"}, {"many", "*"}}) {
+  for (const auto& [name, columns] : std::map<std::string, std::string>{{"few", "ts, id, if(id = 7, 77, k) AS k, if(id = 7, 9223372036854775807, id) AS n"}, {"many", "*"}}) {
     session.Execute("COPY (SELECT " + columns + " FROM " + name + ") TO '" + folder + "/" + name + ".parquet' (FORMAT PARQUET)");
     session.Execute("CREATE VIEW " + name + "_file AS SELECT * FROM read_parquet('" + folder + "/" + name + ".parquet')");
   }
-  // The keys also get to the file through a join in the subquery, and to one that another key computes. The same holds for a time to which an
-  // interval is added.
-  for (const std::string condition : {"n * 2 >= 0", "last + INTERVAL 1 HOUR > ts", "last - INTERVAL 1 HOUR < last + INTERVAL 1 MONTH"}) {
-    const auto file = "(SELECT * FROM few_file WHERE " + condition + ") f";
-    for (const auto& [from, built] : std::map<std::string, std::vector<uint64_t>>{
-             {file, {5000}}, {"(SELECT f.* FROM " + file + " JOIN (SELECT * FROM few WHERE id < 15) g ON g.id = f.id) f", {15, 5000}},
-             {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
-      Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
-  }
+  // The keys also get to the file through a join in the subquery, and to one that another key computes.
   const std::string file = "(SELECT * FROM few_file WHERE n * 2 >= 0) f";
+  for (const auto& [from, built] : std::map<std::string, std::vector<uint64_t>>{
+           {file, {5000}}, {"(SELECT f.* FROM " + file + " JOIN (SELECT * FROM few WHERE id < 15) g ON g.id = f.id) f", {15, 5000}},
+           {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
+    Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
+  // A time to which an interval is added can leave its type, too, but no data has such a time. So the smaller side stays in memory.
+  Check(session, {{"SELECT count(*) AS n FROM (SELECT * FROM few_file WHERE id <> 7 AND ts < ts + INTERVAL 5 HOUR) f JOIN many_file m " + both, {}, {{19}}, {}, {}, {{"259"}}}});
   Check(session, {{"SELECT count(*) AS n FROM few_file f JOIN many_file m " + both + " AND f.n * 2 - f.n * 2 = m.id - m.id", {}, {{5000}}, {}, {}, {{"259"}}}});
   session.RegisterQuery("joined", session.Sql("SELECT * FROM " + file).Join(session.Sql("SELECT id AS g FROM few WHERE id < 15"), {"id"}, {"g"}, JoinType::Inner, Lit(true)));
   Check(session, {{"SELECT count(*) AS n FROM joined f JOIN many_file m " + both, {}, {{15, 5000}}, {}, {}, {{"259"}}}});

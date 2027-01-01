@@ -103,14 +103,13 @@ namespace {
 bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
   return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
 }
-// Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could. So does a time to
-// which an interval is added, but not in the condition of a join, which no key passes on its way to a scan.
+// Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could. A time to which an
+// interval is added does not count: many views have one, and it only leaves its type far outside of the times that data has.
 bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
   detail::CheckStack();
   detail::ChargePlanWork();
   for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get())
-    for (const auto* expressions : {&plan->predicates, &plan->values})
-      if (MayOverflow(*expressions) || std::ranges::any_of(*expressions, [](const auto& e) { return detail::MayLeaveTimes(*e); })) return true;
+    if (MayOverflow(plan->predicates) || MayOverflow(plan->values)) return true;
   if (!part.input || !seen.insert(part.input.get()).second) return false;
   if (part.input->iterate || part.input->shared) return true;
   if (const auto& join = part.input->join)

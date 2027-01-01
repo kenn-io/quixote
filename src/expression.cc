@@ -2849,14 +2849,8 @@ bool DecimalCanFail(const BoundExpr& e) {
 }
 }  // namespace
 
-namespace {
-bool AddsFixedTime(const BoundExpr& e) { return (e.op == Op::DateAddInterval || e.op == Op::DateAddDays) && e.right->op == Op::Literal; }
-}  // namespace
-bool MayLeaveTimes(const BoundExpr& e) {
-  CheckStack();
-  const auto may = [](const auto& part) { return part && MayLeaveTimes(*part); };
-  return AddsFixedTime(e) || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may);
-}
+// Whether an interval of constant length is added to a date or a time, such as in ts + INTERVAL 5 HOUR.
+static bool AddsFixedTime(const BoundExpr& e) { return (e.op == Op::DateAddInterval || e.op == Op::DateAddDays) && e.right->op == Op::Literal; }
 
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;

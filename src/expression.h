@@ -723,8 +723,6 @@ bool GroupingCanFail(const BoundPlan& grouping);
 // Whether the operator can fail on a row although its operands did not, or could if its result
 // were stored: text can outgrow the offsets of a batch.
 bool OperatorCanFail(const BoundExpr& expr, Overflow overflow = Overflow::Fails);
-// Whether there is a date or a time in it to which a constant interval is added, such as ts + INTERVAL 5 HOUR.
-bool MayLeaveTimes(const BoundExpr& expr);
 // 1 if `expr` reads one column and nowhere falls as its values rise, and -1 if it nowhere rises. It cannot fail then, and a
 // NULL gives a NULL. 0 if that is not certain.
 int Direction(const BoundExpr& expr);
