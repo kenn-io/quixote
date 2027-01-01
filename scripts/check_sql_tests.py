@@ -279,16 +279,19 @@ class QuixoteCopies(Quixote):
 
 class QuixoteFiles(QuixoteCopies):
     """Copies in Parquet files that PyArrow wrote. A row group has one row or a few, so the rows come in many batches, and in
-    forms that Quixote reads but does not write."""
+    forms that Quixote reads but does not write. In the last form the files are loaded into tables, because such a table keeps
+    more about its texts than one from other rows."""
     FORMS = {
         "one row in a group": {"row_group_size": 1},
         "decimals as integers": {"row_group_size": 1, "store_decimal_as_integer": True, "data_page_version": "2.0"},
         "dictionaries that end early": {"row_group_size": 5, "store_decimal_as_integer": True, "dictionary_pagesize_limit": 8, "write_batch_size": 1},
+        "loaded into tables": {},
     }
 
     def __init__(self, form):
         super().__init__(self.FORMS[form])
         self.name = f"The package with Parquet files, {form},"
+        self.kind = "TABLE" if form == "loaded into tables" else "VIEW"
         self.folder, self.files = tempfile.TemporaryDirectory(), 0
 
     def add(self, schema, name, table):
@@ -296,7 +299,7 @@ class QuixoteFiles(QuixoteCopies):
         path = f"{self.folder.name}/{self.files}.parquet"
         pq.write_table(table, path, **self.form)
         path = path.replace("'", "''")
-        self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}VIEW {name} AS SELECT * FROM read_parquet('{path}')")
+        self.copies.execute(f"CREATE {'TEMP ' if schema == 'temp' else ''}{self.kind} {name} AS SELECT * FROM read_parquet('{path}')")
 
 
 def short(text):

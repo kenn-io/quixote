@@ -1487,38 +1487,6 @@ uint64_t FixedPayloadWidth(Type type) {
   return (ValueBitWidth(type) + 7) / 8;
 }
 
-// Extra contexts and codec buffers can outlive the first group. Admit them
-// only if the grant covers the largest possible later group and the final
-// footer, even when the first projected batch contains only short values.
-uint64_t WriterWorkingBytes(const Schema& schema, const EncodingOptions& options, const BloomWriteConfig* bloom,
-                            const SinkProducerBound& input, size_t workers, uint64_t limit) {
-  const uint64_t rows = std::min<uint64_t>(input.rows, options.row_group_rows);
-  const uint64_t groups = input.rows ? (input.rows - 1) / options.row_group_rows + 1 : 0;
-  const uint64_t pages = (rows + options.page_rows - 1) / options.page_rows;
-  WorkingBound total(limit);
-  total.Add(workers, EncoderAllowance(schema, options, bloom) + sizeof(ExecutionContext) + sizeof(ColumnEncoder));
-  total.Add(input.variable_bytes, 32); // payload trials, retained min/max and footer copies
-  total.Add(rows, 4 * sizeof(Slice));
-  total.Add(2, IndexSpool::MostMemory(limit));  // Two while it grows.
-  if (bloom) {
-    total.Add(2, IndexSpool::MostMemory(limit));
-    total.Add(bloom->selected_count, MaxBloomBitset(options, bloom));
-  }
-  for (const auto& field : schema.fields) {
-    if (field.type.is_nested()) return limit;
-    const auto width = field.type.has_byte_offsets() ? field.type.offset_width() : FixedPayloadWidth(field.type);
-    total.Add(rows, 24 * width + 4 * sizeof(Column)); // two groups and their borrowed batch descriptors
-    total.Add(pages, 512);
-    WorkingBound footer(limit);
-    footer.Add(4, sizeof(ColumnSummary) + 256);
-    footer.Add(4, field.name.size());
-    total.Add(pages, 4 * sizeof(PageSummary) + 128);
-    total.Add(groups, footer.bytes());
-    total.Add(footer.bytes());
-  }
-  return total.bytes();
-}
-
 // Grow geometrically only when `out` cannot hold `extra` more elements or bytes, so callers
 // can reserve ahead of non-throwing appends without triggering O(N^2) exact-size copies.
 template <class Container>
@@ -2043,10 +2011,7 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                                         backing = std::move(backing)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget, backing);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer, bloom);
-  }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
-      [&schema, encoding, bloom](const SinkProducerBound& input, size_t workers, uint64_t limit) {
-        return WriterWorkingBytes(schema, encoding, bloom.get(), input, workers, limit);
-      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, bloom.get()), std::move(before_step)});
+  }, schema.fields.size(), execution, {uint64_t(options.row_group_rows) * 2, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, bloom.get()), std::move(before_step)});
 }
 }  // namespace quixote::detail::parquet_write
 
