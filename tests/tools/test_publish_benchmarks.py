@@ -1086,7 +1086,12 @@ at = [["{WARM}", 8], ["{WARM}", 64]]
     engines = summary["tables"][f"{WARM}/{files}"]["engines"]
     engines[CACHED]["threads"]["64"].update(total_s=10.0, rounds_s=[9.8, 10.2])
     engines["clickhouse-local"]["threads"]["64"].update(total_s=10.4, rounds_s=[10.4, 10.4])
-    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long in {WARM}/{files} at 64 threads"):
+    tie = publish.charts_of(summary)["two-dark.svg"]
+    assert [_texts(tie).count(text) for text in (saved, "about the same")] == [1, 1]
+    assert len([node for node in ET.fromstring(tie).iter(f"{SVG}path") if node.get("fill")]) == 1
+    engines[CACHED]["threads"]["8"].update(total_s=20.0, rounds_s=[20.0, 20.0])
+    engines["clickhouse-local"]["threads"]["8"].update(total_s=20.1, rounds_s=[20.1, 20.1])
+    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long everywhere"):
         publish.charts_of(summary)
 
 

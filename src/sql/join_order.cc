@@ -664,8 +664,24 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     largest = std::max(largest, leaf.base_rows);
   }
   const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
-  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered))
+  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
+    auto without = leaf_stats;
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
+    // How many values the rows show helps only if that is known of both sides of every equality. With it, a join looks larger. Beside that, one
+    // over a column of which nobody knows anything looks small, because each value of it counts as unique. And that can be the join that
+    // makes billions of pairs, as over a name behind an outer join. So without the one, the other does not count either.
+    const auto is_known = [&](const ExprAst& side) {
+      const auto c = ResolveUniqueLeafColumn(side, leaves);
+      // The number of values alone does not tell. For the key of a grouping it is a guess.
+      return c && (LookupLeafColRange(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx) || LookupLeafColMost(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx));
+    };
+    const bool all_known = std::ranges::all_of(multi, [&](const MultiLeafPred& p) {
+      return p.ast.kind != ExprKind::Binary || p.ast.text != "=" || p.ast.args.size() != 2 || (is_known(p.ast.args[0]) && is_known(p.ast.args[1]));
+    });
+    // Large tables are worth a look for their conditions, too.
+    if (!all_known && !many_rows) leaf_stats = std::move(without);
+    else if (!all_known) for (size_t i = 0; i < n; ++i) leaf_stats[i].col_most = std::move(without[i].col_most);
+  }
 
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();

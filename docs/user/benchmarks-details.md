@@ -41,9 +41,11 @@ Every number behind the [benchmarks page](benchmarks.md): all tables, how we mea
   We call two times equal if they differ by less than the
   rounds do. On the laptop the engines ran in turns: one round of all of them, and then the next.
   On the server and the mini-PC, Quixote 0.8.0 ran after the other engines. DuckDB ran once more before and after it, and on ClickBench ClickHouse did as well.
-  In warm sessions those runs took up to 1% longer than the times in the tables on the server, and up to 2% longer on the mini-PC. So the machines were,
-  if anything, a little slower for Quixote than for the others. In first runs they were within 1% on the server and within 2% on the mini-PC. On the server with 8 to 32 threads, the times of DuckDB, DataFusion and Polars
-  on TPC-H are from 24 to 28 December, with the same versions.
+  In warm sessions those runs took up to 1% longer on the server with TPC-H than the times in the tables, and up to 2% longer on the mini-PC. So the machines were,
+  if anything, a little slower for Quixote than for the others. In first runs they were within 1% on the server and within 2% on the mini-PC.
+  With ClickBench on the server, ClickHouse took up to 2% longer than two days before, three times in a row. So all engines ran again with 64 threads on the same morning,
+  right after Quixote, and the tables have only those times. On the server with 8 to 32 threads, the times of DuckDB, DataFusion and Polars
+  on TPC-H and ClickBench are from 24 to 28 December, with the same versions.
 - **Totals hide a lot.** The tables per query show where an engine is fast or slow.
 - **What the clock sees.** It starts with the text of the query, the plan or the lazy query, and stops when the whole result is an
   Arrow table in Python. So it includes planning. `clickhouse-local` has a clock of its own and writes its result to `/dev/null`.
@@ -311,39 +313,38 @@ the public ClickBench table. An engine can also gain from the types: Quixote ans
 ![Warm session: total time of the 43 queries of ClickBench on three machines, for each engine and set of files](assets/clickbench-warm-session-totals-light.svg#only-light)
 ![Warm session: total time of the 43 queries of ClickBench on three machines, for each engine and set of files](assets/clickbench-warm-session-totals-dark.svg#only-dark)
 
-On the server Quixote SQL has the lowest total at 64 threads, and ClickHouse is faster at many of the queries. With fewer threads the
-order changes: at 8 threads `clickhouse-local` takes <!-- benchmarks: ratio clickbench/epyc-7763/warm-session/v1 8 clickhouse-local quixote-sql-open -->0.86 times as long as<!-- /benchmarks -->
-Quixote SQL on the `v1` files.
+On the server Quixote SQL has the lowest total at 64 and at 32 threads, and ClickHouse is faster at many of the queries. With fewer threads the
+order changes. On the `v1` files, `clickhouse-local` takes <!-- benchmarks: ratio clickbench/epyc-7763/warm-session/v1 16 clickhouse-local quixote-sql-open -->about as long as<!-- /benchmarks --> Quixote SQL at 16 threads, and <!-- benchmarks: ratio clickbench/epyc-7763/warm-session/v1 8 clickhouse-local quixote-sql-open -->0.94 times as long as<!-- /benchmarks --> it at 8.
 
 <!-- benchmarks: fastest clickbench/epyc-7763/warm-session 64 quixote-sql-open -->
 
-**Warm session**, ClickBench, AMD EPYC 7763. Each query has run once before we time it. These results are from an earlier set, with Quixote 0.6.0.
+**Warm session**, ClickBench, AMD EPYC 7763. Each query has run once before we time it.
 
 | Fastest engine | `v1` files | `v2` files |
 | --- | --- | --- |
-| Quixote SQL | 30, all others | 28, all others |
-| ClickHouse local | 10: Q04, Q05, Q12, Q13, Q14, Q15, Q16, Q18, Q32, Q35 | 12: Q04, Q05, Q12, Q13, Q14, Q15, Q16, Q18, Q32, Q33, Q34, Q35 |
+| Quixote SQL | 31, all others | 32, all others |
+| ClickHouse local | 9: Q04, Q05, Q13, Q14, Q15, Q16, Q18, Q32, Q35 | 9: Q04, Q05, Q13, Q14, Q15, Q16, Q18, Q32, Q35 |
 | DuckDB development build | 2: Q10, Q11 | 2: Q10, Q11 |
-| DuckDB | 1: Q00 | 1: Q00 |
+| DataFusion | 1: Q06 | 0 |
 
 <!-- /benchmarks -->
 
 <!-- benchmarks: threads clickbench/epyc-7763/warm-session -->
 
-**Warm session**, ClickBench, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it. These results are from an earlier set, with Quixote 0.6.0.
+**Warm session**, ClickBench, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
 
 | Engine | Files | 64 threads | 32 threads | 16 threads | 8 threads |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Quixote SQL 0.6.0 | v1 | 5.01 s | 6.30 s | 10.95 s | 20.71 s |
-| Quixote SQL 0.6.0 | v2 | 5.75 s | 6.77 s | 11.27 s | 21.11 s |
-| DuckDB 2.0.1 | v1 | 9.09 s | 12.19 s | 21.09 s | 39.96 s |
-| DuckDB 2.0.1 | v2 | 9.66 s | 12.46 s | 20.80 s | 38.87 s |
-| DuckDB development build 2.1.0.dev2612211253 | v1 | 8.30 s | 11.15 s | 18.92 s | 35.38 s |
-| DuckDB development build 2.1.0.dev2612211253 | v2 | 8.60 s | 11.02 s | 18.31 s | 33.91 s |
-| ClickHouse local 26.12.9.19 | v1 | 6.00 s | 6.68 s | 10.12 s | 17.88 s |
-| ClickHouse local 26.12.9.19 | v2 | 6.61 s | 7.08 s | 10.33 s | 18.19 s |
-| DataFusion 56.0.0 | v1 | 10.79 s | 13.33 s | 20.92 s | 37.85 s |
-| DataFusion 56.0.0 | v2 | 10.84 s | 13.24 s | 20.36 s | 36.59 s |
+| Quixote SQL 0.8.0 | v1 | 4.76 s | 5.90 s | 10.19 s | 19.37 s |
+| Quixote SQL 0.8.0 | v2 | 5.59 s | 6.47 s | 10.59 s | 19.83 s |
+| DuckDB 2.0.1 | v1 | 9.13 s | 12.19 s | 21.09 s | 39.96 s |
+| DuckDB 2.0.1 | v2 | 9.70 s | 12.46 s | 20.80 s | 38.87 s |
+| DuckDB development build 2.1.0.dev2612211253 | v1 | 8.39 s | 11.15 s | 18.92 s | 35.38 s |
+| DuckDB development build 2.1.0.dev2612211253 | v2 | 8.76 s | 11.02 s | 18.31 s | 33.91 s |
+| ClickHouse local 26.12.11.7 | v1 | 6.09 s | 6.76 s | 10.24 s | 18.19 s |
+| ClickHouse local 26.12.11.7 | v2 | 6.77 s | 7.25 s | 10.46 s | 18.30 s |
+| DataFusion 56.0.0 | v1 | 10.82 s | 13.33 s | 20.92 s | 37.85 s |
+| DataFusion 56.0.0 | v2 | 10.91 s | 13.24 s | 20.36 s | 36.59 s |
 
 <!-- /benchmarks -->
 
@@ -352,107 +353,107 @@ Quixote SQL on the `v1` files.
 
 <!-- benchmarks: queries clickbench/epyc-7763/warm-session/v1 64 -->
 
-**Warm session**, ClickBench, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it. These results are from an earlier set, with Quixote 0.6.0.
+**Warm session**, ClickBench, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
 
 | Query | Quixote SQL | DuckDB | DuckDB development build | ClickHouse local | DataFusion |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Q00 | 6 ms | 2 ms | 10 ms | 18 ms | 3 ms |
-| Q01 | 11 ms | 21 ms | 23 ms | 21 ms | 21 ms |
-| Q02 | 14 ms | 26 ms | 22 ms | 32 ms | 27 ms |
-| Q03 | 16 ms | 31 ms | 25 ms | 55 ms | 31 ms |
-| Q04 | 62 ms | 91 ms | 105 ms | 55 ms | 143 ms |
-| Q05 | 139 ms | 141 ms | 129 ms | 81 ms | 180 ms |
-| Q06 | 1 ms | 18 ms | 7 ms | 8 ms | 2 ms |
-| Q07 | 12 ms | 21 ms | 22 ms | 23 ms | 26 ms |
-| Q08 | 98 ms | 122 ms | 142 ms | 111 ms | 179 ms |
-| Q09 | 115 ms | 164 ms | 188 ms | 134 ms | 340 ms |
-| Q10 | 52 ms | 50 ms | 45 ms | 46 ms | 90 ms |
-| Q11 | 55 ms | 55 ms | 49 ms | 49 ms | 96 ms |
-| Q12 | 123 ms | 144 ms | 131 ms | 117 ms | 219 ms |
-| Q13 | 254 ms | 237 ms | 220 ms | 141 ms | 352 ms |
-| Q14 | 140 ms | 154 ms | 140 ms | 122 ms | 235 ms |
-| Q15 | 109 ms | 121 ms | 113 ms | 58 ms | 165 ms |
-| Q16 | 238 ms | 270 ms | 256 ms | 201 ms | 361 ms |
-| Q17 | 15 ms | 289 ms | 61 ms | 36 ms | 350 ms |
-| Q18 | 430 ms | 502 ms | 451 ms | 304 ms | 763 ms |
-| Q19 | 10 ms | 27 ms | 19 ms | 19 ms | 37 ms |
-| Q20 | 160 ms | 322 ms | 329 ms | 232 ms | 350 ms |
-| Q21 | 177 ms | 303 ms | 285 ms | 288 ms | 441 ms |
-| Q22 | 184 ms | 444 ms | 418 ms | 351 ms | 614 ms |
-| Q23 | 49 ms | 200 ms | 162 ms | 113 ms | 222 ms |
-| Q24 | 17 ms | 60 ms | 54 ms | 41 ms | 79 ms |
-| Q25 | 50 ms | 76 ms | 68 ms | 85 ms | 100 ms |
-| Q26 | 16 ms | 59 ms | 54 ms | 41 ms | 86 ms |
-| Q27 | 175 ms | 290 ms | 290 ms | 408 ms | 389 ms |
-| Q28 | 390 ms | 1.89 s | 1.81 s | 674 ms | 995 ms |
-| Q29 | 17 ms | 55 ms | 37 ms | 35 ms | 47 ms |
-| Q30 | 103 ms | 153 ms | 155 ms | 116 ms | 195 ms |
-| Q31 | 108 ms | 237 ms | 207 ms | 164 ms | 235 ms |
-| Q32 | 377 ms | 581 ms | 517 ms | 275 ms | 811 ms |
-| Q33 | 516 ms | 662 ms | 613 ms | 532 ms | 840 ms |
-| Q34 | 512 ms | 674 ms | 632 ms | 531 ms | 889 ms |
-| Q35 | 93 ms | 97 ms | 118 ms | 50 ms | 137 ms |
-| Q36 | 22 ms | 83 ms | 64 ms | 96 ms | 154 ms |
-| Q37 | 22 ms | 70 ms | 54 ms | 52 ms | 100 ms |
-| Q38 | 23 ms | 72 ms | 59 ms | 65 ms | 108 ms |
-| Q39 | 65 ms | 162 ms | 128 ms | 125 ms | 219 ms |
-| Q40 | 11 ms | 42 ms | 27 ms | 38 ms | 57 ms |
-| Q41 | 10 ms | 42 ms | 26 ms | 34 ms | 53 ms |
-| Q42 | 10 ms | 33 ms | 27 ms | 27 ms | 46 ms |
-| **Total** | 5.01 s | 9.09 s | 8.30 s | 6.00 s | 10.79 s |
+| Q00 | 2 ms | 4 ms | 10 ms | 18 ms | 3 ms |
+| Q01 | 11 ms | 22 ms | 23 ms | 21 ms | 21 ms |
+| Q02 | 13 ms | 25 ms | 22 ms | 31 ms | 27 ms |
+| Q03 | 15 ms | 31 ms | 26 ms | 56 ms | 32 ms |
+| Q04 | 69 ms | 95 ms | 107 ms | 55 ms | 141 ms |
+| Q05 | 127 ms | 142 ms | 135 ms | 81 ms | 177 ms |
+| Q06 | 2 ms | 18 ms | 7 ms | 8 ms | 2 ms |
+| Q07 | 11 ms | 21 ms | 22 ms | 22 ms | 22 ms |
+| Q08 | 98 ms | 121 ms | 148 ms | 114 ms | 181 ms |
+| Q09 | 113 ms | 161 ms | 192 ms | 135 ms | 322 ms |
+| Q10 | 51 ms | 50 ms | 45 ms | 48 ms | 92 ms |
+| Q11 | 55 ms | 55 ms | 50 ms | 50 ms | 96 ms |
+| Q12 | 114 ms | 144 ms | 136 ms | 117 ms | 219 ms |
+| Q13 | 239 ms | 238 ms | 221 ms | 142 ms | 352 ms |
+| Q14 | 129 ms | 154 ms | 141 ms | 122 ms | 230 ms |
+| Q15 | 88 ms | 118 ms | 116 ms | 58 ms | 169 ms |
+| Q16 | 217 ms | 270 ms | 261 ms | 204 ms | 357 ms |
+| Q17 | 14 ms | 288 ms | 60 ms | 37 ms | 351 ms |
+| Q18 | 412 ms | 495 ms | 453 ms | 305 ms | 759 ms |
+| Q19 | 10 ms | 31 ms | 19 ms | 19 ms | 33 ms |
+| Q20 | 152 ms | 324 ms | 326 ms | 246 ms | 358 ms |
+| Q21 | 169 ms | 299 ms | 295 ms | 296 ms | 441 ms |
+| Q22 | 195 ms | 453 ms | 418 ms | 362 ms | 620 ms |
+| Q23 | 46 ms | 208 ms | 185 ms | 118 ms | 208 ms |
+| Q24 | 13 ms | 59 ms | 55 ms | 41 ms | 81 ms |
+| Q25 | 49 ms | 78 ms | 70 ms | 85 ms | 100 ms |
+| Q26 | 13 ms | 61 ms | 54 ms | 41 ms | 85 ms |
+| Q27 | 167 ms | 287 ms | 288 ms | 404 ms | 385 ms |
+| Q28 | 379 ms | 1.89 s | 1.82 s | 690 ms | 1.00 s |
+| Q29 | 17 ms | 51 ms | 38 ms | 34 ms | 45 ms |
+| Q30 | 90 ms | 152 ms | 157 ms | 121 ms | 192 ms |
+| Q31 | 107 ms | 237 ms | 213 ms | 167 ms | 243 ms |
+| Q32 | 368 ms | 579 ms | 519 ms | 276 ms | 808 ms |
+| Q33 | 497 ms | 665 ms | 623 ms | 544 ms | 868 ms |
+| Q34 | 498 ms | 682 ms | 624 ms | 538 ms | 925 ms |
+| Q35 | 56 ms | 98 ms | 123 ms | 49 ms | 140 ms |
+| Q36 | 21 ms | 96 ms | 66 ms | 102 ms | 149 ms |
+| Q37 | 21 ms | 80 ms | 54 ms | 53 ms | 101 ms |
+| Q38 | 20 ms | 74 ms | 58 ms | 65 ms | 108 ms |
+| Q39 | 59 ms | 160 ms | 129 ms | 122 ms | 219 ms |
+| Q40 | 11 ms | 45 ms | 27 ms | 38 ms | 57 ms |
+| Q41 | 11 ms | 40 ms | 26 ms | 34 ms | 54 ms |
+| Q42 | 12 ms | 35 ms | 27 ms | 26 ms | 45 ms |
+| **Total** | 4.76 s | 9.13 s | 8.39 s | 6.09 s | 10.82 s |
 
 <!-- /benchmarks -->
 
 <!-- benchmarks: queries clickbench/epyc-7763/warm-session/v2 64 -->
 
-**Warm session**, ClickBench, `v2` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it. These results are from an earlier set, with Quixote 0.6.0.
+**Warm session**, ClickBench, `v2` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
 
 | Query | Quixote SQL | DuckDB | DuckDB development build | ClickHouse local | DataFusion |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Q00 | 7 ms | 3 ms | 9 ms | 16 ms | 4 ms |
-| Q01 | 6 ms | 22 ms | 21 ms | 18 ms | 19 ms |
-| Q02 | 9 ms | 22 ms | 18 ms | 27 ms | 25 ms |
-| Q03 | 17 ms | 31 ms | 25 ms | 53 ms | 29 ms |
-| Q04 | 68 ms | 91 ms | 103 ms | 57 ms | 141 ms |
-| Q05 | 139 ms | 136 ms | 128 ms | 84 ms | 183 ms |
-| Q06 | 1 ms | 16 ms | 7 ms | 8 ms | 2 ms |
-| Q07 | 7 ms | 22 ms | 21 ms | 19 ms | 28 ms |
-| Q08 | 101 ms | 118 ms | 135 ms | 111 ms | 178 ms |
-| Q09 | 120 ms | 152 ms | 174 ms | 129 ms | 324 ms |
-| Q10 | 51 ms | 50 ms | 42 ms | 48 ms | 92 ms |
-| Q11 | 54 ms | 54 ms | 45 ms | 53 ms | 99 ms |
-| Q12 | 125 ms | 140 ms | 129 ms | 116 ms | 217 ms |
-| Q13 | 258 ms | 232 ms | 209 ms | 139 ms | 353 ms |
-| Q14 | 141 ms | 150 ms | 131 ms | 112 ms | 231 ms |
-| Q15 | 119 ms | 119 ms | 108 ms | 59 ms | 169 ms |
-| Q16 | 237 ms | 266 ms | 239 ms | 150 ms | 353 ms |
-| Q17 | 18 ms | 282 ms | 55 ms | 50 ms | 348 ms |
-| Q18 | 428 ms | 481 ms | 434 ms | 243 ms | 721 ms |
-| Q19 | 9 ms | 24 ms | 11 ms | 15 ms | 31 ms |
-| Q20 | 264 ms | 359 ms | 374 ms | 278 ms | 366 ms |
-| Q21 | 233 ms | 390 ms | 348 ms | 339 ms | 421 ms |
-| Q22 | 251 ms | 572 ms | 459 ms | 396 ms | 579 ms |
-| Q23 | 121 ms | 318 ms | 248 ms | 276 ms | 240 ms |
-| Q24 | 27 ms | 53 ms | 48 ms | 41 ms | 80 ms |
-| Q25 | 42 ms | 67 ms | 59 ms | 69 ms | 103 ms |
-| Q26 | 18 ms | 56 ms | 48 ms | 45 ms | 82 ms |
-| Q27 | 185 ms | 346 ms | 344 ms | 499 ms | 533 ms |
-| Q28 | 420 ms | 2.00 s | 1.88 s | 723 ms | 980 ms |
-| Q29 | 13 ms | 61 ms | 36 ms | 31 ms | 38 ms |
-| Q30 | 96 ms | 139 ms | 140 ms | 122 ms | 200 ms |
-| Q31 | 115 ms | 223 ms | 204 ms | 179 ms | 240 ms |
-| Q32 | 390 ms | 589 ms | 521 ms | 252 ms | 814 ms |
-| Q33 | 650 ms | 723 ms | 680 ms | 643 ms | 862 ms |
-| Q34 | 650 ms | 734 ms | 695 ms | 649 ms | 891 ms |
-| Q35 | 92 ms | 101 ms | 118 ms | 46 ms | 135 ms |
-| Q36 | 46 ms | 92 ms | 61 ms | 113 ms | 148 ms |
-| Q37 | 30 ms | 71 ms | 49 ms | 51 ms | 91 ms |
-| Q38 | 54 ms | 79 ms | 59 ms | 81 ms | 109 ms |
-| Q39 | 104 ms | 154 ms | 115 ms | 148 ms | 220 ms |
-| Q40 | 15 ms | 46 ms | 24 ms | 48 ms | 59 ms |
-| Q41 | 12 ms | 43 ms | 24 ms | 38 ms | 53 ms |
-| Q42 | 12 ms | 34 ms | 24 ms | 34 ms | 47 ms |
-| **Total** | 5.75 s | 9.66 s | 8.60 s | 6.61 s | 10.84 s |
+| Q00 | 2 ms | 5 ms | 10 ms | 16 ms | 4 ms |
+| Q01 | 9 ms | 23 ms | 22 ms | 18 ms | 18 ms |
+| Q02 | 9 ms | 22 ms | 18 ms | 27 ms | 26 ms |
+| Q03 | 15 ms | 30 ms | 26 ms | 53 ms | 28 ms |
+| Q04 | 70 ms | 90 ms | 104 ms | 56 ms | 142 ms |
+| Q05 | 124 ms | 138 ms | 130 ms | 86 ms | 178 ms |
+| Q06 | 2 ms | 16 ms | 7 ms | 7 ms | 3 ms |
+| Q07 | 6 ms | 21 ms | 21 ms | 20 ms | 29 ms |
+| Q08 | 102 ms | 116 ms | 142 ms | 112 ms | 181 ms |
+| Q09 | 116 ms | 154 ms | 177 ms | 129 ms | 329 ms |
+| Q10 | 50 ms | 50 ms | 43 ms | 50 ms | 93 ms |
+| Q11 | 53 ms | 53 ms | 46 ms | 53 ms | 97 ms |
+| Q12 | 112 ms | 141 ms | 130 ms | 119 ms | 223 ms |
+| Q13 | 247 ms | 236 ms | 219 ms | 141 ms | 351 ms |
+| Q14 | 129 ms | 148 ms | 134 ms | 118 ms | 231 ms |
+| Q15 | 81 ms | 117 ms | 111 ms | 60 ms | 167 ms |
+| Q16 | 217 ms | 273 ms | 247 ms | 154 ms | 356 ms |
+| Q17 | 16 ms | 285 ms | 56 ms | 54 ms | 355 ms |
+| Q18 | 409 ms | 470 ms | 443 ms | 249 ms | 725 ms |
+| Q19 | 9 ms | 17 ms | 11 ms | 14 ms | 28 ms |
+| Q20 | 215 ms | 370 ms | 388 ms | 303 ms | 370 ms |
+| Q21 | 232 ms | 391 ms | 354 ms | 338 ms | 427 ms |
+| Q22 | 349 ms | 582 ms | 467 ms | 413 ms | 590 ms |
+| Q23 | 119 ms | 334 ms | 229 ms | 298 ms | 243 ms |
+| Q24 | 26 ms | 54 ms | 51 ms | 43 ms | 74 ms |
+| Q25 | 39 ms | 72 ms | 64 ms | 69 ms | 102 ms |
+| Q26 | 16 ms | 53 ms | 50 ms | 43 ms | 81 ms |
+| Q27 | 181 ms | 340 ms | 362 ms | 512 ms | 517 ms |
+| Q28 | 405 ms | 2.00 s | 1.88 s | 720 ms | 974 ms |
+| Q29 | 12 ms | 53 ms | 37 ms | 31 ms | 37 ms |
+| Q30 | 89 ms | 141 ms | 145 ms | 129 ms | 190 ms |
+| Q31 | 124 ms | 225 ms | 213 ms | 177 ms | 240 ms |
+| Q32 | 380 ms | 591 ms | 540 ms | 255 ms | 820 ms |
+| Q33 | 652 ms | 730 ms | 702 ms | 666 ms | 868 ms |
+| Q34 | 655 ms | 749 ms | 698 ms | 662 ms | 914 ms |
+| Q35 | 58 ms | 99 ms | 123 ms | 46 ms | 145 ms |
+| Q36 | 45 ms | 94 ms | 65 ms | 104 ms | 165 ms |
+| Q37 | 28 ms | 70 ms | 50 ms | 54 ms | 87 ms |
+| Q38 | 49 ms | 71 ms | 60 ms | 80 ms | 115 ms |
+| Q39 | 103 ms | 153 ms | 114 ms | 167 ms | 226 ms |
+| Q40 | 15 ms | 47 ms | 26 ms | 52 ms | 59 ms |
+| Q41 | 12 ms | 42 ms | 24 ms | 37 ms | 53 ms |
+| Q42 | 13 ms | 32 ms | 25 ms | 32 ms | 48 ms |
+| **Total** | 5.59 s | 9.70 s | 8.76 s | 6.77 s | 10.91 s |
 
 <!-- /benchmarks -->
 
@@ -1119,6 +1120,8 @@ ClickBench. The engine reads the footer of one file at most this often in one qu
 | DuckDB development build, parquet_metadata_cache = true | 1 | 0 |
 | DataFusion, pushdown_filters = true, metadata_cache_limit = '4G' | 1 | 0 |
 | DuckDB, default settings | 2 (Q42) | 2 (Q23) |
+| Quixote SQL, default settings |  | 1 |
+| Quixote SQL, opened scans |  | 0 |
 | DataFusion, default settings |  | 0 |
 | DuckDB development build, default settings |  | 2 (Q23) |
 
@@ -1181,19 +1184,19 @@ processors the packages are made for.
 
 <!-- benchmarks: settings clickbench/epyc-7763/warm-session/v1 64 -->
 
-**Warm session**, ClickBench, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it. These results are from an earlier set, with Quixote 0.6.0.
+**Warm session**, ClickBench, `v1` files, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
 
 | Engine | Settings | Stays in memory between queries | Total |
 | --- | --- | --- | ---: |
-| Quixote SQL 0.6.0 | default settings | nothing | 5.27 s |
-| Quixote SQL 0.6.0 | opened scans | footers | 5.01 s |
-| DuckDB 2.0.1 | default settings | nothing | 9.47 s |
-| DuckDB 2.0.1 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 9.09 s |
-| DuckDB development build 2.1.0.dev2612211253 | default settings | nothing | 8.48 s* |
-| DuckDB development build 2.1.0.dev2612211253 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 8.30 s |
-| DataFusion 56.0.0 | default settings | up to 50 MB of footers, and statistics | 12.46 s* |
-| DataFusion 56.0.0 | [pushdown_filters = true, metadata_cache_limit = '4G'](https://datafusion.apache.org/user-guide/configs.html#tuning-guide) | footers and statistics | 10.79 s |
-| ClickHouse local 26.12.9.19 | [use_query_condition_cache = 0](https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local) | footers, schemas, row counts and the sizes of earlier joins | 6.00 s |
+| Quixote SQL 0.8.0 | default settings | nothing | 4.97 s |
+| Quixote SQL 0.8.0 | opened scans | footers | 4.76 s |
+| DuckDB 2.0.1 | default settings | nothing | 9.48 s |
+| DuckDB 2.0.1 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 9.13 s |
+| DuckDB development build 2.1.0.dev2612211253 | default settings | nothing | 8.53 s* |
+| DuckDB development build 2.1.0.dev2612211253 | [parquet_metadata_cache = true](https://duckdb.org/docs/2.0/configuration/overview.html) | footers | 8.39 s |
+| DataFusion 56.0.0 | default settings | up to 50 MB of footers, and statistics | 12.65 s* |
+| DataFusion 56.0.0 | [pushdown_filters = true, metadata_cache_limit = '4G'](https://datafusion.apache.org/user-guide/configs.html#tuning-guide) | footers and statistics | 10.82 s |
+| ClickHouse local 26.12.11.7 | [use_query_condition_cache = 0](https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local) | footers, schemas, row counts and the sizes of earlier joins | 6.09 s |
 
 \* One round. All other times are medians over at least three.
 
@@ -1260,13 +1263,9 @@ publish anything. PyArrow only holds the results.
 
 | Engine | Data | Machine | Our script | Its own client | Difference |
 | --- | --- | --- | ---: | ---: | ---: |
-| DuckDB 2.0.1 (parquet_metadata_cache = true) | ClickBench | AMD EPYC 7763 | 9.10 s | 8.88 s | +2.5% |
 | DuckDB 2.0.1 (parquet_metadata_cache = true) | ClickBench | AMD Ryzen AI 9 HX 370 | 29.05 s | 28.66 s | +1.4% |
-| DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | ClickBench | AMD EPYC 7763 | 10.80 s | 10.26 s | +5.2% |
 | DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | ClickBench | AMD Ryzen AI 9 HX 370 | 43.50 s | 40.76 s | +6.7% |
-| DuckDB 2.0.1 (default settings) | ClickBench | AMD EPYC 7763 | 9.43 s | 9.28 s | +1.7% |
 | DuckDB 2.0.1 (default settings) | ClickBench | AMD Ryzen AI 9 HX 370 | 29.55 s | 29.23 s | +1.1% |
-| DataFusion 56.0.0 (default settings) | ClickBench | AMD EPYC 7763 | 12.46 s | 12.11 s | +2.8% |
 | DataFusion 56.0.0 (default settings) | ClickBench | AMD Ryzen AI 9 HX 370 | 53.39 s | 51.66 s | +3.3% |
 | DuckDB 2.0.1 (parquet_metadata_cache = true) | TPC-H SF 1 | AMD Ryzen AI 9 HX 370 | 0.73 s | 0.72 s | +1.8% |
 | DataFusion 56.0.0 (pushdown_filters = true, metadata_cache_limit = '4G') | TPC-H SF 1 | AMD Ryzen AI 9 HX 370 | 1.25 s | 1.31 s | -4.6% |
@@ -1346,12 +1345,20 @@ The measurements behind this are
 
 This is not an audited TPC-H result. Every number on this page is written by
 [a script](https://github.com/kenn-io/quixote/blob/main/scripts/publish_benchmarks.py) from
-these results, and <!-- benchmarks: summary_file -->[`benchmarks.json`](https://github.com/kenn-io/quixote/blob/0c13565557c4ef3f1ad21c66ed989dc42b746ba0/benchmarks.json)<!-- /benchmarks --> holds all of them:
+these results, and <!-- benchmarks: summary_file -->[`benchmarks.json`](https://github.com/kenn-io/quixote/blob/92e286d7bff71dfea7535fb456aaeb7bd8720c6e/benchmarks.json)<!-- /benchmarks --> holds all of them:
 
 <!-- benchmarks: sources -->
 
 - [`sets/2026-12-31/epyc-7763/others`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12-31/epyc-7763/others)
 - [`sets/2026-12-31/epyc-7763/quixote`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12-31/epyc-7763/quixote)
+- [`sets/2026-12/epyc-7763/others/warm-session/clickbench-v1/others-round-1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/clickbench-v1/others-round-1)
+- [`sets/2026-12/epyc-7763/others/warm-session/clickbench-v1/others-round-2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/clickbench-v1/others-round-2)
+- [`sets/2026-12/epyc-7763/others/warm-session/clickbench-v2/others-round-1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/clickbench-v2/others-round-1)
+- [`sets/2026-12/epyc-7763/others/warm-session/clickbench-v2/others-round-2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/clickbench-v2/others-round-2)
+- [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v1/others-round-1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v1/others-round-1)
+- [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v1/others-round-2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v1/others-round-2)
+- [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v2/others-round-1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v2/others-round-1)
+- [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v2/others-round-2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v2/others-round-2)
 - [`sets/2026-12/epyc-7763/others/warm-session/tpch-100-v1/others-round-1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/tpch-100-v1/others-round-1)
 - [`sets/2026-12/epyc-7763/others/warm-session/tpch-100-v1/others-round-2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/tpch-100-v1/others-round-2)
 - [`sets/2026-12/epyc-7763/others/warm-session/tpch-100-v2/others-round-1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/tpch-100-v2/others-round-1)
@@ -1361,14 +1368,6 @@ these results, and <!-- benchmarks: summary_file -->[`benchmarks.json`](https://
 - [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/tpch-100-v1/others-round-2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/tpch-100-v1/others-round-2)
 - [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/tpch-100-v2/others-round-1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/tpch-100-v2/others-round-1)
 - [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/tpch-100-v2/others-round-2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/tpch-100-v2/others-round-2)
-- [`sets/2026-12/epyc-7763/others/warm-session/clickbench-v1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/clickbench-v1)
-- [`sets/2026-12/epyc-7763/others/warm-session/clickbench-v2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/others/warm-session/clickbench-v2)
-- [`sets/2026-12/epyc-7763/chdb-and-clickhouse/warm-session/clickbench-v1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/chdb-and-clickhouse/warm-session/clickbench-v1)
-- [`sets/2026-12/epyc-7763/chdb-and-clickhouse/warm-session/clickbench-v2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/chdb-and-clickhouse/warm-session/clickbench-v2)
-- [`sets/2026-12/epyc-7763/main/warm-session/clickbench-v1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/main/warm-session/clickbench-v1)
-- [`sets/2026-12/epyc-7763/main/warm-session/clickbench-v2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/main/warm-session/clickbench-v2)
-- [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v1)
-- [`sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickhouse-26.12.9-and-duckdb-2.1/warm-session/clickbench-v2)
 - [`sets/2026-12/epyc-7763/clickbench-first-runs-of-one-night/first-run/clickbench-v1`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickbench-first-runs-of-one-night/first-run/clickbench-v1)
 - [`sets/2026-12/epyc-7763/clickbench-first-runs-of-one-night/first-run/clickbench-v2`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12/epyc-7763/clickbench-first-runs-of-one-night/first-run/clickbench-v2)
 - [`sets/2026-12-31/ryzen-ai-9-hx-370/others`](https://github.com/kenn-io/quixote/tree/benchmark-data/sets/2026-12-31/ryzen-ai-9-hx-370/others)
@@ -1396,7 +1395,7 @@ these results, and <!-- benchmarks: summary_file -->[`benchmarks.json`](https://
 
 <!-- /benchmarks -->
 
-The results of Quixote come from commit <!-- benchmarks: commit -->[`3f960bec`](https://github.com/kenn-io/quixote/commit/3f960bec1ccfea1fb50b2c54a4c717fd363bf164), and [`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba) for warm sessions of ClickBench on AMD EPYC 7763, and [`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba) for first runs of ClickBench on AMD EPYC 7763, and [`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba) for warm sessions of TPC-H SF 100 on AMD Ryzen AI 9 HX 370, and [`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba) for first runs of TPC-H SF 100 on AMD Ryzen AI 9 HX 370, and [`0b897f46`](https://github.com/kenn-io/quixote/commit/0b897f46c169d8d841e408a82bb0483570dd1e6f) for Apple M5 Max<!-- /benchmarks -->.
+The results of Quixote come from commit <!-- benchmarks: commit -->[`3f960bec`](https://github.com/kenn-io/quixote/commit/3f960bec1ccfea1fb50b2c54a4c717fd363bf164), and [`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba) for first runs of ClickBench on AMD EPYC 7763, and [`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba) for warm sessions of TPC-H SF 100 on AMD Ryzen AI 9 HX 370, and [`f403a6a8`](https://github.com/kenn-io/quixote/commit/f403a6a86ff168418675f6b49e0a6686153afda2) and [`4bed95e7`](https://github.com/kenn-io/quixote/commit/4bed95e738982226049b76664ff9f8ba8155d4ba) for first runs of TPC-H SF 100 on AMD Ryzen AI 9 HX 370, and [`0b897f46`](https://github.com/kenn-io/quixote/commit/0b897f46c169d8d841e408a82bb0483570dd1e6f) for Apple M5 Max<!-- /benchmarks -->.
 Release 0.6.0 has a few changes after its two commits here, and the totals are [less than 1% apart](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-27-builds-and-commits).
 What changed in each release is in the
 [changelog](changelog.md). The `benchmark-data` branch has the times of earlier releases as well.
