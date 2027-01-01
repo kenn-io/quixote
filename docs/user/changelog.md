@@ -135,6 +135,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
 - **Writing a small Parquet file** still wakes all threads on a large machine, as in 0.9.0.
 - **A join of orders with their lines in memory** can keep the lines and not the few orders. TPC-H query 3 with 10 GB then holds 1.9 GiB and not 98 MiB
   (#1601).
+- **A sort that also computes a text from a category,** as in `SELECT upper(d), i FROM t ORDER BY i` over a registered table, takes about 1.5 times as long
+  as in 0.8.0: 45 and not 30 ms for a million rows with 8 threads. In 0.9.0 it was twice as long as in 0.8.0.
 - **These points from the [notes of 0.9.0](#disappoint-090) are still as they were:** `SELECT *` of a registered table with categories writes the texts out
   for each query, and a `GROUP BY` of a text computed from a category can take up to a third longer with one to four threads (#1256).
 

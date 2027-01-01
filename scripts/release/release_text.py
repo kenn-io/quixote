@@ -12,6 +12,7 @@ from collections.abc import Callable
 import re
 import subprocess
 import sys
+import urllib.request
 
 REPOSITORY = "https://github.com/kenn-io/quixote"
 HEADING = re.compile(r"(?m)^#{1,6} (.*?) *$")
@@ -85,8 +86,16 @@ All releases: [changelog]({guide}changelog.md).
 """
 
 
-def broken_links(text: str, version: str, read: Callable[[str], str | None]) -> list[str]:
-    """The links to our guide and website that lead nowhere. `read` gives a page of the guide, or None."""
+def opens(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=20) as answer:
+            return answer.status == 200
+    except OSError:
+        return False
+
+
+def broken_links(text: str, version: str, read: Callable[[str], str | None], opens: Callable[[str], bool] = opens) -> list[str]:
+    """The links that lead nowhere. `read` gives a page of the guide, or None. `opens` asks for a page elsewhere on GitHub."""
     guide = f"{REPOSITORY}/blob/v{version}/docs/user/"
     broken = []
     for url in sorted(set(LINK.findall(text))):
@@ -97,6 +106,8 @@ def broken_links(text: str, version: str, read: Callable[[str], str | None]) -> 
         elif found := re.fullmatch(r"https://quixote\.sh/(?:([\w/-]+)/)?(?:#[\w-]+)?", url):
             path = found[1] or "index"
             good = read(f"{path}.md") is not None or read(f"{path}/index.md") is not None
+        elif re.fullmatch(r"https://github\.com/[\w-]+", url) or url == f"{REPOSITORY}/releases/latest":
+            good = opens(url)  # Somebody who has contributed, or the files of the release.
         else:
             good = False  # Nothing else has been linked so far. Look at it, and add how to check it.
         if not good:
