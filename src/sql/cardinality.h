@@ -75,11 +75,6 @@ inline constexpr double kPairsWorthALook = 1e8;
 // them may be the key of a table, each row has one partner, however few values the other one has.
 std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column);
 
-// The NDVs of two columns that a join compares. Bounds can be far too high, so they only make NDVs smaller than they are without them. The
-// larger one of the two counts. So a join gets more rows than without bounds if both columns have few values, and never fewer. If one of
-// them may be the key of a table, each row has one partner, however few values the other one has.
-std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column);
-
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
 JoinCardEstimate EstimateEquiJoinCardinality(
     double left_rows, double left_base_rows,
