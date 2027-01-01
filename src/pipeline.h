@@ -198,6 +198,9 @@ struct OutputState {
   std::atomic<bool> uncounted{false};
   // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
   bool one_at_a_time = false;
+  // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
+  // next stages. Copies of them share the memory, see CopiesFit.
+  uint32_t kept_tables = 0;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.

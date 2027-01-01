@@ -923,7 +923,7 @@ class State final : public ScanState {
  public:
   State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
       : table_(std::move(table)), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
-        end_row_(projection.end_row), joins_(projection.hands_on), may_stay_(projection.may_stay), made_row_bytes_(projection.made_row_bytes),
+        end_row_(projection.end_row), joins_(projection.hands_on), kept_tables_(projection.kept_tables), made_row_bytes_(projection.made_row_bytes),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
         coded_filters_(projection.coded_filters), byte_lengths_(projection.byte_lengths),
         char_lengths_(projection.char_lengths), validity_only_(projection.validity_only),
@@ -1896,7 +1896,7 @@ class State final : public ScanState {
   // kSmallBytes. Otherwise it has read nothing and returns false.
   bool ReadJoined(Context& c) {
     const auto& budget = *budget_->state();
-    if (c.part == c.last || c.apart || (!may_stay_ && budget.Used() > budget.limit / 4)) return false;
+    if (c.part == c.last || c.apart || (!kept_tables_ && budget.Used() > budget.limit / 4)) return false;
     const auto most = JoinedBytes(budget);
     std::array<std::vector<Batch>, 2> read;  // The columns that are read at once, and the others.
     const std::array<const ColumnSet*, 2> sets{&*first_columns_, &*later_columns_};
@@ -1915,7 +1915,7 @@ class State final : public ScanState {
       bytes += more;
     }
     // As if all rows were as long as these.
-    if (count == 1 || bytes > kSmallBytes * count || (may_stay_ && !CopiesFit(budget, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
+    if (count == 1 || bytes > kSmallBytes * count || (kept_tables_ && !CopiesFit(budget, kept_tables_, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
       c.apart = true;
       return false;
     }
@@ -1978,8 +1978,8 @@ class State final : public ScanState {
   const bool filtering_;
   const uint64_t end_row_;
   bool joins_;  // Whether the contexts copy small batches into larger ones.
-  const bool may_stay_;
-  const uint64_t made_row_bytes_;  // See ScanProjection.
+  const uint32_t kept_tables_;     // See ScanProjection.
+  const uint64_t made_row_bytes_;
   std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_, char_lengths_,
       validity_only_, validity_filters_;  // See ScanProjection.
   std::vector<std::shared_ptr<const BoundExpr>> predicates_;

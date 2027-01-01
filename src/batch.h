@@ -177,9 +177,10 @@ inline constexpr uint64_t kManyBatches = 16, kSmallBytes = 128 << 10;
 // How large that one is. The order of some results follows from it, so it does not depend on how many threads there are, nor on the
 // memory that is free right now.
 uint64_t JoinedBytes(const BudgetState& budget);
-// Whether the copies of all rows, `row_bytes` for each, are a small part of the memory. A sort, for example, keeps them all, while it
-// only points to the batches of the table. What it notes for each row counts too.
-bool CopiesFit(const BudgetState& budget, uint64_t rows, double row_bytes);
+// Whether the next stage can keep the copies of all rows, `row_bytes` for each. A sort keeps them all, while it only points to the batches
+// of the table, and from a third of the memory on it may have to write them to disk. So all `tables` of a query whose copies can stay
+// share a quarter of it. What the stage notes for each row counts too.
+bool CopiesFit(const BudgetState& budget, uint64_t tables, uint64_t rows, double row_bytes);
 // Copies the rows of these batches into one. With `needed`, only the columns with a one there. The others stay empty. None of them may be
 // nested.
 Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches, std::span<const uint8_t> needed = {});

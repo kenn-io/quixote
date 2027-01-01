@@ -225,6 +225,24 @@ void LittleMemory(const std::shared_ptr<Runtime>& runtime) {
   // With a little more there is room for all copies. Each has 1/256 of the limit, which is about 7,000 rows.
   Session enough(runtime, 32 << 20);
   CHECK((Both(table, 100).Handed(enough, kSort) == Counts{5, 5}));
+  // All tables of a query share the memory for that. Here it is enough for one of them, but not for two.
+  Session some(runtime, 16 << 20);
+  const Both both(table, 100);
+  const auto one = both.Handed(some, kSort), two = both.Handed(some, "SELECT id, k FROM (SELECT * FROM t UNION ALL SELECT * FROM t) AS u ORDER BY k, id");
+  CHECK(one.first < 15 && one.second < 15 && two == Counts({600, 600}));
+}
+
+// Eight tables of long texts, each with 1.5 MB. A sort can point to the rows of all of them, but it cannot keep copies of all. So it has to
+// work with any limit from some megabytes on, and not only with little memory and with much.
+void SeveralTables(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  std::string all;
+  for (int i = 0; i < 8; ++i) {
+    session.RegisterTable("t" + std::to_string(i), InBatchesOf(5, Numbers(session, 1000, ", repeat('x', 1500) AS text")));
+    all += (i ? " UNION ALL SELECT * FROM t" : "SELECT * FROM t") + std::to_string(i);
+  }
+  for (uint64_t mib = 3; mib <= 30; ++mib)
+    CHECK(session.Sql("SELECT max(text) AS t, count(d) AS n FROM (SELECT text, lag(id) OVER (ORDER BY k) AS d FROM (" + all + ") AS u) AS q").Collect({.memory_limit = mib << 20}).num_rows() == 1);
 }
 
 // Says no to large requests: to `times` of them from number `first` on.
@@ -314,6 +332,7 @@ int main() {
     RUN(TheSameRows(MakeTestRuntime({1, 1, 512 << 20})));
     RUN(FewerBatches(MakeTestRuntime({4, 1, 2ull << 30})));
     RUN(LittleMemory(runtime));
+    RUN(SeveralTables(runtime));
     RUN(NoMemoryForACopy(false));
     RUN(NoMemoryForACopy(true));
   } catch (const std::exception& e) {

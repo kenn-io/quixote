@@ -992,7 +992,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       parts.consumer_rows = output_->retained_rows / 2;
       parts.consumer_bytes = output_->sink_bytes;
       parts.hands_on = HandsOn();
-      parts.may_stay = !output_->accepts_gathered;
+      parts.kept_tables = output_->kept_tables;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
@@ -3142,7 +3142,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto row_bytes = static_cast<double>(bits) / 8 + static_cast<double>(texts) / static_cast<double>(rows);
     const auto& budget = *budget_->state();
     if (row_bytes * static_cast<double>(rows) > static_cast<double>(kSmallBytes * batches.size())) return;
-    if (!output_->accepts_gathered && !CopiesFit(budget, rows, row_bytes)) return;
+    if (output_->kept_tables && !CopiesFit(budget, output_->kept_tables, rows, row_bytes)) return;
     const auto bytes = JoinedBytes(budget);
     joined_rows_ = std::min<uint64_t>(ReadAheadSettings().step_rows.load(std::memory_order_relaxed),
                                       static_cast<uint64_t>(static_cast<double>(bytes) / (row_bytes + static_cast<double>(MadeRowBytes()) + 1)));
@@ -3394,8 +3394,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if constexpr (!spillable) {
       if (unbound_ && plan_->aggregate && !texts_ && !Page())
         most = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
-      // If the order does not matter, the next stage gets the batches as they are once the query has much of its memory.
-      work.joined = unbound_ && joined_rows_ && !(output_->accepts_gathered && MemoryIsShort());
+      // If the next stage takes rows in any order, it gets the batches as they are once the query has much of its memory.
+      work.joined = unbound_ && joined_rows_ && (output_->kept_tables || !MemoryIsShort());
       if (work.joined) most = joined_rows_;
     }
     const size_t most_batches = work.joined ? joined_batches_ : 33;
@@ -6872,6 +6872,8 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
   plan = SettleConditions(*input, std::move(plan));
   if (input->channel) output->below[0] = input->channel;
+  // The plan of the whole query makes it the number of all such stages.
+  output->kept_tables = output->internal_sink && !output->accepts_gathered && (input->table || (input->scan && input->scan->IsInMemory()));
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
@@ -8755,6 +8757,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     stages->back().producer = part;
   }
   AppendStages(*stages, input, plan, output, collect, contexts, limit, {}, choices);
+  const auto tables = static_cast<uint32_t>(std::ranges::count_if(*stages, [](const Stage& stage) { return stage.output->kept_tables > 0; }));
+  for (auto& stage : *stages) if (stage.output->kept_tables) stage.output->kept_tables = tables;
   if (std::ranges::any_of(*stages, [](const Stage& stage) { return !stage.branches.empty(); })) {
     std::unordered_map<BatchSource*, std::vector<Stage*>> uses;
     for (auto& stage : *stages)

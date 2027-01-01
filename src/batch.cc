@@ -904,8 +904,8 @@ MutableBuffer ZeroBits(const std::shared_ptr<QueryBudget>& budget, uint64_t coun
 }
 }  // namespace
 
-bool CopiesFit(const BudgetState& budget, uint64_t rows, double row_bytes) {
-  return static_cast<double>(rows) * (row_bytes + 64) <= static_cast<double>(std::max(budget.limit.load(std::memory_order_relaxed), budget.most)) / 8;
+bool CopiesFit(const BudgetState& budget, uint64_t tables, uint64_t rows, double row_bytes) {
+  return static_cast<double>(rows) * (row_bytes + 64) <= static_cast<double>(std::max(budget.limit.load(std::memory_order_relaxed), budget.most)) / 4 / static_cast<double>(tables);
 }
 
 uint64_t JoinedBytes(const BudgetState& budget) {
