@@ -729,9 +729,10 @@ struct ScanProjection {
   bool scalar_reduction = false;
   bool grouped_reduction = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
-  // Physical columns whose output slots receive Int64 byte lengths. Filter
-  // slots continue to see the original column.
+  // Physical columns whose output slots receive Int64 byte lengths or UTF-8 character lengths.
+  // Filter slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  std::vector<size_t> char_lengths;
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
@@ -762,9 +763,10 @@ struct ScanProjection {
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
-// Turn each ByteLength of a string column that nothing else reads into an Int64
-// column, and list the columns whose output slots must then receive lengths.
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types = false);
+// Turn each ByteLength (and optionally Length on dictionary text columns) of a string/binary column that
+// nothing else reads into an Int64 column, and list the columns whose output slots must then receive lengths.
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types = false,
+                        std::span<const uint8_t> char_length_columns = {});
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`. With `distinct` also those whose
 // different values an aggregate counts, with or without keys.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct = false);

@@ -139,6 +139,15 @@ class ImportedStream final : public BatchSource, public QueryReads {
     FindSchemas();
   }
   bool has_columns() const { return c_schema.value.release && !std::strcmp(c_schema.value.format, "+s"); }
+  std::vector<uint8_t> dictionary_columns() const {
+    std::vector<uint8_t> out(schema_.fields.size(), 0);
+    if (!has_columns()) return out;
+    for (size_t i = 0; i < out.size(); ++i) {
+      const ArrowSchema* child = columns_ ? schemas_[i] : c_schema.value.children[i];
+      if (child && child->dictionary) out[i] = 1;
+    }
+    return out;
+  }
   const Schema& schema() const override { return schema_; }
   std::optional<Batch> Next() override { return Read(nullptr); }
   std::optional<Batch> NextForQuery(SourceRead& read) override { return Read(&read); }
@@ -366,6 +375,10 @@ Batch ImportReadable(const ArrowSchema* schema, Owned<ArrowArray>& array, Unread
 bool HasColumns(const BatchSource& source) {
   const auto* stream = dynamic_cast<const ImportedStream*>(&source);
   return stream && stream->has_columns();
+}
+std::vector<uint8_t> DictionaryColumns(const BatchSource& source) {
+  const auto* stream = dynamic_cast<const ImportedStream*>(&source);
+  return stream ? stream->dictionary_columns() : std::vector<uint8_t>{};
 }
 std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& source, std::span<const std::size_t> columns) {
   auto* stream = dynamic_cast<ImportedStream*>(source.get());
