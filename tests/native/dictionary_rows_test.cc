@@ -291,16 +291,15 @@ void TheSameRowsAsPlainTexts(size_t threads) {
 void NumbersTakeFewThreads() {
   Session session(MakeTestRuntime({32, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
   const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);  // after the runtime, which changes it
-  const Schema schema{{Field{"d", Type::Utf8, true, {}}, Field{"e", Type::Utf8, true, {}}, Field{"s", Type::Utf8, true, {}}, Field{"v", Type::Int64, false, {}},
-                       Field{"i", Type::Int64, false, {}}}, {}};
+  const Schema schema{{Field{"d", Type::Utf8, true, {}}, Field{"e", Type::Utf8, true, {}}, Field{"v", Type::Int64, false, {}}, Field{"i", Type::Int64, false, {}}}, {}};
   const auto no_rows = [](auto&&...) -> std::shared_ptr<const interop::ForeignBatches> { throw std::logic_error("a query is not run here"); };
-  // `s` has no dictionary whose numbers can go on.
-  const auto add = [&](const std::string& name, uint64_t rows) {
+  const auto add = [&](const std::string& name, uint64_t rows, uint8_t texts) {
     session.RegisterQuery(name, interop::ScanTable(session, std::make_shared<const interop::TableInMemory>(interop::TableInMemory{
-        .schema = schema, .rows = rows, .dictionary_columns = {2, 2, 1, 0, 0}, .open = no_rows, .look = no_rows})));
+        .schema = schema, .rows = rows, .dictionary_columns = {texts, texts, 0, 0}, .open = no_rows, .look = no_rows})));
   };
-  add("t", 100000);
-  add("u", 10);
+  add("t", 100000, 2);
+  add("u", 1, 2);  // so that a join has no more pairs than `t` has rows
+  add("other", 100000, 1);  // The numbers of its dictionaries cannot go on.
   const auto threads = [&](const std::string& sql) { return detail::InputContexts(detail::QueryAccess::Data(session.Sql(sql)), {}); };
   const auto few = threads("SELECT v, count(*) AS n FROM t GROUP BY v");
   CHECK(few == 4);
@@ -315,9 +314,12 @@ void NumbersTakeFewThreads() {
            "SELECT max(n) AS m FROM (SELECT arg_max(i, d) OVER (PARTITION BY v) AS n FROM t) q",
            // Here the scan tests each row, or makes long texts.
            "SELECT i FROM t WHERE d || e > 'x' LIMIT 10", "SELECT count(*) AS n FROM t WHERE d || d > 'x'", "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5",
-           "SELECT s, count(*) AS n FROM t GROUP BY s", "SELECT count(*) AS n FROM t WHERE s = 'x1'",
+           "SELECT count(*) AS n FROM t WHERE d < e",
+           "SELECT count(*) AS n FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q WHERE upper(d) <> 'X'",
+           "SELECT d, count(*) AS n FROM other GROUP BY d", "SELECT count(*) AS n FROM other WHERE d = 'x1'",
            // A join or a UNION gives texts to the next step.
-           "SELECT d, count(*) AS n FROM (SELECT d FROM t UNION ALL SELECT d FROM t) q GROUP BY d", "SELECT count(*) AS n FROM t JOIN u ON t.i > u.i AND t.d || u.d > 'x'"})
+           "SELECT d, count(*) AS n FROM (SELECT d FROM t UNION ALL SELECT d FROM t) q GROUP BY d",
+           "SELECT count(*) AS n FROM (SELECT d, count(*) AS n FROM t GROUP BY d) q JOIN u ON q.n = u.i AND q.d || u.d > 'x'"})
     if (threads(sql) <= few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
   detail::RowsPerContext() = in_tests;
 }

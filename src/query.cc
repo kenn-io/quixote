@@ -235,22 +235,17 @@ class RowLimits {
         return e.op == Op::Column ? takes_number(e.column) : !ReadsText(e, fields);
       };
       // The scan tests each entry of a dictionary instead of each row: see BindEntryFilters in table_scan.cc.
-      const auto tests_entries = [&](const BoundExpr& e) {
+      const auto tests_entries = [&](const auto& condition) {
+        const auto& e = *condition;
         std::optional<size_t> only;
         bool one = true;
         VisitColumnRefs(e, [&](size_t c) { one = one && c == only.value_or(c), only = c; });
         return !ReadsText(e, fields) || (reads_table && one && takes_number(*only) && !CanFailOnAnyRow(e) && !CanMakeLongText(e));
       };
       if (!std::ranges::all_of(stage->keys, hands_on) || !std::ranges::all_of(stage->values, hands_on) ||
-          !std::ranges::all_of(stage->predicates, [&](const auto& e) { return EachPart(*e, tests_entries); })) return false;
+          !std::ranges::all_of(stage->predicates, tests_entries)) return false;
     }
     return few;
-  }
-  // Whether it is so for each of the conditions that all have to hold.
-  template <class F>
-  static bool EachPart(const BoundExpr& e, const F& f) {
-    CheckStack();
-    return e.op == Op::And ? EachPart(*e.left, f) && EachPart(*e.right, f) : f(e);
   }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);
