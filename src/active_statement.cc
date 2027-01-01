@@ -57,9 +57,10 @@ ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* 
     with_extra_ = extra.OnCancel(forward);
   std::lock_guard lock(all_.mutex_);
   // Close() cancels the outer statement and closes the session in one step. The next statement of a script says
-  // the first of these.
-  Check();
+  // the first of these. A new execution on an already-closed session reports closure before its own token.
+  if (outer && outer->cancelled()) ThrowCancelled();
   RuntimeAccess::CheckOpen(session);
+  Check();
   next_ = all_.first_;
   if (next_) next_->previous_ = this;
   all_.first_ = this;

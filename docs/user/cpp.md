@@ -606,8 +606,8 @@ committed: mine=2/42 other=2/42
 To cancel one execution without stopping the rest of the session, create a
 `CancelSource` and pass `source.token()` in `ExecutionOptions::cancel` (experimental).
 `source.Cancel()` may be called from any thread, including from a callback of a query,
-and returns before the cancelled query has ended. Copies share state, and destroying a
-`CancelSource` does not cancel its token.
+and returns without waiting for the cancelled query to end. Copies share state, and
+destroying a `CancelSource` does not cancel its token.
 
 Quixote cannot interrupt your function. The statement ends when the function returns,
 and its answer or exception no longer counts. So let a function that waits for a server

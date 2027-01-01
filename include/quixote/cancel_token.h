@@ -60,8 +60,8 @@ class QUIXOTE_EXPORT CancelSource {
   CancelToken token() const noexcept;
   bool cancelled() const noexcept;
   // Marks the token cancelled and runs registered callbacks synchronously on this thread. May be called
-  // from any thread, including from a callback of a query, and returns before any cancelled query has ended.
-  // Later calls, and calls on a moved-from source, do nothing.
+  // from any thread, including from a callback of a query, and returns without waiting for any cancelled
+  // query to end. Later calls, and calls on a moved-from source, do nothing.
   void Cancel() noexcept;
 
  private:

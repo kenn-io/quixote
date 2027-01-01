@@ -5776,7 +5776,8 @@ static PreparedInsert RowsForNewTable(PlannerState& st, const HostWrite& host, c
 // CREATE TABLE in a catalog of the host, or nothing if the name is not in one. Returns the number of rows. With a
 // query, this is an INSERT into a table that is only staged, in the same transaction.
 template <class Plan>
-static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const Plan& plan, ExecutionOptions options,
+static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const Plan& plan,
+                                           const ExecutionOptions& options,
                                            const std::function<bool()>& cancelled, bool& error_stands) {
   if (create.catalog.empty()) return {};
   std::unique_ptr<HostWrite> write;  // rolls back if anything fails
@@ -5813,7 +5814,7 @@ static std::optional<int64_t> CreateInHost(const CreateTableAsAst& create, const
 
 // `cancelled` also covers the statement itself, so a cancel between planning, running and publishing counts.
 static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Session& session, const StatementAst& stmt,
-                                    const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                    const std::map<std::string, Query>& tables, const ExecutionOptions& options,
                                     const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                     const TableResolver& resolver, std::optional<int64_t> statement_time_us,
                                     bool& error_stands) {
@@ -6126,7 +6127,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
 }
 
 static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Session& session, const StatementAst& stmt,
-                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                     const std::map<std::string, Query>& tables, const ExecutionOptions& options,
                                      const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                      const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
   detail::ActiveStatement statement(session, script, script ? CancelToken{} : options.cancel);
@@ -6150,7 +6151,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
-                                    ExecutionOptions options,
+                                    const ExecutionOptions& options,
                                     const std::vector<BoundParam>& params,
                                     const std::function<bool()>& cancelled,
                                     const TableResolver& resolver,
@@ -6159,7 +6160,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 }
 
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver, const ParamValues& params) {
+                                 const ExecutionOptions& options, const TableResolver& resolver,
+                                 const ParamValues& params) {
   // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
   // one or between two of them counts.
   const detail::ActiveStatement script(session, nullptr, options.cancel);

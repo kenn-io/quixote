@@ -169,6 +169,7 @@ SinkExecution StartWrite(const Query& query, const std::string& path, VortexWrit
       throw EngineError(ErrorCode::NotImplemented,
                         "Vortex nested columns with string or binary values are not supported yet: column " +
                             field.name);
+  detail::RuntimeAccess::CheckOpen(detail::QueryAccess::Data(query).binding);
   if (execution.cancel.cancelled() || (cancelled && cancelled()))
     throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
   if (detail::CancelSource::HasSource(execution.cancel)) {

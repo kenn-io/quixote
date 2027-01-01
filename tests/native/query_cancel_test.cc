@@ -17,6 +17,7 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "end_if_stuck.h"
 #include "quixote/cancel_token.h"
 #include "quixote/error.h"
 #include "quixote/file.h"
@@ -96,14 +97,19 @@ struct BlockingSource final : BatchSource {
 };
 
 struct CallbackSource final : BatchSource {
-  explicit CallbackSource(std::function<std::optional<Batch>()> next) : next_(std::move(next)) {}
+  explicit CallbackSource(std::function<std::optional<Batch>()> next, std::function<void()> on_cancel = {})
+      : next_(std::move(next)), on_cancel_(std::move(on_cancel)) {}
   const Schema& schema() const override { return kNumbers; }
   std::optional<Batch> Next() override { return next_(); }
-  void RequestCancel() noexcept override { ++cancel_calls; }
+  void RequestCancel() noexcept override {
+    ++cancel_calls;
+    if (on_cancel_) on_cancel_();
+  }
   std::atomic<int> cancel_calls{0};
 
  private:
   std::function<std::optional<Batch>()> next_;
+  std::function<void()> on_cancel_;
 };
 
 template <class F>
@@ -450,24 +456,59 @@ void FirstErrorPrecedesCancel() {
   auto runtime = MakeTestRuntime({2, 2, 128 << 20});
   Session session(runtime, 32 << 20);
   CancelSource cancel;
-  auto source = std::make_shared<CallbackSource>([&]() -> std::optional<Batch> {
-    throw EngineError(ErrorCode::IO, "disk read failed");
-  });
+  auto source = std::make_shared<CallbackSource>(
+      [&]() -> std::optional<Batch> { throw EngineError(ErrorCode::IO, "disk read failed"); },
+      [&] { cancel.Cancel(); });
   Query query = session.FromSource(source);
   CHECK(ExpectError([&] { (void)query.Collect({.cancel = cancel.token()}); }) == ErrorCode::IO);
-  // Cancelling the source after the failed query ended is harmless.
-  cancel.Cancel();
+  CHECK(source->cancel_calls.load() == 1);
+  CHECK(cancel.cancelled());
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
 void ClosedSessionPrecedesPreCancelledToken() {
-  auto runtime = MakeTestRuntime({2, 2, 64 << 20});
-  Session session(runtime, 16 << 20);
-  Query query = session.Sql("SELECT 1");
-  session.Close();
-  CancelSource cancel;
-  cancel.Cancel();
-  CHECK(ExpectError([&] { (void)query.Collect({.cancel = cancel.token()}); }) == ErrorCode::Invalid);
+  // Closed session beats pre-cancelled token for both Query::Collect and Session::Execute.
+  {
+    auto runtime = MakeTestRuntime({2, 2, 64 << 20});
+    Session session(runtime, 16 << 20);
+    Query query = session.Sql("SELECT 1");
+    session.Close();
+    CancelSource cancel;
+    cancel.Cancel();
+    CHECK(ExpectError([&] { (void)query.Collect({.cancel = cancel.token()}); }) == ErrorCode::Invalid);
+    CHECK(ExpectError([&] { (void)session.Execute("SELECT 1", {}, {.cancel = cancel.token()}); }) == ErrorCode::Invalid);
+  }
+  // Closed runtime beats pre-cancelled token for Session::Execute.
+  {
+    auto runtime = MakeTestRuntime({2, 2, 64 << 20});
+    Session session(runtime, 16 << 20);
+    runtime->Close();
+    CancelSource cancel;
+    cancel.Cancel();
+    CHECK(ExpectError([&] { (void)session.Execute("SELECT 1", {}, {.cancel = cancel.token()}); }) == ErrorCode::Invalid);
+  }
+  // A script interrupted by session.Close() during statement 1 still reports Cancelled on statement 2.
+  {
+    auto runtime = MakeTestRuntime({2, 2, 64 << 20});
+    Session session(runtime, 16 << 20);
+    auto cat = std::make_shared<BlockingCatalog>();
+    std::latch in_lookup{1}, closed{1};
+    cat->resolve = [&](const BindContext&, const TableName&) -> std::optional<Query> {
+      in_lookup.count_down();
+      closed.wait();
+      return session.FromTable(Table::FromBatches(kNumbers, {FixtureBatch(kNumbers, {{1}})}));
+    };
+    session.RegisterCatalog("c", cat);
+    std::optional<ErrorCode> code;
+    std::thread t([&] {
+      code = ExpectError([&] { (void)session.Execute("SELECT n FROM c.s.t; SELECT 2"); });
+    });
+    in_lookup.wait();
+    session.Close();
+    closed.count_down();
+    t.join();
+    CHECK(code == ErrorCode::Cancelled);
+  }
 }
 
 void TightBudgetWithoutToken() {
@@ -532,14 +573,24 @@ void WriteParquetOutputFileAndPathCancellation() {
     CHECK(file->finish_calls.load() == 0 && file->abandon_calls.load() == 1);
   }
 
-  // Once Finish() succeeds, a cancellation triggered during Finish() does not undo the finished file.
+  // Once Finish() succeeds, a cancellation triggered during Finish() does not undo the finished file,
+  // and the file's CancelToken stays cancelled with any retained callback notified.
   {
     CancelSource live;
     auto file = std::make_shared<RecordingOutputFile>();
-    file->on_finish = [&](const CancelToken&) { live.Cancel(); };
+    CancelToken observed;
+    CancelCallback retained;
+    std::atomic<int> cb_fired{0};
+    file->on_finish = [&](const CancelToken& cancel) {
+      observed = cancel;
+      retained = cancel.OnCancel([&] { ++cb_fired; });
+      live.Cancel();
+    };
     const ParquetFileInfo info = WriteParquet(query, file, {}, {.cancel = live.token()});
     CHECK(info.rows == 1);
     CHECK(file->finish_calls.load() == 1 && file->abandon_calls.load() == 0);
+    CHECK(observed.cancelled());
+    CHECK(cb_fired.load() == 1);
   }
 
   // Pre-cancelled path WriteParquet creates no file.
@@ -556,6 +607,7 @@ void WriteParquetOutputFileAndPathCancellation() {
 }  // namespace
 
 int main() {
+  const EndIfStuck watch(std::chrono::seconds(60));
   try {
     RUN(CancelSourceBasics());
     RUN(CancelOneOfTwoConcurrentExecutionsInSameSession());

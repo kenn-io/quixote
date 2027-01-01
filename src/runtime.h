@@ -257,6 +257,7 @@ struct RuntimeAccess {
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);
   static SessionBinding Bind(const Session& session);
   static void CheckProcess(const SessionBinding& binding);
+  static void CheckOpen(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);
   // Runs `call`, code of the host that takes rows of a query which has not ended. Until the call returns, the query
   // keeps its memory. Another query that waits for that would never begin, so CheckExternal() fails inside.

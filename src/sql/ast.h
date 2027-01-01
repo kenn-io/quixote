@@ -578,7 +578,7 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
-                                    ExecutionOptions options,
+                                    const ExecutionOptions& options,
                                     const std::vector<BoundParam>& params = {},
                                     const std::function<bool()>& cancelled = {},
                                     const TableResolver& resolver = {},
@@ -587,7 +587,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
 // Runs the statements one after the other, each of which commits on its own. Returns the result of the last. Only a
 // single statement can have parameters.
 SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
-                                 ExecutionOptions options, const TableResolver& resolver = {}, const ParamValues& params = {});
+                                 const ExecutionOptions& options, const TableResolver& resolver = {},
+                                 const ParamValues& params = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"

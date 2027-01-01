@@ -1563,6 +1563,13 @@ void RuntimeAccess::CheckExternal(const SessionBinding& binding) {
   binding.runtime->state_->CheckExternal();
 }
 
+void RuntimeAccess::CheckOpen(const SessionBinding& binding) {
+  CheckProcess(binding);
+  std::lock_guard lock(binding.runtime->state_->mutex);
+  if (binding.runtime->state_->closed || binding.session->closed)
+    throw EngineError(ErrorCode::Invalid, "runtime or session is closed");
+}
+
 void RuntimeAccess::GiveRows(const Session& session, const std::function<void()>& call) {
   const RuntimeState::Frame frame(*Bind(session).runtime->state_, false, true);
   call();

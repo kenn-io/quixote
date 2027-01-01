@@ -113,6 +113,7 @@ void CancelSource::Cancel(CancelledTokens& to_tell) noexcept {
 
 void CancelSource::End() noexcept {
   std::lock_guard lock(token_.state_->mutex);
+  if (token_.state_->IsCancelled()) return;
   token_.state_->ended = true;
 }
 
