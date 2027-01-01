@@ -228,6 +228,11 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
   // With twice the rows there are so many times the groups, and for the rest of the rows it goes on like that.
   const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
   guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
+  // If each half meets a group with a chance of its own, both meet first * second / groups of them. Two standard errors more, and
+  // three at least, since none at all could be chance.
+  const double both = static_cast<double>(first + second - groups);
+  guess.density = different / part;
+  guess.least = static_cast<double>(first) * static_cast<double>(second) / (both + 2 * std::sqrt(both) + 3);
   const auto fields = std::span(result.schema().fields).first(keys);
   const bool nested = std::ranges::any_of(fields, [](const Field& field) { return field.type.is_nested(); });
   guess.key_bytes = nested ? HUGE_VAL : static_cast<double>(text) / part;
@@ -416,6 +421,7 @@ class Looks {
   // around, and two steps take up to three times the memory. That can go to disk. If it cannot, half of the limit has to be
   // enough even if no two rows are alike, for all groupings of the query together. That goes by all rows that the statistics
   // leave, and by the length of all texts: the filter can keep, and the keys can have, much more where the look has not been.
+  // Or one step needs as much anyway, see OneStepNeedsMore.
   bool TwoSteps(const LookAt& at, const GroupGuess& guess) {
     if (IsSmall(guess.rows)) return at.many;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
@@ -430,10 +436,21 @@ class Looks {
       if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
       const auto bytes = uses * (kTables + kTextRoom * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
-      if (bytes > static_cast<double>(room_)) return false;
+      if (bytes > static_cast<double>(room_)) return OneStepNeedsMore(at, guess);
       room_ -= static_cast<uint64_t>(bytes);
     }
     return true;
+  }
+
+  // Whether one step needs more memory than two, whatever the limit is. In one step each thread has a table of its own. If most
+  // of its rows start a group there, nearly every group is in the tables of several threads, each time with its key, its
+  // aggregates and a set. By measurement with 2 to 32 threads, two steps then need a quarter to all of that. But beside long
+  // texts the rest does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows
+  // are left, the look may have seen others.
+  bool OneStepNeedsMore(const LookAt& at, const GroupGuess& guess) const {
+    constexpr double kMostStart = 0.8, kShortTexts = 170;
+    const auto of_thread = guess.rows / static_cast<double>(invocations_.size());
+    return !at.look->filtered && guess.NewGroups(of_thread) >= kMostStart * of_thread && *at.texts <= kShortTexts * guess.rows;
   }
 
   const std::vector<LookAt> looks_;

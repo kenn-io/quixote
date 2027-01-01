@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -46,6 +47,10 @@ struct GroupGuess {
   double rows = 0;       // that the grouping reads, after its filters,
   double groups = 0;     // that it makes of them,
   double key_bytes = 0;  // and what the texts of the keys of a row take. Without end for lists, structs and maps: nobody has counted.
+  double density = 0;    // How many groups it has found for each of the few rows, and
+  double least = 0;      // so many groups at least in all. Both halves of the rows have some groups, and the fewer these are, the more there are.
+  // Of so many rows, how many start a group. Less rather than more: if some keys are more frequent than others, it counts too few.
+  double NewGroups(double rows) const { return least ? -least * std::expm1(-density * rows / least) : 0; }
 };
 GroupGuess Guess(const GroupLook& look, const Table& result);
 // Fewer rows are grouped before a better plan could save the time of the look. Tests set less.
