@@ -64,7 +64,7 @@ struct Coded {
     rows = uint64_t(row);
     table.schema = schema;
     table.rows = rows;
-    table.dictionary_columns = {1, 1, 0, 0};
+    table.dictionary_columns = {2, 2, 0, 0};
     const char* format = shape.small_numbers ? "C" : "i";
     table.open = [this, format](std::span<const size_t> wanted) {
       static const auto keep = [](auto* value) { value->release = nullptr; };

@@ -835,6 +835,13 @@ something is kept, and has ended when `Close()` returns. After a fork the
 child's copy takes no lock, gives nothing back and leaves its lists alone, since
 another thread may have been changing them.
 
+With a limit of zero the heap still serves the queries: without it, glibc would
+keep what they free, and a process became larger with zero than by default. While
+queries run, K is then at most 4 MiB for each thread, and the last query that ends
+gives all of it back before its caller goes on. To give back each block at once
+made a short join take three times as long as by default. This way it takes twice
+as long.
+
 Under the address sanitizer nothing is kept by default, so that the C++ allocator
 can hold freed blocks back and find a use after free. The heap's own tests switch
 it on there. Kept pages, and a page behind each block, are then forbidden to
