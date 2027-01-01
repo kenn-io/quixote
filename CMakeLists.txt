@@ -65,6 +65,10 @@ if(WIN32)
   # the SQL front end recurses about 1.5 MiB deep at its nesting limits.
   string(APPEND CMAKE_EXE_LINKER_FLAGS " /STACK:8388608")
 endif()
+# Trial: the smoke bot sets -O2 for its builds, and this option comes after it.
+if(NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  add_compile_options($<$<CONFIG:Release>:-O3>)
+endif()
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
