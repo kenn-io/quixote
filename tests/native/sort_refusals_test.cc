@@ -365,6 +365,24 @@ int main(int argc, char** argv) {
       throw;
     }
   }
+  // One context does the last merge, because there are more runs than several can merge with this memory, or because there is no other.
+  // Once rows have gone out it cannot begin again. But it can ask once more, for a batch of rows or for the next block of a run. Only if
+  // the memory never comes back, the query ends in the error.
+  const Shape short_batches{"short batches", std::vector<int64_t>(200, 60)};
+  const struct { By by; size_t contexts; uint64_t kib; } merges[]{{By::Codes, 4, 400}, {By::Numbers, 1, 200}, {By::TextKeys, 1, 300}};
+  for (const auto& [by, contexts, kib] : merges) {
+    if (all && number++ % parts != part) continue;
+    const Sort sort{short_batches, by, {}, false, contexts, false};
+    const auto divided_before = MergeParts::Divided().load();
+    const auto usual = sort.Run(kib << 10, disk.path);
+    CHECK(!usual.failed && usual.written && MergeParts::Divided() == divided_before);
+    Tally once;
+    RefuseEach(sort, kib << 10, disk.path, all ? 0 : 40, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
+    CHECK(once.failed * 10 < once.runs);  // It was more than a third.
+    const auto late = usual.asked * 9 / 10;  // While rows go out.
+    CHECK(!sort.Run(kib << 10, disk.path, {late, 3}).failed && sort.Run(kib << 10, disk.path, {late, SIZE_MAX}).failed);
+    tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
+  }
   // Batches without rows make no difference, also if the sort takes several at once. It must not note them.
   std::vector<int64_t> with_rows(134, 300), sparse;
   for (const auto rows : with_rows) sparse.insert(sparse.end(), {rows, 0, 0, 0, 0, 0, 0, 0});
