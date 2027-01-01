@@ -8,6 +8,7 @@
 #include "window_join.h"
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace quixote::detail {
 namespace {
@@ -95,7 +96,7 @@ bool LeftFirst::Look(QueryState& query, OutputState& left) {
       all = !batch && left.finished;
     }
     if (batch) {
-      Add(*batch);
+      Add(*batch, *query.budget());
       batches_.push_back(std::move(*batch));
     } else if (!all) {
       looks_.store(false, std::memory_order_release);
@@ -114,11 +115,24 @@ bool LeftFirst::Look(QueryState& query, OutputState& left) {
   return true;
 }
 
-void LeftFirst::Add(const Batch& batch) {
+void LeftFirst::Add(const Batch& batch, const QueryBudget& budget) {
   const auto columns = Columns(batch);
   const auto& fields = join_.left.plan->schema.fields;
   rows_ += batch.num_rows();
-  for (size_t c = 0; c < fields.size(); ++c) bytes_ += ColumnRangeBytes(fields[c].type, columns[c], 0, batch.num_rows());
+  // What the batch keeps: its list of columns, and of the query's memory whole buffers, which can be far longer than its rows. Batches that
+  // follow each other can be parts of the same one. What belongs to the application counts by its rows.
+  bytes_ += 256 + columns.size() * sizeof(Column);
+  buffers_.resize(3 * columns.size());
+  auto last = buffers_.begin();
+  const auto keep = [&](const Column& column) {
+    for (const auto* buffer : {&column.values, &column.offsets, &column.validity})
+      if (const void* const at = buffer->data(); std::exchange(*last++, at) != at) bytes_ += buffer->capacity();
+  };
+  for (size_t c = 0; c < fields.size(); ++c) {
+    const bool own = !columns[c].children && columns[c].ChargedTo(budget);
+    own ? keep(columns[c]) : void(last += 3);
+    if (!own) bytes_ += ColumnRangeBytes(fields[c].type, columns[c], 0, batch.num_rows());
+  }
   // A row without a key or a time takes no right row.
   const auto valid = [](const Column& column, uint64_t row) {
     return !column.validity.size() || bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + row);
