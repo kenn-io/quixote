@@ -287,8 +287,8 @@ void AgreesWithAllPairs() {
 }
 
 // The windows of a series are put in order if their rows come in any order, alone or in turn with those of other series. Rows
-// in the order of time stay as they are, and so do windows that are so short that the order is no gain. It does not matter how
-// long the series is beside the part with the windows.
+// in the order of time stay as they are, and so do windows that are so short that the order is no gain, but not for a median,
+// which also looks at the rows between them. Nor does a count need an order. It does not matter how long the series is beside the part with the windows.
 void OrdersWindows() {
   constexpr int64_t kLeft = 60;
   std::atomic<size_t> ordered{0};
@@ -310,6 +310,11 @@ void OrdersWindows() {
       const std::vector<Expr> aggregates{CountRows().Alias("n"), Col("v").Sum().Alias("sum")};
       CHECK(Aggregates(left, right, {-length, 0}, size_t(rows), 1, aggregates) == expected);
       CHECK(ordered == (by_time || length == 2 ? 0 : size_t(series)));
+      ordered = 0;
+      CHECK(Aggregates(left, right, {-length, 0}, size_t(rows), 1, {CountRows().Alias("n")}) == Rows{expected[0]});
+      CHECK(ordered == 0);
+      CHECK(Aggregates(left, right, {-length, 0}, size_t(rows), 1, {CountRows().Alias("n"), Col("v").CountDistinct().Alias("different")}) == (Rows{expected[0], expected[0]}));
+      CHECK(ordered == (by_time ? 0 : size_t(series)));
     }
 }
 

@@ -173,11 +173,26 @@ class WindowJoin final : public SeriesProbe {
     const auto place = [](const RangeFunctions::Stretch& s) { return std::pair{s.rows.begin, s.first}; };
     if (!std::ranges::is_sorted(stretches, {}, place)) std::ranges::sort(stretches, {}, place);
   }
+  // Which rows a function looks at: only those at the ends of its ranges, all in them, or also those between them, as a median does, which puts
+  // the rows in the order of their values.
+  enum class Reads { Ends, Ranges, Between };
+  static Reads RowsOf(const WindowFunction& function) {
+    switch (function.op) {
+      case Op::CountRows: return Reads::Ends;
+      case Op::FirstValue: case Op::LastValue: case Op::NthValue: return function.ignore_nulls ? Reads::Between : Reads::Ends;
+      case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct: case Op::QuantileCont: case Op::QuantileDisc: return Reads::Between;
+      default: return Reads::Ranges;
+    }
+  }
+
   // A function steps through all rows that only one of two neighboring ranges of a series has. If the left rows are not in
   // the order of time, or some have no time, that can be most rows of the series for each of them. Then this puts the
   // ranges of each series together and in order, empty ones first, and `places` says where each left row has its result.
   void OrderRanges(std::pmr::vector<RowRange>& ranges, std::pmr::vector<RangeFunctions::Stretch>& stretches,
                    std::pmr::vector<uint32_t>& places, Held& held) const {
+    auto reads = Reads::Ends;
+    for (const auto& function : aggregates_.functions) reads = std::max(reads, RowsOf(function));
+    if (reads == Reads::Ends) return;
     // The stretches of a series stand side by side.
     const auto begins = [&](size_t s) { return !s || stretches[s - 1].rows.begin != stretches[s].rows.begin; };
     const auto for_neighbors = [&](auto visit) {
@@ -192,9 +207,10 @@ class WindowJoin final : public SeriesProbe {
     if (!back) return;  // Each end moves over the rows of a series once.
     const auto distance = [](size_t a, size_t b) { return a < b ? b - a : a - b; };
     uint64_t steps = 0, rows = ranges.size();
-    // Between two ranges without a common row, a function leaves the one and enters the other, however far apart they are.
+    // From a range to another one without a common row it is no further than through both of them, unless a function reads what lies between.
     for_neighbors([&](const RowRange& a, const RowRange& b) {
-      steps += std::min(distance(a.begin, b.begin) + distance(a.end, b.end), a.end - a.begin + (b.end - b.begin));
+      const auto between = distance(a.begin, b.begin) + distance(a.end, b.end);
+      steps += reads == Reads::Between ? between : std::min(between, a.end - a.begin + (b.end - b.begin));
     });
     // In order, they step through the rows that they cover together. These can be a small part of a long series.
     for (size_t s = 0; s < stretches.size();) {
