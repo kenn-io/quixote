@@ -139,14 +139,14 @@ void CancelAndCloseIsolation() {
   auto chart_src = std::make_shared<BlockingSource>(gate_batch, chart_entered, chart_release);
   auto editor_src = std::make_shared<BlockingSource>(gate_batch, editor_entered, editor_release);
 
-  std::optional<int64_t> chart_sum;
+  std::vector<int64_t> chart_values;
   std::string chart_err;
   std::thread chart_thread([&] {
     try {
       auto t = chart->Sql("SELECT CAST(sum(i.id) AS BIGINT) FROM items i JOIN gate g ON i.id = g.k",
                           {{"gate", chart->FromSource(chart_src)}})
                    .Collect();
-      chart_sum = IntCol(t)[0];
+      chart_values = IntCol(t);
     } catch (const std::exception& e) {
       chart_err = e.what();
     }
@@ -167,18 +167,19 @@ void CancelAndCloseIsolation() {
   chart_entered.wait();
   editor_entered.wait();
 
-  // Cancel and close editor while chart is still mid-execution.
+  // Cancel and close editor while chart is still mid-execution, then release chart.
+  // Join both threads before asserting so an assertion failure cannot unwind with a joinable thread.
   editor->Cancel();
   editor_release.count_down();
   editor_thread.join();
-  CHECK(editor_cancelled);
   editor->Close();
 
-  // Now release chart; it must finish cleanly with sum(10, 20) == 30.
   chart_release.count_down();
   chart_thread.join();
+
+  CHECK(editor_cancelled);
   CHECK(chart_err.empty());
-  CHECK(chart_sum == 30);
+  CHECK(chart_values == std::vector<int64_t>{30});
 }
 
 // 3. Closed sessions on a shared database return an empty table list (even if other sessions
@@ -272,8 +273,10 @@ void SessionOutlivesDatabaseAndMemoryRelease() {
       a->release = nullptr;
     };
 
-    Batch batch = ImportArray(&struct_schema, &struct_array);
-    s->RegisterTable("ext", Table::FromBatches(batch.schema(), {std::move(batch)}));
+    {
+      Batch batch = ImportArray(&struct_schema, &struct_array);
+      s->RegisterTable("ext", Table::FromBatches(batch.schema(), {std::move(batch)}));
+    }
 
     // Drop the Database handle while `s` remains alive.
     db.reset();
@@ -282,7 +285,16 @@ void SessionOutlivesDatabaseAndMemoryRelease() {
     CHECK(IntCol(s->Sql("SELECT CAST(sum(v) AS BIGINT) FROM ext").Collect()) == std::vector<int64_t>{24});
     s->Execute("CREATE TABLE added AS SELECT 99 AS z");
     CHECK(IntCol(s->Sql("SELECT z FROM added").Collect()) == std::vector<int64_t>{99});
-  }  // Last session drops here -> shared DatabaseCatalog and its tables are released.
+
+    // A retained Query (even for SELECT 1) keeps the session's shared DatabaseCatalog alive
+    // after the Database and Session are closed and destroyed.
+    std::optional<Query> retained_query = s->Sql("SELECT 1");
+    s->Close();
+    s.reset();
+    CHECK(released.load() == 0);
+    CHECK(rt->stats().held_bytes > 0);
+    retained_query.reset();
+  }  // Once Database, sessions, and retained Query objects are gone, catalog tables are released.
   CHECK(released.load() == 1);
   CHECK(rt->stats().held_bytes == 0);
 }
@@ -311,11 +323,12 @@ void CancelCheckedUnderCatalogLock() {
 
   auto cat = detail::CatalogAccess::Get(*a);
   // First check (under SessionCatalog::admission_) sees false; second check (under DatabaseCatalog::mutex_) sees true.
+  // Pass "main" explicitly so both calls reach the shared DatabaseCatalog rather than stopping in temp.
   {
     int calls = 0;
     auto flip_on_second = [&] { return ++calls >= 2; };
     ExpectError(ErrorCode::Cancelled, "", [&] {
-      (void)cat->DropVisible("", "t", CatalogObjectKind::Table, flip_on_second);
+      (void)cat->DropVisible("main", "t", CatalogObjectKind::Table, flip_on_second);
     });
     CHECK(calls == 2);
     // Table must NOT have been dropped!
@@ -325,7 +338,7 @@ void CancelCheckedUnderCatalogLock() {
     int calls = 0;
     auto flip_on_second = [&] { return ++calls >= 2; };
     ExpectError(ErrorCode::Cancelled, "", [&] {
-      (void)cat->DeclarePrimaryKey("", "t", {"id"}, flip_on_second);
+      (void)cat->DeclarePrimaryKey("main", "t", {"id"}, flip_on_second);
     });
     CHECK(calls == 2);
     const auto obj = cat->database->Lookup("main", "t");
@@ -372,30 +385,49 @@ void RegistrationAndFormatHooks() {
 #endif
 }
 
-// 8. Destroying the last Database handle from a runtime worker thread does not deadlock.
+// 8. Destroying the last Database handle and its sole-owned catalog from a runtime worker thread does not deadlock.
 void DestroyDatabaseOnWorkerThread() {
   auto rt = MakeTestRuntime({2, 1, 64 * MiB});
   auto db = Database::Make(rt);
   auto s = db->Connect(16 * MiB);
   s->Execute("CREATE TABLE t AS SELECT 7 AS x");
 
+  // Second database with no open sessions, so dropping it on the worker tears down its catalog and stored table.
+  auto db_orphan = Database::Make(rt);
+  std::weak_ptr<detail::DatabaseCatalog> weak_orphan_cat;
+  {
+    auto tmp = db_orphan->Connect(16 * MiB);
+    tmp->Execute("CREATE TABLE orphan AS SELECT range AS id FROM range(0, 1000)");
+    weak_orphan_cat = detail::CatalogAccess::Get(*tmp)->database;
+  }
+  CHECK(!weak_orphan_cat.expired());
+
+  std::weak_ptr<Database> weak_db = db;
+  std::weak_ptr<Database> weak_orphan_db = db_orphan;
+
   struct HoldDb final : BatchSource {
-    HoldDb(Batch batch, std::shared_ptr<Database> db) : batch_(std::move(batch)), db_(std::move(db)) {}
+    HoldDb(Batch batch, std::shared_ptr<Database> db, std::shared_ptr<Database> orphan)
+        : batch_(std::move(batch)), db_(std::move(db)), orphan_(std::move(orphan)) {}
     const Schema& schema() const override { return batch_.schema(); }
     std::optional<Batch> Next() override {
       if (sent_) return std::nullopt;
       sent_ = true;
-      db_.reset();  // Last owner drops on worker thread.
+      db_.reset();      // Last Database handle drops on worker thread while `s` keeps its catalog alive.
+      orphan_.reset();  // Last owner of `orphan_` and its DatabaseCatalog tears down on worker thread.
       return batch_;
     }
     void RequestCancel() noexcept override {}
     Batch batch_;
     std::shared_ptr<Database> db_;
+    std::shared_ptr<Database> orphan_;
     bool sent_ = false;
   };
   Schema sc{{Field{"k", Type::Int64, false, {}}}, {}};
-  auto src = std::make_shared<HoldDb>(FixtureBatch(sc, {{1}}), std::move(db));
+  auto src = std::make_shared<HoldDb>(FixtureBatch(sc, {{1}}), std::move(db), std::move(db_orphan));
   CHECK(IntCol(s->FromSource(src).Collect()) == std::vector<int64_t>{1});
+  CHECK(weak_db.expired());
+  CHECK(weak_orphan_db.expired());
+  CHECK(weak_orphan_cat.expired());
   CHECK(IntCol(s->Sql("SELECT x FROM t").Collect()) == std::vector<int64_t>{7});
 }
 }  // namespace
