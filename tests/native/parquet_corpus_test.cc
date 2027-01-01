@@ -302,6 +302,21 @@ void RowsInOnePlace() {
   // Two threads have nothing to gain from more parts.
   const auto with_two = scan.Filter(Col("zone").Equal(number(3))).Select({Col("v").Sum().Alias("s")}).Collect({.max_contexts = 2, .profile = true});
   CHECK(std::ranges::count(with_two.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) == 2);
+  // Two row groups with the zones 0 to 9 and 10 to 19. The keys of a join rule out the second one, and in the first they take all rows
+  // or those of one zone.
+  const auto two_groups = (directory / "two.parquet").string();
+  WriteParquet(session.Sql("SELECT range // 20000 AS zone, range AS v FROM range(400000)"), two_groups, {.row_group_rows = kRows, .page_rows = 5'000});
+  session.RegisterQuery("two", QueryAccess::Make(session, std::make_shared<Input>(MakeScan(
+      OpenFile(two_groups), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 1000))));
+  for (const auto& [name, keys] : {std::pair<const char*, std::vector<Cell>>{"ten", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}, {"one", {3}}}) {
+    const Schema schema{{{"z", Type::Int64, false, {}}}, {}};
+    session.RegisterTable(name, Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
+    const auto result = session.Sql(std::string("SELECT CAST(sum(v) AS BIGINT) AS s FROM two JOIN ") + name + " ON zone = z").Collect({.max_contexts = kThreads, .profile = true});
+    const int64_t first = keys.size() == 1 ? 60'000 : 0, last = keys.size() == 1 ? 80'000 : kRows;
+    CHECK(Values(result) == std::vector{Cell((first + last - 1) * (last - first) / 2)});
+    const auto parts = std::ranges::count(result.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name);
+    CHECK(keys.size() == 1 ? parts > kThreads : parts == kThreads);
+  }
   std::filesystem::remove_all(directory);
 }
 

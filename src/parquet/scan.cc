@@ -2648,7 +2648,13 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
       const auto range = group.Column(selected_[column]);
       runs |= range.length > 0 && range.length * 64 < group.rows && range.lower != range.upper;
     };
-    for (const auto& key : keys) look(key.column);
+    for (const auto& key : keys) {
+      const auto c = selected_[key.column];
+      const auto range = group.Column(c);
+      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c]);
+      const bool all_pass = range.null_count == 0 && bounds && key.filter->covers(bounds->first, bounds->second);
+      if (!all_pass) look(key.column);
+    }
     for (const auto& predicate : predicates_) {
       if (runs) break;
       const auto negation = Negation(predicate);
