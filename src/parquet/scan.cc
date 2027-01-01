@@ -2638,9 +2638,30 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   for (const auto& group : groups)
     if (survives(group) && ++survivors > contexts / 2) return split_ahead(survives);
   if (!survivors) return;
+  // Whether the rows that pass may all lie in one place. That is so if a condition chooses by a column with long runs of equal values, as in
+  // a file that is sorted by it. Of parts with equally many rows, most have next to nothing to do then, and the others decide how long it
+  // takes.
+  const auto in_one_place = [&](const RowGroup& group) {
+    bool runs = false;
+    const auto look = [&](size_t column) {
+      if (group.MadeUp(selected_[column])) return;
+      const auto range = group.Column(selected_[column]);
+      runs |= range.length > 0 && range.length * 64 < group.rows && range.lower != range.upper;
+    };
+    for (const auto& key : keys) look(key.column);
+    for (const auto& predicate : predicates_) {
+      if (runs) break;
+      const auto negation = Negation(predicate);
+      if (!negation || !NoneMatches(plan_.Layout(group), group, selected_, *negation)) VisitColumnRefs(*predicate, look);
+    }
+    return runs;
+  };
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
   split_all(survives, [&](const RowGroup& group, bool located) {
-    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes, located), contexts / survivors);
+    uint64_t most = contexts / survivors;
+    // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead.
+    if (in_one_place(group)) most = std::clamp(1 + plan_.PagingOf(group, selected_).pages / 3, most, 3 * most);
+    const auto count = std::min(plan_.PartsShared(group, selected_, shared_bytes, located), most);
     // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
     return part_bytes && !projection.keeps_rows ? std::max(count, parts_of(group, located)) : count;
   });
