@@ -67,6 +67,10 @@ if(WIN32)
 endif()
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+# Lets the linker leave out functions that nobody calls. MSVC's compilers do this anyway.
+if(NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  add_compile_options(-ffunction-sections -fdata-sections)
+endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -84,22 +88,38 @@ if(QUIXOTE_TASK_TRACE)
   target_compile_definitions(quixote_thread_pool PUBLIC $<BUILD_INTERFACE:QUIXOTE_TASK_TRACE=1>)
 endif()
 
+# Code for what only some queries have, such as a MERGE, an UNNEST or a program in Sancho. It runs once for each of them and is
+# compiled for size. A file belongs here if simple queries never reach it, and if it has no loop over rows and uses no inline
+# function of ours that such loops elsewhere use. The linker keeps only one copy of that for all, and it could be the slow one.
+set(quixote_compiled_for_size
+  src/composed_reductions.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
+  src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
+  src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
+  src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
+  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
+  src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
+  src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc src/distinct_steps.cc src/distinct_join.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
-  src/time_format.cc src/needed_parts.cc src/sql/interval.cc src/sql/date_functions.cc
-  src/known_totals.cc
+  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/time_format.cc src/needed_parts.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
-  src/digest.cc src/sql/text_functions.cc
-  src/one_row.cc
+  src/digest.cc src/one_row.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/column_range.cc
-  src/sql/catalog.cc src/sql/source_text.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc src/sql/lateral_conditions.cc
-  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc
-  src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
+  src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
+  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/table_functions.cc
+  # Last, because most linkers keep the first copy.
+  ${quixote_compiled_for_size})
 add_library(Quixote::core ALIAS quixote_core)
+if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+  set(quixote_for_size /O1)
+else()
+  set(quixote_for_size -Os)
+endif()
+set_source_files_properties(${quixote_compiled_for_size} PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:${quixote_for_size}>")
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
   QUIXOTE_VERSION="${quixote_python_version}")
@@ -658,12 +678,12 @@ if(QUIXOTE_BUILD_ADBC)
     set_target_properties(quixote_adbc_shared PROPERTIES ARCHIVE_OUTPUT_NAME quixote_adbc_driver)
   elseif(APPLE)
     target_link_options(quixote_adbc_shared PRIVATE
-      "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt")
+      "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt" "LINKER:-dead_strip")
   else()
     # The driver stays in memory after dlclose(). It has objects that live until the process ends, and a thread
     # of its own may still be on its last instructions.
     target_link_options(quixote_adbc_shared PRIVATE
-      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map" "LINKER:--no-undefined" "LINKER:-z,nodelete")
+      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map" "LINKER:--no-undefined" "LINKER:-z,nodelete" "LINKER:--gc-sections")
   endif()
   set_target_properties(quixote_adbc_shared PROPERTIES LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.def")
@@ -765,7 +785,9 @@ if(QUIXOTE_BUILD_PYTHON)
   set(nanobind_DIR "${quixote_nanobind_stage}/cmake" CACHE PATH
     "Staged nanobind CMake package directory" FORCE)
   find_package(nanobind 3.1.0 EXACT CONFIG REQUIRED)
-  nanobind_add_module(_native NB_STATIC python/bindings/module.cc python/bindings/interchange.cc
+  # nanobind would compile these files for size. They come first in the link, so all of the module would use their slower copies
+  # of the inline functions that they share with the library, such as the one that copies a Schema.
+  nanobind_add_module(_native NB_STATIC NOMINSIZE python/bindings/module.cc python/bindings/interchange.cc
     python/bindings/types.cc python/bindings/rows.cc python/bindings/gil.cc)
   target_include_directories(_native PRIVATE src third_party/nanoarrow/include)
   # Other packages that use nanobind keep their own types, error handlers and leak report.
@@ -1638,6 +1660,11 @@ if(BUILD_TESTING)
   target_link_libraries(collected_values_test PRIVATE Quixote::core)
   add_test(NAME collected_values COMMAND collected_values_test)
   set_tests_properties(collected_values PROPERTIES LABELS core TIMEOUT 60)
+  add_executable(lists_of_different_values_test tests/native/lists_of_different_values_test.cc)
+  target_include_directories(lists_of_different_values_test PRIVATE src tests/support)
+  target_link_libraries(lists_of_different_values_test PRIVATE Quixote::core)
+  add_test(NAME lists_of_different_values COMMAND lists_of_different_values_test)
+  set_tests_properties(lists_of_different_values PROPERTIES LABELS core TIMEOUT 60)
   add_executable(list_order_test tests/native/list_order_test.cc)
   target_include_directories(list_order_test PRIVATE src tests/support)
   target_link_libraries(list_order_test PRIVATE Quixote::core)

@@ -93,6 +93,9 @@ $ uv run --no-sync python tests/sancho_slow/every_place.py --lines 2 build/dev/s
 
 `valid_*.test` have cuts with the row that was still valid when they begin (`random_valid.py`). Many rows have the same time there or stand exactly at a beginning.
 
+`errors_*.test` have one or two rows with a number that is too large to be squared (`random_errors.py`). The interpreter says whether a program has an answer or has to end
+with an error, and both stand in the file. Where it is open whether an error counts, the program is left out.
+
 `chains_*.test` has tables that are made of one another below a `sort by`, with all that lets somebody see the order of their rows (`random_chains.py`).
 
 ## What is where
