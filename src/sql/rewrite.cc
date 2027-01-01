@@ -460,11 +460,13 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
   };
   std::optional<Room> room;  // in the last part, if more pieces can join it
   bool shrunk = false;  // whether the rows that are left need some dictionary no more
+  uint64_t changed_rows = 0;
   const auto put = [&](Piece& piece) {
     const Batch& batch = old[piece.batch];
     if (piece.changes) {
       uint64_t changed = 0;
       for (auto change = piece.changes->first; !(change == piece.changes->second); change.Next()) ++changed;
+      changed_rows += changed;
       // Most statements leave enough rows in the same place, and need not look at the rest of the table.
       for (size_t c = 0; c < fields.size(); ++c) {
         const auto lost = std::min(piece.rows, changes.updated[c] ? changed : piece.removed);
@@ -544,6 +546,9 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
   for (auto& part : parts)
     if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
   auto changed = Table::FromBatches(table.schema(), std::move(out));
+  // Many new texts can be much shorter than the old ones. Then the numbers of the other columns may be too large a part of the table.
+  shrunk |= changed_rows >= table.num_rows() / 4 &&
+      std::ranges::any_of(std::views::iota(size_t{0}, fields.size()), [&](size_t c) { return changes.updated[c] && fields[c].type.has_byte_offsets(); });
   return shrunk ? Table::FromBatches(table.schema(), WithoutUselessEntries(changed, run)) : changed;
 }
 }  // namespace

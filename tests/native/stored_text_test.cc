@@ -293,7 +293,7 @@ void PartsOfARowGroup(const std::string& file) {
 // All of the numbers and dictionaries take at most a tenth part of the table. The longest texts come first.
 void ATenthPartOfTheTable(const std::string& file) {
   Session session(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 256 << 20);
-  (void)WriteParquet(session.Sql("SELECT i, CAST(i % 5 AS VARCHAR) AS short, 'name ' || i % 7 AS name, 'a much longer text ' || i % 7 AS long FROM range(100000) t(i)"), file);
+  (void)WriteParquet(session.Sql("SELECT i, CAST(i % 5 AS VARCHAR) AS short, CAST(i % 7 AS VARCHAR) AS digit, 'name ' || i % 7 AS name, 'a much longer text ' || i % 7 AS long FROM range(100000) t(i)"), file);
   session.RegisterQuery("file", ScanParquet(session, file));
   const auto numbered = [&](const std::string& columns) {
     (void)session.Execute("CREATE OR REPLACE TABLE t AS SELECT " + columns + " FROM file");
@@ -315,6 +315,14 @@ void ATenthPartOfTheTable(const std::string& file) {
   const auto stored = [&](const char* name) { return std::get<TableCatalogEntry>(CatalogAccess::Get(session)->database->Lookup("main", name)->payload).table; };
   const auto part = stored("part"), wide = stored("wide");
   REQUIRE(!Numbered(part, 0) && Numbered(part, 1) == part.batches().size() && Numbered(wide, 0) == wide.batches().size());
+  // So does one that an UPDATE makes smaller. Whoever still reads the old one keeps its numbers.
+  REQUIRE(numbered("short, digit, 'a text that no other row has ' || i AS own") == "short digit ");
+  const auto before = stored("t");
+  (void)session.Execute("UPDATE t SET own = upper(own)");
+  REQUIRE(Numbered(stored("t"), 0) && Numbered(stored("t"), 1));
+  (void)session.Execute("UPDATE t SET own = ''");
+  REQUIRE(!Numbered(stored("t"), 0) != !Numbered(stored("t"), 1));
+  REQUIRE(Numbered(before, 0) == before.batches().size() && Numbered(before, 1) == before.batches().size());
 }
 
 // A change needs as little memory for a table with numbers as for one without. What it has made of them goes when there is no more.
