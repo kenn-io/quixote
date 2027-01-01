@@ -5258,28 +5258,37 @@ class JoinState {
       if (wake) query.Wake();
       return result;
     };
-    const bool assigned = taken && (taken->left || taken->tail);
+    bool assigned = taken && (taken->left || taken->tail);
     if (!assigned || taken->pending || taken->Done()) {
       if (assigned) {
         auto& local = *taken;
-        if (local.pending) {
+        const bool had_pending = local.pending.has_value();
+        if (had_pending) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           if (!publisher_.Add(local.ordinal, local.pending, output, ordered, [&](const Batch& batch) { return ParkedSize(batch); }))
             return leave(InvokeResult::OutputBlocked);
         }
+        bool ordered_published = false;
         if (local.Done()) {
           reserved_ -= local.share;
           probed.swap(local.left);
           wake |= probed && IsForeign(*probed, *budget_);
           local.tail = false;
           publisher_.Finish(local.ordinal, ordered);
-          if (ordered) wake |= publisher_.Publish(output);
+          if (ordered) {
+            ordered_published = publisher_.Publish(output);
+            wake |= ordered_published;
+          }
           // Other contexts can take the next ranges. Do not let each of them keep
           // its scratch space if that leaves too little for the batches.
-          if (!plenty_ && !HasRoom(index)) locals_[index].reset();
+          if (!plenty_ && !HasRoom(index)) {
+            locals_[index].reset();
+            taken = nullptr;
+          }
+          assigned = false;
         }
         wake |= !current_ && left.finished && publisher_.Idle();
-        return leave(InvokeResult::Ready);
+        if (had_pending || ordered_published || assigned) return leave(InvokeResult::Ready);
       }
       if (publisher_.Full(ordered)) return leave(InvokeResult::OutputBlocked);
       if (!current_ && !tail_) {
@@ -5396,18 +5405,35 @@ class JoinState {
     }
     lock.unlock();
     if (consumed || wake) query.Wake();
+    probed.reset();
+    // For unordered output, publish the finished batch directly under output.mutex (outside JoinState::mutex_)
+    // so MakePipeline can hop immediately to the consumer and the next call can finish this range and claim
+    // the next one in a single JoinState::mutex_ acquisition.
+    auto publish_unordered = [&]() -> InvokeResult {
+      if (!ordered && local.pending) {
+        std::lock_guard out(output.mutex);
+        if (output.stopped) return InvokeResult::Finished;
+        if (output.failed) return InvokeResult::Cancelled;
+        if (output.Full()) return output.BlockProducer();
+        output.CountOutput(local.pending->num_rows());
+        output.PushBatch(std::move(*local.pending));
+        output.Notify();
+        local.pending.reset();
+      }
+      return InvokeResult::Ready;
+    };
     ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (local.tail) {
       local.pending = store_->GatherBuildRange(
           budget_, *resource_, [&](size_t row) { return matched_build_.Test(row); },
           plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result, query);
       local.result.clear();
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     if (output.op) phase.rows = local.count - local.lane;
     if (!plan_.filter) {
       ExpandUnfiltered(local, query, output.keeps_rows);
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     const bool start = local.lane == 0 && local.next == missing;
     if (start && range_ && range_->ready() && plan_.right_keys.empty())
@@ -5421,7 +5447,7 @@ class JoinState {
       // Such a test takes a fraction of the time of one in Expand.
       if (range_ && range_->ready()) CountKeyTests(index, 0, tests / 4, query);
       else if (range_) CountTests(index, tests / 4, 0, query);
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     if (local.count && start) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
@@ -5432,18 +5458,18 @@ class JoinState {
         local.range->enters = true;
       }
     }
-    if (range_ && UsesOrder(local, index)) return ExpandRange(local, query, index) ? InvokeResult::Ready : InvokeResult::Waiting;
+    if (range_ && UsesOrder(local, index)) return ExpandRange(local, query, index) ? publish_unordered() : InvokeResult::Waiting;
     if (range_ && InRuns() && local.next == 0 && !local.matched && local.result.empty()) {
       // The query took back the memory of the order, or the search cannot do these probe rows. So they go through ExpandRuns again.
       local.in_runs = true;
       ExpandRuns(local, query);
-      return InvokeResult::Ready;
+      return publish_unordered();
     }
     const auto first = local.lane;
     const bool expands = local.result.empty();
     Expand(local, query);
     if (range_ && expands) CountTests(index, local.candidates.size(), local.lane - first + 1, query);
-    return InvokeResult::Ready;
+    return publish_unordered();
   }
 
  private:
