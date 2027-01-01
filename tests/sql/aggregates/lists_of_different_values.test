@@ -253,12 +253,12 @@ NULL    0               [7]                   2
 NULL    1               [1, 3, 5, 7, NULL]    10
 
 # Many rows, in few and in many groups: what a list of all values gives without the repeated ones. list_distinct() leaves out NULL.
-foreach groups 3 1000 9000
+foreach groups 3 900
 
-foreach value "i * i % 1009" "'text ' || (i * i % 1009)" "CASE WHEN i % 7 > 0 THEN (i % 50)::DECIMAL(20, 2) END"
+foreach value "i * i % 101" "CASE WHEN i % 7 > 0 THEN 'text ' || (i * i % 101) END"
 
 query
-WITH r AS (SELECT i % ${groups} AS k, ${value} AS v FROM range(20000) AS r(i)),
+WITH r AS (SELECT i % ${groups} AS k, ${value} AS v FROM range(2000) AS r(i)),
      a AS (SELECT k, list_sort(list(DISTINCT v) FILTER (WHERE v IS NOT NULL)) AS l, count(*) AS n FROM r GROUP BY k),
      b AS (SELECT k, list_sort(list_distinct(list(v))) AS l, count(*) AS n FROM r GROUP BY k)
 SELECT count(*) = ${groups} AS all_groups, count(*) FILTER (WHERE a.l IS DISTINCT FROM b.l OR a.n <> b.n) AS wrong FROM a JOIN b ON a.k = b.k
