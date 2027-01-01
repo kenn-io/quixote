@@ -12,6 +12,15 @@ def end_of_time(time, clock: Type) -> int:
     return time if clock.name == "instant" else zones.end(clock.zone, zones.checked(time))
 
 
+def known_at(time, clock: Type, period: tuple[int, int, str] | None) -> int:
+    """When a row is known, apart from the delay of its table: at the end of its time, or if that begins a period, at the end of the last day of this."""
+    if period is None:
+        return end_of_time(time, clock)
+    months, days, zone = period
+    first = time if clock.name == "date" else zones.local(zone, time)[0]
+    return zones.end(zone, zones.checked(add_months(first, months) + days - 1))
+
+
 # Rows of another table (6.1)
 
 CUTS = {

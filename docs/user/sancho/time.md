@@ -2,7 +2,7 @@
 type: Guide
 title: "Time series and windows"
 description: "Point-in-time lookups, bars, moving averages, rolling windows, look-ahead checks, late data, and time zones in Sancho."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T13:00:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T13:00:00Z" }
 ---
 
 # Time series and windows
@@ -112,6 +112,7 @@ running total or running high, and `last 5 min of` for a time-based rolling wind
 | of `each row of t` | when the row of `t` is |
 | of a bar of any width, such as `start = floor(ts, 5 min)` or `floor(ts, 1 min)` | when the bar is over (5 minutes or 1 minute after `start`) |
 | of a day—an input with `time day : date in "Europe/Berlin"`, or a group by `day = date(ts, "America/New_York")` | when that day has ended there |
+| of a week, a month, a quarter or a year, such as `month = floor(day, 1 month)` | when its last day has ended there |
 | of an input without a `time` | always. Sancho takes a list of stocks as known from the beginning. |
 | of a group without a time, such as a total for each symbol | when the data end |
 
@@ -265,9 +266,7 @@ come out two hours after the end of the day, add the line `known day + 2 h`.
 
 ### Weeks and months
 
-A table of weeks, months, quarters or years is known late with `known by`: a week 5 to 7 hours after its end, a month one to
-four days, a quarter four to six days, and a year about 16 days. That is never too early. If you need the period as soon as it has
-ended, add up its days instead:
+A week, a month, a quarter or a year is known when its last day has ended in its time zone:
 
 ```sancho
 --8<-- "examples/sancho/months.sancho"
@@ -277,8 +276,12 @@ ended, add up its days instead:
 --8<-- "examples/sancho/months.txt"
 ```
 
-`daily` has 100 shares for each day of January and 200 for each day of February. On 2 March, `late` is still the total of
-January, and `exact` is that of February. For a year, write `1 year` in the three places with `1 month`.
+`daily` has 100 shares for each day of January and 200 for each day of February. On 2 March, `newest` is the total of
+February, although that has only 28 days. `last(monthly of sym before this_month)` finds the same one, and `monthly[sym, this_month - 1 month]`
+does, too. `before date(ts, NY)` is refused, since the month of today still goes on.
+
+In a table made from `monthly`, a row can use all days of its month: `last(daily of sym before month + 1 month)` is the last one. Quarters made from
+months are known when they have ended. Months made from weeks are known up to six days later, as a week can begin in one month and end in the next.
 
 ## Data that arrive late
 

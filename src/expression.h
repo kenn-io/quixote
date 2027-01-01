@@ -744,6 +744,9 @@ struct ScanProjection {
   std::vector<size_t> coded_text;
   // Bitmask of stage output columns whose downstream consumer accepts dictionary-encoded text.
   uint64_t accepts_coded_text = 0;
+  // See OutputState::gathers_text. And the physical columns of those which no other slot needs as text.
+  std::vector<bool> gathers_text;
+  std::vector<size_t> gathered_text;
   // Those of them whose filter slots may have the numbers too, because all conditions on them can do with these.
   std::vector<size_t> coded_filters;
   // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A

@@ -1,0 +1,14 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table steps: each row of trades
+  keep size
+  change = price - prior(price)
+
+table result: each group of steps by sym
+  large = any(size >= 300)
+  rises = every(change > 0)
+  sure  = every(change > 0 otherwise false)

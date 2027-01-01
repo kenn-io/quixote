@@ -5,8 +5,13 @@ collects them from a checkout of the `benchmark-data` branch, and refuses result
 that a reader could not trust. It then writes them between markers in the pages:
 
   uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-data
-  uv run --no-sync python scripts/publish_benchmarks.py write
+  git -C build/benchmark-data commit ...  # benchmarks.json with the results that it is from
+  uv run --no-sync python scripts/publish_benchmarks.py write build/benchmark-data
   uv run --no-sync python scripts/publish_benchmarks.py check
+
+The summary, `benchmarks.json`, has every number and is large, so it stays on that branch. The pages link to it
+at the commit that they were made from, and `check` compares them with the file in that commit. So a page and its
+numbers belong together, whatever happens on the branch later.
 
 `published.toml` on that branch names the directories of one set of measurements, and the
 commit of Quixote that they measure (`main`). With `release` the tables also have the last
@@ -59,9 +64,10 @@ import render_benchmark_charts as charts  # noqa: E402
 from benchmarks.tpch.cpus import disturbed_queries  # noqa: E402
 
 ASSETS = ROOT / "docs" / "user" / "assets"
-SUMMARY = ASSETS / "benchmarks.json"
-PAGES = [ROOT / "README.md", *sorted((ROOT / "docs" / "user").rglob("*.md"))]
+SUMMARY = "benchmarks.json"  # At the top of the branch benchmark-data.
+PAGES = [ROOT / "README.md", ROOT / "benchmarks" / "README.md", *sorted((ROOT / "docs" / "user").rglob("*.md"))]
 BRANCH = "https://github.com/kenn-io/quixote/tree/benchmark-data"
+LINK = re.compile(rf"{re.escape(BRANCH.split('/tree/')[0])}/blob/([0-9a-f]{{40}})/{re.escape(SUMMARY)}")
 MARKER = re.compile(r"(<!-- benchmarks: (?P<call>[^>]+?) -->)(?P<body>(?:(?!<!-- benchmarks).)*?)(<!-- /benchmarks -->)", re.DOTALL)
 
 LABELS = {machine.name: machine.label for machine in MACHINES.values()}
@@ -685,6 +691,10 @@ class Pages:
                           *([f"- [What the older of these results are]({blob}/{self.summary['older']})"] if self.summary["older"] else []),
                           f"- [Review of the settings]({blob}/{self.summary['review']})"])
 
+    def summary_file(self) -> str:
+        """A link to the summary, in the commit of benchmark-data that the pages are made from."""
+        return f"[`{SUMMARY}`]({BRANCH.split('/tree/')[0]}/blob/{self.summary['commit']}/{SUMMARY})"
+
     def commit(self) -> str:
         """The commits of main that these results come from. A version alone would not say what was measured."""
         named = lambda spec: " and ".join(f"[`{commit[:8]}`]({BRANCH.split('/tree/')[0]}/commit/{commit})" for commit in (spec["main"], *spec["also"]))
@@ -846,16 +856,42 @@ def local_chart(directory: Path, mode: str, engines: list[str] | None = None) ->
                         [(_label(engine).split(" with ")[0], "v1", times) for engine, times in totals.items()], mode)
 
 
-def update(pages: list[Path], summary: dict | None, *, write: bool) -> list[Path]:
+def _git(directory: Path, *command: str) -> str:
+    done = subprocess.run(["git", *command], cwd=directory, capture_output=True, text=True)
+    if done.returncode:
+        raise ValueError(f"git {' '.join(command)}: {done.stderr.strip()}")
+    return done.stdout
+
+
+def committed_summary(data: Path) -> dict:
+    """The summary in a checkout of benchmark-data. It has to be committed, because the pages name its commit."""
+    if changes := _git(data, "status", "--porcelain", "--", SUMMARY).strip():
+        raise ValueError(f"commit {data / SUMMARY} first, with the results that it is from: {changes}")
+    commit = _git(data, "log", "-1", "--format=%H", "--", SUMMARY).strip()
+    if not commit:
+        raise ValueError(f"{data / SUMMARY} is missing; run collect")
+    return json.loads(_git(data, "show", f"{commit}:{SUMMARY}")) | {"commit": commit}
+
+
+def linked_summary(pages: list[Path]) -> dict:
+    """The summary that the pages link to."""
+    commits = sorted({commit for page in pages for commit in LINK.findall(page.read_text())})
+    if len(commits) != 1:
+        raise ValueError(f"the pages have to link to {SUMMARY} in one commit, and not in {', '.join(commits) or 'none'}")
+    try:
+        return json.loads(_git(ROOT, "show", f"{commits[0]}:{SUMMARY}")) | {"commit": commits[0]}
+    except ValueError as error:
+        raise ValueError(f"{error}\nThe pages are from this commit of the branch benchmark-data. Push it, or fetch it: git fetch origin benchmark-data") from None
+
+
+def update(pages: list[Path], summary: dict, *, write: bool) -> list[Path]:
     """The pages whose numbers differ from the summary. With `write`, correct them."""
     changed = {}
-    if summary and (missing := Pages(summary).not_ready()) and \
+    if (missing := Pages(summary).not_ready()) and \
             not any(match["call"].split()[0] == "not_ready" for page in pages for match in MARKER.finditer(page.read_text())):
         raise ValueError(f"no page has the marker not_ready, so no reader would learn this: {missing}")
 
     def replace(match: re.Match) -> str:
-        if summary is None:
-            raise ValueError(f"{SUMMARY.name} is missing")
         body = render(match["call"], summary)
         return match[1] + (f"\n\n{body}\n\n" if "\n" in body else body) + match[4]
 
@@ -874,11 +910,11 @@ def update(pages: list[Path], summary: dict | None, *, write: bool) -> list[Path
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("collect", help="Write the summary from a checkout of benchmark-data").add_argument("data", type=Path)
+    commands.add_parser("collect", help="Write the summary into a checkout of benchmark-data, from its results").add_argument("data", type=Path)
     accept = commands.add_parser("accept", help="Check single results as `collect` would, before a set is complete")
     accept.add_argument("directories", type=Path, nargs="+")
-    commands.add_parser("write", help="Write the summary's numbers into the pages")
-    commands.add_parser("check", help="Fail if a page differs from the summary")
+    commands.add_parser("write", help="Write the numbers of the committed summary into the pages").add_argument("data", type=Path)
+    commands.add_parser("check", help="Fail if a page differs from the summary that it links to")
     local = commands.add_parser("local", help="Draw one sweep by thread count, next to its results")
     local.add_argument("directory", type=Path)
     local.add_argument("--engines", type=lambda names: names.split(","), help="Leave out all others")
@@ -898,11 +934,12 @@ def main() -> None:
             (args.directory / f"scaling-{mode}.svg").write_text(local_chart(args.directory, mode, args.engines))
         return
     if args.command == "collect":
-        SUMMARY.write_text(json.dumps(collect(args.data), indent=1) + "\n")
+        (args.data / SUMMARY).write_text(json.dumps(collect(args.data), indent=1) + "\n")
         return
-    summary, writing = json.loads(SUMMARY.read_text()) if SUMMARY.exists() else None, args.command == "write"
+    writing = args.command == "write"
+    summary = committed_summary(args.data) if writing else linked_summary(PAGES)
     changed = update(PAGES, summary, write=writing)
-    for name, svg in (charts_of(summary) if summary else {}).items():
+    for name, svg in charts_of(summary).items():
         path = ASSETS / name
         if not path.exists() or path.read_text() != svg:
             changed.append(path)

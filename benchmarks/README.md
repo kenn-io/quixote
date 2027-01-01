@@ -66,7 +66,7 @@ uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session 
 ```
 
 **7. Compare.** Each engine has one result file for a round. `median_ms` in it is the time of a query, and `samples_ms` has the
-single runs. Our times are in [`benchmarks.json`](../docs/user/assets/benchmarks.json) as `queries_ms`. They are
+single runs. Our times are in <!-- benchmarks: summary_file -->[`benchmarks.json`](https://github.com/kenn-io/quixote/blob/0c13565557c4ef3f1ad21c66ed989dc42b746ba0/benchmarks.json)<!-- /benchmarks --> as `queries_ms`. They are
 medians over all runs of all rounds. Compare the ratio between two engines, and not their times,
 unless you have the same processor. If a ratio differs from ours by more than your rounds do, please
 [open an issue](https://github.com/kenn-io/quixote/issues) and attach your result files and `suite.json`.
@@ -307,10 +307,12 @@ starts with the condition.
 
 ```sh
 uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-data
-uv run --no-sync python scripts/publish_benchmarks.py write
+git -C build/benchmark-data add . && git -C build/benchmark-data commit
+git -C build/benchmark-data push origin HEAD:benchmark-data
+uv run --no-sync python scripts/publish_benchmarks.py write build/benchmark-data
 ```
 
-`collect` writes `docs/user/assets/benchmarks.json` and stops if a reader could
+`collect` writes `benchmarks.json` at the top of that branch and stops if a reader could
 not trust the result. It needs:
 
 - every engine, thread count, set of files, condition and round that `whole_set.py` lists,
@@ -351,9 +353,10 @@ fails in some rounds only. A failure needs as many rounds as a time. If the suit
 the other queries, the table per query shows them, and a second total below it counts only the queries
 that every engine ran.
 
-`write` fills in the markers and draws the charts, in light and dark. The
-documentation build runs `publish_benchmarks.py check`, which fails if a page or a
-chart differs from the summary.
+`write` fills in the markers and draws the charts, in light and dark. The pages link to
+`benchmarks.json` in the commit that they are made from, so commit it before. The documentation
+build runs `publish_benchmarks.py check`, which reads the file from that commit and fails if a page
+or a chart differs from it.
 
 ## TPC-H and ClickBench files with Parquet V2 encodings
 

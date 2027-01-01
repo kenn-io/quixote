@@ -20,6 +20,8 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\d_]*(?:\.[\d_]+)?(?:[eE][-+]?\d+)?|\w
 WORDS = {"and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "from", "after", "before", "through", "where", "within", "of", "as"}
 UNITS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9, "min": 60 * 10**9, "h": 3600 * 10**9}
 MOST_DAYS = {"day": 1, "week": 7, "month": 31, "quarter": 92, "year": 366}  # Of a period.
+PERIODS = {"day": "0 1", "week": "0 7", "month": "1 0", "quarter": "3 0", "year": "12 0"}  # As the core writes them.
+WITHIN = {"day": PERIODS, "week": {"week"}, "month": {"month", "quarter", "year"}, "quarter": {"quarter", "year"}, "year": {"year"}}  # Those that have whole ones of it.
 
 
 class Differs(AssertionError):
@@ -40,6 +42,7 @@ class Shape:
     zone: str | None = None  # Of a time that is a date.
     clock: bool = False
     delay: int | None = 0  # Nothing if it is written in a way that is not read here.
+    period: tuple[str, str] | None = None  # What each time begins, such as a month, and its time zone. Then the delay counts from the end of that.
     ties: list[str] = field(default_factory=list)
     sorted: bool = False  # Whether a `sort by` here or above says in which order the rows are given out.
     sort: list[bool] = field(default_factory=list)  # For each value of `sort by` whether it goes down.
@@ -244,7 +247,7 @@ class Reader:
         if kind == "rows":
             for column in (*source.keys, *source.series, *([source.time] if source.time else []), *source.ties):
                 self.add(made, column)
-            made = replace(made, keys=source.keys, series=source.series, time=source.time, zone=source.zone, clock=source.clock, delay=source.delay, ties=source.ties, sorted=source.sorted)
+            made = replace(made, keys=source.keys, series=source.series, time=source.time, zone=source.zone, clock=source.clock, delay=source.delay, period=source.period, ties=source.ties, sorted=source.sorted)
         elif kind == "groups":
             by = head[5:]
             depths = [sum((t in "([") - (t in ")]") for t in by[:at]) for at in range(len(by))]
@@ -264,7 +267,7 @@ class Reader:
             if not stays.issuperset(made.keys):
                 picked.keys = []
             if not stays.issuperset([*made.series, *([made.time] if made.time else []), *made.ties]):
-                picked = replace(picked, series=[], time=None, zone=None, clock=False, delay=0, ties=[])
+                picked = replace(picked, series=[], time=None, zone=None, clock=False, delay=0, period=None, ties=[])
             picked.definitions = {word: body for word, body in made.definitions.items() if all(token in only for token in body if token in made.columns)}
             self.define(picked, lines)
             self.shapes[name].append(picked)
@@ -284,40 +287,55 @@ class Reader:
             self.add(made, name)
             found = self.moment(rest[1:] or [name], source) if source.clock else None
             if found or said:
-                moments.append((said, name, *(found or (None, 0))))
+                moments.append((said, name, *(found or (None, 0, None))))
         made.keys, made.ties = list(made.columns), list(made.columns)
         if not source.clock:
             made.time = next((name for said, name, *_ in moments if said), None) or next((name for name in made.keys if name in self.moments[made.name]), None)
         elif moments:
-            _, made.time, made.zone, later = max(moments, key=lambda moment: moment[0])
+            _, made.time, made.zone, later, made.period = max(moments, key=lambda moment: moment[0])
             made.clock = True
             made.delay = None if source.delay is None or later is None else source.delay + later
         if made.time:
             made.series = [name for name in made.keys if name != made.time]
 
-    def moment(self, tokens: list[str], source: Shape) -> tuple[str | None, int | None] | None:
-        """Whether a key is made from the time of the source: the zone if it is a day, and how long after it the last row can come."""
+    @staticmethod
+    def rest(source: Shape) -> int:
+        """How much later than its time the period of a row of the source ends at most."""
+        if not source.period:
+            return 0
+        (unit, zone), (longest, step) = source.period, lengths(source.period[1])
+        return (0 if source.zone else longest) + (MOST_DAYS[unit] - 1) * step
+
+    def moment(self, tokens: list[str], source: Shape) -> tuple[str | None, int | None, tuple[str, str] | None] | None:
+        """Whether a key is made from the time of the source: the zone if it is a day, how long after it the last row can come, and the period that it begins. Then
+        the last row can come so long after the end of that."""
         tokens = self.plain(tokens, source)
         if tokens in ([source.time], [source.name, ".", source.time]):
-            return source.zone, 0
+            return source.zone, 0, source.period
         # One call and nothing behind it. A value that was put in for its name has brackets, too, as in `floor(ts, 2 s) + (1 s)`.
         if len(tokens) < 4 or tokens[1] != "(" or without_brackets(tokens[1:]) == tokens[1:]:
             return None
         function, arguments = tokens[0], [self.plain(part, source) for part in split(tokens[2:-1])]
         of_time = arguments[0] in ([source.time], [source.name, ".", source.time])
         if function == "date" and len(arguments) == 2 and of_time and not source.zone:
-            return zone_of(arguments[1][0]), 0  # A day counts from its end, so all of it is there.
+            return zone_of(arguments[1][0]), self.rest(source), None  # A day counts from its end, so all of it is there.
         if function != "floor" or len(arguments) < 2:
             return None
         if len(arguments[1]) == 2 and arguments[1][1].rstrip("s") in MOST_DAYS and arguments[1][1] != "s":
-            most = MOST_DAYS[arguments[1][1].rstrip("s")] if arguments[1][0] == "1" else None
-            if len(arguments) == 3 and of_time and not source.zone:
-                longest, step = lengths(zone_of(arguments[2][0]))
-                return None, None if most is None else longest + (most - 1) * step
-            day = self.moment(arguments[0], source) if len(arguments) == 2 else None
-            zone = day[0] if day and arguments[0][0] != "floor" else None
-            return (zone, None if most is None else (most - 1) * lengths(zone)[1]) if zone else None
-        return (None, self.duration(arguments[1], source)) if of_time and not source.zone else None
+            unit = arguments[1][1].rstrip("s")
+            if arguments[1][0] != "1":
+                return None
+            if len(arguments) == 3:
+                zone, of_zone = (zone_of(arguments[2][0]), None) if of_time and not source.zone else (None, None)
+            else:
+                day = self.moment(arguments[0], source)
+                zone = of_zone = day[0] if day and arguments[0][0] != "floor" else None
+            if not zone:
+                return None
+            fits = not source.period or source.period[1] == zone and unit in WITHIN[source.period[0]]
+            return of_zone, 0 if fits else self.rest(source), (unit, zone)
+        width = self.duration(arguments[1], source) if of_time and not source.zone else None
+        return (None, None if width is None else width + self.rest(source), None) if of_time and not source.zone else None
 
     @staticmethod
     def picks(line: list[str]) -> bool:
@@ -370,10 +388,10 @@ def compare(program: str, core: list[dict]) -> None:
         def named(those):
             return [columns[one] for one in those]
         have = {"kind": printed["kind"], "columns": columns, "keys": named(printed["keys"]), "series": named(printed["series"]), "time": named([printed["time"]] if "time" in printed else []),
-                "clock": printed["clock"], "delay": printed.get("delay", 0), "ties": named(printed["ties"]), "sorted": "sorted" in printed or "sort" in printed,
+                "clock": printed["clock"], "delay": printed.get("delay", 0), "period": printed.get("period"), "ties": named(printed["ties"]), "sorted": "sorted" in printed or "sort" in printed,
                 "sort": [down for _, down in printed.get("sort", [])], "first": printed.get("first"), "for each": named(printed.get("for_each", [])), "source": printed.get("source")}
         want = {"kind": shape.kind, "columns": shape.columns, "keys": shape.keys, "series": shape.series, "time": [shape.time] if shape.time else [], "clock": shape.clock,
-                "delay": have["delay"] if shape.delay is None else shape.delay, "ties": shape.ties, "sorted": shape.sorted, "sort": shape.sort, "first": shape.first if shape.counted else have["first"], "for each": shape.for_each,
+                "delay": have["delay"] if shape.delay is None else shape.delay, "period": [PERIODS[shape.period[0]], shape.period[1]] if shape.period else None, "ties": shape.ties, "sorted": shape.sorted, "sort": shape.sort, "first": shape.first if shape.counted else have["first"], "for each": shape.for_each,
                 "source": places[shape.source][-1] if shape.source else None}
         for what, should in want.items():
             if have[what] != should:

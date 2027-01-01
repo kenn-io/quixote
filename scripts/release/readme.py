@@ -1,7 +1,7 @@
 """The README as PyPI shows it: every link and picture opens.
 
 readme.py WHEEL SITE   renders the description of the wheel as PyPI does. Links to our website are looked up in the built one, because
-the website of the release is not live yet. Needs readme-renderer[md].
+the website of the release is not live yet. Needs the dependency group release-check.
 """
 from __future__ import annotations
 

@@ -126,9 +126,14 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
     if (key->op != Op::Column || (!key->type.has_byte_offsets() && key->type != Type::Int32 &&
         key->type != Type::Int64 && key->type != Type::Date32)) return false;
   }
-  constexpr size_t tile = DeferDistinct ? 256 : 64;
+  constexpr size_t tile = DeferDistinct ? 256 : 64, look = 1024;
   const PackedLayout layout(N);
   const size_t rows = selection ? selection->size() : count;
+  // What is known of the short texts of each key, as long as most rows are found there.
+  std::array<ShortTexts*, N> short_texts{};
+  std::array<size_t, N> found{};
+  for (size_t c = 0; c < std::min(N, group.scratch.short_texts.size()); ++c)
+    if (auto& known = group.scratch.short_texts[c]; known.TakeOffer()) short_texts[c] = &known;
   for (size_t first = 0; first < rows; first += tile) {
     const auto n = std::min(rows - first, tile);
     std::array<int64_t, N> keys[tile];
@@ -170,6 +175,40 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
       const StringColumnView strings(column);
       StringValue previous;
       int64_t previous_id = 0;
+      const auto intern = [&](const StringValue& text) {
+        if (text != previous) {
+          previous_id = group.InternKey(*text);
+          previous = text;
+        }
+        return previous_id;
+      };
+      if (auto*& known = short_texts[c]) {
+        for (size_t i = 0; i < n; ++i) {
+          const auto text = strings.Get(begin + row(i));
+          if (!text) {
+            ++found[c];
+            add(i, false, 0);
+            continue;
+          }
+          if (text->size() > ShortText::kMost) {
+            add(i, true, intern(text));
+            continue;
+          }
+          const auto words = strings.HasBytes(*text, ShortText::kMost) ? ShortText::ReadAll(text->data(), text->size()) : ShortText::Read(*text);
+          auto id = int64_t{known->Find(words, text->size())} - 1;
+          found[c] += id >= 0;
+          if (id < 0) {
+            id = intern(text);
+            known->Add(words, text->size(), id);
+          }
+          add(i, true, id);
+        }
+        if (const auto seen = first + n; seen == rows || (seen == look && 2 * found[c] < look)) {
+          known->Judge(seen, found[c]);
+          known = nullptr;
+        }
+        continue;
+      }
       for (size_t i = 0; i < n; ++i) {
         const auto r = row(i);
         bool present;
@@ -177,13 +216,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         if (type.has_byte_offsets()) {
           const auto text = strings.Get(begin + r);
           present = text.has_value();
-          if (present) {
-            if (text != previous) {
-              previous_id = group.InternKey(*text);
-              previous = text;
-            }
-            value = previous_id;
-          }
+          if (present) value = intern(text);
         } else {
           present = !column.validity.size() || bits::GetBit(bitmap, lanes.offset + r);
           if (present) value = lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r);
@@ -2176,6 +2209,11 @@ std::atomic<uint64_t>& LargestTextBatch() {
 PrepareMergeTestHooks& PrepareMergeHooks() {
   static PrepareMergeTestHooks hooks;
   return hooks;
+}
+
+std::function<void()>& AfterCollecting() {
+  static std::function<void()> hook;
+  return hook;
 }
 
 bool NumericPartitions::Supports(const BoundPlan& plan) {

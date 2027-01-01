@@ -84,12 +84,11 @@ size_t Leaves(const Type& type) {
   return all;
 }
 
-// The footer says how many pages a column of floating-point numbers has, but only if all of them use its dictionary.
+// The footer says how many pages a column has, but only if all of them use its dictionary.
 void CheckPageCounts(const Footer& footer) {
   for (const auto& group : footer.data.row_groups)
     for (const auto& column : group.columns) {
       const auto& meta = column.meta_data;
-      const bool floating = meta.type == format::Type::FLOAT || meta.type == format::Type::DOUBLE;
       int32_t pages = 0, coded = 0;
       const auto start = static_cast<size_t>(meta.__isset.dictionary_page_offset ? meta.dictionary_page_offset : meta.data_page_offset);
       for (size_t at = start, end = start + static_cast<size_t>(meta.total_compressed_size); at < end;) {
@@ -101,7 +100,7 @@ void CheckPageCounts(const Footer& footer) {
         ++pages;
         coded += page.data_page_header_v2.encoding == Encoding::RLE_DICTIONARY;
       }
-      CHECK(meta.__isset.encoding_stats == (floating && meta.__isset.dictionary_page_offset && coded == pages));
+      CHECK(meta.__isset.encoding_stats == (meta.__isset.dictionary_page_offset && coded == pages));
       if (!meta.__isset.encoding_stats) continue;
       const auto &dictionary = meta.encoding_stats.at(0), &data = meta.encoding_stats.at(1);
       CHECK(meta.encoding_stats.size() == 2 && dictionary.count == 1 && data.count == pages);
@@ -584,7 +583,7 @@ void Dictionaries(Files& files) {
       const auto footer = files.Write(As(files.Make(static_cast<size_t>(rows), {number}, Of(kind, kind.value)), kind.type),
                                       {.compression = kPlain});
       CHECK(footer.Dictionary() && footer.Entries(0) == different);
-      CHECK(footer.chunk().__isset.encoding_stats == kind.type.is_floating());
+      CHECK(footer.chunk().__isset.encoding_stats);
       const auto bits = std::bit_width(static_cast<uint64_t>(different - 1));
       CHECK(footer.size() < kind.bytes * different + rows * bits / 8 + rows / 8 + 500);
     }
@@ -597,7 +596,7 @@ void Dictionaries(Files& files) {
       const auto& used = footer.chunk(0, group).encodings;
       CHECK(std::set(used.begin(), used.end()) == std::set({Encoding::PLAIN, Encoding::RLE, Encoding::RLE_DICTIONARY}));
       CHECK(footer.Entries(group) == static_cast<int>(known[group].size()));
-      CHECK(footer.chunk(0, group).__isset.encoding_stats == kind.type.is_floating());
+      CHECK(footer.chunk(0, group).__isset.encoding_stats);
     }
   }
   // A page without any value does not use the dictionary.
