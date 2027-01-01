@@ -453,19 +453,27 @@ struct GroupSpill {
              std::optional<Batch>& frame, unsigned level, BudgetResource* resource, size_t context = 0) {
     if (!frame->num_rows()) return;
     std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
-    {
-      GroupState::Buckets buckets(files.size(), resource);
-      GroupState::PartitionPartials(*frame, level, buckets);
-      for (size_t p = 0; p < files.size(); ++p) {
-        if (buckets[p].empty()) continue;
-        if (buckets[p].size() == frame->num_rows()) {
-          parts.emplace_back(p, *frame);
-          break;
-        }
-        const auto column = GatherColumn(budget, frame_schema.fields[0], Columns(*frame)[0], buckets[p]);
-        parts.emplace_back(p, MakeSinkBatch(budget, frame_schema, buckets[p].size(), {&column, 1}));
-      }
+    GroupState::Buckets buckets(files.size(), resource);
+    GroupState::PartitionPartials(*frame, level, buckets);
+    const auto part = [this, budget](const Batch& all, std::span<const uint32_t> rows) {
+      if (rows.size() == all.num_rows()) return all;
+      const auto column = GatherColumn(budget, frame_schema.fields[0], Columns(all)[0], rows);
+      return MakeSinkBatch(budget, frame_schema, rows.size(), {&column, 1});
+    };
+    try {
+      for (size_t p = 0; p < files.size(); ++p) if (!buckets[p].empty()) parts.emplace_back(p, part(*frame, buckets[p]));
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      // All parts of a small frame take several times as much as the frame, since each has a header. So they are made where they are
+      // written, one after the other.
+      std::pmr::vector<std::pair<size_t, Batch>>(resource).swap(parts);
+      query.StartIO(context, [this, &files, budget, part, all = std::move(*frame), buckets = std::move(buckets)] {
+        for (size_t p = 0; p < files.size(); ++p) if (!buckets[p].empty()) WritePart(files, p, part(all, buckets[p]), budget);
+      });
+      frame.reset();
+      return;
     }
+    GroupState::Buckets(resource).swap(buckets);
     frame.reset();
     WriteParts(query, budget, files, context, std::move(parts));
   }
@@ -507,11 +515,15 @@ struct GroupSpill {
       const size_t start = n ? context % n : 0;
       for (size_t i = 0; i < n; ++i) {
         const auto& [p, frame] = parts[(start + i) % n];
-        std::lock_guard guard(file_locks[p % file_locks.size()]);
-        if (!files[p]) files[p].emplace(budget->state()->ledger);
-        SpillWriter::Write(*files[p], frame, budget);
+        WritePart(files, p, frame, budget);
       }
     });
+  }
+
+  void WritePart(Files& files, size_t p, const Batch& frame, const std::shared_ptr<QueryBudget>& budget) {
+    std::lock_guard guard(file_locks[p % file_locks.size()]);
+    if (!files[p]) files[p].emplace(budget->state()->ledger);
+    SpillWriter::Write(*files[p], frame, budget);
   }
 
   Phase phase = Phase::Input;
