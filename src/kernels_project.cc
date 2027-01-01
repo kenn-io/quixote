@@ -18,7 +18,9 @@ namespace quixote::detail {
 namespace {
 // A comparison of two columns or literals of one type, or of two decimals of
 // any scales, a membership or null test on a column, and a Boolean column
-// cannot fail.
+// cannot fail. None of them computes a value. The right arm of an OR sees only
+// the rows that the left one drops, and the outputs could not use such a value
+// for the others. See KeptResults::SameColumns.
 bool CannotFail(const BoundExpr& e) {
   auto operand = [](const BoundExpr& x) { return x.op == Op::Column || x.op == Op::Literal; };
   auto decimal = [](const BoundExpr& x) { return x.type.id() == TypeId::Decimal128; };

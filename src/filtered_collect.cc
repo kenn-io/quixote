@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "filtered_collect.h"
+#include "expression_reuse.h"
 #include "masked_projection.h"
 #include "table_input.h"
 #include "task_trace.h"
@@ -31,6 +32,7 @@ class FilteredCollect {
         plan_(std::move(plan)), output_(std::move(output)),
         input_(budget_->state()->ledger, *input.table, resource_.get()),
         masked_(SupportsMaskedProjection(*plan_)),
+        repeated_(masked_ ? nullptr : RepeatedParts::Find(*plan_)),
         locals_(resource_.get()) {
     locals_.reserve(contexts);
     const auto each = input_.table().num_rows() / contexts;
@@ -112,7 +114,10 @@ class FilteredCollect {
         result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks, output_->filter_op);
       } else {
         TakeRoom(local);
+        if (repeated_ && !local.scratch.reuse)
+          KeptResults::Attach(local.scratch, *repeated_, resource_.get(), budget_->state(), locals_.size());
         try {
+          const KeptResults::SameColumns same(local.scratch);
           const auto selection = SelectRows(local.scratch, *plan_, columns, local.begin, count,
                                             local.selection, output_->filter_op);
           if (!selection.empty()) {
@@ -332,6 +337,7 @@ class FilteredCollect {
   std::shared_ptr<OutputState> output_;
   TableInputLease input_;
   bool masked_;
+  const std::unique_ptr<const RepeatedParts> repeated_;
   bool coalesced_ = false;
   std::pmr::vector<Local> locals_;
   std::mutex room_mutex_;

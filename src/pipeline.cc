@@ -1830,6 +1830,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t rows_added = 0;  // By all batches of this step, after the filter.
     // One batch, or several small ones of a table.
     do {
+      const KeptResults::SameColumns same(local.scratch, !scan_);
       if (!scan_) {
         columns = Columns(work->input);
         local.scratch.place = work->place;
@@ -2300,6 +2301,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           output_->scan_op->Output(count);
         }
         remaining -= std::min(remaining, count);
+        const KeptResults::SameColumns same(local.scratch);
         bool reduced = false;
         uint64_t reduction_rows = 0;
         if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index, reduction_rows);
@@ -2679,6 +2681,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         output_->scan_op->Output(work.count);
       }
       remaining -= std::min(remaining, work.count);
+      const KeptResults::SameColumns same(local.scratch);
       const auto selected = SelectRows(local.scratch, *plan_, columns, work.begin, work.count, local.selection, output_->filter_op);
       if (output_->filter_op && work.count) {
         output_->filter_op->Input(work.count);
@@ -3640,6 +3643,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::optional<Batch> result;
     uint64_t rows = own.now;
     try {
+      const KeptResults::SameColumns same(local.scratch);
       const auto selected = SelectRows(local.scratch, *plan_, columns, own.begin, own.now, local.selection, output_->filter_op);
       if (filters) rows = selected.size();
       if (rows) {
