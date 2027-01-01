@@ -771,10 +771,10 @@ def charts_of(summary: dict) -> dict[str, str]:
             for at, n in chart["at"]:
                 rows = [next(row for row in pages._rows(at, both=True) if row[:2] == (engine, chart["files"])) for engine in chart["engines"]]
                 cells = [pages._time(f"{at}/{chart['files']}", n, engine) for engine in chart["engines"]]
-                if _equal(*cells):
-                    raise ValueError(f"{chart['name']}: {' and '.join(chart['engines'])} take about as long in {at}/{chart['files']} at {n} threads, so this chart cannot call one of them faster")
-                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", *(cell["total_s"] for cell in cells)))
+                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", None if _equal(*cells) else tuple(cell["total_s"] for cell in cells)))
                 drawn += [(at, row) for row in rows]
+            if not any(times for *_, times in data):
+                raise ValueError(f"{chart['name']}: {' and '.join(chart['engines'])} take about as long everywhere, so this chart cannot call one of them faster")
         elif kind == "runner_up":
             subtitle, drawn, data = chart["subtitle"], [], []
             for at, n in chart["at"]:

@@ -375,7 +375,7 @@ std::vector<ParquetColumnInfo> DescribeColumns(const Schema& schema, std::span<c
 // layout follows the pinned generated types; summaries and bytes are PMR-owned.
 void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression codec,
                   std::span<const int64_t> rows, std::span<const ColumnSummary> columns, std::string_view bounds,
-                  int64_t index_offset, std::span<const std::vector<int32_t>> field_ids) {
+                  int64_t index_offset, std::span<const std::vector<int32_t>> field_ids, int64_t bloom_offset) {
   if (rows.size() > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many Parquet row groups");
   const ParquetSchema layout(schema);
   const auto begin = bytes.size(), fields = layout.leaves.size();
@@ -535,6 +535,11 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
         pages(format::PageType::DICTIONARY_PAGE, Plain, 1);
         pages(format::PageType::DATA_PAGE_V2, Dictionary, column.coded_pages);
         p.writeListEnd();
+      }
+      if (column.bloom_length) {
+        I64(p, 14, bloom_offset);
+        I32(p, 15, column.bloom_length);
+        bloom_offset += column.bloom_length;
       }
       if (type.has_byte_offsets()) {
         p.writeFieldBegin("size_statistics", T_STRUCT, 16);

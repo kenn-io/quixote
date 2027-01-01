@@ -27,10 +27,10 @@ ADBC, or C++. Your agents can also query the same tables in
 series that catches many mistakes before it reads a row.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kenn-io/quixote/75dda29ccfc0b3d0aa03655a770cd5576433e7cf/.github/assets/sql-and-sancho.png" width="728" alt="SQL and Sancho queries side by side computing five-minute open, high, low, close, volume, and VWAP bars over the same trades table, with their identical four-row result underneath.">
+  <img src="https://raw.githubusercontent.com/kenn-io/quixote/820147d480ba1bf6b8636fe02a610c02ea6fb0a4/.github/assets/sql-and-sancho.png" width="728" alt="SQL and Sancho queries side by side computing five-minute open, high, low, close, volume, and VWAP bars over the same trades table, with their identical four-row result underneath.">
 </p>
 
-> **Alpha software.** Quixote `0.8.0` can change its Python, C++, SQL, and
+> **Alpha software.** Quixote `0.9.0` can change its Python, C++, SQL, and
 > experimental Sancho APIs in every release.
 
 ## SQL over Parquet and Arrow
@@ -101,15 +101,15 @@ schemas. Read the [Sancho guide](https://quixote.sh/sancho/).
 ## Benchmarks
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/kenn-io/quixote/c2ca41047fba9efb577610a739cb0e1d5a52bf44/docs/user/assets/totals-on-the-server-light.svg" width="728" alt="Total time on the 64-core server in warm sessions for TPC-H SF 100 and ClickBench, across Quixote SQL 0.8.0 on TPC-H and 0.6.0 on ClickBench, DuckDB, ClickHouse local, DataFusion, and Polars plans on Parquet V1 and V2 files.">
+  <img src="https://raw.githubusercontent.com/kenn-io/quixote/f3af7308809cc387c67029c92334e24b2fdb388c/docs/user/assets/totals-on-the-server-light.svg" width="728" alt="Total time on the 64-core server in warm sessions for TPC-H SF 100 and ClickBench, across Quixote SQL 0.8.0, DuckDB, ClickHouse local, DataFusion, and Polars plans on Parquet V1 and V2 files.">
 </p>
 
-Quixote times in the chart are from `0.8.0` on TPC-H and from `0.6.0` on
-ClickBench. V1 and V2 are the same rows in two Parquet formats; most programs
-write V1. On TPC-H, Quixote SQL has the lowest total on all three machines we
-measured, with a smaller gap on a laptop. On ClickBench, ClickHouse is ahead on
-a laptop and on the server at 8 and 16 threads, while Quixote leads at 64
-threads and on the mini-PC.
+Quixote times in the chart are from `0.8.0`. V1 and V2 are the same rows in two
+Parquet formats; most programs write V1. On TPC-H, Quixote SQL has the lowest
+total on all three machines we measured, with a smaller gap on a laptop. On
+ClickBench, ClickHouse is ahead on a laptop and on the server at 8 threads,
+the two are about even there at 16, and Quixote leads at 32 and 64 threads and
+on the mini-PC.
 
 See [benchmarks](https://quixote.sh/benchmarks/),
 [per-query tables and settings](https://quixote.sh/benchmarks-details/), and
@@ -145,7 +145,7 @@ print(table.to_pydict())
 
 It prints `{'shop': ['east', 'west'], 'sold': [11, 2]}`.
 
-Wheels for `0.8.0` cover CPython 3.11 through 3.15 on Linux x86-64 and ARM
+Wheels for `0.9.0` cover CPython 3.11 through 3.15 on Linux x86-64 and ARM
 (`manylinux_2_28`), Apple Silicon (macOS 15+), and Windows x86-64. For Go, Java,
 R, Rust, and other languages, run `dbc install quixote` for the
 [ADBC 1.1 driver](https://quixote.sh/adbc/). See

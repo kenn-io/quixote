@@ -16,6 +16,13 @@
 #include "group_look.h"
 #include "quixote/query.h"
 
+// The first 64 columns as a mask.
+inline uint64_t ColumnMask(const std::vector<bool>& columns) {
+  uint64_t mask = 0;
+  for (size_t c = 0; c < std::min<size_t>(64, columns.size()); ++c) mask |= uint64_t{columns[c]} << c;
+  return mask;
+}
+
 namespace quixote::detail {
 struct JoinPlan;
 struct SetPlan;
@@ -136,6 +143,7 @@ struct OutputState {
     return first;
   }
   // For a consumer that has looked at some batches first. It gets them again, before all others. They take none of the producer's room.
+  // They have no place number any more: TakeBatch() leaves `ordinal` as it is. So this is only for a consumer that does not ask for one.
   void GiveBack(std::pmr::vector<Batch> batches) {
     returned = std::move(batches);
     if (!returned.empty()) has_batch.store(true, std::memory_order_release);
@@ -193,6 +201,8 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
+  // Set during planning. The next stage is a sort. It writes such texts out only for the rows that it returns.
+  bool before_sort = false;
   // Bitmask of output columns with texts that the consumer does not read,
   // except for whether they are NULL.
   uint64_t counted_text = 0;
@@ -214,6 +224,9 @@ struct OutputState {
   std::atomic<bool> uncounted{false};
   // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
   bool one_at_a_time = false;
+  // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
+  // next stages. Copies of them share the memory, see CopiesFit.
+  uint32_t kept_tables = 0;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.

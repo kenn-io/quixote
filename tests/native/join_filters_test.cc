@@ -193,34 +193,34 @@ std::vector<Case> Cases() {
       {.name = "keys that take an eighth of the limit", .left = all + "tenths ", .right = all + "fifteenth ", .types = {Semi}, .disk = true, .limit = 20 << 20, .workers = {4}},
       // The filter has one bit for each number of the range, which takes 1.2 MB, if that is not more than 1/32 of the limit.
       {.name = "an exact filter", .left = all + "asked ", .right = all + "scattered ", .types = {Inner}, .limit = 40 << 20, .scan = Scan::Exact, .directory = false},
-      {.name = "an exact filter and a column of the right side", .left = all + "asked ", .right = all + "scattered ", .types = {Inner}, .columns = {"u", "v"}, .limit = 40 << 20, .scan = Scan::Exact, .directory = false},
-      {.name = "a filter with too little memory to be exact", .left = all + "asked ", .right = all + "scattered ", .types = {Inner}, .columns = {"u", "v"}, .limit = 36 << 20, .scan = Scan::Some, .directory = false},
+      {.name = "an exact filter and a column of the right side", .left = all + "asked ", .right = all + "scattered ", .types = {Inner, Right}, .columns = {"u", "v"}, .limit = 40 << 20, .scan = Scan::Exact, .directory = false},
+      {.name = "a filter with too little memory to be exact", .left = all + "asked ", .right = all + "scattered ", .types = {Inner, Right}, .columns = {"u", "v"}, .limit = 36 << 20, .scan = Scan::Some, .directory = false},
       {.name = "an exact filter keeps the join from the disk", .left = all + "asked ", .right = all + "scattered ", .types = {Inner, Semi}, .limit = 40 << 20, .scan = Scan::Exact},
       // Several threads fill the filter. An inner join with a repeated key still returns each pair.
-      {.name = "many keys", .left = all + "row ", .right = all + "thirds ", .types = {Inner, Semi}, .columns = {"u", "g"}, .limit = 512 << 20, .workers = {8}, .scan = Scan::Exact},
-      {.name = "many keys, one of them twice", .left = all + "row ", .right = "SELECT k FROM thirds UNION ALL SELECT 15 AS k", .types = {Inner, Semi}, .columns = {"u", "g"}, .limit = 512 << 20, .workers = {8}, .scan = Scan::Exact},
+      {.name = "many keys", .left = all + "row ", .right = all + "thirds ", .types = {Inner, Semi, Right}, .columns = {"u", "g"}, .limit = 512 << 20, .workers = {8}, .scan = Scan::Exact},
+      {.name = "many keys, one of them twice", .left = all + "row ", .right = "SELECT k FROM thirds UNION ALL SELECT 15 AS k", .types = {Inner, Semi, Right}, .columns = {"u", "g"}, .limit = 512 << 20, .workers = {8}, .scan = Scan::Exact},
       {.name = "a small filter, and groups in no order", .left = all + "row WHERE g < 5", .right = all + "thirds WHERE v < 80000", .types = {Inner, Semi}, .columns = {"g", "v"}, .limit = 256 << 20, .workers = {8}, .groups = true},
       {.name = "NULLs among many keys, and groups in no order", .left = all + "row WHERE g < 5", .right = "SELECT CASE WHEN k <> 3000 AND k <> 120000 THEN k END AS k, v FROM thirds ", .types = {Inner}, .columns = {"g", "v"}, .limit = 256 << 20, .workers = {8}, .groups = true},
-      {.name = "a join on disk filters its left side", .left = all + "row ", .right = all + "texts ", .types = {Inner}, .columns = {"u", "v"}, .disk = true, .workers = {1, 8}, .scan = Scan::Exact},
+      {.name = "a join on disk filters its left side", .left = all + "row ", .right = all + "texts ", .types = {Inner, Right}, .columns = {"u", "v"}, .disk = true, .workers = {1, 8}, .scan = Scan::Exact},
       {.name = "a join on disk with 32 keys", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .always = true, .limit = 12 << 20, .workers = {4}, .scan = Scan::Exact},
       {.name = "a join on disk with 32 keys, and no room for the whole range", .left = all + "row ", .right = "SELECT k % 32 AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 4 << 20, .workers = {4}, .scan = Scan::Some},
       // The keys on the right side are sorted and far apart. The join looks them up from the place of the last one on.
       {.name = "sorted keys", .left = all + "steps ", .right = Series("i * 1000 AS k, i AS v", 2500), .types = {Inner}, .columns = {"u", "v"}},
       {.name = "sorted keys, all of them twice", .left = all + "steps ", .right = Series("i // 2 * 1000 AS k, i AS v", 5000), .types = {Inner}, .columns = {"u", "v"}},
       // A bitmap counts its keys to see that none repeats. A NULL is none, though a column stores a number for it.
-      {.name = "one NULL among many keys", .left = all + "row ", .right = "SELECT CASE WHEN k <> 0 THEN k END AS k FROM thirds ", .types = {Inner, Semi}, .workers = {1, 8}},
-      {.name = "a condition beside the keys", .left = all + "row ", .right = all + "thirds ", .types = {Inner, Semi, Anti}, .columns = {"u", "g"}, .workers = {1, 8},
+      {.name = "one NULL among many keys", .left = all + "row ", .right = "SELECT CASE WHEN k <> 0 THEN k END AS k FROM thirds ", .types = {Inner, Semi, Right}, .workers = {1, 8}},
+      {.name = "a condition beside the keys", .left = all + "row ", .right = all + "thirds ", .types = {Inner, Semi, Anti, Right}, .columns = {"u", "g"}, .workers = {1, 8},
        .condition = Col("g").Less(Col("v").Subtract(Lit(int64_t{1000})))},
-      {.name = "one key among NULLs", .left = all + "mostly_null ", .right = Series("i * 3 AS k, i AS v", 100), .types = {Inner, Semi}},
-      {.name = "a key outside the range of its neighbors", .left = all + "outside ", .right = "SELECT CASE k % 4 WHEN 0 THEN 0 WHEN 1 THEN -3000 WHEN 2 THEN 511 END AS k FROM thirds ", .types = {Semi}, .disk = true, .limit = 12 << 20, .workers = {4}},
+      {.name = "one key among NULLs", .left = all + "mostly_null ", .right = Series("i * 3 AS k, i AS v", 100), .types = {Inner, Semi, Right}},
+      {.name = "a key outside the range of its neighbors", .left = all + "outside ", .right = "SELECT CASE k % 4 WHEN 0 THEN 0 WHEN 1 THEN -3000 WHEN 2 THEN 511 END AS k FROM thirds ", .types = {Semi, Right}, .disk = true, .limit = 12 << 20, .workers = {4}},
       {.name = "few rows and a join on disk", .left = all + "few ", .right = "SELECT u AS k FROM row WHERE u < 300000", .types = {Inner, Semi}, .disk = true, .limit = 3 << 20, .workers = {2}, .files = false},
       {.name = "the range of the keys, with little memory", .left = all + "least ", .right = all + "evens ", .types = {Inner}, .limit = 384 << 10, .workers = {4}, .scan = Scan::Exact, .directory = false},
-      {.name = "numbers far apart", .left = all + "apart ", .right = "SELECT CASE WHEN i = 0 THEN 7 WHEN i = 1 THEN 393223 ELSE 10000 + i END AS k FROM generate_series(0, 4096) AS g(i)", .types = {Semi}, .workers = {2}},
-      {.name = "the greatest numbers", .left = all + "greatest ", .right = "SELECT CASE WHEN i < 300000 THEN 9223372036844775807 + i * 30 WHEN i = 300000 THEN 9223372036844775807 END AS k FROM generate_series(0, 300001) AS g(i)", .types = {Inner, Semi, Anti}, .limit = 256 << 20, .workers = {1}},
+      {.name = "numbers far apart", .left = all + "apart ", .right = "SELECT CASE WHEN i = 0 THEN 7 WHEN i = 1 THEN 393223 ELSE 10000 + i END AS k FROM generate_series(0, 4096) AS g(i)", .types = {Semi, Right}, .workers = {2}},
+      {.name = "the greatest numbers", .left = all + "greatest ", .right = "SELECT CASE WHEN i < 300000 THEN 9223372036844775807 + i * 30 WHEN i = 300000 THEN 9223372036844775807 END AS k FROM generate_series(0, 300001) AS g(i)", .types = {Inner, Semi, Anti, Right}, .limit = 256 << 20, .workers = {1}},
       // Only one of the four row groups can have a partner.
-      {.name = "row groups without a partner", .left = all + "group ", .right = "SELECT * FROM (VALUES (600, 1), (" + null + ", 2), (2000, 3), (610, 4), (600, 5)) AS t(k, v)", .types = {Inner, Semi, RightSemi, RightAnti}, .columns = {"u", "v"}, .workers = {4}, .skipped = 3},
-      {.name = "no right rows", .left = all + "group ", .right = "SELECT k FROM evens WHERE k < -2", .types = {Inner, Semi}, .columns = {"g", "u"}, .workers = {4}, .scan = Scan::Nothing, .groups = true},
-      {.name = "NULLs on the right side", .left = all + "group ", .right = "SELECT " + null + " AS k FROM generate_series(1, 3) AS g(i)", .types = {Inner, Semi}, .columns = {"g", "u"}, .workers = {4}, .scan = Scan::Nothing, .groups = true},
+      {.name = "row groups without a partner", .left = all + "group ", .right = "SELECT * FROM (VALUES (600, 1), (" + null + ", 2), (2000, 3), (610, 4), (600, 5)) AS t(k, v)", .types = {Inner, Semi, RightSemi, RightAnti, Right}, .columns = {"u", "v"}, .workers = {4}, .skipped = 3},
+      {.name = "no right rows", .left = all + "group ", .right = "SELECT k FROM evens WHERE k < -2", .types = {Inner, Semi, Right}, .columns = {"g", "u"}, .workers = {4}, .scan = Scan::Nothing, .groups = true},
+      {.name = "NULLs on the right side", .left = all + "group ", .right = "SELECT " + null + " AS k FROM generate_series(1, 3) AS g(i)", .types = {Inner, Semi, Right}, .columns = {"g", "u"}, .workers = {4}, .scan = Scan::Nothing, .groups = true},
       {.name = "decimals of 4 bytes and of 16", .left = nine, .right = "SELECT * FROM decimals UNION ALL SELECT * FROM other_decimals ", .types = {Left, Inner, Right}, .columns = {"u", "v"}, .workers = {4}},
       {.name = "decimals of 8 bytes and of 16", .left = nine, .right = "SELECT * FROM long_decimals UNION ALL SELECT * FROM other_long_decimals ", .types = {Left, Inner, Right}, .columns = {"u", "v"}, .workers = {4}},
   };
@@ -228,7 +228,7 @@ std::vector<Case> Cases() {
   for (const std::string type : {"INTEGER", "BIGINT"})
     for (const std::string key : {"7", "10", "-1", "2048", "NULL"})
       cases.push_back({.name = key + " between other keys, " + type, .left = all + (type == "BIGINT" ? "few " : "few_int "),
-                       .right = "SELECT CAST(CASE WHEN i = 50 THEN " + key + " WHEN i > 50 THEN i * 2 - 2 ELSE i * 2 END AS " + type + ") AS k FROM generate_series(0, 100) AS g(i)", .types = {Inner, Semi, Anti, Full}, .workers = {4}});
+                       .right = "SELECT CAST(CASE WHEN i = 50 THEN " + key + " WHEN i > 50 THEN i * 2 - 2 ELSE i * 2 END AS " + type + ") AS k FROM generate_series(0, 100) AS g(i)", .types = {Inner, Semi, Anti, Full, Right}, .workers = {4}});
   return cases;
 }
 }  // namespace

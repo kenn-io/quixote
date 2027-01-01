@@ -240,7 +240,7 @@ static constexpr auto NearLetters(std::span<const CaseRange> ranges) {
 namespace {
 struct LetterCase {
   std::span<const CaseRange> all;
-  std::array<uint16_t, kNearLetters> near;
+  std::array<uint16_t, kNearLetters> first;
 };
 constexpr LetterCase kUpper{kUpperCase, NearLetters(kUpperCase)}, kLower{kLowerCase, NearLetters(kLowerCase)}, kTitle{kTitleCase, NearLetters(kTitleCase)};
 
@@ -249,12 +249,12 @@ constexpr LetterCase kUpper{kUpperCase, NearLetters(kUpperCase)}, kLower{kLowerC
   const auto byte = [&](size_t at) { return static_cast<unsigned char>(text[at]); };
   const auto c = byte(i);
   if (c < 0x80) {
-    *to = static_cast<char>(letters.near[c]);
+    *to = static_cast<char>(letters.first[c]);
     ++i;
     return to + 1;
   }
   if (c >= 0xc2 && c < 0xc0 + (kNearLetters >> 6) && i + 1 < text.size() && (byte(i + 1) & 0xc0) == 0x80) {
-    const auto other = letters.near[(c & 0x1f) << 6 | (byte(i + 1) & 0x3f)];
+    const auto other = letters.first[(c & 0x1f) << 6 | (byte(i + 1) & 0x3f)];
     i += 2;
     if (other < 0x80 || other >= 0x800) return to + EncodeUtf8(other, to);
     to[0] = static_cast<char>(0xc0 | other >> 6);
