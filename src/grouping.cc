@@ -2785,7 +2785,7 @@ void GroupState::ReleaseTexts(size_t most_groups) {
 void GroupState::ShrinkToFit(size_t most_groups) {
   ReleaseTexts(most_groups);
   auto shrink = [](auto& data) {
-    if (data.capacity() / 2 > data.size()) data.shrink_to_fit();
+    if (data.capacity() / 2 > data.size()) ShrinkIfPossible(data);
   };
   shrink(keys_);
   shrink(valid_);
