@@ -176,6 +176,17 @@ void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
   Check(session, {{sql + "1", {}, {{1, 1, 2, 2}}, {}, 4}, {sql + "7", {}, {{0, 0, 0, 0}}, {}, 4}});
 }
 
+// A join keeps the smaller table in memory, whichever comes first, unless its condition can fail: then the order stays as written.
+void TheOrderOfTheTablesDoesNotMatter(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE small AS SELECT * FROM (VALUES (1), (2), (30)) AS v(k)", "CREATE TABLE large AS SELECT (range % 50)::INTEGER AS k, (range % 50)::DECIMAL(9, 2) AS d, 's' || range % 50 AS s FROM range(2000)"});
+  for (const auto& [key, rows] : std::map<std::string, uint64_t>{
+           {"l.k", 3}, {"coalesce(l.k, 0)", 3}, {"greatest(l.k, 2)", 3}, {"least(l.k, 30)", 3}, {"nullif(l.k, 7)", 3}, {"coalesce(nullif(l.k, 7), greatest(l.k, 1))", 3},
+           {"abs(l.k)", 2000}, {"coalesce(abs(l.k), 0)", 2000}, {"nullif(l.k, 7 // (l.k + 1))", 2000}}) {
+    Check(session, {{"SELECT count(*) AS n FROM small s JOIN large l ON s.k = " + key, {}, {{rows}}}, {"SELECT count(*) AS n FROM large l JOIN small s ON s.k = " + key, {}, {{3}}}});
+  }
+}
+
 // A join keeps the side in memory that it expects to be smaller.
 void SelectiveGroupsAreBuilt(const std::shared_ptr<Runtime>& runtime, const std::string& folder) {
   Session session(runtime, 128 << 20);
@@ -277,6 +288,7 @@ int main() {
   RUN(ConditionsMoveIntoLateral(runtime));
   RUN(LateralThatReadsNothingOutside(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
+  RUN(TheOrderOfTheTablesDoesNotMatter(runtime));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));
   RUN(OneRowOfManyIsKept(runtime));

@@ -3975,12 +3975,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  static size_t StepAfterInput() {
+    const size_t set = PartitionHooks().step_groups.load(std::memory_order_relaxed);
+    return set ? set : 32768;
+  }
+
   // One bounded step at end of input, so that a context returns to the
   // scheduler between steps and a cancelled query stops. A context keeps the
   // worker or partition it took until that is finished. The step is the
   // merge's quantum of 32,768 groups.
   InvokeResult RadixFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
-    constexpr size_t step_rows = 32768;
+    const size_t step_rows = StepAfterInput();
     auto radix = radix_;
     if (spill_ && !radix->finalize_started) {
       radix->finalize_started = true;
@@ -4049,7 +4054,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     auto& target = radix->targets()[p].state;
     if (target && ((GroupLimit() && !target->KeepTopK(*GroupLimit())) ||
-                   (prefix_ && !radix->CountPrefixes(p, *prefix_)))) {
+                   (prefix_ && !radix->CountPrefixes(p, *prefix_, step_rows)))) {
       pruning = true;
       return InvokeResult::Ready;
     }
@@ -4067,7 +4072,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     auto* const radix = radix_.get();
     if (prefix_) {
       lock.unlock();
-      const bool joined = radix->JoinCounts(*prefix_, 32768);
+      const bool joined = radix->JoinCounts(*prefix_, StepAfterInput());
       lock.lock();
       radix->FinalClaim(index) = joined ? SIZE_MAX : RadixGroupState::kJoinCounts;
       if (!joined) return;
@@ -6676,6 +6681,8 @@ class OpenBranches : public std::enable_shared_from_this<OpenBranches> {
     }
     if (moved) output_->Notify();
     lock.unlock();
+    // For a context that sleeps with a batch. Each one comes here before it reads, so its branch is full only if another one has
+    // put a batch there in the meantime. That takes two threads at the same moment, and no test gets there at will.
     if (wake) query.Wake();
     return moved || !retired.empty() ? InvokeResult::Ready : InvokeResult::Waiting;
   }
@@ -6853,6 +6860,7 @@ class RankGatherState {
       }
       phase_ = Phase::CollectPayload;
       fetch_gate_->store(true, std::memory_order_release);
+      // All have to come to this scan, because it ends only when each has seen its end.
       query.Wake();
       return InvokeResult::Waiting;
     }
@@ -7580,6 +7588,40 @@ bool KeepsRows(const BoundPlan& plan) {
          plan.distinct == BoundPlan::Distinct::None;
 }
 
+struct ConsumerTextMasks {
+  // Columns the consumer can read as dictionary-encoded text. Codes may be
+  // build-row or entry numbers, so equal texts can have different codes and
+  // must never be compared in place of the texts.
+  uint64_t coded = 0;
+  // Columns whose texts the consumer only checks for NULL (or does not read).
+  uint64_t counted = 0;
+};
+
+// Which text columns of `input_schema` (within the first `limit` columns)
+// `consumer` can read as dictionary codes or as NULL-only placeholders.
+ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan& consumer, size_t limit = 64) {
+  const bool safe_consumer = consumer.aggregate && consumer.predicates.empty() && consumer.order.empty() &&
+      consumer.distinct == BoundPlan::Distinct::None && !consumer.host_groups &&
+      !DistinctState::HasDistinct(consumer) &&
+      std::ranges::none_of(consumer.values, [](const auto& v) { return v->op == Op::Collect; });
+  if (!safe_consumer) return {};
+  const size_t ncols = std::min<size_t>({64, limit, input_schema.fields.size()});
+  uint64_t mask = 0;
+  for (size_t c = 0; c < ncols; ++c)
+    if (input_schema.fields[c].type.has_byte_offsets()) mask |= uint64_t{1} << c;
+  if (!mask) return {};
+  uint64_t unsafe = 0, keys = 0;
+  const auto mark = [](uint64_t& columns, const BoundExpr& e) {
+    VisitColumnRefs(e, [&](size_t col) { if (col < 64) columns |= uint64_t{1} << col; });
+  };
+  for (const auto& k : consumer.keys) mark(k->op == Op::Column ? keys : unsafe, *k);
+  for (const auto& v : consumer.values) {
+    if (v->op == Op::Count && v->left && v->left->op == Op::Column) continue;
+    mark(unsafe, *v);
+  }
+  return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
@@ -7658,7 +7700,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const bool at_once = contexts > 1 && leaves.size() > 1 && !ordered && !takes_first && !(stops & OutputState::kLimit) &&
         !projection && !quota && limit / contexts >= ReadAheadSettings().query_bytes;
     // Nothing between the union and the result leaves out rows or makes others of them.
-    const bool rows_stay = collect && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
+    const bool rows_stay = (collect || output->rows_stay) && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
     std::vector<UnionBranch> branches;
     branches.reserve(leaves.size());
     std::vector<OpenBranches::Part> parts;
@@ -7765,6 +7807,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     joined->wanted_rows = FirstRowsRead(**(plans.end() - (chooses ? 2 : 1)));
     left->ordered_output = ordered;
     joined->may_stop = stops;
+    if (!forward && !join->asof && !plans.empty()) {
+      const auto text_masks = ConsumerTextUsage(join->schema, *plans.back());
+      joined->accepts_coded_text = text_masks.coded;
+      joined->counted_text = text_masks.counted;
+    }
     // These need all probe rows before their first result.
     left->may_stop = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti ? 0 : stops;
     // Among rows with the same time, the order decides which one an as-of join takes. It keeps all of them until
@@ -7891,29 +7938,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       const bool by_place = destination->ordered_output && next != plans.rend() && KeepsRowByPlace(**next);
       destination->accepts_gathered = !by_place && next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
       if (next != plans.rend() && !prefix) {
-        const auto& consumer = **next;
-        const bool safe_consumer = consumer.aggregate && consumer.predicates.empty() && consumer.order.empty() &&
-            !consumer.host_groups && !DistinctState::HasDistinct(consumer) &&
-            std::ranges::none_of(consumer.values, [](const auto& v) { return v->op == Op::Collect; });
-        if (safe_consumer) {
-          const size_t key_cols = std::min<size_t>(64, stage->keys.size());
-          uint64_t mask = 0;
-          for (size_t c = 0; c < key_cols; ++c)
-            if (stage->schema.fields[c].type.has_byte_offsets()) mask |= uint64_t{1} << c;
-          if (mask) {
-            uint64_t unsafe = 0, keys = 0;
-            const auto mark = [](uint64_t& columns, const BoundExpr& e) {
-              VisitColumnRefs(e, [&](size_t col) { if (col < 64) columns |= uint64_t{1} << col; });
-            };
-            for (const auto& k : consumer.keys) mark(k->op == Op::Column ? keys : unsafe, *k);
-            for (const auto& v : consumer.values) {
-              if (v->op == Op::Count && v->left && v->left->op == Op::Column) continue;
-              mark(unsafe, *v);
-            }
-            destination->accepts_coded_text = mask & keys & ~unsafe;
-            destination->counted_text = mask & ~keys & ~unsafe;
-          }
-        }
+        const auto text_masks = ConsumerTextUsage(stage->schema, **next, stage->keys.size());
+        destination->accepts_coded_text = text_masks.coded;
+        destination->counted_text = text_masks.counted;
       }
       // The batches of a scan carry their places, and need not wait for each other.
       if (by_place && input->scan && !stage->row_limit) {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "page.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <utility>
+#include <vector>
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
 #include "vendor/parquet/parquet_types.h"
@@ -39,6 +41,78 @@ class HeaderProtocol : public Compact {
  private:
   std::shared_ptr<Transport> input_;
 };
+
+// Returns the length of the header at the front of `bytes`, or zero if it does not end there.
+size_t ReadHeader(std::span<const std::byte> bytes, parquet_format::PageHeader& header) {
+  auto input = std::make_shared<Transport>(
+      reinterpret_cast<uint8_t*>(const_cast<std::byte*>(bytes.data())), bytes.size(), Transport::OBSERVE);
+  HeaderProtocol protocol(input);
+  try {
+    header.read(&protocol);
+  } catch (const TransportError& error) {
+    // The only recoverable parser failure is an incomplete input window.
+    if (error.getType() != TransportError::END_OF_FILE) Invalid(error.what());
+    return 0;
+  } catch (const thrift::TException& error) {
+    Invalid(error.what());
+  }
+  return bytes.size() - input->available_read();
+}
+}
+
+bool FindPages(const File& file, const ColumnRange& column, int64_t rows, int64_t begin, int64_t end, std::span<PageMark> marks,
+               std::pmr::vector<PageLocation>& pages) try {
+  // Most headers have about 50 bytes. The statistics of long texts can make them much longer.
+  std::array<std::byte, 1024> usual;
+  std::vector<std::byte> larger;
+  const auto chunk_end = column.offset + column.length;
+  auto offset = column.offset;
+  int64_t row = 0;
+  auto mark = marks.begin();  // The first one that is not before `row`.
+  while (row < end) {
+    parquet_format::PageHeader header;
+    size_t size = 0;
+    for (std::span<std::byte> to = usual; !size; to = larger) {
+      const auto wanted = std::min<uint64_t>(to.size(), std::max<int64_t>(chunk_end - offset, 0));
+      if (!wanted || file.ReadAvailable(offset, to.first(wanted)) < wanted) return false;
+      size = ReadHeader(to.first(wanted), header);
+      if (!size && (to.size() > usual.size() || wanted < to.size())) return false;
+      if (!size) larger.resize(PageInput::kLookahead);
+    }
+    const auto bytes = static_cast<int64_t>(size) + header.compressed_page_size, next = offset + bytes;
+    if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0 || next > chunk_end || bytes > INT32_MAX) return false;
+    int64_t here = 0;
+    if (header.type == parquet_format::PageType::DICTIONARY_PAGE) {
+      if (!header.__isset.dictionary_page_header || row) return false;
+    } else {
+      if (header.type == parquet_format::PageType::DATA_PAGE && header.__isset.data_page_header) here = header.data_page_header.num_values;
+      else if (header.type == parquet_format::PageType::DATA_PAGE_V2 && header.__isset.data_page_header_v2 &&
+               header.data_page_header_v2.num_rows == header.data_page_header_v2.num_values) here = header.data_page_header_v2.num_rows;
+      // A page without rows is allowed, but a reader that has the places of its pages takes them one after the other.
+      if (here <= 0 || here > rows - row) return false;
+    }
+    for (; mark != marks.end() && mark->row < row + here; ++mark) mark->Set(offset, row);
+    if (here && (!row || row + here > begin)) pages.push_back({offset, row, static_cast<int32_t>(bytes), static_cast<int32_t>(here)});
+    const bool first = here && !row;
+    row += here;
+    offset = next;
+    if (!first) continue;
+    // Page 0 is known, and with it where the dictionary ends. The marks from here on are not in it.
+    for (auto known = marks.end(); known != mark;) {
+      if ((--known)->row > begin) continue;
+      const auto place = known->offset.load(std::memory_order_acquire);
+      if (!place) continue;
+      offset = place;
+      row = known->first_row.load(std::memory_order_relaxed);
+      mark = known;
+      break;
+    }
+  }
+  if (mark != marks.end() && mark->row == row) mark->Set(offset, row);
+  return row < rows || offset == chunk_end;
+} catch (const EngineError&) {
+  // The reader of these pages finds out, and only if a row needs them.
+  return false;
 }
 
 PageInput::PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length,
@@ -170,22 +244,14 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
       return false;
     }
     const auto bytes = std::min(window_.size(), kMaxHeader);
-    auto input = std::make_shared<Transport>(
-        reinterpret_cast<uint8_t*>(const_cast<std::byte*>(window_.data())), bytes, Transport::OBSERVE);
-    HeaderProtocol protocol(input);
     parquet_format::PageHeader header;
-    try {
-      header.read(&protocol);
-    } catch (const TransportError& error) {
-      // The only recoverable parser failure is an incomplete input window.
-      if (error.getType() != TransportError::END_OF_FILE) Invalid(error.what());
+    const auto size = ReadHeader({window_.data(), bytes}, header);
+    if (!size) {
       if (bytes == kMaxHeader) Invalid("Parquet page header exceeds size limit");
       Request(std::max(kLookahead, bytes * 2));
       return false;
-    } catch (const thrift::TException& error) {
-      Invalid(error.what());
     }
-    header_bytes_ = bytes - input->available_read();
+    header_bytes_ = size;
     if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0)
       Invalid("negative Parquet page size");
     page_bytes_ = header_bytes_ + static_cast<std::size_t>(header.compressed_page_size);

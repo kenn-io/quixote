@@ -1,0 +1,68 @@
+# coalesce, greatest, least and nullif give one of their operands, so a key with them cannot fail unless an operand can. The join may
+# change the order of its tables then, which must not change a row or an error. Which table it keeps in memory is in
+# tests/native/sql_plans_test.cc.
+
+statement ok
+CREATE TABLE small AS SELECT * FROM (VALUES (0, 'zero'), (2, 'two'), (7, 'seven'), (NULL, 'none')) AS v(k, name)
+
+statement ok
+CREATE TABLE large AS SELECT CASE WHEN i % 10 <> 3 THEN i % 10 END AS k, CASE WHEN i % 10 <> 4 THEN (i % 10)::DECIMAL(9, 2) / 1 END AS f, CASE WHEN i % 4 > 0 THEN 'two' END AS s, i FROM range(1000) AS t(i)
+
+query
+SELECT name, count(*) AS n, sum(i)::BIGINT AS i FROM small s JOIN large l ON coalesce(l.k, 0) = s.k GROUP BY name ORDER BY name
+----
+name utf8  n int64  i int64
+seven      100      50200
+two        100      49700
+zero       200      99300
+
+query
+SELECT name, count(*) AS n, sum(i)::BIGINT AS i FROM small s JOIN large l ON greatest(l.k, 2) = s.k GROUP BY name ORDER BY name
+----
+name utf8  n int64  i int64
+seven      100      50200
+two        400      198600
+
+query
+SELECT name, count(*) AS n, sum(i)::BIGINT AS i FROM small s JOIN large l ON least(l.k, 2, l.i) = s.k GROUP BY name ORDER BY name
+----
+name utf8  n int64  i int64
+two        800      400400
+zero       100      49500
+
+query
+SELECT name, count(*) AS n, sum(i)::BIGINT AS i FROM small s JOIN large l ON nullif(l.k, 7) = s.k GROUP BY name ORDER BY name
+----
+name utf8  n int64  i int64
+two        100      49700
+zero       100      49500
+
+query
+SELECT name, count(*) AS n, sum(i)::BIGINT AS i FROM small s JOIN large l ON coalesce(nullif(l.s, ''), 'zero') = s.name GROUP BY name ORDER BY name
+----
+name utf8  n int64  i int64
+two        750      375000
+zero       250      124500
+
+# A condition beside the key, and one on a table alone.
+query
+SELECT name, count(*) AS n, sum(i)::BIGINT AS i FROM small s LEFT JOIN large l ON l.k = s.k AND coalesce(s.k, 7) > 0 AND nullif(l.i, 12) < 30 GROUP BY name ORDER BY name
+----
+name utf8  n int64  i int64
+none       1        NULL
+seven      3        51
+two        2        24
+zero       1        NULL
+
+# An operand can still fail.
+statement error Invalid
+SELECT count(*) AS n FROM small s JOIN large l ON coalesce(10 // l.k, 0) = s.k
+----
+division by zero
+
+# Only rows without a zero get here.
+query
+SELECT count(*) AS n FROM small s JOIN (SELECT * FROM large WHERE k > 0) l ON greatest(10 // l.k, 2) = s.k
+----
+n int64
+600

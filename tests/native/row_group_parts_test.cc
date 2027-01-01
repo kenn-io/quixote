@@ -389,6 +389,10 @@ int main() {
   CHECK(PartsOfUnion(one_group, kGroupBytes, false, same) == 2 * 4);
   CHECK(PartsOfUnion(one_group, kGroupBytes, true, same) == 2 * 6);
   CHECK(PartsOfUnion(one_group, kGroupBytes, false, [](Query query) { return query.Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}); }) == 2 * 6);
+  // One UNION ALL in another one, with other names between them.
+  const auto nested = [](Query query) { return query.Select({Col("x").Alias("y")}).UnionAll(query.Select({Col("x").Alias("y")})); };
+  CHECK(PartsOfUnion(one_group, kGroupBytes, false, nested) == 4 * 4);
+  CHECK(PartsOfUnion(one_group, kGroupBytes, true, nested) == 4 * 6);
   PartsWithAFilter(path, values, small, large);
   PartsShareReads(path, kGroups);
   PartsShareReads(one_group, 1);

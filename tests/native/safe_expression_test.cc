@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iostream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -130,6 +131,10 @@ int main() {
         expressions.push_back(a + " " + op + " " + operand);
         expressions.push_back(operand + " " + op + " " + a);
       }
+      for (const char* choice : {"coalesce", "greatest", "least", "nullif"}) {
+        expressions.push_back(std::string(choice) + "(" + a + ", " + operand + ")");
+        expressions.push_back(std::string(choice) + "(" + operand + ", " + a + ")");
+      }
       expressions.push_back("(" + a + " + " + operand + ") * " + operand);
       expressions.push_back(a + " * 2 <= " + operand);
     }
@@ -161,16 +166,21 @@ int main() {
                                  "a_d / b_d", "a_d * 0.1", "a_l % 7", "a_l // 7", "a_p + b_p", "a_p * b_p",
                                  "a_p <= 0.1 * b_d", "CAST(a_m AS DOUBLE)", "CAST(a_l AS DOUBLE)", "CAST(a_i AS BIGINT)", "CAST(a_l AS DECIMAL(19, 0))",
                                  "substring(a_s, 1, 5)", "substring(a_s, 2)", "substring(a_s, a_l, b_l)", "left(a_s, 3) <> right(b_s, 3)",
-                                 "trim(a_s)", "substring(trim(a_s), 1, 2) = 'a'"})
-    CHECK(Try(session, expression).safe);
+                                 "trim(a_s)", "substring(trim(a_s), 1, 2) = 'a'",
+                                 // They give one of their operands.
+                                 "coalesce(a_i, 0)", "coalesce(a_i, b_l, 7)", "coalesce(a_d, b_i)", "coalesce(a_s, b_s, '')", "coalesce(a_p, b_p)", "greatest(a_l, b_l)", "greatest(a_i, 0)",
+                                 "least(a_d, b_d, 1.5)", "least(a_s, 'text')", "nullif(a_i, 7)", "nullif(a_l, b_d)", "nullif(a_s, '')", "nullif(a_p, 0)", "nullif(coalesce(a_i, 1), 2) > 3"})
+    if (!Try(session, expression).safe) throw std::runtime_error(std::string("not called safe: ") + expression);
   // Other letters of UPPER and LOWER can take more bytes, a literal can have a part for each row, and the rest
   // fails for some values.
   for (const char* expression : {"upper(a_s)", "lower(a_s)", "a_s || b_s", "substring('text', a_i)", "trim(CASE WHEN a_i > 0 THEN 'text' ELSE a_s END)", "left(nullif(a_s, 'x'), 2)",
                                  "a_l // b_l", "a_l % b_l", "a_l // 0", "abs(a_l)",
                                  "a_m + b_m", "a_m * b_m", "CAST(a_l AS INTEGER)", "CAST(a_ul AS BIGINT)", "CAST(a_l AS DECIMAL(18, 0))",
                                  "CAST(a_m AS DECIMAL(12, 2))", "CAST(a_d AS BIGINT)", "CAST(a_s AS INTEGER)", "1 + CAST(a_s AS INTEGER)",
-                                 "left(a_s, a_l // b_l)"})
-    CHECK(!Try(session, expression).safe);
+                                 "left(a_s, a_l // b_l)",
+                                 // An operand can fail.
+                                 "coalesce(a_i, a_l // b_l)", "coalesce(a_l // b_l, 0)", "greatest(a_l, abs(b_l))", "least(CAST(a_s AS INTEGER), 1)", "nullif(a_l, 7 // b_l)", "nullif(a_l % b_l, 0)"})
+    if (Try(session, expression).safe) throw std::runtime_error(std::string("called safe: ") + expression);
 
   // A grouping by a list computes its keys and what it adds up in a stage of their own, for all rows. But not the length
   // of two texts that could be too long together, since the CASE may leave out just the row where they are.

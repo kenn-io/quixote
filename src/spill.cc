@@ -367,6 +367,8 @@ void EachField(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, P
     buffer({packed.data(), n});
   };
   auto write = [&](auto& self, const Column& column, const Type& type, uint64_t skip, uint64_t rows) -> void {
+    if (Dictionary(column))
+      throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be spilled");
     const auto offset = column.offset + skip;
     word(column.value_width);
     bitmap(column.validity, offset, rows);

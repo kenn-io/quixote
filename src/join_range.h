@@ -23,6 +23,10 @@ struct RangeTerms {
   struct Bound {
     Term value;  // from the probe side
     bool inclusive;
+    // Of a difference, such as p.t - b.t <= 5: what is added to the value, or subtracted from it. The bits are those of the difference.
+    Term shift{};
+    bool minus = false;
+    int bits = 64;
   };
   Term key;  // from the build side
   std::vector<Bound> lower, upper;
@@ -81,14 +85,17 @@ class RangeSearch {
   // an error. Then the join tests the rows of the block one by one. Not while the caller has a Reading.
   bool Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count) noexcept;
 
-  // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, since the thread that needs the
-  // memory waits for it.
+  // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, see `spare_readings`.
   class Reading {
    public:
     Reading() = default;
     Reading(Reading&& other) noexcept : reader_(std::exchange(other.reader_, nullptr)) {}
     Reading& operator=(Reading&&) = delete;
-    ~Reading() { if (reader_) reader_->reads.store(false, std::memory_order_release); }
+    ~Reading() {
+      if (!reader_) return;
+      --spare_readings;
+      reader_->reads.store(false, std::memory_order_release);
+    }
     explicit operator bool() const noexcept { return reader_; }
 
    private:
@@ -209,6 +216,8 @@ class RangeSearch {
   int64_t* ends_ = nullptr;     // of each build row, if the terms have an `end`
   uint64_t* absent_ = nullptr;  // a bit for each build row whose key or end is null
   bool has_absent_ = false;
+  bool has_differences_ = false;  // Whether a bound comes from one. Then these are the least and the greatest key and end of the build rows.
+  std::array<std::pair<int64_t, int64_t>, 2> extremes_{{{INT64_MAX, INT64_MIN}, {INT64_MAX, INT64_MIN}}};
   uint32_t* rows_ = nullptr;    // the build rows in order
   int64_t* times_ = nullptr;    // their keys
   int64_t* tops_ = nullptr;     // the latest end among the rows of the key up to this one

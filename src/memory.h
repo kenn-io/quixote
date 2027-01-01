@@ -114,6 +114,10 @@ class MetadataCharge {
 // little, and several processes on one machine come too near to what it has.
 constexpr uint64_t kMostSixteenths = 8;
 
+// How much spare memory this thread is reading, see BudgetState::AddSpare, if whoever takes that back has to wait for it. Until it
+// is zero again, the thread must not ask for memory, except with TryAllocate. It would wait for itself if nothing is left.
+inline thread_local constinit uint32_t spare_readings = 0;
+
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState();
@@ -123,6 +127,9 @@ struct BudgetState {
   void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
   // After this, nobody calls it any more.
   void RemoveSpare(void* owner) noexcept;
+  // How often a thread asked for memory in spite of `spare_readings`. That is a mistake, and a query fails for it if nothing is
+  // left. Tests look here, since there is nearly always enough.
+  static inline constinit std::atomic<uint64_t> asked_while_reading{0};
   // Who keeps memory and cannot use temporary files says so here. If the query runs out of memory, the error has what
   // `reason(owner, limit)` returns, whoever has asked for the last bytes. It returns nothing if the owner keeps too little
   // to matter. It is called like `give_back`, so it takes no lock.

@@ -729,6 +729,7 @@ class State final : public ScanState {
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   std::span<const uint64_t> PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const;
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, const ScanProjection& projection);
+  bool SeemInMemory(std::span<const size_t> unindexed) const;
   struct Range { size_t group; uint64_t begin, end; bool split; };
   std::optional<Range> RangeAt(size_t ticket) const;
   // What a reader can take next: the ticket, the one behind it, and the rows. No rows if none are left that the query needs.
@@ -913,6 +914,9 @@ class State final : public ScanState {
   bool parts_ahead_ = false;  // the boundaries are there only to keep more contexts busy
   // Of the parts whose page index a filter could use so far, and what that left of them.
   std::atomic<uint64_t> indexed_rows_{0}, rows_left_{0};
+  // For the row groups that are divided and whose contexts find the pages themselves, because the file has no index: the marks of
+  // the first selected column, one for each part but the first, and then those of the next column. See FindPages().
+  std::pmr::map<size_t, std::pmr::vector<PageMark>> page_marks_{&resource_};
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
@@ -1415,7 +1419,8 @@ class Plan final : public ScanPlan {
   // needs eight times as many of these. With 16 times as many, two parts took up to 1.4 times the CPU time and gained
   // nothing, and with 23 they took half to two thirds of the time.
   // With two contexts, one reads and the caller keeps the other core busy. Parts were 3 % to 7 % slower then.
-  uint64_t PartsAhead(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes, size_t contexts) const {
+  // `located` says that the places of the pages are known although the file has no index of them.
+  uint64_t PartsAhead(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes, size_t contexts, bool located = false) const {
     if (group.rows <= range_rows || contexts <= 2) return 1;
     const auto by_bytes = 1 + (DecodedBytes(group, columns) - 1) / part_bytes;
     if (by_bytes == 1) return 1;
@@ -1423,21 +1428,21 @@ class Plan final : public ScanPlan {
     const auto values = paging.values / std::max<uint64_t>(paging.dictionaries, 1);
     if (values < 20) return 1;
     const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + paging.pages / 3, 1 + values / 8});
-    return paging.indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
+    return paging.indexed || located ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
   }
   // How many parts contexts may share a row group in. A part has 65,536 rows, or fewer if it still has `part_bytes`,
   // because few rows can be much work, as with long strings. There are never more of these than the columns have
   // pages, or each of them would decompress everything. Each part decodes the dictionaries again. So they do not
   // count for its bytes, and it has at least as many as they. With twice as many, one row group with dictionaries of
   // 3 MiB kept two parts, and the query waited for these.
-  uint64_t PartsShared(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes) const {
+  uint64_t PartsShared(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes, bool located = false) const {
     const auto by_rows = 1 + (uint64_t(group.rows) - 1) / range_rows;
-    const auto parts = group.indexed ? by_rows : std::min<uint64_t>(by_rows, kUnindexedReaders);
+    const auto parts = group.indexed || located ? by_rows : std::min<uint64_t>(by_rows, kUnindexedReaders);
     if (part_bytes == UINT64_MAX) return parts;
     const auto paging = PagingOf(group, columns);
     const auto by_bytes = (paging.stored - std::min(paging.stored, paging.dictionaries)) / std::max(part_bytes, paging.dictionaries);
     const auto most = std::min<uint64_t>(paging.pages, group.rows);
-    return std::max(parts, std::min({by_bytes, most, paging.indexed ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
+    return std::max(parts, std::min({by_bytes, most, paging.indexed || located ? UINT64_MAX : uint64_t{kUnindexedReaders}}));
   }
   // The bytes for PartsShared. Each reader holds whole pages, so with less memory only the rows count. A fetch reads
   // few rows of each page, whatever the size. An application that reads its files itself gets no further requests.
@@ -2298,26 +2303,47 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   // A fetch reads few rows, and more readers than this only get in each other's way.
   if (plan_.positions) contexts = std::min<size_t>(contexts, 32);
   const auto& groups = plan_.metadata.groups;
-  auto split = [&](size_t g, uint64_t count) {
+  auto split = [&](size_t g, uint64_t count, bool located) {
     const uint64_t rows = groups[GroupAt(g)].rows, step = rows / count, extra = rows % count;
-    for (uint64_t i = 1; i < count; ++i)
-      boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
+    auto* marks = located && count > 1
+        ? &page_marks_.try_emplace(GroupAt(g), selected_.size() * (count - 1)).first->second : nullptr;
+    for (uint64_t i = 1; i < count; ++i) {
+      const auto row = static_cast<int64_t>(step * i + std::min(extra, i));
+      boundaries_.push_back({g + boundaries_.size() + 1, row});
+      if (marks) for (size_t c = 0; c < selected_.size(); ++c) (*marks)[c * (count - 1) + i - 1].row = row;
+    }
+  };
+  const bool filters = !predicates_.empty() || !keys.empty();
+  // How many parts the group has if a context may read so much ahead. If the pages are not known, each part walks over all of them
+  // before its own, and a filter can leave so little to do that this takes longer than all the rest. `located` says that contexts
+  // can find the pages at once although the group has no index.
+  const auto parts_of = [&](const RowGroup& group, bool located) -> uint64_t {
+    return group.indexed || located || !filters ? plan_.PartsAhead(group, selected_, part_bytes, contexts, located) : 1;
+  };
+  // Divides the groups that `survives` names. `count_of` says into how many parts, see parts_of.
+  const auto split_all = [&](const auto& survives, const auto& count_of) {
+    std::pmr::vector<size_t> large(&resource_), unindexed(&resource_);
+    for (size_t g = 0; g < groups.size(); ++g) {
+      const auto& group = groups[GroupAt(g)];
+      if (count_of(group, !group.indexed) < 2 || !survives(group)) continue;
+      large.push_back(g);
+      if (!group.indexed) unindexed.push_back(g);
+    }
+    // Without an index they go from header to header. If these are not in memory, each one is a read that waits for the last one.
+    const bool in_memory = !plan_.positions && !unindexed.empty() && SeemInMemory(unindexed);
+    for (const auto g : large) {
+      const auto& group = groups[GroupAt(g)];
+      const bool located = !group.indexed && in_memory;
+      split(g, count_of(group, located), located);
+    }
   };
   // All contexts have a row group to read, but few of these fit in memory at once.
   const auto split_ahead = [&](const auto& survives) {
     if (!part_bytes) return;
     parts_ahead_ = true;
-    for (size_t g = 0; g < groups.size(); ++g) {
-      const auto& group = groups[GroupAt(g)];
-      if (group.ordinal >= end_row_) continue;
-      if (const auto count = plan_.PartsAhead(group, selected_, part_bytes, contexts); count > 1 && survives(group)) split(g, count);
-    }
+    split_all([&](const RowGroup& group) { return group.ordinal < end_row_ && survives(group); }, parts_of);
   };
-  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty() && !plan_.positions)
-    return split_ahead([](const RowGroup&) { return true; });
-  // Without an index each part walks over all pages before its own. A filter can leave so little to do that this takes longer
-  // than all the rest.
-  const auto may_split = [&](const RowGroup& group) { return group.indexed || (predicates_.empty() && keys.empty()); };
+  if (groups.size() > contexts / 2 && !filters && !plan_.positions) return split_ahead([](const RowGroup&) { return true; });
   GroupStats stats;
   auto survives = [&](const RowGroup& group) {
     const auto& layout = plan_.Layout(group);
@@ -2330,20 +2356,42 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   // original tickets for pruned groups so they still advance source order.
   size_t survivors = 0;
   for (const auto& group : groups)
-    if (survives(group) && ++survivors > contexts / 2)
-      return split_ahead([&](const RowGroup& group) { return may_split(group) && survives(group); });
+    if (survives(group) && ++survivors > contexts / 2) return split_ahead(survives);
   if (!survivors) return;
   const auto shared_bytes = plan_.SharedPartBytes(budget_->state()->limit, contexts);
-  for (size_t g = 0; g < groups.size(); ++g) {
-    const auto& group = groups[GroupAt(g)];
-    if (!survives(group)) continue;
-    auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes), contexts / survivors);
+  split_all(survives, [&](const RowGroup& group, bool located) {
+    const auto count = std::min<uint64_t>(plan_.PartsShared(group, selected_, shared_bytes, located), contexts / survivors);
     // A context that has read as far ahead as it may waits for those before it. So a part must not be longer than that.
-    if (part_bytes && !projection.keeps_rows && may_split(group))
-      count = std::max(count, plan_.PartsAhead(group, selected_, part_bytes, contexts));
-    if (count > 1 && boundaries_.empty()) boundaries_.reserve(contexts - survivors);
-    split(g, count);
+    return part_bytes && !projection.keeps_rows ? std::max(count, parts_of(group, located)) : count;
+  });
+}
+
+// Looks at eight places in the columns that the scan reads, of 16 of these row groups at most. Opening a thousand files would take
+// longer than some queries.
+bool State::SeemInMemory(std::span<const size_t> unindexed) const {
+  if (nested_selected_ || plan_.ReadsHostFiles()) return false;
+  const auto looks = std::min<size_t>(unindexed.size(), 16);
+  for (size_t look = 0; look < looks; ++look) try {
+    const auto& group = plan_.metadata.groups[GroupAt(unindexed[look * unindexed.size() / looks])];
+    std::unique_ptr<LocalFile> opened;  // Of several local files each reader opens its own.
+    const File* file = plan_.file.get();
+    if (!file) {
+      const auto& part = *plan_.bound->parts[group.file_index];
+      if (part.file) file = part.file.get();
+      else file = (opened = std::make_unique<LocalFile>(part.path, false)).get();
+    }
+    if (!file->CanReadAvailable()) return false;
+    for (size_t i = 0; i < 8; ++i) {
+      const auto c = selected_[i * selected_.size() / 8];
+      if (group.MadeUp(c)) continue;
+      const auto& column = group.Column(c);
+      std::byte one;
+      if (column.length <= 0 || !file->ReadAvailable(column.offset + (column.length - 1) / 7 * i, {&one, 1})) return false;
+    }
+  } catch (const EngineError&) {
+    return false;  // Something is wrong with the file. Its reader says so.
   }
+  return true;
 }
 
 std::optional<State::Range> State::RangeAt(size_t ticket) const {
@@ -3373,7 +3421,37 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         indexed && std::ranges::any_of(selected_, [&](size_t c) {
           return group.Indexes(c).offsets.valid(layout.footer_start);
         });
-    if (seek && !use_bounds && context.split && context.located == context.group) {
+    const auto marks = context.split ? page_marks_.find(context.group) : page_marks_.end();
+    if (marks != page_marks_.end()) {
+      context.interval = 0;
+      context.checked_payload_index = true;
+      const auto find = [this, &query, &context, &group, marks = std::span(marks->second)] {
+        context.OpenForRead();
+        auto& selection = context.selection.emplace(&resource_);
+        try {
+          selection.ranges.assign(1, {context.begin, context.end});
+          selection.locations.resize(selected_.size());
+          const auto parts = marks.size() / selected_.size();
+          for (size_t i = 0; i < selected_.size() && !query.IsTerminal(); ++i) {
+            const auto& reader = context.columns[i].reader;
+            auto& pages = selection.locations[i];
+            if (!reader.constant() && !reader.made_up() &&
+                !FindPages(*context.file, context.chunks[i], group.rows, context.begin, context.end, marks.subspan(i * parts, parts), pages))
+              pages.clear();  // This reader goes over the pages itself.
+          }
+        } catch (const EngineError& e) {
+          if (!context.CanIgnore(e)) throw;
+          context.selection.reset();
+          return;
+        }
+        UsePages(context);
+      };
+      if (!context.file) {
+        StartStorageRead(query, index, context, find);
+        return {ScanStatus::Waiting, {}, 0};
+      }
+      find();
+    } else if (seek && !use_bounds && context.split && context.located == context.group) {
       context.interval = 0;
       context.checked_payload_index = true;
       context.selection->ranges.assign(1, {context.begin, context.end});
