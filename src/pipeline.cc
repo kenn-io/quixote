@@ -7612,6 +7612,27 @@ ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan&
   return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
 }
 
+// The same for the left columns of a join that only hands them on, by what the step after it does with its output columns. A column
+// that the join reads itself, or that goes to several output columns with different uses, is not among them.
+ConsumerTextMasks PassedTexts(const JoinPlan& join, uint64_t coded, uint64_t counted) {
+  if (join.asof || join.type == JoinType::RightSemi || join.type == JoinType::RightAnti) return {};
+  const auto& fields = join.left.plan->schema.fields;
+  ConsumerTextMasks passed{~uint64_t{0}, ~uint64_t{0}};
+  uint64_t texts = 0;
+  for (size_t out = 0; out < join.schema.fields.size(); ++out) {
+    const size_t source = join.output_columns.empty() ? out : join.output_columns[out];
+    if (source >= std::min<size_t>(64, fields.size()) || !fields[source].type.has_byte_offsets()) continue;
+    const auto bit = uint64_t{1} << source;
+    texts |= bit;
+    if (out >= 64 || !(coded & (uint64_t{1} << out))) passed.coded &= ~bit;
+    if (out >= 64 || !(counted & (uint64_t{1} << out))) passed.counted &= ~bit;
+  }
+  for (const auto key : join.left_keys) if (key < 64) texts &= ~(uint64_t{1} << key);
+  if (join.filter) for (const auto& predicate : join.filter->predicates)
+    VisitColumnRefs(*predicate, [&](size_t column) { if (column < 64) texts &= ~(uint64_t{1} << column); });
+  return {passed.coded & texts, passed.counted & texts};
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
@@ -7822,6 +7843,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       if (!filter_uses_key && key < 64 && join->left.plan->schema.fields[key].type.has_byte_offsets())
         left->accepts_coded_text = uint64_t{1} << key;
     }
+    const auto passed = PassedTexts(*join, joined->accepts_coded_text, joined->counted_text);
+    left->accepts_coded_text |= passed.coded;
+    left->counted_text |= passed.counted & ~left->accepts_coded_text;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.

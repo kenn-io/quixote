@@ -101,6 +101,33 @@ uint64_t BatchBytes(const Batch& batch, std::span<const uint32_t> columns, uint6
   return bytes;
 }
 
+// The rows of a text column with a dictionary, which they share with it.
+Column GatherCodes(const std::shared_ptr<QueryBudget>& budget, const Column& col, std::span<const uint32_t> offsets, bool contiguous) {
+  const auto n = offsets.size();
+  const auto* codes = col.values.data() + col.offset * sizeof(uint32_t);
+  auto values = MutableBuffer::Allocate(budget, CheckedSize(n, sizeof(uint32_t)));
+  if (contiguous && n) {
+    std::memcpy(values.data(), codes + offsets.front() * sizeof(uint32_t), n * sizeof(uint32_t));
+  } else {
+    for (size_t i = 0; i < n; ++i) std::memcpy(values.data() + i * sizeof(uint32_t), codes + offsets[i] * sizeof(uint32_t), sizeof(uint32_t));
+  }
+  Buffer validity;
+  if (col.validity.size()) {
+    const auto* valid = reinterpret_cast<const uint8_t*>(col.validity.data());
+    auto bitmap = MutableBuffer::Allocate(budget, (n + 7) / 8);
+    for (size_t begin = 0; begin < n; begin += 64) {
+      const size_t len = std::min<size_t>(64, n - begin);
+      uint64_t word = 0;
+      for (size_t i = 0; i < len; ++i) word |= uint64_t{bits::GetBit(valid, col.offset + offsets[begin + i])} << i;
+      std::memcpy(bitmap.data() + begin / 8, &word, (len + 7) / 8);
+    }
+    validity = std::move(bitmap).Freeze();
+  }
+  Column result(std::move(values).Freeze(), std::move(validity));
+  result.children = col.children;
+  return result;
+}
+
 // The bytes of these columns in the largest of `count` rows.
 uint64_t MaxRowBytes(const Batch& batch, std::span<const uint32_t> columns, uint64_t begin, uint64_t count) {
   uint64_t width = 0;
@@ -2471,7 +2498,12 @@ class BuildStore {
         columns.emplace_back();
         continue;
       }
-      columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], offsets, consecutive, &query, room));
+      const auto& col = Columns(left)[source(out)];
+      if (out < 64 && (coded_mask & (uint64_t{1} << out)) && Dictionary(col)) {
+        columns.push_back(GatherCodes(budget, col, offsets, consecutive));
+        continue;
+      }
+      columns.push_back(GatherRows(budget, schema.fields[out], col, offsets, consecutive, &query, room));
       if (!TakeRoom(schema.fields[out].type, columns.back(), room)) return {};
     }
     if (!GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; },
@@ -3680,6 +3712,22 @@ struct Copied {
       else left_fixed += NullBytes(type);
     }
   }
+  // A column of the left side that is output column `out`.
+  void AddLeft(uint32_t source, const Type& type, size_t out, uint64_t coded_mask) {
+    Add(left, source, type);
+    if (source < 64 && out < 64 && (coded_mask & (uint64_t{1} << out))) left_codes |= uint64_t{1} << source;
+  }
+  // The bytes of `count` rows of a left column in this batch. Texts that come as codes can go on as codes.
+  uint64_t LeftBytes(const Batch& batch, uint32_t column, uint64_t begin, uint64_t count) const {
+    const auto& col = Columns(batch)[column];
+    if (column < 64 && (left_codes & (uint64_t{1} << column)) && Dictionary(col)) return count * kCodeBytes;
+    return ColumnRangeBytes(batch.schema().fields[column].type, col, begin, count);
+  }
+  uint64_t LeftBytes(const Batch& batch, uint64_t begin, uint64_t count) const {
+    uint64_t bytes = 0;
+    for (auto c : left) bytes += LeftBytes(batch, c, begin, count);
+    return bytes;
+  }
   // The largest batch that a join makes of matches.
   void AddMatches(const JoinPlan& plan, uint64_t coded_mask = 0, uint64_t counted_mask = 0) {
     const auto& probe = plan.left.plan->schema.fields;
@@ -3692,13 +3740,12 @@ struct Copied {
       for (size_t out = 0; out < plan.schema.fields.size(); ++out) {
         const auto source = static_cast<uint32_t>(plan.output_columns.empty() ? out : plan.output_columns[out]);
         if (source < probe.size()) {
-          Add(left, source, plan.schema.fields[out].type);
+          AddLeft(source, plan.schema.fields[out].type, out, coded_mask);
         } else {
           const uint64_t bit = out < 64 ? (uint64_t{1} << out) : 0;
           if (bit & coded_mask) {
-            const uint64_t bytes = sizeof(uint32_t) + 1;
-            fixed += bytes;
-            right_fixed += bytes;
+            fixed += kCodeBytes;
+            right_fixed += kCodeBytes;
           } else if (bit & counted_mask) {
             const uint64_t bytes = NullBytes(plan.schema.fields[out].type);
             fixed += bytes;
@@ -3716,10 +3763,13 @@ struct Copied {
     fixed = sizeof(Pair);
     text_nulls = left_fixed = right_fixed = right_text_nulls = 0;
     nested = right_nested = false;
+    left_codes = 0;
     build_largest = build_bytes = largest = 0;
     pairs = kPairs;
   }
+  static constexpr uint64_t kCodeBytes = sizeof(uint32_t) + 1;  // of a text as the number of its entry, with the byte for NULL
   std::pmr::vector<uint32_t> left, right;
+  uint64_t left_codes = 0;  // a bit for each of the first 64 left columns that the next step can read as codes
   uint64_t fixed = sizeof(Pair), text_nulls = 0;  // what a pair takes in all other columns, and beside the bytes of texts
   uint64_t left_fixed = 0, right_fixed = 0, right_text_nulls = 0;
   bool nested = false, right_nested = false;
@@ -3761,7 +3811,9 @@ size_t FitPairs(const Copied& batch, const BuildStore& store, const Batch& left,
     for (auto c : batch.left) {
       const auto& type = left.schema().fields[c].type;
       const auto& col = Columns(left)[c];
-      if (type.has_byte_offsets()) {
+      if (c < 64 && (batch.left_codes & (uint64_t{1} << c)) && Dictionary(col)) {
+        bytes += part.size() * Copied::kCodeBytes;
+      } else if (type.has_byte_offsets()) {
         const auto width = type.offset_width();
         bytes += part.size() * (1 + width);
         if (Dictionary(col)) {
@@ -5159,6 +5211,11 @@ class JoinState {
         tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
         publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()), copied_(resource_.get()),
         emitted_(plan, resource_.get(), 0, counted_mask_) {
+    // The left side knows what the next step reads as codes, see AppendStages. Those of the right side follow with its rows.
+    const auto nleft = plan.left.plan->schema.fields.size();
+    if (!RightOnly(plan.type))
+      for (size_t out = 0; out < std::min<size_t>(64, plan.schema.fields.size()); ++out)
+        if ((plan.output_columns.empty() ? out : plan.output_columns[out]) < nleft) active_coded_ |= coded_mask_ & (uint64_t{1} << out);
     RebuildOutputSizing();
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
@@ -5183,7 +5240,7 @@ class JoinState {
           store_->FinishBuild(budget_, coded_mask_,
                               known_probe_rows ? std::optional<uint64_t>(known_probe_rows) : std::nullopt,
                               locals_.size());
-          active_coded_ = store_->ActiveCodedMask(coded_mask_);
+          active_coded_ |= store_->ActiveCodedMask(coded_mask_);
           if (active_coded_) RebuildOutputSizing();
           if (store_->row_count() >= RangeSearch::kFewest)
             if (auto terms = RangeTerms::Find(plan_)) range_.emplace(plan_, std::move(*terms), resource_, budget_, locals_.size());
@@ -5582,7 +5639,7 @@ class JoinState {
           more = !left.finished || !publisher_.Idle();
         }
         if (current_ && current_->num_rows() && !copied_.left.empty()) {
-          const auto usual = BatchBytes(*current_, copied_.left, 0, current_->num_rows()) / current_->num_rows();
+          const auto usual = copied_.LeftBytes(*current_, 0, current_->num_rows()) / current_->num_rows();
           plenty_ = plenty_ && usual <= left_bytes_;
           left_bytes_ = usual;
         }
@@ -5646,7 +5703,7 @@ class JoinState {
         local.count = std::min<uint64_t>(quantum, current_->num_rows() - position_);
         if (membership) {
           const auto bytes = [&](uint64_t rows) {
-            return rows * copied_.fixed + BatchBytes(*current_, copied_.left, position_, rows);
+            return rows * copied_.fixed + copied_.LeftBytes(*current_, position_, rows);
           };
           // If all rows of a batch stay, the join hands it on without a copy, and takes such a batch as a whole.
           // Otherwise all rows of the range should fit into one batch.
@@ -5659,7 +5716,7 @@ class JoinState {
           constexpr uint32_t kMaxHandOnRows = 65536;
           const auto all = static_cast<uint32_t>(current_->num_rows());
           const bool one_row = store_->IsSingleKeylessRow() || store_->IsEmptyKeyless();
-          const uint64_t left_bytes = uint64_t{all} * copied_.left_fixed + BatchBytes(*current_, copied_.left, 0, all);
+          const uint64_t left_bytes = uint64_t{all} * copied_.left_fixed + copied_.LeftBytes(*current_, 0, all);
           const uint64_t right_row = copied_.right_fixed + copied_.right_text_nulls + copied_.build_bytes +
                                      (one_row ? 0 : sizeof(uint32_t));
           const uint64_t right_bytes = uint64_t{all} * right_row;
@@ -5846,12 +5903,16 @@ class JoinState {
     return foreign || left_bytes + right_bytes <= share_;
   }
 
+  // Whether the next step reads output column `out` as codes, if it comes like that.
+  bool TakesCodes(size_t out) const { return out < 64 && (active_coded_ & (uint64_t{1} << out)); }
+
+  // Whether the batch has a text as codes that the next step needs as text.
   bool HasDictLeftOutput(const Batch& batch) const {
     const auto nleft = plan_.left.plan->schema.fields.size();
     const auto cols = Columns(batch);
     for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
       const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
-      if (source < nleft && Dictionary(cols[source])) return true;
+      if (source < nleft && Dictionary(cols[source]) && !TakesCodes(out)) return true;
     }
     return false;
   }
@@ -5870,19 +5931,20 @@ class JoinState {
     copied_.Reset();
     copied_.AddMatches(plan_, active_coded_, counted_mask_);
     if (!plan_.filter && (LeftOnly(plan_.type) || RightOnly(plan_.type))) {
-      auto& side = LeftOnly(plan_.type) ? copied_.left : copied_.right;
       for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
         const uint64_t bit = out < 64 ? (uint64_t{1} << out) : 0;
-        if (RightOnly(plan_.type) && (bit & active_coded_)) {
-          const uint64_t bytes = sizeof(uint32_t) + 1;
-          copied_.fixed += bytes;
-          copied_.right_fixed += bytes;
-        } else if (RightOnly(plan_.type) && (bit & counted_mask_)) {
+        if (LeftOnly(plan_.type)) {
+          copied_.AddLeft(static_cast<uint32_t>(plan_.output_columns.empty() ? out : plan_.output_columns[out]),
+                          plan_.schema.fields[out].type, out, active_coded_);
+        } else if (bit & active_coded_) {
+          copied_.fixed += Copied::kCodeBytes;
+          copied_.right_fixed += Copied::kCodeBytes;
+        } else if (bit & counted_mask_) {
           const uint64_t bytes = NullBytes(plan_.schema.fields[out].type);
           copied_.fixed += bytes;
           copied_.right_fixed += bytes;
         } else {
-          copied_.Add(side, static_cast<uint32_t>(plan_.output_columns.empty() ? out : plan_.output_columns[out]),
+          copied_.Add(copied_.right, static_cast<uint32_t>(plan_.output_columns.empty() ? out : plan_.output_columns[out]),
                       plan_.schema.fields[out].type);
         }
       }
@@ -5973,7 +6035,7 @@ class JoinState {
       const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
       const auto& type = plan_.schema.fields[out].type;
       if (Dictionary(input[source])) {
-        dict_outs.push_back({type.offset_width(), StringColumnView(input[source])});
+        if (!TakesCodes(out)) dict_outs.push_back({type.offset_width(), StringColumnView(input[source])});
       } else if (type.has_byte_offsets() || type.is_nested()) {
         var_outs.emplace_back(out, source);
       }
@@ -6006,7 +6068,7 @@ class JoinState {
       selected = selected.first(std::max<size_t>(1, count));
     } else if (!whole) {
       const auto bytes = [&](uint64_t rows) {
-        return rows * copied_.fixed + BatchBytes(*p.left, copied_.left, selected[0], selected[rows - 1] - selected[0] + 1);
+        return rows * copied_.fixed + copied_.LeftBytes(*p.left, selected[0], selected[rows - 1] - selected[0] + 1);
       };
       selected = selected.first(std::max<uint64_t>(1, LongestFit(selected.size(), p.share, bytes)));
     }
@@ -6016,11 +6078,13 @@ class JoinState {
     for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
       const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
       const auto& col = input[source];
-      if (Dictionary(col)) {
+      if (Dictionary(col) && !TakesCodes(out)) {
         columns.push_back(MakeStrings(budget_, selected.size(), plan_.schema.fields[out].type.offset_width(),
                                       [&, view = StringColumnView(col)](size_t i) { return view.Get(selected[i]); }));
       } else if (whole) {
         columns.push_back(col);
+      } else if (Dictionary(col)) {
+        columns.push_back(GatherCodes(budget_, col, selected, false));
       } else {
         columns.push_back(GatherColumn(budget_, plan_.schema.fields[out], col, selected, true));
       }
