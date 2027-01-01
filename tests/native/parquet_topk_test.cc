@@ -664,19 +664,19 @@ void WithADirectoryItFetchesFewRows() {
 // The few best rows have by far the longest texts, which nobody knows before. Together they do not fit into the memory of the query. So
 // they have to go to disk, or share a text that is there once, and go out one after the other.
 void LongTextsGoToDisk(const std::string& text, const std::string& column, bool sizes, bool shared) {
-  constexpr int64_t kBest = 100, kLength = 1 << 20;
+  constexpr int64_t kBest = 100, kLength = 256 << 10;
   Folder folder;
   std::filesystem::create_directory(folder.path / "spill");
   Session session(MakeTestRuntime({.cpu_threads = 2, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"}), 512 << 20);
   const auto path = folder / "t.parquet";
   WriteParquet(session.Sql("SELECT k, CASE WHEN k < 100 THEN " + text + " ELSE 'short' END AS s, sqrt(k) AS a, sqrt(k + 0.1e0) AS b "
-                           "FROM (SELECT range * 7 % 40000 AS k FROM range(40000))"), path, {.row_group_rows = 40000, .page_rows = 20});
+                           "FROM (SELECT range * 7 % 10000 AS k FROM range(10000))"), path, {.row_group_rows = 10000, .page_rows = 20});
   if (!sizes) EditFooter(path, [](format::FileMetaData& file) {
     for (auto& group : file.row_groups)
       for (auto& part : group.columns) part.meta_data.__isset.size_statistics = false;
   });
   session.RegisterQuery("t", ScanParquet(session, path));
-  auto stream = session.Sql("SELECT k, " + column + " AS s, a, b FROM t ORDER BY k LIMIT " + std::to_string(kBest)).Stream({.memory_limit = 64 << 20, .max_contexts = 2, .profile = true});
+  auto stream = session.Sql("SELECT k, " + column + " AS s, a, b FROM t ORDER BY k LIMIT " + std::to_string(kBest)).Stream({.memory_limit = 16 << 20, .max_contexts = 2, .profile = true});
   int64_t next = 0;
   while (const auto batch = stream.Next())
     for (uint64_t row = 0; row < batch->num_rows(); ++row, ++next) {
@@ -705,9 +705,9 @@ int main() {
   RUN(ASecondPassFetchesTheOtherColumns());
   RUN(FetchedRowsLeaveTheirPages());
   RUN(WithADirectoryItFetchesFewRows());
-  for (const bool sizes : {true, false}) RUN(LongTextsGoToDisk("repeat('y', 1048576 + k)", "s", sizes, false));
-  RUN(LongTextsGoToDisk("repeat('y', 1048576)", "s", false, true));
-  RUN(LongTextsGoToDisk("'short'", "repeat('z', 1048576)", true, true));
+  for (const bool sizes : {true, false}) RUN(LongTextsGoToDisk("repeat('y', 262144 + k)", "s", sizes, false));
+  RUN(LongTextsGoToDisk("repeat('y', 262144)", "s", false, true));
+  RUN(LongTextsGoToDisk("'short'", "repeat('z', 262144)", true, true));
   RUN(ThreadsShareTheRowsToFetch());
   RUN(BestRowsNearTheMemoryLimit(10, 625, 4 << 20));
   RUN(BestRowsNearTheMemoryLimit(5000, 225, 5 << 20));
