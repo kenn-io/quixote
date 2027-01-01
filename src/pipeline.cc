@@ -2029,9 +2029,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           const bool divides = prefix_ && cfg && RadixGroupState::ManyPrefixes(g, prefix_->keys.size(), resource_.get());
           // Other rows wait for the end if there is memory for all of them. If almost every row starts a group, they take less
           // than their groups, so without a spill directory they wait in any case. With one they wait in the form in
-          // which they go to disk. If any groups will do, only a few are made.
-          const bool all_fit = cfg && !divides && !Page() && RowsCanWait(cfg->first, g);
-          const bool rows_wait = all_fit || (mostly_new && !spillable && cfg && !divides && !Page());
+          // which they go to disk. If any groups will do, only a few are made. And some aggregates, such as a median, keep values
+          // beside the groups. These can take far more than the rows do, and after the input no partition goes to disk any more.
+          const bool may_wait = cfg && !divides && !Page() &&
+              std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op); });
+          const bool all_fit = may_wait && RowsCanWait(cfg->first, g);
+          const bool rows_wait = all_fit || (may_wait && mostly_new && !spillable);
           if (spillable && !rows_wait && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
               mostly_new && NumericPartitions::Supports(*plan_)) {
             // With one reusable table per context, smaller partitions bound
