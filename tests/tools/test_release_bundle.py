@@ -36,6 +36,8 @@ def artifacts(candidates, tmp_path):
         receipts = [line for line in lines if line.startswith("QUIXOTE_WHEEL_INTEROP_OK ")
                     and json.loads(line.split(" ", 1)[1])["module_sha256"] in modules]
         (target / "build.log").write_text("\n".join([lines[0], *receipts]) + "\n")
+        name = {"linux": "linux-x86_64.tar.gz", "linux-aarch64": "linux-aarch64.tar.gz", "macos": "macos-arm64.tar.gz", "windows": "windows-x86_64.zip"}[platform]
+        (target / f"quixote-{name}").write_bytes(b"program for " + platform.encode())
     guide = root / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site"
     guide.mkdir(parents=True)
     (guide / "index.html").write_bytes(b"<h1>Quixote</h1>")
@@ -86,6 +88,12 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     assert b"- Changes from this source archive" in (output / "CHANGELOG.md").read_bytes()
     assert (output / "examples/getting_started.py").read_bytes() == b"print('quickstart')\n"
     assert (output / "data/tpch_q6.parquet").read_bytes() == b"fixture parquet"
+    programs = {path.name: path.read_bytes() for path in (output / "command").iterdir()}
+    sums = programs.pop("SHA256SUMS").decode()
+    assert programs == {"quixote-linux-x86_64.tar.gz": b"program for linux", "quixote-linux-aarch64.tar.gz": b"program for linux-aarch64",
+                        "quixote-macos-arm64.tar.gz": b"program for macos", "quixote-windows-x86_64.zip": b"program for windows"}
+    assert sums == "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(programs.items()))
+    assert not [path for path in (output / "wheels").rglob("quixote-*") if "evidence" not in path.parts]
     receipt = json.loads((output / "qualification.json").read_text())
     assert receipt["revision"] == "a" * 40
     assert receipt["run_url"].endswith("/123")
@@ -95,13 +103,13 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
         assert hashlib.sha256((output / name).read_bytes()).hexdigest() == digest
     assert {line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()} == {
         str(path.relative_to(output)) for path in output.rglob("*")
-        if path.is_file() and path.name != "SHA256SUMS"}
+        if path.is_file() and path != output / "SHA256SUMS"}
     with pytest.raises(FileExistsError):
         bundle_tool.build_bundle(artifacts, output, revision="b" * 40, run_url="other")
     assert json.loads((output / "qualification.json").read_text()) == receipt
 
 
-@pytest.mark.parametrize("fault", ["wheel", "windows-wheel", "sdk", "no-native", "no-native-tests", "no-native-files", "guide"])
+@pytest.mark.parametrize("fault", ["wheel", "windows-wheel", "sdk", "no-native", "no-native-tests", "no-native-files", "no-program", "two-programs", "guide"])
 def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, fault):
     if fault == "wheel":
         next((artifacts / "quixote-wheels-linux/linux").glob("*.whl")).write_bytes(b"changed wheel")
@@ -109,6 +117,10 @@ def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, faul
         next((artifacts / "quixote-wheels-windows/windows").glob("*.whl")).unlink()
     elif fault == "sdk":
         shutil.rmtree(artifacts / "quixote-sdk-macos/sdk-qualified/relocated-parquet")
+    elif fault == "no-program":
+        (artifacts / "quixote-wheels-macos/macos/quixote-macos-arm64.tar.gz").unlink()
+    elif fault == "two-programs":
+        (artifacts / "quixote-wheels-linux/linux/quixote-0.1.0-linux-x86_64.tar.gz").write_bytes(b"of an older build")
     elif fault == "no-native":
         (artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.json").unlink()
     elif fault in ("no-native-tests", "no-native-files"):

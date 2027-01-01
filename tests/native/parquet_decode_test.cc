@@ -914,6 +914,50 @@ void ZeroSizePageDoesNotReuseDictionaryIndices() {
   CHECK(rejected);
 }
 
+// The last packed run of a stream can lack the bytes that no value needs. Each value that is there is read, at the end of an
+// allocation, and the first one that is not there is an error.
+void ShortLastRuns() {
+  RleDecoder decoder;
+  const auto rejects = [](const auto& read) {
+    try { read(); } catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
+    return false;
+  };
+  for (unsigned width = 1; width <= 32; ++width) {
+    const uint32_t mask = width == 32 ? UINT32_MAX : (uint32_t{1} << width) - 1;
+    const auto value = [mask](size_t i) { return i % 3 ? mask : static_cast<uint32_t>(i * 2654435761U) & mask; };
+    for (const size_t count : {1, 2, 7, 8, 9, 15, 25, 31, 32, 33, 63, 70}) {
+      const size_t payload = (count * width + 7) / 8, there = payload * 8 / width;
+      for (const size_t groups : {(count + 7) / 8, size_t{60}}) {
+        const auto size = 1 + payload;
+        auto bytes = std::make_unique<uint8_t[]>(size);
+        bytes[0] = static_cast<uint8_t>(groups * 2 + 1);
+        for (size_t i = 0; i < count; ++i)
+          for (unsigned bit = 0; bit < width; ++bit)
+            bytes[1 + (i * width + bit) / 8] |= static_cast<uint8_t>(((value(i) >> bit) & 1U) << ((i * width + bit) % 8));
+        for (const size_t chunk : {size_t{1}, size_t{5}, size_t{8}, count}) {
+          for (const size_t skip : {size_t{0}, size_t{1}, size_t{8}, count - 1}) {
+            if (skip >= count) continue;
+            decoder.Reset({bytes.get(), size}, width);
+            decoder.Skip(static_cast<uint32_t>(skip));
+            auto out = std::make_unique<uint32_t[]>(count - skip);
+            for (size_t at = skip; at < count; at += std::min(chunk, count - at)) decoder.Read({out.get() + (at - skip), std::min(chunk, count - at)});
+            for (size_t i = skip; i < count; ++i) CHECK(out[i - skip] == value(i));
+          }
+        }
+        // All groups are there if the run promises no more of them.
+        if (payload == groups * width) continue;
+        decoder.Reset({bytes.get(), size}, width);
+        std::vector<uint32_t> all(there + 1);
+        decoder.Read(std::span(all).first(there));
+        CHECK(decoder.finished());
+        CHECK(rejects([&] { decoder.Read(std::span(all).first(1)); }));
+        decoder.Reset({bytes.get(), size}, width);
+        CHECK(rejects([&] { decoder.Skip(static_cast<uint32_t>(there + 1)); }));
+      }
+    }
+  }
+}
+
 int main() {
   RUN(SharedTypesCannotGrowASchemaWithoutLimit());
   RUN(BooleanPages());
@@ -928,6 +972,7 @@ int main() {
   RUN(SparseDictionaryRead());
   RUN(ZeroSizePageDoesNotReuseDictionaryIndices());
   RUN(DeltaInputs());
+  RUN(ShortLastRuns());
   // Published Parquet example: 0..7 at width 3, then three repeated fives.
   const uint8_t wire[] = {3, 0x88, 0xc6, 0xfa, 6, 5};
   RleDecoder decoder;
@@ -1018,7 +1063,7 @@ int main() {
       }
       decoder.Reset({bytes.get(), size - 1}, width);
       bool truncated = false;
-      try { decoder.Read(std::span(values).first(1)); }
+      try { decoder.Read(std::span(values).first(groups * 8)); }
       catch (const EngineError& e) { truncated = e.code() == ErrorCode::Invalid; }
       CHECK(truncated);
     }
@@ -1065,7 +1110,7 @@ int main() {
   // Zero-length/overflowed headers, incomplete varints, missing run payloads.
   for (const std::vector<uint8_t> bad : {
        std::vector<uint8_t>{}, {0}, {1}, {0x80}, {0xff, 0xff, 0xff, 0xff, 0xff},
-       {0x81, 0x80, 0x80, 0x80, 2}, {3}, {2}, {3, 0x88}}) {
+       {0x81, 0x80, 0x80, 0x80, 2}, {3}, {2}}) {
     bool rejected = false;
     try {
       decoder.Reset(bad, 3);
