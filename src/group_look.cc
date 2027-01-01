@@ -373,23 +373,14 @@ class Looks {
   // No look runs, and the caller owns everything here.
   InvokeResult Between(QueryState& query) {
     if (look_output_) {
-      const auto& at = looks_[next_];
-      bool steps = at.many, looks_around = false;
+      std::optional<bool> steps = looks_[next_].many;
       try {
-        if (!failed_.exchange(false)) {
-          if (counts_) counted_ = !IsSmall(CountedRows(*at.look, *look_output_->table));
-          else if (around_) steps = NewInEachTable(guess_, Guess(*around_, *look_output_->table), invocations_.size()) >= kMostStart;
-          else if (const auto sure = TwoSteps(at, guess_ = Guess(*at.look, *look_output_->table)); sure) steps = *sure;
-          else if ((around_ = LookAround(*at.look))) looks_around = true;
-          else steps = false;
-        } else if (around_) {
-          steps = false;
-        }
+        if (!failed_.exchange(false)) steps = Learn(looks_[next_], *look_output_->table);
       } catch (...) {
         if (query.IsTerminal()) throw;
       }
       EndLook();
-      if (!counted_ && !looks_around) Decide(steps);
+      if (steps) Decide(*steps);
     }
     while (next_ < looks_.size()) {
       try {
@@ -397,7 +388,7 @@ class Looks {
       } catch (...) {
         if (query.IsTerminal()) throw;
         EndLook();
-        Decide(!around_ && looks_[next_].many);
+        Decide(looks_[next_].many);
         continue;
       }
       query.ForgiveReads(&failed_);
@@ -417,8 +408,20 @@ class Looks {
   void PrepareLook(const GroupLook& look) {
     look_output_ = std::make_shared<OutputState>();
     look_output_->internal_sink = true;
-    counts_ = !std::exchange(counted_, false) && look.filtered && !around_;
+    counts_ = !std::exchange(counted_, false) && look.filtered;
     SetPipeline(look_, PrepareQuery(counts_ ? *CountQuery(look) : *LookQuery(look), look_output_, true, looking_.size(), limit_));
+  }
+  // Whether two steps are better, by the look that has just ended. Nothing if another one has to follow.
+  std::optional<bool> Learn(const LookAt& at, const Table& result) {
+    if (counts_) {
+      counted_ = !IsSmall(CountedRows(*at.look, result));
+      return counted_ ? std::nullopt : std::optional(at.many);
+    }
+    if (around_) return NewInEachTable(guess_, Guess(*around_, result), invocations_.size()) >= kMostStart;
+    guess_ = Guess(*at.look, result);
+    if (const auto steps = TwoSteps(at, guess_)) return steps;
+    around_ = LookAround(*at.look);
+    return around_ ? std::nullopt : std::optional(false);
   }
   void Decide(bool two_steps) {
     two_steps_.emplace(looks_[next_++].look.get(), two_steps);

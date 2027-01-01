@@ -352,6 +352,17 @@ the file or the table, because the texts that the look does not see can be longe
 knows the length of a text that an expression makes, or that comes from a dictionary in a
 file without the sizes of its texts. Beside the keys, such a text means one step.
 
+If half of the limit may not be enough, one step can still need more than two. Each thread has
+a table of its own there, so a group with many rows is in all of them, each time with a set.
+What counts is the part of a thread's rows that start a group in its table. If that is two
+thirds or more, two steps take a fifth to all of the memory of one step, by measurement with
+2 to 128 threads. Below that they can take up to four times as much. The keys of the rows that a look reads
+can all differ and come again elsewhere, for instance if each of many devices has a row for each
+minute. So the query looks once more, at a thousand or more random places of 32 rows, and takes
+the lower of the two answers. That works only for a table in memory: in a file it would read too
+much. With a filter, with nested keys, and with texts of more than about 170 bytes for a row in
+`x`, `min()` and `max()` together, it stays with one step.
+
 Two steps must give exactly what one step gives. The sum of a part can leave 64 bits where
 the whole does not, so the first step can keep it in 128 (`BoundExpr::exact_sum`). The
 second one checks the whole, with the same error as in one step. An average divides the
