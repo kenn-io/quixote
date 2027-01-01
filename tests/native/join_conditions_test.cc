@@ -12,8 +12,10 @@
 
 #include "array_fixture.h"
 #include "check.h"
-#include "nested.h"
+#include "iterate.h"
 #include "join.h"
+#include "join_conditions.h"
+#include "nested.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
@@ -165,6 +167,50 @@ void WhereEachGoes(const Session& session) {
     }
 }
 
+// A recursion has plans of its own: its first part, what each round reads again, and the repeated part with the parts that it shares. None
+// of their joins may be left with a condition for its pairs.
+void AlsoInRecursions(Session& session) {
+  session.Execute("CREATE TABLE ra AS SELECT range % 5 AS k, range AS x FROM range(100)");
+  session.Execute("CREATE TABLE rb AS SELECT range % 5 AS l, range AS y FROM range(70)");
+  const std::string join = " LEFT JOIN rb ON k = l AND ", rounds = " UNION ALL SELECT ";
+  const auto statements = [&](const std::string& condition) {
+    return Strings{"SELECT count(*) AS n FROM ra" + join + condition,
+                   "WITH RECURSIVE r AS (SELECT count(*) AS n, 0 AS d FROM ra" + join + condition + rounds + "n, d + 1 FROM r WHERE d < 2) SELECT max(n) AS n FROM r",
+                   "WITH RECURSIVE r AS (SELECT 0::BIGINT AS n, 0 AS d" + rounds + "(SELECT count(*) FROM ra" + join + condition + "), d + 1 FROM r WHERE d < 2) SELECT max(n) AS n FROM r",
+                   "WITH RECURSIVE r AS (SELECT k, x, 0 AS d FROM ra" + rounds + "k, x, d + 1 FROM r" + join + condition + " WHERE d < 1) SELECT count(*) - 100 AS n FROM r"};
+  };
+  // Each of the 100 rows has 14 partners, or none.
+  for (const auto& [condition, rows] : std::map<std::string, int64_t>{{"1 = 2", 100}, {"x < 10", 10 * 14 + 90}, {"x < 10 AND y < 35", 10 * 7 + 90}})
+    for (const auto& sql : statements(condition)) {
+      const auto result = session.Sql(sql).Collect();
+      const auto& batch = FirstBatch(result);
+      const auto got = static_cast<int64_t>(detail::CellAt(batch.schema().fields[0].type, detail::Columns(batch)[0], 0).number);
+      if (got != rows) throw std::runtime_error(std::to_string(got) + " rows and not " + std::to_string(rows) + ": " + sql);
+    }
+
+  const auto join_of = [&](const Expr& condition) {
+    const auto query = session.Sql("SELECT * FROM ra").Join(session.Sql("SELECT * FROM rb"), {"k"}, {"l"}, JoinType::Left, condition);
+    const auto& data = detail::QueryAccess::Data(query);
+    return detail::JoinChild{data.input, data.plan};
+  };
+  const auto tested = [](const detail::JoinChild& part) { return part.input->join->filter.has_value(); };
+  for (const auto& condition : {Col("x").Less(Lit(int64_t{10})), Col("y").Less(Lit(int64_t{35}))}) {
+    const auto part = join_of(condition);
+    CHECK(tested(part));
+    auto plan = std::make_shared<detail::IteratePlan>();
+    plan->seed = part;
+    plan->inputs.push_back({part.input, part.plan, nullptr});
+    plan->round = {part, {{part.input, part.plan, nullptr}}};
+    detail::JoinChild root{std::make_shared<detail::Input>(part.plan->schema, std::shared_ptr<const detail::IteratePlan>(std::move(plan))), part.plan};
+    std::vector<detail::SharedProducer> none;
+    detail::FilterBelowJoins(root, none);
+    detail::LeaveKeysOut(root, none);
+    const auto& now = *root.input->iterate;
+    CHECK(!tested(now.seed) && !tested(now.round.root));
+    CHECK(!tested({now.inputs[0].input, {}}) && !tested({now.round.producers[0].input, {}}));
+  }
+}
+
 // A condition that can fail is still only computed for rows that have a partner by their key, and the others go first, as before.
 void TheErrorsStay(const Session& session) {
   const auto a = Table(session, {{1, 5, {}}, {2, 0, {}}, {3, 0, {}}}, "k, x, s"), b = Table(session, {{1, 5, {}}, {2, 4, {}}, {9, 0, {}}}, "l, y, t");
@@ -208,6 +254,7 @@ int main() {
   Session session(MakeTestRuntime({2, 1, 64 << 20}), 32 << 20);
   RUN(TheRowsStay());
   RUN(WhereEachGoes(session));
+  RUN(AlsoInRecursions(session));
   RUN(TheErrorsStay(session));
   RUN(NoPairIsTested());
 }

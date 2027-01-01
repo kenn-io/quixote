@@ -314,8 +314,8 @@ bool MoveSimpleOnes(std::span<Condition> conditions) {
   std::stable_partition(costly, end, simple);
   return true;
 }
+}  // namespace
 
-// Balanced, so that many of them do not nest deeply.
 Condition AllOf(std::span<const Condition> parts) {
   if (parts.size() == 1) return parts.front();
   const auto half = parts.size() / 2;
@@ -325,7 +325,6 @@ Condition AllOf(std::span<const Condition> parts) {
   both->right = right;
   return both;
 }
-}  // namespace
 
 std::optional<std::vector<Condition>> OrderConditions(std::span<const Condition> conditions) {
   std::vector<Condition> ordered;

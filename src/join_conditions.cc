@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "join_conditions.h"
+#include "iterate.h"
 #include "join.h"
 #include "kernels.h"
 #include "scan_predicate.h"
@@ -26,21 +27,6 @@ void AddConjuncts(const ExprPtr& expr, Exprs& out) {
   if (expr->op != Op::And) return out.push_back(expr);
   AddConjuncts(expr->left, out);
   AddConjuncts(expr->right, out);
-}
-
-ExprPtr AllOf(const Exprs& conditions) {
-  ExprPtr all;
-  for (const auto& condition : conditions) {
-    if (!all) {
-      all = condition;
-      continue;
-    }
-    auto both = std::make_shared<BoundExpr>(BoundExpr{Op::And, Type::Boolean, all->nullable || condition->nullable});
-    both->left = std::move(all);
-    both->right = condition;
-    all = std::move(both);
-  }
-  return all;
 }
 
 // Whether a condition that reads no column and cannot fail is true.
@@ -150,11 +136,14 @@ class Rewriter {
  public:
   explicit Rewriter(bool keys) : keys_(keys) {}
   JoinChild Visit(const JoinChild& part) { return {VisitInput(part.input), part.plan}; }
+  void Visit(std::vector<SharedProducer>& producers) {
+    for (auto& producer : producers) producer.input = VisitInput(producer.input);
+  }
 
  private:
   TreePtr<Input> VisitInput(const TreePtr<Input>& input) {
     CheckStack();
-    if (!input->join && !input->set_op) return input;
+    if (!input->join && !input->set_op && !input->iterate) return input;
     // Readers that compute a part again, each for itself, have it as one input here.
     if (const auto known = done_.find(input.get()); known != done_.end()) return known->second.second;
     TreePtr<Input> out = input;
@@ -162,6 +151,13 @@ class Rewriter {
       auto left = Visit(set_op->left), right = Visit(set_op->right);
       if (left.input != set_op->left.input || right.input != set_op->right.input)
         out = std::make_shared<Input>(input->schema, std::make_shared<const SetPlan>(std::move(left), std::move(right), set_op->kind));
+    } else if (input->iterate) {
+      auto recursion = std::make_shared<IteratePlan>(*input->iterate);
+      recursion->seed = Visit(recursion->seed);
+      Visit(recursion->inputs);
+      Visit(recursion->round.producers);
+      recursion->round.root = Visit(recursion->round.root);
+      out = std::make_shared<Input>(input->schema, std::shared_ptr<const IteratePlan>(std::move(recursion)));
     } else {
       out = VisitJoin(input);
     }
@@ -203,7 +199,7 @@ class Rewriter {
 void Rewrite(JoinChild& root, std::vector<SharedProducer>& producers, bool keys) {
   Rewriter rewriter(keys);
   root = rewriter.Visit(root);
-  for (auto& producer : producers) producer.input = rewriter.Visit({producer.input, producer.plan}).input;
+  rewriter.Visit(producers);
 }
 }  // namespace
 
