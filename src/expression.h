@@ -770,6 +770,9 @@ struct ScanProjection {
   // So many of the rows are in memory at once in the next stage, and it cannot do with fewer. To work on them it takes as much
   // again, and so many bytes.
   uint64_t consumer_rows = 0, consumer_bytes = 0;
+  // Each batch goes to another stage on its own, which costs a few microseconds and wakes threads. So a scan can copy small ones
+  // into one. If the stage may keep them, all copies together have to be a small part of the memory.
+  bool hands_on = false, may_stay = true;
   // The consumer takes the rows before this one, in the order of the file.
   uint64_t end_row = UINT64_MAX;
   // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The

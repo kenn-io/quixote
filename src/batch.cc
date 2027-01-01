@@ -882,6 +882,99 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   return BatchAccess::Make(std::move(data));
 }
 
+namespace {
+// Sets bits from `to` on, where they are zero. They are those of `from` from `offset` on, or all ones if it has no bits.
+void AppendBits(std::byte* bits, uint64_t to, const Buffer& from, uint64_t offset, uint64_t count) {
+  for (uint64_t done = 0, taken = 0; done < count; done += taken) {
+    const auto shift = (to + done) % 8, place = offset + done, skip = place % 8;
+    taken = std::min(8 - shift, count - done);
+    unsigned next = 0xFF;
+    if (from.size()) {
+      next = std::to_integer<unsigned>(from.data()[place / 8]) >> skip;
+      if (skip + taken > 8) next |= std::to_integer<unsigned>(from.data()[place / 8 + 1]) << (8 - skip);
+    }
+    bits[(to + done) / 8] |= static_cast<std::byte>((next & ((1U << taken) - 1)) << shift);
+  }
+}
+
+MutableBuffer ZeroBits(const std::shared_ptr<QueryBudget>& budget, uint64_t count) {
+  auto bits = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  std::fill_n(bits.data(), bits.size(), std::byte{});
+  return bits;
+}
+}  // namespace
+
+Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches) {
+  const auto& schema = batches.front().schema();
+  // Calls visit(batch, the number of rows before it), and returns how many rows there are.
+  const auto each = [&](const auto& visit) {
+    uint64_t rows = 0;
+    for (const auto& batch : batches) visit(batch, rows), rows += batch.num_rows();
+    return rows;
+  };
+  const auto rows = each([](const Batch& batch, uint64_t) { RequireCanonicalBatch(batch); });
+  auto data = std::make_shared<BatchData>(budget, schema, rows, std::span<const Column>{});
+  data->columns.reserve(schema.fields.size());
+  for (size_t c = 0; c < schema.fields.size(); ++c) {
+    auto& to = data->columns.emplace_back();
+    const auto& type = schema.fields[c].type;
+    bool nulls = false;
+    each([&](const Batch& batch, uint64_t) { nulls = nulls || Columns(batch)[c].validity.size(); });
+    if (nulls) {
+      auto validity = ZeroBits(budget, rows);
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        AppendBits(validity.data(), before, from.validity, from.offset, batch.num_rows());
+      });
+      to.validity = std::move(validity).Freeze();
+    }
+    if (type.has_byte_offsets()) {
+      const auto join = [&]<class Offset>() {
+        uint64_t bytes = 0;
+        const auto range = [&](const Batch& batch) {
+          const auto& from = Columns(batch)[c];
+          return std::pair(StringOffset(from, from.offset), StringOffset(from, from.offset + batch.num_rows()));
+        };
+        each([&](const Batch& batch, uint64_t) { const auto [begin, end] = range(batch); bytes += static_cast<uint64_t>(end - begin); });
+        if (bytes > static_cast<uint64_t>(std::numeric_limits<Offset>::max())) throw EngineError(ErrorCode::Internal, "joined texts are too long");
+        auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, sizeof(Offset)));
+        auto texts = MutableBuffer::Allocate(budget, bytes);
+        auto* ends = reinterpret_cast<Offset*>(offsets.data());
+        ends[0] = 0;
+        each([&](const Batch& batch, uint64_t before) {
+          const auto& from = Columns(batch)[c];
+          const auto [begin, end] = range(batch);
+          const auto* source = reinterpret_cast<const Offset*>(from.offsets.data()) + from.offset;
+          const auto shift = static_cast<Offset>(ends[before] - static_cast<Offset>(begin));
+          for (uint64_t row = 1; row <= batch.num_rows(); ++row) ends[before + row] = static_cast<Offset>(source[row] + shift);
+          if (end > begin) std::memcpy(texts.data() + ends[before], from.values.data() + begin, static_cast<size_t>(end - begin));
+        });
+        to.values = std::move(texts).Freeze();
+        to.offsets = std::move(offsets).Freeze();
+        to.offset_width = sizeof(Offset);
+      };
+      if (type.offset_width() == 8) join.template operator()<int64_t>();
+      else join.template operator()<int32_t>();
+    } else if (type == Type::Boolean) {
+      auto values = ZeroBits(budget, rows);
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        if (batch.num_rows()) AppendBits(values.data(), before, from.values, from.offset, batch.num_rows());
+      });
+      to.values = std::move(values).Freeze();
+    } else {
+      const auto width = ValueBitWidth(type) / 8;
+      auto values = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        if (batch.num_rows()) std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
+      });
+      to.values = std::move(values).Freeze();
+    }
+  }
+  return BatchAccess::Make(std::move(data));
+}
+
 uint64_t ExportBatch(const Batch& batch) {
   RequireCanonicalBatch(batch);
   const auto& data = BatchAccess::Get(batch);

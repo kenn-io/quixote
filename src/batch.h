@@ -170,4 +170,6 @@ uint64_t ExportTableBuffers(const Table& table);
 // With `needed`, one for each column, those with a zero stay empty: nothing may read them.
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
                   const Batch& input, bool check = true, std::span<const uint8_t> needed = {});
+// Copies the rows of these batches into one. No column may be nested.
+Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches);
 }  // namespace quixote::detail

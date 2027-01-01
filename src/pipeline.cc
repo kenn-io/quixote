@@ -992,6 +992,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             parts.made_row_bytes += type.is_nested() ? 2 * sizeof(int64_t) : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8;
       parts.consumer_rows = output_->retained_rows / 2;
       parts.consumer_bytes = output_->sink_bytes;
+      parts.hands_on = output_->internal_sink && !plan_->aggregate && !collect_ && ReadsAhead();
+      parts.may_stay = !output_->accepts_gathered;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
