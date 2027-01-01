@@ -68,7 +68,8 @@ const std::vector<Case> kCases = {
     // A small table that has one row, without any subquery.
     {"SELECT count(*) FROM f, one WHERE id >= v", 50, 1},
     {"SELECT count(*) FROM f JOIN one ON id >= v", 50, 1},
-    {"SELECT count(*) FROM f, three WHERE id < v", 3, 10},
+    // Of several rows the scan gets the range that their values leave.
+    {"SELECT count(*) FROM f, three WHERE id < v", 3, 1},
     // Through the steps between the scan and the comparison.
     {"SELECT count(*) FROM (SELECT id AS n, half FROM f) WHERE n >= (SELECT v FROM one)", 50, 1},
     {"SELECT count(*) FROM (SELECT id, count(*) FROM f GROUP BY id) WHERE id >= (SELECT v FROM one)", 50, 1},
