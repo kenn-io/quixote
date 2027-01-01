@@ -9,7 +9,7 @@ import pytest
 import quixote._native
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not import a module with an unknown function")
+@pytest.mark.skipif(sys.platform == "win32", reason="On Windows the start of the module looks for them")
 def test_this_python_has_every_name_that_the_module_uses():
     command = ["nm", "-u"] if sys.platform == "darwin" else ["nm", "-D", "-u"]
     lines = subprocess.run([*command, quixote._native.__file__], check=True, capture_output=True, text=True).stdout.splitlines()

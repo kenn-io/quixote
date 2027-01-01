@@ -70,6 +70,9 @@ uv pip install --no-build-isolation --no-deps -e .
 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile --max-worker-restart 0
 ```
 
+The build also has the program `quixote`, which runs SQL from a shell: see `build/dev/quixote --help`. It
+reads Parquet files only if the build has Parquet, as with the preset `parquet`.
+
 `-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
 of them. Without `--max-worker-restart 0`, a file that crashes is started again up to 16
 times. Leave all three out to stop in a debugger.
@@ -178,6 +181,13 @@ The development build additionally provides `_quixote_test` for real PMR failure
 and Python producer tests; it is not installed in the wheel. The wheel tag
 describes the local OS/CPython ABI. These builds do not establish manylinux,
 abi3, universal macOS binaries or support for older macOS releases.
+
+The Linux wheels of a release have their functions in another order than this
+build. `scripts/build_wheels.py` sets `QUIXOTE_START_TOGETHER=ON`. Then
+`scripts/link_start_first.py` links `_native` twice and runs a few queries in
+between, with a breakpoint on each function. The second link puts the functions
+that ran side by side. So the first start after a boot, or in a new container,
+reads less of the library from the disk.
 
 Install native artifacts into a local prefix and use `find_package(Quixote
 CONFIG REQUIRED)` with `Quixote::core` or `Quixote::interchange`. The package

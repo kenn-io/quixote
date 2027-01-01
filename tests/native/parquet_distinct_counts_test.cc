@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // When count(DISTINCT x) with other aggregates beside it takes two groupings: only if the statistics of a file promise many keys.
 // Nobody knows them for a table in memory. So the same rows go both ways, and have to give the same.
+#include "array_fixture.h"
 #include "parquet_answers.h"
 #include "check.h"
 #include "filter_pushdown.h"
@@ -176,6 +177,26 @@ void ThePlanSeesOneGrouping(const Folder& folder) {
   for (const std::string values : {"count(DISTINCT x + 9223372036854775807) AS xs, sum(price) AS v", "count(DISTINCT x) AS xs, max(x + 9223372036854775807) AS v"})
     CHECK(tables.RowsGrouped("SELECT * FROM " + groups(values) + " WHERE lot = 200") == 0);
 }
+
+// Each part of a file has its own dictionary, with other texts for the same numbers. A thread looks at a text once for each
+// dictionary, and no text may be missing or count twice. Every text comes five times in its part, next to some that are NULL.
+void TextsOfSeveralDictionaries(const Folder& folder) {
+  const auto runtime = MakeTestRuntime({2, 1, 256 << 20});
+  Session session(runtime, 128 << 20);
+  for (const auto& [parts, each] : {std::pair{6, 40}, {12, 1000}}) {
+    const auto rows = std::to_string(6 * each), all = std::to_string(6 * each * parts), path = (folder.path / ("texts" + all + ".parquet")).string();
+    WriteParquet(session.Sql("SELECT range AS r, CASE WHEN range % " + rows + " < " + std::to_string(5 * each) + " THEN 'part ' || (range // " + rows + ") || ', text ' || (range % " + std::to_string(each) +
+                             ") END AS s FROM range(" + all + ")"), path, {.row_group_rows = static_cast<uint32_t>(6 * each), .page_rows = static_cast<uint32_t>(2 * each)});
+    session.RegisterQuery("texts", ScanParquet(session, path));
+    const auto count = [&](const std::string& sql) { return Values(session.Sql(sql).Collect()); };
+    CHECK(count("SELECT count(DISTINCT s) AS n FROM texts") == std::vector{Cell(parts * each)});
+    // Of each part the first texts are left, and one row of them.
+    CHECK(count("SELECT count(DISTINCT s) AS n FROM texts WHERE r % " + rows + " < " + std::to_string(each / 2)) == std::vector{Cell(parts * each / 2)});
+    CHECK(count("SELECT count(DISTINCT s) AS n FROM texts WHERE r % 2 = 1") == std::vector{Cell(parts * each / 2)});
+    CHECK(count("SELECT count(DISTINCT s) AS n FROM texts WHERE r % " + rows + " >= " + std::to_string(5 * each)) == std::vector{Cell(0)});
+    CHECK(count("SELECT count(DISTINCT s) AS n, min(s) AS least, count(*) AS rows FROM texts") == std::vector{Cell(parts * each)});
+  }
+}
 }  // namespace
 
 int main() try {
@@ -186,6 +207,7 @@ int main() try {
   LargeNumbersAddUp(folder);
   AllElseTakesOne(folder);
   ThePlanSeesOneGrouping(folder);
+  TextsOfSeveralDictionaries(folder);
 } catch (const std::exception& error) {
   std::fprintf(stderr, "%s\n", error.what());
   return 1;
