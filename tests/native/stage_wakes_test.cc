@@ -503,6 +503,10 @@ void LockFreeTableAggregateEndsCleanly() {
 
   // 6. Error in one batch (int64 overflow in sum(b)) propagates cleanly without hanging peers.
   {
+    const struct ResetStep {
+      ~ResetStep() { ReadAheadSettings().step_rows = rows; }
+      const uint64_t rows = ReadAheadSettings().step_rows.exchange(2);
+    } reset;
     std::vector<Batch> batches;
     batches.push_back(FixtureBatch(kPairs, {{int64_t{1}, int64_t{2}}, {int64_t{10}, int64_t{20}}}));
     batches.push_back(FixtureBatch(kPairs, {{int64_t{3}, int64_t{4}}, {INT64_MAX, int64_t{1}}}));
@@ -538,6 +542,10 @@ void LockFreeTableAggregateEndsCleanly() {
 
   // 7. Cancellation after one step ends cleanly across all contexts.
   {
+    const struct ResetStep {
+      ~ResetStep() { ReadAheadSettings().step_rows = rows; }
+      const uint64_t rows = ReadAheadSettings().step_rows.exchange(4);
+    } reset;
     const Table table = make_table(20, 4, 2);
     for (const size_t threads : {size_t{1}, size_t{3}}) {
       for (uint64_t seed = 0; seed < 4; ++seed) {
@@ -547,9 +555,14 @@ void LockFreeTableAggregateEndsCleanly() {
         const auto output = std::make_shared<OutputState>();
         auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
         std::atomic<int> steps{0};
+        std::atomic<bool> checked_incomplete{false};
         const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
           const auto result = invoke(state, index);
-          if (steps.fetch_add(1, std::memory_order_relaxed) == 2) state.Cancel();
+          if (steps.fetch_add(1, std::memory_order_relaxed) == 2) {
+            CHECK(!output->complete.load(std::memory_order_acquire));
+            checked_incomplete.store(true, std::memory_order_relaxed);
+            state.Cancel();
+          }
           return result;
         }, {}, [output] { output->Fail(); }, kContexts);
         bool cancelled = false;
@@ -558,7 +571,7 @@ void LockFreeTableAggregateEndsCleanly() {
         } catch (const EngineError& error) {
           cancelled = error.code() == ErrorCode::Cancelled;
         }
-        CHECK(cancelled);
+        CHECK(cancelled && checked_incomplete.load(std::memory_order_relaxed));
       }
     }
   }
