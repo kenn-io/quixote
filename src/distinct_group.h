@@ -229,7 +229,9 @@ struct DistinctReducer {
 // duplicate dropping, and single-run disk spill handoff.
 class DistinctState {
  public:
-  static constexpr size_t kPartitionThreshold = 8192;
+  // A context keeps so many different rows in a table of its own, before there are partitions. In DistinctParts, half as many that
+  // wait are worth a pass. A test can set it, so that a few rows do the same as many.
+  static std::atomic<size_t>& SmallSetRows();
   // A context adds the rows of a partition to its table once so many wait there.
   static constexpr size_t kPassRows = 4096;
   static constexpr size_t kSharedTaskRows = 8192;
@@ -276,7 +278,7 @@ class DistinctState {
                 const BoundPlan& plan,
                 std::span<const DistinctOperand> operands,
                 size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes(),
-                uint32_t max_row_text = kMaxRowText, size_t partition_threshold = kPartitionThreshold);
+                uint32_t max_row_text = kMaxRowText, size_t partition_threshold = SmallSetRows().load(std::memory_order_relaxed));
   ~DistinctState() = default;
 
   DistinctState(const DistinctState&) = delete;

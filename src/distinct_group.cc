@@ -703,6 +703,11 @@ bool DistinctReducer::Step(std::pmr::memory_resource* resource, DistinctTable& t
 
 // --- DistinctState ---
 
+std::atomic<size_t>& DistinctState::SmallSetRows() {
+  static std::atomic<size_t> rows{8192};
+  return rows;
+}
+
 bool DistinctState::HasDistinct(const BoundPlan& plan) {
   return plan.aggregate && std::ranges::any_of(plan.values, [](const auto& v) {
     return IsDistinctAggregate(v->op);
@@ -822,7 +827,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   if (!chosen_p) return;
 
   if (op.layout.kind) {
-    op.parts.emplace(table_resource_, budget_, *op.layout.kind, key_count_ && plan_.keys[0]->nullable, contexts_, chosen_p, chosen_chunk);
+    op.parts.emplace(table_resource_, budget_, *op.layout.kind, key_count_ && plan_.keys[0]->nullable, contexts_, chosen_p, chosen_chunk, partition_threshold_ / 2);
     if (asks_) op.parts->AskForRoom(&*room_);
     op.partitioned.store(true, std::memory_order_release);
     return;
