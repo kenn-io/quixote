@@ -286,8 +286,8 @@ void Decoder::Token() {
     EndBlock();
   } else {
     const size_t length = code.value + Bits(code.kind & Code::kCount);
-    const auto far = Next(distances_);
-    const size_t distance = far.value + Bits(far.kind & Code::kCount);
+    const auto back = Next(distances_);
+    const size_t distance = back.value + Bits(back.kind & Code::kCount);
     if (distance > produced_ - member_start_ || length > output_.size() - produced_) Invalid("invalid DEFLATE back-reference");
     for (size_t i = 0; i < length; ++i, ++produced_) output_[produced_] = output_[produced_ - distance];
   }
@@ -364,11 +364,11 @@ void Decoder::Tokens(size_t count) {
       }
       take(code.bits);
       const size_t length = code.value + take(code.kind & Code::kCount);
-      auto far = first(distances_);
-      if (far.kind & Code::kMore) far = rest(distances_, far);
-      if (!far.kind) Invalid("invalid DEFLATE Huffman code");
-      take(far.bits);
-      const size_t distance = far.value + take(far.kind & Code::kCount);
+      auto back = first(distances_);
+      if (back.kind & Code::kMore) back = rest(distances_, back);
+      if (!back.kind) Invalid("invalid DEFLATE Huffman code");
+      take(back.bits);
+      const size_t distance = back.value + take(back.kind & Code::kCount);
       if (distance > static_cast<size_t>(out - member)) Invalid("invalid DEFLATE back-reference");
       auto* const end = out + length;
       if (distance >= 16) {

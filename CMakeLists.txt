@@ -65,6 +65,10 @@ if(WIN32)
   # the SQL front end recurses about 1.5 MiB deep at its nesting limits.
   string(APPEND CMAKE_EXE_LINKER_FLAGS " /STACK:8388608")
 endif()
+if(NOT WIN32)
+  # The headers of Windows define these two words as nothing. So a variable with such a name compiles everywhere else and fails there.
+  add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:near=> $<$<COMPILE_LANGUAGE:CXX>:far=>)
+endif()
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 # Lets the linker leave out functions that nobody calls. MSVC's compilers do this anyway.
