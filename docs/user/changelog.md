@@ -112,8 +112,10 @@ Each change was measured against the code right before it, mostly on workstation
 ### What can disappoint { #disappoint-090 }
 
 - **Registered tables with categories are slower in two cases.** `SELECT *` of everything takes some milliseconds each time, 5 for 2 million rows, because
-  it writes the texts out. And if a query computes a text for every row and has very little memory, it can take ten times as long: `GROUP BY upper(d)` over
-  a million rows 110 and not 9 ms, with 16 threads and 40 MiB. With enough memory it takes as long as before (#1484, to be repaired with #1256).
+  it writes the texts out. And with many threads and only a few megabytes of memory for each of them, the threads can wait for each other most of the time.
+  `GROUP BY upper(d)` over a million rows takes 110 and not 9 ms, with 16 threads and 40 MiB. The worst that we found is a sort above `EXISTS` on such a
+  text: 300,000 rows take 3 seconds and not 0.03 with 32 threads and 6 MiB, and about as long as before with 8 threads. A higher `query_memory_limit` or
+  fewer threads help, and with enough memory all of this takes as long as before (#1484, to be repaired with #1256).
 - **A filter on the key of a grouping whose values can fail** is tested for each row and not for each group. Mostly that is faster. In the worst case that
   we found it costs 2.3 times the work (#1574).
 - **Counts of different values beside the `min` or `max` of a text** take 1.2 to 1.4 times as long in a few cases, mostly with 64 threads and more (#1547).
