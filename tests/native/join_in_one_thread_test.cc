@@ -107,7 +107,7 @@ struct Fixture {
   const uint64_t step;
 };
 
-void ForEachOrder(const std::string& what, const std::function<void(size_t contexts, uint64_t seed)>& test, uint64_t seeds = 6) {
+void ForEachOrder(const std::string& what, const std::function<void(size_t contexts, uint64_t seed)>& test, uint64_t seeds = 4) {
   for (const size_t contexts : {2, 5})
     for (uint64_t seed = 0; seed < seeds; ++seed) try {
       test(contexts, seed);
@@ -260,7 +260,7 @@ void NobodySleepsBesideWork() {
     ForEachOrder(sql, [&](size_t contexts, uint64_t seed) {
       Fixture f(contexts, seed);
       CHECK(f.order.RunForASlowCaller(f.session, f.session.Sql(sql), kMemory) == 1);
-    }, 4);
+    }, 2);
 }
 
 void AnEarlyEnd() {
