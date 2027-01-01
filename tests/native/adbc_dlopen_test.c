@@ -53,11 +53,32 @@ static void LoadAndQuery(const char* path) {
   CHECK(TestLibraryClose(library) == 0);
 }
 
+/* A program that has the Python module as its driver, and starts Python later. An import of that file cannot work any more, because
+ * its references to Python stay empty. It has to say so, and not to crash. */
+static void StartPythonLate(const char* path, const char* python) {
+  CHECK(TestLibraryOpen(path));
+#if defined(_WIN32)
+  TestLibrary library = TestLibraryOpen(python);
+#else
+  TestLibrary library = dlopen(python, RTLD_NOW | RTLD_GLOBAL);
+#endif
+  if (!library) fprintf(stderr, "%s\n", TestLibraryError());
+  CHECK(library);
+  void (*start)(int) = (void (*)(int))TestLibrarySymbol(library, "Py_InitializeEx");
+  int (*run)(const char*) = (int (*)(const char*))TestLibrarySymbol(library, "PyRun_SimpleString");
+  CHECK(start && run);
+  start(0);
+  CHECK(run("try: import _native\n"
+            "except ImportError as error: assert 'before it started Python' in str(error), error\n"
+            "else: raise AssertionError('no error')\n") == 0);
+}
+
 int main(int argc, char** argv) {
-  CHECK(argc == 2);
+  CHECK(argc == 2 || argc == 3);
   /* A driver manager may close the driver and load it again. Neither may leak. */
   LoadAndQuery(argv[1]);
   LoadAndQuery(argv[1]);
+  if (argc == 3) StartPythonLate(argv[1], argv[2]);
   puts("adbc_dlopen_test passed");
   return 0;
 }

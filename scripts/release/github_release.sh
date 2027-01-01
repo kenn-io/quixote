@@ -35,7 +35,7 @@ say "it calls itself $version" grep -qxF "version = \"$version\"" <(git show "$c
 # Everything but these files can change what is in a package: the sources, the build scripts, the workflows that build and publish
 # the packages, and the versions of the libraries.
 matters() {
-  grep -vE '^(docs|examples|tests|benchmarks|scripts/release|\.github/assets)/|^[A-Z]+\.md$|^zensical\.toml$|^(pyproject\.toml|uv\.lock)$|^\.github/workflows/(ci|docs|nightly|sanitizers|windows)\.yml$'
+  grep -vE '^(docs|examples|tests|benchmarks|scripts/release|\.github/assets)/|^[A-Z]+\.md$|^(zensical\.toml|renovate\.json)$|^(pyproject\.toml|uv\.lock)$|^\.github/workflows/(ci|docs|nightly|sanitizers|windows)\.yml$'
 }
 changed=$(git diff --name-only "$engine" "$commit" | matters)
 say "the packages are built from the sources and with the scripts of ${engine:0:9}${changed:+, but these differ: $changed}" [ -z "$changed" ]
