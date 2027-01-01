@@ -233,7 +233,7 @@ void SeesFilesThatComeAndGo() {
 void ChangesDuringAQuery(size_t count) {
   for (const bool replaced : {true, false}) {
 #if defined(_WIN32)
-    if (replaced) continue;  // There nobody can replace a file that is open, and the query keeps a single file open.
+    if (replaced && count == 1) continue;  // There nobody can replace a file that is open, and only a query over one file keeps it open.
 #endif
     std::vector<std::optional<int64_t>> answers;
     for (const bool kept : {false, true}) {
@@ -480,11 +480,12 @@ void CountsAllThatItKeeps() {
   }
   // Files with different columns. The session keeps one NULL for each column that some do not have, for all files together.
   Fixture f;
-  const auto paths = Files(f, 5);
+  auto paths = Files(f, 5);
   std::string list;
   for (size_t i = 0; i < paths.size(); ++i) {
+    paths[i] = fs::path(paths[i]).generic_string();  // The session finds its footers by the paths as the statement writes them.
     WriteParquet(f.session->Sql(i % 2 ? "SELECT range AS v, 'x' AS odd FROM range(10)" : "SELECT CAST(range AS INTEGER) AS v, range AS even, range AS more FROM range(10)"), paths[i]);
-    list += (i ? ", '" : "'") + fs::path(paths[i]).generic_string() + "'";
+    list += (i ? ", '" : "'") + paths[i] + "'";
   }
   f.before = f.held();
   (void)f.session->Sql("SELECT min(v), count(odd) FROM read_parquet([" + list + "], union_by_name = true)").Collect();
@@ -504,11 +505,12 @@ void GrowthCountsWithoutAsking() {
   RegisterParquet(*f.session, "large", large);
   RegisterParquet(*f.session, "small", small);
   const auto both = f.held() - f.before;
-  catalog.most_kept_bytes = both + 1000;
+  constexpr uint64_t spare = 10'000;  // The statements over the small file take less, and the one over the large file far more.
+  catalog.most_kept_bytes = both + spare;
   const auto kept = catalog.FindOpened("parquet", {large}, {});
   CHECK(kept && f.Smallest("small") == 9000 && catalog.FindOpened("parquet", {large}, {}) == kept);
   const auto running = f.session->Sql("SELECT sum(v) FROM large WHERE v < 1003");
-  CHECK(f.Smallest("large") == 1000 && f.held() - f.before > both + 1000);
+  CHECK(f.Smallest("large") == 1000 && f.held() - f.before > both + spare);
   CHECK(f.Smallest("small") == 9000);
   CHECK(!catalog.FindOpened("parquet", {large}, {}) && catalog.FindOpened("parquet", {small}, {}));
   kept->held->Add(1 << 20);
