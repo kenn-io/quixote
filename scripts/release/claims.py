@@ -254,17 +254,18 @@ def files(folder: Path) -> None:
     sql("  read", f"SELECT sum(riders) AS s FROM '{folder}/[ab].parquet'")
     sql("  union_by_name", f"SELECT sum(riders) AS s FROM read_parquet('{folder}/[ab].parquet', union_by_name => true)")
 
-    # Long texts with 64-bit offsets, as Polars writes them, and a sort that goes to disk. Texts of one length would take another way.
-    names, rows = pa.array(["a" * 400, "b" * 401, "c" * 402], pa.large_string()), np.arange(60_000)
-    pq.write_table(pa.table({"i": rows * 7919 % 60_000, "name": names.take(pa.array(rows * rows % 7 % 3))}), folder / "t.parquet", row_group_size=5000)
-    pq.write_table(pa.table({"name": names.take(pa.array(rows[:2000] % 3))}), folder / "u.parquet")
-    kept = f"SELECT name, i FROM '{folder}/t.parquet' AS t WHERE EXISTS (FROM '{folder}/u.parquet' AS u WHERE u.name = t.name) ORDER BY i"
+    # Long texts with 64-bit offsets, as Polars writes them, and a sort on disk. Some of its blocks there have only one row.
+    names, rows = pa.array(["a" * 6000, "b" * 6007, "c" * 6014], pa.large_string()), np.arange(20_000)
+    pq.write_table(pa.table({"i": rows * 7919 % len(rows), "name": names.take(pa.array(rows * rows % 7 % 3))}), folder / "t.parquet", row_group_size=5000)
+    pq.write_table(pa.table({"name": names}), folder / "u.parquet")
 
-    def sorted_rows(mebibytes: int) -> int:
-        with qe.Session(qe.Runtime(cpu_threads=1, spill_directory=folder, max_spill_bytes=1 << 30), query_memory_limit=mebibytes << 20) as own:
-            return sum(batch.num_rows for batch in own.sql(kept).stream())
+    def sorted_rows() -> str:
+        runtime = qe.Runtime(cpu_threads=1, spill_directory=folder, max_spill_bytes=1 << 30)
+        with qe.Session(runtime, query_memory_limit=1 << 20) as own:
+            kept = f"SELECT name, i FROM '{folder}/t.parquet' AS t WHERE EXISTS (FROM '{folder}/u.parquet' AS u WHERE u.name = t.name) ORDER BY i"
+            return f"{sum(batch.num_rows for batch in own.sql(kept).stream())} rows, to disk: {runtime.stats()['total_spilled_bytes'] > 0}"
 
-    say("long texts sorted with 2 to 8 MiB", lambda: [sorted_rows(mebibytes) for mebibytes in (2, 3, 4, 6, 8)])
+    say("long texts sorted on disk", sorted_rows)
 
 
 print("quixote-engine", metadata.version("quixote-engine"))
