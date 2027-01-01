@@ -66,7 +66,7 @@ uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session 
 ```
 
 **7. Compare.** Each engine has one result file for a round. `median_ms` in it is the time of a query, and `samples_ms` has the
-single runs. Our times are in [`benchmarks.json`](../docs/user/assets/benchmarks.json) as `queries_ms`. They are
+single runs. Our times are in [`benchmarks.json`](https://github.com/kenn-io/quixote/blob/92e286d7bff71dfea7535fb456aaeb7bd8720c6e/benchmarks.json) as `queries_ms`. They are
 medians over all runs of all rounds. Compare the ratio between two engines, and not their times,
 unless you have the same processor. If a ratio differs from ours by more than your rounds do, please
 [open an issue](https://github.com/kenn-io/quixote/issues) and attach your result files and `suite.json`.
@@ -284,7 +284,7 @@ uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-da
 uv run --no-sync python scripts/publish_benchmarks.py write
 ```
 
-`collect` writes `docs/user/assets/benchmarks.json` and stops if a reader could
+`collect` writes `benchmarks.json` at the top of that branch and stops if a reader could
 not trust the result. It needs:
 
 - every engine, thread count, set of files, condition and round that `whole_set.py` lists,
