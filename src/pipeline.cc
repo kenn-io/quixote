@@ -1231,8 +1231,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
     if (tuples < 1 || read < 1 || !input_rows_known_) return;
     const auto expected = tuples * std::max(1.0, static_cast<double>(input_rows_) / read) / static_cast<double>(distinct_->num_operands());
-    // A number or a pair takes up to so much there, as its arrays grow in steps. With texts it is what they take now.
-    const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 40.0;
+    // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
+    // it is what they take now.
+    const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;
     const auto room = static_cast<double>(budget_->state()->limit) / (has_variable_groups_ ? 4 : 3);  // See DistinctMemoryPressure.
     const auto files = std::min<uint64_t>(static_cast<uint64_t>(std::min(1.05 * expected * bytes / room, 1e9)) + 1,
                                           std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
