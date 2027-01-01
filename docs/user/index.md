@@ -62,7 +62,7 @@ and time series that catches many of their mistakes before it reads a row.
 </div>
 
 <p class="qx-install-note" markdown>
-uv and pip install the Python package. [dbc](https://docs.columnar.tech/dbc/) installs the [ADBC driver](adbc.md), for Go, Java, R, Rust, and other languages.
+uv and pip install the Python package, which also has the [command `quixote`](command.md) for a terminal. [dbc](https://docs.columnar.tech/dbc/) installs the [ADBC driver](adbc.md), for Go, Java, R, Rust, and other languages.
 </p>
 
 </div>

@@ -12,9 +12,9 @@ published to PyPI.
 
 <small>2027-01-02</small>
 
-The Python package is half as large. SQL can join each row with the nearest one in time. With little memory, queries use all their threads in most cases
-where only one of them worked. Joins of tables in memory take less time, and `count(DISTINCT)` takes about half the time and memory. Almost all that 0.9.0
-made slower is repaired: [the table below](#repaired-0100) has it.
+The new program `quixote` runs SQL and Sancho from a terminal, without Python. The Python package is half as large. SQL can join each row with the nearest
+one in time. With little memory, queries use all their threads in most cases where only one of them worked. Joins of tables in memory take less time, and
+`count(DISTINCT)` takes about half the time and memory. Almost all that 0.9.0 made slower is repaired: [the table below](#repaired-0100) has it.
 
 **When you upgrade**
 
@@ -27,6 +27,17 @@ made slower is repaired: [the table below](#repaired-0100) has it.
   it (#1605, #1617). No answer changes by that.
 - **Some queries hold more memory than before,** because all threads work: a copy of a Parquet file, and sorts of tables in very many tiny pieces. A
   session also keeps up to 64 MiB for the files that it has read. [The last section](#disappoint-0100) has the numbers.
+
+### The program `quixote` { #command-0100 }
+
+- **`quixote "SELECT count(*) FROM 'trips/*.parquet'"`** runs a query in a terminal or a script. The program is one file for Linux, macOS or Windows, and
+  needs no Python. [Each release](https://github.com/kenn-io/quixote/releases/latest) has it from now on. It runs statements and files with SQL or Sancho,
+  one after the other in one session, and writes the rows as a table, as CSV or as one JSON object for each row. `SELECT 1` takes 8 ms with up to 8
+  threads, and 45 ms through Python (#1693, #1723).
+- **The Python package has the same program as a command.** Try it without an installation: `uvx quixote-engine "SELECT 42 AS answer"` (#1723).
+- **`--time`** tells how many seconds each statement took (#1723).
+
+[Command line](command.md) says how to get it and what it can do.
 
 ### New in SQL { #sql-0100 }
 
@@ -82,6 +93,8 @@ Each change was measured against the code right before it, mostly on workstation
   [@chicagobuss](https://github.com/chicagobuss) found and measured this, thank you (#1673). If the files of a folder have different columns, the first
   query is planned in 23 to 63 % less time (#1711).
 - **Files that are sorted by the column of the filter** take up to 40 % less time with many threads (#1675).
+- **`LIKE 'abc%z'`** skips the parts of a file that cannot have a match, as `LIKE 'abc%'` does: an example takes 2.7 and not 13.9 ms (#1730). The report is
+  by [@chicagobuss](https://github.com/chicagobuss), too.
 - **The first start after a boot,** or in a new container, takes 11 to 16 % less time with the packages for Linux. They read half as much of the library
   from the disk (#1699). On a machine with 64 cores, each start is a millisecond faster (#1663).
 - **Small registered tables with categories** take only as many threads as they have work for. A `GROUP BY` over 100,000 rows takes 0.5 and not 0.8 ms with
@@ -106,6 +119,8 @@ Each change was measured against the code right before it, mostly on workstation
 Each row is from one pull request. "Before" is the code right before it, which had some of the other repairs already.
 
 - **Queries that failed by chance with little memory** although the limit was enough: a join above a sort that goes to disk (#1694).
+- **Parquet files of Impala 1.2** with columns of few different values could not be read ("truncated Parquet packed run"). Thanks to
+  [@andrewwowens](https://github.com/andrewwowens) for the report and the bytes in it (#1733).
 - **In Sancho, a row whose range is empty** no longer ends the program with the error of a row from before that range (#1689).
 - **In ADBC, a `DROP TABLE` that was cancelled** could drop the table all the same (#1718).
 
