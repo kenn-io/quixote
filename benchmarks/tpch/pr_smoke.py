@@ -1990,8 +1990,8 @@ def prepare_worktree_and_build(
             raise BuildPhaseError("infra", f"there is no {SHIFTED_SOURCE} to shift the code with")
         with source.open("a", encoding="utf-8") as text:
             # Each function has a section of its own, and the linker drops those that nobody uses. "R" keeps this one. On a Mac
-            # the bytes belong to the function before them.
-            section = ".text" if sys.platform == "darwin" else '.section .text.shift,\\"axR\\",@progbits'
+            # the bytes need a name that has to stay.
+            section = ".text\\n.no_dead_strip _QxPad\\n_QxPad:" if sys.platform == "darwin" else '.section .text.shift,\\"axR\\",@progbits'
             text.write(f'\nasm("{section}\\n.skip {shift}, 0x90\\n.text");\n')
 
     # Clear previous build directory so stale CMake cache entries and orphaned

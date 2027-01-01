@@ -149,8 +149,8 @@ void EveryTypeOfTime() {
     try { (void)times(Type::Time(TimeUnit::Nano), {0, 3000}, every, within); } catch (const EngineError& error) { code = error.code(); }
     CHECK(code == ErrorCode::NotImplemented);
   }
-  const int64_t far = INT64_C(9'000'000'000'000'000'000);  // nanoseconds
-  CHECK(times(Type::Timestamp(TimeUnit::Nano), {-far, far}, {far / 3 * 2 / 1000, "microsecond"}, {1, "minute"}).second == (V{5, kNull, kNull, 6}));
+  const int64_t late = INT64_C(9'000'000'000'000'000'000);  // nanoseconds
+  CHECK(times(Type::Timestamp(TimeUnit::Nano), {-late, late}, {late / 3 * 2 / 1000, "microsecond"}, {1, "minute"}).second == (V{5, kNull, kNull, 6}));
   CHECK(times(Type::UInt64, {INT64_MAX - 1, INT64_MIN + 1}, 1).first == (V{INT64_MAX - 1, INT64_MAX, INT64_MIN, INT64_MIN + 1}));
 }
 

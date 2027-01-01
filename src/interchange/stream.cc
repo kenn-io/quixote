@@ -144,7 +144,7 @@ class ImportedStream final : public BatchSource, public QueryReads {
     if (!has_columns()) return out;
     for (size_t i = 0; i < out.size(); ++i) {
       const ArrowSchema* child = columns_ ? schemas_[i] : c_schema.value.children[i];
-      if (child && child->dictionary) out[i] = 1;
+      if (child && child->dictionary) out[i] = HasTextEntries(*child) ? 2 : 1;
     }
     return out;
   }

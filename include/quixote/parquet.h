@@ -118,6 +118,14 @@ struct ParquetWriteOptions {
   // its own ID and then those of the fields inside it, depth first. A list or a map has the IDs of its element, or of
   // its key and its value, after its own. No ID is negative, and none occurs twice.
   std::vector<std::vector<int32_t>> field_ids = {};
+  // Top-level integer, text or binary columns to write split-block Bloom filters for.
+  // Empty (the default): write no Bloom filters.
+  std::vector<std::string> bloom_filter_columns = {};
+  // Target false positive ratio in (0, 1). Default 0.01 when bloom_filter_columns is non-empty.
+  std::optional<double> bloom_filter_false_positive_ratio = {};
+  // Maximum bitset size in bytes for one column in one row group, rounded down to a power of two
+  // in [32, 8 MiB] (excluding the header). Default 1 MiB when bloom_filter_columns is non-empty.
+  std::optional<uint32_t> bloom_filter_max_bytes = {};
 };
 QUIXOTE_EXPORT void WriteParquet(const Query&, const std::string& path,
     ParquetWriteOptions = {}, ExecutionOptions = {});
@@ -146,6 +154,7 @@ struct ParquetFileInfo {
   uint64_t rows = 0;
   uint64_t bytes = 0;         // Of the whole file.
   uint64_t footer_bytes = 0;  // Of the metadata, without the 8 bytes behind it.
+  uint64_t bloom_filters_omitted = 0;  // Requested column chunks whose Bloom filter did not fit the memory limit.
   std::vector<ParquetColumnInfo> columns = {};
 };
 // Writes one Parquet file to `file`. Waits for a slow one with little memory. A temporary file on the local disk
