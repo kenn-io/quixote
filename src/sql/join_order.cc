@@ -240,6 +240,7 @@ struct LookupFilter {
 struct EquivClass {
   std::vector<EquivMember> members;  // at most 1 canonical member per leaf
   uint32_t leaf_mask = 0;            // valid when leaves.size() <= 32
+  bool counted = false;              // Whether somebody has counted the values of a member.
   Position pos{};
   std::optional<LookupFilter> lookup;
 };
@@ -251,6 +252,7 @@ struct DirectEq {
   std::optional<ResolvedLeafCol> lhs, rhs;  // Where a side is a plain column.
   std::optional<double> lhs_ndv;
   std::optional<double> rhs_ndv;
+  bool counted = false;  // Of either side, as in EquivClass.
 };
 
 struct ResidualInfo {
@@ -285,6 +287,7 @@ constexpr double kOutputCost = 0.5;
 constexpr double kArrayBuildCost = 2.0;
 constexpr double kMaxArrayBytes = 4 << 20;
 constexpr double kResidualSel = 0.5;
+constexpr double kUnknownValues = 10.0;
 constexpr double kMaxPlanMetric = 1e300;
 constexpr size_t kMaxDpccpLeaves = 12;
 constexpr double kSaferOrder = 1.25;
@@ -721,27 +724,17 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   }
   const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
   if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
-    auto without = leaf_stats;
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
-    // How many values the rows show helps only if that is known of both sides of every equality. With it, a join looks larger. Beside that, one
-    // over a column of which nobody knows anything looks small, because each value of it counts as unique. And that can be the join that
-    // makes billions of pairs, as over a name behind an outer join. So without the one, the other does not count either.
-    const auto is_known = [&](const ExprAst& side) {
-      const auto c = ResolveUniqueLeafColumn(side, leaves);
-      // The number of values alone does not tell. For the key of a grouping it is a guess.
-      return c && (LookupLeafColRange(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx) || LookupLeafColMost(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx));
-    };
-    const bool all_known = std::ranges::all_of(multi, [&](const MultiLeafPred& p) {
-      return p.ast.kind != ExprKind::Binary || p.ast.text != "=" || p.ast.args.size() != 2 || (is_known(p.ast.args[0]) && is_known(p.ast.args[1]));
-    });
-    // Large tables are worth a look for their conditions, too.
-    if (!all_known && !many_rows) leaf_stats = std::move(without);
-    else if (!all_known) for (size_t i = 0; i < n; ++i) leaf_stats[i].col_most = std::move(without[i].col_most);
   }
+  // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.
+  const auto counted = [&](size_t leaf, size_t col_idx) {
+    auto values = LookupLeafColMost(leaves[leaf], leaf_stats[leaf], col_idx);
+    if (values) *values = std::min(*values, LookupLeafColNdv(leaves[leaf], leaf_stats[leaf], col_idx).value_or(*values));
+    return values;
+  };
 
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();
-    const auto most = [&](const EquivMember& m) { return LookupLeafColMost(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx); };
     for (auto& m : ec.members) {
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
@@ -758,9 +751,16 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (!m.ndv) m.ndv = std::max(1.0, ec_min_domain);
       }
     }
-    // As in NdvOfKeys.
+    // As in NdvOfKeys. And a column of which nobody knows anything has no more values than one that it is compared with.
+    std::optional<double> fewest;
     for (auto& m : ec.members)
-      if (const auto few = most(m); few && m.ndv) m.ndv = std::min(*m.ndv, *few);
+      if (const auto values = counted(m.leaf, m.col_idx)) {
+        m.ndv = std::min(*values, m.ndv.value_or(*values));
+        fewest = std::min(*values, fewest.value_or(*values));
+      }
+    for (auto& m : ec.members)
+      if (fewest && !counted(m.leaf, m.col_idx)) m.ndv = fewest;
+    ec.counted = fewest.has_value();
   }
 
   // 3. Classify remaining predicates into direct equalities vs residuals.
@@ -801,6 +801,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       if (c0 && c1)
         std::tie(de.lhs_ndv, de.rhs_ndv) = NdvOfKeys(leaf_stats[c0->leaf], LeafField(leaves[c0->leaf], c0->col_idx),
                                                      leaf_stats[c1->leaf], LeafField(leaves[c1->leaf], c1->col_idx));
+      const auto values0 = c0 ? counted(c0->leaf, c0->col_idx) : std::nullopt, values1 = c1 ? counted(c1->leaf, c1->col_idx) : std::nullopt;
+      if (values0.has_value() != values1.has_value()) de.lhs_ndv = de.rhs_ndv = values0 ? values0 : values1;
+      de.counted = values0 || values1;
       direct_eqs.push_back(de);
     } else if (!pi.synthetic_key_only) {
       ResidualInfo ri;
@@ -810,6 +813,15 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       }
       residuals.push_back(ri);
     }
+  }
+
+  // Of an equality of which nobody knows anything, a tenth of all pairs is left, as of a comparison with a constant. If each value counted
+  // as unique, the join that makes billions of pairs would look like the smallest one.
+  if (std::ranges::any_of(equiv_classes, &EquivClass::counted) || std::ranges::any_of(direct_eqs, &DirectEq::counted)) {
+    for (auto& ec : equiv_classes)
+      if (!ec.counted) for (auto& m : ec.members) m.ndv = kUnknownValues;
+    for (auto& de : direct_eqs)
+      if (!de.counted) de.lhs_ndv = de.rhs_ndv = kUnknownValues;
   }
 
   // For each set of columns that is unique in a leaf: the leaves that each of its columns is compared with.
@@ -1040,6 +1052,14 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         out.valid = true;
         out.rows = est.rows;
         out.base_rows = est.base_rows;
+        // Each row meets at most one on a side whose keys are unique, and none if a condition has dropped that one.
+        const bool one1 = meets_one(g1, g2), one2 = meets_one(g2, g1);
+        const auto at_most_one = [&](const DpEntry& all, const DpEntry& unique) {
+          out.rows = std::min(out.rows, std::max(1.0, all.rows * unique.rows / std::max(1.0, unique.base_rows)));
+          out.base_rows = std::min(out.base_rows, all.base_rows);
+        };
+        if (one1) at_most_one(B, P);
+        if (one2) at_most_one(P, B);
         out.filtered = std::min(1.0, P.filtered / part1) * std::min(1.0, B.filtered / part2);
         const uint32_t gunion = g1 | g2;
         for (const auto& ri : residuals) {
@@ -1048,7 +1068,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
             if (out.rows > 0.0) out.rows = std::max(1.0, out.rows * kResidualSel);
           }
         }
-        out.bounded = P.bounded && B.bounded && (meets_one(g1, g2) || meets_one(g2, g1));
+        out.bounded = P.bounded && B.bounded && (one1 || one2);
         if (key_ndvs.size() == 1) {
           out.keep_first = cost_to_keep(s1, P, range1, B.rows);
           out.keep_second = cost_to_keep(s2, B, range2, P.rows);

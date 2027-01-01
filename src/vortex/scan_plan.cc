@@ -950,8 +950,9 @@ Query ScanVortex(const Session& session, const std::vector<std::string>& paths,
 
 void EnableVortexSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
-  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions&,
-                  const std::shared_ptr<const detail::OpenedFiles>&) { return ScanExpandedVortex(s, paths); };
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions&) {
+    return ScanExpandedVortex(s, paths);
+  };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
     return ScanExpandedVortex(s, paths).schema();
   };

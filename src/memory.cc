@@ -575,11 +575,8 @@ std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {
   return {std::shared_ptr<void>{}, std::pmr::new_delete_resource()};
 }
 
-std::size_t CheckedSize(std::size_t count, std::size_t width) {
-  if (width != 0 && count > std::numeric_limits<std::size_t>::max() / width) {
-    throw EngineError(ErrorCode::ResourceLimit, "allocation size overflow");
-  }
-  return count * width;
+[[noreturn]] void ThrowSizeOverflow() {
+  throw EngineError(ErrorCode::ResourceLimit, "allocation size overflow");
 }
 
 namespace {
@@ -922,6 +919,8 @@ Buffer::Storage Buffer::storage() const noexcept {
   if (!owner_) return {};
   return {owner_->origin, owner_->data, owner_->size};
 }
+
+bool Buffer::FromApplication() const noexcept { return owner_ && owner_->from_application; }
 
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
   if (!owner_ || owner_->ledger_ == target) return {nullptr, 0};

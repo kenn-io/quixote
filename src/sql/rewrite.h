@@ -69,6 +69,10 @@ Schema SchemaWithPlaces(const Schema& schema);
 // ApplyChanges makes a stored batch anew in pieces of at most this many rows. Tests lower it on their thread.
 inline thread_local uint64_t rewrite_piece_rows = 65536;
 
+// Leaves the numbers beside the texts of a new table only where these are worth their memory: see TextEntries. Those that it shares with
+// another table stay as they are.
+void SettleEntries(const Table& rows);
+
 struct TableChanges {
   // One row for each change: the place of the row in the table, null for a new one (BIGINT); whether the row goes
   // away (BOOLEAN, never null); and a value for each of `columns`. Ordered by place, new rows last.

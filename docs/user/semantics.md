@@ -781,7 +781,8 @@ where you can.
 its symbol at or before the trade's time. It keeps every left row once, in its
 order, and the right columns are null where there is no such row. The keys in `by`
 are there once. The time of the right row is a column too, with the suffix if it
-has the same name, so that you can tell how old the match is.
+has the same name, so that you can tell how old the match is. In SQL, write
+[`ASOF JOIN`](sql.md#the-nearest-row-in-time).
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
@@ -998,10 +999,10 @@ RuntimeOptions::DefaultQueryMemoryLimit(runtime->memory_limit()))`.
   the caller. Keeping earlier batches does not block the next pull.
 - A stream keeps the rows of a file in order, and its threads read ahead for
   that. If you take batches faster than one thread reads them, this uses up to
-  16 MiB for each thread. If you take them slowly, little is read ahead. Nothing
-  is read ahead if the budget has less than 64 MiB for each thread. Then a
-  stream or `collect()` of a file with large row groups hardly gets faster with
-  more threads.
+  16 MiB for each thread, and together at most a quarter of the budget. If you
+  take them slowly, little is read ahead. With less than 64 MiB for each thread,
+  a file with large row groups gets faster with more threads only up to a point.
+  The same is true of a `collect()` whose result takes most of the budget.
 - `to_arrow()` hands over the buffers without copying, so an Arrow table still counts
   toward `held_bytes` until you release it. `to_polars()` does the same where Polars
   can use the buffers, as for integers. Polars copies the types that it stores in

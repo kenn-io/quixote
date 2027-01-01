@@ -4,6 +4,7 @@
 // The random joins in window_join_test and asof_join_test, which know their answers, run with few rows and with more, too.
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <string>
 #include <tuple>
@@ -177,7 +178,7 @@ void SmallBatchesCount(Session& session) {
 // each thread needs some for the left rows at hand.
 void ALeftSideThatNeedsMemoryWaits() {
   struct Limit { uint64_t kib, rows, plain, grouped; };  // and how many right rows the join gets for a left side without and with a grouping
-  for (const auto& [kib, rows, plain, grouped] : {Limit{64 << 10, 60'000, 2, 2}, {3 << 10, 60'000, 2, 60'000}, {400, 3'000, 3'000, 3'000}}) {
+  for (const auto& [kib, rows, plain, grouped] : {Limit{64 << 10, 10'000, 2, 2}, {1 << 10, 10'000, 2, 10'000}, {400, 3'000, 3'000, 3'000}}) {
     Session session(Runtime::Make({2, 1, 256 << 20}), kib << 10);
     session.Execute("CREATE TABLE numbers AS SELECT range AS at FROM range(" + std::to_string(rows) + ")");
     for (const auto& [left, want] : {std::pair{"SELECT at FROM numbers WHERE at = 1000", plain}, {"SELECT at, count(*) AS c FROM numbers WHERE at = 1000 GROUP BY at", grouped}}) {
@@ -203,18 +204,26 @@ void AStreamCountsAsLarge(Session& session) {
 }
 
 // A limit ends the join before it has taken all the left rows that it looked at. They must go then, and not stay until the end of the query: here
-// that would be half a megabyte for each of forty joins, one after the other, in 16 MiB.
+// that would be 96 KiB for each of forty joins, one after the other, in 2 MiB.
 void ALimitFreesTheLeftRows() {
-  Session session(Runtime::Make({1, 1, 256 << 20}), 16 << 20);
-  session.Execute("CREATE TABLE numbers AS SELECT range AS at FROM range(200000)");
-  const auto joined = [&](int part) {
-    const auto left = session.Sql("SELECT at, rpad(at::VARCHAR, 400, 'x') AS note FROM numbers WHERE at % 150 = " + std::to_string(part));
-    return left.WindowJoin(session.Sql("SELECT * FROM numbers"), {}, {}, "at", "at", {CountRows().Alias("n")}, {-1, 0}).Limit(1);
-  };
-  auto all = joined(0);
-  for (int part = 1; part < 40; ++part) all = all.UnionAll(joined(part));
-  const auto table = all.Collect();
-  if (table.num_rows() != 40) throw std::runtime_error(std::to_string(table.num_rows()) + " rows");
+  Session session(Runtime::Make({1, 1, 64 << 20}), 2 << 20);
+  session.Execute("CREATE TABLE numbers AS SELECT range AS at FROM range(16)");
+  std::vector<Batch> rows;
+  for (int row = 0; row < 16; ++row) {
+    const auto one = session.Sql("SELECT at FROM numbers WHERE at = " + std::to_string(row)).Collect();
+    rows.push_back(one.batches().front());
+  }
+  const auto table = Table::FromBatches(rows.front().schema(), rows);
+  std::optional<Query> all;
+  for (int part = 0; part < 40; ++part) {
+    // Each row comes in a batch of its own, and the query makes a long text for it.
+    const auto name = "stream_" + std::to_string(part);
+    session.RegisterQuery(name, session.FromSource(std::make_shared<BatchesSource>(table)));
+    const auto one = session.Sql("SELECT at, rpad(at::VARCHAR, 6144, 'x') AS note FROM " + name)
+                         .WindowJoin(session.Sql("SELECT * FROM numbers"), {}, {}, "at", "at", {CountRows().Alias("n")}, {-1, 0}).Limit(1);
+    all = all ? all->UnionAll(one) : one;
+  }
+  if (const auto got = all->Collect().num_rows(); got != 40) throw std::runtime_error(std::to_string(got) + " rows");
 }
 }  // namespace
 
