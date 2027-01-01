@@ -29,6 +29,11 @@ bool CanSafelyPushFilterOntoLeaf(const Query& query);
 
 // Swap left/right join orientation while preserving query semantics.
 JoinType FlipJoinType(JoinType type);
+// Whether a join should keep `left` in memory and read `right`, because it is smaller. `both` has the columns of the condition, if there is one.
+// A condition that can fail does not prevent that: both orders test it on the same pairs, those with equal keys. But a semi or anti join stops at
+// the first match, so there it keeps the order as written.
+bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,
+              const std::vector<ColumnRef>& both = {}, const std::optional<Expr>& condition = {});
 
 struct MultiLeafPred {
   ExprAst ast;

@@ -98,6 +98,30 @@ bool HasThrowingMultiLeafPred(PlannerState& st,
   return false;
 }
 
+namespace {
+// Whether an integer that overflows in the query can go unnoticed while an inner join reads it row by row: the keys of the side in memory drop
+// rows before that. If the join kept this side in memory, the error would be back. All other errors keep the rows where they are.
+bool HidesOverflow(const Query& query) {
+  const auto& data = detail::QueryAccess::Data(query);
+  if (!data.plan || data.plan->aggregate) return false;
+  const auto all = [&](detail::Overflow overflow) {
+    const auto safe = [&](const auto& e) { return detail::IsNonThrowingScanExpr(*e, overflow); };
+    return std::ranges::all_of(data.plan->predicates, safe) && std::ranges::all_of(data.plan->values, safe);
+  };
+  return all(detail::Overflow::MayHide) && !all(detail::Overflow::Fails);
+}
+}  // namespace
+
+bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,
+              const std::vector<ColumnRef>& both, const std::optional<Expr>& condition) {
+  if (st.inferred_params) return false;
+  if (condition && !IsNonThrowingBound(both, *condition, detail::Overflow::MayHide)) {
+    const bool all_pairs = type == JoinType::Inner || type == JoinType::Cross || type == JoinType::Left || type == JoinType::Right || type == JoinType::Full;
+    if (!all_pairs || (type == JoinType::Inner && HidesOverflow(left))) return false;
+  }
+  return EstimateCardinality(left) < EstimateCardinality(right);
+}
+
 JoinType FlipJoinType(JoinType type) {
   switch (type) {
     case JoinType::Left: return JoinType::Right;
@@ -331,7 +355,8 @@ bool RangesDecide(const std::vector<EquivClass>& equiv_classes, const std::vecto
 }
 
 // Preserves original FROM-clause connected left-deep join order when a multi-leaf
-// predicate can throw, so runtime error evaluation order stays unchanged.
+// predicate can throw, so runtime error evaluation order stays unchanged. Only the
+// side that a join keeps in memory can be either one, see KeepLeft.
 Relation ExecuteFromOrderInnerJoins(PlannerState& st,
                                     std::vector<Relation> leaves,
                                     std::vector<MultiLeafPred> multi,
@@ -344,6 +369,7 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
   Relation current = std::move(leaves[0]);
   std::vector<bool> used(leaves.size(), false);
   used[0] = true;
+  bool hides = HidesOverflow(current.query);
 
   auto is_eq_between = [&](const MultiLeafPred& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
                            ExprAst& out_l, ExprAst& out_r) -> bool {
@@ -382,6 +408,7 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
     std::vector<ExprAst> join_residuals;
     std::set<size_t> next_set = joined_set;
     next_set.insert(best_leaf);
+    auto& leaf = leaves[best_leaf];
     for (auto& pi : multi) {
       if (pi.consumed) continue;
       ExprAst l, r;
@@ -396,7 +423,13 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
         pi.consumed = true;
       }
     }
-    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, join_residuals);
+    const bool keep = !hides && KeepLeft(st, current.query, leaf.query, JoinType::Inner);
+    hides = hides || HidesOverflow(leaf.query);
+    if (keep) {
+      for (auto& [l, r] : eqs) std::swap(l, r);
+      std::swap(current, leaf);
+    }
+    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaf), eqs, join_residuals);
     joined_set = std::move(next_set);
     used[best_leaf] = true;
   }

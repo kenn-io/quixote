@@ -1281,9 +1281,8 @@ Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relatio
   std::optional<Expr> condition;
   if (!conditions.empty()) condition = FoldBalanced(std::move(conditions), &Expr::And);
   const auto type = outer ? JoinType::Left : JoinType::Inner;
-  const bool flip = !st.inferred_params && (!condition || IsNonThrowingBound(columns, *condition, detail::Overflow::MayHide)) &&
-                    EstimateCardinality(left.query) < EstimateCardinality(right.query);
-  const Query joined = flip ? right.query.Join(left.query, table.keys, table.outer_keys, FlipJoinType(type), condition)
+  const Query joined = KeepLeft(st, left.query, right.query, type, columns, condition)
+                            ? right.query.Join(left.query, table.keys, table.outer_keys, FlipJoinType(type), condition)
                             : left.query.Join(right.query, table.outer_keys, table.keys, type, condition);
   std::vector<Expr> clean;
   for (const auto& c : columns) clean.push_back(Col(c.physical));
