@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
-import struct
 import sys
 import tarfile
 import tomllib
@@ -132,7 +131,7 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
      "requires POSIX fork"),
     ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
     ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
-     "Windows does not import a module with an unknown function"),
+     "On Windows the start of the module looks for them"),
 }
 
 EXPECTED_SKIPS = {
@@ -260,15 +259,6 @@ def validate_artifacts(wheel, module_name, module_hash):
     return directory, record, counts
 
 
-def driver_digest(archive):
-    """The hash of the ADBC driver of Windows, which is a file of its own with the whole engine and nothing of Python."""
-    data = bytearray(archive.read("quixote/quixote_adbc.dll"))
-    if data[:2] == b"MZ":
-        stamp = struct.unpack_from("<I", data, 0x3C)[0] + 8  # The time of the build in the PE header.
-        data[stamp:stamp + 4] = bytes(4)
-    return hashlib.sha256(data).hexdigest()
-
-
 def retire_images(output):
     records = sorted((output / "evidence").glob("*/artifact.json"))
     require(records, "no wheel artifacts to retire")
@@ -377,8 +367,7 @@ def write_manifest(source, artifacts, output):
             wheel_info = BytesParser().parsebytes(archive.read((Path(info).parent / "WHEEL").as_posix()))
             require(set(wheel_info.get_all("Tag", [])) == {str(tag) for tag in tags},
                     "filename and WHEEL tags disagree")
-            windows = platform.startswith("win_")
-            required = {"quixote/__init__.pyi", "quixote/py.typed"} | ({"quixote/quixote_adbc.dll"} if windows else set())
+            required = {"quixote/__init__.pyi", "quixote/py.typed"}
             required.update("quixote/licenses/" + name for name in [
                 "adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
@@ -386,7 +375,7 @@ def write_manifest(source, artifacts, output):
                 "brotli-LICENSE.txt"])
             required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
-            engine = driver_digest(archive) if windows else record["engine"]
+            engine = record["engine"]
             require(engine and engines.setdefault(platform, engine) == engine,
                     f"{wheel.name} holds another engine than the wheel that ran all tests")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,
