@@ -1,0 +1,63 @@
+# A statement that Quixote does not support names the reason, also where the parser or the grouping comes across something else first.
+statement ok
+CREATE TABLE t (a INTEGER, b INTEGER, z INTEGER)
+
+statement count 2
+INSERT INTO t VALUES (1, 2, 3), (4, 5, 6)
+
+# An item without an aggregate is a key of GROUP BY ALL. So o.b is there, but a LATERAL in the subquery cannot read it.
+statement error NotImplemented
+SELECT EXISTS (SELECT 1 FROM t x, LATERAL (SELECT o.b FROM t) v) AS found, o.a FROM t o GROUP BY ALL
+----
+a subquery cannot read 'o.b' in FROM
+
+statement error NotImplemented
+SELECT o.a, 1 + (SELECT count(*) FROM t x, LATERAL (SELECT o.b FROM t) v) AS n, count(*) FROM t o GROUP BY ALL
+----
+a subquery cannot read 'o.b' in FROM
+
+# Beside an aggregate it is no key, and then the grouping is at fault.
+statement error Invalid
+SELECT (SELECT count(*) FROM t x, LATERAL (SELECT o.b FROM t) v) + sum(o.a) AS n, o.z FROM t o GROUP BY ALL
+----
+column 'o.b' must appear in the GROUP BY clause or be used in an aggregate function
+
+statement error Invalid
+SELECT o.a, count(*) FROM t o GROUP BY ALL HAVING EXISTS (SELECT 1 FROM t x, LATERAL (SELECT o.b FROM t) v)
+----
+column 'o.b' must appear in the GROUP BY clause or be used in an aggregate function
+
+# A subquery in parentheses is one expression of a grouping set, not a list of them.
+statement error NotImplemented
+SELECT count(*) FROM t GROUP BY CUBE ((SELECT [1, 2][2]))
+----
+subqueries in grouping sets are not supported
+
+statement error NotImplemented
+SELECT count(*) FROM t GROUP BY CUBE (z, (SELECT (SELECT a)))
+----
+subqueries in grouping sets are not supported
+
+statement error NotImplemented
+SELECT count(*) FROM t GROUP BY ROLLUP ((WITH w AS (SELECT 1 AS n) SELECT n FROM w), z)
+----
+subqueries in grouping sets are not supported
+
+# Lists and single expressions in parentheses stay what they are.
+query
+SELECT a, z, count(*) AS n FROM t GROUP BY CUBE ((a, z)) ORDER BY a
+----
+a int32  z int32  n int64
+1        3        1
+4        6        1
+NULL     NULL     2
+
+query
+SELECT count(*) AS n FROM t GROUP BY ROLLUP ((a + 1) * 2, (z)) ORDER BY n
+----
+n int64
+1
+1
+1
+1
+2
