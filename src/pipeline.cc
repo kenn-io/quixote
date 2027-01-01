@@ -7617,25 +7617,46 @@ ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan&
   return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
 }
 
-// The same for the left columns of a join that only hands them on, by what the step after it does with its output columns. A column
-// that the join reads itself, or that goes to several output columns with different uses, is not among them.
-ConsumerTextMasks PassedTexts(const JoinPlan& join, uint64_t coded, uint64_t counted) {
-  if (join.asof || join.type == JoinType::RightSemi || join.type == JoinType::RightAnti) return {};
-  const auto& fields = join.left.plan->schema.fields;
+// The same for the input columns that a step hands on to `output` as they are: output column i is input column sources[i], if the input
+// has that. What the step behind it does with them counts then. A column that the step reads itself is not among them.
+ConsumerTextMasks PassedTexts(const Schema& input_schema, std::span<const size_t> sources, uint64_t read, const OutputState& output) {
   ConsumerTextMasks passed{~uint64_t{0}, ~uint64_t{0}};
   uint64_t texts = 0;
-  for (size_t out = 0; out < join.schema.fields.size(); ++out) {
-    const size_t source = join.output_columns.empty() ? out : join.output_columns[out];
-    if (source >= std::min<size_t>(64, fields.size()) || !fields[source].type.has_byte_offsets()) continue;
-    const auto bit = uint64_t{1} << source;
-    texts |= bit;
-    if (out >= 64 || !(coded & (uint64_t{1} << out))) passed.coded &= ~bit;
-    if (out >= 64 || !(counted & (uint64_t{1} << out))) passed.counted &= ~bit;
+  for (size_t out = 0; out < sources.size(); ++out) {
+    if (sources[out] >= std::min<size_t>(64, input_schema.fields.size()) || !input_schema.fields[sources[out]].type.has_byte_offsets()) continue;
+    const auto source = uint64_t{1} << sources[out], bit = out < 64 ? uint64_t{1} << out : 0;
+    texts |= source;
+    if (!(output.accepts_coded_text & bit)) passed.coded &= ~source;
+    if (!(output.counted_text & bit)) passed.counted &= ~source;
   }
-  for (const auto key : join.left_keys) if (key < 64) texts &= ~(uint64_t{1} << key);
-  if (join.filter) for (const auto& predicate : join.filter->predicates)
-    VisitColumnRefs(*predicate, [&](size_t column) { if (column < 64) texts &= ~(uint64_t{1} << column); });
-  return {passed.coded & texts, passed.counted & texts};
+  return {passed.coded & texts & ~read, passed.counted & texts & ~read};
+}
+
+void MarkColumns(uint64_t& columns, const BoundExpr& expr) {
+  VisitColumnRefs(expr, [&](size_t column) { if (column < 64) columns |= uint64_t{1} << column; });
+}
+
+// For the left side of a join.
+ConsumerTextMasks PassedTexts(const JoinPlan& join, const OutputState& output) {
+  if (join.asof || join.type == JoinType::RightSemi || join.type == JoinType::RightAnti) return {};
+  auto sources = join.output_columns;
+  if (sources.empty()) for (size_t c = 0; c < join.schema.fields.size(); ++c) sources.push_back(c);
+  uint64_t read = 0;
+  for (const auto key : join.left_keys) if (key < 64) read |= uint64_t{1} << key;
+  if (join.filter) for (const auto& predicate : join.filter->predicates) MarkColumns(read, *predicate);
+  return PassedTexts(join.left.plan->schema, sources, read, output);
+}
+
+// For a projection, as there is one between two outer joins.
+ConsumerTextMasks PassedTexts(const Schema& input_schema, const BoundPlan& plan, const OutputState& output) {
+  if (!IsProjection(plan) || plan.distinct != BoundPlan::Distinct::None || plan.emit_row_position) return {};
+  std::vector<size_t> sources;
+  uint64_t read = 0;
+  for (const auto& value : plan.values) {
+    sources.push_back(value->op == Op::Column ? value->column : SIZE_MAX);
+    if (value->op != Op::Column) MarkColumns(read, *value);
+  }
+  return PassedTexts(input_schema, sources, read, output);
 }
 
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
@@ -7824,7 +7845,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->ordered_output = ordered;
     joined->may_stop = stops;
     if (!forward && !join->asof && !plans.empty()) {
-      const auto text_masks = ConsumerTextUsage(join->schema, *plans.back());
+      const auto text_masks = plans.back()->aggregate ? ConsumerTextUsage(join->schema, *plans.back())
+                            : plans.size() == 1       ? PassedTexts(join->schema, *plan, *output)
+                                                      : ConsumerTextMasks{};
       joined->accepts_coded_text = text_masks.coded;
       joined->counted_text = text_masks.counted;
     }
@@ -7848,7 +7871,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       if (!filter_uses_key && key < 64 && join->left.plan->schema.fields[key].type.has_byte_offsets())
         left->accepts_coded_text = uint64_t{1} << key;
     }
-    const auto passed = PassedTexts(*join, joined->accepts_coded_text, joined->counted_text);
+    const auto passed = PassedTexts(*join, *joined);
     left->accepts_coded_text |= passed.coded;
     left->counted_text |= passed.counted & ~left->accepts_coded_text;
     // Allow multiple batches in flight on internal channels when the budget
