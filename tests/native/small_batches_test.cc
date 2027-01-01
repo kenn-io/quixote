@@ -387,6 +387,7 @@ class Waiting {
   struct Seen {
     std::optional<ErrorCode> error;
     uint64_t rows = 0;
+    std::string first;     // The first of them.
     size_t requests = 0;   // For memory, other than the copies and after the first one.
     bool refused = false;  // Whether there was one.
     size_t steps = 0;      // That the query took, until it was cancelled or at all.
@@ -439,6 +440,7 @@ class Waiting {
       CHECK(query->WaitFor(std::chrono::milliseconds(0)));  // Nobody waits for the batches.
       try { query->Wait(); } catch (const EngineError& error) { seen.error = error.code(); }
       if (output->table) seen.rows = output->table->num_rows();
+      if (seen.rows) seen.first = detail::ShowRow(output->table->batches().front(), 0);
       output->table.reset();
     }
     CHECK(runtime->stats().working_live_bytes == 0);
@@ -477,6 +479,20 @@ void EndsWhileBatchesWait() {
   // A query that wants only some rows takes no more batches than it needs, so none can wait when it has enough.
   for (const std::string sql : {"SELECT id FROM t LIMIT 100", "SELECT id, k FROM (SELECT * FROM t LIMIT 1000) AS q ORDER BY k"}) CHECK(!run.Run(sql, 1).refused);
 }
+
+// A join with a small table and the sum behind it take rows in the thread that has made them. The stage before them still hands on the
+// batches that it could not copy, in a step for each, and none of them may be missing when the sum is done.
+void SumsOfBatchesThatWait() {
+  Waiting run;
+  // Of 3,180 rows, 455 have each of the remainders 0 and 1, and 454 each of 2, 3 and 4.
+  for (const auto& [sql, expected] : {std::pair<std::string, std::string>{"SELECT count(*) AS n, sum(m) AS s FROM t JOIN (SELECT range AS r, range * 10 AS m FROM range(5)) AS z ON id % 7 = r", "2272 | 45410"},
+                                      {"SELECT count(*) AS n, count(m) AS s FROM t LEFT JOIN (SELECT range AS r, range * 10 AS m FROM range(5)) AS z ON id % 7 = r", "3180 | 2272"}})
+    for (uint64_t seed = 0; seed < 20; ++seed) {
+      const auto all = run.Run(sql, seed);
+      CHECK(all.refused && !all.error && !all.waiting);
+      if (all.first != expected) throw std::runtime_error(sql + " gave " + all.first);
+    }
+}
 }  // namespace
 
 int main() {
@@ -491,6 +507,7 @@ int main() {
     RUN(NoMemoryForACopy(false));
     RUN(NoMemoryForACopy(true));
     RUN(EndsWhileBatchesWait());
+    RUN(SumsOfBatchesThatWait());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
