@@ -221,17 +221,28 @@ const std::vector<std::string> kJoins{
     "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i)",
     "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i + 100000)",
     "SELECT t.d, t.i, q.most FROM t CROSS JOIN (SELECT max(i) AS most FROM u) q",
+    "SELECT t.d, t.e, t.i FROM t JOIN u ON t.i = u.i AND t.d = u.name",
+};
+// The join hands the numbers on to the sort, also through a filter, and through another join. The key of the second is read twice: for the
+// join and for the sort.
+const std::vector<std::string> kSortedJoins{
+    "SELECT t.d, t.e, u.v, t.i FROM t JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+    "SELECT d, e, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+    "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.name = t.d AND u.v = t.v) ORDER BY i DESC",
+    "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i WHERE u.v IS NULL OR u.v > t.v ORDER BY t.i DESC",
+    "SELECT t.d, t.e, u.v, t.i FROM t FULL JOIN u ON t.i = u.i AND t.d = u.name ORDER BY t.i, u.i LIMIT 300",
+    "SELECT t.d, t.e, a.v, b.name, t.i + 1 AS j FROM t JOIN u a ON t.i = a.i LEFT JOIN u b ON t.v = b.i ORDER BY j",
 };
 
 // Here the sort or the join reads a text, or the step before it does.
 const std::vector<std::string> kReads{
     "SELECT d, e, i FROM t ORDER BY d, i LIMIT 50",
     "SELECT e, d, i FROM t ORDER BY v, e DESC, i",
-    "SELECT t.d, t.e, t.i FROM t JOIN u ON t.i = u.i AND t.d = u.name",
     "SELECT t.d, t.e, u.v FROM t JOIN u ON t.d = u.name AND t.i % 50 = 3",
     "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i AND t.e > u.name",
     "SELECT q.d, q.x, q.y, q.z, u.v FROM (SELECT d, d || e AS x, length(d) AS y, d LIKE '%1%' AS z, i FROM t) q JOIN u ON q.i = u.i",
     "SELECT t.d, count(*) AS n FROM t JOIN u ON t.i = u.i GROUP BY t.d",
+    "SELECT t.d, octet_length(t.d) AS l, t.e, t.e || t.d AS x, t.i FROM t JOIN u ON t.i = u.i ORDER BY l, x, t.i",
 };
 
 void TheSameRowsAsPlainTexts(size_t threads) {
@@ -241,7 +252,7 @@ void TheSameRowsAsPlainTexts(size_t threads) {
                              Shape{.entry_nulls = false, .registered = true}, Shape{.entry_nulls = false, .empty = 0, .small_numbers = true, .registered = true}}) {
     const Coded coded(shape, ++seed);
     const Both both(coded, runtime);
-    for (const auto* list : {&kSorts, &kJoins})
+    for (const auto* list : {&kSorts, &kJoins, &kSortedJoins})
       for (const auto& sql : *list) both.Check(sql);
     for (const auto& sql : kReads) both.Check(sql, true);
   }
@@ -286,7 +297,8 @@ void JoinsThatWriteToDisk() {
     const Coded coded({}, 31);
     const Both both(coded, runtime, uint64_t{8} << 20);
     const detail::JoinsGoToDisk always;
-    for (const auto& sql : kJoins) both.Check(sql);
+    for (const auto* list : {&kJoins, &kSortedJoins})
+      for (const auto& sql : *list) both.Check(sql);
     CHECK(both.numbers.Sql(kJoins.front()).Collect({.profile = true}).profile()->total_spilled_bytes > 0);
   }
   std::error_code ignored;
@@ -306,6 +318,21 @@ void JoinsHandOnTheOtherColumns() {
     CHECK(sums.rows == coded.rows && sums.SameRows(Both::Sums(both.texts, sql)));
   }
 }
+
+// The texts of all rows have about 20 MB. The sort has to keep all rows, but the result does not.
+void SortsTakeNumbersFromJoins() {
+  auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 100000, .batches = 1, .words = 50, .longest = 400, .nulls = false, .entry_nulls = false}, 41);
+  const Both both(coded, runtime);
+  for (const std::string sql : {"SELECT t.d, t.i, u.v FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+                                "SELECT d, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+                                "SELECT t.d, t.i, a.v FROM t LEFT JOIN u a ON t.i = a.i AND t.d = a.name LEFT JOIN u b ON t.i = b.i ORDER BY t.v, t.i"}) {
+    detail::RowSums sums;
+    auto stream = both.numbers.Sql(sql).Stream({.memory_limit = uint64_t{12} << 20});
+    while (const auto batch = stream.Next()) sums.Add(*batch);
+    CHECK(sums.SameRows(Both::Sums(both.texts, sql)));
+  }
+}
 }  // namespace
 
 int main() {
@@ -317,6 +344,7 @@ int main() {
     RUN(SortsThatWriteToDisk(4, true));
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
+    RUN(SortsTakeNumbersFromJoins());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
