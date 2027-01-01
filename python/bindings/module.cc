@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "batch.h"
 #include "expression.h"
 #include "file_error.h"
 #include "path_text.h"
