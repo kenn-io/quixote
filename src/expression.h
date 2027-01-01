@@ -735,6 +735,8 @@ struct ScanProjection {
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
+  // Bitmask of stage output columns whose downstream consumer accepts dictionary-encoded text.
+  uint64_t accepts_coded_text = 0;
   // Those of them whose filter slots may have the numbers too, because all conditions on them can do with these.
   std::vector<size_t> coded_filters;
   // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
@@ -762,7 +764,7 @@ struct ScanProjection {
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
 // Turn each ByteLength of a string column that nothing else reads into an Int64
 // column, and list the columns whose output slots must then receive lengths.
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types = false);
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`. With `distinct` also those whose
 // different values an aggregate counts, with or without keys.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct = false);

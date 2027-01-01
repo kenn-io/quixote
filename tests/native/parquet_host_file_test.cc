@@ -873,6 +873,28 @@ void CountedColumnsAreNotRead() {
   }
 }
 
+// The footer knows the extremes of `k`, but not those of `d`, which has a NaN. The filter cuts the first of three row groups, and
+// only there somebody needs `k`, although it is small and lies beside `d`.
+void KnownColumnsAreNotRead() {
+  const auto file = std::make_shared<Recorded>(Pages(
+      "SELECT range AS a, CASE WHEN range % 1000 = 1 THEN 'nan'::DOUBLE ELSE range * 0.5 END AS d, range * 7919 % 10007 AS k FROM range(9000)", 3000, 300));
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  const auto bytes_of = [&](const std::string& values, const std::string& expected) {
+    file->Take();
+    CHECK(Rows(session.Sql("SELECT " + values + " FROM t WHERE a >= 10").Collect()) == Strings{expected});
+    uint64_t bytes = 0;
+    for (const auto& [begin, end] : file->Take()) bytes += end - begin;
+    return bytes;
+  };
+  for (const auto way : {Way::Groups, Way::Index, Way::Short, Way::Pages}) {
+    const Reads reads_by(way);
+    const auto without = bytes_of("min(d)", "5.000000"), read = bytes_of("min(d), max(k), sum(k)", "5.000000|10006|44988184") - without;
+    const auto known = bytes_of("min(d), max(k)", "5.000000|10006") - without;
+    if (known > read / 2) throw std::runtime_error(std::to_string(known) + " bytes of a known column, and " + std::to_string(read) + " of one that is read");
+  }
+}
+
 // The index of the filter column leaves no row. So nobody needs to know where the pages of the other columns are.
 void NoRowsNeedNoOtherIndex() {
   const auto file = std::make_shared<Recorded>(Pages("SELECT CAST(range AS DOUBLE) AS d, range AS y, range * 2 AS z FROM range(20000)", 20'000, 1));
@@ -1435,6 +1457,7 @@ int main(int count, char** names) {
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
       {"counted", CountedColumnsAreNotRead},
+      {"known", KnownColumnsAreNotRead},
       {"no rows", NoRowsNeedNoOtherIndex},
       {"one row", OneRowNeedsNoLaterRequest},
       {"token", ATokenAgreesWithItsCallback},

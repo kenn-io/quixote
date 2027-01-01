@@ -330,6 +330,36 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
                     const Column& column, std::span<const uint32_t> selection, bool preserve_storage) {
   if (field.type.is_nested()) return GatherNested(budget, field.type, column, selection);
+  if (Dictionary(column)) {
+    if (!preserve_storage) {
+      const StringColumnView view(column);
+      return MakeStrings(budget, selection.size(), field.type.offset_width(),
+                         [&](size_t i) { return view.Get(selection[i]); });
+    }
+    if (selection.empty()) {
+      Column empty{{}, {}, 0, 0, {}, column.offset_width};
+      empty.children = column.children;
+      return empty;
+    }
+    auto values = MutableBuffer::Allocate(budget, CheckedSize(selection.size(), sizeof(uint32_t)));
+    auto* out = reinterpret_cast<uint32_t*>(values.data());
+    const auto* src = column.values.data() + column.offset * sizeof(uint32_t);
+    for (size_t i = 0; i < selection.size(); ++i)
+      std::memcpy(out + i, src + static_cast<size_t>(selection[i]) * sizeof(uint32_t), sizeof(uint32_t));
+    Buffer validity;
+    if (column.validity.size()) {
+      auto bits = MutableBuffer::Allocate(budget, (selection.size() + 7) / 8);
+      std::memset(bits.data(), 0, bits.size());
+      const auto* valid_src = reinterpret_cast<const uint8_t*>(column.validity.data());
+      auto* valid_out = reinterpret_cast<uint8_t*>(bits.data());
+      for (size_t i = 0; i < selection.size(); ++i)
+        if (bits::GetBit(valid_src, column.offset + selection[i])) valid_out[i >> 3] |= uint8_t(1u << (i & 7));
+      validity = std::move(bits).Freeze();
+    }
+    Column gathered{std::move(values).Freeze(), std::move(validity), 0, 0, {}, column.offset_width};
+    gathered.children = column.children;
+    return gathered;
+  }
   if (field.type.has_byte_offsets())
     return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};

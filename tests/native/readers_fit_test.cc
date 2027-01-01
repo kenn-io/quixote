@@ -9,6 +9,7 @@
 #include "quixote/aggregate_function.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include <algorithm>
@@ -95,7 +96,7 @@ InvokeResult Finish(Reader& reader) {
 // query needs only the rows before `end_row`.
 void OneAlwaysReads(const std::string& path, uint64_t end_row, uint64_t rows) {
   Reader reader(parquet_scan::OpenFile(path), end_row, [&](Reader& self, QueryState& query, size_t index) {
-    if (!self.filled) self.Fill(query, 600 << 10);
+    if (!self.filled) self.Fill(query, 400 << 10);
     if (self.scan->HasToRest(query, index) || self.OthersHaveToCome(index)) return InvokeResult::Waiting;
     const auto result = self.Next(query, index);
     if (result.status == ScanStatus::Finished) return Finish(self);
@@ -106,11 +107,62 @@ void OneAlwaysReads(const std::string& path, uint64_t end_row, uint64_t rows) {
   CHECK(reader.rows == rows);
 }
 
+// A thread can stand still between two stages, when it has rows and the next stage has not taken anything for them. Here all
+// that may read do so at the same time. Then each of them goes on, and the next stage takes as much for its rows as they
+// have. That has to fit, however large the limit is. A reader also has the memory of its decompressor: one for all columns with
+// Zstandard, and one for each column with Gzip.
+void RowsFitWhenAllGoOn(const std::filesystem::path& dir, ParquetCompression compression, size_t columns) {
+  constexpr size_t kReaders = 16;
+  constexpr uint64_t kRows = 8'192;
+  const uint64_t batch = columns * kRows * sizeof(int64_t), most = columns * (3 << 20);
+  const auto path = (dir / ("columns" + std::to_string(columns) + ".parquet")).string();
+  Session writer(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20);
+  std::string numbers;
+  ScanProjection projection;
+  for (size_t c = 0; c < columns; ++c) {
+    numbers += (c ? ", i * 7919 % " : "i % ") + std::to_string(1'000'003 - c) + " AS c" + std::to_string(c);
+    projection.outputs.push_back(c);
+  }
+  WriteParquet(writer.Sql("SELECT " + numbers + " FROM range(" + std::to_string(kReaders * kRows) + ") t(i)"), path, {.compression = compression, .row_group_rows = kRows});
+  for (uint64_t limit = most / 8; limit <= most; limit += most / 60) {
+    Session session(MakeTestRuntime({1, 1, 2 * limit}), limit);
+    const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kRows);
+    std::unique_ptr<ScanState> scan;
+    std::set<size_t> standing;
+    bool done = false;
+    size_t finished = 0;
+    RuntimeAccess::Start(RuntimeAccess::Bind(session), [&](QueryState& query, size_t index) {
+      if (!scan) scan = plan->Open(query.budget(), projection, kReaders, {});
+      if (done) {
+        if (++finished == kReaders) scan.reset();
+        return InvokeResult::Finished;
+      }
+      if (!standing.contains(index) && !scan->HasToRest(query, index)) {
+        ScanWork work;
+        const auto result = scan->Next(query, index, kRows, work);
+        if (result.status == ScanStatus::Yield) return InvokeResult::Ready;
+        if (result.status == ScanStatus::Ready) {
+          CHECK(result.rows == kRows);
+          standing.insert(index);
+          query.Wake();  // Perhaps another one may begin now.
+        }
+      }
+      for (size_t i = 0; i < kReaders; ++i) if (!standing.contains(i) && !scan->HasToRest(query, i)) return InvokeResult::Waiting;
+      std::vector<Buffer> next;
+      for (size_t i = 0; i < standing.size(); ++i) next.push_back(MutableBuffer::Allocate(query.budget(), batch).Freeze());
+      done = true;
+      query.Wake();
+      return InvokeResult::Ready;
+    }, limit, {}, kReaders, {}, false, {}, kReaders)->Wait();
+    CHECK(standing.size() > (limit < most / 4 * 3 ? 0 : 4));
+  }
+}
+
 // Memory that something else in the query gives back counts at the next batch, and not only at the next part.
 void RoomCountsAtTheNextBatch(const std::string& path) {
   bool freed = false, went_on = false;
   Reader reader(parquet_scan::OpenFile(path), UINT64_MAX, [&](Reader& self, QueryState& query, size_t index) {
-    if (!self.filled && !freed) self.Fill(query, 600 << 10);
+    if (!self.filled && !freed) self.Fill(query, 400 << 10);
     if (self.scan->HasToRest(query, index) || self.OthersHaveToCome(index)) return InvokeResult::Waiting;
     const auto rests = [&](size_t other) { return self.scan->HasToRest(query, other); };
     const bool frees = index == self.first && !freed;
@@ -160,7 +212,7 @@ void OneThatIsTooManyGivesWay(const std::string& path) {
   bool gave_way = false;
   Reader reader(std::make_shared<parquet_scan::HostFile>(std::make_shared<InMemory>(path), CancelToken{}), UINT64_MAX,
                 [&](Reader& self, QueryState& query, size_t index) {
-    if (!self.filled) self.Fill(query, 600 << 10);
+    if (!self.filled) self.Fill(query, 400 << 10);
     if (self.scan->IsReading(index) || self.scan->HasToRest(query, index)) return InvokeResult::Waiting;
     if (!self.first && index != kExtra) return InvokeResult::Waiting;
     if (self.OthersHaveToCome(index)) return InvokeResult::Waiting;
@@ -341,17 +393,19 @@ int main() {
     WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})})), path,
                  {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows});
   }
-  OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows);
-  OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows);
-  RoomCountsAtTheNextBatch(path);
-  OneThatIsTooManyGivesWay(path);
+  RUN(OneAlwaysReads(path, UINT64_MAX, kGroups * kGroupRows));
+  RUN(OneAlwaysReads(path, kGroupRows + 1, 2 * kGroupRows));
+  RUN(RowsFitWhenAllGoOn(dir, ParquetCompression::Zstd, 2));
+  RUN(RowsFitWhenAllGoOn(dir, ParquetCompression::Gzip, 6));
+  RUN(RoomCountsAtTheNextBatch(path));
+  RUN(OneThatIsTooManyGivesWay(path));
   // Numbers that need all of their 64 bits. So each row group has about an eighth of the memory in that test.
   constexpr uint64_t kLargeRows = 4 * 500'000;
   const auto large = (dir / "large.parquet").string();
   WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT CAST(sin(i) * 9e18 AS BIGINT) AS x FROM range(" + std::to_string(kLargeRows) + ") t(i)"),
                large, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kLargeRows / 4});
-  WindowsShareAQuarter(large, kLargeRows);
-  NoReadersWithoutAPart(path);
-  FilesOfAUnionFitTogether(dir);
-  RowsInUseCountAfterTheirReader(dir);
+  RUN(WindowsShareAQuarter(large, kLargeRows));
+  RUN(NoReadersWithoutAPart(path));
+  RUN(FilesOfAUnionFitTogether(dir));
+  RUN(RowsInUseCountAfterTheirReader(dir));
 }

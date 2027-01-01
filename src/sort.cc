@@ -2051,18 +2051,42 @@ class SortState {
     run_batches_ = batches_.size();
     if (ranks_ && !GetsMemory([&] { ranks_->Reserve(cut_.rows); })) DropRanks();
     if (ranks_) return;
-    while (!GetsMemory([&] {
+    ReserveLargestRun();
+    if (contexts_ == 1 || input_finished_ || !KeyOrder::Supports(order_keys_)) return;
+    // The index of all rows can leave too little for the other contexts, and then this one orders the run alone. That took most of
+    // the time of a sort that just misses its memory, because its one run is as large as the memory. So fewer rows go at once.
+    const auto most = run_batches_;
+    const auto few = 4 * contexts_ * order_rows_;  // Less is quick for one context as well.
+    while (!(external_->together = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()) >= KeptForRun())) {
+      ForgetOrder();
+      const auto half = (run_batches_ + 1) / 2;
+      if (run_batches_ == 1 || RowsOf(std::span(batches_).first(half)) < few) {
+        // The memory is short for another reason. So take as many rows as before.
+        run_batches_ = most;
+        return ReserveLargestRun();
+      }
+      run_batches_ = half;
+      if (!ReserveRun()) return;
+    }
+  }
+  // Takes the memory to order as many of the batches as possible.
+  void ReserveLargestRun() {
+    while (!ReserveRun()) {
+      if (run_batches_ == 1) return;  // OrderStep asks once more, and fails if there is still nothing.
+      run_batches_ = (run_batches_ + 1) / 2;
+    }
+  }
+  // Takes the memory to order the batches of the run. False if there is not enough.
+  bool ReserveRun() {
+    if (GetsMemory([&] {
       const auto rows = RowsOf(RunBatches());
       if (!indexed_batches_) std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
       if (KeyOrder::Supports(order_keys_))
         keys_.emplace(resource_.get(), order_keys_, RunBatches(), std::span<const uint64_t>(batch_numbers_), order_rows_).Reserve(rows);
       else order_.Reserve(rows);
-    })) {
-      ForgetOrder();
-      if (run_batches_ == 1) return;  // OrderStep asks once more, and fails if there is still nothing.
-      run_batches_ = (run_batches_ + 1) / 2;
-    }
-    external_->together = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()) >= KeptForRun();
+    })) return true;
+    ForgetOrder();
+    return false;
   }
 
   // The batches that are ordered now.

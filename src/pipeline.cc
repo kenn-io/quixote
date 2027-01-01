@@ -594,8 +594,10 @@ struct GroupSpill {
 // DISTINCT(a, b, ...) followed by GROUP BY(a, ...) COUNT(*) or COUNT(b) can count
 // the tuples of a partition once they are distinct. The next stage then adds up
 // a few counts in place of every tuple. So one prefix can spread over several
-// partitions. Null is a key in both stages; two null suffixes still represent
-// just one distinct tuple, which COUNT(b) leaves out.
+// partitions. If none does, which is the usual case, the next stage has nothing
+// left to do: see OutputState::keys_once and RadixGroupState::DivideByPrefix.
+// Null is a key in both stages; two null suffixes still represent just one
+// distinct tuple, which COUNT(b) leaves out.
 bool CanCountPrefixes(const BoundPlan& distinct, const BoundPlan& count) {
   if (!distinct.aggregate || !distinct.values.empty() || distinct.row_limit || distinct.single_row ||
       !count.aggregate || !count.predicates.empty() || count.keys.empty() ||
@@ -983,8 +985,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
-      if (((output_->may_stop & OutputState::kLimit) || (plan_->row_limit && plan_->order.empty())) && !plan_->aggregate && !plan_->single_row)
-        scan_->LimitMayStop();
       if (host) scan_->SetOwner(*this);
       if (output_->reader_counts) scan_->ShareCounts(output_->reader_counts);
       if (SumPredicate() && !projection.filtering && !filters && plan_->keys.front()->op == Op::Column) {
@@ -2057,6 +2057,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 groups_.size(), cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q, 2 * GroupRowBytes());
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
+            if (prefix_ && !rows_wait) radix_->DivideByPrefix(prefix_->keys.size(), g, headroom);
             if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt);
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();
@@ -2307,6 +2308,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // The rows of all these batches in one, or nothing if the budget has no room for a copy.
   std::optional<Batch> Combine(std::span<const Batch> batches, uint64_t count) {
+    for (const auto& batch : batches)
+      for (const auto& col : Columns(batch))
+        if (Dictionary(col)) return {};
     try {
       std::pmr::vector<SortRow> rows(resource_.get());
       rows.reserve(count);
@@ -3424,7 +3428,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const uint64_t coded = (choice_ || output_->keys_once.load(std::memory_order_relaxed)) ? 0 : output_->accepts_coded_text;
     if (CountsPrefixes(groups.plan))
       return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count, coded));
-    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query, coded));
+    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query, coded,
+                                   choice_ ? 0 : output_->counted_text));
   }
 
   bool ShouldEstimateDictRows(std::span<const std::shared_ptr<const NestedColumns>> output_dicts) const {
@@ -3989,6 +3994,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (radix->MarkWorkerFlushedEof()) query.Wake();
       return InvokeResult::Ready;
     }
+    if (!radix->LookedUp()) {
+      if (claim == SIZE_MAX && (claim = radix->ClaimLookup()) == SIZE_MAX) return InvokeResult::Waiting;
+      ProfileScope lookup(output_->op, "GroupBy.RadixLookup", ProfilePhase::Build);
+      lock.unlock();
+      const auto [done, wake] = radix->RunLookup(claim, step_rows);
+      if (done) claim = SIZE_MAX;
+      if (wake) query.Wake();
+      return InvokeResult::Ready;
+    }
+    if (claim == RadixGroupState::kJoinCounts) {
+      PublishPartitions(query, index, lock);
+      return InvokeResult::Ready;
+    }
     if (claim == SIZE_MAX && (claim = radix->ClaimFinalPartition()) == SIZE_MAX) return InvokeResult::Waiting;
     const size_t p = claim;
     ProfileScope drain(output_->op, "GroupBy.RadixDrain", ProfilePhase::Probe);
@@ -4014,26 +4032,38 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     pruning = false;
     claim = SIZE_MAX;
     lock.lock();
-    if (radix->MarkFinalPartitionDone()) {
-      groups_.swap(radix->targets());
-      for (auto& local : locals_) {
-        local.scratch = KernelScratch(resource_.get());
-        std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
-      }
-      for (size_t i = groups_.size(); i-- > 0;) {
-        if (groups_[i].state && groups_[i].state->size())
-          group_slices_.push_back({i, 0, groups_[i].state->size()});
-      }
-      CountUnpublished();
-      radix_.reset();
-      radix_active_.store(false, std::memory_order_release);
-      merge_target_ = 0;
-      merged_ = true;
-      parallel_output_ = true;
-      lock.unlock();
-      query.Wake();
-    }
+    if (radix->MarkFinalPartitionDone()) PublishPartitions(query, index, lock);
     return InvokeResult::Ready;
+  }
+
+  // Hands the partitions to the output. On the context that has finished the last one, while all others wait.
+  void PublishPartitions(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    auto* const radix = radix_.get();
+    if (prefix_) {
+      lock.unlock();
+      const bool joined = radix->JoinCounts(*prefix_, 32768);
+      lock.lock();
+      radix->FinalClaim(index) = joined ? SIZE_MAX : RadixGroupState::kJoinCounts;
+      if (!joined) return;
+      if (radix->PrefixesAreCounted()) output_->keys_once.store(true, std::memory_order_relaxed);
+    }
+    groups_.swap(radix->targets());
+    for (auto& local : locals_) {
+      local.scratch = KernelScratch(resource_.get());
+      std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
+    }
+    for (size_t i = groups_.size(); i-- > 0;) {
+      if (groups_[i].state && groups_[i].state->size())
+        group_slices_.push_back({i, 0, groups_[i].state->size()});
+    }
+    CountUnpublished();
+    radix_.reset();
+    radix_active_.store(false, std::memory_order_release);
+    merge_target_ = 0;
+    merged_ = true;
+    parallel_output_ = true;
+    lock.unlock();
+    query.Wake();
   }
 
   // Adds one range of every context's dense counts to the merge target.
@@ -4586,6 +4616,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const uint64_t coded = (choice_ || output_->keys_once.load(std::memory_order_relaxed)) ? 0 : output_->accepts_coded_text;
     for (size_t c = 0; c < key_count + value_count; ++c) {
       if (c < key_count && c < 64 && (coded & (uint64_t{1} << c)) && groups.KeyDictionary(c)) continue;
+      if (c < key_count && c < 64 && !choice_ && (output_->counted_text & (uint64_t{1} << c))) continue;
       const auto type = groups.plan.schema.fields[c].type;
       if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
       // Also for 64-bit offsets: a list that becomes a key of such bytes can hold a column with 32-bit ones.
@@ -5950,6 +5981,7 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   auto projection = PruneInput(plan, selects_rows ? std::optional(cutoff->column) : std::nullopt);
   projection.cutoff = cutoff;
   projection.filtering |= selects_rows;
+  projection.accepts_coded_text = output.accepts_coded_text;
   scan.ProjectByteLengths(plan, projection);
   scan.ProjectCodedText(plan, projection);
   ProjectCounts(plan, projection);
@@ -7714,6 +7746,16 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     right->ordered_output = !placed && (ordered || join->asof || KeepsBuildOrder(*join));
     right->accepts_gathered = !right->ordered_output && !placed;
     left->accepts_gathered = !ordered;
+    if (!join->asof && join->left_keys.size() == 1) {
+      const auto key = join->left_keys.front();
+      bool filter_uses_key = false;
+      if (join->filter) {
+        for (const auto& pred : join->filter->predicates)
+          VisitColumnRefs(*pred, [&](size_t col) { if (col == key) filter_uses_key = true; });
+      }
+      if (!filter_uses_key && key < 64 && join->left.plan->schema.fields[key].type.has_byte_offsets())
+        left->accepts_coded_text = uint64_t{1} << key;
+    }
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.
@@ -7728,14 +7770,16 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (probe_filters) probe_filters->downstream = filters;
     // A shared part does not wait for the join.
     const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
-    const auto only_row = pairs ? std::make_shared<OnlyRow>() : nullptr;
+    const auto only_row = pairs ? std::make_shared<OnlyRow>(built) : nullptr;
+    auto right_waiting = OnRightRows(*join, *plans.back(), waiting);
     if (only_row || !waiting.empty()) waiting = BesideRow(*join, *plans.back(), waiting, only_row);
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
                  probe_filters ? probe_filters : filters, choices, std::move(waiting));
     waiting = {};
     filters.reset();
     // The leftmost input needs all probe-side filters before it opens. Each
-    // nested right branch can read and build its index independently.
+    // nested right branch can read and build its index independently. Only a
+    // scan there that tests its rows with a value waits for that.
     auto build_input = join->right.input;
     if (contexts > 1 && probe_filters && probe_filters->keys.size() == 1 && join->type == JoinType::Inner &&
         join->left.input->scan && !join->left.plan->predicates.empty() && join->right_keys.size() == 1 &&
@@ -7758,7 +7802,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (!join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
-    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices);
+    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices, std::move(right_waiting));
     if (output->profiler) {
       constexpr const char* kinds[] = {
           "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
@@ -7828,16 +7872,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
           for (size_t c = 0; c < key_cols; ++c)
             if (stage->schema.fields[c].type.has_byte_offsets()) mask |= uint64_t{1} << c;
           if (mask) {
-            uint64_t unsafe = 0;
-            auto mark_all = [&](const BoundExpr& e) {
-              VisitColumnRefs(e, [&](size_t col) { if (col < 64) unsafe |= uint64_t{1} << col; });
+            uint64_t unsafe = 0, keys = 0;
+            const auto mark = [](uint64_t& columns, const BoundExpr& e) {
+              VisitColumnRefs(e, [&](size_t col) { if (col < 64) columns |= uint64_t{1} << col; });
             };
-            for (const auto& k : consumer.keys) if (k->op != Op::Column) mark_all(*k);
+            for (const auto& k : consumer.keys) mark(k->op == Op::Column ? keys : unsafe, *k);
             for (const auto& v : consumer.values) {
               if (v->op == Op::Count && v->left && v->left->op == Op::Column) continue;
-              mark_all(*v);
+              mark(unsafe, *v);
             }
-            destination->accepts_coded_text = mask & ~unsafe;
+            destination->accepts_coded_text = mask & keys & ~unsafe;
+            destination->counted_text = mask & ~keys & ~unsafe;
           }
         }
       }
@@ -7887,11 +7932,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     else if (auto page = BindGroupPage(*stage, next, plans.rend()))
       groups.pruning = *page;
     const bool reads = (input->scan || input->table || input->source) && stage->order.empty();
+    auto gates = reads ? waiting.Gates() : decltype(waiting.Gates()){};
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters, std::move(groups), std::move(reader),
                                       reads ? std::exchange(waiting, {}) : WaitingConditions{});
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
     stages.back().cancel = std::move(prepared.cancel_sources);
+    stages.back().build_gates = std::move(gates);
     input = std::make_shared<Input>(prefix ? prefix->schema : (*it)->schema, destination);
   }
 }

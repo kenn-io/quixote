@@ -86,6 +86,7 @@ struct ColumnSummary {
   int64_t nan_count = 0;
   int32_t locations_size = 0, bounds_size = 0;
   int64_t level_count = 0;
+  int32_t coded_pages = 0;  // How many data pages there are, if all of them have the numbers of dictionary entries.
 };
 // For rows that are much longer than the others of their row group. Otherwise a page never gets so large.
 [[noreturn]] void PageTooLarge();
