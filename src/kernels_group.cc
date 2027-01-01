@@ -95,6 +95,110 @@ void InternText(StringPool& pool, const StringColumnView& strings, uint64_t begi
   }
 }
 
+// Interns the texts of up to 16 bytes that `known` has, and lists the other rows in `rest`. Returns how many those are.
+template <class Offset, bool nullable, bool chosen>
+size_t FindShortTexts(const ShortTexts& known, const Column& column, uint64_t begin, size_t first, size_t count, Selection selection, size_t stride,
+                      int64_t* ids, uint8_t* valid, uint32_t* rest) {
+  const auto* const bytes = reinterpret_cast<const char*>(column.values.data());
+  const auto* const offsets = column.offsets.data() + (column.offset + begin) * sizeof(Offset);
+  const auto* const bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
+  const auto readable = static_cast<int64_t>(column.values.size()) - static_cast<int64_t>(ShortText::kMost);
+  size_t left = 0;
+  for (size_t i = first; i < first + count; ++i) {
+    const size_t row = chosen ? (*selection)[i] : i;
+    std::array<Offset, 2> ends;
+    std::memcpy(&ends, offsets + row * sizeof(Offset), sizeof(ends));
+    const auto size = static_cast<size_t>(ends[1] - ends[0]);
+    const bool present = !nullable || bits::GetBit(bitmap, column.offset + begin + row);
+    valid[i * stride] = present;
+    uint32_t id = 0;
+    if (size <= ShortText::kMost) [[likely]] {
+      const auto text = ends[0] <= readable ? ShortText::ReadAll(bytes + ends[0], size)
+                                            : ShortText::Read(size ? std::string_view(bytes + ends[0], size) : std::string_view());
+      id = known.Find(text, size);
+    }
+    // Zero under a NULL, as everywhere. Its bytes can be anything.
+    ids[i * stride] = present ? int64_t{id} - 1 : 0;
+    rest[left] = static_cast<uint32_t>(i);
+    left += present && !id;
+  }
+  return left;
+}
+
+// Makes the table, if it takes little of the memory that is left.
+bool MakeShortTexts(const KernelScratch& kernels, ShortTexts& known, size_t places) {
+  if (!TakesLittle(kernels, ShortTexts::Bytes(places) / sizeof(uint32_t))) return false;
+  try {
+    known.Make(places);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;
+  }
+  return true;
+}
+
+// What is known of the short texts of a key, or null if the next batch does better without that. Each context has one.
+ShortTexts* ShortTextsOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, size_t rows) {
+  if (rows < 256) return nullptr;
+  auto& all = scratch.short_texts;
+  try {
+    while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+    if (all[key].Rests()) return nullptr;
+    if (!all[key].places() && !MakeShortTexts(kernels, all[key], ShortTexts::kPlaces)) return nullptr;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return nullptr;
+  }
+  return &all[key];
+}
+
+// The same as InternText for a column of plain texts, many of which are short and come again.
+void InternShortTexts(const KernelScratch& kernels, ShortTexts& known, StringPool& pool, const Column& column, uint64_t begin, size_t rows,
+                      Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
+  constexpr size_t kTile = 256;
+  std::array<uint32_t, kTile> rest, numbers;
+  std::array<int64_t, kTile> new_ids;
+  std::array<uint8_t, kTile> new_valid;
+  const StringColumnView strings(column);
+  const auto intern = [&](size_t left) {
+    InternText(pool, strings, begin, left, std::span<const uint32_t>(numbers).first(left), 1, new_ids.data(), new_valid.data());
+    for (size_t i = 0; i < left; ++i) {
+      ids[rest[i] * stride] = new_ids[i];
+      const auto text = *strings.Get(begin + numbers[i]);
+      if (text.size() <= ShortText::kMost) known.Add(ShortText::Read(text), text.size(), new_ids[i]);
+    }
+  };
+  constexpr size_t kLook = 4 * kTile;
+  size_t found = 0;
+  for (size_t first = 0; first < rows; first += kTile) {
+    const auto count = std::min(kTile, rows - first);
+    const auto find = [&]<class Offset>() {
+      const auto of = [&]<bool nullable>() {
+        return selection ? FindShortTexts<Offset, nullable, true>(known, column, begin, first, count, selection, stride, ids, valid, rest.data())
+                         : FindShortTexts<Offset, nullable, false>(known, column, begin, first, count, selection, stride, ids, valid, rest.data());
+      };
+      return column.validity.size() ? of.template operator()<true>() : of.template operator()<false>();
+    };
+    const auto left = column.offset_width == 8 ? find.template operator()<int64_t>() : find.template operator()<int32_t>();
+    found += count - left;
+    if (first + count == kLook && 2 * found < kLook &&
+        // Some thousand different texts fit into the large table.
+        !(known.places() < ShortTexts::kMostPlaces && pool.size() >= ShortTexts::kPlaces / 4 && pool.size() <= ShortTexts::kMostPlaces / 2 &&
+          MakeShortTexts(kernels, known, ShortTexts::kMostPlaces))) {
+      // The first rows tell that it does not pay. These have been looked for already, so the others only have to be interned.
+      known.Judge(kLook, found);
+      for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
+      intern(left);
+      const auto others = selection ? Selection(selection->subspan(kLook)) : Selection{};
+      return InternText(pool, strings, begin + (selection ? 0 : kLook), rows - kLook, others, stride, ids + kLook * stride, valid + kLook * stride);
+    }
+    if (!left) continue;
+    for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
+    intern(left);
+  }
+  known.Judge(rows, found);
+}
+
 // The table of a key for the dictionary of `column`, or null if it would take much of the memory that is left. Each
 // context has one.
 EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, const Column& column) {
@@ -118,7 +222,11 @@ EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, siz
 void InternStrings(const KernelScratch& scratch, GroupState& groups, size_t key, const Column& column, uint64_t begin, size_t rows,
                    Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
   auto* known = Dictionary(column) ? EntriesOf(scratch, groups.scratch, key, column) : nullptr;
-  if (!known) return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
+  if (!known) {
+    if (auto* const short_texts = Dictionary(column) ? nullptr : ShortTextsOf(scratch, groups.scratch, key, rows))
+      return InternShortTexts(scratch, *short_texts, groups.strings, column, begin, rows, selection, stride, ids, valid);
+    return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
+  }
   const StringColumnView texts(*Dictionary(column));
   const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
   const auto* bitmap = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
