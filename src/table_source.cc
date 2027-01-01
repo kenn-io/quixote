@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "table_source.h"
 #include "cancel_token.h"
+#include "kernels_ext.h"
 #include "memory.h"
 #include "pipeline.h"
 #include "scan_predicate.h"
@@ -8,6 +9,9 @@
 #include "value.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -28,6 +32,86 @@ Limits LimitsOf(Type type) {
   if (type.is_unsigned_integer()) return {0, (int64_t{1} << bits) - 1};
   const int64_t high = INT64_MAX >> (64 - bits);
   return {-high - 1, high};
+}
+
+struct FloatEnd {
+  double value;
+  bool inclusive;
+};
+
+// Range of a Float32 or Float64 column in Quixote's float order: -inf < finite < +inf < NaN, with -0.0 == 0.0.
+// NaN bounds are canonicalized to +inf (x >= NaN <=> x > +inf; x < NaN <=> x <= +inf), and -0.0 to 0.0,
+// so emitted Bound::value is never NaN or -0.0.
+struct FloatLimits {
+  std::optional<FloatEnd> low;   // Empty means -inf inclusive (no lower bound).
+  std::optional<FloatEnd> high;  // Empty means NaN inclusive (no upper bound).
+  bool empty = false;
+
+  void TightenLow(double v, bool inclusive) {
+    if (empty) return;
+    if (std::isnan(v)) {
+      if (!inclusive) { empty = true; return; }
+      v = std::numeric_limits<double>::infinity();
+      inclusive = false;
+    } else if (v == 0.0) {
+      v = 0.0;
+    } else if (v == -std::numeric_limits<double>::infinity() && inclusive) {
+      return;
+    }
+    if (!low || v > low->value || (v == low->value && !inclusive)) low = {v, inclusive};
+  }
+
+  void TightenHigh(double v, bool inclusive) {
+    if (empty) return;
+    if (std::isnan(v)) {
+      if (inclusive) return;
+      v = std::numeric_limits<double>::infinity();
+      inclusive = true;
+    } else if (v == 0.0) {
+      v = 0.0;
+    } else if (v == -std::numeric_limits<double>::infinity() && !inclusive) {
+      empty = true;
+      return;
+    }
+    if (!high || v < high->value || (v == high->value && !inclusive)) high = {v, inclusive};
+  }
+
+  bool NonEmpty() const {
+    if (empty) return false;
+    return !(low && high && (low->value > high->value ||
+                             (low->value == high->value && (!low->inclusive || !high->inclusive))));
+  }
+};
+
+void TightenFloat32Low(FloatLimits& lim, double v, bool inclusive) {
+  if (std::isnan(v) || std::isinf(v)) return lim.TightenLow(v, inclusive);
+  constexpr double kMin = std::numeric_limits<float>::lowest();
+  constexpr double kMax = std::numeric_limits<float>::max();
+  if (v > kMax) return lim.TightenLow(std::numeric_limits<double>::infinity(), true);
+  if (v < kMin) return lim.TightenLow(kMin, true);
+  const float f = static_cast<float>(v);
+  const double d = static_cast<double>(f);
+  if (d == v) return lim.TightenLow(d, inclusive);
+  const float ceil_f = d < v ? std::nextafter(f, std::numeric_limits<float>::infinity()) : f;
+  lim.TightenLow(static_cast<double>(ceil_f), true);
+}
+
+void TightenFloat32High(FloatLimits& lim, double v, bool inclusive) {
+  if (std::isnan(v) || std::isinf(v)) return lim.TightenHigh(v, inclusive);
+  constexpr double kMin = std::numeric_limits<float>::lowest();
+  constexpr double kMax = std::numeric_limits<float>::max();
+  if (v > kMax) return lim.TightenHigh(kMax, true);
+  if (v < kMin) return lim.TightenHigh(-std::numeric_limits<double>::infinity(), true);
+  const float f = static_cast<float>(v);
+  const double d = static_cast<double>(f);
+  if (d == v) return lim.TightenHigh(d, inclusive);
+  const float floor_f = d > v ? std::nextafter(f, -std::numeric_limits<float>::infinity()) : f;
+  lim.TightenHigh(static_cast<double>(floor_f), true);
+}
+
+Value MakeFloatValue(Type type, double value) {
+  if (type == Type::Float32) return ValueAccess::Make(type, std::bit_cast<int32_t>(static_cast<float>(value)));
+  return ValueAccess::Make(type, std::bit_cast<int64_t>(value));
 }
 
 void CheckSchema(const Schema& expected, const Schema& actual) {
@@ -179,6 +263,7 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
   using Nulls = ScanRequest::Filter::Nulls;
   struct Conditions {
     std::optional<Limits> limits;
+    std::optional<FloatLimits> float_limits;
     bool null = false, not_null = false;
     std::vector<Value> one_of, none_of;
   };
@@ -207,6 +292,48 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
     auto& conditions = columns[test->left->column];
     ((test->op == Op::IsNull) != negate ? conditions.null : conditions.not_null) = true;
   };
+  const auto add_float = [&](const BoundExpr& expr) {
+    if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal && expr.op != Op::Between) return;
+    const auto* field = expr.left.get();
+    const auto* literal = expr.right.get();
+    const bool reversed = field->op == Op::Literal && expr.op != Op::Between;
+    if (reversed) std::swap(field, literal);
+    if (literal->op != Op::Literal || !literal->type.is_floating() ||
+        (expr.op == Op::Between && (expr.otherwise->op != Op::Literal || !expr.otherwise->type.is_floating())))
+      return;
+    if (field->op == Op::Cast && field->type == Type::Float64 && field->left->type == Type::Float32)
+      field = field->left.get();
+    if (field->op != Op::Column || !field->type.is_floating()) return;
+    const auto read = [](const BoundExpr& lit) {
+      return lit.type == Type::Float32 ? static_cast<double>(std::bit_cast<float>(static_cast<int32_t>(lit.value)))
+                                       : std::bit_cast<double>(lit.value);
+    };
+    const bool narrow = field->type == Type::Float32;
+    auto& limits = columns[field->column].float_limits;
+    if (!limits) limits.emplace();
+    const auto low = [&](double v, bool inc) {
+      if (narrow) TightenFloat32Low(*limits, v, inc);
+      else limits->TightenLow(v, inc);
+    };
+    const auto high = [&](double v, bool inc) {
+      if (narrow) TightenFloat32High(*limits, v, inc);
+      else limits->TightenHigh(v, inc);
+    };
+    const double v = read(*literal);
+    if (expr.op == Op::Between) {
+      double lo = v, hi = read(*expr.otherwise);
+      if (expr.value && FloatCompare(lo, hi) > 0) std::swap(lo, hi);
+      low(lo, true);
+      high(hi, true);
+    } else if (expr.op == Op::Equal) {
+      low(v, true);
+      high(v, true);
+    } else if (reversed) {
+      low(v, expr.op == Op::LessEqual);
+    } else {
+      high(v, expr.op == Op::LessEqual);
+    }
+  };
   auto add = [&](auto&& self, const BoundExpr& expr) -> void {
     CheckStack();
     if (expr.op == Op::And) {
@@ -216,6 +343,7 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
     }
     add_text(expr);
     add_null(expr);
+    add_float(expr);
     if (expr.op == Op::NotEqual) return;  // Two ranges.
     // A zero width says that no value of the type passes. Any range holds then.
     const auto bound = BindIntegerRange(expr, no_data, 0);
@@ -245,6 +373,9 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
       const auto all = LimitsOf(type);
       if (limits->low > all.low) filter.min = {ValueAccess::Make(type, limits->low)};
       if (limits->high < all.high) filter.max = {ValueAccess::Make(type, limits->high)};
+    } else if (const auto& fl = conditions.float_limits; fl && fl->NonEmpty()) {
+      if (fl->low) filter.min = {MakeFloatValue(type, fl->low->value), fl->low->inclusive};
+      if (fl->high) filter.max = {MakeFloatValue(type, fl->high->value), fl->high->inclusive};
     }
     if (conditions.not_null || filter.min || filter.max || !filter.one_of.empty() || !filter.none_of.empty())
       filter.nulls = Nulls::None;
