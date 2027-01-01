@@ -27,7 +27,9 @@ constexpr const char* kUsage = R"(usage: sqltest [options] FILE[:LINE] or FOLDER
 
 With a line, only the test on this line runs, after all statements before it.
 
-  --stress          divide even a few rows among all threads, once with 2 and once with 3 of them
+  --stress          divide even a few rows among all threads, once with 2 and once with 3 of them, and once as with --order 1
+  --order N         only with --stress: one thread runs all steps, in an order that N decides. Whoever wakes the others can
+                    stand still then until they have gone as far as they can
   --little-memory   run each query with 256, 64, 32 and 16 KiB: it gives the right answer or says that it needs more.
                     A query below `answers with N KiB` has to answer with that, on one thread
   --threads N       threads of the engine (4)
@@ -63,7 +65,7 @@ struct Command {
 
   Command(const std::string& program, const std::vector<std::string>& arguments) : name(program) {
     Settings settings;
-    std::size_t threads = 0;
+    std::size_t threads = 0, order = 0;
     bool little = false;
     for (std::size_t i = 0; i < arguments.size(); ++i) {
       const auto& word = arguments[i];
@@ -80,6 +82,7 @@ struct Command {
       else if (word == "--little-memory") little = true;
       else if (word == "--threads") threads = number();
       else if (word == "--memory") settings.memory = number();
+      else if (word == "--order") order = number();
       else if (word.starts_with("-")) throw Usage("no such option: " + word);
       else Add(word);
     }
@@ -88,10 +91,14 @@ struct Command {
     if (complete && targets.size() != 1) throw Usage("--complete needs one file");
     if (list && (complete || std::ranges::any_of(targets, [](const Target& target) { return target.line; }))) throw Usage("--list needs whole files");
     if (little && settings.memory) throw Usage("--little-memory has its own limits");
+    if (order && !settings.stress) throw Usage("--order needs --stress");
     if (complete && (settings.stress || little || settings.memory)) throw Usage("--complete takes the answers of an ordinary run");
     for (const std::size_t memory : little ? std::vector<std::size_t>{256, 64, 32, 16} : std::vector{settings.memory})
       for (const std::size_t count : threads ? std::vector{threads} : settings.stress ? std::vector<std::size_t>{2, 3} : std::vector<std::size_t>{4}) {
-        settings.memory = memory, settings.threads = count;
+        settings.memory = memory, settings.threads = count, settings.order = order;
+        runs.push_back(settings);
+        if (!settings.stress || threads || order || count < 3 || !ContextsCanStand()) continue;
+        settings.order = 1;
         runs.push_back(settings);
       }
     limits = little && !settings.stress;
@@ -101,6 +108,7 @@ struct Command {
   // What repeats one of the runs.
   static std::string Options(const Settings& run) {
     return std::string(run.stress ? " --stress" : "") + (run.threads != 4 ? " --threads " + std::to_string(run.threads) : "") +
+           (run.order ? " --order " + std::to_string(run.order) : "") +
            (run.memory ? " --memory " + std::to_string(run.memory) : "");
   }
 

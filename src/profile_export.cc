@@ -144,6 +144,8 @@ std::string QueryProfile::Summary() const {
     auto text = std::to_string(op.row_groups_pruned) + "/" + std::to_string(op.row_groups_total);
     if (op.bloom_filter_row_groups_pruned)
       text += " (" + std::to_string(op.bloom_filter_row_groups_pruned) + " bloom)";
+    if (op.bloom_filters_omitted)
+      text += " (" + std::to_string(op.bloom_filters_omitted) + " bloom omitted)";
     return text;
   };
   auto pruning = [](uint64_t pruned, uint64_t total) {
