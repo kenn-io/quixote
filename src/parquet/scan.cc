@@ -1534,6 +1534,14 @@ class Plan final : public ScanPlan {
     }
     return true;
   }
+  bool KeysComeAgain(size_t column) const override {
+    const auto type = schema().fields[column].type;
+    if (positions || type.is_unsigned_integer() || !(type.integer_bits() || type.is_date() || type.has_unit())) return false;
+    std::vector<KeySpan> spans;
+    for (const auto& group : metadata.groups)
+      if (const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column])) spans.push_back({bounds->first, bounds->second});
+    return KeysRepeat(spans);
+  }
   size_t SampleKeyBounds(size_t column, std::span<int64_t> sample) const override {
     const auto groups = std::min(sample.size() / 2, metadata.groups.size());
     if (groups < 8) return 0;

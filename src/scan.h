@@ -264,6 +264,11 @@ struct Parts {
 // The type of a value of which only these parts are read.
 Type Narrowed(const Type& type, const Parts& parts);
 
+// The smallest and the largest key of a part of the input.
+struct KeySpan { int64_t low, high; };
+// Whether many keys are in several of these parts, going by how much of their ranges others have too. Puts them in order.
+bool KeysRepeat(std::span<KeySpan> parts);
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
@@ -288,6 +293,9 @@ class ScanPlan {
   // Complete row groups belong to one context. When certified for this key,
   // only their endpoints can also belong to any other row group.
   virtual bool HasDisjointKeyInteriors(size_t) const { return false; }
+  // Whether many of its keys are in several parts of the input, as with files that are each sorted by the same key. False if nobody
+  // knows. See KeysRepeat.
+  virtual bool KeysComeAgain(size_t) const { return false; }
   // Distributed endpoints from ordered row groups, for estimating the cost of
   // a second membership check. A scan may decline to supply a sample.
   virtual size_t SampleKeyBounds(size_t, std::span<int64_t>) const { return 0; }
