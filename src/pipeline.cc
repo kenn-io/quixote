@@ -292,7 +292,7 @@ struct GroupSpill {
         partitions(fanout, resource),
         runs(resource), numeric(resource), next_growth(contexts, resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
-        grouped_rows(contexts, resource), deferred_bitmaps(contexts, resource), expanding(contexts, resource),
+        grouped_rows(contexts, resource), put_aside(contexts, resource), expanding(contexts, resource),
         nested_values(resource), collected(contexts, resource),
         input_bytes(limit / contexts / 16),
         read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
@@ -566,8 +566,10 @@ struct GroupSpill {
   std::atomic<bool> oversized_keys{false};
   // Set by BoundRows for the only context, which clears it before it goes on.
   bool flush_first = false;
-  std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
-  // For each context that turns its arrays into a hash table now, the most that it takes. If there is no memory for all of
+  // The bitmap of a context, or its sums of keys in order, if there is no memory to make a hash table of them. They go to disk
+  // as they are.
+  std::pmr::vector<std::shared_ptr<GroupState>> put_aside;
+  // For each context that turns these into a hash table now, the most that it takes. If there is no memory for all of
   // them, one goes after the other: it holds `expansions` alone.
   std::pmr::vector<std::atomic<uint64_t>> expanding;
   std::shared_mutex expansions;
@@ -1216,7 +1218,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         sample.context_rows += static_cast<double>(spill.grouped_rows[context]) * static_cast<double>(spill.grouped_rows[context]);
         if (spill.grouped_rows[context] > spill.grouped_rows[most]) most = context;
         for (const auto* state : {groups_[context].state ? &*groups_[context].state : nullptr,
-                                  spill.deferred_bitmaps[context] ? &*spill.deferred_bitmaps[context] : nullptr}) {
+                                  spill.put_aside[context] ? &*spill.put_aside[context] : nullptr}) {
           if (!state) continue;
           sample.groups += state->size();
           sample.key_text = std::max<uint64_t>(sample.key_text, state->KeyTextBytes());
@@ -1892,12 +1894,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                        std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
                                        groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider)) {
               // An out-of-domain key can expand one membership bit into a full
-              // hash entry. Keep the bitmap for the disk writer before that jump.
+              // hash entry, and a key out of order the sums of all before it. Keep
+              // these for the disk writer before that jump.
               // Other contexts can be at the same point, and each sees the same
               // free memory. So they only go on together if it is enough for all.
+              // That is asked once in a batch at most, or a context would wait for its
+              // own lock: such sums have no bitmap, and begin only with an empty state
+              // or go on from the batch before, at the start of AccumulateNarrowSum.
               std::shared_lock<std::shared_mutex> together;
               std::unique_lock<std::shared_mutex> alone;
-              if (spillable && group.DistinctWords()) {
+              const auto make_room = [&] {
                 together = std::shared_lock(spill_->expansions);
                 spill_->expanding[index] = group.MaterializePeak();
                 if (!ExpansionsFit()) {
@@ -1906,12 +1912,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                   alone = std::unique_lock(spill_->expansions);
                 }
                 if (MergeWouldExceedShare(group.size())) {
-                  auto& bitmap = spill_->deferred_bitmaps[index];
+                  auto& aside = spill_->put_aside[index];
                   auto* mem = &spill_->context_memory[index];
-                  bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_), mem, *plan_, mem);
-                  group.MoveBitmapTo(*bitmap);
+                  aside = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_), mem, *plan_, mem);
+                  group.PutAside(*aside);
                 }
-              }
+              };
+              if (spillable && group.DistinctWords()) make_room();
+              const std::function<void()> ask = std::ref(make_room);
+              const struct Asks {
+                ~Asks() { group.before_expanding = nullptr; }
+                GroupState& group;
+              } asks{group};
+              if (spillable && SumPredicate()) group.before_expanding = &ask;
               if (prefix_ && !has_distinct_) PrepareTexts(local.scratch, group.plan, columns, selection ? selection->size() : count, group);
               if (has_distinct_ ||
                   (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
@@ -2020,7 +2033,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               GroupMemoryPressure(*groups_[index].state, true, false, spill_->context_memory[index].size());
         };
         // These have to go to disk whatever is free.
-        const bool must = flush_first || (!numbers && !groups_.empty() && (spill_->deferred_bitmaps[index] ||
+        const bool must = flush_first || (!numbers && !groups_.empty() && (spill_->put_aside[index] ||
             (!radix_ && groups_[index].state && groups_[index].state->size() && &groups_[index].state->plan != plan_.get())));
         if (must || budget_->state()->StaysShort(short_of_memory)) {
           spill_->spilled = true;
@@ -4899,7 +4912,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const size_t w = claim;
       lock.unlock();
       if (cursor.stage == 0) {
-        if (auto& bitmap = spill.deferred_bitmaps[w]) {
+        if (auto& bitmap = spill.put_aside[w]) {
           if (cursor.offset < bitmap->SpillExtent()) return write(*bitmap);
           bitmap.reset();
         }
@@ -5159,7 +5172,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     auto& position = spill.flush_offsets[index];
     if (position == SIZE_MAX) return InvokeResult::Waiting;
     auto& group = groups_[index];
-    auto& bitmap = spill.deferred_bitmaps[index];
+    auto& bitmap = spill.put_aside[index];
     auto& state = bitmap ? *bitmap : *group.state;
     if (position == 0) locals_[index].scratch = KernelScratch(resource_.get());
     if (position < state.SpillExtent()) {
@@ -5432,7 +5445,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       while (spill.source < groups_.size()) {
         auto& group = groups_[spill.source];
-        auto& bitmap = spill.deferred_bitmaps[spill.source];
+        auto& bitmap = spill.put_aside[spill.source];
         auto& state = bitmap ? *bitmap : *group.state;
         if (position < state.SpillExtent()) {
           const size_t prefix = &state.plan == plan_.get() ? 0 : plan_->keys.size();
