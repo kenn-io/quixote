@@ -143,7 +143,7 @@ class Work {
   // Whether a sort only finds the first rows, because itself or the next step has a limit. Otherwise it has to sort all.
   static bool OnlyFirstRows(const BoundPlan& stage, const BoundPlan* next) {
     const auto* limit = stage.row_limit ? &stage : next && next->row_limit && next->order.empty() && !next->aggregate && next->predicates.empty() ? next : nullptr;
-    return limit && FusesTopK(stage, *limit) && *limit->row_limit <= kLateTopKMaxRows;
+    return limit && FusesTopK(stage, *limit) && *limit->row_limit + limit->row_offset <= kLateTopKMaxRows;
   }
   // The columns that the lowest step reads. For the first rows of an order, the engine can read some of them only for these rows,
   // but whether that pays shows only later.
