@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "batch.h"
@@ -18,6 +19,7 @@
 #include "chosen_order.h"
 #include "join.h"
 #include "join_range.h"
+#include "memory.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -115,15 +117,25 @@ const std::vector<Shape> shapes{
     {"p.k = b.k AND b.t < p.t AND b.t > p.t"},
     // With other conditions, also ones that fail on rows outside of the range.
     {"p.k = b.k AND b.t BETWEEN p.t - 9 AND p.t AND b.x <> p.w"},
-    {"p.k = b.k AND b.t BETWEEN p.t - 9 AND p.t AND (b.x + p.w) % 3 = 0", true, true},
+    {"p.k = b.k AND b.t BETWEEN p.t - 9 AND p.t AND (b.x + p.w) % 3 = 0"},
     {"p.k = b.k AND p.t >= b.t AND p.t < b.e AND b.x < p.w"},
     {"p.k = b.k AND b.t > p.t AND 1000 // (b.t - p.t) > 100", true, true},
-    {"p.k = b.k AND b.t BETWEEN p.t AND p.t + 8 AND b.x BETWEEN p.w AND p.w + 1", true, true},
+    {"p.k = b.k AND b.t BETWEEN p.t AND p.t + 8 AND b.x BETWEEN p.w AND p.w + 1"},
     // Only one half of a BETWEEN is a range. If the other one can fail, it is none, see TheSameErrorsAsOneByOne.
     {"p.k = b.k AND b.t BETWEEN p.t - 40 AND b.j"}, {"p.k = b.k AND p.t BETWEEN b.t AND p.i"}, {"p.k = b.k AND b.t BETWEEN p.t - 40 AND b.x * 50", false},
     // Values of other types.
     {"p.k = b.k AND b.n BETWEEN p.n - 5 AND p.n"}, {"p.k = b.k AND b.n <= p.t AND b.t > p.n - 4"}, {"p.k = b.k AND b.d BETWEEN p.d - 1 AND p.d"},
     {"p.k = b.k AND CAST(b.t AS DECIMAL(9, 1)) BETWEEN p.t - 2.5 AND p.t"}, {"p.k = b.k AND DATE '2026-01-01' + b.n > DATE '2025-12-30' + p.n"},
+    // Differences, also as an absolute value, with an end, of dates and of times. What they are compared with is from the side that asks.
+    {"p.k = b.k AND p.t - b.t BETWEEN 1 AND 4"},
+    {"p.k = b.k AND p.t - b.t <= 5 AND p.t > b.t"}, {"p.k = b.k AND b.t - p.t < 4 AND p.t - b.t < 9"}, {"p.k = b.k AND 3 > p.t - b.t AND -2 <= p.t - b.t"},
+    {"p.k = b.k AND p.n - b.n BETWEEN p.w - 3 AND p.w"}, {"p.k = b.k AND p.w BETWEEN b.n - p.n AND p.i"}, {"p.k = b.k AND abs(p.t - b.t) <= 3"}, {"p.k = b.k AND abs(b.n - p.n) < p.w - 1"},
+    {"p.k = b.k AND abs(p.n - b.n) <= 2 AND p.t >= b.t"}, {"p.k = b.k AND p.t - b.t >= 0 AND p.t - b.e < 0"}, {"p.k = b.k AND p.n - b.n <= 5 AND b.n <= p.n"}, {"p.k = b.k AND p.n - b.n <= p.t - 150 AND b.n <= p.n"},
+    {"p.k = b.k AND (DATE '2026-01-01' + p.n) - (DATE '2026-01-03' + b.n) BETWEEN 0 AND 4"},
+    {"p.k = b.k AND (TIMESTAMP '2026-01-01' + p.t * INTERVAL 1 SECOND) - (TIMESTAMP '2026-01-01' + b.t * INTERVAL 1 SECOND) < INTERVAL 5 SECOND AND b.t <= p.t"},
+    {"p.k = b.k AND p.n - b.n <= b.x", false}, {"p.k = b.k AND abs(p.d - b.d) < 1", false}, {"p.k = b.k AND abs(p.t - b.t) > 90", false}, {"p.k = b.k AND p.t - b.t <> 3", false},
+    // One side is cast to the type of the other. Numbers without a sign have an order of their own.
+    {"p.k = b.k AND CAST(b.n AS UINTEGER) BETWEEN CAST(p.n AS UBIGINT) AND greatest(CAST(p.n AS UBIGINT), CAST(7 AS UBIGINT))"}, {"p.k = b.k AND CAST(b.n AS BIGINT) <= p.t AND b.n > p.n - 4"},
     // No key, and two keys.
     {"b.t BETWEEN p.t - 1 AND p.t"}, {"p.t >= b.t AND p.t < b.e"}, {"p.k = b.k AND p.w = b.x AND b.t <= p.t"},
     // Nothing to search in.
@@ -177,6 +189,10 @@ void TheSameErrorsAsOneByOne(std::size_t threads, bool disk = false) {
            "b.x BETWEEN p.t AND 100 // (b.y - p.y)", "b.x BETWEEN 100 // (b.y - p.y) AND p.t", "b.x BETWEEN p.t AND 100 // (b.y - 3)", "p.t BETWEEN b.x + 5000 AND 100 // (p.y - 3)",
            "b.x BETWEEN p.t AND 100 // (p.y - 3)", "p.t BETWEEN b.x + 5000 AND 100 // (b.y - 3)", "b.x BETWEEN p.t AND b.y + 9223372036854775804",
            "b.x BETWEEN p.t AND p.y + 9223372036854775804", "b.x >= p.t AND b.x <= 100 // (b.y - p.y)", "b.x >= p.t AND 100 // (b.y - p.y) > 3", "b.x >= p.t + 9223372036854774000",
+           // The difference is too large for some pairs.
+           "(p.t + 9223372036854771800) - (b.x - 90) > 5", "(p.t + 9223372036854771800) - (b.x - 90) < 5", "abs((b.x - 90) - (p.t + 9223372036854771800)) < 5",
+           // The same with the least whole number. It has no positive counterpart, so abs() fails as well, here for the last row.
+           "p.t - (b.x - 9223372036854775807 - 1) > 5", "abs((b.x - 9223372036854775807 - 1) - (p.i - 2999)) < 5",
            // Some pairs are in the range. The semi joins find a match in one pair and fail on another one.
            "b.t <= p.t AND 100 // (b.y - p.y) > -200", "b.t BETWEEN p.t - 900 AND p.t AND 100 // (b.x - 5 * p.w) < 500"})
     for (const std::string rows : {"3", "3000"})
@@ -602,7 +618,10 @@ std::size_t StepsWhileOneSorts(bool long_sort) {
         order->Seed(seed);
         RangeLimits().before_publish = [] {
           RangeLimits().before_publish = nullptr;
+          // Here this thread does what other threads would do, and those do not read the order that this one reads.
+          const auto readings = std::exchange(detail::spare_readings, 0);
           steps += order->RunOthers();
+          detail::spare_readings = readings;
         };
         const auto rows = run(sql);
         RangeLimits().before_publish = nullptr;
@@ -632,4 +651,6 @@ int main() {
   std::size_t steps = 0;
   RUN(steps = StepsWhileOneSorts(false));
   RUN(CHECK(StepsWhileOneSorts(true) < steps / 2));
+  // Such a query would wait for itself if its memory ran out just then.
+  RUN(CHECK(detail::BudgetState::asked_while_reading == 0));
 }

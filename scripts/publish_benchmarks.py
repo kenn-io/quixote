@@ -15,9 +15,13 @@ showed that they take the same time. Every suite in these directories
 counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
 says what a set needs, and here an incomplete one is an error. A set has all machines, unless
 `machines` in that file names those whose results are ready. `not_in_tables` names engines that a
-page mentions only in its text. The set needs their rounds as well. An engine's own client runs only on
+page mentions only in its text. Where a set has them, it needs all of their rounds. An engine's own client runs only on
 our Linux machines, so `comparisons` can name suites of a machine that is not ready yet. Only
-their comparisons with the clients count, and not their times.
+their comparisons with the clients count, and not their times. A machine that we could not measure
+again keeps its results of the set before: `[[earlier]]` names it, the `data` or the `condition` if that is
+not all, and the `main`, `also` and `version` of that set. Every table and chart with such results says so.
+Fewer threads take hours more, so `[[later]]` can name a `machine` and the `threads` whose results are
+not there yet. The marker `not_ready` tells a reader.
 
 A marker in a page names one of the functions of `Pages` below and its arguments:
 
@@ -121,6 +125,21 @@ def _name(engine: str, commit: str, spec: dict) -> str:
     if (release := spec.get("release")) and same_engine(commit, f"v{release}"):
         return f"{engine}@{release}"
     raise ValueError(f"{engine} ran from {commit}, which is " + (f"neither the release {release} nor" if release else "not") + f" main at {spec['main']}")
+
+
+def _covers(entry: dict, place: str) -> bool:
+    """Whether this [[earlier]] of published.toml, or of the summary, is about the results of this place."""
+    data, machine, condition, *_ = place.split("/")
+    return entry["machine"] == machine and data in (entry.get("data") or [data]) and condition == (entry.get("condition") or condition)
+
+
+def _edition(spec: dict, table: str) -> dict:
+    """What published.toml says about the results of this table: those of an earlier set have its commits and its version."""
+    found = [entry for entry in spec.get("earlier", []) if _covers(entry, table)]
+    if len(found) > 1:
+        raise ValueError(f"published.toml has more than one [[earlier]] for {table}")
+    # It compares with a release only if its own entry names one.
+    return {**spec, "also": [], "release": None, **found[0]} if found else spec
 
 
 def _runs(runs: list[dict]) -> str:
@@ -248,16 +267,23 @@ def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
             {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
 
 
-def _missing(tables: dict, clients: dict, release: str | None, machines: list[Machine]) -> list[str]:
-    """What the set lacks to be complete, on any of these machines."""
+def _missing(tables: dict, clients: dict, spec: dict, machines: list[Machine]) -> list[str]:
+    """What the set lacks to be complete, on any of these machines. It may leave out an engine that is only in a text, but no round of it."""
     found = []
     for machine in machines:
         for cell in cells(machine):
-            if cell.part == RELEASE and not release:
+            here = f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}"
+            edition = _edition(spec, here)
+            release = edition.get("release")
+            if cell.part == RELEASE and not release or any(machine.name == entry["machine"] and cell.threads in entry["threads"] for entry in spec.get("later", [])):
                 continue
-            engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
+            engines = tables.get(here, {}).get("engines", {})
             name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
             result = engines.get(name, {}).get("threads", {}).get(str(cell.threads), {})
+            # The set before can have it where this one does not.
+            if cell.engine in spec.get("not_in_tables", []) and not any(name in t["engines"] for place, t in tables.items() if place.split("/")[:2] == [cell.data, machine.name]
+                                                                       and _edition(spec, place)["main"] == edition["main"]):
+                continue
             if "fails" in result:
                 if result["rounds"] < cell.rounds:
                     found.append(f"{machine.name}: {cell} failed in {result['rounds']} of {cell.rounds} rounds")
@@ -294,7 +320,7 @@ def collect(data: Path) -> dict:
     clients: dict[str, dict[str, dict[str, list[dict]]]] = {}
     reads: dict[str, dict] = {}
     cores: dict[tuple[str, int], list[int]] = {}
-    versions: dict[str, str] = {}
+    versions: dict[tuple[str, str], str] = {}
     copies: dict[str, str] = {}
     for name in spec.get("comparisons", []):
         loaded = _load(data / name, older)
@@ -306,8 +332,8 @@ def collect(data: Path) -> dict:
         _add_comparisons(clients, name, loaded)
     def checked_version(engine: str, shown: str, recorded: str) -> str:
         """The version that the page shows. Every result of an engine goes through here, also one with a failed query."""
-        version = "" if "@" in shown else _new_version(spec) if engine in QUIXOTE else recorded
-        family = CONFIGURATIONS[engine].pinned if engine in CONFIGURATIONS else shown
+        version = "" if "@" in shown else _new_version(edition) if engine in QUIXOTE else recorded
+        family = edition["main"], CONFIGURATIONS[engine].pinned if engine in CONFIGURATIONS else shown
         if versions.setdefault(family, version) != version:
             raise ValueError(f"{name} has {engine} {version}, and another result has {versions[family]}. No version changes within a set")
         return version
@@ -317,6 +343,7 @@ def collect(data: Path) -> dict:
     for directory in directories:
         name, loaded = directory.relative_to(data).as_posix(), _load(directory, older)
         suite, (benchmark, machine, condition, _) = loaded["suite"], loaded["table"].split("/")
+        edition = _edition(spec, loaded["table"])
         if machine not in (m.name for m in machines):
             raise ValueError(f"{name} is from {machine}, which machines in published.toml does not name")
         # Such a result would have a column of its own, which nothing else in the set can fill.
@@ -339,13 +366,14 @@ def collect(data: Path) -> dict:
             if cores.setdefault((f"{benchmark}/{machine}", threads), cpus) != cpus:
                 raise ValueError(f"{name} used other cores at {threads} threads than the rounds before it")
         _add_comparisons(clients, name, loaded)
-        for engine, count in _recorded("file_reads", loaded):
-            reads.setdefault(f"{benchmark}/{condition}", {}).setdefault(_name(engine, loaded["commits"][engine], spec), count["most_footers"])
+        # How often an engine reads a footer is said once for all machines, so an earlier set does not count.
+        for engine, count in _recorded("file_reads", loaded) if edition is spec else ():
+            reads.setdefault(f"{benchmark}/{condition}", {}).setdefault(_name(engine, loaded["commits"][engine], edition), count["most_footers"])
         for run in loaded["failed"]:
             # It has no result to compare. But no machine starts the same run twice at one time.
             if (first := copies.setdefault(f"{machine} {run['engine']} {run['threads']} {run['started_utc']}", name)) != name:
                 raise ValueError(f"{name} has a copy of the run of {run['engine']} that failed in {first}, which is no other round")
-            shown = _name(run["engine"], suite["source"]["commit"], spec)
+            shown = _name(run["engine"], suite["source"]["commit"], edition)
             # A failure is a result only if somebody looked into it and wrote it down. Then the page shows it.
             # A run can go on after a query that failed, so an entry fits only if no other query failed too.
             queries = set(re.findall(r"Query (Q\d+) failed", run["error"]))
@@ -357,7 +385,7 @@ def collect(data: Path) -> dict:
                 checked_version(run["engine"], shown, run["kept"]["version"])
             failed.setdefault((loaded["table"], shown, run["threads"]), []).append((entry, run["kept"]))
         for engine, series in loaded["reports"].items():
-            shown = _name(engine, loaded["commits"][engine], spec)
+            shown = _name(engine, loaded["commits"][engine], edition)
             table["engines"].setdefault(shown, {"version": checked_version(engine, shown, loaded["versions"][engine]), "threads": {}})
             for threads, report in series.items():
                 pooled.setdefault((loaded["table"], shown, threads), []).append(report)
@@ -374,7 +402,8 @@ def collect(data: Path) -> dict:
         if len(kept) not in (0, len(runs)):
             raise ValueError(f"{engine} at {threads} threads has the times of its other queries in some rounds of {table} only")
         family = CONFIGURATIONS[engine].pinned if engine in CONFIGURATIONS else engine
-        version = "" if "@" in engine else _new_version(spec) if engine in QUIXOTE else versions.get(family, "")
+        edition = _edition(spec, table)
+        version = "" if "@" in engine else _new_version(edition) if engine in QUIXOTE else versions.get((edition["main"], family), "")
         tables[table]["engines"].setdefault(engine, {"version": version, "threads": {}})["threads"][str(threads)] = {
             "fails": entries[0]["query"], **{field: entries[0][field] for field in ("short", "error", "note")}, "rounds": len(entries),
             **({"queries_ms": _medians(kept)} if kept else {})}
@@ -389,11 +418,21 @@ def collect(data: Path) -> dict:
             if not any(defaults in t["engines"] for n, t in tables.items()
                        if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
+    if unused := [entry for entry in spec.get("earlier", []) if not any(_covers(entry, table) for table in tables)]:
+        raise ValueError(f"published.toml has an [[earlier]] for {unused[0]['machine']}, but none of its results are there")
+    for entry in spec.get("later", []):
+        # Some engines at a thread count that others lack would make a table with holes.
+        if arrived := sorted({n for name, table in tables.items() if name.split("/")[1] == entry["machine"] for result in table["engines"].values() for n in result["threads"] if int(n) in entry["threads"]}, key=int):
+            raise ValueError(f"published.toml has a [[later]] for {entry['machine']}, but results at {', '.join(arrived)} threads are there")
+        if entry["machine"] not in (m.name for m in machines) or not {*entry["threads"]} < {*next(m.threads for m in machines if m.name == entry["machine"])}:
+            raise ValueError(f"a [[later]] in published.toml has to name some thread counts of a machine of this set: {entry}")
     if unknown := {*spec.get("not_in_tables", [])} - {*SHOWN}:
         raise ValueError(f"not_in_tables has {min(unknown)}, which the tables would not show")
-    if lacking := _missing(tables, clients, spec.get("release"), machines):
+    if lacking := _missing(tables, clients, spec, machines):
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
     return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec.get("release"), "main": spec["main"], "also": spec.get("also", []),
+            "later": [{"machine": e["machine"], "threads": e["threads"]} for e in spec.get("later", [])],
+            "earlier": [{"machine": e["machine"], "data": e.get("data", []), "condition": e.get("condition"), "main": e["main"], "also": e.get("also", []), "release": e.get("release"), "version": e["version"]} for e in spec.get("earlier", [])],
             "not_in_tables": spec.get("not_in_tables", []),
             "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
 
@@ -438,6 +477,10 @@ class Pages:
             raise ValueError(f"{engine} at {threads} threads fails at {cell['fails']} in {table}, so it has no time")
         return cell
 
+    def _edition(self, place: str) -> dict | None:
+        """The earlier set that the results of this place come from, if they are not from the set of the page."""
+        return next((e for e in self.summary.get("earlier", []) if _covers(e, place)), None)
+
     def _failures(self, place: str, rows: Iterable[tuple[str, str, dict]], counts: Iterable[int | str]) -> list[str]:
         """What failed among these rows at these thread counts, in words."""
         failed: dict[tuple[str, ...], dict[str, list[str]]] = {}
@@ -460,7 +503,8 @@ class Pages:
         note = f" {own_client[0]} starts a process for each query here too, and runs the query once untimed in it." \
             if own_client and condition == TITLES[WARM_SESSION] else ""
         read = f"`{files}` files, " if files else ""
-        return [f"**{condition}**, {data}, {read}{machine}. {MEANS[place.split('/')[2]]}{note}", ""]
+        old = f" These results are from an earlier set, with Quixote {edition['version']}." if (edition := self._edition(place)) else ""
+        return [f"**{condition}**, {data}, {read}{machine}. {MEANS[place.split('/')[2]]}{note}{old}", ""]
 
     def _rows(self, place: str, both: bool = False) -> list[tuple[str, str, dict]]:
         """(engine, files, result) for each engine on one machine, v1 before v2.
@@ -469,7 +513,7 @@ class Pages:
         unless the caller asks for `both`.
         """
         tables = {files: self.summary["tables"].get(f"{place}/{files}", {}).get("engines", {}) for files in ("v1", "v2")}
-        rows, release = [], self.summary["release"]
+        rows, release = [], (self._edition(place) or self.summary)["release"]
         for shown in self._shown(SHOWN):
             for engine in (shown, f"{shown}@{release}") if shown in QUIXOTE and release else (shown,):
                 if shown in TPCH_ONLY and place.startswith("clickbench"):
@@ -567,8 +611,9 @@ class Pages:
         return "\n".join([*lines, *self._failures(place, self._rows(place), [threads])])
 
     def not_ready(self) -> str:
-        """The machines of a set that this page does not have yet."""
+        """The machines of a set, or their thread counts, that this page does not have yet."""
         labels = [machine.label for machine in MACHINES.values() if machine.name not in self.summary["machines"]]
+        labels += [f"{LABELS[e['machine']]} with {', '.join(map(str, e['threads'][:-1]))}{' and ' * (len(e['threads']) > 1)}{e['threads'][-1]} threads" for e in self.summary.get("later", [])]
         return f"Not here yet, because their results are not complete: {' and '.join(labels)}." if labels else ""
 
     def disk(self, place: str, threads: str) -> str:
@@ -642,7 +687,13 @@ class Pages:
 
     def commit(self) -> str:
         """The commits of main that these results come from. A version alone would not say what was measured."""
-        return " and ".join(f"[`{commit[:8]}`]({BRANCH.split('/tree/')[0]}/commit/{commit})" for commit in (self.summary["main"], *self.summary["also"]))
+        named = lambda spec: " and ".join(f"[`{commit[:8]}`]({BRANCH.split('/tree/')[0]}/commit/{commit})" for commit in (spec["main"], *spec["also"]))
+        text = named(self.summary)
+        for entry in self.summary.get("earlier", []):
+            # A machine can have results of the set before for one kind of run, for some of its data, or for everything.
+            kind, files = f"{TITLES[entry['condition']].lower()}s" if entry["condition"] else "", " and ".join(DATA[d] for d in entry["data"])
+            text += f", and {named(entry)} for {' of '.join(filter(None, (kind, files))) + ' on ' if kind or files else ''}{LABELS[entry['machine']]}"
+        return text
 
     def time(self, table: str, threads: str, engine: str) -> str:
         return _seconds(self._time(table, threads, engine)["total_s"])
@@ -696,7 +747,7 @@ def charts_of(summary: dict) -> dict[str, str]:
                 failing += pages._failures(at, pages._rows(at), [n])
                 rows = [row for row in pages._rows(at) if "fails" not in row[2]["threads"][str(n)]]
                 data.append((f"{_parts(at)[1]}, {n} threads", [(_label(e), files, r["threads"][str(n)]["total_s"]) for e, files, r in rows]))
-                drawn += rows
+                drawn += [(at, row) for row in rows]
         elif kind == "overview":
             subtitle, drawn, data = chart["subtitle"], [], []
             for at, n in chart["at"]:
@@ -704,7 +755,7 @@ def charts_of(summary: dict) -> dict[str, str]:
                 failing += pages._failures(at, rows, [n])
                 rows = [row for row in rows if "fails" not in row[2]["threads"][str(n)]]
                 data.append((f"{_parts(at)[0]}, {len(rows[0][2]['threads'][str(n)]['queries_ms'])} queries", [(_label(e), files, r["threads"][str(n)]["total_s"]) for e, files, r in rows]))
-                drawn += rows
+                drawn += [(at, row) for row in rows]
         elif kind == "against":
             subtitle, drawn, data = chart["subtitle"], [], []
             for at, n in chart["at"]:
@@ -713,7 +764,7 @@ def charts_of(summary: dict) -> dict[str, str]:
                 if _equal(*cells):
                     raise ValueError(f"{chart['name']}: {' and '.join(chart['engines'])} take about as long in {at}/{chart['files']} at {n} threads, so this chart cannot call one of them faster")
                 data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", *(cell["total_s"] for cell in cells)))
-                drawn += rows
+                drawn += [(at, row) for row in rows]
         elif kind == "runner_up":
             subtitle, drawn, data = chart["subtitle"], [], []
             for at, n in chart["at"]:
@@ -725,27 +776,31 @@ def charts_of(summary: dict) -> dict[str, str]:
                     if theirs <= seconds or _equal(*(row[2]["threads"][str(n)] for row in (mine, other))):
                         raise ValueError(f"{chart['name']}: {other[0]} is not behind {chart['ours']} in {at}/{files} at {n} threads, so this chart cannot call it the next fastest")
                     cells.append((seconds, _label(other[0]), theirs))
-                    drawn += [mine, other]
+                    drawn += [(at, mine), (at, other)]
                 data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", _parts(at)[0], cells))
         elif kind == "scaling":
             subtitle = f"{machine}, logarithmic scales, lower is better"
             rows = pages._rows(place)
             failing = pages._failures(place, rows, sorted({int(n) for *_, r in rows for n in r["threads"]}, reverse=True))
-            drawn = [row for row in rows if any("fails" not in cell for cell in row[2]["threads"].values())]
-            data = [(_label(e), files, {int(n): cell["total_s"] for n, cell in r["threads"].items() if "fails" not in cell}) for e, files, r in drawn]
+            drawn = [(place, row) for row in rows if any("fails" not in cell for cell in row[2]["threads"].values())]
+            data = [(_label(e), files, {int(n): cell["total_s"] for n, cell in r["threads"].items() if "fails" not in cell}) for _, (e, files, r) in drawn]
         else:
             subtitle = f"{machine}, {threads} threads, lower is better"
-            drawn = [row for row in pages._rows(place) if row[0] in chart["engines"]]
-            if missing := set(chart["engines"]) - {row[0] for row in drawn}:
+            rows = [row for row in pages._rows(place) if row[0] in chart["engines"]]
+            if missing := set(chart["engines"]) - {row[0] for row in rows}:
                 raise ValueError(f"{chart['name']}: the pages do not show {', '.join(sorted(missing))}")
-            failing = pages._failures(place, drawn, [threads])
-            drawn = [row for row in drawn if "fails" not in pages._cell(f"{place}/{row[1]}", threads, row[0])]
-            data = [(_label(e), files, pages._cell(f"{place}/{files}", threads, e)["queries_ms"]) for e, files, _ in drawn]
+            failing = pages._failures(place, rows, [threads])
+            drawn = [(place, row) for row in rows if "fails" not in pages._cell(f"{place}/{row[1]}", threads, row[0])]
+            data = [(_label(e), files, pages._cell(f"{place}/{files}", threads, e)["queries_ms"]) for _, (e, files, _) in drawn]
         if not drawn:
             raise ValueError(f"{chart['name']}: every engine of this chart failed, so there is nothing to draw")
-        versions = dict.fromkeys(f"{_label(engine)} {result['version']}".rstrip() for engine, _, result in drawn)
-        # A chart is often copied without the text around it.
-        footer = " ".join(["Medians of all runs.", ", ".join(versions) + ".", *dict.fromkeys(filter(None, failing))])
+        # A chart is often copied without the text around it. Its places can come from different sets.
+        versions: dict[str, dict[str, None]] = {}
+        several = len({(pages._edition(at) or summary)["main"] for at, _ in drawn}) > 1
+        for at, (engine, _, result) in drawn:
+            where = f"{PLACES[at.split('/')[1]]}, {_parts(at)[0]}: " if several else ""
+            versions.setdefault(where, {})[f"{_label(engine)} {result['version']}".rstrip()] = None
+        footer = " ".join(["Medians of all runs.", *(f"{where}{', '.join(names)}." for where, names in sorted(versions.items())), *dict.fromkeys(filter(None, failing))])
         for mode in ("light", "dark"):
             more = [tuple(map(_label, chart["engines"]))] if kind == "against" else [_label(chart["ours"])] if kind == "runner_up" else []
             drawings[f"{chart['name']}-{mode}.svg"] = getattr(draw, kind)(title, subtitle, footer, data, *more, mode)

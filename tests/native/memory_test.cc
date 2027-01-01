@@ -11,6 +11,7 @@
 #include <exception>
 #include <latch>
 #include <thread>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -943,6 +944,31 @@ void ReservationFailureAndClose() {
   CHECK(failed && ledger->stats().working_live_bytes == 0);
 }
 
+// Who takes spare memory back waits for the threads that read it. So if one of these asks for memory nevertheless, it gets an
+// error, and does not wait for itself.
+void AReaderOfSpareMemoryDoesNotTakeItBack() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 256);
+  BudgetResource resource(budget);
+  struct Owner {
+    BudgetResource& resource;
+    void* memory = resource.allocate(192);
+    void GiveBack() noexcept { if (memory) resource.deallocate(std::exchange(memory, nullptr), 192); }
+  } owner{resource};
+  budget->state()->AddSpare(&owner, [](void* self) noexcept { static_cast<Owner*>(self)->GiveBack(); });
+  const auto before = BudgetState::asked_while_reading.load();
+  ++spare_readings;
+  CHECK(!resource.TryAllocate(128, 64) && BudgetState::asked_while_reading == before);
+  bool failed = false;
+  try { resource.deallocate(resource.allocate(128), 128); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; }
+  --spare_readings;
+  CHECK(failed && owner.memory && BudgetState::asked_while_reading == before + 1);
+  resource.deallocate(resource.allocate(128), 128);
+  CHECK(!owner.memory && BudgetState::asked_while_reading == before + 1);
+  budget->state()->RemoveSpare(&owner);
+}
+
 void LedgerLifetimeDuringForeignRelease() {
   std::weak_ptr<MemoryLedger> lifetime;
   bool released = false, ledger_live_at_release = false;
@@ -1106,6 +1132,7 @@ int main() {
     RUN(InvalidRequests());
     RUN(OwnedFailureAndMetadataLifetime());
     RUN(ReservationFailureAndClose());
+    RUN(AReaderOfSpareMemoryDoesNotTakeItBack());
     RUN(LedgerLifetimeDuringForeignRelease());
     RUN(BatchValidation());
     RUN(BatchOwnership());

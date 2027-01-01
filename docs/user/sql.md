@@ -907,7 +907,9 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   date or time is looked up as well, among the rows with equal keys or among all rows:
   `q.ts <= t.ts AND q.ts > t.ts - INTERVAL 5 MINUTE`, `x BETWEEN r.low AND r.high`, or
   only one end. The value to look for can be calculated, but from the columns of one
-  table. For `t.ts - q.ts < ...` or two ranges with `OR`, the join tests all rows with
+  table. Or write the distance: `t.ts - q.ts < INTERVAL 5 MINUTE` and
+  `abs(a.day - b.day) <= 7` are ranges as well. With a distance of floating-point
+  numbers or decimals, or with two ranges and an `OR`, the join tests all rows with
   equal keys. Without an equality and a range between the two tables, it tests every
   pair of rows, so its time grows with the product of their row counts. Comparisons of
   numbers, dates and times are much faster there than functions and texts. Without an

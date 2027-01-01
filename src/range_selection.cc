@@ -202,6 +202,10 @@ bool IsNonThrowingScanExpr(const BoundExpr& e, Overflow overflow) {
     case Op::IfElse:
       return (e.type.id() != TypeId::Decimal128 || (e.right->type == e.type && e.otherwise->type == e.type)) &&
              IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.right, overflow) && IsNonThrowingScanExpr(*e.otherwise, overflow);
+    // The same is true of these, which give one of their operands. Nested values can need more than that.
+    case Op::Coalesce: case Op::Greatest: case Op::Least: case Op::NullIf:
+      return !e.left->type.is_nested() && (e.type.id() != TypeId::Decimal128 || (e.left->type == e.type && (e.op == Op::NullIf || e.right->type == e.type))) &&
+             IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.right, overflow);
     case Op::SimpleCase:
       return IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.otherwise, overflow) &&
              std::ranges::all_of(e.fields, [&](const auto& f) { return IsNonThrowingScanExpr(*f, overflow); });
