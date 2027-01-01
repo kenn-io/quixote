@@ -69,7 +69,10 @@ class ChosenOrder : public quixote::detail::Executor {
     return {std::move(runtime), made};
   }
 
-  void Seed(uint64_t seed) { random_.seed(seed); }
+  void Seed(uint64_t seed) {
+    std::lock_guard lock(mutex_);
+    random_.seed(seed), stand_random_.seed(~seed), choices_ = 0;
+  }
   // All tasks have the same chance, so no context gets far ahead of the others. With this, only one step in `odds` is drawn
   // like that, and between them the newest task runs. Some contexts wait for long then, as on a machine that is busy with
   // other work.
@@ -90,7 +93,7 @@ class ChosenOrder : public quixote::detail::Executor {
   std::size_t RunSteps(std::size_t most) {
     std::size_t steps = 0;
     for (std::unique_lock lock(mutex_); steps < most && !tasks_.empty(); ++steps) {
-      std::swap(tasks_[random_() % tasks_.size()], tasks_.back());
+      Choose(random_() % tasks_.size());
       auto task = std::move(tasks_.back());
       tasks_.pop_back();
       lock.unlock();
@@ -99,6 +102,42 @@ class ChosenOrder : public quixote::detail::Executor {
       lock.lock();
     }
     return steps;
+  }
+
+  // From now on a thread of its own runs the steps, one after the other, until the runtime ends. So a test can call what waits
+  // for a query, such as Query::Collect(). The last one to hold the runtime must not be a step.
+  void RunByItself(quixote::Runtime& runtime) {
+    runs_ = std::thread([this, binding = quixote::detail::SessionBinding{{std::shared_ptr<void>(), &runtime}, {}}] {
+      for (std::unique_lock lock(mutex_);;) {
+        rests_ = tasks_.empty();
+        changed_.notify_all();
+        changed_.wait(lock, [&] { return closed_ || !tasks_.empty(); });
+        rests_ = false;
+        if (closed_) return;
+        lock.unlock();
+        // The first step of a query is there. Once all of them are, nothing but the seed says which comes first.
+        while (quixote::detail::RuntimeAccess::HandsOverSteps(binding)) std::this_thread::yield();
+        Work();
+        lock.lock();
+      }
+    });
+  }
+  // Waits until that thread has nothing to do. A query can have its result before its last step has ended.
+  void Rest() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return rests_ && tasks_.empty(); });
+  }
+
+  // For stands_at_wakes.h. The order whose step runs on this thread, or nullptr.
+  static ChosenOrder* Current() noexcept { return current_; }
+  void StandAtWakes(std::size_t odds) {
+    std::lock_guard lock(mutex_);
+    stand_odds_ = odds;
+  }
+  // Whether the seed says that somebody stands still now.
+  bool StandsNow() {
+    std::lock_guard lock(mutex_);
+    return stand_odds_ && stand_random_() % stand_odds_ == 0;
   }
 
   // Keeps back the reads and writes that steps hand over. So a test sees what the others do meanwhile.
@@ -122,6 +161,13 @@ class ChosenOrder : public quixote::detail::Executor {
   std::size_t waiting() {
     std::lock_guard lock(mutex_);
     return tasks_.size();
+  }
+
+  // A number that stands for which tasks have been chosen since Seed(), and among how many. The same seed gives the same one, if
+  // the thread that waits for a result takes it after Rest().
+  uint64_t choices() {
+    std::lock_guard lock(mutex_);
+    return choices_;
   }
 
   // How many tasks have begun so far.
@@ -205,8 +251,12 @@ class ChosenOrder : public quixote::detail::Executor {
   void Drain() override { RunAll(); }
   void Close() override {
     RunAll();
-    std::lock_guard lock(mutex_);
-    closed_ = true;
+    {
+      std::lock_guard lock(mutex_);
+      closed_ = true;
+      changed_.notify_all();
+    }
+    if (runs_.joinable()) runs_.join();
   }
 
  private:
@@ -228,17 +278,27 @@ class ChosenOrder : public quixote::detail::Executor {
     const std::size_t threads_;
   };
 
+  void Choose(std::size_t at) {
+    choices_ = (choices_ * 1000003 + tasks_.size()) * 1000003 + at;
+    std::swap(tasks_[at], tasks_.back());
+  }
+
   bool Add(std::function<void()> task, Kind kind) {
+    struct LetOthersLook {
+      ~LetOthersLook() { if (!current_) std::this_thread::yield(); }  // Who runs the steps must not count on a fast caller.
+    } const after;
     std::lock_guard lock(mutex_);
     if (closed_) return false;
     if (kind == Kind::Io && on_io) on_io(false);
     auto& tasks = kind == Kind::Io && holds_io_ ? held_ : tasks_;
     tasks.push_back([this, task = std::move(task), kind]() mutable {
       const auto worked = std::exchange(works_, kind);
+      const auto current = std::exchange(current_, this);
       if (kind == Kind::Io && on_io) on_io(true);
       task();
       task = {};
       works_ = worked;
+      current_ = current;
     });
     changed_.notify_one();
     return true;
@@ -252,8 +312,7 @@ class ChosenOrder : public quixote::detail::Executor {
         changed_.notify_all();
         return;
       }
-      auto& chosen = random_() % odds_ ? tasks_.back() : tasks_[random_() % tasks_.size()];
-      std::swap(chosen, tasks_.back());
+      Choose(random_() % odds_ ? tasks_.size() - 1 : random_() % tasks_.size());
       auto task = std::move(tasks_.back());
       tasks_.pop_back();
       ++running_;
@@ -267,13 +326,17 @@ class ChosenOrder : public quixote::detail::Executor {
   }
 
   static inline thread_local Kind works_ = Kind::None;
+  static inline thread_local ChosenOrder* current_ = nullptr;
   const std::size_t contexts_;
   std::mutex mutex_;
   std::condition_variable changed_;
   std::vector<std::function<void()>> tasks_, held_;
   bool holds_io_ = false;
   std::size_t running_ = 0, steps_ = 0;
+  uint64_t choices_ = 0;
   bool closed_ = false;
-  std::mt19937_64 random_;
-  std::size_t odds_ = 1;
+  std::mt19937_64 random_, stand_random_;
+  std::size_t odds_ = 1, stand_odds_ = 0;
+  std::thread runs_;
+  bool rests_ = false;
 };

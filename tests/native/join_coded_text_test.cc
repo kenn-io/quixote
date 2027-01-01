@@ -421,7 +421,8 @@ void TextsThroughJoins() {
   check("(SELECT s AS x, s AS y, k FROM f) AS q LEFT JOIN a ON k = aid AND x <> name", {{"x, y, count(*)", {}}});
   // Rows of one side only.
   check("f WHERE k IN (SELECT aid FROM a WHERE other IS NULL)", {{"s, u, sum(v)", {"s", "u"}}});
-  check("f WHERE NOT EXISTS (SELECT 1 FROM a WHERE aid = k AND other = s)", {{"s, u, sum(v)", {"u"}}});
+  // The scan gives `s` twice here, for the grouping and as one of two keys. Such a key can be a code, too.
+  check("f WHERE NOT EXISTS (SELECT 1 FROM a WHERE aid = k AND other = s)", {{"s, u, sum(v)", {"s", "u"}}});
   check("f JOIN a ON k = aid WHERE j IN (SELECT bid FROM b)", {{"s, name, sum(v)", {"s"}}});
   // Nobody knows before the second join which rows have partners, and some have two.
   check("f JOIN a ON k = aid JOIN b ON (j + aid) % 14 = bid // 2", {{"s, name, label, sum(v)", {"s"}}});

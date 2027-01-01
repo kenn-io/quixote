@@ -3328,9 +3328,10 @@ void ParallelTopKWideRowBudgetTests() {
 
   // 2d. Something else of the query takes half of its memory until the end. If a stage below says that it holds this, as a
   //     grouping does, a few small rows have no reason to go to disk, with a small limit or without one. If none does, as
-  //     with a scan, they still do. So do rows that take more than a third of the other half.
+  //     with a scan, they only stay with a limit, because more rows may come without one. Rows that take more than a third of the
+  //     other half go to disk.
   struct Beside { bool small_limit, says_so; size_t text_bytes; bool spills; };
-  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, true},
+  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, false}, {true, false, 200 << 10, true},
            {false, true, 16, false}, {false, false, 16, true}, {false, true, 200 << 10, true}})
   for (const bool collect : {true, false}) {
     constexpr int64_t kBatches = 40;

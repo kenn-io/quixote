@@ -1419,9 +1419,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
     }
     left.query = left.query.Select(std::move(lproj));
     right.query = right.query.Select(std::move(rproj));
-    const bool flip = !st.inferred_params &&
-                      EstimateCardinality(left.query) < EstimateCardinality(right.query);
-    Query joined = flip
+    Query joined = KeepLeft(st, left.query, right.query, ref.join_type)
         ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type))
         : left.query.Join(right.query, lkeys, rkeys, ref.join_type);
     if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
@@ -1553,14 +1551,10 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
   if (eqs.empty() && !res_expr) res_expr = Lit(true);
   const auto type = eqs.empty() && ref.join_type == JoinType::Inner ? JoinType::Cross : ref.join_type;
 
-  // Without keys, an outer join tests each pair once in either order, so an error in the condition
-  // does not depend on it. The order matters more there: the input kept in memory cannot spill.
-  const bool semi = ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti ||
-                    ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti;
-  const bool any_order = (eqs.empty() && !semi) || !res_expr || IsNonThrowingBound(combined, *res_expr, detail::Overflow::MayHide);
-  const bool flip = !st.inferred_params && any_order &&
-                    EstimateCardinality(left.query) < EstimateCardinality(right.query);
-  Query joined = flip
+  // Without keys, the order matters even more: the input kept in memory cannot spill. And then nothing drops a row before the join tests it, so a
+  // RIGHT JOIN is as free as one of all pairs.
+  const bool free = eqs.empty() && type == JoinType::Right;
+  Query joined = KeepLeft(st, left.query, right.query, free ? JoinType::Cross : type, combined, res_expr)
       ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(type), res_expr)
       : left.query.Join(right.query, lkeys, rkeys, type, res_expr);
   // Semi and anti joins output only the matching side's input.
@@ -5923,7 +5917,16 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });
     check_cancelled();
-    auto running = hooks.write(planned, cp->path, cp->compression, cp->compression_level, cp->overwrite, options, cancelled);
+    detail::CopyWriteOptions write_options{cp->compression, cp->compression_level, cp->overwrite, {},
+                                           cp->bloom_filter_false_positive_ratio, cp->bloom_filter_max_bytes};
+    if (!cp->bloom_filter_columns.empty()) {
+      const auto& schema = planned.schema();
+      std::vector<bool> taken(schema.fields.size(), false);
+      write_options.bloom_filter_columns.reserve(cp->bloom_filter_columns.size());
+      for (const auto& col : cp->bloom_filter_columns)
+        write_options.bloom_filter_columns.push_back(schema.fields[StoredColumn(schema, col, taken, "COPY", cp->pos)].name);
+    }
+    auto running = hooks.write(planned, cp->path, write_options, options, cancelled);
     error_stands = true;
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
