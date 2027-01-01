@@ -62,8 +62,9 @@ Each change was measured against the code right before it, mostly on workstation
 
 - **With little memory,** less than about 64 MiB for each thread, mostly one thread worked and the others waited for it. Now all of them work. To compute a
   text from a Parquet file with a million rows takes 13 and not 101 ms with 16 threads and 256 MiB (#1672). The same holds below joins and `UNION ALL`
-  (#1696). A stream of 370 MB with 64 threads and 128 MiB takes 0.4 and not 1.5 seconds, and a fourteenth of the processor time (#1684). `ORDER BY … LIMIT
-  10000` over a file with large pages takes 0.03 and not 0.6 seconds with 128 MiB (#1610).
+  (#1696), and for the side of a join that stays in memory, where it takes a third to a half of the time (#1722). A stream of 370 MB with 64 threads and
+  128 MiB takes 0.4 and not 1.5 seconds, and a fourteenth of the processor time (#1684). `ORDER BY … LIMIT 10000` over a file with large pages takes 0.03
+  and not 0.6 seconds with 128 MiB (#1610).
 - **A copy of a Parquet file,** `COPY (SELECT * FROM 'a.parquet') TO 'b.parquet'`, took two to ten times as long with some limits than with others. Now it
   is fast with all from 64 MiB for each thread on: 8 million rows with 32 threads and 2 GiB take 61 and not 599 ms (#1667).
 - **Joins of tables in memory.** `few JOIN many` with a range of times takes 0.05 and not 0.6 seconds, whichever table comes first (#1595). A join no
