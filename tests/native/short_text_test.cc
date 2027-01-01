@@ -229,18 +229,21 @@ void GroupsByShortTexts() {
 void GroupsWithoutMemoryForTheTable() {
   Random random(3);
   Key key(random);
-  while (key.from->texts[1].size() > ShortText::kMost || key.last < 3000) key = Key(random);
-  const std::vector<int> rows(600, 1);
+  while (key.from->texts[1].size() > ShortText::kMost || key.from->texts[2].size() > ShortText::kMost || key.last < 3000) key = Key(random);
+  // In turn, because equal rows one after another are looked up as one.
+  std::vector<int> rows;
+  while (rows.size() < 600) rows.push_back(1 + int(rows.size() % 2));
   for (size_t count = 1; count <= 4; ++count) {
     Grouping grouping(ShortTexts::Bytes(ShortTexts::kPlaces), count, true);
     std::vector<Column> columns;
-    Group group{};
+    Group ones{}, twos{};
     for (size_t k = 0; k < count; ++k) {
       columns.push_back(k % 2 ? TextColumn<int32_t>(*key.from, rows, random) : TextColumn<int64_t>(*key.from, rows, random));
-      group[k] = 1;
+      ones[k] = 1;
+      twos[k] = 2;
     }
     for (int i = 0; i < 3; ++i) grouping.Add(columns, 0, rows.size());
-    grouping.Check(std::vector<Key>(count, key), {{group, 1800}});
+    grouping.Check(std::vector<Key>(count, key), {{ones, 900}, {twos, 900}});
   }
   // Short texts of which so many come again that the large table would pay.
   std::vector<int> many;
