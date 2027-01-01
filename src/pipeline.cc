@@ -1036,8 +1036,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                         !spill_ && !texts_ && !has_distinct_ && !distinct_ && !replay_ && !scan_ &&
                         !plan_->row_limit && !Page() && !choice_ &&
                         !PassesGroups() && !KeepsRowByPlace(*plan_) && collections_.empty() && !eof_;
-    // A filter can leave a few rows of each batch of a table, as of each page of a file. See Gathered.
-    direct_table_rows_ = input_->table && !plan_->aggregate && !collect_ && contexts > 1 && !plan_->predicates.empty() && !plan_->row_limit &&
+    // A filter can leave a few rows of each batch of a table, as of each page of a file. See Gathered. Without one the rows only change
+    // hands, and then the lock of this stage is a third of what the threads of a join with a small table wait for.
+    direct_table_rows_ = input_->table && !plan_->aggregate && !collect_ && contexts > 1 && !plan_->row_limit &&
                          !plan_->ExtendsRows() && !plan_->emit_row_position && !output_->ordered_output && output_->internal_sink && !output_->cutoff &&
                          HandsOnTexts() && !replay_ && !spill_ && !eof_ && GathersRows();
     if ((direct_table_agg_ || direct_table_rows_) && !SliceTable()) direct_table_agg_ = direct_table_rows_ = false;
@@ -2651,7 +2652,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  // The same for a filter over a table in memory instead of a scan. Each step takes the next slice of it, and no lock for that.
+  // The same for a table in memory instead of a scan. Each step takes the next slice of it, and no lock for that.
   InvokeResult InvokeDirectTableRows(QueryState& query, size_t index, uint64_t& remaining) {
     if (const auto result = BeforeMoreRows(query, index)) return *result;
     auto& local = locals_[index];
@@ -2679,14 +2680,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         output_->scan_op->Output(work.count);
       }
       remaining -= std::min(remaining, work.count);
-      const auto selected = SelectRows(local.scratch, *plan_, columns, work.begin, work.count, local.selection, output_->filter_op);
-      if (output_->filter_op && work.count) {
-        output_->filter_op->Input(work.count);
-        if (!selected.empty()) output_->filter_op->Output(selected.size());
+      Selection selection;
+      uint64_t rows = work.count;
+      if (!plan_->predicates.empty()) {
+        const auto selected = SelectRows(local.scratch, *plan_, columns, work.begin, work.count, local.selection, output_->filter_op);
+        rows = selected.size();
+        if (rows != work.count) selection = selected;
+        if (output_->filter_op) {
+          output_->filter_op->Input(work.count);
+          if (rows) output_->filter_op->Output(rows);
+        }
       }
-      if (selected.empty()) continue;
-      if (output_->op) output_->op->Input(selected.size());
-      const auto selection = selected.size() == work.count ? Selection() : Selection(selected);
+      if (!rows) continue;
+      if (output_->op) output_->op->Input(rows);
       auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns, work.begin, work.count, selection, true, {}, true);
       uint64_t bytes = 0;
       for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
