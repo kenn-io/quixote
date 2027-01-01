@@ -7039,14 +7039,14 @@ std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan
 
 // Whether a top-K should first find its rows by the columns that it needs for that, and then fetch these rows.
 // The other way is one pass that reads the other columns too, for each row that is among the best so far. The first
-// `known` columns of `costs` are read in either way before that.
-bool FetchPays(const ScanCosts& costs, size_t known, uint64_t limit, size_t filters, const TopKCutoff* cutoff) {
+// `known` columns of `costs` are read in either way before that. Of the `best` rows only the last `page` are wanted.
+bool FetchPays(const ScanCosts& costs, size_t known, uint64_t page, uint64_t best, size_t filters, const TopKCutoff* cutoff) {
   if (!costs.rows) return false;
-  const auto wanted = static_cast<double>(limit);
+  const auto wanted = static_cast<double>(page), kept = static_cast<double>(best);
   // Nobody knows how many rows the filters keep. Only the logarithm of that counts.
-  const auto rows = std::max(wanted, costs.rows * std::pow(0.2, static_cast<double>(filters)));
-  // In random order, row number n is among the best `wanted` so far with a probability of wanted / n.
-  const auto candidates = cutoff ? wanted * (1 + std::log(rows / wanted)) : rows;
+  const auto rows = std::max(kept, costs.rows * std::pow(0.2, static_cast<double>(filters)));
+  // In random order, row number n is among the best `kept` so far with a probability of kept / n.
+  const auto candidates = cutoff ? kept * (1 + std::log(rows / kept)) : rows;
   // How much of a column is read for some rows anywhere in it.
   const auto part = [](double some, double pages) { return 1 - std::exp(-some / pages); };
   // The scan compares numbers with the worst of the best rows, but texts only the bounds of a row group.
@@ -7066,13 +7066,13 @@ bool FetchPays(const ScanCosts& costs, size_t known, uint64_t limit, size_t filt
 }
 
 // Whether a top-K may need more than a quarter of its limit, in one pass or with a fetch.
-bool ShortOfMemory(const ScanCosts& costs, uint64_t limit_rows, size_t contexts, uint64_t limit) {
-  const auto wanted = static_cast<double>(limit_rows), threads = static_cast<double>(contexts);
+bool ShortOfMemory(const ScanCosts& costs, uint64_t page, uint64_t best, size_t contexts, uint64_t limit) {
+  const auto wanted = static_cast<double>(page), threads = static_cast<double>(contexts);
   // Most of the fetched rows come alone, from a page of their own. Then each value has buffers of its own, which take
   // about 160 bytes.
   const auto fetch = wanted * (costs.most_row_bytes + 160. * static_cast<double>(costs.columns.size()));
   // Each context holds up to four batches of 32,768 rows, and about twice the best rows.
-  const auto one_pass = (std::min(costs.rows, threads * 4 * 32768) + threads * 2 * wanted) * costs.row_bytes;
+  const auto one_pass = (std::min(costs.rows, threads * 4 * 32768) + threads * 2 * static_cast<double>(best)) * costs.row_bytes;
   return std::max(fetch, one_pass) > static_cast<double>(limit) / 4;
 }
 
@@ -7097,10 +7097,9 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
       !IsPassThroughValues(*limit_stage, sort_stage->schema)) return false;
   const uint64_t k = *limit_stage->row_limit;
   const uint64_t offset = limit_stage->row_offset;
-  if (offset && (k > RowOrder::run_rows || offset > RowOrder::run_rows - k)) return false;
   if (offset > UINT64_MAX - k) return false;
   const uint64_t total_k = k + offset;
-  if (total_k > kLateTopKMaxRows) return false;
+  if (k > kLateTopKMaxRows) return false;
   // RankGather retains fetched rows in memory until emission. When streaming (or
   // feeding a downstream stage) with disk spilling enabled, keep the spill-capable
   // Sort/TopK plan unless the fetched fixed-width payload and gather state fit
@@ -7145,9 +7144,9 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (known == columns.size()) return false;
   auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
   const auto costs = input->scan->CostsOf(columns);
-  if (costs && !ShortOfMemory(*costs, total_k, contexts, limit)) {
-    if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
-  } else if (const auto rows = input->scan->EstimatedRows(); rows && total_k > *rows / kLateTopKMaxRatio) {
+  if (costs && !ShortOfMemory(*costs, k, total_k, contexts, limit)) {
+    if (!FetchPays(*costs, known, k, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
+  } else if (const auto rows = input->scan->EstimatedRows(); rows && k > *rows / kLateTopKMaxRatio) {
     return false;
   }
 

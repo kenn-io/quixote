@@ -571,7 +571,10 @@ void ASecondPassFetchesTheOtherColumns() {
       {"SELECT * FROM t WHERE id < 3 ORDER BY k1 DESC LIMIT 5 OFFSET 10", 0, true}, {"SELECT * FROM t WHERE k1 > 99999 ORDER BY k1 DESC LIMIT 10", 0, true},
       {"SELECT * FROM t WHERE id < 5 ORDER BY k1 DESC LIMIT 20", 0, true}, {"SELECT * FROM t WHERE flag = true ORDER BY k1 DESC NULLS LAST LIMIT 12", 0, true},
       {"SELECT id, text, dec28, flag FROM t ORDER BY k1 DESC NULLS LAST LIMIT 12", 0, true},
-      {"SELECT id, text LIKE '%_1%' AS has_one, dec18 FROM t ORDER BY k1 + 10 DESC NULLS LAST LIMIT 12", 0, true}, {"SELECT * FROM t ORDER BY k1 DESC LIMIT 5 OFFSET 2040", 0, false}});
+      {"SELECT id, text LIKE '%_1%' AS has_one, dec18 FROM t ORDER BY k1 + 10 DESC NULLS LAST LIMIT 12", 0, true},
+      // However far down a page is, only its rows are fetched. Equal keys keep the order of the file.
+      {"SELECT * FROM t ORDER BY k1 DESC LIMIT 5 OFFSET 1000", 0, true}, {"SELECT * FROM t ORDER BY k1 DESC LIMIT 15 OFFSET 2040", 0, true},
+      {"SELECT * FROM t WHERE id >= 20 ORDER BY k1 DESC LIMIT 5 OFFSET 2028", 0, true}});
 
   const ParquetWriteOptions pages{.row_group_rows = 300, .page_rows = 4, .overwrite = true};
   with("range AS k, range AS p, 'v' || range AS txt FROM range(3000)", pages, {
@@ -580,7 +583,7 @@ void ASecondPassFetchesTheOtherColumns() {
       {"SELECT k FROM t ORDER BY k DESC LIMIT 10", 0, false}, {"SELECT k, p FROM t WHERE p >= 0 ORDER BY k DESC LIMIT 10", 0, false},
       // No rows, all rows, or too many.
       {"SELECT * FROM t ORDER BY k DESC LIMIT 0", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 5000", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 1500", 0, false},
-      {"SELECT * FROM t ORDER BY k DESC LIMIT 10 OFFSET 2040", 0, false},
+      {"SELECT * FROM t ORDER BY k DESC LIMIT 1500 OFFSET 1400", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 10 OFFSET 2040", 0, true},
       // A join has its own filter for the scan.
       {"SELECT t.k, t.txt, d FROM t JOIN (SELECT range * 10 AS k, range AS d FROM range(300)) AS dim ON t.k = dim.k ORDER BY t.k DESC LIMIT 10", 0, false}});
   // The row that loses divides by zero.

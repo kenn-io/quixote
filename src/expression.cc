@@ -13,13 +13,13 @@
 #include "kernels_ext.h"
 #include "nested_key.h"
 #include "query.h"
-#include "sort.h"
 #include "string_search_block.h"
 #include "temporal.h"
 
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include "quixote/error.h"
@@ -3753,18 +3753,10 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   return plan;
 }
 
-// Whether a stage sorts by a column that the stage before made for this, the key of a list, struct or map.
-static bool SortsByNestedKeys(const BoundPlan& sort) {
-  return sort.upstream && std::ranges::any_of(sort.order, [&](const auto& key) {
-    return key.column < sort.upstream->values.size() && sort.upstream->values[key.column]->op == Op::EncodeKey;
-  });
-}
-
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
-  // A sort by the keys of lists ends with a projection that drops them. The limit goes below it, next to the sort,
-  // which then keeps only the first rows. That pays as long as they are few: beyond that a sort of all rows is faster.
-  if (input.upstream && SortsByNestedKeys(*input.upstream) && rows <= RowOrder::run_rows && offset <= RowOrder::run_rows - rows &&
-      !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
+  // A selection of columns can stand after a sort, for example to drop the keys. The limit goes below it, next to the sort,
+  // which then keeps only the rows up to the end of the page.
+  if (input.upstream && !input.upstream->order.empty() && !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
       input.distinct == BoundPlan::Distinct::None && std::ranges::all_of(input.values, [](const auto& v) { return v->op == Op::Column; })) {
     auto plan = input;
     plan.upstream = std::make_shared<BoundPlan>(BindLimit(*input.upstream, rows, offset));
