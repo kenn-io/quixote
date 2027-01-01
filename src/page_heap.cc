@@ -364,6 +364,7 @@ void PageHeap::Shrink(uint64_t most, uint64_t uses) noexcept {
 }
 
 void PageHeap::YieldToOthers() noexcept {
+  if (!cap_) return;  // So little, and only while queries run, is not worth a question.
   const auto stored = stored_.load(std::memory_order_seq_cst);
   const int saved = errno;
   const auto available = stored ? AvailableMemory(FilePages::All) : std::nullopt;
