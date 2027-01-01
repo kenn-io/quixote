@@ -77,6 +77,12 @@ per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to c
 Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 to 22,
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
+To write split-block Bloom filters for unsorted whole-number, text or binary columns,
+pass `bloom_filter_columns=["id"]` (in SQL, `BLOOM_FILTER_COLUMNS (id)`). By default no
+Bloom filters are written. `bloom_filter_false_positive_ratio` sets the target false
+positive ratio (default `0.01`), and `bloom_filter_max_bytes` caps each column chunk's
+bitset up to `8 MiB` (default `1 MiB`). When memory is very tight, the writer omits a
+chunk's filter rather than failing the write and counts it in `bloom_filters_omitted`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. Columns with long texts, blobs or lists get fewer rows per page, so
 that a page has about 16 MiB at most. A dictionary takes at most as much space as two pages without

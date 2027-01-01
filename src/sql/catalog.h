@@ -61,13 +61,23 @@ struct KeptFiles {
   uint64_t bytes = 0;
 };
 
+// Options parsed from SQL COPY ... TO ... (...).
+struct CopyWriteOptions {
+  std::string_view compression;
+  std::optional<int> compression_level;
+  bool overwrite = true;
+  std::vector<std::string> bloom_filter_columns;
+  std::optional<double> bloom_filter_false_positive_ratio;
+  std::optional<uint32_t> bloom_filter_max_bytes;
+};
+
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
   std::function<Query(const Session&, const std::vector<std::string>&, const FileScanOptions&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
-  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
-                              std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
+  std::function<SinkExecution(const Query&, const std::string&, const CopyWriteOptions&,
+                              ExecutionOptions, const std::function<bool()>& cancelled)>
       write;
 };
 

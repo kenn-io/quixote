@@ -956,10 +956,9 @@ void EnableVortexSql(Session& session) {
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
     return ScanExpandedVortex(s, paths).schema();
   };
-  hooks.write = [](const Query& query, const std::string& path, std::string_view /*compression*/,
-                   std::optional<int> /*compression_level*/, bool overwrite, ExecutionOptions options,
-                   const std::function<bool()>& cancelled) {
-    return detail::vortex::StartWrite(query, path, {.overwrite = overwrite}, options, cancelled);
+  hooks.write = [](const Query& query, const std::string& path, const detail::CopyWriteOptions& copy,
+                   ExecutionOptions options, const std::function<bool()>& cancelled) {
+    return detail::vortex::StartWrite(query, path, {.overwrite = copy.overwrite}, options, cancelled);
   };
   detail::CatalogAccess::SetFormatHooks(session, "vortex", std::move(hooks));
 }

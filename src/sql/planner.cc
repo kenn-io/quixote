@@ -5918,7 +5918,16 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });
     check_cancelled();
-    auto running = hooks.write(planned, cp->path, cp->compression, cp->compression_level, cp->overwrite, options, cancelled);
+    detail::CopyWriteOptions write_options{cp->compression, cp->compression_level, cp->overwrite, {},
+                                           cp->bloom_filter_false_positive_ratio, cp->bloom_filter_max_bytes};
+    if (!cp->bloom_filter_columns.empty()) {
+      const auto& schema = planned.schema();
+      std::vector<bool> taken(schema.fields.size(), false);
+      write_options.bloom_filter_columns.reserve(cp->bloom_filter_columns.size());
+      for (const auto& col : cp->bloom_filter_columns)
+        write_options.bloom_filter_columns.push_back(schema.fields[StoredColumn(schema, col, taken, "COPY", cp->pos)].name);
+    }
+    auto running = hooks.write(planned, cp->path, write_options, options, cancelled);
     error_stands = true;
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
