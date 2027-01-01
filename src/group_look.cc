@@ -26,6 +26,12 @@ constexpr size_t kPieces = 8, kFewestPieces = 4;
 // So many rows for each of eight pieces, but fewer of a small table: the look must not take long beside the query.
 uint64_t PieceRows(uint64_t all) { return std::clamp<uint64_t>(all / 1024, 1 << 12, 1 << 14); }
 
+uint64_t Scatter(uint64_t i) {
+  i = (i + 1) * 0x9e3779b97f4a7c15;
+  i = (i ^ i >> 30) * 0xbf58476d1ce4e5b9;
+  return i ^ i >> 31;
+}
+
 uint64_t RowsOf(const Input& input) {
   if (IsInMemory(input)) return RowsInMemory(input);
   return input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
@@ -36,8 +42,15 @@ void ChoosePieces(GroupLook& look, const Input& input, std::span<const uint64_t>
   const auto all = look.all_rows;
   auto rows = PieceRows(all);
   if (IsInMemory(input)) {
-    look.piece_rows = std::min(rows, all / kPieces);
-    for (size_t i = 0; i < kPieces; ++i) look.begins.push_back((all - look.piece_rows) * i / (kPieces - 1));
+    // As many rows, but from many places, which costs little here. The same keys often come again and again in the same order,
+    // such as one row for each of many devices. At a few places, or at regular ones, they would all look different.
+    constexpr uint64_t kTogether = 32;
+    look.piece_rows = std::min(kTogether, std::max<uint64_t>(1, all / kPieces));
+    const auto count = std::min(kPieces * rows, all) / look.piece_rows & ~uint64_t{1};
+    for (uint64_t i = 0; i < count; ++i) {
+      const auto first = all * i / count, end = all * (i + 1) / count;
+      look.begins.push_back(first + Scatter(i) % (end - first - look.piece_rows + 1));
+    }
     return;
   }
   if (begins.size() < kFewestPieces) return;
@@ -228,11 +241,12 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
   // With twice the rows there are so many times the groups, and for the rest of the rows it goes on like that.
   const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
   guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
-  // If each half meets a group with a chance of its own, both meet first * second / groups of them. Two standard errors more, and
-  // three at least, since none at all could be chance.
-  const double both = static_cast<double>(first + second - groups);
+  // If each half meets a group with a chance of its own, both meet first * second / groups of them. Keys that come again and again in
+  // the same order meet a piece at a time. So two standard errors more are those of pieces, and if they meet none, that could still be
+  // chance for three pieces that overlap by a half.
+  const double both = static_cast<double>(first + second - groups), piece = static_cast<double>(look.piece_rows);
   guess.density = different / part;
-  guess.least = static_cast<double>(first) * static_cast<double>(second) / (both + 2 * std::sqrt(both) + 3);
+  guess.least = static_cast<double>(first) * static_cast<double>(second) / (both + 2 * std::sqrt(both * piece) + 1.5 * piece);
   const auto fields = std::span(result.schema().fields).first(keys);
   const bool nested = std::ranges::any_of(fields, [](const Field& field) { return field.type.is_nested(); });
   guess.key_bytes = nested ? HUGE_VAL : static_cast<double>(text) / part;
