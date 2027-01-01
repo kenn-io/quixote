@@ -190,6 +190,15 @@ def record(library, package):
         return sorted(set().union(*(places[place] for place in reached)))
 
 
+def members(archive):
+    """The names and the contents of the files in an archive. It also has the time of each, which is another one after each build."""
+    data, at = archive.read_bytes(), 8
+    while at < len(data):
+        name, size = data[at:at + 16], int(data[at + 48:at + 58])
+        yield name + data[at + 60:at + 60 + size]
+        at += 60 + size + size % 2
+
+
 def sections_of(objdump, inputs, names):
     """The sections that have these functions. For a constructor, its name can be another one than that of the function."""
     names, found = set(names), set()
@@ -212,7 +221,8 @@ def main():
     key = hashlib.sha256(Path(__file__).read_bytes())
     for word in inputs:
         if word.endswith(".a") and "nanobind" not in word:
-            key.update(Path(word).read_bytes())
+            for member in members(Path(word)):
+                key.update(member)
     known = library.parent / "start_functions.txt"
     first, *names = (known.read_text().splitlines() if known.is_file() else None) or [""]
     if first != key.hexdigest():

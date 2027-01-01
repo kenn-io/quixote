@@ -1,6 +1,7 @@
 """scripts/link_start_first.py with a small library in place of the package: of its 60 functions, a start runs three."""
 import ctypes
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -84,6 +85,15 @@ def test_a_library_without_names_works_and_has_the_same_order(link, tmp_path):
 def test_the_list_is_made_again_only_for_another_library(link, script, monkeypatch, tmp_path):
     first = places(link())
     monkeypatch.setattr(script, "record", lambda *_: pytest.fail("recorded again"))
+    assert places(link()) == first
+    # The same files again, as after another build: only their times differ.
+    parts = sorted(tmp_path.glob("part*.o"))
+    for i, part in enumerate(parts):
+        os.utime(part, (1_000_000 + i,) * 2)
+    before = (tmp_path / "libparts.a").read_bytes()
+    (tmp_path / "libparts.a").unlink()
+    subprocess.run(["ar", "rcsU", tmp_path / "libparts.a", *parts], check=True)
+    assert (tmp_path / "libparts.a").read_bytes() != before
     assert places(link()) == first
     # The binding to Python is another one for each version, and the library that it uses too.
     shutil.copy(tmp_path / "part1.o", tmp_path / "extra.o")
