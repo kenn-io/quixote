@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
     const auto before = SortsSplit().load();
     const auto usual = sort.Run(kib << 10, disk.path);
     CHECK(!usual.failed && SortsSplit() == before + 1 && usual.finished > usual.last);
-    for (auto first = usual.last + 1; first <= usual.finished; first += all ? 1 : 10) try {
+    for (auto first = usual.last + 1; first <= usual.finished; first += all ? 1 : 5) try {
       (void)sort.Run(kib << 10, disk.path, {.first = first, .times = 1, .large = large});
     } catch (...) {
       std::cerr << sort.Show(kib << 10, {first, 1}) << ", and then none for " << large << " bytes" << std::endl;
