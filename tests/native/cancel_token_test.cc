@@ -178,19 +178,22 @@ void EndUnderAllocationFailurePreservesExtraOuter() {
     const auto held = leaf.OnCancel([&] { ++calls; });
     deepest_extra.Cancel();
     CHECK(leaf.cancelled());
+    const int failed_before = FailedNewCount();
     FailNewAfter(0);
     dag.back()->End();
     FailNewAfter(-1);
+    CHECK(FailedNewCount() > failed_before);
     CHECK(leaf.cancelled());
     CHECK(calls.load() == 1);
   }
-  // 3. 65 chained diamonds with distinct single-parent wrappers under allocation failure.
-  //    Without visited tracking this would explore 2^65 paths and hang.
+  // 3. 68 chained diamonds with distinct single-parent wrappers under allocation failure.
+  //    Each parent of the leaf reaches 67 two-parent diamonds (> kInline = 64), forcing the
+  //    OOM fallback; without visited tracking this would explore 2^67 paths and hang.
   for (bool cancel_root : {false, true}) {
     quixote::CancelSource root;
     std::vector<std::unique_ptr<detail::CancelSource>> nodes;
     CancelToken current = root.token();
-    for (int i = 0; i < 65; ++i) {
+    for (int i = 0; i < 68; ++i) {
       nodes.push_back(std::make_unique<detail::CancelSource>(current));
       const CancelToken left = nodes.back()->token();
       nodes.push_back(std::make_unique<detail::CancelSource>(current));
@@ -204,9 +207,11 @@ void EndUnderAllocationFailurePreservesExtraOuter() {
       root.Cancel();
       CHECK(current.cancelled());
     }
+    const int failed_before = FailedNewCount();
     FailNewAfter(0);
     nodes.back()->End();
     FailNewAfter(-1);
+    CHECK(FailedNewCount() > failed_before);
     CHECK(current.cancelled() == cancel_root);
     CHECK(calls.load() == (cancel_root ? 1 : 0));
   }
