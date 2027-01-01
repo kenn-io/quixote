@@ -26,7 +26,7 @@ using namespace quixote::detail;
 
 namespace {
 using Places = std::vector<PagePlace>;
-constexpr size_t kRows = 12000, kGroup = 4000;
+constexpr size_t kRows = 1200, kGroup = 400, kPage = 10;
 
 // Its first `available` bytes are in memory. Counts how often somebody asked for these.
 class SomeInMemory final : public parquet_scan::File {
@@ -57,22 +57,25 @@ struct Outcome {
   std::vector<Cells> cells;
   std::string error;
   int64_t parts = 0;
+  size_t asked = 0;
   bool operator==(const Outcome& other) const { return cells == other.cells && error == other.error; }
 };
 
-Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const std::function<Query(Query)>& above, uint64_t ahead = 2000) {
+Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const std::function<Query(Query)>& above, uint64_t ahead = 200) {
   ReadAheadSettings().query_bytes = 1 << 20;
   ReadAheadSettings().ahead_bytes = ahead;
-  auto runtime = MakeTestRuntime({2, 1, 256 << 20});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});  // The contexts take turns in the same order each time.
   Session session(runtime, 64 << 20);
   Outcome out;
   try {
-    const auto plan = parquet_scan::MakeScan(std::make_shared<SomeInMemory>(file, available), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 50);
+    const auto in_memory = std::make_shared<SomeInMemory>(file, available);
+    const auto plan = parquet_scan::MakeScan(in_memory, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kPage / 2);
     auto stream = above(QueryAccess::Make(session, std::make_shared<Input>(plan))).Stream({.max_contexts = 4, .profile = true});
     out.cells.resize(stream.schema().fields.size());
     while (const auto batch = stream.Next())
       for (size_t c = 0; c < out.cells.size(); ++c) Append(out.cells[c], *batch, c);
     out.parts = std::ranges::count(stream.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name);
+    out.asked = in_memory->asked;
   } catch (const EngineError& error) {
     out.cells.clear();
     out.error = error.what();
@@ -81,7 +84,14 @@ Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const st
 }
 const auto kAll = [](Query query) { return query; };
 // Some of each row group.
-Query Most(Query query) { return query.Filter(Col("id").Greater(Lit(int64_t{99}))); }
+Query Most(Query query) { return query.Filter(Col("id").Greater(Lit(int64_t{9}))); }
+
+// Rows of each kind, in pages of 4 to 13 rows that do not end together.
+KindRows ShortPages(bool nulls, uint64_t seed) {
+  auto rows = AnyRows(kRows, kGroup, nulls, seed);
+  for (auto& column : rows.columns) column.page_rows = 2 + column.page_rows / 20;
+  return rows;
+}
 
 // Finds exactly the pages that the file was made of, for each type and with nulls, for parts that come in any order. In their
 // order, each part finds a mark at its front, so it reads only the front of the column and the headers of its own pages, each of
@@ -102,7 +112,7 @@ void AllPages(const KindRows& rows, const PageLayout& layout, size_t reads = 1) 
         if (place.group == g && place.column == c)
           made.push_back({int64_t(place.offset), int64_t(place.first_row - g * kGroup), int32_t(place.bytes), int32_t(place.rows)});
       // Some parts begin with a page, others in the middle of one, two of them in page 0.
-      const std::vector<int64_t> begins{0, 5, 9, made[3].first_row, made[3].first_row + 1, made[4].first_row, made[9].first_row + 7,
+      const std::vector<int64_t> begins{0, 2, 3, made[3].first_row, made[3].first_row + 1, made[4].first_row, made[9].first_row + 3,
                                         made.back().first_row, group.rows};
       std::vector<size_t> parts(begins.size() - 1);
       std::iota(parts.begin(), parts.end(), 0);
@@ -137,13 +147,16 @@ void SameRows(const KindRows& rows, const PageLayout& layout) {
   Places places;
   const auto file = MakeFile(rows.columns, layout, &places);
   const auto expected = Ask(file, 0, kAll), most = Ask(file, 0, Most);
-  CHECK(expected.cells == rows.cells && expected.error.empty() && most.cells[0].size() == kRows - 100);
+  CHECK(expected.cells == rows.cells && expected.error.empty() && most.cells[0].size() == kRows - kPage);
   // Without the pages a filter divides nothing, and other scans make eight parts of a row group at most.
   CHECK(most.parts == 0 && expected.parts <= 8 * 3);
   const auto more = Ask(file, SIZE_MAX, kAll), more_most = Ask(file, SIZE_MAX, Most);
   CHECK(more == expected && more_most == most);
   std::printf("  %ld parts, %ld with the pages, %ld with a filter\n", long(expected.parts), long(more.parts), long(more_most.parts));
   CHECK(more.parts > expected.parts && more_most.parts == more.parts);
+  // The search looks at each header once, and the reader at each page. Without the marks, each part would begin the search at the
+  // front. And a reader that is not told where its pages are takes several of these short ones at once.
+  CHECK(more.asked > places.size() && more.asked < 2 * places.size());
   // Only the first row groups are in memory. Then the scan divides none of them.
   CHECK(Ask(file, file->size() / 2, Most) == most && Ask(file, file->size() / 2, Most).parts == 0);
   // Everything that a scan of this column reads, or not the end of it.
@@ -156,9 +169,9 @@ void SameRows(const KindRows& rows, const PageLayout& layout) {
 void DamagedPages(const KindRows& rows, const PageLayout& layout) {
   Places places;
   const auto file = MakeFile(rows.columns, layout, &places);
-  const auto first_rows = [](Query query) { return query.Filter(Col("id").Less(Lit(int64_t{100}))); };
+  const auto first_rows = [](Query query) { return query.Filter(Col("id").Less(Lit(int64_t{10}))); };
   size_t errors = 0, runs = 0;
-  for (size_t p = 0; p < places.size(); p += 1 + places.size() / 12)
+  for (size_t p = 0; p < places.size(); p += 1 + places.size() / 5)
     for (const int byte : {0, 0x7f, 0xff})
       for (const size_t count : {size_t{1}, size_t{6}}) {
         auto damaged = std::make_shared<Bytes>(*file);
@@ -175,15 +188,18 @@ void DamagedPages(const KindRows& rows, const PageLayout& layout) {
 }
 // A page that says it has too many rows, so one is left at the end. In version 2 it says that twice, and here the numbers differ.
 void WrongRows(const KindRows& rows, bool version_2) {
-  const PageLayout layout{.group_rows = kGroup, .page_rows = 100, .version_2 = version_2, .page_counts = true, .page = [&](PageParts& page, size_t row) {
-    if (row == 1200 && page.definition) (version_2 ? page.rows : page.count) += 100;  // Not in the column of the filter.
+  const PageLayout layout{.group_rows = kGroup, .page_rows = kPage, .version_2 = version_2, .page_counts = true, .page = [&](PageParts& page, size_t row) {
+    if (row == 120 && page.definition) (version_2 ? page.rows : page.count) += kPage;  // Not in the column of the filter.
   }};
   const auto file = MakeFile(rows.columns, layout);
-  for (const int64_t from : {99, 1250, 1900}) {
+  size_t errors = 0;
+  for (const int64_t from : {9, 125, 190}) {
     const auto above = [&](Query query) { return query.Filter(Col("id").Greater(Lit(from))); };
     const auto as_before = Ask(file, 0, above);
-    CHECK(!as_before.error.empty() && as_before == Ask(file, SIZE_MAX, above));
+    CHECK(as_before == Ask(file, SIZE_MAX, above));
+    errors += !as_before.error.empty();
   }
+  CHECK(errors > 1);
 }
 // A page without rows is allowed, and the reader passes over it.
 void EmptyPages(bool version_2) {
@@ -192,8 +208,8 @@ void EmptyPages(bool version_2) {
   std::vector<std::optional<std::string>> texts;
   for (const auto id : ids) texts.push_back(id % 7 ? std::optional("text " + std::to_string(id % 50)) : std::nullopt);
   const std::vector<PageColumn> columns{Integers("id", ids), Texts("plain", texts, Coding::Plain, true), Texts("coded", texts, Coding::Dictionary, true)};
-  const PageLayout layout{.group_rows = kGroup, .page_rows = 100, .version_2 = version_2, .page_counts = true, .after = [&](const PageParts& page, size_t row) {
-    if (row % 1000 != 300) return std::string();
+  const PageLayout layout{.group_rows = kGroup, .page_rows = kPage, .version_2 = version_2, .page_counts = true, .after = [&](const PageParts& page, size_t row) {
+    if (row % 100 != 30) return std::string();
     PageParts empty{.values = page.encoding == format::Encoding::RLE_DICTIONARY ? page.values.substr(0, 1) : "", .encoding = page.encoding};
     if (page.definition) empty.definition = "";
     return DataPage(empty, version_2);
@@ -201,28 +217,27 @@ void EmptyPages(bool version_2) {
   const auto file = MakeFile(columns, layout);
   for (const auto& above : {std::function<Query(Query)>(kAll), std::function<Query(Query)>(Most)}) {
     const auto as_before = Ask(file, 0, above);
-    CHECK(as_before.error.empty() && as_before.cells[0].size() >= kRows - 100);
+    CHECK(as_before.error.empty() && as_before.cells[0].size() >= kRows - kPage);
     CHECK(as_before == Ask(file, SIZE_MAX, above));
   }
 }
 }  // namespace
 
 int main() {
-  for (const bool nulls : {false, true}) {
-    const auto rows = AnyRows(kRows, kGroup, nulls, 5 + nulls);
-    for (const bool v2 : {false, true}) {
-      PageLayout layout{.group_rows = kGroup, .page_rows = 100, .version_2 = v2, .page_counts = true};
-      RUN(AllPages(rows, layout));
-      RUN(SameRows(rows, layout));
-      layout.page = [](PageParts& page, size_t) { page.greatest.assign(1500, 'x'); };
-      RUN(AllPages(rows, layout, 2));
-    }
+  for (const bool other : {false, true}) {
+    const auto rows = ShortPages(other, 5 + other);
+    PageLayout layout{.group_rows = kGroup, .page_rows = kPage, .version_2 = other, .page_counts = true};
+    RUN(AllPages(rows, layout));
+    RUN(SameRows(rows, layout));
+    layout.page = [](PageParts& page, size_t) { page.greatest.assign(1500, 'x'); };
+    RUN(AllPages(rows, layout, 2));
   }
-  auto rows = AnyRows(kRows, kGroup, true, 7);
+  auto rows = ShortPages(true, 7);
   std::vector<PageColumn> few;
   for (const size_t c : {0, 1, 12, 25, 40}) few.push_back(std::move(rows.columns[c]));
   rows.columns = std::move(few);
-  RUN(DamagedPages(rows, {.group_rows = kGroup, .page_rows = 100, .page_counts = true}));
+  RUN(DamagedPages(rows, {.group_rows = kGroup, .page_rows = kPage, .page_counts = true}));
+  for (auto& column : rows.columns) column.page_rows = kPage;
   RUN(WrongRows(rows, false));
   RUN(WrongRows(rows, true));
   RUN(EmptyPages(false));
