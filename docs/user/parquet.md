@@ -170,7 +170,10 @@ Rows count from 0 in each file, and the end of a range is not in it. The ranges 
 and do not overlap. A query gives what it would give if the file did not have these rows. A value
 that cannot be cast does no harm in such a row, and the row counts of `EXPLAIN ANALYZE` and of
 a profile leave them out. Each range takes 16 bytes of memory, so a million single rows take
-16 MB. This memory does not count toward `memory_limit`.
+16 MB. This memory does not count toward `memory_limit`. When many scattered rows are hidden,
+pass a `RowMask` in `hidden_mask` instead: Quixote asks it for bitmaps of the rows it reads
+(on 64-row boundaries) and optionally for exact counts, without copying a list of ranges. Both
+`hidden` and `hidden_mask` can be set on the same file; a row in both is hidden once.
 
 The files of such a table are from different times. A column may have had another name when an
 old file was written, or a column that was dropped may have had this name. So name the columns

@@ -920,7 +920,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
                  std::span<const size_t> selected, size_t eager,
                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
-                 const HiddenRows* hidden, const std::function<void()>& before_rest) {
+                 const HiddenRows* hidden, const std::function<void()>& before_rest, bool* mask_error) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
   filters.reserve(eager);
@@ -982,8 +982,15 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       const auto low = DecodeBound(*s.lower, false), high = DecodeBound(*s.upper, false);
       if (low <= high && !key.filter->MayMatchRange(low, high)) match = false;
     }
-    if (static_match && !match)
-      runtime_pruned += rows - (hidden ? hidden->Count(group.ordinal + start, group.ordinal + end) : 0);
+    if (static_match && !match && ProfileScope::Current()) {
+      uint64_t dropped = 0;
+      if (hidden) {
+        if (mask_error) *mask_error = true;
+        dropped = hidden->Count(group.ordinal + start, group.ordinal + end);
+        if (mask_error) *mask_error = false;
+      }
+      runtime_pruned += rows - dropped;
+    }
     if (match) {
       if (!out.ranges.empty() && out.ranges.back().second == start) out.ranges.back().second = end;
       else out.ranges.emplace_back(start, end);

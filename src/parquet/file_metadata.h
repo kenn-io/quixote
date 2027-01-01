@@ -279,7 +279,7 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
                  size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
                  const HiddenRows* hidden = nullptr,
-                 const std::function<void()>& before_rest = {});
+                 const std::function<void()>& before_rest = {}, bool* mask_error = nullptr);
 bool ContradictoryRanges(const ScanProjection&);
 // A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
 Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);

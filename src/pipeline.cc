@@ -1703,10 +1703,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (output_->filter_op) scan->Output(next.rows - next.hidden);
       }
       if (next.summary) {
-        AddSummary(local, *next.summary, next.rows);
+        const uint64_t visible = next.rows - next.hidden;
+        AddSummary(local, *next.summary, visible);
         // In a profile it makes no difference that nobody read them.
-        if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(next.rows);
-        if (output_->op) output_->op->Input(next.rows);
+        if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(visible);
+        if (output_->op) output_->op->Input(visible);
       }
       if (next.status == ScanStatus::Skipped) {
         if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
@@ -2409,9 +2410,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->filter_op) scan->Output(next.rows - next.hidden);
     }
     if (next.summary) {
-      AddSummary(local, *next.summary, next.rows);
-      if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(next.rows);
-      if (output_->op) output_->op->Input(next.rows);
+      const uint64_t visible = next.rows - next.hidden;
+      AddSummary(local, *next.summary, visible);
+      if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(visible);
+      if (output_->op) output_->op->Input(visible);
     }
     if (next.status == ScanStatus::Skipped) {
       if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);

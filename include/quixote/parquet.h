@@ -32,6 +32,27 @@ QUIXOTE_EXPORT std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std:
     std::shared_ptr<const void> owner, std::string name = {});
 // Rows of one file, counted from 0. `end` is the first one behind them.
 struct RowRange { uint64_t begin, end; };
+// A set of rows in one file, supplied by the application, such as a deletion vector.
+// Its contents must never change. Quixote calls Mark and Count from any thread, concurrently and in any order,
+// without holding any lock of its own. Neither call may do I/O or wait for a query of the same runtime.
+// An exception from either fails the query with that error (first error or cancellation wins).
+// The last query that uses the mask can destroy it on any thread.
+class QUIXOTE_EXPORT RowMask {
+ public:
+  virtual ~RowMask() = default;
+  // Marks the rows in [begin, end) that are in this set, counted from 0 in the file as in RowRange
+  // (always begin < end <= rows of the file, and begin is a multiple of 64).
+  // `words` has (end - begin + 63) / 64 elements, is zeroed before the call, and is valid only during the call.
+  // Set bit (i % 64) of words[i / 64] for each row `begin + i` in this set; bits at or past `end - begin`
+  // are ignored.
+  virtual void Mark(uint64_t begin, uint64_t end, std::span<uint64_t> words) const = 0;
+  // Optional exact number of rows in [begin, end) that are in this set, counted from 0 in the file
+  // (always begin <= end <= rows of the file; boundaries need not be multiples of 64).
+  // Return std::nullopt if not cheap to compute; Quixote may then use Mark or skip an optimization.
+  // A count above end - begin is an error. If Count and Mark disagree, the query result is undefined,
+  // though Quixote will not crash.
+  virtual std::optional<uint64_t> Count(uint64_t /*begin*/, uint64_t /*end*/) const { return std::nullopt; }
+};
 // The field IDs of the table for the names in a file, such as one that was written before it came into the table.
 struct ParquetFieldIds {
   // By the names that lead to a field: {"price"}, or {"address", "city"} for a field of a struct. The items of a
@@ -57,6 +78,9 @@ struct ParquetFile {
   // Without them, a file that has no field IDs is an error if the columns of the table have some. Files can share
   // them. If they find a column that `values` has too, the value counts and not the file, as in Iceberg.
   std::shared_ptr<const ParquetFieldIds> field_ids = {};
+  // Additional hidden rows of this file, as a bitmap. Can be combined with `hidden`; a row in both is hidden once.
+  // Files can share one if they hide the same positions.
+  std::shared_ptr<const RowMask> hidden_mask = {};
 };
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files,

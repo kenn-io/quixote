@@ -185,9 +185,11 @@ struct LevelStep {
 struct NestedReader::Assembly {
   // Turns the levels of each page into rows of the fields above the leaf.
   struct Levels final : PageLevels {
-    Levels(std::pmr::memory_resource* r, const ParquetLeaf& leaf, const HiddenRows* hidden, uint64_t first_row)
-        : PageLevels(r, leaf), steps(r), hidden(hidden), next_row(first_row),
-          hidden_at(hidden ? hidden->From(first_row) : 0) {}
+    Levels(std::pmr::memory_resource* r, const ParquetLeaf& leaf, const HiddenRows* hidden, uint64_t first_row,
+           uint64_t end_row)
+        : PageLevels(r, leaf), steps(r), hidden(hidden), next_row(first_row), end_row(end_row), hidden_cursor(r) {
+      if (hidden) hidden_cursor.Reset(hidden->From(first_row));
+    }
     std::pmr::vector<LevelStep> steps;
     int16_t element = 0;    // The definition that an event with a leaf value has at least.
     int16_t previous = -1;  // The definition of the last event, on any page.
@@ -195,8 +197,8 @@ struct NestedReader::Assembly {
     // Only for text of which some rows are hidden. Then `repetitions` says after Take() which of the events with a
     // leaf value on this page are of a row to see.
     const HiddenRows* hidden;
-    uint64_t next_row;
-    size_t hidden_at;
+    uint64_t next_row, end_row;
+    HiddenRows::Cursor hidden_cursor;
     bool row_hidden = false;
     size_t events_read = 0;
 
@@ -204,7 +206,7 @@ struct NestedReader::Assembly {
       events_read = 0;
       for (auto& repetition : repetitions) {
         if (!repetition) {
-          row_hidden = hidden->NextVisible(hidden_at, next_row) != next_row;
+          row_hidden = hidden->IsHidden(hidden_cursor, next_row, end_row);
           ++next_row;
         }
         repetition = !row_hidden;
@@ -308,7 +310,8 @@ struct NestedReader::Assembly {
       Invalid("Parquet leaf count disagrees with row group");
     range.Validate(range.values, footer);
     input = PageInput(budget, range.offset, range.length);
-    levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row);
+    levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row,
+                   first_row + static_cast<uint64_t>(rows));
     values = &root;
     int16_t definition = 0, repetition = 0;
     for (const auto child : path.children) {

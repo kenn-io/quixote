@@ -166,6 +166,7 @@ struct ScanFile {
   std::vector<RowRange> hidden = {};
   std::map<std::string, Value> values = {};
   std::shared_ptr<const ParquetFieldIds> field_ids = {};
+  std::shared_ptr<const RowMask> hidden_mask = {};
 };
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
