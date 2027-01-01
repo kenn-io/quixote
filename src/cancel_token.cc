@@ -52,11 +52,76 @@ struct CancelState {
     return true;
   }
 
+  // Allocation-free DFS fallback when a DAG has > 64 two-parent nodes and heap allocation fails.
+  // Fast-forwards single-parent chains without consuming stack frames and explores both `outer`
+  // and `extra_outer` at every two-parent node.
+  [[gnu::noinline]] static bool SearchDagNoAlloc(const CancelState* start) noexcept {
+    constexpr std::size_t kMaxDepth = 256;
+    struct Frame {
+      const CancelState* head;
+      const CancelState* branch;
+      uint8_t next_child;
+    };
+    for (;;) {
+      std::array<Frame, kMaxDepth> stack{};
+      std::size_t depth = 0;
+      bool retry = false;
+
+      auto verify_stack = [&](std::size_t count) noexcept -> bool {
+        for (std::size_t i = count; i-- > 0;) {
+          if (WaitPhase(stack[i].branch) == Phase::Ended) return false;
+          if (!VerifyLinear(stack[i].head, stack[i].branch)) return false;
+        }
+        return true;
+      };
+      auto advance = [&](const CancelState* head) noexcept -> int {
+        for (const CancelState* s = head; s; s = s->outer.get()) {
+          const auto p = WaitPhase(s);
+          if (p == Phase::Ended) return 0;
+          if (p == Phase::Cancelled) {
+            return (s == head || VerifyLinear(head, s)) && verify_stack(depth) ? 1 : -1;
+          }
+          if (s->extra_outer && depth < kMaxDepth) {
+            stack[depth++] = {head, s, 0};
+            return 0;
+          }
+        }
+        return 0;
+      };
+
+      const int first = advance(start);
+      if (first == 1) return true;
+      if (first == -1) continue;
+      while (depth > 0) {
+        auto& top = stack[depth - 1];
+        const CancelState* child = nullptr;
+        if (top.next_child == 0) {
+          top.next_child = 1;
+          child = top.branch->outer.get();
+        } else if (top.next_child == 1) {
+          top.next_child = 2;
+          child = top.branch->extra_outer.get();
+        } else {
+          --depth;
+          continue;
+        }
+        const int r = advance(child);
+        if (r == 1) return true;
+        if (r == -1) {
+          retry = true;
+          break;
+        }
+      }
+      if (!retry) return false;
+    }
+  }
+
   [[gnu::noinline]] static bool IsCancelledDag(const CancelState* start) noexcept {
     constexpr std::size_t kInline = 64;
     constexpr std::size_t kNoParent = static_cast<std::size_t>(-1);
     struct Entry {
-      const CancelState* node;
+      const CancelState* head;    // Start of the single-parent segment leading to `branch`.
+      const CancelState* branch;  // Two-parent node reached from `head` via `outer`.
       std::size_t parent;
     };
     for (;;) {
@@ -74,33 +139,33 @@ struct CancelState {
       auto verify_ancestors = [&](std::size_t parent_idx) noexcept -> bool {
         for (std::size_t idx = parent_idx; idx != kNoParent;) {
           const auto& e = entry_at(idx);
-          if (WaitPhase(e.node) == Phase::Ended) return false;
+          if (WaitPhase(e.branch) == Phase::Ended) return false;
+          if (!VerifyLinear(e.head, e.branch)) return false;
           idx = e.parent;
         }
         return true;
       };
-      auto linear_oom = [&](const CancelState* node, std::size_t parent_idx) noexcept -> int {
-        for (const CancelState* s = node; s; s = s->outer.get()) {
+      // Returns 1 = cancelled, 0 = continue, -1 = retry, -2 = OOM fallback.
+      auto push = [&](const CancelState* head, std::size_t parent_idx) noexcept -> int {
+        const CancelState* branch = nullptr;
+        for (const CancelState* s = head; s; s = s->outer.get()) {
           const auto p = WaitPhase(s);
-          if (p == Phase::Cancelled) {
-            if ((s == node || VerifyLinear(node, s)) && verify_ancestors(parent_idx)) return 1;
-            return -1;
-          }
           if (p == Phase::Ended) return 0;
+          if (p == Phase::Cancelled) {
+            return (s == head || VerifyLinear(head, s)) && verify_ancestors(parent_idx) ? 1 : -1;
+          }
+          if (s->extra_outer) {
+            branch = s;
+            break;
+          }
         }
-        return 0;
-      };
-      auto push = [&](const CancelState* node, std::size_t parent_idx) noexcept -> int {
-        if (!node) return 0;
-        const auto p = WaitPhase(node);
-        if (p == Phase::Ended) return 0;
-        if (p == Phase::Cancelled) return verify_ancestors(parent_idx) ? 1 : -1;
+        if (!branch) return 0;
         if (!use_heap) {
           for (std::size_t i = 0; i < visited_count; ++i)
-            if (visited_buf[i].node == node) return 0;
+            if (visited_buf[i].branch == branch) return 0;
           if (visited_count < kInline && stack_count < kInline) {
             const std::size_t idx = visited_count;
-            visited_buf[visited_count++] = {node, parent_idx};
+            visited_buf[visited_count++] = {head, branch, parent_idx};
             stack_buf[stack_count++] = idx;
             return 0;
           }
@@ -109,24 +174,25 @@ struct CancelState {
             stack_heap.assign(stack_buf.begin(), stack_buf.begin() + stack_count);
             use_heap = true;
           } catch (...) {
-            return linear_oom(node, parent_idx);
+            return -2;
           }
         }
         for (const auto& e : visited_heap)
-          if (e.node == node) return 0;
+          if (e.branch == branch) return 0;
         try {
           const std::size_t idx = visited_heap.size();
-          visited_heap.push_back({node, parent_idx});
+          visited_heap.push_back({head, branch, parent_idx});
           stack_heap.push_back(idx);
           return 0;
         } catch (...) {
-          return linear_oom(node, parent_idx);
+          return -2;
         }
       };
 
       const int first = push(start, kNoParent);
       if (first == 1) return true;
       if (first == -1) continue;
+      if (first == -2) return SearchDagNoAlloc(start);
       while (use_heap ? !stack_heap.empty() : stack_count > 0) {
         std::size_t idx = 0;
         if (use_heap) {
@@ -135,19 +201,21 @@ struct CancelState {
         } else {
           idx = stack_buf[--stack_count];
         }
-        const CancelState* state = entry_at(idx).node;
+        const CancelState* state = entry_at(idx).branch;
         const int r1 = push(state->outer.get(), idx);
         if (r1 == 1) return true;
         if (r1 == -1) {
           retry = true;
           break;
         }
+        if (r1 == -2) return SearchDagNoAlloc(start);
         const int r2 = push(state->extra_outer.get(), idx);
         if (r2 == 1) return true;
         if (r2 == -1) {
           retry = true;
           break;
         }
+        if (r2 == -2) return SearchDagNoAlloc(start);
       }
       if (!retry) return false;
     }
@@ -168,7 +236,12 @@ struct CancelState {
           break;
         }
         if (p == Phase::Ended) return false;
-        if (state->extra_outer) return IsCancelledDag(this);
+        if (state->extra_outer) {
+          if (!IsCancelledDag(state)) return false;
+          if (state == this || VerifyLinear(this, state)) return true;
+          retry = true;
+          break;
+        }
       }
       if (!retry) return false;
     }

@@ -141,6 +141,101 @@ void ConcurrentEndAndOuterCancelStayMonotonic() {
   }
 }
 
+// Allocation failure during End() must still follow extra_outer across deep single-parent chains
+// and across > 64 two-parent DAG nodes, keeping cancellation sticky and running retained callbacks.
+void EndUnderAllocationFailurePreservesExtraOuter() {
+  // 1. 65 single-parent descendants of a two-parent node whose extra parent is cancelled.
+  {
+    quixote::CancelSource outer, extra;
+    std::vector<std::unique_ptr<detail::CancelSource>> chain;
+    chain.push_back(std::make_unique<detail::CancelSource>(outer.token(), extra.token()));
+    for (int i = 0; i < 65; ++i)
+      chain.push_back(std::make_unique<detail::CancelSource>(chain.back()->token()));
+    const CancelToken leaf = chain.back()->token();
+    std::atomic<int> calls{0};
+    const auto held = leaf.OnCancel([&] { ++calls; });
+    extra.Cancel();
+    CHECK(leaf.cancelled());
+    FailNewAfter(0);
+    chain.back()->End();
+    FailNewAfter(-1);
+    CHECK(leaf.cancelled());
+    CHECK(calls.load() == 1);
+  }
+  // 2. 70 nested two-parent nodes (exceeding kInline = 64) with only the deepest extra parent cancelled.
+  {
+    quixote::CancelSource outer, deepest_extra;
+    std::vector<std::unique_ptr<quixote::CancelSource>> side_parents;
+    std::vector<std::unique_ptr<detail::CancelSource>> dag;
+    dag.push_back(std::make_unique<detail::CancelSource>(outer.token(), deepest_extra.token()));
+    for (int i = 0; i < 70; ++i) {
+      side_parents.push_back(std::make_unique<quixote::CancelSource>());
+      dag.push_back(std::make_unique<detail::CancelSource>(dag.back()->token(), side_parents.back()->token()));
+    }
+    const CancelToken leaf = dag.back()->token();
+    std::atomic<int> calls{0};
+    const auto held = leaf.OnCancel([&] { ++calls; });
+    deepest_extra.Cancel();
+    CHECK(leaf.cancelled());
+    FailNewAfter(0);
+    dag.back()->End();
+    FailNewAfter(-1);
+    CHECK(leaf.cancelled());
+    CHECK(calls.load() == 1);
+  }
+}
+
+// Shared-ancestor diamond: ending one branch while root cancels must still see root via the
+// remaining open branch and stay monotonic across concurrent leaf End().
+void ConcurrentSharedAncestorDiamondStaysMonotonic() {
+  for (int run = 0; run < 1000; ++run) {
+    quixote::CancelSource root;
+    detail::CancelSource left(root.token());
+    detail::CancelSource right(root.token());
+    detail::CancelSource leaf(left.token(), right.token());
+    const CancelToken token = leaf.token();
+    std::atomic<int> calls{0};
+    const auto held = token.OnCancel([&] { ++calls; });
+    std::latch start{4};
+    std::atomic<bool> done_root{false}, done_left{false}, done_leaf{false};
+    bool reverted = false;
+    bool reader_saw_true = false;
+    std::thread t_root([&] {
+      start.arrive_and_wait();
+      root.Cancel();
+      done_root.store(true, std::memory_order_release);
+    });
+    std::thread t_left([&] {
+      start.arrive_and_wait();
+      left.End();
+      done_left.store(true, std::memory_order_release);
+    });
+    std::thread t_leaf([&] {
+      start.arrive_and_wait();
+      leaf.End();
+      done_leaf.store(true, std::memory_order_release);
+    });
+    std::thread reader([&] {
+      start.arrive_and_wait();
+      while (!done_root.load(std::memory_order_acquire) || !done_left.load(std::memory_order_acquire) ||
+             !done_leaf.load(std::memory_order_acquire)) {
+        const bool c = token.cancelled();
+        if (reader_saw_true && !c) reverted = true;
+        if (c) reader_saw_true = true;
+      }
+      if (reader_saw_true && !token.cancelled()) reverted = true;
+    });
+    t_root.join();
+    t_left.join();
+    t_leaf.join();
+    reader.join();
+    CHECK(!reverted);
+    const bool final_cancelled = token.cancelled();
+    if (reader_saw_true) CHECK(final_cancelled);
+    CHECK(calls.load() == (final_cancelled ? 1 : 0));
+  }
+}
+
 void TokensWithoutASourceStayQuiet() {
   const CancelToken never;
   int calls = 0;
@@ -259,6 +354,8 @@ int main() {
     RUN(AnEndedTokenStaysAsItIs());
     RUN(EndedChildWithCancelledOuterFiresRetainedCallback());
     RUN(ConcurrentEndAndOuterCancelStayMonotonic());
+    RUN(EndUnderAllocationFailurePreservesExtraOuter());
+    RUN(ConcurrentSharedAncestorDiamondStaysMonotonic());
     RUN(TokensWithoutASourceStayQuiet());
     RUN(TakenBackCallbacksDoNotRun());
     RUN(TakingBackWaitsForARunningCallback());
