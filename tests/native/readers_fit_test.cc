@@ -456,36 +456,52 @@ void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
   }
 }
 // Most contexts have nothing to do here: the file has fewer parts than there are contexts, or only a few of them have room to read at
-// once. They rest, and do not get up for each batch that goes out. Otherwise nearly all steps would be such looks.
+// once. They rest, and do not get up for each batch that goes out. Otherwise nearly all steps would be such looks. But they must hear
+// of everything else: room, the end of the stage, and that the caller gives up.
 void TheOthersRestWhileAFewRead(const std::filesystem::path& dir) {
   constexpr size_t kContexts = 32;
-  constexpr uint64_t kRows = 48'000;
+  constexpr uint64_t kRows = 48'000, kMemory = 10 << 20;
   for (const uint64_t rows : {kRows / 6, kRows / 48}) {
     const auto path = (dir / ("rest" + std::to_string(rows) + ".parquet")).string();
     WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql("SELECT i, repeat(CAST(i AS VARCHAR), 60) AS s FROM range(" + std::to_string(kRows) + ") t(i)"),
                  path, {.row_group_rows = static_cast<uint32_t>(rows), .page_rows = static_cast<uint32_t>(rows)});
     const auto [runtime, order] = ChosenOrder::Make({kContexts, 1, 64 << 20});
-    Session session(runtime, 10 << 20);
-    for (const bool filters : {false, true})
+    Session session(runtime, kMemory);
+    for (const bool filters : {false, true}) {
+      auto query = ScanParquet(session, path);
+      if (filters) query = query.Filter(Col("i").Modulo(Lit(int64_t{7})).Greater(Lit(int64_t{0})));
+      const uint64_t expected = filters ? kRows - (kRows + 6) / 7 : kRows;
       for (uint64_t seed = 0; seed < 4; ++seed) {
         order->Seed(seed);
         const auto before = order->steps();
-        auto query = ScanParquet(session, path);
-        if (filters) query = query.Filter(Col("i").Modulo(Lit(int64_t{7})).Greater(Lit(int64_t{0})));
+        // Takes the next batch when all threads sleep. Then there has to be one, or the end.
         auto stream = query.Stream();
         uint64_t batches = 0, found = 0;
-        for (;;) {
+        const auto take = [&] {
           order->RunAll();
           CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
           const auto batch = stream.Next();
-          if (!batch) break;
+          if (!batch) return false;
           ++batches;
           found += batch->num_rows();
-        }
-        CHECK(found == (filters ? kRows - (kRows + 6) / 7 : kRows));
+          return true;
+        };
+        while (take()) {}
+        CHECK(found == expected);
         const auto steps = order->steps() - before;
         if (steps > batches * kContexts * 3 / 4) throw std::runtime_error(std::to_string(steps) + " steps for " + std::to_string(batches) + " batches");
+        // Whenever all sleep, one more wake for everybody must find nothing to do.
+        if (seed < 2) CHECK(order->RunForASlowCaller(session, query, kMemory) == expected);
+        stream = query.Stream();
+        for (const auto taken = batches = 0; batches < taken + 1 + 40 * seed;) CHECK(take());
+        QueryAccess::CancelHandle(stream)();
+        order->RunAll();
+        bool cancelled = false;
+        try { while (stream.Next()) {} }
+        catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+        CHECK(cancelled);
       }
+    }
   }
 }
 // The scan of such a source does not say whether rows can wait. So a stream only lets them wait if each context has plenty of memory.
