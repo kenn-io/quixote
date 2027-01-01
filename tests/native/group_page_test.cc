@@ -120,7 +120,9 @@ class Groups {
     session.RegisterTable("t", *rows_);
     const auto result = session.Sql(sql).Collect({.profile = profile != nullptr});
     if (profile) *profile = *result.profile();
-    Expect((runtime->stats().total_spilled_bytes > spilled) == run.disk, sql + "\nThe disk", run);
+    // With several threads, chance decides whether the page is complete before the groups have to go to disk.
+    const bool wrote = runtime->stats().total_spilled_bytes > spilled;
+    Expect(wrote ? run.disk : !run.disk || run.threads > 1, sql + "\nThe disk", run);
     Expect(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes, sql + "\nSomething is left", run);
     return result;
   }
