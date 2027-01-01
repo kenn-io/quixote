@@ -125,7 +125,7 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
   if (!ranges) return nullptr;
   // A piece is as long as the average range or up to twice that. So a range touches two pieces at most in the average, wherever it begins.
   const auto average = static_cast<uint64_t>(length / ranges);
-  const int shift = std::min(std::bit_width(average), 62);
+  const int shift = std::min(static_cast<int>(std::bit_width(average)), 62);
   if (inside) {
     // If the pieces lie anywhere in the time of all series, half of that is free of them as long as they are seven tenths as long together.
     const auto series = CountSeries(schema, keys, batches);
