@@ -648,6 +648,24 @@ an Arrow array or scalar object at each operator boundary. Retain coarse shared
 ownership where independent consumers need it; no new intrusive pointer scheme
 or general allocator is justified by current measurements.
 
+A text column in a stored table is always text. If its rows came with a dictionary,
+from a Parquet file, an Arrow table or another stored table, it also says which entry
+each row has (`TextEntries`). The statement that makes the table takes these numbers
+from its scans and joins as a grouping does, and its last step writes the texts out and
+keeps the numbers beside them (`StoreTexts`). Nothing is hashed for that. Equal
+dictionaries become one, and others stay apart, so a number means something only
+together with its dictionary. Groupings, extremes, joins and comparisons read the
+numbers where these are enough. Everything else may ignore them: slices keep them, a
+column that is computed or copied has none, and none leave the engine. The one danger
+is a number that does not fit its text, so builds with assertions compare both for each
+batch that a query reads.
+
+The numbers must earn their memory. `TextEntries::WorthKeeping` has the limits for a
+dictionary, and all numbers and dictionaries of a table together take at most a tenth of
+it, the longest texts first. That is decided when the rows of a statement are all there.
+Until then the numbers are memory that the query gives up before anything fails
+(`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
+
 Parquet page views retain their backing allocation. A refill may reclaim that
 allocation only when it has one owner, belongs to the same active query budget,
 has sufficient capacity and has never been exported. Reclamation consumes the

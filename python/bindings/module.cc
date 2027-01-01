@@ -32,6 +32,9 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#if defined(QUIXOTE_OPTIONAL_PYTHON)
+#include <dlfcn.h>
+#endif
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/optional.h>
@@ -1879,6 +1882,9 @@ void Bind(nb::module_& module) {
     .def("__arrow_c_stream__", ExportCursor, "requested_schema"_a = nb::none());
 }
 }  // namespace quixote::python
+#if defined(QUIXOTE_OPTIONAL_PYTHON)
+#define PyInit__native quixote_start_module  // What nanobind defines. Python calls the one at the end of this file.
+#endif
 NB_MODULE(_native, module) {
   module.doc() = "Quixote native bindings.";
   module.attr("__version__") = QUIXOTE_VERSION;
@@ -1888,3 +1894,17 @@ NB_MODULE(_native, module) {
   nanobind::set_leak_warnings(std::getenv("QUIXOTE_TEST_LEAK_WARNINGS") != nullptr);
   quixote::python::Bind(module);
 }
+
+#if defined(QUIXOTE_OPTIONAL_PYTHON)
+#undef PyInit__native
+// A program can load this file as the ADBC driver before it has Python. The system fills the references to Python only then, so they
+// stay empty when Python comes later. The module cannot work in such a process, and none of these references can be used to say so.
+extern "C" NB_EXPORT PyObject* PyInit__native() {
+  if (PyModuleDef_Init) return quixote_start_module();
+  const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(dlsym(RTLD_DEFAULT, "PyErr_SetString"));
+  const auto type = static_cast<PyObject**>(dlsym(RTLD_DEFAULT, "PyExc_ImportError"));
+  // Without these two, Python says itself that the module has not started.
+  if (set_error && type) set_error(*type, "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
+  return nullptr;
+}
+#endif

@@ -2444,8 +2444,10 @@ Footer FooterReader::Read(const File& file) {
     RefuseOther("invalid Parquet magic", file.path());
   uint32_t length = 0;
   for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
-  if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)
+  if (!length || length > size - 12)
     RefuseFile(ErrorCode::Invalid, "invalid Parquet footer length", file.path());
+  if (length > SIZE_MAX - CompactReader::kPadding)
+    RefuseFile(ErrorCode::ResourceLimit, "Parquet footer exceeds address space", file.path());
   auto* const begin = Place(size_t{length} + CompactReader::kPadding);
   const auto start = size - 8 - length;
   const auto known = std::min<size_t>(length, end.size());
