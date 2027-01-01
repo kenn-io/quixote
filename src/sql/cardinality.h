@@ -30,8 +30,8 @@ struct QueryStats {
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
   // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
   std::vector<std::optional<std::pair<double, double>>> col_range;
-  // About how many different values an output column has at most, if it has few. This is known for the same plans. See NdvOfKeys for what
-  // it says about a join.
+  // About how many different values an output column has at most, as far as somebody has counted: as many as there are rows if it has many.
+  // This is known for the same plans. See NdvOfKeys for what it says about a join.
   std::vector<std::optional<double>> col_most;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;

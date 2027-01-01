@@ -639,10 +639,11 @@ void ASecondPassFetchesTheOtherColumns() {
     with("range * 7919 % 20000 AS k, range * 3 % 9973 AS a, range * 4 % 9973 AS b, range * 5 % 9973 AS c FROM range(20000)",
          {.row_group_rows = 10'000, .page_rows = page, .overwrite = true},
          {{"SELECT * FROM t ORDER BY k LIMIT 30", 0, page == 50}, {"SELECT * FROM t ORDER BY k LIMIT 3000", 0, false}, {"SELECT k, b FROM t ORDER BY k LIMIT 30", 0, page == 50}}, {2});
-  // The scan can use a column to leave out rows, but not a sum.
+  // The scan can use a column to leave out rows, or a sum with a constant, but not a DOUBLE.
   with(unless(29, "range * 7 % 53 - 25") + " AS a, " + unless(31, "range * 13 % 41 - 20") + " AS b, range AS id, 'row_' || range || repeat('x', 60) AS text FROM range(35000)",
        {.row_group_rows = 5000, .page_rows = 512, .overwrite = true},
-       {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, true}}, {4});
+       {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false},
+        {"SELECT * FROM t ORDER BY a::DOUBLE DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, true}}, {4});
 }
 
 // Each of twelve row groups has one of the first rows, at the end of a large page. Random numbers are stored as they are, so a

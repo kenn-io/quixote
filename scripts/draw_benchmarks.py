@@ -163,24 +163,26 @@ def overview(title: str, subtitle: str, footer: str, groups: list[tuple[str, lis
     return svg.done()
 
 
-def against(title: str, subtitle: str, footer: str, rows: list[tuple[str, str, float, float]], names: tuple[str, str], mode: str) -> str:
+def against(title: str, subtitle: str, footer: str, rows: list[tuple[str, str, tuple[float, float] | None]], names: tuple[str, str], mode: str) -> str:
     """Two engines at several places: on whose side a bar is, that engine is faster, and it says how much less time that one takes.
 
-    A row is a group, a name, and the seconds of the two engines. Groups have a gap between them.
+    A row is a group, a name, and the seconds of the two engines, or none if they take about as long. Groups have a gap between them.
     """
     middle, places, y = 450, [], 106
     for i, row in enumerate(rows):
         y += 10 if i and row[0] != rows[i - 1][0] else 0
         places.append(y)
         y += 36
-    less = [1 - min(a, b) / max(a, b) for *_, a, b in rows]
-    scale = 160 / max(less)
+    scale = 160 / max(1 - min(times) / max(times) for *_, times in rows if times)
     svg = _Svg(mode, title, subtitle, y + 34, footer, large=True)
     for name, side, anchor in ((names[1], -10, "end"), (names[0], 10, "start")):
         svg.text(middle + side, 92, f"{name} is faster", color="muted", size=14.5, weight=650, anchor=anchor)
-    for (_, label, first, second), saved, top in zip(rows, less, places):
-        way = 1 if first < second else -1
+    for (_, label, times), top in zip(rows, places):
         svg.text(24, top + 16, label, size=15)
+        if times is None:
+            svg.text(middle + 12, top + 16, "about the same", color="muted", size=14.5)
+            continue
+        way, saved = 1 if times[0] < times[1] else -1, 1 - min(times) / max(times)
         svg.bar(_bar(middle + way, top, max(1.0, saved * scale), 22, way), names[0] if way > 0 else names[1])
         svg.text(middle + way * (saved * scale + 11), top + 16, f"{saved:.0%} less time", size=14.5, anchor="start" if way > 0 else "end")
     svg.rule(middle, 100, middle, y - 8, "subtle")
