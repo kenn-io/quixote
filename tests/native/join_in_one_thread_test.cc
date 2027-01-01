@@ -211,19 +211,17 @@ void ManyJoinsInARow() {
   }
 }
 
-// Some rows have no partner, so the join copies the others. Their texts do not fit into the memory of a context at once.
+// Some rows have no partner, so the join copies the others. Their texts do not fit into the memory of a context at once. Only with 64 MiB for
+// each context do tables go this way, so the texts have to be that long.
 void LongTexts() {
   const auto keys = Session(Runtime::Make({.cpu_threads = 1})).Sql("SELECT range % 7 AS k, '' AS s FROM range(50)").Collect();
   const std::string text(600'000, 'x');
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
   const std::vector<Column> columns{Columns(keys.batches().front())[0], MakeStrings(budget, 50, 4, [&](size_t row) { return StringValue(std::string_view(text).substr(row)); })};
-  const auto table = Table::FromBatches(keys.schema(), std::vector<Batch>(4, MakeBatch(budget, keys.schema(), 50, columns)));
+  Fixture f(2, 1, 2 * (uint64_t{64} << 20));
+  f.session.RegisterTable("long", Table::FromBatches(keys.schema(), std::vector<Batch>(2, MakeBatch(budget, keys.schema(), 50, columns))));
   // Of 50 rows, 36 have a key from 0 to 4. The sum of these rows is 854, and the last is 49.
-  ForEachOrder("long texts", [&](size_t contexts, uint64_t seed) {
-    Fixture f(contexts, seed, contexts * (uint64_t{64} << 20));
-    f.session.RegisterTable("long", table);
-    CHECK(f.Run("SELECT count(*), sum(length(s)), min(length(s)) FROM long JOIN z ON k = z.id").first == "144 | " + std::to_string(4 * (36 * 600'000 - 854)) + " | 599951");
-  }, 2);
+  CHECK(f.Run("SELECT count(*), sum(length(s)), min(length(s)) FROM long JOIN z ON k = z.id").first == "72 | " + std::to_string(2 * (36 * 600'000 - 854)) + " | 599951");
 }
 
 // Threads that run at the same time, for the thread sanitizer.

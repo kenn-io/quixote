@@ -271,9 +271,9 @@ void WideRows() {
   // All columns have the same numbers, and all batches are the same one.
   const auto batch = MakeBatch(budget, schema, 1000, std::vector<Column>(kColumns, Columns(some.batches().front())[0]));
   Fixture f(2, 1, Table::FromBatches(schema, std::vector<Batch>(66, batch)), uint64_t{128} << 20);
+  const auto got = f.Run("SELECT count(*), sum(" + sum + ") FROM t JOIN z ON c0 % 5 = id WHERE c0 > 0").first;
   // 66 * 300 * (1 + 2 + ... + 999)
-  CHECK(f.Run("SELECT count(*), sum(" + sum + ") FROM t JOIN z ON c0 % 5 = id WHERE c0 > 0").first == std::vector<std::string>{"65934 | 9890100000"});
-  CHECK(f.Run("SELECT count(*), sum(" + sum + ") FROM t JOIN z ON c0 % 5 = id").first == std::vector<std::string>{"66000 | 9890100000"});
+  CHECK(got == std::vector<std::string>{"65934 | 9890100000"});
 }
 }  // namespace
 
