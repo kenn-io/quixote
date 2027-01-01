@@ -2,6 +2,7 @@
 """A table in memory that a query brings along: each thread checks and converts the rows that it reads."""
 
 import struct
+from decimal import Decimal
 
 import polars
 import pyarrow as pa
@@ -61,6 +62,37 @@ def test_the_rows_are_those_of_a_registered_table(shape):
             for _ in range(2):
                 assert pa.table(statement.collect()).equals(want), query
     assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_small_batches_keep_their_values():
+    """The engine copies some of them into one before it sorts or joins them. NULLs are only in every third batch."""
+    size, batches = 37, 300
+    rows = range(size * batches)
+
+    def column(values, kind):
+        return pa.chunked_array([pa.array([None if b % 3 == 0 and i % 5 == 0 else values(i) for i in rows[b * size:(b + 1) * size]], kind)
+                                 for b in range(batches)])
+
+    table = pa.table({
+        "id": pa.chunked_array([pa.array(rows[b * size:(b + 1) * size], pa.int64()) for b in range(batches)]),
+        "flag": column(lambda i: i % 3 == 1, pa.bool_()),
+        "tiny": column(lambda i: i % 200 - 100, pa.int8()),
+        "money": column(lambda i: Decimal(i) / 100, pa.decimal128(20, 2)),
+        "time": column(lambda i: i * 1_000_003, pa.timestamp("us")),
+        "text": column(lambda i: f"é{i}" * (i % 4), pa.string()),
+        "large": column(lambda i: f"large {i}", pa.large_string()),
+        "view": column(lambda i: f"a view with more than twelve bytes {i}", pa.string_view()),
+        "bytes": column(lambda i: bytes([i % 256]) * (i % 6), pa.binary()),
+    })
+    want = table.to_pylist()
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        session.register("registered", table)
+        for name, tables in (("registered", None), ("given", {"given": table})):
+            back = session.sql(f"SELECT * FROM {name} ORDER BY id DESC", tables=tables).collect()
+            assert pa.table(back).to_pylist() == want[::-1], name
+            pairs = session.sql(f"SELECT a.* FROM {name} AS a JOIN {name} AS b ON a.id = b.id + 1 WHERE b.tiny > 90 ORDER BY a.id", tables=tables)
+            tiny = [row["tiny"] for row in want]
+            assert pa.table(pairs.collect()).to_pylist() == [row for row, before in zip(want[1:], tiny) if before is not None and before > 90], name
 
 
 def test_rows_without_a_condition_keep_their_order():
