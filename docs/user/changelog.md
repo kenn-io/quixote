@@ -23,14 +23,18 @@ has it.
   guide](adbc.md#other-adbc-tools) shows that error. Python programs need nothing, and `quixote.adbc.driver_path()` gives the new file (#1597, #1685).
 - **A query with far too little memory ends with its error.** Since 0.6.0, some could go on for ever instead, with one thread at 100 % and also after a
   cancel. That needed a part that several readers share, such as `WITH … AS MATERIALIZED`, and a limit that ran out at one certain moment (#1703).
+- **Fewer errors.** A query that failed because a number or a time did not fit can have an answer now, if a join does not need that row and no longer reads
+  it (#1605, #1617). No other answer changes.
 - **Some queries hold more memory than before,** because all threads work: a copy of a Parquet file, and sorts of tables in very many tiny pieces. A
   session also keeps up to 64 MiB for the files that it has read. [The last section](#disappoint-0100) has the numbers.
 
 ### New in SQL { #sql-0100 }
 
-- **`ASOF JOIN`** gives each row the last one at or before its time in another table, or the next one, as in `FROM trades t ASOF LEFT JOIN quotes q USING
-  (sym, ts)`. It is written as in DuckDB and takes as long as `asof_join` in Python. A time that is a floating-point number, such as seconds since 1970, is
-  an error that says what to write. [The guide](sql.md#the-nearest-row-in-time) has more examples, and lists what else differs from DuckDB (#1683).
+- **`ASOF JOIN`** gives each row the last one of another table at or before its time, or the next one, such as the quote that was valid at each trade:
+  `FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts`. `USING (sym, ts)` is the short form, and a further condition `q.ts >= t.ts -
+  INTERVAL 5 MINUTE` says how old the row may be. The common forms of DuckDB work, and it takes as long as `asof_join` in Python. A time that is a
+  floating-point number, such as seconds since 1970, is an error that says what to write. [The guide](sql.md#the-nearest-row-in-time) has more examples,
+  and lists what else differs from DuckDB (#1683).
 - **`COPY … (BLOOM_FILTER_COLUMNS (id))`** writes Bloom filters for columns of whole numbers, texts or binary data. A later search with `=` or `IN` then
   skips the parts of the file that cannot have the value. Python and C++ can do it, too. Without the option, files are as before (#1608).
 
@@ -61,9 +65,10 @@ Each change was measured against the code right before it, mostly on workstation
   taxi trips joined with one zone takes 38 % less time, and a month that is sorted by the zone 74 % less (#1695).
 - **Tables made from Parquet files,** as with `CREATE TABLE … AS SELECT`, remember which texts are equal if the file says so. With 16 threads and 5 million
   rows, a `GROUP BY` of two long texts takes 3.3 and not 26 ms, and `count(DISTINCT)` of one 1.5 and not 11 (#1633).
-- **Time series.** A window join or an as-of join of a few rows with a long table reads only the times and keys that they need: 3,600 rows against 20
-  million take 19 and not 112 ms in memory, and 10 and not 157 from a file (#1617). A window join over a long table no longer takes longer if the left rows
-  come in no order (#1604).
+- **A few rows against a long time series.** `window_join`, `asof_join` and `ASOF JOIN` read only the times and keys that the few rows need: 3,600 rows of
+  one hour against 20 million of eight months take 19 and not 112 ms in memory, and 10 and not 157 ms from a Parquet file with statistics. From the file,
+  that takes 6 and not 968 MB of memory (#1617). With left rows in no order against a long history, a window join takes 0.8 and not 1.5 seconds in our
+  example, and medians gain most (#1604).
 - **The next query over the same Parquet files** in a session starts sooner, also if a view or `read_parquet(…)` names them: planning takes 2.0 and not 7.5
   ms over 58 files of taxi trips, and 2.5 and not 6.2 over the 100 files of ClickBench. The session still checks each file for changes (#1673). If the
   files of a folder have different columns, the first query is planned in 23 to 63 % less time (#1711).
