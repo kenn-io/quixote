@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "memory.h"
+#include <atomic>
 #include <functional>
+#include <mutex>
+#include <vector>
 #include "quixote/batch.h"
 
 namespace quixote::detail {
@@ -20,10 +23,30 @@ struct Column {
   uint8_t value_width = 0;
   uint8_t offset_width = 4;
   Buffer offsets{};
-  // Of a nested type. A text column has one in a slot that ScanProjection::coded_text names, and only there:
-  // see Dictionary.
+  // Of a nested type. A text column can have one when read only as a group key: see Dictionary.
   std::shared_ptr<const NestedColumns> children;
   bool ChargedTo(const QueryBudget&) const;
+};
+
+// Lazy per-dictionary metadata shared by filter, grouping, and join paths.
+struct DictionaryIdentity {
+  explicit DictionaryIdentity(std::pmr::memory_resource* resource)
+      : id(NextId().fetch_add(1, std::memory_order_relaxed)), canonical(resource) {}
+  static std::atomic<uint64_t>& NextId() {
+    static std::atomic<uint64_t> next{1};
+    return next;
+  }
+  const uint64_t id;
+  std::mutex mutex;
+  std::atomic<bool> offsets_valid{false};
+  // Packed lock-free empty-string summary: bit 34 = checked, bits 32..33 = count (0, 1, or 2 for >=2),
+  // bits 0..31 = single empty code when count == 1.
+  std::atomic<uint64_t> empty_info{0};
+  std::atomic<bool> identity_checked{false};
+  bool unique = false;
+  // Empty when unique == true; otherwise canonical[i] maps every entry to one representative code with identical text.
+  // Charged to the owning NestedColumns BudgetResource.
+  std::pmr::vector<uint32_t> canonical;
 };
 
 // Children have their own logical origin. A struct row indexes each child at
@@ -41,6 +64,52 @@ struct NestedColumns {
   std::pmr::vector<Column> columns;
   Type type;
   uint64_t length;
+  mutable std::unique_ptr<DictionaryIdentity> dictionary_identity;
+};
+
+// Counts empty entries in a dictionary (0, 1, or 2 for >=2) and returns the single empty code when count == 1.
+std::pair<uint32_t, uint32_t> DictionaryEmptyInfo(const NestedColumns& dict);
+
+// Cooperative multi-context zero-copy uniqueness / canonicalization work for one or more dictionaries.
+class DictCanonicalizer {
+ public:
+  enum class StepResult : uint8_t { Worked, WakeAndContinue, Waiting, Done };
+
+  DictCanonicalizer(std::pmr::memory_resource* resource,
+                    std::vector<std::shared_ptr<const NestedColumns>> dicts, size_t contexts);
+  // Runs one slice or partition step on `context`.
+  StepResult Step(size_t context);
+  void Abort() noexcept { aborted_.store(true, std::memory_order_release); }
+  bool Aborted() const noexcept { return aborted_.load(std::memory_order_acquire); }
+  bool Done() const noexcept { return done_.load(std::memory_order_acquire); }
+
+ private:
+  struct Entry { uint32_t h32; uint32_t code; };
+  struct Job {
+    explicit Job(std::pmr::memory_resource* r) : buckets(r), dups(r) {}
+    std::shared_ptr<const NestedColumns> dict;
+    std::pmr::vector<std::pmr::vector<std::pmr::vector<Entry>>> buckets;
+    std::vector<uint8_t> worker_reserved;
+    std::pmr::vector<std::pmr::vector<std::pair<uint32_t, uint32_t>>> dups;
+    uint64_t total_slices = 0;
+    std::atomic<uint64_t> next_slice{0};
+    std::atomic<uint64_t> slices_done{0};
+    std::atomic<size_t> next_part{0};
+    std::atomic<size_t> parts_done{0};
+    std::atomic<uint64_t> dup_count{0};
+    std::atomic<uint32_t> empty_count{0};
+    std::atomic<uint32_t> empty_code{0};
+    std::atomic<bool> finished{false};
+  };
+  static constexpr size_t kPartitions = 256;
+  static constexpr uint64_t kSliceEntries = 65536;
+  std::pmr::memory_resource* resource_;
+  std::vector<std::shared_ptr<const NestedColumns>> dicts_;
+  std::vector<std::unique_ptr<Job>> jobs_;
+  size_t workers_ = 1;
+  std::atomic<size_t> jobs_done_{0};
+  std::atomic<bool> done_{false};
+  std::atomic<bool> aborted_{false};
 };
 
 Batch BuildBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, uint64_t rows,
@@ -50,7 +119,7 @@ Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema
 // The same rows with other names and null rules, which they must fit. It keeps `batch`, so whoever counts the memory of that
 // one counts about as much for the new one. The new description of the columns is charged to `budget`.
 Batch WithSchema(const std::shared_ptr<QueryBudget>& budget, const Batch& batch, const Schema& schema);
-// Checks nothing. For columns that are checked before anything uses them, see UncheckedReads.
+// Checks nothing. For columns that are checked before anything uses them, see QueryReads.
 Batch MakeUncheckedBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                          uint64_t rows, std::span<const Column> columns);
 // Sink-only batches may retain native 4/8-byte decimal columns in working memory.
@@ -79,6 +148,11 @@ Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
 // Whether rows of `from` can be rows of `to`: the names and types are the same, also inside structs. Which fields may
 // be null, metadata, and the name for the elements of a list say nothing about that.
 bool SameColumns(const Schema& to, const Schema& from);
+// Programs note other Arrow types for the same column: whether offsets have 64 bits, how the items of a list are called,
+// whether the keys of a map are sorted, that a field inside is never null, or that the numbers of a BIGINT are lengths of
+// time. If only one says that, they are numbers, or with `keep_lengths` lengths. This is the type for the values of both, and
+// nothing if the types differ in anything else. It does not depend on their order.
+std::optional<Type> TypeForBoth(const Type& a, const Type& b, bool keep_lengths = false);
 // The table's leading columns under `schema`, with its names, metadata and null rules. The types must be the same but
 // for these. A null where `schema` allows none throws. No column data is copied.
 Table WithSchema(const Table& table, const Schema& schema);
@@ -93,6 +167,24 @@ uint64_t ExportTableBuffers(const Table& table);
 // write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
 // that the query leaves out, and takes longer than many queries do. So the batches of a table, which stay as they
 // are, go without. So do those that a query hands on as they are, because it checks its output.
+// With `needed`, one for each column, those with a zero stay empty: nothing may read them.
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check = true);
+                  const Batch& input, bool check = true, std::span<const uint8_t> needed = {});
+// Each batch that goes from one stage to the next costs a few microseconds and wakes threads. That is more than it takes to copy a small
+// one. So if a table has at least kManyBatches with at most SmallBytes() on average, a step copies some of them into one. Only the
+// columns count that the query reads. Batches of 128 KiB gained from it with sorts and joins, and some of 200 KiB lost.
+inline constexpr uint64_t kManyBatches = 16;
+// If the next stage can keep the copies as they are, a sort takes up to twice the memory, for it would only point to the rows of the
+// table. With batches of 100 KiB it got a third faster for that, with 25 KiB two to three times, and with fewer bytes up to 20 times.
+constexpr uint64_t SmallBytes(bool copies_stay) { return copies_stay ? 32 << 10 : 128 << 10; }
+// How large that one is. The order of some results follows from it, so it does not depend on how many threads there are, nor on the
+// memory that is free right now.
+uint64_t JoinedBytes(const BudgetState& budget);
+// Whether the next stage can keep the copies of all rows, `row_bytes` for each. A sort keeps them all, while it only points to the batches
+// of the table, and from a third of the memory on it may have to write them to disk. So all `tables` of a query whose copies can stay
+// share a quarter of it. What the stage notes for each row counts too.
+bool CopiesFit(const BudgetState& budget, uint64_t tables, uint64_t rows, double row_bytes);
+// Copies the rows of these batches into one. With `needed`, only the columns with a one there. The others stay empty. None of them may be
+// nested.
+Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches, std::span<const uint8_t> needed = {});
 }  // namespace quixote::detail

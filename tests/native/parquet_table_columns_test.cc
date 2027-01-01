@@ -187,6 +187,78 @@ void FieldsInsideAColumnHaveIdsToo() {
   CHECK(f.Ask("SELECT sum(c[1]), sum(c[2]) FROM t") == std::vector<std::string>{"1124250|1125750"});
 }
 
+// Without columns of a table, files find each other by name. If one of them has both a and A, each is a column of its own, and NULL
+// where a file has only the other one. Else both are one column.
+void NamesInOtherLetters() {
+  Fixture f;
+  using Names = std::vector<std::string>;
+  const std::vector<Names> sets{{}, {"a"}, {"A"}, {"a", "A"}, {"A", "a"}};
+  // The types differ in how many bytes they have, so that the column of another name would not even have the right size.
+  const std::pair<Type, Type> types[]{{Type::Int32, Type::Float64}, {Type::Int64, Type::Float32}};
+  for (const auto& first : sets) for (const auto& second : sets) for (const bool turned : {false, true}) {
+    const auto value = [](size_t file, const std::string& name) { return static_cast<int64_t>((file + 1) * 10 + (name == "A" ? 1 : 0)); };
+    std::vector<ParquetFile> files;
+    for (const auto* names : {&first, &second}) {
+      const auto number = files.size();
+      const auto& [one, other] = types[number ^ size_t{turned}];
+      std::vector<Expr> columns{Lit(static_cast<int64_t>(number)).Alias("k")};
+      for (const auto& name : *names) columns.push_back(Lit(value(number, name)).Cast(name == "a" ? one : other).Alias(name));
+      files.push_back({.path = (f.dir / ("l" + std::to_string(f.files++) + ".parquet")).string()});
+      WriteParquet(f.session.Sql("SELECT 1 AS one").Select(columns), files.back().path);
+    }
+    const bool apart = first.size() == 2 || second.size() == 2;
+    Names expected;
+    for (const auto* names : {&first, &second})
+      for (const auto& name : *names)
+        if (std::ranges::find(expected, name) == expected.end() && (apart || expected.empty())) expected.push_back(name);
+    const auto scan = ScanParquet(f.session, files, {.union_by_name = true});
+    Names found;
+    for (const auto& field : scan.schema().fields) found.push_back(field.name);
+    CHECK(found.front() == "k" && Names(found.begin() + 1, found.end()) == expected);
+    for (const auto& name : expected) {
+      const auto cell = [&](size_t file, const Names& own) {
+        if (std::ranges::find(own, name) != own.end()) return std::to_string(value(file, name));
+        return apart || own.empty() ? std::string("null") : std::to_string(value(file, own.front()));
+      };
+      f.session.RegisterQuery("t", scan.Select({Col("k"), Col(name).Cast(Type::Int64).Alias("v")}));
+      CHECK(f.Ask("SELECT v FROM t ORDER BY k") == (Names{cell(0, first), cell(1, second)}));
+    }
+  }
+}
+
+// A file notes the unit of a length of time beside a number of 64 bits. The numbers of one unit are not those of another one.
+void LengthsKeepTheirUnit() {
+  Fixture f;
+  const std::pair<TimeUnit, const char*> units[]{{TimeUnit::Second, "0"}, {TimeUnit::Milli, "3"}, {TimeUnit::Micro, "6"}, {TimeUnit::Nano, "9"}};
+  const auto columns = [](const Type& type) {
+    return std::vector<ParquetColumn>{{.name = "l", .type = type}, {.name = "list", .type = Type::List(Field{"item", type})}, {.name = "st", .type = Type::Struct({{"a", type}})}};
+  };
+  const std::string nested = " AS l, [v] AS list, {'a': v} AS st FROM (SELECT ";
+  const auto plain = f.Write("SELECT v" + nested + "3::BIGINT AS v)");
+  for (const auto& [of_file, digits] : units) {
+    const auto file = f.Write("SELECT v" + nested + "CAST('3 seconds' AS INTERVAL(" + digits + ")) AS v)");
+    const auto in_file = Type::Duration(of_file).ToString();
+    for (const auto& [asked, ignored] : units) {
+      const auto type = Type::Duration(asked);
+      if (asked == of_file) {
+        f.session.RegisterQuery("t", ScanParquet(f.session, {{.path = file}}, {.columns = columns(type)}));
+        CHECK(f.Ask("SELECT count(*) FROM t WHERE epoch(l) = 3 AND epoch(list[1]) = 3 AND epoch(st.a) = 3") == std::vector<std::string>{"1"});
+      } else {
+        for (const auto& column : columns(type)) {
+          const auto message = FailsWith(f, {{.path = file}}, {column});
+          CHECK(Has(message, "of the table is " + type.ToString() + ", and the field '" + column.name) && Has(message, "is " + in_file) && Has(message, file));
+        }
+      }
+      // A file that notes nothing has the unit of the table.
+      f.session.RegisterQuery("p", ScanParquet(f.session, {{.path = plain}}, {.columns = columns(type)}));
+      CHECK(f.Ask("SELECT count(*) FROM p WHERE l = list[1] AND l = st.a AND epoch(l) = 3") == std::vector<std::string>{asked == TimeUnit::Second ? "1" : "0"});
+    }
+    // As a number, it is what the file holds.
+    f.session.RegisterQuery("n", ScanParquet(f.session, {{.path = file}}, {.columns = columns(Type::Int64)}));
+    CHECK(f.Ask("SELECT l FROM n WHERE l = list[1] AND l = st.a") == std::vector<std::string>{"3" + std::string(static_cast<size_t>(digits[0] - '0'), '0')});
+  }
+}
+
 // Rows of `sql`, whose column 1 is a list of pairs, with a map in its place.
 Query WithMap(Session& session, const std::string& sql) {
   Schema schema;
@@ -446,6 +518,8 @@ int main() {
       {"only IDs", OnlyTheIdsDecide},
       {"doubts", ADoubtIsAnError},
       {"nested", FieldsInsideAColumnHaveIdsToo},
+      {"letters", NamesInOtherLetters},
+      {"lengths", LengthsKeepTheirUnit},
       {"maps", MapsHaveIdsForKeysAndValues},
       {"names for IDs", ANameCanStandForAnId},
       {"names inside", NamesReachInsideAColumn},

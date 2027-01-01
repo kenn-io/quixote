@@ -1,0 +1,114 @@
+# Several arms of a UNION ALL read one grouping. They share a total, and each has to see all of the rows.
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a', 10), (2, 'b', 20), (3, 'a', NULL), (4, NULL, 40), (5, 'b', 50), (6, 'c', NULL)) AS v(id, g, x)
+
+query
+WITH s AS (SELECT count(*) AS n, sum(x)::BIGINT AS x, min(g) AS g FROM t) SELECT 'rows' AS what, n FROM s UNION ALL SELECT 'sum', x FROM s UNION ALL SELECT 'least ' || g, n * x FROM s ORDER BY what
+----
+what utf8  n int64
+least a    720
+rows       6
+sum        120
+
+query
+WITH s AS (SELECT g, count(*) AS n, sum(x)::BIGINT AS x FROM t GROUP BY g) SELECT 1 AS arm, g, n FROM s WHERE n > 1 UNION ALL SELECT 2, g, x FROM s UNION ALL SELECT 3, max(g), sum(n)::BIGINT FROM s UNION ALL SELECT 4, a.g, b.n FROM s a JOIN s b ON a.g = b.g AND a.x > 60 ORDER BY arm, g NULLS LAST
+----
+arm int64  g utf8  n int64
+1          a       2
+1          b       2
+2          a       10
+2          b       70
+2          c       NULL
+2          NULL    40
+3          c       6
+4          b       2
+
+# A grouping of the grouping, and a union inside a union.
+query
+WITH s AS (SELECT g, count(*) AS n FROM t GROUP BY g), u AS (SELECT n, count(*) AS c FROM s GROUP BY n) SELECT 1 AS arm, n, c FROM u UNION ALL (SELECT 2, sum(c)::BIGINT, max(n) FROM u UNION ALL SELECT 3, count(*), sum(n)::BIGINT FROM s) UNION ALL SELECT 4, n, c FROM u WHERE c = 2 ORDER BY arm, n
+----
+arm int64  n int64  c int64
+1          1        2
+1          2        2
+2          4        2
+3          4        6
+4          1        2
+4          2        2
+
+# With a LIMIT, and without any row to group.
+query
+WITH s AS (SELECT count(*) AS n, sum(x)::BIGINT AS x FROM t) SELECT count(*) AS c, min(n) > 0 AS all_there FROM (SELECT n FROM s UNION ALL SELECT x FROM s UNION ALL SELECT n + x FROM s LIMIT 2) AS q
+----
+c int64  all_there boolean
+2        true
+
+query
+WITH s AS (SELECT count(*) AS n, sum(x)::BIGINT AS x FROM t WHERE id > 100), k AS (SELECT g, count(*) AS n FROM t WHERE id > 100 GROUP BY g) SELECT 1 AS arm, n FROM s UNION ALL SELECT 2, x FROM s UNION ALL SELECT 3, n FROM k UNION ALL SELECT 4, count(*) FROM k ORDER BY arm
+----
+arm int64  n int64
+1          0
+2          NULL
+4          0
+
+# An error in the grouping ends the query, also if another arm comes first.
+statement error Invalid
+WITH s AS (SELECT sum(CAST(g AS BIGINT)) AS n FROM t) SELECT 1 AS n UNION ALL SELECT n FROM s UNION ALL SELECT n + 1 FROM s
+----
+cannot be converted to int64
+
+# An arm that is not needed cannot fail the query with a column that only it reads. DuckDB computes the column.
+skipif duckdb
+query
+WITH s AS (SELECT count(*) AS n, max(9000000000000000000 * id) AS m FROM t) SELECT n FROM s UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+6
+
+# The first arm reads all groups. DuckDB computes the column here too.
+skipif duckdb
+query
+WITH s AS (SELECT g, count(*) AS n, max(9000000000000000000 * id) AS m FROM t GROUP BY g) SELECT max(n) AS n FROM s UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+2
+
+# It sorts them. DuckDB computes the column here too.
+skipif duckdb
+query
+WITH s AS (SELECT g, count(*) AS n, max(9000000000000000000 * id) AS m FROM t GROUP BY g) (SELECT n FROM s ORDER BY n, g LIMIT 1) UNION ALL SELECT m FROM s LIMIT 1
+----
+n int64
+1
+
+statement error Invalid
+WITH s AS (SELECT count(*) AS n, max(9000000000000000000 * id) AS m FROM t) SELECT n FROM s UNION ALL SELECT m FROM s
+----
+integer overflow
+
+# Nor with a group that its own filter leaves out, or with a column that nobody reads. DuckDB computes all groups.
+skipif duckdb
+query
+WITH s AS (SELECT g, count(*) AS n, max(4000000000000000000 * id) AS m FROM t WHERE id < 4 GROUP BY g) SELECT n FROM s UNION ALL SELECT m FROM s WHERE g = 'b' ORDER BY n
+----
+n int64
+1
+2
+8000000000000000000
+
+query
+WITH s AS (SELECT count(*) AS n, CAST(max(g) AS BIGINT) AS m FROM t) SELECT n FROM s UNION ALL SELECT n + 1 FROM s ORDER BY n
+----
+n int64
+6
+7
+
+# The rows that a list in a group becomes are not kept.
+answers with 96 KiB
+query
+WITH u AS (SELECT unnest(range(n * 100000)) AS x FROM (SELECT count(*) AS n FROM t) AS s) SELECT count(*) AS n FROM u UNION ALL SELECT max(x) FROM u UNION ALL SELECT sum(x)::BIGINT FROM u ORDER BY n
+----
+n int64
+599999
+600000
+179999700000

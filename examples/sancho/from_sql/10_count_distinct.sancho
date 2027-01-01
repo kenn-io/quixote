@@ -1,0 +1,6 @@
+input orders
+  customer : int
+  status : text
+
+table result: each group of orders by status
+  customers = count(distinct customer)

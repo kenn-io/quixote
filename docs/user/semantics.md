@@ -27,8 +27,9 @@ NaN if the Float64 calculation overflows.
 `bit_and()`, `bit_or()` and `bit_xor()` combine the bits of the non-null
 integers and return their type, or null if there are none.
 
-`any_value()` returns one non-null input with its original type, or null if
-there is none. The chosen value can vary with execution order. Within a group
+`any_value()` returns one non-null input with its original type. It is null only
+if all inputs are null, so it never gives a null where there is a value. The
+chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always
 nullable, because no input still returns one row.
 
@@ -36,7 +37,7 @@ nullable, because no input still returns one row.
 and return null when nothing is left. The continuous form interpolates between
 the two nearest values. It returns Float64 for integers, a microsecond
 Timestamp for dates, and the input type for floating-point numbers, decimals,
-timestamps and times, rounding decimals and times toward zero. The discrete form
+timestamps, times and lengths of time, rounding decimals, times and lengths toward zero. The discrete form
 returns the first value with at least that fraction of the values at or before
 it, and accepts every sortable type. `median()` is continuous where the type
 allows it, and takes the lower middle value of strings, bytes and booleans.
@@ -84,6 +85,7 @@ fit the query budget together with its result, or the query raises
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output is naive or in UTC, not in another zone. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
+| Duration | A length of time: a signed 64-bit count of seconds, milliseconds, microseconds or nanoseconds, with days of 24 hours and without months. In SQL it is an `INTERVAL`. Comparisons, sorting, grouping, joins, reductions, and calculations with times, numbers and other lengths. A result that does not fit is an error. |
 | Boolean | Comparisons, where false is less than true, sorting, grouping, null tests and three-valued logic. `sum()` counts the rows where it is true. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. Arrow decimals with a negative scale are rejected. |
@@ -96,27 +98,38 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-A value that fails is an error only if a row needs it. Within one `SELECT` you can rely on this:
+A value that fails is an error only if a row needs it. You can rely on this:
 
 - The select list, `GROUP BY` and `ORDER BY` compute nothing for a row that a join or `WHERE` drops.
   There is one exception: with a declared primary key, a number that does not fit in an
   aggregate can be an error also for a row that the join drops.
+- A filter outside of a subquery drops its rows before the subquery computes a value for them,
+  also above a `UNION`, `GROUP BY`, `DISTINCT` or `ORDER BY`. This needs a condition that cannot
+  fail itself and has no subquery. Above a `GROUP BY`, only what it says about the keys counts. There
+  and above a `DISTINCT`, it can compare a floating-point number with constants and do nothing else
+  with it, and it must not read a list or a struct. If it reads values that the subquery computes, it
+  must be short: with these written out, at most 100 columns, constants and operators. It does not
+  reach through a `LIMIT`, `EXCEPT` or `INTERSECT`, into a recursive query, to the values that a
+  window function or a function of your application reads, or into the side of an outer join that
+  gives NULLs to a row without a partner.
 - The conditions in `WHERE` on the same table can stand in any order.
+- A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
   window or a subquery in it.
 
 Do not rely on it for anything else, even where it works:
 
 - a condition beside one that reads another table or has a subquery
-- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row,
-  or if nobody reads the column
+- what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
+- a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
+  `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
-type. If `s` is a number only where `g = 0`, then
-`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
-`SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works. In Python and C++, call `filter`
-before the step that computes the value.
+type. If `s` is a number only for the groups in `u`, then
+`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t) q WHERE g IN (SELECT g FROM u)` fails,
+and `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g IN (SELECT g FROM u)` works. In Python and
+C++, call `filter` before the step that computes the value.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
@@ -128,18 +141,21 @@ group that a later step drops, or one that no later step reads.
 ### Lists, structs and maps
 
 A null list and an empty list are distinct. List length counts null elements.
-Python and C++ count the elements of a list in two ways, and SQL only from 1. A
-negative number counts from the end everywhere. For the list `[10, 20]`:
+Python and C++ count positions as Python does, from 0 and without the end of a
+slice. SQL counts from 1, and with the end. A negative number counts from the end
+everywhere. For the list `[10, 20]`:
 { #positions-in-a-list }
 
-| Expression | First element | Result |
-| --- | --- | --- |
-| `list_element(1)`, C++ `ListElement(1)` | 0 | 20 |
-| `slice(1, 1)`, C++ `Slice`, both ends included | 1 | `[10]` |
-| SQL `l[1]`, `list_element(l, 1)` | 1 | 10 |
-| SQL `l[1:1]`, both ends included | 1 | `[10]` |
+| Python | C++ | SQL | Result |
+| --- | --- | --- | --- |
+| `items[0]` | `ListElement(0)` | `items[1]` | 10 |
+| `items[-1]` | `ListElement(-1)` | `items[-1]` | 20 |
+| `items[0:1]` | `SliceRange(0, 1)` | `items[1:1]` | `[10]` |
+| `items[1:]` | `SliceRange(1)` | `items[2:]` | `[20]` |
 
-An absent element is null, as SQL `l[0]` is, and a slice without elements is empty.
+An absent element is null, as SQL `items[0]` is, and a slice without elements is
+empty. The same slices cut a text by its characters: `name[1:-1]` leaves out the
+first and the last one. The ends of a slice can be expressions, and it has no step.
 
 Membership ignores null elements, returns false for an
 empty list, and returns null for a null list or a null needle in a nonempty list.
@@ -306,7 +322,9 @@ than the width of the type gives zero. In SQL a plain number is a `BIGINT`, so `
 Text casts to a number, and numbers cast to text. Text may have a sign, a
 decimal point, an exponent and space around it. For an integer, `cast()` accepts
 only a sign, digits and space around them, while a SQL `CAST` accepts and rounds the rest. For a
-decimal, both round the digits beyond its scale. A floating-point number
+decimal, both round the digits beyond its scale. For a floating-point number,
+`cast()` reads `0x10` as 16 and fails for a number beyond the range, such as `1e400`.
+A SQL `CAST` fails for `0x10` and gives infinity for `1e400`. A floating-point number
 prints the shortest digits that read back as the same number, with `.0` for a
 whole one and an exponent from `1e+16` up and below `0.0001`. Text casts to
 Boolean from `true`, `t`, `yes`, `y`, `1` and their opposites in any case, and a
@@ -316,7 +334,10 @@ Casting a timestamp to Int64 gives its signed count in the unit of its type, sin
 1970-01-01 UTC: seconds, milliseconds, microseconds or nanoseconds. Casting an
 Int64 to a timestamp reads it in the unit of the target. So 1 becomes one second
 after midnight as `timestamp("s")` and one nanosecond after it as
-`timestamp("ns")`. Cast through the unit that your numbers have.
+`timestamp("ns")`. Cast through the unit that your numbers have. A Duration converts to and
+from Int64 in the same way in Python and C++. In SQL such a cast is an error that names
+`epoch(x)` and `to_seconds(n)`, whose unit is clear. A cast of a Duration to a coarser unit
+cuts off what that cannot say, and one to text gives `33 days 01:30:00.5`.
 
 Casting Date64 to Date32 floors to the start of the day. For example,
 `-1` millisecond becomes 1969-12-31. Casting to Timestamp converts the
@@ -375,6 +396,38 @@ end as Int64, and `end.date_diff(unit, start)` counts unit boundary crossings
 flooring to the target unit) across dates, timestamps, or compatible times.
 Calendar interval shifts and `date_diff` compute calendar fields in UTC while
 keeping the input timezone. These date operations propagate nulls and check overflow.
+
+### Lengths of time
+
+`end - start` of two timestamps, of a date and a timestamp, or of two times of day is a
+Duration in the finer unit of the two. For two dates it is the number of days, an Int64. A
+timestamp with a time zone and one without have no difference: cast one of them. In SQL the
+one without a zone counts as UTC.
+
+A Duration can be added to and subtracted from a date or a timestamp, which gives a timestamp.
+Multiplied or divided by a number it stays a Duration. An integer and a Decimal give the exact
+result, cut toward zero after a division by an integer and rounded to the nearest tick for a
+Decimal. A float has 53 bits, so more ticks than that are not exact. Divided by another
+Duration it is a Float64. `int_divide()` gives the whole quotient of two of them, and `%` the rest.
+`abs()` and a minus sign work, too. `epoch()` returns the seconds as Float64. `day()` is the
+number of whole days, and `hour()`, `minute()` and `second()` are the parts beside them, all
+with the sign of the length.
+
+Two lengths with different units compare by how long they are, wherever values are compared:
+in conditions, `IN`, `CASE`, joins and searches in lists and maps. That is exact, and works for
+lengths that do not fit into the unit of the other one. Only if whole lists or structs with
+different units inside are compared, such a length is an error. A result that can be either of
+two, as of `greatest()`, `coalesce()` or `UNION`, has the finer unit, and fails if a length does
+not fit.
+In the C++ and Python API, the keys of a join need the same unit.
+
+Calculations with two units are exact, too, and only the result has to fit: `1700-01-01` in
+nanoseconds minus `1600-01-01` in seconds are 100 years, although 1600 has no place among
+nanoseconds.
+
+`sum()` adds the ticks up exactly and fails if the total does not fit into 64 bits: that is
+292 years in nanoseconds and 292,000 years in microseconds. `avg()` gives the nearest tick, and
+the even one of two that are as near. `stddev()` and `variance()` need numbers, such as `epoch()`.
 
 ### Date formats
 
@@ -478,10 +531,13 @@ and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
 
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
-`lower()` and `upper()` change ASCII letters only. For example, uppercasing
-`"café"` gives `"CAFé"`. `initcap()` capitalizes the first ASCII letter of each
-word (sequences of ASCII letters/digits and non-ASCII non-space characters) and
-lowercases subsequent ASCII letters. `ascii()` returns the Unicode code point
+`lower()` and `upper()` change the letters of all scripts, as Unicode 15.0 lists
+them, always one character for one: uppercasing `"café"` gives `"CAFÉ"`, and `"ß"`,
+whose capital is `"SS"`, stays as it is. DuckDB makes `"ẞ"` of it. Neither the language
+nor the place in the word counts, so lowercasing `"ΟΔΟΣ"` gives `"οδοσ"`, with the `σ`
+that stands inside a word. `initcap()` capitalizes the first letter of each word and
+lowercases the others. A word is made of ASCII letters and digits, and of all characters
+outside of ASCII that are no spaces. `ascii()` returns the Unicode code point
 of the first character as Int32, or `0` for `""`. `chr()` turns an integer
 Unicode code point (`0` through `0x10FFFF`, excluding UTF-16 surrogates) into a
 one-character Utf8 string and raises an error for any other value.
@@ -515,12 +571,28 @@ to any earlier unordered grouping. Direct column aliases retain field metadata;
 computed expressions clear it. Schema metadata survives. Duplicate output names
 and mixed scalar/reduction projections are errors.
 
+#### Aggregates in one expression
+
+`agg()`, `select()` without keys, `window()` and `window_join()` take expressions over several
+aggregates or window functions, as in `price.max() - price.min()` or `price - price.lag()`. The engine
+computes each different one once and puts the results together afterwards. So the types and nulls are
+those of the parts: `sum() / sum()` is null if a sum is.
+
+Outside of the aggregates only some columns have one value:
+
+- in `agg()` the keys, by their names in the result,
+- in `window()` those of the row,
+- in `window_join()` those of the left row. If both sides have a `price`, `price - price.max()` takes the left row's
+  own `price` and the largest one of the other side.
+
+An aggregate inside of another one, as in `price.max().sum()`, is refused. Compute the inner one in a query
+of its own first. `window()` and `window_join()` need an `alias()` for each result.
+
 `sort("key", "other", descending=[False, True])` orders rows by named columns.
 Equal keys keep incoming order. Nulls come last by default in either direction;
 use `nulls_first=True` to put them first. With a positive limit immediately
 after the sort, Quixote scans all rows but keeps only the best candidates and
-the batches they reference. With an offset, Quixote uses this bounded sort when
-the offset plus the requested rows is at most 2048. Larger offset pages use the full sort.
+the batches they reference. With an offset, these are the rows up to the end of the page.
 Set a spill directory to sort inputs larger than the working budget.
 
 ## Window functions
@@ -546,8 +618,8 @@ measures distance in the only order key, so `range_between(-10, 0)` takes the
 rows whose key is at most 10 less than the current one. For a descending key,
 rows before the current one have larger keys. `None` reaches the end of the
 partition. An integer or decimal key takes an integer or `Decimal` distance, and
-only a floating-point key takes a float. Dates, timestamps and times take a `timedelta` or a pair such as
-`(-1, "month")`, which clamps to the end of a shorter month. A row with a null
+only a floating-point key takes a float. Dates, timestamps, times and lengths of time take a `timedelta` or a pair such as
+`(-1, "month")`, which clamps to the end of a shorter month, or `(-500, "nanosecond")`, which a `timedelta` cannot say. A row with a null
 order key is at a distance only from other null keys. An empty frame counts
 zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
 `"ties"` to leave out the current row, its peers and itself, or only its peers.
@@ -555,6 +627,10 @@ zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
 current row and every one before it. So `range_between(-10, 0, exclude="following")`
 does not take later rows with the same key. Peers stand in input order. SQL has no
 words for these two.
+
+Of rows that tie, `arg_min(by)` and `arg_max(by)` take the first one in the frame.
+`string_agg()`, `list_agg()` and the bitwise aggregates are not supported in windows. A
+quantile sorts the values of each partition once and keeps up to 36 bytes for each row of it.
 
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs
@@ -668,12 +744,20 @@ For Float32 and Float64 keys, positive and negative zero match, and NaNs match e
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row. Use `how="right"` for matching pairs and each unmatched right
 row, or `how="full"` to keep unmatched rows from both inputs.
-All four joins retain both sets of columns. On an unmatched row, every
-column from the missing side is null, including its join keys.
-Right fields that share a left name get `suffix` (default `"_right"`).
+All four joins keep the columns of both sides. On an unmatched row, every
+column from the missing side is null.
+
+A key in `on` is one column of the result, as with `USING` in SQL. It stands in its
+place among the left columns and has its value in every row, also where only the
+right side has the row. So a null in the key does not show that a row has no
+match: look at another column that is never null in its own table. To keep the keys
+of both sides, name them twice, as in `left_on="id", right_on="id"`. Then the key of
+the missing side is null.
+
+Other right fields that share a left name get `suffix` (default `"_right"`).
 The resulting names must be unique. A cross join takes no keys and considers
-every pair. Hash joins can spill to disk when the runtime has a spill
-directory; cross joins keep their build input in memory.
+every pair. Joins with keys, or with a range in `filter`, can spill to disk when the
+runtime has a spill directory. Other joins without keys keep their build input in memory.
 
 Use `how="semi"` to keep left rows with a match or `how="anti"` to keep
 those without one, and `how="right_semi"` or `how="right_anti"` to filter right
@@ -682,22 +766,25 @@ inputs, including suffixed names. Only pairs where it evaluates to true count
 as matches. Semi and anti joins return the original columns of the kept side.
 
 With a `filter`, a join of any kind can leave out its keys, as in
-`left.join(right, how="left", filter=qe.col("start") < qe.col("time"))`. It then
-tests every pair of rows, so its time grows with the product of the two row
-counts, and it keeps its right input in memory as a cross join does. Give at
-least one key where you can.
+`left.join(right, how="left", filter=qe.col("start") < qe.col("time"))`. It keeps
+its right input in memory then, as a cross join does. A range like this one is looked
+up: a number, date or time of the right side is compared with something from the left
+side, at one end or at both. For any other condition the join tests every pair of
+rows, so its time grows with the product of the two row counts. Give at least one key
+where you can.
 
 ### The latest row at a time
 
 `trades.asof_join(quotes, on="ts", by="sym")` gives each trade the last quote of
 its symbol at or before the trade's time. It keeps every left row once, in its
-order, and the right columns are null where there is no such row. Like a left
-join it also keeps the right key and time, with the suffix, so that you can tell
-how old the match is.
+order, and the right columns are null where there is no such row. The keys in `by`
+are there once. The time of the right row is a column too, with the suffix if it
+has the same name, so that you can tell how old the match is.
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
-  A distance is a whole number of microseconds, also for times in nanoseconds.
+  A `timedelta` is a whole number of microseconds. For times in nanoseconds a pair such as
+  `(500, "nanosecond")` goes further, and so does a `Timedelta` of pandas.
 - `strict=True` leaves out right rows with exactly the same time.
 - `direction="forward"` takes the first row at or after the time instead.
 - Leave out `by` for a single series, or list several columns. Use `left_on`,
@@ -710,8 +797,11 @@ a timestamp, date, time of day or integer of the same type on both sides. Keys c
 be integers, strings, bytes, booleans, dates, timestamps and times, but not
 floating-point numbers or decimals.
 
-The right input is held in memory and cannot spill to disk. It is fastest if the
-rows of each series lie together in the order of time, because it is then not sorted.
+The right input is held in memory. That is fastest if the rows of each series lie
+together in the order of time, because they are then not sorted. If the right input
+does not fit, the join uses the disk when the runtime has a [spill directory](#disk-spilling).
+The rows and their order stay the same, but it takes several times as long, because the
+join then sorts both inputs and the result.
 
 ### Aggregates around a time
 
@@ -729,15 +819,69 @@ news.window_join(
 points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
 takes the five minutes before the news and leaves out trades at its own time.
 
-It takes the aggregates of [window functions](#window-functions), and also
-`first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
-types. Without rows a sum is null and a count zero.
-Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
-floating-point sum can depend on how the left rows are divided into batches.
+**Each of the two can also be a time that the left row has itself**, such as when an order was opened, or 9:30 of its day:
 
-For windows with many rows, sort the left rows by time first:
-`news.sort("ts").window_join(...)`. In any other order, or with missing times between
-the others, such a join can take more than a hundred times as long.
+```python
+orders.window_join(
+    trades, qe.col("size").sum().alias("volume"),
+    by="sym", right_on="ts", start=qe.col("opened"), end=qe.col("closed"))
+```
+
+- It is a column or an expression with one, such as `qe.col("ts").date_trunc("day")`, and has the type of the time on the right.
+- A column is always the moment itself, and never a distance, also if both are numbers. For a distance that is
+  another one in each row write `start=qe.col("ts") - qe.col("lookback")`.
+- The other end can be a distance, as in `start=qe.col("opened"), end=0`. Only a distance needs the time of the left row,
+  so here `left_on` can stay out.
+- If such a time is null, or the range ends before it starts, no row is in it.
+
+It takes the aggregates of [window functions](#window-functions), and
+also `first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
+types, and several can stand [in one expression](#aggregates-in-one-expression), also with columns of the left row. Without rows a sum is null and a count zero.
+An aggregate reads the rows of the right side, and the left row can stand outside of it: `qe.col("bid").avg() - qe.col("price")`. For a value of
+both inside of one, [join the pairs and group them](python.md#match-rows-by-time).
+`qe.col("price").arg_max("size")` is the price of the largest trade in the range, and the first of them in time if several are equally large.
+Keys, times and nulls follow the rules of `asof_join`, but the right input has to fit
+into memory. The last digits of a
+floating-point sum or average can depend on the order of the left rows and on how they
+are divided into batches.
+
+**`valid_at_start=True` also takes the row that was still valid when the range begins:** the last one before the
+start, unless one lies exactly there. A quote holds until the next one comes, so a range in which
+nothing arrives still has a price:
+
+```python
+trades.window_join(
+    quotes, qe.col("bid").min().alias("low"),
+    on="ts", by="sym", start=-timedelta(minutes=2), end=0, valid_at_start=True)
+```
+
+- Use it for a state, such as a quote, a level or a temperature. A trade from before the range did not
+  take place in it, and would count in a sum.
+- `valid_at_start=timedelta(hours=1)` takes that row only if it is at most one hour old at the start.
+- Of several rows with one time before the start the last one counts, as in `asof_join`. A null in it stays a null:
+  nothing looks further back.
+- To choose among the quotes, filter them before the join. Then the last one of those is valid.
+- `closed` changes nothing for a row exactly at the start: it was valid then, so it counts.
+
+**`time_mean()` is the mean over time:** each value counts for as long as it holds, which is until the next row of its
+series comes, or until the end of the range. Only `window_join()` has it, and the range needs an end.
+
+- It always begins with the row that was valid at the start, also without `valid_at_start`. If there is none, it
+  begins with the first row of the range.
+- The time of a null does not count. To leave out other values, make them null, as in
+  `qe.null_if(qe.col("bid"), 0).time_mean()`.
+- If no time counts at all, the result is that of a range which ends a moment later: the value that holds at the
+  end, or null. So a range without any length gives the value that is valid then.
+- With `valid_at_start=timedelta(minutes=5)`, `avg()` takes the row before the start if it is at most 5 minutes old
+  there. `time_mean()` counts every value until it is 5 minutes old, which can be in the middle of the range.
+- Integers and decimals are rounded to a `double` first. The result never lies outside of the values, and a value that
+  does not change comes out as it is. Of several rows with one time the last one counts.
+- The time cannot be a date yet.
+
+The left rows can be in any order. It costs little if only neighboring rows are mixed up, as in
+a file that several programs wrote. If many rows come in no order at all, it is quicker to sort
+them by time first: `news.sort("ts").window_join(...)`. Otherwise the join goes through the
+right rows again for each batch of left rows.
 
 ### Missing rows of a series
 
@@ -780,10 +924,19 @@ in input order. An offset at or beyond the end returns an empty result.
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
 The expressions of the select list right before a limit are computed after it, so
-a row that the limit or its offset leaves out raises no error there either. DuckDB
+a row that the limit or its offset leaves out raises no error there either. That is
+also so with a sort between them, but not for what the sort needs. DuckDB
 does the same for a `LIMIT`, but raises the error of a row that an `OFFSET` without
 a `LIMIT` leaves out. Filters, sort keys, window functions and the inputs of aggregates
 are computed for all rows that the limit needs to choose from.
+
+A join can stop, too. If an inner join finds no rows on the side that it keeps in
+memory, usually the smaller one, it does not read the other table to its end. It does
+so only if nothing that the query computes for the rows of that table can fail, as with
+plain columns and comparisons. With a cast or a division it reads all of them, so an
+error does not come in one run and stay away in the next. Only data that cannot be read,
+such as a damaged page of a file, can fail in one run and not in the next.
+
 A limit on groups with no sort between them returns any groups, each with all of
 its rows. Quixote groups only the rows it needs for them, and stops reading early
 when there is nothing to aggregate. Foreign stream callbacks and blocking file
@@ -796,9 +949,14 @@ single-consumer cursor, so choose iteration or an Arrow consumer for that cursor
 
 A query that reads an Arrow table or stream directly, with `from_arrow()` or `tables=`,
 takes and checks only the data of the columns that it needs. So damaged data in another
-column, like offsets that descend, is not an error then. The types of all columns are
-checked, and one that Quixote cannot read is an error even if no query needs that column.
-Registering a table checks all of its data.
+column, like offsets that descend, is not an error then. A PyArrow table or a Polars or
+pandas frame is read in parts of up to 32,768 neighbouring rows. The columns of a condition
+are checked in every part, and the others only in parts where a row passes. Registering a
+table checks all of its data.
+
+Arrow data can have a column of a type that Quixote does not have, such as a calendar interval. In SQL,
+only a query that needs the column fails, and says which one it is. `SELECT * EXCLUDE (x)`
+leaves it out. `from_arrow()` fails at once: leave the column out of the data first.
 
 The first execution failure is preserved; unpublished output is discarded and
 accepted work drains. Already delivered batches remain valid. `Session.cancel()`
@@ -811,10 +969,15 @@ Each query has a working memory budget. It covers execution state, temporary
 buffers and results that have not been handed to the caller.
 
 In Python and ADBC, an omitted `Runtime` `memory_limit` defaults to 80% of the
-memory of the host, or of the container's cgroup if that is less (`R`). It does
-not depend on how much is free. An omitted `Session` `query_memory_limit`
+memory of the host, or of the container's cgroup if that is less (`R`). In a
+container below 480 MiB, `R` leaves 96 MiB free, but is at least half of it. It
+does not depend on how much is free. An omitted `Session` `query_memory_limit`
 defaults to `R // 4` (`Q`). Keeping `Q` at a quarter of `R` leaves admission
-headroom for a nested `collect()` while a `stream()` is open. In C++,
+headroom for a nested `collect()` while a `stream()` is open. A query with this
+default can get more, up to `R // 2`, when it would otherwise go to disk or fail:
+if it ends by itself (not a stream), runs no code of the application, no query
+waits, `R // 4` stays unreserved, and the system says that the memory is there.
+A limit that is set, for a session or for one execution, never changes. In C++,
 `RuntimeOptions{}` keeps explicit defaults (`1` CPU thread, `1` I/O thread, `512
 MiB` memory), and `RuntimeOptions::HostDefaults()`, `DefaultIoThreads()` and
 `DefaultQueryMemoryLimit()` compute the same host-sized defaults on request. A
@@ -871,6 +1034,27 @@ to ordinary Python exceptions. C++ uses exported `EngineError` with an `ErrorCod
 Arrow C callbacks never propagate C++ exceptions: check status/error text and
 release all exported objects.
 
+An error of a SQL statement names a place in it, and shows the line with a mark below the
+place. If a value fails while the query runs, such as a text that is not a number, that is
+the expression that failed:
+
+```text
+SQL error at line 3, column 8: invalid cast: a string cannot be converted to int32
+LINE 3:        CAST(quantity AS INTEGER) AS total
+               ^
+```
+
+For an operator such as `+` it is the operator itself, and for `x::INTEGER` the type. In a
+view the error says `of view 'v'` and counts from the start of the view's query. If a
+statement reads a query that another `session.sql()` made, and the value fails in there,
+the error says `of the statement behind 'a'`, with the name that the statement reads it by.
+If statements read it by several names, it says `of another statement`.
+
+A column is the number of a character in its line. Of a long line, the error shows about 80
+characters around the place. The first line of the message is complete without the others.
+So an error, and a log that has it, can contain what you write into a statement, also a
+password.
+
 An error about a file is the one that Python's own `open` raises, such as
 `FileNotFoundError`, `PermissionError` or `FileExistsError`. All of them are an `OSError`.
 `errno` says what is wrong, and `filename` is the path that you passed. If a file goes away
@@ -888,11 +1072,16 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | A query never starts, and there is no message | Three or four streams or cursors have rows that you have not read, and each keeps the memory limit of its query. Read them to the end, close them, or lower the [limit of each query](adbc.md#several-open-cursors). |
 | "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
+| Texts of a Parquet file come back as bytes | The file does not say that they are text. Read it with [`binary_as_string=True`](parquet.md). |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. Only a power failure soon after a write can leave a damaged file, and the one that it replaced is gone then, because Quixote does not wait until the disk has all of it. If that matters, sync the file and its folder after the write, in Python with `os.fsync`, or on macOS with `fcntl.F_FULLFSYNC`. |
 
 ## Disk spilling
 
-Sorts, the sorts of [windows](#window-functions), hash joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, the sorts of [windows](#window-functions), hash joins, joins by a range, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. Without a directory, the parts that are kept only to save time get a quarter of the memory limit together. A join or a filter with more rows than that is computed again for each of its readers, if there are at most four, and `explain()` says so in its last lines. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+
+Sorts, grouped aggregates and `count(DISTINCT)` go to disk only when their next step does not fit into the budget. A sort with up to twice as many rows as fit often writes only a part of them. A hash join keeps the rows of one side until its end,
+so it leaves room for the rest of the query and goes to disk a little earlier. `count(DISTINCT)` over texts or with texts as group keys goes there from a quarter of the budget on. On disk
+a query takes several times as long ([#1297](https://github.com/kenn-io/quixote/issues/1297)). So if your data fit into memory with little to spare, it can be faster without a directory.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

@@ -48,6 +48,7 @@ def main():
         assert all(util.find_spec(name) is None for name in ["pyarrow", "polars"])
         python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
+        run(*python, ROOT / "examples/rows.py")
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
             forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",
@@ -74,6 +75,8 @@ def main():
         shutil.copytree(ROOT / "tests/python", "tests/python")
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
         shutil.copytree(ROOT / "tests/sql_templates", "tests/sql_templates")  # Some tests run the queries of a template.
+        shutil.copytree(ROOT / "examples/sancho", "examples/sancho")  # And one the programs of the guide.
+        shutil.copytree(ROOT / "examples/front_page", "examples/front_page")
         os.environ["QUIXOTE_TEST_EXTENSION_DIR"] = str(build)
         os.environ["QUIXOTE_TEST_PARQUET"] = "1"
         abi = f"cp{sys.version_info[0]}{sys.version_info[1]}"
@@ -93,7 +96,10 @@ def main():
         run(*python, ROOT / "examples/asof_join.py")
         run(*python, ROOT / "examples/fill_gaps.py")
         run(*python, ROOT / "examples/window_join.py")
+        run(*python, ROOT / "examples/valid_at_start.py")
+        run(*python, ROOT / "examples/mean_over_time.py")
         run(*python, ROOT / "examples/trailing_price.py")
+        run(*python, ROOT / "examples/named_calculation.py")
         run(*python, ROOT / "examples/sql_recursive.py")
         platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]
         counts = manifest["validate_checks"]("checks.xml", platform=platform_name, abi=abi)

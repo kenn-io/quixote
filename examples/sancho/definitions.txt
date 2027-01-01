@@ -1,0 +1,4 @@
+sym   volume  vwap                large   highest  furthest
+text  int     float?              float?  float?   float?
+AAPL  750     180.61666666666667  180.65  0.375    1.0
+MSFT  300     420.6666666666667   420.75  0.125    missing

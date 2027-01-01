@@ -69,8 +69,10 @@ class ColumnReader {
   struct ReadBuffers {
     MutableBuffer values, validity;
   };
+  // `definition` is the level at which a value is there: 0 without NULLs, 1 for a nullable column, and more for a field of a
+  // struct that can be NULL itself.
   ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
-      Type type, bool nullable, int64_t rows,
+      Type type, int16_t definition, int64_t rows,
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // For errors. The names must outlive the reader.
   void SetSource(std::string_view column, std::string_view file) { name_ = column; file_ = file; }
@@ -83,6 +85,8 @@ class ColumnReader {
   bool constant() const { return constant_.size() != 0; }
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
+  // Reads nothing but the dictionary, with which the input has to begin, and says what is in it. For REAL and DOUBLE.
+  FloatEntries ReadFloatEntries(PageInput& dictionary);
   void StartAt(int64_t row, int64_t page_start = 0) {
     rows_left_ -= page_start;
     prefix_ = row - page_start;
@@ -128,6 +132,8 @@ class ColumnReader {
   uint64_t MostTextBytes(uint32_t rows);
   uint64_t NextTextBytes(uint32_t rows);
   uint32_t DictionarySize() const { return dictionary_size_; }
+  // Not before it is known whether the dictionary, which comes first if there is one, has an entry that the filter accepts.
+  bool NeedsAllPages() const { return !entries_rejected_ && (!skip_rejected_ || seen_dictionary_ || seen_data_); }
   uint32_t EntryBytes(uint32_t entry) const;
   // Testing entries costs more than testing rows when few entries repeat. The
   // number of rows is that of the whole chunk, some of which may be PLAIN.
@@ -183,6 +189,7 @@ class ColumnReader {
   uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   bool AdvanceDecoder(size_t& quantum);
+  void FinishDecoded();
   void CheckDictionary(const Page&) const;
   void LoadPage(Page);
   void CheckPageEnd() const;
@@ -266,14 +273,14 @@ class ColumnReader {
   bool dictionary_fits_ = false;  // Every INT32 entry fits the column's narrower integer type.
   Buffer dictionary_;
   uint32_t dictionary_size_ = 0;
-  RleDecoder definitions_, indices_;
+  DefinitionLevels definitions_;
+  RleDecoder indices_;
   DeltaDecoder delta_;
-  const uint8_t* legacy_levels_ = nullptr;
-  uint32_t legacy_offset_ = 0;
   const uint8_t* plain_ = nullptr;
   int32_t plain_bytes_ = 0, page_left_ = 0;
   int64_t rows_left_, prefix_ = 0;
   bool skipped_page_ = false;
+  int16_t definition_;
   bool nullable_, seen_data_ = false, seen_dictionary_ = false, late_dictionary_ = false, borrowed_ = false, delta_active_ = false;
 };
 }  // namespace quixote::detail::parquet_scan

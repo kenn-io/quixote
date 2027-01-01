@@ -39,7 +39,8 @@ the query uses them.
   `Session::FromSource` or `ScanParquet`. To read data that your application
   supplies, see [Read your own data source](#read-your-own-data-source). Use
   `Filter` to keep rows, `Select`
-  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, and
+  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, also with several
+  aggregates [in one expression](semantics.md#aggregates-in-one-expression), and
   `query.Limit(rows, offset)` to page through a sorted query. For SQL and ADBC
   from C++, see [SQL](sql.md#c) (`<quixote/sql.h>`) and
   [ADBC](adbc.md#c-and-c) (`<quixote/adbc.h>`).
@@ -48,10 +49,11 @@ the query uses them.
   `Type::Float32`, `Lit("west")` for text and `LitDecimal("0.05")` for an
   exact decimal. Pass a `std::string_view` to `LitBinary` for opaque bytes.
   Use `LitTimestamp({micros, true})` for UTC and `LitTimestamp({micros, false})`
-  for a naive timestamp. For another unit or time zone, or a time of day, use
+  for a naive timestamp. For another unit or time zone, a time of day or a length of time, use
   `LitTicks` with a count in the unit of the type:
-  `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))` or
-  `LitTicks(seconds, Type::Time(TimeUnit::Second))`. `LitNull(type)` is a null.
+  `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))`,
+  `LitTicks(seconds, Type::Time(TimeUnit::Second))` or
+  `LitTicks(5000, Type::Duration(TimeUnit::Milli))`. `LitNull(type)` is a null.
   Dates use `std::chrono::sys_days`. Check type descriptors with
   `Type::Date64()`, `Type::LargeUtf8()`, `Type::LargeBinary()`, `Type::Binary()`,
   `Type::TimestampUtc()` and `Type::TimestampUs()`.
@@ -60,7 +62,7 @@ the query uses them.
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
   or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
-  `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
+  `SliceRange(begin, end)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
   `Expr::RegexpReplace` for regular expressions (pass `true` as the third
   argument to `RegexpReplace` to replace every match). See
@@ -70,7 +72,7 @@ the query uses them.
   remainders, and `Abs()`, `Floor()`, `Ceil()` and `Round(digits)` on numbers.
   In `Select` or `GroupBy`, use `StddevSamp()`, `StddevPop()`, `VarSamp()` and
   `VarPop()` to measure spread, and `AnyValue()` to keep one non-null value in
-  its original type. `Col("price").First({{"time"}})` and `Col("price").Last({{"time"}})`
+  its original type. It is null only if all values are. `Col("price").First({{"time"}})` and `Col("price").Last({{"time"}})`
   take the value in the first and in the last row by time.
 - **Set operations, joins and sorting.** Use `left.Intersect(right)` to keep
   common rows and `left.Except(right)` to keep rows found only on the left
@@ -78,9 +80,12 @@ the query uses them.
   `Query::Join` takes the right query, two key lists, a `JoinType`, an optional
   filter and a suffix for duplicate names; use `JoinType::Right` or
   `JoinType::Full` for right or full outer joins, and empty key lists for
-  `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
+  `JoinType::Cross`. The result has the keys of both sides. For keys that have one name on both,
+  `left.JoinUsing(right, {"id"}, JoinType::Full)` gives each of them once, always with its value.
+  `Query::AsofJoin` finds the latest row of a series
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   The last argument is an `AsofOptions`, which can also look forward or leave out the same time.
+  `trades.AsofJoinUsing(quotes, {"sym"}, "ts", "ts")` gives the key once.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
   `Query::WindowJoin` aggregates all rows of a series in a range of time around each row, which a
   `TimeRange` gives:
@@ -90,7 +95,8 @@ the query uses them.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
-  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
+  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`. Without the second, a query
+  [takes as many threads as its work is worth](python.md#how-many-threads-a-query-takes).
   Without a limit of its own, a query gets that of its session, which is 128 MiB for
   `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
   read a Parquet file at the same time, and the query is slower than it could be. Give the
@@ -171,7 +177,7 @@ See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
 
 ## Nested Arrow columns
 
@@ -680,7 +686,7 @@ The details:
   with `as_int64()` or `as_uint64()`, a `REAL` or `DOUBLE` with `as_double()`, a `DECIMAL`
   with `as_decimal()`, text and binary with `as_string()`, and a `BOOLEAN` with
   `as_bool()`. These fail for NULL, so ask `is_null()` first. `as_int64()` also reads
-  dates, times and timestamps, in the unit of the type: a `Date32` counts days and a
+  dates, times, timestamps and intervals, in the unit of the type: a `Date32` counts days and a
   `Date64` milliseconds. `ToString()` works for every type. A copy of `call` can outlive
   the statement.
 - **What SQL can pass.** Constants and expressions of them, such as `10 * 10` or

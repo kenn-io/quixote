@@ -7,7 +7,8 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-26T19:00:00Z" }
 
 # SQL tests
 
-The files here say what Quixote answers to SQL. A C++ program, `sqltest`, runs them. The format is that of
+The files here say what Quixote answers to SQL, and those in `tests/sancho` what it answers to programs in Sancho. A C++ program,
+`sqltest`, runs them. The format is that of
 [sqllogictest](https://sqlite.org/sqllogictest/doc/trunk/about.wiki), with a few changes.
 
 ## A new test in two minutes
@@ -43,6 +44,7 @@ build/dev/sqltest tests/sql                       # all files
 build/dev/sqltest tests/sql/joins/using.test:3    # the test on line 3, after all statements before it
 build/dev/sqltest --stress tests/sql              # all, with small parts
 build/dev/sqltest --little-memory tests/sql       # all, with small limits on memory
+build/dev/sqltest --stress --little-memory tests/sql  # all, with both
 ```
 
 Tables in tests are small, and small tables run in one piece on one thread. So the same files run under other conditions, too.
@@ -50,13 +52,17 @@ A query has to give the same answer under all of them, and a file needs nothing 
 
 | Condition | What it does | Runs as |
 |---|---|---|
-| `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
-| `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
+| `--stress` | Divides even a few rows among all threads and all parts of a join, once with 2 and once with 3 threads. A third run has one thread for all steps, in an order that is the same each time: whoever wakes the others can stand still then until they have gone as far as they can, as on a busy machine (only on Linux). `--order N` takes another order. The planner looks at rows of even the smallest tables. There is a directory for what does not fit into memory. | `sql_stress/NAME` in CTest, and for 20 minutes each night |
+| `--little-memory` | Runs each query with 256, 64, 32 and 16 KiB. The query has to be right or to say that it needs more memory. The template `shapes_on_disk.py` has queries that write to disk and still have an answer. | `sql_memory/NAME` in CTest, and for 10 minutes each night |
 | Parquet files | Reads each table from files that PyArrow wrote in three forms, with one row or five in a row group. | `check_sql_tests.py quixote-parquet` in CI |
 | Arrow layouts | Reads each table from Arrow batches of 0 to 500 rows: from values that begin later in their buffers and at odd addresses, from types with 64-bit offsets, and from texts in a dictionary that has a NULL. | `check_sql_tests.py quixote-arrow` in CI |
 
 `--little-memory` can hang in a build with the thread sanitizer, which does not support a `std::call_once` that throws.
 AddressSanitizer is fine.
+
+**Run both together** for code in which several threads go to disk. Neither does that alone: with `--little-memory` a small table
+has only one thread, and with `--stress` a query has 1 GiB, because the engine does some things on several threads only if they
+have much memory. In CTest this is `sql_stress_memory/NAME`.
 
 If the program crashes, or if you stop a test that hangs, it names all tests that had not ended.
 
@@ -146,6 +152,26 @@ false            1
 true             1
 ```
 
+**`program`** is for a program in Sancho. It ends at `----`, so it can have empty lines. Its rows always have an order, so they are
+compared in that order. A `?` behind the type says that a value of the column can be missing.
+
+```text
+program
+input t
+  s : text?
+
+table result: each group of t by s
+  n = count()
+----
+s utf8?  n int64
+one      1
+NULL     1
+```
+
+**`program error`** is like `statement error`. Give the line and the column too, because a mistake is easy to find with them. Where
+SQL can ask the same question, write a `query` with the same answer below the program. DuckDB does not know Sancho, and so it
+checks that one.
+
 **`query same`** has no answer. `sqltest` runs the query once in a plain way, with one thread and much memory, and all other runs
 have to agree with that. It finds what goes wrong between threads and on disk, and not an answer that is always wrong. So it is
 for tests that a program writes, and not for a file in this folder.
@@ -169,6 +195,24 @@ true
 
 endloop
 ```
+
+**`answers with N KiB`** is for a query that must not begin to need more memory. With `--little-memory` any other query may say
+that it needs more, so a change that makes it give up earlier would pass. This one has to answer with so much memory, on one
+thread, because the need of several depends on which of them is faster. It may write to disk. The line stands above a `query`
+that has its answer in the file, and a `skipif` can stand before or after it.
+
+```text
+answers with 96 KiB
+query
+SELECT sum(r * i) AS total FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(5000) AS n(i))
+----
+total int64
+31409365786
+```
+
+To find the number, run the query alone with `sqltest --threads 1 --memory N FILE:LINE` and other values of N. The last line of
+the output says whether it needed more. Write down about half as much again as the smallest N that is enough, because other
+standard libraries let their arrays grow in other steps. If a change is meant to need more, raise the number in the same way.
 
 **`skipif duckdb`** marks a test to which DuckDB gives another answer. The comment above it says why.
 

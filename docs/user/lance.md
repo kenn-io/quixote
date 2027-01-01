@@ -70,7 +70,7 @@ later.
   such files cannot be read, and the error says so.
 - **Vectors** read as lists. See [fixed-size lists](semantics.md#fixed-size-lists)
   for how to get the size back.
-- **Types.** Decimals of 256 bits, durations and blobs are not supported. Select
+- **Types.** Decimals of 256 bits and blobs are not supported. Select
   the other columns explicitly if a table has one of them.
 - **Places.** Tables have to be on this machine. Tags, branches and the indexes of
   Lance are not used.

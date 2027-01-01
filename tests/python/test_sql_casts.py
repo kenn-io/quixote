@@ -99,4 +99,4 @@ def test_cast_binds_its_operand_once(session):
     assert pa.table(query.select(expression.alias("b")).collect())["b"].to_pylist() == [True, False, None]
     grouped = query.group_by("b").agg(qe.col("b").count_distinct().alias("n"), qe.col("b").count().cast(qe.Type.float64).cast(
         qe.Type.boolean).alias("any"))
-    assert "[k0; a1, a2]" in grouped.explain()
+    assert "[b; __reduction0, __reduction1]" in grouped.explain()

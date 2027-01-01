@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+#include "one_row.h"
 #include "pipeline.h"
 
 namespace quixote::detail {
@@ -36,6 +38,12 @@ struct AsofMatch {
   std::optional<uint64_t> within;
   // If set, a left row gets these instead, over all right rows in a range of time around its own.
   std::shared_ptr<const RangeAggregates> aggregates{};
+  std::optional<std::size_t> left_start{}, left_end{};  // The columns that such a range counts its start and its end from, if not from the time.
+};
+// For a join that gives a left row at most one partner: the error if it finds a second one.
+struct OnePartner {
+  std::string message;
+  Place place;
 };
 struct JoinPlan {
   JoinChild left, right;
@@ -45,7 +53,32 @@ struct JoinPlan {
   std::optional<BoundPlan> filter;
   std::vector<std::size_t> output_columns;
   std::optional<AsofMatch> asof{};
+  // The left rows come out in the order in which they came, also if the join goes to disk. Without this they do so only in
+  // memory. It costs nothing if the next step does not look at the order.
+  bool keeps_order = false;
+  // Only for inner and left joins without a filter. Whatever rewrites the plan has to leave the join its right rows, or it hides the
+  // error. A left row that a later step drops can be gone before the join. Then it gives no error.
+  std::optional<OnePartner> one_partner{};
+  // Joins that also give out right rows cannot do that.
+  bool KeepsLeftOrder() const {
+    return keeps_order && (type == JoinType::Inner || type == JoinType::Left || type == JoinType::LeftSemi || type == JoinType::LeftAnti);
+  }
 };
+// When several contexts match the rows of a join that went to disk: from this much memory for each of them on, and how many left rows
+// one of them takes at first. A join takes the numbers of the thread that submits it. Tests can lower them for small inputs.
+struct JoinReplaySteps {
+  uint64_t context_bytes = 2 << 20;
+  uint32_t rows = 1024;
+  bool always = false;  // For tests: with a directory, each join goes to disk, also if it would fit.
+  std::atomic<size_t>* together = nullptr;  // Counts how often a context takes rows while those before them are not out yet.
+};
+inline thread_local JoinReplaySteps join_replay_steps;
+// For tests, as long as it lives: the joins of this thread go to disk.
+struct JoinsGoToDisk {
+  explicit JoinsGoToDisk(bool always = true) { join_replay_steps.always = always; }
+  ~JoinsGoToDisk() { join_replay_steps.always = false; }
+};
+
 // Whether a join reads its build side in the order of the scan below it, although nobody
 // needs that order for the result. The join then has fewer cache misses, and it indexes
 // one or two integer keys without a hash table if they arrive sorted. But the contexts
@@ -58,13 +91,17 @@ struct JoinPartLimits {
   std::atomic<uint64_t> bytes_per_row{64};
   // For tests: the task with this number, counted from one, runs out of memory at its end. Zero if none does.
   std::atomic<uint32_t> failing_task{0};
+  std::atomic<uint64_t> dict_caches_allocated{0};
+  std::atomic<uint64_t> dict_caches_dropped{0};
 };
 JoinPartLimits& PartLimits();
+// The first keys of `right` have the names in `right_key_names` in the result, if there are any.
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
-    JoinType type, const std::optional<Expr>& filter, const std::string& suffix);
+    JoinType type, const std::optional<Expr>& filter, const std::string& suffix,
+    const std::vector<std::string>& right_key_names = {});
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan,
     std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
     std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built,
-    std::size_t contexts, std::shared_ptr<JoinFilters> filters, JoinBounds bounds = {});
+    std::size_t contexts, std::shared_ptr<JoinFilters> filters, JoinBounds bounds = {}, std::shared_ptr<OnlyRow> only_row = {});
 }  // namespace quixote::detail

@@ -27,14 +27,13 @@ def test_string_transforms_against_duckdb():
                                 s.rtrim(), s.concat(t), qe.lit("x").concat(t)).collect())
         assert list(zip(*(col.to_pylist() for col in out.columns))) == expected
         assert out.schema.types[:2] == [pa.int64(), pa.int64()]
-        # Accented letters keep their original UTF-8 bytes in both directions.
         cases = pa.table(q.select(s.lower(), s.upper()).collect())
-        assert cases[0].to_pylist()[2] == " Éa雪\0😀 "
+        assert cases[0].to_pylist()[2] == " éa雪\0😀 "
         assert cases[1].to_pylist()[2] == " ÉA雪\0😀 "
         # Both views must survive evaluating the sibling expression.
         label = s.lower().trim().concat(t.upper().substr(1, 2))
         assert pa.table(q.select(label).collect())[0].to_pylist() == [
-            None, None, "Éa雪\0😀AB", "e\u0301", "\ta\n\r", "bé", "X"]
+            None, None, "éa雪\0😀AB", "e\u0301", "\ta\n\r", "bÉ", "X"]
         # The filtered row numbers are sparse, including a row with a null suffix.
         picked = q.filter(s.byte_length() < 5).select(label)
         assert pa.table(picked.collect())[0].to_pylist() == [None, "e\u0301", "\ta\n\r"]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -33,6 +34,8 @@ namespace quixote::detail {
 // because of it. The memory ledger instead makes room whenever used and held
 // memory grow, and after each block that is freed. So what is kept never takes
 // the sum of the three above the runtime's memory limit.
+//
+// Other processes need memory too. So no more is kept than the system still has free.
 class PageHeap {
  public:
   // Smaller requests are left to the C++ allocator, which reuses them well.
@@ -41,6 +44,16 @@ class PageHeap {
   static constexpr std::size_t kShared = 1 << 20;
   // The heap gives everything back once this many ticks in a row saw no request since the tick before.
   static constexpr unsigned kQuietTicks = 4;
+  // While there are requests, it gives back what was left over all the time during this many ticks. That is longer, because a large
+  // query that comes every few seconds would otherwise get all of its pages from the system again, and need a fifth more CPU time.
+  static constexpr unsigned kSpareTicks = 20;
+  // It asks how much the system has free at each tick. Between two ticks queries can free some GB, so it also asks once they
+  // have freed half of what was free beyond the kept memory at the last answer, and at least so many bytes. A question can
+  // take milliseconds: for a group with a limit the kernel first adds up the counts of all processors.
+  static constexpr int64_t kAskAfter = 64 << 20;
+  // For each thread, if nothing may stay between queries. With nothing at all, a short join took three times as long, because the
+  // system cleared the pages of each block again. With this it takes little more time than with the default, and little more memory.
+  static constexpr uint64_t kWhileQueriesRun = 4 << 20;
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
   static constexpr bool kSanitized = true;
 #else
@@ -49,17 +62,22 @@ class PageHeap {
 
   struct Options {
     uint64_t cap = 0;           // The most to keep.
+    // Also if that is too little for one block. Then the heap keeps nothing between queries, and only kWhileQueriesRun during them.
+    // Without the heap the C++ allocator would keep what queries free, and nobody counts that.
+    bool always = false;
     uint64_t memory_limit = 0;  // For used, held and kept memory together.
     std::size_t threads = 1;
     // Zero leaves it to the caller to call Tick.
     std::chrono::milliseconds idle{2000};
   };
-  // A quarter of the limit and at most 8 GiB. Zero, which is off, where less
-  // than 2 GiB would be kept: that costs more than it saves. Also zero under the
-  // address sanitizer, which finds a use after free only while nobody reuses the
-  // memory, and the C++ allocator sees to that.
+  // A quarter of the limit and at most 8 GiB. With less than 16 to 32 MiB for each thread,
+  // blocks go back to the system all the time, and that costs more than it saves. So many
+  // threads with little memory would be faster with more. But then a process in a small
+  // container comes too close to its limit, because not all of its memory is counted. Zero,
+  // which is off, under the address sanitizer, which finds a use after free only while
+  // nobody reuses the memory, and the C++ allocator sees to that.
   static uint64_t DefaultCap(uint64_t memory_limit) noexcept;
-  // Nothing if `cap` is too small for one block, or if this system or process cannot reserve
+  // Nothing if `cap` is too small for one block and nobody asked for that, or if this system or process cannot reserve
   // the address space or give back single pages. Everything then works without the heap.
   static std::unique_ptr<PageHeap> Make(const Options& options);
   ~PageHeap();
@@ -90,6 +108,11 @@ class PageHeap {
   void MakeRoom(uint64_t others) noexcept {
     if (kept() > Room(others)) MakeRoomSlow(others);
   }
+  // Before each query, and after its end, when it has freed everything.
+  void QueryBegins() noexcept { queries_.fetch_add(1, std::memory_order_seq_cst); }
+  void QueryEnds() noexcept {
+    if (queries_.fetch_sub(1, std::memory_order_seq_cst) == 1 && !cap_) MakeRoomSlow(memory_limit_);
+  }
   // Gives everything back, and from now on each block when it is freed. The heap's thread has ended.
   void Close() noexcept;
   // Called at even intervals. Returns whether nothing is kept any more.
@@ -106,6 +129,7 @@ class PageHeap {
   struct Extents {
     std::map<uintptr_t, std::size_t> by_address;
     std::set<std::pair<std::size_t, uintptr_t>> by_size;
+    uint64_t total = 0, least = 0;  // The bytes in all of them now, and the least since the last tick.
     void Add(uintptr_t at, std::size_t bytes);
     uintptr_t Take(std::size_t bytes) noexcept;  // The best fit, or zero.
     std::pair<uintptr_t, std::size_t> TakeUpTo(std::size_t most) noexcept;
@@ -123,6 +147,8 @@ class PageHeap {
     uintptr_t next = 0, end = 0;  // Space that was never used.
     Extents kept, empty;          // With and without pages.
     std::atomic<uint64_t> uses{0};
+    // What was left over all the time between two ticks, for the last few. Only Tick uses it.
+    std::array<uint64_t, kSpareTicks> spare{};
     // The largest kept extent, so that a search in other parts passes this one by.
     alignas(64) std::atomic<std::size_t> largest{0};
   };
@@ -143,29 +169,37 @@ class PageHeap {
   // Gives back pages that leaving_ counts.
   void Return(uintptr_t at, std::size_t bytes) noexcept;
   void MakeRoomSlow(uint64_t others) noexcept;
+  // What it may keep now. Whoever frees a block reads this after it has added the block.
+  uint64_t Most() const noexcept { return cap_ ? cap_ : queries_.load(std::memory_order_seq_cst) ? while_queries_run_ : 0; }
   uint64_t Room(uint64_t others) const noexcept { return memory_limit_ - std::min(memory_limit_, others); }
   std::size_t Home() const noexcept;
   Shard& ShardOf(uintptr_t at) noexcept { return shards_[(at - begin_) / shard_bytes_]; }
   uint64_t Uses() const noexcept;
+  // Gives back one piece of this part: at most `most` bytes, rounded to pages, and only what is beyond `keep`. Returns how many bytes it had.
+  uint64_t ShrinkPart(Shard& shard, uint64_t keep, uint64_t most) noexcept;
+  // If more is kept than the system has free, gives back half of the difference. Several processes that do so share what is left.
+  void YieldToOthers() noexcept;
   // Stops early if the heap is used again after `uses`.
   void Shrink(uint64_t most, uint64_t uses = kAnyUse) noexcept;
   void Watch() noexcept;
   void StopWatching() noexcept;
   void Run() noexcept;
 
-  const uint64_t cap_, memory_limit_;
+  const uint64_t cap_, memory_limit_, while_queries_run_;
   const uintptr_t begin_, end_;
   const std::size_t shard_count_, shard_bytes_;
   const uint64_t fork_epoch_;
   std::unique_ptr<Shard[]> shards_;
   alignas(64) std::atomic<uint64_t> stored_{0};  // In the parts now.
+  std::atomic<int64_t> until_question_{kAskAfter};  // The bytes that may still come before the next one.
   // All bytes that ever left the parts for the system, counted before they leave stored_, and
   // all that the system has. The two only grow. Their difference is on its way.
   alignas(64) std::atomic<uint64_t> leaving_{0};
   std::atomic<uint64_t> returned_{0};
   alignas(64) std::atomic<bool> closed_{false};
-  uint64_t seen_uses_ = 0;  // Only Tick reads and writes these two.
-  unsigned quiet_ = 0;
+  std::atomic<std::size_t> queries_{0};  // That have begun and not ended.
+  uint64_t seen_uses_ = 0;  // Only Tick reads and writes these three.
+  unsigned quiet_ = 0, ticks_ = 0;
   std::unique_ptr<Watcher> watch_;
 };
 

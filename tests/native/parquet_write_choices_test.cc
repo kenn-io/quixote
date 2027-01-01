@@ -35,12 +35,14 @@ using Codec = ParquetCompression;
 using Encoding = format::Encoding;
 constexpr auto kPlain = Codec::Uncompressed;
 
+// Returns how many of the bytes it takes.
 template <class T>
-void Decode(T& to, const std::byte* data, size_t bytes) {
+size_t Decode(T& to, const std::byte* data, size_t bytes) {
   auto wire = std::make_shared<thrift::transport::TMemoryBuffer>(
       reinterpret_cast<uint8_t*>(const_cast<std::byte*>(data)), static_cast<uint32_t>(bytes));
   thrift::protocol::TCompactProtocolT<thrift::transport::TMemoryBuffer> protocol(wire);
   to.read(&protocol);
+  return bytes - wire->available_read();
 }
 
 // What a file says about its columns.
@@ -82,9 +84,35 @@ size_t Leaves(const Type& type) {
   return all;
 }
 
+// The footer says how many pages a column has, but only if all of them use its dictionary.
+void CheckPageCounts(const Footer& footer) {
+  for (const auto& group : footer.data.row_groups)
+    for (const auto& column : group.columns) {
+      const auto& meta = column.meta_data;
+      int32_t pages = 0, coded = 0;
+      const auto start = static_cast<size_t>(meta.__isset.dictionary_page_offset ? meta.dictionary_page_offset : meta.data_page_offset);
+      for (size_t at = start, end = start + static_cast<size_t>(meta.total_compressed_size); at < end;) {
+        format::PageHeader page;
+        at += Decode(page, footer.file->data() + at, end - at);
+        at += static_cast<size_t>(page.compressed_page_size);
+        if (page.type == format::PageType::DICTIONARY_PAGE) continue;
+        CHECK(page.type == format::PageType::DATA_PAGE_V2);
+        ++pages;
+        coded += page.data_page_header_v2.encoding == Encoding::RLE_DICTIONARY;
+      }
+      CHECK(meta.__isset.encoding_stats == (meta.__isset.dictionary_page_offset && coded == pages));
+      if (!meta.__isset.encoding_stats) continue;
+      const auto &dictionary = meta.encoding_stats.at(0), &data = meta.encoding_stats.at(1);
+      CHECK(meta.encoding_stats.size() == 2 && dictionary.count == 1 && data.count == pages);
+      CHECK(dictionary.page_type == format::PageType::DICTIONARY_PAGE && dictionary.encoding == Encoding::PLAIN);
+      CHECK(data.page_type == format::PageType::DATA_PAGE_V2 && data.encoding == Encoding::RLE_DICTIONARY);
+    }
+}
+
 // The rows that Quixote reads, with all bits of a DOUBLE, and for each row group how many nulls it has and its smallest and
 // largest value. Those of floating-point numbers are in Floats, and wide decimals and long texts have others.
 void CheckSame(const Table& a, const Table& b, const Footer& footer) {
+  CheckPageCounts(footer);
   CHECK(a.num_rows() == b.num_rows() && a.schema().fields.size() == b.schema().fields.size());
   size_t leaf = 0;
   for (size_t c = 0; c < a.schema().fields.size(); leaf += Leaves(a.schema().fields[c++].type)) {
@@ -555,6 +583,7 @@ void Dictionaries(Files& files) {
       const auto footer = files.Write(As(files.Make(static_cast<size_t>(rows), {number}, Of(kind, kind.value)), kind.type),
                                       {.compression = kPlain});
       CHECK(footer.Dictionary() && footer.Entries(0) == different);
+      CHECK(footer.chunk().__isset.encoding_stats);
       const auto bits = std::bit_width(static_cast<uint64_t>(different - 1));
       CHECK(footer.size() < kind.bytes * different + rows * bits / 8 + rows / 8 + 500);
     }
@@ -567,8 +596,12 @@ void Dictionaries(Files& files) {
       const auto& used = footer.chunk(0, group).encodings;
       CHECK(std::set(used.begin(), used.end()) == std::set({Encoding::PLAIN, Encoding::RLE, Encoding::RLE_DICTIONARY}));
       CHECK(footer.Entries(group) == static_cast<int>(known[group].size()));
+      CHECK(footer.chunk(0, group).__isset.encoding_stats);
     }
   }
+  // A page without any value does not use the dictionary.
+  const auto footer = files.Write(files.Make(3000, {}, "(CASE WHEN i < 2000 THEN i % 3 END)::DOUBLE"), {.page_rows = 1000});
+  CHECK(footer.Dictionary() && !footer.chunk().__isset.encoding_stats);
 }
 
 // The writer looks at up to 64 rows at a time, and a column can start within a byte of its validity bits.
@@ -713,7 +746,9 @@ void SmallBudgets(Files& files) {
   fits(8, 15 * K, numbers, {.compression = kPlain, .row_group_rows = 4096, .page_rows = 257});
   std::string sixteen = "i";
   for (int c = 1; c < 16; ++c) sixteen += ", i + " + std::to_string(c);
-  fits(32, 15 * K, files.Make(1, {}, sixteen), {.compression = kPlain, .row_group_rows = 1, .page_rows = 1});
+  // Each thread that can encode takes some memory before the first row. So their number must not depend on the CPUs alone.
+  for (const size_t threads : {32, 256})
+    fits(threads, 15 * K, files.Make(1, {}, sixteen), {.compression = kPlain, .row_group_rows = 1, .page_rows = 1});
   // The values of a page alone are larger than the limit, but not as deltas.
   for (const std::string type : {"BIGINT", "INTEGER"})
     for (const bool nullable : {false, true}) {

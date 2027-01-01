@@ -56,16 +56,48 @@ the causes apart:
 
 ## Engines and versions
 
-We measure DuckDB, ClickHouse, chDB, DataFusion and Polars beside Quixote. Before a set of
+We measure DuckDB, ClickHouse, DataFusion and Polars beside Quixote. Until 0.6.0 we also
+measured chDB, which is almost the same engine as ClickHouse. Before a set of
 measurements we choose a day. Every engine runs in the newest stable release that was out by
 then, and no version changes until the set is complete. A development build of DuckDB's next
 release has rows of its own beside the release, marked as what it is: many of its changes concern
 what we measure. Quixote runs twice: the last release and one commit of `main`, so you can read
-before and after.
+before and after. A set for a new release can have that release alone.
 
-We use the Python packages, because that is what most people install. ClickHouse runs as
+If a machine is not free for a new set, the page can keep its results of the set before, or
+those of its first runs. Every
+table and chart with them names the older version, and we compare no time of one set with a time
+of the other.
+
+We use the Python packages, because that is what most people install. That is the rule for Quixote,
+too: a set measures the wheels as our workflow builds them for PyPI, and no build of our own.
+The sets since 0.7.0 do that. In the one for 0.6.0 only the laptop did, and the other machines had a build of our own.
+ClickHouse runs as
 `clickhouse-local`. All engines run the same SQL, except Polars: it runs only TPC-H, with
 queries written by hand. Quixote's own hand-written plans for TPC-H have a separate row.
+
+### How each engine is built
+
+A package has to run on many processors. Some projects build it for older ones and choose faster code when the program runs, and
+others ask for a newer processor. We read the build files of December 2026 and looked at the instructions in the x86-64 packages
+that we measure:
+
+| Engine | Built for | Chosen when it runs |
+| --- | --- | --- |
+| Quixote | any x86-64 processor | AVX2 in its own inner loops |
+| DuckDB 2.0.1 and its development build | AVX2 (`x86-64-v3`) | |
+| ClickHouse 26.12 | AVX2 (`x86-64-v3`) | AVX-512 in some functions |
+| Polars 2.2.0 | AVX2 | AVX-512 in some functions |
+| DataFusion 56.0.0 | any x86-64 processor | AVX2 and AVX-512 in a few libraries that it uses |
+
+On a Mac with Apple Silicon, DuckDB is built for the M1.
+
+We also built two of them ourselves for the processor of our server. DuckDB's development version was within 1% of its package.
+DataFusion took 4 to 6% less time, which changes no engine's place in a table.
+[Both comparisons](https://github.com/kenn-io/quixote/tree/benchmark-data/investigations/2026-12-28-engine-builds).
+
+For 0.6.0, the server and the mini-PC had builds of our own: GCC 15.2 with `-O2 -DNDEBUG`. The package on PyPI had GCC 14.2 with
+`-O3 -DNDEBUG` on Linux. On our server the two were within 3% of each other in total, in warm sessions at 64 threads.
 
 ### Settings
 
@@ -174,9 +206,11 @@ To find out:
 
 1. Build each version three or four times, and move its code a little each time. One line at
    the end of `src/interchange/array.cc` does that, with another number for each build:
-   `asm(".text\n.skip 1088, 0x90\n");`. Use 1088, 2240 and 3392, which spread the code over
-   a page of 4096 bytes. In a file that is linked later, the line leaves the code before it
-   where it was, and in the Python bindings the linker drops it.
+   `asm(".section .text.shift,\"axR\",@progbits\n.skip 1088, 0x90\n.text");`. Use
+   1088, 2240 and 3392, which spread the code over a page of 4096 bytes. In a file that is
+   linked later, the line leaves the code before it where it was. Without the `R` the linker
+   drops the bytes, because nothing uses them. Compare the addresses with `nm`, to be sure.
+   On a Mac the line is `asm(".text\n.no_dead_strip _QxPad\n_QxPad:\n.skip 1088, 0x90\n.text");`.
 2. Run all builds in turns, in a new order every round, for 9 to 12 rounds. Four or five
    queries are enough.
 3. Compare the mean over the builds of one version with the mean over those of the other, in
@@ -261,5 +295,5 @@ followed a reader's advice, and [withdrew the numbers](https://github.com/kenn-i
 
 ## Run it yourself
 
-[`benchmarks/README.md`](../benchmarks/README.md) has the commands to make the files, run one
-engine or all of them, and compare your numbers with ours.
+[Repeat our measurements](../benchmarks/README.md#repeat-our-measurements) has the commands, from
+an empty directory to a comparison of your numbers with ours. We have followed them ourselves in a new clone.

@@ -1,0 +1,4 @@
+sym   middle  p90
+text  float   float
+AAPL  180.5   270.0
+MSFT  420.5   230.0

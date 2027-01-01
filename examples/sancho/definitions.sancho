@@ -1,0 +1,28 @@
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define over = price - quote.mid
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+
+table fills: each row of trades
+  let earlier = trades of sym from ts - 5 min before ts
+  keep all
+  fair = earlier.vwap
+
+table result: each group of fills by sym
+  keep volume, vwap
+  large = vwap(where size >= 200)
+  highest = max(over)
+  furthest = max(abs(price - fair))

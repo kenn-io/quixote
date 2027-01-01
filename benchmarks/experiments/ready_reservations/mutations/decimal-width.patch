@@ -1,5 +1,0 @@
---- a/src/pipeline.cc
-+++ b/src/pipeline.cc
-@@ -73 +73 @@
--      if (bits != 1) total.Add(rows, bits / 8);
-+      if (bits != 1) total.Add(rows, bits == 128 ? 8 : bits / 8);

@@ -867,6 +867,85 @@ void SemiJoinHandsOnABatchWhoseRowsAllStay() {
   CHECK(run(4 << 10, 50, true) == 1 && run(1200, 50, true) > 1);
 }
 
+// Unique-key INNER (when all rows match), unique-key LEFT, and single-row keyless joins hand left columns on
+// without copying when the batch fits the budget (or is foreign), and slice charged batches under tight limits.
+void UniqueAndSingleRowJoinsHandOnLeftColumns() {
+  constexpr int64_t kRows = 500;
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto keys_of = [&](int64_t rows, int64_t different) {
+    std::vector<std::string> keys;
+    for (int64_t i = 0; i < rows; ++i) keys.push_back(std::to_string(i % different));
+    return MakeStrings(budget, rows, 4, [&](size_t i) { return StringValue(keys[i]); });
+  };
+  std::vector<Cell> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  const Schema numbers{{{"id", Type::Int64, false, {}}}, {}},
+      schema{{{"id", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}, {"t", Type::Utf8, false, {}}}, {}},
+      dim_schema{{{"k", Type::Utf8, false, {}}, {"w", Type::Int64, false, {}}}, {}},
+      one_schema{{{"w", Type::Int64, false, {}}}, {}};
+  const std::string text(1000, 'x');
+  const std::vector<Column> columns{Columns(FixtureBatch(numbers, {ids}))[0], keys_of(kRows, 50),
+                                    MakeStrings(budget, kRows, 4, [&](size_t) { return StringValue(text); })};
+  const auto held = MakeBatch(budget, schema, kRows, columns);
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+
+  const auto run_keyed = [&](uint64_t kib, int64_t keys, JoinType type, bool charged, bool expect_zero_copy) {
+    Session session(runtime, kib << 10);
+    std::vector<Cell> ws(keys);
+    for (int64_t i = 0; i < keys; ++i) ws[i] = i * 10;
+    const std::vector<Column> build{keys_of(keys, keys), Columns(FixtureBatch(numbers, {ws}))[0]};
+    const auto table = session.FromTable(Table::FromBatches(schema, {held}));
+    const auto probe = charged ? table.Sort({{"id"}}) : table;
+    auto stream = probe.Join(session.FromTable(Table::FromBatches(dim_schema, {MakeBatch(budget, dim_schema, keys, build)})),
+                             {"k"}, {"k"}, type).Stream();
+    std::size_t parts = 0;
+    int64_t rows = 0;
+    while (auto part = stream.Next()) {
+      ++parts;
+      rows += static_cast<int64_t>(part->num_rows());
+      if (expect_zero_copy && !charged) CHECK(Columns(*part)[2].values.data() == columns[2].values.data());
+    }
+    const int64_t expected_rows = type == JoinType::Left ? kRows : kRows * keys / 50;
+    CHECK(rows == expected_rows);
+    return parts;
+  };
+
+  // Foreign table: INNER (all match) and LEFT (50% match) hand left text column through zero-copy even at 400 KiB.
+  CHECK(run_keyed(4 << 10, 50, JoinType::Inner, false, true) == 1);
+  CHECK(run_keyed(400, 50, JoinType::Inner, false, true) == 1);
+  CHECK(run_keyed(4 << 10, 25, JoinType::Left, false, true) == 1);
+  CHECK(run_keyed(400, 25, JoinType::Left, false, true) == 1);
+  // Partial-match INNER falls back cleanly without handing on the whole batch.
+  CHECK(run_keyed(1 << 10, 49, JoinType::Inner, false, false) >= 1);
+  // Charged batch: handed on with generous room, sliced into smaller pieces under tight limit.
+  CHECK(run_keyed(16 << 10, 50, JoinType::Inner, true, false) == 1);
+  CHECK(run_keyed(1200, 50, JoinType::Inner, true, false) > 1);
+  CHECK(run_keyed(16 << 10, 25, JoinType::Left, true, false) == 1);
+  CHECK(run_keyed(1200, 25, JoinType::Left, true, false) > 1);
+
+  // Single-row keyless cross join (scalar subquery shape): zero-copy on foreign table, bounded on charged table.
+  const auto run_single = [&](uint64_t kib, bool charged) {
+    Session session(runtime, kib << 10);
+    const std::vector<Column> one_cols{Columns(FixtureBatch(numbers, {{Cell{42}}}))[0]};
+    const auto table = session.FromTable(Table::FromBatches(schema, {held}));
+    const auto probe = charged ? table.Sort({{"id"}}) : table;
+    auto stream = probe.Join(session.FromTable(Table::FromBatches(one_schema, {MakeBatch(budget, one_schema, 1, one_cols)})),
+                             {}, {}, JoinType::Cross).Stream();
+    std::size_t parts = 0;
+    int64_t rows = 0;
+    while (auto part = stream.Next()) {
+      ++parts;
+      rows += static_cast<int64_t>(part->num_rows());
+      if (!charged) CHECK(Columns(*part)[2].values.data() == columns[2].values.data());
+    }
+    CHECK(rows == kRows);
+    return parts;
+  };
+  CHECK(run_single(4 << 10, false) == 1 && run_single(400, false) == 1);
+  CHECK(run_single(16 << 10, true) == 1 && run_single(1200, true) > 1);
+}
+
 // Keeps the last batches, like threads of a next step that hold one each while they wait for a core.
 class KeepingSink final : public QuerySink {
  public:
@@ -928,31 +1007,32 @@ void LeavesRoomForBatchesOfTheNextStep() {
     }
 }
 
-// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight.
+// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight. The result takes more memory
+// than the limit, so the next step keeps as many batches as it may.
 void LeavesRoomBehindAJoinOnDisk() {
   const auto directory = MakeTestDirectory("quixote-join-room");
   enum class Where { Memory, Disk, TooLittle };
   // All rows or the error for too little memory, but never fewer rows, and nothing stays behind.
-  const auto run = [&](int columns, std::size_t kept, uint64_t kib) {
+  const auto rows_of = [](int columns, int64_t step, int64_t count) {
     Schema schema;
     for (int c = 0; c < columns; ++c) schema.fields.push_back({c ? "c" + std::to_string(c) : "k", Type::Int64, true, {}});
-    const auto rows_of = [&](int64_t step, int64_t count) {
-      std::vector<Cell> keys(count), values(count);
-      std::iota(values.begin(), values.end(), 0);
-      for (int64_t i = 0; i < count; ++i) keys[i] = i * step % 2500;
-      std::vector<std::vector<Cell>> cells(columns, values);
-      cells[0] = std::move(keys);
-      return Table::FromBatches(schema, {FixtureBatch(schema, cells)});
-    };
+    std::vector<Cell> keys(count), values(count);
+    std::iota(values.begin(), values.end(), 0);
+    for (int64_t i = 0; i < count; ++i) keys[i] = i * step % 2500;
+    std::vector<std::vector<Cell>> cells(columns, values);
+    cells[0] = std::move(keys);
+    return Table::FromBatches(schema, {FixtureBatch(schema, cells)});
+  };
+  const auto run = [&](const Table& probe, const Table& build, std::size_t kept, uint64_t kib) {
     auto runtime = MakeTestRuntime({128, 1, 64 << 20, directory});
     bool enough = true;
     {
       Session session(runtime, kib << 10);
       uint64_t rows = 0;
       try {
-        QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
+        QueryAccess::StartSink(session.FromTable(probe).Join(session.FromTable(build), {"k"}, {"k"}),
             [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(kept, rows); }, 1).Finish();
-        CHECK(rows == 80000);
+        CHECK(rows == 8 * probe.num_rows());
       } catch (const EngineError& error) {
         CHECK(error.code() == ErrorCode::ResourceLimit);
         enough = false;
@@ -960,18 +1040,34 @@ void LeavesRoomBehindAJoinOnDisk() {
     }
     const auto stats = runtime->stats();
     CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
-    return !enough ? Where::TooLittle : stats.total_spilled_bytes ? Where::Disk : Where::Memory;
+    const auto where = !enough ? Where::TooLittle : stats.total_spilled_bytes ? Where::Disk : Where::Memory;
+    // If a check fails, these lines say what each join did.
+    std::fprintf(stderr, "  %zu columns, %llu rows, %zu batches kept, %llu KiB: %s\n", probe.schema().fields.size(),
+                 static_cast<unsigned long long>(probe.num_rows()), kept, static_cast<unsigned long long>(kib),
+                 where == Where::Memory ? "in memory" : where == Where::Disk ? "on disk" : "too little memory");
+    return where;
   };
-  CHECK(run(8, 127, 2400) == Where::Disk);
+  const auto build = rows_of(8, 1, 20000), probe = rows_of(8, 7, 4000), one_row = rows_of(8, 7, 1);
+  CHECK(run(probe, build, 127, 2400) == Where::Disk);
   // The smallest limits with which it stays in memory leave the least room: 24 KiB for each thread. They differ by a few KiB
-  // between systems. If many threads are interrupted at the same time, one of these limits can be too small.
+  // between systems. The join decides before it reads the left side, so one row is enough to find them. If many threads are
+  // interrupted at the same time, one of these limits can be too small.
   uint64_t kib = 3008;
-  while (kib < 4096 && run(8, 127, kib) != Where::Memory) kib += 16;
-  CHECK(kib > 3008 && kib < 4096);
-  CHECK(run(8, 127, 8192) == Where::Memory);
+  while (kib < 4096 && run(one_row, build, 127, kib) != Where::Memory) kib += 32;
+  CHECK(kib > 3008);
+  while (kib < 4096 && run(probe, build, 127, kib) != Where::Memory) kib += 32;
+  CHECK(kib < 4096);
+  CHECK(run(probe, build, 127, 8192) == Where::Memory);
   // Without any row, a batch of 24 columns takes 3 KiB. The next step keeps so many that this is more than an eighth
-  // of the limit.
-  CHECK(run(12, 180, 2400) == Where::Disk);
+  // of the limit. The join has room for two for each thread: one that waits for its turn, and one in the next step. With TBB all
+  // threads have one that waits, so the next step gets no more than one for each. With the plain pool fewer wait, and it takes
+  // more in the next step to need that room.
+#ifdef QUIXOTE_TEST_TBB
+  constexpr std::size_t many = 127;
+#else
+  constexpr std::size_t many = 175;
+#endif
+  CHECK(run(rows_of(12, 7, 4000), rows_of(12, 1, 20000), many, 2400) == Where::Disk);
   std::filesystem::remove(directory);
 }
 
@@ -1334,12 +1430,13 @@ void ColumnPruningTests() {
       CHECK(Values(cnt, 0) == (std::vector<Cell>{expected}));
     }
 
-    // UnionAll with asymmetric throwing column in one branch must keep alignment and still throw.
+    // A column that fails in one branch of a UnionAll fails only if somebody reads it.
     auto u_bad = qa.Select({Col("k1"), Col("a").Modulo(Lit(int64_t{0})).Alias("m")});
     auto u_ok = qb.Select({Col("k1"), Col("b").Alias("m")});
+    CHECK(Values(u_ok.UnionAll(u_bad).Select({Col("k1")}).Sort({{"k1"}}).Collect(), 0) == (std::vector<Cell>{1, 1, 2, 2, 2, 3}));
     bool threw = false;
     try {
-      (void)u_ok.UnionAll(u_bad).Select({Col("k1")}).Collect();
+      (void)u_ok.UnionAll(u_bad).Select({Col("m")}).Collect();
     } catch (const EngineError&) {
       threw = true;
     }
@@ -1449,6 +1546,7 @@ int main() {
   for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
     for (bool filtered : {false, true}) RUN(LimitedJoinTakesFewerContexts(type, filtered));
   RUN(SemiJoinHandsOnABatchWhoseRowsAllStay());
+  RUN(UniqueAndSingleRowJoinsHandOnLeftColumns());
   RUN(LeavesRoomForBatchesOfTheNextStep());
   RUN(LeavesRoomBehindAJoinOnDisk());
   RUN(RightSemiAndRightAntiTests());

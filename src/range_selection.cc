@@ -38,7 +38,7 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
       return true;
     }
     if (allow_int64 && (column.type == Type::Int64 || column.type == Type::Date64() ||
-                        column.type.id() == TypeId::Timestamp || column.type.id() == TypeId::kTime64)) {
+                        column.type.has_unit())) {
       width = 8;
       bound = literal.value;
       return true;
@@ -164,8 +164,7 @@ bool StringPredicate::Matches(std::string_view text) const {
   return match != negate;
 }
 
-// Whether the operator gives a part of its first operand, a text.
-static bool TakesPart(Op op) {
+bool TakesPart(Op op) {
   return op == Op::Substr || op == Op::Slice || op == Op::Left || op == Op::Right || op == Op::Trim ||
          op == Op::LTrim || op == Op::RTrim;
 }
@@ -181,6 +180,8 @@ bool IsNonThrowingScanExpr(const BoundExpr& e, Overflow overflow) {
            (!e.right || IsNonThrowingScanExpr(*e.right, overflow)) && (!e.otherwise || IsNonThrowingScanExpr(*e.otherwise, overflow));
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: case Op::Unreadable: return true;
+    // Its last step gives NULL where it fails.
+    case Op::LookUpKey: return IsNonThrowingScanExpr(*e.left->left, overflow) && (!e.left->right || IsNonThrowingScanExpr(*e.left->right, overflow));
     // These fail for some types and operands only.
     case Op::Cast: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide:
     case Op::Modulo: case Op::Negate: case Op::Abs:
@@ -203,6 +204,10 @@ bool IsNonThrowingScanExpr(const BoundExpr& e, Overflow overflow) {
     case Op::IfElse:
       return (e.type.id() != TypeId::Decimal128 || (e.right->type == e.type && e.otherwise->type == e.type)) &&
              IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.right, overflow) && IsNonThrowingScanExpr(*e.otherwise, overflow);
+    // The same is true of these, which give one of their operands. Nested values can need more than that.
+    case Op::Coalesce: case Op::Greatest: case Op::Least: case Op::NullIf:
+      return !e.left->type.is_nested() && (e.type.id() != TypeId::Decimal128 || (e.left->type == e.type && (e.op == Op::NullIf || e.right->type == e.type))) &&
+             IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.right, overflow);
     case Op::SimpleCase:
       return IsNonThrowingScanExpr(*e.left, overflow) && IsNonThrowingScanExpr(*e.otherwise, overflow) &&
              std::ranges::all_of(e.fields, [&](const auto& f) { return IsNonThrowingScanExpr(*f, overflow); });
@@ -284,7 +289,7 @@ bool IsSimple(const BoundExpr& e) {
   const auto number = [](const auto& side) {
     const auto t = side ? side->type : Type::Int64;
     return !side || ((side->op == Op::Literal || side->op == Op::Column) &&
-        (t.integer_bits() || t == Type::Boolean || t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::kTime64));
+        (t.integer_bits() || t == Type::Boolean || t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::kTime64 || t.is_duration()));
   };
   switch (e.op) {
     case Op::And: return IsSimple(*e.left) && IsSimple(*e.right);
@@ -315,8 +320,8 @@ bool MoveSimpleOnes(std::span<Condition> conditions) {
   std::stable_partition(costly, end, simple);
   return true;
 }
+}  // namespace
 
-// Balanced, so that many of them do not nest deeply.
 Condition AllOf(std::span<const Condition> parts) {
   if (parts.size() == 1) return parts.front();
   const auto half = parts.size() / 2;
@@ -326,7 +331,6 @@ Condition AllOf(std::span<const Condition> parts) {
   both->right = right;
   return both;
 }
-}  // namespace
 
 std::optional<std::vector<Condition>> OrderConditions(std::span<const Condition> conditions) {
   std::vector<Condition> ordered;
@@ -413,7 +417,7 @@ std::optional<IntegerRange> BindIntegerRange(const BoundExpr& expr, std::span<co
   const auto& col = input[field->column];
   const auto& type = field->type;
   unsigned width = type.integer_bits() / 8;
-  if (type.is_date() || type.is_time() || type.id() == TypeId::Timestamp) width = ValueBitWidth(type) / 8;
+  if (type.is_date() || type.has_unit()) width = ValueBitWidth(type) / 8;
   if (type.id() == TypeId::Decimal128 && type.scale() == literal->type.scale() &&
       (expr.op != Op::Between || type.scale() == expr.otherwise->type.scale()))
     width = col.value_width;
@@ -472,7 +476,8 @@ bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, u
     }
     if (!e.left) return false;
     const bool equality = e.op == Op::Equal || e.op == Op::NotEqual;
-    const bool reversed = equality && e.left->op == Op::Literal && e.left->type.has_byte_offsets();
+    const bool before = e.op == Op::Less || e.op == Op::LessEqual;
+    const bool reversed = (equality || before) && e.left->op == Op::Literal && e.left->type.has_byte_offsets();
     auto* field = PhysicalColumn((reversed ? e.right : e.left).get());
     if (field->op != Op::Column) return false;
     const auto& column = input[field->column];
@@ -485,14 +490,67 @@ bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, u
     const auto& type = field->type;
     if (type.has_byte_offsets()) {
       const auto& text = reversed ? e.left : e.right;
+      if (before || e.op == Op::Between) {
+        if (text->op != Op::Literal) return false;
+        leaf.range = {nullptr, Validity(column), offset, 0, 0, 0};
+        leaf.other = &column;
+        leaf.texts = std::span(&text->text, 1);
+        if (before) {
+          // A text is behind another if it is neither before it nor the same.
+          if (reversed) leaf.op = e.op == Op::Less ? Op::LessEqual : Op::Less;
+          leaf.invert ^= reversed;
+          return true;
+        }
+        // Not before the one, and before the other or the same.
+        if (e.otherwise->op != Op::Literal || size == leaves_.size()) return false;
+        auto& last = leaves_[size++] = leaf;
+        last.op = Op::LessEqual;
+        last.texts = std::span(&e.otherwise->text, 1);
+        leaf.op = Op::Less;
+        leaf.invert = !invert;
+        if (e.value && last.texts.front() < leaf.texts.front()) std::swap(leaf.texts, last.texts);
+        steps_[size_++] = Step::Leaf;
+        steps_[size_++] = invert ? Step::Or : Step::And;
+        return true;
+      }
       if (equality ? text->op != Op::Literal : e.op != Op::IsIn || e.membership->strings.size() > 8) return false;
       leaf.op = Op::Equal;
       leaf.other = &column;
       leaf.texts = equality ? std::span(&text->text, 1) : std::span(e.membership->strings);
       leaf.invert ^= e.op == Op::NotEqual;
+      leaf.dict_match = 2;
+      leaf.dict_code = 0;
       if (!equality && leaf.invert && e.membership->has_null) {
         leaf.texts = {};
         leaf.invert = false;
+      }
+      if (const auto* dict = Dictionary(column); dict && dict->offset_width == 4 && !dict->validity.size() &&
+          leaf.texts.size() == 1 && column.children->length <= 65536 && column.children->dictionary_identity &&
+          column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire)) {
+        const uint64_t entries = column.children->length;
+        const auto* offsets = dict->offsets.data();
+        const int64_t total_end = StringOffset(offsets, entries, 4);
+        if (total_end >= 0 && static_cast<uint64_t>(total_end) <= dict->values.size()) {
+          const auto* bytes = reinterpret_cast<const char*>(dict->values.data());
+          const std::string_view lit = leaf.texts.front();
+          uint32_t found = 0, code = 0;
+          int32_t start = 0;
+          if (entries) std::memcpy(&start, offsets, sizeof(int32_t));
+          for (uint64_t i = 0; i < entries; ++i) {
+            int32_t end;
+            std::memcpy(&end, offsets + (i + 1) * sizeof(int32_t), sizeof(int32_t));
+            if (static_cast<size_t>(end - start) == lit.size() &&
+                (lit.empty() || std::memcmp(bytes + start, lit.data(), lit.size()) == 0)) {
+              code = static_cast<uint32_t>(i);
+              if (++found > 1) break;
+            }
+            start = end;
+          }
+          if (found <= 1) {
+            leaf.dict_match = static_cast<uint8_t>(found);
+            leaf.dict_code = code;
+          }
+        }
       }
       leaf.range = {nullptr, Validity(column), offset, 0, 0, 0};
       return true;
@@ -576,13 +634,127 @@ uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_vie
     mask |= uint64_t{LoadOffset<Offset>(offsets, i) == LoadOffset<Offset>(offsets, i + 1)} << i;
   return mask;
 }
+
+// Which texts come before one, or are the same if `or_same` is set. The first eight bytes of two texts, as numbers, are in the
+// order of the texts unless they are equal. There, a shorter text is as if zeros followed.
+class TextsBefore {
+ public:
+  TextsBefore(const Column& texts, std::string_view text, bool or_same)
+      : bytes_(reinterpret_cast<const char*>(texts.values.data())), size_(texts.values.size()), text_(text), or_same_(or_same),
+        head_(Head(text.data(), text.size(), text.size())) {}
+
+  bool operator()(uint64_t start, uint64_t end) const noexcept {
+    const auto head = Head(bytes_ + start, end - start, size_ - start);
+    return head < head_ || (head == head_ && WithSameHead(start, end));
+  }
+
+  // For the rows in `open`, one by one. `entry` tells which text a row has.
+  template <class Offset, class Entry>
+  uint64_t Mask(const std::byte* offsets, uint64_t open, Entry entry) const noexcept {
+    uint64_t before = 0;
+    for (; open; open &= open - 1) {
+      const auto i = std::countr_zero(open);
+      const uint64_t at = entry(i), start = LoadOffset<Offset>(offsets, at), end = LoadOffset<Offset>(offsets, at + 1);
+      before |= uint64_t{(*this)(start, end)} << i;
+    }
+    return before;
+  }
+
+  // The same for texts that follow each other. Most of the work is done for all of them, without a branch.
+  template <class Offset>
+  uint64_t Mask(const std::byte* offsets, unsigned count, uint64_t open) const noexcept {
+    uint64_t before = 0, same = 0;
+    const auto start = [&](unsigned i) { return static_cast<uint64_t>(LoadOffset<Offset>(offsets, i)); };
+    // Eight bytes can be read from where any but the last texts begin.
+    auto readable = count;
+    while (readable && start(readable - 1) + sizeof(head_) > size_) --readable;
+    auto from = start(0);
+    for (unsigned i = 0; i < readable; ++i) {
+      const auto to = start(i + 1);
+      const auto head = BigEndian(ReadWord<uint64_t>(bytes_ + from)) & kLeading[std::min<uint64_t>(to - from, sizeof(head_))];
+      before |= uint64_t{head < head_} << i;
+      same |= uint64_t{head == head_} << i;
+      from = to;
+    }
+    for (unsigned i = readable; i < count; ++i) before |= uint64_t{(*this)(start(i), start(i + 1))} << i;
+    for (same &= open; same; same &= same - 1) {
+      const auto i = std::countr_zero(same);
+      before |= uint64_t{WithSameHead(start(i), start(i + 1))} << i;
+    }
+    return before & open;
+  }
+
+ private:
+  // The bytes of a text that has so many, or more.
+  static constexpr std::array<uint64_t, 9> kLeading{0, ~(UINT64_MAX >> 8), ~(UINT64_MAX >> 16), ~(UINT64_MAX >> 24), ~(UINT64_MAX >> 32),
+                                                    ~(UINT64_MAX >> 40), ~(UINT64_MAX >> 48), ~(UINT64_MAX >> 56), UINT64_MAX};
+  static uint64_t BigEndian(uint64_t word) { return std::endian::native == std::endian::little ? __builtin_bswap64(word) : word; }
+  // From `text` on, `readable` bytes can be read, which may be more than this text has.
+  static uint64_t Head(const char* text, uint64_t size, uint64_t readable) {
+    uint64_t word = 0;
+    if (readable >= sizeof(word)) word = ReadWord<uint64_t>(text);
+    else if (size) std::memcpy(&word, text, size);
+    return BigEndian(word) & kLeading[std::min<uint64_t>(size, sizeof(word))];
+  }
+  // If one of them has no more than these bytes, the other begins with it. So the shorter one comes first.
+  bool WithSameHead(uint64_t start, uint64_t end) const noexcept {
+    const uint64_t size = end - start;
+    if (size <= sizeof(head_) || text_.size() <= sizeof(head_)) return size < text_.size() + or_same_;
+    return std::string_view(bytes_ + start, size).substr(sizeof(head_)).compare(text_.substr(sizeof(head_))) < int{or_same_};
+  }
+
+  const char* bytes_;
+  uint64_t size_;
+  std::string_view text_;
+  bool or_same_;
+  uint64_t head_;
+};
 }  // namespace
 
 uint64_t PredicateMask::Leaf::Texts(uint64_t first, unsigned count, uint64_t open) const noexcept {
-  const auto* offsets = other->offsets.data() + first * other->offset_width;
-  const auto* bytes = reinterpret_cast<const char*>(other->values.data());
   // It takes less time to test so few of 64 rows one by one.
   const bool few = open != UINT64_MAX >> (64 - count) && std::popcount(open) <= 16;
+  if (op != Op::Equal) {
+    const auto* entries = Dictionary(*other);
+    const auto& from = entries ? *entries : *other;
+    const TextsBefore before(from, texts.front(), op == Op::LessEqual);
+    const auto test = [&]<class Offset>(Offset) {
+      if (entries) return before.Mask<Offset>(from.offsets.data(), open, [&](int i) { return LoadOffset<uint32_t>(other->values.data(), first + i); });
+      const auto* offsets = from.offsets.data() + first * sizeof(Offset);
+      return few ? before.Mask<Offset>(offsets, open, std::identity{}) : before.Mask<Offset>(offsets, count, open);
+    };
+    return from.offset_width == 8 ? test(int64_t{}) : test(int32_t{});
+  }
+  if (Dictionary(*other)) {
+    if (dict_match == 0) return 0;
+    if (dict_match == 1) {
+      const auto* numbers = other->values.data() + first * sizeof(uint32_t);
+      uint64_t mask = 0;
+      for (unsigned i = 0; i < count; ++i) {
+        uint32_t code;
+        std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+        mask |= uint64_t{code == dict_code} << i;
+      }
+      return mask & open;
+    }
+    const StringColumnView view(*other);
+    const uint64_t rel = first - other->offset;
+    uint64_t mask = 0;
+    for (uint64_t left = open; left; left &= left - 1) {
+      const auto i = static_cast<unsigned>(std::countr_zero(left));
+      if (const auto s = view.Get(rel + i)) {
+        for (const auto& text : texts) {
+          if (*s == text) {
+            mask |= uint64_t{1} << i;
+            break;
+          }
+        }
+      }
+    }
+    return mask;
+  }
+  const auto* offsets = other->offsets.data() + first * other->offset_width;
+  const auto* bytes = reinterpret_cast<const char*>(other->values.data());
   auto left = open;
   for (const auto& text : texts) {
     if (!left) break;
@@ -599,7 +771,7 @@ uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count, u
   if (op == Op::IsNull || op == Op::IsNotNull)
     return (op == Op::IsNotNull) != invert ? valid : ~valid & open;
   uint64_t matches = 0;
-  if (op == Op::Equal && !range.width) {
+  if (!range.width && op != Op::Between) {
     matches = Texts(range.offset + row, count, valid);
   } else if (op == Op::Between || op == Op::IsIn) {
     auto test = range;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "kernels.h"
+#include "string_ops_view.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include <array>
@@ -55,6 +56,8 @@ bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, c
 // `otherwise` is the last operand of a CASE.
 Selection RowsThatNeed(KernelScratch&, Op, const BoundExpr& operand, bool otherwise, const Vector& decides, uint64_t begin,
                        uint64_t count, Selection, bool narrow_decimals);
+// Whether a cast changes the type of a time only, and none of the stored numbers.
+bool KeepsLanes(const BoundExpr& cast);
 // Whether the operator computes many rows at once. All others go row by row.
 bool RunsInBlocks(Op);
 // Whether AND or OR should compute its second operand first, because only the first one is expensive.
@@ -189,8 +192,10 @@ using Doubles = std::array<double, kLaneBlock>;
 void LoadDoubles(const Vector&, const Type&, const LaneRows&, Doubles& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
-  return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
-                           StringValue(v.string_literal);
+  if (!v.string_column) return StringValue(v.string_literal);
+  const uint64_t row = v.offset - v.string_column->offset + i;
+  return Dictionary(*v.string_column) ? StringColumnView(*v.string_column).Get(row)
+                                      : StringAt(*v.string_column, row);
 }
 inline bool NarrowAverage(const BoundExpr& e) {
   if (e.op != Op::Avg) return false;
@@ -198,7 +203,7 @@ inline bool NarrowAverage(const BoundExpr& e) {
   return bits && bits <= 32;
 }
 inline bool WideAggregate(const BoundExpr& e) {
-  return e.type.id() == TypeId::Decimal128 || e.op == Op::KeepNumber ||
+  return (e.type.id() == TypeId::Decimal128 && !e.exact_sum) || e.op == Op::KeepNumber ||
          (e.op == Op::Avg && !e.left->type.is_floating() && !NarrowAverage(e));
 }
 
@@ -225,10 +230,28 @@ inline void AddExactLane(Accumulator& a, int64_t lane, bool is_unsigned) {
   AddExact(a, static_cast<uint64_t>(lane), is_unsigned ? 0 : static_cast<uint64_t>(lane >> 63));
 }
 inline bool FitsResult(const Accumulator& a, const Type& type) {
+  if (type.id() == TypeId::Decimal128) return true;  // 2^46 rows of 64 bits have at most 34 digits.
   const auto high = static_cast<int64_t>(a.count) >> 1;
   return high == (type == Type::UInt64 ? 0 : static_cast<int64_t>(a.sum) >> 63);
 }
-[[noreturn]] void ThrowSumOverflow();
+// What can still go wrong when a group has all its rows and nobody has looked at its result yet. A query then has to fail, also if
+// the group is not in the answer. So whoever leaves out groups goes by this: GroupState::KeepTopK, which looks at their totals, and
+// RadixGroupState::GroupTheBest, which never makes them. This is all of it:
+// - A sum of integers whose result has 64 bits. What is added up can have 128 bits, as in the second step of a count of distinct
+//   values. If the result has 128 bits, the total fits always.
+// - A sum of decimals, whose result has 38 digits. If the values have 18 digits at most, it fits always.
+// Averages are a DOUBLE, or a whole number between the smallest and the largest value. Variances are a DOUBLE. Counts have 64 bits.
+// Extremes, kept values and distinct ones are values of the input. Texts and lists that are added up do not wait for the end.
+enum class TotalLimit : uint8_t { None, Bits64, Digits38 };
+inline TotalLimit LimitOfTotal(const BoundExpr& e) {
+  if (e.op != Op::Sum) return TotalLimit::None;
+  const bool decimal = e.type.id() == TypeId::Decimal128;
+  if (e.exact_sum) return decimal ? TotalLimit::None : TotalLimit::Bits64;
+  return decimal ? TotalLimit::Digits38 : TotalLimit::None;
+}
+inline constexpr const char* kIntegerSumOverflow = "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it. "
+                                                   "For lengths of time, add up their seconds, as in sum(epoch(x))";
+[[noreturn]] void ThrowSumOverflow(const Place& sum);
 
 // The first row, or with `errors` all rows, where an operator with `can_overflow` leaves its type.
 std::optional<uint64_t> FindOverflow(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,

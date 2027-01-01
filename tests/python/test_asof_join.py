@@ -1,6 +1,8 @@
 """An as-of join gives each row the nearest earlier or later row of its series: its arguments and errors in Python. The native tests
 asof_join_test and series_types_test check the rows for every type and order."""
+import os
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -33,7 +35,7 @@ def test_quotes_for_trades(session):
     trades, quotes = session.from_arrow(TRADES), session.from_arrow(QUOTES)
     joined = trades.asof_join(quotes, "ts", by="sym")
     assert joined.collect().to_arrow().to_pydict() == {
-        **TRADES.to_pydict(), "sym_right": ["A", "A", "B", "A", None], "ts_right": [at(0), at(5), at(2), at(5), None],
+        **TRADES.to_pydict(), "ts_right": [at(0), at(5), at(2), at(5), None],
         "bid": [9.5, 10.6, 49.0, 10.6, None], "source": ["x", "z", None, "z", None]}
     assert joined.explain().startswith("as-of join (")
 
@@ -55,6 +57,25 @@ def test_names_differ_and_keys_can_be_absent(session):
     assert by_key.collect().to_arrow().to_pydict()["bid"] == [9.5, 10.6, 49.0, 10.6, None]
     alone = session.from_arrow(TRADES).asof_join(session.from_arrow(renamed), left_on="ts", right_on="at")
     assert alone.collect().to_arrow().to_pydict()["bid"] == [9.5, 10.6, 10.6, 49.5, 49.5]
+
+
+def test_a_right_input_larger_than_the_memory(tmp_path):
+    rows = 20000
+    quotes = pa.table({
+        "sym": [f"S{i * 7 % 11}" for i in range(rows)], "ts": stamps(i * 7919 % rows for i in range(rows)), "bid": range(rows),
+        "sizes": [None if i % 5 == 0 else [i, None, -i] for i in range(rows)], "venue": [{"id": i, "name": f"venue {i}"} for i in range(rows)],
+        "fee": pa.array([None if i % 3 == 0 else Decimal(i) / 100 for i in range(rows)], pa.decimal128(12, 2)), "firm": [i % 2 == 0 for i in range(rows)]})
+    trades = pa.table({"n": range(3000), "sym": [f"S{i % 13}" for i in range(3000)], "ts": stamps(i * 31 % rows for i in range(3000)),
+                       "tags": [[f"tag {i}"] for i in range(3000)]})
+    with qe.Runtime(cpu_threads=2, spill_directory=os.path.realpath(tmp_path)) as runtime, qe.Session(runtime) as session:
+        joined = session.from_arrow(trades).asof_join(session.from_arrow(quotes), "ts", by="sym")
+        expected = joined.collect().to_arrow()
+        assert expected["n"].to_pylist() == list(range(3000)) and expected["bid"].null_count > 400
+        batches = []
+        with joined.stream(memory_limit="600 KiB") as stream:
+            batches.extend(pa.record_batch(batch) for batch in stream)
+        assert runtime.stats()["total_spilled_bytes"] > 0
+        assert pa.Table.from_batches(batches).to_pydict() == expected.to_pydict()
 
 
 def test_errors(session):

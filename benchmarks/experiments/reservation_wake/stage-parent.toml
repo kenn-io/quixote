@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "61512806c00f3e35183d10aaeb602aac3bab33d430f2c110c5e0b16d8beec088"
-"$repo/benchmarks/experiments/reservation_wake/integration.patch" = "5fd51b4ce7b45a0bef2eea1cdebacd7f4daca3d7db461c481c43571fede7de95"
-
-[[build]]
-name = "parent-0"
-cwd = "$source"
-argv = ["git", "apply", "--reverse", "$repo/benchmarks/experiments/reservation_wake/integration.patch"]
-environment = { GIT_CONFIG_GLOBAL = "/dev/null", GIT_CONFIG_NOSYSTEM = "1", GIT_CEILING_DIRECTORIES = "$work" }

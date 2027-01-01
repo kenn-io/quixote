@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
+#include "interchange/dictionary_keys.h"
 #include "memory.h"
 #include "table_source.h"
+#include "utf8.h"
 #include "quixote/query.h"
 #include <algorithm>
 #include <atomic>
@@ -28,28 +30,136 @@ void CheckStreamCall(ArrowArrayStream* stream, int code) {
   const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
   throw EngineError(ImportedError(code), message ? message : "Arrow stream callback failed");
 }
-class ImportedStream final : public BatchSource, public UncheckedReads {
+// A batch with some of the columns of `whole`. Its release gives back all of them.
+void TakeColumns(const ArrowSchema& schema, std::span<const std::size_t> columns, Owned<ArrowArray>& whole, Owned<ArrowArray>& part) {
+  struct Part {
+    Owned<ArrowArray> whole;
+    std::vector<ArrowArray*> columns;
+  };
+  if (!whole.value.release || whole.value.n_children != schema.n_children || (whole.value.n_children && !whole.value.children))
+    throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array");
+  auto state = std::make_unique<Part>();
+  for (const auto c : columns) state->columns.push_back(whole.value.children[c]);
+  part.value = whole.value;
+  part.value.n_children = static_cast<int64_t>(state->columns.size());
+  part.value.children = state->columns.data();
+  part.value.release = [](ArrowArray* array) {
+    array->release = nullptr;
+    delete static_cast<Part*>(array->private_data);
+  };
+  whole.MoveTo(&state->whole.value);
+  part.value.private_data = state.release();
+}
+// A dictionary that no batch uses any more. The application's release function for its batch must not run under a lock.
+using Dropped = std::vector<std::shared_ptr<const NestedColumns>>;
+
+// Whether the grouping should get the numbers of this batch and not its texts.
+bool UsesDictionary(SourceKey& key, const ArrowArray& entries, int64_t rows, Dropped& dropped) {
+  if (entries.length <= 0 || entries.length > UINT32_MAX) {
+    if (key.dictionary) dropped.push_back(std::move(key.dictionary));
+    key = {.column = key.column};
+    return false;
+  }
+  if (entries.n_buffers != 3 || !entries.buffers) return true;  // ReadKey refuses it.
+  const SourceKey::Entries found{entries.buffers[1], entries.buffers[2], entries.offset, entries.length};
+  if (key.entries != found) {
+    if (key.dictionary) dropped.push_back(std::move(key.dictionary));
+    key = {.column = key.column, .entries = found};
+  }
+  if (key.dictionary) return true;
+  key.rows += static_cast<uint64_t>(rows);
+  return WorthADictionary(entries.length, key.rows);
+}
+
+// Read the other columns in the usual way. Even if there are none, ReadArray checks the record batch itself
+// and takes ownership of it. The key columns borrow from that same owner.
+std::optional<Batch> ReadGroups(const ArrowSchema& schema, Owned<ArrowArray>& whole, Owned<ArrowArray>& part,
+                                const Schema& native, SourceRead& read, std::shared_ptr<void>& owner, Dropped& dropped) {
+  const auto all = whole.value;
+  if (all.length <= 0 || std::strcmp(schema.format, "+s") || all.n_children != schema.n_children || !all.children) return {};
+  std::vector<SourceKey*> keys;
+  for (auto& key : read.keys) {
+    if (!HasTextEntries(*schema.children[key.column])) continue;
+    const auto* column = all.children[key.column];
+    if (!column || !column->dictionary || !UsesDictionary(key, *column->dictionary, all.length, dropped)) continue;
+    if (keys.empty()) keys.resize(native.fields.size());
+    keys[key.column] = &key;
+  }
+  if (keys.empty()) return {};
+  std::vector<size_t> rest;
+  std::vector<ArrowSchema*> fields;
+  for (size_t c = 0; c < keys.size(); ++c) {
+    if (keys[c]) continue;
+    rest.push_back(c);
+    fields.push_back(schema.children[c]);
+  }
+  TakeColumns(schema, rest, whole, part);
+  auto selected = schema;
+  selected.children = fields.data();
+  selected.n_children = static_cast<int64_t>(fields.size());
+  const auto others = ReadArray(&selected, &part.value, &owner);
+  BudgetResource scratch(read.budget);
+  const auto imported = ImportBatch(read.budget, &scratch, others, false);
+  std::pmr::vector<Column> columns(&scratch);
+  columns.reserve(keys.size());
+  for (size_t c = 0, j = 0; c < keys.size(); ++c) {
+    if (auto* key = keys[c]) {
+      const auto &field = *schema.children[c];
+      const auto &column = *all.children[c];
+      if (!key->dictionary) {
+        key->dictionary = DescribeDictionary(*field.dictionary, *column.dictionary, native.fields[c].type, {owner, read.budget});
+        key->offsets_checked = OffsetsAscend(*key->dictionary);
+      }
+      columns.push_back(ReadKey(field, column, native.fields[c], all.offset, all.length, {owner, read.budget}, key->dictionary, key->offsets_checked));
+    } else {
+      columns.push_back(Columns(imported)[j++]);
+    }
+  }
+  read.bound = true;
+  return MakeUncheckedBatch(read.budget, native, all.length, columns);
+}
+
+class ImportedStream final : public BatchSource, public QueryReads {
  public:
-  explicit ImportedStream(Schema schema) : schema_(std::move(schema)) {}
+  // With `places`, it reads only the columns there, and `schema` has only these.
+  ImportedStream(Schema schema, Owned<ArrowSchema>& given, std::optional<std::vector<std::size_t>> places = {})
+      : schema_(std::move(schema)), columns_(std::move(places)) {
+    given.MoveTo(&c_schema.value);
+    FindSchemas();
+  }
   // Reads some columns of the stream that another object has got.
   ImportedStream(ImportedStream& whole, std::span<const std::size_t> columns)
       : schema_(ScanRequest{{columns.begin(), columns.end()}, {}}.Project(whole.schema_)), columns_(std::in_place, columns.begin(), columns.end()) {
+    if (whole.columns_)
+      for (auto& c : *columns_) c = (*whole.columns_)[c];
     std::lock_guard lock(whole.mutex_);
     cancelled_ = whole.cancelled_.load();
     if (whole.c_schema.value.release) whole.c_schema.MoveTo(&c_schema.value);
     if (whole.stream.value.release) whole.stream.MoveTo(&stream.value);
-    for (const auto c : columns) schemas_.push_back(c_schema.value.release ? c_schema.value.children[c] : nullptr);
+    FindSchemas();
   }
   bool has_columns() const { return c_schema.value.release && !std::strcmp(c_schema.value.format, "+s"); }
+  std::vector<uint8_t> dictionary_columns() const {
+    std::vector<uint8_t> out(schema_.fields.size(), 0);
+    if (!has_columns()) return out;
+    for (size_t i = 0; i < out.size(); ++i) {
+      const ArrowSchema* child = columns_ ? schemas_[i] : c_schema.value.children[i];
+      if (child && child->dictionary) out[i] = HasTextEntries(*child) ? 2 : 1;
+    }
+    return out;
+  }
   const Schema& schema() const override { return schema_; }
-  std::optional<Batch> Next() override {
+  std::optional<Batch> Next() override { return Read(nullptr); }
+  std::optional<Batch> NextForQuery(SourceRead& read) override { return Read(&read); }
+  std::optional<Batch> Read(SourceRead* read) {
     // Only get_next is code of the application here. What the stream lets go of at its end is released once the query
     // knows of the end.
     const ApplicationCall engine(false);
     // Declared first, so that they release after mutex_ is unlocked.
     Detached detached;
-    Owned<ArrowArray> next, part;
-    std::shared_ptr<const void> owner;
+    Owned<ArrowArray> next, part, other;
+    std::shared_ptr<void> owner;
+    Dropped dropped;
     std::lock_guard lock(mutex_);
     // A cancel that arrives while this call holds the stream leaves the
     // release to it. Clearing reading_ before the last look at cancelled_
@@ -75,12 +185,16 @@ class ImportedStream final : public BatchSource, public UncheckedReads {
       CheckStreamCall(&stream.value, code);
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
       if (!next.value.release) { Detach(detached); return {}; }
-      if (!columns_) return ReadArray(&c_schema.value, &next.value, &owner, check_);
-      TakeColumns(next, part);
       auto part_schema = c_schema.value;  // Not an owner.
-      part_schema.n_children = static_cast<int64_t>(schemas_.size());
-      part_schema.children = schemas_.data();
-      return ReadArray(&part_schema, &part.value, &owner, check_);
+      if (columns_) {
+        TakeColumns(c_schema.value, *columns_, next, part);
+        part_schema.n_children = static_cast<int64_t>(schemas_.size());
+        part_schema.children = schemas_.data();
+      }
+      auto& array = columns_ ? part : next;
+      if (read && !read->keys.empty())
+        if (auto batch = ReadGroups(part_schema, array, other, schema_, *read, owner, dropped)) return batch;
+      return ReadArray(&part_schema, &array.value, &owner, !read || !read->reader_checks);
     } catch (...) {
       error_ = std::current_exception();
       Detach(detached);
@@ -100,7 +214,6 @@ class ImportedStream final : public BatchSource, public UncheckedReads {
       Detach(detached);
     } catch (...) {}
   }
-  void LeaveCheckToReader() noexcept override { check_ = false; }
   Owned<ArrowSchema> c_schema;
   Owned<ArrowArrayStream> stream;
  private:
@@ -117,30 +230,13 @@ class ImportedStream final : public BatchSource, public UncheckedReads {
     if (stream.value.release) stream.MoveTo(&out.stream.value);
     if (c_schema.value.release) c_schema.MoveTo(&out.schema.value);
   }
-  // A batch with some of the columns of `whole`. Its release gives back all of them.
-  void TakeColumns(Owned<ArrowArray>& whole, Owned<ArrowArray>& part) const {
-    struct Part {
-      Owned<ArrowArray> whole;
-      std::vector<ArrowArray*> columns;
-    };
-    if (whole.value.n_children != c_schema.value.n_children || (whole.value.n_children && !whole.value.children))
-      throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array");
-    auto state = std::make_unique<Part>();
-    for (const auto c : *columns_) state->columns.push_back(whole.value.children[c]);
-    part.value = whole.value;
-    part.value.n_children = static_cast<int64_t>(state->columns.size());
-    part.value.children = state->columns.data();
-    part.value.release = [](ArrowArray* array) {
-      array->release = nullptr;
-      delete static_cast<Part*>(array->private_data);
-    };
-    whole.MoveTo(&state->whole.value);
-    part.value.private_data = state.release();
+  void FindSchemas() {
+    if (columns_)
+      for (const auto c : *columns_) schemas_.push_back(c_schema.value.release ? c_schema.value.children[c] : nullptr);
   }
   const Schema schema_;
   std::optional<std::vector<std::size_t>> columns_;  // All, if there is no list.
   std::vector<ArrowSchema*> schemas_;                // Of the columns in it.
-  bool check_ = true;  // Only the reader uses it.
   std::mutex mutex_;
   std::atomic<bool> cancelled_{false};
   // Set while Next() holds mutex_.
@@ -246,9 +342,43 @@ void Publish(std::unique_ptr<ExportedStream> state, ArrowArrayStream* out) noexc
 }
 }  // namespace
 
+namespace {
+std::shared_ptr<BatchSource> Import(ArrowArrayStream* stream, UnreadColumns* unread) {
+  if (!stream || !stream->release || !stream->get_schema || !stream->get_next) {
+    throw EngineError(ErrorCode::Invalid, "incomplete or released Arrow stream");
+  }
+  Owned<ArrowSchema> c_schema;
+  CheckStreamCall(stream, stream->get_schema(stream, &c_schema.value));
+  auto schema = ReadSchema(&c_schema.value, unread);
+  std::optional<std::vector<std::size_t>> places;
+  if (unread && !unread->empty()) places = PlacesOfOthers(unread, schema.fields.size());
+  auto result = std::make_shared<ImportedStream>(std::move(schema), c_schema, std::move(places));
+  result->stream.value = *stream; stream->release = nullptr;
+  return result;
+}
+}  // namespace
+
+std::shared_ptr<BatchSource> ImportReadable(ArrowArrayStream* stream, UnreadColumns& unread) { return Import(stream, &unread); }
+Batch ImportReadable(const ArrowSchema* schema, Owned<ArrowArray>& array, UnreadColumns& unread) {
+  const auto readable = ReadSchema(schema, &unread).fields.size();
+  if (unread.empty()) return ReadArray(schema, &array.value);
+  const auto places = PlacesOfOthers(&unread, readable);
+  Owned<ArrowArray> part;
+  TakeColumns(*schema, places, array, part);
+  std::vector<ArrowSchema*> columns;
+  for (const auto place : places) columns.push_back(schema->children[place]);
+  auto part_schema = *schema;  // Not an owner.
+  part_schema.n_children = static_cast<int64_t>(columns.size());
+  part_schema.children = columns.data();
+  return ReadArray(&part_schema, &part.value);
+}
 bool HasColumns(const BatchSource& source) {
   const auto* stream = dynamic_cast<const ImportedStream*>(&source);
   return stream && stream->has_columns();
+}
+std::vector<uint8_t> DictionaryColumns(const BatchSource& source) {
+  const auto* stream = dynamic_cast<const ImportedStream*>(&source);
+  return stream ? stream->dictionary_columns() : std::vector<uint8_t>{};
 }
 std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& source, std::span<const std::size_t> columns) {
   auto* stream = dynamic_cast<ImportedStream*>(source.get());
@@ -261,16 +391,7 @@ std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& s
 
 namespace quixote {
 std::shared_ptr<BatchSource> ImportStream(ArrowArrayStream* stream) {
-  using namespace detail::interop;
-  if (!stream || !stream->release || !stream->get_schema || !stream->get_next) {
-    throw EngineError(ErrorCode::Invalid, "incomplete or released Arrow stream");
-  }
-  Owned<ArrowSchema> schema;
-  CheckStreamCall(stream, stream->get_schema(stream, &schema.value));
-  auto result = std::make_shared<ImportedStream>(ReadSchema(&schema.value));
-  schema.MoveTo(&result->c_schema.value);
-  result->stream.value = *stream; stream->release = nullptr;
-  return result;
+  return detail::interop::Import(stream, nullptr);
 }
 void ExportStream(ResultStream stream, ArrowArrayStream* out) {
   using namespace detail::interop;

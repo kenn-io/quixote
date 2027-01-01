@@ -70,7 +70,7 @@ def test_stream_large_cartesian_product(finish):
 def test_build_budget_failure_then_reuse_session():
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(pa.record_batch({"k": range(20000)}))
-        join = q.join(q, "k")
+        join = q.join(q, left_on="k", right_on="k")
         with pytest.raises(qe.ResourceLimitError):
             join.collect(memory_limit="256 KiB")
         assert runtime.stats()["active_reserved_bytes"] == 0
@@ -150,7 +150,7 @@ def test_decimal_and_date_key_payloads_and_arrow_metadata():
                              [True, False, True]], schema=schema)
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.from_arrow(batch)
-        result = pa.table(q.join(q, ["d", "day"], how="left", suffix="_r").collect())
+        result = pa.table(q.join(q, left_on=["d", "day"], right_on=["d", "day"], how="left", suffix="_r").collect())
     assert result.schema.metadata == schema.metadata
     assert result.schema.field("v_r").metadata == schema.field("v").metadata
     assert result.schema.field("v_r").nullable
@@ -173,7 +173,7 @@ def test_parquet_narrow_decimal_join_and_sink(tmp_path, precision):
                    use_dictionary=False, compression="zstd")
     with make_runtime(cpu_threads=4, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(source)
-        query = scan.join(scan, "k", how="left")
+        query = scan.join(scan, left_on="k", right_on="k", how="left")
         query.sink_parquet(dest)
         with query.stream() as stream:
             streamed = pa.RecordBatchReader.from_stream(stream).read_all()
@@ -225,17 +225,18 @@ def test_shared_join_replays_small_batches_in_order(contexts, batches_in):
 def test_shared_replay_with_spillable_probe(tmp_path, limit, spills):
     batches = [pa.record_batch({"k": keys}) for keys in ([5, None, 1], [20, 6, 4], [100, 3, 9])]
     reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
-    build = pa.record_batch({"k": range(4096)})
+    # With a key far away, its index needs more than half of 4 MiB.
+    build = pa.record_batch({"k": [*range(4095), 10**12]})
     with make_runtime(cpu_threads=4, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         shared = session.from_arrow(reader)
-        right = session.from_arrow(pa.Table.from_batches([build] * 16))
+        right = session.from_arrow(pa.Table.from_batches([build] * 15))  # With 16, a step copies small ones into one.
         probe = shared.join(right, "k", how="semi")
         result = probe.join(shared, "k", how="semi").sort("k").collect(
             max_contexts=16, memory_limit=limit, profile=True
         )
-        # The first join takes 16 build batches and one combined probe batch.
+        # The first join takes 15 build batches and one combined probe batch.
         join = next(op for op in result.profile.operators if op["name"] == "HashJoin")
-        assert join["batches_in"] == 17
+        assert join["batches_in"] == 16
         assert (join["spill_bytes_written"] > 0) == spills
         assert pa.table(result)["k"].to_pylist() == [1, 3, 4, 5, 6, 9, 20, 100]
         assert runtime.stats()["spilled_bytes"] == runtime.stats()["working_live_bytes"] == 0
@@ -451,7 +452,8 @@ def test_cancel_spilled_join(tmp_path, phase, key_type):
 
     entered, release = threading.Event(), threading.Event()
     start = 2**63 if key_type == pa.uint64() else -2048
-    batch = pa.record_batch({"k": pa.array(range(start, start + 4096), key_type)})
+    # Keys so far apart need a hash table, which does not fit.
+    batch = pa.record_batch({"k": pa.array(range(start, start + 4096 * 100_000, 100_000), key_type)})
     data = pa.Table.from_batches([batch] * 64)
     with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         def batches():
@@ -664,7 +666,7 @@ def test_right_semi_anti_parquet_runtime_filter_and_nested_probe(tmp_path, how):
         })
         branch_a = shared_probe.join(s.from_arrow(build_a), on="k", how=how)
         branch_b = shared_probe.join(s.from_arrow(build_b), on="k", how=how)
-        joined = branch_a.join(branch_b, on="rv", how="full").collect(profile=True)
+        joined = branch_a.join(branch_b, left_on="rv", right_on="rv", how="full").collect(profile=True)
         got_shared = pa.table(joined).sort_by([("rv", "ascending"), ("rv_right", "ascending")])
         if how == "right_semi":
             assert got_shared.to_pydict() == {

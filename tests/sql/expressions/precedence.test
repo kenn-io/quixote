@@ -1,4 +1,4 @@
-# Which operator comes first, how names and keywords are written, and errors of expressions that nobody reads.
+# Which operator comes first, how names and keywords are written, and expressions that nobody reads.
 
 statement ok
 CREATE TABLE lists AS SELECT [4, 5, 6] AS items
@@ -36,29 +36,10 @@ LIMIT
 statement ok
 CREATE TABLE items AS SELECT * FROM (VALUES (0::BIGINT, 'bad', -9223372036854775807 - 1), (1, '2', 4)) AS t(i, txt, n)
 
-# An expression that can fail does so although nobody reads it, but only for the rows that are left. DuckDB leaves it out.
-skipif duckdb
-statement error Invalid
-SELECT i FROM (SELECT i, CAST(txt AS BIGINT) AS unused FROM items ORDER BY i) t
-----
-invalid cast
-
-# As above.
-skipif duckdb
-statement error Invalid
-SELECT i FROM (SELECT i, 10 // i AS unused FROM items ORDER BY i) t
-----
-division by zero
-
-# As above.
-skipif duckdb
-statement error Invalid
-SELECT i FROM (SELECT i, abs(n) AS unused FROM items ORDER BY i) t
-----
-overflow
-
-query
-SELECT i FROM (SELECT i, CAST(txt AS BIGINT) AS a, 10 // i AS b, abs(n) AS c FROM items WHERE i = 1 ORDER BY i) t
+# An expression that nobody reads is not computed, so it cannot fail.
+query rowsort
+SELECT i FROM (SELECT i, CAST(txt AS BIGINT) AS a, 10 // i AS b, abs(n) AS c FROM items ORDER BY i) t
 ----
 i int64
+0
 1

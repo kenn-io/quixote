@@ -51,6 +51,9 @@ struct QueryData {
   // by evaluating it once in full, even under a LIMIT or in one arm of a UNION ALL, where another
   // reader could stop early or give its first rows sooner.
   bool read_whole = false;
+  // The columns that its Arrow data have besides. SQL has names for them. A query over this one has not.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
+  std::shared_ptr<const SourceTexts> texts = JoinTexts(left ? left->texts : nullptr, right ? right->texts : nullptr);
   // A recursion has its seed on the left, no right side and nothing to bind.
   bool IsRecursion() const { return left && !right && !bind; }
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
@@ -76,6 +79,15 @@ struct HostFunction;
 // A host function that some part of the step of a recursion calls, or null.
 const HostFunction* HostFunctionIn(const QueryData& step);
 
+// A part of a query that several others read, and that each of them computes for itself, because its rows would take too much memory.
+struct PartNotHeld {
+  double rows, bytes;  // by the planner's estimate
+  size_t times;        // How often it is computed, at most four times.
+};
+// What the parts that a query holds only to save time may take together, if their rows cannot go to disk.
+inline uint64_t RoomForParts(uint64_t limit) { return limit / 4; }
+std::vector<PartNotHeld> PartsNotHeld(const QueryData& query, uint64_t limit);
+
 PreparedPipeline PrepareQuery(const QueryData&, std::shared_ptr<OutputState>, bool collect,
                               size_t contexts, uint64_t limit);
 // A plan whose shared parts are found.
@@ -96,6 +108,9 @@ PreparedPipeline PrepareRound(const QueryPlan&, const WorkingTable&, std::shared
 // How many row groups of files that the application reads `query` can wait for at the same time, but at most `most`.
 // 0 if a LIMIT can stop any part of it early, because then it should not read more than it does now.
 size_t HostReads(const QueryData& query, size_t most);
+// Whether any part of `query` runs code of the application: a source, a function, or a file that it reads. Such code can wait for
+// another query.
+bool CallsApplication(const QueryData& query);
 // Whether any part of `query` reads `input`, also in the steps of recursions.
 bool ReadsInput(const QueryData& query, const Input& input);
 // The parts of a recursion's step to keep from round to round (IteratePlan::kept).

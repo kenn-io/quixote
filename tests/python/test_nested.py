@@ -82,9 +82,9 @@ def test_nested_expressions():
         db.register("t", source)
         exprs = [
             x.list_length(),
-            x.list_element(0),
-            x.list_element(-1),
-            x.list_element(10),
+            x[0],
+            x[-1],
+            x[10],
             x.list_contains(n),
             x.is_null(),
             x.is_not_null(),
@@ -101,7 +101,7 @@ def test_nested_expressions():
             case when n=1 then xs else ys end from t""").fetchall()
         assert list(zip(*(c.to_pylist() for c in got.columns), strict=True)) == want
         with pytest.raises(TypeError):
-            x.list_element(True)
+            x[True]
         s = session.from_arrow(batch())
         packed = qe.struct_(payload=qe.col("s").struct_field("xs"), key=qe.col("id"))
         assert pa.table(s.select(packed).collect())[0].to_pylist() == [
@@ -233,7 +233,7 @@ def test_list_offset_width_and_masked_materialization():
         q = s.from_arrow(pa.record_batch({"l": large}))
         col = qe.col("l")
         out = pa.table(
-            q.select(col.list_length().alias("n"), col.list_element(-1).alias("last")).collect()
+            q.select(col.list_length().alias("n"), col[-1].alias("last")).collect()
         )
         assert out.to_pydict() == {"n": [n], "last": [True]}
         t = pa.list_(pa.bool_())
@@ -346,8 +346,9 @@ def test_keyed_join_spills_nested_payload(tmp_path, how, map_payload):
     values = pa.array([[None], [], None, [4]] * (n // 4), pa.list_(pa.int64()))
     if map_payload:
         values = pa.array([[(1, None)], [], None, [(2, 4)]] * (n // 4), pa.map_(pa.int64(), pa.int64()))
-    left = pa.table({"i": range(n), "p": values})
-    right = pa.table({"j": range(4, n + 4), "v": values})
+    # Keys so far apart need a hash table, which does not fit.
+    left = pa.table({"i": range(0, 1000 * n, 1000), "p": values})
+    right = pa.table({"j": range(4000, 1000 * (n + 4), 1000), "v": values})
     with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
         q = s.from_arrow(left).join(s.from_arrow(right), how=how, left_on="i", right_on="j")
         out = pa.table(q.stream(memory_limit="4 MiB"))
@@ -391,8 +392,8 @@ def test_struct_comparisons_and_nested_list_elements():
             q.select(
                 (x == y).alias("eq"),
                 (x != y).alias("ne"),
-                (x.list_element(0) == y.list_element(0)).alias("first"),
-                x.list_element(0).struct_field("x").alias("xs"),
+                (x[0] == y[0]).alias("first"),
+                x[0].struct_field("x").alias("xs"),
             ).collect()
         )
         expected = db.sql("select a=b, a<>b, a[1]=b[1], a[1].x from t").fetchall()

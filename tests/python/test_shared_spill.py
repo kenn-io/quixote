@@ -53,7 +53,7 @@ def test_same_rows_as_in_memory(rows, tmp_path, subtests):
     for query, limit in [
         (f"{PART} SELECT * FROM p WHERE n <= (SELECT max(n) - 5 FROM p) ORDER BY id", "3 MiB"),
         (f"{PART} SELECT a.id, b.text, b.list, b.pair FROM p a JOIN p b ON a.n = b.n + 1 WHERE a.id % 10 = 0 ORDER BY a.id", "3 MiB"),
-        (f"{PART} SELECT (SELECT count(*) FROM p) AS n, (SELECT count(*) FROM p WHERE flag) AS flags, (SELECT sum(price) FROM p) AS s", "2 MiB"),
+        (f"{PART} SELECT (SELECT max(n) FROM p) AS n, (SELECT count(*) FROM p WHERE flag) AS flags, (SELECT sum(price) FROM p) AS s", "2 MiB"),
         (f"{PART} SELECT id, text FROM p WHERE n > (SELECT avg(n) FROM p) AND text IS NOT NULL ORDER BY id LIMIT 50", "2 MiB"),
     ]:
         for workers in (1, 4):

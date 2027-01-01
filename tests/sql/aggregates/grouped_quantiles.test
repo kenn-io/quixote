@@ -1,0 +1,34 @@
+# A missing key is a group too. Sensor 1 never reports a value, sensor 2
+# reports only at the end, and the last reading starts a new group.
+statement ok
+CREATE TABLE readings AS
+SELECT CASE WHEN i = 79 THEN 100 WHEN i % 20 <> 0 THEN i % 20 END AS sensor,
+       CASE WHEN i % 20 = 1 OR (i % 20 = 2 AND i < 60) OR i = 23 THEN NULL ELSE i END AS reading
+FROM range(80) AS t(i)
+
+query
+SELECT sensor, median(reading) AS m, quantile_cont(reading, 0.25) AS q
+FROM readings GROUP BY sensor ORDER BY sensor NULLS FIRST
+----
+sensor int64  m float64  q float64
+NULL          30.0       15.0
+1             NULL       NULL
+2             62.0       62.0
+3             43.0       23.0
+4             34.0       19.0
+5             35.0       20.0
+6             36.0       21.0
+7             37.0       22.0
+8             38.0       23.0
+9             39.0       24.0
+10            40.0       25.0
+11            41.0       26.0
+12            42.0       27.0
+13            43.0       28.0
+14            44.0       29.0
+15            45.0       30.0
+16            46.0       31.0
+17            47.0       32.0
+18            48.0       33.0
+19            39.0       29.0
+100           79.0       79.0

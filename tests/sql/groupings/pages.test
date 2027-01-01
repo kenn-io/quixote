@@ -76,6 +76,11 @@ SELECT k, sum(CAST(v AS TINYINT)) AS x FROM t GROUP BY k ${order} LIMIT 1
 ----
 cast overflow
 
+endloop
+
+# Not without an order: if the groups are on disk, the page can be full before this one is read.
+foreach order "ORDER BY k" "ORDER BY count(*), k"
+
 statement error Invalid
 SELECT k, sum(d) AS x FROM t GROUP BY k ${order} LIMIT 1
 ----
@@ -97,7 +102,7 @@ invalid modulo
 foreach expression "100 % (n - 2)" "CAST(s AS TINYINT)"
 
 query
-SELECT count(*) AS n FROM (SELECT k, ${expression} AS x FROM (SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k ORDER BY k) g LIMIT 5) h
+SELECT count(x) AS n FROM (SELECT k, ${expression} AS x FROM (SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k ORDER BY k) g LIMIT 5) h
 ----
 n int64
 5

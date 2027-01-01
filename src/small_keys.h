@@ -38,11 +38,19 @@ struct SmallKeys {
   RunGauge gauge{64};
   bool Paid() const { return first_rows * 3 < rows && groups.size() <= 4 * rows; }
   void GiveUp() {
-    for (auto* v : {&groups, &added, &first, &ids}) std::pmr::vector<uint32_t>(v->get_allocator()).swap(*v);
-    rows = first_rows = 0;
+    Forget();
     gauge.Miss();
   }
+  // Whoever takes the groups away or gives them other numbers has to call this.
+  void Forget() noexcept {
+    for (auto* v : {&groups, &added, &first, &ids}) std::pmr::vector<uint32_t>(v->get_allocator()).swap(*v);
+    rows = first_rows = 0;
+  }
 };
+
+// Whether a table or list of so many numbers takes little of the memory that a query has left. One that only saves time is
+// not made otherwise: a query must not fail because of it, where the groups themselves would still fit.
+bool TakesLittle(const KernelScratch&, uint64_t numbers);
 
 // Finds the group of each row for keys that take few values, in the `ids` of the scratch. False if the keys take many,
 // or cannot be computed. The caller then looks up all rows. For the first row at each place this does so itself with

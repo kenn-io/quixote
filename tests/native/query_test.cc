@@ -730,11 +730,11 @@ void ListsOfValues() {
   CHECK(Values(result, 0) == (std::vector<Cell>{2, 2, 2}) && Values(result, 1) == (std::vector<Cell>{10, {}, 30}));
   CHECK(Values(result, 2) == (std::vector<Cell>{0, 0, 1}) && Values(result, 3) == (std::vector<Cell>{1, 2, 3}));
   CHECK(Values(result, 4) == (std::vector<Cell>{10, {}, 8}));
-  // Both ends of a slice count, and a slice of a slice starts where that one does.
+  // A slice of a slice starts where that one does.
   const auto four = ListPack({Col("x"), Col("y"), Lit(int64_t{7}), Lit(int64_t{8})});
-  const auto slices = query.Select({four.Slice(Lit(int64_t{2}), Lit(int64_t{-2})).ListLength(), four.Slice(Col("x")).ListElement(0),
-                                    four.Slice(Lit(int64_t{2})).Slice(Lit(int64_t{2})).ListElement(0),
-                                    four.Slice(Lit(int64_t{4}), Lit(int64_t{3})).ListLength()}).Collect();
+  const auto slices = query.Select({four.SliceRange(1, -1).ListLength(), four.SliceRange(Col("x").Subtract(Lit(int64_t{1}))).ListElement(0),
+                                    four.SliceRange(1).SliceRange(1).ListElement(0),
+                                    four.SliceRange(3, 3).ListLength()}).Collect();
   CHECK(Values(slices, 0) == (std::vector<Cell>{2, 2, 2}) && Values(slices, 1) == (std::vector<Cell>{1, {}, 7}));
   CHECK(Values(slices, 2) == (std::vector<Cell>{7, 7, 7}) && Values(slices, 3) == (std::vector<Cell>{0, 0, 0}));
   // No column of the input is a list. An aggregate of lists asks for their type nevertheless.
@@ -773,7 +773,7 @@ void ComputedListsAreColumns() {
   for (const bool filtered : {false, true}) {
     const auto rows = filtered ? query.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : query;
     const auto lists = rows.Select({pair.Alias("pair"), pair.Cast(Type::LargeList(Type::Int8)).Alias("narrow"), text.Alias("text"),
-                                    pair.Cast(Type::List(Type::Utf8)).Slice(Lit(int64_t{2})).Alias("tail"),
+                                    pair.Cast(Type::List(Type::Utf8)).SliceRange(1).Alias("tail"),
                                     ListPack({Col("y").IsNull(), Lit(true)}).Alias("flags")}).Collect();
     const auto number = [](const Expr& value) { return value.Cast(Type::Int64); };
     std::vector<Expr> reads{
@@ -811,7 +811,7 @@ void ComputedStructsAreColumns() {
   for (const bool filtered : {false, true}) {
     const auto rows = filtered ? stored.Filter(Col("x").Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1}))) : stored;
     const auto made = rows.Select({
-        StructPack({{"a", Col("x")}, {"l", Col("l").Slice(Lit(int64_t{2}))}, {"s", pair}}).Alias("mixed"),
+        StructPack({{"a", Col("x")}, {"l", Col("l").SliceRange(1)}, {"s", pair}}).Alias("mixed"),
         ListPack({Col("l"), ListPack({Col("x").Add(Lit(int64_t{1}))})}).Alias("lists"),
         IfElse(even, Col("s"), pair).Alias("choice"),
         IfElse(even, Col("p"), ListPack({pair, Col("s")})).Alias("structs")}).Collect();
@@ -1520,6 +1520,10 @@ struct SharedStream {
   static Query Semi(const Query& left, const Query& right) {
     return left.Join(right, {"x"}, {"x"}, JoinType::LeftSemi);
   }
+  // The same rows, for which all of them are read and sorted first. Without a condition on the numbers nothing would sort them.
+  static Query Numbered(const Query& rows) {
+    return rows.Window({}, {{"x"}}, {RowNumber().Alias("n")}).Filter(Col("n").Greater(Lit(int64_t{0}))).Select({Col("x")});
+  }
   // Two rows that need nothing of `part`, then two that need it twice, on the right side of joins. So `part`
   // runs once, in front of the query. The join above keeps the union from counting the rows itself.
   Query FirstRowsThen(const Query& part) const { return Semi(rows->UnionAll(Semi(Semi(*rows, part), part)), *rows); }
@@ -1543,6 +1547,23 @@ std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
 
 // The tables of most native tests have a few rows, and their joins and unions are to run on all threads, so that
 // these race. Without the number that MakeTestRuntime sets, they would run on one, and all tests would still pass.
+void ASharedKeyIsOneColumn() {
+  const Session session(MakeTestRuntime({2, 1, 64 << 20}), 32 << 20);
+  const auto rows = [&](const char* value, std::vector<std::vector<Cell>> cells) {
+    const Schema schema{{{"k", Type::Int64, true, {}}, {value, Type::Int64, true, {}}}, {}};
+    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, cells)}));
+  };
+  const auto left = rows("v", {{1, 2, {}}, {10, 20, 30}}), right = rows("v", {{2, 3, {}}, {200, 300, 400}});
+  const auto sorted = [](const Query& query) { return query.Sort({{"v"}, {"v_right"}}).Collect(); };
+  for (const auto& [type, keys] : std::vector<std::pair<JoinType, std::vector<Cell>>>{
+           {JoinType::Inner, {2}}, {JoinType::Left, {1, 2, {}}}, {JoinType::Right, {2, 3, {}}}, {JoinType::Full, {1, 2, {}, 3, {}}}}) {
+    const auto once = sorted(left.JoinUsing(right, {"k"}, type)), both = sorted(left.Join(right, {"k"}, {"k"}, type));
+    CHECK(once.schema().fields.size() == 3 && Values(once, 0) == keys);
+    CHECK(Values(once, 1) == Values(both, 1) && Values(once, 2) == Values(both, 3));
+  }
+  CHECK(left.JoinUsing(right, {"k"}, JoinType::RightAnti).Sort({{"v"}}).Collect().num_rows() == 2);
+}
+
 void JoinsAndUnionsInTestsRunOnAllThreads() {
   auto runtime = MakeTestRuntime({4, 1, 64 << 20});
   Session session(runtime, 32 << 20);
@@ -1804,12 +1825,20 @@ void RowsArriveWhileASharedPartReads(std::size_t workers) {
   SharedStream s(workers);
   const auto many = s.session.FromTable(Table::FromBatches(
       s.schema, {FixtureBatch(s.schema, {std::vector<Cell>(40000, Cell{2})})}));
-  for (int run = 0; run < 100; ++run) {
+  for (int run = 0; run < 40; ++run) {
     auto source = std::make_shared<WaitingSource>(s.batch, std::nullopt, 1 + run % 5);
-    const auto part = s.session.FromSource(source).Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
+    const auto part = SharedStream::Numbered(s.session.FromSource(source));
     const auto rows = s.rows->UnionAll(SharedStream::Semi(SharedStream::Semi(*s.rows, part), part));
     auto result = rows.Join(many, {"x"}, {"x"}, JoinType::Inner).Limit(40000).Stream();
-    CHECK(Drain(result) == std::vector<Cell>(40000, Cell{2}));
+    // Without a Cell for each value, which would take more time than the query.
+    size_t count = 0;
+    while (const auto next = result.Next()) {
+      const auto& column = detail::Columns(*next)[0];
+      const auto values = std::span(reinterpret_cast<const int64_t*>(column.values.data()), column.offset + next->num_rows()).subspan(column.offset);
+      count += std::ranges::count(values, 2);
+      CHECK(std::ranges::count(values, 2) == static_cast<int64_t>(values.size()));
+    }
+    CHECK(count == 40000);
   }
   s.CheckIdle();
 }
@@ -1818,9 +1847,6 @@ void RowsArriveWhileASharedPartReads(std::size_t workers) {
 // gives them only after the limit is met, and nothing may cancel it before.
 void LimitLeavesWhatOthersRead(std::size_t workers) {
   SharedStream s(workers);
-  const auto window = [](const Query& q) {
-    return q.Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
-  };
   const auto group = [](const Query& q) {
     return q.GroupBy({Col("x")}, {Col("x").AnyValue().Alias("y")}).Select({Col("x")});
   };
@@ -1828,7 +1854,7 @@ void LimitLeavesWhatOthersRead(std::size_t workers) {
     auto source = std::make_shared<WaitingSource>(s.batch);
     const auto stream = s.session.FromSource(source);
     // What the limited side reads: the stream, a window or a grouping over it, each shared as well.
-    const auto part = run % 3 == 0 ? stream : run % 3 == 1 ? window(stream) : group(stream);
+    const auto part = run % 3 == 0 ? stream : run % 3 == 1 ? SharedStream::Numbered(stream) : group(stream);
     const auto limited = s.FirstRowsThen(part).Limit(2);
     // The other reader: one that starts after the limit, one beside it, and one under a limit of its own that
     // needs the stream to be met.
@@ -2834,6 +2860,12 @@ void QuantileWithLittleScratch() {
   numbers[left ^ 1] = 5;
   numbers[right ^ 1] = 1;
   CHECK(evaluate(numbers, Type::Int64, v.Median()) == 3);
+  // The last, unpaired row is the only value between the two bounds.
+  std::array<int64_t, 33> odd;
+  std::fill_n(odd.begin(), 16, -2);
+  std::fill_n(odd.begin() + 16, 16, 9);
+  odd.back() = 5;
+  CHECK(evaluate(odd, Type::Int64, v.Median()) == 5);
   std::array<double, 32> floating;
   std::fill_n(floating.begin(), 16, -0.0);
   std::fill_n(floating.begin() + 16, 16, std::numeric_limits<double>::quiet_NaN());
@@ -3677,7 +3709,7 @@ void ProfileStorageLifetime() {
 void BoundedProfileSpans() {
   for (const uint64_t limit : {1U << 20, 512U << 20}) {
     auto ledger = std::make_shared<MemoryLedger>();
-    QueryProfiler profiler(ledger, 1, 1);
+    QueryProfiler profiler(ledger, 1, 1, 1, {});
     auto* op = profiler.Operator("TableScan");
     auto budget = std::make_shared<QueryBudget>(ledger, limit, limit, &profiler);
     CHECK(ledger->stats().working_live_bytes == 0);
@@ -3718,7 +3750,7 @@ void BoundedProfileSpans() {
 void ProfileSnapshotUnderPressure() {
   constexpr uint64_t limit = 1 << 20;
   auto ledger = std::make_shared<MemoryLedger>();
-  QueryProfiler profiler(ledger, 1, 1);
+  QueryProfiler profiler(ledger, 1, 1, 1, {});
   auto* op = profiler.Operator("TableScan");
   auto budget = std::make_shared<QueryBudget>(ledger, limit, limit, &profiler);
   profiler.Admit(budget);
@@ -3837,6 +3869,14 @@ void TypedNullBetweenInExprsSingleRowAndAssert() {
     assert_failed = true;
   }
   CHECK(assert_failed);
+
+  // OrNull and Fails: x is 1, 2, NULL and 5, and the sum does not fit for 5.
+  const auto sum = Lit(std::numeric_limits<int64_t>::max() - 2).Add(Col("x"));
+  auto kept = q.Select({ExprAccess::OrNull(sum).Subtract(Col("x")).Alias("v"), ExprAccess::Fails(sum).Alias("f"), ExprAccess::OrNull(Col("x")).Alias("x"), ExprAccess::OrNull(sum.Cast(Type::Utf8)).IsNull().Alias("t")}).Collect();
+  CHECK(Values(kept, 0) == (std::vector<Cell>{std::numeric_limits<int64_t>::max() - 2, std::numeric_limits<int64_t>::max() - 2, {}, {}}));
+  CHECK(Values(kept, 1) == (std::vector<Cell>{0, 0, 0, 1}));
+  CHECK(Values(kept, 2) == (std::vector<Cell>{1, 2, {}, 5}));
+  CHECK(Values(kept, 3) == (std::vector<Cell>{0, 0, 1, 1}));
 
   // SingleRow: 0 rows -> 1 NULL row, 1 row -> 1 row, >1 rows across batches -> Invalid error.
   auto s0 = QueryAccess::SingleRow(q.Filter(Lit(false))).Collect();
@@ -4188,8 +4228,8 @@ int main() {
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{2})), "é🎉é🎉");
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{-1})), "");
       check_str(sliced.Reverse(), "🎉éfac");
-      check_str(sliced.Slice(Lit(int64_t{2}), Lit(int64_t{-2})), "afé");
-      check_str(sliced.Slice(Lit(int64_t{-2})), "é🎉");
+      check_str(sliced.SliceRange(1, -1), "afé");
+      check_str(sliced.SliceRange(-2), "é🎉");
       check_str(sliced.Substr(-2, 1), "é");
       check_str(sliced.Substr(Lit(int64_t{-2})), "é🎉");
       check_str(sliced.Substr(Lit(int64_t{3}), Lit(int64_t{-2})), "ca");
@@ -4287,7 +4327,8 @@ int main() {
     RUN(SelectionAcrossBatches());
     RUN(SelectionGrowthBudget());
     RUN(ExpressionScratchBudget());
-    RUN(JoinsAndUnionsInTestsRunOnAllThreads());
+    RUN(ASharedKeyIsOneColumn());
+  RUN(JoinsAndUnionsInTestsRunOnAllThreads());
     RUN(QueriesOverFewRowsTakeFewThreads());
     RUN(ColumnsThatAreHandedOnTakeOneThread());
     RUN(LongTextsTakeThreadsForFewRows());

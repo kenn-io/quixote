@@ -53,6 +53,7 @@ int CompareCells(const Type&, const CellValue&, const CellValue&, StopCheck* sto
 // `query` as in CopyRuns.
 Column PackCells(const std::shared_ptr<QueryBudget>&, const Type&, size_t count,
                  const std::function<CellValue(size_t)>&, const QueryState* query = nullptr);
+Column NullColumn(const std::shared_ptr<QueryBudget>&, Type, size_t count);
 Vector EvaluateNested(KernelScratch&, size_t slot, const BoundExpr&, std::span<const Column>,
                       uint64_t begin, uint64_t count, Selection);
 uint64_t ColumnRangeBytes(const Type&, const Column&, uint64_t start, uint64_t count);

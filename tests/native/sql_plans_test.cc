@@ -47,6 +47,17 @@ void SumsOfASubqueryAreReused(const std::shared_ptr<Runtime>& runtime) {
       {"SELECT id, count(*)" + shops + large + ") GROUP BY id", twice}, {"SELECT id, avg(units)" + shops + large + ") GROUP BY id", twice}});
 }
 
+// Operators of bits and functions of numbers are like + in a plan. A key that another one determines is computed after the grouping, and
+// NULL for an outer row without a match never equals anything, so an inner join is enough.
+void OperatorsOfBitsAreLikeOthers(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (i BIGINT, j BIGINT)", "INSERT INTO t VALUES (1, 1), (6, 1), (3, 2), (NULL, 3)"});
+  std::vector<Plan> plans{{"SELECT j, j & 1, count(*) FROM t GROUP BY j, j & 1", {{"group [", 1}, {"__gk", 0}}}};
+  for (const std::string item : {"max(v.i) + 1", "max(v.i) & 7", "max(v.i) ^ 2", "sin(max(v.i))", "gcd(max(v.i), 6)"})
+    plans.push_back({"SELECT j FROM t WHERE i = (SELECT " + item + " FROM t v WHERE v.j = t.j)", {{"inner join", 1}, {"left join", 0}}});
+  Check(session, plans);
+}
+
 // A condition that a semi join has settled leaves no filter behind the join, which would copy every row that stays.
 void SettledConditionsLeaveNoFilter(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -88,6 +99,71 @@ void OnlyTheBestGroupsAreLookedUp(const std::shared_ptr<Runtime>& runtime) {
        " GROUP BY boss.id, boss.name, boss.office, worker.shift ORDER BY n DESC, boss.id DESC, worker.shift LIMIT 3", {}, {{3, 256}}}});
 }
 
+// A condition on the columns of a LATERAL subquery is tested on the rows of its table, before they are paired with others.
+void ConditionsMoveIntoLateral(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (a INTEGER, b INTEGER)", "INSERT INTO t VALUES (1, 1), (2, 2)", "CREATE TABLE u (a INTEGER, b INTEGER)", "INSERT INTO u VALUES (1, 1), (2, 2), (3, 2)"});
+  const std::string plain = "SELECT u.a, u.b FROM u WHERE u.a < t.a", scan = "table -> filter";
+  for (const std::string& query : std::vector<std::string>{plain, "SELECT DISTINCT u.a, u.b FROM u WHERE u.a < t.a", "SELECT u.b, count(*) FROM u WHERE u.a < t.a GROUP BY 1"})
+    Check(session, {{"SELECT * FROM t, LATERAL (" + query + ") l WHERE l.b = 2", {{scan, 1}}}, {"SELECT * FROM t LEFT JOIN LATERAL (" + query + ") l ON l.b = 2", {{scan, 1}}}});
+  Check(session, {{"SELECT * FROM t, LATERAL (" + plain + " UNION ALL " + plain + ") l WHERE l.b = 2", {{scan, 2}}},
+                  {"SELECT * FROM t LEFT JOIN LATERAL (" + plain + ") l ON true WHERE l.b = 2 OR l.b IS NULL", {{scan, 0}}},
+                  {"SELECT * FROM t, LATERAL (" + plain + " ORDER BY u.a LIMIT 1) l WHERE l.b = 2", {{scan, 0}}},
+                  // With one more column of t, the subquery would be planned for more values.
+                  {"SELECT * FROM t, LATERAL (" + plain + ") l WHERE l.b = t.b", {{scan, 0}}}});
+  // So is one on a constant or on a column of t that the subquery passes on. Nothing is left to test on the pairs.
+  const std::string pairs = ") -> filter";
+  const auto item = [](const std::string& s) { return "SELECT u.a, " + s + " AS s FROM u WHERE u.a < t.a"; };
+  for (const std::string s : {"3", "NULL::INTEGER", "NULL", "t.b"})
+    Check(session, {{"SELECT * FROM t, LATERAL (" + item(s) + ") l WHERE l.s = 2", {{pairs, 0}}},
+                    {"SELECT * FROM t, LATERAL (" + item("u.b") + " UNION ALL " + item(s == "3" ? "3::INTEGER" : s) + ") l WHERE l.s = 2", {{pairs, 0}}}});
+  Check(session, {{"SELECT * FROM t, LATERAL (" + item("u.b + 1.5::DOUBLE") + ") l WHERE l.s = 3", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (" + item("3") + ") l WHERE 6 // l.s = 3", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (" + item("3") + " LIMIT 1) l WHERE l.s = 2", {{scan, 0}}},
+                  {"SELECT * FROM t LEFT JOIN LATERAL (" + item("3") + ") l ON true WHERE l.s = 2 OR l.s IS NULL", {{pairs, 1}}},
+                  {"SELECT * FROM t, LATERAL (SELECT 3 AS s, count(*) FROM u WHERE u.a < t.a GROUP BY ALL) l WHERE l.s = 2", {{pairs, 1}}},
+                  // And if no row can come out, neither of the tables is read.
+                  {"SELECT * FROM t JOIN u ON t.a = u.a WHERE false", {{scan, 2}}}});
+}
+
+// A LATERAL subquery that reads nothing of the tables to its left is joined as if the word was not there.
+void LateralThatReadsNothingOutside(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t (a INTEGER, b INTEGER)", "INSERT INTO t VALUES (1, 1), (2, 2)", "CREATE TABLE u (a INTEGER, b INTEGER)", "INSERT INTO u VALUES (1, 1), (2, 2), (3, 2)",
+                "CREATE TABLE w (c INTEGER, d INTEGER)", "INSERT INTO w VALUES (1, 5), (3, 6)"});
+  const auto without = [](std::string sql) {
+    for (size_t at; (at = sql.find("LATERAL ")) != sql.npos;) sql.erase(at, 8);
+    return sql;
+  };
+  const std::string u = "LATERAL (SELECT u.a, u.b FROM u) ";
+  for (const std::string& rest : {
+           "t, " + u + "l WHERE l.b = 2", "t CROSS JOIN " + u + "l WHERE l.b = 2 AND t.a > 1", "t JOIN " + u + "l ON l.a > 1 WHERE l.b = 2", "t, " + u + "l WHERE l.b = t.b",
+           "t, " + u + "l WHERE l.b = t.b AND l.a < t.a", "t LEFT JOIN " + u + "l ON true WHERE l.b = 2", "t LEFT JOIN " + u + "l ON l.a = t.a WHERE l.b = 2 AND t.b = 2",
+           "t LEFT JOIN " + u + "l ON l.a = t.a WHERE l.b IS NULL", std::string("t, LATERAL (SELECT u.a, u.b FROM u UNION ALL SELECT u.b, u.a FROM u) l WHERE l.b = 2"),
+           std::string("t, LATERAL (SELECT u.a, 1 AS one FROM u) l WHERE l.one = 2"), std::string("t, LATERAL (SELECT u.b, count(*) AS n FROM u GROUP BY u.b) l WHERE l.n = 2"),
+           std::string("t, LATERAL (SELECT u.a, u.b FROM u ORDER BY u.a LIMIT 2) l WHERE l.b = 2"), std::string("t, LATERAL (SELECT u.a FROM u ORDER BY u.a LIMIT 2) l WHERE l.a = t.a"),
+           std::string("t, LATERAL (SELECT u.a, row_number() OVER (ORDER BY u.b) AS n FROM u) l WHERE l.a = t.a"),
+           "t, " + u + "l JOIN w ON w.c = l.a WHERE l.a = t.a AND l.b = 2", "t CROSS JOIN " + u + "l LEFT JOIN w ON w.c = l.a WHERE l.b = 2"})
+    Check(session, {{.sql = "SELECT * FROM " + rest, .same_as = "SELECT * FROM " + without(rest)}});
+  // With more tables beside it, all of them are put in one order.
+  for (const std::string& rest : {
+           "t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d", "t CROSS JOIN " + u + "l JOIN w ON w.c = l.a AND w.d = t.a", "t, " + u + "l, w WHERE l.a = w.c", "t, " + u + "l, w x, w WHERE l.a = x.c AND x.d = w.d AND t.a = w.c",
+           "t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d AND l.b = 2 AND 6 // w.c = 2"})
+    Check(session, {{.sql = "SELECT * FROM " + rest, .same_as = "SELECT * FROM " + without(rest)}});
+  // Not if a condition could then fail for a row that it does not see now.
+  for (const std::string& sql : {"SELECT * FROM t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d AND 6 // l.b = w.d", "SELECT * FROM t, " + u + "l, w WHERE l.a = w.c AND t.a = w.d AND 6 // l.b = 3",
+                                 "SELECT * FROM t JOIN " + u + "l ON 6 // l.b > t.a, w WHERE l.a = w.c AND t.a = w.d"})
+    Check(session, {{sql, {{"cross join", 1}}}});
+  // Finding an order takes longer with each table, so more than eight stay as they are written.
+  std::string chain = "SELECT * FROM t", where = " WHERE t.a = w.d AND l0.a = w.c";
+  for (int i = 0; i < 9; ++i) chain += ", " + u + "l" + std::to_string(i), where += i ? " AND l" + std::to_string(i) + ".a = l0.a" : "";
+  Check(session, {{chain + ", w" + where, {{"cross join", 8}}}});
+  // Each condition is still tested on its table, and none on pairs.
+  for (const std::string& rest : {"t, " + u + "l, w WHERE l.a = w.c AND l.b = 2", "t, w, " + u + "l WHERE l.a = w.c AND w.d = 5", "t CROSS JOIN " + u + "l JOIN w ON w.c = l.a WHERE l.b = 2",
+                                  "t, " + u + "l, " + u + "m WHERE l.a = m.a AND m.b = 2", "t, " + u + "l, " + u + "m WHERE l.b = 2 AND m.b = t.b AND l.a = 1"})
+    Check(session, {{"SELECT * FROM " + rest, {{"table -> filter", 1}, {") -> filter", 0}}}});
+}
+
 // Two staff and two accounts belong to the active site, and only they get into the joins. Each table is read once.
 void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -98,6 +174,17 @@ void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
       "ALTER TABLE sites ADD PRIMARY KEY (site) NOT ENFORCED", "ALTER TABLE staff ADD PRIMARY KEY (code) NOT ENFORCED", "ALTER TABLE accounts ADD PRIMARY KEY (num) NOT ENFORCED"});
   const std::string sql = "SELECT ref, code FROM tickets, staff, accounts, sites WHERE dept = office AND office = site AND ref = code AND num = bill AND active = ";
   Check(session, {{sql + "1", {}, {{1, 1, 2, 2}}, {}, 4}, {sql + "7", {}, {{0, 0, 0, 0}}, {}, 4}});
+}
+
+// A join keeps the smaller table in memory, whichever comes first, unless its condition can fail: then the order stays as written.
+void TheOrderOfTheTablesDoesNotMatter(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE small AS SELECT * FROM (VALUES (1), (2), (30)) AS v(k)", "CREATE TABLE large AS SELECT (range % 50)::INTEGER AS k, (range % 50)::DECIMAL(9, 2) AS d, 's' || range % 50 AS s FROM range(2000)"});
+  for (const auto& [key, rows] : std::map<std::string, uint64_t>{
+           {"l.k", 3}, {"coalesce(l.k, 0)", 3}, {"greatest(l.k, 2)", 3}, {"least(l.k, 30)", 3}, {"nullif(l.k, 7)", 3}, {"coalesce(nullif(l.k, 7), greatest(l.k, 1))", 3},
+           {"abs(l.k)", 2000}, {"coalesce(abs(l.k), 0)", 2000}, {"nullif(l.k, 7 // (l.k + 1))", 2000}}) {
+    Check(session, {{"SELECT count(*) AS n FROM small s JOIN large l ON s.k = " + key, {}, {{rows}}}, {"SELECT count(*) AS n FROM large l JOIN small s ON s.k = " + key, {}, {{3}}}});
+  }
 }
 
 // A join keeps the side in memory that it expects to be smaller.
@@ -158,6 +245,17 @@ void RangesOfKeys(const std::shared_ptr<Runtime>& runtime, const std::string& fo
   CHECK(session.Sql("SELECT * FROM old_sales, days, customers WHERE old_sales.day = days.day AND old_sales.customer = customers.customer").Collect().num_rows() == 0);
 }
 
+// LIMIT 1 for each outer row keeps one row for each in memory if there are many to choose from.
+void OneRowOfManyIsKept(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE t AS SELECT range AS a FROM range(20)", "CREATE TABLE many AS SELECT range AS a, range % 7 AS b FROM range(500)", "CREATE TABLE few AS SELECT range AS a, range % 7 AS b FROM range(50)"});
+  const auto first = [](const std::string& table, const std::string& rest) { return "SELECT * FROM t, LATERAL (SELECT u.a, u.b FROM " + table + " u WHERE u.a <= t.a ORDER BY u.a DESC LIMIT " + rest + ") l"; };
+  Check(session, {{first("many", "1"), {{"window", 0}, {"group [", 1}}}, {first("few", "1"), {{"window", 1}}},
+                  {first("many", "2"), {{"window", 1}}}, {first("many", "1 OFFSET 1"), {{"window", 1}}},
+                  // Without an order any row will do.
+                  {"SELECT * FROM t, LATERAL (SELECT u.a, u.b, u.a + u.b FROM many u WHERE u.a <= t.a LIMIT 1) l", {{"window", 0}, {"group [", 1}}}});
+}
+
 // EXPLAIN writes a part that a query reads in many places only once, and then its number. Otherwise its text would double with
 // each level.
 void RepeatedPartsHaveANumber(const std::shared_ptr<Runtime>& runtime) {
@@ -184,11 +282,16 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   RUN(SumsOfASubqueryAreReused(runtime));
+  RUN(OperatorsOfBitsAreLikeOthers(runtime));
   RUN(SettledConditionsLeaveNoFilter(runtime));
   RUN(OnlyTheBestGroupsAreLookedUp(runtime));
+  RUN(ConditionsMoveIntoLateral(runtime));
+  RUN(LateralThatReadsNothingOutside(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
+  RUN(TheOrderOfTheTablesDoesNotMatter(runtime));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));
+  RUN(OneRowOfManyIsKept(runtime));
   RUN(RepeatedPartsHaveANumber(runtime));
   CHECK(wrong == 0);
 }

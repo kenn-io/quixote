@@ -2,7 +2,10 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "expression_reuse.h"
+#include "list_apply.h"
 #include "list_join.h"
+#include "list_order.h"
+#include "list_reduce.h"
 #include "list_search.h"
 #include "list_series.h"
 #include "map_pack.h"
@@ -68,6 +71,7 @@ int64_t StringPool::Append(std::string_view text, size_t hash) {
   }
   pages_.back().push_back(Copy(text, hash));
   if (text.size() > longest_) longest_ = text.size();
+  bytes_ += text.size();
   return static_cast<int64_t>(size_++);
 }
 
@@ -185,8 +189,13 @@ std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint
 
 std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
-  if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
-  if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
+  const bool wide = expr.op == Op::WideTicks;
+  if (wide && expr.value == static_cast<int64_t>(Op::Divide) && !expr.right->type.is_duration())
+    return "invalid division of a length of time: division by zero, or the result does not fit into " + expr.type.ToString();
+  if (wide && expr.value != static_cast<int64_t>(Op::Modulo) && expr.value != static_cast<int64_t>(Op::IntDivide))
+    return "a time or a length of time does not fit into " + expr.type.ToString();
+  if (expr.op == Op::Modulo || (wide && expr.value == static_cast<int64_t>(Op::Modulo))) return "invalid modulo: division by zero or operand overflow";
+  if (expr.op == Op::IntDivide || wide) return "invalid integer division: division by zero or operand overflow";
   if (!expr.part_casts.empty()) {
     const auto converts = [](const auto& cast) { return cast->op != Op::CastPart && cast->op != Op::TypedNull; };
     if (std::ranges::count_if(expr.part_casts, converts) == 1)
@@ -195,6 +204,8 @@ std::string FailureMessage(const BoundExpr& expr) {
   }
   if (expr.op == Op::Concat) return "concatenated text exceeds the output offset limit";
   if (expr.op == Op::Replace) return "replacement text exceeds the output offset limit";
+  if (expr.op == Op::ListReduce)
+    return expr.type.integer_bits() || expr.type.is_duration() ? kIntegerSumOverflow : expr.type.has_byte_offsets() ? "joined text exceeds the output offset limit" : "decimal sum overflow";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -205,13 +216,15 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";
   if (expr.type.is_nested()) return "nested expression overflow";
-  if (expr.op == Op::Round) return "round overflow: a result does not fit " + expr.type.ToString();
+  if (expr.op == Op::Round || expr.op == Op::RoundEven)
+    return std::string(expr.op == Op::Round ? "round" : "round_even") + " overflow: a result does not fit " + expr.type.ToString();
   if (expr.op == Op::LPad || expr.op == Op::RPad)
     return "insufficient padding or string expression overflow";
   if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
   if (expr.op == Op::ShiftLeft)
     return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.can_overflow && !expr.text.empty()) return "a time or a length of time does not fit into " + expr.text;
   if (expr.can_overflow) {
     const auto* const name = expr.op == Op::Add ? "+" : expr.op == Op::Multiply ? "*" : "-";
     return std::string("integer overflow: a result of ") + name + " does not fit into " + expr.type.ToString() +
@@ -219,6 +232,7 @@ std::string FailureMessage(const BoundExpr& expr) {
   }
   if (expr.op == Op::Gcd || expr.op == Op::Lcm) return "gcd or lcm out of the range of int64";
   if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
+  if (expr.op == Op::AtTimeZone) return "a timestamp in the time zone '" + expr.text + "' is out of range";
   if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
   if (expr.op == Op::MakeTime) return "make_time: an hour, minute or second is out of range";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
@@ -241,7 +255,9 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     if (index - 2 < of.fields.size()) return &of.fields[index - 2];
     return index - 2 == of.fields.size() ? &of.otherwise : nullptr;
   };
+  const auto* place = &expr.place;
   for (const BoundExpr* failed = &expr;;) {
+    if (failed->place.text) place = &failed->place;
     const BoundExpr* first = nullptr;
     const BoundExpr* cause = nullptr;
     for (size_t i = 0; !cause && operand(*failed, i); ++i) {
@@ -256,11 +272,12 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
       *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{nested ? Op::TypedNull : Op::Literal, candidate->type, nested});
       if (!fails(without)) cause = candidate.get();
     }
+    if (!first && failed->op == Op::ListApply) ThrowElementFailure(scratch, *failed, batch, begin, count, row);
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
-      if (failed->op == Op::MapPack) throw EngineError(ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
-      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace;
-      throw EngineError(too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
+      if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
+      const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
+      ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
     }
     failed = cause ? cause : first;
   }
@@ -321,6 +338,30 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     }
     return result;
   }
+  if (expr.op == Op::LookUpKey) {
+    const auto& key = *expr.left;
+    auto result = Evaluate(scratch, key, batch, begin, count, selection, narrow_decimals);
+    if (!result.errors) return result;
+    // Only the last step may leave the type. An operand that failed has no value at all, and the key could fit again after it. A pass over the
+    // plan can have put more into an operand than there was when the key was made, so this looks at what is there now.
+    const auto a = Evaluate(scratch, *key.left, batch, begin, count, selection, narrow_decimals);
+    const auto b = key.right ? Evaluate(scratch, *key.right, batch, begin, count, selection, narrow_decimals) : Vector{};
+    auto& out = scratch.slots[slot];
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    bool failed = false;
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const bool no_value = HasError(a, row) || HasError(b, row);
+      bits::SetBitTo(out.errors.data(), row, no_value);
+      bits::SetBitTo(out.validity.data(), row, no_value || (IsValid(result, row) && !HasError(result, row)));
+      failed |= no_value;
+    }
+    result.validity = out.validity.data();
+    result.offset = 0;
+    result.errors = failed ? out.errors.data() : nullptr;
+    return result;
+  }
   if (expr.op == Op::InExprs) {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     std::pmr::vector<Vector> candidates(scratch.slots.get_allocator().resource());
@@ -377,6 +418,24 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     }
     scratch.next = slot + 1;
     return result;
+  }
+  if (expr.op == Op::OrNull) {
+    auto result = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    if (!result.errors) return result;
+    auto& validity = scratch.slots[slot].validity;
+    validity.assign((result.offset + count + 7) / 8, 0);
+    for (uint64_t row = 0; row < count; ++row) bits::SetBitTo(validity.data(), result.offset + row, IsValid(result, row) && !HasError(result, row));
+    result.validity = validity.data();
+    result.errors = nullptr;
+    return result;
+  }
+  if (expr.op == Op::Fails) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    for (uint64_t row = 0; left.errors && row < count; ++row) out.values[row] = HasError(left, row);
+    scratch.next = slot + 1;
+    return {Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
   }
   if (expr.op == Op::Assert) {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
@@ -555,7 +614,15 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.type.is_nested() && (expr.op == Op::IfElse || expr.op == Op::Coalesce) && MakesSeries(expr))
     return ChooseSeriesLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::MapPack) return MakeMaps(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListApply) return ApplyToLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListConcat) return JoinLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListOrder) return OrderLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListFlatten) return FlattenLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListMeet) return MeetLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListZip) return ZipLists(scratch, slot, expr, batch, begin, count, selection);
+  // A map is stored as the list of its entries.
+  if (expr.op == Op::MapEntries) return Evaluate(scratch, *expr.left, batch, begin, count, selection);
+  if (expr.op == Op::ListReduce) return ReduceLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListPosition || expr.op == Op::ListAny) return SearchLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ComparesNested(expr))
@@ -566,6 +633,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   Vector left;
   if (expr.op != Op::IfElse || !EvaluateCondition(scratch, *expr.left, batch, begin, count, selection, left))
     left = Evaluate(scratch, reversed ? *expr.right : *expr.left, batch, begin, count, selection, narrow_decimals);
+  if (expr.op == Op::Cast && KeepsLanes(expr)) return left;
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
     if (expr.type.offset_width() == 8) return left;
     // A conditional can discard an oversized value. Carry the failure on its

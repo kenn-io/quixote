@@ -548,6 +548,9 @@ void SwissTable::map_new_keys_helper(
     }
     auto& page = hashes_.back();
     const auto count = std::min<size_t>(num_inserted_new - first, kHashesPerPage - page.size());
+    // Not left to the library, which could take more than a page can have. GrowthBytes knows these steps.
+    if (const auto need = page.size() + count; need > page.capacity())
+      page.reserve(std::min(kHashesPerPage, std::max(need, 2 * page.capacity())));
     for (size_t i = 0; i < count; ++i) page.push_back(hashes[inserted[first++]]);
   }
   append_impl(num_inserted_new, inserted, callback_ctx);
@@ -650,11 +653,34 @@ void SwissTable::reserve(size_t groups) {
   if (next > log_blocks_ && bytes_for(next) <= spare_bytes_) grow(next);
 }
 
+uint64_t SwissTable::GrowthBytes(size_t groups) const {
+  const size_t after = num_inserted_ + groups, pages = hashes_.size();
+  uint64_t bytes = 0;
+  if (!pages || groups > hashes_.back().capacity() - hashes_.back().size()) {
+    // The first page doubles when it is full, and stands beside the last one then. Each other one has its room from the
+    // beginning.
+    if (pages <= 1) bytes += 3 * std::min(after, kHashesPerPage) * sizeof(uint32_t);
+    bytes += ((after + kHashesPerPage - 1) / kHashesPerPage - std::max<size_t>(1, pages)) * kHashesPerPage * sizeof(uint32_t);
+  }
+  // Each time it is full, a new one stands beside the last one until all groups have moved.
+  uint64_t last = 0, most = 0;
+  for (int size = log_blocks_; size < 29 && after >= static_cast<size_t>(num_groups_for_resize(size));) {
+    size = next_size(size);
+    most = std::max(most, last + bytes_for(size));
+    last = bytes_for(size);
+  }
+  return bytes + most;
+}
+
+int SwissTable::next_size(int log_blocks) const {
+  const int next = std::min(29, log_blocks + 2);
+  return bytes_for(next) <= spare_bytes_ ? next : log_blocks + 1;
+}
+
 void SwissTable::grow_when_full() {
   if (log_blocks_ == 29)
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-  const int next = std::min(29, log_blocks_ + 2);
-  grow(bytes_for(next) <= spare_bytes_ ? next : log_blocks_ + 1);
+  grow(next_size(log_blocks_));
 }
 
 void SwissTable::grow(int next) {

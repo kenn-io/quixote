@@ -16,16 +16,18 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/sysctl.h>
-#else
-#include <unistd.h>
-#ifdef __linux__
-#include <cerrno>
+#elif defined(__linux__)
 #include <sched.h>
-#endif
 #endif
 
 namespace quixote::detail {
@@ -122,12 +124,29 @@ bool HasCsvToken(std::string_view csv, std::string_view needle) {
 }
 
 std::optional<std::string> ReadSmallFile(const std::filesystem::path& path) {
+#ifdef _WIN32
   std::ifstream input(path);
   if (!input.is_open()) return std::nullopt;
   std::ostringstream buffer;
   buffer << input.rdbuf();
   if (input.bad()) return std::nullopt;
   return buffer.str();
+#else
+  // A program that the application starts at this moment must not inherit the file, and a stream has no way to say so.
+  const struct File {
+    int number;
+    ~File() { if (number >= 0) ::close(number); }
+  } file{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+  if (file.number < 0) return std::nullopt;
+  std::string text;
+  char piece[4096];
+  ssize_t bytes;
+  do {
+    bytes = ::read(file.number, piece, sizeof(piece));
+    if (bytes > 0) text.append(piece, static_cast<std::size_t>(bytes));
+  } while (bytes > 0 || (bytes < 0 && errno == EINTR));
+  return bytes < 0 ? std::nullopt : std::optional(std::move(text));
+#endif
 }
 
 std::vector<std::filesystem::path> BuildCgroupChain(const std::filesystem::path& mount_point, std::string_view rel) {
@@ -227,6 +246,12 @@ std::vector<std::size_t> DetectLastCaches() {
   }
   return caches;
 }
+
+std::string ThreadsOfCore(std::size_t cpu) {
+  std::string list;
+  std::ifstream("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list") >> list;
+  return list;
+}
 #endif
 
 std::size_t DetectHostCpuThreads(
@@ -317,6 +342,44 @@ std::size_t LastCacheBytes(std::size_t threads, std::span<const std::size_t> cac
     largest = std::max(largest, bytes);
   }
   return all ? std::min(largest, all / std::max<std::size_t>(1, threads)) : std::size_t{4} << 20;
+}
+
+std::size_t CountCores(std::span<const std::size_t> cpus, const std::function<std::string(std::size_t)>& threads_of_core) {
+  std::vector<std::size_t> covered;
+  std::size_t cores = 0;
+  for (const auto cpu : cpus) {
+    if (std::ranges::binary_search(covered, cpu)) continue;
+    const auto threads = ParseCpuList(threads_of_core(cpu));
+    if (std::ranges::find(threads, cpu) == threads.end()) return 0;
+    ++cores;
+    covered.insert(covered.end(), threads.begin(), threads.end());
+    std::ranges::sort(covered);
+  }
+  return cores;
+}
+
+std::atomic<std::size_t>& CoresForTests() {
+  static std::atomic<std::size_t> cores{0};
+  return cores;
+}
+
+std::size_t PhysicalCores() {
+  if (const auto cores = CoresForTests().load(std::memory_order_relaxed)) return cores;
+  return MadeOnce([]() -> std::size_t {
+#ifdef __linux__
+    // Where each core has one thread, one small file says so. Else it takes one for each core, about 20 microseconds each.
+    const auto cpus = AffinityCpus();
+    std::string shared;
+    const bool alone = (std::ifstream("/sys/devices/system/cpu/smt/active") >> shared) && shared == "0";
+    return std::min(alone ? cpus.size() : CountCores(cpus, ThreadsOfCore), RuntimeOptions::HostDefaults().cpu_threads);
+#elif defined(__APPLE__)
+    uint32_t cores = 0;
+    std::size_t size = sizeof(cores);
+    return sysctlbyname("hw.physicalcpu", &cores, &size, nullptr, 0) ? 0 : cores;
+#else
+    return 0;
+#endif
+  });
 }
 
 std::size_t LastCacheBytes(std::size_t threads) {
@@ -516,6 +579,104 @@ std::optional<uint64_t> ParseCgroupMemoryMax(std::string_view content, uint64_t 
   return *value;
 }
 
+std::optional<uint64_t> ParseMemAvailable(std::string_view meminfo) {
+  constexpr std::string_view name = "MemAvailable:";
+  const auto at = meminfo.find(name);
+  if (at == std::string_view::npos || (at && meminfo[at - 1] != '\n')) return std::nullopt;
+  auto line = meminfo.substr(at + name.size());
+  line = Trim(line.substr(0, line.find('\n')));
+  if (!line.ends_with(" kB")) return std::nullopt;
+  const auto kib = ParseUnsigned(Trim(line.substr(0, line.size() - 3)));
+  if (!kib || *kib > UINT64_MAX >> 10) return std::nullopt;
+  return *kib << 10;
+}
+
+std::optional<uint64_t> LeftInContainer(uint64_t limit, std::string_view usage, std::string_view stat, std::initializer_list<std::string_view> reclaimable) {
+  const auto used = ParseUnsigned(Trim(usage));
+  if (!used) return std::nullopt;
+  uint64_t files = 0;
+  for (auto rest = stat; !rest.empty();) {
+    const auto end = rest.find('\n');
+    const auto line = rest.substr(0, end);
+    for (const auto name : reclaimable)
+      if (line.starts_with(name) && line.substr(name.size()).starts_with(' ')) files += ParseUnsigned(Trim(line.substr(name.size()))).value_or(0);
+    rest = end == std::string_view::npos ? std::string_view{} : rest.substr(end + 1);
+  }
+  const auto kept = *used - std::min(*used, files);
+  return limit - std::min(limit, kept);
+}
+
+std::atomic<std::optional<uint64_t> (*)() noexcept>& AvailableMemoryForTests() {
+  static std::atomic<std::optional<uint64_t> (*)() noexcept> source{nullptr};
+  return source;
+}
+
+#ifdef __linux__
+namespace {
+// The groups of this process that can have a limit, with those around them.
+struct MemoryGroup { std::filesystem::path dir; bool v2; };
+std::vector<MemoryGroup> MemoryGroups() {
+  std::vector<MemoryGroup> groups;
+  const auto text = ReadSmallFile("/proc/self/cgroup");
+  if (!text) return groups;
+  const auto paths = ParseProcSelfCgroup(*text);
+  CgroupMounts mounts;
+  const auto mountinfo = ReadSmallFile("/proc/self/mountinfo");
+  if (mountinfo) mounts = ParseProcSelfMountinfo(*mountinfo);
+  const auto add = [&](const std::vector<CgroupMount>& found, const char* usual, const std::string& path, bool v2) {
+    for (const auto& target : ResolveWithFallback(found, mountinfo.has_value(), usual, path))
+      WalkCgroupHierarchy(target.mount_point, target.relative_path, [&](const std::filesystem::path& dir) { groups.push_back({dir, v2}); });
+  };
+  if (paths.v2) add(mounts.v2, "/sys/fs/cgroup", *paths.v2, true);
+  if (paths.v1_memory) add(mounts.v1_memory, "/sys/fs/cgroup/memory", *paths.v1_memory, false);
+  return groups;
+}
+}  // namespace
+#endif
+
+std::optional<uint64_t> AvailableMemory([[maybe_unused]] FilePages free) noexcept try {
+  if (const auto ask = AvailableMemoryForTests().load(std::memory_order_relaxed)) return ask();
+#ifdef __linux__
+  const auto meminfo = ReadSmallFile("/proc/meminfo");
+  auto available = meminfo ? ParseMemAvailable(*meminfo) : std::nullopt;
+  if (!available) return std::nullopt;
+  for (const auto& [dir, v2] : MadeOnce([] { return MemoryGroups(); })) {
+    const auto limit = ReadSmallFile(dir / (v2 ? "memory.max" : "memory.limit_in_bytes"));
+    const auto bytes = limit ? ParseCgroupMemoryMax(*limit, 0) : std::nullopt;
+    if (!bytes) continue;
+    const auto usage = ReadSmallFile(dir / (v2 ? "memory.current" : "memory.usage_in_bytes")), stat = ReadSmallFile(dir / "memory.stat");
+    const std::string_view idle = v2 ? "inactive_file" : "total_inactive_file", active = v2 ? "active_file" : "total_active_file";
+    const auto text = stat ? *stat : std::string();
+    const auto left = !usage ? std::nullopt : free == FilePages::All ? LeftInContainer(*bytes, *usage, text, {idle, active}) : LeftInContainer(*bytes, *usage, text, {idle});
+    if (!left) return std::nullopt;
+    available = std::min(*available, *left);
+  }
+  return available;
+#elif defined(_WIN32)
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof(status);
+  if (!GlobalMemoryStatusEx(&status) || !status.ullTotalPhys) return std::nullopt;
+  return static_cast<uint64_t>(status.ullAvailPhys);
+#elif defined(__APPLE__)
+  vm_statistics64_data_t pages{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  const auto host = mach_host_self();
+  const auto result = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&pages), &count);
+  mach_port_deallocate(mach_task_self(), host);
+  if (result != KERN_SUCCESS) return std::nullopt;
+  return (uint64_t{pages.free_count} + pages.inactive_count) * vm_kernel_page_size;
+#else
+  return std::nullopt;
+#endif
+} catch (...) {
+  return std::nullopt;
+}
+
+uint64_t DefaultLimitInContainer(uint64_t bytes) noexcept {
+  constexpr uint64_t kUncounted = 96 << 20;
+  return std::max(std::min(bytes / 10 * 8, bytes - std::min(bytes, kUncounted)), bytes / 2);
+}
+
 }  // namespace quixote::detail
 
 namespace quixote {
@@ -552,17 +713,14 @@ RuntimeOptions RuntimeOptions::HostDefaults() {
 #endif
   options.io_threads = DefaultIoThreads(options.cpu_threads);
 
-  uint64_t total_memory = detail::DetectHostPhysicalMemory();
+  const uint64_t host_memory = detail::DetectHostPhysicalMemory();
+  uint64_t limit = host_memory / 10 * 8;
 #ifdef __linux__
-  if (auto cgroup_mem = detail::ReadCgroupMemoryLimit(cgroups, mounts, have_mountinfo, total_memory)) {
-    total_memory = total_memory ? std::min(total_memory, *cgroup_mem) : *cgroup_mem;
-  }
+  // It is less than the memory of the host.
+  if (const auto container = detail::ReadCgroupMemoryLimit(cgroups, mounts, have_mountinfo, host_memory))
+    limit = detail::DefaultLimitInContainer(*container);
 #endif
-  if (total_memory > 0) {
-    options.memory_limit = std::max<uint64_t>(1, (total_memory / 10) * 8);
-  } else {
-    options.memory_limit = kFallbackMemoryLimit;
-  }
+  options.memory_limit = limit ? limit : kFallbackMemoryLimit;
   return options;
 }
 

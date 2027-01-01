@@ -1,0 +1,109 @@
+# Texts are in the order of their bytes. A text comes before one that begins with it, also if only a zero byte follows.
+# Most rows are told apart by their first eight bytes, so some here have the same ones, fewer, or exactly eight.
+statement ok
+CREATE TABLE texts AS SELECT *, encode(s) AS b FROM (VALUES
+  (1, ''), (2, 'a'), (3, 'a' || chr(0)), (4, 'ab'), (5, 'b'), (6, 'B'), (7, 'é'), (8, '1234567'), (9, '12345678'), (10, '12345678' || chr(0)),
+  (11, '123456789'), (12, '12345679'), (13, 'https://www.example.com/a'), (14, 'https://www.example.com/b'), (15, 'https://www.example.com'), (16, NULL)) AS v(i, s)
+
+# One that is as long as the other, one that is shorter, and NULL on either side.
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE s < '12345678') AS less,
+       string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE s <= '12345678') AS less_or_same,
+       string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE s > '12345678') AS greater,
+       string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE '12345678' <= s) AS greater_or_same,
+       string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE NOT s < '12345678') AS not_less,
+       string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE s < NULL::VARCHAR) AS no_text
+FROM texts
+----
+less utf8  less_or_same utf8  greater utf8                   greater_or_same utf8             not_less utf8                    no_text utf8
+1 8        1 8 9              2 3 4 5 6 7 10 11 12 13 14 15  2 3 4 5 6 7 9 10 11 12 13 14 15  2 3 4 5 6 7 9 10 11 12 13 14 15  NULL
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE s >= 'a'
+----
+rows utf8
+2 3 4 5 7 13 14 15
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE s > 'a'
+----
+rows utf8
+3 4 5 7 13 14 15
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE s < '' OR s >= 'https://www.example.com/b'
+----
+rows utf8
+7 14
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE s > 'https://www.example.com' AND s < 'https://www.example.com/b'
+----
+rows utf8
+13
+
+# The bounds belong to it. If they are the wrong way round, it has no row.
+query
+SELECT i, s BETWEEN '12345678' AND 'a' AS inside, s NOT BETWEEN '12345678' AND 'a' AS outside, s BETWEEN 'a' AND '12345678' AS turned,
+       CASE WHEN s BETWEEN '12345678' AND 'a' THEN 1 WHEN s > 'a' THEN 2 ELSE 0 END AS part
+FROM texts ORDER BY i
+----
+i int64  inside boolean  outside boolean  turned boolean  part int64
+1        false           true             false           0
+2        true            false            false           1
+3        false           true             false           2
+4        false           true             false           2
+5        false           true             false           2
+6        true            false            false           1
+7        false           true             false           2
+8        false           true             false           0
+9        true            false            false           1
+10       true            false            false           1
+11       true            false            false           1
+12       true            false            false           1
+13       false           true             false           2
+14       false           true             false           2
+15       false           true             false           2
+16       NULL            NULL             NULL            0
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE s BETWEEN '12345678' AND 'a'
+----
+rows utf8
+2 6 9 10 11 12
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE s NOT BETWEEN '12345678' AND 'a'
+----
+rows utf8
+1 3 4 5 7 8 13 14 15
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE NOT (s BETWEEN '1' AND '2' OR s >= 'h' OR i = 2)
+----
+rows utf8
+1 3 4 5 6
+
+# A symmetric one takes them either way round. DuckDB does not know the word.
+skipif duckdb
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE s BETWEEN SYMMETRIC 'b' AND 'ab') AS turned,
+       string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE s BETWEEN SYMMETRIC 'ab' AND 'b') AS ordered,
+       string_agg(i::VARCHAR, ' ' ORDER BY i) FILTER (WHERE s NOT BETWEEN SYMMETRIC 'b' AND 'ab') AS outside
+FROM texts
+----
+turned utf8  ordered utf8  outside utf8
+4 5          4 5           1 2 3 6 7 8 9 10 11 12 13 14 15
+
+# A BLOB has the same order, and so has a text that is computed.
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE b > '\xC3'::BLOB OR b BETWEEN '12345678'::BLOB AND 'B'::BLOB
+----
+rows utf8
+6 7 9 10 11 12
+
+query
+SELECT string_agg(i::VARCHAR, ' ' ORDER BY i) AS rows FROM texts WHERE s || 'x' < '12345678x'
+----
+rows utf8
+10 11

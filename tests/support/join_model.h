@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "join.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -134,7 +135,8 @@ inline std::vector<std::vector<int64_t>> Partners(const Shape& shape, const Cond
 }
 
 inline bool OnlyRight(JoinType type) { return type == JoinType::RightSemi || type == JoinType::RightAnti; }
-// Pairs of rows in the order that a join in memory promises: that of the left side, then what is left of the right side.
+// Pairs of rows in the order that a join in memory promises: that of the left side, then what is left of the right side. The
+// partners of a left row come in any order, see ByRow.
 inline Pairs Expected(const std::vector<std::vector<int64_t>>& partners, size_t right_rows, JoinType type, bool condition) {
   const bool semi = type == JoinType::LeftSemi, anti = type == JoinType::LeftAnti, right = OnlyRight(type);
   std::vector<bool> matched(right_rows);
@@ -151,6 +153,15 @@ inline Pairs Expected(const std::vector<std::vector<int64_t>>& partners, size_t 
   for (size_t j = 0; j < right_rows; ++j)
     if (right ? matched[j] == (type == JoinType::RightSemi) : !matched[j] && (type == JoinType::Right || type == JoinType::Full))
       pairs.emplace_back(Cell{}, j);
+  return pairs;
+}
+
+// Puts the partners of each left row in order.
+inline Pairs ByRow(Pairs pairs) {
+  for (size_t begin = 0, end; begin < pairs.size(); begin = end) {
+    for (end = begin + 1; end < pairs.size() && pairs[begin].first && pairs[end].first == pairs[begin].first;) ++end;
+    std::sort(pairs.begin() + static_cast<std::ptrdiff_t>(begin), pairs.begin() + static_cast<std::ptrdiff_t>(end));
+  }
   return pairs;
 }
 
@@ -184,7 +195,7 @@ class Joins {
         const auto expected = Expected(partners_, shape_.right.size(), type, condition);
         for (const auto& runtime : condition ? std::vector{Without()[1]} : conditions ? std::vector{Without()[0], Without()[1], With()[1]} : std::vector{Without()[0], Without()[1]}) {
           const auto [rows, spilled] = Run(runtime, kMuch, type, condition);
-          Check(rows == expected && !spilled, Name(type, condition, kMuch));
+          Check(rows && ByRow(*rows) == expected && !spilled, Name(type, condition, kMuch));
         }
         if (condition || !conditions) continue;
         // A step that needs no order takes the rows as they come.
@@ -204,7 +215,7 @@ class Joins {
   // With room for some rows of a batch only.
   void InLittleMemory(uint64_t limit, JoinType type) const {
     const auto rows = Run(Without()[1], limit, type, false).first;
-    Check(rows == Expected(partners_, shape_.right.size(), type, false), Name(type, false, limit) + (rows ? "" : ": too little memory"));
+    Check(rows && ByRow(*rows) == Expected(partners_, shape_.right.size(), type, false), Name(type, false, limit) + (rows ? "" : ": too little memory"));
   }
   // On disk the rows come in another order. Such a join takes much longer, most of all with the condition and four workers. It
   // only has several threads for itself if each has 2 MiB of the limit, so if there are 90,000 right rows.
@@ -307,6 +318,7 @@ class Joins {
     return {std::move(rows), stats.total_spilled_bytes > before};
   }
   bool OnDisk(const std::shared_ptr<Runtime>& runtime, uint64_t limit, JoinType type, bool condition, const Pairs& expected) const {
+    const detail::JoinsGoToDisk always;
     auto [rows, spilled] = Run(runtime, limit, type, condition);
     if (!rows) return false;
     std::ranges::sort(*rows);

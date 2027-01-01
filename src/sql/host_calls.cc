@@ -286,7 +286,7 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   const std::map<std::string, Query> tables;
   const std::vector<BoundParam> params;
   const detail::ActiveStatement active(session);
-  StatementState statement(active);
+  StatementState statement(active, nullptr);
   PlannerState st{session, statement, tables, params};
   st.catalog.functions = nullptr;
   st.catalog.aggregates = nullptr;
@@ -296,7 +296,8 @@ void CheckFunctionName(const Session& session, const std::string& name) {
                            "* FROM " + name + "(NULL)"}) {
     st.unknown_function = false;
     try {
-      (void)PlanQuery(st, std::get<QueryAst>(ParseStatement("SELECT " + call).body));
+      const auto parsed = ParseStatement("SELECT " + call);
+      (void)PlanQuery(st, std::get<QueryAst>(parsed.body));
     } catch (const EngineError&) {
       // Not callable like this, unless the planner found no such function.
     }

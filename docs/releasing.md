@@ -7,7 +7,7 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 
 # Alpha release preparation
 
-A release delivers one source distribution, fifteen tested wheels, relocated
+A release delivers one source distribution, twenty tested wheels, relocated
 Linux and macOS C++ SDKs, and a user guide built from that source. The current
 development version is not the final alpha, and building candidates does not
 authorize publication. Write the release's section of [the
@@ -15,9 +15,8 @@ changelog](user/changelog.md) from the changes merged since the last release as
 part of preparing it. In the same change, name the new release and its Python
 versions in `README.md`, `docs/user/index.md` and `docs/user/installation.md`,
 and remove the note there that the release cannot do all that the guide
-describes. Put the note back with the first feature after the release. See [the
-roadmap](roadmap.md) for remaining work and [development](development.md) for
-toolchain and qualification commands.
+describes. Put the note back with the first feature after the release. See
+[development](development.md) for toolchain and qualification commands.
 
 ## Candidate identity
 
@@ -27,11 +26,11 @@ Before freezing an alpha, record these values in its release receipt:
 | --- | --- |
 | Distribution | `quixote-engine` for the local candidate |
 | Python import | `quixote`; incompatible with the unrelated Quixote web framework |
-| Python release version | `0.5.1`; package metadata and native `__version__` agree |
-| CMake version | Numeric release base agrees with Python (`0.5.1` here; `0.1.0` for `0.1.0a1`) |
+| Python release version | `0.9.0`; package metadata and native `__version__` agree |
+| CMake version | Numeric release base agrees with Python (`0.9.0` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
-| Platforms | CPython 3.11–3.15; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
+| Platforms | CPython 3.11–3.15; Linux x86-64 and aarch64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
 | Actual execution | Name the OS/runtime used; a deployment target is not an OS execution result |
 
 Do not change identity after qualification while keeping old receipts. Name
@@ -103,7 +102,7 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    ```
 
    Replace the placeholders with the producer's actual run and revision, and
-   reuse the same command locally and in CI. The script validates all fifteen
+   reuse the same command locally and in CI. The script validates all twenty
    wheels against the source and execution receipts, verifies native capsules
    and installed SDK inventories, and preserves SDKs, guide, runnable examples,
    notices, and checksums. Existing output is never replaced, and failed
@@ -118,7 +117,7 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    receipt need a new producer run. Do not generate receipts from downloaded
    SDKs.
 
-6. **Finish remaining roadmap gates.** Complete the roadmap's final native,
+6. **Finish the remaining gates.** Complete the native,
    sanitizer, installed SDK, cancellation, write-cleanup, retained-output, and
    exact-Q6 gates on Linux and Apple, using the bounded CTest runner for
    sanitizer suites. Review changed engine paths against their performance
@@ -153,7 +152,7 @@ does not establish that it ran against an installed artifact.
 
 | Public workflow | Behavioral checks |
 | --- | --- |
-| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_boolean.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
+| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_arrow_types.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
 | Aggregation followed by filter/project/limit | `tests/python/test_stages.py`, `test_limit.py`; installed `tests/consumer/query.cc` |
 | Arrow interchange and independent result lifetimes | `tests/python/test_capsules.py`, `test_lifecycle.py`; installed `tests/consumer/interchange_consumer.cc` and optional `arrow_query.cc` |
 | Retained streams beyond budgets, failures and interruption | `tests/python/test_parallel.py`, `test_errors.py`, `test_cancellation.py`, `test_parquet.py`; native lifecycle/runtime tests |
@@ -174,9 +173,56 @@ artifact, both quickstart results, exact Q6 result, notices, and known limits.
 Include a short release section in the changelog describing supported scope and
 the experimental API, and identify any missing gate explicitly.
 
+## Release day
+
+The scripts in `scripts/release/` try a release the way its users get it, and check everything around it that no workflow checks.
+They need `docker`, `gh`, `readelf` and `uv` on an x86-64 Linux machine. Only the last call in the table changes anything outside
+of it. In this order no link is ever dead:
+
+| | Step | Command |
+| --- | --- | --- |
+| 1 | Merge the release pull request, and nothing else into `main` until the tag is set. When all workflows are green on that commit, try its packages and check the commit. | `candidate.sh RUN`, then `github_release.sh VERSION COMMIT ENGINE` |
+| 2 | The owner agrees to this commit. | |
+| 3 | Set the tag `v<version>` on it and push the tag. **This starts `publish.yml`.** | |
+| 4 | Try exactly the files that would be uploaded. The run takes about 40 minutes and then waits. | `publish_check.sh RUN COMMIT VERSION` |
+| 5 | The owner approves the environment `pypi` in that run. **An upload cannot be taken back.** GitHub asks only if the environment has a required reviewer, so `github_release.sh` looks for one before the tag. | |
+| 6 | Install the release from PyPI. | `from_pypi.sh VERSION build/release-check/SHA256SUMS-VERSION` |
+| 7 | Put the website of the same commit live, as described below. | |
+| 8 | Check the tag, PyPI and the website, then publish the release on GitHub at that tag. | `github_release.sh VERSION COMMIT ENGINE tagged`, then the same with `publish` |
+
+`RUN` is the number of a run of `wheels.yml`, and in step 4 that of `publish.yml`. `COMMIT` and `ENGINE` have all 40 digits. `ENGINE`
+is the commit that was measured and went through the whole of `scripts/qualify_install.py`; the workflows run only its native part.
+After that commit, only documents, examples, tests and the version may change, and `github_release.sh` refuses anything else.
+
+- **macOS:** with `QUIXOTE_RELEASE_MAC=<host>`, `candidate.sh` and `from_pypi.sh` also use the packages on a Mac with Apple silicon, by
+  `ssh`. Without it they say that no Mac was tried. **Windows** is tried only by the workflow.
+- **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
+  release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
+- **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
+- **If a job of the publish run fails,** read why. Only a fault of the machine may be answered with `gh run rerun RUN --failed`, once, and
+  then step 4 again. The tag stays where it is. Repair anything else on `main` and release it as the next version.
+
+### Put the website live
+
+The website does not go live by itself. It needs somebody with access to its Vercel project.
+
+1. Build it in a clean worktree of the tagged commit, because its pages name the version. The site is then in `build/docs/site`.
+
+   ```sh
+   uv sync --frozen --only-group docs --no-install-project
+   uv run --no-sync zensical build --strict
+   uv run --no-sync python scripts/release/check_site.py build/docs/site
+   ```
+
+2. Deploy that folder as a preview, and look at it: the version on the front page, the changelog, the charts of the benchmarks, and a
+   page of Sancho.
+3. Note the address of the deployment that is live now. Then `vercel promote <address of the preview>` makes live exactly what you looked at.
+4. Load the front page and `/changelog/` from another machine. New pages can answer 404 for the first seconds. The way back is
+   `vercel promote` with the address that you noted.
+
 ## PyPI Trusted Publishing
 
-`.github/workflows/publish.yml` publishes the verified sdist and fifteen wheels
+`.github/workflows/publish.yml` publishes the verified sdist and twenty wheels
 from `quixote-alpha-candidate` through PyPI OIDC Trusted Publishing
 (`id-token: write`) in the `pypi` GitHub environment. Before cutting the first
 release, a maintainer registers a pending publisher on PyPI:

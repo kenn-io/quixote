@@ -25,35 +25,60 @@ static_assert(std::atomic<const char*>::is_always_lock_free && std::atomic<std::
 std::array<Slot, kMostRunning> slots;
 std::atomic<uint64_t> started = 0;
 
-void Write(const char* text) {
-#ifdef _WIN32
-  (void)_write(2, text, static_cast<unsigned>(std::strlen(text)));
-#else
-  if (write(STDERR_FILENO, text, std::strlen(text)) < 0) return;
-#endif
-}
+std::atomic<bool> named = false;
 
-void Write(std::size_t number) {
-  char digits[24], *at = digits + sizeof(digits) - 1;
-  *at = 0;
-  do *--at = static_cast<char>('0' + number % 10);
-  while (number /= 10);
-  Write(at);
-}
+// What a signal handler has to say. It goes out in one piece, because other threads can write at the same time.
+class Words {
+ public:
+  void Add(const char* text) {
+    for (; *text; ++text) {
+      if (size_ == sizeof(text_)) Write();
+      text_[size_++] = *text;
+    }
+  }
+  void Add(std::size_t number) {
+    char digits[24], *at = digits + sizeof(digits) - 1;
+    *at = 0;
+    do *--at = static_cast<char>('0' + number % 10);
+    while (number /= 10);
+    Add(at);
+  }
+  bool HasRoom(std::size_t size) const { return size <= sizeof(text_) - size_; }
+  void Write() {
+#ifdef _WIN32
+    (void)_write(2, text_, static_cast<unsigned>(size_));
+#else
+    for (std::size_t done = 0; done < size_;) {
+      const auto n = write(STDERR_FILENO, text_ + done, size_ - done);
+      if (n <= 0) break;
+      done += static_cast<std::size_t>(n);
+    }
+#endif
+    size_ = 0;
+  }
+
+ private:
+  char text_[4096];  // A small part of the stack that a sanitizer has for its handlers.
+  std::size_t size_ = 0;
+};
 
 // Only calls what a signal handler may call.
 void NameAll() {
+  named = true;
+  Words words;
   bool any = false;
   for (const auto& slot : slots) {
     const char* const path = slot.path;
     if (!path) continue;
-    Write(any ? "  " : "\nThese tests had not ended:\n  ");
+    if (!words.HasRoom(std::strlen(path) + 64)) words.Write();  // Many files. Each line stays whole.
+    words.Add(any ? "  " : "\nThese tests had not ended:\n  ");
     any = true;
-    Write(path);
-    Write(":");
-    Write(slot.line);
-    Write("\n");
+    words.Add(path);
+    words.Add(":");
+    words.Add(slot.line);
+    words.Add("\n");
   }
+  words.Write();
 }
 
 constexpr int kSignals[] = {SIGSEGV, SIGABRT, SIGFPE, SIGILL, SIGINT, SIGTERM
@@ -109,6 +134,8 @@ std::string LongestRunning() {
   }
   return longest;
 }
+
+bool NamedRunning() { return named; }
 
 void NameRunningAtTheEnd() {
   for (const int signal : kSignals) {

@@ -1,237 +1,496 @@
-# Quixote
+---
+type: Guide
+title: "Quixote"
+description: "Query Parquet files and Arrow data on one machine with SQL, or with Sancho, a query language for agents."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T16:35:00Z" }
+---
 
-<div class="qx-hero" markdown>
+<div class="qx-home" markdown>
+
+<nav class="qx-subnav" aria-label="Site sections" markdown>
+[Documentation](quickstart.md)
+[SQL](sql.md)
+[Sancho](sancho/index.md)
+[Benchmarks](benchmarks.md)
+[Changelog](changelog.md)
+</nav>
+
+<section class="qx-hero" markdown>
+
+<div class="qx-opening" markdown>
+
+<div markdown>
+
+# A fast query engine for you and your agents
 
 <p class="qx-lead">
-Quixote is a C++20 query engine for Arrow data and Parquet files. Call it from
-SQL, Python, ADBC, or C++. It includes a standalone Parquet reader and writer,
-a cost-based SQL optimizer, and AVX2 and NEON kernels, with no Arrow C++
-dependency. Coding agents wrote most of it under strict test and benchmark
-rules, and a maintainer reviews every change.
+Quixote runs SQL over Parquet files and Arrow data on one machine, from Python,
+ADBC, or C++. Your agents can also use Sancho, a language for relational queries
+and time series that catches many of their mistakes before it reads a row.
 </p>
 
+<div class="qx-hero-controls" markdown>
+
+<div class="qx-install" markdown>
+
+=== "uv"
+
+    ```sh
+    uv pip install quixote-engine
+    ```
+
+=== "pip"
+
+    ```sh
+    pip install quixote-engine
+    ```
+
+=== "ADBC (dbc)"
+
+    ```sh
+    dbc install quixote
+    ```
+
+</div>
+
 <div class="qx-actions" markdown>
-[Install](installation.md){ .md-button .md-button--primary }
-[Benchmarks](benchmarks.md){ .md-button }
-[How it is built](#built-by-coding-agents){ .md-button }
+[Quickstart](quickstart.md){ .md-button .md-button--primary }
+[Install](installation.md){ .md-button }
 [GitHub](https://github.com/kenn-io/quixote){ .md-button }
 </div>
 
 </div>
 
-!!! note "This guide describes the `main` branch"
+<p class="qx-install-note" markdown>
+uv and pip install the Python package. [dbc](https://docs.columnar.tech/dbc/) installs the [ADBC driver](adbc.md), for Go, Java, R, Rust, and other languages.
+</p>
 
-    The latest release, 0.5.1, cannot do all of it: recursive queries, `MERGE`,
-    window frames and `asof_join`, for example, need a
-    [build from source](installation.md#python-from-source). See also the
-    [guide of 0.5.1](https://github.com/kenn-io/quixote/tree/v0.5.1/docs/user).
-
-## Benchmarks
-
-Every query in both suites runs on local Parquet files and is verified against
-DuckDB reference answers before timing across three quiet machines: a 64-core
-AMD EPYC 7763 server, an 18-core Apple M5 Max laptop, and a 12-core AMD Ryzen
-AI 9 HX 370 mini-PC with 28 GiB of RAM.
-
-!!! warning "We withdrew our DuckDB times"
-
-    Our script made DuckDB plan each query twice, which cost it a second read of
-    the TPC-H files' footers. We also did not turn on or mention DuckDB's option
-    to keep footers in memory. The published DuckDB times were too high, so we
-    removed them. We are measuring all engines again. [What went wrong](benchmarks.md#benchmarks)
-
-These times are from December 2026, for Quixote 0.5.0 (`faa130c`), with the files
-already in the page cache. Each is the sum of the median times of all queries. We
-are checking the scripts of the other engines too.
-
-| Workload | Machine | Qx plans | Qx SQL | Polars | DataFusion | chDB |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| TPC-H SF 100 | EPYC 7763 (64c) | **10.71 s** | **13.01 s** | 15.92 s | 52.11 s | 54.04 s |
-| TPC-H SF 100 | M5 Max (18c) | **15.90 s** | **17.19 s** | 21.85 s | 41.49 s | 53.32 s |
-| TPC-H SF 100 | Ryzen AI 9 (12c) | **29.93 s** | **32.08 s** | 56.30 s | 190.53 s | 385.07 s |
-| ClickBench | M5 Max (18c) | - | **8.24 s** | - | 10.40 s | 17.83 s |
-| ClickBench | EPYC 7763 (64c) | - | 9.64 s | - | 12.74 s | **8.10 s** |
-| ClickBench | Ryzen AI 9 (12c) | - | **25.95 s** | - | 52.94 s | 30.72 s |
-
-<div class="qx-actions" markdown>
-[Full benchmarks](benchmarks.md){ .md-button }
 </div>
 
-## Quickstart
+<div class="qx-opening-chart" markdown>
 
-=== "SQL"
+=== "TPC-H"
 
-    ```sh
-    uv venv .venv --python 3.14
-    uv pip install --python .venv/bin/python quixote-engine pyarrow
-    ```
+    ![TPC-H SF 100 on the server with 64 threads: total time of the 22 queries, for each engine and both sets of files](assets/tpch-on-the-server-light.svg#only-light)
+    ![TPC-H SF 100 on the server with 64 threads: total time of the 22 queries, for each engine and both sets of files](assets/tpch-on-the-server-dark.svg#only-dark)
 
-    Save this as `orders.py`:
+    Quixote has the lowest total on all three machines we measured: with 0.8.0 on this server and on a mini-PC, and with 0.7.2 on a laptop. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [How we measure](benchmarks.md)
 
-    ```python
-    --8<-- "examples/sql.py"
-    ```
+=== "ClickBench"
 
-    ```sh
-    uv run --no-project --python .venv/bin/python orders.py
-    ```
+    ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-light.svg#only-light)
+    ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-dark.svg#only-dark)
 
-    It prints the three regions with their totals: north 200, east 120 and west 75.
+    Who is ahead depends on the machine: ClickHouse is on a laptop, and on this server with 8 threads. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [All results](benchmarks.md#clickbench)
 
-=== "Python"
+</div>
 
-    ```sh
-    uv venv .venv --python 3.14
-    uv pip install --python .venv/bin/python quixote-engine pyarrow
-    ```
+</div>
 
-    Save this as `values.py`:
+<div class="qx-grid" markdown>
 
-    ```python
-    --8<-- "examples/getting_started.py"
-    ```
+<div class="qx-pane" markdown>
 
-    ```sh
-    uv run --no-project --python .venv/bin/python values.py
-    ```
+<div class="qx-pane-head" markdown>
 
-    It prints the plan and a table with the total 36 and 3 rows.
+## SQL
 
-=== "ADBC"
+</div>
 
-    === "Install from PyPI"
+```sql
+--8<-- "examples/front_page/bars.sql"
+```
 
-        ```sh
-        uv venv .venv --python 3.14
-        uv pip install --python .venv/bin/python quixote-engine adbc-driver-manager pyarrow
-        ```
+<p class="qx-output-label">Result</p>
 
-        Save this as `adbc_query.py`:
+<div class="qx-output" markdown>
 
-        ```python
-        --8<-- "examples/adbc_query.py"
-        ```
+```text
+--8<-- "examples/front_page/bars.txt"
+```
 
-        ```sh
-        uv run --no-project --python .venv/bin/python adbc_query.py
-        ```
+</div>
 
-        It prints the totals of two regions: east 120 and west 75.
+</div>
 
-    === "Install with dbc"
+<div class="qx-pane" markdown>
 
-        ```sh
-        dbc install quixote
-        uv venv .venv --python 3.14
-        uv pip install --python .venv/bin/python adbc-driver-manager pyarrow
-        ```
+<div class="qx-pane-head" markdown>
 
-        Save this as `adbc_dbc.py`:
+## Sancho
 
-        ```python
-        --8<-- "examples/adbc_dbc.py"
-        ```
+</div>
 
-        ```sh
-        uv run --no-project --python .venv/bin/python adbc_dbc.py
-        ```
+```sancho
+--8<-- "examples/sancho/bars.sancho"
+```
 
-        It prints the totals of two regions: east 120 and west 75.
+<p class="qx-output-label">Result</p>
 
-        Once installed with [dbc](https://docs.columnar.tech/dbc/), any ADBC
-        driver manager can load `quixote` directly. See
-        [ADBC Quickstarts](https://github.com/columnar-tech/adbc-quickstarts/tree/by-database/quixote)
-        to use it in 9+ other languages (C++, C#, Go, Java, JavaScript/TypeScript,
-        Kotlin, R, Ruby, Rust, and Scala).
+<div class="qx-output" markdown>
 
-=== "C++20"
+```text
+--8<-- "examples/sancho/bars.txt"
+```
 
-    Build and install the [C++ SDK](installation.md#c20-sdk) first, then run this in
-    the same checkout:
+</div>
 
-    ```sh
-    cmake -S examples/cpp -B build/quickstart -G Ninja -DCMAKE_PREFIX_PATH=/path/to/sdk
-    cmake --build build/quickstart --target quixote_quickstart && ./build/quickstart/quixote_quickstart
-    ```
+</div>
 
-    ```cpp
-    --8<-- "examples/cpp/main.cc"
-    ```
+</div>
 
-    It prints `total=36 rows=3`.
+<p class="qx-caption" markdown>
+Both queries run on the same `trades` table and the same engine, and return the same four five-minute bars.
+</p>
 
-On Windows, write `.venv\Scripts\python.exe` for `.venv/bin/python`.
+</section>
 
-## Built by coding agents
+<section class="qx-section" markdown>
 
-Coding agents wrote the Parquet V1/V2 reader and writer, AVX2 and NEON
-operators, DPccp join ordering, hash-join spilling, and ADBC driver. A
-maintainer reviews and merges every change.
+## Query Parquet and Arrow with SQL
 
-The repository supplies the rules and the verification harness:
+Quixote follows PostgreSQL syntax with DuckDB's analytical conventions,
+including window functions, CTEs, `MERGE`, and direct Parquet glob scans. The
+optimizer reorders joins from Parquet metadata, prunes columns top-down, and
+pushes predicates into row groups and pages.
 
-- `AGENTS.md` (and `CLAUDE.md`) requires a failing test before each fix, a
-  DuckDB reference check for every benchmark query, and a quiet-machine
-  measurement for every speed claim.
-- `cmake --preset dev` builds fast incremental C++20 binaries with `ccache` and
-  `mold`, and `ctest` plus `pytest` verify native, sanitizer, and Python paths.
-- `benchmarks/tpch/profile.py` exports Perfetto timelines and diffs operator
-  CPU and memory between before and after.
+<div class="qx-grid qx-grid--sql" markdown>
 
-Right now the main open work is closing the remaining gap between SQL and
-hand-written plans, speeding up multi-key and string `GROUP BY`, and scaling
-past 32 cores. Open issues labeled
-[`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-each give a baseline measurement and what counts as done.
+<div class="qx-pane" markdown>
 
-Bug reports and feature requests are welcome from everyone. Only collaborators
-can open pull requests. [Contribute to Quixote](contribute.md) explains both.
+<div class="qx-pane-head" markdown>
 
-## What it does
+### Parquet SQL
 
-**Takes and returns Arrow data.** Quixote reads Arrow arrays and streams
-through the Arrow C Data Interface and hands results back the same way, so that
-PyArrow and other Arrow libraries can share the memory. Polars converts a few types
-and copies those. See [all types](semantics.md#values-and-reductions).
+</div>
 
-**Reads and writes Parquet on its own.** The Parquet V1/V2 reader and writer
-need no `libarrow` or `libparquet`. Scans skip row groups and pages using
-statistics, page indexes, dictionary filtering, and runtime join filters. The
-writer supports Zstd, Snappy, LZ4, and Gzip. The reader also accepts Brotli.
+```sql
+--8<-- "examples/front_page/parquet_orders.sql"
+```
 
-**Reads and writes [Vortex files](vortex.md).** Build Quixote with the
-optional Vortex component to use local files in Python, SQL or C++.
+</div>
 
-**Plans SQL and speaks ADBC.** Write PostgreSQL-style queries, views, tables,
-and `COPY ... TO` Parquet with the [SQL frontend](sql.md), or connect from
-other languages and tools through the [ADBC 1.1 driver](adbc.md), which installs
-with `dbc install quixote`. The
-[SQL optimizer](sql.md#query-optimizer) reorders joins from Parquet metadata,
-prunes columns top-down, scopes correlated subqueries, and pushes `BETWEEN` and
-`OR` predicates into Parquet scans.
+<div class="qx-pane" markdown>
 
-**Runs the usual query operations.** Filters, projections, inner, left, right,
-full, semi, anti and cross joins, grouped aggregates, window functions, set
-operations, sorting, and bounded top-K. Python and C++ can also
-[match rows by time](python.md#match-rows-by-time). SQL has no `ASOF JOIN` yet.
-Inner loops dispatch to AVX2 on x86-64 and NEON on Arm.
+<div class="qx-pane-head" markdown>
 
-**Gives each query a memory budget.** By default Python and ADBC use the CPU
-cores of the process and 80% of the machine's or the container's memory, with a
-quarter of that per query, and you can set explicit bounds on any runtime,
-session, or query. If you set a [spill directory](python.md#disk-spilling),
-sorts, Grace hash joins, grouped aggregates, and set operations write temporary
-runs to disk when the budget is used up. Without one, such a query fails. The
-budget does not limit the whole process: Arrow data that you pass in and results
-that you hold [are outside of it](semantics.md#memory-budgets). Pass
-`profile=True` for per-operator time, rows, and memory, or export timelines to
-Perfetto and OTLP.
+### Output
+
+</div>
+
+<div class="qx-output qx-output--standalone" markdown>
+
+```text
+--8<-- "examples/front_page/parquet_orders.txt"
+```
+
+</div>
+
+</div>
+
+</div>
+
+<div class="qx-cols qx-cols--3" markdown>
+
+<div class="qx-col" markdown>
+
+### Python
+
+Call `qe.sql(...)` or chain lazy DataFrame methods over Parquet files, PyArrow
+tables, and Polars DataFrames. Quixote exchanges data through the Arrow C Data
+Interface, sharing memory with PyArrow; Polars converts and copies a few types.
+[Python guide](python.md) · [SQL guide](sql.md)
+
+</div>
+
+<div class="qx-col" markdown>
+
+### ADBC
+
+Install the standalone ADBC 1.1 driver with `dbc install quixote`, or use the
+copy in the Python wheel, to query from C++, C#, Go, Java,
+JavaScript/TypeScript, Kotlin, R, Ruby, Rust, and Scala.
+[ADBC guide](adbc.md) · [9+ language quickstarts](https://github.com/columnar-tech/adbc-quickstarts/tree/by-database/quixote)
+
+</div>
+
+<div class="qx-col" markdown>
+
+### C++20
+
+Link static CMake targets from the C++20 SDK, call `session.Sql(...)`, and
+exchange Arrow data through the C Data Interface with no `libarrow` dependency.
+[C++ guide](cpp.md)
+
+</div>
+
+</div>
+
+<p class="qx-inline-note" markdown>
+See runnable examples for SQL, Python, ADBC, and C++ in the [Quickstart](quickstart.md).
+</p>
+
+</section>
+
+<section class="qx-section" markdown>
+
+## Sancho for agents
+
+Sancho is a query language for agents that handles relational queries and time
+series on the same sessions and tables as SQL. Before reading a row, Quixote
+checks column names, types, missing values, and time rules. No row can use data
+that was not known yet, unless the program marks the column with `hindsight`.
+
+<div class="qx-loop" markdown>
+
+<div class="qx-step qx-step--leak" markdown>
+
+### 1. In SQL, the mistake runs and leaks future prices
+
+A five-minute bar starts at `14:30`, but its high (`182.45`) happens at
+`14:34:20`. Joining on `b.start <= t.ts` gives the `14:31:00` trade at
+`180.25` a high from three minutes in the future, and gives the `14:35:15`
+trade the `14:36:05` high (`183.15`). SQL gets the right answer if you check
+the end of the bar (`b.start + INTERVAL 5 MINUTE <= t.ts`); it just does not
+tell you when you forget.
+
+<div class="qx-grid" markdown>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+#### SQL
+
+</div>
+
+```sql hl_lines="13"
+--8<-- "examples/front_page/lookahead.sql"
+```
+
+</div>
+
+<div class="qx-pane qx-pane--leak" markdown>
+
+<div class="qx-pane-head" markdown>
+
+#### Result (highlighted rows read future prices)
+
+</div>
+
+<div class="qx-output qx-output--standalone" markdown>
+
+```text hl_lines="3 4 6"
+--8<-- "examples/front_page/lookahead_sql.txt"
+```
+
+</div>
+
+</div>
+
+</div>
+
+</div>
+
+<div class="qx-step qx-step--error" markdown>
+
+### 2. In Sancho, Quixote refuses it before reading a row
+
+Writing the same lookup in Sancho fails at check time with the exact repair.
+Calling [`session.check_sancho(program)`](sancho/errors.md#check-a-program-as-data) returns the mistake as data with its
+line, columns, message, and hint, even against empty table schemas.
+
+<div class="qx-grid" markdown>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+#### Sancho
+
+</div>
+
+```sancho hl_lines="12"
+--8<-- "examples/front_page/lookahead_broken.sancho"
+```
+
+</div>
+
+<div class="qx-diagnostic" markdown>
+
+```text
+--8<-- "examples/front_page/lookahead_broken.txt"
+```
+
+</div>
+
+</div>
+
+</div>
+
+<div class="qx-step qx-step--repaired" markdown>
+
+### 3. Change only `through ts` to `known by ts` and it runs
+
+Every other line stays the same. Trades before `14:35` now get `missing`, and
+trades from `14:35` on see only the finished `14:30` bar (`182.45`).
+
+<div class="qx-grid" markdown>
+
+<div class="qx-pane qx-pane--repaired" markdown>
+
+<div class="qx-pane-head" markdown>
+
+#### Repaired Sancho
+
+</div>
+
+```sancho hl_lines="12"
+--8<-- "examples/front_page/lookahead_fixed.sancho"
+```
+
+</div>
+
+<div class="qx-pane" markdown>
+
+<div class="qx-pane-head" markdown>
+
+#### Result
+
+</div>
+
+<div class="qx-output qx-output--standalone" markdown>
+
+```text
+--8<-- "examples/front_page/lookahead_fixed.txt"
+```
+
+</div>
+
+</div>
+
+</div>
+
+</div>
+
+</div>
+
+<div class="qx-cols qx-cols--2 qx-caps" markdown>
+
+<div class="qx-col" markdown>
+
+### Runs today
+
+- Filters, projections, grouping, `having`, sorting, `first n rows`, and distinct as a group
+- Lookups by key (a left join, or an inner join with `where c is present`), plus semi and anti joins with `exists`
+- Last row up to a time, bars, rolling windows, and days across time zones
+- Medians, quantiles, standard deviations, and correlations, also over rows around a time
+- [User-defined functions, definitions, measures, and tables with parameters](sancho/reuse.md)
+
+</div>
+
+<div class="qx-col" markdown>
+
+### Not yet
+
+- Unions, and sessions
+- Joins that return several matches for one row
+- Full list of remaining gaps in [Not supported yet](sancho/reference.md#not-supported-yet)
+
+</div>
+
+</div>
+
+In a small check of 32 programs ([PR #1205](https://github.com/kenn-io/quixote/pull/1205)),
+three fresh agents running a small model received only the Sancho documentation
+and produced the right answer on the first try for 31 of them. Read the
+[Sancho introduction](sancho/index.md), [Coming from SQL](sancho/from-sql.md),
+[Time series and windows](sancho/time.md), [Built-in functions](sancho/functions.md),
+[User-defined functions and templates](sancho/reuse.md), [Sancho reference](sancho/reference.md),
+and [Errors and diagnostics](sancho/errors.md).
+
+</section>
+
+<section class="qx-section" markdown>
+
+## Engine and platforms
+
+<div class="qx-cols qx-cols--2" markdown>
+
+<div class="qx-col" markdown>
+
+### Memory budgets and disk spilling
+
+By default, Python and ADBC use 80% of the machine's or container's memory,
+with a quarter per query and up to half for one that is alone, and you can set explicit bounds per runtime, session,
+or query. With a [spill directory](python.md#disk-spilling), sorts, Grace hash
+joins, grouped aggregates, and set operations write temporary runs to disk when
+the budget runs short. Without one, such a query fails. The budget does not
+cover Arrow data that you pass in or results that you hold
+([details](semantics.md#memory-budgets)).
+
+</div>
+
+<div class="qx-col" markdown>
+
+### No Arrow C++ dependency
+
+Quixote reads Arrow arrays and streams through the Arrow C Data Interface and
+returns results the same way, sharing memory with PyArrow and other Arrow
+libraries without linking `libarrow` or `libparquet`.
+
+</div>
+
+<div class="qx-col" markdown>
+
+### Standalone Parquet reader and writer
+
+Reads Parquet V1 and V2 files with row-group statistics, page indexes,
+dictionary filtering, and runtime join filters. Writes Zstd, Snappy, LZ4, and
+Gzip, and also reads Brotli. If you build Quixote from source with the Vortex
+component, it also reads and writes [Vortex files](vortex.md).
+
+</div>
+
+<div class="qx-col" markdown>
+
+### Platforms
+
+Release `0.9.0` has Python wheels for CPython 3.11 through 3.15 on Linux (x86-64
+and ARM), Apple Silicon with macOS 15 or later, and Windows x86-64. `dbc`
+installs the ADBC driver on x86-64 Linux, macOS, and Windows, and can offer a new
+release later than PyPI. The C++20 SDK for Linux and macOS is
+[built from source](installation.md#c20-sdk).
+
+</div>
+
+</div>
+
+</section>
+
+<section class="qx-section qx-section--compact" markdown>
+
+## How it is built
+
+Coding agents wrote most of Quixote, including the Parquet reader and writer,
+AVX2 and NEON operators, join optimizer, hash-join spilling, and ADBC driver,
+under test and benchmark rules enforced in the repository. A maintainer decides
+what is built and released. Read [Built by coding agents](built-by-agents.md) or
+see how to [contribute](contribute.md).
+
+</section>
+
+<section class="qx-section qx-section--compact" markdown>
 
 ## Status
 
-Quixote is alpha software and runs on a single machine. The latest release is
-`0.5.1`. The Python, C++, and SQL APIs will change as development continues (see
-[SQL optimizer and known limits](sql.md#query-optimizer)).
+Quixote `0.9.0` is alpha software and runs on a single machine. The Python,
+C++, and SQL APIs can change in every release. So can the language and the
+calls of Sancho, which is experimental.
 
-For coding agents, the full site is published as [llms.txt](llms.txt) and
+For agents, the full site is published as [llms.txt](llms.txt) and
 [llms-full.txt](llms-full.txt).
+
+</section>
+
+</div>

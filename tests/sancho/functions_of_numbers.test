@@ -1,0 +1,400 @@
+statement ok
+CREATE TABLE numbers AS SELECT id, n, x, cost::DECIMAL(9, 2) AS cost FROM (VALUES
+  (1::BIGINT, 7::BIGINT, 2.5::DOUBLE, 12.25::DECIMAL(9, 2)), (2, -7, -2.5, -0.50), (3, 0, 0, 0), (4, 9007199254740993, 'nan', 1234567.89), (5, NULL, NULL, NULL)) AS t(id, n, x, cost)
+
+# Whole numbers are an int. A half goes away from zero.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  where id != 4
+  keep id
+  below = floor(x)
+  above = ceil(x)
+  near  = round(x)
+  paid  = round(cost)
+  dimes = round(cost, 1)
+  third = round(x / 3, 2)
+  same  = round(n)
+----
+id int64  below int64?  above int64?  near int64?  paid int64?  dimes decimal128(9, 2)?  third float64?  same int64?
+1         2             3             3            12           12.30                    0.83            7
+2         -3            -2            -3           -1           -0.50                    -0.83           -7
+3         0             0             0            0            0.00                     0.0             0
+5         NULL          NULL          NULL         NULL         NULL                     NULL            NULL
+
+# NaN is above all numbers. The remainder has the sign of the divisor, so it counts on below zero, and a divisor of 0 has none.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  keep id
+  up    = sign(x)
+  way   = sign(cost)
+  days  = mod(n, 7)
+  back  = mod(n, -4)
+  part  = mod(x, 1)
+  cents = mod(cost, 1)
+  by_id = mod(10, n)
+----
+id int64  up int64?  way int64?  days int64?  back int64?  part float64?  cents decimal128(38, 2)?  by_id int64?
+1         1          1           0            -1           0.5            0.25                      3
+2         -1         -1          0            -3           0.5            0.50                      -4
+3         0          0           0            0            0.0            0.00                      NULL
+4         1          1           5            -3           nan            0.89                      10
+5         NULL       NULL        NULL         NULL         NULL           NULL                      NULL
+
+# Where a function has no value, it is missing.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  keep id
+  root  = sqrt(x)
+  log   = ln(cost)
+  power = log10(n)
+  grown = exp(x)
+----
+id int64  root float64?       log float64?        power float64?      grown float64?
+1         1.5811388300841898  2.505525936990736   0.8450980400142568  12.182493960703473
+2         NULL                NULL                NULL                0.0820849986238988
+3         0.0                 NULL                NULL                1.0
+4         nan                 14.026231580179926  15.954589770191003  nan
+5         NULL                NULL                NULL                NULL
+
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  where id != 1 and id != 2
+  keep id
+  whole = int(cost * 100)
+  exact = decimal(n, 19, 2)
+  cut   = decimal(x otherwise 1, 4, 1) if id != 4 else missing
+  words = concat(text(n), " and ", text(cost))
+----
+id int64  whole int64?  exact decimal128(19, 2)?  cut decimal128(4, 1)?  words utf8?
+3         0             0.00                      0.0                    0 and 0.00
+4         123456789     9007199254740993.00       NULL                   9007199254740993 and 1234567.89
+5         NULL          NULL                      1.0                    NULL
+
+# A power is stronger than a minus before it, and counts from the right. It is missing where there is none.
+program
+input numbers
+  key id : int
+  n : int?
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  keep id
+  square = x ^ 2
+  minus  = -2 ^ 2
+  tower  = 2 ^ 3 ^ 2
+  root   = cost ^ 0.5
+  under  = x ^ -1
+  both   = x ^ n
+  less   = 2 ^ -x
+----
+id int64  square float64?  minus float64   tower float64?  root float64?       under float64?  both float64?  less float64?
+1         6.25             -4.0            512.0           3.5                 0.4             610.3515625    0.1767766952966369
+2         6.25             -4.0            512.0           NULL                -0.4            -0.0016384     5.656854249492381
+3         0.0              -4.0            512.0           0.0                 NULL            1.0            1.0
+4         nan              -4.0            512.0           1111.1111060555554  nan             nan            nan
+5         NULL             -4.0            512.0           NULL                NULL            NULL           NULL
+
+# A number to a whole power from 0 on is always there, and to any other one it can be missing. 1 / x is no whole power of a number that can be 0.
+program
+input numbers
+  key id : int
+
+table result: each row of numbers
+  where id <= 2
+  square = id ^ 2
+  none   = (id - 1) ^ 0
+  root   = id ^ 0.5
+  under  = (id - 1) ^ -1
+  other  = id ^ id
+----
+id int64  square float64  none float64  root float64?       under float64?  other float64?
+1         1.0             1.0           1.0                 NULL            1.0
+2         4.0             1.0           1.4142135623730951  1.0             4.0
+
+# A parameter says how many digits stay. The type is that of the value, whatever is given.
+program
+let one = 1
+parameter digits : int = 1
+parameter many : int = 5
+
+input numbers
+  key id : int
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  where id <= 2
+  near  = round(x / 3, digits)
+  dimes = round(cost, one)
+  same  = round(cost, many)
+----
+id int64  near float64?  dimes decimal128(9, 2)?  same decimal128(9, 2)?
+1         0.8            12.30                    12.25
+2         -0.8           -0.50                    -0.50
+
+# A number of digits that is there makes no result missing, also if the type of the parameter allows none.
+program
+parameter digits : int? = 1
+
+input numbers
+  key id : int
+
+table result: each row of numbers
+  where id <= 2
+  near = round(id / 3, digits)
+----
+id int64  near float64
+1         0.3
+2         0.7
+
+# A decimal has its digits in its type, so there a number stands.
+program error Invalid
+parameter digits : int = 1
+
+input numbers
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  y = decimal(cost, 9, digits)
+----
+line 7, column 24: how many digits stand after the point is the same for all rows, and stands here as a number
+    write for example `decimal(x, 9, 2)`
+
+program error Invalid
+parameter digits : int = -1
+
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = round(x, digits)
+----
+line 7, column 16: the number of digits after the point is not below 0
+
+# Each value as a program writes it.
+statement ok
+CREATE TABLE values_of_all AS SELECT * FROM (VALUES
+  (1::BIGINT, 1.5::DOUBLE, true, TIMESTAMPTZ '2026-01-05 14:30:00Z'), (2, 100, false, TIMESTAMPTZ '2026-01-05 14:30:30Z'), (3, 1e300, NULL, TIMESTAMPTZ '2026-01-05 14:30:00.5Z'),
+  (4, -0.00001, true, TIMESTAMPTZ '2026-01-05 00:00:00Z'), (5, '-0.0', true, TIMESTAMPTZ '1969-12-31 23:59:59.000001Z'), (6, 'nan', true, NULL), (7, '-inf', true, NULL)) AS t(id, x, yes, moment)
+
+program
+input values_of_all
+  key id : int
+  x : float
+  yes : bool?
+  moment : instant?
+
+table result: each row of values_of_all
+  keep id
+  a = text(x)
+  b = text(yes)
+  c = text(moment)
+----
+id int64  a utf8  b utf8?  c utf8?
+1         1.5     true     2026-01-05T14:30Z
+2         100.0   false    2026-01-05T14:30:30Z
+3         1e+300  NULL     2026-01-05T14:30:00.5Z
+4         -1e-05  true     2026-01-05T00:00Z
+5         0.0     true     1969-12-31T23:59:59.000001Z
+6         nan     true     NULL
+7         -inf    true     NULL
+
+# A result that can be missing is one whose arguments can, or that has no value for some of them.
+program
+input numbers
+  key id : int
+
+table result: each row of numbers
+  a = sign(id)
+  b = mod(id, 7)
+  c = mod(7, id)
+  d = exp(float(id - id))
+  e = sqrt(id)
+  f = decimal(id, 3, 0)
+  g = text(id > 2)
+----
+id int64  a int64  b int64  c int64?  d float64  e float64?          f decimal128(3, 0)  g utf8
+1         1        1        0         1.0        1.0                 1                   false
+2         1        2        1         1.0        1.4142135623730951  2                   false
+3         1        3        1         1.0        1.7320508075688772  3                   true
+4         1        4        3         1.0        2.0                 4                   true
+5         1        5        2         1.0        2.23606797749979    5                   true
+
+# Only one row has an error here, as it is open which one of several is reported.
+program error Invalid
+input numbers
+  key id : int
+  x : float?
+
+table result: each row of numbers where id == 1
+  n = int(x)
+----
+`int` is for whole numbers. Write `round(x)` for the nearest one
+
+program error Invalid
+input numbers
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  n = decimal(cost, 9, 1)
+----
+`decimal` would lose digits after the point. Write `round(x, 1)` first if that is meant
+
+program error Invalid
+input numbers
+  key id : int
+  x : float?
+
+table result: each row of numbers
+  n = floor(x * 1e30)
+----
+line 6, column 7: cast overflow: a value does not fit an int
+
+program error Invalid
+input numbers
+  key id : int
+  x : float?
+
+table result: each row of numbers
+  y = round(x, id)
+----
+line 6, column 16: how many digits stay after the point is the same for all rows
+    write for example `round(x, 2)`, or use a `let` or a parameter of the program
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = round(x, -1)
+----
+line 5, column 16: the number of digits after the point is not below 0
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = decimal(x, 40, 2)
+----
+line 5, column 18: a decimal has 1 to 38 digits
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = decimal(x, 4, 5)
+----
+line 5, column 21: a decimal of 4 digits has 0 to 4 of them after the point
+
+program error Invalid
+input numbers
+  x : float?
+  cost : decimal(9, 2)?
+
+table result: each row of numbers
+  y = mod(cost, x)
+----
+line 6, column 7: a decimal and a float have no exact result together
+    write `float(x)` for the decimal
+
+program error Invalid
+input numbers
+  x : float?
+
+table result: each row of numbers
+  y = floor(x, 5)
+----
+line 5, column 16: `floor` of a number takes nothing else
+    write `floor(x / n) * n` for the last multiple of n
+
+# `floor` of a number beside that of a moment. Only the moment says how late a row is.
+statement ok
+CREATE TABLE ticks AS SELECT * FROM (VALUES
+  (1::BIGINT, TIMESTAMPTZ '2026-01-05 09:01:00Z', 1.5::DOUBLE), (2, TIMESTAMPTZ '2026-01-05 09:04:00Z', 2.25), (3, TIMESTAMPTZ '2026-01-05 09:06:00Z', 1.75), (4, TIMESTAMPTZ '2026-01-05 09:11:00Z', -0.5)) AS t(id, ts, price)
+
+program
+input ticks
+  key id : int
+  time ts : instant
+  price : float
+
+table result: each row of ticks
+  keep id
+  let lot = floor(price)
+  whole   = lot
+  bar     = floor(ts, 5 min)
+  earlier = count(ticks as t before floor(ts, 5 min))
+  alike   = count(ticks as t through ts where floor(t.price) == lot)
+  keep only id, whole, bar, earlier, alike
+----
+id int64  whole int64  bar timestamp(ns, UTC)  earlier int64  alike int64
+1         1            2026-01-05 09:00:00+00  0              1
+2         2            2026-01-05 09:00:00+00  0              1
+3         1            2026-01-05 09:05:00+00  2              2
+4         -1           2026-01-05 09:10:00+00  3              1
+
+query
+SELECT id, floor(price)::BIGINT AS whole, time_bucket(INTERVAL '5 minutes', ts) AS bar,
+  (SELECT count(*) FROM ticks AS t WHERE t.ts < time_bucket(INTERVAL '5 minutes', ticks.ts)) AS earlier,
+  (SELECT count(*) FROM ticks AS t WHERE t.ts <= ticks.ts AND floor(t.price) = floor(ticks.price)) AS alike
+FROM ticks ORDER BY id
+----
+id int64  whole int64  bar timestamp(us, UTC)  earlier int64  alike int64
+1         1            2026-01-05 09:00:00+00  0              1
+2         2            2026-01-05 09:00:00+00  0              1
+3         1            2026-01-05 09:05:00+00  2              2
+4         -1           2026-01-05 09:10:00+00  3              1
+
+# So many minutes later is no bound, although the minutes are a `floor`.
+program error Invalid
+input ticks
+  key id : int
+  time ts : instant
+  price : float
+
+table result: each row of ticks
+  n = count(ticks as t before ts + floor(price) * 1 min)
+----
+line 7, column 13: 'n' is not known yet when its row is (at ts): the rows of 'ticks' have no end in time that can be compared with this row
+    write `ticks as t through ts`, or write `hindsight n = …` if that is meant
+
+# Two decimals get the digits after the point of both, as for a sum. If one has no room for them, that is an error.
+statement ok
+CREATE TABLE large AS SELECT 99999999999999999999999999999999999999::DECIMAL(38, 0) AS a, 0.07::DECIMAL(9, 2) AS b
+
+program error Invalid
+input large
+  a : decimal(38, 0)
+  b : decimal(9, 2)
+
+table result: each row of large
+  rest = mod(a, b)
+----
+a value does not fit decimal128(38, 2)

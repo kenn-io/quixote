@@ -1,0 +1,4 @@
+start                trades  shares  symbol  price
+instant              int     int     text    float
+2026-03-02 14:30:00  3       450     AAPL    180.25
+2026-03-02 14:35:00  3       600     AAPL    180.75

@@ -47,6 +47,17 @@ struct PageColumn {
   size_t page_rows = 0;  // Instead of those of the layout, so that pages of two columns end at different rows.
   bool statistics = false;  // Whether the footer has the least and the greatest value of each row group.
   std::vector<size_t> page_ends = {};  // Pages also end before these rows.
+  std::vector<std::string> unused = {};  // Entries of each dictionary that no row has.
+};
+// What a data page holds. The levels are encoded, and a column that needs none has none. A test can say something wrong.
+struct PageParts {
+  std::optional<std::string> repetition = {}, definition = {};
+  std::string values = {};
+  format::Encoding::type encoding = format::Encoding::PLAIN;
+  int32_t count = 0, rows = 0, nulls = 0;  // Version 1 does not say the last two.
+  std::optional<int32_t> size = {};        // Instead of that of the page before its compression.
+  bool packed_levels = false;              // In version 1: with the old encoding, which has no length before the levels.
+  std::string greatest = {};               // The header has statistics with these bytes, if there are any.
 };
 struct PageLayout {
   size_t group_rows = SIZE_MAX, page_rows = SIZE_MAX;
@@ -58,7 +69,10 @@ struct PageLayout {
   bool index = false;  // Whether the file says where its pages are, and for a column with statistics also what they hold.
   std::function<void(format::ColumnIndex&, format::OffsetIndex&)> wrong_index = {};  // Changes the index of each column.
   std::vector<size_t> group_ends = {};  // Row groups also end before these rows.
+  bool page_counts = false;  // Whether the footer says how many pages of each column have which encoding.
   std::optional<Schema> arrow = {};  // What the footer says about the types, as Arrow writers do. It tells 64-bit offsets.
+  std::function<void(PageParts&, size_t row)> page = {};  // Changes the page of each column that begins with this row.
+  std::function<std::string(const PageParts&, size_t row)> after = {};  // What follows this page, before the next one.
 };
 
 inline format::SchemaElement PageType(const std::string& name, format::Type::type type, bool nullable = false) {
@@ -297,15 +311,6 @@ inline format::PageHeader Header(format::PageType::type type, size_t bytes, size
 }
 }  // namespace pages
 
-// What a data page holds. The levels are encoded, and a column that needs none has none. A test can say something wrong.
-struct PageParts {
-  std::optional<std::string> repetition = {}, definition = {};
-  std::string values = {};
-  format::Encoding::type encoding = format::Encoding::PLAIN;
-  int32_t count = 0, rows = 0, nulls = 0;  // Version 1 does not say the last two.
-  std::optional<int32_t> size = {};        // Instead of that of the page before its compression.
-  bool packed_levels = false;              // In version 1: with the old encoding, which has no length before the levels.
-};
 inline std::string DataPage(const PageParts& page, bool version_2 = false, Codec codec = Codec::UNCOMPRESSED, size_t* header_bytes = nullptr) {
   using namespace pages;
   if (version_2) {
@@ -319,6 +324,7 @@ inline std::string DataPage(const PageParts& page, bool version_2 = false, Codec
     data.__set_definition_levels_byte_length(static_cast<int32_t>(definition.size()));
     data.__set_repetition_levels_byte_length(static_cast<int32_t>(repetition.size()));
     data.__set_is_compressed(codec != Codec::UNCOMPRESSED);
+    if (!page.greatest.empty()) data.__isset.statistics = true, data.statistics.__set_max_value(page.greatest);
     header.__set_data_page_header_v2(data);
     const auto text = Thrift(header);
     if (header_bytes) *header_bytes = text.size() + levels.size();
@@ -338,6 +344,7 @@ inline std::string DataPage(const PageParts& page, bool version_2 = false, Codec
   data.__set_encoding(page.encoding);
   data.__set_definition_level_encoding(page.packed_levels ? format::Encoding::BIT_PACKED : format::Encoding::RLE);
   data.__set_repetition_level_encoding(page.packed_levels ? format::Encoding::BIT_PACKED : format::Encoding::RLE);
+  if (!page.greatest.empty()) data.__isset.statistics = true, data.statistics.__set_max_value(page.greatest);
   header.__set_data_page_header(data);
   const auto text = Thrift(header);
   if (header_bytes) *header_bytes = text.size();
@@ -454,7 +461,7 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
     const size_t start = file.size();
     std::vector<format::ColumnChunk> chunks;
     for (const auto& column : columns) {
-      const auto& [type, values, coding, page_rows, statistics, page_ends] = column;
+      const auto& [type, values, coding, page_rows, statistics, page_ends, unused] = column;
       const bool nullable = type.repetition_type == format::FieldRepetitionType::OPTIONAL;
       const bool coded = coding == Coding::Dictionary || coding == Coding::EndsEarly;
       const size_t chunk_start = file.size(), step = std::min(page_rows ? page_rows : layout.page_rows, end - begin), pages = (end - begin + step - 1) / step;
@@ -462,12 +469,14 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
       format::ColumnMetaData meta;
       std::map<std::string, uint64_t> entries;
       std::set<format::Encoding::type> encodings;
+      std::map<format::Encoding::type, int32_t> page_counts;
       if (nullable) encodings.insert(format::Encoding::RLE);
       unsigned width = 0;
       if (coded) {
         std::vector<std::string> texts;
         for (size_t i = begin; i < std::min(end, coded_end); ++i)
           if (values[i] && entries.emplace(*values[i], texts.size()).second) texts.push_back(*values[i]);
+        texts.insert(texts.end(), unused.begin(), unused.end());
         width = std::max(1u, static_cast<unsigned>(std::bit_width(texts.size() - !texts.empty())));
         encodings.insert(format::Encoding::PLAIN);
         meta.__set_dictionary_page_offset(static_cast<int64_t>(file.size()));
@@ -499,15 +508,28 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
                         : coding == Coding::Split ? format::Encoding::BYTE_STREAM_SPLIT : coding == Coding::Runs ? format::Encoding::RLE : format::Encoding::PLAIN;
           page.values = Encode(texts, coded ? Coding::Plain : coding, type.type);
         }
+        if (layout.page) layout.page(page, row);
         encodings.insert(page.encoding);
+        ++page_counts[page.encoding];
         size_t header = 0;
         const auto bytes = DataPage(page, layout.version_2, layout.codec, &header);
         all.push_back({groups.size(), chunks.size(), row, stop - row, file.size(), bytes.size(), file.size() + header});
         whole += static_cast<int64_t>(page.values.size() + page.definition.value_or("").size());
         file += bytes;
+        if (layout.after) file += layout.after(page, row);
       }
       meta.__set_type(type.type);
       meta.__set_encodings({encodings.begin(), encodings.end()});
+      if (layout.page_counts) {
+        std::vector<format::PageEncodingStats> counts;
+        const auto add = [&](format::PageType::type kind, format::Encoding::type encoding, int32_t count) {
+          format::PageEncodingStats& stats = counts.emplace_back();
+          stats.__set_page_type(kind), stats.__set_encoding(encoding), stats.__set_count(count);
+        };
+        if (coded) add(format::PageType::DICTIONARY_PAGE, format::Encoding::PLAIN, 1);
+        for (const auto& [encoding, count] : page_counts) add(layout.version_2 ? format::PageType::DATA_PAGE_V2 : format::PageType::DATA_PAGE, encoding, count);
+        meta.__set_encoding_stats(counts);
+      }
       if (layout.text_sizes && type.type == format::Type::BYTE_ARRAY) {
         int64_t bytes = 0;
         for (size_t i = begin; i < end; ++i) bytes += static_cast<int64_t>(values[i] ? values[i]->size() : 0);

@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "file_scan_options.h"
 #include "memory.h"
 #include "quixote/cancel_token.h"
 #include "quixote/parquet.h"
@@ -169,12 +170,16 @@ struct ScanFile {
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
     std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
-    const Share& = {});
+    const Share& = {}, bool binary_as_string = false);
 class TableColumns;
-// Of at least one file. With a `table`, the scan has its columns, and `columns` is not used.
+// Of at least one file. With a `table`, the scan has its columns, and `columns` is not used. For `options`, see
+// ParquetScanOptions.
 std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>&, std::shared_ptr<MemoryLedger>,
     std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
-    const Share& = {}, const TableColumns* table = nullptr);
+    const Share& = {}, const TableColumns* table = nullptr, FileScanOptions options = {});
+// ScanParquet of paths and patterns, with options of ParquetScanOptions.
+Query ScanParquetPaths(const Session&, const std::vector<std::string>& paths,
+                       std::optional<std::vector<std::string>> columns, FileScanOptions options);
 // RegisterParquet at another time than now. The first statement gets the footers of files that have
 // not changed for a while, and a test cannot wait for that.
 void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,

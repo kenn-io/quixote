@@ -13,6 +13,7 @@
 #include <variant>
 #include <vector>
 
+#include "file_scan_options.h"
 #include "quixote/sql.h"
 #include "quixote/value.h"
 #include "sink.h"
@@ -23,6 +24,16 @@ class ActiveStatement;
 struct HostAggregate;
 struct HostFunction;
 struct HostTableFunction;
+struct UnreadColumn;
+class ScanPlan;
+
+// A registered in-memory table scanned through a ScanPlan (for example, keeping Arrow text/binary dictionaries),
+// materialized through the engine on demand when DML mutates it.
+struct RegisteredScan {
+  Schema schema;
+  std::shared_ptr<ScanPlan> plan;
+  uint64_t rows = 0;
+};
 
 std::string FoldAscii(std::string_view text);
 // Whether an optional component reads and writes files of this format, by its lower-case name.
@@ -38,14 +49,24 @@ struct OpenedFiles {
 };
 using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
 
+// Options parsed from SQL COPY ... TO ... (...).
+struct CopyWriteOptions {
+  std::string_view compression;
+  std::optional<int> compression_level;
+  bool overwrite = true;
+  std::vector<std::string> bloom_filter_columns;
+  std::optional<double> bloom_filter_false_positive_ratio;
+  std::optional<uint32_t> bloom_filter_max_bytes;
+};
+
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
   // The last argument may be null. The format has to check that the files are still the same.
-  std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
+  std::function<Query(const Session&, const std::vector<std::string>&, const FileScanOptions&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
-  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
-                              std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
+  std::function<SinkExecution(const Query&, const std::string&, const CopyWriteOptions&,
+                              ExecutionOptions, const std::function<bool()>& cancelled)>
       write;
 };
 
@@ -54,6 +75,11 @@ inline thread_local uint64_t joined_batch_bytes = 1 << 20;
 
 struct TableCatalogEntry {
   Table table;
+  // The columns that the Arrow data had besides, or null. The table cannot be changed then.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
+  // Optional registered scan (for example, keeping Arrow text/binary dictionaries), or null.
+  // When set, `table` is empty with the same schema and materialized on demand for DML.
+  std::shared_ptr<const RegisteredScan> scan = {};
 };
 
 struct FileCatalogEntry {
@@ -129,7 +155,6 @@ class DatabaseCatalog {
 
   Version Current() const;
   std::optional<StoredCatalogObject> Find(const Version& version, std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List(const Version& version) const;
 
   Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
   // Publishes the object again with `columns` as its declared primary key. Returns
@@ -168,8 +193,6 @@ class DatabaseCatalog {
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
   bool Drop(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
   std::optional<StoredCatalogObject> Lookup(std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List() const;
-  void Clear();
 
  private:
   friend class SessionCatalog;
@@ -177,7 +200,7 @@ class DatabaseCatalog {
   // Pure builders: a new version derived from `base`; nothing is published.
   Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload,
                std::vector<std::string> primary_key = {}) const;
-  Version Without(const Version& base, std::string_view name, std::optional<CatalogObjectKind> expected_kind) const;
+  Version Without(const Version& base, std::string_view name) const;
   std::string default_catalog_;
   std::string default_schema_;
   mutable std::mutex mutex_;
@@ -235,7 +258,6 @@ struct CatalogSnapshot {
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List() const;
 };
 
 // Per-session catalog container stored on SessionState: the session's temporary
@@ -265,7 +287,8 @@ class SessionCatalog {
   // Rows appended to a table take its schema: they may differ in which fields may be null and in metadata. A null
   // where the table allows none throws Invalid.
   DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
-                                       DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {});
+                                       DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {},
+                                       const std::function<Table(const RegisteredScan&)>& materialize_scan = {});
   DatabaseCatalog::RewriteStatus Rewrite(DatabaseCatalog& target, std::string_view schema, std::string_view name,
                                          uint64_t expected_version, Table replacement,
                                          const std::function<bool()>& cancelled = {});
@@ -348,21 +371,25 @@ struct CatalogAccess {
                                 std::vector<std::string> paths, Schema schema, bool temporary = false,
                                 const std::vector<std::string>& primary_key = {});
   // Session::RegisterTable and RegisterQuery with a declared key, in one step.
-  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key);
+  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key,
+                              std::shared_ptr<const std::vector<UnreadColumn>> unread = {},
+                              std::shared_ptr<const RegisteredScan> scan = {});
   static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
-  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
+  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format,
+                                                 const std::function<void()>& check_cancel = {},
+                                                 size_t* visited_dirs = nullptr);
 };
 
 }  // namespace quixote::detail
 
 namespace quixote::sql {
-// Resolves the live schema of a catalog object against one snapshot (re-binding views
-// so metadata agrees with query output after base table replacement).
 // Fails unless a host can register a function by this name, for the SELECT list or for FROM.
 void CheckFunctionName(const Session& session, const std::string& name);
 // Fails unless SQL could call `function`, apart from its name.
 void CheckTableFunction(const std::string& name, const TableFunction& function);
+// Resolves the live schema of a catalog object against one snapshot (re-binding views
+// so metadata agrees with query output after base table replacement).
 Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement, detail::CatalogSnapshot snapshot,
                                   const detail::StoredCatalogObject& obj, bool is_temp);
 // The same for a list of tables, which must not ask the host. A view that reads a host catalog or a table

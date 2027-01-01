@@ -7,8 +7,8 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-24T17:10:15Z" }
 
 # Lance table support
 
-Status of 27 December 2026: a read-only scan is built as an optional component. It is
-not in the default build, and it pins Lance 16.0.0-rc.3 until the final release is
+Status of 1 January 2027: a read-only scan is built as an optional component. It is
+not in the default build, and it pins Lance 16.0.0-rc.4 until the final release is
 out. The [first section](#how-the-scan-works) describes it. The sections after it are the exploration of 24 December that
 led to it. Their numbers come from a prototype on a workstation that was busy with
 other work, so they say nothing exact about the scan of today.
@@ -253,10 +253,10 @@ know (Lance refuses those itself), blob columns, tags and branches, and remote p
 
 | Type | Today |
 | --- | --- |
-| Integers, floats, `decimal128`, strings, binary, dates, times, timestamps, lists, structs, maps | read, values equal |
+| Integers, floats, `decimal128`, strings, binary, dates, times, timestamps, durations, lists, structs, maps | read, values equal |
 | `string_view`, dictionaries, `float16`, fixed-size binary | read as string, float and binary |
 | Fixed-size lists (vectors) | read as lists, with the import that comes first |
-| `decimal32`, `decimal64`, `decimal256`, durations, null | refused, naming the column |
+| `decimal32`, `decimal64`, `decimal256`, null | refused, naming the column |
 
 Blob columns are untested. A refused column does not block the others.
 

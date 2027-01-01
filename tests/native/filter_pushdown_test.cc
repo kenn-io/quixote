@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// A condition on the keys of a grouping also runs below it, where that gives the same rows and the same errors, and
-// where it is sure to save time.
+// A condition on the keys of a grouping runs below it, too, where that gives the same rows and is sure to save time. If a
+// value below it can fail, it runs there in any case, because such a value is no error in a row that the condition drops.
 #include "array_fixture.h"
 #include "check.h"
 #include "filter_pushdown.h"
@@ -83,7 +83,9 @@ const std::vector<Case> kCases = {
     {"SELECT * FROM (SELECT DISTINCT day, shop FROM sales) WHERE day = 5 AND shop = 1", {{5, 1}}, {2}},
     {"SELECT * FROM (SELECT day, max(n) FROM (SELECT day, shop, count(*) AS n FROM sales GROUP BY day, shop) GROUP BY day) WHERE day = 5",
      {{5, 2}}, {4, 8}},
-    {"SELECT * FROM (SELECT day, count(DISTINCT shop) FROM sales GROUP BY day) WHERE day = 5", {{5, 4}}, {8}},
+    {"SELECT * FROM (SELECT day, count(DISTINCT shop), count(*) FROM sales GROUP BY day) WHERE day = 5", {{5, 4, 8}}, {8}},
+    // This takes two steps, and how many rows the second one says it has read depends on the threads.
+    {"SELECT * FROM (SELECT day, count(DISTINCT shop) FROM sales GROUP BY day) WHERE day = 5", {{5, 4}}},
     {"SELECT * FROM (SELECT week, count(*) FROM sales JOIN days USING (day) GROUP BY week) WHERE week = 0", {{0, 56}}, {56}},
     {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT day FROM days) GROUP BY day) WHERE day = 5",
      {{5, 9}}, {9}},
@@ -145,6 +147,13 @@ const std::vector<Case> kCases = {
     {"SELECT day FROM days WHERE day = 24 AND NOT EXISTS (SELECT 1 FROM " + kDaily + " d WHERE d.day = days.day)", {{24}}},
     // This count is a row without any input, so what holds for the input says nothing about it.
     {"SELECT c.n, d.day FROM (SELECT count(*) AS n FROM sales WHERE false) c JOIN " + kDaily + " d ON c.n = d.day", {{0, 0}}},
+    // Day 7 has a text that is no number, and is not wanted. The condition is tested for each row then, also a costly one.
+    {"SELECT * FROM (SELECT day, sum(CAST(text AS BIGINT)) FROM sales GROUP BY day) WHERE day = 5", {{5, 40}}, {8}},
+    {"SELECT * FROM (SELECT day, count(*) FROM sales WHERE CAST(text AS BIGINT) > 0 GROUP BY day) WHERE day = 5", {{5, 8}}, {8}},
+    {"SELECT count(*) FROM (SELECT day, sum(CAST(text AS BIGINT)) AS n FROM sales GROUP BY day) WHERE sin(day) <> sin(7.0e0) AND n > 0",
+     {{23}}, {23, 184}},
+    {"WITH daily AS (SELECT day, sum(CAST(text AS BIGINT)) AS n FROM sales GROUP BY day)"
+     " SELECT a.n, b.n FROM daily a, daily b WHERE sin(a.day) = 0.0e0 AND b.day = 5", {{40, 40}}, {16}},
     // Day 0 would fail the division, and its total keeps it out.
     {"SELECT day FROM " + kDaily + " WHERE total <> 700 AND 100 // day = 50", {{2}}},
 };
@@ -153,10 +162,10 @@ struct Failure { std::string sql, message; };
 const std::vector<Failure> kFailures = {
     // Day 0 fails the division, and so it does above the grouping.
     {"SELECT day FROM " + kDaily + " WHERE 100 // day = 50", "division"},
-    // Day 7 has a text that is no number. The query fails for it although it wants another day.
-    {"SELECT * FROM (SELECT day, sum(CAST(text AS BIGINT)) FROM sales GROUP BY day) WHERE day = 5", "invalid cast"},
-    {"SELECT * FROM (SELECT day, count(*) FROM sales WHERE CAST(text AS BIGINT) > 0 GROUP BY day) WHERE day = 5", "invalid cast"},
-    // The sum of day 1 is too large.
+    // Day 7 has a text that is no number, and is wanted.
+    {"SELECT * FROM (SELECT day, sum(CAST(text AS BIGINT)) FROM sales GROUP BY day) WHERE day >= 5", "invalid cast"},
+    {"SELECT * FROM (SELECT day, count(*) FROM sales WHERE CAST(text AS BIGINT) > 0 GROUP BY day) WHERE day IN (5, 7)", "invalid cast"},
+    // The sum of day 1 is too large. That is about the group and not about a row, so it does not matter who wants the day.
     {"SELECT day FROM (SELECT day, sum(amount) AS s FROM sales GROUP BY day) WHERE day = 5 AND s > 0", "overflow"},
 };
 }  // namespace
@@ -180,6 +189,10 @@ int main() {
     const auto zeros = Run(session, "SELECT n FROM (SELECT zero, count(*) AS n FROM sales GROUP BY zero)"
                                     " WHERE atan2(zero, -1.0e0) = atan2(0.0e0, -1.0e0)");
     CHECK(zeros.rows.empty() || zeros.rows == Rows{{kRows}});
+    // The same if the condition would go down because the cast can fail.
+    const auto signs = Run(session, "SELECT n FROM (SELECT zero, count(*) AS n, sum(CAST(text AS BIGINT)) AS s FROM sales WHERE day <> 7"
+                                    " GROUP BY zero) WHERE CAST(zero AS VARCHAR) LIKE '-%' AND s > 0");
+    CHECK(signs.rows.empty() || signs.rows == Rows{{184}});
     const auto expect_failure = [&](const std::string& name, const Query& query, const std::string& message) {
       std::string got = "no error";
       try { (void)query.Collect(); }

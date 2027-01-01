@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 390" width="760" height="390" role="img" aria-label="ClickBench: who is faster depends on the machine" font-family="-apple-system, BlinkMacSystemFont, &#x27;Inter&#x27;, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="389" rx="12" fill="#111114" stroke="#27272a"/>
+  <text x="24.0" y="36.0" font-size="19" font-weight="650" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">ClickBench: who is faster depends on the machine</text>
+  <text x="24.0" y="59.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">How much less time the faster of the two takes for all 43 queries, V1 files</text>
+  <text x="24.0" y="362.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">Medians of all runs. Laptop, ClickBench: Quixote SQL 0.7.2, ClickHouse local 26.12.11.7. Mini-PC, ClickBench: Quixote SQL</text>
+  <text x="24.0" y="376.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">0.8.0, ClickHouse local 26.12.11.7. Server, ClickBench: Quixote SQL 0.8.0, ClickHouse local 26.12.11.7.</text>
+  <text x="440.0" y="92.0" font-size="14.5" font-weight="650" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">ClickHouse local is faster</text>
+  <text x="460.0" y="92.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Quixote SQL is faster</text>
+  <text x="24.0" y="122.0" font-size="15" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Server, 8 threads</text>
+  <path d="M449.0 106.0H408.6a4.0 4.0 0 0 0 -4.0 4.0V124.0a4.0 4.0 0 0 0 4.0 4.0H449.0Z" fill="#d28e05"/>
+  <text x="394.6" y="122.0" font-size="14.5" font-weight="400" text-anchor="end" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">6% less time</text>
+  <text x="24.0" y="158.0" font-size="15" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Server, 16 threads</text>
+  <text x="462.0" y="158.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">about the same</text>
+  <text x="24.0" y="194.0" font-size="15" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Server, 32 threads</text>
+  <path d="M451.0 178.0H539.3a4.0 4.0 0 0 1 4.0 4.0V196.0a4.0 4.0 0 0 1 -4.0 4.0H451.0Z" fill="#338ced"/>
+  <text x="553.3" y="194.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">13% less time</text>
+  <text x="24.0" y="230.0" font-size="15" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Server, 64 threads</text>
+  <path d="M451.0 214.0H607.0a4.0 4.0 0 0 1 4.0 4.0V232.0a4.0 4.0 0 0 1 -4.0 4.0H451.0Z" fill="#338ced"/>
+  <text x="621.0" y="230.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">22% less time</text>
+  <text x="24.0" y="276.0" font-size="15" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Mini-PC, 12 threads</text>
+  <path d="M451.0 260.0H606.8a4.0 4.0 0 0 1 4.0 4.0V278.0a4.0 4.0 0 0 1 -4.0 4.0H451.0Z" fill="#338ced"/>
+  <text x="620.8" y="276.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">22% less time</text>
+  <text x="24.0" y="322.0" font-size="15" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Laptop, 18 threads</text>
+  <path d="M449.0 306.0H362.0a4.0 4.0 0 0 0 -4.0 4.0V324.0a4.0 4.0 0 0 0 4.0 4.0H449.0Z" fill="#d28e05"/>
+  <text x="348.0" y="322.0" font-size="14.5" font-weight="400" text-anchor="end" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">12% less time</text>
+  <path d="M450.0 100.0L450.0 334.0" stroke="#a1a1aa"/>
+</svg>

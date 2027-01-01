@@ -3,9 +3,14 @@
 #include <nanobind/nanobind.h>
 #include <memory>
 #include <optional>
+#include <vector>
 #include "gil.h"
 #include "quixote/interchange.h"
 #include "query.h"
+
+namespace quixote::detail {
+struct RegisteredScan;
+}
 
 namespace quixote::python {
 namespace nb = nanobind;
@@ -50,7 +55,18 @@ struct Busy {
   PyStream& stream;
 };
 bool IsPolarsLazyFrame(nb::handle input);
+// A column that cannot be read is an error. For SQL it is not, because SQL has names for the columns: the query knows of it
+// (QueryAccess::UnreadOf).
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input);
+std::unique_ptr<PyQuery> FromArrowForSql(PySession& session, nb::handle input);
+// The same for a table that is read once as a whole and then kept.
+struct PreparedArrowRegistration {
+  std::shared_ptr<const detail::RegisteredScan> scan;
+  std::shared_ptr<const std::vector<detail::UnreadColumn>> unread;
+  std::unique_ptr<PyQuery> query;
+};
+PreparedArrowRegistration PrepareArrowToRegister(PySession& session, std::string_view name, nanobind::handle input,
+                                                 const std::vector<std::string>& primary_key);
 std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input);
 // A Python producer's exception on its way through the engine, which may keep the
 // error and rethrow it on later calls. Copies share one holder, so restoring the Python
@@ -67,6 +83,24 @@ class PythonProducerError : public std::exception {
  private:
   std::shared_ptr<std::exception_ptr> holder_;
 };
+
+// Rows as tuples of the values that PyArrow's to_pylist() gives, without PyArrow. A value that Python cannot hold is an error.
+class RowReader {
+ public:
+  // Loads the modules that the types need, such as datetime.
+  explicit RowReader(const Schema& schema);
+  ~RowReader();
+  RowReader(const RowReader&) = delete;
+  RowReader& operator=(const RowReader&) = delete;
+  nb::object Read(const Batch& batch, uint64_t row);
+
+ private:
+  class Values;
+  std::vector<Values> columns_;
+  bool nested_ = false;
+  uint64_t made_ = 0;
+};
+nb::list Rows(const Table& table);
 
 void BindTypes(nb::module_& module);
 nb::object ExportBatch(const Batch&, nb::handle requested_schema);

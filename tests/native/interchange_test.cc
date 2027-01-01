@@ -3,7 +3,11 @@
 #include "quixote/error.h"
 #include "array_fixture.h"
 #include "interchange/internal.h"
+#include "interchange/table_scan.h"
 #include "pipeline.h"
+#include "query.h"
+#include "sql/catalog.h"
+#include "string_ops_view.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "c_producer.h"
@@ -12,11 +16,13 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <latch>
 #include <thread>
 #include <string>
 #include <utility>
+#include <numeric>
 #include <vector>
 
 using namespace quixote;
@@ -270,6 +276,7 @@ void Streams() {
 struct LentStream {
   ArrowSchema* schema;
   std::vector<ArrowArray*> arrays;
+  std::function<void()> at_end{};  // Called instead of giving another array.
   size_t next = 0;
   ArrowArrayStream Open() {
     next = 0;
@@ -278,11 +285,297 @@ struct LentStream {
               auto& self = *static_cast<LentStream*>(s->private_data);
               *out = {};
               if (self.next < self.arrays.size()) *out = *self.arrays[self.next++];
+              else if (self.at_end) self.at_end();
               return 0;
             },
             [](ArrowArrayStream*) -> const char* { return nullptr; }, [](ArrowArrayStream* s) { s->release = nullptr; }, this};
   }
 };
+
+// The two batches share the offsets and bytes of a dictionary. The third starts one entry later.
+// Even at odd addresses, grouping can borrow the numbers and the strings for the lifetime of the batch.
+void ArrowGroupKeys() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1, 3, 6}, codes[] = {9, 9, 1, -1, 0};
+  alignas(int32_t) std::byte ends[sizeof(offsets) + 1], numbers[sizeof(codes) + 1];
+  std::memcpy(ends + 1, offsets, sizeof(offsets));
+  std::memcpy(numbers + 1, codes, sizeof(codes));
+  const uint8_t valid = 0b10111;
+  const void *strings[] = {nullptr, ends + 1, "abbccc"}, *indices[] = {&valid, numbers + 1}, *root[] = {nullptr};
+  ArrowArray entries{2, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray column{4, 1, 1, 2, 0, indices, nullptr, &entries, free_array, nullptr};
+  ArrowArray* children[] = {&column};
+  ArrowArray rows{3, 0, 1, 1, 1, root, children, nullptr, free_array, nullptr};
+  auto later_entries = entries, later_column = column, later = rows;
+  later_entries.offset = 1;
+  later_column.dictionary = &later_entries;
+  ArrowArray* changed[] = {&later_column};
+  later.children = changed;
+  // Counts the releases of each batch.
+  std::array<int, 3> released{};
+  std::array<ArrowArray, 3> counted{rows, rows, later};
+  for (size_t i = 0; i < counted.size(); ++i) {
+    counted[i].private_data = &released[i];
+    counted[i].release = [](ArrowArray* a) { ++*static_cast<int*>(a->private_data); a->release = nullptr; };
+  }
+  LentStream stream{&schema, {&counted[0], &counted[1], &counted[2]}};
+  auto input = stream.Open();
+  auto source = ImportStream(&input);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  const auto next = [&] {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    auto batch = dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+    CHECK(batch && read.bound && batch->num_rows() == 3);
+    return *batch;
+  };
+  std::optional<Batch> first = next(), second = next();
+  const auto& a = Columns(*first)[0];
+  CHECK(Dictionary(a) && a.children == Columns(*second)[0].children);
+  CHECK(a.values.data() + a.offset * 4 == numbers + 1 + 2 * 4);
+  CHECK(Dictionary(a)->offsets.data() == ends + 1);
+  std::optional<Batch> third = next();
+  const auto& b = Columns(*third)[0];
+  CHECK(Dictionary(b) && b.children != a.children);
+  CHECK(!source->Next());
+  source.reset();
+  const StringColumnView before(a), after(b);
+  CHECK(before.Get(0) == "bb" && !before.Get(1) && before.Get(2) == "a");
+  CHECK(after.Get(0) == "ccc" && !after.Get(1) && after.Get(2) == "bb");
+  ArrowSchema out_schema{};
+  ArrowArray out{};
+  bool rejected = false;
+  try { ExportArray(*first, &out_schema, &out); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Internal; }
+  CHECK(rejected && !out_schema.release && !out.release);
+  // The second batch still reads the dictionary of the first. The reader keeps that of the last one.
+  CHECK(released == (std::array{0, 0, 0}));
+  first.reset();
+  CHECK(released == (std::array{0, 0, 0}));
+  second.reset();
+  CHECK(released == (std::array{1, 1, 0}));
+  third.reset();
+  CHECK(released == (std::array{1, 1, 0}));
+  wanted = {0};
+  CHECK(released == (std::array{1, 1, 1}));
+
+  // An unreferenced descending offset in the dictionary is ignored, while a referenced one fails.
+  const int32_t broken_offsets[] = {0, 1, 5, 2, 6}, ok_codes[] = {0}, bad_codes[] = {2};
+  const void *broken_strings[] = {nullptr, broken_offsets, "abcdef"}, *ok_idx[] = {nullptr, ok_codes},
+             *bad_idx[] = {nullptr, bad_codes};
+  ArrowArray broken_entries{4, 0, 0, 3, 0, broken_strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray ok_col{1, 0, 0, 2, 0, ok_idx, nullptr, &broken_entries, free_array, nullptr};
+  ArrowArray bad_col{1, 0, 0, 2, 0, bad_idx, nullptr, &broken_entries, free_array, nullptr};
+  ArrowArray *ok_children[] = {&ok_col}, *bad_children[] = {&bad_col};
+  ArrowArray ok_rows{1, 0, 0, 1, 1, root, ok_children, nullptr, free_array, nullptr};
+  ArrowArray bad_rows{1, 0, 0, 1, 1, root, bad_children, nullptr, free_array, nullptr};
+  LentStream broken_stream{&schema, {&ok_rows, &bad_rows}};
+  auto broken_in = broken_stream.Open();
+  auto broken_src = ImportStream(&broken_in);
+  SourceKey broken_key{0};
+  {
+    SourceRead read{budget, std::span(&broken_key, 1)};
+    auto batch = dynamic_cast<QueryReads&>(*broken_src).NextForQuery(read);
+    CHECK(batch && read.bound && StringColumnView(Columns(*batch)[0]).Get(0) == "a");
+  }
+  bool bad_offset = false;
+  try {
+    SourceRead read{budget, std::span(&broken_key, 1)};
+    (void)dynamic_cast<QueryReads&>(*broken_src).NextForQuery(read);
+  } catch (const EngineError& error) { bad_offset = error.code() == ErrorCode::Invalid; }
+  CHECK(bad_offset);
+
+  // Empty-string-only dictionaries with a non-null data pointer still share across batches.
+  const int32_t empty_offsets[] = {0, 0, 0};
+  const void *empty_strings[] = {nullptr, empty_offsets, ""};
+  ArrowArray empty_entries{2, 0, 0, 3, 0, empty_strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray empty_col{1, 0, 0, 2, 0, ok_idx, nullptr, &empty_entries, free_array, nullptr};
+  ArrowArray* empty_children[] = {&empty_col};
+  ArrowArray empty_rows{1, 0, 0, 1, 1, root, empty_children, nullptr, free_array, nullptr};
+  LentStream empty_stream{&schema, {&empty_rows, &empty_rows}};
+  auto empty_in = empty_stream.Open();
+  auto empty_src = ImportStream(&empty_in);
+  SourceKey empty_key{0};
+  SourceRead empty_r1{budget, std::span(&empty_key, 1)}, empty_r2{budget, std::span(&empty_key, 1)};
+  const auto e1 = dynamic_cast<QueryReads&>(*empty_src).NextForQuery(empty_r1);
+  const auto e2 = dynamic_cast<QueryReads&>(*empty_src).NextForQuery(empty_r2);
+  CHECK(e1 && e2 && Columns(*e1)[0].children == Columns(*e2)[0].children);
+  CHECK(StringColumnView(Columns(*e1)[0]).Get(0) == "");
+
+  // Non-nullable dictionary keys (when neither field nor dictionary is nullable) reject nulls in either place.
+  ArrowSchema req_key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* req_fields[] = {&req_key};
+  ArrowSchema req_schema{"+s", "", nullptr, 0, 1, req_fields, nullptr, free_schema, nullptr};
+  const uint8_t one_null = 0b01;
+  const int32_t two_codes[] = {0, 1};
+  const void *null_idx_bufs[] = {&one_null, two_codes}, *all_idx_bufs[] = {nullptr, two_codes};
+  const void *null_dict_bufs[] = {&one_null, offsets, "abbccc"};
+  ArrowArray null_dict_entries{2, 1, 0, 3, 0, null_dict_bufs, nullptr, nullptr, free_array, nullptr};
+  ArrowArray null_idx_col{2, 1, 0, 2, 0, null_idx_bufs, nullptr, &entries, free_array, nullptr};
+  ArrowArray null_val_col{2, 0, 0, 2, 0, all_idx_bufs, nullptr, &null_dict_entries, free_array, nullptr};
+  ArrowArray *null_idx_ch[] = {&null_idx_col}, *null_val_ch[] = {&null_val_col};
+  ArrowArray null_idx_rows{2, 0, 0, 1, 1, root, null_idx_ch, nullptr, free_array, nullptr};
+  ArrowArray null_val_rows{2, 0, 0, 1, 1, root, null_val_ch, nullptr, free_array, nullptr};
+  for (ArrowArray* bad_batch : {&null_idx_rows, &null_val_rows}) {
+    LentStream req_stream{&req_schema, {bad_batch}};
+    auto req_in = req_stream.Open();
+    auto req_src = ImportStream(&req_in);
+    SourceKey req_k{0};
+    bool threw = false;
+    try {
+      SourceRead read{budget, std::span(&req_k, 1)};
+      (void)dynamic_cast<QueryReads&>(*req_src).NextForQuery(read);
+    } catch (const EngineError& error) { threw = error.code() == ErrorCode::Invalid; }
+    CHECK(threw);
+  }
+
+  // End-to-end filtered grouping over the shared-and-changed dictionary stream.
+  LentStream query_stream{&schema, {&rows, &rows, &later}};
+  auto query_in = query_stream.Open();
+  const auto runtime = MakeTestRuntime({2, 1, 1 << 24});
+  Session session(runtime, 1 << 22);
+  const auto grouped = session.FromSource(ImportStream(&query_in))
+                           .Filter(Col("key").NotEqual(Lit("a")))
+                           .GroupBy({Col("key")}, {CountRows().Alias("n")})
+                           .Sort({{"key"}})
+                           .Collect();
+  std::vector<std::string> group_keys;
+  for (const auto& batch : grouped.batches()) {
+    const StringColumnView col(Columns(batch)[0]);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      const auto value = col.Get(r);
+      CHECK(value.has_value());
+      group_keys.emplace_back(*value);
+    }
+  }
+  CHECK(group_keys == (std::vector<std::string>{"bb", "ccc"}));
+  CHECK(Values(grouped, 1) == (std::vector<Cell>{int64_t{3}, int64_t{1}}));
+}
+
+// A dictionary takes work for each of its entries, so it is only used once enough rows have come with it.
+void LargeDictionariesNeedRows() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  constexpr int kEntries = 100;  // 32 of them for each row, so three rows.
+  std::array<int32_t, kEntries + 1> offsets, other_offsets;
+  std::iota(offsets.begin(), offsets.end(), 0);
+  other_offsets = offsets;
+  const std::string bytes(kEntries, 'x');
+  const int32_t code = 7;
+  const void *root[] = {nullptr}, *numbers[] = {nullptr, &code};
+  const void *strings[] = {nullptr, offsets.data(), bytes.data()}, *other_strings[] = {nullptr, other_offsets.data(), bytes.data()};
+  ArrowArray entries{kEntries, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr}, other_entries = entries;
+  other_entries.buffers = other_strings;
+  ArrowArray column{1, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr}, other_column = column;
+  other_column.dictionary = &other_entries;
+  ArrowArray *children[] = {&column}, *other_children[] = {&other_column};
+  ArrowArray row{1, 0, 0, 1, 1, root, children, nullptr, free_array, nullptr}, other_row = row;
+  other_row.children = other_children;
+  LentStream stream{&schema, {&row, &row, &row, &row, &other_row, &row, &row, &row}};
+  auto input = stream.Open();
+  const auto source = ImportStream(&input);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  std::vector<bool> used;
+  for (size_t i = 0; i < stream.arrays.size(); ++i) {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    const auto batch = dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+    CHECK(batch && StringColumnView(Columns(*batch)[0]).Get(0) == "x");
+    used.push_back(Dictionary(Columns(*batch)[0]) != nullptr);
+  }
+  CHECK(used == (std::vector<bool>{false, false, true, true, false, false, false, true}));
+}
+
+// A dictionary without entries, as in a batch of NULLs, cannot be used. It still replaces the one before.
+void AnEmptyDictionaryReplacesTheLast() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1}, code = 0;
+  const uint8_t null = 0;
+  const void *root[] = {nullptr}, *strings[] = {nullptr, offsets, "a"};
+  const void *numbers[] = {nullptr, &code}, *nulls[] = {&null, &code};
+  ArrowArray entries{1, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr}, none = entries;
+  none.length = 0;
+  ArrowArray column{1, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr};
+  ArrowArray null_column{1, 1, 0, 2, 0, nulls, nullptr, &none, free_array, nullptr};
+  ArrowArray *children[] = {&column}, *null_children[] = {&null_column};
+  int released = 0;
+  ArrowArray row{1, 0, 0, 1, 1, root, children, nullptr,
+                 [](ArrowArray* a) { ++*static_cast<int*>(a->private_data); a->release = nullptr; }, &released};
+  ArrowArray null_row{1, 0, 0, 1, 1, root, null_children, nullptr, free_array, nullptr};
+  LentStream stream{&schema, {&row, &null_row}};
+  auto input = stream.Open();
+  const auto source = ImportStream(&input);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  SourceKey wanted{0};
+  const auto next = [&] {
+    SourceRead read{budget, std::span(&wanted, 1)};
+    return dynamic_cast<QueryReads&>(*source).NextForQuery(read);
+  };
+  CHECK(Dictionary(Columns(*next())[0]) && released == 0);
+  const auto batch = next();
+  CHECK(batch && !Dictionary(Columns(*batch)[0]) && !StringColumnView(Columns(*batch)[0]).Get(0));
+  CHECK(released == 1);
+}
+
+// The reader keeps the batch that a dictionary came with. It lets go of it however the query ends.
+void KeptDictionariesAreReleased() {
+  using namespace quixote::detail;
+  const auto free_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  const auto free_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema text{"u", "", nullptr, 0, 0, nullptr, nullptr, free_schema, nullptr};
+  ArrowSchema key{"i", "key", nullptr, 0, 0, nullptr, &text, free_schema, nullptr};
+  ArrowSchema* fields[] = {&key};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, free_schema, nullptr};
+  const int32_t offsets[] = {0, 1, 3}, codes[] = {0, 1, 0}, bad_codes[] = {0, 1, 2};
+  const void *root[] = {nullptr}, *strings[] = {nullptr, offsets, "abb"};
+  const void *numbers[] = {nullptr, codes}, *bad_numbers[] = {nullptr, bad_codes};
+  ArrowArray entries{2, 0, 0, 3, 0, strings, nullptr, nullptr, free_array, nullptr};
+  ArrowArray column{3, 0, 0, 2, 0, numbers, nullptr, &entries, free_array, nullptr}, bad_column = column;
+  bad_column.buffers = bad_numbers;
+  ArrowArray *children[] = {&column}, *bad_children[] = {&bad_column};
+  enum class End { Read, Limit, Damage, Cancel };
+  for (const auto end : {End::Read, End::Limit, End::Damage, End::Cancel}) {
+    std::array<std::atomic<int>, 3> released{};
+    std::array<ArrowArray, 3> batches;
+    for (size_t i = 0; i < batches.size(); ++i)
+      batches[i] = {3, 0, 0, 1, 1, root, end == End::Damage && i == 2 ? bad_children : children, nullptr,
+                    [](ArrowArray* a) { ++*static_cast<std::atomic<int>*>(a->private_data); a->release = nullptr; }, &released[i]};
+    LentStream stream{&schema, {&batches[0], &batches[1], &batches[2]}};
+    auto input = stream.Open();
+    const auto runtime = MakeTestRuntime({2, 1, 1 << 24});
+    {
+      Session session(runtime, 1 << 22);
+      if (end == End::Cancel) stream.at_end = [&] { session.Cancel(); };
+      const auto groups = session.FromSource(ImportStream(&input)).GroupBy({Col("key")}, {CountRows().Alias("n")});
+      std::optional<ErrorCode> failed;
+      try {
+        if (end == End::Limit) CHECK(groups.Limit(1).Collect().num_rows() == 1);
+        else CHECK(Values(groups.Sort({{"key"}}).Collect(), 1) == (std::vector<Cell>{int64_t{6}, int64_t{3}}));
+      } catch (const EngineError& error) { failed = error.code(); }
+      CHECK(failed == (end == End::Damage ? std::optional(ErrorCode::Invalid) : end == End::Cancel ? std::optional(ErrorCode::Cancelled) : std::nullopt));
+    }
+    runtime->Close();
+    CHECK(stream.next >= 1);
+    for (size_t i = 0; i < batches.size(); ++i) CHECK(released[i] == (i < stream.next ? 1 : 0));
+  }
+}
 
 // A query that hands all columns on leaves the check of a stream to its threads, each for the rows that it takes. Every
 // wrong offset has to be found, also where the rows of two threads meet, and every null where there must be none.
@@ -428,6 +721,77 @@ void SelectedColumns() {
     const auto source = SelectColumns(ImportStream(&stream), columns);
     source->RequestCancel();
     CHECK(counts->streams == 1 && counts->pulls == 0);
+  }
+}
+
+// The column in the middle has a type that the engine does not have, and the others can be read.
+void AColumnThatCannotBeRead() {
+  using namespace quixote::detail::interop;
+  const Schema schema{{{"a", Type::Int64, false}, {"b", Type::Int64, true}, {"c", Type::Int64, false}}, {}};
+  const auto batch = FixtureBatch(schema, {{1, 2}, {{}, 4}, {5, 6}});
+  const auto table = Table::FromBatches(schema, {batch, FixtureBatch(schema, {{7}, {8}, {9}})});
+  const auto change = [](ArrowSchema* column) { CHECK(ArrowSchemaSetFormat(column, "tiD") == 0); };
+  ArrowArrayStream stream{};
+  ExportTable(table, &stream);
+  static int (*get_schema)(ArrowArrayStream*, ArrowSchema*);
+  get_schema = std::exchange(stream.get_schema, [](ArrowArrayStream* from, ArrowSchema* out) {
+    const auto status = get_schema(from, out);
+    CHECK(ArrowSchemaSetFormat(out->children[1], "tiD") == 0);
+    return status;
+  });
+  const std::string why = "cannot read the Arrow column 'b': the type interval_day_time is not supported";
+  const auto refused = [&](const auto& import) {
+    try { import(); }
+    catch (const EngineError& e) { return e.code() == ErrorCode::NotImplemented && e.what() == why; }
+    return false;
+  };
+  CHECK(refused([&] { (void)ImportStream(&stream); }) && stream.release);
+
+  detail::UnreadColumns unread;
+  const auto source = ImportReadable(&stream, unread);
+  const detail::UnreadColumns expected{{1, "b", "interval_day_time", why, false}};
+  CHECK(unread == expected && source->schema() == (Schema{{schema.fields[0], schema.fields[2]}, {}}));
+  // Places in the schema of the source mean the right columns of the stream.
+  const auto turned = SelectColumns(source, std::array<size_t, 2>{1, 0});
+  const auto rows = Table::FromBatches(turned->schema(), {*turned->Next(), *turned->Next()});
+  CHECK(!turned->Next() && Values(rows) == (std::vector<Cell>{5, 6, 9}) && Values(rows, 1) == (std::vector<Cell>{1, 2, 7}));
+
+  Owned<ArrowSchema> types;
+  Owned<ArrowArray> values;
+  ExportArray(batch, &types.value, &values.value);
+  change(types.value.children[1]);
+  CHECK(refused([&] { (void)ImportArray(&types.value, &values.value); }) && types.value.release && values.value.release);
+  const auto read = ImportReadable(&types.value, values, unread);
+  CHECK(unread == expected && Values(Table::FromBatches(read.schema(), {read}), 1) == (std::vector<Cell>{5, 6}));
+
+  // Without any other column there are still rows, which can be counted. Who asks for all columns gets the error.
+  Owned<ArrowSchema> alone;
+  ExportArray(FixtureBatch({{schema.fields[1]}, {}}, {{4, {}, 5}}), &alone.value, &values.value);
+  change(alone.value.children[0]);
+  CHECK(refused([&] { (void)ImportArray(&alone.value, &values.value); }) && alone.value.release && values.value.release);
+  const auto counted = ImportReadable(&alone.value, values, unread);
+  CHECK(unread == (detail::UnreadColumns{{0, "b", "interval_day_time", why, false}}) && counted.schema().fields.empty() && counted.num_rows() == 3);
+}
+
+// Whoever describes a type goes down into it. With an extension type on the outside, that is the first thing that happens, so the
+// depth has to be checked before: of 1,000 lists in each other, and of a list whose item is the outermost struct again.
+void NoTypeIsDescribedWithoutAnEnd() {
+  using namespace quixote::detail::interop;
+  const auto release = [](ArrowSchema* schema) { schema->release = nullptr; };
+  for (const bool cycle : {false, true}) for (const bool marked : {false, true}) {
+    std::vector<ArrowSchema> levels(cycle ? 2 : 1'000);
+    std::vector<ArrowSchema*> children(levels.size());
+    for (size_t i = 0; i < levels.size(); ++i) {
+      const bool last = i + 1 == levels.size();
+      children[i] = &levels[last ? 0 : i + 1];
+      levels[i] = {i == 0 ? "+s" : last && !cycle ? "l" : "+l", "x", nullptr, 0, last && !cycle ? 0 : 1, &children[i], nullptr, release, nullptr};
+    }
+    if (marked) levels[0].metadata = "\x01\0\0\0\x14\0\0\0" "ARROW:extension:name" "\x01\0\0\0" "v";
+    detail::UnreadColumns unread;
+    std::string error;
+    try { (void)ReadSchema(&levels[0], &unread); }
+    catch (const EngineError& e) { error = e.what(); }
+    CHECK(error.find("exceeds 64 levels") != error.npos);
   }
 }
 
@@ -1560,6 +1924,49 @@ void NestedNormalizationAndRollback() {
   norm_schema.release(&norm_schema);
 }
 
+// PyArrow leaves index 0 in the fields of a null record, also if the dictionary has no values.
+void IndexesThatNoRowShows() {
+  // A bitmap of one byte for one row, and twenty indexes: nothing may look for the other rows in the bitmap.
+  const std::vector<uint8_t> null_record(1, 0);
+  const std::vector<int32_t> indexes(20, 0);
+  const int32_t no_offsets[1] = {0};
+  const auto import = [&](const uint8_t* outer_bits, const uint8_t* inner_bits, int64_t nulls) {
+    ArrowSchema text{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema field{"i", "f", nullptr, 0, 0, nullptr, &text, NoSchemaRelease, nullptr};
+    ArrowSchema* inner_fields[1] = {&field};
+    ArrowSchema inner{"+s", "inner", nullptr, ARROW_FLAG_NULLABLE, 1, inner_fields, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* outer_fields[1] = {&inner};
+    ArrowSchema outer{"+s", "outer", nullptr, ARROW_FLAG_NULLABLE, 1, outer_fields, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* columns[1] = {&outer};
+    ArrowSchema root{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+
+    const void* text_buffers[3] = {nullptr, no_offsets, nullptr};
+    ArrowArray texts{0, 0, 0, 3, 0, text_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    const void* field_buffers[2] = {nullptr, indexes.data()};
+    ArrowArray field_array{20, 0, 0, 2, 0, field_buffers, nullptr, &texts, NoArrayRelease, nullptr};
+    ArrowArray* inner_children[1] = {&field_array};
+    const void* inner_buffers[1] = {inner_bits};
+    ArrowArray inner_array{1, inner_bits ? nulls : 0, 0, 1, 1, inner_buffers, inner_children, nullptr, NoArrayRelease, nullptr};
+    ArrowArray* outer_children[1] = {&inner_array};
+    const void* outer_buffers[1] = {outer_bits};
+    ArrowArray outer_array{1, outer_bits ? nulls : 0, 0, 1, 1, outer_buffers, outer_children, nullptr, NoArrayRelease, nullptr};
+    ArrowArray* root_children[1] = {&outer_array};
+    const void* root_buffers[1] = {nullptr};
+    ArrowArray root_array{1, 0, 0, 1, 1, root_buffers, root_children, nullptr, NoArrayRelease, nullptr};
+    try {
+      return ImportArray(&root, &root_array).num_rows() == 1;
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Invalid);
+      return false;
+    }
+  };
+  CHECK(import(null_record.data(), nullptr, 1));
+  CHECK(import(nullptr, null_record.data(), -1));
+  // Without nulls, the import leaves the bitmap out, so the row shows the field.
+  CHECK(!import(nullptr, null_record.data(), 0));
+  CHECK(!import(nullptr, nullptr, 0));
+}
+
 // A fixed-size list imports as a list. Its items are not copied, and a slice of a large array only gets offsets for its
 // own rows.
 struct FixedSizeLists {
@@ -1741,6 +2148,215 @@ void SlicesOfRecordsConvertTheirValues() {
   CHECK(Values(result, 3) == (std::vector<Cell>{{}, 23}));
 }
 
+// A slice of lists converts the items of its own rows. The items before them need new offsets, those after them do not.
+template <class Offset>
+void SlicesOfListsConvertTheirItems() {
+  // Forty lists of two items of one byte. The offsets start at an odd address. List 21 is null.
+  std::vector<uint8_t> storage(1 + 41 * sizeof(Offset));
+  const auto set_offset = [&](int64_t row, Offset value) {
+    std::memcpy(storage.data() + 1 + row * sizeof(Offset), &value, sizeof(Offset));
+  };
+  for (int i = 0; i <= 40; ++i) set_offset(i, static_cast<Offset>(2 * i));
+  char bytes[80];
+  for (int i = 0; i < 80; ++i) bytes[i] = static_cast<char>('0' + i);
+  const uint8_t valid[5] = {0xff, 0xff, 0b11011111, 0xff, 0xff};
+  const void* byte_buffers[2] = {nullptr, bytes};
+  const void* list_buffers[2] = {valid, storage.data() + 1};
+  const void* no_nulls[1] = {nullptr};
+  ArrowSchema byte{"w:1", "item", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* items[1] = {&byte};
+  ArrowSchema list{sizeof(Offset) == 8 ? "+L" : "+l", "v", nullptr, ARROW_FLAG_NULLABLE, 1, items, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema* columns[1] = {&list};
+  ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+  ArrowSchema normalized_schema{};
+  detail::interop::NormalizeSchema(&schema, &normalized_schema);
+  // The bytes that the conversion needs, or nothing if it does not fit or the array is wrong, and the items of the rows.
+  const auto convert = [&](int64_t offset, int64_t length, uint64_t limit, std::string& text) -> std::optional<uint64_t> {
+    ArrowArray byte_array{80, 0, 0, 2, 0, byte_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    ArrowArray* item_arrays[1] = {&byte_array};
+    ArrowArray lists{length, -1, offset, 2, 1, list_buffers, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    ArrowArray* column_arrays[1] = {&lists};
+    ArrowArray root{length, 0, 0, 1, 1, no_nulls, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    ArrowArray normalized{};
+    text.clear();
+    try {
+      const uint64_t needed = detail::interop::NormalizeArray(&schema, &normalized_schema, &root, &normalized, {.max_bytes = limit});
+      const auto batch = detail::interop::ReadArray(&normalized_schema, &normalized);
+      ArrowSchema exported_schema{};
+      ArrowArray exported{};
+      ExportArray(batch, &exported_schema, &exported);
+      const ArrowArray& rows = *exported.children[0];
+      const ArrowArray& values = *rows.children[0];
+      for (int64_t row = 0; row < rows.length; ++row) {
+        const auto* bits = static_cast<const uint8_t*>(rows.buffers[0]);
+        const int64_t at = rows.offset + row;
+        if (row) text += ' ';
+        if (bits && !(bits[at / 8] >> (at % 8) & 1)) {
+          text += "null";
+          continue;
+        }
+        Offset ends[2];
+        std::memcpy(ends, static_cast<const char*>(rows.buffers[1]) + at * sizeof(Offset), sizeof(ends));
+        for (Offset i = ends[0]; i < ends[1]; ++i) {
+          const auto* value_offsets = static_cast<const int32_t*>(values.buffers[1]) + values.offset + i;
+          text.append(static_cast<const char*>(values.buffers[2]) + value_offsets[0], value_offsets[1] - value_offsets[0]);
+        }
+      }
+      exported.release(&exported);
+      exported_schema.release(&exported_schema);
+      return needed;
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Invalid || error.code() == ErrorCode::ResourceLimit);
+      if (normalized.release) normalized.release(&normalized);
+      else root.release(&root);
+      return {};
+    }
+  };
+  std::string text;
+  // Lists 20 to 22: 4 + 3 + 1 new offsets, and six strings of one byte with seven offsets and one byte of a bitmap.
+  const uint64_t needed = 8 * sizeof(Offset) + 1 + 7 * 4 + 6;
+  CHECK(convert(20, 3, needed, text) == needed && text == "XY null \\]");
+  CHECK(!convert(20, 3, needed - 1, text));
+  // Nothing is before the first list, so the offsets stay.
+  CHECK(convert(0, 3, 1 + 7 * 4 + 6, text) == 1u + 7 * 4 + 6 && text == "01 23 45");
+  // Two items are before the lists 1 to 39. It costs less to convert them than to write forty offsets.
+  CHECK(convert(1, 39, 1000, text) == 80u / 8 + 1 + 81 * 4 + 80 && text.starts_with("23 45 67") && text.ends_with("|} ~\x7f"));
+  // No rows need no items, wherever they are.
+  CHECK(convert(40, 0, 1000, text) == sizeof(Offset) + 1 + 4 && text.empty());
+  // An offset between the first and the last that is out of order, too low or too high.
+  for (const Offset wrong : {Offset{39}, Offset{0}, Offset{-1}, Offset{70}, std::numeric_limits<Offset>::min(), std::numeric_limits<Offset>::max()}) {
+    set_offset(21, wrong);
+    CHECK(!convert(20, 3, 1000, text));
+  }
+  normalized_schema.release(&normalized_schema);
+}
+
+// Where a row starts whose bytes, counted in bits, do not fit into 64 bits. Nothing may be read there, and the caller keeps
+// the array.
+void ImpossibleOffsetsAreRejected() {
+  const uint8_t valid[1] = {0xff};
+  const int64_t offsets[2] = {0, 0};
+  const uint8_t views[16] = {};
+  const int64_t no_sizes[1] = {0};
+  const auto rejects = [&](const char* format, bool pair, int64_t offset, int64_t length, int64_t child_length, bool nested) {
+    ArrowSchema key{"vu", "key", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema value{"vu", "value", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* pair_fields[2] = {&key, &value};
+    ArrowSchema entries{"+s", "entries", nullptr, 0, 2, pair_fields, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* items[1] = {pair ? &entries : &value};
+    ArrowSchema column{format, "v", nullptr, ARROW_FLAG_NULLABLE, 1, items, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* inner[1] = {&column};
+    ArrowSchema outer{"+s", "r", nullptr, ARROW_FLAG_NULLABLE, 1, inner, nullptr, NoSchemaRelease, nullptr};
+    ArrowSchema* columns[1] = {nested ? &outer : &column};
+    ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+
+    const void* view_buffers[3] = {nullptr, views, no_sizes};
+    ArrowArray keys{child_length, 0, 0, 3, 0, view_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+    ArrowArray values = keys;
+    ArrowArray* pair_arrays[2] = {&keys, &values};
+    const void* bitmap[1] = {valid};
+    ArrowArray entry_array{child_length, 0, 0, 1, 2, bitmap, pair_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    ArrowArray* item_arrays[1] = {pair ? &entry_array : &values};
+    const void* list_buffers[2] = {valid, offsets};
+    const bool has_offsets = format[1] == 'l' || format[1] == 'L' || format[1] == 'm';
+    ArrowArray array{length, -1, offset, has_offsets ? 2 : 1, 1, list_buffers, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    ArrowArray* inner_arrays[1] = {&array};
+    // The rows of the outer record start at the same place.
+    ArrowArray outer_array{length, -1, offset, 1, 1, bitmap, inner_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    if (nested) {
+      array.offset = 0;
+      array.length = offset + length;
+    }
+    ArrowArray* column_arrays[1] = {nested ? &outer_array : &array};
+    const void* no_nulls[1] = {nullptr};
+    ArrowArray root{length, 0, 0, 1, 1, no_nulls, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+    bool invalid = false;
+    try {
+      (void)ImportArray(&schema, &root);
+    } catch (const EngineError& error) {
+      invalid = error.code() == ErrorCode::Invalid;
+    }
+    CHECK(invalid && root.release && array.release && values.release && schema.release);
+  };
+  // The second and the third are just too large for offsets of 32 and of 64 bits.
+  for (const int64_t offset : {int64_t{1} << 61, INT64_MAX / 32 + 1, INT64_MAX / 64 + 1, INT64_MAX / 4, INT64_MAX - 1}) {
+    for (const int64_t length : {0, 1}) {
+      if (offset != INT64_MAX / 64 + 1) {
+        rejects("+l", false, offset, length, 0, false);
+        rejects("+m", true, offset, length, 0, false);
+      }
+      rejects("+L", false, offset, length, 0, false);
+    }
+    // These have no offsets. Their values do not fit.
+    for (const bool nested : {false, true}) {
+      rejects("+s", false, offset, 1, INT64_MAX, nested);
+      rejects("+w:1", false, offset, 1, INT64_MAX, nested);
+    }
+  }
+}
+
+// The import takes the last offset of a text for the end of its values. In a slice, that offset may not lie beyond the last
+// one of the whole array, also in records and lists.
+template <class Offset>
+void TextsOfSlicesEndWithTheirArray() {
+  constexpr int32_t kRows = 1000, kFirst = 100, kSlice = 400;
+  std::vector<Offset> offsets(kRows + 1);
+  std::iota(offsets.begin(), offsets.end(), Offset{0});
+  std::vector<int32_t> item_offsets(kRows + 1);
+  std::iota(item_offsets.begin(), item_offsets.end(), 0);
+  const std::vector<char> text(kRows, 'x');
+  const std::vector<int8_t> codes(kRows, 0);
+  const void* none[1] = {nullptr};
+  const void* text_buffers[3] = {nullptr, offsets.data(), text.data()};
+  const void* word_buffers[3] = {nullptr, item_offsets.data(), text.data()};
+  const void* code_buffers[2] = {nullptr, codes.data()};
+  const void* list_buffers[2] = {nullptr, item_offsets.data()};
+  const bool large = sizeof(Offset) == 8;
+  enum class Kind { Record, RecordWithDictionary, List, ListOfRecords, FixedSizeList, FixedSizeListOfRecords, Map };
+  for (const auto kind : {Kind::Record, Kind::RecordWithDictionary, Kind::List, Kind::ListOfRecords, Kind::FixedSizeList, Kind::FixedSizeListOfRecords, Kind::Map}) {
+    const auto imports = [&](const char* format) {
+      ArrowSchema word{"u", "", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema text_schema{format, "t", nullptr, 0, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema code_schema{"c", "c", nullptr, 0, 0, nullptr, &word, NoSchemaRelease, nullptr};
+      ArrowSchema* fields[2] = {&text_schema, &code_schema};
+      ArrowSchema record{"+s", "r", nullptr, 0, kind == Kind::Record ? 1 : 2, fields, nullptr, NoSchemaRelease, nullptr};
+      ArrowSchema* items[1] = {kind == Kind::List || kind == Kind::FixedSizeList ? &text_schema : &record};
+      const bool fixed = kind == Kind::FixedSizeList || kind == Kind::FixedSizeListOfRecords;
+      ArrowSchema list{fixed ? "+w:1" : kind == Kind::Map ? "+m" : "+l", "l", nullptr, 0, 1, items, nullptr, NoSchemaRelease, nullptr};
+      const bool is_record = kind == Kind::Record || kind == Kind::RecordWithDictionary;
+      ArrowSchema* columns[1] = {is_record ? &record : &list};
+      ArrowSchema schema{"+s", "", nullptr, 0, 1, columns, nullptr, NoSchemaRelease, nullptr};
+
+      ArrowArray words{1, 0, 0, 3, 0, word_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+      ArrowArray texts{kRows, 0, 0, 3, 0, text_buffers, nullptr, nullptr, NoArrayRelease, nullptr};
+      ArrowArray codes_array{kRows, 0, 0, 2, 0, code_buffers, nullptr, &words, NoArrayRelease, nullptr};
+      ArrowArray* field_arrays[2] = {&texts, &codes_array};
+      ArrowArray records{kRows, 0, 0, 1, record.n_children, none, field_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      ArrowArray* item_arrays[1] = {items[0] == &record ? &records : &texts};
+      ArrowArray lists{kSlice, 0, kFirst, fixed ? 1 : 2, 1, fixed ? none : list_buffers, item_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      if (is_record) {
+        records.offset = kFirst;
+        records.length = kSlice;
+      }
+      ArrowArray* column_arrays[1] = {is_record ? &records : &lists};
+      ArrowArray root{kSlice, 0, 0, 1, 1, none, column_arrays, nullptr, FixedSizeLists::ReleaseTree, nullptr};
+      try {
+        CHECK(ImportArray(&schema, &root).num_rows() == kSlice);
+        return true;
+      } catch (const EngineError& e) {
+        CHECK(e.code() == ErrorCode::Invalid && root.release && texts.release);
+        return false;
+      }
+    };
+    for (const char* format : {large ? "U" : "u", large ? "Z" : "z"}) {
+      CHECK(imports(format));
+      const auto good = std::exchange(offsets[kFirst + kSlice], Offset{1} << 30);
+      CHECK(!imports(format));
+      offsets[kFirst + kSlice] = good;
+    }
+  }
+}
+
 // A cancel is seen before each array, and while the offsets of a long one are written.
 void FixedSizeListsStopOnACancel() {
   FixedSizeLists in;
@@ -1866,6 +2482,112 @@ void MapDictionaryKeyNullability() {
   CHECK((norm_plain.children[0]->flags & ARROW_FLAG_NULLABLE) != 0);
   norm_plain.release(&norm_plain);
 }
+
+void RegisteredDictionaryScanAllocationFailureAndRootValidation() {
+  using detail::interop::CaptureRegisteredScan;
+  using detail::interop::ForeignBatches;
+
+  static const int32_t dict_offsets[3] = {0, 1, 2};
+  static const char dict_bytes[2] = {'a', 'b'};
+  static const int8_t idx_vals[3] = {0, 1, 0};
+
+  auto make_batches = [&](std::atomic<int>& releases, int64_t root_null_count, bool attach_root_dict) {
+    struct Owned {
+      std::atomic<int>* releases;
+      ArrowSchema dict_schema;
+      ArrowSchema col_schema;
+      ArrowSchema* col_ptrs[1];
+      ArrowArray dict_arr;
+      ArrowArray col_arr;
+      ArrowArray* child_ptrs[1];
+      const void* dict_bufs[3];
+      const void* idx_bufs[2];
+      const void* root_bufs[1];
+      ArrowArray extra_dict;
+    };
+    auto* state = new Owned{};
+    state->releases = &releases;
+    state->dict_bufs[0] = nullptr;
+    state->dict_bufs[1] = dict_offsets;
+    state->dict_bufs[2] = dict_bytes;
+    state->idx_bufs[0] = nullptr;
+    state->idx_bufs[1] = idx_vals;
+    state->root_bufs[0] = nullptr;
+    state->dict_schema = {"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    state->col_schema = {"c", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &state->dict_schema, NoSchemaRelease, nullptr};
+    state->col_ptrs[0] = &state->col_schema;
+    state->dict_arr = {2, 0, 0, 3, 0, state->dict_bufs, nullptr, nullptr, NoArrayRelease, nullptr};
+    state->col_arr = {3, 0, 0, 2, 0, state->idx_bufs, nullptr, &state->dict_arr, NoArrayRelease, nullptr};
+    state->child_ptrs[0] = &state->col_arr;
+    state->extra_dict = {1, 0, 0, 3, 0, state->dict_bufs, nullptr, nullptr, NoArrayRelease, nullptr};
+
+    auto batches = std::make_shared<ForeignBatches>();
+    batches->places = {0};
+    batches->schema.value = {"+s", "", nullptr, 0, 1, state->col_ptrs, nullptr,
+                             [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+    batches->arrays.push_back(ArrowArray{
+        3, root_null_count, 0, 1, 1, state->root_bufs, state->child_ptrs,
+        attach_root_dict ? &state->extra_dict : nullptr,
+        [](ArrowArray* a) {
+          a->release = nullptr;
+          auto* st = static_cast<Owned*>(a->private_data);
+          st->releases->fetch_add(1, std::memory_order_relaxed);
+          delete st;
+        },
+        state});
+    return batches;
+  };
+
+  const Schema schema{{{"k", Type::Utf8, true, {}}}, {}};
+
+  // 1. All-dictionary root array with invalid null_count (-2) or unexpected root dictionary must be rejected.
+  {
+    std::atomic<int> rel_bad_null{0};
+    bool rejected = false;
+    try {
+      (void)CaptureRegisteredScan(make_batches(rel_bad_null, -2, false), schema);
+    } catch (const EngineError& e) {
+      rejected = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(rejected && rel_bad_null.load() == 1);
+
+    std::atomic<int> rel_bad_dict{0};
+    bool rejected_dict = false;
+    try {
+      (void)CaptureRegisteredScan(make_batches(rel_bad_dict, 0, true), schema);
+    } catch (const EngineError& e) {
+      rejected_dict = e.code() == ErrorCode::NotImplemented;
+    }
+    CHECK(rejected_dict && rel_bad_dict.load() == 1);
+  }
+
+  // 2. Allocation failure inside open() must never release the registered batches early or double-free them.
+  std::atomic<int> releases{0};
+  {
+    auto scan = CaptureRegisteredScan(make_batches(releases, 0, false), schema);
+    CHECK(releases.load() == 0);
+    // SomeRows calls table_->look -> table_->open synchronously on this thread, so FailOneNewAfter
+    // deterministically exercises std::bad_alloc at every allocation inside open().
+    const std::array<uint64_t, 1> begins{0};
+    const std::vector<bool> wanted{true};
+    for (int step = 0; step < 8; ++step) {
+      FailOneNewAfter(step);
+      try {
+        (void)scan->plan->SomeRows(wanted, begins, 1);
+      } catch (const std::bad_alloc&) {
+      }
+      FailNewAfter(-1);
+      CHECK(releases.load() == 0);
+    }
+    // Subsequent normal query still succeeds cleanly.
+    auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    const auto out = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan->plan)).Collect();
+    CHECK(out.num_rows() == 3);
+    CHECK(releases.load() == 0);
+  }
+  CHECK(releases.load() == 1);
+}
 }  // namespace converted
 
 int main() {
@@ -1874,15 +2596,22 @@ int main() {
   converted::ImportsAndRejects();
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
+  converted::IndexesThatNoRowShows();
   converted::FixedSizeListsBecomeLists();
   converted::EmptyFixedSizeLists();
   converted::FixedSizeListsConvertTheirItems();
   converted::SlicesOfRecordsConvertTheirValues();
+  converted::SlicesOfListsConvertTheirItems<int32_t>();
+  converted::SlicesOfListsConvertTheirItems<int64_t>();
+  converted::ImpossibleOffsetsAreRejected();
+  converted::TextsOfSlicesEndWithTheirArray<int32_t>();
+  converted::TextsOfSlicesEndWithTheirArray<int64_t>();
   converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
-  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
-        RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
+  converted::RegisteredDictionaryScanAllocationFailureAndRootValidation();
+  try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(NoTypeIsDescribedWithoutAnEnd()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
+        RUN(ArrowGroupKeys()); RUN(LargeDictionariesNeedRows()); RUN(AnEmptyDictionaryReplacesTheLast()); RUN(KeptDictionariesAreReleased()); RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());
         RUN(SortReleasesForeignInputOutsidePublication()); RUN(LimitReleasesForeignInputOutsidePublication()); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

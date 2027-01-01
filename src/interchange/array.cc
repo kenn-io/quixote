@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
+#include "foreign.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -47,14 +49,15 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }
 }  // namespace
 
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<const void>* kept, bool check) {
-  if (NeedsNormalize(schema)) {
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* kept, bool check, bool cut, uint64_t most_bytes) {
+  // The first also checks that all of the schema is there.
+  if (NeedsNormalize(schema) || (cut && std::any_of(schema->children, schema->children + schema->n_children, [](const auto* c) { return c->n_children != 0; }))) {
     // Convert columns the engine stores in another layout; the caller keeps its
     // array if import fails.
     Owned<ArrowSchema> normalized_schema;
     NormalizeSchema(schema, &normalized_schema.value);
     ArrowArray normalized{};
-    NormalizeArray(schema, &normalized_schema.value, array, &normalized);
+    NormalizeArray(schema, &normalized_schema.value, array, &normalized, {.max_bytes = most_bytes, .cut = cut});
     try {
       auto batch = ReadArray(&normalized_schema.value, &normalized, kept, check);
       return batch;
@@ -131,6 +134,11 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<co
       if (type.has_byte_offsets()) {
         auto last = StringOffset(column, end);
         if (last < 0) throw EngineError(ErrorCode::Invalid, "negative byte end offset");
+        // Nothing says how long the values are but the last offset of the array. These rows can end before it.
+        if (const auto whole = static_cast<uint64_t>(child->offset + child->length); whole != end) {
+          const auto limit = column.offset_width == 8 ? foreign::Load<int64_t>(child->buffers[1], whole) : foreign::Load<int32_t>(child->buffers[1], whole);
+          if (last > limit) throw EngineError(ErrorCode::Invalid, "text offsets exceed the end of their array");
+        }
         column.values = import(child->buffers[2], last);
       }
     }
@@ -214,9 +222,15 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
 
 namespace quixote {
 Batch ImportArray(ArrowSchema* schema, ArrowArray* array) {
-  auto batch = detail::interop::ReadArray(schema, array);
-  detail::interop::Release(schema);
-  return batch;
+  using namespace detail::interop;
+  try {
+    auto batch = ReadArray(schema, array);
+    Release(schema);
+    return batch;
+  } catch (const EngineError& error) {
+    if (error.code() == ErrorCode::NotImplemented) (void)ReadSchema(schema);  // Its error names the column.
+    throw;
+  }
 }
 void ExportArray(const Batch& batch, ArrowSchema* schema, ArrowArray* array) {
   using namespace detail::interop;

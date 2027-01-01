@@ -16,7 +16,8 @@ ArrowFieldHint HintFor(const Field& field) {
   CheckStack();
   ArrowFieldHint hint{field.name, field.type.id()};
   for (const auto* child : FieldsInside(field.type)) hint.children.push_back(HintFor(*child));
-  if (field.type.id() == TypeId::kMap) hint.children = {{"entries", {}, false, std::move(hint.children)}};
+  if (field.type.is_duration()) hint.unit = field.type.unit();
+  if (field.type.id() == TypeId::kMap) hint.children = {{"entries", {}, false, {}, std::move(hint.children)}};
   return hint;
 }
 
@@ -77,6 +78,17 @@ TableColumns::TableColumns(ParquetScanOptions options, std::shared_ptr<MemoryLed
     hints_.push_back(HintFor({name, type, nullable}));
     missing_.push_back(missing ? MakeConstant(column_of_table, *missing, ledger_) : nullptr);
   }
+}
+
+TableColumns TableColumns::OfFiles(std::vector<ParquetColumn> columns, std::shared_ptr<MemoryLedger> ledger) {
+  TableColumns table;
+  table.ledger_ = std::move(ledger);
+  table.columns_ = std::move(columns);
+  table.stored_ = table.columns_.size();
+  table.of_files_ = true;
+  for (const auto& column : table.columns_)
+    table.missing_.push_back(column.missing ? MakeConstant(column, *column.missing, table.ledger_) : nullptr);
+  return table;
 }
 
 std::vector<std::shared_ptr<const MadeUpColumn>> TableColumns::MadeUp(

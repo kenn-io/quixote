@@ -34,7 +34,7 @@ def manifest_tool():
 @pytest.fixture
 def capture_case(candidates, tmp_path):
     _, wheels = candidates
-    source = next(wheels.glob("*cp311*manylinux*.whl"))
+    source = next(wheels.glob("*cp311*manylinux*x86_64.whl"))
     host = tmp_path / "host"
     host.mkdir()
     wheel = host / source.name
@@ -486,7 +486,7 @@ def candidates(tmp_path, request):
     wheels.mkdir()
     records = []
     expected_skips = _load_manifest_tool().EXPECTED_SKIPS
-    for platform in ["manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64"]:
+    for platform in ["manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_15_0_arm64", "win_amd64"]:
         platform_os = (
             "darwin" if platform.startswith("macosx")
             else "windows" if platform.startswith("win_")
@@ -521,7 +521,7 @@ def candidates(tmp_path, request):
                 archive.writestr(prefix + "WHEEL", f"Wheel-Version: 1.0\nTag: {abi}-{abi}-{platform}\n")
                 for name in ["LICENSE", "NOTICE"]:
                     archive.writestr(prefix + "licenses/" + name, "fixture notice")
-            directory = wheels / "evidence" / f"{abi}-{platform_os}"
+            directory = wheels / "evidence" / f"{abi}-{platform_os}{'-aarch64' if platform.endswith('aarch64') else ''}"
             directory.mkdir(parents=True)
             reports = {
                 "CMakeCache.txt": b"CMAKE_CXX_FLAGS:STRING=-O3\n",
@@ -542,7 +542,7 @@ def candidates(tmp_path, request):
     source_record = "QUIXOTE_WHEEL_SOURCE " + json.dumps(dict(
         name=source.name, sha256=hashlib.sha256(source.read_bytes()).hexdigest()))
     (wheels / "build.log").write_text("\n".join([
-        source_record, source_record, source_record,
+        source_record, source_record, source_record, source_record,
         *["QUIXOTE_WHEEL_INTEROP_OK " + json.dumps(row) for row in records], "",
     ]))
     return source, wheels
@@ -557,9 +557,9 @@ def test_manifest_connects_all_cells_to_source_and_tested_bytes(candidates, tmp_
     output = tmp_path / "manifest.json"
     module.write_manifest(source, wheels, output)
     result = json.loads(output.read_text())
-    assert len(result["cells"]) == 15
+    assert len(result["cells"]) == 20
     assert {cell["platform"] for cell in result["cells"]} == {
-        "manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64",
+        "manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_15_0_arm64", "win_amd64",
     }
     assert result["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
@@ -573,7 +573,7 @@ def test_manifest_rejects_wheel_missing_unicode_license(candidates, manifest_too
 
 def test_manifest_rejects_a_wheel_with_another_engine(candidates, manifest_tool, tmp_path):
     source, wheels = candidates
-    wheel, = wheels.glob("*cp313*manylinux*.whl")
+    wheel, = wheels.glob("*cp313*manylinux*x86_64.whl")
     with zipfile.ZipFile(wheel) as archive:
         contents = {name: archive.read(name) for name in archive.namelist()}
     contents["quixote/libquixote_adbc.so"] += b" of another build"

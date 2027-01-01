@@ -3,6 +3,7 @@
 #include "cast_text.h"
 #include "temporal.h"
 #include "sql/catalog.h"
+#include "sql/interval.h"
 #include "expression.h"
 #include "kernels.h"
 #include "kernels_ext.h"
@@ -20,11 +21,6 @@
 #include "c_locale.h"
 
 namespace quixote::sql {
-
-[[noreturn]] void Fail(Position pos, std::string message, ErrorCode code) {
-  throw EngineError(code, "SQL error at line " + std::to_string(pos.line) +
-                              ", column " + std::to_string(pos.column) + ": " + std::move(message));
-}
 
 int64_t ParseSqlInt64(std::string_view text, Position pos) {
   int64_t value = 0;
@@ -156,16 +152,26 @@ ParsedTimestamp ParseIsoTimestampParts(std::string_view text, Position pos) {
   return out;
 }
 
-TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
-  const auto parts = ParseIsoTimestampParts(text, pos);
-  if (parts.digits > 6) Fail(pos, "timestamp supports up to microsecond precision here: " + std::string(text));
-  return TimestampValue{ScaleTicks(parts.seconds, parts.nanos, TimeUnit::Micro, "timestamp", text, pos), parts.zoned};
-}
-
 int64_t ParseTimestampTicks(std::string_view text, TimeUnit unit, Position pos, bool apply_offset) {
   const auto parts = ParseIsoTimestampParts(text, pos);
   const int64_t seconds = apply_offset ? parts.seconds : parts.seconds + parts.offset_seconds;
   return ScaleTicks(seconds, parts.nanos, unit, "timestamp", text, pos);
+}
+
+TimeUnit UnitOfText(std::string_view text, const Type& type, Position pos) {
+  int64_t nanos = 0;
+  if (type.is_time()) detail::ParseTemporal(text, Type::Time(TimeUnit::Nano), nanos);  // The cast says what is wrong with it.
+  else nanos = ParseIsoTimestampParts(text, pos).nanos;
+  auto unit = type.unit();
+  for (const auto finer : {TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano})
+    if (nanos % (1'000'000'000 / detail::TicksPerSecond(unit))) unit = detail::FinerUnit(unit, finer);
+  return unit;
+}
+
+bool OnlyMicrosReach(std::string_view text, Position pos, bool apply_offset) {
+  const auto parts = ParseIsoTimestampParts(text, pos);
+  const auto nanos = (__int128{parts.seconds} + (apply_offset ? 0 : parts.offset_seconds)) * 1'000'000'000 + parts.nanos;
+  return parts.nanos % 1000 == 0 && (nanos < INT64_MIN || nanos > INT64_MAX);
 }
 
 int64_t ParseTimeTicks(std::string_view text, TimeUnit unit, Position pos) {
@@ -288,6 +294,7 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "timestamp" || name == "datetime") return Type::Timestamp(unit_arg());
   if (name == "timestamptz" || name == "timestamp with time zone") return Type::Timestamp(unit_arg(), "UTC");
   if (name == "time") return Type::Time(unit_arg());
+  if (name == "interval") return Type::Duration(unit_arg());
   if (cast_node.args.size() != 1) Fail(cast_node.pos, "unexpected type parameters for " + cast_node.text);
   if (name == "int8") {
     // One byte in some systems, and eight in DuckDB and PostgreSQL.
@@ -397,6 +404,7 @@ Type CommonSqlType(Type a, Type b, Position pos) {
     }
     return Type::Struct(std::move(fields));
   }
+  if (a.is_duration() && b.is_duration()) return Type::Duration(detail::FinerUnit(a.unit(), b.unit()));
   if (a.is_time() && b.is_time())
     return Type::Time(detail::TicksPerSecond(a.unit()) >= detail::TicksPerSecond(b.unit()) ? a.unit() : b.unit());
   if (!IsNumeric(a) || !IsNumeric(b))
@@ -455,6 +463,11 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
         return LitTicks(ParseTimestampTicks(literal_ast->text, target_type.unit(), literal_ast->pos,
                                             !target_type.timezone().empty()),
                         target_type);
+      if (target_type.is_duration()) {
+        const auto ticks = NanosOfText(literal_ast->text, literal_ast->pos) / (1'000'000'000 / detail::TicksPerSecond(target_type.unit()));
+        if (ticks < INT64_MIN || ticks > INT64_MAX) Fail(literal_ast->pos, "INTERVAL '" + literal_ast->text + "' does not fit into " + target_type.ToString());
+        return LitTicks(static_cast<int64_t>(ticks), target_type);
+      }
       if (target_type.is_time()) {
         int64_t ticks = 0;
         if (detail::ParseTemporal(literal_ast->text, target_type, ticks)) return LitTicks(ticks, target_type);
@@ -551,6 +564,7 @@ std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_
 }
 
 std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, kMaxFoldedStringBytes);
   } catch (const EngineError&) {
@@ -559,6 +573,7 @@ std::optional<Expr> TryFoldConstant(const Session& session, Expr expr, Type targ
 }
 
 std::optional<Expr> TryFoldNested(const Session& session, Expr expr, Type target_type) {
+  const detail::DroppedErrors dropped;
   try {
     return EvaluateConstant(session, std::move(expr), std::move(target_type), true, {}, true);
   } catch (const EngineError&) {
@@ -586,7 +601,7 @@ Expr ParamToExpr(const BoundParam& p) {
     case TypeId::kLargeBinary: return LitBinary(p.text_val).Cast(Type::LargeBinary());
     case TypeId::Date32: return Lit(std::chrono::sys_days{std::chrono::days{p.int_val}});
     case TypeId::kDate64: return detail::ExprAccess::Make({detail::Op::Literal, {}, p.int_val, Type::Date64()});
-    case TypeId::Timestamp: case TypeId::kTime32: case TypeId::kTime64: return LitTicks(p.int_val, p.type);
+    case TypeId::Timestamp: case TypeId::kTime32: case TypeId::kTime64: case TypeId::kDuration: return LitTicks(p.int_val, p.type);
     case TypeId::Decimal128: return LitDecimal(p.decimal_str).Cast(p.type);
     default: throw EngineError(ErrorCode::NotImplemented, "unsupported parameter type: " + p.type.ToString());
   }

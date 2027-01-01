@@ -156,10 +156,17 @@ struct AsofOptions {
 // The times around that of a row whose rows Query::WindowJoin aggregates. An offset is a distance from the
 // row's own time, negative before it: an integer, or a pair such as {-5, "minute"}. Without an offset the
 // range has no end on that side. Months have no fixed length and are rejected.
+// An offset can also be a time of the left row, such as Col("opened"): any expression with one of its columns, of the type of the time
+// on the right. A row whose start or end is null has no range, and neither has one that ends before it starts.
 struct TimeRange {
   FrameBound start, end;
   // Whether rows exactly at the end points count.
   bool include_start = true, include_end = true;
+  // Whether the row that was valid at the start counts too: the last one before it, unless one lies exactly at the start. That is for
+  // what holds until the next row comes, such as a quote, and needs a start. No row counts that the end leaves out.
+  bool valid_at_start = false;
+  // How old that row may be at the start. Without an offset it can have any age.
+  FrameBound valid_for = {};
 };
 // What Query::FillGaps puts into the columns of the rows that it adds. All others are null.
 struct GapOptions {
@@ -195,7 +202,8 @@ class QUIXOTE_EXPORT Query {
   Query Filter(Expr predicate) const;
   Query Select(std::vector<Expr> expressions) const;
   Query Distinct() const;
-  // Without keys all rows are one group, and the result has one row, also for an empty input.
+  // Without keys all rows are one group, and the result has one row, also for an empty input. An aggregate can stand inside of
+  // another expression, with constants and the names of the keys, as in Col("p").Sum().Divide(CountRows()).
   Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
   Query UnionAll(Query other) const;
   Query Intersect(Query other, bool all = false) const;
@@ -203,15 +211,23 @@ class QUIXOTE_EXPORT Query {
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
+  // The same for keys that have one name in both queries, as JOIN ... USING in SQL. The result has each key once, in its
+  // place among the columns of this query: the value of the side that has the row, or of either in a full join.
+  Query JoinUsing(Query right, std::vector<std::string> keys, JoinType type = JoinType::Inner,
+                  std::optional<Expr> residual_filter = std::nullopt, std::string right_suffix = "_right") const;
   // Adds to each row the columns of the row of `right` with equal keys whose time is nearest, on the side
   // that `options` says, or nulls if there is none. Keeps all rows in their order. Of several rows with the
   // nearest time, takes the last one, or the first one if it looks forward. The keys can be empty.
   // `right` has to fit in memory, but needs no order.
   Query AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                  std::string left_time, std::string right_time, AsofOptions options = {}) const;
+  // The same for keys that have one name in both queries. The result has each key once, and both times.
+  Query AsofJoinUsing(Query right, std::vector<std::string> keys, const std::string& left_time, const std::string& right_time,
+                      AsofOptions options = {}) const;
   // Adds to each row named aggregates over the rows of `right` with equal keys whose time lies in `range`
   // around its own. Keeps all rows in their order. FirstValue() and LastValue() take rows in the order of
-  // time. `right` has to fit in memory, but needs no order.
+  // time. `right` has to fit in memory, but needs no order. An expression can hold several aggregates; a column outside
+  // of them is one of the row itself.
   Query WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                    std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const;
   // Adds the rows that are missing in time series: between two times of a series, one for each step of `every`.

@@ -36,7 +36,7 @@ void EachTypeComesBackAsItIs(Session& session) {
       Value::UInt64(UINT64_MAX), Value::Float32(0.1f), Value::Float64(0.1), Value::Utf8("it's ? $1 -- a text"), Value::LargeUtf8("large"),
       Value::Binary(std::string_view("a\0b", 3)), Value::LargeBinary("c"), Value::Temporal(Type::Date32, -1),
       Value::Temporal(Type::Timestamp(TimeUnit::Nano), 1), Value::Temporal(Type::TimestampUtc(), -1),
-      Value::Temporal(Type::Time(TimeUnit::Second), 86399), Value::Decimal(Type::Decimal128(38, 2), -1, uint64_t(-123)),
+      Value::Temporal(Type::Time(TimeUnit::Second), 86399), Value::Temporal(Type::Duration(TimeUnit::Nano), INT64_MIN), Value::Decimal(Type::Decimal128(38, 2), -1, uint64_t(-123)),
       Value::Null(Type::Utf8), Value::Null(Type::Decimal128(9, 2))};
   for (const auto& value : values) {
     const auto result = session.Sql("SELECT ? AS x, ? IS NULL AS missing", {value, value}).Collect();
@@ -47,6 +47,24 @@ void EachTypeComesBackAsItIs(Session& session) {
     const auto same = session.Sql("SELECT CAST(? AS VARCHAR) IS NOT DISTINCT FROM ? AS same",
                                   {value, value.is_null() ? Value::Null(Type::Utf8) : Value::Utf8(value.ToString())}).Collect();
     if (value.type().id() != TypeId::Float32) CHECK(Values(same) == std::vector<Cell>{true});
+  }
+}
+
+// A length of time in any unit and at both ends of its range, as a literal of C++, as a parameter and as a text.
+void LengthsAreExact(Session& session) {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const auto row = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1}})}));
+  const auto one = Value::Decimal(Type::Decimal128(38, 20), 5, 7766279631452241920);  // 10^20
+  for (const auto unit : {TimeUnit::Second, TimeUnit::Milli, TimeUnit::Micro, TimeUnit::Nano}) {
+    for (const auto ticks : {INT64_MIN, -INT64_MAX, int64_t{-1}, int64_t{0}, (int64_t{1} << 53) + 1, INT64_MAX}) {
+      const auto length = Value::Temporal(Type::Duration(unit), ticks);
+      const auto table = row.Select({LitTicks(ticks, Type::Duration(unit)).Alias("x")});
+      const auto text = Value::Utf8(length.ToString());
+      const auto result = session.Sql("SELECT x = ?, x IN (?, NULL), x BETWEEN ? AND ?, nullif(x, ?) IS NULL, x * ? = x, x / ? = x, x * ? = x, CAST(x AS VARCHAR) = ?, x = '" +
+                                      length.ToString() + "' FROM t",
+                                      {length, length, length, length, length, Value::UInt64(1), Value::UInt64(1), one, text}, {{"t", table}}).Collect();
+      for (size_t c = 0; c < result.schema().fields.size(); ++c) CHECK(Values(result, c) == std::vector<Cell>{true});
+    }
   }
 }
 
@@ -116,7 +134,8 @@ void LimitsStandForTheirNumbers(Session& session) {
   CHECK(session.Execute("EXPLAIN SELECT x FROM few LIMIT ?", {Value::Int64(3)}).table->num_rows() == 1);
 
   const auto fails = [&](ErrorCode code, const std::string& statement, std::vector<Value> values) {
-    return Error(code, [&] { return session.Sql(statement, values); });
+    const auto error = Error(code, [&] { return session.Sql(statement, values); });
+    return error.substr(0, error.find('\n'));  // without the line that follows
   };
   CHECK(fails(ErrorCode::Invalid, "SELECT 1\n  LIMIT ?", {Value::Int64(-1)}) ==
         "SQL error at line 2, column 9: parameter $1 after LIMIT must be a whole number from 0 on, not -1");
@@ -167,6 +186,7 @@ int main() {
     const auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 16 << 20);
     EachTypeComesBackAsItIs(session);
+    LengthsAreExact(session);
     ValuesStandForTheirParameters(session);
     LimitsStandForTheirNumbers(session);
     ColumnsWithoutANameKeepTheirText(session);

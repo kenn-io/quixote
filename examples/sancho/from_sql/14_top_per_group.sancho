@@ -1,0 +1,9 @@
+input orders
+  key id : int
+  amount : float
+  status : text
+
+table result: each row of orders
+  keep status, amount
+  sort by amount down
+  first 1 row for each status

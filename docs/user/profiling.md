@@ -30,6 +30,9 @@ others for each operator.
 
 - Operator wall times sum across worker threads and can exceed elapsed query
   time.
+- `query_threads` is how many of the `cpu_threads` the query took at most. If it took fewer than one
+  for each core because it is small, `estimated_cpu_ns` is
+  [the estimate behind it](python.md#how-many-threads-a-query-takes), and otherwise 0.
 - An operator's memory peak records query working bytes while that operator
   allocates.
 - A Parquet scan records reads during execution. Footer reads used to construct
@@ -38,6 +41,8 @@ others for each operator.
   physical reads and bytes.
 - `FilterAggregate` measures a fused predicate and partial sum. Its output row
   count is the number of rows that passed the predicate.
+- A table with 0 rows was not read, because a `LIMIT` had enough rows or the other
+  side of a join had none. Its row groups do not count as skipped.
 - Trace storage grows within the query memory budget. The timeline retains up to
   65,536 phase spans and may retain fewer under memory pressure.
   `spans_dropped` counts the rest, while operator counters continue throughout.

@@ -37,6 +37,7 @@ struct SessionState {
         catalog(std::make_shared<SessionCatalog>(std::move(shared_db), ledger)) {}
   uint64_t id;
   uint64_t limit;
+  bool default_limit = false;  // Nobody has set it. See BudgetState::most.
   bool closed = false;
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
@@ -197,6 +198,7 @@ struct RuntimeState : MemoryObserver {
 
   void RegisterLocked(const std::shared_ptr<QueryState>& query) {
     query->registry_position_ = queries.insert(queries.end(), query);
+    if (ledger->pages) ledger->pages->QueryBegins();
   }
 
   static bool CpuReady(const ExecutionContext& context) noexcept {
@@ -214,8 +216,11 @@ struct RuntimeState : MemoryObserver {
     return now - *slice_began >= length.load(std::memory_order_relaxed);
   }
 
-  // Whether the query gets a wake after `generation` within the time to look, while nobody else could use this thread.
-  bool WakeComes(const QueryState& query, uint64_t generation) const {
+  static uint64_t NewsOf(ExecutionContext& context) noexcept { return std::atomic_ref(context.news).load(std::memory_order_seq_cst); }
+
+  // Whether the query gets a wake after `generation`, or the context news after `news`, within the time to look, while nobody
+  // else could use this thread.
+  bool WakeComes(const QueryState& query, uint64_t generation, ExecutionContext& context, uint64_t news) const {
     // When the result of the only context is complete, just the caller can go on. It ends the query itself if the context
     // does not run any more, and else it has to sleep once more. If there are others, one can still wake the rest. Who
     // had stopped looking would then need a new task, for nothing.
@@ -236,7 +241,7 @@ struct RuntimeState : MemoryObserver {
       if (query.IsTerminal() || cleanup_due.load(std::memory_order_relaxed) || (owner && owner != self) ||
           query.has_cpu_ready_.load(std::memory_order_acquire) ||
           !cpu->CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) return false;
-      if ((query.wake_state_.load(std::memory_order_acquire) >> 1) != generation) return true;
+      if ((query.wake_state_.load(std::memory_order_acquire) >> 1) != generation || NewsOf(context) != news) return true;
       if (std::chrono::steady_clock::now() >= end) return false;
       std::this_thread::yield();
     }
@@ -311,7 +316,12 @@ struct RuntimeState : MemoryObserver {
     else --query.cpu_ready_;
   }
 
+  void WaitsNoMore(QueryState& query) noexcept {
+    if (std::exchange(query.waits_, false)) ledger->waiting.fetch_sub(1, std::memory_order_relaxed);
+  }
+
   void StopLocked(QueryState& query) noexcept {
+    WaitsNoMore(query);
     if (query.phase_ != QueryState::Phase::Stopping) ++stopping_queries;
     query.phase_ = QueryState::Phase::Stopping;
     query.terminal_.store(true, std::memory_order_release);
@@ -342,7 +352,8 @@ struct RuntimeState : MemoryObserver {
       return {};
     const auto [held, reserved] = ledger->commitments();
     if (held >= options.memory_limit || reserved >= options.memory_limit - held || bytes > options.memory_limit - held - reserved) return {};
-    return std::make_shared<QueryBudget>(ledger, bytes);
+    auto budget = std::make_shared<QueryBudget>(ledger, bytes, std::nullopt, nullptr, 0, true);
+    return budget->state()->active ? budget : nullptr;
   }
 
   void AdmitLocked() noexcept {
@@ -361,11 +372,20 @@ struct RuntimeState : MemoryObserver {
               std::to_string(options.memory_limit) + "; release results and retry");
         }
         const auto free = reserved >= held_free ? 0 : held_free - reserved;
-        if (query->reservation_ > free) continue;
+        const auto waits = [&] { if (!std::exchange(query->waits_, true)) ledger->waiting.fetch_add(1, std::memory_order_relaxed); };
+        if (query->reservation_ > free) {
+          waits();
+          continue;
+        }
         if (CheckedSize(query->context_count_, sizeof(ExecutionContext)) > query->limit_) {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
         }
-        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get());
+        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get(), query->most_, true);
+        if (!query->budget_->state()->active) {  // Meanwhile a query that runs has got more.
+          query->budget_.reset();
+          waits();
+          continue;
+        }
         if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
@@ -380,9 +400,12 @@ struct RuntimeState : MemoryObserver {
           query->metadata_.Resize(sizeof(QueryState) + words * sizeof(query->first_io_word_));
           query->extra_io_ready_.store(true, std::memory_order_release);
         }
-        if (query->serial_start_ && query->context_count_ > 1)
+        if (query->serial_start_ && query->context_count_ > 1) {
+          query->first_parked_ = 1;
           query->wake_state_.fetch_or(1);
+        }
         query->phase_ = QueryState::Phase::Active;
+        WaitsNoMore(*query);
         query->cpu_ready_ = query->serial_start_ ? 1 : query->context_count_;
         RefreshCpu(*query);
         QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_admit, query.get());
@@ -405,6 +428,7 @@ struct RuntimeState : MemoryObserver {
     std::size_t context;
     bool cpu_task;
     uint64_t wake_generation;
+    uint64_t news = 0;
     InvokeResult result = InvokeResult::Cancelled;
     std::exception_ptr error;
     // Memory of the application that the step has let go of.
@@ -415,7 +439,7 @@ struct RuntimeState : MemoryObserver {
       if (query->profiler) {
         query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
       }
-      return query->runtime_->Complete(query, context, cpu_task, wake_generation, result, error, can_handoff, released, lost);
+      return query->runtime_->Complete(query, context, cpu_task, wake_generation, news, result, error, can_handoff, released, lost);
     }
   };
 
@@ -501,7 +525,9 @@ struct RuntimeState : MemoryObserver {
             slice_began.reset();
             for (unsigned turn = 0;; ++turn) {
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
+              const auto news = NewsOf(context);
               completion.wake_generation = gen;
+              completion.news = news;
               {
                 const ReleaseScope scope(completion.released);
                 completion.result = context.invoke(*query, index);
@@ -512,7 +538,7 @@ struct RuntimeState : MemoryObserver {
               if (completion.result == InvokeResult::Waiting ||
                   completion.result == InvokeResult::OutputBlocked) {
                 if (completion.released.empty() && !query->HasOutstandingIO(index) &&
-                    (query->wake_state_.load(std::memory_order_acquire) >> 1) != gen &&
+                    ((query->wake_state_.load(std::memory_order_acquire) >> 1) != gen || NewsOf(context) != news) &&
                     !query->ShouldYield() &&
                     !query->has_cpu_ready_.load(std::memory_order_acquire) &&
                     turn < 4) {
@@ -521,7 +547,7 @@ struct RuntimeState : MemoryObserver {
                 // The end of its own read is no wake, but Complete() lets it go on at once. And Complete() releases memory of
                 // the application, which can be waited for.
                 if (completion.released.empty() && !query->HasOutstandingIO(index) &&
-                    !std::atomic_ref(context.io_wake).load(std::memory_order_acquire) && WakeComes(*query, gen)) continue;
+                    !std::atomic_ref(context.io_wake).load(std::memory_order_acquire) && WakeComes(*query, gen, context, news)) continue;
                 break;
               }
               if (completion.result != InvokeResult::Ready ||
@@ -713,16 +739,24 @@ struct RuntimeState : MemoryObserver {
     Pump(lock, nullptr);
   }
 
-  void WakeLocked(QueryState& query) noexcept {
+  // Of the first `team` contexts, those that sleep.
+  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX) noexcept {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
+    std::size_t index = 0, first_parked = SIZE_MAX;
     for (auto& context : *query.contexts_) {
+      const auto place = index++;
       if (context.phase != ExecutionContext::Phase::Waiting) continue;
+      if (place >= team) {
+        first_parked = place;
+        break;
+      }
       context.phase = ExecutionContext::Phase::Ready;
       UpdateReadyCount(query, false, CpuReady(context));
       QUIXOTE_TRACE(if (CpuReady(context))
         task_trace::Record(task_trace::Kind::context_ready, &query, 0, ((&context - query.contexts_->data()) << 1) | 1);)
     }
-    query.wake_state_.fetch_and(~uint64_t{1});
+    query.first_parked_.store(first_parked, std::memory_order_seq_cst);
+    if (first_parked == SIZE_MAX) query.wake_state_.fetch_and(~uint64_t{1});
     RefreshCpu(query);
   }
 
@@ -754,7 +788,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   NextCpuTask Complete(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
-                       uint64_t wake_generation, InvokeResult result, std::exception_ptr error,
+                       uint64_t wake_generation, uint64_t news, InvokeResult result, std::exception_ptr error,
                        bool can_handoff, std::vector<std::shared_ptr<void>>& released, bool lost) noexcept {
     QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_begin);)
     NextCpuTask next;
@@ -778,9 +812,13 @@ struct RuntimeState : MemoryObserver {
             // Only mark the parked bit if no wake has arrived since invoke began.
             if (context.io_wake ||
                 (query->wake_state_.load(std::memory_order_acquire) >> 1) != wake_generation ||
-                (query->wake_state_.fetch_or(1) >> 1) != wake_generation)
+                (query->wake_state_.fetch_or(1) >> 1) != wake_generation) {
               context.phase = ExecutionContext::Phase::Ready;
-            else context.phase = ExecutionContext::Phase::Waiting;
+              break;
+            }
+            // First it says that it sleeps, and then it looks for news of its team. WakeTeam does both the other way round.
+            if (index < query->first_parked_.load(std::memory_order_relaxed)) query->first_parked_.store(index, std::memory_order_seq_cst);
+            context.phase = NewsOf(context) != news ? ExecutionContext::Phase::Ready : ExecutionContext::Phase::Waiting;
             break;
           case InvokeResult::Finished:
             context.phase = ExecutionContext::Phase::Finished;
@@ -946,6 +984,7 @@ struct RuntimeState : MemoryObserver {
       cleanup->profiler.reset();
       cleanup->session_.reset();
       cleanup->metadata_.Release();
+      if (ledger->pages) ledger->pages->QueryEnds();
       {
         std::lock_guard lock(mutex);
         cleanup->phase_ = QueryState::Phase::Done;
@@ -1228,7 +1267,35 @@ bool QueryState::ShouldYield() const {
   return others && runtime_->SliceIsOver();
 }
 
+static thread_local const QueryState::Team* team_here = nullptr;
+
+QueryState::Team::Team(QueryState& query, std::size_t size) noexcept
+    : query_(&query), size_(size), before_(team_here) {
+  if ((!team_here || team_here->query_ != &query) && size < query.context_count_) team_here = this;
+}
+QueryState::Team::~Team() { team_here = before_; }
+
+void QueryState::WakeTeam(std::size_t size) noexcept {
+  for (std::size_t i = 0; i < size; ++i) std::atomic_ref((*contexts_)[i].news).fetch_add(1, std::memory_order_seq_cst);
+  if (first_parked_.load(std::memory_order_seq_cst) < size) {
+    std::unique_lock lock(runtime_->mutex);
+    runtime_->WakeLocked(*this, size);
+    runtime_->PumpTasksLocked(lock);
+    return;
+  }
+  // As in Wake().
+  const auto active = runtime_->runnable.load(std::memory_order_acquire);
+  if (has_cpu_ready_.load(std::memory_order_acquire) || (active && active != reinterpret_cast<uintptr_t>(this))) runtime_->PumpTasks();
+}
+
 void QueryState::Wake() noexcept {
+  if (team_here && team_here->query_ == this) WakeTeam(team_here->size_);
+  else WakeAll();
+  // The query can have ended by now.
+  if (after_wake) after_wake();
+}
+
+void QueryState::WakeAll() noexcept {
   auto state = wake_state_.load();
   while (!(state & 1)) {
     if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
@@ -1245,7 +1312,13 @@ void QueryState::Wake() noexcept {
   runtime_->PumpTasksLocked(lock);
 }
 
-void QueryState::StartIO(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), false); }
+void QueryState::StartIO(std::size_t index, std::function<void()> body) {
+  if (auto* const failed = failed_reads_; failed && body)
+    body = [failed, read = std::move(body)] {
+      try { read(); } catch (...) { failed->store(true, std::memory_order_release); }
+    };
+  QueueIO(index, std::move(body), false);
+}
 void QueryState::StartPublish(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), true); }
 
 void QueryState::QueueIO(std::size_t index, std::function<void()> body, bool publish) {
@@ -1259,6 +1332,7 @@ void QueryState::QueueIO(std::size_t index, std::function<void()> body, bool pub
   if (profiler) context.io_profile = ProfileScope::Current();
   context.io = std::move(body);
   context.io_pending = true;
+  ++context.begun_io;
   IoWord(index).fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
   if (publish) {
     // This context still runs. When its task ends, and with each one after it, QueuePublishLocked looks again.
@@ -1324,6 +1398,8 @@ bool QueryState::IsLastTask() const noexcept {
   std::lock_guard lock(runtime_->mutex);
   return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
 }
+uint32_t QueryState::BegunIO(std::size_t index) const { return (*contexts_)[index].begun_io; }
+
 bool QueryState::HasOutstandingIO(std::size_t index) const {
   if (index >= context_count_ || (index >= 64 && !extra_io_ready_.load(std::memory_order_acquire))) return false;
   const auto& word = index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
@@ -1449,6 +1525,12 @@ std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
   return state.queries.size();
 }
 
+bool RuntimeAccess::HandsOverSteps(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.external_cpu_submitting;  // Each step goes without the lock, but this stays set until the last one has gone.
+}
+
 uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional<uint64_t> override) {
   return override.value_or(binding.session->limit);
 }
@@ -1487,7 +1569,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
-    std::size_t usual_contexts, const std::atomic<bool>* complete) {
+    std::size_t usual_contexts, const std::atomic<bool>* complete, uint64_t most) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1498,6 +1580,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
   query->SetExtra(usual_contexts);
+  query->SetMostMemory(most);
   query->SetComplete(complete);
   {
     if (runtime->IsForkedChild()) {
@@ -1632,9 +1715,12 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
+  state->ledger->memory_limit = options.memory_limit;
   state->ledger->pages = detail::PageHeap::Make({
       .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
                       options.memory_limit),
+      // Under the address sanitizer the C++ allocator takes all blocks then, as by default.
+      .always = options.kept_memory_limit && !detail::PageHeap::kSanitized,
       .memory_limit = options.memory_limit, .threads = options.cpu_threads});
   state->ledger->observer = state;
   return std::shared_ptr<Runtime>(new Runtime(std::move(state)));
@@ -1707,8 +1793,10 @@ void Session::RegisterQuery(std::string name, Query query) {
 }
 
 void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Table table,
-                                            const std::vector<std::string>& primary_key) {
-  Get(session)->Register(false, std::move(name), TableCatalogEntry{std::move(table)}, primary_key);
+                                            const std::vector<std::string>& primary_key,
+                                            std::shared_ptr<const UnreadColumns> unread,
+                                            std::shared_ptr<const RegisteredScan> scan) {
+  Get(session)->Register(false, std::move(name), TableCatalogEntry{std::move(table), std::move(unread), std::move(scan)}, primary_key);
 }
 
 void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Query query,
@@ -1848,6 +1936,10 @@ bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return sess
 void RuntimeAccess::CheckOpen(const Session& session) {
   if (session.runtime_->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   if (session.state_->closed) throw EngineError(ErrorCode::Invalid, "session is closed");
+}
+void RuntimeAccess::LetQueriesGrow(const Session& session) noexcept { session.state_->default_limit = true; }
+uint64_t RuntimeAccess::MostMemory(const SessionBinding& binding, std::optional<uint64_t> override) {
+  return !override && binding.session->default_limit ? binding.runtime->memory_limit() / 16 * kMostSixteenths : 0;
 }
 std::shared_ptr<SessionCatalog> CatalogAccess::Get(const Session& session) {
   return session.state_->catalog;

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-// What a file in tests/sql says. README.md there explains the words.
+// What a file in tests/sql or tests/sancho says. tests/sql/README.md explains the words.
 #pragma once
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -20,9 +22,11 @@ struct FormatError : std::runtime_error {
   std::size_t line;
 };
 
-// One statement or query. A loop has become one record for each of its values.
+// One statement, query or program. A loop has become one record for each of its values.
 struct Record {
-  bool query = false;
+  bool query = false;    // Its rows are compared. Also for a program that has to work.
+  bool program = false;  // `sql` is a program in Sancho.
+  std::shared_ptr<const std::map<std::string, std::string>> files{};  // Of a program: the texts of the files above it that it can use.
   std::size_t first = 0, line = 0, end = 0;  // Counted from 1: where its comment begins, its first word, and its last line.
   std::string sql{};
   std::string loop{};  // Such as "x = 3, y = a".
@@ -34,6 +38,7 @@ struct Record {
   // A query. `answer` is the number of lines before the first one of the answer. The first row has the names and types.
   bool rowsort = false, nosort = false;
   bool same = false;  // Without an answer in the file: that of a plain run is the right one.
+  std::size_t limit = 0;  // In KiB. One thread has to answer it with so much memory. 0 if the file does not say so.
   std::size_t answer = 0;
   std::vector<Row> expected{};
 
@@ -51,6 +56,7 @@ Lines AlignRows(const std::vector<Row>& rows);
 // Text as it is, or in quotes where SplitRow or a reader could take it for something else.
 std::string Quote(std::string_view text, bool always = false);
 std::size_t Width(std::string_view text);  // In characters.
+std::size_t Number(std::string_view text);  // 0 if this is not a whole number.
 
 // In a statement, an empty folder that each run of a file has for itself, and that is gone afterwards.
 inline constexpr std::string_view kRunFolder = "${folder}";

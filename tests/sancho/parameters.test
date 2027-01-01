@@ -1,0 +1,204 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', 10.5::DOUBLE, 1::BIGINT), ('A', 11.0, 40), ('B', 20.0, 5)) AS t(sym, price, size)
+
+# A `let` in the first column is a value for the whole program, and a parameter one that the caller can replace. A value can be made of
+# those above it, and a name of a table comes first.
+program
+let hour = 60 * 60
+let dear = "dear"
+parameter least : float = 11
+parameter lot : int = 5
+parameter none : text? = missing
+
+input trades
+  sym : text
+  price : float
+  size : int
+
+let rate = 1 / hour
+
+table result: each row of trades where price >= least
+  size = size + 1
+  lots = size / lot
+  kind = dear if price > 15 else "cheap"
+  part = price / hour
+  who  = none otherwise sym
+  same = rate == 1 / 3600
+----
+size int64  lots float64?  kind utf8  part float64           who utf8  same boolean
+41          8.2            cheap      0.0030555555555555557  A         true
+6           1.2            dear       0.005555555555555556   B         true
+
+# Also in an aggregate and in a table of groups.
+program
+parameter extra : int = 2
+
+input trades
+  sym : text
+  size : int
+
+table result: each group of trades by sym
+  total = sum(size * extra) + extra
+----
+sym utf8  total int64
+A         84
+B         12
+
+# A length added to the beginning of a bar makes another time of it, which is not that of the groups. So they stand by the symbol first.
+statement ok
+CREATE TABLE ticks AS SELECT * FROM (VALUES ('B', TIMESTAMPTZ '2026-01-05 14:30:00+00'), ('A', TIMESTAMPTZ '2026-01-05 14:30:03+00'), ('A', TIMESTAMPTZ '2026-01-05 14:30:01+00')) AS t(sym, ts)
+
+program
+parameter later : duration = 1 s
+
+input ticks
+  sym : text
+  time ts : instant
+
+table shifted: each group of ticks by sym, made = floor(ts, 2 s) + later
+
+table result: one group of shifted
+  first_sym = first(sym)
+  last_made = last(made)
+----
+first_sym utf8?  last_made timestamp(ns, UTC)?
+A                2026-01-05 14:30:01+00
+
+program error Invalid
+parameter least : float
+parameter most : float
+
+input trades
+  price : float
+
+table result: each row of trades where price from least through most
+  keep price
+----
+line 1, column 11: the program needs values for its parameters: 'least', 'most'
+    the caller gives them by name, or the program has one, as in `parameter least : float = 0`
+
+program error Invalid
+parameter least : int = 0.5
+
+input trades
+  price : float
+
+table result: each row of trades
+  keep price
+----
+line 1, column 25: 'least' is int, and this is decimal(1, 1)
+
+program error Invalid
+parameter least : int = missing
+
+input trades
+  price : float
+
+table result: each row of trades
+  keep price
+----
+line 1, column 25: this can be missing, and the type of 'least' allows none
+    write `int?`
+
+program error Invalid
+let a = b + 1
+let b = 2
+
+input trades
+  price : float
+
+table result: each row of trades
+  keep price
+----
+line 1, column 9: there is no 'b' above
+    a value for the whole program can only name others above it
+
+program error Invalid
+input trades
+  price : float
+
+table result: each row of trades
+  x = price * later
+
+let later = 2
+----
+line 5, column 15: there is no 'later' here
+    trades has price
+
+program error Invalid
+let trades = 2
+
+input trades
+  price : float
+
+table result: each row of trades
+  keep price
+----
+line 3, column 7: 'trades' has a value above
+    choose another name
+
+# A parameter counts as any value of its type, so a program does not become wrong by what somebody gives.
+program error Invalid
+parameter lot : int = 5
+
+input trades
+  size : int
+
+table result: each row of trades
+  x = 1 if size / lot > 2 else 0
+----
+line 7, column 23: this condition can be missing, and then neither side is right
+    write `(…) otherwise false`, or ask `is missing` first
+
+# Zeros at the end say nothing. Any other digit would be lost, and the same value from the caller is refused, too.
+program
+parameter share : decimal(9, 2) = 0.1200
+
+input trades
+  size : int
+
+table result: one group of trades
+  y = max(share)
+----
+y decimal128(9, 2)?
+0.12
+
+program error Invalid
+parameter share : decimal(9, 2) = 0.125
+
+input trades
+  size : int
+
+table result: each row of trades
+  y = share
+----
+line 1, column 35: this has 3 digits after the point, and the type of 'share' has 2
+    write the type with more digits, or the value with fewer
+
+program error Invalid
+parameter fee : decimal(9, 2) = 0.05
+parameter share : decimal(9, 2) = fee * 0.5
+
+input trades
+  size : int
+
+table result: each row of trades
+  y = share
+----
+line 2, column 39: this has 3 digits after the point, and the type of 'share' has 2
+
+# A program can ask whether a parameter is there, as it asks about a column.
+program
+parameter most : int? = 3
+parameter none : int?  = missing
+
+input trades
+  size : int
+
+table result: one group of trades where most is present
+  few  = sum(1 if size <= most else 0)
+  none = max(size if none is present and size > none else 0)
+----
+few int64  none int64?
+1          0

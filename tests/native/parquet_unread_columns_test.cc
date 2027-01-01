@@ -146,7 +146,7 @@ void NoStarLeavesItOut() {
     tables.Unread(query);
   const auto described = Rows(*tables.session.Execute("DESCRIBE t").table);
   CHECK(described.size() == 3);
-  const std::string columns[] = {"i|int64", "x|cannot be read", "s|utf8"};
+  const std::string columns[] = {"i|int64", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)", "s|utf8"};
   for (size_t i = 0; i < 3; ++i) CHECK(described[i].starts_with(columns[i]));
   tables.Is("SELECT u.* FROM t JOIN u USING (i)", {"1|7"});
   tables.Is("SELECT * EXCLUDE (t.x, s) FROM t JOIN u USING (i)", {"1|7"});
@@ -182,6 +182,8 @@ void NoOtherColumnStandsInForIt() {
 
 // A name with a dot can mean a field of it, also if another table has a struct of this name that can be read.
 void AStructThatCannotBeRead() {
+  for (const auto& [inside, type] : {std::pair{Inside::Struct, "struct"}, {Inside::List, "list"}, {Inside::Map, "map"}})
+    CHECK(Rows(*Tables(MadeInside(inside)).session.Execute("DESCRIBE t").table)[1].starts_with("x|" + std::string(type) + " (cannot be read)|"));
   Tables tables(MadeInside(Inside::Struct));
   tables.session.Execute("CREATE TABLE w AS SELECT CAST(1 AS BIGINT) AS i, {'a': CAST(7 AS BIGINT)} AS x");
   for (const std::string query : {"SELECT x.a FROM t", "SELECT x.* FROM t", "SELECT t.i FROM t WHERE x.a = 1", "SELECT i FROM w WHERE EXISTS (SELECT 1 FROM t WHERE x.a = 7)"}) tables.Unread(query);
@@ -223,9 +225,12 @@ void AllFilesHaveTheSameColumns() {
   const auto both = [&](const std::string& a, const std::string& b) { return " FROM read_parquet(['" + tables.Path(a) + "', '" + tables.Path(b) + "'])"; };
   tables.Is("SELECT sum(i) AS n" + both("t", "same"), {"12"});
   tables.Unread("SELECT x" + both("t", "same"));
-  for (const auto& [a, b] : {std::pair{"t", "without"}, {"without", "t"}, {"t", "more"}, {"more", "t"}}) tables.Refuses("SELECT sum(i) AS n" + both(a, b), "Parquet column: ", ErrorCode::Invalid);
-  // Only the first file decides what is left out.
-  tables.Unread("SELECT sum(i) AS n" + both("another", "t"));
+  // A column that one of them does not have, or that only one can be read in, matters as little until a query reads it.
+  for (const auto& [a, b] : {std::pair{"t", "without"}, {"without", "t"}, {"t", "more"}, {"more", "t"}, {"another", "t"}, {"t", "another"}}) {
+    tables.Is("SELECT sum(i) AS n" + both(a, b), {"12"});
+    tables.Unread("SELECT x" + both(a, b));
+    tables.Unread("SELECT *" + both(a, b));
+  }
 }
 
 void ARegisteredFileThatChanges() {

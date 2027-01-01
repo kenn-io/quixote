@@ -18,6 +18,7 @@
 #include "vendor/parquet/parquet_types.h"
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
+#include <cmath>
 #include <cstring>
 #include <utility>
 #include "quixote/error.h"
@@ -248,15 +249,15 @@ Buffer DecodedPages::Take(int64_t offset, const Page& page) {
 }
 
 ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder,
-    Type type, bool nullable, int64_t rows,
+    Type type, int16_t definition, int64_t rows,
     Codec codec, ValueEncoding encoding, DecodedPages* pages, bool save_pages)
     : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), dictionary_encoding_(encoding), rows_left_(rows),
-      nullable_(nullable) {
+      definition_(definition), nullable_(definition != 0) {
   if (type.is_nested()) return;
   if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type.has_byte_offsets() && !encoding.bytes) return;
-  if ((!type.integer_bits() && !type.is_floating() && type.id() != TypeId::Timestamp && type != Type::Date32 &&
-       !type.is_time() && type.id() != TypeId::Decimal128) ||
+  if ((!type.integer_bits() && !type.is_floating() && type != Type::Date32 && !type.has_unit() &&
+       type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
@@ -294,11 +295,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     }
     if (decoding_) {
       if (!AdvanceDecoder(decode_bytes)) return false;
-      auto decoded = std::move(decoded_).Freeze();
-      if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
-      encoded_.data = std::move(decoded);
-      decoding_ = false;
-      FinishPage(std::move(encoded_));
+      FinishDecoded();
       continue;
     }
     page_ = {};
@@ -327,6 +324,34 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     } else LoadPage(std::move(page));
   }
   return true;
+}
+
+void ColumnReader::FinishDecoded() {
+  auto decoded = std::move(decoded_).Freeze();
+  if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
+  encoded_.data = std::move(decoded);
+  decoding_ = false;
+  FinishPage(std::move(encoded_));
+}
+
+FloatEntries ColumnReader::ReadFloatEntries(PageInput& dictionary) {
+  if (!dictionary.Prepare()) Invalid("truncated Parquet dictionary");
+  auto page = dictionary.Take();
+  if (page.type != format::PageType::DICTIONARY_PAGE || page.skipped) Invalid("invalid Parquet dictionary page order");
+  LoadPage(std::move(page));
+  while (decoding_)
+    if (size_t quantum = SIZE_MAX; AdvanceDecoder(quantum)) FinishDecoded();
+  FloatEntries found;
+  const auto look = [&]<class Float>(Float value) {
+    for (size_t at = 0; at + sizeof(value) <= dictionary_.size(); at += sizeof(value)) {
+      std::memcpy(&value, dictionary_.data() + at, sizeof(value));
+      found.nan |= std::isnan(value);
+      if (value == 0) (std::signbit(value) ? found.minus_zero : found.zero) = true;
+    }
+  };
+  if (type_ == Type::Float32) look(float{});
+  else look(double{});
+  return found;
 }
 
 void ColumnReader::CheckDictionary(const Page& page) const {
@@ -407,21 +432,15 @@ void ColumnReader::LoadPage(Page page) {
 uint32_t ColumnReader::CountPresent(uint32_t rows) const {
   if (!nullable_ || !rows) return rows;
   if (page_levels_) return std::ranges::count(std::span(page_levels_->definitions).first(rows), page_levels_->max_def);
+  auto levels = definitions_;
+  if (levels.SkipValues(rows)) return rows;
+  if (levels.SkipNulls(rows)) return 0;
   uint32_t present = 0;
-  if (legacy_levels_) {
-    for (uint32_t i = legacy_offset_; i < legacy_offset_ + rows; ++i)
-      present += (legacy_levels_[i / 8] >> (7 - i % 8)) & 1;
-  } else {
-    auto levels = definitions_;
-    if (levels.ConsumeRepeated(1, rows)) return rows;
-    if (levels.ConsumeRepeated(0, rows)) return 0;
-    std::array<int16_t, 256> block;
-    while (rows) {
-      auto part = std::span(block).first(std::min<size_t>(rows, block.size()));
-      levels.Read(part);
-      for (auto level : part) present += level;
-      rows -= part.size();
-    }
+  std::array<int16_t, 256> block;
+  while (rows) {
+    const auto part = std::span(block).first(std::min<size_t>(rows, block.size()));
+    present += levels.Read(part);
+    rows -= part.size();
   }
   return present;
 }
@@ -583,26 +602,27 @@ void ColumnReader::FinishPage(Page page) {
   }
   seen_data_ = true;
   page_left_ = page.num_values;
-  legacy_levels_ = nullptr;
-  legacy_offset_ = 0;
+  bool packed_levels = false;
   if (page_levels_) {
     levels_bytes = page_levels_->Decode(page, {data, page_.size()}, v2);
     page_levels_->Take();
     page_left_ = page_levels_->definitions.size();
     rows_left_ -= page.num_values - page_left_;
   } else if (nullable_) {
-    if (v2) definitions_.Reset({data + page.repetition_bytes, std::size_t(page.definition_bytes)}, 1);
+    if (v2) definitions_.Reset({data + page.repetition_bytes, std::size_t(page.definition_bytes)}, definition_);
     else if (page.definition_encoding == format::Encoding::RLE) {
       if (bytes < 4) Invalid("truncated Parquet definition length");
       uint32_t length;
       std::memcpy(&length, data, sizeof(length));
       if (length > static_cast<uint32_t>(bytes - 4)) Invalid("truncated Parquet definition levels");
-      definitions_.Reset({data + 4, length}, 1);
+      definitions_.Reset({data + 4, length}, definition_);
       levels_bytes = 4 + length;
     } else if (page.definition_encoding == format::Encoding::BIT_PACKED) {
-      levels_bytes = (int64_t(page_left_) + 7) / 8;
-      if (levels_bytes > bytes) Invalid("truncated Parquet packed levels");
-      legacy_levels_ = data;
+      const auto packed = (int64_t(page_left_) * DefinitionLevels::BitsOf(definition_) + 7) / 8;
+      if (packed > bytes) Invalid("truncated Parquet packed levels");
+      levels_bytes = static_cast<int32_t>(packed);
+      packed_levels = true;
+      definitions_.ResetPacked({data, size_t(packed)}, definition_);
     } else throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet definition encoding");
   }
   plain_ = nullptr;
@@ -648,10 +668,10 @@ void ColumnReader::FinishPage(Page page) {
     plain_ = data + levels_bytes;
     plain_bytes_ = static_cast<int32_t>(size - levels_bytes);
     if (nullable_ && !page_levels_) {
-      if (legacy_levels_) legacy_levels_ = data;
+      if (packed_levels) definitions_.ResetPacked({data, size_t(levels_bytes)}, definition_);
       else {
         const auto prefix = v2 ? page.repetition_bytes : 4;
-        definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
+        definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, definition_);
       }
     }
   };
@@ -718,7 +738,7 @@ void ColumnReader::FinishPage(Page page) {
       break;
     }
     case format::Encoding::DELTA_BINARY_PACKED:
-      if (type_.is_floating() || encoding_.big_endian || width > 8)
+      if ((type_.is_floating() && !physical_.integers) || encoding_.big_endian || width > 8)
         Invalid("Parquet delta encoding requires integer storage");
       delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, static_cast<unsigned>(width * 8), page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
@@ -748,13 +768,17 @@ void ColumnReader::FinishPage(Page page) {
       plain_bytes_ = 0;
     } else if (delta_active_) {
       replace(present, encoding_.bytes, [&](std::byte* dest) {
-        std::array<int32_t, 1024> numbers;
-        for (uint32_t done = 0; done < present;) {
-          const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
-          delta_.Read(part);
-          Convert(std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
-          done += static_cast<uint32_t>(part.size());
-        }
+        const auto read = [&]<class Number>(Number) {
+          std::array<Number, 1024> numbers;
+          for (uint32_t done = 0; done < present;) {
+            const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
+            delta_.Read(part);
+            Convert(std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+            done += static_cast<uint32_t>(part.size());
+          }
+        };
+        if (width == sizeof(int64_t)) read(int64_t{});
+        else read(int32_t{});
       });
     } else {
       if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
@@ -783,9 +807,12 @@ void ColumnReader::AddLengths(std::span<const uint8_t> values, std::byte* to) co
 }
 
 void ColumnReader::Convert(std::span<const std::byte> from, std::byte* to) const {
-  if (ConvertNumbers(type_, physical_.stored, from, to)) return;
-  throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has an INT96 timestamp outside of the range of its type " +
-                                        type_.ToString() + ", in file \"" + std::string(file_) + "\"");
+  if (ConvertNumbers(type_, physical_, from, to)) return;
+  const auto start = "Parquet column \"" + std::string(name_) + "\" has ", file = "in file \"" + std::string(file_) + "\"";
+  if (physical_.integers)
+    throw EngineError(ErrorCode::Invalid, start + "an integer " + file + " that " + type_.ToString() + ", its type in other files, does not hold exactly. Read this file apart to keep it");
+  throw EngineError(ErrorCode::Invalid, start + (physical_.stored == kInt96Bytes ? "an INT96 timestamp" : "a time") + " outside of the range of its type " +
+                                        type_.ToString() + ", " + file);
 }
 
 // A column of up to 18 digits is stored in 64 bits in many places. Only a field of more than eight bytes can
@@ -887,17 +914,9 @@ int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
     return std::ranges::count(levels, 1);
   }
   // Callers inspect individual levels only when at least one value is null.
-  if (!legacy_levels_ && definitions_.ConsumeRepeated(1, count)) return count;
+  if (definitions_.SkipValues(count)) return count;
   levels.resize(count);
-  if (legacy_levels_) {
-    for (auto& level : levels) {
-      level = (legacy_levels_[legacy_offset_ / 8] >> (7 - legacy_offset_ % 8)) & 1;
-      ++legacy_offset_;
-    }
-  } else definitions_.Read(levels);
-  int present = 0;
-  for (int i = 0; i < count; ++i) present += levels[i];
-  return present;
+  return static_cast<int>(definitions_.Read(levels));
 }
 
 bool ColumnReader::CanBorrow(uint32_t count) const {
@@ -911,7 +930,7 @@ bool ColumnReader::CanBorrow(uint32_t count) const {
                                [&](auto level) { return level == page_levels_->max_def; });
   }
   auto levels = definitions_;
-  return !legacy_levels_ && levels.ConsumeRepeated(1, count);
+  return levels.SkipValues(count);
 }
 
 bool ColumnReader::ContainsConsecutiveKeys(int64_t first, uint32_t rows) const {
@@ -921,7 +940,7 @@ bool ColumnReader::ContainsConsecutiveKeys(int64_t first, uint32_t rows) const {
       uint64_t(rows) * encoding_.bytes > uint64_t(plain_bytes_)) return false;
   if (nullable_) {
     auto levels = definitions_;
-    if (legacy_levels_ || !levels.ConsumeRepeated(1, rows)) return false;
+    if (!levels.SkipValues(rows)) return false;
   }
   auto matches = [&]<typename T>() {
     for (uint32_t i = 0; i < rows; ++i) {
@@ -940,7 +959,7 @@ ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
   buffers.values = MutableBuffer::Allocate(budget_, std::size_t(count) * StorageWidth());
   if (nullable_) {
     auto definitions = definitions_;
-    if (page_levels_ || legacy_levels_ || !definitions.ConsumeRepeated(1, count))
+    if (page_levels_ || !definitions.SkipValues(count))
       buffers.validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
   }
   return buffers;
@@ -1078,8 +1097,7 @@ void ColumnReader::CheckPageEnd() const {
 template <class Word>
 Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers& buffers) {
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet read count");
-  if (borrowed_ && (!nullable_ || (page_levels_ ? CanBorrow(count) :
-                                  !legacy_levels_ && definitions_.ConsumeRepeated(1, count)))) {
+  if (borrowed_ && (!nullable_ || (page_levels_ ? CanBorrow(count) : definitions_.SkipValues(count)))) {
     const auto bytes = std::size_t(count) * sizeof(Word);
     if (bytes > static_cast<std::size_t>(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
     auto values = page_.Slice(reinterpret_cast<const std::byte*>(plain_) - page_.data(), bytes);
@@ -1147,7 +1165,7 @@ void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
 
 Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> selection,
     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
-  if (selection.size() == count) return Read(count, levels);
+  if (selection.size() == count || constant()) return Read(count, levels);
   if (assembled_) return GatherColumn(budget_, {"", type_}, Read(count, levels), selection);
   if (type_ == Type::Boolean) return ReadBooleans(count, levels, selection);
   if (type_.has_byte_offsets())

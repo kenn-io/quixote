@@ -420,7 +420,6 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_non_engine_only([]) is False
     assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only(["CMakeLists.txt"]) is False
-    assert pr_smoke.is_non_engine_only(["benchmarks/experiments/writer_compose/native-port.cmake"]) is False
     assert pr_smoke.touches_tpch_harness(["benchmarks/tpch/queries.py"]) is True
     assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
 
@@ -1549,6 +1548,30 @@ def test_the_first_builds_can_be_enough(
     assert (result.status, result.builds) == (status, 1) and bench.builds == ALL_BUILDS[:2]
 
 
+@pytest.mark.parametrize("driver", ["libquixote_adbc.so", "libquixote_adbc.dylib"])
+@pytest.mark.parametrize(("head_files", "headline", "line"), [
+    ({"_native.so": 21_500_000, "driver": 20_042_000}, "no regression", "+42 KB (+0.1%), now 41.5 MB"),
+    ({"_native.so": 21_500_000, "driver": 20_000_000}, "no regression", "no change (41.5 MB)"),
+    # The package has the engine only once.
+    ({"_native.so": 21_580_000}, "no regression", "-19.9 MB (-48.0%), now 21.6 MB"),
+    ({"_native.so": 21_580_000, "driver": 20_080_000}, "no regression, 160 KB larger",
+     "+160 KB (+0.4%), now 41.7 MB. Please say in the description what it is for. `scripts/code_size.py` shows where it is from"),
+])
+def test_the_comment_says_how_much_larger_the_libraries_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head_files: dict[str, int], headline: str, line: str, driver: str
+) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0})
+    for side, files in (("base", {"_native.so": 21_500_000, "driver": 20_000_000}), ("head", head_files)):
+        package = bench.work / "worktrees" / side / ".venv" / "lib" / "python3.14" / "site-packages" / "quixote"
+        package.mkdir(parents=True)
+        for name, size in files.items():
+            with (package / name.replace("driver", driver)).open("wb") as library:
+                library.truncate(size)  # Takes no space on the disk.
+        (package / "sql.py").write_text("not a library", encoding="utf-8")
+    comment = pr_smoke.render_comment(bench.compare())
+    assert f": {headline} (total no change)\n" in comment and f"\n- **Size:** {line}\n" in comment
+
+
 @pytest.mark.parametrize("shifted, attributable", [
     # A build that fails only with its code moved, or a base that fails, is not the pull request's fault.
     ({"build": RuntimeError("ld: out of memory")}, False),
@@ -1571,6 +1594,26 @@ def test_a_further_build_that_fails(
     result = bench.compare()
     assert result.status == "failed" and pr_smoke._is_pr_attributable_failure(result) is attributable
     assert str(next(iter(shifted.values()))) in (result.failure_detail or "")
+
+
+@pytest.mark.parametrize("moves", [True, False])
+def test_a_further_build_with_the_same_code_is_no_further_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moves: bool) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0 if side == "base" else 1200.0})
+    first = pr_smoke.prepare_worktree_and_build
+
+    def build(repo: Path, wt: Path, *args: Any, shift: int = 0, **kwargs: Any) -> None:
+        first(repo, wt, *args, shift=shift, **kwargs)
+        package = wt / ".venv" / "lib" / "python3.14" / "site-packages" / "quixote"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "_native.so").write_bytes(b"\x90" * (shift if moves else 0) + b"code of " + wt.name.encode())
+
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", build)
+    result = bench.compare()
+    if moves:
+        assert (result.status, result.builds) == ("slower", 4)
+    else:
+        assert result.status == "failed" and "is the same as the first one" in (result.failure_detail or "")
+        assert not pr_smoke._is_pr_attributable_failure(result)
 
 
 def test_noise_beside_a_further_build_leaves_no_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1990,7 +2033,8 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     source = wt / pr_smoke.SHIFTED_SOURCE
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=21040)
     assert len(uv_calls) == 4 and not stale.exists()
-    assert source.read_text(encoding="utf-8") == 'int f();\n\nasm(".text\\n.skip 21040, 0x90\\n");\n'
+    shifted = source.read_text(encoding="utf-8")
+    assert shifted.startswith("int f();\n") and "\\n.skip 21040, 0x90\\n" in shifted and (".no_dead_strip _QxPad" if sys.platform == "darwin" else '\\"axR\\"') in shifted
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=9008)
     assert source.read_text(encoding="utf-8").count("asm") == 1 and ".skip 9008," in source.read_text(encoding="utf-8")
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)

@@ -16,7 +16,8 @@ instructions, tests, and benchmark harness that keep the work honest.
 Quixote is a research project as much as a query engine. It tests how far AI
 coding agents can take systems software when held to strict rules for testing
 and measurement. Coding agents wrote most of the code under
-[AGENTS.md](../AGENTS.md), and a maintainer reviews and merges their work.
+[AGENTS.md](../AGENTS.md). A maintainer decides what is built and released, and
+an agent merges changes that pass every check and an automated review.
 
 ## Pick a problem
 
@@ -42,8 +43,8 @@ same work.
 
 You need [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja, and a
 C++20 compiler. The development build also uses `ccache` and, on Linux, the
-`mold` linker. Put them on `PATH` or install them into `prefix/` inside the
-checkout by following [development.md](development.md).
+`mold` linker. [development.md](development.md) shows how mise installs all but
+uv and the compiler inside the checkout.
 
 On Linux and macOS, once those tools are in place:
 
@@ -87,7 +88,7 @@ made that mistake.
 - **Who wrote it.** Add a `Co-authored-by` trailer naming the agent and model so
   the history records which agents did what.
 
-A maintainer reviews every pull request. Expect questions about evidence before
+A maintainer reviews your pull request. Expect questions about evidence before
 questions about style.
 
 ## Run the benchmark yourself

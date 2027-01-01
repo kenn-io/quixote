@@ -2,6 +2,7 @@
 // ORDER BY ... LIMIT over a Parquet file. The scan leaves out what cannot be among the best rows, and a second pass may
 // fetch their other columns. The answer has to be that of the same query over a table in memory, which does neither.
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -10,12 +11,14 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "parquet/file.h"
 #include "parquet_files.h"
 #include "pipeline.h"
@@ -25,6 +28,7 @@
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "sort.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
@@ -221,7 +225,8 @@ void TextKeysWithBoundsOfAnyWriter(const std::string& shared) {
 }
 
 // The best rows are too much for the memory. So the sort moves them to disk while the scan goes on testing rows against
-// its bound. With 64 MiB, each context keeps its own best rows until all of them spill together.
+// its bound. It does so with a third of the memory, and the best rows alone take more, so it does not depend on what the
+// contexts have at that moment. With 64 MiB, they find the best rows together before that.
 void BestRowsOnDiskSurviveTheBound(size_t contexts, uint64_t memory, int64_t rows, int64_t limit, size_t width) {
   Folder folder;
   std::filesystem::create_directory(folder.path / "spill");
@@ -249,6 +254,49 @@ void BestRowsOnDiskSurviveTheBound(size_t contexts, uint64_t memory, int64_t row
     CHECK(runtime->stats().total_spilled_bytes > spilled);
   }
   CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+// The pages of the scan fill the memory, so the sort writes runs that are too short to find a bound in one of them. Their marks give
+// one together, and the scan drops rows. How many depends on how far ahead it is. See ShortRunsFindABound() in sort_memory_test.cc.
+void ShortRunsBoundTheScan(size_t contexts, const std::string& key, int64_t limit, uint64_t memory) {
+  constexpr int64_t kRows = 300000;
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  const auto runtime = MakeTestRuntime({.cpu_threads = contexts, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"});
+  Session session(runtime, 512 << 20);
+  WriteParquet(session.Sql("SELECT k, k // 1000 AS ties, range AS id FROM (SELECT range, range * 7919 % " + std::to_string(kRows) + " AS k FROM range(" + std::to_string(kRows) + "))"),
+               folder / "t.parquet", {.row_group_rows = 30000, .page_rows = 30000});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  const auto sql = "SELECT k, id FROM t ORDER BY " + key + " LIMIT " + std::to_string(limit);
+  const auto read = [](ResultStream& stream) {
+    std::vector<std::string> rows;
+    while (const auto batch = stream.Next())
+      for (uint64_t row = 0; row < batch->num_rows(); ++row) rows.push_back(detail::ShowRow(*batch, row));
+    return rows;
+  };
+  auto stream = session.Sql(sql).Stream({.memory_limit = memory, .max_contexts = contexts, .profile = true}), in_memory = session.Sql(sql).Stream({.max_contexts = 1});
+  const auto rows = read(stream);
+  CHECK(rows == read(in_memory) && int64_t(rows.size()) == limit);
+  CHECK(stream.profile()->total_spilled_bytes > 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+// The texts of the key get shorter from run to run, and the longest ones come first in the order. So the marks of the first runs stay,
+// and those of later ones must not count as if all were as short.
+void MarksOfLongTextsTakeLittle() {
+  constexpr uint64_t kMemory = 2 << 20;
+  constexpr int64_t kLimit = 3000;
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  const auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"});
+  Session session(runtime, 512 << 20);
+  WriteParquet(session.Sql("SELECT repeat('a', 4000 // (1 + range // 500)) || range AS s, range AS id FROM range(20000)"), folder / "t.parquet", {.row_group_rows = 500, .page_rows = 50});
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  detail::MostBytesOfMarks() = 0;
+  int64_t rows = 0;
+  auto stream = session.Sql("SELECT s, id FROM t ORDER BY s DESC LIMIT " + std::to_string(kLimit)).Stream({.memory_limit = kMemory, .max_contexts = 1});
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == kLimit && detail::MostBytesOfMarks() > 0 && detail::MostBytesOfMarks() <= kMemory / 128);
 }
 
 // Threads share the rows of a large group in the second pass too. A row where two parts meet must neither be lost nor come
@@ -341,6 +389,67 @@ std::vector<std::string> Shown(const Table& table) {
   for (const auto& batch : table.batches())
     for (uint64_t row = 0; row < batch.num_rows(); ++row) rows.push_back(detail::ShowRow(batch, row));
   return rows;
+}
+
+// One context asks for the other columns of the best rows, which a scan of its own then reads. That ends only when all contexts have
+// seen its end. So those that sleep by then, because the first scan is over, have to hear of it. That is so in a third of the orders.
+// It does not show with a row group of 32,768 rows or fewer, which a scan reads in one step.
+void AllHearOfTheFetch() {
+  Folder folder;
+  Session writes(MakeTestRuntime({1, 1, 1 << 30}));
+  WriteParquet(writes.Sql("SELECT range * 7919 % 400009 AS k, range * 104729 % 1000003 AS a FROM range(33000)"), folder / "t.parquet",
+               {.row_group_rows = 33000, .page_rows = 1000});
+  auto [runtime, order] = ChosenOrder::Make({2, 2, 1 << 30}, ChosenOrder::Calls::AreSteps);
+  Session session(runtime);
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  for (uint64_t seed = 0; seed < 20; ++seed) {
+    order->Seed(seed);
+    auto stream = session.Sql("SELECT * FROM t ORDER BY k LIMIT 1").Stream();
+    CHECK(order->TakeAll(stream) == 1);
+  }
+}
+
+// A few rows of each row group pass the filter. Together they are soon enough to bound the scan, also if many contexts take
+// them in turns. How many rows come after that depends on the turns, so the test chooses them.
+void FewRowsBoundTheScanOfManyContexts() {
+  Folder folder;
+  Session writes(MakeTestRuntime({1, 1, 1 << 30}));
+  // Of the 128 rows of a page, two pass.
+  WriteParquet(writes.Sql("SELECT range * 7919 % 65536 AS k, range * 7919 % 65536 // 128 AS ties, range AS id, range % 64 AS g, 'text ' || (range * 31 % 65536) AS s, "
+                           "CASE WHEN range % 8192 <> 7 THEN range * 7919 % 65536 END AS n FROM range(65536)"),
+               folder / "t.parquet", {.row_group_rows = 1024, .page_rows = 128});
+  auto [runtime, order] = ChosenOrder::Make({1, 1, 1 << 30});
+  Session session(runtime);
+  session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
+  for (const std::string by : {"k LIMIT 40", "k LIMIT 30 OFFSET 10", "k DESC LIMIT 40", "n NULLS FIRST LIMIT 40", "n DESC NULLS LAST LIMIT 40", "ties LIMIT 40",
+                               "ties, id DESC LIMIT 40", "s LIMIT 40"}) {
+    const auto query = session.Sql("SELECT * FROM t WHERE g = 7 ORDER BY " + by);
+    const auto run = [&](size_t contexts, uint64_t seed) {
+      order->Seed(seed);
+      order->LetSomeWait(seed % 2 ? 8 : 1);
+      auto collection = detail::QueryAccess::StartCollect(query, {.max_contexts = contexts, .profile = true});
+      order->RunAll();
+      if (!collection.WaitFor(std::chrono::milliseconds(0))) throw std::runtime_error(by + ": the query stands still");
+      const auto result = collection.Finish();
+      const auto profile = *result.profile();
+      return std::pair(Shown(result), Find(profile, "TopK")->rows_in);
+    };
+    const auto [rows, taken] = run(1, 0);
+    CHECK(rows.size() >= 30 && taken < 800);  // Of 1,024 that pass.
+    for (const size_t contexts : {4, 16, 32}) {
+      // Each context goes on with up to two pages that it began before the bound was as good as it is now. And the row groups
+      // come in another order, which makes fewer rows more or less than the LIMIT. A heap for each context would take about 70 to 850 more, but 30 to 340 for the text.
+      const auto most = taken + 40 + 4 * contexts;
+      // Of 400 orders, those that come nearest to it. Two are enough to find a heap for each context, whatever the key is.
+      const std::vector<uint64_t> seeds = {240, 97, 32, 133, 126, 373};
+      for (const auto seed : std::span(seeds).first(by == "k LIMIT 40" ? 6 : 2)) {
+        const auto [same, more] = run(contexts, seed);
+        if (same != rows || more > most)
+          throw std::runtime_error(by + " with " + std::to_string(contexts) + " contexts and seed " + std::to_string(seed) + ": " + (same == rows ? "the right rows, " : "other rows, ") +
+                                   std::to_string(more) + " taken, and " + std::to_string(taken) + " with one");
+      }
+    }
+  }
 }
 
 // The answers over the file `t` are those over the same rows in memory. With one context, the best row group comes first.
@@ -465,15 +574,17 @@ void FailsAtTheZero(Session& session, const std::string& sql) {
   throw std::runtime_error("no error: " + sql);
 }
 
-// The last row group has the zero, and none of the first rows.
+// The last row group has the zero, and none of the first rows. The error counts if the order or the condition needs the value.
 void AnErrorInARowThatLoses() {
   Folder folder;
   Session session(MakeTestRuntime({1, 1, 1 << 30}));
   WriteParquet(session.Sql("SELECT range AS k, lpad(range::VARCHAR, 5, '0') AS s, CASE WHEN range = 2047 THEN 0 ELSE 1 END AS d FROM range(2048)"), folder / "t.parquet",
                {.row_group_rows = 256, .page_rows = 64});
   session.RegisterQuery("t", ScanParquet(session, folder / "t.parquet"));
-  for (const std::string sql : {"SELECT k FROM t WHERE 100 % d >= 0 ORDER BY k LIMIT 2", "SELECT k, 100 % d AS m FROM t ORDER BY k LIMIT 2", "SELECT s FROM t WHERE 100 % d >= 0 ORDER BY s LIMIT 2"})
+  for (const std::string sql : {"SELECT k FROM t WHERE 100 % d >= 0 ORDER BY k LIMIT 2", "SELECT k, 100 % d AS m FROM t ORDER BY m, k LIMIT 2", "SELECT s FROM t WHERE 100 % d >= 0 ORDER BY s LIMIT 2"})
     FailsAtTheZero(session, sql);
+  const auto result = session.Sql("SELECT k, 100 % d AS m FROM t ORDER BY k LIMIT 2").Collect();
+  CHECK(Values(result) == (std::vector<Cell>{0, 1}) && Values(result, 1) == (std::vector<Cell>{0, 0}));
 }
 
 // A second pass fetches the other columns of the first rows, if it can leave out most pages.
@@ -504,7 +615,10 @@ void ASecondPassFetchesTheOtherColumns() {
       {"SELECT * FROM t WHERE id < 3 ORDER BY k1 DESC LIMIT 5 OFFSET 10", 0, true}, {"SELECT * FROM t WHERE k1 > 99999 ORDER BY k1 DESC LIMIT 10", 0, true},
       {"SELECT * FROM t WHERE id < 5 ORDER BY k1 DESC LIMIT 20", 0, true}, {"SELECT * FROM t WHERE flag = true ORDER BY k1 DESC NULLS LAST LIMIT 12", 0, true},
       {"SELECT id, text, dec28, flag FROM t ORDER BY k1 DESC NULLS LAST LIMIT 12", 0, true},
-      {"SELECT id, text LIKE '%_1%' AS has_one, dec18 FROM t ORDER BY k1 + 10 DESC NULLS LAST LIMIT 12", 0, true}, {"SELECT * FROM t ORDER BY k1 DESC LIMIT 5 OFFSET 2040", 0, false}});
+      {"SELECT id, text LIKE '%_1%' AS has_one, dec18 FROM t ORDER BY k1 + 10 DESC NULLS LAST LIMIT 12", 0, true},
+      // However far down a page is, only its rows are fetched. Equal keys keep the order of the file.
+      {"SELECT * FROM t ORDER BY k1 DESC LIMIT 5 OFFSET 1000", 0, true}, {"SELECT * FROM t ORDER BY k1 DESC LIMIT 15 OFFSET 2040", 0, true},
+      {"SELECT * FROM t WHERE id >= 20 ORDER BY k1 DESC LIMIT 5 OFFSET 2028", 0, true}});
 
   const ParquetWriteOptions pages{.row_group_rows = 300, .page_rows = 4, .overwrite = true};
   with("range AS k, range AS p, 'v' || range AS txt FROM range(3000)", pages, {
@@ -513,21 +627,23 @@ void ASecondPassFetchesTheOtherColumns() {
       {"SELECT k FROM t ORDER BY k DESC LIMIT 10", 0, false}, {"SELECT k, p FROM t WHERE p >= 0 ORDER BY k DESC LIMIT 10", 0, false},
       // No rows, all rows, or too many.
       {"SELECT * FROM t ORDER BY k DESC LIMIT 0", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 5000", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 1500", 0, false},
-      {"SELECT * FROM t ORDER BY k DESC LIMIT 10 OFFSET 2040", 0, false},
+      {"SELECT * FROM t ORDER BY k DESC LIMIT 1500 OFFSET 1400", 0, false}, {"SELECT * FROM t ORDER BY k DESC LIMIT 10 OFFSET 2040", 0, true},
       // A join has its own filter for the scan.
       {"SELECT t.k, t.txt, d FROM t JOIN (SELECT range * 10 AS k, range AS d FROM range(300)) AS dim ON t.k = dim.k ORDER BY t.k DESC LIMIT 10", 0, false}});
   // The row that loses divides by zero.
-  FailsAtTheZero(session, "SELECT k, 100 % p AS m FROM t ORDER BY k DESC LIMIT 5");
+  FailsAtTheZero(session, "SELECT k, 100 % p AS m FROM t ORDER BY m DESC LIMIT 5");
+  CHECK(Values(session.Sql("SELECT k, 100 % p AS m FROM t ORDER BY k DESC LIMIT 2").Collect(), 1) == (std::vector<Cell>{100, 100}));
 
   // The footer says how many pages there are, in the page index or in counts for each encoding.
   for (const uint32_t page : {50, 10'000})
     with("range * 7919 % 20000 AS k, range * 3 % 9973 AS a, range * 4 % 9973 AS b, range * 5 % 9973 AS c FROM range(20000)",
          {.row_group_rows = 10'000, .page_rows = page, .overwrite = true},
          {{"SELECT * FROM t ORDER BY k LIMIT 30", 0, page == 50}, {"SELECT * FROM t ORDER BY k LIMIT 3000", 0, false}, {"SELECT k, b FROM t ORDER BY k LIMIT 30", 0, page == 50}}, {2});
-  // The scan can use a column to leave out rows, but not a sum.
+  // The scan can use a column to leave out rows, or a sum with a constant, but not a DOUBLE.
   with(unless(29, "range * 7 % 53 - 25") + " AS a, " + unless(31, "range * 13 % 41 - 20") + " AS b, range AS id, 'row_' || range || repeat('x', 60) AS text FROM range(35000)",
        {.row_group_rows = 5000, .page_rows = 512, .overwrite = true},
-       {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, true}}, {4});
+       {{"SELECT * FROM t ORDER BY a DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false}, {"SELECT * FROM t ORDER BY a + 1 DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, false},
+        {"SELECT * FROM t ORDER BY a::DOUBLE DESC NULLS LAST, b NULLS FIRST LIMIT 500", 0, true}}, {4});
 }
 
 // Each of twelve row groups has one of the first rows, at the end of a large page. Random numbers are stored as they are, so a
@@ -555,6 +671,68 @@ void FetchedRowsLeaveTheirPages() {
   CHECK(Find(profile, "Fetch"));
   for (int c = 0; c < 5; ++c) CHECK(Values(result, c) == expected[c]);
 }
+// Fetched rows cannot go to disk. So with a directory, a query fetches few rows, texts or not, and sorts whole rows if they are
+// many, or if it has little memory. A collected result that is just these rows has them in memory anyway.
+void WithADirectoryItFetchesFewRows() {
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  Session memory(MakeTestRuntime({4, 2, 1 << 30}));
+  Session session(MakeTestRuntime({.cpu_threads = 4, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"}), 512 << 20);
+  EnableParquetSql(session);
+  // The second file has its columns in another order, one more, and one less.
+  const std::string first = "SELECT range AS id, range * 7919 % 20000 AS k, 'row ' || range || repeat('x', range % 40) AS text, [range, 7] AS l, range * 0.5e0 AS x FROM range(12000)",
+                    second = "SELECT 'late' AS more, 'row ' || range AS text, range AS id, [range] AS l, range * 7919 % 20000 AS k FROM range(12000, 20000)";
+  const ParquetWriteOptions pages{.row_group_rows = 2000, .page_rows = 50};
+  WriteParquet(memory.Sql(first), folder / "a.parquet", pages);
+  WriteParquet(memory.Sql(second), folder / "b.parquet", pages);
+  memory.Execute("CREATE TABLE t AS " + first + " UNION ALL BY NAME " + second);
+  session.Execute("CREATE VIEW t AS SELECT * FROM read_parquet(['" + folder / "a.parquet" + "', '" + folder / "b.parquet" + "'], union_by_name = true)");
+  struct Case { std::string sql; uint64_t memory_limit; bool fetch; };
+  const auto few = [](const std::string& columns, const std::string& rows) { return "SELECT " + columns + " FROM (SELECT * FROM t WHERE id >= 100 ORDER BY k " + rows + ") AS u"; };
+  for (const auto& [sql, limit, fetch] : std::vector<Case>{
+           {few("id + 1 AS next, text, more, l, x", "LIMIT 10"), 256 << 20, true}, {few("*", "DESC LIMIT 20 OFFSET 15"), 256 << 20, true},
+           {few("upper(text) AS big, id", "LIMIT 7 OFFSET 19890"), 256 << 20, true}, {few("id, k * 2 AS twice", "LIMIT 10"), 256 << 20, false},  // Only numbers, which one pass reads as well.
+           {few("id + 1 AS next, text, more, l, x", "LIMIT 10"), 16 << 20, true}, {few("id + 1 AS next, text, more, l, x", "LIMIT 10"), 8 << 20, false}, {few("id + 1 AS next, text, more, l, x", "LIMIT 5000"), 256 << 20, false},
+           {few("*", "LIMIT 3 OFFSET 30000"), 256 << 20, true}, {"SELECT * FROM (SELECT * FROM t WHERE id < 0 ORDER BY k LIMIT 10) AS u", 256 << 20, true},
+           {"SELECT id + 1 AS next, s, r, x, more, l FROM (SELECT *, repeat('z', 50) AS s, text AS r FROM t ORDER BY k LIMIT 10) AS u", 256 << 20, true}}) {
+    const auto expected = Shown(memory.Sql(sql).Collect());
+    const auto collected = session.Sql(sql).Collect({.memory_limit = limit, .max_contexts = 4, .profile = true});
+    auto stream = session.Sql(sql).Stream({.memory_limit = limit, .max_contexts = 4, .profile = true});
+    std::vector<std::string> streamed;
+    while (const auto batch = stream.Next())
+      for (uint64_t row = 0; row < batch->num_rows(); ++row) streamed.push_back(detail::ShowRow(*batch, row));
+    for (const auto& profile : {*collected.profile(), *stream.profile()})
+      if (bool(Find(profile, "Fetch")) != fetch) throw std::runtime_error(sql);
+    CHECK(Shown(collected) == expected && streamed == expected);
+  }
+}
+// The few best rows have by far the longest texts, which nobody knows before. Together they do not fit into the memory of the query. So
+// they have to go to disk, or share a text that is there once, and go out one after the other.
+void LongTextsGoToDisk(const std::string& text, const std::string& column, bool sizes, bool shared) {
+  constexpr int64_t kBest = 100, kLength = 256 << 10;
+  Folder folder;
+  std::filesystem::create_directory(folder.path / "spill");
+  Session session(MakeTestRuntime({.cpu_threads = 2, .io_threads = 2, .memory_limit = 1 << 30, .spill_directory = folder.path / "spill"}), 512 << 20);
+  const auto path = folder / "t.parquet";
+  WriteParquet(session.Sql("SELECT k, CASE WHEN k < 100 THEN " + text + " ELSE 'short' END AS s, sqrt(k) AS a, sqrt(k + 0.1e0) AS b "
+                           "FROM (SELECT range * 7 % 10000 AS k FROM range(10000))"), path, {.row_group_rows = 10000, .page_rows = 20});
+  if (!sizes) EditFooter(path, [](format::FileMetaData& file) {
+    for (auto& group : file.row_groups)
+      for (auto& part : group.columns) part.meta_data.__isset.size_statistics = false;
+  });
+  session.RegisterQuery("t", ScanParquet(session, path));
+  auto stream = session.Sql("SELECT k, " + column + " AS s, a, b FROM t ORDER BY k LIMIT " + std::to_string(kBest)).Stream({.memory_limit = 16 << 20, .max_contexts = 2, .profile = true});
+  int64_t next = 0;
+  while (const auto batch = stream.Next())
+    for (uint64_t row = 0; row < batch->num_rows(); ++row, ++next) {
+      const auto columns = detail::Columns(*batch);
+      CHECK(reinterpret_cast<const int64_t*>(columns[0].values.data())[columns[0].offset + row] == next);
+      CHECK(detail::StringAt(columns[1], row)->size() >= kLength);
+    }
+  CHECK(next == kBest);
+  const auto profile = *stream.profile();
+  CHECK(Find(profile, "Fetch") && (shared || profile.total_spilled_bytes > 0));
+}
 }  // namespace
 
 int main() {
@@ -562,13 +740,23 @@ int main() {
   RUN(TextKeysWithBoundsOfAnyWriter(std::string(64, 'p')));
   RUN(BestRowsOnDiskSurviveTheBound(1, 3 << 20, 1536, 300, 4 << 10));
   RUN(BestRowsOnDiskSurviveTheBound(4, 3 << 20, 1536, 300, 4 << 10));
-  RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 250, 64 << 10));
+  RUN(BestRowsOnDiskSurviveTheBound(4, 64 << 20, 1024, 400, 64 << 10));
+  for (const size_t contexts : {1, 4}) RUN(ShortRunsBoundTheScan(contexts, "k", 10000, 2 << 20));
+  for (const size_t contexts : {1, 4}) RUN(ShortRunsBoundTheScan(contexts, "k", 40000, 3 << 20));
+  RUN(ShortRunsBoundTheScan(1, "ties DESC, id", 10000, 2 << 20));
+  RUN(MarksOfLongTextsTakeLittle());
   RUN(ReadsOnlyGroupsThatCanWin());
+  RUN(AllHearOfTheFetch());
+  RUN(FewRowsBoundTheScanOfManyContexts());
   RUN(NullsAfterTheBestValue());
   RUN(EqualKeysInSeveralFiles());
   RUN(AnErrorInARowThatLoses());
   RUN(ASecondPassFetchesTheOtherColumns());
   RUN(FetchedRowsLeaveTheirPages());
+  RUN(WithADirectoryItFetchesFewRows());
+  for (const bool sizes : {true, false}) RUN(LongTextsGoToDisk("repeat('y', 262144 + k)", "s", sizes, false));
+  RUN(LongTextsGoToDisk("repeat('y', 262144)", "s", false, true));
+  RUN(LongTextsGoToDisk("'short'", "repeat('z', 262144)", true, true));
   RUN(ThreadsShareTheRowsToFetch());
   RUN(BestRowsNearTheMemoryLimit(10, 625, 4 << 20));
   RUN(BestRowsNearTheMemoryLimit(5000, 225, 5 << 20));

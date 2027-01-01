@@ -4,12 +4,25 @@
 #include <cstring>
 #include <limits>
 #include <unordered_set>
+#include <vector>
 
 namespace quixote::detail::interop {
 void Check(int code, const ArrowError& error) {
   if (code == 0) return;
   if (code == ENOMEM) throw std::bad_alloc();
   throw EngineError(ErrorCode::Invalid, error.message[0] ? error.message : "invalid Arrow C data");
+}
+namespace {
+// As in "struct<a: int64, b: duration('s')>".
+std::string TypeName(const ArrowSchema* schema) {
+  if (!std::strcmp(schema->format, "n")) return "null";
+  char text[200];
+  const auto length = ArrowSchemaToString(schema, text, sizeof(text), 1);
+  return length < int64_t{sizeof(text)} ? text : std::string(text) + "...";
+}
+}  // namespace
+void RefuseType(const ArrowSchema* schema) {
+  throw EngineError(ErrorCode::NotImplemented, "the type " + TypeName(schema) + " is not supported");
 }
 namespace {
 TimeUnit UnitFromArrow(ArrowTimeUnit unit) {
@@ -51,9 +64,7 @@ ArrowSchemaView View(const ArrowSchema* schema) {
   }
   ArrowSchemaView view{}; ArrowError error{};
   Check(ArrowSchemaViewInit(&view, schema, &error), error);
-  if (view.extension_name.data || view.extension_metadata.data) {
-    throw EngineError(ErrorCode::NotImplemented, "extension arrays are unsupported");
-  }
+  if (view.extension_name.data || view.extension_metadata.data) RefuseType(schema);
   return view;
 }
 Metadata ReadMetadata(const char* data) {
@@ -71,7 +82,7 @@ Metadata ReadMetadata(const char* data) {
   }
   return result;
 }
-Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
+Field ReadField(const ArrowSchema* schema, unsigned depth = 0) {
   if (depth > 32) throw EngineError(ErrorCode::Invalid, "nested type depth exceeds 32");
   auto view = View(schema);
   Type type;
@@ -79,18 +90,18 @@ Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
     case NANOARROW_TYPE_STRUCT: {
       std::vector<Field> fields;
       for (int64_t i = 0; i < schema->n_children; ++i)
-        fields.push_back(ReadField(schema->children[i], false, depth + 1));
+        fields.push_back(ReadField(schema->children[i], depth + 1));
       type = Type::Struct(std::move(fields));
       break;
     }
     case NANOARROW_TYPE_MAP: {
       const auto* entries = schema->children[0];
-      auto pair = ReadField(entries, false, depth + 1);
+      auto pair = ReadField(entries, depth + 1);
       type = Type::Map(pair.type.fields()[0], pair.type.fields()[1], schema->flags & ARROW_FLAG_MAP_KEYS_SORTED);
       break;
     }
     case NANOARROW_TYPE_LIST: case NANOARROW_TYPE_LARGE_LIST: {
-      auto item = ReadField(schema->children[0], false, depth + 1);
+      auto item = ReadField(schema->children[0], depth + 1);
       type = view.type == NANOARROW_TYPE_LIST ? Type::List(std::move(item)) : Type::LargeList(std::move(item));
       break;
     }
@@ -113,17 +124,17 @@ Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
     case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64:
       type = Type::Time(UnitFromArrow(view.time_unit));
       break;
+    case NANOARROW_TYPE_DURATION: type = Type::Duration(UnitFromArrow(view.time_unit)); break;
     case NANOARROW_TYPE_STRING: type = Type::Utf8; break;
     case NANOARROW_TYPE_INT64: type = Type::Int64; break;
     case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
     case NANOARROW_TYPE_DATE32: type = Type::Date32; break;
     case NANOARROW_TYPE_DECIMAL128:
-      if (view.decimal_scale < 0 || view.decimal_scale > view.decimal_precision)
-        throw EngineError(ErrorCode::NotImplemented, "unsupported decimal scale");
+      if (view.decimal_scale < 0 || view.decimal_scale > view.decimal_precision) RefuseType(schema);
       type = Type::Decimal128(view.decimal_precision, view.decimal_scale); break;
-    default: throw EngineError(ErrorCode::NotImplemented, "unsupported Arrow scalar type");
+    default: RefuseType(schema);
   }
-  return {schema->name && schema->name[0] ? schema->name : (primitive ? "value" : ""), type,
+  return {schema->name ? schema->name : "", type,
           bool(schema->flags & ARROW_FLAG_NULLABLE), ReadMetadata(schema->metadata)};
 }
 void WriteMetadata(const Metadata& metadata, ArrowSchema* out) {
@@ -191,6 +202,9 @@ void WriteField(const Field& field, ArrowSchema* child) {
                                        field.type.id() == TypeId::kTime32 ? NANOARROW_TYPE_TIME32 : NANOARROW_TYPE_TIME64,
                                        UnitToArrow(field.type.unit()), nullptr), error);
       break;
+    case TypeId::kDuration:
+      Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_DURATION, UnitToArrow(field.type.unit()), nullptr), error);
+      break;
     case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
     case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;
     case TypeId::Boolean: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BOOL), error); break;
@@ -207,24 +221,40 @@ void WriteField(const Field& field, ArrowSchema* child) {
 }
 }  // namespace
 
-Schema ReadSchema(const ArrowSchema* schema) {
-  if (NeedsNormalize(schema)) {
-    Owned<ArrowSchema> normalized;
-    NormalizeSchema(schema, &normalized.value);
-    return ReadSchema(&normalized.value);
-  }
-  auto view = View(schema);
+Field ReadColumn(const ArrowSchema* schema) {
+  if (!NeedsNormalize(schema)) return ReadField(schema);
+  Owned<ArrowSchema> normalized;
+  NormalizeSchema(schema, &normalized.value);
+  return ReadField(&normalized.value);
+}
+Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread) {
   Schema result;
-  if (view.type == NANOARROW_TYPE_STRUCT) {
-    result.metadata = ReadMetadata(schema->metadata);
-    for (int64_t i = 0; i < schema->n_children; ++i) result.fields.push_back(ReadField(schema->children[i], false));
-  } else {
-    result.fields.push_back(ReadField(schema, true));
+  if (!schema || !schema->format || std::strcmp(schema->format, "+s")) {
+    auto& column = result.fields.emplace_back(ReadColumn(schema));
+    if (column.name.empty()) column.name = "value";
+    return result;
   }
+  CheckSchemaTree(schema);
+  (void)View(schema);
+  result.metadata = ReadMetadata(schema->metadata);
   std::unordered_set<std::string> names;
-  for (const auto& field : result.fields) {
-    if (!names.insert(field.name).second) throw EngineError(ErrorCode::Invalid, "duplicate column name");
+  UnreadColumns others;
+  for (int64_t i = 0; i < schema->n_children; ++i) {
+    const auto* column = schema->children[i];
+    const std::string name = column->name ? column->name : "";
+    if (!names.insert(name).second) throw EngineError(ErrorCode::Invalid, "duplicate column name");
+    try {
+      result.fields.push_back(ReadColumn(column));
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::NotImplemented) throw;
+      auto type = TypeName(column);
+      auto why = "cannot read the Arrow column '" + name + "'" + (column->n_children ? " of type " + type : "") + ": " + error.what();
+      others.push_back({.place = static_cast<size_t>(i), .name = name, .type = std::move(type), .why = std::move(why), .is_struct = !std::strcmp(column->format, "+s"),
+                        .no_values = !std::strcmp((column->dictionary ? column->dictionary : column)->format, "n")});
+    }
   }
+  if (!others.empty() && !unread) throw EngineError(ErrorCode::NotImplemented, others.front().why);
+  if (unread) *unread = std::move(others);
   return result;
 }
 void WriteSchema(const Schema& schema, ArrowSchema* out) {

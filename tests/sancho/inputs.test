@@ -1,0 +1,410 @@
+# An input is a table or view of the session. Its types only have to hold the values of the declared ones.
+statement ok
+CREATE TABLE data AS SELECT 7::SMALLINT AS small, 8::UINTEGER AS wide, 1.5::FLOAT AS single, 3::INTEGER AS whole, 'a' AS word, true AS yes,
+  TIMESTAMPTZ '2026-01-05 14:30:00.123456+00' AS moment, TIMESTAMP '2026-01-05 14:30:00' AS local, 1.25::DECIMAL(5, 2) AS exact, 9::UBIGINT AS huge,
+  DATE '2026-01-05' AS day
+
+statement ok
+CREATE VIEW seen AS SELECT small + 1 AS small, moment FROM data
+
+program
+input data
+  small : int
+  wide : int
+  single : float
+  whole : float
+  word : text
+  yes : bool
+  moment : instant
+
+table result: each row of data
+  keep small, wide, single, whole, word, yes, moment
+----
+small int64  wide int64  single float64  whole float64  word utf8  yes boolean  moment timestamp(ns, UTC)
+7            8           1.5             3.0            a          true         2026-01-05 14:30:00.123456+00
+
+program
+input seen
+  time moment : instant
+  small : int
+
+table result: each row of seen
+  keep small
+----
+moment timestamp(ns, UTC)      small int64
+2026-01-05 14:30:00.123456+00  8
+
+program error Invalid
+input typo
+  x : int
+
+table result: each row of typo
+  keep x
+----
+line 1, column 7: there is no table 'typo'
+    register it in the session, or give it with the call
+
+program error Invalid
+input data
+  Small : int
+
+table result: each row of data
+  keep Small
+----
+line 2, column 3: the table 'data' has no column 'Small'
+    it has small, wide, single, whole, word, yes, moment, local, exact, huge, day
+
+program error Type
+input data
+  word : int
+
+table result: each row of data
+  keep word
+----
+line 2, column 3: data.word is a utf8 in the data, which is no int
+
+program error Type
+input data
+  local : instant
+
+table result: each row of data
+  keep local
+----
+line 2, column 3: data.local is a timestamp(us), which names no moment without its time zone
+    if it is UTC, a view in SQL can say so: `"local" AT TIME ZONE 'UTC'`
+
+# Both hints that show SQL, as they stand in the messages.
+statement ok
+CREATE VIEW mended AS SELECT "local" AT TIME ZONE 'UTC' AS local, CAST("exact" AS DOUBLE) AS exact FROM data
+
+program
+input mended
+  local : instant
+  exact : float
+
+table result: each row of mended
+  keep all
+----
+local timestamp(ns, UTC)  exact float64
+2026-01-05 14:30:00+00    1.25
+
+# The first one keeps every nanosecond. Without that, both times would be the same here, and the trade would find a quote from after it.
+statement ok
+CREATE TABLE raw_trades AS SELECT 'A' AS sym, TIMESTAMP_NS '2026-01-05 14:30:00.123456789' AS ts
+
+statement ok
+CREATE TABLE raw_quotes AS SELECT * FROM (VALUES ('A', TIMESTAMP_NS '2026-01-05 14:30:00.123456700', 10.0::DOUBLE), ('A', TIMESTAMP_NS '2026-01-05 14:30:00.123456889', 99.0)) AS t(sym, ts, mid)
+
+statement ok
+CREATE VIEW exact_trades AS SELECT sym, "ts" AT TIME ZONE 'UTC' AS ts FROM raw_trades
+
+statement ok
+CREATE VIEW exact_quotes AS SELECT sym, "ts" AT TIME ZONE 'UTC' AS ts, mid FROM raw_quotes
+
+program
+input exact_trades
+  series sym : text
+  time ts : instant
+
+input exact_quotes
+  series sym : text
+  time ts : instant
+  mid : float
+
+table result: each row of exact_trades
+  mid = last(exact_quotes of sym through ts).mid
+----
+sym utf8  ts timestamp(ns, UTC)             mid float64?
+A         2026-01-05 14:30:00.123456789+00  10.0
+
+# A whole number has the same value as an int, whatever its size and sign. Above the largest one it is an error of its row.
+statement ok
+CREATE TABLE wide AS SELECT 255::UTINYINT AS a, (-128)::TINYINT AS b, 65535::USMALLINT AS c, 4294967295::UINTEGER AS d, 9223372036854775807::UBIGINT AS e, 1.5::DECIMAL(5, 2) AS f, NULL::UBIGINT AS g
+
+program
+input wide
+  a : int
+  b : int
+  c : int
+  d : int
+  e : int
+  g : int?
+
+table result: each row of wide
+  keep all
+----
+a int64  b int64  c int64  d int64     e int64              g int64?
+255      -128     65535    4294967295  9223372036854775807  NULL
+
+statement ok
+CREATE TABLE larger AS SELECT * FROM (VALUES (1::UBIGINT, 'a'), (9223372036854775808::UBIGINT, 'b')) AS t(x, s)
+
+program error Invalid
+input larger
+  x : int
+  s : text
+
+table result: each row of larger
+  keep x
+----
+line 2, column 3: a value of larger.x does not fit an int
+    the largest one is 9223372036854775807
+
+# Nobody asks for that column here, so it is not read.
+program
+input larger
+  x : int
+  s : text
+
+table result: each row of larger
+  keep s
+----
+s utf8
+a
+b
+
+# Every number of 32 bits is a float. One of 64 bits can be none, and the way to round it stands in the program.
+program
+input wide
+  a : float
+  b : float
+  c : float
+  d : float
+
+table result: each row of wide
+  keep all
+----
+a float64  b float64  c float64  d float64
+255.0      -128.0     65535.0    4294967295.0
+
+program error Type
+input wide
+  e : float
+
+table result: each row of wide
+  keep e
+----
+line 2, column 3: wide.e is a uint64 in the data, which is no float
+    not every number of 64 bits is a float: write `e : int`, and `float(e)` where a float is needed
+
+program error Type
+input data
+  exact : float
+
+table result: each row of data
+  keep exact
+----
+line 2, column 3: data.exact is a decimal128(5, 2) in the data, which is no float
+    not every decimal is a float: write `exact : decimal(5, 2)`, and `float(exact)` where a float is needed
+
+program error Type
+input wide
+  f : float
+
+table result: each row of wide
+  keep f
+----
+line 2, column 3: wide.f is a decimal128(5, 2) in the data, which is no float
+    not every decimal is a float: write `f : decimal(5, 2)`, and `float(f)` where a float is needed
+
+# A moment that does not fit into nanoseconds, before 1678 or after 2262.
+statement ok
+CREATE TABLE late AS SELECT TIMESTAMPTZ '2300-01-01 00:00:00+00' AS ts
+
+program error Invalid
+input late
+  ts : instant
+
+table result: each row of late
+  keep ts
+----
+line 2, column 3: cast overflow: a value does not fit timestamp(ns, UTC)
+
+# A role can stand on a line of its own, below the types. A column can be a series and a part of the key.
+statement ok
+CREATE TABLE daily AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-06 21:00:00+00', 20.0::DOUBLE), ('A', TIMESTAMPTZ '2026-01-06 21:00:00+00', 11.0), ('A', TIMESTAMPTZ '2026-01-05 21:00:00+00', 10.0)) AS t(sym, day, close)
+
+program
+input daily
+  close : float
+  sym : text
+  day : instant
+  series sym
+  time day
+  key sym, day
+
+table result: each row of daily
+  twice = close * 2.0
+----
+sym utf8  day timestamp(ns, UTC)   twice float64
+A         2026-01-05 21:00:00+00  20.0
+A         2026-01-06 21:00:00+00  22.0
+B         2026-01-06 21:00:00+00  40.0
+
+# A key alone puts nothing in order: the rows stay as they stand in the table.
+program
+input daily
+  key day : instant
+  key sym : text
+  close : float
+
+table result: each row of daily
+  keep close
+----
+day timestamp(ns, UTC)   sym utf8  close float64
+2026-01-06 21:00:00+00  B         20.0
+2026-01-06 21:00:00+00  A         11.0
+2026-01-05 21:00:00+00  A         10.0
+
+program error Invalid
+input daily
+  series key sym : text
+----
+line 2, column 10: a line gives one role
+    write the second one on a line of its own below, such as `key sym`
+
+program error Invalid
+input daily
+  key sym, day : instant
+----
+line 2, column 16: a line with a type is about one column
+    give the columns their types first, and then write `key sym, …`
+
+program error Invalid
+input daily
+  sym : text
+  key sym, date
+----
+line 3, column 12: there is no column 'date' above
+    write its type, as in `key date : text`, or the line below the column
+
+program error Invalid
+input daily
+  sym : text?
+  key sym
+
+table result: each row of daily
+----
+line 2, column 9: a part of a key cannot be missing
+    write the type without `?`
+
+program error Invalid
+input daily
+  key sym : text
+  key sym
+
+table result: each row of daily
+----
+line 3, column 7: 'sym' is already a part of the key
+
+program error Invalid
+input daily
+  day : instant
+  series day
+  time day
+
+table result: each row of daily
+----
+line 4, column 8: 'day' is both a series and the time
+
+# The type of a column without any value does not matter for an optional input. In a view, NULL has none at all.
+statement ok
+CREATE TABLE quiet AS SELECT i, NULL::DOUBLE AS note FROM (VALUES (1), (2)) AS t(i)
+
+statement ok
+CREATE VIEW silent AS SELECT i, NULL AS note, note AS number FROM quiet
+
+program
+input silent
+  key i : int
+  note : text?
+  number : date?
+
+input quiet
+  i : int
+  note : instant?
+
+table result: each row of quiet
+  keep i, note
+  text = silent[i].note
+  day  = silent[i].number otherwise 2026-01-05
+----
+i int64  note timestamp(ns, UTC)?  text utf8?  day date32
+1        NULL                      NULL        2026-01-05
+2        NULL                      NULL        2026-01-05
+
+# The type of a key cannot allow missing values, so there is no hint to write one that does.
+statement ok
+CREATE TABLE holes AS SELECT * FROM (VALUES ('a', 1.5::DOUBLE), (NULL, 2.5)) AS t(name, x)
+
+program error Invalid
+input holes
+  name : text
+  x : float
+
+table result: each row of holes
+  keep name
+----
+line 2, column 3: a value of holes.name is missing, and its type allows none
+    write `text?`
+
+program error Invalid
+input holes
+  key name : text
+  x : float
+
+table result: each row of holes
+----
+line 2, column 7: a value of holes.name is missing, and its type allows none
+
+# A message names the first columns of a wide table.
+statement ok
+CREATE TABLE broad AS SELECT 1 AS c01, 2 AS c02, 3 AS c03, 4 AS c04, 5 AS c05, 6 AS c06, 7 AS c07, 8 AS c08, 9 AS c09, 10 AS c10, 11 AS c11, 12 AS c12, 13 AS c13, 14 AS c14, 15 AS c15, 16 AS c16,
+  17 AS c17, 18 AS c18, 19 AS c19, 20 AS c20, 21 AS c21, 22 AS c22, 23 AS c23, 24 AS c24, 25 AS c25, 26 AS c26, 27 AS c27, 28 AS c28, 29 AS c29, 30 AS c30, 31 AS c31, 32 AS c32
+
+program error Invalid
+input broad
+  c : int
+
+table result: each row of broad
+  keep c
+----
+c28, c29, c30, and 2 more
+
+# A declared column has to be there and to fit, also if nobody reads it. A whole input that nobody reads can be missing.
+program error Invalid
+input wide
+  a : int
+  nowhere : int
+
+table result: one group of wide
+  most = max(a)
+----
+line 3, column 3: the table 'wide' has no column 'nowhere'
+
+program error Type
+input wide
+  a : int
+  f : text
+
+table result: one group of wide
+  most = max(a)
+----
+line 3, column 3: wide.f is a decimal128(5, 2) in the data, which is no text
+
+program
+input nowhere
+  x : int
+
+input wide
+  a : int
+
+table unread: each row of nowhere
+  keep x
+
+table result: one group of wide
+  most = max(a)
+----
+most int64?
+255

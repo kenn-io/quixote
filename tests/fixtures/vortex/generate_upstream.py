@@ -2,7 +2,7 @@
 
 Run from the repository root with the pinned upstream release:
 
-    uv run --no-project --with vortex-data==0.93.0 --with pyarrow \
+    uv run --locked --only-group vortex \
         python -I tests/fixtures/vortex/generate_upstream.py tests/fixtures/vortex
 """
 import decimal

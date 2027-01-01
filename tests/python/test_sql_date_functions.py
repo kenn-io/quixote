@@ -220,6 +220,25 @@ def test_sql_compound_interval_keeps_a_date_without_a_time_unit(session):
     assert folded == session.sql("SELECT d FROM t WHERE d < DATE '2024-01-31'").explain()
 
 
+def test_time_buckets_keep_the_zone_of_their_column():
+    adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc as qadbc
+
+    instant = dt.datetime(2024, 7, 1, 2, tzinfo=dt.UTC)
+    with adbc_dbapi.connect(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as conn, conn.cursor() as cur:
+        for kind in (pa.timestamp("us", "Asia/Tokyo"), pa.timestamp("ms", "America/New_York"), pa.timestamp("us", "UTC")):
+            cur.adbc_ingest("zoned", pa.table({"ts": pa.array([instant], kind)}), mode="replace")
+            for width, start in (("1 DAY", dt.datetime(2024, 6, 30, 4, tzinfo=dt.UTC)), ("1 MONTH", dt.datetime(2024, 6, 1, 4, tzinfo=dt.UTC)),
+                                 ("45 MINUTE", dt.datetime(2024, 7, 1, 2, tzinfo=dt.UTC))):
+                bucket = f"time_bucket(INTERVAL {width}, ts, 'America/New_York')"
+                for sql in (f"SELECT {bucket} AS b FROM zoned", f"SELECT coalesce({bucket}, ts) AS b FROM zoned", f"SELECT CASE WHEN ts > now() THEN ts ELSE {bucket} END AS b FROM zoned",
+                            f"SELECT {bucket} AS b FROM zoned UNION SELECT {bucket} FROM zoned"):
+                    cur.execute(sql)
+                    table = cur.fetch_arrow_table()
+                    assert table.schema.field("b").type == kind, sql
+                    assert table["b"].cast(pa.timestamp("us", "UTC")).to_pylist() == [start], sql
+
+
 def test_sql_date_functions_take_parameters():
     pytest.importorskip("adbc_driver_manager.dbapi")
     import quixote.adbc
@@ -230,6 +249,16 @@ def test_sql_date_functions_take_parameters():
         assert cur.fetchall() == [("2024", dt.date(2020, 1, 2))]
         cur.execute("SELECT strptime(?, '%Y-%m-%d'), to_timestamp(?)", ("2024-05-06", 1.5))
         assert cur.fetchall() == [(dt.datetime(2024, 5, 6), dt.datetime(1970, 1, 1, 0, 0, 1, 500000, tzinfo=dt.UTC))]
+        cur.execute("SELECT TIMESTAMP '2024-07-01 12:00' AT TIME ZONE ?", ("Asia/Tokyo",))
+        assert cur.fetchall() == [(dt.datetime(2024, 7, 1, 3, tzinfo=dt.UTC),)]
+        # An origin that is not known yet has the type of the value. Only a TIMESTAMPTZ can have the name of a zone there.
+        for value, kind in (("DATE '2024-01-31'", pa.date32()), ("TIMESTAMP '2024-01-31'", pa.timestamp("us")), ("TIMESTAMPTZ '2024-01-31 00:00Z'", pa.string())):
+            assert cur.adbc_prepare(f"SELECT time_bucket(INTERVAL 7 DAY, {value}, ?)").types == [kind], value
+        # A Date64 can hold a time of day, which does not count.
+        for time in (0, 21_600_000, 86_399_999):
+            origin = pa.Array.from_buffers(pa.date64(), 1, pa.array([86_400_000 + time], pa.int64()).buffers())
+            cur.execute("SELECT time_bucket(INTERVAL 7 DAY, TIMESTAMP '1970-01-20 05:00', ?)", pa.record_batch([origin], ["origin"]))
+            assert cur.fetchall() == [(dt.datetime(1970, 1, 16),)], time
         # The format can come first, and either part can be the parameter.
         for sql, value in (("SELECT strftime(?, DATE '2024-01-31')", "%Y-%m"), ("SELECT strftime('2024-01-31', ?)", "%Y-%m"),
                            ("SELECT strftime('%Y-%m', ?)", dt.date(2024, 1, 31))):

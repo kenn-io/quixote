@@ -156,6 +156,58 @@ void BoundsOf(const Kind& kind, bool indexed) {
   }
 }
 
+// A constant with another type than the column still counts against the bounds: a time with other digits, also one that the unit does not
+// reach, and a number of more than 64 bits. Two rows are in a row group.
+void ConstantsOfAnotherType() {
+  const int64_t start = 1'700'000'000;  // 2023-11-14 22:13:20
+  std::vector<PageColumn> columns{Integers("i", {0, 1, 2, 3, 4, 5, 6, 7})};
+  columns[0].statistics = true;
+  const auto add = [&](const std::string& name, const Kind& kind, const std::vector<std::string>& values) {
+    PageColumn column{kind.type, {values.begin(), values.end()}, Coding::Plain, 0, true};
+    column.type.__set_name(name);
+    columns.push_back(std::move(column));
+  };
+  for (const auto& [name, unit, second] : {std::tuple{"ms", TimeUnit::Milli, int64_t{1000}}, {"us", TimeUnit::Micro, int64_t{1'000'000}}, {"ns", TimeUnit::Nano, int64_t{1'000'000'000}}}) {
+    std::vector<std::string> values;
+    for (int64_t i = 0; i < 8; ++i) values.push_back(Raw((start + i) * second));
+    add(name, Timestamp(unit), values);
+  }
+  const uint64_t half = uint64_t{1} << 63;
+  add("u", Integer<uint64_t, int64_t>("UBIGINT", Type::UInt64, Converted::UINT_64), {Raw(uint64_t{1}), Raw(uint64_t{2}), Raw(half - 1), Raw(half - 1), Raw(half), Raw(half + 1), Raw(UINT64_MAX - 1), Raw(UINT64_MAX)});
+  Values wide;
+  for (const detail::Int128 value : {-(detail::Int128{1} << 65), detail::Int128{-7}, detail::Int128{0}, detail::Int128{1}, detail::Int128{2}, detail::Int128{3}, detail::Int128{4}, detail::Int128{1} << 65}) {
+    auto stored = Raw(value * 10).substr(0, 11);  // One digit behind the point.
+    std::ranges::reverse(stored);
+    wide.push_back(stored);
+  }
+  columns.push_back({Decimal(26, false).type, wide, Coding::Plain, 0, true});
+  columns.back().type.__set_name("d");
+  Places places;
+  const auto file = MakeFile(columns, {.group_rows = 2}, &places);
+  std::vector<std::pair<std::string, std::vector<int>>> conditions{
+      {"u = 18446744073709551615", {7}}, {"18446744073709551615 = u", {7}}, {"u >= 9223372036854775808", {4, 5, 6, 7}}, {"u IN (18446744073709551615, 9223372036854775808)", {4, 7}},
+      {"u BETWEEN 9223372036854775808 AND 9223372036854775809", {4, 5}}, {"u < 2.5", {0, 1}}, {"d < -18446744073709551616", {0}}, {"d = 3", {5}}, {"d > 3.25", {6, 7}}, {"i = 3.0", {3}}, {"i < 0.5", {0}}};
+  for (const std::string t : {"ms", "us", "ns"})
+    for (const auto& [condition, rows] : std::vector<std::pair<std::string, std::vector<int>>>{
+             {" < TIMESTAMP '2023-11-14 22:13:21.5'", {0, 1}}, {" >= TIMESTAMP '2023-11-14 22:13:26'", {6, 7}}, {" = TIMESTAMP_S '2023-11-14 22:13:23'", {3}}, {" = TIMESTAMP_NS '2023-11-14 22:13:23.000000001'", {}},
+             {" BETWEEN TIMESTAMP '2023-11-14 22:13:22' AND TIMESTAMP '2023-11-14 22:13:23.5'", {2, 3}}, {" IN (TIMESTAMP '2023-11-14 22:13:20', TIMESTAMP '2023-11-14 22:13:27')", {0, 7}},
+             {" IN ('2023-11-14 22:13:21', '2023-11-14 22:13:27')", {1, 7}}, {" < DATE '2023-11-14'", {}}, {" > DATE '2023-11-15'", {}}, {" < TIMESTAMP '9999-12-31'", {0, 1, 2, 3, 4, 5, 6, 7}}, {" > TIMESTAMP '9999-12-31'", {}}})
+      conditions.emplace_back(t + condition, rows);
+  bool wrong = false;
+  for (const auto& [condition, rows] : conditions) {
+    const auto damaged = Destroy(file, places, [&](const PagePlace& page) { return std::ranges::none_of(rows, [&](int row) { return static_cast<size_t>(row) / 2 == page.group; }); });
+    Lines expected;
+    for (const int row : rows) expected.push_back(std::to_string(row));
+    try {
+      Same(Ask({damaged}, "SELECT i FROM t WHERE " + condition + " ORDER BY i"), expected, condition);
+    } catch (const EngineError& error) {
+      wrong = true;
+      std::fprintf(stderr, "%s: %s\n", condition.c_str(), error.what());
+    }
+  }
+  CHECK(!wrong);
+}
+
 // --- Pages behind a filter on another column. ---
 
 // Bounds of two columns and the rows of an index together say which pages of all columns to read, whatever these pages hold and
@@ -239,6 +291,17 @@ void SeveralConditionsTogether() {
     }
     CannotRead({damaged}, "SELECT payload FROM t WHERE mode LIKE 'A%'");
   }
+  // One condition of an application, which SQL would have taken apart: the bounds of a part of it count if no other part can fail.
+  Places places;
+  auto ids = Integers("i", {0, 1, 2, 3, 4, 5});
+  ids.statistics = true;
+  const auto file = Destroy(MakeFile({ids, Integers("flags", {0, 1, 2, 5, 6, 7})}, {.group_rows = 3}, &places), places, [](const PagePlace& page) { return page.group == 0; });
+  Session session(MakeTestRuntime({.cpu_threads = 1}));
+  const auto rows = ScanParquet(session, {InMemory(file)});
+  const auto i = Col("i"), flags = Col("flags");
+  for (const auto& [part, expected] : std::vector<std::pair<Expr, Lines>>{{flags.BitwiseAnd(Lit(int64_t{1})).Equal(Lit(int64_t{1})), {"3", "5"}}, {flags.ShiftRight(Lit(int64_t{1})).Equal(Lit(int64_t{3})), {"4", "5"}},
+                                                                           {flags.IsFinite(), {"3", "4", "5"}}, {flags.Sin().Greater(Lit(-2.0)), {"3", "4", "5"}}})
+    Same(Rows(rows.Filter(i.Greater(Lit(int64_t{2})).And(part)).Select({i}).Collect()), expected, "a part with a function");
 }
 // A condition on a text leaves the bounds of another column in charge, and a prefix has a place among the bounds of texts.
 void BoundsBesideTexts() {
@@ -279,7 +342,7 @@ void BytesThatAreRead() {
   CHECK(first == (Lines{"0", "32767"}) && second == first && with.pages_skipped == kRows / 256 - 2);
   CHECK(8 * (with.bytes - keys_bytes) < without.bytes - keys_bytes);
   // Nothing of v is read if no row is left.
-  const auto [none, only] = ask("k = 1 AND k + 1 = 7", false);
+  const auto [none, only] = ask("k = 1 AND k % 5 = 3", false);
   CHECK(none.empty() && only.bytes == keys_bytes);
   std::filesystem::remove_all(folder);
 }
@@ -454,6 +517,7 @@ int main() {
   for (const auto codec : {Codec::UNCOMPRESSED, Codec::SNAPPY, Codec::GZIP, Codec::LZ4_RAW, Codec::ZSTD})
     for (const bool version_2 : {false, true}) RUN(PagesOfEveryKind(codec, version_2));
   for (const bool version_2 : {false, true}) RUN(PagesWithoutAnIndex(version_2));
+  RUN(ConstantsOfAnotherType());
   RUN(SeveralConditionsTogether());
   RUN(BoundsBesideTexts());
   RUN(BytesThatAreRead());

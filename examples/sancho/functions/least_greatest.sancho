@@ -1,0 +1,9 @@
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  ask : float
+
+table result: each row of quotes where sym == "AAPL"
+  lo = least(bid, 180.5)
+  hi = greatest(ask, 180.75)

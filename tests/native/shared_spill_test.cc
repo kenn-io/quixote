@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "chosen_order.h"
 #include "query.h"
 #include "run_test.h"
 #include "runtime_factory.h"
@@ -119,10 +120,13 @@ void AFailedWriteKeepsTheFile() {
   const auto small = FixtureBatch(schema, {Range(0, 10)}), large = FixtureBatch(schema, {Range(0, 300)});
   {
     SpillFile file(ledger);
-    CHECK(SpillWriter::TryWrite(file, small, budget));
+    ledger->max_spill_bytes = 100;
+    CHECK(!SpillWriter::TryWrite(file, small, budget) && !budget->state()->on_disk);  // Nothing of the query is on disk yet.
+    ledger->max_spill_bytes = UINT64_MAX;
+    CHECK(SpillWriter::TryWrite(file, small, budget) && budget->state()->on_disk);
     const auto size = file.size();
     ledger->max_spill_bytes = 6 * size;  // three small frames in the half that is for such rows
-    CHECK(!SpillWriter::TryWrite(file, large, budget));
+    CHECK(!SpillWriter::TryWrite(file, large, budget) && budget->state()->on_disk);
     CHECK(file.size() == size && file.rows() == 10 && ledger->stats().spilled_bytes == size);
     CHECK(SpillWriter::TryWrite(file, small, budget));
     SpillReader reader;
@@ -339,16 +343,17 @@ void RowsOfTheApplicationDoNotPileUp() {
   constexpr int64_t kTexts = LargeTexts::kBatches * LargeTexts::kEach;
   const std::function<Query(Session&, const Query&)> steps[]{
       [](Session&, const Query& q) { return q.Limit(kTexts - 1); },
-      [](Session&, const Query& q) { return q.Select({Col("x"), Col("t"), Col("t").Substr(1, 2).Upper().Alias("u")}).Limit(kTexts - 1); },
+      [](Session&, const Query& q) { return q.Select({Col("x").Add(Col("t").Substr(1, 2).Upper().Length()).Alias("x"), Col("t")}).Limit(kTexts - 1); },
       [](Session& s, const Query& q) {
         return q.AsofJoin(Numbers(s, 100, 100).Select({Col("x").Alias("at"), Col("x").Alias("y")}), {}, {}, "x", "at");
       },
-      [](Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}); },
+      [](Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}).Select({Col("x").Add(Col("n")).Alias("x"), Col("t")}); },
       [](Session& s, const Query& q) {
         s.RegisterQuery("texts", q);
         return s.Sql("SELECT x, t, unnest([x, x + 1]) AS e FROM texts");
       },
-      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); }};
+      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); },
+      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}, JoinType::LeftSemi); }};
   for (const auto& step : steps)
     for (const size_t workers : {1, 4}) {
       auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});
@@ -432,6 +437,90 @@ void AMissedContextIsMadeUpFor() {
   CHECK(returned == 2 && results[0] == InvokeResult::Waiting && results[1] == InvokeResult::Ready);
 }
 
+// While a thread keeps rows, the others can fill all places in front of that step. Whoever has one more batch then sleeps, and only that
+// step knows when there are places again. In a whole query threads rarely meet like that, so here are the two alone.
+void AProducerWithoutAPlaceHearsOfThem() {
+  constexpr size_t kPlaces = 4, kBatches = 5;
+  const Schema numbers{{{"x", Type::Int64, false}}};
+  for (uint64_t seed = 0; seed < 5; ++seed) {
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    order->Seed(seed);
+    const auto rows = std::make_shared<OutputState>();
+    const auto part = std::make_shared<SharedResult>();
+    rows->keeps_rows = true;
+    rows->max_buffered = kPlaces;
+    const auto store = StoreRows(rows, part, numbers, 2);
+    size_t made = 0;
+    bool full = false, stored = false;
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      if (stored) return InvokeResult::Finished;
+      if (index) {
+        if (!full) return InvokeResult::Ready;  // Busy with other rows until then.
+        const auto result = store(state, index);
+        stored = result == InvokeResult::Finished;
+        if (stored) state.Wake();
+        return result;
+      }
+      {
+        std::lock_guard lock(rows->mutex);
+        if (rows->Full()) {
+          full = true;
+          return rows->BlockProducer();
+        }
+        if (made < kBatches) {
+          // Of the query's own memory. Everybody wakes when memory of the application is given back.
+          BudgetResource resource(state.budget());
+          rows->PushBatch(OwnSharedBuffers(state.budget(), &resource, FixtureBatch(numbers, {{static_cast<int64_t>(made++)}}), true));
+          return InvokeResult::Ready;
+        }
+        if (rows->finished) return InvokeResult::Waiting;
+        rows->finished = true;
+      }
+      state.Wake();
+      return InvokeResult::Waiting;
+    }, {}, {}, 2);
+    order->RunToEnd(*query);  // Throws if the query stands still.
+    CHECK(full && made == kBatches && part->output->table && part->output->table->num_rows() == kBatches);
+  }
+}
+
+// If the first thread has no memory to set the store up, the query fails. But another thread can come to the store before
+// that is known, and must find it as if nobody had been there.
+void AnotherContextComesAfterAFailedStart() {
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 1 << 20);
+  const auto rows = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  rows->PushBatch(FixtureBatch(schema, {Range(0, 10)}));
+  rows->finished = true;
+  const auto store = StoreRows(rows, part, schema, 2);
+  bool failed = false;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (failed) return store(state, index);
+    const auto others = MutableBuffer::Allocate(state.budget(), state.budget()->state()->Available());
+    try {
+      store(state, index);
+    } catch (const EngineError& error) {
+      failed = error.code() == ErrorCode::ResourceLimit;
+    }
+    return failed ? InvokeResult::Ready : InvokeResult::Finished;
+  }, {}, {}, 1);
+  query->Wait();
+  CHECK(failed && part->output->table && Values(*part->output->table) == Range(0, 10));
+}
+
+// With memory left, the store leaves the rows in the channel until more of them come. But no thread makes the next large
+// text before the last one has left the channel. So the store has to take that one, or both wait forever.
+void LargeTextsLeaveTheChannel() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 6500 << 10);
+  const auto rows = session.Sql("WITH p AS (SELECT i % 4 AS g, string_agg(repeat('ab', 125000), '') AS t FROM range(16) r(i) GROUP BY i % 4) "
+                                "SELECT (SELECT sum(length(t)) FROM p) AS a, (SELECT max(g) FROM p) AS b").Collect();
+  CHECK(Values(rows, 0) == std::vector<Cell>{4'000'000} && Values(rows, 1) == std::vector<Cell>{3});
+}
+
 // Four threads of two readers have each read frames of 128 KiB. They must not keep the last one for the rest of the query.
 // A function of the host sees their sums, so they are done by then. A thread lets go of its rows when it comes back to
 // the reader, which can be a little later. So take the least memory over all of the many calls. The two joins around that
@@ -510,6 +599,58 @@ void AStoppedReaderFreesTheRows() {
   }
 }
 
+// Several parts of a query can go through the rows at the same time. A context whose first part has to wait goes on with the next
+// one, and holds a piece for each. There has to be room for all these pieces and for what the contexts make of them, which is 128 KiB
+// for a grouping that begins.
+void ReadersLeaveRoomForEachOther(size_t readers) {
+  constexpr size_t kContexts = 4;
+  const Directory directory;
+  auto runtime = MakeTestRuntime({kContexts, 2, 64 << 20, directory.path});
+  Session session(runtime, 32 << 20);
+  const auto rows = Numbers(session, 80'000).Collect();
+  const auto from = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  from->internal_sink = true;
+  part->readers.resize(readers);
+  const auto store = StoreRows(from, part, rows.schema(), kContexts);
+  const ScanProjection projection{.outputs = {0}};
+  std::vector<std::shared_ptr<ScanPlan>> plans;
+  std::vector<std::unique_ptr<ScanState>> scans;
+  std::array<size_t, kContexts> asked{};
+  std::atomic<size_t> ready{0}, pieces{0};
+  size_t next = 0;
+  uint64_t free = 0, left = 0;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto& memory = state.budget()->state();
+    if (!ready.load()) {
+      if (index) return InvokeResult::Waiting;
+      {
+        std::lock_guard lock(from->mutex);
+        if (next == rows.batches().size()) from->finished = true;
+        else if (!from->batch) from->PushBatch(rows.batches()[next++]);
+      }
+      if (store(state, index) != InvokeResult::Finished) return state.HasOutstandingIO(index) ? InvokeResult::Waiting : InvokeResult::Ready;
+      CHECK(part->stored && part->stored->pieces.size() >= readers * kContexts);
+      free = memory->Available();
+      for (size_t i = 0; i < readers; ++i) plans.push_back(ScanStoredRows(rows.schema(), part->stored));
+      for (const auto& plan : plans) scans.push_back(plan->Open(state.budget(), projection, kContexts, {}));
+      ready = 1;
+      state.Wake();
+    }
+    while (asked[index] < readers) {
+      ScanWork work;
+      const auto status = scans[asked[index]]->Next(state, index, 1, work).status;
+      if (status == ScanStatus::Waiting) return InvokeResult::Waiting;
+      pieces += status == ScanStatus::Ready;
+      ++asked[index];
+    }
+    if (ready.fetch_add(1) == kContexts) left = memory->Available();
+    return InvokeResult::Finished;
+  }, 1 << 20, {}, kContexts);
+  query->Wait();
+  CHECK(pieces >= readers && free - left + pieces * (128 << 10) <= free);
+}
+
 // The number of readers goes by the memory that the largest piece takes, and not by its size on disk. For small batches of
 // nested values, most of it is what describes their columns.
 void APieceKnowsItsSizeInMemory() {
@@ -562,7 +703,7 @@ void ACancelLeavesTheRestOfABatch() {
     const auto shared = std::make_shared<SharedResult>();
     const auto output = std::make_shared<OutputState>();
     const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(texts), {Col("t")}, {Col("x").Max()}));
-    const auto stage = MakePipeline(std::make_shared<Input>(texts, shared), plan, output, true, 1, 1 << 20, {}, true);
+    const auto stage = MakePipeline(std::make_shared<Input>(texts, shared), plan, output, true, 1, 1 << 20, {}, {.spill = true});
     std::weak_ptr<const StoredRows> rows;
     int steps = 0;
     const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
@@ -615,9 +756,13 @@ int main() {
   RUN(RowsOfTheApplicationDoNotPileUp());
   RUN(ACopyThatDoesNotFitIsMadeInParts());
   RUN(AMissedContextIsMadeUpFor());
+  RUN(AProducerWithoutAPlaceHearsOfThem());
+  RUN(AnotherContextComesAfterAFailedStart());
+  RUN(LargeTextsLeaveTheChannel());
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
   RUN(AStoppedReaderFreesTheRows());
+  for (const size_t readers : {2, 4}) RUN(ReadersLeaveRoomForEachOther(readers));
   RUN(APieceKnowsItsSizeInMemory());
   RUN(ACancelLeavesTheRestOfABatch());
   RUN(ManySmallBatches());

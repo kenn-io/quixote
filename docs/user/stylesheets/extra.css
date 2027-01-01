@@ -37,6 +37,14 @@
   --qx-accent-soft: rgba(15, 118, 110, 0.09);
   --qx-accent-ring: rgba(15, 118, 110, 0.28);
   --qx-btn-primary-fg: #ffffff;
+
+  --qx-sancho-row: #0f766e;
+  --qx-sancho-role: #6d4aff;
+  --qx-sancho-time: #b45309;
+  --qx-sancho-hindsight: #9f1239;
+  --qx-sancho-hindsight-bg: rgba(159, 18, 57, 0.12);
+  --qx-sancho-missing: #1e40af;
+  --qx-sancho-comment: #6b6b74;
 }
 
 [data-md-color-scheme="slate"] {
@@ -73,6 +81,14 @@
   --qx-accent-soft: rgba(45, 212, 191, 0.12);
   --qx-accent-ring: rgba(45, 212, 191, 0.35);
   --qx-btn-primary-fg: #042f2e;
+
+  --qx-sancho-row: #2dd4bf;
+  --qx-sancho-role: #c4b5fd;
+  --qx-sancho-time: #fbbf24;
+  --qx-sancho-hindsight: #fb7185;
+  --qx-sancho-hindsight-bg: rgba(251, 113, 133, 0.18);
+  --qx-sancho-missing: #3b9bff;
+  --qx-sancho-comment: #8b8b95;
 }
 
 /* Steady desktop typographic scale across wide displays */
@@ -351,6 +367,54 @@ html {
   background-color: var(--qx-hover);
 }
 
+/* ==========================================================================
+   Sancho programs — a color for each job, and time stands out. Each has a contrast
+   of 4.7 or more, and color-blind readers can tell them apart.
+   ========================================================================== */
+
+.language-sancho :is(.k, .kc, .kt, .bp, .ow, .o, .p, .mi, .mf, .s2, .se) {
+  color: var(--qx-muted);
+}
+
+.language-sancho :is(.n, .na, .nc, .nf, .nl) {
+  color: var(--md-code-fg-color);
+}
+
+/* What is defined here: tables and columns. */
+.language-sancho :is(.na, .nc),
+.language-sancho :is(.kd, .k-Role, .k-Time, .k-Hindsight) {
+  font-weight: 700;
+}
+
+.language-sancho .kd {
+  color: var(--qx-sancho-row);
+}
+
+.language-sancho .k-Role {
+  color: var(--qx-sancho-role);
+}
+
+.language-sancho :is(.k-Time, .m-Duration, .ld) {
+  color: var(--qx-sancho-time);
+}
+
+/* The exception to "nothing from the future". */
+.language-sancho .k-Hindsight {
+  color: var(--qx-sancho-hindsight);
+  background-color: var(--qx-sancho-hindsight-bg);
+  border-radius: 3px;
+  box-shadow: 0 0 0 2px var(--qx-sancho-hindsight-bg);
+}
+
+.language-sancho .k-Missing {
+  color: var(--qx-sancho-missing);
+}
+
+.language-sancho .c1 {
+  color: var(--qx-sancho-comment);
+  font-style: italic;
+}
+
 /* Framed Fumadocs-style tabbed sets */
 .md-typeset .tabbed-set {
   border: 1px solid var(--qx-border);
@@ -522,6 +586,11 @@ html {
   border-top: none;
 }
 
+/* A name such as `QUIXOTE_BUILD_ADBC` stays whole, and the column gets the room for it. */
+.md-typeset table:not([class]) td code {
+  word-break: normal;
+}
+
 .md-typeset table:not([class]) tbody tr + tr td {
   border-top: 1px solid var(--qx-border);
 }
@@ -628,29 +697,7 @@ html {
   color: var(--qx-btn-primary-fg);
 }
 
-.qx-chart {
-  margin: 1rem 0 1.5rem;
-}
-
-.qx-chart img {
-  display: block;
-  width: 100%;
-  height: auto;
-  border-radius: 12px;
-}
-
-.qx-chart-note {
-  font-size: 0.74rem;
-  line-height: 1.55;
-  color: var(--qx-muted);
-  margin-top: 0.6rem;
-}
-
-.md-typeset .tabbed-content .qx-chart {
-  margin: 0.4rem 0 0.5rem;
-}
-
-/* ==========================================================================
+.md-typeset .tabbed-content /* ==========================================================================
    Footer — Fumadocs-style Prev / Next bordered navigation cards
    ========================================================================== */
 
@@ -702,4 +749,640 @@ html {
 .md-copyright {
   font-size: 0.66rem;
   color: var(--qx-subtle);
+}
+
+/* ==========================================================================
+   Front page (.qx-home) — full-width editorial layout
+   ========================================================================== */
+
+body:has(.qx-home) .md-header__button.md-logo {
+  display: flex;
+  align-items: center;
+}
+
+body:has(.qx-home) .md-sidebar--secondary {
+  display: none;
+}
+
+@media screen and (min-width: 76.25em) {
+  body:has(.qx-home) .md-header__button[for="__drawer"] {
+    display: flex;
+  }
+
+  body:has(.qx-home) .md-sidebar--primary {
+    position: fixed;
+    top: 0.4rem;
+    left: -12.1rem;
+    z-index: 5;
+    display: block;
+    width: 12.1rem;
+    height: calc(100% - 0.8rem);
+    padding: 0;
+    background-color: var(--md-default-bg-color--light);
+    -webkit-backdrop-filter: blur(0.4rem);
+    backdrop-filter: blur(0.4rem);
+    border: 1px solid var(--qx-border);
+    border-radius: 0.8rem;
+    transition: transform 0.2s cubic-bezier(0.5, 0, 0.5, 0), box-shadow 0.2s;
+  }
+
+  body:has(.qx-home) .md-sidebar--primary .md-sidebar__scrollwrap {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    overscroll-behavior-y: contain;
+  }
+
+  body:has(.qx-home) [data-md-toggle="drawer"]:checked ~ .md-container .md-sidebar--primary {
+    box-shadow: var(--md-shadow-z3);
+    transition: transform 0.25s cubic-bezier(0.7, 0.7, 0.1, 1), box-shadow 0.2s;
+    transform: translateX(12.5rem);
+  }
+
+  body:has(.qx-home) [data-md-toggle="drawer"]:checked ~ .md-overlay {
+    width: 100%;
+    height: 100%;
+    opacity: 1;
+    transition: width 0ms, height 0ms, opacity 0.25s;
+  }
+
+  body:has(.qx-home) .md-content {
+    border-left: none;
+  }
+
+  body:has(.qx-home) .md-content__inner {
+    max-width: 66rem;
+    margin-left: auto;
+    margin-right: auto;
+    padding-top: 0.65rem;
+  }
+}
+
+/* Front-page top section links (keeps all other pages unchanged) */
+.qx-subnav {
+  margin: 0 0 1.45rem;
+  padding: 0 2.4rem 0.65rem 0;
+  border-bottom: 1px solid var(--qx-border);
+}
+
+.qx-subnav > p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1.25rem;
+  margin: 0;
+}
+
+.qx-subnav a {
+  font-size: 0.74rem;
+  font-weight: 550;
+  color: var(--qx-muted);
+  text-decoration: none;
+}
+
+.qx-subnav a:hover {
+  color: var(--qx-text);
+}
+
+/* Hero */
+.qx-home h1 {
+  font-size: clamp(1.65rem, 3.3vw, 2.45rem);
+  line-height: 1.12;
+  letter-spacing: -0.036em;
+  font-weight: 750;
+  margin: 0 0 0.75rem;
+  max-width: 13.5em;
+  text-wrap: balance;
+}
+
+.qx-home h1 .headerlink,
+.qx-pane-head .headerlink {
+  display: none;
+}
+
+.qx-home .qx-lead {
+  font-size: 0.95rem;
+  line-height: 1.56;
+  margin: 0 0 0.55rem;
+  max-width: 46rem;
+}
+
+.qx-install-note,
+.qx-opening-chart .tabbed-block > p:last-child {
+  font-size: 0.72rem;
+  line-height: 1.55;
+  color: var(--qx-muted);
+}
+
+.qx-install-note {
+  margin: 0;
+}
+
+/* The words and the chart side by side, or one below the other. */
+.qx-opening {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.04fr);
+  gap: 1.6rem;
+  align-items: start;  /* So that nothing moves if the other chart is less high. */
+  margin-bottom: 1.4rem;
+}
+
+.qx-opening-chart .tabbed-set,
+.qx-opening-chart p {
+  margin: 0;
+}
+
+.qx-opening-chart .tabbed-block > p:last-child {
+  margin-top: 0.5rem;
+}
+
+.qx-opening-chart img {
+  display: block;
+  width: 100%;
+}
+
+/* The drawing has a frame of its own. */
+.qx-home .qx-opening-chart .tabbed-set {
+  border: 0;
+  background: none;
+  overflow: visible;
+}
+
+.qx-home .qx-opening-chart .tabbed-labels {
+  background: none;
+  border-bottom: 0;
+  padding: 0;
+}
+
+.qx-home .qx-opening-chart .tabbed-content {
+  padding: 0;
+}
+
+.qx-home .qx-opening-chart .tabbed-block {
+  padding: 0.4rem 0 0;
+}
+
+.qx-opening .qx-lead {
+  margin-bottom: 1.1rem;
+}
+
+.qx-opening .qx-hero-controls {
+  margin-bottom: 0.8rem;
+}
+
+@media (max-width: 60rem) {
+  .qx-opening {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.qx-hero-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  margin-bottom: 1.6rem;
+}
+
+/* Single-row uv/pip install bar matching button height */
+.qx-install {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.qx-home .qx-install .tabbed-set {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  margin: 0;
+  border-radius: 8px;
+}
+
+.qx-home .qx-install .tabbed-labels {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 0.2rem;
+  gap: 0.12rem;
+  box-shadow: none;
+  border-right: 1px solid var(--qx-border);
+}
+
+.qx-home .qx-install .tabbed-labels::before,
+.js .qx-home .qx-install .tabbed-labels::before {
+  display: none;
+}
+
+.qx-home .qx-install .tabbed-labels > label {
+  padding: 0.28rem 0.52rem;
+  font-size: 0.67rem;
+  font-weight: 600;
+  border-radius: 5px;
+}
+
+.qx-home .qx-install .tabbed-labels--linked > label {
+  padding: 0;
+}
+
+.qx-home .qx-install .tabbed-labels--linked > label > a {
+  padding: 0.28rem 0.52rem;
+  border-radius: 5px;
+}
+
+.qx-home .qx-install .tabbed-set > input:nth-child(1):checked ~ .tabbed-labels > label:nth-child(1),
+.qx-home .qx-install .tabbed-set > input:nth-child(2):checked ~ .tabbed-labels > label:nth-child(2) {
+  background-color: var(--qx-bg);
+  color: var(--qx-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.qx-home .qx-install .tabbed-content {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  padding: 0;
+}
+
+.qx-home .qx-install pre > code {
+  border: none;
+  border-radius: 0;
+  background-color: var(--qx-bg);
+  padding: 0.48rem 2.35rem 0.48rem 0.75rem;
+  font-size: 0.72rem;
+  line-height: 1.45;
+  overflow-x: auto;
+}
+
+.qx-home .qx-install .md-code__nav {
+  top: 0.22rem;
+  right: 0.28rem;
+}
+
+.qx-home .qx-hero-controls .qx-actions,
+.qx-home .qx-section > .qx-actions {
+  margin: 0;
+}
+
+/* Side-by-side code and output panels */
+.qx-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  align-items: stretch;
+}
+
+.qx-grid--sql {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  margin: 1.1rem 0 1.5rem;
+}
+
+.qx-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--qx-border);
+  border-radius: 12px;
+  background-color: var(--qx-bg);
+  overflow: hidden;
+}
+
+.qx-pane-head {
+  padding: 0.5rem 0.9rem;
+  background-color: var(--qx-surface);
+  border-bottom: 1px solid var(--qx-border);
+}
+
+.qx-pane-head :is(h2, h3, h4, p) {
+  margin: 0;
+  padding: 0;
+  border: none;
+  font-size: 0.75rem;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--qx-text);
+}
+
+.qx-pane .highlight,
+.qx-pane pre,
+.qx-home .qx-install pre,
+.qx-diagnostic pre {
+  margin: 0;
+  border-radius: 0;
+}
+
+.qx-pane > .highlight {
+  flex: 1 0 auto;
+}
+
+.qx-pane pre > code {
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+  padding: 0.78rem 0.95rem;
+  font-size: 0.68rem;
+  line-height: 1.54;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Highlighted lines inside the look-ahead loop (future leak in rose, repair in teal) */
+.qx-pane .hll {
+  background-color: var(--qx-sancho-hindsight-bg);
+  box-shadow: inset 3px 0 0 var(--qx-sancho-hindsight);
+}
+
+.qx-pane--repaired .hll {
+  background-color: var(--qx-accent-soft);
+  box-shadow: inset 3px 0 0 var(--qx-accent);
+}
+
+.qx-output-label {
+  margin: 0;
+  padding: 0.42rem 0.95rem 0;
+  font-size: 0.62rem;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--qx-muted);
+  background-color: var(--qx-surface);
+  border-top: 1px solid var(--qx-border);
+}
+
+.qx-output {
+  background-color: var(--qx-surface);
+  min-width: 0;
+}
+
+.qx-output--standalone {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.qx-output--standalone .highlight {
+  flex: 1 1 auto;
+}
+
+.qx-output .md-code__nav,
+.qx-diagnostic .md-code__nav {
+  display: none;
+}
+
+.qx-output pre > code {
+  padding-top: 0.45rem;
+  padding-bottom: 0.78rem;
+  font-size: 0.66rem;
+  line-height: 1.5;
+  color: var(--qx-body);
+}
+
+.qx-output--standalone pre > code {
+  padding-top: 0.78rem;
+}
+
+.qx-caption,
+.qx-inline-note {
+  margin: 0.75rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--qx-muted);
+}
+
+/* Sections */
+.qx-section {
+  margin-top: 2.8rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--qx-border);
+}
+
+.qx-section--compact {
+  margin-top: 2.2rem;
+  padding-top: 1.7rem;
+}
+
+.qx-section > h2 {
+  margin: 0 0 0.7rem;
+  padding-top: 0;
+  border-top: none;
+  font-size: 1.3rem;
+  line-height: 1.24;
+  letter-spacing: -0.026em;
+}
+
+.qx-section > p {
+  max-width: 48rem;
+}
+
+/* Shared hairline-top editorial columns (2 or 3 up) */
+.qx-cols {
+  display: grid;
+  gap: 1.35rem 1.8rem;
+  margin: 1.35rem 0 0.9rem;
+}
+
+.qx-cols--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.qx-cols--3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.qx-col {
+  border-top: 1px solid var(--qx-border);
+  padding-top: 0.8rem;
+  min-width: 0;
+}
+
+.qx-col h3 {
+  margin: 0 0 0.4rem;
+  font-size: 0.85rem;
+  font-weight: 650;
+}
+
+.qx-col p,
+.qx-col li {
+  font-size: 0.76rem;
+  line-height: 1.58;
+}
+
+.qx-col p {
+  margin: 0;
+}
+
+.qx-col ul {
+  margin: 0;
+  padding-left: 1.05rem;
+}
+
+.qx-col li {
+  margin: 0.25rem 0;
+}
+
+.qx-caps {
+  margin-bottom: 1.25rem;
+}
+
+/* Sancho 3-step loop */
+.qx-loop {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+  margin: 1.3rem 0 1.6rem;
+}
+
+.qx-step {
+  border-left: 2px solid var(--qx-border-strong);
+  padding: 0.1rem 0 0.1rem 1.1rem;
+  min-width: 0;
+}
+
+.qx-step--leak,
+.qx-step--error {
+  border-left-color: var(--qx-sancho-hindsight);
+}
+
+.qx-step--repaired {
+  border-left-color: var(--qx-accent);
+}
+
+.qx-step > h3 {
+  margin: 0 0 0.45rem;
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.qx-step > p {
+  margin: 0 0 0.8rem;
+  max-width: 48rem;
+  font-size: 0.78rem;
+  line-height: 1.6;
+}
+
+.qx-diagnostic pre > code {
+  border-color: var(--qx-border);
+  border-left: 3px solid var(--qx-sancho-hindsight);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.72rem;
+  line-height: 1.56;
+  color: var(--qx-text);
+}
+
+.qx-home .qx-home :is(a, button, label):focus-visible,
+.md-header__button:focus-visible {
+  outline: 2px solid var(--qx-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* Responsive breakpoints */
+@media screen and (max-width: 62em) {
+  .qx-grid,
+  .qx-grid--sql,
+  .qx-cols--3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media screen and (max-width: 44em) {
+  .qx-cols--2 {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.1rem;
+  }
+
+  .qx-hero-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .qx-install,
+  .qx-home .qx-install .tabbed-content {
+    width: 100%;
+  }
+
+  .qx-home .qx-install .tabbed-set {
+    flex-direction: column;
+  }
+
+  .qx-home .qx-install .tabbed-labels {
+    border-right: none;
+    border-bottom: 1px solid var(--qx-border);
+    padding: 0.18rem 0.25rem;
+  }
+
+  .qx-step {
+    padding-left: 0.75rem;
+  }
+
+  .qx-pane-head {
+    padding: 0.45rem 0.7rem;
+  }
+
+  .qx-pane pre > code,
+  .qx-output pre > code {
+    padding: 0.62rem 0.68rem;
+    font-size: 0.59rem;
+    line-height: 1.5;
+    scrollbar-width: thin;
+  }
+
+  .qx-output-label {
+    padding-left: 0.68rem;
+    padding-right: 0.68rem;
+  }
+}
+
+/* Side-by-side Rosetta stone panes & compact sample tables on guide pages */
+.qx-rosetta {
+  gap: 0.75rem;
+  margin: 0.9rem 0 0.75rem;
+}
+
+.qx-rosetta .qx-pane pre > code {
+  padding: 0.7rem 0.85rem;
+  font-size: 0.66rem;
+  line-height: 1.5;
+}
+
+.qx-sample-tables {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.9rem 1.25rem;
+  align-items: flex-start;
+  margin: 0.85rem 0 1rem;
+}
+
+.qx-sample-tables > div {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.qx-sample-tables > div > p {
+  margin: 0 0 0.35rem;
+  font-size: 0.74rem;
+}
+
+.qx-sample-tables .md-typeset__scrollwrap {
+  margin: 0;
+}
+
+.qx-sample-tables td {
+  white-space: nowrap;
+}
+
+.md-typeset .qx-sample-tables table:not([class]) :is(th, td) {
+  padding: 0.36rem 0.46rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

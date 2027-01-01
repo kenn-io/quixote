@@ -350,14 +350,14 @@ void SearchesAndJoinsStopWithTheirQuery() {
   const std::vector columns{Make(f, random, numbers, 20), Make(f, random, texts, 20)};
   const auto one = Lit(int64_t{1}).Cast(Type::Int32), text = LitUtf8("a"), n = Col("n"), t = Col("t");
   const std::vector<std::pair<Expr, Expr>> pairs{
-      {n, one}, {n, LitNull(Type::Int32)}, {t, text}, {t, LitNull(Type::Utf8)}, {n.Slice(Lit(int64_t{1})), one}, {ListPack({LitNull(Type::Int32)}), one}};
+      {n, one}, {n, LitNull(Type::Int32)}, {t, text}, {t, LitNull(Type::Utf8)}, {n.SliceRange(0), one}, {ListPack({LitNull(Type::Int32)}), one}};
   std::vector<Expr> searches;
   for (const auto& [list, value] : pairs) {
     searches.push_back(ExprAccess::ListPosition(list, value).Alias("c" + std::to_string(searches.size())));
     searches.push_back(ExprAccess::ListAny(list, value, ExprAccess::kBefore).Alias("c" + std::to_string(searches.size())));
   }
   const auto nested = ListPack({n, n});
-  for (const auto& list : {n, t, n.Slice(Lit(int64_t{1})), ListPack({one}), nested})
+  for (const auto& list : {n, t, n.SliceRange(0), ListPack({one}), nested})
     searches.push_back(ExprAccess::ListConcat(list, list, true).Alias("c" + std::to_string(searches.size())));
   const auto plan = BindSelect(input, searches);
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});

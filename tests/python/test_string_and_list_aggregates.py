@@ -32,7 +32,8 @@ def test_python_ordered_aggregates():
             "string_agg(s)": ["cab"], "t": [4]}
         with pytest.raises(TypeError):
             query.select(qe.col("k").string_agg())
-        for aggregate in (s.string_agg(), s.list_agg(), s.median(), s.quantile_disc(0.1)):
+        assert set(pa.table(query.window(s.median().alias("w")).collect())["w"].to_pylist()) == {"b"}
+        for aggregate in (s.string_agg(), s.list_agg()):
             for frame in (None, qe.rows_between(-1, 0)):
                 with pytest.raises(NotImplementedError):
                     query.window(aggregate.alias("w"), order_by="k", frame=frame)

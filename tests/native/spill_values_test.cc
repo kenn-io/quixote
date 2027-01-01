@@ -13,6 +13,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "join.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime.h"
@@ -149,6 +150,7 @@ void EveryStepGetsItsRowsBack(const Batch& rows) {
                       " UNION ALL SELECT " + kColumns + " FROM p WHERE r % 2 = 1", 800 << 10, expected}};
   const Directory directory;
   for (const auto& step : steps) {
+    const detail::JoinsGoToDisk always;
     const auto runtime = MakeTestRuntime({3, 1, 64 << 20, directory.path});
     Session session(runtime, step.limit);
     session.RegisterTable("t", table);
@@ -180,6 +182,39 @@ void EveryStepGetsItsRowsBack(const Batch& rows) {
     CheckRows(got, usual, sql);
   }
 }
+
+// A partition that is still too large is divided again. Its rows are collected for that, because each write of a few rows has
+// bytes and a wait of its own.
+void DividesPartitionsInFewWrites() {
+  struct Step { std::string sql, answer; uint64_t most; };
+  const std::vector<Step> steps{
+      {"SELECT count(*) AS n, min(c) AS c FROM (SELECT 'text ' || i AS s, count(*) AS c FROM t GROUP BY 'text ' || i) q", "60000 | 1", 4 << 20},
+      {"SELECT count(*) AS n, min(c) AS c FROM (SELECT i, count(*) AS c FROM t GROUP BY i) q", "60000 | 1", 3 << 20},
+      {"SELECT min(d) AS n, max(d) AS c FROM (SELECT i % 100 AS g, count(DISTINCT i) AS d FROM t GROUP BY i % 100) q", "600 | 600", 4 << 20}};
+  const Directory directory;
+  for (const auto& step : steps) {
+    const auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+    Session session(runtime, 256 << 10);
+    const auto t = Session(runtime, 32 << 20).Sql("SELECT i * 7919 % 60000 AS i FROM range(60000) AS r(i)").Collect();
+    CheckRows(ShowRows(session.Sql(step.sql, {{"t", session.FromTable(t)}}).Collect()), {step.answer}, step.sql);
+    const auto bytes = runtime->stats().total_spilled_bytes;
+    if (!bytes || bytes > step.most) throw std::runtime_error(step.sql + ": " + std::to_string(bytes) + " bytes went to disk");
+  }
+}
+
+// A sort that merges its runs once reads what it has written, and no byte twice. The reader fetches some KiB ahead for the short
+// fields between two columns. They must not come from the disk again with the next column, and none may go to waste at the end.
+void BlocksAreReadOnce() {
+  const Directory directory;
+  const Session session(MakeTestRuntime({1, 1, 64 << 20, directory.path}), 8 << 20);
+  const auto result = session.Sql("SELECT sum(b) AS b, sum(c) AS c FROM (SELECT b, c, row_number() OVER (ORDER BY a) AS n FROM (SELECT range * 7919 % 200003 AS a,"
+                                  " range AS b, range * 3 AS c FROM range(200000)) AS t) AS s WHERE n % 2 = 0").Collect({.profile = true});
+  const auto profile = *result.profile();
+  uint64_t written = 0, read = 0;
+  for (const auto& step : profile.operators) written += step.spill_bytes_written, read += step.spill_bytes_read;
+  CHECK(written >= 200'000 * 24 && written < 200'000 * 25);  // Each row once.
+  CHECK(read >= written && read < written / 50 * 51);
+}
 }  // namespace
 
 int main() {
@@ -187,6 +222,8 @@ int main() {
     const auto rows = MakeRows();
     EveryBatchComesBack(rows);
     EveryStepGetsItsRowsBack(rows);
+    DividesPartitionsInFewWrites();
+    BlocksAreReadOnce();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

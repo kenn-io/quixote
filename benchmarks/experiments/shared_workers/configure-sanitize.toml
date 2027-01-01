@@ -1,9 +1,0 @@
-[inputs]
-"$source/src/runtime.cc" = "8e5ef2de72f8bcea4eb83c764e9395ae1a8f19d7af6588536388df107c86e699"
-"$source/src/executor.h" = "381a956a2cb8899abe7bf8948120d1ab30b4fe5681c5ba85f7cb9f299dcc91fc"
-"$source/src/tbb/executor.cc" = "fb9a0fb8f1ddcbbc115aaa1bdbee85da0cc20053697568eb3638171c36b83367"
-
-[[build]]
-name = "configure-current-sanitizers"
-cwd = "$work"
-argv = ["$cmake", "-S", "$work", "-B", "$san_build", "-DQUIXOTE_TASK_TRACE=OFF"]

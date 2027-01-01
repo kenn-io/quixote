@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -161,6 +162,7 @@ void Compare(const FileMetadata& got, const format::FileMetaData& ref, const std
         CHECK(group.indexed);
         CHECK(group.Indexes(c).offsets.offset == chunk.offset_index_offset &&
               group.Indexes(c).offsets.length == chunk.offset_index_length);
+        CHECK(range.offset_index == group.Indexes(c).offsets);
         CHECK(group.Indexes(c).data_offset == column.data_page_offset);
       }
       const bool usable = column.__isset.statistics && column.num_values == wire.num_rows;
@@ -843,6 +845,71 @@ void ColumnsOnDemand(const std::vector<std::byte>& file) {
   }
 }
 
+// The size of its dictionaries says about how many values a column has: two bytes for each, or more.
+void DictionariesTellTheNumberOfValues(const std::string& dir) {
+  const auto path = (std::filesystem::path(dir) / "dictionaries.parquet").string();
+  const Schema schema{{{"n", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> numbers;
+  for (int64_t i = 0; i < 10'000; ++i) numbers.emplace_back(i * i * 7'919 % 1'000'000'007);  // They need more room than the dictionaries below.
+  Session session(MakeTestRuntime({1, 1, 16 << 20}), 8 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {numbers})})), path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 1000, .page_rows = 1000});
+  const auto file = ReadAll(path);
+  const auto written = Reference(file);
+  CHECK(written && written->row_groups.size() == 10);
+  // Besides page counts, a footer lists the encodings of a chunk: here that of the numbers of entries, and maybe others.
+  struct Chunk { int64_t bytes, least, greatest; int plain_pages = 0; bool says_pages = true; std::vector<format::Encoding::type> others = {format::Encoding::PLAIN}; int64_t unpacked = 0; };
+  // What the scan believes if the chunks begin with dictionaries of these sizes.
+  const auto most = [&](const std::function<Chunk(int64_t)>& chunk) {
+    auto footer = *written;
+    for (int64_t g = 0; g < 10; ++g) {
+      const auto [bytes, least, greatest, plain_pages, says_pages, others, unpacked] = chunk(g);
+      auto& column = footer.row_groups[static_cast<size_t>(g)].columns[0].meta_data;
+      column.encodings = others;
+      column.encodings.push_back(format::Encoding::RLE_DICTIONARY);
+      if (unpacked) column.__set_total_uncompressed_size(unpacked);
+      const auto begin = column.data_page_offset;
+      column.__isset.dictionary_page_offset = column.__isset.encoding_stats = false;
+      if (bytes) {
+        column.__set_dictionary_page_offset(begin);
+        column.__set_data_page_offset(begin + bytes);
+      }
+      if (says_pages) {
+        std::vector<format::PageEncodingStats> pages(plain_pages ? 2 : 1);
+        for (size_t i = 0; i < pages.size(); ++i) {
+          pages[i].__set_page_type(format::PageType::DATA_PAGE);
+          pages[i].__set_encoding(i ? format::Encoding::PLAIN : format::Encoding::RLE_DICTIONARY);
+          pages[i].__set_count(1);
+        }
+        column.__set_encoding_stats(pages);
+      }
+      format::Statistics stats;
+      stats.__set_null_count(0);
+      stats.__set_min_value(std::string(reinterpret_cast<const char*>(&least), 8));
+      stats.__set_max_value(std::string(reinterpret_cast<const char*>(&greatest), 8));
+      column.__set_statistics(stats);
+    }
+    return MakeScan(std::make_shared<MemoryFile>(WithFooter(file, footer, {1, 2, 3, 4, 5, 7})), std::make_shared<quixote::detail::MemoryLedger>())->MostValues(0);
+  };
+  using Most = std::optional<double>;
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9}; }) == Most(20));
+  // The groups have the same values, although some lack the least or the greatest one. The largest dictionary counts.
+  CHECK(most([](int64_t g) { return Chunk{g == 4 ? 60 : 40, 1 + g % 3, 9 - g % 2}; }) == Most(30));
+  // Each group has values of its own.
+  CHECK(most([](int64_t g) { return Chunk{40, g * 10, g * 10 + 9}; }) == Most(200));
+  // Many values, each with few rows. Or nobody knows how many: a writer has given up a dictionary, or there is none.
+  CHECK(most([](int64_t) { return Chunk{600, 1, 1'000'000}; }) == Most());
+  CHECK(most([](int64_t g) { return Chunk{40, 1, 9, g == 9 ? 0 : 1}; }) == Most());
+  CHECK(most([](int64_t) { return Chunk{0, 1, 9}; }) == Most());
+  // Without page counts, the list of encodings can say it. PLAIN is the encoding of the dictionary itself, or of pages that do not use it.
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {}}; }) == Most(20));
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::RLE}}; }) == Most(20));
+  // Then each group can have as many more values as its pages have room for, at four bytes each.
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::PLAIN}, 440}; }) == Most(1200));
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::PLAIN}, 8040}; }) == Most());
+  // Other encodings need less room for a value.
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::DELTA_BINARY_PACKED}, 440}; }) == Most());
+}
+
 // Bounds of the whole table and of the row groups that a predicate leaves. A row group
 // without statistics spoils only the bounds it belongs to, and one of nulls spoils none.
 void EstimatesPrunedGroups(const std::string& dir) {
@@ -951,6 +1018,7 @@ int main(int argc, char** argv) {
   const auto scratch = MakeTestDirectory("quixote-footer");
   const auto groups = ManyGroups(scratch.string());
   RUN(EstimatesPrunedGroups(scratch.string()));
+  RUN(DictionariesTellTheNumberOfValues(scratch.string()));
   std::filesystem::remove_all(scratch);
   const auto reference = Reference(groups);
   CHECK(reference && reference->row_groups.size() == 16);

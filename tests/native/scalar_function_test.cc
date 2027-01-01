@@ -141,6 +141,7 @@ struct Fixture {
   Fixture() {
     session.RegisterTable("t", rows);
     session.Execute("CREATE TABLE m AS SELECT * FROM t");
+    session.Execute("CREATE TABLE p AS SELECT id, struct_pack(x := x, g := g) AS s FROM t");
     session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64, open()});
   }
   OpenEvaluator open() {
@@ -184,6 +185,9 @@ const std::vector<Accepted> kAccepted{
     {"SELECT a.s, b.id FROM (SELECT id, @(x) AS s FROM t) a FULL JOIN t b ON a.id = b.g AND a.s > 1 WHERE a.id > 1", kEveryX},
     {"SELECT @(x) FROM t UNION ALL SELECT @(x) FROM t WHERE id = 1", {{}, -5, -5, -2, 0, 3, 3}},
     {"SELECT @(CAST(2 AS BIGINT)) FROM t WHERE id < 3", {2, 2}},
+    // The part of a LATERAL subquery that reads nothing of the other row runs once, also if a condition above asks for the result.
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT b.x AS s FROM t b WHERE b.id < a.id UNION ALL SELECT @(CAST(-1 AS BIGINT)) FROM t b WHERE b.id < 3) l WHERE l.s = 1", {-1, -1}},
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < 3) l WHERE l.s = 1", {-1, -1}},
     {"SELECT @(CAST(-7 AS BIGINT))", {-7}},
     // Inside expressions, aggregates and window functions.
     {"SELECT id, @(x) + 1 > 3 OR id = 1 FROM t", kEveryX},
@@ -195,6 +199,10 @@ const std::vector<Accepted> kAccepted{
     {"SELECT g, avg(@(x)) FROM t GROUP BY g", kEveryX},
     {"SELECT sum(@(x)) + sum(x) FILTER (WHERE id > 3) FROM t", kEveryX},
     {"SELECT id, sum(@(x)) OVER (ORDER BY id) FROM t", kEveryX},
+    // Fields of a struct, for the call and beside it, which come from below other steps.
+    {"SELECT s.g, @(s.x) FROM p", kEveryX},
+    {"SELECT id, s.g, n FROM (SELECT *, @(s.x) AS n FROM p) v WHERE n > 1 OR s.x IS NULL", kEveryX},
+    {"SELECT v.s.g, @(v.s.x) + w.s.g FROM (SELECT * FROM p ORDER BY id LIMIT 6) v JOIN p w ON v.id = w.id", kEveryX},
     // A call inside a call sees the results of the inner one. Equal calls run once.
     {"SELECT @(@(x) - 4) FROM t", {{}, {}, -5, -4, -2, -2, -1, -1, 0, 1, 3, 3}},
     {"SELECT @(x) * @(x) - @(t.x) FROM t", kEveryX},
@@ -382,6 +390,9 @@ void ArgumentsConvertAsElsewhereInSql() {
   rejects("SELECT acme_abs()", "requires 1 argument");
   rejects("SELECT acme_abs(1, 2)", "requires 1 argument");
   rejects("SELECT acme_abs(DISTINCT 1)", "plain arguments");
+  rejects("SELECT acme_abs(1) FILTER (WHERE true)", "plain arguments");
+  rejects("SELECT acme_abs(1 ORDER BY 1)", "which is not an aggregate");
+  rejects("SELECT acme_abs(1) WITHIN GROUP (ORDER BY 1)", "WITHIN GROUP is not supported");
   rejects("SELECT acme_abs(1) OVER ()", "OVER");
 }
 
@@ -1242,6 +1253,9 @@ const std::vector<Refused> kRefused{
     {"SELECT (SELECT max(b.id + @(a.x)) FROM t b) FROM t a", "correlated"},
     {"SELECT id FROM t a WHERE id IN (SELECT @(b.x) FROM t b WHERE b.g = a.g)", "correlated"},
     {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(b.x) AS s FROM t b WHERE b.id = a.id) l", "correlated"},
+    // Also if the call reads no column, and a condition above asks for its result.
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < a.id) l WHERE l.s = 1", "correlated"},
+    {"SELECT a.id, l.s FROM t a LEFT JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < a.id) l ON l.s = 2", "correlated"},
     // Clauses of such a subquery that Quixote checks but never evaluates.
     {"SELECT id FROM t a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM t b WHERE b.id = a.id)", "correlated"},
     {"SELECT (SELECT b.x AS s FROM t b WHERE b.id = a.id ORDER BY @(s)) FROM t a", "correlated"},
@@ -1266,6 +1280,9 @@ const std::vector<Refused> kRefused{
     {"SELECT @(x) AS x, count(*) FROM t GROUP BY x", "GROUP BY"},
     {"SELECT @(CAST(-1 AS BIGINT)), count(*) FROM t", "constant"},
     {"SELECT @(CAST(-1 AS BIGINT)), count(*) FROM t GROUP BY ALL", "constant"},
+    // It gets its arguments for each row, before there are elements.
+    {"SELECT [@(e) FOR e IN [x, 1]] FROM t", "a function of the host inside of the lambda"},
+    {"SELECT [e FOR e IN [x, 1] IF @(e + x) > 1] FROM t", "a function of the host inside of the lambda"},
     // A stored view would outlive the function.
     {"CREATE VIEW v AS SELECT @(x) AS s FROM m", "persistent view"},
     {"CREATE VIEW v AS SELECT id FROM m a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM m b WHERE b.id = a.id)", "persistent view"},

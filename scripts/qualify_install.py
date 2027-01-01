@@ -93,6 +93,10 @@ def python_command(interpreter, *args):
     return ["uv", "run", "--no-project", "--python", interpreter, "python", *args]
 
 
+# A local package has no hash, and an install with --require-hashes refuses it. The docs group has one, which no check needs.
+EXPORT_REQUIREMENTS = ["uv", "export", "--frozen", "--all-groups", "--no-group", "docs", "--no-emit-project", "--format", "requirements.txt"]
+
+
 def stage_python_tests(source, destination, extra_tests=()):
     shutil.copytree(source, destination, ignore=shutil.ignore_patterns("__pycache__"))
     for test in extra_tests:
@@ -142,16 +146,16 @@ def main():
     for cache in (args.native_build_dir, args.wheel_build_dir):
         if cache and not cache.resolve().is_relative_to(build_directory):
             parser.error("build directories must be inside workspace-build-directory")
-    ccache = shutil.which("ccache") or str(ROOT / "prefix/ccache/ccache")
-    if not os.access(ccache, os.X_OK):
-        parser.error("install ccache locally; see docs/development.md")
+    ccache = shutil.which("ccache")
+    if not ccache:
+        parser.error("put ccache on PATH; see docs/development.md")
     linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-Wl,-S"
                       for kind in ("EXE", "SHARED", "MODULE")] if MACOS else []
     if not MACOS:
-        mold = Path(shutil.which("ld.mold") or ROOT / "prefix/mold/bin/ld.mold")
-        if not os.access(mold, os.X_OK):
-            parser.error("install mold locally or add it to PATH; see docs/development.md")
-        linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-B{mold.parent} -fuse-ld=mold -Wl,--strip-debug"
+        mold = shutil.which("ld.mold")
+        if not mold:
+            parser.error("put mold on PATH; see docs/development.md")
+        linker_options = [f"-DCMAKE_{kind}_LINKER_FLAGS=-B{Path(mold).parent} -fuse-ld=mold -Wl,--strip-debug"
                           for kind in ("EXE", "SHARED", "MODULE")]
     if args.work_dir:
         work = args.work_dir.resolve()
@@ -342,8 +346,7 @@ print("RUNTIME_AND_VALIDATION_OK")
 '''], cwd=work)
     run("bare-parquet", [*python_command(bare / "bin/python"), "-I",
         test_dir / "standalone_parquet.py", fixtures / "consumer/numeric.parquet"], cwd=work)
-    run("locked-requirements", ["uv", "export", "--frozen", "--all-groups", "--no-emit-project",
-                               "--format", "requirements.txt", "--output-file", work / "requirements.txt"])
+    run("locked-requirements", [*EXPORT_REQUIREMENTS, "--output-file", work / "requirements.txt"])
     interop = work / "interop"
     run("interop-venv", ["uv", "venv", interop, "--python", python])
     run("interop-dependencies", ["uv", "pip", "sync", "--python", interop / "bin/python",
@@ -508,6 +511,7 @@ print(json.dumps(sorted(paths)))
             extra_artifacts += [sdk / f"lib/libparquet{SHARED_SUFFIX}"]
     parquet_binaries = {"wheel", "parquet-consumer", "parquet-host-first", "parquet-tbb-consumer", "parquet-plain-wheel", "parquet-tbb-wheel"}
     tbb_binaries = {"tbb-consumer", "tbb-adapter", "tbb-wheel", "parquet-tbb-consumer", "parquet-tbb-wheel"}
+    arrow_binaries = {"adapter", "tbb-adapter", "parquet-host-first"}
     for name, binary in binaries.items():
         if not MACOS:
             run(f"{name}-elf", ["readelf", "-d", binary])
@@ -519,11 +523,15 @@ print(json.dumps(sorted(paths)))
         forbidden = ["libthrift", "libboost", "libzstd", "libbrotli"]
         if name != "parquet-host-first":
             forbidden.append("libparquet")
-        if name not in {"adapter", "tbb-adapter", "parquet-host-first"}:
+        if name not in arrow_binaries:
             forbidden.append("libarrow")
         if name not in tbb_binaries:
             forbidden.append("libtbb")
-        if any(lib in dependencies for lib in forbidden):
+        # ldd also lists the libraries that Arrow needs. Many builds of Arrow need Zstandard and Brotli,
+        # so for a program that links Arrow only its own entries count. otool lists nothing else.
+        own = ((logs / f"{name}-elf.log").read_text() if name in arrow_binaries and not MACOS
+               else dependencies)
+        if any(lib in own for lib in forbidden):
             raise RuntimeError(f"{name} has a forbidden engine dependency")
         if name in tbb_binaries and TBB_LIBRARY not in dependencies:
             raise RuntimeError(f"{name} did not load the shared TBB runtime")

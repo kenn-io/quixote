@@ -1,0 +1,341 @@
+statement ok
+CREATE TABLE days AS SELECT * FROM (VALUES
+  (1::BIGINT, DATE '2024-01-31', TIME '09:30:00', TIMESTAMPTZ '2024-03-10 06:59:59Z'), (2, DATE '2024-02-29', TIME '23:59:59.999999', TIMESTAMPTZ '2024-03-10 07:00:00Z'),
+  (3, DATE '2023-12-31', TIME '00:00:00', TIMESTAMPTZ '2024-11-03 05:30:00Z'), (4, NULL, NULL, NULL)) AS t(id, day, clock, ts)
+
+# A date is a day. Days, months and years are added to it, and the last day of a month stays the last one.
+program
+input days
+  key id : int
+  day : date?
+
+table result: each row of days
+  keep id, day
+  next_month = day + 1 month
+  last_year  = day - 1 year
+  soon       = 2 weeks + day
+  so_far     = day - 2024-01-01
+  late       = day > 2024-02-01
+----
+id int64  day date32?  next_month date32?  last_year date32?  soon date32?  so_far int64?  late boolean?
+1         2024-01-31   2024-02-29          2023-01-31         2024-02-14    30             false
+2         2024-02-29   2024-03-29          2023-02-28         2024-03-14    59             true
+3         2023-12-31   2024-01-31          2022-12-31         2024-01-14    -1             false
+4         NULL         NULL                NULL               NULL          NULL           NULL
+
+# The first day of a week is a Monday, which is the first weekday.
+program
+input days
+  key id : int
+  day : date?
+
+table result: each row of days
+  keep id
+  monday  = floor(day, 1 week)
+  quarter = floor(day, 1 quarter)
+  y = year(day)
+  q = quarter(day)
+  m = month(day)
+  d = day(day)
+  w = weekday(day)
+----
+id int64  monday date32?  quarter date32?  y int64?  q int64?  m int64?  d int64?  w int64?
+1         2024-01-29      2024-01-01       2024      1         1         31        3
+2         2024-02-26      2024-01-01       2024      1         2         29        4
+3         2023-12-25      2023-10-01       2023      4         12        31        7
+4         NULL            NULL             NULL      NULL      NULL      NULL      NULL
+
+# A moment has a day and a time only in some place. In New York the clocks went from 02:00 to 03:00 on 10 March 2024.
+program
+input days
+  key id : int
+  ts : instant?
+
+table result: each row of days
+  keep id
+  day     = date(ts, "America/New_York")
+  clock   = time_of_day(ts, "America/New_York")
+  begin   = floor(ts, 1 day, "America/New_York")
+  month   = floor(ts, 1 month, "America/New_York")
+  skipped = instant(date(ts, "America/New_York"), 02:30, "America/New_York")
+  twice   = instant(2024-11-03, 01:30, "America/New_York")
+  since   = (ts - midnight(date(ts, "America/New_York"), "America/New_York")) / 1 h
+----
+id int64  day date32?  clock time64(ns)?  begin timestamp(ns, UTC)?  month timestamp(ns, UTC)?  skipped timestamp(ns, UTC)?  twice timestamp(ns, UTC)  since float64?
+1         2024-03-10   01:59:59           2024-03-10 05:00:00+00     2024-03-01 05:00:00+00     2024-03-10 07:00:00+00       2024-11-03 05:30:00+00    1.9997222222222222
+2         2024-03-10   03:00:00           2024-03-10 05:00:00+00     2024-03-01 05:00:00+00     2024-03-10 07:00:00+00       2024-11-03 05:30:00+00    2.0
+3         2024-11-03   01:30:00           2024-11-03 04:00:00+00     2024-11-01 04:00:00+00     2024-11-03 07:30:00+00       2024-11-03 05:30:00+00    1.5
+4         NULL         NULL               NULL                       NULL                       NULL                         2024-11-03 05:30:00+00    NULL
+
+# Moments and times that are written out.
+program
+input days
+  key id : int
+  clock : time_of_day?
+  ts : instant?
+
+table result: each row of days
+  keep id, clock
+  early = clock < 09:30:00.000000001
+  later = ts >= 2024-03-10T02:00-05:00
+  first = least(ts, 2024-03-10T06:59:59.5Z)
+----
+id int64  clock time64(ns)?  early boolean?  later boolean?  first timestamp(ns, UTC)
+1         09:30:00           true            false           2024-03-10 06:59:59+00
+2         23:59:59.999999    false           true            2024-03-10 06:59:59.5+00
+3         00:00:00           true            true            2024-03-10 06:59:59.5+00
+4         NULL               NULL            NULL            2024-03-10 06:59:59.5+00
+
+# A place can stand in a `let`, and a day can have one.
+program
+let NY = "America/New_York"
+
+input days
+  key id : int
+  day : date in "America/New_York"?
+
+table result: each row of days
+  keep id
+  open = instant(day, 09:30, NY)
+  same = date(open, NY) == day
+  plain = date(day) otherwise 2024-01-01
+----
+id int64  open timestamp(ns, UTC)?  same boolean?  plain date32
+1         2024-01-31 14:30:00+00    true           2024-01-31
+2         2024-02-29 14:30:00+00    true           2024-02-29
+3         2023-12-31 14:30:00+00    true           2023-12-31
+4         NULL                      NULL           2024-01-01
+
+# Samoa had no 30 December 2011. In Havana midnight came twice on 3 November 2024, and in Sao Paulo not at all on 4 November 2018.
+program
+input days
+  key id : int
+
+table result: one group of days
+  samoa_30 = midnight(2011-12-30, "Pacific/Apia")
+  samoa_31 = midnight(2011-12-31, "Pacific/Apia")
+  havana   = midnight(2024-11-03, "America/Havana")
+  paulo    = midnight(2018-11-04, "America/Sao_Paulo")
+----
+samoa_30 timestamp(ns, UTC)  samoa_31 timestamp(ns, UTC)  havana timestamp(ns, UTC)  paulo timestamp(ns, UTC)
+2011-12-30 10:00:00+00       2011-12-30 10:00:00+00       2024-11-03 04:00:00+00     2018-11-04 03:00:00+00
+
+# As a program writes them. A length of time has the largest unit of which it is a whole number.
+program
+input days
+  key id : int
+  day : date?
+  clock : time_of_day?
+  ts : instant?
+
+table result: each row of days
+  keep id
+  a = text(day)
+  b = text(clock)
+  c = text(ts - 2024-03-10T07:00Z)
+  d = text(id * 90 min) if id != 4 else text(-1.5 s)
+  e = text(id * 0 s)
+----
+id int64  a utf8?     b utf8?          c utf8?     d utf8    e utf8
+1         2024-01-31  09:30            -1 s        90 min    0 s
+2         2024-02-29  23:59:59.999999  0 s         3 h       0 s
+3         2023-12-31  00:00            342630 min  270 min   0 s
+4         NULL        NULL             NULL        -1500 ms  0 s
+
+# These need a place.
+program error Invalid
+input days
+  ts : instant?
+
+table result: each row of days
+  y = year(ts)
+----
+line 5, column 7: the year of an instant depends on the time zone
+    write for example `year(date(ts, "America/New_York"))`
+
+program error Invalid
+input days
+  ts : instant?
+
+table result: each row of days
+  y = date(ts)
+----
+line 5, column 7: the date of an instant depends on the time zone
+    write for example `date(ts, "America/New_York")`
+
+program error Invalid
+input days
+  ts : instant?
+
+table result: each row of days
+  y = floor(ts, 1 day)
+----
+line 5, column 7: where a day begins depends on the time zone
+    write `floor(ts, 1 day, "America/New_York")`, or `floor(ts, 24 h)` for whole days since 1970
+
+program error Invalid
+input days
+  ts : instant?
+
+table result: each row of days
+  y = ts + 1 day
+----
+line 5, column 10: instant + period has no meaning
+    a day begins and ends somewhere, and is not always 24 h: write `ts + 24 h`, or count from `date(ts, "America/New_York")`
+
+program error Invalid
+input days
+  day : date?
+
+table result: each row of days
+  y = day + 5 min
+----
+line 5, column 11: date + duration has no meaning
+    a date is a whole day: write `date + 1 day`, or `midnight(date, "America/New_York") + 5 min`
+
+program error Invalid
+input days
+  day : date?
+
+table result: each row of days
+  y = day + 1
+----
+line 5, column 11: date + int has no meaning
+    write a unit, as in `date + 1 day`
+
+# Days in two places are not the same time.
+program error Invalid
+input days
+  ts : instant?
+
+table result: each row of days
+  y = date(ts, "America/New_York") == date(ts, "Europe/Berlin")
+----
+line 5, column 36: a day in America/New_York and a day in Europe/Berlin are not the same time
+    `date(d)` is d without its time zone
+
+program error Invalid
+input days
+  day : date in "Europe/Berlin"?
+
+table result: each row of days
+  y = midnight(day, "America/New_York")
+----
+line 5, column 16: this is a day in Europe/Berlin, and not in America/New_York
+    `date(d)` is d without its time zone
+
+program error Invalid
+input days
+  ts : instant?
+
+table result: each row of days
+  y = date(ts, "New York")
+----
+line 5, column 16: there is no time zone 'New York'
+
+program error Invalid
+input days
+  day : date in "Tokyo"?
+
+table result: each row of days
+  keep day
+----
+line 2, column 17: there is no time zone 'Tokyo'
+    did you mean "Asia/Tokyo"?
+
+program error Invalid
+input days
+  day : date?
+
+table result: each row of days
+  y = floor(day, 2 months)
+----
+line 5, column 18: only a day, a week, a month, a quarter and a year have a beginning in the calendar
+    write for example `floor(d, 1 month)`
+
+program error Invalid
+input days
+  day : date?
+
+table result: each row of days
+  y = day + 1.5 days
+----
+line 5, column 13: days, weeks, months, quarters and years are counted in whole numbers
+    a length of time can have a fraction, as in `1.5 h`
+
+# What is written out has to be in the calendar.
+program error Invalid
+input days
+  day : date?
+
+table result: each row of days
+  y = day == 2023-02-29
+----
+line 5, column 14: '2023-02-29' is no day of the calendar
+
+program error Invalid
+input days
+  ts : instant?
+
+table result: each row of days
+  y = ts > 2024-03-10T02:00
+----
+line 5, column 12: this names no moment without its time zone
+    write `Z` behind it if it is UTC, or its distance from it, as in `2024-03-10T02:00-05:00`
+
+program error Invalid
+input days
+  clock : time_of_day?
+
+table result: each row of days
+  y = clock > 24:00
+----
+line 5, column 15: '24:00' is no time of day
+
+# A time zone is the same one in capital and small letters, for a type, a function and a cut.
+program
+input days
+  key id : int
+  day : date in "europe/berlin"?
+  ts : instant?
+
+table result: each row of days
+  keep id
+  begin = midnight(day, "Europe/Berlin") == midnight(date(day), "EUROPE/BERLIN")
+  same  = date(ts, "utc") == date(ts + 0 s, "UTC")
+  keep only id, begin, same
+----
+id int64  begin boolean?  same boolean?
+1         true            true
+2         true            true
+3         true            true
+4         NULL            NULL
+
+# The rules of the zones are used for some years, and the calendar has an end.
+program error Invalid
+input days
+  day : date?
+
+table result: each row of days
+  y = midnight(day + 200 years, "Europe/Berlin")
+----
+line 5, column 7: a time zone is known for the years 1970 to 2199
+
+program error Invalid
+input days
+  day : date?
+
+table result: each row of days
+  y = day + 8000 years
+----
+line 5, column 11: the calendar has the years 1 to 9999, and this day lies outside of them
+
+# A timestamp is no day.
+program error Type
+input days
+  ts : date?
+
+table result: each row of days
+  keep ts
+----
+write `ts : instant`, and `date(ts, "America/New_York")` for the day in some place

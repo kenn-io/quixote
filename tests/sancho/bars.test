@@ -1,0 +1,295 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-05 14:36:00+00', 20.0::DOUBLE, 5::BIGINT),
+  ('A', TIMESTAMPTZ '2026-01-05 14:34:59.999999+00', 11.5, 2),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.0, 1),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 12.0, 7),
+  ('A', TIMESTAMPTZ '2026-01-05 14:35:00+00', 13.0, 4),
+  ('A', TIMESTAMPTZ '2026-01-05 14:32:10+00', 9.0, 7)) AS t(sym, ts, price, size)
+
+# Two trades at the same time stand in the order of the data. The time of a bar is its beginning.
+program
+let bar = 5 min
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table bars: each group of trades by sym, start = floor(ts, bar)
+  open   = first(price)
+  high   = max(price)
+  low    = min(price)
+  close  = last(price)
+  volume = sum(size)
+  vwap   = sum(price * size) / volume
+  large  = arg_max(price, size)
+----
+sym utf8  start timestamp(ns, UTC)  open float64  high float64  low float64  close float64  volume int64  vwap float64?       large float64
+A         2026-01-05 14:30:00+00    10.0          12.0          9.0          11.5           17            10.588235294117647  12.0
+A         2026-01-05 14:35:00+00    13.0          13.0          13.0         13.0           4             13.0                13.0
+B         2026-01-05 14:35:00+00    20.0          20.0          20.0         20.0           5             20.0                20.0
+
+query
+SELECT sym, time_bucket(INTERVAL 5 MINUTE, ts) AS start, max(price) AS high, min(price) AS low, arg_max(price, ts) AS close, sum(size)::BIGINT AS volume,
+  sum(price * size) / sum(size) AS vwap
+FROM trades GROUP BY sym, time_bucket(INTERVAL 5 MINUTE, ts) ORDER BY sym, start
+----
+sym utf8  start timestamp(us, UTC)  high float64  low float64  close float64  volume int64  vwap float64
+A         2026-01-05 14:30:00+00    12.0          9.0          11.5           17            10.588235294117647
+A         2026-01-05 14:35:00+00    13.0          13.0         13.0           4             13.0
+B         2026-01-05 14:35:00+00    20.0          20.0         20.0           5             20.0
+
+# A width that is no part of a day counts from 1970, and a bar has a time that another table can use.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table bars: each group of trades by sym, start = floor(ts, 7 min)
+  close = last(price)
+
+table result: each row of bars
+  end   = start + 7 min
+  wide  = (end - start) / 1 s
+  trade = last(trades of sym before start).price
+  keep close
+----
+sym utf8  start timestamp(ns, UTC)  end timestamp(ns, UTC)  wide float64  trade float64?  close float64
+A         2026-01-05 14:29:00+00    2026-01-05 14:36:00+00  420.0         NULL            13.0
+B         2026-01-05 14:36:00+00    2026-01-05 14:43:00+00  420.0         NULL            20.0
+
+# Lengths of time.
+program
+input trades
+  time ts : instant
+  size : int
+
+table result: one group of trades
+  span   = (last(ts) - first(ts)) / 1 min
+  half   = sum(size * 0.5 s) / 1 s
+  longer = max(ts + 1.5 h) - max(ts) == 90 min
+  back   = -5 min + 1 h > 0 s
+  first  = first(size)
+  last   = last(size)
+----
+span float64?  half float64  longer boolean?  back boolean  first int64?  last int64?
+6.0            13.0          true             true          1             5
+
+# Without any row there is no first one. A value that is missing is none.
+statement ok
+CREATE TABLE gaps AS SELECT * FROM (VALUES (1::BIGINT, NULL::DOUBLE), (2, 5.0), (3, 6.0), (4, NULL)) AS t(n, x)
+
+program
+input gaps
+  n : int
+  x : float?
+
+table result: one group of gaps where n < 4
+  first = first(x)
+  last  = last(x)
+  most  = arg_max(n, x)
+  least = arg_min(x, -n)
+----
+first float64?  last float64?  most int64?  least float64?
+5.0             6.0            3            6.0
+
+program error Invalid
+input trades
+  time ts : instant
+  size : int
+
+table result: each group of trades by a = floor(ts, 5 min), b = floor(ts, 1 h)
+  n = count()
+----
+line 5, column 61: the keys 'a' and 'b' are both times
+    write `time` in front of the one that puts the groups in order, as in `time a`
+
+program
+input trades
+  time ts : instant
+  size : int
+
+table result: each group of trades by a = floor(ts, 5 min), time b = floor(ts, 1 h)
+  n = count()
+----
+a timestamp(ns, UTC)    b timestamp(ns, UTC)    n int64
+2026-01-05 14:30:00+00  2026-01-05 14:00:00+00  4
+2026-01-05 14:35:00+00  2026-01-05 14:00:00+00  2
+
+# Any other calculation can be a key, too.
+program
+input trades
+  sym : text
+  price : float
+
+table result: each group of trades by dear = price > 11, sym
+  n = count()
+  same = dear or sym == "A"
+----
+dear boolean  sym utf8  n int64  same boolean
+false         A         2        true
+true          A         3        true
+true          B         1        true
+
+program error Invalid
+input trades
+  sym : text
+  price : float
+
+table result: each group of trades by most = max(price)
+  n = count()
+----
+line 5, column 46: a group key is calculated for each row, and `max` is about a whole group
+
+program error Invalid
+input trades
+  time ts : instant
+
+table result: each row of trades
+  later = ts + 5
+----
+line 5, column 14: instant + int has no meaning
+    a length of time has a unit, as in `ts + 5 min`
+
+program error Invalid
+input trades
+  time ts : instant
+
+table result: each group of trades by start = floor(ts, 0 s)
+  n = count()
+----
+line 4, column 57: the width has to be more than 0
+
+program error Invalid
+input trades
+  time ts : instant
+
+table result: each group of trades by start = floor(ts, 1 day)
+  n = count()
+----
+line 4, column 47: where a day begins depends on the time zone
+    write `floor(ts, 1 day, "America/New_York")`, or `floor(ts, 24 h)` for whole days since 1970
+
+# A length of time has all its digits, and is a whole number of nanoseconds.
+program
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades where sym == "B"
+  a = 0.00000000005 min / 1 ns
+  b = 1.50 us / 1 ns
+----
+sym utf8  ts timestamp(ns, UTC)   a float64  b float64
+B         2026-01-05 14:36:00+00  3.0        1500.0
+
+program error Invalid
+input trades
+  sym : text
+
+table result: each row of trades
+  x = 1.05 ns / 1 ns
+----
+line 5, column 7: a length of time is a whole number of nanoseconds
+
+# Bars of bars: each length fits, and their sum does not. Without this a row would see the bar that it stands in.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  size : int
+
+table long: each group of trades by sym, start = floor(ts, 1_400_000 h)
+  volume = sum(size)
+
+table longer: each group of long by sym, begin = floor(start, 1_400_000 h)
+  volume = sum(volume)
+
+table result: each row of trades
+  volume = last(longer of sym known by ts).volume
+----
+line 9, column 42: a group would be known more than 292 years after its beginning
+
+# A bar over all symbols opens and closes by the time, and not by the symbol. Two trades of one time stand as in the table, so A before B.
+statement ok
+CREATE TABLE market AS SELECT * FROM (VALUES
+  ('B', TIMESTAMPTZ '2026-01-05 14:31:00+00', 20.0::DOUBLE, 5::BIGINT), ('B', TIMESTAMPTZ '2026-01-05 14:32:00+00', 21.0, 5), ('B', TIMESTAMPTZ '2026-01-05 14:36:00+00', 22.0, 1),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.0, 5), ('A', TIMESTAMPTZ '2026-01-05 14:34:00+00', 11.0, 2), ('A', TIMESTAMPTZ '2026-01-05 14:36:00+00', 12.0, 1)) AS t(sym, ts, price, size)
+
+program
+input market
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each group of market by start = floor(ts, 5 min)
+  open  = first(price)
+  close = last(price)
+  big   = arg_max(price, size)
+----
+start timestamp(ns, UTC)  open float64  close float64  big float64
+2026-01-05 14:30:00+00    10.0          11.0           10.0
+2026-01-05 14:35:00+00    12.0          22.0           12.0
+
+query
+SELECT time_bucket(INTERVAL '5 minutes', ts) AS start, first(price ORDER BY ts, sym) AS open, last(price ORDER BY ts, sym) AS close FROM market GROUP BY 1 ORDER BY 1
+----
+start timestamp(us, UTC)  open float64  close float64
+2026-01-05 14:30:00+00    10.0          11.0
+2026-01-05 14:35:00+00    12.0          22.0
+
+# So does `within`, and a group of a sorted table with a time. Without a time `sort by` says which one is the first.
+program
+input market
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of market where ts < floor(ts, 1 h) + 35 min
+  hindsight open  = first(price within floor(ts, 5 min))
+  hindsight close = last(price within floor(ts, 5 min))
+----
+sym utf8  ts timestamp(ns, UTC)   open float64  close float64
+A         2026-01-05 14:30:00+00  10.0          11.0
+A         2026-01-05 14:34:00+00  10.0          11.0
+B         2026-01-05 14:31:00+00  10.0          11.0
+B         2026-01-05 14:32:00+00  10.0          11.0
+
+program
+input market
+  series sym : text
+  time ts : instant
+  price : float
+
+table sorted: each row of market
+  keep price
+  sort by price down
+
+table result: each group of sorted by start = floor(ts, 5 min)
+  open  = first(price)
+  close = last(price)
+----
+start timestamp(ns, UTC)  open float64  close float64
+2026-01-05 14:30:00+00    10.0          11.0
+2026-01-05 14:35:00+00    22.0          12.0
+
+program
+input market
+  sym : text
+  price : float
+
+table sorted: each row of market
+  keep all
+  sort by price down
+
+table result: each group of sorted by sym
+  highest = first(price)
+  lowest  = last(price)
+----
+sym utf8  highest float64  lowest float64
+A         12.0             10.0
+B         22.0             20.0

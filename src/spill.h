@@ -43,13 +43,20 @@ class SpillFile {
   uint64_t size() const { return size_; }
   uint64_t rows() const { return rows_; }
   void Append(std::span<const std::byte> bytes);
+  // The same for several threads at once. Returns where the bytes are. Nobody else may append meanwhile.
+  uint64_t AppendShared(std::span<const std::byte> bytes, uint64_t rows);
   void Read(uint64_t offset, std::span<std::byte> bytes) const;
+  // Whether these rows go to disk so that the others of their sort can stay in memory. Then the query does not count as one
+  // that goes to disk.
+  bool keeps_others = false;
+  // Drops what was appended after the file had this size.
+  void Truncate(uint64_t size, uint64_t rows);
  private:
   friend class SpillWriter;
   SpillFile(std::shared_ptr<MemoryLedger> ledger, SpillHandle file);
   void Discard() noexcept;
-  // Drops what was appended after the file had this size.
-  void Truncate(uint64_t size, uint64_t rows);
+  template <class Full, class Failed>
+  uint64_t WriteAt(uint64_t offset, std::span<const std::byte> bytes, const Full& full, const Failed& failed);
   std::shared_ptr<MemoryLedger> ledger_;
   SpillHandle fd_;
   struct ProfileSlot* profile_;
@@ -70,6 +77,10 @@ class SpillWriter {
   // For rows that can stay in memory. A failure loses only this batch. False if there is no more room, on the
   // disk or within half of `max_spill_bytes`.
   static bool TryWrite(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget);
+  // The bytes that Write() would write, in `into`, which grows if it is too short.
+  static std::span<const std::byte> Encode(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, MutableBuffer& into);
+  // Several threads can write to a file like this at once. Returns where the frame is.
+  static uint64_t WriteEncoded(SpillFile& file, std::span<const std::byte> frame, uint64_t rows, const std::shared_ptr<QueryBudget>& budget);
  private:
   static void WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget);
 };

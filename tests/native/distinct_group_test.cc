@@ -197,6 +197,65 @@ void PartitionsFitTheCache() {
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
 }
 
+// Flushing a worker's local distinct table into partitions packs a row's text columns with 32-bit
+// offsets. A single row whose combined text exceeds the limit must fail with ResourceLimit rather
+// than wrapping the offset and silently corrupting the flushed key/value.
+void LocalFlushChecksRowTextLimit() {
+  const Schema schema{{{"k", Type::Utf8, false}, {"v", Type::Utf8, false}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(
+      BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+
+  // Build small Utf8 batches directly without SQL. Worker 0 ingests one 20-byte text row into its local
+  // table; worker 1 ingests three short distinct rows past a lowered promotion threshold so
+  // FinishWorkerFlush(0) runs FlushWorkerLocalToPartitions.
+  const auto utf8_batch = [&](const std::vector<std::string>& ks, const std::vector<std::string>& vs) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+    auto make_col = [&](const std::vector<std::string>& items) {
+      auto offsets = std::make_shared<std::vector<int32_t>>(items.size() + 1, 0);
+      std::string joined;
+      for (size_t i = 0; i < items.size(); ++i) {
+        joined += items[i];
+        (*offsets)[i + 1] = static_cast<int32_t>(joined.size());
+      }
+      auto bytes = std::make_shared<std::vector<std::byte>>(joined.size());
+      if (!joined.empty()) std::memcpy(bytes->data(), joined.data(), joined.size());
+      return Column(Buffer::Import(ledger, bytes, *bytes), {}, 0, 0,
+                    Buffer::Import(ledger, offsets, std::as_bytes(std::span(*offsets))), 4);
+    };
+    const std::array cols{make_col(ks), make_col(vs)};
+    return MakeBatch(budget, schema, ks.size(), cols);
+  };
+  const auto wide_batch = utf8_batch({"aaaaaaaaaa"}, {"bbbbbbbbbb"});
+  const auto promote_batch = utf8_batch({"k0", "k1", "k2"}, {"v", "v", "v"});
+
+  const auto run_flush = [&](uint32_t limit) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    DistinctState state(&resource, budget, *plan, operands, 2, 4, ThreadCacheBytes(), limit, 2);
+    KernelScratch scratch(&resource);
+    state.CountInput(0, wide_batch.num_rows());
+    state.IngestBatch(0, scratch, Columns(wide_batch), 0, wide_batch.num_rows(), {});
+    state.CountInput(1, promote_batch.num_rows());
+    state.IngestBatch(1, scratch, Columns(promote_batch), 0, promote_batch.num_rows(), {});
+    CHECK(state.NumPartitions(0) > 0);
+    while (!state.FinishWorkerFlush(0)) {}
+  };
+
+  bool threw = false;
+  try {
+    run_flush(16);
+  } catch (const EngineError& error) {
+    threw = error.code() == ErrorCode::ResourceLimit;
+  }
+  CHECK(threw);
+  run_flush(20);
+}
+
 // Like a file with a filter: one context gets slices of which an eighth passes, packed without the rows between, and
 // skips as many rows after each, or hides them. It has to take the same steps in the end as an input without the other
 // rows. With too many partitions, none would have enough rows for a table before the end.
@@ -260,10 +319,52 @@ void PackedRowsCountAsAllThatWereRead() {
 }
 }
 
+// Partitions that get no room keep their rows in the queues. All of them go to disk, and after that the next rows start with
+// the same room as the first ones. What the groups beside them need is no room for them either.
+void SetsWithoutRoomGoToDiskAndStartAgain() {
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  const Schema frames{{{"partial", Type::Binary(), false}}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  constexpr int64_t rows = 120'000;  // So many that partitions begin to add what waits.
+  std::vector<Cell> values;
+  for (int64_t i = 0; i < rows; ++i) values.push_back(i * 7919);
+  const auto input = FixtureBatch(schema, {values});
+  constexpr uint64_t limit = 32 << 20, kept = 1 << 20;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+  BudgetResource resource(budget);
+  DistinctState state(&resource, budget, *plan, operands, 2);
+  KernelScratch scratch(&resource);
+  const auto fills = [&](bool full) {
+    CHECK(!state.Full());
+    state.IngestBatch(0, scratch, Columns(input), 0, rows, {});
+    CHECK(state.Full() == full && state.WorkToFinish().tuples == rows);
+    size_t written = 0;
+    while (const auto frame = state.PopSpillKeyFrame(0, frames, 4096, 1 << 20)) written += frame->num_rows();
+    CHECK(written == rows);
+    state.ResetAfterSpill();
+  };
+  state.KeepFree(limit);  // There is no room for anything.
+  fills(true);
+  fills(true);
+  state.KeepFree(kept);
+  fills(false);
+  const auto most = limit - kept - budget->state()->Used();
+  CHECK(state.KeepRoomForNextBatches(most) && state.KeepRoomForNextBatches(most));  // Not twice at the same time.
+  fills(true);
+  fills(false);  // They went to disk as well.
+  CHECK(!state.KeepRoomForNextBatches(limit) && state.Full());
+}
+
 int main() {
   PackedRowsCountAsAllThatWereRead();
+  SetsWithoutRoomGoToDiskAndStartAgain();
   LateNullKeys();
   PartitionsFitTheCache();
+  LocalFlushChecksRowTextLimit();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {
     SpillAcrossContexts(type, 3, 1024, {3, 2});

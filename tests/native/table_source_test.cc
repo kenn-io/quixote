@@ -1046,7 +1046,8 @@ void JoinsTellTheSourceTheirKeys() {
       const auto expected = run(memory, sql);
       if (run(host, sql) != expected) fail(sql, "other rows");
       if (const auto got = opens ? seen : "-"; got != told) fail(sql, "expected '" + std::string(told) + "', got '" + got + "'");
-      if (run(silent, sql) != expected || opens != 1) fail(sql, "other rows without leave");
+      // Without a row on the other side, the join can end before the source has to open.
+      if (run(silent, sql) != expected || opens > 1 || (!opens && !expected.empty())) fail(sql, "other rows without leave");
       // Then the source hears of the query's own filter alone.
       if (seen.find(":2..") != std::string::npos || seen.find("..8") != std::string::npos || seen.find("..11") != std::string::npos)
         fail(sql, "told without leave: " + seen);
@@ -1483,7 +1484,7 @@ void FiltersBecomeHints() {
   // These count or number rows that the outer filter drops.
   expect("SELECT count(*) FROM (SELECT * FROM t LIMIT 5) WHERE i64 > 5", "");
   expect("SELECT count(*) FROM (SELECT * FROM t OFFSET 2) WHERE i64 > 5", "");
-  expect("SELECT count(*) FROM (SELECT i64, row_number() OVER (ORDER BY i8) AS r FROM t) WHERE i64 > 5", "");
+  expect("SELECT sum(r) FROM (SELECT i64, row_number() OVER (ORDER BY i8) AS r FROM t) WHERE i64 > 5", "");
   expect("SELECT i8 FROM t WHERE i64 > 5 GROUP BY i8 HAVING max(i32) < 3", "2:6..");
   // The filter on the outer join sees rows without a match. The one in ON does not.
   expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 WHERE t.i32 IS NULL OR t.i32 > 5", "");

@@ -9,6 +9,7 @@
 #include "grouping.h"
 #include "pipeline.h"
 #include "shared_subplan.h"
+#include "round_gate.h"
 
 namespace quixote::detail {
 // A recursion: the rows of `seed`, then those of `step`, which runs in rounds. Each round reads
@@ -59,8 +60,6 @@ class Iteration {
   };
   enum class Phase { Seed, Open, Run, Absorb, Reduce, Emit, Done };
 
-  bool Enter();
-  bool Leave();
   InvokeResult Between(QueryState& query, size_t context);
   size_t RoundContexts();
   InvokeResult TakeSeed(QueryState& query);
@@ -90,16 +89,11 @@ class Iteration {
   std::optional<uint64_t> step_rows_;
   bool parts_ready_ = false;
 
-  // The contexts inside the round, times two, and whether it is closed to others.
-  static constexpr uint64_t kClosed = 1, kInside = 2;
-  std::atomic<uint64_t> gate_{kClosed};
+  RoundGate gate_;
   std::unique_ptr<Round> round_;
   std::mutex cancel_mutex_;
   std::shared_ptr<const std::function<void()>> cancel_round_;  // Null between two rounds.
   bool cancelled_ = false;
-  // Whether a context is still inside the round since its last call, because of a read.
-  struct alignas(64) Held { bool value = false; };
-  std::vector<Held> held_;
 
   // How many contexts run this round and the work after it. The others stay out of the way, because
   // waking them costs more than most rounds.

@@ -1,0 +1,4 @@
+sym   price_at_largest  size_at_lowest
+text  float             int
+AAPL  180.25            100
+MSFT  420.75            50

@@ -31,6 +31,16 @@ def test_qualification_rejects_invalid_external_paths_before_building(tmp_path, 
     assert not (tmp_path / "output").exists()
 
 
+def test_every_exported_requirement_has_a_hash(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / 'scripts'))
+    import qualify_install
+    exported = subprocess.run(qualify_install.EXPORT_REQUIREMENTS, cwd=root, capture_output=True, text=True, check=True).stdout
+    # Its hashes follow on the next lines.
+    requirements = [line for line in exported.splitlines() if line and line[0] not in ' #']
+    assert 'pyarrow' in exported and [line for line in requirements if not line.endswith('\\')] == []
+
+
 def test_native_capsule_retires_only_ordinary_passing_images(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(root / 'scripts'))
@@ -94,7 +104,7 @@ install(TARGETS sdk ARCHIVE DESTINATION lib COMPONENT Development)
 install(FILES sdk.h DESTINATION include COMPONENT Development)
 ''')
     build, prefix = tmp_path / 'build', tmp_path / 'installed'
-    ccache = shutil.which('ccache') or str(root / 'prefix/ccache/ccache')
+    ccache = shutil.which('ccache')
     subprocess.run(['cmake', '-S', source, '-B', build, '-G', 'Ninja',
                     f'-DCMAKE_CXX_COMPILER_LAUNCHER={ccache};max_size={qualify_install.CCACHE_MAX_SIZE};compiler_check=content'],
                    check=True)
@@ -111,18 +121,6 @@ install(FILES sdk.h DESTINATION include COMPONENT Development)
     }}
     (tmp_path / 'relocated/include/sdk.h').write_bytes(b'changed header')
     assert json.loads(receipt.read_text()) == record
-
-
-def test_context_recipe_stages_with_the_standard_python_suite(tmp_path, monkeypatch):
-    root = Path(__file__).resolve().parents[2]
-    monkeypatch.syspath_prepend(str(root / 'scripts'))
-    spec = importlib.util.spec_from_file_location('qualify_install', root / 'scripts/qualify_install.py')
-    qualifier = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(qualifier)
-    recipe = root / 'benchmarks/experiments/context_projection/installed.toml'
-    argv = tomllib.loads(recipe.read_text())['check'][0]['argv']
-    extra = Path(argv[argv.index('--extra-python-test') + 1].replace('$source', str(root)))
-    qualifier.stage_python_tests(root / 'tests/python', tmp_path / 'checks', [extra])
 
 
 def test_extra_python_checks_run_without_changing_source(tmp_path, monkeypatch):
@@ -182,8 +180,8 @@ find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 Python_add_library(_rebuild_probe MODULE WITH_SOABI probe.cc)
 install(TARGETS _rebuild_probe LIBRARY DESTINATION .)
 ''')
-    ccache = shutil.which('ccache') or str(root / 'prefix/ccache/ccache')
-    assert Path(ccache).is_file(), 'Native tooling regression requires the configured ccache'
+    ccache = shutil.which('ccache')
+    assert ccache, 'Native tooling regression requires the configured ccache'
     environment = os.environ.copy()
     # Keep the installed build tools and their shared caches; isolate artifacts.
     environment['CMAKE_BUILD_PARALLEL_LEVEL'] = '2'
@@ -225,9 +223,8 @@ PyMODINIT_FUNC PyInit__rebuild_probe() { return PyModule_Create(&module); }
 def test_staged_nanobind_avoids_rebuilds_and_ccache_misses_across_venvs(tmp_path):
     """Ephemeral build/test venvs must share staged nanobind paths for Ninja and ccache."""
     root = Path(__file__).resolve().parents[2]
-    ccache_name = 'prefix/ccache/ccache.exe' if sys.platform == 'win32' else 'prefix/ccache/ccache'
-    ccache = shutil.which('ccache') or str(root / ccache_name)
-    assert Path(ccache).is_file(), 'Native tooling regression requires the configured ccache'
+    ccache = shutil.which('ccache')
+    assert ccache, 'Native tooling regression requires the configured ccache'
     nanobind_pkg = Path(subprocess.check_output(
         [sys.executable, '-c', 'import nanobind, pathlib; print(pathlib.Path(nanobind.__file__).parent)'],
         text=True).strip())

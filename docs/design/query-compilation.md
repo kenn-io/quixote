@@ -7,6 +7,10 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:54:24Z" }
 
 # Query compilation
 
+Nothing of this is in the tree as of December 2026. Interpreted operators come
+first: a compiler needs their contracts to be settled, and a public benchmark that
+shows what it gains.
+
 Quixote should execute both interpreted and ahead-of-time (AOT) compiled
 physical plans. The compiler is optional, so deployed applications should be
 able to link generated objects with the runtime without LLVM. Existing compiler

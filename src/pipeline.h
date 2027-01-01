@@ -13,7 +13,15 @@
 #include "runtime.h"
 #include "scan.h"
 #include "table_source.h"
+#include "group_look.h"
 #include "quixote/query.h"
+
+// The first 64 columns as a mask.
+inline uint64_t ColumnMask(const std::vector<bool>& columns) {
+  uint64_t mask = 0;
+  for (size_t c = 0; c < std::min<size_t>(64, columns.size()); ++c) mask |= uint64_t{columns[c]} << c;
+  return mask;
+}
 
 namespace quixote::detail {
 struct JoinPlan;
@@ -63,8 +71,10 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
+  ProfileSlot* op_above = nullptr;  // The step after this one, if that is known before `op`.
   ProfileSlot* scan_op = nullptr;
   ProfileSlot* filter_op = nullptr;
   void CountOutput(uint64_t rows) { if (op) op->Output(rows); }
@@ -100,8 +110,9 @@ struct OutputState {
     }
     if (extra.empty()) {
       const auto cap = max_buffered > 1 ? max_buffered - 1 : 1;
-      extra.resize(cap);
+      // `extra` comes last. If there is no memory for the other one, the next context must not find a ring.
       extra_ordinals.resize(cap);
+      extra.resize(cap);
     }
     const auto slot = (extra_head + extra_count) % extra.size();
     extra[slot].emplace(std::move(value));
@@ -169,6 +180,18 @@ struct OutputState {
   // may combine batches. Off unless the consumer says so: a sort places batches
   // by their ordinals and would return combined ones in the wrong order.
   bool accepts_gathered = false;
+  // Bitmask of output columns that the consumer can read as dictionary-encoded
+  // text. Codes may be build-row or entry numbers, so equal texts can have
+  // different codes and must never be compared in place of the texts.
+  uint64_t accepts_coded_text = 0;
+  // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
+  // writes the texts of these rows out. Empty if there are none.
+  std::vector<bool> gathers_text;
+  // Set during planning. The next stage is a sort. It writes such texts out only for the rows that it returns.
+  bool before_sort = false;
+  // Bitmask of output columns with texts that the consumer does not read,
+  // except for whether they are NULL.
+  uint64_t counted_text = 0;
   // The ordinal of a batch is the place of its first row among all rows that the stage reads, and the consumer
   // reads it. Only behind a scan or a table.
   bool has_places = false;
@@ -187,14 +210,24 @@ struct OutputState {
   std::atomic<bool> uncounted{false};
   // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
   bool one_at_a_time = false;
+  // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
+  // next stages. Copies of them share the memory, see CopiesFit.
+  uint32_t kept_tables = 0;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
+  // The same. What a sink needs to work on a half of them, beside a copy.
+  uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
+  uint64_t all_rows = 0;  // How many rows there will be in all, or zero if nobody knows. Set for a sort.
   uint64_t wanted_rows = UINT64_MAX;
+  // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
+  uint64_t reader_bytes = 0;
   // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
   uint64_t ahead_bytes = UINT64_MAX;
+  // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
+  bool rows_stay = false;
   // Set during planning. Who can end the query before all of these rows are read, if anybody: a limit further up, or a
   // caller that takes the rows as they come.
   enum Stops : uint8_t { kLimit = 1, kCaller = 2 };
@@ -208,6 +241,10 @@ struct OutputState {
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
+  // Set during planning if not every context comes to the stage before this one: how many have joined it so far. It is done
+  // when all of these are.
+  std::shared_ptr<const std::atomic<size_t>> joined;
+  std::shared_ptr<ReaderCounts> reader_counts;  // the same for all branches of a union that run at the same time
   // The channels that the stage before this one reads. Set during planning. This one can live longer than the query.
   std::array<std::weak_ptr<const OutputState>, 2> below;
   std::shared_ptr<const BudgetResource> held_state;
@@ -233,6 +270,10 @@ struct ReadAheadLimits {
   // How many rows of a batch in memory a step takes at most. Spillable
   // queries and steps that only copy fixed-width values have their own limits.
   std::atomic<uint64_t> step_rows{32768};
+  // If a test sets this, it counts the batches of tables that steps bind themselves, so without the lock of the stage.
+  std::atomic<std::atomic<uint64_t>*> bound_by_steps{nullptr};
+  // If a test sets this, InvokeDirectScanAgg calls it after observing !scan_eof_ and before reading per-context state.
+  std::atomic<void (*)(std::size_t)> on_direct_scan_agg_enter{nullptr};
   // How many rows of a source may wait for the steps, about as many as one step takes.
   std::atomic<uint64_t> source_rows{32768};
   // A thread makes the next call of a source itself if the last one took fewer nanoseconds.
@@ -241,6 +282,17 @@ struct ReadAheadLimits {
   std::atomic<bool> beside_others{true};
 };
 ReadAheadLimits& ReadAheadSettings();
+// The context of the query that runs on this thread, for a stage that calls it `index`. A branch of a union numbers those that
+// come to it by itself, but the runtime has to know which one starts a read.
+std::size_t RunningContext(std::size_t index);
+// Whether this thread runs a step of a query now. A read that is done runs on another one.
+bool RunsAStep();
+// For a step that leaves work which any context can do, and wakes nobody since this one comes back and does it itself. Other stages
+// come first then, and one of them can stop it, for example because its own rows wait for room. Then the loop over the stages wakes
+// the others, see MakePipeline.
+void OweWake();
+// Whether a step on this thread has called that since somebody last asked.
+bool TakeOwedWake();
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 
@@ -322,8 +374,7 @@ class OrderedBatches {
   std::size_t SlotAhead(std::size_t context) {
     if (const auto slot = ExtraSlot(context); slot != SIZE_MAX) return slot;
     const auto size = Size();
-    if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges || size >= kMaxDepth * ahead_->contexts)
-      return SIZE_MAX;
+    if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges) return SIZE_MAX;
     try {
       auto& order = ahead_->order;
       if (order.capacity() < size + ahead_->contexts)
@@ -345,10 +396,7 @@ class OrderedBatches {
   // The batch in this slot gets only the first `extent` rows. The others come in another one.
   void Shorten(std::size_t slot, uint64_t extent) { At(slot).extent = extent; }
   // There is no batch for this slot yet after all.
-  void Cancel(std::size_t slot) {
-    At(slot) = {};
-    --count_;
-  }
+  void Cancel(std::size_t slot) { Free(slot); }
   // Whether the batch in this slot is ready and cannot go out before the one with this ordinal.
   bool WaitsFor(std::size_t slot, uint64_t ordinal) const { return ordered_ && At(slot).ready && At(slot).ordinal > ordinal; }
   // `bytes` is what the batch takes, for waiting_bytes().
@@ -358,8 +406,7 @@ class OrderedBatches {
       const auto ordinal = target.ordinal;
       const auto extent = target.extent;
       if (ordinal == next_) {
-        target = {};
-        --count_;
+        Free(slot);
         next_ += extent;
         AdvanceSkipped();
         return;
@@ -367,8 +414,7 @@ class OrderedBatches {
       if (ahead_->empty_ranges.size() < ahead_->max_empty_ranges) {
         // An empty or skipped slice needs no batch buffer slot; record only its
         // ordinal range so the slot can be reused immediately for scanning ahead.
-        target = {};
-        --count_;
+        Free(slot);
         ahead_->empty_ranges.push_back({ordinal, extent});
         std::push_heap(ahead_->empty_ranges.begin(), ahead_->empty_ranges.end(), LaterRange);
         return;
@@ -391,6 +437,7 @@ class OrderedBatches {
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
   uint64_t waiting_bytes() const { return ahead_ ? ahead_->waiting_bytes : 0; }
+  uint64_t waiting_rows() const { return ahead_ ? ahead_->waiting_rows : 0; }
   bool ordered() const { return ordered_; }
   uint64_t next() const { return next_; }
   // The rows from next() on went out without a slot.
@@ -416,18 +463,26 @@ class OrderedBatches {
       if (batch) ahead_->waiting_rows -= batch->num_rows();
     }
     next_ += slot.extent;
-    slot = {};
-    --count_;
+    Free(front);
     if (ahead_ && ordered_) AdvanceSkipped();
     return batch;
   }
  private:
-  static constexpr std::size_t kMaxEmptyRanges = 65536, kMaxDepth = 256;
+  static constexpr std::size_t kMaxEmptyRanges = 65536;
+  // A context that collects a large row group can have thousands of batches here. So the search begins where the last
+  // one ended, or at a slot before that which is free again.
   std::size_t ExtraSlot(std::size_t context) const {
     if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges) return SIZE_MAX;
-    for (auto slot = context + ahead_->contexts; slot < Size(); slot += ahead_->contexts)
-      if (!At(slot).reserved) return slot;
-    return SIZE_MAX;
+    auto& slot = ahead_->search[context];
+    while (slot < Size() && At(slot).reserved) slot += ahead_->contexts;
+    return slot < Size() ? slot : SIZE_MAX;
+  }
+  void Free(std::size_t slot) {
+    At(slot) = {};
+    --count_;
+    if (!ahead_ || slot < ahead_->contexts) return;
+    auto& search = ahead_->search[slot % ahead_->contexts];
+    search = std::min(search, slot);
   }
   struct Slot {
     std::optional<Batch> batch;
@@ -450,8 +505,10 @@ class OrderedBatches {
   // What a buffer with more than one slot per context keeps besides its slots.
   struct Ahead {
     Ahead(std::size_t contexts, std::size_t slots, std::size_t max_empty, std::pmr::memory_resource* resource)
-        : order(resource), empty_ranges(resource), contexts(contexts), max_empty_ranges(max_empty), more(resource) {
+        : order(resource), empty_ranges(resource), contexts(contexts), max_empty_ranges(max_empty), more(resource),
+          search(contexts, resource) {
       order.reserve(slots);
+      for (std::size_t i = 0; i < contexts; ++i) search[i] = i + contexts;
     }
     std::pmr::vector<Entry> order;
     std::pmr::vector<EmptyRange> empty_ranges;
@@ -459,6 +516,7 @@ class OrderedBatches {
     std::size_t contexts;
     std::size_t max_empty_ranges;
     std::pmr::vector<std::pmr::vector<Slot>> more;  // One slot for each context, as often as SlotAhead needs.
+    std::pmr::vector<std::size_t> search;  // For each context: all its slots before this one are reserved, but for the first.
   };
   std::size_t Size() const { return slots_.size() + (ahead_ ? ahead_->more.size() * ahead_->contexts : 0); }
   const Slot& At(std::size_t slot) const {
@@ -504,7 +562,7 @@ bool PassesOn(const BoundPlan& plan);
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema);
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);
+    std::span<const SharedProducer> producers = {}, const StageChoices& choices = {}, bool round = false);
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts = 1);
 }  // namespace quixote::detail

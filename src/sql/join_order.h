@@ -20,6 +20,9 @@ bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr);
 bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr,
                               detail::Overflow overflow = detail::Overflow::Fails);
 
+// The two sides of an ordinary equality as the keys of a join, where one that overflows has no partner. See ExprAccess::LookUpKey.
+std::pair<Expr, Expr> LookUpKeys(const std::vector<ColumnRef>& left_cols, Expr left, const std::vector<ColumnRef>& right_cols, Expr right);
+
 // True if appending a filter onto `query` cannot discard rows ahead of any potentially
 // throwing computation in `query`'s top stage (BindFilter merges predicates before values).
 bool CanSafelyPushFilterOntoLeaf(const Query& query);
@@ -52,6 +55,9 @@ struct OrLeafFilters {
 std::vector<OrLeafFilters> ExtractOrLeafFilters(PlannerState& st,
                                                 const ExprAst& or_pred,
                                                 const std::vector<Relation>& leaves);
+
+// Puts keys in the place of `a IS NOT DISTINCT FROM b` where no ordinary equalities connect the two inputs; see KeysWithNulls.
+void JoinByKeysWithNulls(std::vector<MultiLeafPred>& conditions, const std::vector<Relation>& leaves);
 
 // Cost-based DPccp join ordering (N <= 12) with equivalence-class transitive closure
 // and greedy fallback (N > 12). When `preserve_from_order` is true (e.g. a multi-leaf

@@ -1,0 +1,8 @@
+place   day         lowest  highest  night    weekday  hours
+text    date        float   float    float?   int      float
+cellar  2026-03-07  10.5    11.5     10.5     6        24.0
+cellar  2026-03-08  12.0    12.0     missing  7        23.0
+cellar  2026-03-09  12.5    12.5     missing  1        24.0
+roof    2026-03-07  -1.5    4.0      -1.5     6        24.0
+roof    2026-03-08  6.5     6.5      missing  7        23.0
+roof    2026-03-09  8.0     8.0      missing  1        24.0

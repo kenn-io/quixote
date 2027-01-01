@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 398" width="760" height="398" role="img" aria-label="Total time on the server, lower is better" font-family="-apple-system, BlinkMacSystemFont, &#x27;Inter&#x27;, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="397" rx="12" fill="#fafafa" stroke="#e4e4e7"/>
+  <text x="24.0" y="36.0" font-size="19" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Total time on the server, lower is better</text>
+  <text x="24.0" y="59.0" font-size="14.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">64 threads, data in memory, every query has run once before</text>
+  <text x="24.0" y="370.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">Medians of all runs. Quixote SQL 0.8.0, DuckDB 2.0.1, DuckDB development build 2.1.0.dev2612211253, ClickHouse local</text>
+  <text x="24.0" y="384.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">26.12.11.7, DataFusion 56.0.0.</text>
+  <text x="24.0" y="131.0" font-size="15" font-weight="650" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">Quixote SQL</text>
+  <text x="24.0" y="181.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">DuckDB</text>
+  <text x="24.0" y="231.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">DuckDB development build</text>
+  <text x="24.0" y="281.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">ClickHouse local</text>
+  <text x="24.0" y="331.0" font-size="15" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">DataFusion</text>
+  <text x="240.4" y="92.0" font-size="14.5" font-weight="650" text-anchor="start" fill="#52525b" stroke="#fafafa" stroke-width="4" paint-order="stroke">ClickBench, 43 queries</text>
+  <text x="232.4" y="121.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V1</text>
+  <path d="M240.4 108.0H418.7a4.0 4.0 0 0 1 4.0 4.0V121.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#257de0"/>
+  <text x="429.7" y="121.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">4.8 s</text>
+  <text x="232.4" y="140.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V2</text>
+  <path d="M240.4 127.0H450.6a4.0 4.0 0 0 1 4.0 4.0V140.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#257de0"/>
+  <text x="461.6" y="140.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">5.6 s</text>
+  <text x="232.4" y="171.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V1</text>
+  <path d="M240.4 158.0H586.0a4.0 4.0 0 0 1 4.0 4.0V171.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#f47230"/>
+  <text x="597.0" y="171.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">9.1 s</text>
+  <text x="232.4" y="190.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V2</text>
+  <path d="M240.4 177.0H607.8a4.0 4.0 0 0 1 4.0 4.0V190.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#f47230"/>
+  <text x="618.8" y="190.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">9.7 s</text>
+  <text x="232.4" y="221.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V1</text>
+  <path d="M240.4 208.0H557.5a4.0 4.0 0 0 1 4.0 4.0V221.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#f47230" opacity="0.45"/>
+  <text x="568.5" y="221.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">8.4 s</text>
+  <text x="232.4" y="240.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V2</text>
+  <path d="M240.4 227.0H571.8a4.0 4.0 0 0 1 4.0 4.0V240.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#f47230" opacity="0.45"/>
+  <text x="582.8" y="240.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">8.8 s</text>
+  <text x="232.4" y="271.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V1</text>
+  <path d="M240.4 258.0H469.7a4.0 4.0 0 0 1 4.0 4.0V271.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#f2a600"/>
+  <text x="480.7" y="271.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">6.1 s</text>
+  <text x="232.4" y="290.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V2</text>
+  <path d="M240.4 277.0H495.5a4.0 4.0 0 0 1 4.0 4.0V290.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#f2a600"/>
+  <text x="506.5" y="290.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">6.8 s</text>
+  <text x="232.4" y="321.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V1</text>
+  <path d="M240.4 308.0H650.7a4.0 4.0 0 0 1 4.0 4.0V321.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#ee7fac"/>
+  <text x="661.7" y="321.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">10.8 s</text>
+  <text x="232.4" y="340.0" font-size="12" font-weight="400" text-anchor="end" fill="#71717a" stroke="#fafafa" stroke-width="4" paint-order="stroke">V2</text>
+  <path d="M240.4 327.0H654.0a4.0 4.0 0 0 1 4.0 4.0V340.0a4.0 4.0 0 0 1 -4.0 4.0H240.4Z" fill="#ee7fac"/>
+  <text x="665.0" y="340.5" font-size="14" font-weight="400" text-anchor="start" fill="#09090b" stroke="#fafafa" stroke-width="4" paint-order="stroke">10.9 s</text>
+</svg>

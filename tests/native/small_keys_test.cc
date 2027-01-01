@@ -85,7 +85,8 @@ void EveryWayFindsTheSameGroups() {
   struct Keys { std::vector<Expr> keys; std::vector<int> parts; };  // 0 s, 1 u, 2 i, 3 j, 4 i + 1, 5 i % 5.
   const Keys shapes[] = {{{Col("s")}, {0}}, {{Col("s"), Col("u")}, {0, 1}}, {{Col("s"), i}, {0, 2}}, {{plus}, {4}},
                          {{rest, j}, {5, 3}}, {{j, Col("u"), rest}, {3, 1, 5}}, {{i, Col("s"), j}, {2, 0, 3}},
-                         {{Col("u"), j, i, Col("s")}, {1, 3, 2, 0}}, {{i, j}, {2, 3}}, {{i, j, plus}, {2, 3, 4}}};
+                         {{Col("u"), j, i, Col("s")}, {1, 3, 2, 0}}, {{i, j}, {2, 3}}, {{i, j, plus}, {2, 3, 4}},
+                         {{i}, {2}}, {{j}, {3}}};
   size_t with_table = 0, others = 0;
   for (uint32_t seed = 0; seed < 300; ++seed) {
     std::mt19937_64 random(seed);
@@ -333,6 +334,72 @@ void SortedKeysKeepTheirRanges() {
   CHECK(with_table > 0);
 }
 
+// One integer column has a table too, for few keys in no order. Keys that rise need no lookup without a filter, and the
+// groups of several contexts then need no merge. A table would lose that, even if two rows share each key.
+void OneRisingKeyNeedsNoTable() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("i")}, {Col("v").Sum().Alias("s")});
+  for (const bool rising : {true, false}) for (const bool selected : {false, true}) {
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    for (int64_t batch = 0; batch < 4; ++batch) {
+      std::vector<std::vector<Cell>> cells(5, std::vector<Cell>(400, 1));
+      std::vector<uint32_t> rows;
+      for (int64_t r = 0; r < 400; ++r) {
+        // Without the selection, each tenth row would fall.
+        const bool chosen = !selected || r % 10;
+        cells[2][r] = !chosen ? -5 : rising ? batch * 1000 + r / 2 : r * 7919 % 50;
+        if (chosen) rows.push_back(static_cast<uint32_t>(r));
+      }
+      auto input = Input(memory, {Texts{"a", "b"}, Texts{"a", "b"}}, {}, cells);
+      input[2].validity = {};
+      AccumulateGroups(scratch, plan, input, 0, 400, selected ? Selection(rows) : Selection{}, groups);
+    }
+    CHECK(groups.scratch.small_keys.groups.empty() == rising);
+    CHECK(groups.size() == (rising ? 800 : selected ? 45 : 50));
+    CHECK(selected || groups.OrderedKeys().size() == (rising ? 800 : 0));
+  }
+}
+
+// The rows of one integer key can go back and forth between a hash table and arrays over the range of the keys, which a
+// batch with a NULL key ends. The groups have other numbers after that, so a table from before must not be used.
+void GroupsGetOtherNumbers() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("i")}, {CountRows().Alias("c")});
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  GroupState groups(&memory.resource, plan, &memory.resource);
+  std::map<std::string, Int128> expected;
+  // As a pipeline does: the arrays first, and the lookup if they do not take the batch.
+  const auto add = [&](const std::vector<Cell>& keys, bool nulls) {
+    const std::vector<Cell> none(keys.size()), ones(keys.size(), 1);
+    auto input = Input(memory, {Texts{"a"}, Texts{"a"}}, {}, {none, none, keys, ones, ones});
+    if (!nulls) input[2].validity = {};
+    for (const auto& key : keys) ++expected[key ? std::to_string(*key) : "NULL"];
+    if (groups.AccumulateDense(input, 0, keys.size(), {}, 64 << 20, 1)) return true;
+    AccumulateGroups(scratch, plan, input, 0, keys.size(), {}, groups);
+    return false;
+  };
+  const auto few = [](int64_t rows, bool null) {
+    std::vector<Cell> keys;
+    for (int64_t r = 0; r < rows; ++r) keys.push_back(null && r == 7 ? Cell{} : Cell{40 - r * 7919 % 41});
+    return keys;
+  };
+  // Two keys far apart refuse the arrays. The next batches have few keys, which come again and get a table.
+  CHECK(!add({1'000'000, 0}, false));
+  for (int batch = 0; batch < 3; ++batch) CHECK(!add(few(1000, false), false));
+  CHECK(!groups.scratch.small_keys.groups.empty());
+  // So many keys fill the range, and the arrays start with the groups of the hash table.
+  std::vector<Cell> many;
+  for (int64_t r = 0; r < 60'000; ++r) many.push_back(r * 7919 % 60'000 * 16);
+  CHECK(add(many, false) && groups.DistinctWords());
+  // Only keys that had a place in the table, but there can be a NULL among them.
+  CHECK(!add(few(1000, false), true) && !groups.DistinctWords());
+  CHECK(!add(few(1000, true), true));
+  std::map<std::string, Int128> counts;
+  for (const auto& [key, values] : Result(memory, plan, groups)) counts[key.front()] = values.front();
+  CHECK(counts == expected);
+}
+
 // A batch whose runs have three rows on average, the shortest that are looked up once. The first rows of the runs and
 // their groups then lie closest together in one array. Every row must get the group with its own keys, from the
 // smallest batch to the largest, with a selection and with dictionaries.
@@ -409,6 +476,8 @@ int main() {
     RUN(OneTableForTwoRanges());
     RUN(ManyDictionaries());
     RUN(SortedKeysKeepTheirRanges());
+    RUN(OneRisingKeyNeedsNoTable());
+    RUN(GroupsGetOtherNumbers());
     RUN(ShortestRunsInEveryBatch());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -13,8 +13,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -23,15 +25,19 @@
 
 #include "batch.h"
 #include "check.h"
+#include "nobody_asks.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "run_writer.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "sort.h"
 #include "test_platform.h"
 
 namespace {
 enum class Fault { None, Full, Broken, End, Short, Interrupted };
+constexpr const char* kFaults[]{"none", "disk full", "broken", "end of file", "short", "interrupted"};
 // What happens to one of the calls below, from the call with the number `from` on.
 struct Call {
   std::atomic<Fault> fault{Fault::None};
@@ -67,9 +73,9 @@ ssize_t Transfer(Call& call, int file, size_t size, Real&& real) {
 // These stand in for those of the system.
 #define REAL(name) reinterpret_cast<decltype(&name)>(dlsym(RTLD_NEXT, #name))
 extern "C" {
-ssize_t write(int file, const void* data, size_t bytes) {
-  static const auto real = REAL(write);
-  return Transfer(writes, file, bytes, [&](size_t size) { return real(file, data, size); });
+ssize_t pwrite(int file, const void* data, size_t bytes, off_t offset) {
+  static const auto real = REAL(pwrite);
+  return Transfer(writes, file, bytes, [&](size_t size) { return real(file, data, size, offset); });
 }
 ssize_t pread(int file, void* data, size_t bytes, off_t offset) {
   static const auto real = REAL(pread);
@@ -105,8 +111,9 @@ std::string Text(int error) { return std::generic_category().message(error); }
 struct Shape {
   std::string sql;
   uint64_t kib;
-  // Its rows can stay in memory if the disk is full.
+  // Its rows can stay in memory if the disk is full. Each further thread needs some memory of its own for that.
   bool optional = false;
+  uint64_t kib_per_thread = 0;
 };
 // Texts of 360 KB, in no order.
 constexpr auto kTable = "CREATE TABLE t AS SELECT i AS x, lpad((i * 7919 % 6000)::VARCHAR, 60, 'x') AS s FROM range(6000) AS r(i)";
@@ -116,14 +123,14 @@ const std::vector<Shape> kShapes{
     {"SELECT count(DISTINCT s) AS a, count(DISTINCT x) AS b FROM t", 600},
     {"SELECT a.x, b.x AS y FROM t AS a JOIN t AS b ON a.s = b.s", 600},
     {"SELECT x, row_number() OVER (PARTITION BY x % 3 ORDER BY s) AS r FROM t", 600},
-    {"WITH p AS (SELECT x, s FROM t LIMIT 6000) SELECT (SELECT sum(x) FROM p) AS a, (SELECT max(s) FROM p) AS b", 700, true}};
+    {"WITH p AS (SELECT x, s FROM t LIMIT 6000) SELECT (SELECT sum(x) FROM p) AS a, (SELECT max(s) FROM p) AS b", 700, true, 200}};
 
 struct Engine {
   explicit Engine(unsigned threads, uint64_t disk = 64 << 20)
-      : runtime(MakeTestRuntime({.cpu_threads = threads, .io_threads = 1, .memory_limit = 64 << 20, .spill_directory = directory.path, .max_spill_bytes = disk})), session(runtime, 32 << 20) { session.Execute(kTable); }
+      : threads(threads), runtime(MakeTestRuntime({.cpu_threads = threads, .io_threads = threads, .memory_limit = 64 << 20, .spill_directory = directory.path, .max_spill_bytes = disk})), session(runtime, 32 << 20) { session.Execute(kTable); }
   std::vector<std::string> Rows(const Shape& shape) {
     std::vector<std::string> rows;
-    auto stream = session.Sql(shape.sql).Stream({.memory_limit = shape.kib << 10});
+    auto stream = session.Sql(shape.sql).Stream({.memory_limit = (shape.kib + shape.kib_per_thread * (threads - 1)) << 10});
     while (const auto batch = stream.Next())
       for (uint64_t row = 0; row < batch->num_rows(); ++row) {
         rows.emplace_back();
@@ -135,7 +142,10 @@ struct Engine {
   // The error, or nothing if the rows are right.
   std::string Error(const Shape& shape, const std::vector<std::string>& want) {
     try { CHECK(Rows(shape) == want); }
-    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::IO); return error.what(); }
+    catch (const EngineError& error) {
+      if (error.code() == ErrorCode::IO) return error.what();
+      throw std::runtime_error("an error with code " + std::to_string(int(error.code())) + " and not of the disk: " + error.what());
+    }
     return {};
   }
   void NothingIsLeft(int files) const {
@@ -143,22 +153,28 @@ struct Engine {
     CHECK(!stats.spilled_bytes && !stats.working_live_bytes && !stats.active_reserved_bytes);
     CHECK(OpenFiles() == files && std::filesystem::is_empty(directory.path));
   }
+  unsigned threads;
   Directory directory;
   std::shared_ptr<Runtime> runtime;
   Session session;
 };
 
-void EachCallThatFails(unsigned threads) {
+std::string step;  // what the check that fails is about
+
+void EachCallThatFails(unsigned threads) try {
   Engine engine(threads);
   for (const auto& shape : kShapes) {
+    step = shape.sql;
     for (auto* call : {&writes, &reads, &creates}) call->Set(Fault::None, 0);
     const auto want = engine.Rows(shape);
     const int64_t calls[]{writes.count, reads.count, creates.count};
     CHECK(calls[0] > 2 && calls[1] > 2 && calls[2]);
     const auto files = OpenFiles();
     const auto run = [&](Call& call, Fault fault, int64_t from) {
+      step = shape.sql + "\n  " + (&call == &writes ? "write " : &call == &reads ? "read " : "create ") + std::to_string(from) + ": " + kFaults[int(fault)];
       call.Set(fault, from);
       const auto error = engine.Error(shape, want);
+      step += error.empty() ? "\n  gave the right rows" : "\n  said: " + error;
       const bool reached = call.count > from;
       call.Set(Fault::None, 0);
       engine.NothingIsLeft(files);
@@ -167,10 +183,12 @@ void EachCallThatFails(unsigned threads) {
     };
     const auto fails = [&](Call& call, Fault fault, int64_t all, const std::string& message) {
       for (const auto from : {int64_t{0}, int64_t{1}, all / 2, all - 1}) {
+        if (from >= all) continue;  // A sort can do with a single file.
         const auto [reached, error] = run(call, fault, from);
         CHECK(reached ? error.find(message) != error.npos : error.empty());
         CHECK(reached || threads > 1);
       }
+      step = shape.sql + "\n  after the last fault";
       CHECK(engine.Error(shape, want).empty());
     };
     fails(writes, Fault::Broken, calls[0], "spill write: " + Text(EIO));
@@ -186,6 +204,8 @@ void EachCallThatFails(unsigned threads) {
     for (auto* call : {&writes, &reads})
       for (const auto fault : {Fault::Short, Fault::Interrupted}) CHECK(run(*call, fault, 1).second.empty());
   }
+} catch (const std::exception& error) {
+  throw std::runtime_error(std::string(error.what()) + "\n  " + step);
 }
 
 // What a failed write had asked for does not count against the limit of the disk any more.
@@ -213,8 +233,14 @@ void ADirectoryThatCannotBe() {
 }  // namespace
 
 int main() {
+  const NobodyAsksTheSystem quiet;
   RUN(EachCallThatFails(1));
   RUN(EachCallThatFails(4));
+  // With such short blocks, several threads write a run of a sort to the same file at once.
+  sort_step_rows.piece = 4 << 10;
+  RUN(EachCallThatFails(4));
+  std::cout << "  " << RunWriter::Shared() << " runs written by several threads" << std::endl;
+  CHECK(RunWriter::Shared() > 20);
   RUN(ManyFailuresTakeNoRoom());
   RUN(ADirectoryThatCannotBe());
 }

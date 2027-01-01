@@ -1,8 +1,0 @@
-diff --git a/src/parquet/page_header.cc b/src/parquet/page_header.cc
---- a/src/parquet/page_header.cc
-+++ b/src/parquet/page_header.cc
-@@ -89,3 +89,4 @@
-       if constexpr (bits == 32) {
-+        if (shift == 28 && (byte & 128)) Invalid("Parquet header varint overflow");
-         if (value > std::numeric_limits<uint32_t>::max()) Invalid("Parquet header varint overflow");
-       }

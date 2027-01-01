@@ -5,19 +5,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <functional>
+#include <memory_resource>
 #include <numeric>
 
 namespace quixote::detail {
 namespace {
+void Append(std::pmr::string& out, std::string_view bytes) {
+  MakeRoom(out, bytes.size());
+  out.append(bytes);
+}
+
 template <class T>
 void AppendBytes(std::pmr::string& out, const T& value) {
-  out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+  Append(out, {reinterpret_cast<const char*>(&value), sizeof(value)});
 }
 
 void AppendSized(std::pmr::string& out, std::string_view bytes) {
   if (bytes.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "value too long to collect");
   AppendBytes(out, static_cast<uint32_t>(bytes.size()));
-  out.append(bytes);
+  Append(out, bytes);
 }
 
 // Calls put with the number as the C++ value that it is stored as.
@@ -48,10 +56,10 @@ class SmallWriter {
     if (bytes.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "value too long to collect");
     Put(static_cast<uint32_t>(bytes.size()));
     Flush();
-    out_.append(bytes);
+    Append(out_, bytes);
   }
   void Flush() {
-    out_.append(buffer_, used_);
+    Append(out_, {buffer_, used_});
     used_ = 0;
   }
 
@@ -59,6 +67,29 @@ class SmallWriter {
   std::pmr::string& out_;
   size_t used_ = 0;
   char buffer_[128];
+};
+
+// Memory for one short value, without the memory of the query. All threads count that together, and with an allocation for each value
+// most of their time goes into the counting. A long value takes it all the same.
+class ValueMemory final : public std::pmr::memory_resource {
+ public:
+  explicit ValueMemory(std::pmr::memory_resource* rest) : rest_(rest) {}
+
+ private:
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    const auto begin = (used_ + alignment - 1) / alignment * alignment;
+    if (alignment > alignof(std::max_align_t) || bytes > sizeof(own_) || begin > sizeof(own_) - bytes) return rest_->allocate(bytes, alignment);
+    used_ = begin + bytes;
+    return own_ + begin;
+  }
+  void do_deallocate(void* at, size_t bytes, size_t alignment) override {
+    if (std::less_equal<>()(static_cast<void*>(own_), at) && std::less<>()(at, static_cast<void*>(own_ + sizeof(own_)))) return;
+    rest_->deallocate(at, bytes, alignment);
+  }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  std::pmr::memory_resource* const rest_;
+  size_t used_ = 0;
+  alignas(std::max_align_t) char own_[1024];
 };
 
 template <class T>
@@ -140,28 +171,6 @@ const char* StoredKeys(std::span<const Field> fields, const char* at) {
 }
 
 // The totals of y and x over the pairs so far, by Welford's method and Chan's merge.
-struct PairMoments {
-  uint64_t count = 0;
-  double mean_y = 0, mean_x = 0, yy = 0, xx = 0, yx = 0;
-
-  // An infinity or a NaN leaves no defined totals, in whatever order rows arrive.
-  static PairMoments Of(double y, double x) {
-    const double dy = y - y, dx = x - x;
-    return {.count = 1, .mean_y = y, .mean_x = x, .yy = dy, .xx = dx, .yx = dy * dx};
-  }
-  void Merge(const PairMoments& other) {
-    const double total = static_cast<double>(count + other.count);
-    const double share = static_cast<double>(other.count) / total, weight = static_cast<double>(count) * share;
-    const double dy = other.mean_y - mean_y, dx = other.mean_x - mean_x;
-    mean_y += dy * share;
-    mean_x += dx * share;
-    // Weighted first, because the product of two differences can overflow where its share of the total fits.
-    yy += other.yy + dy * weight * dy;
-    xx += other.xx + dx * weight * dx;
-    yx += other.yx + dy * weight * dx;
-    count += other.count;
-  }
-};
 PairMoments LoadMoments(std::string_view bytes) {
   PairMoments moments;
   if (bytes.size() != sizeof(moments)) throw EngineError(ErrorCode::IO, "invalid grouped pair statistics");
@@ -180,17 +189,22 @@ PairMoments PairAt(const BoundExpr& aggregate, const Vector& values, uint64_t ro
   const auto number = [&](size_t f) { return NumberAt(fields[f].type, values.packed_fields[f], row); };
   return PairMoments::Of(number(1), number(2));
 }
-// Null for too few pairs. A division by zero gives NaN, as in DuckDB.
-std::optional<double> Statistic(Op op, const PairMoments& m) {
-  const auto n = static_cast<double>(m.count);
-  if (op == Op::CovarPop) return m.yx / n;
-  if (op == Op::CovarSamp) return m.count > 1 ? std::optional(m.yx / (n - 1)) : std::nullopt;
-  if (op == Op::RegrSlope) return m.xx == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / m.xx;
-  const double spread = std::sqrt(m.yy) * std::sqrt(m.xx);
-  return spread == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / spread;
-}
 
-void ReadEntries(const BoundExpr& expr, std::string_view bytes, std::pmr::vector<Entry>& entries, CancelCheck& check) {
+// The rows of one group after the other. They share this memory, for the reason that ValueMemory gives.
+struct Entries {
+  explicit Entries(std::pmr::memory_resource* resource) : rows(resource), sorted(resource), repeated(resource) {}
+  std::pmr::vector<Entry> rows;
+  std::pmr::vector<size_t> sorted;
+  std::pmr::vector<uint8_t> repeated;
+  // What a large group needed is not kept for the next one.
+  void Shrink() {
+    if (sorted.capacity() <= 4096) return;
+    std::pmr::vector<size_t>(sorted.get_allocator()).swap(sorted);
+    std::pmr::vector<uint8_t>(repeated.get_allocator()).swap(repeated);
+  }
+};
+void ReadEntries(const BoundExpr& expr, std::string_view bytes, Entries& group, CancelCheck& check) {
+  auto& entries = group.rows;
   const auto& type = expr.fields.front()->type;
   entries.clear();
   for (const char* at = bytes.data(); at != bytes.data() + bytes.size();) {
@@ -217,18 +231,21 @@ void ReadEntries(const BoundExpr& expr, std::string_view bytes, std::pmr::vector
     if (!x.valid || !y.valid) return int(y.valid) - int(x.valid);
     return CompareValues(type, x, y);
   };
-  std::pmr::vector<size_t> sorted(entries.size(), entries.get_allocator());
+  auto& sorted = group.sorted;
+  sorted.resize(entries.size());
   std::iota(sorted.begin(), sorted.end(), size_t{0});
   std::sort(sorted.begin(), sorted.end(), [&](size_t a, size_t b) {
     const int c = order(a, b);
     return c ? c < 0 : a < b;
   });
-  std::pmr::vector<uint8_t> repeated(entries.size(), entries.get_allocator());
+  auto& repeated = group.repeated;
+  repeated.assign(entries.size(), 0);
   for (size_t i = 1; i < sorted.size(); ++i) repeated[sorted[i]] = !order(sorted[i - 1], sorted[i]);
   size_t kept = 0;
   for (size_t i = 0; i < entries.size(); ++i)
     if (!repeated[i]) entries[kept++] = entries[i];
   entries.resize(kept);
+  group.Shrink();
 }
 
 std::string_view Join(const BoundExpr& expr, std::span<const Entry> entries, BuiltText& built, CancelCheck& check) {
@@ -269,6 +286,24 @@ std::string_view BuildList(const BoundExpr& expr, std::span<const Entry> entries
 }
 }  // namespace
 
+std::optional<double> Statistic(const BoundExpr& statistic, const PairMoments& m) {
+  const auto op = statistic.op;
+  const bool if_varied = op == Op::Corr && statistic.value == kIfVaried;
+  if (if_varied) {
+    // A NaN or an infinity on the other side has left a NaN there.
+    const bool varied = (m.yy != 0 && m.xx != 0) || std::isnan(m.yy) || std::isnan(m.xx);
+    if (m.count < 2 || !varied) return {};
+  }
+  const auto n = static_cast<double>(m.count);
+  if (op == Op::CovarPop) return m.yx / n;
+  if (op == Op::CovarSamp) return m.count > 1 ? std::optional(m.yx / (n - 1)) : std::nullopt;
+  if (op == Op::RegrSlope) return m.xx == 0 ? std::numeric_limits<double>::quiet_NaN() : m.yx / m.xx;
+  const double spread = std::sqrt(m.yy) * std::sqrt(m.xx);
+  if (spread == 0) return std::numeric_limits<double>::quiet_NaN();
+  // The last digit of the quotient can be too large.
+  return if_varied ? std::clamp(m.yx / spread, -1.0, 1.0) : m.yx / spread;
+}
+
 namespace {
 // The fields of a struct after its condition, each a validity byte and, unless null, its bytes.
 void PutFields(const Type& type, const Vector& values, uint64_t row, SmallWriter& writer, std::pmr::memory_resource* resource) {
@@ -280,7 +315,9 @@ void PutFields(const Type& type, const Vector& values, uint64_t row, SmallWriter
     writer.Put(static_cast<uint8_t>(valid));
     if (!valid) continue;
     if (field.is_nested()) {
-      std::pmr::string cell(resource);
+      ValueMemory memory(resource);
+      std::pmr::string cell(&memory);
+      cell.reserve(255);
       AppendCell(cell, field, CellAt(field, column, row));
       writer.PutSized(cell);
     } else if (field.has_byte_offsets()) {
@@ -426,9 +463,38 @@ void AddPairs(const BoundExpr& aggregate, const Vector& values, uint64_t rows, S
   }
 }
 
+std::optional<size_t> MostCollected(const Type& type) {
+  const auto number = [](const Type& t) { return !t.has_byte_offsets() && !t.is_nested(); };
+  const auto width = [](const Type& t) { return VisitCollectedType(t, [](auto value) { return sizeof(value); }); };
+  if (number(type)) return width(type);
+  if (type.fields().empty() || !std::ranges::all_of(type.fields(), number, &Field::type)) return {};
+  size_t bytes = sizeof(uint32_t);
+  for (const auto& field : type.fields()) bytes += 1 + width(field.type);
+  return bytes;
+}
+
+void GrowCollected(std::pmr::string& values, size_t more) {
+  const size_t needed = values.size() + more;
+  // Not reserve(), which doubles with some libraries.
+  const auto grow = [&](size_t capacity) {
+    std::pmr::string next(values.get_allocator());
+    next.reserve(capacity);
+    next.append(values);
+    values.swap(next);
+  };
+  for (const size_t capacity : {2 * values.capacity(), values.capacity() / 2 * 3, needed + needed / 8, needed}) {
+    if (capacity < needed) continue;
+    try {
+      return grow(capacity);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit || capacity == needed) throw;
+    }
+  }
+}
+
 void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::string& state) {
   if (aggregate.op == Op::Collect) {
-    state.append(other);
+    Append(state, other);
   } else if (state.empty()) {
     state.assign(other);
   } else if (aggregate.op == Op::CoMoments) {
@@ -510,14 +576,15 @@ void EvaluateCollected(const BoundExpr& expr, const Vector& collected, uint64_t 
                        KernelScratch::Slot& out, const QueryState* query, std::span<NestedRow> lists) {
   if (IsQuantile(expr.op)) return EvaluateQuantile(expr, collected, count, selection, out, query);
   CancelCheck check(query);
-  std::pmr::vector<Entry> entries(out.values.get_allocator().resource());
+  Entries group(out.values.get_allocator().resource());
+  const auto& entries = group.rows;
   for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
     const auto bytes = ReadString(collected, row);
     if (!bytes) continue;
     check();
     if (IsPairStatistic(expr.op)) {
-      const auto value = Statistic(expr.op, LoadMoments(*bytes));
+      const auto value = Statistic(expr, LoadMoments(*bytes));
       if (!value) continue;
       out.values[row] = std::bit_cast<int64_t>(*value);
       bits::SetBitTo(out.validity.data(), row, true);
@@ -534,7 +601,7 @@ void EvaluateCollected(const BoundExpr& expr, const Vector& collected, uint64_t 
       bits::SetBitTo(out.validity.data(), row, true);
       continue;
     }
-    ReadEntries(expr, *bytes, entries, check);
+    ReadEntries(expr, *bytes, group, check);
     if (expr.op == Op::StringAgg) out.strings[row] = Join(expr, entries, out.built, check);
     else lists[row] = {.encoded = BuildList(expr, entries, out.building, out.built, check)};
     bits::SetBitTo(out.validity.data(), row, true);

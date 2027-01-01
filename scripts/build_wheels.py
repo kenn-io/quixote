@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
 import shutil
 import subprocess
@@ -17,11 +18,11 @@ from wheel_manifest import retire_images
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def tool(name, local):
-    path = Path(shutil.which(name) or ROOT / local).resolve()
-    if not path.is_file() or not os.access(path, os.X_OK):
+def tool(name):
+    found = shutil.which(name)
+    if not found:
         raise SystemExit(f"missing {name}; see docs/development.md")
-    return path
+    return Path(found).resolve()
 
 
 def main():
@@ -40,9 +41,9 @@ def main():
         "sha256": hashlib.sha256(args.sdist.read_bytes()).hexdigest(),
     }), flush=True)
     env = os.environ.copy()
-    ccache = tool("ccache", "prefix/ccache/ccache.exe" if sys.platform == "win32" else "prefix/ccache/ccache")
+    ccache = tool("ccache")
     if sys.platform == "linux":
-        mold = tool("ld.mold", "prefix/mold/bin/ld.mold")
+        mold = tool("ld.mold")
         cache = Path(subprocess.check_output(
             [ccache, "--get-config", "cache_dir"], text=True).strip()).resolve()
         cache.mkdir(parents=True, exist_ok=True)
@@ -62,14 +63,16 @@ def main():
         env["CIBW_REPAIR_WHEEL_COMMAND_LINUX"] = (
             "python -I {project}/scripts/wheel_manifest.py --capture-built {wheel} "
             "--artifacts /quixote-artifacts --build-dir {project}/build/wheel/portable && " + repair)
+        # Every processor of the platform runs this. Kernels for newer ones are chosen when the program runs.
+        baseline = "-march=" + {"x86_64": "x86-64", "aarch64": "armv8-a"}[platform.machine()]
         env["CIBW_ENVIRONMENT_LINUX"] = " ".join([
             'PATH="/quixote-tools/ccache:/quixote-tools/mold:$PATH"',
             "CMAKE_BUILD_PARALLEL_LEVEL=4", "CCACHE_DIR=/ccache",
             "QUIXOTE_WHEEL_ARTIFACT_DIR=/quixote-artifacts",
             f"CCACHE_MAXSIZE={CCACHE_MAX_SIZE}", "CCACHE_UMASK=002", "CCACHE_COMPILERCHECK=content",
             "CCACHE_BASEDIR=/project", "CMAKE_C_COMPILER_LAUNCHER=ccache",
-            "CMAKE_CXX_COMPILER_LAUNCHER=ccache", 'CFLAGS="-march=x86-64"',
-            'CXXFLAGS="-march=x86-64"',
+            "CMAKE_CXX_COMPILER_LAUNCHER=ccache", f'CFLAGS="{baseline}"',
+            f'CXXFLAGS="{baseline}"',
             'LDFLAGS="-B/quixote-tools/mold -fuse-ld=mold -Wl,--strip-debug"',
         ])
         if DISPOSABLE_CI:

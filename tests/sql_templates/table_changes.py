@@ -1,4 +1,6 @@
 """UPDATE, DELETE and MERGE: which rows change, and that a statement that fails changes none. tests/sql/tables has stories about them."""
+import itertools
+
 from generate import text
 
 A, B, N, C = (1, 10, "a"), (2, 20, "b"), (None, 30, "n"), (3, 40, "c")
@@ -74,9 +76,9 @@ MERGES = [(JOIN + clauses, *rest) for clauses, *rest in [
 TWICE, ALONE = "column assigned twice in UPDATE: V", "has no value in WHEN NOT MATCHED"
 CALLS = "cannot use aggregate or window functions or unnest"
 REFUSED = [
-    ("UPDATE t: invalid cast: a string cannot be converted to int32", "UPDATE t SET v = CAST(note AS INTEGER) WHERE k = 1"),
-    ("DELETE from t: invalid cast: a string cannot be converted to int32", "DELETE FROM t WHERE CAST(note AS INTEGER) = 1"),
-    ("UPDATE t: scalar subquery returned more than one row", "UPDATE t SET v = (SELECT v FROM t)"),
+    ("UPDATE t: SQL error at line 1, column 18: invalid cast: a string cannot be converted to int32", "UPDATE t SET v = CAST(note AS INTEGER) WHERE k = 1"),
+    ("DELETE from t: SQL error at line 1, column 21: invalid cast: a string cannot be converted to int32", "DELETE FROM t WHERE CAST(note AS INTEGER) = 1"),
+    ("UPDATE t: SQL error at line 1, column 18: scalar subquery returned more than one row", "UPDATE t SET v = (SELECT v FROM t)"),
     ("unknown column in UPDATE: nope", "UPDATE t SET nope = 1"), (TWICE, "UPDATE t SET v = 1, V = 2"), (CALLS, "UPDATE t SET v = sum(v)"), (CALLS, "UPDATE t SET v = row_number() OVER ()"),
     ("unknown column: other.v", "UPDATE t SET v = other.v"), ("table does not exist: nope", "UPDATE nope SET v = 1"), ("cannot DELETE from seen: it is not a stored table", "DELETE FROM seen"),
     # Names of our own are none of the user's.
@@ -270,7 +272,10 @@ def merged(target, source, on, kinds):
 
 def random_merges(file):
     random, outcomes = file.random, {"refused": 0, "changed": 0, "same": 0}
-    for _ in range(250):
+    for made in itertools.count():
+        # As many as it takes to test each of them, because a seed can be short of one.
+        if made >= 250 and min(outcomes.values()) > 10:
+            break
         target, source = ([tuple(random.choice([None, *range(5)]) for _ in "kv") for _ in range(random.randrange(9))] for _ in range(2))
         (on, joins), (kinds, clauses) = random.choice(list(ON.items())), clauses_of(random)
         if not clauses:
@@ -284,7 +289,6 @@ def random_merges(file):
             file.refused("Invalid", "more than one row", sql)
         see(file, *(result[1:] if result else [target]), names=NAMES[:2])
         outcomes["refused" if not result else "changed" if result[0] else "same"] += 1
-    assert min(outcomes.values()) > 10, outcomes  # Each of them is tested.
 
 
 FILES = {f.__name__: f for f in (updates, merges, conflicts, random_updates, random_merges)}

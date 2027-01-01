@@ -3,7 +3,8 @@ name: Nightly
 # Faults that need two threads to meet in the wrong moment show once in hundreds or thousands of runs. A pull request runs
 # each file of tests/sql once with small limits. This runs them for half an hour, and once other generated files than a pull
 # request does. Then ThreadSanitizer looks for threads that touch the same memory without a common lock. A job of its own
-# builds with the oldest compiler that the guide names.
+# builds with the oldest compiler that the guide names, runs several clients with as little memory as a small container, and
+# compares random statements with a second way to the same answer.
 on:
   workflow_dispatch:
   schedule:
@@ -33,31 +34,33 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.14.0"
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.16
+          add_shims_to_path: false
+          cache: false
       - name: Prepare workspace-local tools
         run: |
-          mkdir -p prefix/ccache prefix/mold
-          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/archive
-          printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/archive | sha256sum --check
-          tar -xf prefix/ccache/archive -C prefix/ccache --strip-components=1
-          curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold/archive
-          printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold/archive | sha256sum --check
-          tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
-          uv python install --no-bin 3.14.4
+          uv python install --no-bin
           uv sync --locked --no-install-project --only-group interop
-          uv venv prefix/tools --python 3.14.4
-          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
-          for dir in prefix/ccache prefix/mold/bin prefix/tools/bin; do echo "$PWD/$dir" >> "$GITHUB_PATH"; done
       - name: Build the SQL test program
         id: build
         run: |
           uv run --no-sync python scripts/workspace.py check
           cmake --preset parquet -DQUIXOTE_BUILD_PYTHON=OFF
-          cmake --build --preset parquet --target sqltest
+          cmake --build --preset parquet --target sqltest join_order_test parquet_write_groups_test
       - name: Run generated files with a new seed
         run: |
           echo "The seed is $GITHUB_RUN_ID."
-          uv run --no-sync python tests/sql_templates/generate.py --seed "$GITHUB_RUN_ID" build/generated-sql
-          for mode in "" --stress --little-memory; do build/parquet/sqltest $mode build/generated-sql; done
+          # A template or a mode that fails does not keep the others from being run.
+          failed=0
+          uv run --no-sync python tests/sql_templates/generate.py --seed "$GITHUB_RUN_ID" build/generated-sql || failed=1
+          uv run --no-sync python tests/sancho_slow/random_programs.py --seed "$GITHUB_RUN_ID" --files 300 build/parquet/sqltest build/generated-sancho || failed=1
+          for mode in "" --stress --little-memory "--stress --little-memory"; do
+            build/parquet/sqltest $mode build/generated-sql || failed=1
+            build/parquet/sqltest $mode build/generated-sancho || failed=1
+          done
+          exit $failed
       - name: Repeat all files with small limits
         if: always() && steps.build.outcome == 'success'
         run: |
@@ -65,7 +68,7 @@ jobs:
           repeat() {
             local rounds=0 end=$((SECONDS + 60 * $2))
             while ((SECONDS < end)); do
-              if ! timeout --kill-after=5 60 build/parquet/sqltest "$1" tests/sql > round.txt 2>&1; then
+              if ! timeout --kill-after=5 60 build/parquet/sqltest "$1" tests/sql tests/sancho > round.txt 2>&1; then
                 tail -n 200 round.txt
                 echo "After $rounds good rounds with $1, one failed."
                 return 1
@@ -78,6 +81,31 @@ jobs:
           repeat --stress 20 || failed=1
           repeat --little-memory 10 || failed=1
           exit $failed
+      - name: Read damaged Gzip pages with a new seed
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          # AddressSanitizer sees a single byte beside a page. A pull request tries 60,000 pages that are always the same.
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude -Isrc -Itests/support \
+            tests/native/gzip_random_test.cc src/parquet/gzip_codec.cc src/error.cc -o build/gzip_random_test
+          failed=0 pids=()
+          for part in 0 1 2 3; do
+            timeout --kill-after=5 1200 build/gzip_random_test $((GITHUB_RUN_ID * 4 + part)) 400000 & pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          exit $failed
+      - name: Try the order of joins on disk with every limit
+        if: always() && steps.build.outcome == 'success'
+        run: build/parquet/join_order_test all
+      - name: Refuse memory to the Parquet writer
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          # Each request of eight writes is refused once. That takes more than an hour, so a night has a fourteenth of them.
+          night=$(($(date +%s) / 86400 % 14)) failed=0 pids=()
+          for part in 0 1 2 3; do
+            timeout --kill-after=5 900 build/parquet/parquet_write_groups_test all $((4 * night + part)) 56 & pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          exit $failed
       - name: Build with ThreadSanitizer
         id: tsan
         if: always() && steps.build.outcome == 'success'
@@ -85,21 +113,27 @@ jobs:
           cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
             -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
-          cmake --build build/tsan --target sqltest query_test sort_test window_frame_test window_join_test topk_cutoff_test \
-            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test
+          # The programs of all tests that the next step runs, so that a new test needs no second entry here.
+          names='^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order|join_range|arrow_dictionary_keys)$'
+          programs=$(sed -nE 's@^add_test\((\[=\[([^]]*)\]=\]|"([^"]*)") ("[^"]*/([^"/]+)"|\[=\[[^]]*/([^]/]+)\]=\]).*@\2\3 \5\6@p' build/tsan/CTestTestfile.cmake | awk -v names="$names" '$1 ~ names {print $2}' | sort -u)
+          test -n "$programs"
+          echo "$programs"
+          cmake --build build/tsan --target sqltest $programs
+          echo "names=$names" >> "$GITHUB_OUTPUT"
           # The limits of the tests are for a build that is many times faster.
           sed -i -E 's/TIMEOUT "[0-9]+"/TIMEOUT "1200"/' build/tsan/CTestTestfile.cmake
           # ThreadSanitizer cannot place its own memory if the system spreads addresses more than this.
           sudo sysctl vm.mmap_rnd_bits=28
       - name: Look for races in queries, groupings, sorts, windows and joins
         if: always() && steps.tsan.outcome == 'success'
+        env:
+          NAMES: ${{ steps.tsan.outputs.names }}
         run: |
-          ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 \
-            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows)$'
+          ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 -R "$NAMES"
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
-        run: build/tsan/sqltest --stress tests/sql build/generated-sql
+        run: build/tsan/sqltest --stress tests/sql tests/sancho build/generated-sql build/generated-sancho
 
   oldest-compiler:
     # Installs from source, as the guide says it. All other jobs have a newer compiler.
@@ -120,6 +154,20 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends g++-11
-          uv venv prefix/oldest --managed-python --python 3.14.4
+          uv venv prefix/oldest --managed-python
           uv pip install --python prefix/oldest . pyarrow
           uv run --no-project --python prefix/oldest python -I examples/getting_started.py
+      - name: Run several clients with 512 MiB for all
+        run: |
+          # As in a container of this size. If the process takes more, the system kills it, and the step ends with 137.
+          sudo systemd-run --quiet --scope --uid="$(id -u)" -p MemoryMax=512M -p MemorySwapMax=0 \
+            prefix/oldest/bin/python -I tests/qualification/small_container.py 120
+      - name: Compare random statements with a second way to the same answer
+        run: |
+          uv pip install --python prefix/oldest -r tests/random/requirements.txt
+          # Always the same seed, which each of them prints with its last line. One that hangs is stopped, and the others still run.
+          failed=0
+          for test in tables_brought_along groupings joins_with_a_range; do
+            timeout --kill-after=5 600 prefix/oldest/bin/python "tests/random/$test.py" --seed 1 --seconds 240 || { echo "$test ended with $?"; failed=1; }
+          done
+          exit $failed

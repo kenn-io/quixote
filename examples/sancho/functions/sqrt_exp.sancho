@@ -1,0 +1,9 @@
+input readings
+  series place : text
+  time   ts : instant
+  celsius : float
+
+table result: each row of readings where place == "roof"
+  keep celsius
+  root = round(sqrt(celsius), 2)
+  grow = round(exp(celsius / 10), 2)

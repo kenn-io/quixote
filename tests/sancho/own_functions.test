@@ -1,0 +1,407 @@
+# A function of the program is written out where it is used, with the arguments in the places of its parameters.
+
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (1, 'A', TIMESTAMPTZ '2026-01-05 14:35:00+00', 11.0::DOUBLE, 1::BIGINT), (2, 'A', TIMESTAMPTZ '2026-01-05 14:36:00+00', 12.0, 2), (3, 'B', TIMESTAMPTZ '2026-01-05 14:36:00+00', 5.0, 3), (4, 'A', TIMESTAMPTZ '2026-01-05 14:50:00+00', 13.0, 4)) AS t(id, sym, ts, price, size)
+
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES ('A', TIMESTAMPTZ '2026-01-05 14:31:00+00', 10.0::DOUBLE, 1::BIGINT), ('A', TIMESTAMPTZ '2026-01-05 14:34:00+00', 14.0, 3), ('B', TIMESTAMPTZ '2026-01-05 14:35:00+00', 4.0, 5), ('A', TIMESTAMPTZ '2026-01-05 14:49:00+00', 20.0, 2)) AS t(sym, ts, price, size)
+
+# Over rows of another table, by their columns or as the rows themselves, and with functions that use others.
+program
+let much = 2
+function vwap(p, s) = sum(p * s) / sum(s)
+function of_rows(r) = vwap(r.price, r.size)
+function change(x) = x - prior(x)
+function weighted(x) = change(x) * much + change(x)
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+input quotes
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  let near = quotes of sym from ts - 5 min through ts
+  fair = vwap(near.price, near.size)
+  same = of_rows(near)
+  cost = price - of_rows(quotes of sym from ts - 5 min through ts)
+  moved = weighted(price + size)
+  keep only id, fair, same, cost, moved
+----
+id int64  fair float64?  same float64?  cost float64?  moved float64?
+1         13.0           13.0           -2.0           NULL
+2         13.0           13.0           -1.0           6.0
+4         20.0           20.0           -7.0           9.0
+3         4.0            4.0            1.0            NULL
+
+# In a table of groups, in its key, its condition and at its end.
+program
+function vwap(p, s) = sum(p * s) / sum(s)
+function half_hour(t) = floor(t, 30 min)
+function large(s, least) = s >= least
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each group of trades by sym, half = half_hour(ts) where large(size, 2)
+  fair = vwap(price, size)
+  most = vwap(trades.price, trades.size) * 2
+  n = count()
+  having large(n, 1)
+  sort by vwap(price, size) down
+----
+sym utf8  half timestamp(ns, UTC)  fair float64?       most float64?       n int64
+A         2026-01-05 14:30:00+00   12.666666666666666  25.333333333333332  2
+B         2026-01-05 14:30:00+00   5.0                 10.0                1
+
+# A size can be a parameter, and an argument stands as if in brackets.
+program
+let some = 2
+function average(x, n) = mean(last up to n rows of x)
+function lately(x, w) = sum(last w of x)
+function minus(a, b) = a - b
+function filled(x) = x otherwise 0
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  few = average(price, 2)
+  named = average(price, some)
+  recent = lately(size, 10 min)
+  brackets = 10 - minus(size, 1 + 1)
+  first = filled(prior(size) + 1)
+  keep only id, few, named, recent, brackets, first
+----
+id int64  few float64  named float64  recent int64  brackets int64  first int64
+1         11.0        11.0          1             11              0
+2         11.5        11.5          3             10              2
+4         12.5        12.5          4             8               3
+3         5.0         5.0           3             9               0
+
+# A name in the body keeps its meaning, whatever has it at the place of the use.
+program
+let price = 10.0
+parameter least : int = 2
+function dear(x) = x > price
+function enough(size) = size >= least
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each row of trades
+  let least = 100
+  above = dear(price)
+  below = dear(5.0)
+  enough = enough(size)
+  keep only id, above, below, enough
+----
+id int64  above boolean  below boolean  enough boolean
+1         true        false       false
+2         true        false       true
+4         true        false       true
+3         false       false       true
+
+# In a value for the whole program.
+program
+function twice(x) = x * 2
+let four = twice(twice(1))
+
+input trades
+  key id : int
+  size : int
+
+table result: each row of trades
+  x = size * four
+  sort by id
+  keep only id, x
+----
+id int64  x int64
+1         4
+2         8
+3         12
+4         16
+
+# What lies later stays marked, also behind a function.
+program error Invalid
+function later(x) = next(x)
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  v = later(price)
+----
+line 9, column 3: 'v' is not known yet when its row is (at ts): `next` looks at rows that come after this one
+    write `hindsight v = …` if that is meant
+
+# A mistake in the body has its place there, and then each use up to the table.
+program error Invalid
+function change(x) = x - prior(x)
+function twice(x) = change(x) + change(x)
+
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  v = twice(sym)
+----
+Sancho error at line 1, column 24: `-` is for numbers, and one side is text
+    in `change`, used in line 2, column 21, in `twice`, used in line 9, column 7
+    texts are joined by `concat(a, b)`
+
+# One in an argument has its place there.
+program error Invalid
+function change(x) = x - prior(x)
+
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  v = change(sym + 1)
+----
+Sancho error at line 8, column 18: `+` is for numbers, and one side is text
+    texts are joined by `concat(a, b)`
+
+# And one of a value while the program runs.
+program error Invalid
+function whole(x) = int(x * 1.5)
+
+input trades
+  key id : int
+  price : float
+
+table result: each row of trades
+  v = whole(price)
+----
+Sancho error at line 1, column 21: `int` is for whole numbers. Write `round(x)` for the nearest one
+    in `whole`, used in line 8, column 7
+LINE 1: function whole(x) = int(x * 1.5)
+                            ^
+
+program error Invalid
+function a1(x) = x + prior(x)
+function a2(x) = a1(x)
+function a3(x) = a2(x)
+function a4(x) = a3(x)
+function a5(x) = a4(x)
+function a6(x) = a5(x)
+
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  v = a6(sym)
+----
+in `a1`, used in line 2, column 18, in `a2`, used in line 3, column 18, in `a3`, used in line 4, column 18, in 2 more, in `a6`, used in line 13, column 7
+
+program error Invalid
+function f(x) = x + y
+table r: each row of t
+----
+line 1, column 21: there is no 'y' in the function `f`
+    it knows its own parameters and the values for the whole program above it. Make 'y' a parameter
+
+program error Invalid
+input t
+  series sym : text
+  time ts : instant
+  price : float
+
+function f(x) = x + t.price
+table r: each row of t
+----
+line 6, column 21: there is no 't' in the function `f`
+    a function gets its values from where it is used: make them parameters
+
+program error Invalid
+input t
+  series sym : text
+  time ts : instant
+  price : float
+
+function f(x) = last(t of x through ts).price
+table r: each row of t
+----
+line 6, column 22: the function `f` cannot look into the table 't'
+    a function gets its values from where it is used: make them parameters
+
+program error Invalid
+function f(q) = q["A"].price
+table r: each row of t
+----
+line 1, column 17: 'q' is a parameter, and a function takes values and no tables
+    look into the table where the function is used, as in `f(last(quotes of sym through ts).price)`
+
+program error Invalid
+function f(x, y) = x + 1
+table r: each row of t
+----
+line 1, column 10: the function `f` does not use its parameter 'y'
+    leave it out, or write it into the body
+
+program error Invalid
+function f(x) = 1 + f(x)
+table r: each row of t
+----
+line 1, column 21: `f` uses itself
+    a function is written out where it is used, so it can only use functions above it
+
+program error Invalid
+function f(x) = g(x)
+function g(x) = x + 1
+table r: each row of t
+----
+line 1, column 17: the function `g` stands further down, in line 2
+    move it above its first use
+
+program error Invalid
+function f() = 3
+table r: each row of t
+----
+line 1, column 12: `f` has no parameters
+    a value for the whole program is a `let`, as in `let f = 3`
+
+program error Invalid
+function sum(x) = x
+table r: each row of t
+----
+line 1, column 10: the language has a function `sum`
+    choose another name
+
+program error Invalid
+input t
+  key id : int
+  x : int
+table r: each row of t
+  a = abs(x)
+function abs(x) = x
+----
+line 6, column 10: the language has a function `abs`
+    choose another name
+
+program error Invalid
+function f(x : int) = x
+table r: each row of t
+----
+line 1, column 14: a parameter of a function has only a name
+    its type and its value come from where the function is used
+
+program error Invalid
+function f(x, x) = x
+table r: each row of t
+----
+line 1, column 15: there are two parameters 'x'
+    choose another name for one of them
+
+program error Invalid
+let n = 3
+function f(n) = n + 1
+table r: each row of t
+----
+line 2, column 12: 'n' has a value above
+    choose another name for the parameter
+
+program error Invalid
+function f(x) = x + 1
+function f(y) = y + 2
+table r: each row of t
+----
+line 2, column 10: there is a function 'f' above
+    choose another name
+
+program error Invalid
+function f x = x + 1
+table r: each row of t
+----
+line 1, column 12: expected '(', found 'x'
+    write for example `function change(x) = x - prior(x)`
+
+program error Invalid
+function f(p, s) = sum(p * s)
+
+input t
+  series sym : text
+  time ts : instant
+  price : float
+
+table r: each group of t by sym
+  v = f(price)
+----
+line 9, column 7: `f` takes 2 values, and this gives 1
+    line 1 defines `f(p, s)`
+
+program error Invalid
+function f(x) = x + 1
+
+input t
+  series sym : text
+  time ts : instant
+  price : float
+
+table r: each row of t
+  v = f(last 3 rows of price)
+----
+line 9, column 9: `f` is a function of the program and takes values
+    write the window in its body, or around one value, as in `f(mean(last 20 rows of price))`
+
+program error Invalid
+function f(x) = sum(x)
+
+input t
+  series sym : text
+  price : float
+
+table r: each group of t by sym
+  v = f(price where price > 1)
+----
+line 8, column 15: `f` is a function of the program and takes values
+    write the `where` in its body
+
+program error Invalid
+function f(x) = x + 1
+
+input t
+  series sym : text
+  price : float
+
+table r: each row of t
+  v = f(x: price)
+----
+line 8, column 9: the values of `f` have no names here
+    write them in the order of its parameters: `f(x)`
+
+# Each level is twice as long as the one before.
+program error Invalid
+function a(x) = x + x
+function b(x) = a(a(a(a(x))))
+function c(x) = b(b(b(x)))
+function d(x) = c(c(x))
+table r: each row of t
+----
+line 4, column 17: `c` has more than 100000 parts when it is written out
+    one that uses another one twice is twice as long: give a part a name with `let` in a table

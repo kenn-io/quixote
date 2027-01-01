@@ -47,17 +47,20 @@ uint64_t BindEvery(const FrameBound& every, const Type& type) {
 }
 
 // Whether two times are at most so far apart.
-Expr IsWithin(const Expr& time, const Expr& since, const FrameBound& within, const Type& type) {
+Expr IsWithin(const Expr& time, const Expr& since, const FrameBound& within, uint64_t every, const Type& type) {
   WindowFrame both;
   both.start = both.end = within;
   const auto edge = BindFrame(both, {&type, 1})->end;
   if (edge.months) throw EngineError(ErrorCode::Invalid, "the longest time to carry a value must have a fixed length, not months");
   if (edge.distance < 0) throw EngineError(ErrorCode::Invalid, "the longest time to carry a value cannot be negative");
-  // As numbers in the unit of the type, because another one can overflow. Only nanoseconds count in microseconds: an
-  // interval is a whole number of them, and so is the distance of two times on one grid.
-  const bool nanos = !type.integer_bits() && !type.is_date() && type.unit() == TimeUnit::Nano;
+  // As numbers in the unit of the type, because another one can overflow. Only a time of day in nanoseconds counts in
+  // microseconds, as it has no cast to a number.
+  const bool nanos = type.is_time() && type.unit() == TimeUnit::Nano;
+  if (nanos && (edge.distance % 1000 || every % 1000))
+    throw EngineError(ErrorCode::NotImplemented, "fill_gaps carries values along a time of day only in steps of whole microseconds");
   const auto number = [&](const Expr& value) {
     if (type.integer_bits()) return value;
+    if (type.id() == TypeId::Timestamp || type.is_duration()) return value.Cast(Type::Int64);
     if (type == Type::Date32) return value.DateDiff("day", Lit(std::chrono::sys_days{}));
     if (type.is_date()) return value.DateDiff("millisecond", Lit(std::chrono::sys_days{}));
     return value.DateDiff(type.unit() == TimeUnit::Second ? "second" : type.unit() == TimeUnit::Milli ? "millisecond" : "microsecond",
@@ -240,7 +243,8 @@ BoundPlan BindFillGaps(const BoundPlan& input, const std::string& time, const st
   const auto time_column = use(time, Fill::Time);
   const auto& type = fields[time_column].type;
   CheckSeriesTypes(input.schema, {{}, time_column});
-  Gap gap{time_column, 0, BindEvery(every, type), {}};
+  const auto step = BindEvery(every, type);
+  Gap gap{time_column, 0, step, {}};
   for (const auto& name : series) gap.series.push_back(use(name, Fill::Series));
   for (const auto& name : options.carry) use(name, Fill::Carry);
   for (const auto& name : options.zero) {
@@ -282,7 +286,7 @@ BoundPlan BindFillGaps(const BoundPlan& input, const std::string& time, const st
       case Fill::Zero: outputs.push_back(IfElse(own, value, Lit(int64_t{0}).Cast(field.type)).Alias(field.name)); break;
       case Fill::Carry: {
         auto last = field.nullable ? Col(carried(i)) : value;
-        if (options.within.offset) last = IfElse(IsWithin(Col(time), Col(since(i)), options.within, type), last, LitNull(field.type));
+        if (options.within.offset) last = IfElse(IsWithin(Col(time), Col(since(i)), options.within, step, type), last, LitNull(field.type));
         else if (!field.nullable) { outputs.push_back(value); break; }
         outputs.push_back(IfElse(own, value, last).Alias(field.name));
       }

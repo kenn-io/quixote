@@ -84,7 +84,8 @@ def capture(args, query_id, out, *, linux_sampling=False, replay=False):
     import pyarrow as pa
     import pyarrow.parquet as pq
     import quixote as qe
-    from benchmarks.tpch.eval import _make_audited_context, _verified_table_paths
+    from benchmarks.tpch.audited import make_audited_context
+    from benchmarks.tpch.eval import _verified_table_paths
     from benchmarks.tpch.queries import TPCH_QUERIES
     from benchmarks.tpch.compare import compare_tables
     from benchmarks.tpch.spec import TPCH_SPECS
@@ -114,7 +115,7 @@ def capture(args, query_id, out, *, linux_sampling=False, replay=False):
                 raise ValueError(f"requested SF {args.scale}, manifest describes SF {manifest['scale']}")
             spec = TPCH_SPECS[query_id]
             paths = _verified_table_paths(data, manifest, spec.tables)
-            audited, resolve = _make_audited_context(session, frozenset(paths))
+            audited, resolve = make_audited_context(session, frozenset(paths))
             query = resolve(TPCH_QUERIES[query_id](audited, data / "tables"))
             golden = pq.read_table(data / manifest["queries"][name]["file"])
         if not isinstance(query, qe.Query):
@@ -224,7 +225,7 @@ def cpu_capture(args, query_id, out):
         library = Path(lib)
         link = str(library.resolve()) if library.is_file() else f"-l:{lib}"
         cmd = [os.environ.get("CC", "cc"), "-std=c11", "-O2", "-shared", "-fPIC", "-pthread",
-               str(ROOT / "benchmarks/experiments/allocation_cost/profiler_threads.c"), "-ldl", link, "-o", shim]
+               str(ROOT / "benchmarks/tpch/profiler_threads.c"), "-ldl", link, "-o", shim]
         if library.is_absolute():
             cmd.extend(["-I", str(library.parent.parent / "include"), f"-Wl,-rpath,{library.parent}"])
         if subprocess.run(cmd).returncode:

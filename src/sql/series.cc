@@ -45,6 +45,7 @@ std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, const E
     if (!constant) return std::nullopt;
     return detail::ExprAccess::Get(*constant).value;
   } catch (const EngineError& e) {
+    if (NamesPlace(e)) throw;
     Fail(pos, fn + ": " + e.what(), e.code());
   }
 }
@@ -54,12 +55,6 @@ uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t 
   const auto rows = detail::SeriesLength(start, stop, step, with_stop);
   if (rows > INT64_MAX) Fail(pos, fn + " has too many rows");
   return rows;
-}
-
-// Whether an argument is INTERVAL ..., which has no value of its own.
-bool IsInterval(const ExprAst& arg) {
-  return arg.kind == ExprKind::Interval ||
-         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
 }
 
 // The step of a series of dates, or nullopt for NULL: an interval, or text with one, which a
@@ -72,10 +67,7 @@ std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& f
   if (st.inferred_params && st.params.empty() && v.has_param) return std::nullopt;
   const auto constant = FoldConstant(st.session, std::move(v.expr), Type::Utf8);
   if (!constant) return std::nullopt;
-  ExprAst text;
-  text.kind = ExprKind::String;
-  text.pos = arg.pos;
-  text.text = detail::ExprAccess::Get(*constant).name;
+  auto text = Node(ExprKind::String, arg.pos, detail::ExprAccess::Get(*constant).name);
   return ReadInterval(text, fn);
 }
 

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <iterator>
+#include <unordered_set>
 
 namespace quixote::detail {
 
@@ -69,13 +70,6 @@ std::optional<StoredCatalogObject> DatabaseCatalog::Find(const Version& version,
   auto it = version->find(MakeKey(schema, name));
   if (it == version->end()) return std::nullopt;
   return it->second;
-}
-
-std::vector<CatalogEntry> DatabaseCatalog::List(const Version& version) const {
-  std::vector<CatalogEntry> out;
-  out.reserve(version->size());
-  for (const auto& [_, obj] : *version) out.push_back({obj.catalog, obj.schema, obj.name, obj.kind(), obj.table_schema()});
-  return out;
 }
 
 DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::string name, SharedCatalogPayload payload,
@@ -134,16 +128,10 @@ DatabaseCatalog::Version DatabaseCatalog::With(const Version& base, std::string 
   return next;
 }
 
-DatabaseCatalog::Version DatabaseCatalog::Without(const Version& base, std::string_view name,
-                                                  std::optional<CatalogObjectKind> expected_kind) const {
+DatabaseCatalog::Version DatabaseCatalog::Without(const Version& base, std::string_view name) const {
   const auto key = MakeKey(default_schema_, name);
   auto it = base->find(key);
   if (it == base->end()) return base;
-  if (expected_kind && it->second.kind() != *expected_kind) {
-    throw EngineError(ErrorCode::Invalid,
-        std::string("catalog object ") + std::string(name) + " is not a " +
-        (*expected_kind == CatalogObjectKind::View ? "view" : "table"));
-  }
   auto next = std::make_shared<Entries>(*base);
   next->erase(key);
   return next;
@@ -206,7 +194,9 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
+  if (existing->unread) return IngestStatus::SchemaMismatch;
   if (appended && appended->version == it->second.version) return publish(appended->table);
+  if (existing->scan) return IngestStatus::SchemaMismatch;
   const auto& added = rows ? *rows : data;
   if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;
   return publish(WithBatches(existing->table, existing->table.batches().size(), added.batches()));
@@ -306,23 +296,12 @@ std::optional<StoredCatalogObject> DatabaseCatalog::Lookup(std::string_view sche
   return Find(Current(), schema, name);
 }
 
-std::vector<CatalogEntry> DatabaseCatalog::List() const { return List(Current()); }
-
-void DatabaseCatalog::Clear() { (void)TakeAll(); }
-
 std::optional<StoredCatalogObject> CatalogSnapshot::FindTemp(std::string_view name) const {
   return temp_catalog->Find(temp, temp_catalog->default_schema(), name);
 }
 
 std::optional<StoredCatalogObject> CatalogSnapshot::FindMain(std::string_view schema, std::string_view name) const {
   return main_catalog->Find(main, schema, name);
-}
-
-std::vector<CatalogEntry> CatalogSnapshot::List() const {
-  auto out = main_catalog->List(main);
-  auto temps = temp_catalog->List(temp);
-  out.insert(out.end(), std::make_move_iterator(temps.begin()), std::make_move_iterator(temps.end()));
-  return out;
 }
 
 SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database, std::shared_ptr<MemoryLedger> ledger)
@@ -374,7 +353,8 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
 
 DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
                                                     Table data, DatabaseCatalog::IngestMode mode,
-                                                    const std::function<bool()>& cancelled) {
+                                                    const std::function<bool()>& cancelled,
+                                                    const std::function<Table(const RegisteredScan&)>& materialize_scan) {
   using Mode = DatabaseCatalog::IngestMode;
   const bool appends = mode == Mode::Append || mode == Mode::CreateAppend;
   for (;;) {
@@ -385,12 +365,27 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
     std::optional<Table> rows;
     if (columns && *columns != data.schema() && SameColumns(*columns, data.schema())) rows = WithSchema(data, *columns);
     std::optional<DatabaseCatalog::Appended> appended;
-    if (const auto& added = rows ? *rows : data; ledger_ && columns && *columns == added.schema()) {
-      try {
-        if (auto joined = AppendRows(ledger_, table->table, added))
-          appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
-      } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+    if (const auto& added = rows ? *rows : data; columns && *columns == added.schema() && !table->unread) {
+      if (table->scan) {
+        if (!materialize_scan) return DatabaseCatalog::IngestStatus::SchemaMismatch;
+        const Table base = materialize_scan(*table->scan);
+        try {
+          if (ledger_) {
+            if (auto joined = AppendRows(ledger_, base, added))
+              appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+          }
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
+        if (!appended)
+          appended = DatabaseCatalog::Appended{stored->version, WithBatches(base, base.batches().size(), added.batches())};
+      } else if (ledger_) {
+        try {
+          if (auto joined = AppendRows(ledger_, table->table, added))
+            appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
       }
     }
     if (cancelled && cancelled()) return DatabaseCatalog::IngestStatus::Cancelled;
@@ -429,10 +424,10 @@ void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPay
   DatabaseCatalog::Version next_temp, next_main;
   if (temporary) {
     // A shared main schema belongs to other sessions too; there the temporary name shadows it.
-    next_main = owns_database_ ? database->Without(database->entries_, name, std::nullopt) : database->entries_;
+    next_main = owns_database_ ? database->Without(database->entries_, name) : database->entries_;
     next_temp = temp->With(temp->entries_, temp->default_schema(), std::move(name), payload, std::move(key));
   } else {
-    next_temp = temp->Without(temp->entries_, name, std::nullopt);
+    next_temp = temp->Without(temp->entries_, name);
     next_main = database->With(database->entries_, database->default_schema(), std::move(name), payload, std::move(key));
   }
   previous_temp = std::exchange(temp->entries_, std::move(next_temp));
@@ -690,29 +685,59 @@ void CheckFsStatus(const std::filesystem::path& p, const std::error_code& ec) {
 }
 
 void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const std::vector<std::string>& segs,
-              bool strip_dot, std::vector<std::string>& out) {
+              bool strip_dot, const std::function<void()>& check_cancel, std::vector<std::string>& out,
+              size_t* visited_dirs) {
   struct GlobFrame {
     std::filesystem::path dir;
     size_t seg_idx = 0;
   };
+  struct VisitKey {
+    std::string dir;
+    size_t seg_idx;
+    bool operator==(const VisitKey&) const = default;
+  };
+  struct VisitHash {
+    size_t operator()(const VisitKey& k) const noexcept {
+      return std::hash<std::string>{}(k.dir) ^ (std::hash<size_t>{}(k.seg_idx) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+
+  size_t steps = 0;
+  auto step = [&] {
+    ++steps;
+    if (check_cancel && (steps == 1 || (steps & 255) == 0)) check_cancel();
+  };
+
+  std::unordered_set<std::string> seen_matches;
+  auto add_match = [&](std::string matched) {
+    if (seen_matches.insert(matched).second) out.push_back(std::move(matched));
+  };
+
+  std::unordered_set<VisitKey, VisitHash> visited;
   std::vector<GlobFrame> stack;
-  stack.push_back({start_dir, start_seg});
+  auto push = [&](std::filesystem::path dir, size_t seg_idx) {
+    while (seg_idx + 1 < segs.size() && segs[seg_idx] == "**" && segs[seg_idx + 1] == "**") ++seg_idx;
+    if (visited.insert({PathText(dir), seg_idx}).second) stack.push_back({std::move(dir), seg_idx});
+  };
+  push(start_dir, start_seg);
 
   while (!stack.empty()) {
     GlobFrame frame = std::move(stack.back());
     stack.pop_back();
-    size_t seg_idx = frame.seg_idx;
+    const size_t seg_idx = frame.seg_idx;
     if (seg_idx >= segs.size()) continue;
+    step();
 
     if (segs[seg_idx] == "**") {
-      while (seg_idx + 1 < segs.size() && segs[seg_idx + 1] == "**") ++seg_idx;
       const bool terminal = (seg_idx + 1 == segs.size());
-      if (!terminal) stack.push_back({frame.dir, seg_idx + 1});
+      if (!terminal) push(frame.dir, seg_idx + 1);
 
       std::error_code ec;
+      if (visited_dirs) ++*visited_dirs;
       auto it = std::filesystem::directory_iterator(frame.dir, ec);
       if (ec) throw FileError(ec, PathText(frame.dir));
       for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        step();
         const auto entry_path = it->path();
         std::error_code sym_ec;
         const auto sym_st = std::filesystem::symlink_status(entry_path, sym_ec);
@@ -724,15 +749,15 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
             const auto target_st = std::filesystem::status(entry_path, target_ec);
             CheckFsStatus(entry_path, target_ec);
             if (!target_ec && std::filesystem::is_regular_file(target_st)) {
-              out.push_back(FormatGlobPath(entry_path, strip_dot));
+              add_match(FormatGlobPath(entry_path, strip_dot));
             }
           }
           continue;  // Never descend into symlinked directories on **
         }
         if (std::filesystem::is_directory(sym_st)) {
-          stack.push_back({entry_path, seg_idx});
+          push(entry_path, seg_idx);
         } else if (terminal && std::filesystem::is_regular_file(sym_st)) {
-          out.push_back(FormatGlobPath(entry_path, strip_dot));
+          add_match(FormatGlobPath(entry_path, strip_dot));
         }
       }
       if (ec) throw FileError(ec, PathText(frame.dir));
@@ -748,17 +773,19 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       CheckFsStatus(child, st_ec);
       if (st_ec) continue;
       if (last) {
-        if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(child, strip_dot));
+        if (std::filesystem::is_regular_file(st)) add_match(FormatGlobPath(child, strip_dot));
       } else if (std::filesystem::is_directory(st)) {
-        stack.push_back({child, seg_idx + 1});
+        push(child, seg_idx + 1);
       }
       continue;
     }
 
     std::error_code ec;
+    if (visited_dirs) ++*visited_dirs;
     auto it = std::filesystem::directory_iterator(frame.dir, ec);
     if (ec) throw FileError(ec, PathText(frame.dir));
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      step();
       const auto entry_path = it->path();
       const std::string name = PathText(entry_path.filename());
       if (!GlobSegmentMatch(seg, name)) continue;
@@ -767,9 +794,9 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       CheckFsStatus(entry_path, st_ec);
       if (st_ec) continue;
       if (last) {
-        if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(entry_path, strip_dot));
+        if (std::filesystem::is_regular_file(st)) add_match(FormatGlobPath(entry_path, strip_dot));
       } else if (std::filesystem::is_directory(st)) {
-        stack.push_back({entry_path, seg_idx + 1});
+        push(entry_path, seg_idx + 1);
       }
     }
     if (ec) throw FileError(ec, PathText(frame.dir));
@@ -778,21 +805,28 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
 
 }  // namespace
 
-std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format) {
+std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format,
+                                                       const std::function<void()>& check_cancel,
+                                                       size_t* visited_dirs) {
   const auto label = FileFormatLabel(format);
   const auto extension = "." + std::string(format);
   if (path.empty()) throw EngineError(ErrorCode::Invalid, label + " path cannot be empty");
   if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, label + " path contains null byte");
   if (format == "lance") return {path};  // A table is a directory, and which of its files count is up to Lance.
+  if (check_cancel) check_cancel();
   std::error_code ec;
   const auto p = PathFromText(path);
   const auto p_st = std::filesystem::status(p, ec);
   CheckFsStatus(p, ec);
   if (!ec && std::filesystem::is_directory(p_st)) {
     std::vector<std::string> files;
+    size_t entries = 0;
+    if (visited_dirs) ++*visited_dirs;
     auto it = std::filesystem::directory_iterator(p, ec);
     if (ec) throw FileError(ec, path);
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      ++entries;
+      if (check_cancel && (entries & 255) == 0) check_cancel();
       const auto entry_path = it->path();
       std::error_code entry_ec;
       const auto entry_st = std::filesystem::status(entry_path, entry_ec);
@@ -827,10 +861,9 @@ std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, 
   const auto start_st = std::filesystem::status(start_dir, start_ec);
   CheckFsStatus(start_dir, start_ec);
   if (!start_ec && std::filesystem::is_directory(start_st)) {
-    WalkGlob(start_dir, first_glob, segs, strip_dot, matches);
+    WalkGlob(start_dir, first_glob, segs, strip_dot, check_cancel, matches, visited_dirs);
   }
   std::sort(matches.begin(), matches.end());
-  matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
   if (matches.empty())
     throw FileError(std::errc::no_such_file_or_directory, "no files matched " + label + " pattern", path);
   return matches;

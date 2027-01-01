@@ -55,6 +55,7 @@ class QUIXOTE_EXPORT Expr {
   Expr StddevPop() const;
   Expr VarSamp() const;
   Expr VarPop() const;
+  // One of the values of a group. It is only null if all are.
   Expr AnyValue() const;
   // The middle value, or halfway between the two middle ones where the type allows it.
   Expr Median() const;
@@ -66,9 +67,8 @@ class QUIXOTE_EXPORT Expr {
   // Without an order the values can come in any.
   Expr StringAgg(std::string separator = ",", std::vector<SortKey> order_by = {}) const;
   Expr ListAgg(std::vector<SortKey> order_by = {}) const;
-  // The value in the first row of a group, which can be null. Without an order it is any row.
-  Expr First(std::vector<SortKey> order_by = {}) const;
-  // The value in the last row of a group in an order, which it needs. It can be null.
+  // The value in the first or last row of a group in an order. It can be null.
+  Expr First(std::vector<SortKey> order_by) const;  // It needs an order. AnyValue() gives any one of the values.
   Expr Last(std::vector<SortKey> order_by) const;
   // The value in the row where `by` is least or greatest. Rows where either is null do not count.
   Expr ArgMin(Expr by) const;
@@ -192,9 +192,12 @@ class QUIXOTE_EXPORT Expr {
   // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;
-  // Characters `first` to `last` of a string, or these elements of a list, both included. Positions
-  // start at one, and negative ones count from the end.
-  Expr Slice(Expr first, std::optional<Expr> last = {}) const;
+  // The characters of a string, or the elements of a list, from `begin` up to but not including `end`, or all that
+  // follow. Positions count from zero, and negative ones from the end, as in Python: SliceRange(0, 2) has the first two
+  // and SliceRange(-2) the last two.
+  Expr SliceRange(int64_t begin, std::optional<int64_t> end = {}) const;
+  Expr SliceRange(Expr begin, std::optional<Expr> end = {}) const;
+  Expr Slice(Expr first, std::optional<Expr> last = {}) const = delete;  // Slice(2, 3) is SliceRange(1, 3) now.
   Expr Left(Expr count) const;
   Expr Right(Expr count) const;
   Expr LPad(Expr length, std::optional<Expr> pad = {}) const;
@@ -226,6 +229,10 @@ class QUIXOTE_EXPORT Expr {
   // The same with weights that halve for every `count` of `unit`, such as {5, "minute"}, between the row's
   // order key and that of the current row. For an integer key, leave out the unit.
   Expr EwmMeanByTime(int64_t count, std::string unit = {}) const;
+  // The mean over time, a Float64: each value counts for as long as it holds, which is until the next row of its series. Only in a window
+  // join whose range has an end. It begins with the row that was valid at the start, also without TimeRange::valid_at_start. The time of a
+  // null does not count. If no time counts at all, the result is the value that holds at the end.
+  Expr TimeMean() const;
   Expr Lag(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
   Expr Lead(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
   Expr Alias(std::string name) const;

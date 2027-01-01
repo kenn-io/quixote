@@ -12,6 +12,7 @@
 
 namespace quixote::detail {
 class QueryBudget;
+struct RegisteredScan;
 }
 
 namespace quixote::sql {
@@ -28,6 +29,7 @@ struct StoredTable {
   DdlTarget target;
   Table table;           // the version this statement reads
   uint64_t version = 0;  // its catalog version, checked when a rewrite publishes
+  std::shared_ptr<const detail::RegisteredScan> scan = {};
 };
 
 // The stored table a statement names. Unqualified names resolve as queries do: a temporary table shadows a main
@@ -127,7 +129,6 @@ struct TargetRows {
   std::vector<std::string> hidden;  // physical names
 };
 TargetRows ReadTarget(PlannerState& st, const std::string& name, size_t hidden);
-ExprAst PhysicalColumn(const std::string& physical, Position pos);
 // One change for each of `rows`: at `place`, or a new row without one. `values` are those of the changed columns.
 Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, bool removes, std::vector<ExprAst> values,
                     const PreparedChanges& prepared, Position pos);

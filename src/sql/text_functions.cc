@@ -40,7 +40,7 @@ class TextFunctionBinder {
       auto value = Argument(0, Type::Utf8);
       if (!value.type.is_text() && !value.type.is_list())
         Fail(ast_.args[0].pos, "a slice requires a string or a list, got " + value.type.ToString(), ErrorCode::Type);
-      auto slice = Value(value.expr.Slice(Position(1), Position(2)), value.type);
+      auto slice = Value(detail::ExprAccess::SqlSlice(value.expr, Position(1), Position(2)), value.type);
       slice.untyped_parts = value.untyped_parts;
       return slice;
     }

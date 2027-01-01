@@ -1,0 +1,11 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+table result: each row of trades where sym == "MSFT"
+  as_int = int(round(price))
+  as_flt = float(size)
+  as_dec = decimal(price, 9, 2)
+  parsed = int("42")

@@ -1,0 +1,191 @@
+# Aggregates of two columns with OVER.
+statement ok
+CREATE TABLE t (i INTEGER, g VARCHAR, x DOUBLE, y DOUBLE, s VARCHAR, n DECIMAL(9, 2))
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 1, 5, 'one', 1.5), (2, 'a', 2, 3, 'two', NULL), (3, 'a', NULL, 1, 'three', -2), (4, 'a', 4, 8, NULL, 7), (5, 'a', 5, 7, 'five', 7),
+  (6, 'b', 6, 2, 'six', 0), (7, 'b', 7, NULL, 'seven', 1), (8, 'b', 8, 9, 'eight', 3), (9, 'b', 9, 4, 'nine', 2)
+
+# The value of the row with the least or the greatest key. A row does not count if either is null.
+query
+SELECT i, arg_min(s, y) OVER w AS least, arg_max(s, y) OVER w AS greatest, arg_min(i, n) OVER w AS by_number, min_by(i, s) OVER w AS by_text, max_by(y, i) OVER w AS last
+FROM t WINDOW w AS (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) ORDER BY i
+----
+i int32  least utf8  greatest utf8  by_number int32  by_text int32  last float64
+1        one         one            1                1              5.0
+2        two         one            1                1              3.0
+3        three       one            3                1              1.0
+4        three       two            3                3              8.0
+5        three       five           3                5              7.0
+6        six         five           6                5              2.0
+7        six         five           6                5              2.0
+8        six         eight          6                8              9.0
+9        nine        eight          7                8              4.0
+
+query
+SELECT i, arg_min(i, y) OVER (PARTITION BY g) AS of_all, arg_min(i, y) OVER (PARTITION BY g ORDER BY i) AS so_far, arg_max(i, y) OVER (PARTITION BY g ORDER BY i DESC) AS from_here,
+  arg_max(i, y) OVER (ORDER BY i ROWS BETWEEN 1 FOLLOWING AND 3 FOLLOWING) AS ahead, arg_max(i, y) OVER (ORDER BY i ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS others
+FROM t ORDER BY i
+----
+i int32  of_all int32  so_far int32  from_here int32  ahead int32  others int32
+1        3             1             4                4            8
+2        3             2             4                4            8
+3        3             3             4                4            8
+4        3             3             4                5            8
+5        3             3             5                8            8
+6        6             6             8                8            8
+7        6             6             8                8            8
+8        6             6             8                9            4
+9        6             6             9                NULL         8
+
+# By distance, and where a frame has no row.
+query
+SELECT i, arg_max(s, x) OVER (ORDER BY y RANGE BETWEEN 2 PRECEDING AND 1 PRECEDING) AS near, arg_min(x, y) OVER (ORDER BY i ROWS BETWEEN 5 PRECEDING AND 4 PRECEDING) AS before
+FROM t WHERE y IS NOT NULL ORDER BY i
+----
+i int32  near utf8  before float64
+1        nine       NULL
+2        six        NULL
+3        NULL       NULL
+4        five       NULL
+5        one        1.0
+6        NULL       2.0
+8        five       2.0
+9        six        4.0
+
+# Of rows with the same key, the first one in the order of the window.
+query
+SELECT i, arg_min(i, k) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS least, arg_max(i, k) OVER (ORDER BY i ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) AS greatest
+FROM (SELECT i, i % 2 AS k FROM range(8) AS r(i)) ORDER BY i
+----
+i int64  least int64  greatest int64
+0        0            0
+1        0            1
+2        0            1
+3        0            1
+4        2            1
+5        2            3
+6        4            3
+7        4            5
+
+query
+SELECT i, round(corr(y, x) OVER w, 12) AS corr, round(covar_pop(y, x) OVER w, 12) AS pop, round(covar_samp(y, x) OVER w, 12) AS samp, round(regr_slope(y, x) OVER w, 12) AS slope, (regr_count(y, x) OVER w)::BIGINT AS pairs
+FROM t WINDOW w AS (ORDER BY i ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) ORDER BY i
+----
+i int32  corr float64     pop float64     samp float64    slope float64   pairs int64
+1        nan              0.0             NULL            nan             1
+2        -1.0             -0.5            -1.0            -2.0            2
+3        -1.0             -0.5            -1.0            -2.0            2
+4        0.737043474096   1.888888888889  2.833333333333  1.214285714286  3
+5        0.866025403784   2.333333333333  3.5             1.5             3
+6        -0.933256525257  -2.0            -3.0            -3.0            3
+7        -0.933256525257  -2.0            -3.0            -3.0            3
+8        0.453920649502   1.666666666667  2.5             1.071428571429  3
+9        0.453920649502   1.666666666667  2.5             1.071428571429  3
+
+query
+SELECT i, round(corr(y, x) OVER (PARTITION BY g), 12) AS of_all, round(covar_samp(n, i) OVER (PARTITION BY g ORDER BY i), 12) AS so_far FROM t ORDER BY i
+----
+i int32  of_all float64  so_far float64
+1        0.741048272633  NULL
+2        0.741048272633  NULL
+3        0.741048272633  -3.5
+4        0.741048272633  3.083333333333
+5        0.741048272633  4.875
+6        0.453920649502  NULL
+7        0.453920649502  0.5
+8        0.453920649502  1.5
+9        0.453920649502  1.333333333333
+
+# Two series that go along with each other, against each other, and one that never moves.
+query
+SELECT DISTINCT round(corr(a, b) OVER w, 12) AS along, round(corr(a, -b) OVER w, 12) AS against, corr(a, c) OVER w AS still, regr_slope(a, b) OVER w AS slope
+FROM (SELECT i, i::DOUBLE AS a, 2.0 * i + 1 AS b, 7.0 AS c FROM range(5000) AS r(i)) WINDOW w AS (ORDER BY i ROWS BETWEEN 9 PRECEDING AND 5 PRECEDING) ORDER BY along
+----
+along float64  against float64  still float64  slope float64
+1.0            -1.0             nan            0.5
+nan            nan              nan            nan
+NULL           NULL             NULL           NULL
+
+query
+SELECT i, arg_max(i, y) FILTER (WHERE x > 2) OVER (ORDER BY i) AS rows, (regr_count(y, x) FILTER (WHERE x > 2) OVER (ORDER BY i))::BIGINT AS pairs, covar_pop(y, x) FILTER (WHERE x > 2) OVER (ORDER BY i) AS pop
+FROM t ORDER BY i
+----
+i int32  rows int32  pairs int64  pop float64
+1        NULL        0            NULL
+2        NULL        0            NULL
+3        NULL        0            NULL
+4        4           1            0.0
+5        4           2            -0.25
+6        4           3            -2.0
+7        4           3            -2.0
+8        8           4            0.375
+9        8           5            -1.0
+
+# What fails in a row that the filter leaves out does no harm. DuckDB computes both columns for all rows.
+skipif duckdb
+query
+SELECT i, arg_max(i, s::INTEGER) FILTER (WHERE s <> 'x') OVER w AS greatest, arg_min(s::INTEGER, i) FILTER (WHERE s <> 'x') OVER w AS least, round(covar_pop(s::INTEGER, s::INTEGER * i) FILTER (WHERE s <> 'x') OVER w, 9) AS pop
+FROM (VALUES (1, '5'), (2, 'x'), (3, '7'), (4, '6')) AS v(i, s) WINDOW w AS (ORDER BY i) ORDER BY i
+----
+i int64  greatest int64  least int32  pop float64
+1        1               5            0.0
+2        1               5            0.0
+3        3               5            8.0
+4        3               5            5.333333333
+
+# Lists and structs as values, constants, and the results of a GROUP BY.
+query
+SELECT i, arg_max([i, i], y) OVER (ORDER BY i) AS list, arg_min({'i': i, 's': s}, y) OVER (ORDER BY i DESC) AS struct, arg_min('c', y) OVER (ORDER BY i) AS constant, arg_min(NULL::DATE, y) OVER () AS none
+FROM t ORDER BY i
+----
+i int32  list list<item: int32>  struct struct<i: int32, s: utf8>  constant utf8  none date32
+1        [1, 1]                  {i: 3, s: "three"}                c              NULL
+2        [1, 1]                  {i: 3, s: "three"}                c              NULL
+3        [1, 1]                  {i: 3, s: "three"}                c              NULL
+4        [4, 4]                  {i: 6, s: "six"}                  c              NULL
+5        [4, 4]                  {i: 6, s: "six"}                  c              NULL
+6        [4, 4]                  {i: 6, s: "six"}                  c              NULL
+7        [4, 4]                  {i: 9, s: "nine"}                 c              NULL
+8        [8, 8]                  {i: 9, s: "nine"}                 c              NULL
+9        [8, 8]                  {i: 9, s: "nine"}                 c              NULL
+
+query
+SELECT g, sum(y) AS total, arg_max(g, sum(y)) OVER () AS best FROM t GROUP BY g ORDER BY g
+----
+g utf8  total float64  best utf8
+a       24.0           a
+b       15.0           a
+
+query
+SELECT arg_min(x, y) OVER (ORDER BY i) AS a, corr(x, y) OVER (ORDER BY i) AS b FROM t WHERE false
+----
+a float64  b float64
+
+# Many rows, in partitions of all sizes.
+query
+SELECT count(*) AS n, count(*) FILTER (WHERE a = b) AS least, count(*) FILTER (WHERE c = d) AS greatest, count(*) FILTER (WHERE a IS NULL) AS none FROM (
+  SELECT arg_min(k, k) OVER w AS a, min(k) OVER w AS b, arg_max(k, k) OVER w AS c, max(k) OVER w AS d
+  FROM (SELECT i, i * 7919 % 10007 AS k, CASE WHEN i < 15000 THEN 0 ELSE i % 997 END AS p FROM range(30000) AS r(i)) WINDOW w AS (PARTITION BY p ORDER BY i ROWS BETWEEN 100 PRECEDING AND 20 FOLLOWING))
+----
+n int64  least int64  greatest int64  none int64
+30000    30000        30000           0
+
+# DuckDB has this.
+skipif duckdb
+statement error NotImplemented
+SELECT arg_max(x, y, 2) OVER () FROM t
+----
+arg_max requires 2 arguments
+
+# DuckDB takes the pairs with different values.
+skipif duckdb
+statement error NotImplemented
+SELECT corr(DISTINCT x, y) OVER () FROM t
+----
+corr(DISTINCT ...) is not supported
+
+statement error Type
+SELECT corr(d, x) OVER () FROM (SELECT DATE '2024-01-01' AS d, 1 AS x)
+----
+a statistic of pairs requires numeric input

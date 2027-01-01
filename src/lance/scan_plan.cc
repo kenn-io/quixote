@@ -520,7 +520,8 @@ void EnableLanceSql(Session& session) {
     return ScanLance(s, paths.front());
   };
   detail::FileFormatSqlHooks hooks;
-  hooks.scan = [scan](const Session& s, const std::vector<std::string>& paths, const std::shared_ptr<const detail::OpenedFiles>&) {
+  hooks.scan = [scan](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions&,
+                      const std::shared_ptr<const detail::OpenedFiles>&) {
     return scan(s, paths);
   };
   hooks.inspect = [scan](const Session& s, const std::vector<std::string>& paths) { return scan(s, paths).schema(); };

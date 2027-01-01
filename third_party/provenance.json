@@ -324,9 +324,9 @@
   },
   {
     "component": "Zstandard static codec",
-    "version": "1.5.7",
-    "source": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz",
-    "archive_sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
+    "version": "1.6.0",
+    "source": "https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz",
+    "archive_sha256": "2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8",
     "vendored": true,
     "link": "Private PIC static quixote_zstd; hidden API symbols; ZSTD_TRACE=0",
     "modules": [
@@ -360,22 +360,27 @@
       {
         "source": "lib/common/allocations.h",
         "copy": "third_party/zstd/lib/common/allocations.h",
-        "sha256": "6a718e8edaca112abdc0bdfa7de67edefaa44c8d9e514b79672ab58ab3a9118a"
+        "sha256": "9db82e1df59c57301c3671b27cea881190822827064cd82ac81ef04bcbdd3149"
       },
       {
         "source": "lib/common/bits.h",
         "copy": "third_party/zstd/lib/common/bits.h",
-        "sha256": "5bb7693a35d7ce03f8715c0b1e237062285e052250fdd34f72f38e7e92365090"
+        "sha256": "a7c538410d152df8a7ec6ecca194804f6d9fb998a92765513b38aa6f00226448"
       },
       {
         "source": "lib/common/bitstream.h",
         "copy": "third_party/zstd/lib/common/bitstream.h",
-        "sha256": "a9461685c9add6f609078acc950a08db4c02e6e6a849d550f45182ba2ae38556"
+        "sha256": "4cea5346c901cbcd6107b54af281d3b347a9abac1ba8bf4944eb7cc7b172cfd7"
+      },
+      {
+        "source": "lib/common/bmi2.h",
+        "copy": "third_party/zstd/lib/common/bmi2.h",
+        "sha256": "ff6ba7c8ce34edf8babbd258fccb8bf1924030b06e958fa75a5aa94cec0b886c"
       },
       {
         "source": "lib/common/compiler.h",
         "copy": "third_party/zstd/lib/common/compiler.h",
-        "sha256": "d19829705d8039437ffba873df2b58d20d7b876d58da479121d2e515df55cbf7"
+        "sha256": "6b20c4078f999648cb3b7361ebf9606884934f23472aae75ca3c61e8d829c971"
       },
       {
         "source": "lib/common/cpu.h",
@@ -395,7 +400,7 @@
       {
         "source": "lib/common/entropy_common.c",
         "copy": "third_party/zstd/lib/common/entropy_common.c",
-        "sha256": "7dfce29c6bc807645b1f0c373dad94bbb49603b175a84e72d1739bf9df65feb8"
+        "sha256": "602ae4bcfc9c7504cd65c33ae97856a9b47a59c60360a2e60fcf68cc67d9e69c"
       },
       {
         "source": "lib/common/error_private.c",
@@ -415,7 +420,7 @@
       {
         "source": "lib/common/fse_decompress.c",
         "copy": "third_party/zstd/lib/common/fse_decompress.c",
-        "sha256": "84eba7030a036b36363a5108e760428ce549f1a833bec6464dc755f6ed51a6fb"
+        "sha256": "3adf254e218a70440e154cc175e27916baa360e3f034f47cbc59f04a905ed2d6"
       },
       {
         "source": "lib/common/huf.h",
@@ -435,7 +440,7 @@
       {
         "source": "lib/common/portability_macros.h",
         "copy": "third_party/zstd/lib/common/portability_macros.h",
-        "sha256": "75e2b43968b70decc6bd17876833be04894035594ddc1e745cd6b70be8265637"
+        "sha256": "6b6d7bb5b0b37339245511ea6e5b4d7bd0c7011902b766913b522d7b12ce1911"
       },
       {
         "source": "lib/common/threading.h",
@@ -455,7 +460,7 @@
       {
         "source": "lib/common/zstd_common.c",
         "copy": "third_party/zstd/lib/common/zstd_common.c",
-        "sha256": "f49eb8023a90d3de925373bd9ee0d36ed46b26c529840b64220397446cd73795"
+        "sha256": "e85829d25434d841c96491bc9d8bb2d73c0ee80319e3d59e9ca6e2951d9592cf"
       },
       {
         "source": "lib/common/zstd_deps.h",
@@ -465,7 +470,7 @@
       {
         "source": "lib/common/zstd_internal.h",
         "copy": "third_party/zstd/lib/common/zstd_internal.h",
-        "sha256": "ad3d95ce2b81a8c5c6b00cfe6323d8e80cacb690d3b5883725cd0d939f4f576f"
+        "sha256": "ddf2dfe9067ebf16e155a976afdb41d7ed2c2c6e2f2d52993792db9e71bd8f06"
       },
       {
         "source": "lib/common/zstd_trace.h",
@@ -485,27 +490,27 @@
       {
         "source": "lib/compress/hist.c",
         "copy": "third_party/zstd/lib/compress/hist.c",
-        "sha256": "1a613082642b9cabdeecd3b5929f7230cbb2f8344a28f5010f3aec12cb647ab8"
+        "sha256": "19eea5e5c6a472ccf18631c7c71515e6a5f826a0c1a3bf3e491bd2e9f6fcb25b"
       },
       {
         "source": "lib/compress/hist.h",
         "copy": "third_party/zstd/lib/compress/hist.h",
-        "sha256": "9e3363e69d5fa35c1f6e8d2970c6c2453c06fd8a8ab3cc516a14c77d07cdea35"
+        "sha256": "1c1a7a020df310d4ac8ee0729acb21bfa6d6a107e07d4036bb193a70570e5d48"
       },
       {
         "source": "lib/compress/huf_compress.c",
         "copy": "third_party/zstd/lib/compress/huf_compress.c",
-        "sha256": "0be78471f5175e49bbacb898d8b107bb8f7e13adc84780e0625be5861f016086"
+        "sha256": "ef6f50af115f85be81921a83c27694f572cfcf2db83dc0ac4c698990f02a67b9"
       },
       {
         "source": "lib/compress/zstd_compress.c",
         "copy": "third_party/zstd/lib/compress/zstd_compress.c",
-        "sha256": "10c315ae609d49b2fc431521aa95908086e69fd917991c5ed9a875af3d1208e8"
+        "sha256": "2631112b3d7ae2112af9342f649a25b8ece326967ac26c1290bb74fb6474a413"
       },
       {
         "source": "lib/compress/zstd_compress_internal.h",
         "copy": "third_party/zstd/lib/compress/zstd_compress_internal.h",
-        "sha256": "ab7754413cef565da559bda7eb738bc2b3708c48877cb9ec37aff767d32c57d1"
+        "sha256": "4295346c3651a1e3c0cf31e027e644406c67eabb8a58aa9bbb82a6003149732c"
       },
       {
         "source": "lib/compress/zstd_compress_literals.c",
@@ -520,7 +525,7 @@
       {
         "source": "lib/compress/zstd_compress_sequences.c",
         "copy": "third_party/zstd/lib/compress/zstd_compress_sequences.c",
-        "sha256": "3f4334c19ed770c4007bc12df4098026d4eb1a6fbebfbf36df58054e7babc3e9"
+        "sha256": "b8b998b03358ad0d9eafe62f5e738d7726ccef463c539e201f77f6a8ac2264bd"
       },
       {
         "source": "lib/compress/zstd_compress_sequences.h",
@@ -530,7 +535,7 @@
       {
         "source": "lib/compress/zstd_compress_superblock.c",
         "copy": "third_party/zstd/lib/compress/zstd_compress_superblock.c",
-        "sha256": "dd62ed79ee1feec78b2e5bfc63417ccbdcda426f4220d112b0fcd8a9d0c7e667"
+        "sha256": "03e652b60ab660fd01e1dddd6efed6a735abd71ca51d5538fa54fae3a8cc3fd8"
       },
       {
         "source": "lib/compress/zstd_compress_superblock.h",
@@ -545,7 +550,7 @@
       {
         "source": "lib/compress/zstd_double_fast.c",
         "copy": "third_party/zstd/lib/compress/zstd_double_fast.c",
-        "sha256": "9f6d003c2fe1208737bec685910324220424ba47d0323fa30d9d5f53c50e91da"
+        "sha256": "3b9388d751904bacbe20e542c3141e6c527ec832dbb94c866ff7f42711a526f4"
       },
       {
         "source": "lib/compress/zstd_double_fast.h",
@@ -555,7 +560,7 @@
       {
         "source": "lib/compress/zstd_fast.c",
         "copy": "third_party/zstd/lib/compress/zstd_fast.c",
-        "sha256": "8037320f321836652e73ab6cbf7b8f1f4c97cef38835ac6b4aaf0af716aa398d"
+        "sha256": "82a03aaf5c97346493cafc19bababa0e20005d48cb61a4e19ae21b796f3c2c7d"
       },
       {
         "source": "lib/compress/zstd_fast.h",
@@ -565,7 +570,7 @@
       {
         "source": "lib/compress/zstd_lazy.c",
         "copy": "third_party/zstd/lib/compress/zstd_lazy.c",
-        "sha256": "dd6ccf357165dc8cb574ea56a34ff1db57b7b31728b32103d0c6b72319fd45b1"
+        "sha256": "4ba1d6e84eeee14324e48c25517e4ff442176e0e95fe553cc3aa0012472f2e9a"
       },
       {
         "source": "lib/compress/zstd_lazy.h",
@@ -575,12 +580,12 @@
       {
         "source": "lib/compress/zstd_ldm.c",
         "copy": "third_party/zstd/lib/compress/zstd_ldm.c",
-        "sha256": "4a2bef3612ae4a9e15a78a55541a152091fa8ba160410db24d495bd6dd57249e"
+        "sha256": "f82d6377ad6199b54b3baae39938023a5a9d979f0c60ef1d9ff491c4a17a69c6"
       },
       {
         "source": "lib/compress/zstd_ldm.h",
         "copy": "third_party/zstd/lib/compress/zstd_ldm.h",
-        "sha256": "bd0cb86041d3a72fd7846e141a41aadae229c8e331a2117df7f6b70a1b4cb08c"
+        "sha256": "40730143cd6dba14481e291f959cc7ba70f833a04ffb9541c7bf8a3416de0d5d"
       },
       {
         "source": "lib/compress/zstd_ldm_geartab.h",
@@ -590,7 +595,7 @@
       {
         "source": "lib/compress/zstd_opt.c",
         "copy": "third_party/zstd/lib/compress/zstd_opt.c",
-        "sha256": "625936ee3fb02d789abb894c1fbc2918ee47582434094c963b630da13532c876"
+        "sha256": "9ec48a7a04d478db10fad2f7abd2ce9c5af299e92f82f5d9e27db2810ba0309a"
       },
       {
         "source": "lib/compress/zstd_opt.h",
@@ -600,7 +605,7 @@
       {
         "source": "lib/compress/zstd_preSplit.c",
         "copy": "third_party/zstd/lib/compress/zstd_preSplit.c",
-        "sha256": "8d7da15de31318ebb7dfe2f2e2c79f05b0d0563dcb92d4525814d05a279d0d64"
+        "sha256": "56de9d2d2d58621438ecfbe4463288ea5167235996baf38992e61844e77de235"
       },
       {
         "source": "lib/compress/zstd_preSplit.h",
@@ -610,37 +615,37 @@
       {
         "source": "lib/compress/zstdmt_compress.h",
         "copy": "third_party/zstd/lib/compress/zstdmt_compress.h",
-        "sha256": "033fb25d96b4295c3d0158edf4d1bd4067f42aac39427706754e6c034b20f80f"
+        "sha256": "b843dd14248f91e51f13c2e433f9b6f5c1ea0c0acc628b1be7f1a36e529ab064"
       },
       {
         "source": "lib/decompress/huf_decompress.c",
         "copy": "third_party/zstd/lib/decompress/huf_decompress.c",
-        "sha256": "710a88d877d5dc5c83a4f839392996f337ec81cf38006c4a5be6042de5b54828"
+        "sha256": "eca96e0d94af5e74a9df09b97b5ed8e3d7120d746ff90d0d5c46693073754d04"
       },
       {
         "source": "lib/decompress/huf_decompress_amd64.S",
         "copy": "third_party/zstd/lib/decompress/huf_decompress_amd64.S",
-        "sha256": "7fe53316261517a8f877b793f3bfba8305a3f9ff05c5947f1d709aaff346f1dc"
+        "sha256": "9c430fa95e7ff8bda568efd2bdadb16d17cc02e476bc8daa7cc0d87c28504279"
       },
       {
         "source": "lib/decompress/zstd_ddict.c",
         "copy": "third_party/zstd/lib/decompress/zstd_ddict.c",
-        "sha256": "38bf812283d61f4cd1f6aea30f84b43317418257c4e6fc198b09b436bd484397"
+        "sha256": "c83ffd9fbfcd6f3d130f5e009893cb56f41526343cf3a4f6cac01002ba3f9276"
       },
       {
         "source": "lib/decompress/zstd_ddict.h",
         "copy": "third_party/zstd/lib/decompress/zstd_ddict.h",
-        "sha256": "a97a250fd2f956e3ae419ddde68ae1f9fe4025bc0373254058d31bbd352fa71c"
+        "sha256": "1b11207b61ec75f51b4fed5d527ecb0a465c60ff0e54920e20e212d37cd9992a"
       },
       {
         "source": "lib/decompress/zstd_decompress.c",
         "copy": "third_party/zstd/lib/decompress/zstd_decompress.c",
-        "sha256": "029580818b7e9cd38d9d07c63516b00ceaa943ffcfbd099fc5ccbe3628fa362f"
+        "sha256": "8d3072cf468d418526dec2c4f7628100f6b92cf1ad01d3cb0971de588dc28889"
       },
       {
         "source": "lib/decompress/zstd_decompress_block.c",
         "copy": "third_party/zstd/lib/decompress/zstd_decompress_block.c",
-        "sha256": "9cb8bcb07aeb87e4717a9c8a86d20832dc525dde2c1b72efdaaab7c937f43b87"
+        "sha256": "133ee076668d4ba27aacdd1dff253f027f1789d294db531c136207e0222bb770"
       },
       {
         "source": "lib/decompress/zstd_decompress_block.h",
@@ -650,7 +655,7 @@
       {
         "source": "lib/decompress/zstd_decompress_internal.h",
         "copy": "third_party/zstd/lib/decompress/zstd_decompress_internal.h",
-        "sha256": "73217b49a644c0fcf567b70677cae31449ba9f50a235ef3b681001c3f36dc56d"
+        "sha256": "2f04069139f96d8f0b0684b4efc346ac1156c618b628920c1d7134b1ebae2f39"
       },
       {
         "source": "lib/zdict.h",
@@ -660,7 +665,7 @@
       {
         "source": "lib/zstd.h",
         "copy": "third_party/zstd/lib/zstd.h",
-        "sha256": "9b4bc8245565c98ccfc61c07749928b57e7c0f6fddb0530c4f6aa1971893d88b"
+        "sha256": "cad5fadfeea9087daa99d72e9533810dc2dd7b96c6cf5efc4b4be0b49a307af2"
       },
       {
         "source": "lib/zstd_errors.h",
@@ -669,7 +674,7 @@
       }
     ],
     "edits": [
-      "No upstream source edits; select common/compress/decompress and omit multithreading implementation sources. Build integration is owned in cmake/Zstd.cmake."
+      "One upstream source edit: lib/decompress/zstd_decompress_block.c uses the ZSTD_decodeSequence() for arm64 also with Clang on x86-64, as zstd does since its commit 9f432920b. Select common/compress/decompress and omit multithreading implementation sources. Build integration is owned in cmake/Zstd.cmake."
     ]
   },
   {
@@ -863,6 +868,40 @@
     "edits": [
       "No upstream source edits. Each file matches its Git blob at the commit above. GitHub generates the source archive from the tag. Build integration is owned in cmake/Brotli.cmake."
     ]
+  },
+  {
+    "component": "Unicode simple case mappings",
+    "version": "15.0.0",
+    "source": "https://www.unicode.org/Public/15.0.0/ucd/UnicodeData.txt",
+    "source_sha256": "806e9aed65037197f1ec85e12be6e8cd870fc5608b4de0fffd990f689f376a73",
+    "generator": "scripts/make_letter_case.py",
+    "copy": "src/letter_case.inc",
+    "sha256": "5dad79a036b929154b7a811450931d0afa8b926bc3603aa43112c911a5710dc6",
+    "selected": [
+      "Simple_Uppercase_Mapping",
+      "Simple_Lowercase_Mapping",
+      "Simple_Titlecase_Mapping"
+    ],
+    "edits": [
+      "Written as ranges of letters with the distance to the other case."
+    ],
+    "license": {
+      "copy": "third_party/licenses/unicode-LICENSE.txt",
+      "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"
+    }
+  },
+  {
+    "component": "IANA time zone database",
+    "version": "2026f",
+    "source": "https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz",
+    "archive_sha256": "01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d",
+    "generator": "scripts/make_time_zones.py",
+    "copy": "src/time_zones.inc",
+    "sha256": "f94c4c2d775bc92ef23d3082d506d0629367dc6b98a5e311146186ccc94fdd85",
+    "edits": [
+      "Compiled by zic with the whole history of each zone (PACKRATDATA=backzone, PACKRATLIST=zone.tab). Only the offsets from UTC, the times when they change and the yearly rules are kept, without abbreviations."
+    ],
+    "license": "Public domain"
   },
   {
     "component": "Apache Arrow ADBC C API header",

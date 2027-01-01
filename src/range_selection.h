@@ -29,9 +29,13 @@ class PredicateMask {
     IntegerRange range;
     const Column* other;
     std::span<const Int128> members;
+    // With Equal, those that a row may have. With Less or LessEqual one that a row is before, or the same.
     std::span<const std::string> texts;
     Op op;
     bool invert;
+    // Dictionary text-comparison cache: 0 = no match, 1 = single matching `dict_code`, 2 = fallback/flat.
+    uint8_t dict_match = 2;
+    uint32_t dict_code = 0;
 
     uint64_t Mask(uint64_t begin, size_t row, unsigned count, uint64_t open) const noexcept;
     uint64_t Texts(uint64_t first, unsigned count, uint64_t open) const noexcept;

@@ -1,0 +1,6 @@
+sym   ts                   price   prev     nxt
+text  instant              float   float?   float?
+AAPL  2026-03-02 14:30:10  180.25  missing  180.25
+AAPL  2026-03-02 14:31:40  180.25  180.25   181.25
+AAPL  2026-03-02 14:35:20  181.25  180.25   180.75
+AAPL  2026-03-02 14:36:10  180.75  181.25   missing

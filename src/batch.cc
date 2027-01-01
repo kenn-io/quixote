@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MIT
 #include "batch.h"
+#include "stack_guard.h"
+#include "string_ops_view.h"
 #include "table_input.h"
+#include "text_hash.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <unordered_set>
@@ -17,12 +22,18 @@
 
 namespace quixote {
 namespace detail {
+inline constexpr size_t kMaxNestedFields = 65536;
+inline constexpr size_t kMaxNestedTextBytes = 16u << 20;
+
 struct TypeFields {
-  explicit TypeFields(std::vector<Field> fields) : fields(std::move(fields)) {}
+  TypeFields(std::vector<Field> fields, size_t total_fields, size_t total_text_bytes)
+      : fields(std::move(fields)), total_fields(total_fields), total_text_bytes(total_text_bytes) {}
   explicit TypeFields(std::string timezone) : timezone(std::move(timezone)) {}
   mutable std::atomic<size_t> refs{1};
   std::vector<Field> fields;
   std::string timezone;  // a Timestamp's zone other than UTC
+  size_t total_fields = 0;
+  size_t total_text_bytes = 0;
 };
 }  // namespace detail
 
@@ -33,19 +44,40 @@ void Type::ReleaseFields(const detail::TypeFields* fields) noexcept {
   if (fields->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete fields;
 }
 bool Type::FieldsEqual(const detail::TypeFields* a, const detail::TypeFields* b) {
-  return a->fields == b->fields && a->timezone == b->timezone;
+  return a->total_fields == b->total_fields && a->total_text_bytes == b->total_text_bytes &&
+         a->fields == b->fields && a->timezone == b->timezone;
 }
 
 Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
   if (fields.empty()) throw EngineError(ErrorCode::Invalid, "nested type requires fields");
   std::unordered_set<std::string_view> names;
+  size_t total_fields = 0;
+  size_t total_text_bytes = 0;
+  auto add_text = [&](size_t bytes) {
+    if (bytes > detail::kMaxNestedTextBytes - total_text_bytes)
+      throw EngineError(ErrorCode::ResourceLimit, "nested type names exceed size limit");
+    total_text_bytes += bytes;
+  };
   for (const auto& f : fields) {
     if (f.name.empty() || f.name.find(char(0)) != std::string::npos || !names.insert(f.name).second)
       throw EngineError(ErrorCode::Invalid, "empty, duplicate or invalid nested field name");
     if (f.type.depth_ >= 32) throw EngineError(ErrorCode::Invalid, "nested type depth exceeds 32");
     depth_ = std::max(depth_, static_cast<uint8_t>(1 + f.type.depth_));
+    const size_t child_fields = 1 + (f.type.is_nested() ? f.type.fields_->total_fields : 0);
+    if (child_fields > detail::kMaxNestedFields - total_fields)
+      throw EngineError(ErrorCode::ResourceLimit,
+                        "nested type exceeds " + std::to_string(detail::kMaxNestedFields) + " fields");
+    total_fields += child_fields;
+    add_text(f.name.size());
+    add_text(f.type.timezone().size());
+    for (const auto& [key, value] : f.metadata) {
+      add_text(sizeof(Metadata::value_type));
+      add_text(key.size());
+      add_text(value.size());
+    }
+    if (f.type.is_nested()) add_text(f.type.fields_->total_text_bytes);
   }
-  fields_ = new detail::TypeFields(std::move(fields));
+  fields_ = new detail::TypeFields(std::move(fields), total_fields, total_text_bytes);
 }
 Type Type::Struct(std::vector<Field> fields) { return Type(TypeId::kStruct, std::move(fields)); }
 Type Type::Timestamp(TimeUnit unit, std::string_view timezone) {
@@ -121,6 +153,7 @@ std::string Type::ToString() const {
     }
     case TypeId::kTime32: case TypeId::kTime64:
       return std::string(id() == TypeId::kTime32 ? "time32(" : "time64(") + UnitName(unit()) + ")";
+    case TypeId::kDuration: return std::string("duration(") + UnitName(unit()) + ")";
     case TypeId::kDate64: return "date64";
     case TypeId::kLargeUtf8: return "large_utf8";
     case TypeId::kLargeBinary: return "large_binary";
@@ -161,6 +194,7 @@ std::size_t ValueBitWidth(Type type) {
     case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::kTime64:
+    case TypeId::kDuration:
     case TypeId::Int64: return 64;
     case TypeId::kTime32: return 32;
     case TypeId::Int8: case TypeId::UInt8: return 8;
@@ -303,6 +337,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::kTime64:
+    case TypeId::kDuration:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
     case TypeId::UInt32:
     case TypeId::Float32:
@@ -315,6 +350,13 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Binary:
     case TypeId::Utf8: {
       bytes = 0;
+      if (Dictionary(column)) {
+        if (!sink) throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be published");
+        if (column.children->type != field.type || column.children->columns.size() != 1)
+          throw EngineError(ErrorCode::Invalid, "dictionary column differs from schema");
+        bytes = CheckedSize(static_cast<std::size_t>(end), sizeof(uint32_t));
+        break;
+      }
       if (column.offset_width != field.type.offset_width())
         throw EngineError(ErrorCode::Invalid, "column offset width differs from schema");
       if (!rows && !end && !column.offsets.size()) break;
@@ -362,7 +404,178 @@ std::shared_ptr<const NestedColumns> NestedColumns::MakeDictionary(const std::sh
     const Type& text, uint64_t entries, Column texts) {
   auto dictionary = AllocateChildren(budget, text, entries);
   dictionary->columns.push_back(std::move(texts));
+  dictionary->dictionary_identity = std::make_unique<DictionaryIdentity>(dictionary->resource.get());
   return dictionary;
+}
+
+std::pair<uint32_t, uint32_t> DictionaryEmptyInfo(const NestedColumns& dict) {
+  auto* id = dict.dictionary_identity.get();
+  if (!id || !id->offsets_valid.load(std::memory_order_acquire)) return {2, 0};
+  const uint64_t cached = id->empty_info.load(std::memory_order_acquire);
+  if (cached) return {static_cast<uint32_t>((cached >> 32) & 3u), static_cast<uint32_t>(cached)};
+  const auto& texts = dict.columns.front();
+  const auto* offsets = texts.offsets.data();
+  const auto width = texts.offset_width;
+  const auto* validity = texts.validity.size()
+      ? reinterpret_cast<const uint8_t*>(texts.validity.data()) : nullptr;
+  const auto base = texts.offset;
+  uint32_t count = 0, code = 0;
+  auto scan = [&]<class Offset>() {
+    Offset prev = LoadOffset<Offset>(offsets, base);
+    for (uint64_t i = 0; i < dict.length; ++i) {
+      const Offset next = LoadOffset<Offset>(offsets, base + i + 1);
+      if (prev == next && (!validity || bits::GetBit(validity, base + i))) {
+        if (count == 0) code = static_cast<uint32_t>(i);
+        if (++count >= 2) break;
+      }
+      prev = next;
+    }
+  };
+  if (width == 8) scan.template operator()<int64_t>();
+  else scan.template operator()<int32_t>();
+  const uint32_t clamped = std::min<uint32_t>(count, 2);
+  const uint64_t packed = (uint64_t{1} << 34) | (uint64_t{clamped} << 32) | code;
+  id->empty_info.store(packed, std::memory_order_release);
+  return {clamped, code};
+}
+
+DictCanonicalizer::DictCanonicalizer(std::pmr::memory_resource* resource,
+                                     std::vector<std::shared_ptr<const NestedColumns>> dicts, size_t contexts)
+    : resource_(resource), dicts_(std::move(dicts)), workers_(std::max<size_t>(1, contexts)) {
+  for (const auto& dict : dicts_) {
+    if (!dict || !dict->dictionary_identity ||
+        !dict->dictionary_identity->offsets_valid.load(std::memory_order_acquire) ||
+        dict->length >= UINT32_MAX ||
+        dict->dictionary_identity->identity_checked.load(std::memory_order_acquire)) continue;
+    bool duplicate = false;
+    for (const auto& j : jobs_) {
+      if (j->dict.get() == dict.get()) { duplicate = true; break; }
+    }
+    if (duplicate) continue;
+    auto job = std::make_unique<Job>(resource_);
+    job->dict = dict;
+    job->total_slices = (dict->length + kSliceEntries - 1) / kSliceEntries;
+    job->buckets.reserve(workers_);
+    for (size_t w = 0; w < workers_; ++w) {
+      auto& wb = job->buckets.emplace_back();
+      wb.resize(kPartitions);
+    }
+    job->worker_reserved.assign(workers_, 0);
+    job->dups.resize(kPartitions);
+    jobs_.push_back(std::move(job));
+  }
+  if (jobs_.empty()) done_.store(true, std::memory_order_release);
+}
+
+DictCanonicalizer::StepResult DictCanonicalizer::Step(size_t context) {
+  if (done_.load(std::memory_order_acquire) || aborted_.load(std::memory_order_acquire)) return StepResult::Done;
+  for (auto& job : jobs_) {
+    if (aborted_.load(std::memory_order_acquire)) return StepResult::Done;
+    if (job->finished.load(std::memory_order_acquire)) continue;
+    const auto& dict = *job->dict;
+    const StringColumnView texts(dict.columns.front());
+    // Phase 1: cooperatively hash dictionary slices into 256 buckets and track empty entries.
+    const uint64_t slice = job->next_slice.fetch_add(1, std::memory_order_relaxed);
+    if (slice < job->total_slices) {
+      const uint64_t begin = slice * kSliceEntries;
+      const uint64_t end = std::min<uint64_t>(dict.length, begin + kSliceEntries);
+      const size_t wi = context % job->buckets.size();
+      auto& wb = job->buckets[wi];
+      if (!job->worker_reserved[wi]) {
+        job->worker_reserved[wi] = 1;
+        const size_t est = static_cast<size_t>((dict.length / job->buckets.size() / kPartitions) * 5 / 4 + 16);
+        for (size_t p = 0; p < kPartitions; ++p) wb[p].reserve(est);
+      }
+      uint32_t local_empty = 0, local_empty_code = 0;
+      for (uint64_t i = begin; i < end; ++i) {
+        if (const auto sv = texts.Get(i)) {
+          if (sv->empty()) {
+            if (local_empty == 0) local_empty_code = static_cast<uint32_t>(i);
+            ++local_empty;
+          }
+          const uint64_t h = HashText64(*sv);
+          wb[static_cast<size_t>(h >> 56)].push_back({static_cast<uint32_t>(h), static_cast<uint32_t>(i)});
+        }
+      }
+      if (local_empty) {
+        if (job->empty_count.fetch_add(local_empty, std::memory_order_relaxed) == 0 && local_empty == 1)
+          job->empty_code.store(local_empty_code, std::memory_order_relaxed);
+      }
+      if (job->slices_done.fetch_add(1, std::memory_order_acq_rel) + 1 == job->total_slices)
+        return StepResult::WakeAndContinue;
+      return StepResult::Worked;
+    }
+    if (job->slices_done.load(std::memory_order_acquire) < job->total_slices) continue;
+    // Phase 2: cooperatively probe each partition zero-copy against `texts`.
+    const size_t p = job->next_part.fetch_add(1, std::memory_order_relaxed);
+    if (p < kPartitions) {
+      size_t total = 0;
+      for (const auto& wb : job->buckets) total += wb[p].size();
+      if (total > 1) {
+        const size_t cap = std::bit_ceil(std::max<size_t>(16, total * 2));
+        const size_t mask = cap - 1;
+        std::pmr::vector<Entry> table(cap, Entry{0, UINT32_MAX}, resource_);
+        uint64_t local_dups = 0;
+        auto& dup_out = job->dups[p];
+        for (const auto& wb : job->buckets) {
+          for (const auto& e : wb[p]) {
+            size_t slot = e.h32 & mask;
+            while (true) {
+              auto& cur = table[slot];
+              if (cur.code == UINT32_MAX) {
+                cur = e;
+                break;
+              }
+              if (cur.h32 == e.h32 && *texts.Get(cur.code) == *texts.Get(e.code)) {
+                dup_out.emplace_back(e.code, cur.code);
+                ++local_dups;
+                break;
+              }
+              slot = (slot + 1) & mask;
+            }
+          }
+        }
+        if (local_dups) job->dup_count.fetch_add(local_dups, std::memory_order_relaxed);
+      }
+      for (auto& wb : job->buckets) {
+        std::pmr::vector<Entry>(resource_).swap(wb[p]);
+      }
+      if (job->parts_done.fetch_add(1, std::memory_order_acq_rel) + 1 == kPartitions) {
+        auto& id = *dict.dictionary_identity;
+        const uint32_t ec = std::min<uint32_t>(job->empty_count.load(std::memory_order_relaxed), 2);
+        const uint32_t ecode = ec == 1 ? job->empty_code.load(std::memory_order_relaxed) : 0;
+        id.empty_info.store((uint64_t{1} << 34) | (uint64_t{ec} << 32) | ecode, std::memory_order_release);
+        std::lock_guard lock(id.mutex);
+        if (!id.identity_checked.load(std::memory_order_relaxed)) {
+          if (job->dup_count.load(std::memory_order_relaxed) == 0) {
+            id.unique = true;
+          } else {
+            id.unique = false;
+            try {
+              id.canonical.resize(static_cast<size_t>(dict.length));
+            } catch (...) {
+              id.canonical.clear();
+              throw;
+            }
+            std::iota(id.canonical.begin(), id.canonical.end(), uint32_t{0});
+            for (const auto& part_dups : job->dups)
+              for (const auto& [dup, rep] : part_dups) id.canonical[dup] = rep;
+          }
+          id.identity_checked.store(true, std::memory_order_release);
+        }
+        std::pmr::vector<std::pmr::vector<std::pair<uint32_t, uint32_t>>>(resource_).swap(job->dups);
+        job->finished.store(true, std::memory_order_release);
+        if (jobs_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == jobs_.size()) {
+          done_.store(true, std::memory_order_release);
+          return StepResult::Done;
+        }
+        return StepResult::WakeAndContinue;
+      }
+      return StepResult::Worked;
+    }
+  }
+  return (done_.load(std::memory_order_acquire) || aborted_.load(std::memory_order_acquire))
+      ? StepResult::Done : StepResult::Waiting;
 }
 
 struct BatchData {
@@ -449,6 +662,41 @@ Column Retyped(const std::shared_ptr<QueryBudget>& budget, const Column& column,
   return result;
 }
 }  // namespace
+
+std::optional<Type> TypeForBoth(const Type& a, const Type& b, bool keep_lengths) {
+  CheckStack();
+  if (a == b) return a;
+  if (a.is_text() && b.is_text()) return Type::LargeUtf8();
+  if (a.is_binary() && b.is_binary()) return Type::LargeBinary();
+  if ((a.is_duration() && b == Type::Int64) || (a == Type::Int64 && b.is_duration())) return keep_lengths == a.is_duration() ? a : b;
+  const auto both = [&](const Field& x, const Field& y, const char* name) -> std::optional<Field> {
+    auto type = TypeForBoth(x.type, y.type, keep_lengths);
+    if (!type) return {};
+    return Field{x.name == y.name ? x.name : name, std::move(*type), x.nullable || y.nullable};
+  };
+  if (a.is_list() && b.is_list()) {
+    auto item = both(a.fields()[0], b.fields()[0], "element");
+    if (!item) return {};
+    return a.id() == TypeId::kList && b.id() == TypeId::kList ? Type::List(std::move(*item)) : Type::LargeList(std::move(*item));
+  }
+  if (a.id() != b.id()) return {};
+  if (a.id() == TypeId::kMap) {
+    auto key = both(a.key_field(), b.key_field(), ""), item = both(a.item_field(), b.item_field(), "");
+    if (!key || !item) return {};
+    // Together, so that they stay two different names.
+    if (key->name.empty() || item->name.empty()) key->name = "key", item->name = "value";
+    return Type::Map(std::move(*key), std::move(*item), a.keys_sorted() && b.keys_sorted());
+  }
+  if (a.id() != TypeId::kStruct || a.fields().size() != b.fields().size()) return {};
+  std::vector<Field> fields;
+  for (size_t i = 0; i < a.fields().size(); ++i) {
+    if (a.fields()[i].name != b.fields()[i].name) return {};
+    auto field = both(a.fields()[i], b.fields()[i], "");
+    if (!field) return {};
+    fields.push_back(std::move(*field));
+  }
+  return Type::Struct(std::move(fields));
+}
 
 bool SameColumns(const Schema& to, const Schema& from) {
   return std::ranges::equal(to.fields, from.fields, [](const Field& a, const Field& b) {
@@ -559,9 +807,12 @@ bool IsForeign(const Batch& batch, const QueryBudget& budget) {
   return !std::ranges::all_of(Columns(batch), [&](const Column& c) { return c.ChargedTo(budget); });
 }
 void RequireCanonicalBatch(const Batch& batch) {
-  for (const auto& column : Columns(batch))
+  for (const auto& column : Columns(batch)) {
+    if (Dictionary(column))
+      throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be published");
     if (column.value_width)
       throw EngineError(ErrorCode::Internal, "private decimal storage cannot be published");
+  }
 }
 
 TableInputLease::TableInputLease(std::shared_ptr<MemoryLedger> ledger, Table input,
@@ -600,7 +851,7 @@ TableInputLease::~TableInputLease() {
 }
 
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check) {
+                  const Batch& input, bool check, std::span<const uint8_t> needed) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
 
@@ -620,9 +871,115 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   auto data = std::make_shared<BatchData>(budget, schema, input.num_rows(), std::span<const Column>{});
   data->columns.reserve(schema.fields.size());
   for (size_t i = 0; i < schema.fields.size(); ++i) {
+    if (!needed.empty() && !needed[i]) {
+      data->columns.emplace_back();
+      continue;
+    }
     auto column = import(import, Columns(input)[i]);
     if (check) ValidateColumn(schema.fields[i], input.num_rows(), column, false);
     data->columns.push_back(std::move(column));
+  }
+  return BatchAccess::Make(std::move(data));
+}
+
+namespace {
+// Sets bits from `to` on, where they are zero. They are those of `from` from `offset` on, or all ones if it has no bits.
+void AppendBits(std::byte* bits, uint64_t to, const Buffer& from, uint64_t offset, uint64_t count) {
+  for (uint64_t done = 0, taken = 0; done < count; done += taken) {
+    const auto shift = (to + done) % 8, place = offset + done, skip = place % 8;
+    taken = std::min(8 - shift, count - done);
+    unsigned next = 0xFF;
+    if (from.size()) {
+      next = std::to_integer<unsigned>(from.data()[place / 8]) >> skip;
+      if (skip + taken > 8) next |= std::to_integer<unsigned>(from.data()[place / 8 + 1]) << (8 - skip);
+    }
+    bits[(to + done) / 8] |= static_cast<std::byte>((next & ((1U << taken) - 1)) << shift);
+  }
+}
+
+MutableBuffer ZeroBits(const std::shared_ptr<QueryBudget>& budget, uint64_t count) {
+  auto bits = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  std::fill_n(bits.data(), bits.size(), std::byte{});
+  return bits;
+}
+}  // namespace
+
+bool CopiesFit(const BudgetState& budget, uint64_t tables, uint64_t rows, double row_bytes) {
+  return static_cast<double>(rows) * (row_bytes + 64) <= static_cast<double>(std::max(budget.limit.load(std::memory_order_relaxed), budget.most)) / 4 / static_cast<double>(tables);
+}
+
+uint64_t JoinedBytes(const BudgetState& budget) {
+  return std::min<uint64_t>(1 << 20, std::max(budget.limit.load(std::memory_order_relaxed), budget.most) / 256);
+}
+
+Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches, std::span<const uint8_t> needed) {
+  const auto& schema = batches.front().schema();
+  // Calls visit(batch, the number of rows before it), and returns how many rows there are. A batch without rows need not have buffers.
+  const auto each = [&](const auto& visit) {
+    uint64_t rows = 0;
+    for (const auto& batch : batches)
+      if (batch.num_rows()) visit(batch, rows), rows += batch.num_rows();
+    return rows;
+  };
+  const auto rows = each([](const Batch& batch, uint64_t) { RequireCanonicalBatch(batch); });
+  auto data = std::make_shared<BatchData>(budget, schema, rows, std::span<const Column>{});
+  data->columns.reserve(schema.fields.size());
+  for (size_t c = 0; c < schema.fields.size(); ++c) {
+    auto& to = data->columns.emplace_back();
+    if (!needed.empty() && !needed[c]) continue;
+    const auto& type = schema.fields[c].type;
+    bool nulls = false;
+    each([&](const Batch& batch, uint64_t) { nulls = nulls || Columns(batch)[c].validity.size(); });
+    if (nulls) {
+      auto validity = ZeroBits(budget, rows);
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        AppendBits(validity.data(), before, from.validity, from.offset, batch.num_rows());
+      });
+      to.validity = std::move(validity).Freeze();
+    }
+    if (type.has_byte_offsets()) {
+      const auto join = [&]<class Offset>() {
+        uint64_t bytes = 0;
+        const auto range = [&](const Batch& batch) {
+          const auto& from = Columns(batch)[c];
+          return std::pair(StringOffset(from, from.offset), StringOffset(from, from.offset + batch.num_rows()));
+        };
+        each([&](const Batch& batch, uint64_t) { const auto [begin, end] = range(batch); bytes += static_cast<uint64_t>(end - begin); });
+        if (bytes > static_cast<uint64_t>(std::numeric_limits<Offset>::max())) throw EngineError(ErrorCode::Internal, "joined texts are too long");
+        auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, sizeof(Offset)));
+        auto texts = MutableBuffer::Allocate(budget, bytes);
+        auto* ends = reinterpret_cast<Offset*>(offsets.data());
+        ends[0] = 0;
+        each([&](const Batch& batch, uint64_t before) {
+          const auto& from = Columns(batch)[c];
+          const auto [begin, end] = range(batch);
+          const auto shift = static_cast<Offset>(ends[before] - static_cast<Offset>(begin));
+          for (uint64_t row = 1; row <= batch.num_rows(); ++row) ends[before + row] = static_cast<Offset>(LoadOffset<Offset>(from.offsets.data(), from.offset + row) + shift);
+          if (end > begin) std::memcpy(texts.data() + ends[before], from.values.data() + begin, static_cast<size_t>(end - begin));
+        });
+        to.values = std::move(texts).Freeze();
+        to.offsets = std::move(offsets).Freeze();
+        to.offset_width = sizeof(Offset);
+      };
+      if (type.offset_width() == 8) join.template operator()<int64_t>();
+      else join.template operator()<int32_t>();
+    } else if (type == Type::Boolean) {
+      auto values = ZeroBits(budget, rows);
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        AppendBits(values.data(), before, from.values, from.offset, batch.num_rows());
+      });
+      to.values = std::move(values).Freeze();
+    } else {
+      const auto width = ValueBitWidth(type) / 8;
+      auto values = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
+      });
+      to.values = std::move(values).Freeze();
+    }
   }
   return BatchAccess::Make(std::move(data));
 }

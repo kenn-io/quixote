@@ -75,8 +75,9 @@ class RowStore {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     ProfileScope scope(part_->output->op);
     const auto budget = query.budget();
-    if (!resource_) {
-      resource_ = std::make_shared<BudgetResource>(budget);
+    // This can fail for want of memory. Then another context can still come here before the query has ended.
+    if (!batches_) {
+      if (!resource_) resource_ = std::make_shared<BudgetResource>(budget);
       batches_.emplace(resource_.get());
       Reserve(budget);
     }
@@ -129,7 +130,7 @@ class RowStore {
   // with a small part of the limit. But it needs one or two megabytes in any case, and each thread holds some batches.
   // Rows on disk take many times as long to read. So as long as there is more, they stay in memory.
   bool Short(BudgetState& memory) const {
-    return memory.Available() < std::max(memory.limit / 8, (contexts_ + 4) * kReaderBytes);
+    return memory.StaysShort([&] { return memory.Available() < std::max(memory.limit / 8, (contexts_ + 4) * kReaderBytes); });
   }
 
   // The next rows of `source_`, in memory that this query is charged for. A stream, a function or a table of the
@@ -239,6 +240,7 @@ class RowStore {
         row += batch.num_rows();
       }
       stored_->rest = std::move(rest);
+      stored_->readers = std::max<size_t>(1, part_->readers.size());
       part_->stored = std::move(stored_);
     } else {
       part_->output->table = MakeTable(schema_, resource_, std::move(rest));
@@ -269,10 +271,14 @@ class State final : public ScanState {
         const ScanProjection& projection, size_t contexts)
       : schema_(schema), rows_(std::move(rows)), budget_(std::move(budget)), resource_(budget_),
         outputs_(projection.outputs), first_(projection.filtering ? projection.filters : projection.outputs) {
-    // Each context holds the piece that it works on. With little memory, fewer of them read.
+    // Each context holds the piece that it works on. With little memory, fewer of them read. All readers can be at work at the
+    // same time, and then a context holds a piece for each. It needs as much again for what it makes of the rows, and more if
+    // the piece is small: a grouping takes about 64 KiB for the first text.
+    constexpr uint64_t kLeastWork = 128 << 10;
     uint64_t largest = 1;
     for (const auto& piece : rows_->pieces) largest = std::max({largest, piece.bytes, piece.memory});
-    const auto readers = std::clamp<uint64_t>(budget_->state()->Available() / 4 / largest, 1, contexts);
+    const auto free = budget_->state()->Available();
+    const auto readers = std::clamp<uint64_t>(std::min(free / 4 / largest, free / rows_->readers / (largest + std::max(largest, kLeastWork))), 1, contexts);
     contexts_.reserve(readers);
     while (contexts_.size() < readers) contexts_.push_back(std::make_unique<Context>(&resource_));
   }

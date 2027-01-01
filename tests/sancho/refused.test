@@ -1,0 +1,528 @@
+# None of these programs reads a table, so there is none.
+
+# Without a bound, the last quote is one that comes after the trade.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  mid = last(quotes of sym).mid
+----
+Sancho error at line 12, column 9: 'mid' is not known yet when its row is (at ts): the rows of 'quotes' have no end in time that can be compared with this row
+    write `last(quotes of sym through ts)`, or write `hindsight mid = …` if that is meant
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  earlier = last(result of sym before ts).price
+----
+line 7, column 18: the table 'result' looks into itself
+    a table can only look into tables above it
+
+# A table is many rows, and a found row is no value.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  mid = quotes.mid
+----
+line 12, column 9: 'quotes' is a table with many rows
+    write for example `last(quotes of sym through ts).mid`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  mid = last(quotes of sym through ts)
+----
+line 12, column 9: this is a row, and one value is needed
+    write one of its columns: `last(…).sym`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  let quote = last(quotes of sym through ts)
+  mid = quote
+----
+line 13, column 9: 'quote' is a row
+    write one of its columns, such as `quote.sym`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  mid = last(quotes of price through ts).mid
+----
+line 12, column 24: 'quotes.sym' is text, and this is float
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  mid = last(quotes of (sym, sym) through ts).mid
+----
+line 12, column 14: the series of 'quotes' are sym, and here are 2 values
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+input quotes
+  series sym : text
+  time ts : instant
+  mid : float?
+
+table result: each row of trades
+  mid = last(quotes of sym, sym through ts).mid
+----
+line 12, column 27: expected ')', found ','
+    several series stand in parentheses, as in `quotes of (sym, venue) through ts`
+
+# Names.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = prise * 2.0
+----
+line 7, column 7: there is no 'prise' here
+    trades has sym, ts, price
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = price * 2.0
+  x = price
+----
+line 8, column 3: 'x' is already defined in this table
+    choose another name
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  price = price * 2.0
+  price = price
+----
+line 8, column 3: 'price' is already defined in this table
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  sym = price * 2.0
+----
+line 7, column 3: 'sym' is already a column of this table
+    choose another name
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  y = z * 2.0
+  z = price * 2.0
+----
+line 7, column 7: there is no 'z' here
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trade
+  keep price
+----
+there is no table 'trade' above
+
+# Types.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = sym + price
+----
+line 7, column 11: `+` is for numbers, and one side is text
+    texts are joined by `concat(a, b)`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = -sym
+----
+line 7, column 7: a minus is for numbers, and this is text
+
+program error Invalid
+input trades
+  price : double
+
+table result: each row of trades
+  keep price
+----
+line 2, column 11: there is no type 'double'
+    the types are bool, int, decimal(p, s), float, text, instant
+
+program error Invalid
+input trades
+  time ts : text
+
+table result: each row of trades
+  keep ts
+----
+line 2, column 13: a time is an instant or a day in some place, and not text
+
+# Groups.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym
+  price = price * 2.0
+----
+line 7, column 11: 'price' has many values in a group
+    write for example `max(price)`, or put it behind `by`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym
+  keep price
+----
+line 7, column 3: `keep` is for a table of rows
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym
+  x = max(min(price))
+----
+line 7, column 11: an aggregate inside of another one
+
+# A name that could mean two things means neither.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym
+  let price = max(price)
+  low = min(price)
+----
+line 8, column 13: 'price' can be the column of trades or the 'price' above
+    write `trades.price`, or choose another name above
+
+# Text.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = price *
+----
+line 7, column 14: expected a value, found the end of the line
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = price * 2.0 3.0
+----
+line 7, column 19: unexpected '3.0'
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = (price * 2.0
+----
+line 7, column 19: expected ')', found the end of the line
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = 'a'
+----
+line 7, column 7: unexpected character '''
+    a text stands in double quotes
+
+program error Invalid
+  price : float
+----
+line 1, column 3: this line belongs to no table
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+----
+the program has no table
+
+program error Invalid
+input trades
+  price : float
+
+table result: each row of trades
+----
+line 4, column 7: the table 'result' has no columns
+
+# What other languages call it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym
+  x = avg(price)
+----
+line 7, column 7: there is no function 'avg'
+    write `mean(x)`
+
+# What the language has and this version does not, says so.
+program error NotImplemented
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym
+  x = rank(price)
+----
+line 7, column 7: the function `rank` is not supported yet
+
+program error Invalid
+input trades
+  price : float
+
+table result: each row of trades
+  x = if price > 2.0 then 1.0 else 2.0
+----
+line 5, column 7: expected a value, found 'if'
+    write `a if price > 2 else b`
+
+# A function of the language is not unknown, and one of another language has its counterpart here.
+program error NotImplemented
+input trades
+  price : float
+
+table result: each row of trades
+  smooth = decayed_mean(price)
+----
+line 5, column 12: the function `decayed_mean` is not supported yet
+
+program error Invalid
+input trades
+  price : float
+
+table result: one group of trades
+  mean = avg(price)
+----
+line 5, column 10: there is no function 'avg'
+    write `mean(x)`
+
+# A word of the language is a name where `=` or `:` follows.
+program error NotImplemented
+input trades
+  key : text
+  first : float
+
+table result: each row of trades
+  time = first
+  expect first > 1
+----
+line 7, column 3: a line with `expect` is not supported yet
+
+# Words of other languages.
+program error Invalid
+input trades
+  price : float?
+
+table result: each row of trades
+  x = null
+----
+line 5, column 7: there is no 'null' here
+    write `missing`
+
+program error Invalid
+input trades
+  price : float
+
+table result: each row of trades
+  x = case when price > 2.0 then 1.0 end
+----
+line 5, column 12: unexpected 'when'
+    write `a if price > 2 else b`
+
+# The hints use the names of the program, so that they can be copied.
+program error Invalid
+input bids
+  series code, place : text
+----
+line 2, column 22: a line with a type is about one column
+    give the columns their types first, and then write `series code, …`
+
+program error Invalid
+input deals
+  series code : text
+  place : text
+  time done : instant
+
+input bids
+  code : text
+  place : text
+  time at : instant
+  bid : float
+  series code, place
+
+table result: each row of deals
+  x = last(bids of (code, place)).bid
+----
+line 14, column 7: 'x' is not known yet when its row is (at done): the rows of 'bids' have no end in time that can be compared with this row
+    write `last(bids of (code, place) through done)`, or write `hindsight x = …` if that is meant
+
+program error Invalid
+input deals
+  series code : text
+  place : text
+  time done : instant
+
+input bids
+  code : text
+  place : text
+  time at : instant
+  bid : float
+  series code, place
+
+table result: each row of deals
+  x = bids.bid
+----
+line 14, column 7: 'bids' is a table with many rows
+    write for example `last(bids of (code, place) through done).bid`
+
+program error Invalid
+input deals
+  series code : text
+  place : text
+  time done : instant
+
+input bids
+  code : text
+  place : text
+  time at : instant
+  bid : float
+  series code, place
+
+table result: each row of deals
+  x = bids of (code, place) through done
+----
+line 14, column 7: these are many rows, and one value is needed
+    write one of its columns, such as `last(bids of (code, place) through done).code`
+
+program error Invalid
+input trades
+  price : float
+
+table result: each row of trades
+  x = result of 2.0
+----
+line 5, column 7: the table 'result' looks into itself
+    a table can only look into tables above it

@@ -25,6 +25,7 @@ def test_objects_have_the_public_types():
         result = query.collect(profile=True)
         assert isinstance(result, qe.Result) and isinstance(result.profile, qe.QueryProfile)
         assert result.profile.peak_spilled_bytes == 0 and runtime.stats()["peak_spilled_bytes"] >= 0
+        assert result.profile.query_threads >= 1 and result.profile.estimated_cpu_ns == 0  # Three rows need no estimate.
         with query.stream() as stream:
             assert isinstance(stream, qe.Stream) and all(isinstance(batch, qe.Batch) for batch in stream)
 
@@ -35,7 +36,8 @@ def test_join_suffix_and_a_named_limit():
         session.register("r", pa.table({"k": [2, 3, 4], "v": [200, 300, 400]}))
         left, right = session.sql("SELECT * FROM l"), session.sql("SELECT * FROM r")
         joined = left.join(right, on="k", suffix="_new").sort("k")
-        assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "k_new": [2, 3], "v_new": [200, 300]}
+        assert pa.table(joined.collect()).to_pydict() == {"k": [2, 3], "v": [20, 30], "v_new": [200, 300]}
+        assert pa.table(left.join(right, on="k", suffix="_new", filter=qe.col("v_new") > 200).collect())["v"].to_pylist() == [30]
         assert pa.table(left.sort("k").limit(n=1, offset=1).collect())["v"].to_pylist() == [20]
         with pytest.raises(TypeError):
             left.join(right, on="k", suffix=1)
@@ -58,6 +60,13 @@ def test_parquet_columns_by_name(tmp_path):
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.scan_parquet(tmp_path / "t.parquet", columns=["c", "a"])
         assert pa.table(query.collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
+        pq.write_table(pa.table({"b": [b"x"]}), tmp_path / "bytes.parquet")
+        assert pa.table(session.scan_parquet(tmp_path / "bytes.parquet", binary_as_string=True).collect()).to_pydict() == {"b": ["x"]}
+        both = session.scan_parquet([tmp_path / "t.parquet", tmp_path / "bytes.parquet"], columns=["a"], union_by_name=True)
+        assert pa.table(both.collect()).to_pydict() == {"a": [1, 2, None]}
+        bloom = tmp_path / "bloom.parquet"
+        query.sink_parquet(bloom, bloom_filter_columns=["a"], bloom_filter_false_positive_ratio=0.01, bloom_filter_max_bytes=1024)
+        assert pa.table(session.scan_parquet(bloom).collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}
 
 
 def test_statistics_of_pairs():
@@ -75,13 +84,28 @@ def test_the_remainder_has_the_sign_of_the_number():
         assert pa.table(query.select(v.modulo(3).alias("a"), v.modulo(-3).alias("b")).collect()).to_pydict() == {"a": [-1, 1, None], "b": [-1, 1, None]}
 
 
+def test_rows_without_their_equals_and_in_time():
+    v = qe.col("v")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.table({"t": pa.array([10, 11, 13], pa.timestamp("s", "UTC")), "v": [1, 1, 2]}))
+        assert query.schema.fields[0].type.tz == "UTC"
+        assert sorted(pa.table(query.select("v").distinct().collect())["v"].to_pylist()) == [1, 2]
+        one = query.filter(v == 1).select("v").limit(1)
+        assert pa.table(query.select("v").except_(one, all=True).collect())["v"].to_pylist() == [1, 2]
+        assert pa.table(query.select(v.last(order_by="t").alias("x")).collect())["x"].to_pylist() == [2]
+        # One and a half units reach one unit.
+        for direction, found in (("backward", [None, 1, None]), ("forward", [1, 1, None])):
+            joined = query.select("t").asof_join(query.limit(1, offset=1), "t", within=(1500, "millisecond"), direction=direction)
+            assert pa.table(joined.collect())["v"].to_pylist() == found
+
+
 def test_an_element_of_a_list():
     v = qe.col("v")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.table({"v": [[1, 2], [], None]}))
-        assert pa.table(query.select(v.list_element(0).alias("a"), v.list_element(-1).alias("b")).collect()).to_pydict() == {"a": [1, None, None], "b": [2, None, None]}
+        assert pa.table(query.select(v[0].alias("a"), v[-1].alias("b")).collect()).to_pydict() == {"a": [1, None, None], "b": [2, None, None]}
         with pytest.raises(TypeError):
-            v.list_element("0")
+            v["0"]
 
 
 def test_python_frames():
@@ -129,6 +153,14 @@ def test_python_frames():
             window(v.sum(), frame(), order_by)
     with pytest.raises(ValueError):
         window(v.nth_value(0), None)
+
+
+def test_a_program_in_sancho_takes_a_value_from_a_file():
+    program = 'use one from "a"\n\ninput t\n  x : int\n\ntable r: each row of t\n  y = x + one\n'
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"x": [1, 2]}))
+        assert session.sancho(program, files={"a": "let one = 1\n"}).to_arrow()["y"].to_pylist() == [2, 3]
+        assert session.check_sancho(program, files={"a": "let one = 1 +\n"})[0]["file"] == "a"
 
 
 def test_a_value_of_a_wrong_type_is_named():

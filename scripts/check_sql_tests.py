@@ -1,15 +1,18 @@
 #!/usr/bin/env -S uv run --no-sync python
-"""Run the tests in tests/sql with DuckDB, or with the installed quixote package, and compare the answers with those in the files.
+"""Run the tests in tests/sql and tests/sancho with DuckDB, or with the installed quixote package, and compare the answers with
+those in the files.
 
     uv run --no-sync python scripts/check_sql_tests.py duckdb build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote-parquet build/dev/sqltest tests/sql
     uv run --no-sync python scripts/check_sql_tests.py quixote-arrow build/dev/sqltest tests/sql
+    uv run --no-sync python scripts/check_sql_tests.py sancho build/dev/sqltest tests/sancho
 
 The second argument is the test program, which reads the files. The names, types and values of a result have to be the same,
 and a statement that fails in the file has to fail. Where DuckDB has another answer, a comment above `skipif duckdb` says why.
 Such a mark that is not needed is an error. One difference needs no mark: a number such as 1 is a BIGINT in Quixote and an
-INTEGER in DuckDB.
+INTEGER in DuckDB. DuckDB leaves out the programs in Sancho. With `sancho` it makes only the tables, and the slow interpreter in
+tests/sancho_slow answers the programs.
 """
 import argparse
 from decimal import Decimal
@@ -17,6 +20,7 @@ import functools
 import itertools
 import json
 import math
+from pathlib import Path
 import re
 import struct
 import subprocess
@@ -37,7 +41,8 @@ def type_name(t):
     if pa.types.is_map(t):
         return f"map<{type_name(t.key_type)}, {type_name(t.item_type)}{', keys_sorted' if t.keys_sorted else ''}>"
     names = {pa.string(): "utf8", pa.large_string(): "large_utf8", pa.bool_(): "boolean", pa.float32(): "float32", pa.float64(): "float64",
-             pa.date32(): "date32", pa.date64(): "date64", pa.binary(): "binary", pa.large_binary(): "large_binary"}
+             pa.date32(): "date32", pa.date64(): "date64", pa.binary(): "binary", pa.large_binary(): "large_binary",
+             pa.month_day_nano_interval(): "duration(us)"}  # The intervals of DuckDB.
     return names.get(t) or re.sub(r"(\w+)\[(\w+)(?:, tz=(.*))?\]", lambda m: f"{m[1]}({m[2]}{', ' + m[3] if m[3] else ''})", str(t))
 
 
@@ -79,6 +84,15 @@ def time_text(ticks, unit):
     return f"{text}.{fraction:0{UNITS[unit]}d}".rstrip("0") if fraction else text
 
 
+def length_text(ticks, unit):
+    """The days, and the time beside them, both with the sign of the length."""
+    days, rest = divmod(abs(ticks), 86400 * 10 ** UNITS[unit])
+    parts = [f"{days} day{'s' if days > 1 else ''}"] if days else []
+    if rest or not days:
+        parts.append(time_text(rest, unit))
+    return " ".join("-" + part if ticks < 0 else part for part in parts)
+
+
 def value_text(value, nested=False):
     """A value as the test program writes it. This does not share code with it, so each checks the other."""
     t = value.type
@@ -105,6 +119,11 @@ def value_text(value, nested=False):
         return f"{date_text(days)} {time_text(rest, t.unit)}" + ("+00" if t.tz else "")
     if pa.types.is_time(t):
         return time_text(value.value, t.unit)
+    if pa.types.is_duration(t):
+        return length_text(value.value, t.unit)
+    if t == pa.month_day_nano_interval():
+        months, days, nanos = value.as_py()
+        return f"{months} months and " * bool(months) + length_text(days * 86_400_000_000 + nanos // 1000, "us")
     if pa.types.is_binary(t) or pa.types.is_large_binary(t):
         return "0x" + value.as_py().hex()
     if pa.types.is_string(t) or pa.types.is_large_string(t):
@@ -136,6 +155,9 @@ class DuckDB:
         rows = self.connection.execute(sql).fetchall()
         return rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 else None
 
+    def leaves_out(self, test):
+        return "program" in test
+
     def differs(self, test, error):
         return ""
 
@@ -147,6 +169,36 @@ class DuckDB:
             a, b = words(ours.removeprefix(name + " ")), words(kind)
             return ours.startswith(name + " ") and len(a) == len(b) and all(x == y or (x, y) == ("int64", "int32") for x, y in zip(a, b))
         return len(ours) == len(theirs) and all(same(a, *b) for a, b in zip(ours, theirs))
+
+
+class SlowSancho(DuckDB):
+    """The slow interpreter, for the programs that the checker accepts. The tables are those that DuckDB makes."""
+    name = "The slow interpreter"
+
+    def __init__(self):
+        super().__init__()
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+        from sancho_slow import roles
+        from sancho_slow.answers import ProgramFails, answer
+        self.answer, self.compare_roles, self.errors = answer, roles.compare, (ProgramFails, self.errors)
+
+    def leaves_out(self, test):
+        return "core" not in test if "program" in test else "answer" in test
+
+    def program(self, test):
+        engine = self
+
+        class Tables(dict):
+            """Reads a table when it is asked for. An input that the result does not need can be missing."""
+            def __missing__(self, name):
+                return engine.query(f'SELECT * FROM "{name}"')
+
+        if not any(line.startswith("use ") for line in test["sql"].splitlines()):  # That reads one text. The random programs that are cut into files have the same core as in one text.
+            self.compare_roles(test["sql"], test["core"])
+        return self.answer(test["core"], Tables())
+
+    def same_names(self, ours, theirs):
+        return ours == [" ".join(column) for column in theirs]
 
 
 class Quixote:
@@ -164,8 +216,17 @@ class Quixote:
     def query(self, sql):
         return self.collect(self.session, sql)
 
+    def leaves_out(self, test):
+        return False
+
+    def program(self, test):
+        return self.valid(self.session.sancho(test["sql"], files=test["files"]))
+
     def collect(self, session, sql):
-        table = pa.table(session.sql(sql).collect())
+        return self.valid(session.sql(sql))
+
+    def valid(self, query):
+        table = pa.table(query.collect())
         table.validate(full=True)  # The offsets, the counts of NULLs and the texts, which no row shows.
         return table
 
@@ -204,6 +265,9 @@ class QuixoteCopies(Quixote):
 
     def query(self, sql):
         return self.collect(self.copy(), sql)
+
+    def program(self, test):
+        return self.valid(self.copy().sancho(test["sql"], files=test["files"]))
 
     def execute(self, sql):
         if re.match(r"\s*(SELECT|WITH)\b", sql, re.I):  # A query that has to fail.
@@ -306,7 +370,11 @@ def difference(engine, test):
     if "same" in test:
         return "`query same` is for generated tests, which only the test program runs. Give this query an answer"
     try:
-        if "answer" in test:
+        if "program" in test:
+            table = engine.program(test)
+            names, rows = rows_of(table)
+            names = [(name, type_ + "?" * field.nullable) for (name, type_), field in zip(names, table.schema)]
+        elif "answer" in test:
             names, rows = rows_of(engine.query(test["sql"]))
         else:
             count = engine.execute(test["sql"])
@@ -331,7 +399,7 @@ def difference(engine, test):
 
 
 # What makes a new engine for each file. All files run with one after the other.
-ENGINES = {"duckdb": [DuckDB], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS],
+ENGINES = {"duckdb": [DuckDB], "sancho": [SlowSancho], "quixote": [Quixote], "quixote-parquet": [functools.partial(QuixoteFiles, form) for form in QuixoteFiles.FORMS],
            "quixote-arrow": [functools.partial(QuixoteArrow, form) for form in QuixoteArrow.FORMS]}
 
 
@@ -341,6 +409,8 @@ def compare(make, files):
     for path, tests in files.items():
         engine = make()
         for test in tests:
+            if engine.leaves_out(test):
+                continue
             found, reason = difference(engine, test), test["duckdb_differs"] if make is DuckDB else ""
             if bool(found) == bool(reason):
                 same, explained = same + (not found), explained + bool(found)

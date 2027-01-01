@@ -174,7 +174,8 @@ void EveryType(Files& files) {
   }
 }
 
-// NaN is in no limit, and a zero can be the other one. So max() must not take its answer from there.
+// NaN is in no limit. So the limits are not marked as values of the column if it has one, for readers that do not know the count.
+// A limit of zero stands for both, and so the smallest one is -0 and the largest one 0.
 void FloatingPoint(Files& files) {
   for (const auto& type : {Type::Float32, Type::Float64}) {
     const auto rows = files.session.Sql("SELECT x FROM (VALUES (0, 'nan'::DOUBLE), (1, 1.5), (2, 0.0), (3, 'nan'), (4, 'nan'), (5, NULL)) AS v(i, x) ORDER BY i");
@@ -182,7 +183,15 @@ void FloatingPoint(Files& files) {
     const auto &first = limits.group(0), &last = limits.group(1);
     CHECK(first.min_value == (type == Type::Float32 ? Bytes(-0.0F) : Bytes(-0.0)) && first.max_value == (type == Type::Float32 ? Bytes(1.5F) : Bytes(1.5)));
     CHECK(last.null_count == 1 && !last.__isset.min_value && !last.__isset.max_value);
+    CHECK(first.nan_count == 1 && last.nan_count == 2);
     for (const auto* group : {&first, &last}) CHECK(!group->__isset.is_min_value_exact && !group->__isset.is_max_value_exact);
+    const auto zero = [&](double sign) { return type == Type::Float32 ? Bytes(static_cast<float>(sign)) : Bytes(sign); };
+    const auto without = files.Write(files.session.Sql("SELECT x FROM (VALUES (0, 2.5), (1, NULL), (2, 0.0), (3, -2.5), (4, '-0'), (5, NULL), (6, NULL)) AS v(i, x) ORDER BY i")
+                                         .Select({Col("x").Cast(type).Alias("x")}), {.row_group_rows = 3, .page_rows = 1});
+    const auto &low = without.group(0), &high = without.group(1), &none = without.group(2);
+    CHECK(low.min_value == zero(-0.0) && high.max_value == zero(0.0));
+    for (const auto* group : {&low, &high}) CHECK(group->is_min_value_exact && group->is_max_value_exact && group->__isset.nan_count && !group->nan_count);
+    CHECK(!none.__isset.min_value && !none.__isset.is_min_value_exact && !none.__isset.is_max_value_exact);
   }
 }
 

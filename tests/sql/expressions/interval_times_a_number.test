@@ -1,0 +1,159 @@
+# A number of days, months or other units from a column, added to dates and timestamps.
+statement ok
+CREATE TABLE t (id INTEGER, ts TIMESTAMP, d DATE, n INTEGER, big BIGINT, small TINYINT)
+
+statement count 5
+INSERT INTO t VALUES (1, '2024-01-31 10:00:00', '2024-01-31', 1, 13, -1), (2, '2024-01-31 10:00:00', '2024-01-31', -2, 0, 100), (3, '1969-12-31 23:59:59.5', '1969-12-31', 25, -14, 2), (4, '2024-02-29', '2024-02-29', NULL, 1, 12), (5, NULL, NULL, 3, 1, 0)
+
+query
+SELECT id, ts + n * INTERVAL 1 DAY AS days, ts + INTERVAL 1 MONTH * n AS months, ts - n * INTERVAL '1 hour' AS hours, ts - big * INTERVAL 1 WEEK AS weeks, ts + small * INTERVAL 1 YEAR AS years FROM t ORDER BY id
+----
+id int32  days timestamp(us)     months timestamp(us)   hours timestamp(us)    weeks timestamp(us)    years timestamp(us)
+1         2024-02-01 10:00:00    2024-02-29 10:00:00    2024-01-31 09:00:00    2023-11-01 10:00:00    2023-01-31 10:00:00
+2         2024-01-29 10:00:00    2023-11-30 10:00:00    2024-01-31 12:00:00    2024-01-31 10:00:00    2124-01-31 10:00:00
+3         1970-01-25 23:59:59.5  1972-01-31 23:59:59.5  1969-12-30 22:59:59.5  1970-04-08 23:59:59.5  1971-12-31 23:59:59.5
+4         NULL                   NULL                   NULL                   2024-02-22 00:00:00    2036-02-29 00:00:00
+5         NULL                   NULL                   NULL                   NULL                   NULL
+
+query
+SELECT id, INTERVAL (n) DAY + ts AS days, ts + INTERVAL (n + 1) MONTHS AS months, ts - INTERVAL (n * 2) MINUTE AS minutes, ts + INTERVAL (big) SECONDS AS seconds, ts + INTERVAL (3) QUARTER AS quarters FROM t ORDER BY id
+----
+id int32  days timestamp(us)     months timestamp(us)   minutes timestamp(us)  seconds timestamp(us)  quarters timestamp(us)
+1         2024-02-01 10:00:00    2024-03-31 10:00:00    2024-01-31 09:58:00    2024-01-31 10:00:13    2024-10-31 10:00:00
+2         2024-01-29 10:00:00    2023-12-31 10:00:00    2024-01-31 10:04:00    2024-01-31 10:00:00    2024-10-31 10:00:00
+3         1970-01-25 23:59:59.5  1972-02-29 23:59:59.5  1969-12-31 23:09:59.5  1969-12-31 23:59:45.5  1970-09-30 23:59:59.5
+4         NULL                   NULL                   NULL                   2024-02-29 00:00:01    2024-11-29 00:00:00
+5         NULL                   NULL                   NULL                   NULL                   NULL
+
+query
+SELECT id, ts + to_days(n) AS days, ts + to_weeks(n) AS weeks, ts - to_months(n) AS months, ts + to_quarters(n) AS quarters, ts + to_years(-n) AS years FROM t ORDER BY id
+----
+id int32  days timestamp(us)     weeks timestamp(us)    months timestamp(us)   quarters timestamp(us)  years timestamp(us)
+1         2024-02-01 10:00:00    2024-02-07 10:00:00    2023-12-31 10:00:00    2024-04-30 10:00:00     2023-01-31 10:00:00
+2         2024-01-29 10:00:00    2024-01-17 10:00:00    2024-03-31 10:00:00    2023-07-31 10:00:00     2026-01-31 10:00:00
+3         1970-01-25 23:59:59.5  1970-06-24 23:59:59.5  1967-11-30 23:59:59.5  1976-03-31 23:59:59.5   1944-12-31 23:59:59.5
+4         NULL                   NULL                   NULL                   NULL                    NULL
+5         NULL                   NULL                   NULL                   NULL                    NULL
+
+query
+SELECT id, ts + to_hours(n) AS hours, ts + to_minutes(big) AS minutes, ts + to_seconds(n) AS seconds, ts + to_milliseconds(n) AS millis, ts + to_microseconds(big) AS micros FROM t ORDER BY id
+----
+id int32  hours timestamp(us)    minutes timestamp(us)  seconds timestamp(us)  millis timestamp(us)     micros timestamp(us)
+1         2024-01-31 11:00:00    2024-01-31 10:13:00    2024-01-31 10:00:01    2024-01-31 10:00:00.001  2024-01-31 10:00:00.000013
+2         2024-01-31 08:00:00    2024-01-31 10:00:00    2024-01-31 09:59:58    2024-01-31 09:59:59.998  2024-01-31 10:00:00
+3         1970-01-02 00:59:59.5  1969-12-31 23:45:59.5  1970-01-01 00:00:24.5  1969-12-31 23:59:59.525  1969-12-31 23:59:59.499986
+4         NULL                   2024-02-29 00:01:00    NULL                   NULL                     2024-02-29 00:00:00.000001
+5         NULL                   NULL                   NULL                   NULL                     NULL
+
+# Other factors, and intervals of more than one unit of time.
+query
+SELECT id, ts + INTERVAL 2 DAY * n AS two_days, ts + 2 * (n * INTERVAL 1 DAY) * 3 AS six_days, ts - n * small * INTERVAL '-90 minutes' AS product, ts + n * INTERVAL '1h30m' AS mixed, date_add(ts, n * INTERVAL 15 MINUTE) AS quarter_hours FROM t ORDER BY id
+----
+id int32  two_days timestamp(us)  six_days timestamp(us)  product timestamp(us)  mixed timestamp(us)    quarter_hours timestamp(us)
+1         2024-02-02 10:00:00     2024-02-06 10:00:00     2024-01-31 08:30:00    2024-01-31 11:30:00    2024-01-31 10:15:00
+2         2024-01-27 10:00:00     2024-01-19 10:00:00     2024-01-18 22:00:00    2024-01-31 07:00:00    2024-01-31 09:30:00
+3         1970-02-19 23:59:59.5   1970-05-30 23:59:59.5   1970-01-04 02:59:59.5  1970-01-02 13:29:59.5  1970-01-01 06:14:59.5
+4         NULL                    NULL                    NULL                   NULL                   NULL
+5         NULL                    NULL                    NULL                   NULL                   NULL
+
+query
+SELECT id, ts + n * INTERVAL 1 MONTH + big * INTERVAL 1 DAY - INTERVAL 1 HOUR AS sum, ts + NULL * INTERVAL 1 DAY AS no_number, TIMESTAMP '2024-03-31' - n * INTERVAL 1 MONTH AS of_a_constant, TIMESTAMPTZ '2024-03-31 12:00Z' + n * INTERVAL 1 DAY AS zoned FROM t ORDER BY id
+----
+id int32  sum timestamp(us)      no_number timestamp(us)  of_a_constant timestamp(us)  zoned timestamp(us, UTC)
+1         2024-03-13 09:00:00    NULL                     2024-02-29 00:00:00          2024-04-01 12:00:00+00
+2         2023-11-30 09:00:00    NULL                     2024-05-31 00:00:00          2024-03-29 12:00:00+00
+3         1972-01-17 22:59:59.5  NULL                     2022-02-28 00:00:00          2024-04-25 12:00:00+00
+4         NULL                   NULL                     NULL                         NULL
+5         NULL                   NULL                     2023-12-31 00:00:00          2024-04-03 12:00:00+00
+
+# DuckDB makes a timestamp of a date.
+skipif duckdb
+query
+SELECT id, d + n * INTERVAL 1 DAY AS days, d - INTERVAL (n) MONTH AS months, d + to_years(n) AS years, d + n * INTERVAL 1 HOUR AS hours, DATE '2024-01-31' + to_months(id) AS month_ends FROM t ORDER BY id
+----
+id int32  days date32  months date32  years date32  hours timestamp(us)  month_ends date32
+1         2024-02-01   2023-12-31     2025-01-31    2024-01-31 01:00:00  2024-02-29
+2         2024-01-29   2024-03-31     2022-01-31    2024-01-30 22:00:00  2024-03-31
+3         1970-01-25   1967-11-30     1994-12-31    1970-01-01 01:00:00  2024-04-30
+4         NULL         NULL           NULL          NULL                 2024-05-31
+5         NULL         NULL           NULL          NULL                 2024-06-30
+
+# The end of each period, and where it can stand.
+query
+SELECT date_trunc('month', ts) + to_months(1) - to_days(1) AS month_end, count(*) AS n, max(ts + INTERVAL (id) DAY) AS latest FROM t WHERE ts + n * INTERVAL 1 DAY > TIMESTAMP '1970-01-01' GROUP BY date_trunc('month', ts) + to_months(1) - to_days(1) ORDER BY 1
+----
+month_end timestamp(us)  n int64  latest timestamp(us)
+1969-12-31 00:00:00      1        1970-01-03 23:59:59.5
+2024-01-31 00:00:00      2        2024-02-02 10:00:00
+
+query
+SELECT a.id, b.id AS other FROM t AS a JOIN t AS b ON a.ts + a.n * INTERVAL 1 DAY < b.ts ORDER BY a.id, b.id
+----
+id int32  other int32
+1         4
+2         1
+2         2
+2         4
+3         1
+3         2
+3         4
+
+# Days that a week or a year multiplies can be too many.
+statement error Invalid
+SELECT ts + INTERVAL (9223372036854775807) WEEK FROM t
+----
+expression overflow
+
+statement error Invalid
+SELECT ts + 9223372036854775807 * n * INTERVAL 2 DAY FROM t
+----
+overflow
+
+# A product of numbers has the type of the numbers.
+statement error Invalid
+SELECT ts + small * small * INTERVAL 1 DAY FROM t
+----
+overflow
+
+query
+SELECT id, ts + n * (9223372036854775807 * 0) * INTERVAL 2 DAY AS same, ts + small * (small * INTERVAL 1 DAY) AS product FROM t WHERE id < 3 ORDER BY id
+----
+id int32  same timestamp(us)   product timestamp(us)
+1         2024-01-31 10:00:00  2024-02-01 10:00:00
+2         2024-01-31 10:00:00  2051-06-18 10:00:00
+
+# DuckDB takes fractions, and cuts them for INTERVAL (x) DAY.
+skipif duckdb
+statement error Type
+SELECT ts + 2.5 * INTERVAL 1 DAY FROM t
+----
+an INTERVAL can be multiplied by whole numbers only, got decimal
+
+statement error Type
+SELECT ts + to_days(1.5::DOUBLE) FROM t
+----
+an INTERVAL can be multiplied by whole numbers only, got float64
+
+# DuckDB multiplies each of the units.
+skipif duckdb
+statement error NotImplemented
+SELECT ts + n * INTERVAL '1 month 2 days' FROM t
+----
+an INTERVAL times a number takes a single unit, as in n * INTERVAL 1 DAY
+
+statement error Type
+SELECT n * INTERVAL 1 DAY - ts FROM t
+----
+a value of type timestamp(us) cannot be subtracted from one of type duration(us)
+
+# A length of time has no months.
+skipif duckdb
+statement error Invalid
+SELECT n * INTERVAL 1 MONTH FROM t
+----
+an INTERVAL with months or years has no fixed length
+
+statement error Invalid
+SELECT ts + INTERVAL (n) PARSECS FROM t
+----
+expected INTERVAL unit (DAY, MONTH, YEAR, ...)

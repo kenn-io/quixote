@@ -1,0 +1,268 @@
+# `any(c)` is true if `c` is true for a row, and `every(c)` if it is false for none. `count(distinct x)` counts each value once, as GROUP BY tells them apart:
+# 0.0 and -0.0 are one value, and so are all NaN. A missing value decides nothing.
+statement ok
+CREATE TABLE trades AS SELECT id, sym, TIMESTAMPTZ '2026-01-05 14:30:00+00' + to_seconds(s) AS ts, price, size, venue FROM (VALUES
+  (1, 'A', 0, 10.0::DOUBLE, 5, 'x'), (2, 'A', 1, 'NaN', NULL, 'y'), (3, 'A', 2, '-0.0'::DOUBLE, 9, 'x'), (4, 'A', 3, 0.0, 20, NULL), (5, 'A', 4, 'NaN', NULL, 'x'),
+  (6, 'B', 0, 1.5, NULL, NULL)) AS t(id, sym, s, price, size, venue)
+
+statement ok
+CREATE TABLE asks AS SELECT id, sym, TIMESTAMPTZ '2026-01-05 14:30:00+00' + to_seconds(s) AS ts, most FROM (VALUES
+  (1, 'A', 1, 4), (2, 'A', 4, 20), (3, 'A', 60, 0), (4, 'B', 0, NULL), (5, 'C', 1, 1)) AS t(id, sym, s, most)
+
+# In the last column a missing size is an answer, too: nobody knows whether B traded more than 1.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text?
+
+table result: each group of trades by sym
+  over_10 = any(size > 10)
+  over_1 = every(size > 1)
+  over_5 = every(size > 5)
+  same = any(size > 5) == (not every(not size > 5))
+  prices = count(distinct price)
+  venues = count(distinct venue)
+  of_large = count(distinct venue where size > 4)
+  both = count(distinct price) + count(distinct size > 5)
+  known = every(size > 1 otherwise false)
+----
+sym utf8  over_10 boolean  over_1 boolean  over_5 boolean  same boolean  prices int64  venues int64  of_large int64  both int64  known boolean
+A         true             true            false           true          3             2             1               5           false
+B         false            true            true            true          1             0             0               1           false
+
+# A single group can be without any row.
+program
+input trades
+  time ts : instant
+  size : int?
+  venue : text?
+
+table result: one group of trades where size > 100
+  one = any(size > 0)
+  all_ = every(size < 0)
+  venues = count(distinct venue)
+----
+one boolean  all_ boolean  venues int64
+false        true          0
+
+# Along the rows of a table. Without so many rows `last 2 rows of` has no answer, as for each function.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text?
+
+table result: each row of trades
+  two = any(last 2 rows of size > 8)
+  some = any(last up to 2 rows of size > 8)
+  all_ = every(history of size < 20)
+  prices = count(distinct last up to 3 rows of price)
+  venues = count(distinct history of venue where size is present)
+  recent = count(distinct last 2 s of venue)
+  same_time = count(distinct sym within ts)
+  keep only id, two, some, all_, prices, venues, recent, same_time
+----
+id int64  two boolean?  some boolean  all_ boolean  prices int64  venues int64  recent int64  same_time int64
+1         NULL          false         true          1             1             1             2
+2         false         false         true          2             1             2             1
+3         true          true          true          3             1             2             1
+4         true          true          false         2             1             1             1
+5         true          true          false         2             1             1             1
+6         NULL          false         true          1             0             0             2
+
+# Over the rows of another table. C has no trades, and at 14:31 none of A is left.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text?
+
+input asks
+  key id : int
+  series sym : text
+  time ts : instant
+  most : int?
+
+table result: each row of asks
+  let near = trades of sym from ts - 2 s through ts
+  large = any(near.size > 8)
+  small = every(near.size < 20)
+  prices = count(distinct near.price)
+  venues = count(distinct near.venue where near.size is present)
+  below = every(near.size <= most)
+  more = any(near.size > most where near.venue is present)
+  of_all = count(distinct (trades as t known by ts).venue)
+  keep only id, large, small, prices, venues, below, more, of_all
+----
+id int64  large boolean  small boolean  prices int64  venues int64  below boolean  more boolean  of_all int64
+1         false          true           2             1             false          true          2
+2         true           false          2             1             true           false         2
+3         false          true           0             0             true           false         2
+4         false          true           1             0             true           false         1
+5         false          true           0             0             true           false         2
+
+# In a definition, a measure and a function.
+program
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int?
+  venue : text?
+  define large = size > 8
+  measure places = count(distinct venue)
+  measure calm = every(price < 11)
+
+function more_than_one(x) = count(distinct x) > 1
+function quiet(rows, x) = not any(rows.size > x)
+
+table groups: each group of trades by sym
+  venues = places
+  of_known = places(where size is present)
+  keep calm
+  some_large = any(large)
+  several = more_than_one(venue)
+
+table result: each row of groups
+  keep all
+  let all_trades = trades of sym
+  quiet_8 = quiet(all_trades, 8)
+  quiet_20 = quiet(all_trades, 20)
+  again = all_trades.places
+  of_large = all_trades.places(where all_trades.size > 8)
+----
+sym utf8  venues int64  of_known int64  calm boolean  some_large boolean  several boolean  quiet_8 boolean  quiet_20 boolean  again int64  of_large int64
+A         2             1               false         true                true             false            true              2            1
+B         0             0               true          false               false            true             true              0            0
+
+# All types that can be a group key.
+statement ok
+CREATE TABLE types AS SELECT * FROM (VALUES
+  (true, 1, 1.50::DECIMAL(9, 2), 'a', TIMESTAMPTZ '2026-01-05 14:30:00+00', DATE '2026-01-05', TIME '14:30:00', INTERVAL 1 SECOND),
+  (false, 2, 1.5, 'A', TIMESTAMPTZ '2026-01-05 15:30:00+01', DATE '2026-01-06', TIME '14:30:00', INTERVAL 1000 MILLISECOND),
+  (true, 2, 1.51, 'a ', TIMESTAMPTZ '2026-01-05 14:30:00.000001+00', DATE '2026-01-05', TIME '14:30:01', INTERVAL 2 SECOND)) AS t(b, i, d, t, ts, day, clock, took)
+
+program
+input types
+  b : bool
+  i : int
+  d : decimal(9, 2)
+  t : text
+  time ts : instant
+  day : date
+  clock : time_of_day
+  took : duration
+
+table result: one group of types
+  b = count(distinct b)
+  i = count(distinct i)
+  d = count(distinct d)
+  t = count(distinct t)
+  ts = count(distinct ts)
+  day = count(distinct day)
+  clock = count(distinct clock)
+  took = count(distinct took)
+----
+b int64  i int64  d int64  t int64  ts int64  day int64  clock int64  took int64
+2        2        2        3        2         2          2            2
+
+program
+input types
+  b : bool
+  i : int
+  d : decimal(9, 2)
+  t : text
+  time ts : instant
+  day : date
+  clock : time_of_day
+  took : duration
+
+table result: each row of types
+  b = count(distinct history of b)
+  i = count(distinct last 1 s of i)
+  d = count(distinct last up to 2 rows of d)
+  t = count(distinct history of t)
+  day = count(distinct history of day)
+  clock = count(distinct last up to 2 rows of clock)
+  took = count(distinct history of took)
+  let now = types as o known by ts
+  again = count(distinct now.b) + count(distinct now.d) * 10 + count(distinct now.ts) * 100 + count(distinct now.day) * 1000 + count(distinct now.clock) * 10000 + count(distinct now.took) * 100000
+  keep only b, i, d, t, day, clock, took, again
+----
+b int64  i int64  d int64  t int64  day int64  clock int64  took int64  again int64
+1        1        1        1        1          1            1           112112
+2        2        1        2        2          1            1           112112
+2        2        2        3        2          2            2           222222
+
+# What they do not take.
+program error Invalid
+input trades
+  size : int?
+
+table result: one group of trades
+  x = any(size)
+----
+line 5, column 11: `any` takes a condition, and this is int
+    write for example `any(size > 100)`
+
+program error NotImplemented
+input trades
+  size : int?
+
+table result: one group of trades
+  x = sum(distinct size)
+----
+line 5, column 11: `distinct` in `sum` is not supported yet
+    make a table with one row for each value first, such as `each group of trades by size`
+
+program error Invalid
+input trades
+  time ts : instant
+  size : int?
+
+table result: each row of trades
+  x = count(last 2 rows of distinct size)
+----
+line 6, column 28: `distinct` stands in front of the window
+    write for example `count(distinct last 20 rows of venue)`
+
+program error Invalid
+input trades
+  time ts : instant
+  size : int?
+
+table result: each row of trades
+  let near = trades as t through ts
+  x = count(distinct near)
+----
+line 7, column 7: `count` takes values
+    name a column of the rows, such as `count(near.ts)`
+
+# These words are still names.
+program
+input asks
+  id : int
+  most : int?
+
+table named: each row of asks
+  distinct = id
+  any = most
+  every = most is present
+
+table result: one group of named
+  n = count(distinct)
+  different = count(distinct distinct)
+  where_any = count(distinct where any > 1)
+  any = any(any > 1)
+  every = every(every)
+----
+n int64  different int64  where_any int64  any boolean  every boolean
+5        5                2                true         false

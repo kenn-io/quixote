@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // What the planner makes of outer joins, subqueries, set operations and conditions: which join it chooses, how often it reads a
 // table, and that the work grows with a statement and not faster. The answers are in tests/sql and tests/sql_templates.
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -13,7 +14,9 @@
 #include "plans.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "query.h"
 #include "run_test.h"
+#include "shared_subplan.h"
 #include "small_stack.h"
 #include "test_platform.h"
 
@@ -137,6 +140,21 @@ void OrderOfJoins(const std::shared_ptr<Runtime>& runtime) {
   for (const auto& op : profile.operators) CHECK(!(op.name == "Filter" && op.rows_in == 12) && !(op.name == "HashJoin" && op.rows_in > 12 + 7));
 }
 
+// A lookup takes longer in a large table than in a small one. So of two joins that leave about as many rows, that with the small table
+// comes first, and then fewer rows are looked up in the large one. A join that leaves far fewer rows comes first in any case.
+void LookupsInASmallTableComeFirst(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE sales AS SELECT range * 7919 % 20000 AS item, range * 31 % 200 AS day FROM range(20000)",
+                "CREATE TABLE items AS SELECT range AS item FROM range(20000)", "CREATE TABLE days AS SELECT range AS day FROM range(200)"});
+  for (const auto& [items, first] : {std::pair<std::string, uint64_t>{"10000", 104}, {"2000", 2000}}) for (const std::string tables : {"items, days", "days, items"}) {
+    const auto result = session.Sql("SELECT count(*) AS n FROM sales, " + tables + " WHERE sales.item = items.item AND sales.day = days.day AND items.item < " + items + " AND days.day < 104")
+                            .Collect({.profile = true});
+    const auto profile = *result.profile();
+    const auto join = std::ranges::find(profile.operators, "HashJoin", &OperatorProfile::name);
+    CHECK(join != profile.operators.end() && join->build_rows == first);
+  }
+}
+
 // What the planner knows of the keys that come out of a UNION ALL, from the statistics of files.
 void KeysOfUnions(const std::shared_ptr<Runtime>& runtime, const std::string& folder) {
   Session session(runtime, 128 << 20);
@@ -246,6 +264,13 @@ void KeysThatSubqueriesNeed(const std::shared_ptr<Runtime>& runtime) {
   for (const std::string value : {"sum(x)", "sum(x * 2 + 1)", "max(abs(x % 7))", "avg(x // 10)", "count(*) FILTER (WHERE x > 4)", "CAST(sum(x) AS TINYINT)", "median(x)", "quantile_cont(x, 0.9)",
                                   "stddev(x)", "corr(x, k)", "arg_max(s, x)", "list(x)", "string_agg(s, ',')", "count(DISTINCT x)", "sum(DISTINCT x)", "count(DISTINCT x) + median(x)", "min(s)", "any_value(s)"})
     Check(session, {{"SELECT (SELECT " + value + " FROM few WHERE few.k = o.k) FROM many o", {{"semi join", 0}}}});
+  // A subquery that finds one row is a join. It looks for the keys first if there are few of them, or if a value could fail.
+  Run(session, {"CREATE TABLE one_each AS SELECT range AS k, range * 2 AS x, range::VARCHAR AS s FROM range(100)", "CREATE TABLE three AS SELECT * FROM (VALUES (5), (7), (500)) AS v(k)"});
+  Check(session, {
+      {.sql = "SELECT (SELECT x FROM one_each e WHERE e.k = o.k) AS x FROM many o", .shown = {{"left join with one partner (", 1}, {"semi join", 0}, {"group [", 0}}},
+      {.sql = "SELECT (SELECT s::INTEGER FROM one_each e WHERE e.k = o.k) AS x FROM many o", .shown = {{"left join with one partner (", 1}, {"semi join", 1}, {"group [", 0}}},
+      {.sql = "SELECT k, (SELECT x FROM one_each e WHERE e.k = o.k) AS x FROM three o ORDER BY k", .shown = {{"left join with one partner (", 1}, {"semi join", 1}, {"group [", 0}},
+       .rows = Strings{"5 | 10", "7 | 14", "500 | NULL"}}});
 }
 
 // Joins that give one row for each group, conditions that are one key, and nothing between two joins.
@@ -299,6 +324,35 @@ void JoinsWithoutExtraSteps(const std::shared_ptr<Runtime>& runtime) {
   for (const std::string on : {"few.i < many.j", "few.i * 2 + 1 < many.j"})
     for (const auto& [kind, kept, swapped] : std::vector<std::array<std::string, 3>>{{"LEFT", "left join", "right join"}, {"RIGHT", "right join", "left join"}})
       Check(session, {{"SELECT i, j FROM few " + kind + " JOIN many ON " + on, {{swapped, 1}}}, {"SELECT i, j FROM many " + kind + " JOIN few ON " + on, {{kept, 1}}}});
+}
+
+// `IS NOT DISTINCT FROM` between two columns gives a join keys to look up, as `=` does. Without them it tests every pair of rows.
+void JoinsWhereNullsMatch(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE a AS SELECT i AS id, nullif(i % 50, 0) AS k, nullif(i % 7, 0) AS m, [i % 3] AS l FROM range(200) AS t(i)", "CREATE TABLE b AS SELECT * FROM a WHERE id < 100",
+                "CREATE TABLE c AS SELECT * FROM a WHERE id < 60"});
+  const std::string same = "a.k IS NOT DISTINCT FROM b.k", all = "SELECT count(*) FROM a ";
+  // Each of these conditions gives two keys, which are columns with names of their own in both inputs. An equality is faster to
+  // look up alone. Between the columns of tables, it needs no other names in an inner join.
+  for (const std::string kind : {"JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"}) {
+    const int names = kind == "JOIN" ? 0 : 2;
+    Check(session, {{all + kind + " b ON " + same, {{"cross join", 0}, {"__jk", 4}}},
+                    {all + kind + " b ON b.m IS NOT DISTINCT FROM a.m AND a.id < b.id + 9 AND " + same, {{"cross join", 0}, {"__jk", 8}}},
+                    {all + kind + " b ON a.id = b.id AND " + same, {{"cross join", 0}, {"__jk", names}}}});
+  }
+  // An equality counts between the inputs that it connects, also through another one.
+  Check(session, {{"SELECT count(*) FROM a, b, c WHERE a.id = b.id AND " + same + " AND b.k IS NOT DISTINCT FROM c.k", {{"cross join", 0}, {"__jk", 4}}},
+                  {"SELECT count(*) FROM a, b, c WHERE a.id = b.id AND b.m = c.m AND a.k IS NOT DISTINCT FROM c.k", {{"cross join", 0}, {"__jk", 0}}}});
+  // One that reads both inputs on one side is no key between them.
+  Check(session, {{all + "JOIN b ON a.m + b.m = a.id + b.id AND " + same, {{"cross join", 0}, {"__jk", 4}}},
+                  {"SELECT count(*) FROM a, b, c WHERE a.m + b.m = c.m AND " + same, {{"cross join", 0}}}});
+  for (const std::string condition : {"EXISTS (SELECT 1 FROM b WHERE {same})", "NOT EXISTS (SELECT 1 FROM b WHERE {same} AND b.id > a.id)", "EXISTS (SELECT 1 FROM b WHERE {same}) OR id = 5",
+                                      "id IN (SELECT id FROM b WHERE {same})", "id NOT IN (SELECT id FROM b WHERE {same})", "id > (SELECT max(id) FROM b WHERE {same})"})
+    Check(session, {{all + "WHERE " + Fill(condition, {{"same", same}}), {{"cross join", 0}}}});
+  // The numbers of range() are never NULL, so this is an equality. A list is no key of a join.
+  Check(session, {{.sql = all + "JOIN range(9) AS n(i) ON a.k IS NOT DISTINCT FROM n.i", .same_as = all + "JOIN range(9) AS n(i) ON a.k = n.i"},
+                  {.sql = all + "WHERE EXISTS (SELECT 1 FROM range(9) AS n(i) WHERE n.i IS NOT DISTINCT FROM a.k)", .same_as = all + "WHERE EXISTS (SELECT 1 FROM range(9) AS n(i) WHERE n.i = a.k)"},
+                  {all + "JOIN b ON a.l IS NOT DISTINCT FROM b.l", {{"cross join", 1}}}});
 }
 
 // Set operations look for the rows of one side in the other, and a chain of them removes duplicates once.
@@ -394,6 +448,16 @@ void WorkThatGrows(const std::shared_ptr<Runtime>& runtime) {
     const auto rows = [&](int count) { return "SELECT * FROM (VALUES " + Join(Times(count, [&](int k) { return Fill(row, {{"k", std::to_string(k)}}); }), ", ") + ") v(a, b, c)"; };
     Check(session, {{.sql = rows(500), .same_as = rows(2)}});
   }
+  // Conditions come into a query in one step. With one for each, which keeps all conditions before it too, planning took memory
+  // with the square of their number.
+  for (const std::string from : {"t WHERE ", "t JOIN x ON t.k = x.k WHERE ", "t LEFT JOIN x ON t.k = x.k AND ", "t, LATERAL (SELECT w FROM u WHERE u.k < t.k) l WHERE "}) {
+    const auto steps_of = [&](int count) {
+      const auto query = session.Sql("SELECT * FROM " + from + Join(Times(count, [](int i) { return "t.id <> " + std::to_string(i + 9); }), " AND "));
+      const auto all = [](const auto& self, const detail::QueryData* data) -> int { return data ? 1 + self(self, data->left.get()) + self(self, data->right.get()) : 0; };
+      return all(all, &detail::QueryAccess::Data(query));
+    };
+    CHECK(steps_of(2) > 1 && steps_of(24) == steps_of(2));
+  }
 }
 
 // A subquery in FROM is planned a fixed number of times, whatever is around it. The answers of a few levels are in
@@ -467,16 +531,20 @@ void DistinctCounts(const std::shared_ptr<Runtime>& runtime, const std::string& 
   Session session(runtime, 128 << 20);
   EnableParquetSql(session);
   Run(session, {"CREATE TABLE t AS SELECT k::INTEGER AS k, x, s FROM (VALUES (1, -9223372036854775807 - 1, 'a'), (1, -1, 'a'), (1, -1, 'b'), (2, NULL, 'b'), (2, NULL, NULL), (NULL, 9223372036854775807, NULL), (NULL, NULL, NULL)) AS v(k, x, s)",
-                "COPY (SELECT * FROM (VALUES (1), (2), (3), (2), (1)) AS v(x)) TO '" + folder + "/dense.parquet' (FORMAT PARQUET)"});
+                "COPY (SELECT * FROM (VALUES (1), (2), (3), (2), (1)) AS v(x)) TO '" + folder + "/dense.parquet' (FORMAT PARQUET)",
+                "COPY (SELECT i % 2 AS few, i // 100 AS many, i * 1000 AS x FROM range(1000) AS r(i)) TO '" + folder + "/keys.parquet' (FORMAT PARQUET)"});
   WriteParquet(session.Sql("SELECT x::SMALLINT AS x FROM (VALUES (0), (0), (NULL), (6), (6), (NULL)) AS v(x)"), folder + "/filtered.parquet", {.row_group_rows = 3, .page_rows = 3});
   const std::string distinct = " -> distinct [";
   Check(session, {
       {.sql = "SELECT count(DISTINCT x) AS n FROM t WHERE true", .shown = {{distinct, 0}, {" -> reduce [", 1}}, .rows = Strings{"3"}},
       {.sql = "SELECT count(DISTINCT x) AS n FROM t WHERE k = 2", .shown = {{distinct, 0}, {" -> reduce [", 1}}, .rows = Strings{"0"}},
-      {.sql = "SELECT k, count(DISTINCT x) AS n FROM t GROUP BY k HAVING count(DISTINCT x) < 2 ORDER BY n DESC", .shown = {{distinct, 0}, {" -> group [", 1}}, .rows = Strings{"NULL | 1", "2 | 0"}},
-      {.sql = "SELECT * FROM (SELECT x, count(DISTINCT x) AS n, count(DISTINCT x) + 1 AS next_n FROM t GROUP BY x) AS grouped ORDER BY x NULLS LAST", .shown = {{distinct, 0}},
+      {.sql = "SELECT k, count(DISTINCT x) AS n FROM t GROUP BY k HAVING count(DISTINCT x) < 2 ORDER BY n DESC", .shown = {{distinct, 1}, {" -> group [", 1}}, .rows = Strings{"NULL | 1", "2 | 0"}},
+      {.sql = "SELECT * FROM (SELECT x, count(DISTINCT x) AS n, count(DISTINCT x) + 1 AS next_n FROM t GROUP BY x) AS grouped ORDER BY x NULLS LAST", .shown = {{distinct, 1}},
        .rows = Strings{"-9223372036854775808 | 1 | 2", "-1 | 1 | 2", "9223372036854775807 | 1 | 2", "NULL | 0 | 1"}},
       {.sql = "SELECT count(DISTINCT k) AS keys, count(DISTINCT x) AS vals FROM t", .shown = {{distinct, 0}}, .rows = Strings{"2 | 3"}},
+      // A file says that there are few keys, or only that there could be many.
+      {.sql = "SELECT few, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY few ORDER BY few", .shown = {{distinct, 0}, {" -> group [", 1}}, .rows = Strings{"0 | 500", "1 | 500"}},
+      {.sql = "SELECT many, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY many ORDER BY many LIMIT 2", .shown = {{distinct, 1}, {" -> group [", 1}}, .rows = Strings{"0 | 100", "1 | 100"}},
       // The numbers of the file lie close together, so a bit for each is enough. Texts are looked up once.
       {.sql = "SELECT count(DISTINCT x) AS n FROM read_parquet('" + folder + "/dense.parquet')", .shown = {{distinct, 1}}, .rows = Strings{"3"}},
       {.sql = "SELECT count(DISTINCT s) AS n FROM t", .shown = {{distinct, 1}}, .rows = Strings{"2"}},
@@ -498,10 +566,12 @@ int main() {
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   RUN(ConditionsAboveOuterJoins(runtime));
   RUN(OrderOfJoins(runtime));
+  RUN(LookupsInASmallTableComeFirst(runtime));
   RUN(KeysOfUnions(runtime, dir.generic_string()));
   RUN(SubqueriesReadOnce(runtime));
   RUN(KeysThatSubqueriesNeed(runtime));
   RUN(JoinsWithoutExtraSteps(runtime));
+  RUN(JoinsWhereNullsMatch(runtime));
   RUN(SetOperations(runtime));
   RUN(WorkThatGrows(runtime));
   // Some threads have 1 MiB of stack, which is not enough for all of these.

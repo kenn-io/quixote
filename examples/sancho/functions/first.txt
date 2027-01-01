@@ -1,0 +1,4 @@
+sym   open    first_large
+text  float   float?
+AAPL  180.25  180.25
+MSFT  420.25  420.75

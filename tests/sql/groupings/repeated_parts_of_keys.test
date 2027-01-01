@@ -1,0 +1,137 @@
+# Keys that compute the same part several times, for neighboring rows with equal keys and for others. The rows that
+# start a run of equal keys are looked up alone, so the part is computed for several sets of rows.
+
+statement ok
+CREATE TABLE pages AS
+SELECT i, i % 7 AS visitor, i // 700 % 2 AS download,
+       'HTTP://Site.example/' || (i // 40 % 300) || CASE i // 500 % 6 WHEN 0 THEN '/Index.HTML' WHEN 1 THEN '/a.Php' WHEN 2 THEN '/B.jpg' WHEN 3 THEN '/c.PNG' WHEN 4 THEN '/' END AS url
+FROM range(30000) AS r(i)
+
+# Few groups in long runs, as in a report over the kinds of pages.
+query
+SELECT kind, download, count(*) AS views, count(DISTINCT visitor) AS visitors
+FROM (SELECT CASE WHEN lower(url) LIKE '%.html%' THEN 'html' WHEN lower(url) LIKE '%.php%' THEN 'php'
+                  WHEN lower(url) LIKE '%.jpg%' OR lower(url) LIKE '%.png%' THEN 'image' ELSE 'other' END AS kind,
+             download, visitor
+      FROM pages WHERE url <> '') AS t
+GROUP BY kind, download ORDER BY kind, download
+----
+kind utf8  download int64  views int64  visitors int64
+html       0               3100         7
+html       1               1900         7
+image      0               5500         7
+image      1               4500         7
+other      0               2000         7
+other      1               3000         7
+php        0               1900         7
+php        1               3100         7
+
+# Without the filter, rows without an address are a kind too.
+query
+SELECT CASE WHEN lower(url) LIKE '%.html%' THEN 'html' WHEN lower(url) LIKE '%.php%' THEN 'php' WHEN url IS NULL THEN NULL
+            ELSE right(lower(url), 4) END AS kind, count(*) AS views, sum(i)::BIGINT AS total
+FROM pages GROUP BY 1 HAVING count(*) > 1000 ORDER BY 1 NULLS LAST
+----
+kind utf8  views int64  total int64
+.jpg       5000         73747500
+.png       5000         76247500
+html       5000         68747500
+php        5000         71247500
+NULL       5000         81247500
+
+# No two neighbors have the same key.
+query
+SELECT CASE WHEN lower(url) LIKE '%.html%' THEN 'html' WHEN lower(url) LIKE '%.php%' THEN 'php' ELSE 'other' END AS kind,
+       count(*) AS views, sum(i)::BIGINT AS total
+FROM (SELECT * FROM pages ORDER BY i * 7919 % 30011) AS t GROUP BY 1 ORDER BY 1
+----
+kind utf8  views int64  total int64
+html       5000         68747500
+other      20000        309990000
+php        5000         71247500
+
+# Several keys and a value share the part.
+query
+SELECT lower(url) LIKE '%.html%' AS html, lower(url) LIKE '%/1%' AS one, max(lower(url)) AS last, count(lower(url)) AS n, count(*) AS views
+FROM pages GROUP BY 1, 2 ORDER BY 1 NULLS LAST, 2 NULLS LAST
+----
+html boolean  one boolean  last utf8                           n int64  views int64
+false         false        http://site.example/99/a.php        11600    11600
+false         true         http://site.example/199/c.png       8400     8400
+true          false        http://site.example/9/index.html    3580     3580
+true          true         http://site.example/162/index.html  1420     1420
+NULL          NULL         NULL                                0        5000
+
+# Many groups, in runs and without. The sums say whether each row came to its own group.
+query
+SELECT count(*) AS keys, sum(n)::BIGINT AS views, count(*) FILTER (WHERE low = high) AS single, max(n) AS most
+FROM (SELECT upper(k || 'x') || length(upper(k || 'x')) AS key, count(*) AS n, min(k) AS low, max(k) AS high
+      FROM (SELECT CAST(i // 5 AS VARCHAR) AS k FROM range(30000) AS r(i)) AS t GROUP BY 1) AS g
+----
+keys int64  views int64  single int64  most int64
+6000        30000        6000          5
+
+query
+SELECT count(*) AS keys, sum(n)::BIGINT AS views, count(*) FILTER (WHERE low = high) AS single, max(n) AS most
+FROM (SELECT upper(k || 'x') || length(upper(k || 'x')) AS key, count(*) AS n, min(k) AS low, max(k) AS high
+      FROM (SELECT CAST(i * 7919 % 6000 AS VARCHAR) AS k FROM range(30000) AS r(i)) AS t GROUP BY 1) AS g
+----
+keys int64  views int64  single int64  most int64
+6000        30000        6000          5
+
+# A part that cannot be computed fails the query, also behind a long run.
+statement error Invalid
+SELECT CAST(t AS BIGINT) + 1 AS a, CAST(t AS BIGINT) + 2 AS b, count(*) AS n
+FROM (SELECT CASE WHEN i = 20000 THEN 'none' ELSE '7' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1, 2
+----
+a string cannot be converted to int64
+
+# But a row counts only where its branch asks for the part. Each seventh row, and one in the middle of a long run, has a
+# text that is no number, and the first condition keeps it away from the conversions behind it.
+query
+SELECT CASE WHEN t = 'none' THEN -1 WHEN CAST(t AS BIGINT) > 5 THEN CAST(t AS BIGINT) WHEN CAST(t AS BIGINT) > 3 THEN 4 ELSE 0 END AS k,
+       count(*) AS n, sum(i)::BIGINT AS total
+FROM (SELECT i, CASE WHEN i % 7 = 6 THEN 'none' ELSE CAST(i % 7 + 2 AS VARCHAR) END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1 ORDER BY 1
+----
+k int64  n int64  total int64
+-1       4285     64275000
+0        8572     128562856
+4        8572     128580000
+6        4286     64296429
+7        4285     64270715
+
+query
+SELECT CASE WHEN t = 'none' THEN -1 WHEN CAST(t AS BIGINT) > 5 THEN CAST(t AS BIGINT) ELSE CAST(t AS BIGINT) * 10 END AS k, i // 10000 AS part, count(*) AS n
+FROM (SELECT i, CASE WHEN i = 20005 THEN 'none' WHEN i < 15000 THEN '7' ELSE '3' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1, 2 ORDER BY 1, 2
+----
+k int64  part int64  n int64
+-1       2           1
+7        0           10000
+7        1           5000
+30       1           5000
+30       2           9999
+
+# A value shares the part with the key, but asks for it only in some rows.
+query
+SELECT CASE WHEN t <> 'none' AND CAST(t AS BIGINT) + 1 > 5 THEN 'high' ELSE 'low' END AS k, count(*) AS n,
+       sum(CASE WHEN t <> 'none' THEN CAST(t AS BIGINT) + 1 END)::BIGINT AS total
+FROM (SELECT CASE WHEN i % 1000 = 999 THEN 'none' ELSE CAST(i // 3000 AS VARCHAR) END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1 ORDER BY 1
+----
+k utf8  n int64  total int64
+high    14985    119880
+low     15015    44955
+
+# The same part fails the query as soon as one row reaches it, whichever branch asks first.
+statement error Invalid
+SELECT CASE WHEN i < 100 THEN 1 WHEN CAST(t AS BIGINT) > 5 THEN 2 WHEN CAST(t AS BIGINT) > 3 THEN 3 ELSE 4 END AS k, count(*) AS n
+FROM (SELECT i, CASE WHEN i IN (50, 20005) THEN 'none' ELSE '7' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1
+----
+a string cannot be converted to int64
+
+query
+SELECT CASE WHEN i < 100 THEN 1 WHEN CAST(t AS BIGINT) > 5 THEN 2 WHEN CAST(t AS BIGINT) > 3 THEN 3 ELSE 4 END AS k, count(*) AS n
+FROM (SELECT i, CASE WHEN i = 50 THEN 'none' ELSE '7' END AS t FROM range(30000) AS r(i)) AS q GROUP BY 1 ORDER BY 1
+----
+k int64  n int64
+1        100
+2        29900

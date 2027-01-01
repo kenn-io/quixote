@@ -1,0 +1,20 @@
+input stocks
+  key sym : text
+  name : text
+  sector : text
+
+input trades
+  sym : text
+  size : int
+
+table volumes: each group of trades by sym
+  volume = sum(size)
+
+table sectors: each group of trades by sector = stocks[sym].sector
+  volume = sum(size)
+
+table result: each row of volumes
+  let stock = stocks[sym]
+  keep volume
+  name  = stock.name
+  share = volume / sectors[stock.sector].volume

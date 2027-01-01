@@ -8,10 +8,17 @@
 namespace quixote::detail {
 namespace {
 thread_local const ActiveStatement* asking_host = nullptr;
+thread_local const CancelToken* cancelled_with = nullptr;
 
 // What a statement is a part of, if anything, and ends before: a script, or another statement for which the
 // host runs it to find an answer, also on another session.
 const ActiveStatement* Outer(const ActiveStatement* script) { return script ? script : asking_host; }
+
+// What cancels a statement from outside of its session, or null.
+const CancelToken* OuterToken(const ActiveStatement* script) {
+  const auto* outer = Outer(script);
+  return outer ? &outer->token() : cancelled_with;
+}
 
 // Copies share the text, so throwing one needs no memory. Never destroyed: a thread can plan until the end.
 const EngineError& StatementCancelled() {
@@ -21,6 +28,9 @@ const EngineError& StatementCancelled() {
 
 void ThrowCancelled() { throw EngineError(StatementCancelled()); }
 
+CancelledWith::CancelledWith(const CancelToken* token) noexcept : previous_(std::exchange(cancelled_with, token)) {}
+CancelledWith::~CancelledWith() { cancelled_with = previous_; }
+
 void ActiveStatements::CancelLocked(const SessionState* session, CancelledTokens& to_tell) noexcept {
   for (auto* s = first_; s; s = s->next_)
     if (!session || s->session_ == session) s->cancel_.Cancel(to_tell);
@@ -28,15 +38,15 @@ void ActiveStatements::CancelLocked(const SessionState* session, CancelledTokens
 
 ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* script)
     : all_(RuntimeAccess::Statements(session)), session_(RuntimeAccess::State(session)),
-      cancel_(Outer(script) ? Outer(script)->token() : CancelToken{}),
+      cancel_(OuterToken(script) ? *OuterToken(script) : CancelToken{}),
       context_(session, cancel_.token()), asked_by_(asking_host) {
   // A thread that no longer exists can have held the lock below when the process forked.
   if (RuntimeAccess::IsForkedChild(session))
     throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
   (void)StatementCancelled();  // before it is needed
   // The token counts as cancelled as soon as the outer one is. This is for its callbacks.
-  if (const auto* outer = Outer(script))
-    with_outer_ = outer->token().OnCancel([this] {
+  if (const auto* outer = OuterToken(script))
+    with_outer_ = outer->OnCancel([this] {
       CancelledTokens to_tell;
       cancel_.Cancel(to_tell);
       to_tell.Tell();

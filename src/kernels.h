@@ -41,6 +41,8 @@ class StringPool {
     return pool;
   }
   uint32_t tag_mask_for_test() const { return tag_mask_; }
+  // Another pool on the same resources.
+  StringPool Empty() const { return {blocks_.get_allocator().resource(), pages_.get_allocator().resource()}; }
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {
@@ -56,6 +58,19 @@ class StringPool {
       }
     }
     return Insert(text, hash, slot);
+  }
+  // The ID of this text, or -1 if it is not here. Several threads can ask at once.
+  int64_t Find(std::string_view text, size_t hash) const {
+    if (slots_.empty()) return -1;
+    const auto mask = slots_.size() - 1;
+    for (auto slot = hash & mask; slots_[slot]; slot = (slot + 1) & mask) {
+      const auto packed = slots_[slot];
+      if ((packed ^ hash) & tag_mask_) continue;
+      const auto id = (packed & ~tag_mask_) - 1;
+      const auto& entry = At(id);
+      if (entry.hash == hash && View(entry) == text) return id;
+    }
+    return -1;
   }
   int64_t Append(std::string_view text, size_t hash);
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
@@ -82,8 +97,9 @@ class StringPool {
   }
   std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
-  // The bytes of its longest string.
+  // The bytes of its longest string, and of all of them.
   size_t longest() const { return longest_; }
+  size_t bytes() const { return bytes_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
@@ -118,7 +134,7 @@ class StringPool {
   std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<std::pmr::vector<Entry>> pages_;
   size_t size_ = 0;
-  size_t longest_ = 0;
+  size_t longest_ = 0, bytes_ = 0;
   size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };
@@ -282,10 +298,14 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const QueryState* query = nullptr, std::span<CollectedColumn> collected = {});
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
+// For the functions of GroupState that map three or four keys, or tuples to count: makes a table from the dictionary entries of each text
+// key that comes as their numbers to the strings of the groups, and offers what is known of short texts to the others.
+void PrepareTexts(const KernelScratch&, const BoundPlan&, std::span<const Column>, size_t rows, GroupState&);
 // Rows for a count of distinct tuples: the keys of the count, and one or zero
 // for each tuple.
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const BoundPlan& count_plan,
-                   const GroupState& tuples, size_t begin, size_t count);
+                   const GroupState& tuples, size_t begin, size_t count, uint64_t coded_text_mask = 0);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,
-    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr);
+    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr,
+    uint64_t coded_text_mask = 0, uint64_t counted_text_mask = 0);
 }  // namespace quixote::detail

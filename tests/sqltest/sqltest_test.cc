@@ -10,12 +10,17 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
+#include "list_apply.h"
 #include "program.h"
+#include "run.h"
 #include "running.h"
 #include "runtime_factory.h"
+#include "sort.h"
+#include "sql/cardinality.h"
 #ifndef _WIN32
 #include <csignal>
 #include <cstdlib>
@@ -149,13 +154,38 @@ void TestStatements() {
   Expect(Contains(rest.out, "1 query and 3 statements in 1 file: 4 failed") && Contains(rest.out, "it did not. 1 test after it did not run"), "four failures in one file", rest);
 }
 
+// Programs in Sancho have empty lines, and rows in an order. A `?` stands behind the type of a column that can have missing values.
+void TestPrograms() {
+  const std::string table = "statement ok\nCREATE TABLE t AS SELECT * FROM (VALUES (2.5::DOUBLE, 'b'), (1.5, 'a')) AS v(x, s)\n\n";
+  const std::string program = "program\ninput t\n  x : float?\n  s : text\n\n\ntable r: each row of t\n  keep x, s\n\n----\n";
+  Passes(table + program + "x float64?  s utf8\n2.5  b\n1.5  a\n\nquery\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n");
+  Fails(table + program + "x float64?  s utf8\n1.5  a\n2.5  b\n", 4, "the rows differ");
+  Fails(table + program + "x float64  s utf8\n2.5  b\n1.5  a\n", 4, "the names or types of the columns differ");
+  Fails(table + program + "x float64?  s utf8?\n2.5  b\n1.5  a\n", 4, "the names or types of the columns differ");
+  Fails(table + program, 4, "the answer is missing");
+  Fails(program + "x float64?  s utf8\n", 1, "this failed");
+  Passes("program error Invalid\ninput t\n  x : float\n\ntable r: each row of s\n----\nline 4, column 22: there is no table 's' above\n");
+  Fails("program error Invalid\ninput t\n  x : float\n\ntable r: each row of s\n----\nline 4, column 2:\n", 1, "the error message does not contain");
+  Fails(table + "program error Invalid\ninput t\n  s : text\n\ntable r: each row of t\n  keep s\n----\nline\n", 4, "this has to fail, and it did not");
+  const std::string uses = "program\nuse twice from \"a/b.sancho\"\ninput t\n  x : float?\ntable r: each row of t\n  y = twice(x)\n----\ny float64?\n";
+  Passes(table + "file a/b.sancho\nfunction twice(x) = 2 * x\n\nlet unused = 3\n----\n\n" + uses + "5.0\n3.0\n");
+  Fails(table + uses + "5.0\n3.0\n", 4, "there is no file 'a/b.sancho'");
+  Fails("file a/b.sancho\nlet x = 1\n", 1, "a line ---- is missing behind the file");
+  Fails("file\nlet x = 1\n----\n", 1, "write it like this");
+  Fails("program rowsort\ninput t\n----\n", 1, "`program` stands alone");
+  Fails("program error\ninput t\n----\nx\n", 1, "`program error` needs one kind of error");
+  Fails("program\ninput t\n  x : float\n\nquery\nSELECT 1\n", 1, "a line ---- is missing");
+  Fails("program\n----\nx\n", 1, "the program is missing");
+  Fails("# Why.\nskipif duckdb\nprogram\ninput t\n----\nx\n", 3, "DuckDB never runs a program");
+}
+
 // A mistake in a file is a failure, also where the rest of the file is right.
 void TestMistakes() {
   const std::string good = "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n\n", sql = "\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n";
   Passes(good);
   for (const std::string word : {"spils", "spills", "tolerance", "sort", "Rowsort"}) Fails(good + "query " + word + sql, 7, "`query` can have one more word");
   Fails(good + "query rowsort nosort" + sql, 7, "`query` can have one more word");
-  Fails(good + "querry" + sql, 7, "a test begins with `statement` or `query`, and not with `querry`");
+  Fails(good + "querry" + sql, 7, "a test begins with `statement`, `query`, `program` or `file`, and not with `querry`");
   Fails(good + "query\nSELECT 1::BIGINT AS x\n\n----\nx int64\n1\n", 7, "a line ---- is missing");
   Fails(good + "query\nSELECT\n\n  1::BIGINT AS x\n----\nx int64\n1\n", 7, "a line ---- is missing");
   Fails(good + "query\n", 7, "the SQL is missing");
@@ -168,7 +198,7 @@ void TestMistakes() {
     Fails(good + "statement count" + count + "\nCREATE TABLE t (x BIGINT)\n", 7, count == "" || count == " 1 2" ? "`statement` needs one of these" : "needs the number of rows");
   for (const std::string kind : {"", " invalid", " Internal", " Cancelled", " Invalid Type"})
     Fails(good + "statement error" + kind + "\nSELECT 1\n----\nx\n", 7, "`statement error` needs one kind of error: Invalid, Type, NotImplemented, ResourceLimit, IO");
-  Fails(good + "set threads 1\n", 7, "a test begins with `statement` or `query`");
+  Fails(good + "set threads 1\n", 7, "a test begins with `statement`, `query`, `program` or `file`");
   Fails("# Only a comment.\n", 1, "the file has no tests");
   Fails("", 1, "the file has no tests");
 
@@ -178,6 +208,17 @@ void TestMistakes() {
   Fails(good + "# Why.\nskipif sqlite\n" + good, 8, "only `skipif duckdb` is known");
   Fails(good + "# Why.\nskipif duckdb\n\n" + good, 9, "has to follow `skipif`");
   Fails(good + "# Why.\nskipif duckdb\n", 8, "has to follow `skipif`");
+
+  const std::string limit = "answers with 64 KiB\n", needs = "a query with its answer has to follow `answers with`";
+  Passes(limit + good);
+  Passes("# Why.\n" + limit + "skipif duckdb\n" + good + "# Why.\nskipif duckdb\n" + limit + good);
+  Fails(good + limit + "skipif duckdb\n" + good, 8, "say why DuckDB differs");
+  Fails(good + limit + limit + good, 8, "the query already has a line `answers with`");
+  for (const std::string words : {"", " with", " with KiB", " with 0 KiB", " with 1.5 KiB", " with -1 KiB", " with 64", " with 64 MiB", " with 64 KiB more"})
+    Fails(good + "answers" + words + "\n" + good, 7, "write it like this, with a whole number: `answers with 160 KiB`");
+  for (const auto& next : Words{"statement ok\nCREATE TABLE t (x BIGINT)\n", "statement error Invalid\nSELECT 1\n----\nx\n", "query same\nSELECT 1 AS x\n", "\nquery" + sql, "foreach x a b\n"})
+    Fails(good + limit + next, 8, needs);
+  Fails(good + limit, 7, needs);
 }
 
 void TestLoops() {
@@ -313,6 +354,8 @@ i int64  name utf8
   Expect(outcome.code == 1 && outcome.out == expected, "this picture:\n" + expected, outcome);
   const auto stress = Call({"--stress", path});
   Expect(Contains(stress.out, path + ":5  the rows differ (with --stress --threads 2)\n") && Contains(stress.out, "    again: sqltest --stress --threads 2 " + path + ":5\n"), "a failure that says how it ran", stress);
+  const auto ordered = Call({"--stress", "--threads", "2", "--order", "7", path});
+  Expect(ordered.code == 1 && Contains(ordered.out, "    again: sqltest --stress --threads 2 --order 7 " + path + ":5\n"), "a failure that says in which order it ran", ordered);
   const auto terminal = Call({path}, true);
   Expect(Contains(terminal.out, "\x1b[31m- 4        for   <- expected\x1b[0m"), "colors at a terminal", terminal);
 
@@ -461,15 +504,19 @@ void TestArguments() {
   refuses({"--complete", folder}, "--complete needs one file");
   Write("folder/a/three.tests", "");
   refuses({folder}, "three.tests would never run");
+  refuses({"--order", "1", good}, "--order needs --stress");
   refuses({"--list", good + ":1"}, "--list needs whole files");
   refuses({"--list", "--complete", good}, "--list needs whole files");
   const auto list = Call({"--list", Write("list.test", "foreach x a b\n\n# Why\nskipif duckdb\nquery rowsort\nSELECT '\t${x}' AS \"y\"\n----\ny utf8\n\"\\t${x}\"\n\nendloop\n\n"
-                                                       "statement count 1\nCREATE TABLE t AS SELECT 1\n\nstatement error Invalid\nSELECT 1 +\n----\nSQL\n")});
+                                                       "statement count 1\nCREATE TABLE t AS SELECT 1\n\nstatement error Invalid\nSELECT 1 +\n----\nSQL\n\n"
+                                                       "file a\nlet x = \"y\"\n----\n\nfile b\n----\n\nprogram error Invalid\nuse z from \"a\"\n----\nz\n")});
   const std::string file = "{\"file\": \"" + (kFolder / "list.test").generic_string() + "\", ";
   Expect(list.code == 0 && list.out == file + R"("line": 5, "loop": "x = a", "sql": "SELECT '\u0009a' AS \"y\"", "duckdb_differs": "Why", "rowsort": true, "answer": [["y utf8"], ["\"\\ta\""]]})" "\n" +
                                            file + R"("line": 5, "loop": "x = b", "sql": "SELECT '\u0009b' AS \"y\"", "duckdb_differs": "Why", "rowsort": true, "answer": [["y utf8"], ["\"\\tb\""]]})" "\n" +
                                            file + R"("line": 13, "loop": "", "sql": "CREATE TABLE t AS SELECT 1", "duckdb_differs": "", "count": 1})" "\n" +
-                                           file + R"("line": 16, "loop": "", "sql": "SELECT 1 +", "duckdb_differs": "", "kind": "Invalid", "error": "SQL"})" "\n", "the tests as JSON", list);
+                                           file + R"("line": 16, "loop": "", "sql": "SELECT 1 +", "duckdb_differs": "", "kind": "Invalid", "error": "SQL"})" "\n" +
+                                           file + R"("line": 28, "loop": "", "sql": "use z from \"a\"", "duckdb_differs": "", "kind": "Invalid", "error": "z", "program": true, )"
+                                                  R"("refused": "Sancho error at line 1, column 5: there is no 'z' in a\u000a    it has x", "files": {"a": "let x = \"y\"", "b": ""}})" "\n", "the tests as JSON", list);
   const auto help = Call({"--help"});
   Expect(help.code == 0 && Contains(help.out, "usage: sqltest"), "help", help);
 
@@ -493,7 +540,7 @@ void TestPage() {
     if (line.starts_with("```")) inside = line == "```text", examples += "\n";
     else if (inside) examples += line + "\n";
   }
-  for (const std::string word : {"statement ok", "statement count", "statement error", "query\n", "query rowsort", "foreach", "skipif"})
+  for (const std::string word : {"statement ok", "statement count", "statement error", "query\n", "query rowsort", "foreach", "skipif", "answers with"})
     CHECK(Contains(examples, "\n" + word));
   Passes(examples);
 }
@@ -551,6 +598,16 @@ void TestLastWords() {
   }, nothing, SIGABRT);
   Expect(crash == "\nThese tests had not ended:\n  a.test:0\n  folder/b.test:0\n  c.test:120\n", "three running tests", {0, crash, ""});
 
+  // Another thread that writes all the time does not get between the names.
+  const auto noise = InProcess([] {
+    const sqltest::Running a("a.test"), b("folder/b.test");
+    std::atomic<bool> writes = false;
+    std::thread([&] { while (write(STDOUT_FILENO, ".", 1) == 1) writes = true; }).detach();
+    while (!writes) std::this_thread::yield();
+    std::abort();
+  }, nothing, SIGABRT);
+  Expect(Contains(noise, "\nThese tests had not ended:\n  a.test:0\n  folder/b.test:0\n"), "the names in one piece", {0, noise.substr(noise.size() - std::min<std::size_t>(noise.size(), 500)), ""});
+
   // Two files that would run for hours, and one that ends.
   const std::string slow = "query\nSELECT 1 AS x\n----\nx int64\n1\n\nquery\nSELECT count(*) AS n FROM range(1000000000000) AS r(i) WHERE i % 7 = 3\n----\nn int64\n1\n";
   const Words files{Write("hang/one.test", slow), Write("hang/quick.test", "query\nSELECT 1 AS x\n----\nx int64\n1\n"), Write("hang/two.test", slow)};
@@ -568,28 +625,52 @@ void TestLastWords() {
 
 void TestStress() {
   auto& rows = quixote::detail::RowsPerContext();
-  const auto usual = rows.load();
+  auto& heaps = quixote::detail::HeapsBytes();
+  auto& steps = quixote::detail::sort_step_rows;
+  auto& look = quixote::sql::RowsWorthALook();
+  auto& elements = quixote::detail::ElementsAtOnce();
+  const auto usual = rows.load(), usual_heaps = heaps.load(), usual_look = look.load(), usual_elements = elements.load();
+  const auto usual_steps = steps;
   const auto path = Write("stress.test", "query\nSELECT 1::BIGINT AS x\n----\nx int64\n1\n");
   Call({path});
-  CHECK(usual > 1 && rows == usual);
+  CHECK(usual > 1 && rows == usual && usual_heaps > 1 && heaps == usual_heaps && steps.output == usual_steps.output && usual_look > 1 && look == usual_look &&
+        usual_elements > 3 && elements == usual_elements);
   const auto outcome = Call({"--stress", path});
-  Expect(outcome.code == 0 && rows == 1 && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
-  rows = usual;
+  Expect(outcome.code == 0 && rows == 1 && heaps == 1 && look == 1 && elements == 3 && steps.output < usual_steps.output && Contains(outcome.out, "with --stress"), "small limits only with --stress", outcome);
+  rows = usual, heaps = usual_heaps, look = usual_look, elements = usual_elements, steps = usual_steps;
 }
 
 // A query with little memory is right, or says that it needs more. Everything else is a failure.
 void TestLittleMemory() {
   // The sort has to write to disk with 256 KiB, and it cannot run with 1 KiB.
-  const std::string sorts = "query\nSELECT max(i) AS m, count(*) AS n FROM (SELECT i, row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n2999     3000\n";
+  const std::string sorts = "query\nSELECT max(r) AS m, count(*) AS n FROM (SELECT row_number() OVER (ORDER BY i % 97, i) AS r FROM range(3000) AS t(i)) AS s\n----\nm int64  n int64\n3000     3000\n";
   const auto sort = Write("sort.test", sorts);
   for (const std::string stress : {"", "--stress"}) {
     Words arguments{"--memory", "256", sort};
     if (!stress.empty()) arguments.insert(arguments.begin(), stress);
     const auto written = Call(arguments);
-    Expect(written.code == 0 && Contains(written.out, stress.empty() ? "1 query wrote to disk and 0 needed more memory" : "2 queries wrote to disk and 0 needed more memory"), "a sort that writes to disk", written);
+    Expect(written.code == 0 && Contains(written.out, stress.empty() ? "1 query wrote to disk and 0 needed more memory" : sqltest::ContextsCanStand() ? "3 queries wrote to disk and 0 needed more memory" : "2 queries wrote to disk and 0 needed more memory"), "a sort that writes to disk", written);
   }
   const auto none = Call({"--memory", "1", sort});
   Expect(none.code == 0 && Contains(none.out, "0 queries wrote to disk and 1 needed more memory"), "a sort without memory", none);
+
+  // The same sort has to answer. Only one thread is asked, and only with so much memory.
+  const auto enough = Write("enough.test", "answers with 256 KiB\n" + sorts), little = Write("little.test", sorts + "\n# Why.\nanswers with 1 KiB\n" + sorts);
+  for (const Words& arguments : {Words{"--little-memory", enough}, {"--threads", "2", "--memory", "1", little}, {"--stress", "--little-memory", little}, {little}}) {
+    const auto passes = Call(arguments);
+    Expect(passes.code == 0, "a query that has to answer does, or it is not asked", passes);
+  }
+  // With less than that it may still say that it needs more.
+  const auto less = Call({"--threads", "1", "--memory", "1", enough});
+  Expect(less.code == 0 && Contains(less.out, "0 queries wrote to disk and 1 needed more memory"), "a query that has to answer, with less memory", less);
+  const auto numbers = Call({"--little-memory", enough});
+  Expect(Contains(numbers.out, "1 query and 0 statements in 1 file passed, with --little-memory. In 4 runs,"), "the numbers are those of the four runs", numbers);
+  for (const Words& arguments : {Words{"--little-memory", little}, {"--threads", "1", "--memory", "1", little}, {"--threads", "1", "--memory", "2", little}}) {
+    const auto fails = Call(arguments);
+    Expect(fails.code == 1 && Contains(fails.out, "1 failed") && Contains(fails.out, "little.test:9") &&
+               Contains(fails.out, "this has to answer with 1 KiB, and it needed more memory. If the change is meant to need more, raise the number") && Contains(fails.out, "again: sqltest --threads 1 --memory "),
+           "a query that has to answer and does not", fails);
+  }
 
   const auto wrong = Call({"--little-memory", Write("wrong.test", "statement ok\nCREATE TABLE t AS SELECT i FROM range(20000) AS r(i)\n\nquery\nSELECT 1 AS x\n----\nx int64\n2\n")});
   Expect(wrong.code == 1 && Contains(wrong.out, "the rows differ (with --memory 256)") && Contains(wrong.out, "again: sqltest --memory 256 "), "a wrong answer with little memory", wrong);
@@ -610,6 +691,7 @@ int main() {
   TestOrder();
   TestSame();
   TestStatements();
+  TestPrograms();
   TestMistakes();
   TestLoops();
 #ifndef _WIN32

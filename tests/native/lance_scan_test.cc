@@ -213,11 +213,13 @@ void Refusals() {
     if (text.find(part) == std::string::npos) std::cerr << text << "\n";
     return text.find(part) != std::string::npos;
   };
-  for (const char* column : {"wide", "lasted", "picture"})
+  for (const char* column : {"wide", "picture"})
     CHECK(has(Fails(ErrorCode::NotImplemented, [&] { ScanLance(e.session, path("unsupported.lance"), {{column}}); }), column));
   Fails(ErrorCode::NotImplemented, [&] { ScanLance(e.session, path("unsupported.lance")); });
   // The columns beside them can be read.
-  CHECK(ScanLance(e.session, path("unsupported.lance"), {{"id"}}).Collect().num_rows() == 10);
+  const auto beside = ScanLance(e.session, path("unsupported.lance"), {{"id", "lasted"}});
+  CHECK(beside.schema().fields[1].type == Type::Duration(TimeUnit::Second));
+  CHECK(Values(beside.Collect(), 1) == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
   CHECK(has(Fails(ErrorCode::Invalid, [&] { ScanLance(e.session, path("history-2.2.lance"), {{"nope"}}); }), "nope"));
   CHECK(has(Fails(ErrorCode::Invalid, [&] { ScanLance(e.session, path("history-2.2.lance"), {{"id", "id"}}); }), "duplicate"));
   Fails(ErrorCode::IO, [&] { ScanLance(e.session, path("history-2.2.lance"), {}, {.version = 5}); });

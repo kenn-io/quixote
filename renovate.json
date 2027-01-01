@@ -1,0 +1,152 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Four things need more than a new number, so no manager reads them. The code in third_party/ and src/vendor/ and the tables of time zones and letters are copied or generated, and third_party/provenance.json has their hashes. cmake/Vortex.cmake needs a checkout with the same hashes, and CI does not build it. The oneTBB of mise.toml is the oldest that the TBB executor promises to accept. tests/fixtures/parquet/generate.py names the versions that wrote the files beside it."
+  ],
+  "addLabels": ["dependencies"],
+  "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
+  "timezone": "America/New_York",
+  "osvVulnerabilityAlerts": true,
+  "fetchChangeLogs": "off",
+  "prCreation": "not-pending",
+  "constraints": {
+    "ghActionsLock": "v0.3.0"
+  },
+  "pep723": {
+    "managerFilePatterns": ["/^benchmarks/.+\\.py$/"]
+  },
+  "customDatasources": {
+    "llvm-windows": {
+      "description": "The LLVM releases that have the archives for Windows on x86-64 and ARM.",
+      "defaultRegistryUrlTemplate": "https://api.github.com/repos/llvm/llvm-project/releases?per_page=30",
+      "transformTemplates": ["{\"releases\": [$[prerelease = false and $count(assets[$match(name, /^clang\\+llvm-[0-9.]+-(x86_64|aarch64)-pc-windows-msvc\\.tar\\.xz$/)]) = 2].{\"version\": tag_name, \"releaseTimestamp\": published_at}]}"]
+    }
+  },
+  "packageRules": [
+    {
+      "description": ["Pull requests build wheels, SDKs and Windows only with this label. kennlint and the benchmarks are in none of them."],
+      "matchPackageNames": ["!go.kenn.io/**"],
+      "matchFileNames": ["!benchmarks/**"],
+      "addLabels": ["run-wheels"]
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "groupSlug": "github-actions"
+    },
+    {
+      "matchManagers": ["pep621", "pip_requirements"],
+      "groupName": "Python dependencies",
+      "groupSlug": "python-dependencies"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "matchDatasources": ["pypi"],
+      "groupName": "Python dependencies",
+      "groupSlug": "python-dependencies"
+    },
+    {
+      "matchPackageNames": ["ccache/ccache", "Kitware/CMake", "ninja-build/ninja", "rui314/mold"],
+      "groupName": "C++ build tools",
+      "groupSlug": "cpp-build-tools"
+    },
+    {
+      "description": ["Each uv release lists the Python builds that it can install, so a new Python can need a new uv. The Pythons that test the wheels are the newest that uv lists for each minor version."],
+      "matchPackageNames": ["astral-sh/uv", "python"],
+      "groupName": "uv and Python",
+      "groupSlug": "uv-python"
+    },
+    {
+      "description": ["python.org gives the day of a release. Docker Hub gives the day of the last image build, which restarts the 7-day wait."],
+      "matchManagers": ["pyenv"],
+      "overrideDatasource": "python-version"
+    },
+    {
+      "description": ["The version is also in CMakeLists.txt and in the records of its license."],
+      "matchPackageNames": ["nanobind"],
+      "groupName": "nanobind",
+      "groupSlug": "nanobind"
+    },
+    {
+      "matchPackageNames": ["https://github.com/adbc-drivers/validation"],
+      "groupName": "ADBC validation suite",
+      "groupSlug": "adbc-validation"
+    },
+    {
+      "matchFileNames": ["benchmarks/**", "tests/tools/test_clickbench.py"],
+      "groupName": "Benchmark engines",
+      "groupSlug": "benchmark-engines"
+    },
+    {
+      "description": ["prepare_vortex.py writes files for the Vortex of cmake/Vortex.cmake, so it needs the same version."],
+      "matchPackageNames": ["vortex-data"],
+      "enabled": false
+    },
+    {
+      "description": ["The jobs that build the SDKs name their runners in the matrix of wheels.yml, which Renovate does not read. A newer Ubuntu there would need a newer glibc from everybody who uses the SDK."],
+      "matchDepTypes": ["github-runner"],
+      "groupName": "CI runners",
+      "groupSlug": "ci-runners"
+    },
+    {
+      "description": ["From 3.0 on, mold for ARM needs glibc 2.30. The image of the wheels has 2.28."],
+      "matchDepNames": ["github:rui314/mold"],
+      "allowedVersions": "<3"
+    },
+    {
+      "matchManagers": ["mise"],
+      "matchPackageNames": ["uxlfoundation/oneTBB"],
+      "enabled": false
+    },
+    {
+      "description": ["Some LLVM releases have no archive for Windows, so take only those that do."],
+      "matchManagers": ["mise"],
+      "matchPackageNames": ["llvm/llvm-project"],
+      "overrideDatasource": "custom.llvm-windows"
+    },
+    {
+      "description": ["The oldest supported Python changes only on purpose."],
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["dockerfile"],
+      "groupName": "Docker images",
+      "groupSlug": "docker-images"
+    },
+    {
+      "description": ["Release checks name the Ubuntu and AlmaLinux releases that they cover, so only their digests update."],
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["almalinux", "ubuntu"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": ["archlinux"],
+      "versioning": "regex:^base-(?<minor>\\d{8})\\.(?<patch>\\d+)\\.(?<build>\\d+)$"
+    },
+    {
+      "description": ["Group kenn-io releases. The shared release-age preset lets them skip the wait and the weekly window."],
+      "matchPackageNames": ["kenn-io/**", "github.com/kenn-io/**", "go.kenn.io/**"],
+      "groupName": "kenn-io dependencies",
+      "groupSlug": "kenn-io-dependencies"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^CMakeLists\\.txt$/", "/^docs/provenance\\.md$/", "/^third_party/provenance\\.json$/"],
+      "matchStrings": [
+        "(?<depName>nanobind|scikit-build-core) (?<currentValue>\\d+\\.\\d+\\.\\d+)",
+        "\"component\": \"(?<depName>nanobind) license\",\\s+\"version\": \"(?<currentValue>[\\d.]+)\",\\s+\"source\": \"nanobind-[\\d.]+\\.dist-info"
+      ],
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^benchmarks/engines\\.py$/", "/^tests/tools/test_clickbench\\.py$/"],
+      "matchStrings": ["\"(?<depName>[a-z][a-z0-9-]*)==(?<currentValue>\\d[\\w.]*)\""],
+      "datasourceTemplate": "pypi"
+    }
+  ]
+}

@@ -1,5 +1,0 @@
-[[build]]
-name = "register-tiled-tests"
-cwd = "$work"
-argv = ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i",
-  "$source/benchmarks/experiments/tiled_projection/wrapper.patch"]

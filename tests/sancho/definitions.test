@@ -1,0 +1,2008 @@
+# `define` and `measure` at the end of an input or a table name values that travel with it. They are written out where they are used.
+
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (1, 'A', TIMESTAMPTZ '2026-01-05 14:35:00+00', 11.0::DOUBLE, 1::BIGINT), (2, 'A', TIMESTAMPTZ '2026-01-05 14:36:00+00', 12.0, 2), (3, 'B', TIMESTAMPTZ '2026-01-05 14:36:00+00', 5.0, 3), (4, 'A', TIMESTAMPTZ '2026-01-05 14:50:00+00', 13.0, 4), (5, 'A', TIMESTAMPTZ '2026-01-05 15:01:00+00', 20.0, 1)) AS t(id, sym, ts, price, size)
+
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES ('A', TIMESTAMPTZ '2026-01-05 14:31:00+00', 10.0::DOUBLE, 12.0::DOUBLE), ('A', TIMESTAMPTZ '2026-01-05 14:36:00+00', 14.0, 15.0), ('A', TIMESTAMPTZ '2026-01-05 14:49:00+00', 20.0, 22.0)) AS t(sym, ts, bid, ask)
+
+# A value for the row, through a row of another table, and one that is missing because there is no such row.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  define half = floor(ts, 30 min)
+  define over = price - quote.mid
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+
+table result: each row of trades
+  keep paid, over
+  mid = quote.mid
+  bid = trades.quote.bid
+----
+id int64  sym utf8  ts timestamp(ns, UTC)  paid float64  over float64?  mid float64?  bid float64?
+1  A  2026-01-05 14:35:00+00  11.0  0.0  11.0  10.0
+2  A  2026-01-05 14:36:00+00  24.0  -2.5  14.5  14.0
+4  A  2026-01-05 14:50:00+00  52.0  -8.0  21.0  20.0
+5  A  2026-01-05 15:01:00+00  20.0  -1.0  21.0  20.0
+3  B  2026-01-05 14:36:00+00  15.0  NULL  NULL  NULL
+
+# Measures in groups, with a condition for one use, and a definition as a key. A ratio of totals stays one.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  define half = floor(ts, 30 min)
+  define over = price - quote.mid
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+
+table result: each group of trades by sym, half
+  keep volume, vwap
+  large = vwap(where size > 1)
+  worst = max(over)
+  having volume > 0
+  sort by volume down
+----
+sym utf8  half timestamp(ns, UTC)  volume int64  vwap float64?  large float64?  worst float64?
+A  2026-01-05 14:30:00+00  7  12.428571428571429  12.666666666666666  0.0
+B  2026-01-05 14:30:00+00  3  5.0  5.0  NULL
+A  2026-01-05 15:00:00+00  1  20.0  NULL  -1.0
+
+# Over rows of another table that have a name, along the rows, and in a condition about them.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  define half = floor(ts, 30 min)
+  define over = price - quote.mid
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+
+table result: each row of trades
+  let near = trades of sym from ts - 5 min through ts
+  fair = near.vwap
+  most = max(near.paid)
+  step = paid - prior(paid)
+  larger = count(trades as o through ts where o.sym == sym and o.paid > paid)
+  keep only id, fair, most, step, larger
+----
+id int64  fair float64?  most float64?  step float64?  larger int64
+1  11.0  11.0  NULL  0
+2  11.666666666666666  24.0  13.0  0
+4  13.0  52.0  28.0  0
+5  20.0  20.0  -32.0  2
+3  5.0  15.0  NULL  0
+
+# A definition means the columns of its own table, whatever has their names at the place of the use.
+program
+let size = 100
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  define half = floor(ts, 30 min)
+  define over = price - quote.mid
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+
+table result: each row of trades
+  price = 1e0
+  size = 7
+  let part = paid / 2
+  a = part + price
+  keep only id, a
+----
+id int64  a float64
+1  6.5
+2  13.0
+4  27.0
+5  11.0
+3  8.5
+
+# `keep all` hands definitions on, and a table has its own at the end. Those of the only row of a table are there by its name.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  define half = floor(ts, 30 min)
+  define over = price - quote.mid
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+
+table dear: each row of trades where price > 11
+  keep all
+  let twice = paid * 2
+  double = twice
+  measure total = sum(double)
+
+table all_of_it: one group of trades
+  n = count()
+  top = max(price)
+  define per_row = top / n
+
+table result: each group of dear by sym
+  keep vwap, total
+  share = total / all_of_it.per_row
+----
+sym utf8  vwap float64?  total float64  share float64?
+A  13.714285714285714  192.0  48.0
+
+# A table of groups defines values of its groups, also from its own rows before. A function takes rows and reads their measure.
+program
+function doubled(rows_) = rows_.vwap * 2
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  define half = floor(ts, 30 min)
+  define over = price - quote.mid
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+
+table halves: each group of trades by sym, half
+  keep vwap, volume
+  define earlier = last(halves of sym before half)
+  define change = vwap - earlier.vwap
+  measure largest = max(change)
+
+table moves: each row of halves
+  keep change
+
+table tops: each group of halves by sym
+  volume = sum(volume)
+  keep largest
+
+table result: each row of trades
+  let near = trades of sym through ts
+  a = doubled(near)
+  b = last(moves of sym through half - 30 min).change
+  hindsight c = tops[sym].largest
+  keep only id, a, b, c
+----
+id int64  a float64?  b float64?  c float64?
+1  22.0  NULL  7.571428571428571
+2  23.333333333333332  NULL  7.571428571428571
+4  24.857142857142858  NULL  7.571428571428571
+5  26.75  NULL  7.571428571428571
+3  10.0  NULL  NULL
+
+# A measure with a condition, also inside of another one and for other rows. It is that of its own table, and not one with the same name where it is used.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  measure vwap = max(bid)
+  measure large = min(bid)
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure vwap = sum(price * size) / sum(size)
+  measure large = vwap(where size > 1)
+  measure small = trades.vwap(where size == 1)
+
+table result: each row of quotes
+  let near = trades of sym from ts - 20 min through ts
+  a = near.vwap
+  b = near.large
+  c = near.small
+  d = near.vwap(where near.price < bid - 2)
+  e = near.large(where near.price < bid - 2)
+  keep only ts, a, b, c, d, e
+----
+ts timestamp(ns, UTC)  a float64?  b float64?  c float64?  d float64?  e float64?
+2026-01-05 14:31:00+00  NULL  NULL  NULL  NULL  NULL
+2026-01-05 14:36:00+00  11.666666666666666  12.0  11.0  11.0  NULL
+2026-01-05 14:49:00+00  11.666666666666666  12.0  11.0  11.666666666666666  12.0
+
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  measure vwap = max(bid)
+  measure large = min(bid)
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure vwap = sum(price * size) / sum(size)
+  measure large = vwap(where size > 1)
+  measure small = trades.vwap(where size == 1)
+
+table result: each group of trades by sym
+  a = trades.vwap(where size > 1)
+  b = large(where price > 12)
+  c = trades.small(where price > 11)
+----
+sym utf8  a float64?  b float64?  c float64?
+A  12.666666666666666  13.0  20.0
+B  5.0  NULL  NULL
+
+# A measure knows its rows also if none of its functions names a column.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure fills = count()
+  measure large = count(where size > 1)
+  measure points = sum(10) - fills
+
+table result: each row of quotes
+  let near = trades of sym from ts - 20 min through ts
+  a = near.fills
+  b = near.large
+  c = near.points
+  d = near.fills(where near.price > 11)
+  e = near.points(where near.price > 11)
+----
+sym utf8  ts timestamp(ns, UTC)  a int64  b int64  c int64  d int64  e int64
+A  2026-01-05 14:31:00+00  0  0  0  0  0
+A  2026-01-05 14:36:00+00  2  1  18  1  9
+A  2026-01-05 14:49:00+00  2  1  18  1  9
+
+# A measure can look into another table once for all of its rows.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure closing = last(quotes of last(sym) through max(ts)).bid
+
+table result: each group of trades by sym
+  keep closing
+  small = closing(where price < 13)
+----
+sym utf8  closing float64?  small float64?
+A  20.0  14.0
+B  NULL  NULL
+
+# The name of a row in a body is that of no other row or value where it is used.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define q = 1
+  define higher = count(quotes as q where q.sym == sym and q.bid > bid)
+
+table result: each row of quotes
+  keep q
+  let o = last(quotes of sym before ts)
+  hindsight a = higher
+  hindsight b = o.higher
+----
+sym utf8  ts timestamp(ns, UTC)  q int64  a int64  b int64?
+A  2026-01-05 14:31:00+00  1  2  NULL
+A  2026-01-05 14:36:00+00  1  1  2
+A  2026-01-05 14:49:00+00  1  0  1
+
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define higher = count(quotes as q where q.sym == sym and q.bid > bid)
+
+table result: each row of quotes
+  let q = last(quotes of sym before ts)
+  hindsight a = higher
+  hindsight b = q.higher
+  c = q.bid
+----
+sym utf8  ts timestamp(ns, UTC)  a int64  b int64?  c float64?
+A  2026-01-05 14:31:00+00  2  NULL  NULL
+A  2026-01-05 14:36:00+00  1  2  10.0
+A  2026-01-05 14:49:00+00  0  1  14.0
+
+# `ask` with a dot behind it is a row of the count, and by itself it is the column of the table that has the definition.
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define lower = count(quotes as ask through ts where ask.bid < bid and ask.ask < ask)
+
+table result: each row of quotes
+  ask = -1
+  y = lower
+----
+sym utf8  ts timestamp(ns, UTC)  ask int64  y int64
+A  2026-01-05 14:31:00+00  -1  0
+A  2026-01-05 14:36:00+00  -1  1
+A  2026-01-05 14:49:00+00  -1  2
+
+# Of a row that is not there a definition is missing, as a column is. What was accepted where it stands works also where a value is known to be there.
+statement ok
+CREATE TABLE costs AS SELECT * FROM (VALUES (1, 'A', 5.0::DOUBLE), (2, 'A', NULL), (3, 'B', NULL)) AS t(id, sym, fee)
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+  define paid = fee otherwise 0
+  define seen = paid if fee is present else 1.5
+  define high = 1 if paid > 1 else 0
+  measure total = sum(fee otherwise 0)
+
+table result: each row of costs
+  let following = costs[id + 1]
+  a = paid
+  b = seen
+  c = following.paid
+  d = following.high
+  e = following.id
+----
+id int64  a float64  b float64  c float64?  d int64?  e int64?
+1  5.0  5.0  0.0  0  2
+2  0.0  1.5  0.0  0  3
+3  0.0  1.5  NULL  NULL  NULL
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+  define paid = fee otherwise 0
+  define seen = paid if fee is present else 1.5
+  define high = 1 if paid > 1 else 0
+  measure total = sum(fee otherwise 0)
+
+table result: each group of costs by sym
+  keep total
+  b = total(where fee is present)
+----
+sym utf8  total float64  b float64
+A  5.0  5.0
+B  0.0  0.0
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+  define paid = fee otherwise 0
+  define seen = paid if fee is present else 1.5
+  define high = 1 if paid > 1 else 0
+  measure total = sum(fee otherwise 0)
+
+table result: each row of costs where fee is present
+  keep paid
+  a = seen
+----
+id int64  paid float64  a float64
+1  5.0  5.0
+
+# The same of the only row of a table that can be empty.
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+
+table whole: one group of costs
+  n = count()
+  fee = max(fee)
+
+table few: each row of whole where n >= 10
+  keep n
+  define rows_ = float(n)
+  define words = "many" if n > 2 else "few"
+
+table result: each row of costs
+  a = few.rows_
+  b = few.words
+----
+id int64  a float64?  b utf8?
+1  NULL  NULL
+2  NULL  NULL
+3  NULL  NULL
+
+program
+input costs
+  key id : int
+  sym : text
+  fee : float?
+
+table whole: one group of costs
+  n = count()
+  fee = max(fee)
+
+table few: each row of whole where n >= 3
+  keep n
+  define rows_ = float(n)
+  define words = "many" if n > 2 else "few"
+
+table result: each row of costs
+  a = few.rows_
+  b = few.words
+----
+id int64  a float64?  b utf8?
+1  3.0  many
+2  3.0  many
+3  3.0  many
+
+# The condition is for the rows of the table, also if each of them looks into another one.
+statement ok
+CREATE TABLE limits AS SELECT * FROM (VALUES ('A', 10.0::DOUBLE), ('B', 4.0)) AS t(sym, most)
+
+program
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+input limits
+  key sym : text
+  most : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define over = price - last(quotes of sym through ts).mid
+  measure worst = max(over)
+  measure room = max(price - limits[sym].most)
+
+table result: each group of trades by sym
+  keep worst, room
+  large_worst = worst(where size > 1)
+  large_room = room(where size > 1)
+----
+sym utf8  worst float64?  room float64?  large_worst float64?  large_room float64?
+A  0.0  10.0  -2.5  3.0
+B  NULL  1.0  NULL  1.0
+
+# What a body can say is checked where it stands, also if nobody uses it.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = nothing
+table r: each row of trades
+  a = 1
+----
+line 6, column 14: there is no 'nothing' in 'trades' above
+    trades has sym, ts, price, size
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = price * sym
+table r: each row of trades
+  a = 1
+----
+line 6, column 20: `*` is for numbers, and one side is text
+    texts are joined by `concat(a, b)`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = x + 1
+table r: each row of trades
+  a = 1
+----
+line 6, column 14: 'x' uses itself
+    a definition can only use those above it
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = trades
+table r: each row of trades
+  a = 1
+----
+line 6, column 14: 'trades' is the table itself, and one value is needed
+    write one of its columns, such as `sym`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = sum(price)
+table r: each row of trades
+  a = 1
+----
+line 6, column 14: `sum` needs many rows, and a definition is about one row
+    a value of many rows has a name by `measure x = …`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = prior(price)
+table r: each row of trades
+  a = 1
+----
+line 6, column 14: a definition is about one row, and this looks at those around it
+    calculate it in a table, as a column of its own
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure x = sum(last 5 rows of price)
+table r: each row of trades
+  a = 1
+----
+line 6, column 19: a measure is about its own rows, and this looks at those around it
+    calculate it in a table, as a column of its own
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure x = price * 2 + sum(size)
+table r: each row of trades
+  a = 1
+----
+line 6, column 15: 'price' has many values here
+    one value of many rows is for example `max(price)`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure x = 3
+table r: each row of trades
+  a = 1
+----
+line 6, column 15: the measure 'x' is no value of many rows
+    a value of one row has a name by `define x = …`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = quotes
+table r: each row of trades
+  a = 1
+----
+line 13, column 14: 'quotes' is a table with many rows
+    write one of them, such as `last(quotes of sym through ts)`, or `quotes[id]`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = quotes of sym through ts
+table r: each row of trades
+  a = 1
+----
+line 13, column 14: these are many rows, and one value is needed
+    write one of its columns, such as `last(quotes of sym through ts).sym`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure total = sum(size)
+  measure x = max(total)
+table r: each row of trades
+  a = 1
+----
+line 6, column 19: an aggregate inside of another one
+    in `total`, used in line 7, column 19
+    give the inner one a name in a table of its own
+
+
+# Its form, its name and its place.
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x(a) = a
+table r: each row of trades
+  a = 1
+----
+line 6, column 11: a definition has no parameters
+    a calculation with parameters is a `function` in the first column
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x
+table r: each row of trades
+  a = 1
+----
+line 6, column 11: expected '=', found the end of the line
+    write for example `define paid = price * size`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define price = 3
+table r: each row of trades
+  a = 1
+----
+line 6, column 10: 'price' is a column of 'trades'
+    choose another name
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = 1
+  measure x = sum(size)
+table r: each row of trades
+  a = 1
+----
+line 7, column 11: 'x' is already defined above
+    choose another name
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define x = 1
+  more : int
+table r: each row of trades
+  a = 1
+----
+line 7, column 3: this line comes too late
+    an input has its columns first, and then `define` and `measure`
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+table r: each row of trades
+  define z = 3
+  b = 2
+----
+line 8, column 3: this line comes too late
+    `define` and `measure` stand at the end of a table
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+table r: each row of trades
+  keep all
+  hindsight define z = 3
+----
+line 8, column 3: a `define` is not in the result, so it needs no mark
+    mark the columns that use it
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  measure vwap = max(price)
+table r: each row of trades
+  keep all
+  define vwap = 3
+----
+line 9, column 10: 'vwap' is already defined in 'trades', and `keep all` hands it on
+    choose another name
+
+
+# Where a definition or a measure cannot stand.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = vwap
+----
+line 18, column 7: 'vwap' is a measure, and needs many rows
+    a table of groups has the rows of each group. For others write `let near = trades of …`, and then `near.vwap`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = quote
+----
+line 18, column 7: 'quote' is a row
+    write one of its columns, such as `quote.sym`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = paid(price)
+----
+line 18, column 7: 'paid' is defined in 'trades' and no function
+    write `paid`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  a = paid
+----
+line 18, column 7: 'paid' has many values in a group
+    write for example `max(paid)`, or put it behind `by`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  a = quote.mid
+----
+line 18, column 7: 'quote' is a row for each member of a group
+    write for example `max(quote.bid)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  a = max(vwap)
+----
+line 18, column 11: 'vwap' is a measure, which is about many rows itself, so no aggregate can stand around it
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  a = vwap(price)
+----
+line 18, column 7: the measure 'vwap' takes only a condition
+    write `vwap`, or for example `vwap(where price > 10)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  a = vwap()
+----
+line 18, column 7: the measure 'vwap' takes only a condition
+    write `vwap`, or for example `vwap(where price > 10)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  a = vwap(where nope > 1)
+----
+line 18, column 18: there is no 'nope' here
+    trades has id, sym, ts, price, size, and defined: paid, quote, volume, vwap
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  keep paid
+----
+line 18, column 3: `keep` is for a table of rows, or for measures
+    a group has many rows; write for example `price = max(price)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by vwap
+  n = count()
+----
+line 17, column 34: a group key is calculated for each row, and the measure 'vwap' is about a whole group
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym where vwap > 1
+  n = count()
+----
+line 17, column 44: `where` chooses the rows of the groups, and the measure 'vwap' is about a whole group
+    for a condition on the finished groups write `having`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = quote.vwap
+----
+line 18, column 13: 'quotes' has no column 'vwap'
+    it has sym, ts, bid, and defined: best, mid
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = quote.best
+----
+line 18, column 13: 'best' is a measure of many rows, and this is one row
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  keep quote
+----
+line 18, column 8: 'quote' is a row
+    write one of its columns, such as `quote.sym`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = near.paid
+----
+line 19, column 12: these are many rows, and one value is needed
+    write for example `max(near.paid)`, with a name for the rows by `let`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = max(near.vwap)
+----
+line 19, column 16: 'vwap' is a measure, which is about many rows itself, so no aggregate can stand around it
+
+program error NotImplemented
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = max(near.quote.bid)
+----
+line 13, column 18: a lookup for each row of another table is not supported yet
+    in `quote`, used in line 19, column 16
+    look it up in that table first, as a column of its own, and read that one here
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = (trades of sym through ts).vwap
+----
+line 18, column 34: the rows need a name for a measure
+    write for example `let near = …` above, and then `near.vwap`
+
+# An `otherwise` without brackets, beside another definition.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  define x = bid - wide otherwise 0
+table r: each row of quotes
+  y = x
+----
+line 7, column 25: `otherwise` can be read in two ways here
+    write `(bid - wide) otherwise 0`, or `bid - (wide otherwise 0)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  define x = wide otherwise bid + 1
+table r: each row of quotes
+  y = x
+----
+line 7, column 19: `otherwise` can be read in two ways here
+    write `wide otherwise (bid + 1)`, or `(wide otherwise bid) + 1`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  measure top = max(wide)
+  measure x = 1 if count() > 5 else top otherwise 0
+table r: one group of quotes
+  keep x
+----
+line 8, column 41: `otherwise` can be read in two ways here
+    write `(1 if count() > 5 else top) otherwise 0`, or `1 if count() > 5 else (top otherwise 0)`
+
+program error NotImplemented
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float?
+  define wide = ask * 2
+  define higher = count(quotes as q where q.bid > bid)
+table r: each row of quotes
+  hindsight y = count(quotes as q where q.higher > 0)
+----
+line 7, column 25: a lookup in a condition about other rows is not supported yet
+    in `higher`, used in line 9, column 43
+
+# The name of a row says nothing without a dot, and a function finds no measure of the table that uses it.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define x = count(quotes as q through ts where q is present)
+table r: each row of quotes
+  y = x
+----
+line 5, column 49: there is no 'q' in 'quotes' above
+    quotes has sym, ts, bid
+
+program error Invalid
+function large(x) = best(where x > 1)
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  measure best = max(bid)
+table r: each group of quotes by sym
+  y = large(bid)
+----
+line 1, column 21: there is no function 'best'
+    in `large`, used in line 8, column 7
+
+# Only a measure takes a condition, and nothing else.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = near.price(where near.size > 1)
+----
+line 19, column 12: only a measure takes a condition, and 'price' is none
+    a function takes one for the rows it goes over, as in `max(near.price where near.size > 1)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = max(near.paid(where near.size > 1))
+----
+line 19, column 16: only a measure takes a condition, and 'paid' is none
+    a function takes one for the rows it goes over, as in `max(near.price where near.size > 1)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = near.quote(where near.size > 1).bid
+----
+line 19, column 12: only a measure takes a condition, and 'quote' is none
+    a function takes one for the rows it goes over, as in `max(near.price where near.size > 1)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = near.vwap(near.price)
+----
+line 19, column 16: unexpected '('
+    behind the name of a measure stands only a condition, as in `near.vwap(where near.price > 10)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = near.vwap()
+----
+line 19, column 16: unexpected '('
+    behind the name of a measure stands only a condition, as in `near.vwap(where near.price > 10)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let near = trades of sym through ts
+  a = near.vwap(where near.nope > 1)
+----
+line 19, column 28: 'trades' has no column 'nope'
+    it has id, sym, ts, price, size, and defined: paid, quote, volume, vwap
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = trades.price(where size > 1)
+----
+line 18, column 14: only a measure takes a condition, and 'price' is none
+    a function takes one for the rows it goes over, as in `max(near.price where near.size > 1)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = last(quotes of sym through ts).mid(where size > 1)
+----
+line 18, column 38: only a measure takes a condition, and 'mid' is none
+    a function takes one for the rows it goes over, as in `max(near.price where near.size > 1)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = last(quotes of sym through ts).best(where size > 1)
+----
+line 18, column 38: 'best' is a measure of many rows, and this is one row
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  a = count(trades as o through ts where o.vwap(where size > 1) > 1)
+----
+line 18, column 44: 'vwap' is a measure of many rows, and this is one row
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+  measure m = trades.price(where size > 1)
+table r: each row of trades
+  keep price
+----
+line 17, column 22: only a measure takes a condition, and 'price' is none
+    a function takes one for the rows it goes over, as in `max(near.price where near.size > 1)`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+  measure m = price(where size > 1)
+table r: each row of trades
+  keep price
+----
+line 17, column 15: 'trades' has no measure 'price'
+    a function of the program takes values, and has a `where` in its body
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+  define m = vwap(where size > 1)
+table r: each row of trades
+  keep price
+----
+line 17, column 14: the measure 'vwap' is about many rows, and a definition is about one row
+    a value of many rows has a name by `measure m = …`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+  define m = trades.vwap(where size > 1)
+table r: each row of trades
+  keep price
+----
+line 17, column 21: the measure 'vwap' is about many rows, and a definition is about one row
+    a value of many rows has a name by `measure m = …`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+  measure m = count(quotes as o where o.best(where size > 1) > 1)
+table r: each row of trades
+  keep price
+----
+line 17, column 41: 'best' is a measure of many rows, and this is one row
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+  measure m = vwap(where volume > 1)
+table r: each row of trades
+  keep price
+----
+line 15, column 20: an aggregate inside of another one
+    in `volume`, used in line 17, column 26
+    give the inner one a name in a table of its own
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+  measure m = vwap(where nope > 1)
+table r: each row of trades
+  keep price
+----
+line 17, column 26: there is no 'nope' in 'trades' above
+    trades has id, sym, ts, price, size, and defined: paid, quote, volume, vwap
+
+
+# Nobody can take its name for something else.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  paid = 1
+----
+line 18, column 3: 'paid' is already defined in 'trades'
+    choose another name, or write `keep paid` for a column with that value
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  let paid = 1
+  a = paid
+----
+line 18, column 7: 'paid' is already defined in 'trades'
+    choose another name, or write `keep paid` for a column with that value
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by sym
+  vwap = 3
+----
+line 18, column 3: 'vwap' is already a measure in 'trades'
+    choose another name, or write `keep vwap` for a column with that value
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each group of trades by paid = 3
+  n = count()
+----
+line 17, column 34: 'paid' is already defined in 'trades'
+    choose another name
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  keep paid, paid
+----
+line 18, column 14: 'paid' is already a column of this table
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table r: each row of trades
+  keep paid
+  paid = 2
+----
+line 19, column 3: 'paid' is already defined in this table
+    choose another name
+
+
+# A table without `keep all`, or without a column that a definition needs, does not hand it on.
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table s: each row of trades
+  keep price
+table r: each group of s by sym
+  a = vwap
+----
+line 20, column 7: there is no 'vwap' here
+    'trades' defines it, and 's' hands on only what it has all columns for, with a line `keep all`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table s: each row of trades
+  keep price
+table r: each group of s by sym
+  keep vwap
+----
+line 20, column 8: there is no 'vwap' here
+    'trades' defines it, and 's' hands on only what it has all columns for, with a line `keep all`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table s: each row of trades
+  keep all except size
+table r: each group of s by sym
+  a = vwap
+----
+line 20, column 7: there is no 'vwap' here
+    'trades' defines it, and 's' hands on only what it has all columns for, with a line `keep all`
+
+program error Invalid
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  define mid = bid * 2
+  measure best = max(bid)
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  define quote = last(quotes of sym through ts)
+  define paid = price * size
+  measure volume = sum(size)
+  measure vwap = sum(paid) / volume
+table s: each row of trades
+  keep all
+  keep only sym, ts, price
+table r: each group of s by sym
+  a = vwap
+----
+line 21, column 7: there is no 'vwap' here
+    's' has it only if `keep only` keeps all columns that it needs

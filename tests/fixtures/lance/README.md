@@ -1,7 +1,7 @@
 # Lance fixtures
 
-These tables are written by Lance's own writer (16.0.0-rc.3, the version that
-Quixote pins), through `rust/quixote_lance/examples/write_fixtures.rs`.
+These tables are written by Lance's own writer (16.0.0-rc.3, which writes the same
+files as the version that Quixote pins), through `rust/quixote_lance/examples/write_fixtures.rs`.
 `lance_scan_test` reads them. A table is a directory. Its files have random names.
 
 - `history-2.2.lance` and `history-2.3.lance`: the same table in two file formats,
@@ -22,7 +22,7 @@ Quixote pins), through `rust/quixote_lance/examples/write_fixtures.rs`.
   | 4 | and `note` starts with `new` instead of `old`, in files of its own |
 
 - `unsupported.lance`: 10 rows with an int64 column `id`, and beside it a decimal256
-  (`wide`), a duration (`lasted`) and a blob (`picture`), which Quixote refuses.
+  (`wide`) and a blob (`picture`), which Quixote refuses, and a duration (`lasted`).
 - `empty.lance`: the columns of the first table and no rows.
 
 Write them again into an empty directory, from `rust/quixote_lance`:

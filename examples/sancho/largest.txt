@@ -1,0 +1,5 @@
+sym   paid
+text  float
+MSFT  105187.5
+AAPL  54075.0
+AAPL  36250.0

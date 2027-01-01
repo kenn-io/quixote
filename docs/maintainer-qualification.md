@@ -86,3 +86,23 @@ only need [AGENTS.md](../AGENTS.md).
 - Stage transferred capsules in an experiment-named directory. The shared
   workspace can contain unrelated capsules with the same basename; retire only
   exact task-owned paths after verifying their canonical copies.
+
+## Formal acceptance series
+
+This is the bar for replacing a part of the engine, such as the scheduler or the
+lookup of groups, and for a claim about the engine as a whole. Pull requests for a
+single change compare medians of several rounds in turns and do not need it.
+
+- Run two series in different orders, each of seven blocks. A block runs the
+  candidate and every control once.
+- The candidate wins at least six of the seven pairs in each series, and its median
+  reaches the target against each control. The first engine had to give 20% more
+  throughput, or half of the peak memory with throughput within 5%.
+- The controls are stock Acero and our page source inside Acero for Parquet, and
+  Acero's own source, filter, project and table for data in memory. Give all of them
+  the same cores, work, allocator and result.
+- Include single and concurrent queries, and the p99 of short queries, both from
+  their planned start and from their real one.
+- Look into every loss above 5% in CPU time or p99 that repeats, before you accept a
+  gain elsewhere.
+- Bytes that move from working memory to held results are not saved.
