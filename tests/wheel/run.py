@@ -80,6 +80,7 @@ def main():
         # The program is the same for each Python, so it is built and tried once.
         with_program = abi == manifest["FULL_SUITE_ABI"]
         run("cmake", "-S", ROOT, "-B", build, "-DBUILD_TESTING=ON", f"-DQUIXOTE_BUILD_COMMAND={'ON' if with_program else 'OFF'}",
+            f"-DQUIXOTE_START_TOGETHER={'ON' if with_program and sys.platform == 'linux' else 'OFF'}",  # As for the library in the wheel.
             f"-DPython_EXECUTABLE={Path(sys.executable).as_posix()}",
             f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}")
         run("cmake", "--build", build, "--target", "_quixote_test", "sqltest", "adbc_dlopen_test", "-j4")
@@ -88,6 +89,8 @@ def main():
             run("cmake", "--build", build, "--target", "quixote_command", "command_test", "-j4")
             for program in (build / f"quixote{ending}", command):
                 run(build / f"command_test{ending}", program)
+            if sys.platform == "linux":
+                run(*python, ROOT / "tests/wheel/start_code.py", build / "quixote")
             if args.artifacts:
                 # Only a program that has passed gets out of here. command_archive.py packs it, as another user than that of a container.
                 folder = args.artifacts / "command"
