@@ -144,31 +144,42 @@ void AnEndedScanHoldsNothing() {
   const auto runtime = MakeTestRuntime({.cpu_threads = kContexts, .io_threads = 1});
   Session session(runtime);
   WriteParquet(session.Sql("SELECT i * 7919 % 1000 AS a, 'text ' || i % 300 AS b FROM range(3000) AS r(i)"), path, {.row_group_rows = 500, .page_rows = 100});
-  const auto plan = detail::QueryAccess::Data(ScanParquet(session, path)).input->scan;
-  std::once_flag once;
-  std::unique_ptr<detail::ScanState> scan;
-  std::atomic<uint64_t> opened{0}, reading{0}, ended{0}, rows{0}, done{0};
-  const auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, size_t index) {
-    const auto& memory = *state.budget()->state();
-    std::call_once(once, [&] {
-      const auto before = memory.Used();
-      scan = plan->Open(state.budget(), {.filtering = false, .outputs = {0, 1}}, kContexts, {});
-      opened = memory.Used() - before;
-    });
-    detail::ScanWork work;
-    const auto next = scan->Next(state, index, 100, work);
-    if (next.status == detail::ScanStatus::Waiting) return detail::InvokeResult::Waiting;
-    if (next.status != detail::ScanStatus::Finished) {
-      rows += next.rows;
-      reading = std::max<uint64_t>(reading, memory.Used());
-      return detail::InvokeResult::Ready;
-    }
-    if (++done == kContexts) ended = memory.Used();
-    return detail::InvokeResult::Finished;
-  }, 64 << 20, {}, kContexts);
-  query->Wait();
-  CHECK(rows == 3000 && reading > opened + 90 * kKiB);  // The decompressor alone takes so much.
-  if (ended > opened + kKiB) throw std::runtime_error("the scan took " + std::to_string(opened) + " bytes when it began, and has " + std::to_string(ended) + " at its end");
+  const auto wanted = detail::QueryAccess::Data(ScanParquet(session, path).Filter(Lit(int64_t{0}).LessEqual(Col("a"))));
+  const auto& plan = *wanted.input->scan;
+  const detail::ScanProjection both{.filtering = false, .outputs = {0, 1}};
+  // The statistics say that all rows pass. So nobody reads the column, and all contexts share some values that stand for it.
+  const detail::ScanProjection passes{.filtering = true, .filters = {0}, .outputs = {1}, .predicates = wanted.plan->predicates};
+  // The dictionaries and the statistics say all that is wanted of the values.
+  detail::ScanProjection summary{.filtering = false, .outputs = {0, 1}, .scalar_reduction = true};
+  summary.summaries.emplace(2, detail::SummaryNeed{.extremes = true, .count = true});
+  for (const auto* projection : std::initializer_list<const detail::ScanProjection*>{&both, &passes, &summary}) {
+    std::once_flag once;
+    std::unique_ptr<detail::ScanState> scan;
+    std::atomic<uint64_t> opened{0}, reading{0}, ended{0}, rows{0}, summaries{0}, done{0};
+    const auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, size_t index) {
+      const auto& memory = *state.budget()->state();
+      std::call_once(once, [&] {
+        const auto before = memory.Used();
+        scan = plan.Open(state.budget(), *projection, kContexts, {});
+        opened = memory.Used() - before;
+      });
+      detail::ScanWork work;
+      const auto next = scan->Next(state, index, 100, work);
+      if (next.status == detail::ScanStatus::Waiting) return detail::InvokeResult::Waiting;
+      if (next.status != detail::ScanStatus::Finished) {
+        rows += next.rows;
+        summaries += next.summary != nullptr;
+        reading = std::max<uint64_t>(reading, memory.Used());
+        return detail::InvokeResult::Ready;
+      }
+      if (++done == kContexts) ended = memory.Used();
+      return detail::InvokeResult::Finished;
+    }, 64 << 20, {}, kContexts);
+    query->Wait();
+    CHECK(rows == 3000 && (projection == &summary) == (summaries > 0));
+    if (projection == &both) CHECK(reading > opened + 90 * kKiB);  // The decompressor alone takes so much.
+    if (ended > opened + 512) throw std::runtime_error("the scan took " + std::to_string(opened) + " bytes when it began, and has " + std::to_string(ended) + " at its end");
+  }
 }
 }  // namespace
 

@@ -694,12 +694,13 @@ struct Context {
   uint64_t starting = 0;
   ReaderNeeds needs;
   std::optional<uint32_t> rests;
+  bool ended = false;
   // Nothing more comes from here. A sort or a join further up can need the memory long before the query ends.
   void LetGo(const std::shared_ptr<QueryBudget>& budget) {
     const auto empty = [](auto&... lists) { (std::remove_reference_t<decltype(lists)>(lists.get_allocator()).swap(lists), ...); };
     decoder = ZstdDecoder(budget);
     empty(columns, chunks, needed_all, levels, indices, position_matches, mask, answers, entry_pauses, new_entries, passing_entries, unused_mask,
-          candidates, filters, output, entries);
+          candidates, filters, output, entries, tellable, summary.extremes, summary.present);
     key = key_values = {};
     selection.reset();
     located.reset();
@@ -919,6 +920,7 @@ class State final : public ScanState {
     return !counted_.empty() && column.null_count == 0 ? counted_[slot].get() : nullptr;
   }
   uint32_t settled_rows_ = 0;  // The largest batch.
+  std::atomic<size_t> ended_{0};  // How many contexts have let go.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
   SelectedPrefix SelectWithEntries(Context&, uint32_t count, SelectedPrefix, ScanWork&);
   bool errors_wait_ = false;  // Whether a predicate that can fail has others behind it.
@@ -3958,7 +3960,11 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         if (part->range && !NextPart(false).range) query.Wake();  // Those that are too many can finish now.
       }
       if (!part->range) {
-        context.LetGo(budget_);
+        if (!std::exchange(context.ended, true)) {
+          context.LetGo(budget_);
+          // All contexts have the same of these. Whoever has ended does not look at them any more.
+          if (ended_.fetch_add(1, std::memory_order_acq_rel) + 1 == contexts_.size()) settled_.clear();
+        }
         return {ScanStatus::Finished, {}, 0};
       }
     } while (!context.end);
