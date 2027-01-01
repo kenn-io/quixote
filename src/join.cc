@@ -2414,10 +2414,8 @@ class BuildStore {
     columns.reserve(schema.fields.size());
     const auto source = [&](size_t out) { return plan_.output_columns.empty() ? out : plan_.output_columns[out]; };
     size_t out = 0;
-    for (; out < schema.fields.size() && source(out) < nleft; ++out) {
-      columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], left_rows, false, &query, room));
-      if (!TakeRoom(schema.fields[out].type, columns.back(), room)) return {};
-    }
+    for (; out < schema.fields.size() && source(out) < nleft; ++out)
+      if (!AddLeftRows(budget, schema.fields[out], out, Columns(left)[source(out)], left_rows, false, query, room, coded_mask, columns)) return {};
     std::pmr::vector<uint32_t> offsets(&resource);
     offsets.resize(right_rows.size());
     if (!GatherBuildColumns(budget, schema, right_rows, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query, room, false, coded_mask, counted_mask))
@@ -2520,18 +2518,24 @@ class BuildStore {
         columns.emplace_back();
         continue;
       }
-      const auto& col = Columns(left)[source(out)];
-      if (out < 64 && (coded_mask & (uint64_t{1} << out)) && Dictionary(col)) {
-        columns.push_back(GatherCodes(budget, col, offsets, consecutive));
-        continue;
-      }
-      columns.push_back(GatherRows(budget, schema.fields[out], col, offsets, consecutive, &query, room));
-      if (!TakeRoom(schema.fields[out].type, columns.back(), room)) return {};
+      if (!AddLeftRows(budget, schema.fields[out], out, Columns(left)[source(out)], offsets, consecutive, query, room, coded_mask, columns)) return {};
     }
     if (!GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; },
                             offsets, columns, &query, room, tested, coded_mask, counted_mask))
       return {};
     return columns;
+  }
+
+  // Copies these rows of the left column that is output column `out`, as codes if they come like that and the next step reads codes. False
+  // if they are texts with more bytes than `room`.
+  static bool AddLeftRows(const std::shared_ptr<QueryBudget>& budget, const Field& field, size_t out, const Column& col, std::span<const uint32_t> rows,
+                          bool consecutive, const QueryState& query, uint64_t& room, uint64_t coded_mask, std::pmr::vector<Column>& columns) {
+    if (out < 64 && (coded_mask & (uint64_t{1} << out)) && Dictionary(col)) {
+      columns.push_back(GatherCodes(budget, col, rows, consecutive));
+      return true;
+    }
+    columns.push_back(GatherRows(budget, field, col, rows, consecutive, &query, room));
+    return TakeRoom(field.type, columns.back(), room);
   }
 
   // Subtracts the bytes of a new text column. False if it was not made because there are too many.

@@ -451,6 +451,8 @@ void LongTextsTakeNoRoom() {
   // If each row stays one row, the batch of the table goes through the joins as it is.
   for (const std::string from : {"f LEFT JOIN a ON k = aid LEFT JOIN b ON j = bid", "f LEFT JOIN a ON k = aid RIGHT JOIN b ON j = bid FULL JOIN b AS c ON j = c.bid WHERE k >= 0"})
     CHECK(most_batches("name", from) == 1);
+  // So do the rows that stay if a few of them find nobody. Their texts would take 76 MB.
+  CHECK(most_batches("name", "f LEFT JOIN a ON k = aid JOIN (SELECT * FROM b WHERE bid <> 3) AS few ON j = bid") == 1);
   // Rows get several partners or none, which nobody knows before the join.
   const std::string some = "f JOIN a ON k = aid JOIN b ON (j + aid) % 14 = bid // 2";
   CHECK(most_batches("name", some) < 6);

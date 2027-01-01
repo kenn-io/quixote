@@ -49,8 +49,8 @@ struct Case {
 // The tables that a case can name, and the rows in each of their batches.
 const std::map<std::string, std::pair<std::string, uint64_t>> kTables{
     {"numbers", {"SELECT i AS k FROM generate_series(0, 79999) AS g(i)", 2000}},
-    {"large", {"SELECT i * 7919 % 80000 AS k, 'row-' || i AS u FROM generate_series(0, 262143) AS g(i)", 32768}},
-    {"stretches", {"SELECT i % 80000 AS k, 'row-' || i AS u FROM generate_series(0, 262143) AS g(i)", 32768}},
+    {"scattered", {"SELECT i * 7919 % 32768 AS k, 'row-' || i AS u FROM generate_series(0, 32767) AS g(i)", 8192}},
+    {"stretches", {"SELECT i AS k, 'row-' || i AS u FROM generate_series(0, 32767) AS g(i)", 8192}},
     {"repeated", {"SELECT i % 130 AS k FROM generate_series(0, 79999) AS g(i)", 2000}},
     {"wide", {"SELECT i AS k, repeat('x', 76800) AS s FROM generate_series(0, 129) AS g(i)", 1}},
     {"rest", {"SELECT i AS k, 'z' AS s FROM generate_series(130, 79999) AS g(i)", 2000}},
@@ -202,7 +202,7 @@ std::vector<Case> Cases() {
   std::string integers, letters;
   for (int c = 0; c < 240; ++c) integers += ", i AS c" + std::to_string(c);
   for (int c = 0; c < 480; ++c) letters += ", 'a' AS c" + std::to_string(c);
-  const std::string few_long = "SELECT k, repeat('name', CASE WHEN k < 3000 THEN 100 ELSE 1 END) || k AS s FROM numbers WHERE ";
+  const std::string few_long = "SELECT k, repeat('name', CASE WHEN k < 3000 THEN 200 ELSE 1 END) || k AS s FROM numbers WHERE ";
   // What an inner join of a table gives, without a join. Each row has one partner, or none.
   const auto joined = [](const std::string& table, const std::string& key, const std::string& s, const std::string& partner) {
     return "SELECT u, " + s + " AS s FROM (SELECT " + key + " AS k, u FROM " + table + " ) AS t WHERE " + partner;
@@ -244,19 +244,19 @@ std::vector<Case> Cases() {
       // No split makes the part with the frequent key smaller, and its texts take far more than its index.
       {.name = "a frequent key with long texts", .left = "SELECT k FROM numbers WHERE k < 4000", .right = "SELECT k, lower(s) AS s FROM frequent ", .types = {Right}, .most = 80, .limit = 4900 << 10, .workers = {1}, .kept = true},
       {.name = "a result as large as half of the limit", .left = all + "once ", .right = all + "again ", .types = {Left, Right}, .most = 800, .limit = 1550 << 10, .workers = {4}, .kept = true},
-      // In memory. The first ones join a batch of 32,768 rows as a whole, whether few or most of its rows have a partner.
-      {.name = "one in 64 without a partner", .left = all + "large ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k % 64 > 0", .types = {Inner, Left}, .most = 8, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
-       .rows = {joined("large", "k", "'name-' || k", "k % 64 > 0"), joined("large", "k", "CASE WHEN k % 64 > 0 THEN 'name-' || k END", "true")}},
-      {.name = "one in 64 with a partner", .left = all + "large ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k % 64 = 0", .types = {Inner}, .most = 8, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
-       .rows = {joined("large", "k", "'name-' || k", "k % 64 = 0")}},
+      // In memory. The first ones join a batch of 8,192 rows as a whole, whether few or most of its rows have a partner.
+      {.name = "one in 64 without a partner", .left = all + "scattered ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k < 32768 AND k % 64 > 0", .types = {Inner, Left}, .most = 4, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
+       .rows = {joined("scattered", "k", "'name-' || k", "k % 64 > 0"), joined("scattered", "k", "CASE WHEN k % 64 > 0 THEN 'name-' || k END", "true")}},
+      {.name = "one in 64 with a partner", .left = all + "scattered ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k < 32768 AND k % 64 = 0", .types = {Inner}, .most = 4, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
+       .rows = {joined("scattered", "k", "'name-' || k", "k % 64 = 0")}},
       // Thousands of rows in a row have a partner, and the thousands after them have none.
-      {.name = "stretches with a partner", .left = all + "stretches ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k % 9000 < 5000", .types = {Inner, Right}, .most = 11, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
+      {.name = "stretches with a partner", .left = all + "stretches ", .right = "SELECT k, 'name-' || k AS s FROM numbers WHERE k < 32768 AND k % 9000 < 5000", .types = {Inner, Right}, .most = 5, .columns = {"u", "s"}, .limit = 64 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
        .rows = {joined("stretches", "k", "'name-' || k", "k % 9000 < 5000"), joined("stretches", "k", "'name-' || k", "k % 9000 < 5000")}},
       // Few texts are long, but each batch has thousands of them. They have no room, so it comes in pieces after all.
-      {.name = "one in 64 without a partner, long texts", .left = "SELECT k % 640 AS k, u FROM large ", .right = few_long + "k % 64 > 0", .types = {Inner}, .most = 200, .columns = {"u", "s"}, .limit = 32 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
-       .rows = {joined("large", "k % 640", "repeat('name', 100) || k", "k % 64 > 0")}},
-      {.name = "stretches with a partner, long texts", .left = "SELECT k % 4500 AS k, u FROM stretches ", .right = few_long + "k % 4500 < 3000", .types = {Inner}, .most = 200, .columns = {"u", "s"}, .limit = 32 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
-       .rows = {joined("stretches", "k % 4500", "repeat('name', 100) || k", "k < 3000")}},
+      {.name = "one in 64 without a partner, long texts", .left = "SELECT k % 640 AS k, u FROM scattered ", .right = few_long + "k % 64 > 0", .types = {Inner}, .most = 120, .columns = {"u", "s"}, .limit = 16 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
+       .rows = {joined("scattered", "k % 640", "repeat('name', 200) || k", "k % 64 > 0")}},
+      {.name = "stretches with a partner, long texts", .left = "SELECT k % 4500 AS k, u FROM stretches ", .right = few_long + "k % 4500 < 3000", .types = {Inner}, .most = 120, .columns = {"u", "s"}, .limit = 16 << 20, .workers = {1, 4}, .disk = false, .ordered = true,
+       .rows = {joined("stretches", "k % 4500", "repeat('name', 200) || k", "k < 3000")}},
       {.name = "small batches", .left = "SELECT k * 7 - 1 AS k FROM numbers WHERE k < 2857", .right = all + "rows ", .types = {Right, Full, RightSemi, RightAnti}, .most = 10, .columns = {}, .workers = {1, 4}, .disk = false},
       {.name = "a wide text that nobody wants", .left = "SELECT k, repeat('x', 4096 * CAST(k AS INTEGER)) AS wide FROM numbers WHERE k < 2", .right = "SELECT k // 2048 AS k, k AS id FROM numbers WHERE k <= 2048", .types = {Right, Full}, .most = 10, .columns = {"id"}, .limit = 2 << 20, .workers = {1}, .disk = false},
       {.name = "a million integers in a row", .left = "SELECT CAST(k * 524287 AS INTEGER) AS k FROM numbers WHERE k < 4", .right = all + "million ", .types = {Inner, Left}, .most = 1, .columns = {"v", "k_right", "w", "x", "y", "z"}, .limit = 8 << 20, .workers = {4}, .disk = false, .rows = {of_million(""), of_million(", (NULL, NULL, NULL, NULL)")}},
