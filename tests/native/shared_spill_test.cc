@@ -510,6 +510,54 @@ void AnotherContextComesAfterAFailedStart() {
   CHECK(failed && part->output->table && Values(*part->output->table) == Range(0, 10));
 }
 
+// The same later on: the store has copied rows and has no memory to keep the copy, or it has all rows and no memory to hand them on.
+// Whatever it has not done yet is still to be done. If these rows counted as taken, the next thread would find none left of this batch,
+// and look for a smaller part of nothing for ever. And if the store said that it is done, that thread would wait for somebody who is not
+// there any more.
+void AnotherContextComesAfterAFailedStep() {
+  constexpr int64_t kRows = 40;
+  const Directory directory;
+  for (const bool at_the_end : {false, true}) {
+    size_t failed = 0;
+    // So much is free when a row comes, or only when all are there. Somewhere in between, each request of the store is refused once. In
+    // the second case the first row comes with 12 KiB, which is too little for the reserve of the store. It would help at the end.
+    for (uint64_t room = 0; room < 6 << 10; room += 48) {
+      auto [runtime, order] = ChosenOrder::Make({1, 1, 64 << 20, directory.path});
+      Session session(runtime, 1 << 20);
+      const auto rows = std::make_shared<OutputState>();
+      const auto part = std::make_shared<SharedResult>();
+      const auto store = StoreRows(rows, part, schema, 2);
+      int64_t next = 0;
+      const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+        {
+          std::lock_guard lock(rows->mutex);
+          if (!rows->batch && next < kRows) rows->PushBatch(FixtureBatch(schema, {Range(next, next + 1)})), ++next;
+          else if (next == kRows) rows->finished = true;
+        }
+        // Two threads come while the memory is short, and one later. In a query the first failure would end it soon.
+        for (int thread = 0; thread < 3; ++thread) {
+          std::optional<MutableBuffer> others;
+          const uint64_t free = state.budget()->state()->Available(), left = at_the_end && next == 1 ? 12 << 10 : room;
+          if (thread < 2 && free > left && (!at_the_end || next == 1 || rows->finished)) others = MutableBuffer::Allocate(state.budget(), free - left);
+          try {
+            const auto result = store(state, index);
+            return result == InvokeResult::Waiting && !rows->finished ? InvokeResult::Ready : result;
+          } catch (const EngineError& error) {
+            CHECK(error.code() == ErrorCode::ResourceLimit);
+            ++failed;
+          }
+        }
+        return InvokeResult::Cancelled;
+      }, 1 << 20, {}, 1);
+      order->RunToEnd(*query);  // Throws if the query stands still.
+      uint64_t kept = part->stored ? part->stored->file.rows() : part->output->table->num_rows();
+      if (part->stored) for (const auto& batch : part->stored->rest) kept += batch.num_rows();
+      CHECK(kept == kRows);
+    }
+    CHECK(failed);
+  }
+}
+
 // With memory left, the store leaves the rows in the channel until more of them come. But no thread makes the next large
 // text before the last one has left the channel. So the store has to take that one, or both wait forever.
 void LargeTextsLeaveTheChannel() {
@@ -758,6 +806,7 @@ int main() {
   RUN(AMissedContextIsMadeUpFor());
   RUN(AProducerWithoutAPlaceHearsOfThem());
   RUN(AnotherContextComesAfterAFailedStart());
+  RUN(AnotherContextComesAfterAFailedStep());
   RUN(LargeTextsLeaveTheChannel());
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
