@@ -309,6 +309,7 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database,
       temp(std::make_shared<DatabaseCatalog>("quixote", "temp")),
       owns_database_(!database), ledger_(std::move(ledger)) {
   if (owns_database_) database = std::make_shared<DatabaseCatalog>("quixote", "main");
+  if (ledger_ && ledger_->memory_limit) most_kept_bytes = std::min(most_kept_bytes, ledger_->memory_limit / 8);
 }
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
@@ -605,6 +606,15 @@ void SessionCatalog::KeepOpened(std::string format, std::vector<std::string> pat
     entries.front().files->held->Join(bytes);
   }
   DropOldest(dropped);
+}
+
+void SessionCatalog::DropOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options,
+                                const OpenedFiles& files) noexcept {
+  std::list<KeptFiles::Entry> dropped;
+  std::lock_guard lock(kept_mutex_);
+  if (!kept_) return;
+  const auto found = kept_->places.find(std::tie(format, paths, options));
+  if (found != kept_->places.end() && found->second->files.get() == &files) Drop(found->second, dropped);
 }
 
 void SessionCatalog::Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept {

@@ -39,6 +39,7 @@
 #include <cstring>
 #include <chrono>
 #include <deque>
+#include <unordered_set>
 #if defined(__APPLE__)
 #include <numeric>
 #endif
@@ -5599,7 +5600,14 @@ std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Pla
   }
   for (const auto& part : plan.bound->parts)
     if (!LocalFile::Settled(*part->version, now)) return nullptr;
-  for (const auto& part : plan.bound->parts) part->layout.columns->CountIn(kept->held);
+  // One constant stands for a column in all files that do not have it.
+  std::unordered_set<const detail::parquet_scan::MadeUpColumn*> made_up;
+  for (const auto& part : plan.bound->parts) {
+    const auto& columns = *part->layout.columns;
+    columns.CountIn(kept->held);
+    for (size_t c = 0; c < plan.schema().fields.size(); ++c)
+      if (const auto* column = columns.MadeUp(c); column && made_up.insert(column).second) kept->held->Add(column->held_bytes());
+  }
   return kept;
 }
 
@@ -5616,8 +5624,12 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
     // The scan opens the files by the paths in `parts`. Reading the footers would have opened them
     // here. NFS asks its server about a file when it is opened, but not for each look at its path.
     const auto& part = *kept.bound->parts[f];
-    if (detail::PathText(std::filesystem::absolute(detail::PathFromText(paths[f]))) != part.path ||
-        LocalFile(part.path).version() != part.version) return {};
+    if (detail::PathText(std::filesystem::absolute(detail::PathFromText(paths[f]))) != part.path) return {};
+    try {
+      if (LocalFile(part.path).version() != part.version) return {};
+    } catch (const detail::FileError& error) {
+      throw detail::FileError(error.error(), paths[f]);  // By the name that the caller knows.
+    }
   }
   return std::make_shared<Plan>(nullptr, kept.bound);
 }
@@ -5783,9 +5795,18 @@ void EnableParquetSql(Session& session) {
   // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
   // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
   hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions& options) {
+    const auto catalog = detail::CatalogAccess::Get(s);
     std::shared_ptr<detail::ScanPlan> scan;
-    if (const auto kept = detail::CatalogAccess::Get(s)->FindOpened("parquet", paths, options))
-      scan = UseFooters(static_cast<const OpenedParquet&>(*kept), paths);
+    if (const auto kept = catalog->FindOpened("parquet", paths, options)) {
+      const auto drop = [&] { catalog->DropOpened("parquet", paths, options, *kept); };
+      try {
+        scan = UseFooters(static_cast<const OpenedParquet&>(*kept), paths);
+      } catch (...) {
+        drop();
+        throw;
+      }
+      if (!scan) drop();  // Reading the files again can fail.
+    }
     if (!scan) scan = OpenAndKeepParquet(s, paths, options);
     return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
   };

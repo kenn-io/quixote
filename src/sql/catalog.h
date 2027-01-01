@@ -340,10 +340,13 @@ class SessionCatalog {
   // session, and what was not used for the longest time goes first. If a statement makes something grow beyond the limit, the next one
   // that asks for any files makes room. It does not know whether a file has changed: whoever takes something from here has to check each
   // file, for each statement.
-  uint64_t most_kept_bytes = 64 << 20;  // Only tests change it, before the first statement.
+  // It is not part of the memory limit of the runtime, so with a small one it gets less. Only tests change it, before the first statement.
+  uint64_t most_kept_bytes = 64 << 20;
   std::shared_ptr<const OpenedFiles> FindOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options);
   // Null files remove what is there for the same paths.
   void KeepOpened(std::string format, std::vector<std::string> paths, const FileScanOptions& options, std::shared_ptr<const OpenedFiles> files);
+  // For files that are not the same any more, unless another thread has replaced them already.
+  void DropOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options, const OpenedFiles& files) noexcept;
 
  private:
   // Set or remove one name of what the host has registered.

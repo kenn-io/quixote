@@ -355,12 +355,14 @@ void FollowsRandomChanges(unsigned seed) {
 
 // Statements of several threads find the footers of the same files, while another one registers these files again and again. Every second
 // time the files are too new to keep them, and so the footers go. Then the readers keep them again, or not.
-void SeveralThreadsAtOnce() {
+// With a tight limit there is no room for both tables. Then what one thread decodes drives out what another one decodes more of.
+void SeveralThreadsAtOnce(bool tight) {
   Fixture f;
   const auto paths = Files(f, 3);
   for (const auto& path : paths) f.Write(path, 5000);
   RegisterParquet(*f.session, "t", paths);
   RegisterParquet(*f.session, "u", paths.front());
+  if (tight) detail::CatalogAccess::Get(*f.session)->most_kept_bytes = f.held() - f.before + 100;
   constexpr int kReaders = 4;
   std::atomic<int> wrong{0}, reading{0};
   std::atomic<bool> done{false};
@@ -371,6 +373,7 @@ void SeveralThreadsAtOnce() {
       for (bool first = true; !done; first = false) {
         if (*Values(f.session->Sql("SELECT count(*) FROM t WHERE v < 5100").Collect())[0] != 300) ++wrong;
         if (*Values(f.session->Sql("SELECT count(*) FROM u WHERE v < 5100").Collect())[0] != 100) ++wrong;
+        if (f.Smallest("t") != 5000 || f.Smallest("u") != 5000) ++wrong;  // Decodes more of the footers, and these stay.
         if (first && ++reading == kReaders) reading.notify_all();
       }
     });
@@ -389,6 +392,37 @@ void SeveralThreadsAtOnce() {
   done = true;
   for (auto& thread : threads) thread.join();
   CHECK(!wrong && removed + replaced > 50);
+  // Nothing is left that nobody can find, and nothing counts twice.
+  const auto most = catalog.most_kept_bytes;
+  catalog.most_kept_bytes = 0;
+  CHECK(!catalog.FindOpened("parquet", {"none"}, {}) && f.held() == f.before);
+  catalog.most_kept_bytes = most;
+  CHECK(f.Smallest("t") == 5000 && f.Smallest("u") == 5000 && f.held() > f.before);
+}
+
+// A file that is gone or damaged gives an error with the name that the user wrote, and the session forgets its footers at once.
+void ForgetsFilesThatFail(size_t count) {
+  for (const bool gone : {true, false}) {
+    Fixture f;
+    const WorkingDirectory here(f.dir);
+    std::vector<std::string> names;
+    for (size_t i = 0; i < count; ++i) f.Write(names.emplace_back("part" + std::to_string(i)), 1000);
+    std::string list;
+    for (const auto& name : names) list += (list.empty() ? "'" : ", '") + name + "'";
+    const auto sql = "SELECT min(v) FROM read_parquet([" + list + "])";
+    f.before = f.held();
+    CHECK(*Values(f.session->Sql(sql).Collect())[0] == 1000 && f.held() > f.before);
+    fs::remove(names.back());
+    if (!gone) std::ofstream(names.back()) << "This is no Parquet file, but it is long enough to be one.";
+    for (int again = 0; again < 2; ++again) {
+      std::string message;
+      try { (void)f.session->Sql(sql).Collect(); } catch (const std::exception& error) { message = error.what(); }
+      CHECK(message.find(names.back()) != std::string::npos && (!gone || message.find(f.dir.string()) == std::string::npos));
+      CHECK(f.held() == f.before);
+    }
+    f.Write(names.back(), 500);
+    CHECK(*Values(f.session->Sql(sql).Collect())[0] == 500 && f.held() > f.before);
+  }
 }
 
 // The same relative path means another file in another folder.
@@ -441,6 +475,18 @@ void CountsAllThatItKeeps() {
       last = kept->held->bytes();
     }
   }
+  // Files with different columns. The session keeps one NULL for each column that some do not have, for all files together.
+  Fixture f;
+  const auto paths = Files(f, 5);
+  std::string list;
+  for (size_t i = 0; i < paths.size(); ++i) {
+    WriteParquet(f.session->Sql(i % 2 ? "SELECT range AS v, 'x' AS odd FROM range(10)" : "SELECT CAST(range AS INTEGER) AS v, range AS even, range AS more FROM range(10)"), paths[i]);
+    list += (i ? ", '" : "'") + fs::path(paths[i]).generic_string() + "'";
+  }
+  f.before = f.held();
+  (void)f.session->Sql("SELECT min(v), count(odd) FROM read_parquet([" + list + "], union_by_name = true)").Collect();
+  const auto kept = detail::CatalogAccess::Get(*f.session)->FindOpened("parquet", paths, {.union_by_name = true});
+  CHECK(kept && kept->held->bytes() == f.held() - f.before);
 }
 
 // A statement makes what is kept of its files grow beyond the limit. The next one makes room, although it reads other files and never
@@ -523,6 +569,21 @@ void NoFileIsLeftOut() {
 #if defined(__linux__) || defined(__APPLE__)
   CHECK(succeeded > 1);  // Without memory to open a file ahead, it is opened when it is its turn.
 #endif
+}
+
+// A runtime with little memory keeps less. What is kept does not count toward its limit, so it must not be large beside it.
+void KeepsLessWithLittleMemory() {
+  for (const auto& [limit, most] : {std::pair<uint64_t, uint64_t>{0, 64 << 20}, {64 << 20, 8 << 20}, {uint64_t{4} << 30, 64 << 20}}) {
+    auto ledger = std::make_shared<detail::MemoryLedger>();
+    ledger->memory_limit = limit;
+    detail::SessionCatalog catalog({}, ledger);
+    for (const uint64_t bytes : {most, most + 1}) {
+      const auto files = std::make_shared<detail::OpenedFiles>();
+      files->held->Add(bytes);
+      catalog.KeepOpened("parquet", {"a"}, {}, files);
+      CHECK((catalog.FindOpened("parquet", {"a"}, {}) == files) == (bytes == most));
+    }
+  }
 }
 
 // One limit for all files of the session. Those go first that no statement has used for the longest time.
@@ -629,6 +690,7 @@ int main() {
     RUN(SeesNewFiles(count));
     RUN(LeavesNewFilesAlone(count));
     RUN(ChangesDuringAQuery(count));
+    RUN(ForgetsFilesThatFail(count));
     RUN(FollowsTheWorkingDirectory(count));
 #if !defined(_WIN32)
     RUN(FollowsAFolderThatMoves(count));
@@ -638,11 +700,12 @@ int main() {
   RUN(SeesFilesThatComeAndGo());
   RUN(KeepsSeveralTables());
   RUN(OptionsReadTheFilesAnew());
-  RUN(SeveralThreadsAtOnce());
+  for (const bool tight : {false, true}) RUN(SeveralThreadsAtOnce(tight));
   for (const unsigned seed : {1, 2, 3}) RUN(FollowsRandomChanges(seed));
   RUN(CountsAllThatItKeeps());
   RUN(GrowthCountsWithoutAsking());
   RUN(FailsBeforeTheNameChanges());
   RUN(NoFileIsLeftOut());
+  RUN(KeepsLessWithLittleMemory());
   RUN(KeepsToTheLimit());
 }

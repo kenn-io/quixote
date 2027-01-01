@@ -63,7 +63,8 @@ Two changes can go unnoticed:
   some old and some new ones.
 
 A session keeps the footers that registering a path and its statements have read, up
-to 64 MiB in all. Those go first that were not used for the longest time. The next
+to 64 MiB in all, or an eighth of the memory limit of the runtime if that is less. This
+comes on top of that limit. Those go first that were not used for the longest time. The next
 statement over the same files opens each of them to see whether it has changed, and
 if one has, it reads all footers of these files again. So a registered path, a view
 and `read_parquet(...)` always read the files as they are, and a pattern also finds
