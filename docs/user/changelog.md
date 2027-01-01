@@ -13,8 +13,8 @@ published to PyPI.
 <small>2027-01-02</small>
 
 The Python package is half as large. SQL can join each row with the nearest one in time. With little memory, queries use all their threads in most cases
-where only one of them worked. Joins of tables in memory take less time. Almost all that 0.9.0 made slower is repaired: [the table below](#repaired-0100)
-has it.
+where only one of them worked. Joins of tables in memory take less time, and `count(DISTINCT)` takes about half the time and memory. Almost all that 0.9.0
+made slower is repaired: [the table below](#repaired-0100) has it.
 
 **When you upgrade**
 
@@ -41,8 +41,8 @@ has it.
 ### New in C++ { #cpp-0100 }
 
 - **`Database`** lets several sessions share tables and views in memory. `Database::Make(runtime)` makes one, and `db->Connect()` a session of it (#1718).
-- **A table that your program provides** can hear which times a query needs (#1691), and not only which whole numbers and dates. So it can leave out what
-  lies outside. It also hears the keys of a `LEFT JOIN` of a few rows with it (#1605).
+- **A table that your program provides** can hear which times a query needs (#1691) and which floating-point numbers (#1697), and not only which whole
+  numbers and dates. So it can leave out what lies outside. It also hears the keys of a `LEFT JOIN` of a few rows with it (#1605).
 
 ### Faster { #faster-0100 }
 
@@ -63,6 +63,11 @@ Each change was measured against the code right before it, mostly on workstation
 - **Joins with Parquet files.** A `LEFT JOIN` of a few rows reads only the parts of the large file that can match: 1.9 and not 70 ms for a thousand rows
   and 20 million (#1605). Keys of two integer types, such as `INTEGER` in the file and `BIGINT` from pandas, filter the file as equal types do. A year of
   taxi trips joined with one zone takes 38 % less time, and a month that is sorted by the zone 74 % less (#1695).
+- **`count(DISTINCT x)`** of large columns takes about half the processor time or less for numbers, and 20 to 30 % less for short texts. ClickBench's
+  queries 4, 5, 8 and 9 take 43, 76, 48 and 66 % of their former time with 32 threads (#1678).
+- **Large groupings by text that do not fit into memory** are written to disk by all threads, from 32 MiB for each on. Below 128 MiB one thread did it
+  alone. With 8 threads and a limit of 1,000 MiB, 12 million texts take 1.2 and not 3.0 seconds. This is the work of
+  [@deepyaman](https://github.com/deepyaman), thank you (#1662).
 - **Tables made from Parquet files,** as with `CREATE TABLE … AS SELECT`, remember which texts are equal if the file says so. With 16 threads and 5 million
   rows, a `GROUP BY` of two long texts takes 3.3 and not 26 ms, and `count(DISTINCT)` of one 1.5 and not 11 (#1633).
 - **A few rows against a long time series.** `window_join`, `asof_join` and `ASOF JOIN` read only the times and keys that the few rows need: 3,600 rows of
@@ -70,8 +75,9 @@ Each change was measured against the code right before it, mostly on workstation
   that takes 6 and not 968 MB of memory (#1617). With left rows in no order against a long history, a window join takes 0.8 and not 1.5 seconds in our
   example, and medians gain most (#1604).
 - **The next query over the same Parquet files** in a session starts sooner, also if a view or `read_parquet(…)` names them: planning takes 2.0 and not 7.5
-  ms over 58 files of taxi trips, and 2.5 and not 6.2 over the 100 files of ClickBench. The session still checks each file for changes (#1673). If the
-  files of a folder have different columns, the first query is planned in 23 to 63 % less time (#1711).
+  ms over 58 files of taxi trips, and 2.5 and not 6.2 over the 100 files of ClickBench. The session still checks each file for changes.
+  [@chicagobuss](https://github.com/chicagobuss) found and measured this, thank you (#1673). If the files of a folder have different columns, the first
+  query is planned in 23 to 63 % less time (#1711).
 - **Files that are sorted by the column of the filter** take up to 40 % less time with many threads (#1675).
 - **The first start after a boot,** or in a new container, takes 11 to 16 % less time with the packages for Linux. They read half as much of the library
   from the disk (#1699). On a machine with 64 cores, each start is a millisecond faster (#1663).
@@ -90,6 +96,7 @@ Each change was measured against the code right before it, mostly on workstation
 | A sort above `EXISTS` on a category, 32 threads, 6 MiB | 27 ms | 2,780 ms | 85 ms | #1682 |
 | `SELECT i, d, e … ORDER BY v, i LIMIT 40` with categories, 16 threads, 64 MiB | 1.6 ms | 5.6 ms | 2.0 ms | #1614, #1670 |
 | `LIMIT 45000 OFFSET 300000` over pieces of 100 rows, 60 MiB | 0.10 s | 3.80 s | 0.12 s | #1665 |
+| Memory of ClickBench query 8 over a tenth of the files | 77 MiB | 176 MiB | 54 MiB | #1678 |
 
 Each row is from one pull request. "Before" is the code right before it, which had some of the other repairs already.
 
@@ -101,6 +108,7 @@ Each row is from one pull request. "Before" is the code right before it, which h
 
 - **The Python package is half as large,** to download and on the disk: 8.9 and not 17.3 MB on Linux with x86-64, 8.1 and not 15.7 on Linux with ARM, 6.4
   and not 12.3 on macOS, and 7.5 and not 14.3 on Windows (#1597, #1685).
+- **`count(DISTINCT x)`** needs about half the memory for numbers. 100 million user numbers of ClickBench take 200 and not 532 MiB with 16 threads (#1678).
 - **Columns with lists in Parquet files** can be read with little memory also by many threads. An example with 800,000 rows works with 24 MiB, as with one
   thread. With 8 threads and more it needed 192 (#1702).
 - **`kept_memory_limit=0`** gives the memory back after each query. It left it to the C library before, which kept it: after a join of 5 million rows, a
@@ -113,6 +121,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
 - **A sort or join of a table in very many small pieces** copies them into larger ones, and can hold up to twice the memory for it. It does so only if the
   copies fit into a quarter of what the query may take (#1598).
 - **A caller who takes the rows of a stream slowly** leaves more of them waiting: up to 60 of 256 MiB with 16 threads, and not 29 (#1672).
+- **Large groupings by text on disk** take more processor time, 7.5 and not 6.3 seconds in the example above. And one very long text among millions of
+  short ones needs a little more memory: with 2 threads and 128 MiB, it may take 37 % of the limit and not 44 % (#1662).
 - **Short queries with `kept_memory_limit=0`** take up to twice as long, because each gets its memory from the system again (#1611).
 - **Lists in Parquet files** with just enough memory for all threads are read by fewer of them now. With 8 threads and 64 MiB, two examples take 1.8 and
   not 1.0 ms, and 8.9 and not 5.0 (#1702).
@@ -120,6 +130,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
   together take at most a fifth of the work (#1641).
 - **A filter on a sorted file without a page index,** as PyArrow writes it if nobody asks for one, takes 7 to 20 % more processor time. With 8 threads it
   gets 13 to 26 % faster for that. With 4, one of two examples takes 5.7 and not 5.2 ms (#1675).
+- **`count(DISTINCT x)` by a key with one group for 64 rows** takes longer with 64 threads if all pairs are different: 182 and not 111 ms for 20 million
+  rows (#1678).
 - **Writing a small Parquet file** still wakes all threads on a large machine, as in 0.9.0.
 - **A join of orders with their lines in memory** can keep the lines and not the few orders. TPC-H query 3 with 10 GB then holds 1.9 GiB and not 98 MiB
   (#1601).
