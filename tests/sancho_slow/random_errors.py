@@ -33,7 +33,10 @@ def error_programs(random, count: int) -> tuple[list[Input], list[str]]:
         for number in range(pick([1, 1, 2])):
             many = f"many_{number}"
             cut = pick([f" from {now} - {pick(SPANS)} through {now}", f" before {now}", f" through {now} - 1 s", f" known by {now}", f" after {now} - {pick(SPANS)} before {now} + 1 s", f" from {now}", ""])
-            valid = " from " in cut and " through " in cut and chance() < 0.3
+            # A start that is missing or after the end in some rows: then no row counts, and none from before.
+            if " through now" in cut.replace(now, "now") and " from " in cut and not groups and chance() < 0.3:
+                cut = f" from ({now} - {pick(SPANS)} if flag else {pick(['missing', f'{now} + 1 s'])}) through {now}"
+            valid = " from " in cut and " through " in cut and chance() < (0.7 if " if flag else " in cut else 0.3)
             later = later or not any(word in cut for word in (" before ", " through ", " known by ")) or "+ 1 s" in cut
             before = random.sample(["q.flag", "q.id > 7", "q.size is present", f"q.size < {pick(['3', '5_000_000_000'])}", *([] if groups else ["q.flag == flag", "q.size != size", "q.id > id"])], pick([0, 0, 1, 2]))
             by_series = chance() < 0.7

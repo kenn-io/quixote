@@ -673,17 +673,18 @@ is special about some of them.
   You can compare lengths, sort, group and join by them, store them in a table, and use
   `min`, `max`, `sum`, `avg`, `median` and window functions. DuckDB has no `sum` for them.
 
-  ```sql
-  SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
-  FROM trips
-  WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
-  GROUP BY zone;
-  ```
+    ```sql
+    SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
+    FROM trips
+    WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
+    GROUP BY zone;
+    ```
 
-  `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
-  `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
-  `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
-  days, and `hour`, `minute` and `second` are those beside the days.
+    `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
+    `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
+    `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
+    days, and `hour`, `minute` and `second` are those beside the days.
+
 - **An `INTERVAL` as a value has no months.** It is a number of seconds, milliseconds,
   microseconds or nanoseconds, the finer unit of the two times, and a day is 24 hours. So
   `SELECT INTERVAL 1 MONTH` is an error, while `ts + INTERVAL 1 MONTH` works. Only in a
@@ -1057,7 +1058,7 @@ all 22 TPC-H queries. With Quixote 0.8.0 on 64 cores, SQL takes <!-- benchmarks:
   The size of the dictionaries there tells whether a column has few different values,
   such as a country. Of a table in memory it looks at 1,024 rows from all parts of it.
   It does so if the tables of a join have a million rows or more together, or if there
-  are three or more and two of them make 100 million pairs of rows. All of this can be
+  are three or more and two of them make 10 million pairs of rows. All of this can be
   far off, and a query then joins its tables in a slower order.
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.

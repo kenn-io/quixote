@@ -223,6 +223,7 @@ struct OutputState {
   uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
   uint64_t all_rows = 0;  // How many rows there will be in all, or zero if nobody knows. Set for a sort.
+  uint64_t most_rows = 0;  // The same, or more if a filter leaves some out.
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
   uint64_t reader_bytes = 0;
