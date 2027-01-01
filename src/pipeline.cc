@@ -1327,21 +1327,24 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     bool end_of_range = false;
     NumericPartitions* numeric = nullptr;
     const bool keeps_rows = KeepsRows();
-    bool wake_after_lock = false, resumes = false;
+    bool wake_after_lock = false, turn_moved = false, resumes = false;
     struct WakeGuard {
       QueryState& query;
-      bool& flag;
-      ~WakeGuard() { if (flag) query.Wake(); }
+      const bool &all, &busy;
+      ~WakeGuard() {
+        if (all) query.Wake();
+        else if (busy) query.WakeBusy();
+      }
     };
     {
-      WakeGuard wake_guard{query, wake_after_lock};
+      WakeGuard wake_guard{query, wake_after_lock, turn_moved};
       StateLock lock(*this);
       if (output_->stopped) return InvokeResult::Finished;
       // The runtime ends the query as soon as it has the error. Cancelled would be another one.
       if (broken_) return InvokeResult::Waiting;
       if (output_->failed) return InvokeResult::Cancelled;
       if (spillable && spill_->coordinating) return InvokeResult::Waiting;
-      if (TakeWaiting(DrainOrdered())) wake_after_lock = true;
+      if (TakeWaiting(DrainOrdered())) turn_moved = true;
       if (texts_ && texts_->alone && !texts_->own[index].alone && LeaveMemory(index)) wake_after_lock = true;
       if (spillable && !finished_) {
         // A batch already in flight when partitioning starts still goes into
@@ -2172,7 +2175,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         ordered_.Publish(slot, std::move(result), bytes);
         // This context can take the rows to the next stage at once. If they went out only when it comes here again, without
         // work, all others would be woken for them.
-        if ((input_->channel || (scan_ && !plan_->row_limit)) && TakeWaiting(DrainOrdered())) wake_all = true;
+        if ((input_->channel || (scan_ && !plan_->row_limit)) && TakeWaiting(DrainOrdered())) turn_moved = true;
       }
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
@@ -2194,6 +2197,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     if (wake_all) query.Wake();
+    else if (turn_moved) query.WakeBusy();
     return InvokeResult::Ready;
   }
 

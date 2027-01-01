@@ -738,20 +738,21 @@ struct RuntimeState : MemoryObserver {
     Pump(lock, nullptr);
   }
 
-  // Of the first `team` contexts, those that sleep. Without `resting`, as WakeForRows says.
-  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX, bool resting = true) noexcept {
+  // Of the first `team` contexts, those that sleep.
+  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX, QueryState::Whom whom = QueryState::Whom::All) noexcept {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
     std::size_t index = 0, first_parked = SIZE_MAX;
-    if (!resting && std::ranges::none_of(*query.contexts_, [](const auto& context) { return context.phase == ExecutionContext::Phase::Waiting && !context.rests; }))
-      if (const auto one = std::ranges::find(*query.contexts_, ExecutionContext::Phase::Waiting, &ExecutionContext::phase); one != query.contexts_->end()) one->rests = false;
+    const auto waits = [](const ExecutionContext& context) { return context.phase == ExecutionContext::Phase::Waiting; };
+    if (whom == QueryState::Whom::BusyOrOne && std::ranges::none_of(*query.contexts_, [&](const auto& context) { return waits(context) && !context.rests; }))
+      if (const auto one = std::ranges::find_if(*query.contexts_, waits); one != query.contexts_->end()) one->rests = false;
     for (auto& context : *query.contexts_) {
       const auto place = index++;
-      if (context.phase != ExecutionContext::Phase::Waiting) continue;
+      if (!waits(context)) continue;
       if (place >= team) {
         first_parked = std::min(first_parked, place);
         break;
       }
-      if (!resting && context.rests) {
+      if (whom != QueryState::Whom::All && context.rests) {
         first_parked = std::min(first_parked, place);
         continue;
       }
@@ -1294,7 +1295,7 @@ void QueryState::WakeTeam(std::size_t size) noexcept {
   if (has_cpu_ready_.load(std::memory_order_acquire) || (active && active != reinterpret_cast<uintptr_t>(this))) runtime_->PumpTasks();
 }
 
-void QueryState::WakeWaiting(bool resting) noexcept {
+void QueryState::WakeWaiting(Whom whom) noexcept {
   if (team_here && team_here->query_ == this) return WakeTeam(team_here->size_);
   auto state = wake_state_.load();
   while (!(state & 1)) {
@@ -1308,7 +1309,7 @@ void QueryState::WakeWaiting(bool resting) noexcept {
   }
   std::unique_lock lock(runtime_->mutex);
   wake_state_.fetch_add(2);
-  runtime_->WakeLocked(*this, SIZE_MAX, resting);
+  runtime_->WakeLocked(*this, SIZE_MAX, whom);
   runtime_->PumpTasksLocked(lock);
 }
 

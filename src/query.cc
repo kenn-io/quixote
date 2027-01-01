@@ -1154,7 +1154,7 @@ std::optional<Batch> ResultStream::Next() {
     }
     if (result) {
       data_->query->CallerGotRows();
-      if (wake) data_->query->WakeForRows();
+      if (wake) data_->query->WakeBusy(true);
       if (std::exchange(data_->took_one, true)) data_->query->WantMore();
     } else {
       data_->query->Wait();
