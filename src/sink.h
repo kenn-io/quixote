@@ -14,11 +14,8 @@ class QuerySink {
   virtual InvokeResult Write(QueryState&, std::size_t context) = 0;
   virtual void RequestCancel() noexcept = 0;
 };
-struct SinkProducerBound;
 struct SinkOverlap {
-  size_t preparations = 0;
   uint64_t retained_rows = 0;
-  std::function<uint64_t(const SinkProducerBound&, size_t, uint64_t)> working_bytes;
   const char* profile_name = "Write";
   const char* profile_detail = "";
   bool calls_application = false;  // Then it can wait for another query, see CallsApplication().
