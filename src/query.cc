@@ -2,6 +2,7 @@
 #include "query.h"
 #include "composed_reductions.h"
 #include "iterate.h"
+#include "join_conditions.h"
 #include "kernels_ext.h"
 #include "distinct_join.h"
 #include "distinct_steps.h"
@@ -970,6 +971,9 @@ void PlanText::Write(const Part& part) {
   detail::CheckStack();
   text_ += Name(*part.input);
   if (part.input->join && part.input->join->one_partner) text_ += " with one partner";
+  const auto conditions = part.input->join ? detail::SortConditions(*part.input->join) : detail::JoinConditions{};
+  const bool left = !conditions.left_key.empty(), right = !conditions.right_key.empty();
+  if (left || right) text_ += std::string(", partners only for ") + (left && right ? "left and right" : left ? "left" : "right") + " rows that pass a filter";
   const auto number = numbers_.find(part.input);
   const bool known = number != numbers_.end() && number->second;
   if (number != numbers_.end()) {
@@ -979,8 +983,10 @@ void PlanText::Write(const Part& part) {
   if (const auto inputs = Inputs(*part.input); !inputs.empty() && !known) {
     text_ += " (";
     Write(inputs[0]);
+    if (!conditions.left_filter.empty()) text_ += " -> filter";
     text_ += ", ";
     Write(inputs[1]);
+    if (!conditions.right_filter.empty()) text_ += " -> filter";
     text_ += ")";
   }
   std::vector<const detail::BoundPlan*> stages;

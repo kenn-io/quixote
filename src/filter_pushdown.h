@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 #include "one_row.h"
@@ -23,6 +24,8 @@ WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const 
 // Whether these conditions drop enough of the rows that pass the `own` ones of a stage, so that it saves time to test them in the stage
 // and not only later.
 bool DropsMany(const Input& input, const std::vector<std::shared_ptr<const BoundExpr>>& own, const std::vector<std::shared_ptr<const BoundExpr>>& conditions);
+// Which share of the rows that pass the `own` conditions passes these as well, by some rows of a table in memory. Nothing for others.
+std::optional<double> ShareInMemory(const Input& input, const std::vector<std::shared_ptr<const BoundExpr>>& own, const std::vector<std::shared_ptr<const BoundExpr>>& conditions);
 // A grouping of fewer rows takes no longer than to look for a better plan. Tests set less.
 std::atomic<uint64_t>& RowsWorthFiltering();
 }  // namespace quixote::detail

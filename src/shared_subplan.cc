@@ -7,6 +7,7 @@
 #include "late_overflow.h"
 #include "host_function.h"
 #include "iterate.h"
+#include "join_conditions.h"
 #include "scan_predicate.h"
 #include "semi_joins.h"
 #include "needed_parts.h"
@@ -837,7 +838,9 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   auto [root, producers] = BuildPlan(data, collect, contexts);
   ReadFieldsAlone(root, producers);
   ComputeOverflowsAboveJoins(root, producers);
+  FilterBelowJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
+  LeaveKeysOut(root, producers);
   PruneColumns(root, producers);
   ReadNeededParts(root, producers);
   MoveFiltersIntoUnions(root, producers);
