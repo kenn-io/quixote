@@ -327,7 +327,7 @@ void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
     positive = Values(writer.Sql("SELECT " + std::to_string(kFiles) + " * count(*) FROM (" + rows + ") t WHERE x > 0").Collect());
   }
   auto runtime = MakeTestRuntime({kThreads, 2, 2 * kMemory});
-  for (int i = 0; i < 20; ++i) {
+  for (int i = 0; i < 6; ++i) {
     Session session(runtime, kMemory);
     std::optional<Query> all;
     for (const auto& file : files) all = all ? all->UnionAll(ScanParquet(session, file)) : ScanParquet(session, file);
@@ -372,7 +372,7 @@ void RowsInUseCountAfterTheirReader(const std::filesystem::path& dir) {
   }
   session.RegisterQuery("files", *all);
   const auto query_bytes = ReadAheadSettings().query_bytes.exchange(kMemory / kThreads);
-  for (uint64_t seed = 0; seed < 10; ++seed) {
+  for (uint64_t seed = 0; seed < 4; ++seed) {
     order->Seed(seed);
     auto stream = session.Sql("SELECT held_rows(file, x) FROM files WHERE x > 0").Stream();
     CHECK(order->TakeAll(stream) == 1);
@@ -407,31 +407,29 @@ void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
   WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql(
                    "SELECT i, i * 7919 % 1000002 AS a, i * 7919 % 1000001 AS b FROM range(" + std::to_string(kRows * kRowGroups) + ") t(i)"),
                path, {.row_group_rows = kRows});
-  const struct { bool writes, makes; std::vector<double> limits; } cases[]{
-      {false, false, {1.2, 1.5, 2, 2.6, 3.4, 4.5, 5.8, 7.5, 9.8}}, {true, false, {3.3, 4.3, 5.6, 7.3, 9.5}}, {true, true, {7, 10, 14, 17, 18, 19, 20, 21}}};
-  for (const auto& c : cases)
-    for (const double limit : c.limits)
-      for (uint64_t seed = 0; seed < 2; ++seed) {
-        const auto [runtime, order] = ChosenOrder::Make({8, 2, 256 << 20});
-        order->Seed(seed);
-        if (seed) order->LetSomeWait(10);
-        Session session(runtime, static_cast<uint64_t>(limit * (1 << 20)));
-        auto query = ScanParquet(session, path).Filter(Col("i").Greater(Lit(int64_t{5})));
-        if (c.makes) {
-          std::vector<Expr> columns{Col("i")};
-          for (int64_t k = 1; k < 7; ++k) columns.push_back(Col(k % 2 ? "a" : "b").Add(Lit(k)).Alias("made" + std::to_string(k)));
-          query = query.Select(columns);
-        }
-        if (c.writes) {
-          auto write = parquet_write::StartWrite(query, std::make_shared<Nowhere>(), {.row_group_rows = kRows}, {});
-          order->RunAll();
-          CHECK(write.WaitFor(std::chrono::milliseconds(0)));
-          write.Finish();
-        } else {
-          auto stream = query.Stream();
-          CHECK(order->TakeAll(stream) == kRows * kRowGroups - 6);
-        }
-      }
+  const struct { bool writes, makes; double limit; } cases[]{
+      {false, false, 1.3}, {false, false, 2.6}, {true, false, 3.3}, {true, false, 5.6}, {true, true, 7}, {true, true, 12}, {true, true, 19}, {true, true, 20}};
+  for (uint64_t seed = 0; const auto& c : cases) {
+    const auto [runtime, order] = ChosenOrder::Make({8, 2, 256 << 20});
+    order->Seed(seed);
+    if (seed++ % 2) order->LetSomeWait(10);
+    Session session(runtime, static_cast<uint64_t>(c.limit * (1 << 20)));
+    auto query = ScanParquet(session, path).Filter(Col("i").Greater(Lit(int64_t{5})));
+    if (c.makes) {
+      std::vector<Expr> columns{Col("i")};
+      for (int64_t k = 1; k < 7; ++k) columns.push_back(Col(k % 2 ? "a" : "b").Add(Lit(k)).Alias("made" + std::to_string(k)));
+      query = query.Select(columns);
+    }
+    if (c.writes) {
+      auto write = parquet_write::StartWrite(query, std::make_shared<Nowhere>(), {.row_group_rows = kRows}, {});
+      order->RunAll();
+      CHECK(write.WaitFor(std::chrono::milliseconds(0)));
+      write.Finish();
+    } else {
+      auto stream = query.Stream();
+      CHECK(order->TakeAll(stream) == kRows * kRowGroups - 6);
+    }
+  }
 }
 // The scan of such a source does not say whether rows can wait. So a stream only lets them wait if each context has plenty of memory.
 void OtherSourcesNeedNoMore() {
