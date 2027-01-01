@@ -1106,7 +1106,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   void CountInput(std::size_t index, uint64_t rows, bool skipped = false) {
     if (distinct_) distinct_->CountInput(index, rows);
     if (census_) groups_[index].read_rows += rows;
-    if (!groups_.empty()) (skipped ? skipped_input_ : read_input_).fetch_add(rows, std::memory_order_relaxed);
+    if (groups_.empty()) return;
+    if (skipped) skipped_input_.fetch_add(rows, std::memory_order_relaxed);
+    else groups_[index].new_read += rows;
   }
 
   // From so many groups in a context on, the grouping makes partitions.
@@ -1122,15 +1124,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether the contexts should go on with their own tables although there are many groups. All groups so far would have to
   // move to the partitions, and only the rows that still come gain from it. Near the end of the input they are too few. How
-  // near is counted for all contexts together, since it is chance which of them asks and how much that one has read. Rows that
-  // the scan skips do not count: it can rule out most of a file before the first row is grouped. The tables may take a quarter
-  // of the free memory for more groups, if the rest of the input is like the rows so far. If nobody knows how many rows come,
-  // or more came than were expected, the end can be far away. Call it with the lock.
+  // near is counted for all contexts together, since it is chance which of them asks and how much that one has grouped. Rows
+  // that the scan skips do not count: it can rule out most of a file before the first row is grouped. The tables may take a
+  // quarter of the free memory for more groups, if the rest of the input is like the rows so far. If nobody knows how many
+  // rows come, or more came than were expected, the end can be far away. Call it with the lock.
   bool TablesPay() const {
     constexpr double kNearTheEnd = 0.85;
-    const auto read = read_input_.load(std::memory_order_relaxed), skipped = skipped_input_.load(std::memory_order_relaxed);
-    if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups || read + skipped > input_rows_) return false;
-    const auto share = static_cast<double>(read) / static_cast<double>(input_rows_ - skipped);
+    if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups) return false;
+    const auto skipped = skipped_input_.load(std::memory_order_relaxed);
+    if (grouped_input_ + skipped > input_rows_) return false;
+    const auto share = static_cast<double>(grouped_input_) / static_cast<double>(input_rows_ - skipped);
     if (share < kNearTheEnd) return false;
     uint64_t groups = 0;
     for (const auto& context : groups_) groups += context.settled;
@@ -1941,7 +1944,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     bool wake_all = false;
     {
       StateLock lock(*this);
-      if (!groups_.empty() && groups_[index].state) groups_[index].settled = static_cast<uint32_t>(groups_[index].state->size());
+      if (!groups_.empty() && groups_[index].state) {
+        groups_[index].settled = static_cast<uint32_t>(groups_[index].state->size());
+        grouped_input_ += std::exchange(groups_[index].new_read, 0);
+      }
       // A context may append groups only once the parallel merge is certain:
       // it then costs no merge that would not run anyway. That merge runs
       // when the contexts other than the largest hold 32,768 groups, and
@@ -5720,8 +5726,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
-  // So many of the input_rows_ all contexts of a grouping have behind them, and so many the scan has skipped.
-  std::atomic<uint64_t> read_input_{0}, skipped_input_{0};
+  // So many of the input_rows_ are in the groups of all contexts, or a filter has dropped them. And so many the scan has skipped.
+  uint64_t grouped_input_ = 0;
+  std::atomic<uint64_t> skipped_input_{0};
   bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;

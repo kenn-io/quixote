@@ -263,7 +263,7 @@ struct TwoFrequentKeys : ScanPlan {
   struct Options {
     size_t (*reader)(uint64_t slice);          // Which of two contexts gets a slice.
     uint64_t first_new = 0;                    // No slice before this one starts groups.
-    uint64_t skipped = 0;                      // So many rows before the first slice are ruled out at once.
+    uint64_t skipped = 0;                      // So many rows before the first slice are ruled out at once, by context 1.
     std::optional<uint64_t> claimed = kRows;   // What the scan says before it begins.
   };
   const Options options;
@@ -279,7 +279,7 @@ struct TwoFrequentKeys : ScanPlan {
     std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
     ScanResult Next(QueryState&, size_t context, uint64_t, ScanWork&) override {
       if (slice == kSlices) return {ScanStatus::Finished, {}, 0, 0};
-      if (plan.options.reader(slice) != context) return {ScanStatus::Yield, {}, 0, 0};
+      if ((to_skip ? 1 : plan.options.reader(slice)) != context) return {ScanStatus::Yield, {}, 0, 0};
       if (to_skip) return {ScanStatus::Skipped, {}, std::exchange(to_skip, 0), 0};
       const bool starts_groups = slice % 4 == 3 && slice >= plan.options.first_new;
       std::vector<Cell> keys;
