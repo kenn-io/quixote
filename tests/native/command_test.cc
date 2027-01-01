@@ -13,10 +13,9 @@
 #include "run_test.h"
 #ifndef _WIN32
 #include <cerrno>
-#include <climits>
 #include <csignal>
+#include <poll.h>
 #include <sched.h>
-#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -216,7 +215,8 @@ struct Child {
   pid_t id;
   int out;
 };
-Child Start(const std::vector<std::string>& arguments) {
+// With `write_end`, the caller keeps the other end of the pipe, too.
+Child Start(const std::vector<std::string>& arguments, int* write_end = nullptr) {
   int out[2];
   CHECK(!::pipe(out));
   std::vector<char*> texts{program.data()};
@@ -231,7 +231,8 @@ Child Start(const std::vector<std::string>& arguments) {
     ::execv(texts[0], texts.data());
     ::_exit(99);
   }
-  ::close(out[1]);
+  if (write_end) *write_end = out[1];
+  else ::close(out[1]);
   return {id, out[0]};
 }
 int Ended(const Child& child) {
@@ -258,13 +259,13 @@ void CtrlCCancels() {
 }
 
 void CtrlCEndsItBesideAReaderThatStandsStill() {
-  const auto child = Start({"SELECT range AS a FROM range(1000000000000)"});
-  // Until the pipe takes no more, which is when the program waits.
-  const int room = 64 << 10;
-  for (int waiting = 0; waiting <= room - 2 * PIPE_BUF; ::sched_yield()) CHECK(!::ioctl(child.out, FIONREAD, &waiting) && !::kill(child.id, 0));
+  int write_end = -1;
+  const auto child = Start({"SELECT range AS a FROM range(1000000000000)"}, &write_end);
+  // Until the pipe takes no more, which is when the program waits. How much that is depends on the system.
+  for (pollfd end{write_end, POLLOUT, 0}; ::poll(&end, 1, 0) != 0; ::sched_yield()) CHECK(!::kill(child.id, 0));
   CHECK(!::kill(child.id, SIGINT));
   const int status = Ended(child);
-  ::close(child.out);
+  ::close(child.out), ::close(write_end);
   CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);
 }
 

@@ -6,6 +6,7 @@
 #include <system_error>
 
 #ifdef _WIN32
+#include <mutex>
 #include <windows.h>
 #else
 #include <algorithm>
@@ -21,25 +22,31 @@ namespace quixote::command {
 #ifdef _WIN32
 struct Interrupt::State {
   std::atomic<bool> happened{false};
-  // Windows calls it on a thread of its own.
+  // Windows calls it on a thread of its own, and does not wait for it when the handler is removed. So both hold the lock.
   static BOOL WINAPI Handle(DWORD event) {
-    auto* const state = current.load();
-    if (event != CTRL_C_EVENT || !state || state->happened.exchange(true)) return FALSE;
-    state->session->Cancel();
+    if (event != CTRL_C_EVENT) return FALSE;
+    const std::lock_guard lock(mutex);
+    if (!current || current->happened.exchange(true)) return FALSE;
+    current->session->Cancel();
     return TRUE;
   }
-  static inline std::atomic<State*> current{nullptr};
+  static inline std::mutex mutex;
+  static inline State* current = nullptr;
   Session* session = nullptr;
 };
 
 Interrupt::Interrupt(Session& session) : state_(std::make_unique<State>()) {
   state_->session = &session;
-  State::current = state_.get();
+  {
+    const std::lock_guard lock(State::mutex);
+    State::current = state_.get();
+  }
   SetConsoleCtrlHandler(State::Handle, TRUE);
 }
 
 Interrupt::~Interrupt() {
   SetConsoleCtrlHandler(State::Handle, FALSE);
+  const std::lock_guard lock(State::mutex);
   State::current = nullptr;
 }
 
