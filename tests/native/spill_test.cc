@@ -391,6 +391,69 @@ void CheckLargeLimitWithoutDisk() {
   }
 }
 
+// How many times a sort has looked for the best rows, and whether it went on with a heap.
+std::pair<size_t, bool> CutsAndHeap(const Table& result) {
+  const auto count = [&](std::string_view name) { return size_t(std::ranges::count(result.profile()->spans, name, &TraceSpan::name)); };
+  return {count("Sort.Cut"), count("TopK.Order") > 0};
+}
+
+// The query makes 20,000 rows of 16 bytes and may take 256 KiB, without a directory. The best 1,500 rows fit. So the sort drops
+// the others each time that it has many, on all threads. A heap of single rows would give the same, but for millions of rows
+// that takes a hundred times as long.
+void CheckLargeLimitCutsRows() {
+  SmallLimits limits;
+  sort_step_rows.cut = 1000;
+  constexpr int64_t kRows = 20'000, kLimit = 1500;
+  const std::vector<std::function<Cell(int64_t)>> shapes{
+      [](int64_t i) { return i * 7919 % kRows; }, [](int64_t i) { return i; }, [](int64_t i) { return -i; },
+      // Most of these only differ in their place, so the sort has to look at it too.
+      [](int64_t i) { return i % 3; }, [](int64_t) { return 1; }, [](int64_t i) { return i % 5 ? Cell(i % 400) : std::nullopt; }};
+  for (const auto& k : shapes) for (const size_t contexts : {1, 4}) for (const bool descending : {false, true}) {
+    std::vector<std::pair<Cell, int64_t>> expected;
+    for (int64_t i = 0; i < kRows; ++i) expected.emplace_back(k(i), i);
+    std::ranges::stable_sort(expected, [&](const Cell& a, const Cell& b) { return !b ? a.has_value() : a && (descending ? *a > *b : *a < *b); },
+                             &std::pair<Cell, int64_t>::first);
+    std::vector<Batch> batches;
+    const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+    for (int64_t first = 0; first < kRows; first += 400) {
+      std::vector<Cell> keys, ids;
+      for (int64_t i = first; i < first + 400; ++i) keys.push_back(k(i)), ids.push_back(i);
+      batches.push_back(FixtureBatch(schema, {keys, ids}));
+    }
+    auto runtime = Runtime::Make({contexts, 1, 32 << 20});
+    Session session(runtime, 256 << 10);
+    const auto result = session.FromTable(Table::FromBatches(schema, batches))
+        .Select({Col("k").Add(Lit(int64_t{0})).Alias("k"), Col("id").Add(Lit(int64_t{0})).Alias("id")})
+        .Sort({{"k", descending}}).Limit(kLimit).Collect({.max_contexts = contexts, .profile = true});
+    const auto keys = Values(result, 0), ids = Values(result, 1);
+    CHECK(ids.size() == kLimit);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(keys[i] == expected[i].first && ids[i] == expected[i].second);
+    const auto [cuts, heap] = CutsAndHeap(result);
+    CHECK(cuts && !heap);
+  }
+}
+
+// Each row has 2 KiB of text in a table, which is not part of the query, and a key of 80 bytes that the query makes. In each batch
+// some rows are among the best 300, and there is no room to copy their texts. So to leave out the others frees nothing. The sort
+// finds that out once and not with every further batch.
+void CheckACutThatFreesNothing() {
+  SmallLimits limits;
+  sort_step_rows.cut = 1000, sort_step_rows.output = 16;
+  constexpr int64_t kRows = 4096;
+  auto runtime = Runtime::Make({1, 1, 64 << 20});
+  Session session(runtime, 600 << 10);
+  const auto text = [](const char* column, int64_t length) { return Col(column).Cast(Type::Utf8).LPad(Lit(length), LitUtf8("0")); };
+  const auto table = NumberedRows(session, kRows, 64, [](int64_t i) { return i * 1237 % kRows; })
+      .Select({Col("k"), text("id", 2048).Alias("s")}).Collect({.memory_limit = 32 << 20});
+  const auto result = session.FromTable(table).Select({text("k", 80).Alias("key"), Col("s")}).Sort({{"key"}}).Limit(300)
+      .Select({Col("key").Cast(Type::Int64).Alias("k"), Col("s").Length().Alias("n")}).Collect({.max_contexts = 1, .profile = true});
+  const auto keys = Values(result, 0);
+  CHECK(keys.size() == 300);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+  const auto [cuts, heap] = CutsAndHeap(result);
+  CHECK(heap && cuts && cuts < 10);
+}
+
 // Rows that are in order already need no second buffer, so their index of 64 KiB fits. The output of 600 rows takes 10 KB, and
 // so does an index of only these rows. Neither fits beside the index of all rows, so the sort starts again with a heap.
 void CheckLargeLimitOfRowsInOrder() {
@@ -1351,6 +1414,8 @@ int main(int argc, char** argv) {
     RUN(CheckLargeLimitWithUnevenTexts());
     RUN(CheckLargeLimitOfManyBatches());
     RUN(CheckLargeLimitOfSmallBatches());
+    RUN(CheckLargeLimitCutsRows());
+    RUN(CheckACutThatFreesNothing());
     RUN(CheckNumericPartitionDiskTransitions(name));
     RUN(CheckRowsThatWait(name));
     RUN(CheckGroupsThatStay(name));
