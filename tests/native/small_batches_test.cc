@@ -12,6 +12,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,7 @@
 #include "chosen_order.h"
 #include "interchange/internal.h"
 #include "interchange/table_scan.h"
+#include "nested.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/interchange.h"
@@ -232,6 +234,42 @@ void LittleMemory(const std::shared_ptr<Runtime>& runtime) {
   CHECK(one.first < 15 && one.second < 15 && two == Counts({600, 600}));
 }
 
+// The long texts are all in one place. A batch of the joined rows has no more than 1 MiB there, although most of them would have room for
+// many more rows.
+void LongTextsInOnePlace(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 256 << 20);
+  const auto text = [&](const std::string& length) { return ", repeat('x', " + length + ") AS text"; };
+  // 10,000 rows in 2,000 batches. 500 rows have 8,000 bytes each, and the others none. Then the same, but every row has about as many.
+  // A scan takes the first rows that it reads for all others. If they are long, it does not join the next ones.
+  for (const auto& [table, least, most] : {std::tuple(Numbers(session, 10'000, text("CASE WHEN range BETWEEN 4000 AND 4499 THEN 8000 ELSE 0 END")), 5, 7),
+                                           std::tuple(Numbers(session, 10'000, text("350 + (range % 100)::INTEGER")), 5, 6)}) {
+    const Both both(table, 5);
+    const auto scanned = interop::ScanTable(session, both.pieces.Scanned());
+    for (const bool scan : {false, true}) {
+      const auto output = std::make_shared<detail::OutputState>();
+      output->internal_sink = true;
+      const auto input = scan ? detail::QueryAccess::Data(scanned).input : std::make_shared<detail::Input>(both.own);
+      auto invoke = detail::MakePipeline(input, std::make_shared<detail::BoundPlan>(detail::BindInput(table.schema())), output, false, 1, 256 << 20).invoke;
+      int batches = 0;
+      uint64_t rows = 0, largest = 0;
+      const auto query = detail::RuntimeAccess::Start(session, [&, invoke](detail::QueryState& query, size_t index) mutable {
+        const auto result = invoke(query, index);
+        while (output->batch) {
+          const auto batch = output->TakeBatch();
+          uint64_t bytes = 0;
+          for (size_t c = 0; c < 3; ++c) bytes += detail::ColumnRangeBytes(table.schema().fields[c].type, detail::Columns(*batch)[c], 0, batch->num_rows());
+          largest = std::max(largest, bytes);
+          rows += batch->num_rows();
+          ++batches;
+        }
+        return output->finished ? detail::InvokeResult::Finished : result == detail::InvokeResult::OutputBlocked ? detail::InvokeResult::Ready : result;
+      }, {}, [output] { output->Fail(); }, 1);
+      query->Wait();
+      CHECK(rows == 10'000 && largest <= 1 << 20 && batches >= least && (batches <= most || (scan && most == 7)));
+    }
+  }
+}
+
 // Eight tables of long texts, each with 1.5 MB. A sort can point to the rows of all of them, but it cannot keep copies of all. So it has to
 // work with any limit from some megabytes on, and not only with little memory and with much.
 void SeveralTables(const std::shared_ptr<Runtime>& runtime) {
@@ -332,6 +370,7 @@ int main() {
     RUN(TheSameRows(MakeTestRuntime({1, 1, 512 << 20})));
     RUN(FewerBatches(MakeTestRuntime({4, 1, 2ull << 30})));
     RUN(LittleMemory(runtime));
+    RUN(LongTextsInOnePlace(runtime));
     RUN(SeveralTables(runtime));
     RUN(NoMemoryForACopy(false));
     RUN(NoMemoryForACopy(true));

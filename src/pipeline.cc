@@ -3134,12 +3134,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool MemoryIsShort() const { return budget_->state()->Used() > budget_->state()->limit / 4; }
   // Whether the batches of this stage go to another one that needs all rows.
   bool HandsOn() const { return !plan_->aggregate && !collect_ && output_->internal_sink && ReadsAhead(); }
-  // Sets how many rows and batches of a table a step joins, if they are small. See kSmallBytes.
+  // Sets how many rows of a table a step joins, if its batches are small. See kSmallBytes.
   void ChooseJoins() {
     const auto batches = input_->table->batches();
     const auto rows = input_->table->num_rows();
     if (batches.size() < kManyBatches || !rows) return;
-    uint64_t bits = 0, texts = 0, longest = 1;  // Of a row without texts, of all texts, and of the texts of one batch.
+    uint64_t bits = 0, texts = 0;  // Of a row without texts, and of all texts.
+    double densest = 0;            // The most bytes of texts for each row that a batch has.
     for (size_t c = 0; c < needed_columns_.size(); ++c) {
       const auto& type = input_->schema.fields[c].type;
       if (!needed_columns_[c]) continue;
@@ -3147,23 +3148,30 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       bits += 8 + (type.has_byte_offsets() ? 8 * type.offset_width() : ValueBitWidth(type));  // As ColumnRangeBytes counts.
     }
     for (const auto& batch : batches) {
-      uint64_t bytes = 0;
-      for (size_t c = 0; c < needed_columns_.size(); ++c)
-        if (needed_columns_[c] && input_->schema.fields[c].type.has_byte_offsets() && batch.num_rows())
-          bytes += static_cast<uint64_t>(StringOffset(Columns(batch)[c], Columns(batch)[c].offset + batch.num_rows()) -
-                                         StringOffset(Columns(batch)[c], Columns(batch)[c].offset));
+      const auto bytes = NeededTexts(batch);
       texts += bytes;
-      longest = std::max(longest, bytes);
+      if (batch.num_rows()) densest = std::max(densest, static_cast<double>(bytes) / static_cast<double>(batch.num_rows()));
     }
-    const auto row_bytes = static_cast<double>(bits) / 8 + static_cast<double>(texts) / static_cast<double>(rows);
+    const auto text = static_cast<double>(texts) / static_cast<double>(rows), row_bytes = static_cast<double>(bits) / 8 + text;
     const auto& budget = *budget_->state();
     if (row_bytes * static_cast<double>(rows) > static_cast<double>(kSmallBytes * batches.size())) return;
     if (output_->kept_tables && !CopiesFit(budget, output_->kept_tables, rows, row_bytes)) return;
     const auto bytes = JoinedBytes(budget);
-    joined_rows_ = std::min<uint64_t>(ReadAheadSettings().step_rows.load(std::memory_order_relaxed),
-                                      static_cast<uint64_t>(static_cast<double>(bytes) / (row_bytes + static_cast<double>(MadeRowBytes()) + 1)));
-    // The texts can be much longer in some places than in others.
-    joined_batches_ = std::clamp<uint64_t>(4 * bytes / longest, 1, 1024);
+    joined_row_bytes_ = static_cast<double>(bits) / 8 + static_cast<double>(MadeRowBytes()) + 1;
+    joined_rows_ = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
+    // The rows say how many bytes there are at most, if the texts are about as long everywhere. If not, a step adds up those that it
+    // takes. That is under mutex_.
+    if (densest > 2 * text) joined_bytes_ = bytes;
+    else joined_rows_ = std::min(joined_rows_, static_cast<uint64_t>(static_cast<double>(bytes) / (joined_row_bytes_ + densest)));
+  }
+  // The bytes of the texts in a batch of the table that the stage reads.
+  uint64_t NeededTexts(const Batch& batch) const {
+    uint64_t bytes = 0;
+    for (size_t c = 0; c < needed_columns_.size(); ++c)
+      if (needed_columns_[c] && input_->schema.fields[c].type.has_byte_offsets() && batch.num_rows())
+        bytes += static_cast<uint64_t>(StringOffset(Columns(batch)[c], Columns(batch)[c].offset + batch.num_rows()) -
+                                       StringOffset(Columns(batch)[c], Columns(batch)[c].offset));
+    return bytes;
   }
 
   // Binds what this step has taken of a table to the query, but only the columns that the plan names, as a scan would
@@ -3414,15 +3422,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       work.joined = unbound_ && joined_rows_ && (output_->kept_tables || !MemoryIsShort());
       if (work.joined) most = joined_rows_;
     }
-    const size_t most_batches = work.joined ? joined_batches_ : 33;
+    const size_t most_batches = work.joined ? 1024 : 33;
+    const auto joined_bytes = [&](const Batch& batch) { return static_cast<double>(batch.num_rows()) * joined_row_bytes_ + static_cast<double>(NeededTexts(batch)); };
     if (count < most && position_ == current_->num_rows()) {
       const auto batches = input_->table->batches();
       const auto first = table_index_;
       auto left = most - count;
+      const bool adds_up = work.joined && joined_bytes_;
+      auto bytes_left = adds_up ? static_cast<double>(joined_bytes_) - joined_bytes(*current_) : 0;
       // Bound the work under the lock even for one-row batches.
       while (table_index_ < batches.size() && table_index_ - first + 1 < most_batches) {
         const auto n = batches[table_index_].num_rows();
         if (!n || n > left) break;
+        if (adds_up && (bytes_left -= joined_bytes(batches[table_index_])) < 0) break;
         left -= n;
         taken_rows_ += n;
         ++table_index_;
@@ -6358,7 +6370,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<CollectedColumn> collections_{resource_.get()};
   std::optional<TableInputLease> collection_input_;
   size_t copy_rows_ = 0;
-  uint64_t joined_rows_ = 0, joined_batches_ = 0;  // See ChooseJoins.
+  // See ChooseJoins. Without joined_bytes_, the rows alone say how many of them fit.
+  uint64_t joined_rows_ = 0, joined_bytes_ = 0;
+  double joined_row_bytes_ = 0;
   // Outlives locals_, whose kept results refer to it.
   std::unique_ptr<const RepeatedParts> repeated_;
   size_t moment_bytes_per_group_ = 0;
