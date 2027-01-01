@@ -448,3 +448,31 @@ def test_dictionary_char_lengths_multibyte_utf8_nulls_and_types():
                     assert got.equals(want), f"{val_type} {name} {sql}: {got} != {want}"
                     del got, want
             assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
+
+
+def test_many_shared_dictionaries_tight_memory_and_limit():
+    # 2,000 dictionaries x 1,024 4-byte entries, each shared by two 600-row batches.
+    # Lazy description and borrowed dictionary buffers keep LIMIT 1 and equality filters under 2 MiB.
+    indices = pa.array([i % 1024 for i in range(600)], type=pa.int32())
+    ones = [
+        pa.DictionaryArray.from_arrays(indices, pa.array([f"{i:04d}" for i in range(1024)], type=pa.string()))
+        for _ in range(2000)
+    ]
+    paired = pa.table({"k": pa.chunked_array([a for x in ones for a in (x, x)])})
+    interleaved = pa.table({"k": pa.chunked_array(ones + ones)})
+    lim = 2 << 20
+
+    with make_runtime(cpu_threads=4, memory_limit=64 << 20) as runtime:
+        with qe.Session(runtime, query_memory_limit=lim) as session:
+            session.register("t_pair", paired)
+            session.register("t_inter", interleaved)
+            for name in ("t_pair", "t_inter"):
+                assert pa.table(session.sql(f"SELECT k FROM {name} LIMIT 1").collect())["k"].to_pylist() == ["0000"]
+                assert pa.table(session.sql(f"SELECT length(k) AS n FROM {name} LIMIT 1").collect())["n"].to_pylist() == [4]
+                assert pa.table(
+                    session.sql(f"SELECT count(*) AS c FROM {name} WHERE k = '0001'").collect()
+                )["c"].to_pylist() == [4000]
+            session.unregister("t_pair")
+            session.unregister("t_inter")
+    del ones, paired, interleaved
+    assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0

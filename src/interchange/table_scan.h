@@ -25,6 +25,7 @@ struct DictFilterTestHooks {
   std::atomic<uint64_t> decode_slices{0};
   std::atomic<uint64_t> char_len_texts{0};
   std::atomic<uint64_t> char_len_caches{0};
+  std::atomic<uint64_t> described_dicts{0};
 };
 DictFilterTestHooks& DictFilterHooks();
 // Record batches as a producer gave them. Nothing in them is checked or converted.
