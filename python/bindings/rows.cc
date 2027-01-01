@@ -105,7 +105,7 @@ class RowReader::Values {
       case TypeId::Decimal128: {
         char text[48];
         const auto size = detail::FormatDecimal(Load<__int128>(column, row), type_.scale(), text);
-        return Made(PyObject_CallOneArg(decimal_.ptr(), Made(PyUnicode_FromStringAndSize(text, static_cast<Py_ssize_t>(size))).ptr()));
+        return decimal_(nb::str(text, size));
       }
       case TypeId::Date32: return Date(Load<int32_t>(column, row), Load<int32_t>(column, row));
       case TypeId::kDate64: return Date(Load<int64_t>(column, row), detail::FloorQuotient(Load<int64_t>(column, row), 86'400'000));
