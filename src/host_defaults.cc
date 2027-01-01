@@ -413,29 +413,34 @@ std::atomic<std::size_t>& CoresForTests() {
   return cores;
 }
 
+#ifdef __linux__
+std::size_t CountPhysicalCores(const std::string& sys_cpu_dir, std::span<const std::size_t> cpus,
+                               std::optional<std::size_t> cgroup_cpu_limit) {
+  if (cpus.empty()) return 0;
+  const struct Dir {
+    int fd;
+    ~Dir() { if (fd >= 0) ::close(fd); }
+  } sys_cpu{::open(sys_cpu_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+  if (sys_cpu.fd < 0) return 0;
+  const auto smt = ReadSmallFileAt(sys_cpu.fd, "smt/active");
+  const bool alone = smt && Trim(*smt) == "0";
+  const auto threads_of_core = [&](std::size_t cpu) -> std::string {
+    char rel[64];
+    std::snprintf(rel, sizeof(rel), "cpu%zu/topology/thread_siblings_list", cpu);
+    auto text = ReadSmallFileAt(sys_cpu.fd, rel);
+    return text ? std::string(Trim(*text)) : std::string();
+  };
+  const std::size_t cores = alone ? cpus.size() : CountCores(cpus, threads_of_core);
+  return cgroup_cpu_limit ? std::min(cores, *cgroup_cpu_limit) : cores;
+}
+#endif
+
 std::size_t PhysicalCores() {
   if (const auto cores = CoresForTests().load(std::memory_order_relaxed)) return cores;
   return MadeOnce([]() -> std::size_t {
 #ifdef __linux__
     // Where each core has one thread, one small file says so. Else it takes one for each core via openat.
-    const auto cpus = AffinityCpus();
-    if (cpus.empty()) return 0;
-    const struct Dir {
-      int fd;
-      ~Dir() { if (fd >= 0) ::close(fd); }
-    } sys_cpu{::open("/sys/devices/system/cpu", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-    if (sys_cpu.fd < 0) return 0;
-    const auto smt = ReadSmallFileAt(sys_cpu.fd, "smt/active");
-    const bool alone = smt && Trim(*smt) == "0";
-    const auto threads_of_core = [&](std::size_t cpu) -> std::string {
-      char rel[64];
-      std::snprintf(rel, sizeof(rel), "cpu%zu/topology/thread_siblings_list", cpu);
-      auto text = ReadSmallFileAt(sys_cpu.fd, rel);
-      return text ? std::string(Trim(*text)) : std::string();
-    };
-    const std::size_t cores = alone ? cpus.size() : CountCores(cpus, threads_of_core);
-    const auto& cgroups = CurrentCgroups();
-    return cgroups.cpu_limit ? std::min(cores, *cgroups.cpu_limit) : cores;
+    return CountPhysicalCores("/sys/devices/system/cpu", AffinityCpus(), CurrentCgroups().cpu_limit);
 #elif defined(__APPLE__)
     uint32_t cores = 0;
     std::size_t size = sizeof(cores);

@@ -79,6 +79,72 @@ void CountsTheCoresOfTheProcess() {
     return list;
   });
   if (listed) CHECK(here == std::min<size_t>(listed, RuntimeOptions::HostDefaults().cpu_threads));
+
+  // Verify Linux sysfs directory handling with cgroup v1/v2 CPU limits, affinity masks, and unreadable sysfs.
+  const auto root = MakeTestDirectory("quixote-sysfs-cores");
+  struct CleanDir {
+    std::filesystem::path dir;
+    ~CleanDir() {
+      std::error_code ec;
+      std::filesystem::permissions(dir / "unreadable", std::filesystem::perms::owner_all, ec);
+      std::filesystem::remove_all(dir, ec);
+    }
+  } clean{root};
+  const auto write_file = [](const std::filesystem::path& p, std::string_view text) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream out(p);
+    out << text;
+  };
+  // Missing and unreadable /sys/devices/system/cpu directories return 0.
+  const std::vector<size_t> all4{0, 1, 2, 3};
+  CHECK(detail::CountPhysicalCores((root / "missing").string(), all4, std::nullopt) == 0);
+  const auto unreadable = root / "unreadable";
+  std::filesystem::create_directories(unreadable);
+  std::filesystem::permissions(unreadable, std::filesystem::perms::none);
+  CHECK(detail::CountPhysicalCores(unreadable.string(), all4, 2) == 0);
+
+  // Cgroup v2 and v1 CPU limits parsed from temp cgroup trees.
+  const auto cg_v2 = root / "cgv2";
+  write_file(cg_v2 / "box" / "cpu.max", "200000 100000\n");
+  detail::CgroupPaths p_v2;
+  p_v2.v2 = "/box";
+  detail::CgroupMounts m_v2;
+  m_v2.v2.push_back({"/", cg_v2.string()});
+  const auto lim_v2 = detail::ReadCgroupCpuLimit(p_v2, m_v2, true);
+  CHECK(lim_v2 == std::optional<size_t>{2});
+
+  const auto cg_v1 = root / "cgv1";
+  write_file(cg_v1 / "box" / "cpu.cfs_quota_us", "300000\n");
+  write_file(cg_v1 / "box" / "cpu.cfs_period_us", "100000\n");
+  detail::CgroupPaths p_v1;
+  p_v1.v1_cpu = "/box";
+  detail::CgroupMounts m_v1;
+  m_v1.v1_cpu.push_back({"/", cg_v1.string()});
+  const auto lim_v1 = detail::ReadCgroupCpuLimit(p_v1, m_v1, true);
+  CHECK(lim_v1 == std::optional<size_t>{3});
+
+  // Non-SMT (smt/active == 0) uses cpus.size() bounded by cgroup limit.
+  const auto sys_nosmt = root / "sys_nosmt";
+  write_file(sys_nosmt / "smt" / "active", "0\n");
+  CHECK(detail::CountPhysicalCores(sys_nosmt.string(), all4, std::nullopt) == 4);
+  CHECK(detail::CountPhysicalCores(sys_nosmt.string(), all4, lim_v2) == 2);
+  CHECK(detail::CountPhysicalCores(sys_nosmt.string(), all4, lim_v1) == 3);
+  CHECK(detail::CountPhysicalCores(sys_nosmt.string(), std::vector<size_t>{0, 1}, lim_v1) == 2);
+
+  // SMT (smt/active == 1): 4 logical CPUs on 2 cores (0,2) and (1,3); affinity subset + cgroup limits.
+  const auto sys_smt = root / "sys_smt";
+  write_file(sys_smt / "smt" / "active", "1\n");
+  write_file(sys_smt / "cpu0" / "topology" / "thread_siblings_list", "0,2\n");
+  write_file(sys_smt / "cpu1" / "topology" / "thread_siblings_list", "1,3\n");
+  write_file(sys_smt / "cpu2" / "topology" / "thread_siblings_list", "0,2\n");
+  write_file(sys_smt / "cpu3" / "topology" / "thread_siblings_list", "1,3\n");
+  CHECK(detail::CountPhysicalCores(sys_smt.string(), all4, std::nullopt) == 2);
+  CHECK(detail::CountPhysicalCores(sys_smt.string(), std::vector<size_t>{0, 2}, std::nullopt) == 1);
+  CHECK(detail::CountPhysicalCores(sys_smt.string(), std::vector<size_t>{0, 1, 2}, lim_v1) == 2);
+  CHECK(detail::CountPhysicalCores(sys_smt.string(), all4, std::optional<size_t>{1}) == 1);
+  // Missing smt/active falls back to thread_siblings_list cleanly.
+  std::filesystem::remove(sys_smt / "smt" / "active");
+  CHECK(detail::CountPhysicalCores(sys_smt.string(), all4, std::nullopt) == 2);
 #endif
 }
 
