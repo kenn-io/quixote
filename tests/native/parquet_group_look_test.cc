@@ -647,7 +647,8 @@ void ItEndsLikeAQuery(const Folder& folder, const Tables& tables) {
       if (more) Fails(ErrorCode::Cancelled, [&] { order->TakeAll(stream); });
     }
     order->RunAll();
-    CHECK(runtime->stats().working_live_bytes == 0 && (more || steps > 20));
+    CHECK(runtime->stats().working_live_bytes == 0);
+    if (!more && steps < 10) throw std::runtime_error("only " + std::to_string(steps) + " steps");
   }
   const auto message = [&](const std::string& key) {
     try { session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1").Collect(); }

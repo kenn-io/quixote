@@ -12,6 +12,7 @@
 
 #include "batch.h"
 #include "column_pruning.h"
+#include "nested_copy.h"
 #include "query.h"
 #include "round_gate.h"
 #include "scan.h"
@@ -53,6 +54,38 @@ void ChoosePieces(GroupLook& look, const Input& input, std::span<const uint64_t>
   for (size_t i = 0; i < count; ++i) look.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
 }
 
+// Where the text before this row ends.
+uint64_t TextEnd(const Column& column, uint64_t row) {
+  uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
+  std::memcpy(&value, column.offsets.data() + (column.offset + row) * column.offset_width, column.offset_width);
+  return value;
+}
+uint64_t TextLength(const Column& column, uint64_t row) { return TextEnd(column, row + 1) - TextEnd(column, row); }
+
+// A query takes nearly as long for a batch with a few rows as for one with thousands. So this copies the wanted columns into one batch.
+// Nothing if that is much to copy, or if a column is nested or a dictionary.
+std::optional<Batch> InOneBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, const std::vector<bool>& wanted, std::span<const Batch> batches, uint64_t rows) {
+  constexpr uint64_t kMostBytes = 16 << 20;
+  uint64_t bytes = 0;
+  BudgetResource resource(budget);
+  std::pmr::vector<ColumnRun> runs(&resource);
+  std::vector<Column> all(schema.fields.size());
+  for (size_t c = 0; c < all.size(); ++c) {
+    if (!wanted[c]) continue;
+    const auto& type = schema.fields[c].type;
+    runs.clear();
+    for (const auto& batch : batches) {
+      const auto& column = Columns(batch)[c];
+      if (column.children || column.value_width) return {};
+      if (type.has_byte_offsets()) bytes += TextEnd(column, batch.num_rows()) - TextEnd(column, 0);
+      AddRun(runs, {&column, column.offset, batch.num_rows()});
+    }
+    if (bytes > kMostBytes) return {};
+    all[c] = CopyRuns(budget, type, runs, rows);
+  }
+  return MakeUncheckedBatch(budget, schema, rows, all);
+}
+
 // So many rows of each piece, or of each second one, from the first or the second one on.
 std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<bool>& wanted, uint64_t rows, size_t first = 0, size_t step = 1) {
   const auto& input = *look.rows->input;
@@ -70,11 +103,15 @@ std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<boo
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
   const auto resource = std::make_shared<BudgetResource>(budget);
   std::pmr::vector<Batch> batches(resource.get());
+  uint64_t all = 0;
   VisitSomeRows(input, wanted, begins, rows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) {
     std::vector<Column> part(columns.begin(), columns.end());
     for (auto& column : part) column.offset += row;
     batches.push_back(MakeUncheckedBatch(budget, input.schema, count, part));
+    all += count;
   });
+  if (all < batches.size() * 1024)
+    if (auto one = InOneBatch(budget, input.schema, wanted, batches, all)) batches.assign(1, std::move(*one));
   return std::make_shared<Input>(MakeTable(input.schema, resource, std::move(batches)));
 }
 
@@ -116,13 +153,6 @@ int64_t Int64At(const Column& column, uint64_t row) {
   std::memcpy(&value, column.values.data() + (column.offset + row) * sizeof(value), sizeof(value));
   return value;
 }
-// Where the text before this row ends.
-uint64_t TextEnd(const Column& column, uint64_t row) {
-  uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
-  std::memcpy(&value, column.offsets.data() + (column.offset + row) * column.offset_width, column.offset_width);
-  return value;
-}
-uint64_t TextLength(const Column& column, uint64_t row) { return TextEnd(column, row + 1) - TextEnd(column, row); }
 }  // namespace
 
 std::atomic<uint64_t>& RowsForGroupLook() {
@@ -460,7 +490,7 @@ class Looks {
   // rows start a group in it, a group with several rows is in the tables of several threads, each time with its key, its aggregates
   // and a set. By measurement with 2 to 128 threads, two steps then take a fifth to all of that. But beside long texts the rest
   // does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows are left, the
-  // looks may have seen others.
+  // looks may have seen others. A second look can only find that fewer rows start a group.
   static constexpr double kMostStart = 2.0 / 3, kShortTexts = 170;
   std::optional<bool> TwoSteps(const LookAt& at, const GroupGuess& guess) {
     if (IsSmall(guess.rows)) return at.many;
@@ -477,7 +507,7 @@ class Looks {
       const auto uses = static_cast<double>(at.uses);
       const auto bytes = uses * (kTables + kTextRoom * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
       if (bytes > static_cast<double>(room_)) {
-        if (at.look->filtered || !std::isfinite(guess.key_bytes) || *at.texts > kShortTexts * guess.rows) return false;
+        if (guess.density < kMostStart || at.look->filtered || !std::isfinite(guess.key_bytes) || *at.texts > kShortTexts * guess.rows) return false;
         return {};
       }
       room_ -= static_cast<uint64_t>(bytes);
