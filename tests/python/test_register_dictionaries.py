@@ -450,6 +450,105 @@ def test_dictionary_char_lengths_multibyte_utf8_nulls_and_types():
             assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
 
 
+def test_dictionary_count_null_and_extremes_variants():
+    base_words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+    null_words = [None if i % 3 == 0 else w for i, w in enumerate(base_words)]
+
+    def make_cases():
+        cases = []
+        for idx_type in (pa.int8(), pa.int16(), pa.int32()):
+            for val_type in (pa.string(), pa.large_string()):
+                d_plain = pa.array(base_words, type=val_type)
+                d_null = pa.array(null_words, type=val_type)
+                ids = list(range(60))
+                idx_plain = pa.array([i % len(base_words) for i in ids], type=idx_type)
+                idx_null = pa.array([None if i % 5 == 0 else i % len(base_words) for i in ids], type=idx_type)
+                cases.append((f"plain_{idx_type}_{val_type}", pa.DictionaryArray.from_arrays(idx_plain, d_plain)))
+                cases.append((f"idx_null_{idx_type}_{val_type}", pa.DictionaryArray.from_arrays(idx_null, d_plain)))
+                cases.append((f"dict_null_{idx_type}_{val_type}", pa.DictionaryArray.from_arrays(idx_plain, d_null)))
+                cases.append((f"both_null_{idx_type}_{val_type}", pa.DictionaryArray.from_arrays(idx_null, d_null)))
+        # Sliced indices + sliced dictionary.
+        d_sliced = pa.array(["pre0", "pre1"] + null_words, type=pa.string()).slice(2)
+        idx_sliced = pa.array([None if i % 4 == 0 else i % len(null_words) for i in range(80)], type=pa.int32())
+        cases.append(("sliced", pa.DictionaryArray.from_arrays(idx_sliced, d_sliced).slice(7, 60)))
+        # Empty dictionary (all NULLs).
+        cases.append(("empty_dict", pa.DictionaryArray.from_arrays(pa.array([None] * 60, pa.int32()), pa.array([], pa.string()))))
+        return cases
+
+    queries = [
+        "SELECT count(k) AS n FROM {t}",
+        "SELECT count(*) FILTER (WHERE k IS NULL) AS n FROM {t}",
+        "SELECT count(*) FILTER (WHERE k IS NOT NULL) AS n FROM {t}",
+        "SELECT count(*) AS n FROM {t} WHERE k IS NULL",
+        "SELECT count(*) AS n FROM {t} WHERE k IS NOT NULL",
+        "SELECT id, k IS NULL AS z, k IS NOT NULL AS nz FROM {t} ORDER BY id",
+        "SELECT min(k) AS lo, max(k) AS hi FROM {t}",
+        "SELECT min(k) AS lo FROM {t}",
+        "SELECT max(k) AS hi FROM {t}",
+        "SELECT sum(CASE WHEN k = 'gamma' THEN 1 ELSE 0 END) AS n FROM {t}",
+        "SELECT first(k ORDER BY id) AS f FROM {t}",
+        "SELECT g, count(k) AS c, min(k) AS lo, max(k) AS hi FROM {t} GROUP BY g ORDER BY g",
+        "SELECT count(k) AS c FROM {t} WHERE id % 2 = 0",
+    ]
+
+    with make_runtime(cpu_threads=2) as runtime:
+        for name, arr in make_cases():
+            n = len(arr)
+            tbl = pa.table({
+                "id": pa.array(range(n), pa.int64()),
+                "g": pa.array([i % 4 for i in range(n)], pa.int64()),
+                "k": arr,
+            })
+            flat = tbl.cast(pa.schema([("id", pa.int64()), ("g", pa.int64()), ("k", arr.type.value_type)]))
+            with qe.Session(runtime) as session:
+                session.register("reg", tbl)
+                session.register("fa", session.from_arrow(tbl))
+                session.register("flat", flat)
+                for sql in queries:
+                    want = pa.table(session.sql(sql.format(t="flat")).collect())
+                    for src in ("reg", "fa"):
+                        got = pa.table(session.sql(sql.format(t=src)).collect())
+                        assert got.equals(want), f"{name} {src} {sql}: {got} != {want}"
+                        del got
+                    del want
+                # any_value returns None iff all rows are NULL, otherwise one of the non-null values.
+                non_null = {v for v in flat["k"].to_pylist() if v is not None}
+                for src in ("reg", "fa"):
+                    got_av = pa.table(session.sql(f"SELECT any_value(k) AS v FROM {src}").collect())["v"].to_pylist()[0]
+                    if non_null:
+                        assert got_av in non_null, f"{name} {src} any_value={got_av}"
+                    else:
+                        assert got_av is None, f"{name} {src} any_value={got_av}"
+        # Multi-batch table mixing an empty dictionary batch and a non-empty dictionary batch.
+        b1 = pa.record_batch({
+            "id": pa.array(range(10), pa.int64()),
+            "g": pa.array([i % 2 for i in range(10)], pa.int64()),
+            "k": pa.DictionaryArray.from_arrays(pa.array([None] * 10, pa.int32()), pa.array([], pa.string())),
+        })
+        b2 = pa.record_batch({
+            "id": pa.array(range(10, 20), pa.int64()),
+            "g": pa.array([i % 2 for i in range(10, 20)], pa.int64()),
+            "k": pa.DictionaryArray.from_arrays(
+                pa.array([0, 1, None, 2, 0, 1, 2, 0, None, 1], pa.int32()),
+                pa.array(["zebra", None, "apple"], pa.string()),
+            ),
+        })
+        mixed = pa.Table.from_batches([b1, b2])
+        flat_mixed = mixed.cast(pa.schema([("id", pa.int64()), ("g", pa.int64()), ("k", pa.string())]))
+        with qe.Session(runtime) as session:
+            session.register("reg", mixed)
+            session.register("fa", session.from_arrow(mixed))
+            session.register("flat", flat_mixed)
+            for sql in queries:
+                want = pa.table(session.sql(sql.format(t="flat")).collect())
+                for src in ("reg", "fa"):
+                    got = pa.table(session.sql(sql.format(t=src)).collect())
+                    assert got.equals(want), f"mixed {src} {sql}: {got} != {want}"
+                    del got
+                del want
+    assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
+
+
 def test_many_shared_dictionaries_tight_memory_and_limit():
     # 2,000 dictionaries x 1,024 4-byte entries, each shared by two 600-row batches.
     # Lazy description and borrowed dictionary buffers keep LIMIT 1 and equality filters under 2 MiB.

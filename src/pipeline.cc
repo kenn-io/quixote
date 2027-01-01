@@ -981,6 +981,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const bool stops_early = filtered_ && (output_->may_stop & OutputState::kLimit);
       if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = rows_stay_;
+      parts.batch_waits = !rows_stay_ && !plan_->aggregate && ordered_.ordered();
+      // Nobody knows how long texts and lists will be.
+      if (!plan_->aggregate)
+        for (const auto& value : plan_->values)
+          if (const auto& type = value->type; value->op != Op::Column)
+            parts.made_row_bytes += type.is_nested() ? 2 * sizeof(int64_t) : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8;
+      parts.consumer_rows = output_->retained_rows / 2;
+      parts.consumer_bytes = output_->sink_bytes;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
@@ -1520,7 +1528,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         // A filtered scan may finish later row groups while an earlier one is
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
-        slot = ordered_.FreeSlot(index, filtered_ ? locals_.size() * RowsHeldBack() : 0);
+        slot = ordered_.FreeSlot(index, filtered_ && OneMoreCanWait(index) ? locals_.size() * RowsHeldBack() : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
         bool full = !ahead_ && ordered_.full(output_->Unread() + in_flight);
         if (ahead_ && scan_) {
@@ -3284,6 +3292,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return state->Available() >= state->limit / (rows_stay_ ? 8 : 2);
   }
 
+  // Whether the rows that wait for their turn leave room for one more batch.
+  bool OneMoreCanWait(size_t index) const { return !scan_ || scan_->OneMoreCanWait(index, ordered_.waiting_rows()); }
+
   // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. If the result
   // keeps all rows anyway, contexts need not wait for each other.
   size_t SlotAhead(size_t index, std::optional<uint64_t> next) {
@@ -3297,7 +3308,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ahead_->wanted = std::min(ahead_->wanted, *next);
       return SIZE_MAX;
     }
-    const bool fits = HasRoom() && (rows_stay_ || ordered_.waiting_bytes() < ahead_->max_bytes);
+    const bool fits = HasRoom() && (rows_stay_ || (ordered_.waiting_bytes() < ahead_->max_bytes && OneMoreCanWait(index)));
     const auto slot = next && fits ? ordered_.SlotAhead(index) : SIZE_MAX;
     if (slot == SIZE_MAX) ordered_waiting_ = true;
     return slot;

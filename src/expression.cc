@@ -4386,16 +4386,57 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_by
 }
 
 void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
-  if (!plan.aggregate) return;
-  std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
-  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
-  for (const auto& key : plan.keys) reads(*key);
-  for (const auto& value : plan.values) {
-    if (value->op == Op::Count && value->left->op == Op::Column) counted[value->left->column] = true;
-    else reads(*value);
+  auto mark_validity_usage = [&](const BoundExpr& expr, std::vector<bool>& valid_used, std::vector<bool>& value_used) {
+    auto walk = [&](auto& self, const BoundExpr& e) -> void {
+      if ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left && e.left->op == Op::Column) {
+        if (e.left->column < valid_used.size()) valid_used[e.left->column] = true;
+        return;
+      }
+      if (e.op == Op::Column) {
+        if (e.column < value_used.size()) value_used[e.column] = true;
+        return;
+      }
+      if (e.left) self(self, *e.left);
+      if (e.right) self(self, *e.right);
+      if (e.otherwise) self(self, *e.otherwise);
+      for (const auto& f : e.fields) if (f) self(self, *f);
+    };
+    walk(walk, expr);
+  };
+  if (projection.filtering && !plan.predicates.empty()) {
+    std::vector<bool> valid_used(projection.filters.size()), value_used(projection.filters.size());
+    for (const auto& pred : plan.predicates) mark_validity_usage(*pred, valid_used, value_used);
+    for (size_t slot = 0; slot < valid_used.size(); ++slot)
+      if (valid_used[slot] && !value_used[slot]) projection.validity_filters.push_back(projection.filters[slot]);
   }
-  for (size_t slot = 0; slot < counted.size(); ++slot)
-    if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
+  if (!plan.order.empty() || plan.window) return;
+  std::vector<bool> valid_out(projection.outputs.size()), value_out(projection.outputs.size());
+  const auto reads_out = [&](const BoundExpr& expr) {
+    VisitColumnRefs(expr, [&](size_t slot) {
+      if (slot < value_out.size()) value_out[slot] = true;
+    });
+  };
+  for (const auto& key : plan.keys) reads_out(*key);
+  if (plan.aggregate) {
+    std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
+    const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
+    for (const auto& key : plan.keys) reads(*key);
+    for (const auto& value : plan.values) {
+      if (value->op == Op::Count && value->left->op == Op::Column) {
+        counted[value->left->column] = true;
+        if (value->left->column < valid_out.size()) valid_out[value->left->column] = true;
+      } else {
+        reads(*value);
+        mark_validity_usage(*value, valid_out, value_out);
+      }
+    }
+    for (size_t slot = 0; slot < counted.size(); ++slot)
+      if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
+  } else {
+    for (const auto& value : plan.values) mark_validity_usage(*value, valid_out, value_out);
+  }
+  for (size_t slot = 0; slot < valid_out.size(); ++slot)
+    if (valid_out[slot] && !value_out[slot]) projection.validity_only.push_back(projection.outputs[slot]);
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct) {
@@ -4421,17 +4462,71 @@ void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool di
     }
     return;
   }
-  std::vector<bool> needs_text(projection.outputs.size());
-  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
-  for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
-  const auto counted = [&](const BoundExpr& value) { return distinct && IsDistinctAggregate(value.op) && value.left->op == Op::Column; };
-  for (const auto& value : plan.values) if (!counted(*value)) reads(*value);
-  const auto add = [&](const BoundExpr& column) {
-    if (column.op != Op::Column || !column.type.has_byte_offsets() || needs_text[column.column]) return;
-    projection.coded_text.push_back(projection.outputs[column.column]);
-    needs_text[column.column] = true;  // Listed once.
+  std::vector<bool> needs_text(projection.outputs.size()), uses_coded(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) {
+    VisitColumnRefs(expr, [&](size_t slot) {
+      if (slot < needs_text.size()) needs_text[slot] = true;
+    });
   };
-  for (const auto& key : plan.keys) add(*key);
-  for (const auto& value : plan.values) if (counted(*value)) add(*value->left);
+  auto visit_value = [&](auto& self, const BoundExpr& expr) -> void {
+    if ((expr.op == Op::IsNull || expr.op == Op::IsNotNull) && expr.left && expr.left->op == Op::Column) {
+      if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+      return;
+    }
+    if ((expr.op == Op::Equal || expr.op == Op::NotEqual || expr.op == Op::Less || expr.op == Op::LessEqual) &&
+        expr.left && expr.right) {
+      const bool l_col = expr.left->op == Op::Column && expr.left->type.has_byte_offsets();
+      const bool r_col = expr.right->op == Op::Column && expr.right->type.has_byte_offsets();
+      if (l_col && expr.right->op == Op::Literal) {
+        if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+        return;
+      }
+      if (r_col && expr.left->op == Op::Literal) {
+        if (expr.right->column < uses_coded.size()) uses_coded[expr.right->column] = true;
+        return;
+      }
+      if (l_col && r_col) {
+        if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+        if (expr.right->column < uses_coded.size()) uses_coded[expr.right->column] = true;
+        return;
+      }
+    }
+    if (expr.op == Op::Column) {
+      if (expr.column < needs_text.size()) needs_text[expr.column] = true;
+      return;
+    }
+    if (expr.left) self(self, *expr.left);
+    if (expr.right) self(self, *expr.right);
+    if (expr.otherwise) self(self, *expr.otherwise);
+    for (const auto& f : expr.fields) if (f) self(self, *f);
+  };
+  for (const auto& key : plan.keys) {
+    if (key->op == Op::Column) {
+      if (key->column < uses_coded.size() && key->type.has_byte_offsets()) uses_coded[key->column] = true;
+    } else {
+      reads(*key);
+    }
+  }
+  for (const auto& value : plan.values) {
+    if ((value->op == Op::Count || value->op == Op::Min || value->op == Op::Max || value->op == Op::AnyValue ||
+         (distinct && IsDistinctAggregate(value->op))) &&
+        value->left && value->left->op == Op::Column) {
+      if (value->left->column < uses_coded.size() && value->left->type.has_byte_offsets())
+        uses_coded[value->left->column] = true;
+    } else if (value->op == Op::KeepFirst && value->left && value->left->op == Op::StructPack) {
+      for (const auto& f : value->left->fields) {
+        if (f && f->op == Op::Column && f->type.has_byte_offsets()) {
+          if (f->column < uses_coded.size()) uses_coded[f->column] = true;
+        } else if (f) {
+          visit_value(visit_value, *f);
+        }
+      }
+    } else {
+      visit_value(visit_value, *value);
+    }
+  }
+  for (size_t slot = 0; slot < uses_coded.size(); ++slot) {
+    if (uses_coded[slot] && !needs_text[slot]) projection.coded_text.push_back(projection.outputs[slot]);
+  }
 }
 }  // namespace quixote::detail
