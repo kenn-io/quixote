@@ -53,5 +53,5 @@ std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right, 
 
 Invocation MakeWindowJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
-    std::shared_ptr<std::atomic<bool>> built, size_t contexts, std::shared_ptr<LeftFirst> left_first);
+    std::shared_ptr<std::atomic<bool>> built, size_t contexts, std::shared_ptr<LeftFirst> left_first = {});
 }  // namespace quixote::detail
