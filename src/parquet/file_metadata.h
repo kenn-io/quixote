@@ -93,6 +93,10 @@ struct ColumnIndexes {
   bool operator==(const ColumnIndexes&) const = default;
 };
 
+// How often a scan has decoded what the footer says of a column in a row group, for tests. That takes longer than to work with it, so a
+// scan must not do it for all columns again and again.
+std::atomic<uint64_t>& EntriesDecoded();
+
 // The metadata of the selected columns of one file. A footer describes every
 // column of every row group, and a query reads few of them. This keeps the
 // footer's bytes and decodes an entry when it is asked for. Planning goes

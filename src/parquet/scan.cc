@@ -1354,8 +1354,9 @@ class Plan final : public ScanPlan {
   }
   // How many pages with values a column has that is not nested, or 0 if the file does not tell. Without a count in the footer, the
   // index tells about how many there are. An entry takes up to 18 bytes, and some more if a writer adds the size of the strings.
-  int64_t DataPages(const RowGroup& group, size_t c) const {
-    if (const auto pages = group.Column(c).data_pages) return pages;
+  int64_t DataPages(const RowGroup& group, size_t c) const { return DataPages(group, c, group.Column(c)); }
+  int64_t DataPages(const RowGroup& group, size_t c, const ColumnRange& column) const {
+    if (const auto pages = column.data_pages) return pages;
     if (!group.indexed) return 0;
     const auto offsets = group.Indexes(c).offsets;
     return offsets.valid(Layout(group).footer_start) ? offsets.length / 18 : 0;
@@ -1367,8 +1368,13 @@ class Plan final : public ScanPlan {
   ReaderNeeds ReaderBytes(const RowGroup& group, std::span<const size_t> columns, size_t early, uint64_t rows) const {
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1));
-    // Calls visit(column, pages, width, text, growth). A page takes `growth` times as much once its values are converted.
-    const auto each = [&](std::span<const size_t> of, const auto& visit) {
+    // A page takes `growth` times as much once its values are converted. Each column is read from the footer once: to decode its entry
+    // takes longer than all of this.
+    struct Seen { ColumnRange column; double pages, width; bool text; double growth; };
+    std::vector<Seen> seen;
+    const auto visit = [&](const ColumnRange& column, double pages, size_t width, bool text, double growth) { seen.push_back({column, pages, static_cast<double>(width), text, growth}); };
+    const auto look = [&](std::span<const size_t> of) {
+      seen.clear();
       for (const auto c : of) {
         if (SharesValue(group, c)) continue;
         const auto& type = metadata.schema.fields[c].type;
@@ -1377,7 +1383,8 @@ class Plan final : public ScanPlan {
         } else {
           const auto& encoding = Layout(group).encodings[c];
           const auto growth = encoding.fixed ? (sizeof(uint32_t) + double(encoding.fixed_length())) / encoding.fixed : 1;
-          visit(group.Column(c), std::max(static_cast<double>(DataPages(group, c)), 1.0),
+          const auto column = group.Column(c);
+          visit(column, std::max(static_cast<double>(DataPages(group, c, column)), 1.0),
                 type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8, type.has_byte_offsets(), growth);
         }
       }
@@ -1387,8 +1394,9 @@ class Plan final : public ScanPlan {
     auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     early = std::min(early, columns.size());
     for (const auto of : {columns.first(early), columns.subspan(early)}) {
-      each(of, [&](const ColumnRange&, double pages, double, bool, double) { batch = std::min(batch, all / pages); });
-      each(of, [&](const ColumnRange& column, double pages, double width, bool text, double growth) {
+      look(of);
+      for (const auto& [column, pages, width, text, growth] : seen) batch = std::min(batch, all / pages);
+      for (const auto& [column, pages, width, text, growth] : seen) {
         const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
         const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
         const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
@@ -1402,7 +1410,7 @@ class Plan final : public ScanPlan {
         bytes += dictionary + 2 * values;
         passing += values;
         if (text) texts += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
-      });
+      }
     }
     // A damaged footer can say anything.
     bytes += texts + largest + zstd + gzip + brotli;

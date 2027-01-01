@@ -2686,7 +2686,13 @@ FooterColumns::~FooterColumns() {
   for (size_t c = 0; c < sources_->size(); ++c) delete columns_[c].load(std::memory_order_relaxed);
 }
 
+std::atomic<uint64_t>& EntriesDecoded() {
+  static constinit std::atomic<uint64_t> count{0};
+  return count;
+}
+
 ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
+  EntriesDecoded().fetch_add(1, std::memory_order_relaxed);
   if (const auto* made_up = MadeUp(c)) return made_up->Range(group, rows_[group]);
   const auto& source = (*sources_)[c];
   if (source.type.is_nested()) return {};
