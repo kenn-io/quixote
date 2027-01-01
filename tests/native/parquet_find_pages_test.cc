@@ -3,6 +3,8 @@
 // row groups as if there were an index. The rows and the errors must be the same as without that.
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <numeric>
 #include <random>
@@ -19,6 +21,12 @@
 #include "query.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "test_platform.h"
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace quixote;
 using namespace quixote::test;
@@ -61,7 +69,9 @@ struct Outcome {
   bool operator==(const Outcome& other) const { return cells == other.cells && error == other.error; }
 };
 
-Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const std::function<Query(Query)>& above, uint64_t ahead = 200) {
+// Of this file, or of the one with this path.
+Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const std::function<Query(Query)>& above, uint64_t ahead = 200,
+            const std::filesystem::path& path = {}) {
   ReadAheadSettings().query_bytes = 1 << 20;
   ReadAheadSettings().ahead_bytes = ahead;
   auto runtime = MakeTestRuntime({1, 1, 256 << 20});  // The contexts take turns in the same order each time.
@@ -69,7 +79,9 @@ Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const st
   Outcome out;
   try {
     const auto in_memory = std::make_shared<SomeInMemory>(file, available);
-    const auto plan = parquet_scan::MakeScan(in_memory, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kPage / 2);
+    const auto ledger = RuntimeAccess::Ledger(RuntimeAccess::Bind(session));
+    const auto plan = path.empty() ? parquet_scan::MakeScan(in_memory, ledger, {}, kPage / 2)
+                                   : parquet_scan::MakeScan(std::vector<parquet_scan::ScanFile>{{.path = path.string()}}, ledger, {}, kPage / 2);
     auto stream = above(QueryAccess::Make(session, std::make_shared<Input>(plan))).Stream({.max_contexts = 4, .profile = true});
     out.cells.resize(stream.schema().fields.size());
     while (const auto batch = stream.Next())
@@ -165,6 +177,57 @@ void SameRows(const KindRows& rows, const PageLayout& layout) {
   CHECK(Ask(file, last->offset, ids).parts > 0 && Ask(file, (last - 5)->offset, ids).parts == 0);
 }
 
+#if defined(__linux__) || defined(__APPLE__)
+// Throws the file out of memory, where the file system can do that. The first time, it may not be on the disk yet.
+void Forget(const std::filesystem::path& path, bool first = false) {
+  const int file = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+  CHECK(file >= 0 && (!first || ::fsync(file) == 0));
+#if defined(__linux__)
+  CHECK(::posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) == 0);
+#else
+  const auto size = std::filesystem::file_size(path);
+  void* map = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, file, 0);
+  CHECK(map != MAP_FAILED && ::msync(map, size, MS_INVALIDATE) == 0 && ::munmap(map, size) == 0);
+#endif
+  ::close(file);
+}
+
+// A file on a disk, of which all, nothing or some pieces are in memory.
+void OnADisk(const KindRows& rows, const PageLayout& layout) {
+  const auto file = MakeFile(rows.columns, layout);
+  const auto expected = Ask(file, 0, Most);
+  const auto folder = MakeTestDirectory("quixote-find-pages");
+  const auto path = folder / "rows.parquet";
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(file->data()), static_cast<std::streamsize>(file->size()));
+  const auto ask = [&] {
+    const auto outcome = Ask(file, 0, Most, 200, path);
+    CHECK(outcome == expected);
+    return outcome.parts;
+  };
+  const auto parts = ask();
+#if defined(__APPLE__)  // On Linux, this depends on the file system.
+  CHECK(parts > 0);
+#endif
+  Forget(path, true);
+  const auto none = ask();
+  CHECK(none <= parts);
+  std::minstd_rand random(2);
+  for (int i = 1; i < 10; ++i) {
+    Forget(path);
+    std::ifstream in(path, std::ios::binary);
+    std::vector<char> piece(1 + random() % 50'000);
+    for (int pieces = 0; pieces < i; ++pieces) {
+      in.clear();
+      in.seekg(random() % file->size());
+      in.read(piece.data(), static_cast<std::streamsize>(piece.size()));
+    }
+    ask();
+  }
+  std::printf("  %ld parts in memory, %ld on the disk\n", long(parts), long(none));
+  std::filesystem::remove_all(folder);
+}
+#endif
+
 // A damaged page gives the same error as without the walk, and none if no row needs it.
 void DamagedPages(const KindRows& rows, const PageLayout& layout) {
   Places places;
@@ -229,6 +292,9 @@ int main() {
     PageLayout layout{.group_rows = kGroup, .page_rows = kPage, .version_2 = other, .page_counts = true};
     RUN(AllPages(rows, layout));
     RUN(SameRows(rows, layout));
+#if defined(__linux__) || defined(__APPLE__)
+    RUN(OnADisk(rows, layout));
+#endif
     layout.page = [](PageParts& page, size_t) { page.greatest.assign(1500, 'x'); };
     RUN(AllPages(rows, layout, 2));
   }
