@@ -105,10 +105,10 @@ A value that fails is an error only if a row needs it. You can rely on this:
   aggregate can be an error also for a row that the join drops.
 - A filter outside of a subquery drops its rows before the subquery computes a value for them,
   also above a `UNION`, `GROUP BY`, `DISTINCT` or `ORDER BY`. This needs a condition that cannot
-  fail itself and has no subquery. Each part between two `AND` counts for itself. Above a
-  `GROUP BY`, it must read only keys. There and above a `DISTINCT`, it must not read a
-  floating-point number, a list or a struct. If it reads values that the subquery computes, it must
-  be short: with these written out, at most 100 columns, constants and operators. It does not
+  fail itself and has no subquery. Above a `GROUP BY`, only what it says about the keys counts. There
+  and above a `DISTINCT`, it can compare a floating-point number with constants and do nothing else
+  with it, and it must not read a list or a struct. If it reads values that the subquery computes, it
+  must be short: with these written out, at most 100 columns, constants and operators. It does not
   reach through a `LIMIT`, `EXCEPT` or `INTERSECT`, into a recursive query, to the values that a
   window function or a function of your application reads, or into the side of an outer join that
   gives NULLs to a row without a partner.

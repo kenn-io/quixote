@@ -249,6 +249,11 @@ bool Compares(const BoundExpr& e) {
   }
 }
 
+bool OnlyCompares(const BoundExpr& e) {
+  CheckStack();
+  return e.op == Op::And || e.op == Op::Or ? OnlyCompares(*e.left) && OnlyCompares(*e.right) : Compares(e);
+}
+
 // Whether a stage that can fail may do so for a row that the condition on its columns drops. If only a value can fail that the condition
 // needs as well, such as date_trunc('month', d) at the end of the calendar, then it fails for the row wherever the condition is tested,
 // and to compute it once more for that takes time. Only for a + b in front of a grouping it is worth that, because the condition can drop
@@ -562,15 +567,23 @@ class Pusher {
     if (!stage.order.empty()) return condition;
     const bool groups = IsGrouping(stage);
     const auto saves = groups ? WorkForRow(stage.aggregate ? stage.keys : stage.values) : condition.saves;
-    if (fails_) if (auto expr = WithValues(stage, condition.expr)) return Condition{std::move(expr), saves, condition.origin, condition.exact};
+    if (fails_) {
+      bool exact = condition.exact, waits = false;
+      auto expr = WithValues(stage, condition.expr);
+      VisitColumnRefs(*condition.expr, [&](size_t c) { waits = waits || c >= WaitingConditions::kFirstValue; });
+      // Of a condition that reads totals, too, what it says about the keys.
+      if (!expr && !waits && stage.aggregate)
+        if (const auto keys = Over(condition.expr, [&](size_t c) { return c < stage.keys.size() ? std::optional(c) : std::nullopt; }, &exact)) expr = WithValues(stage, *keys);
+      if (expr) return Condition{std::move(expr), saves, condition.origin, exact};
+    }
     bool exact = condition.exact;
     auto expr = Over(condition.expr, [&](size_t c) { return c >= WaitingConditions::kFirstValue ? std::optional(c) : ColumnBelow(stage, c); }, &exact);
     if (!expr) return {};
     return Condition{std::move(*expr), saves, condition.origin, exact};
   }
 
-  // A group of floating-point numbers can have both zeros, and shows one of them.
-  static bool SameInGroup(const Type& type) { return !type.is_floating() && !type.is_nested(); }
+  // A group of floating-point numbers can have both zeros, and shows one of them. Only a comparison says the same of both.
+  static bool SameInGroup(const Type& type, bool compares = false) { return !type.is_nested() && (compares || !type.is_floating()); }
 
   // The whole condition over what the stage reads, with the values that the stage computes in place of its columns, such as
   // year(d), or the number that each branch of a UNION ALL gives its rows. Null if it reads something else, or gets too long.
@@ -578,8 +591,9 @@ class Pusher {
     const bool groups = IsGrouping(stage);
     const auto& columns = stage.aggregate ? stage.keys : stage.values;
     bool all = true, same = true;
+    const bool compares = OnlyCompares(*condition);
     VisitColumnRefs(*condition, [&](size_t c) {
-      all = all && c < columns.size() && !(groups && !SameInGroup(columns[c]->type));
+      all = all && c < columns.size() && !(groups && !SameInGroup(columns[c]->type, compares));
       same = same && all && columns[c]->op == Op::Column && columns[c]->column == c;
     });
     if (!all) return nullptr;

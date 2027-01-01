@@ -43,6 +43,10 @@ GROUPS = "SELECT i % 5::INTEGER AS i, g, max({V}) AS x, count(*) AS n FROM t GRO
 # Only a part of the condition is about the keys, the columns trade their names, and the readers of a CTE want other rows.
 MORE = {
     "keys and totals": f"SELECT q.i, q.x FROM ({GROUPS}) q WHERE {{C}} AND ((q.g = 0 AND q.n > 1) OR (q.g = 2 AND q.n < 2))",
+    "a computed key and totals": "SELECT i, x FROM (SELECT i % 5::INTEGER AS i, g + 1::INTEGER AS h, max({V}) AS x, count(*) AS n FROM t GROUP BY i % 5::INTEGER, g + 1::INTEGER) q"
+                                 " WHERE (h = 1 AND n > 1) OR (h = 3 AND n < 2)",
+    # Both zeros are one key, and a comparison says the same of them.
+    "a key with both zeros": "SELECT abs(z) AS z, x, n FROM (SELECT CASE WHEN g = 0 AND i % 2 = 0 THEN -0.0::DOUBLE ELSE g / 2 END AS z, max({V}) AS x, count(*) AS n FROM t GROUP BY 1) q WHERE z < 0.5::DOUBLE OR z = 9::DOUBLE",
     "columns trade names": "SELECT * FROM (SELECT g AS i, i AS g, x FROM (SELECT i, g, {V} AS x FROM t ORDER BY i) r) q WHERE q.i <> 1",
     "two readers, two conditions": f"WITH q AS ({GROUPS}) SELECT q.x, p.x AS y FROM q, q p WHERE q.i = p.i AND {{C}} AND p.g = 2",
     "computed text": "SELECT i, k, x FROM (SELECT i, upper(CAST(g AS VARCHAR)) AS k, {V} AS x FROM t WHERE i > 1 UNION ALL SELECT i, 'a', {V} FROM t WHERE g = 0) q WHERE k <> '1' AND i < 20",
