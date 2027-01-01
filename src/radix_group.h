@@ -117,6 +117,11 @@ struct PartitionTestHooks {
   std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
   // How many partitions were crowded at the end, see DivideByPrefix. And from how many groups on one is, if not zero.
   std::atomic<size_t> crowded_partitions{0}, crowd_groups{0};
+  // See RadixGroupState::GroupTheBest: whether all rows become groups all the same. Else only these bits of a hash count, so that
+  // keys share one. And how many rows became groups in the first round, and how many partitions needed a second one.
+  std::atomic<bool> group_all{false};
+  std::atomic<uint32_t> choice_mask{UINT32_MAX};
+  std::atomic<uint64_t> chosen_rows{0}, second_rounds{0};
 };
 PartitionTestHooks& PartitionHooks();
 
@@ -593,6 +598,23 @@ class RadixGroupState {
     std::optional<SwissTable> swiss;
     // Takes the rows that waited in place of the lookup above if only the rows of each number are counted.
     std::optional<NumberCounts> numbers;
+    // See GroupTheBest.
+    struct Choice {
+      explicit Choice(std::pmr::memory_resource* resource) : picked(resource) {}
+      enum class Step : uint8_t { MergePartials, CountGroups, CountRows, CountHashes, Mark, GroupMarked, GroupOthers } step = Step::MergePartials;
+      std::optional<HashCounts> counts;
+      size_t at = 0;  // How far the step is.
+      HashCounts::ByCount by_count{};
+      // Hashes with at least so many rows get a mark, and `more` of those with one row less.
+      uint32_t least = 1;
+      size_t more = 0;
+      uint64_t enough = 0;  // best_count_ at that time.
+      // Whether a hash can have a mark, by some of its bits. So most rows need no look at the counts.
+      std::array<uint64_t, 1024> bits{};
+      StagedChunk picked;
+    };
+    std::optional<Choice> choice;
+    bool no_choice = false;  // There was no memory for the counts.
     uint64_t null_rows = 0;
     // How far FinishCounts is.
     enum class FinishStep : uint8_t { Merge, Count, Make };
@@ -663,6 +685,18 @@ class RadixGroupState {
   bool RowsTakeTooMuch(uint64_t group_bytes, uint64_t rows_so_far) const;
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
   bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
+  // Whether GroupTheBest can take the place of DrainQueue: the groups with the most rows are wanted, and the rows wait.
+  bool CanChoose(size_t p, const GroupTopK* limit) const;
+  // Groups only the rows of keys that can have enough rows to be among the best. Each row has a hash of its whole key. First this
+  // counts the rows of each hash, which takes far less time and memory than groups do. Keys can share a hash, so a key has at most
+  // as many rows. The rows of the most frequent hashes become groups. If as many of these as are wanted have at least as many
+  // rows as any other hash, they are the best. Else all other rows become groups, too. Like the others it takes steps.
+  bool GroupTheBest(size_t p, const GroupTopK& limit, size_t max_rows);
+  bool BestAreGrouped(size_t p, const GroupTopK& limit);
+  // Calls `take` with the rows of each chunk.
+  template <class Take> void EachChunk(const StagedChunk& block, Take take) const;
+  // Copies a row with its texts to the end of a chunk.
+  void CopyRow(const StagedRows& from, size_t row, StagedChunk& to) const;
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
   size_t NewGroups(size_t rows) const;
   // Neighboring rows of a tile with the same keys. If they are long enough, adds the values of each run to one staged
@@ -679,6 +713,7 @@ class RadixGroupState {
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
+  std::pair<uint64_t, uint64_t> WaitingRows(size_t p) const;
   // Returns nothing if there is no room. Else the bytes are taken as long as the caller keeps what it gets.
   using Room = std::optional<GrowthRoom::Taken>;
   Room Ask(uint64_t bytes) { return asks_ && bytes ? room_->Take(*budget_->state(), bytes) : Room(std::in_place); }
@@ -759,6 +794,8 @@ class RadixGroupState {
   bool sample_decides_ = false;  // Whether it has looked at rows yet.
   // How many groups it has for each of them.
   std::atomic<double> groups_per_row_{1};
+  // As many groups as the limit wants have at least so many rows, in some partition.
+  std::atomic<uint64_t> best_count_{0};
   // See Defer. Changes only before rows wait.
   std::optional<uint64_t> expected_rows_;
   uint64_t cheap_bytes_ = 0;

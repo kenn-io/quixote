@@ -429,6 +429,8 @@ class GroupState {
   // behind the first `kept` ones. Returns how many are there now. KeepFirst() ends this.
   size_t MoveGroups(std::span<const uint8_t> marked, size_t begin, size_t end, size_t kept);
   void KeepFirst(size_t groups);
+  // Removes the groups for which `dropped` returns true. The state must not get more rows after that.
+  void DropGroups(const std::function<bool(size_t group)>& dropped);
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT
+// Groupings that keep the groups with the most rows: only the rows of hashes that have enough rows become groups.
+#include "array_fixture.h"
+#include "check.h"
+#include "grouping.h"
+#include "kernels.h"
+#include "number_counts.h"
+#include "plans.h"
+#include "query.h"
+#include "quixote/query.h"
+#include "radix_group.h"
+#include "run_test.h"
+#include "utf8.h"
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <random>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace quixote;
+using namespace quixote::detail;
+namespace {
+constexpr size_t kPartitions = 4, kChunkRows = 64, kBatchRows = 2048, kBatches = 12;
+
+void AHashCountsItsRows() {
+  std::pmr::monotonic_buffer_resource memory;
+  HashCounts counts(&memory, 1);
+  for (uint32_t hash = 0; hash < 5000; ++hash) counts.Expect(1), counts.Add(hash * 0x9E3779B9, 1 + hash % 3);
+  counts.Add(0, 7);
+  counts.Add(1, UINT64_MAX / 2);  // More than a slot can hold.
+  HashCounts::ByCount by_count{};
+  size_t at = 0;
+  while (counts.CountHashes(at, 1000, by_count)) {}
+  CHECK(by_count[1] == 1666 && by_count[2] == 1667 && by_count[3] == 1666 && by_count[8] == 1 && by_count.back() == 1);
+  at = 0;
+  while (counts.Mark(at, 1000, [](uint32_t, uint32_t count) { return count > 3; })) {}
+  CHECK(counts.Marked(0) && counts.Marked(1) && !counts.Marked(0x9E3779B9) && !counts.Marked(12345));
+}
+
+struct Row {
+  std::optional<int64_t> n;
+  std::optional<std::string> a, b;
+  int64_t v;
+};
+enum class Keys { Numbers, TextAndNumber, Text, TwoTexts };
+struct Outcome {
+  uint64_t chosen, second_rounds;
+};
+
+// Groups the rows, keeps the best as a query does, and checks them. The first batches are grouped by a context and handed over.
+Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t memory = 64 << 20, std::optional<size_t> free = {}) {
+  const Schema schema{{{"n", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"a", Type::Utf8, true, {}}, {"b", Type::Utf8, true, {}}}, {}};
+  const std::map<Keys, std::vector<const char*>> names{{Keys::Numbers, {"n", "v"}}, {Keys::TextAndNumber, {"a", "n"}}, {Keys::Text, {"a"}}, {Keys::TwoTexts, {"b", "n", "a"}}};
+  std::vector<Expr> exprs;
+  for (const auto* name : names.at(keys)) exprs.push_back(Col(name));
+  std::vector<Expr> values{Col("v").Sum(), CountRows()};
+  if (keys != Keys::Numbers) values.push_back(Col("a").Max());
+  const auto plan = BindGroupBy(BindInput(schema), exprs, values);
+  limit.column = static_cast<uint32_t>(exprs.size() + 1);
+  using Key = std::tuple<std::optional<int64_t>, int64_t, std::optional<std::string>, std::optional<std::string>>;
+  const auto key_of = [&](const Row& row) {
+    const bool n = keys != Keys::Text, v = keys == Keys::Numbers, a = keys != Keys::Numbers, b = keys == Keys::TwoTexts;
+    return Key{n ? row.n : std::nullopt, v ? row.v : 0, a ? row.a : std::nullopt, b ? row.b : std::nullopt};
+  };
+  struct Group { uint64_t rows = 0; int64_t sum = 0; std::optional<std::string> last; };
+  std::map<Key, Group> expected;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), memory);
+  const auto source = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  RadixGroupState radix(&resource, &resource, budget, plan, 2, kPartitions, kChunkRows, 64 << 10);
+  radix.Defer(rows.size(), UINT64_MAX);
+  auto& hooks = PartitionHooks();
+  hooks.chosen_rows = hooks.second_rounds = 0;
+  for (size_t first = 0; first < rows.size(); first += kBatchRows) {
+    std::vector<Cell> n, v;
+    for (size_t r = first; r < first + kBatchRows; ++r) {
+      const auto& row = rows[r];
+      n.push_back(row.n), v.push_back(row.v);
+      auto& group = expected[key_of(row)];
+      ++group.rows, group.sum += row.v;
+      if (row.a && keys != Keys::Numbers) group.last = std::max(group.last, row.a);
+    }
+    const auto text = [&](std::optional<std::string> Row::*field) {
+      return MakeStrings(source, kBatchRows, 4, [&](size_t r) -> StringValue { const auto& t = rows[first + r].*field; if (!t) return {}; return *t; });
+    };
+    const auto fixed = FixtureBatch(Schema{{schema.fields[0], schema.fields[1]}, {}}, {n, v});
+    const std::array columns{Columns(fixed)[0], Columns(fixed)[1], text(&Row::a), text(&Row::b)};
+    if (first < 2 * kBatchRows) {
+      GroupContext own;
+      own.Init(&resource, plan);
+      AccumulateGroups(scratch, plan, columns, 0, kBatchRows, {}, *own.state);
+      CHECK(radix.FlushLocalGroupState(first / kBatchRows, own));
+    } else {
+      // With texts the sample may not group anything, so that it does not end the waiting.
+      const size_t drain_rows = keys == Keys::Numbers ? 4 * kBatchRows : 0;
+      CHECK(radix.ScatterBatch(first / kBatchRows % 2, scratch, columns, 0, kBatchRows, {}, drain_rows).empty());
+    }
+  }
+  CHECK(radix.Deferring());
+  for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+  std::pmr::vector<std::byte> held(&resource);
+  if (free) held.reserve(budget->state()->Room() - *free);
+  std::map<Key, Group> kept;
+  for (size_t p = 0; p < kPartitions; ++p) {
+    while (!radix.DrainPartitionFinal(p, 100, &limit)) {}
+    auto& state = *radix.targets()[p].state;
+    while (!state.KeepTopK(limit)) {}
+    const auto& columns = names.at(keys);
+    for (size_t id = 0; id < state.size(); ++id) {
+      Row row{};
+      for (size_t c = 0; c < columns.size(); ++c) {
+        const auto lane = state.Key(id)[c];
+        const std::string name = columns[c];
+        if (!state.Valid(id)[c]) continue;
+        if (name == "n") row.n = lane;
+        else if (name == "v") row.v = lane;
+        else (name == "a" ? row.a : row.b) = std::string(state.KeyText(c, lane));
+      }
+      const auto* states = state.accumulators().data() + id * values.size();
+      Group group{states[1].count, int64_t(states[0].sum), std::nullopt};
+      if (values.size() > 2 && states[2].count) group.last = state.aggregate_storage.strings[states[2].sum];
+      CHECK(kept.emplace(key_of(row), group).second);
+    }
+  }
+  // Each group that is left has all its rows, and the best are among them.
+  std::vector<uint64_t> best, found;
+  for (const auto& [key, group] : expected) best.push_back(group.rows);
+  for (const auto& [key, group] : kept) {
+    const auto& want = expected.at(key);
+    CHECK(group.rows == want.rows && group.sum == want.sum && group.last == want.last);
+    found.push_back(group.rows);
+  }
+  for (auto* counts : {&best, &found}) std::ranges::sort(*counts, std::greater{});
+  size_t wanted = std::min<size_t>(limit.rows, best.size());
+  if (limit.keep_ties) while (wanted < best.size() && best[wanted] == best[wanted - 1]) ++wanted;
+  CHECK(found.size() >= wanted && std::ranges::equal(std::span(found).first(wanted), std::span(best).first(wanted)));
+  return {hooks.chosen_rows, hooks.second_rounds};
+}
+
+std::vector<Row> Rows(uint64_t seed, int64_t groups, int frequent, size_t batches = kBatches) {
+  std::mt19937_64 random(seed);
+  std::vector<Row> rows;
+  for (size_t r = 0; r < kBatchRows * batches; ++r) {
+    // One row of `frequent` has one of 40 keys, and the others one of `groups`.
+    const auto key = int64_t(random() % (random() % frequent ? groups : 40));
+    Row row{key * 1'000'003, "text " + std::to_string(key), std::string(key % 50, 'x'), key % 5};
+    if (key % 11 == 3) row.n.reset();
+    if (key % 13 == 5) row.a.reset();
+    if (key % 7 == 1) row.a = "";
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+void TheBestGroupsAreFound() {
+  uint64_t chosen = 0, second_rounds = 0;
+  for (const auto& [groups, frequent] : {std::pair{int64_t{300}, 1000}, {20'000, 3}, {1'000'000'000, 3}}) {
+    const auto rows = Rows(groups + frequent, groups, frequent);
+    for (const auto keys : {Keys::Numbers, Keys::TextAndNumber, Keys::Text, Keys::TwoTexts})
+      for (const bool keep_ties : {false, true})
+        for (const uint16_t wanted : {1, 10, 128})
+          // With fewer bits many keys share a hash.
+          for (const uint32_t mask : {UINT32_MAX, 0xFFF00000u, 0xF8000000u, 0u}) {
+            PartitionHooks().choice_mask = mask;
+            const auto outcome = Best(keys, rows, {.column = 0, .rows = wanted, .descending = true, .nulls_first = false, .keep_ties = keep_ties});
+            if (mask == UINT32_MAX && groups == 1'000'000'000 && wanted < 128) {
+              // The frequent keys have a third of the rows.
+              CHECK(outcome.chosen > 0 && outcome.chosen < rows.size() / 2 && !outcome.second_rounds);
+              chosen += outcome.chosen;
+            }
+            second_rounds += outcome.second_rounds;
+          }
+  }
+  PartitionHooks().choice_mask = UINT32_MAX;
+  CHECK(chosen && second_rounds);
+}
+
+// Each row could have a hash of its own, so the counts ask for that much room. Without it all rows of a partition become groups,
+// here few. The next partition can have the memory of the last one.
+void WithoutMemoryForTheCounts() {
+  const auto rows = Rows(1, 300, 1000, 4 * kBatches);
+  const GroupTopK limit{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
+  const auto with_room = Best(Keys::Numbers, rows, limit, 64 << 20, 8 << 20).chosen;
+  uint64_t least = with_room;
+  for (size_t free = 16 << 10; free < 512 << 10; free += 16 << 10) least = std::min(least, Best(Keys::Numbers, rows, limit, 64 << 20, free).chosen);
+  CHECK(least < with_room);
+}
+}  // namespace
+
+int main() try {
+  RUN(AHashCountsItsRows());
+  RUN(TheBestGroupsAreFound());
+  RUN(WithoutMemoryForTheCounts());
+} catch (const std::exception& e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}
