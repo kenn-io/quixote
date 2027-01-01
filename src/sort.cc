@@ -434,12 +434,26 @@ uint64_t AboutTextBytes(const Column& column, uint64_t rows) {
   return looked ? static_cast<uint64_t>(double(bytes) / double(looked) * double(rows)) : 0;
 }
 // Moves the columns of a batch to one of its rows, which is written to disk without a copy of its values. A file has no dictionaries.
-void GoToRow(const std::shared_ptr<QueryBudget>& budget, std::span<Column> columns, uint64_t row) {
-  for (auto& column : columns) {
+void GoToRow(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, std::span<Column> columns, uint64_t row) {
+  for (size_t c = 0; c < columns.size(); ++c) {
+    auto& column = columns[c];
     const auto* const entries = Dictionary(column);
-    if (!entries) column.offset += row;
-    else if (!Valid(column, row)) column = MakeStrings(budget, 1, entries->offset_width, [](size_t) { return StringValue(); });
-    else column = Column(entries->values, {}, Load<uint32_t>(column, row), 0, entries->offsets, entries->offset_width);
+    if (!entries) {
+      column.offset += row;
+      continue;
+    }
+    const auto width = schema.fields[c].type.offset_width();
+    const uint64_t entry = Valid(column, row) ? Load<uint32_t>(column, row) : 0;
+    if (Valid(column, row) && entries->offset_width == width) {
+      column = Column(entries->values, {}, entry, 0, entries->offsets, width);
+    } else if (Valid(column, row) && width == 8) {
+      // The dictionary of a Parquet file has offsets of 4 bytes, also for a type with 8.
+      const std::array<int64_t, 2> ends{static_cast<int64_t>(StringOffset(*entries, entry)), static_cast<int64_t>(StringOffset(*entries, entry + 1))};
+      column = Column(entries->values, {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(ends))), width);
+    } else {
+      const auto text = TextAt(column, row);
+      column = MakeStrings(budget, 1, width, [&](size_t) { return text; });
+    }
   }
 }
 }  // namespace
@@ -465,7 +479,7 @@ uint64_t RowSizes::Varying(std::span<const Column> columns, uint64_t row) const 
   for (const auto& [c, type] : varying_) {
     const auto& column = columns[c];
     if (type.has_byte_offsets()) {
-      bytes += 1u + column.offset_width + TextBytes(column, row);
+      bytes += 1u + type.offset_width() + TextBytes(column, row);
     } else {
       bytes += ColumnRangeBytes(type, column, row, 1);
     }
@@ -2886,7 +2900,7 @@ class SortState {
   Batch SliceForFrame(uint64_t batch, uint64_t row) const {
     const auto source = Columns(batches_[batch]);
     std::pmr::vector<Column> columns(source.begin(), source.end(), resource_.get());
-    GoToRow(budget_, columns, row);
+    GoToRow(budget_, external_->spill_schema, columns, row);
     if (spill_ordinals_) {
       auto ordinal = MutableBuffer::Allocate(budget_, sizeof(uint64_t));
       const uint64_t place = batch_numbers_[batch] + row;
@@ -4140,7 +4154,7 @@ class ParallelTopKState {
       const auto& e = local.heap[idx];
       const auto src_cols = Columns(local.batches[e.batch]);
       std::pmr::vector<Column> columns(src_cols.begin(), src_cols.end(), resource_.get());
-      GoToRow(budget_, columns, e.row);
+      GoToRow(budget_, spill_schema, columns, e.row);
       auto ordinals = MutableBuffer::Allocate(budget_, sizeof(uint64_t));
       std::memcpy(ordinals.data(), &e.ordinal, sizeof(uint64_t));
       columns.push_back({std::move(ordinals).Freeze(), {}});

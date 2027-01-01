@@ -91,6 +91,8 @@ DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
 DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT = "16GiB"
 DEFAULT_CLICKBENCH_MAX_SPILL_BYTES = "64GiB"
 EXPECTED_CLICKBENCH_QUERIES = 43
+# The first line of the comment says so if the libraries grow by more than this. It is about half a percent of one of them.
+SIZE_NOTE_BYTES = 100_000
 # Rounds of benchmarks/small_queries.py, one process for each side, and with how many threads. This takes about 20 seconds.
 # Four builds of one source, with their code at other addresses, differed by less than 1%.
 SMALL_QUERY_ROUNDS = 30
@@ -881,6 +883,8 @@ class SmokeResult:
     harness_modified_note: bool = False
     clickbench: SmokeResult | None = None
     small_queries: SmallQueries | None = None
+    # The size of the package's compiled libraries, of base and head.
+    library_bytes: tuple[int, int] | None = None
 
 
 def _failed_result(
@@ -1309,6 +1313,8 @@ def _fmt_headline(result: SmokeResult) -> str:
         verdict = f"{verdict}, small queries slower" if verdict.endswith("slower") else "small queries slower"
     elif small == "faster" and verdict == "no regression":
         verdict = "small queries faster"
+    if result.library_bytes is not None and result.library_bytes[1] - result.library_bytes[0] > SIZE_NOTE_BYTES:
+        verdict = f"{verdict}, {_fmt_size(result.library_bytes[1] - result.library_bytes[0])} larger"
     if cb is None:
         totals = [f"total {_fmt_change(pct)}" for _, _, pct in measured]
     else:
@@ -1328,6 +1334,23 @@ def _fmt_noise(result: SmokeResult) -> list[str]:
     busy = [s.machine_other_cpus for _, s in suites if s.machine_other_cpus is not None]
     machine = f"; other work kept {statistics.mean(busy):.1f} CPUs of the whole machine busy" if busy else ""
     return [f"- **Noise:** rounds of the base lie up to {' and '.join(parts)} apart{machine}"]
+
+
+def _fmt_size(num_bytes: int) -> str:
+    return f"{num_bytes / 1e6:.1f} MB" if abs(num_bytes) >= 999_500 else f"{num_bytes / 1e3:.0f} KB"
+
+
+def _render_library_size(sizes: tuple[int, int] | None) -> list[str]:
+    if sizes is None:
+        return []
+    base, head = sizes
+    grown = head - base
+    if grown == 0:
+        return [f"- **Size:** no change ({_fmt_size(head)})"]
+    line = f"- **Size:** {'+' if grown > 0 else '-'}{_fmt_size(abs(grown))} ({grown / base * 100.0:+.1f}%), now {_fmt_size(head)}"
+    if grown > SIZE_NOTE_BYTES:
+        line += ". Please say in the description what it is for. `scripts/code_size.py` shows where it is from"
+    return [line]
 
 
 def _render_small_queries(small: SmallQueries | None) -> list[str]:
@@ -1530,6 +1553,7 @@ def render_comment(
             lines.append("- **Detail:** deferred because other processes kept the pinned cores busy.")
             return "\n".join(lines) + "\n"
         lines.extend(_fmt_noise(result))
+        lines.extend(_render_library_size(result.library_bytes))
         lines.extend(_render_small_queries(result.small_queries))
         lines.extend(
             _render_suite_metrics(
@@ -1561,6 +1585,7 @@ def render_comment(
     if cb.harness_modified_note:
         lines.append("- **Note:** this PR modifies `benchmarks/clickbench/`; both revisions ran with the baseline runner's queries.")
     lines.extend(_fmt_noise(result))
+    lines.extend(_render_library_size(result.library_bytes))
     lines.extend(_render_small_queries(result.small_queries))
 
     tpch_section = replace(result, status="no_regression" if result.status == "failed" and result.base_total_ms is not None else result.status)
@@ -1964,7 +1989,10 @@ def prepare_worktree_and_build(
         if not source.is_file():
             raise BuildPhaseError("infra", f"there is no {SHIFTED_SOURCE} to shift the code with")
         with source.open("a", encoding="utf-8") as text:
-            text.write(f'\nasm(".text\\n.skip {shift}, 0x90\\n");\n')
+            # Each function has a section of its own, and the linker drops those that nobody uses. "R" keeps this one. On a Mac
+            # the bytes belong to the function before them.
+            section = ".text" if sys.platform == "darwin" else '.section .text.shift,\\"axR\\",@progbits'
+            text.write(f'\nasm("{section}\\n.skip {shift}, 0x90\\n.text");\n')
 
     # Clear previous build directory so stale CMake cache entries and orphaned
     # object files cannot affect builds or simd_audit.py.
@@ -2209,6 +2237,12 @@ def _run_clickbench_once(
     return _run_benchmark(cmd, "bench_quixote.py", worktree_dir, out_path, watched, eval_timeout,
                           lambda report: _validate_eval_report(report, "clickbench", expected_queries=None, check_simd=False,
                                                                allow_spill=True))
+
+
+def _libraries(worktree_dir: Path) -> list[Path]:
+    """The compiled libraries of the package installed in `worktree_dir`, without symbols."""
+    files = worktree_dir.glob(".venv/lib/python*/site-packages/quixote/*")
+    return sorted(path for path in files if path.suffix in {".so", ".dylib"})
 
 
 def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
@@ -2481,9 +2515,11 @@ def run_paired_comparison(
     merged_sha = head_checkout_sha if head_checkout_sha != head_sha else None
 
     small_queries: SmallQueries | None = None
+    library_bytes: tuple[int, int] | None = None
 
     def _tag(res: SmokeResult) -> SmokeResult:
-        return _with_small_queries(replace(res, merged_sha=merged_sha, base_label=base_label), small_queries)
+        res = replace(res, merged_sha=merged_sha, base_label=base_label, library_bytes=library_bytes)
+        return _with_small_queries(res, small_queries)
 
     pinned_cpus: list[int] = []
     if pin == "physical":
@@ -2550,6 +2586,9 @@ def run_paired_comparison(
             )
         except Exception as exc:
             return failure(side_name, exc, "infra")
+    first_code = {side_name: [path.read_bytes() for path in _libraries(wt)] for side_name, wt in (("base", wt_base), ("head", wt_head))}
+    sizes = sum(map(len, first_code["base"])), sum(map(len, first_code["head"]))
+    library_bytes = sizes if all(sizes) else None
 
     small_reports: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
     before_step()
@@ -2704,6 +2743,9 @@ def run_paired_comparison(
             prepare_worktree_and_build(
                 repo_dir, wt, bld, sha, shift=shift, build_jobs=build_jobs, prune_worktrees=prune_worktrees
             )
+            code = [path.read_bytes() for path in _libraries(wt)]
+            if code and code == first_code[side_name]:
+                raise BuildPhaseError("infra", f"a build with {shift} more bytes is the same as the first one, so it would say nothing new")
 
         if confirm_rounds <= 0:
             return [suite.result for suite in suites]
