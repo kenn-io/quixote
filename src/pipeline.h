@@ -76,7 +76,17 @@ class TakesRows {
   ~TakesRows() = default;
 };
 struct OutputState {
-  std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning.
+  std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning, see LetTake.
+  size_t taken_by = 0;             // How many steps before this output can take rows from each other.
+  // Lets `next` take the rows that come here, whose own rows go to `output`. Each such step calls the next one, which takes 400 bytes of
+  // the stack and several times that without optimization. A query can have hundreds of joins in a row. If one of them cannot take rows,
+  // those before it cannot either, so a longer row goes the usual way as a whole.
+  void LetTake(const std::shared_ptr<TakesRows>& next, OutputState& output) {
+    constexpr size_t kMostSteps = 32;
+    if (taken_by == kMostSteps) return;
+    taker = next;
+    output.taken_by = taken_by + 1;
+  }
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;

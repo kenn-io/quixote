@@ -7105,7 +7105,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
   };
   auto lazy = std::make_shared<Lazy>();
   lazy->output = output;
-  left->taker = lazy;
+  left->LetTake(lazy, *output);
   return [=, steps = join_replay_steps](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
       auto r = std::make_shared<BudgetResource>(query.budget());

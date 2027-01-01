@@ -6704,7 +6704,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
       !plan->aggregate && plan->keys.empty())
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
   auto lazy = std::make_shared<LazyPipeline>();
-  if (input->channel) input->channel->taker = lazy;
+  if (input->channel) input->channel->LetTake(lazy, *output);
   if (reader) lazy->reader.emplace(std::move(*reader));
   const auto whole = waiting.empty() ? nullptr : plan;
   if (input->scan) {

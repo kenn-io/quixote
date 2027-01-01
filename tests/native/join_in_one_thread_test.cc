@@ -188,6 +188,29 @@ void FewLocks(const std::string& from, bool file = false) {
   }
 }
 
+// Each step that takes rows calls the next one, and a thread can have a small stack. So more than 32 steps in a row go the usual way. Here each
+// join has two of them, because a stage takes the columns that are still needed.
+void ManyJoinsInARow() {
+  for (const auto& [joins, few_locks] : {std::pair{15, true}, std::pair{17, false}, std::pair{120, false}}) {
+    std::string sql = "SELECT count(*), sum(v)", from = " FROM f";
+    for (int i = 0; i < joins; ++i) {
+      const auto a = "a" + std::to_string(i);
+      sql += ", sum(" + a + ".m)";
+      from += " LEFT JOIN (SELECT id::INTEGER AS id, m FROM y) AS " + a + " ON w = " + a + ".id";
+    }
+    Fixture f(4, 1);
+    std::atomic<uint64_t> locks{0};
+    state_locks = &locks;
+    const auto row = f.Run(sql + from).first;
+    state_locks = nullptr;
+    // 2,000 of the 6,000 rows have the partner with 100, and 2,000 that with 0.
+    std::string expected = "6000 | 17997000";
+    for (int i = 0; i < joins; ++i) expected += " | 200000";
+    CHECK(row == expected);
+    if ((locks < 8000) != few_locks) throw std::runtime_error(std::to_string(joins) + " joins: " + std::to_string(locks) + " locks");
+  }
+}
+
 // Some rows have no partner, so the join copies the others. Their texts do not fit into the memory of a context at once.
 void LongTexts() {
   const auto keys = Session(Runtime::Make({.cpu_threads = 1})).Sql("SELECT range % 7 AS k, '' AS s FROM range(50)").Collect();
@@ -311,6 +334,7 @@ int main() try {
   RUN(TheSameRowsInAnyOrder());
   RUN(FewLocks("f"));
   RUN(LongTexts());
+  RUN(ManyJoinsInARow());
   RUN(RealThreads("f"));
   RUN(AnErrorIsNotTheEnd());
   RUN(NobodySleepsBesideWork());
