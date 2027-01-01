@@ -532,10 +532,8 @@ struct RuntimeState : MemoryObserver {
                 const ReleaseScope scope(completion.released);
                 completion.result = context.invoke(*query, index);
               }
-              // Those that sleep look for work again. Otherwise fewer threads work on many small batches.
-              if (!completion.released.empty()) query->Wake();
               if (query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed)) break;
-              if (completion.result == InvokeResult::Waiting ||
+              if (completion.result == InvokeResult::Waiting || completion.result == InvokeResult::Resting ||
                   completion.result == InvokeResult::OutputBlocked) {
                 if (completion.released.empty() && !query->HasOutstandingIO(index) &&
                     ((query->wake_state_.load(std::memory_order_acquire) >> 1) != gen || NewsOf(context) != news) &&
@@ -546,7 +544,7 @@ struct RuntimeState : MemoryObserver {
                 }
                 // The end of its own read is no wake, but Complete() lets it go on at once. And Complete() releases memory of
                 // the application, which can be waited for.
-                if (completion.released.empty() && !query->HasOutstandingIO(index) &&
+                if (completion.result != InvokeResult::Resting && completion.released.empty() && !query->HasOutstandingIO(index) &&
                     !std::atomic_ref(context.io_wake).load(std::memory_order_acquire) && WakeComes(*query, gen, context, news)) continue;
                 break;
               }
@@ -740,15 +738,24 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Of the first `team` contexts, those that sleep.
-  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX) noexcept {
+  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX, QueryState::Whom whom = QueryState::Whom::All) noexcept {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
     std::size_t index = 0, first_parked = SIZE_MAX;
+    const auto waits = [](const ExecutionContext& context) { return context.phase == ExecutionContext::Phase::Waiting; };
+    // One that waits for its own read does not get up before that is over.
+    const auto could_run = [&](const ExecutionContext& context) { return waits(context) && !context.io_pending && !context.io_running; };
+    if (whom == QueryState::Whom::BusyOrOne && std::ranges::none_of(*query.contexts_, [&](const auto& context) { return could_run(context) && !context.rests; }))
+      if (const auto one = std::ranges::find_if(*query.contexts_, could_run); one != query.contexts_->end()) one->rests = false;
     for (auto& context : *query.contexts_) {
       const auto place = index++;
-      if (context.phase != ExecutionContext::Phase::Waiting) continue;
+      if (!waits(context)) continue;
       if (place >= team) {
-        first_parked = place;
+        first_parked = std::min(first_parked, place);
         break;
+      }
+      if (whom != QueryState::Whom::All && context.rests) {
+        first_parked = std::min(first_parked, place);
+        continue;
       }
       context.phase = ExecutionContext::Phase::Ready;
       UpdateReadyCount(query, false, CpuReady(context));
@@ -808,7 +815,9 @@ struct RuntimeState : MemoryObserver {
         switch (result) {
           case InvokeResult::Ready: context.phase = ExecutionContext::Phase::Ready; break;
           case InvokeResult::Waiting:
+          case InvokeResult::Resting:
           case InvokeResult::OutputBlocked:
+            context.rests = result == InvokeResult::Resting;
             // Only mark the parked bit if no wake has arrived since invoke began.
             if (context.io_wake ||
                 (query->wake_state_.load(std::memory_order_acquire) >> 1) != wake_generation ||
@@ -1288,14 +1297,14 @@ void QueryState::WakeTeam(std::size_t size) noexcept {
   if (has_cpu_ready_.load(std::memory_order_acquire) || (active && active != reinterpret_cast<uintptr_t>(this))) runtime_->PumpTasks();
 }
 
-void QueryState::Wake() noexcept {
+void QueryState::WakeWaiting(Whom whom) noexcept {
   if (team_here && team_here->query_ == this) WakeTeam(team_here->size_);
-  else WakeAll();
+  else WakeAll(whom);
   // The query can have ended by now.
   if (after_wake) after_wake();
 }
 
-void QueryState::WakeAll() noexcept {
+void QueryState::WakeAll(Whom whom) noexcept {
   auto state = wake_state_.load();
   while (!(state & 1)) {
     if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
@@ -1308,7 +1317,7 @@ void QueryState::WakeAll() noexcept {
   }
   std::unique_lock lock(runtime_->mutex);
   wake_state_.fetch_add(2);
-  runtime_->WakeLocked(*this);
+  runtime_->WakeLocked(*this, SIZE_MAX, whom);
   runtime_->PumpTasksLocked(lock);
 }
 

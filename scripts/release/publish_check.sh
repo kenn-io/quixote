@@ -37,7 +37,7 @@ gh api "repos/$repository/actions/jobs/$windows/logs" --allow-escape-sequences |
 staged=$work/staged
 rm -rf "$staged"
 mkdir -p "$staged/scripts"
-gh run download "$run" -R "$repository" -n quixote-alpha-candidate -D "$staged/candidate" || exit 1
+gh run download "$run" -R "$repository" -n quixote-release-bundle -D "$staged/candidate" || exit 1
 for script in stage_pypi_dist.py wheel_manifest.py; do
   git -C "$here" show "$commit:scripts/$script" > "$staged/scripts/$script" || exit 1
 done

@@ -19,6 +19,8 @@ class MadeUpColumn {
   // Whether all rows have the same value.
   virtual bool constant() const = 0;
   virtual bool null() const { return false; }
+  // What it keeps in memory, if a ledger counts that.
+  virtual uint64_t held_bytes() const = 0;
   // How the values are stored.
   virtual ValueEncoding encoding() const = 0;
   // As for the chunk of a row group with `rows` rows, but at no place in the file.
@@ -37,6 +39,7 @@ class ConstantColumn final : public MadeUpColumn {
   static Value Zero(const Type& type);
   bool constant() const override { return true; }
   bool null() const override { return null_; }
+  uint64_t held_bytes() const override { return charge_ ? charge_->bytes() : 0; }
   ValueEncoding encoding() const override { return encoding_; }
   ColumnRange Range(size_t group, int64_t rows) const override;
   Buffer Pages(const std::shared_ptr<QueryBudget>&, size_t group, int64_t begin, int64_t rows) const override;
@@ -59,6 +62,7 @@ class RowNumberColumn final : public MadeUpColumn {
   // `rows` are those of the row groups of the file. A `ledger` counts the memory.
   explicit RowNumberColumn(std::span<const int64_t> rows, const std::shared_ptr<MemoryLedger>& ledger = {});
   bool constant() const override { return false; }
+  uint64_t held_bytes() const override { return charge_ ? charge_->bytes() : 0; }
   ValueEncoding encoding() const override { return {8, false}; }
   ColumnRange Range(size_t group, int64_t rows) const override;
   Buffer Pages(const std::shared_ptr<QueryBudget>&, size_t group, int64_t begin, int64_t rows) const override;

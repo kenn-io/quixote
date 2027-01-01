@@ -300,19 +300,18 @@ void OneWindowAtATime() {
   CHECK(shared < alone + (200 << 10));  // The page of `mixed` and its window would add more than 400 KiB.
 }
 
-// A Parquet sink sizes its own memory from this bound. Each scan context can
-// hold one window, whatever the number of row groups in flight.
-void SinkBound(const std::filesystem::path& fixtures) {
+// What one reader takes at most counts one window, whatever the number of columns.
+void ReaderBound(const std::filesystem::path& fixtures) {
   using namespace quixote::detail;
   auto bound = [&](const char* name) {
-    auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile((fixtures / name).string()), std::make_shared<MemoryLedger>());
-    const auto result = plan->SinkBound({.filtering = false, .filters = {}, .outputs = {0, 1}}, 4, 4097, 1 << 30);
-    CHECK(result);
-    return result->working_bytes;
+    const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile((fixtures / name).string()), std::make_shared<MemoryLedger>());
+    const auto result = plan->LargestReadBytes({.filtering = false, .filters = {}, .outputs = {0, 1}}, 1 << 30);
+    CHECK(result && *result < 1 << 30);
+    return *result;
   };
   const auto window = parquet_brotli::WorkspaceBound(1024);  // The least it can be.
   const auto zstd = bound("arrow-v2-zstd.parquet"), brotli = bound("arrow-v2-brotli.parquet");
-  CHECK(brotli >= zstd + 4 * window && brotli < zstd + 5 * window);
+  CHECK(brotli >= zstd + window && brotli < zstd + 2 * window);
 }
 
 // Damage each part of a file that pyarrow wrote, including page headers. A scan
@@ -361,7 +360,7 @@ int main(int argc, char** argv) {
   AbandonedPages();
   ColumnPages();
   OneWindowAtATime();
-  SinkBound(argv[1]);
+  ReaderBound(argv[1]);
   for (const char* name : {"arrow-v1-brotli.parquet", "arrow-v2-brotli.parquet"})
     DamagedFile(std::filesystem::path(argv[1]) / name);
 }

@@ -873,7 +873,9 @@ void AddRanges(const Input& input, const detail::ScanFilterEstimate& scan, Query
     const auto& cs = scan.columns[c];
     if (!cs.has_total_bounds || stats.base_rows <= 0.0) continue;
     const double span = static_cast<double>(cs.total_max_int) - static_cast<double>(cs.total_min_int) + 1.0;
-    stats.col_ndv[c] = std::min(stats.base_rows, std::max(1.0, span));
+    const double values = std::min(stats.base_rows, std::max(1.0, span));
+    stats.col_ndv[c] = values;
+    stats.col_most[c] = std::min(values, stats.col_most[c].value_or(values));
     const Type type = input.schema.fields[c].type;
     if (type.integer_bits() || type == Type::Date32)
       stats.col_range[c].emplace(static_cast<double>(cs.total_min_int), static_cast<double>(cs.total_max_int));
@@ -1000,27 +1002,19 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     }
 
     stats.has_parquet_probe = left.has_parquet_probe;
-    const size_t left_n = left.col_ndv.size();
-    auto combined_ndv = [&](size_t idx) -> std::optional<double> {
-      if (idx < left_n) return left.col_ndv[idx];
-      if (j.asof && j.asof->aggregates) return std::nullopt;  // Computed values, and not those of the column.
-      if (idx - left_n < right.col_ndv.size()) return right.col_ndv[idx - left_n];
-      return std::nullopt;
+    // A join adds no values to a column.
+    const auto pass_on = [&](std::vector<std::optional<double>> QueryStats::* values) {
+      auto& out = stats.*values;
+      for (size_t i = 0; i < out.size(); ++i) {
+        const size_t c = !j.output_columns.empty() ? j.output_columns.at(i) : only_right ? left_columns + i : i;
+        const bool first = c < left_columns;
+        if (!first && j.asof && j.asof->aggregates) continue;  // Computed values, and not those of the column.
+        const auto& in = (first ? left : right).*values;
+        if (const size_t at = first ? c : c - left_columns; at < in.size() && in[at]) out[i] = in[at];
+      }
     };
-    stats.col_ndv.assign(j.schema.fields.size(), std::nullopt);
-    if (!j.output_columns.empty()) {
-      for (size_t i = 0; i < j.output_columns.size() && i < stats.col_ndv.size(); ++i) {
-        stats.col_ndv[i] = combined_ndv(j.output_columns[i]);
-      }
-    } else if (j.type == JoinType::LeftSemi || j.type == JoinType::LeftAnti) {
-      stats.col_ndv = std::move(left.col_ndv);
-    } else if (j.type == JoinType::RightSemi || j.type == JoinType::RightAnti) {
-      stats.col_ndv = std::move(right.col_ndv);
-    } else {
-      for (size_t i = 0; i < stats.col_ndv.size(); ++i) {
-        stats.col_ndv[i] = combined_ndv(i);
-      }
-    }
+    pass_on(&QueryStats::col_ndv);
+    pass_on(&QueryStats::col_most);
     memo.compound_inputs.insert_or_assign(&input, Estimate{stats, std::move(wanted)});
     return stats;
   }
@@ -1034,7 +1028,12 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
       case detail::SetKind::UnionAll:
         stats.rows = left.rows + right.rows;
         stats.base_rows = left.base_rows + right.base_rows;
-        for (size_t c = 0; c < stats.col_ndv.size(); ++c) stats.col_ndv[c] = NdvOfBoth(left, right, c);
+        stats.col_most.resize(stats.col_ndv.size());
+        for (size_t c = 0; c < stats.col_ndv.size(); ++c) {
+          stats.col_ndv[c] = NdvOfBoth(left, right, c);
+          const auto most = [&](const QueryStats& side) { return side.rows <= 0.0 ? 0.0 : c < side.col_most.size() ? side.col_most[c] : std::nullopt; };
+          if (const auto a = most(left), b = most(right); a && b) stats.col_most[c] = *a + *b;
+        }
         break;
       case detail::SetKind::Intersect:
       case detail::SetKind::IntersectAll:
@@ -1164,7 +1163,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 
     if (stage.single_row || stage.row_limit || stage.unnest || stage.host_groups || stage.aggregate || stage.ExtendsRows() || !stage.order.empty()) {
       stats.col_range.clear();
-      stats.col_most.clear();
+      if (stage.single_row || stage.unnest || stage.host_groups || (stage.aggregate && stage.keys.empty())) stats.col_most.clear();
       stats.looked_at = false;
     }
 
@@ -1210,6 +1209,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     if (stage.ExtendsRows() || !stage.order.empty()) {
       if (stage.ExtendsRows()) {
         stats.col_ndv.resize(stage.schema.fields.size());
+        stats.col_most.resize(stage.schema.fields.size());
         AddUniqueRanks(stage, stats.unique);
       }
       stats.has_parquet_probe = false;
@@ -1266,8 +1266,10 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
         }
       }
       std::vector<std::optional<double>> next_ndv(stage.schema.fields.size(), std::nullopt);
+      std::vector<std::optional<double>> next_most(next_ndv.size());
       for (size_t i = 0; i < stage.keys.size() && i < next_ndv.size(); ++i) {
         const auto* col = UnwrapLosslessCol(stage.keys[i].get());
+        if (col && col->column < stats.col_most.size()) next_most[i] = stats.col_most[col->column];
         if (col && col->column < stats.col_ndv.size() && stats.col_ndv[col->column]) {
           next_ndv[i] = std::min(group_rows, *stats.col_ndv[col->column]);
         } else if (group_rows > 0.0) {
@@ -1279,6 +1281,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       stats.rows = group_rows;
       stats.base_rows = group_rows;
       stats.col_ndv = std::move(next_ndv);
+      stats.col_most = std::move(next_most);
       continue;
     }
 
@@ -1326,6 +1329,9 @@ JoinCardEstimate EstimateEquiJoinCardinality(
   }
   const double lb = std::min(kMaxEstimate, std::max(1.0, left_base_rows));
   const double rb = std::min(kMaxEstimate, std::max(1.0, right_base_rows));
+  // One key has no more values than its side has rows. Several keys together can have more than a side with a few rows shows, but no more than
+  // the larger side has rows.
+  const double most_l = key_ndvs.size() > 1 ? std::max(lb, rb) : lb, most_r = key_ndvs.size() > 1 ? most_l : rb;
   double prod_l = 1.0;
   double prod_r = 1.0;
   for (const auto& [nl, nr] : key_ndvs) {
@@ -1345,8 +1351,8 @@ JoinCardEstimate EstimateEquiJoinCardinality(
       prod_l = SafeProduct(prod_l, d);
       prod_r = SafeProduct(prod_r, d);
     }
-    prod_l = std::min(prod_l, lb);
-    prod_r = std::min(prod_r, rb);
+    prod_l = std::min(prod_l, most_l);
+    prod_r = std::min(prod_r, most_r);
   }
   const double denom = std::max({1.0, prod_l, prod_r});
   const double base_prod = SafeProduct(left_base_rows, right_base_rows);
