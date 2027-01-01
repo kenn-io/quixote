@@ -263,7 +263,7 @@ void NoQueryFailsBecauseOfTheJoin(const Folder& folder) {
   const std::string sql = "SELECT nt, count(DISTINCT x) AS xs, count(DISTINCT z) AS zs, sum(w) AS s, max(z) AS m FROM file GROUP BY nt";
   for (const bool disk : {true, false}) {
     size_t joined = 0, failed = 0;
-    for (const uint64_t kib : {1 << 20, 100 << 10, 9 << 10, 3 << 10, 1 << 10, 512}) {
+    for (const uint64_t kib : {1 << 20, 100 << 10, 9 << 10, 3 << 10, 1 << 10, 512, 128}) {
       std::optional<RowSums> answers[2];
       for (const bool looks : {false, true}) {
         const Looks on(looks);

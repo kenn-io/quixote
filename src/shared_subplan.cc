@@ -10,7 +10,9 @@
 #include "scan_predicate.h"
 #include "semi_joins.h"
 #include "needed_parts.h"
+#include "sql/cardinality.h"
 #include "struct_fields.h"
+#include "some_rows.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
@@ -424,14 +426,17 @@ bool EvaluatesOnce(const QueryData& node) {
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 
-QueryPlan BuildPlan(const QueryData&, bool whole, size_t contexts,
-                    const std::unordered_map<const QueryData*, std::shared_ptr<SharedResult>>& kept = {});
+QueryPlan BuildPlan(const QueryData&, bool whole, size_t contexts, std::optional<uint64_t> room,
+                    const std::unordered_map<const QueryData*, std::shared_ptr<SharedResult>>& kept = {},
+                    std::vector<PartNotHeld>* not_held = nullptr);
 
 class SharedPlanner {
  public:
   // `kept` has the parts that a recursion keeps from round to round, for the plan of its step.
   using Kept = std::unordered_map<const QueryData*, std::shared_ptr<SharedResult>>;
-  explicit SharedPlanner(const Kept& kept) : kept_(kept) {}
+  // The nodes that are `apart` are evaluated for each reader, even if to share them would save time. See HoldWhatFits.
+  using Apart = std::unordered_map<const QueryData*, PartNotHeld>;
+  SharedPlanner(const Kept& kept, const Apart& apart) : kept_(kept), apart_(apart) {}
 
   void Visit(const QueryData& node) {
     CheckStack();
@@ -480,6 +485,7 @@ class SharedPlanner {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
+    uses_.at(order_.back()).times = 1;
     Read(uses_.at(order_.back()), 0, whole ? Sure::Values : Sure::Nothing);
     uses_.at(order_.back()).leaves_rows = !whole;
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
@@ -488,11 +494,14 @@ class SharedPlanner {
       if (kept_.contains(&node)) continue;
       if (use.reads > 1) ++use.repeated;
       const bool required = use.once && !(!node.left && use.streams_to_union);
-      use.share = use.readers > 1 &&
-          (required || (!use.probe && HasSharedWork(node) &&
-                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values) || (use.kept && !use.others) ||
-                         (use.repeated >= kRepeated && use.sure == Sure::Values) ||
-                         (!use.leaves_rows && !use.leaves_values && IsTotal(node)))));
+      const bool work = use.readers > 1 && !use.probe && HasSharedWork(node);
+      const bool must = use.readers > 1 && (required || (work && (node.read_whole || (use.kept && !use.others) ||
+                                                                  (use.repeated >= kRepeated && use.sure == Sure::Values) ||
+                                                                  (!use.leaves_rows && !use.leaves_values && IsTotal(node)))));
+      const bool saves_time = !must && work && optional && !use.streams_to_union && use.needs_values;
+      use.apart = saves_time && use.times <= kMostTimes && apart_.contains(&node);
+      use.share = must || (saves_time && !use.apart);
+      if (use.apart && !use.inside_apart) (not_held.emplace_back(apart_.at(&node))).times = use.times;
       use.share_kept = !use.share && use.kept && use.others && use.kept_readers > 1 && !use.probe && HasSharedWork(node);
       const bool in_full = use.share || use.sure != Sure::Nothing;
       const size_t scope = use.runs ? use.scope : NewScope(use.scope);
@@ -501,6 +510,9 @@ class SharedPlanner {
       ForEachInput(node, [&](const QueryData& input) {
         auto& upstream = uses_.at(&input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
+        upstream.times += use.share ? 1 : use.times;
+        upstream.inside_apart |= !use.share && (use.apart || use.inside_apart);
+        upstream.stays |= KeepsRows(node, place) || (use.stays && !node.plan->aggregate);
         // A union can emit a prefix before either branch finishes. Keep its
         // inputs pull-based through unary stages and the probe side of joins.
         // A join build still consumes its full input and can reuse a producer.
@@ -578,7 +590,7 @@ class SharedPlanner {
           }
           kept.emplace(part.get(), std::move(rows));
         }
-        recursion->round = BuildPlan(*recursion->step, false, contexts, kept);
+        recursion->round = BuildPlan(*recursion->step, false, contexts, {}, kept);
         result.input = std::make_shared<Input>(node->input->schema, std::move(recursion));
       } else if (node->left) {
         const auto& from = uses_.at(node->left.get());
@@ -594,6 +606,7 @@ class SharedPlanner {
         // At low concurrency the copy costs as much as the channel traffic
         // it saves. Keep streaming limits on their original batch boundaries.
         shared->coalesce = optional && contexts > 8;
+        if (use.share && !use.stays && !apart_.contains(node)) to_save_time.push_back({node, producers.size(), use.times});
         producers.push_back({result.input, result.plan, shared});
         (use.share ? result : use.kept_result) = JoinChild{std::make_shared<Input>(plan.schema, shared),
                                                            std::make_shared<BoundPlan>(BindInput(plan.schema))};
@@ -604,6 +617,11 @@ class SharedPlanner {
   }
   bool streaming_limit = false, has_repeated_node = false, has_recursion = false;
   std::vector<SharedProducer> producers;
+  std::vector<PartNotHeld> not_held;
+  // The nodes that could be apart.
+  struct ToSaveTime { const QueryData* node; size_t producer, times; };
+  std::vector<ToSaveTime> to_save_time;
+
  private:
   // Do not lower this to share more. Several readers side by side cost a fixed number of evaluations,
   // and only nodes inside each other make it grow with each level. A shared node has to hold its rows,
@@ -611,6 +629,7 @@ class SharedPlanner {
   // query would evaluate the node 256 times, so it only holds many rows where it would take long
   // without that. With 4, a query of 2 s failed with ten times the memory that it needs.
   static constexpr size_t kRepeated = 8;
+  static constexpr size_t kMostTimes = 4;
   // All rows of a node, or also the values that it computes for them.
   enum class Sure { Nothing, Rows, Values };
   struct Use {
@@ -620,6 +639,11 @@ class SharedPlanner {
     // How many nodes read it, and how many nodes with several readers there are in a row, one
     // inside the other, from the last shared one down to this one.
     size_t reads = 0, repeated = 0;
+    // How often the query evaluates it if it is not shared, whether it is apart, and whether it is inside such a one.
+    size_t times = 0;
+    bool apart = false, inside_apart = false;
+    // Whether some reader keeps its rows anyway, such as a sort or the build side of a join. Then it costs little to hold them.
+    bool stays = false;
     // All readers are in `scope`. Whether one of them is sure to run when that does, and what one of
     // those is sure to take in full.
     size_t scope = SIZE_MAX;
@@ -638,6 +662,14 @@ class SharedPlanner {
     bool share_kept = false;
     JoinChild result, kept_result;
   };
+  // Whether a node keeps the rows of the input at this place, and not only groups of them.
+  static bool KeepsRows(const QueryData& node, size_t place) {
+    if (node.IsRecursion()) return true;
+    if (node.input->join && node.right && place == 1) return true;
+    if (node.input->set_op && node.right && node.input->set_op->kind != SetKind::UnionAll) return true;
+    if (node.plan->aggregate) return false;
+    return !node.plan->order.empty() || node.plan->ExtendsRows() || node.plan->distinct != BoundPlan::Distinct::None;
+  }
   // Whether a node that runs may end without a row of the input at this place. The left side of a join
   // starts after the right one, and not at all if that is empty.
   static bool MayNotRun(const QueryData& node, size_t place, bool in_full) {
@@ -680,6 +712,7 @@ class SharedPlanner {
   }
   std::vector<size_t> outer_scopes_{0};
   const Kept& kept_;
+  const Apart& apart_;
   std::unordered_map<const QueryData*, Use> uses_;
   std::vector<const QueryData*> order_;
 };
@@ -748,19 +781,102 @@ class PlanCopy {
   std::unordered_map<const SharedResult*, std::shared_ptr<SharedResult>> results_;
 };
 
-QueryPlan BuildPlan(const QueryData& data, bool whole, size_t contexts, const SharedPlanner::Kept& kept) {
+// How much memory the parts of a query take, by the planner's estimate.
+class PartSizes {
+ public:
+  double Rows(const Input& input, const BoundPlan& plan) { return estimates_.RowsOf(input, plan); }
+  // The bytes of those columns that somebody needs.
+  static double Width(const BoundPlan& plan, const NeededColumns& needed) {
+    const auto columns = needed.find(&plan);
+    double width = 0;
+    for (size_t c = 0; c < plan.schema.fields.size(); ++c) {
+      if (columns != needed.end() && c < columns->second.size() && !columns->second[c]) continue;
+      const auto& type = plan.schema.fields[c].type;
+      width += type.is_nested() ? 64 : type.has_byte_offsets() ? 32 : std::max(1.0, ValueBitWidth(type) / 8.0);
+    }
+    return width;
+  }
+
+ private:
+  sql::PartEstimates estimates_;
+};
+
+// What each evaluation of a part holds by itself: the build sides of all its joins, with an index as large as the rows. Nothing if it
+// does not hand its rows on otherwise, or reads anything but tables and files whose number of rows is known. A source of the host is
+// opened only once, so all its rows would have to be held. What must not be evaluated twice does not get here, see EvaluatesOnce.
+// The parts can be nested, each reading the one before it twice, so this looks only once at each.
+class EvaluationSizes {
+ public:
+  EvaluationSizes(PartSizes& sizes, const NeededColumns& needed) : sizes_(sizes), needed_(needed) {}
+  std::optional<double> Of(const Input& input, const BoundPlan& plan) {
+    CheckStack();
+    for (const auto* stage = &plan; stage; stage = stage->upstream.get())
+      if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
+          stage->distinct != BoundPlan::Distinct::None) return {};
+    const auto known = known_.find(&input);
+    return known != known_.end() ? known->second : known_.emplace(&input, Of(input)).first->second;
+  }
+
+ private:
+  std::optional<double> Of(const Input& input) {
+    if (!input.join && !input.set_op) return IsInMemory(input) || (input.scan && input.scan->EstimatedRows()) ? std::optional(0.0) : std::nullopt;
+    if (input.set_op && input.set_op->kind != SetKind::UnionAll) return {};
+    const auto& left = input.join ? input.join->left : input.set_op->left;
+    const auto& right = input.join ? input.join->right : input.set_op->right;
+    const auto first = Of(*left.input, *left.plan), second = Of(*right.input, *right.plan);
+    if (!first || !second) return {};
+    return *first + *second + (input.join ? 2 * sizes_.Rows(*right.input, *right.plan) * PartSizes::Width(*right.plan, needed_) : 0);
+  }
+  PartSizes& sizes_;
+  const NeededColumns& needed_;
+  std::unordered_map<const Input*, std::optional<double>> known_;
+};
+
+// Without a spill directory, the rows of a shared node have to stay in memory. So the nodes that are shared only to save time get
+// `room` bytes together, the smallest ones first. Those that do not fit go to `apart`. Returns whether there is any.
+//
+// That must save memory. A node that groups or sorts holds rows itself, and twice as many if there are two. Each evaluation has its own
+// build sides, all at the same time, and needs some memory to work with. And if a reader keeps the rows anyway, there is little to save.
+bool HoldWhatFits(const SharedPlanner& planner, const JoinChild& root, uint64_t room, PartSizes& sizes, SharedPlanner::Apart& apart) {
+  if (planner.to_save_time.empty()) return false;
+  constexpr double kToWorkWith = 1 << 20;
+  const auto needed = NeededOf(root, planner.producers);
+  EvaluationSizes evaluations(sizes, needed);
+  std::vector<std::pair<const QueryData*, PartNotHeld>> parts;
+  for (const auto& [node, producer, times] : planner.to_save_time) {
+    const auto evaluation = evaluations.Of(*node->input, *node->plan);
+    if (!evaluation) continue;
+    const auto rows = sizes.Rows(*node->input, *node->plan), bytes = rows * PartSizes::Width(*planner.producers[producer].plan, needed);
+    if (static_cast<double>(times) * (kToWorkWith + *evaluation) < bytes) parts.push_back({node, {rows, bytes, 0}});
+  }
+  std::ranges::sort(parts, {}, [](const auto& part) { return part.second.bytes; });
+  double held = 0;
+  bool any = false;
+  for (const auto& [node, part] : parts) {
+    held += part.bytes;
+    if (held > static_cast<double>(room)) any |= apart.emplace(node, part).second;
+  }
+  return any;
+}
+
+QueryPlan BuildPlan(const QueryData& data, bool whole, size_t contexts, std::optional<uint64_t> room, const SharedPlanner::Kept& kept,
+                    std::vector<PartNotHeld>* not_held) {
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
-  if (data.input->join || data.input->set_op || data.input->iterate || !kept.empty()) {
-    SharedPlanner planner(kept);
+  if (!data.input->join && !data.input->set_op && !data.input->iterate && kept.empty()) return {{data.input, data.plan}, {}};
+  constexpr size_t kMostRounds = 8;  // What still does not fit after so many is held.
+  PartSizes sizes;
+  SharedPlanner::Apart apart;
+  for (size_t round = 1;; ++round) {
+    SharedPlanner planner(kept, apart);
     planner.Visit(data);
-    if (planner.has_repeated_node || planner.has_recursion || !kept.empty()) {
-      auto built = planner.Build(data.input->join && !planner.streaming_limit, whole, contexts);
-      if (!planner.producers.empty() || planner.has_recursion || !kept.empty())
-        return {std::move(built), std::move(planner.producers)};
-    }
+    if (!planner.has_repeated_node && !planner.has_recursion && kept.empty()) return {{data.input, data.plan}, {}};
+    auto built = planner.Build(data.input->join && !planner.streaming_limit, whole, contexts);
+    if (room && round < kMostRounds && HoldWhatFits(planner, built, *room, sizes, apart)) continue;
+    if (not_held) *not_held = std::move(planner.not_held);
+    if (planner.producers.empty() && !planner.has_recursion && kept.empty()) return {{data.input, data.plan}, {}};
+    return {std::move(built), std::move(planner.producers)};
   }
-  return {{data.input, data.plan}, {}};
 }
 }  // namespace
 
@@ -830,11 +946,17 @@ std::vector<LookAt> LooksOf(const JoinChild& root, std::span<const SharedProduce
 }
 }  // namespace
 
+std::vector<PartNotHeld> PartsNotHeld(const QueryData& query, uint64_t limit) {
+  std::vector<PartNotHeld> parts;
+  if (!RuntimeAccess::Ledger(query.binding)->spill) (void)BuildPlan(query, true, 1, RoomForParts(limit), {}, &parts);
+  return parts;
+}
+
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
   output->texts = data.texts;
-  auto [root, producers] = BuildPlan(data, collect, contexts);
+  auto [root, producers] = BuildPlan(data, collect, contexts, spill_enabled ? std::nullopt : std::optional(RoomForParts(limit)));
   ReadFieldsAlone(root, producers);
   ComputeOverflowsAboveJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
