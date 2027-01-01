@@ -3428,7 +3428,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const uint64_t coded = (choice_ || output_->keys_once.load(std::memory_order_relaxed)) ? 0 : output_->accepts_coded_text;
     if (CountsPrefixes(groups.plan))
       return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count, coded));
-    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query, coded));
+    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query, coded,
+                                   choice_ ? 0 : output_->counted_text));
   }
 
   bool ShouldEstimateDictRows(std::span<const std::shared_ptr<const NestedColumns>> output_dicts) const {
@@ -4607,6 +4608,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const uint64_t coded = (choice_ || output_->keys_once.load(std::memory_order_relaxed)) ? 0 : output_->accepts_coded_text;
     for (size_t c = 0; c < key_count + value_count; ++c) {
       if (c < key_count && c < 64 && (coded & (uint64_t{1} << c)) && groups.KeyDictionary(c)) continue;
+      if (c < key_count && c < 64 && !choice_ && (output_->counted_text & (uint64_t{1} << c))) continue;
       const auto type = groups.plan.schema.fields[c].type;
       if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
       // Also for 64-bit offsets: a list that becomes a key of such bytes can hold a column with 32-bit ones.
@@ -7862,16 +7864,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
           for (size_t c = 0; c < key_cols; ++c)
             if (stage->schema.fields[c].type.has_byte_offsets()) mask |= uint64_t{1} << c;
           if (mask) {
-            uint64_t unsafe = 0;
-            auto mark_all = [&](const BoundExpr& e) {
-              VisitColumnRefs(e, [&](size_t col) { if (col < 64) unsafe |= uint64_t{1} << col; });
+            uint64_t unsafe = 0, keys = 0;
+            const auto mark = [](uint64_t& columns, const BoundExpr& e) {
+              VisitColumnRefs(e, [&](size_t col) { if (col < 64) columns |= uint64_t{1} << col; });
             };
-            for (const auto& k : consumer.keys) if (k->op != Op::Column) mark_all(*k);
+            for (const auto& k : consumer.keys) mark(k->op == Op::Column ? keys : unsafe, *k);
             for (const auto& v : consumer.values) {
               if (v->op == Op::Count && v->left && v->left->op == Op::Column) continue;
-              mark_all(*v);
+              mark(unsafe, *v);
             }
-            destination->accepts_coded_text = mask & ~unsafe;
+            destination->accepts_coded_text = mask & keys & ~unsafe;
+            destination->counted_text = mask & ~keys & ~unsafe;
           }
         }
       }

@@ -5545,8 +5545,8 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
   });
 }
 
-Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile) {
-  return MakeUtf8Table({"plan"}, {{planned.Explain() + FormatProfileSummary(profile)}});
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile, const ExecutionOptions& options) {
+  return MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit) + FormatProfileSummary(profile)}});
 }
 
 // The columns that CREATE TABLE lists.
@@ -5717,12 +5717,12 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver);
     if (!ex->analyze) {
       check_cancelled();
-      return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+      return {MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit)}}), -1};
     }
     ExecutionOptions prof_opts = options;
     prof_opts.profile = true;
     Table res = collect(planned, prof_opts);
-    return {ExplainAnalyzeResult(planned, res.profile()), -1};
+    return {ExplainAnalyzeResult(planned, res.profile(), options), -1};
   }
 
   const auto cached = CachedResolver(resolver);

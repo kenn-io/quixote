@@ -67,6 +67,8 @@ struct QueryAccess {
   // Whether any part of the plan of `query` takes rows from `source`, a query that has them from outside.
   static bool Reads(const Query& query, const Query& source);
   static Query SingleRow(const Query& query);
+  // The same as Explain(), for a run with this memory limit instead of the one of the session. See ExecutionOptions.
+  static std::string Explain(const Query& query, std::optional<uint64_t> memory_limit);
   // The same as Filter() with each of the predicates in turn. That would copy the plan with all predicates before it for each
   // one, and keep all copies.
   static Query Filter(const Query& query, std::vector<Expr> predicates);

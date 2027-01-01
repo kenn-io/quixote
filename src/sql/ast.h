@@ -587,12 +587,12 @@ SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const 
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"
-// table reporting it with the profile of its run.
+// table reporting it with the profile of its run, which had these options.
 Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params = {},
                     const TableResolver& resolver = {});
-Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile);
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile, const ExecutionOptions& options = {});
 
 // Inspect expected parameter types from a parsed statement where inferable.
 // Unknown/unconstrained placeholders return std::nullopt (mapped to Arrow NullType in ADBC).
