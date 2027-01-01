@@ -162,6 +162,7 @@ void Compare(const FileMetadata& got, const format::FileMetaData& ref, const std
         CHECK(group.indexed);
         CHECK(group.Indexes(c).offsets.offset == chunk.offset_index_offset &&
               group.Indexes(c).offsets.length == chunk.offset_index_length);
+        CHECK(range.offset_index == group.Indexes(c).offsets);
         CHECK(group.Indexes(c).data_offset == column.data_page_offset);
       }
       const bool usable = column.__isset.statistics && column.num_values == wire.num_rows;
