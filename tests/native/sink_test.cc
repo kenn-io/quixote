@@ -267,6 +267,13 @@ void PreparationsForRows() {
   CHECK(preparations("SELECT c0 FROM t WHERE c0 < 0") == 30);
   CHECK(preparations("SELECT c0 FROM t LIMIT 20") == 6);
   CHECK(preparations("SELECT c0 FROM t LIMIT 0") == 3);
+  CHECK(preparations("SELECT c0 FROM t LIMIT 120 OFFSET 100") == 6 && preparations("SELECT c0 FROM t LIMIT 120 OFFSET 500") == 3);
+  const std::string twenty = "(SELECT c0 FROM t LIMIT 20)";
+  CHECK(preparations("SELECT c0 FROM t UNION ALL " + twenty) == 36);
+  for (const std::string all : {"", " ALL"}) {
+    CHECK(preparations("SELECT c0 FROM t EXCEPT" + all + " " + twenty) == 30 && preparations(twenty + " EXCEPT" + all + " SELECT c0 FROM t") == 6);
+    CHECK(preparations("SELECT c0 FROM t INTERSECT" + all + " " + twenty) == 6);
+  }
   // Without keys, an aggregate gives one row also for none. So does one of the application.
   for (const std::string count : {"count", "acme_count"})
     CHECK(preparations("SELECT c0, n FROM t, (SELECT " + count + "(c0) AS n FROM t LIMIT 1) AS one") == 30 &&

@@ -447,7 +447,12 @@ std::optional<uint64_t> MostResultRows(const Input& input, const BoundPlan& plan
   };
   if (input.table) rows = input.table->num_rows();
   else if (input.scan) rows = input.scan->EstimatedRows();
-  else if (input.set_op) { if (const auto both = sides(*input.set_op)) rows = Plus(both->first, both->second); }
+  else if (input.set_op) {
+    const auto kind = input.set_op->kind;
+    if (const auto both = sides(*input.set_op))
+      rows = kind == SetKind::UnionAll ? Plus(both->first, both->second) :
+             kind == SetKind::Except || kind == SetKind::ExceptAll ? both->first : std::min(both->first, both->second);
+  }
   else if (input.join) { if (const auto both = sides(*input.join)) rows = RowLimits::Join(*input.join, {.rows = both->first}, {.rows = both->second}).rows; }
   std::vector<const BoundPlan*> steps;
   for (auto step = &plan; step; step = step->upstream.get()) steps.push_back(step);
@@ -455,6 +460,7 @@ std::optional<uint64_t> MostResultRows(const Input& input, const BoundPlan& plan
     if (step->unnest) rows.reset();
     // Without keys it is one row, also over none.
     if (step->single_row || (step->aggregate && step->keys.empty()) || (step->host_groups && !step->host_groups->has_keys)) rows = 1;
+    if (rows) *rows -= std::min(*rows, step->row_offset);
     if (step->row_limit) rows = std::min(rows.value_or(UINT64_MAX), *step->row_limit);
   }
   return rows;
