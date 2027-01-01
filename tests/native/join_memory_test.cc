@@ -10,6 +10,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "array_fixture.h"
@@ -59,6 +60,7 @@ struct Driver {
   JoinType type = JoinType::Inner;
   size_t joins = 1, contexts = 1;
   int64_t probes = 1;  // batches of probe rows
+  bool few_probes = false;  // whether the join knows that there are few. Then its tables get no more room than they need.
   size_t turns = 1;    // of each context, one after the other
   // Before each step, with the query's budget and the build side of the first join.
   std::function<void(const std::shared_ptr<QueryBudget>&, OutputState&)> before_step = [](const auto&, OutputState&) {};
@@ -82,7 +84,8 @@ struct Driver {
     {
       Session session(runtime, limit);
       const auto empty = session.FromTable(Table::FromBatches(schema, {}));
-      const auto plan = QueryAccess::Data(empty.Join(empty, {"k"}, {"k"}, type)).input->join;
+      const auto one_row = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{Cell{1}}, {Cell{1}}})}));
+      const auto plan = QueryAccess::Data((few_probes ? one_row : empty).Join(empty, {"k"}, {"k"}, type)).input->join;
       std::vector<int64_t> order(batches());
       std::iota(order.begin(), order.end(), 0);
       std::ranges::shuffle(order, std::mt19937(7));  // So the keys are not in order.
@@ -267,7 +270,7 @@ void TheIndexTakesWhatWasSaid(const std::filesystem::path& disk) {
       for (const size_t contexts : {1, 4})
         // Just before and after the arrays of one table or of four double.
         for (const int64_t rows : {60'000, 131'000, 133'000, 200'000, 260'000, 266'000}) {
-          Driver driver{.disk = disk, .limit = 256 << 20, .rows = rows, .keys = keys, .type = type, .contexts = contexts};
+          Driver driver{.disk = disk, .limit = 256 << 20, .rows = rows, .keys = keys, .type = type, .contexts = contexts, .few_probes = true};
           CHECK(!driver.Run());
           const uint64_t taken = driver.peak - rows * kRowBytes, scratch = contexts * (256 << 10);
           CHECK(driver.claimed <= uint64_t(rows) * 56);
@@ -275,6 +278,20 @@ void TheIndexTakesWhatWasSaid(const std::filesystem::path& disk) {
             throw std::runtime_error("join " + std::to_string(static_cast<int>(type)) + ", keys " + std::to_string(static_cast<int>(keys)) + ", " + std::to_string(rows) + " rows, " + std::to_string(contexts) + " contexts: said " +
                                      std::to_string(driver.claimed) + " bytes and took " + std::to_string(taken));
         }
+}
+
+// 200,000 keys use three quarters of a table. The next size takes 2 MiB, which is not a sixteenth of what the others leave.
+void RoomOfOthersIsNotForTables(const std::filesystem::path& disk) {
+  const auto taken = [&](uint64_t others) {
+    Driver driver{.disk = disk, .limit = 64 << 20, .rows = 200'000};
+    driver.before_step = [&, told = false](const std::shared_ptr<QueryBudget>& budget, OutputState&) mutable {
+      if (!std::exchange(told, true)) budget->state()->will_need += others;
+    };
+    CHECK(!driver.Run());
+    return driver.peak;
+  };
+  const auto alone = taken(0), beside_others = taken(28 << 20);
+  if (alone < beside_others + (1 << 20)) throw std::runtime_error(std::to_string(alone) + " bytes alone and " + std::to_string(beside_others) + " beside others");
 }
 
 // In KiB: a limit that is enough with the disk, and one from which on nothing is written.
@@ -419,6 +436,7 @@ int main() {
     RUN(ManyThreadsLeaveHalf(disk));
     RUN(NobodyKeepsTheLastMemory(disk));
     RUN(TheIndexTakesWhatWasSaid(disk));
+    RUN(RoomOfOthersIsNotForTables(disk));
     RUN(MoreMemoryNeverFails(disk));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
