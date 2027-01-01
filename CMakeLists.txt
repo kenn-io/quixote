@@ -833,7 +833,9 @@ if(QUIXOTE_BUILD_PYTHON)
     if(BUILD_TESTING)
       # A C program without Python.
       add_test(NAME adbc_dlopen_module COMMAND adbc_dlopen_test $<TARGET_FILE:_native>)
-      set_tests_properties(adbc_dlopen_module PROPERTIES LABELS adbc TIMEOUT 30)
+      add_test(NAME adbc_before_python COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native/adbc_before_python.py"
+        $<TARGET_FILE:adbc_dlopen_test> $<TARGET_FILE:_native>)
+      set_tests_properties(adbc_dlopen_module adbc_before_python PROPERTIES LABELS adbc TIMEOUT 30 SKIP_RETURN_CODE 77)
     endif()
   endif()
   if(QUIXOTE_BUILD_PARQUET)
