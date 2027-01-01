@@ -768,8 +768,8 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_by
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`. With `distinct` also those whose
 // different values an aggregate counts, with or without keys.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct = false);
-// The column of CASE WHEN c THEN column END, if it is a text, or null for any other expression. A projection hands it on as it is, and only
-// says which rows are NULL. So it copies no text, and one that the scan has left as numbers stays that.
+// The column of CASE WHEN c THEN column END, if it is a text, or null for any other expression. If the scan has left that column as
+// numbers of dictionary entries, a projection hands these on and only says which rows are NULL.
 inline const BoundExpr* ChosenText(const BoundExpr& e) {
   const bool chosen = e.op == Op::IfElse && e.type.has_byte_offsets() && e.otherwise->op == Op::TypedNull && e.right->op == Op::Column && e.right->type == e.type;
   return chosen ? e.right.get() : nullptr;

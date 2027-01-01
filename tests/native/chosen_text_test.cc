@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// CASE WHEN c THEN text END hands the text on and only says which rows are NULL. The answers are compared with those that this test works
-// out by itself, for texts in memory, in the pages of a file, and as the numbers of dictionary entries.
+// CASE WHEN c THEN text END hands on the numbers of dictionary entries and only says which rows are NULL. The answers are compared with those
+// that this test works out by itself, for texts in memory, in the pages of a file, and as the numbers of dictionary entries.
 #include <algorithm>
 #include <filesystem>
 #include <map>
@@ -11,6 +11,8 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "expression.h"
+#include "kernels.h"
 #include "kernels_ext.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -19,6 +21,7 @@
 #include "runtime_factory.h"
 #include "string_ops_view.h"
 #include "test_platform.h"
+#include "utf8.h"
 
 using namespace quixote;
 
@@ -103,30 +106,108 @@ void TheAnswersAreRight() {
   std::filesystem::remove_all(dir);
 }
 
-// With many rows that are not NULL, the text is that of the table. With few of them a copy takes less memory than all the text.
-void OnlyMuchTextIsHandedOn() {
-  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
-  const auto table = session.Sql("SELECT range AS id, 'a longer text ' || range AS s FROM range(1000)").Collect();
-  const auto* text = detail::Columns(FirstBatch(table))[1].values.data();
-  const auto chosen = [&](const std::string& sql) {
-    const auto out = session.Sql(sql, {{"t", session.FromTable(table)}}).Collect();
-    return detail::Columns(FirstBatch(out))[0].values.data();
-  };
-  CHECK(chosen("SELECT CASE WHEN id > 300 THEN s END AS c FROM t") == text && chosen("SELECT CASE WHEN id > 900 THEN s END AS c FROM t") != text);
-  CHECK(chosen("SELECT CASE WHEN id > 300 THEN s ELSE 'none' END AS c FROM t") != text);
+// Whoever hides texts with a CASE may send the result on, with all the memory that belongs to it.
+void RejectedTextsStayBehind() {
+  const auto dir = MakeTestDirectory("quixote-chosen-text-hidden");
+  Session session(MakeTestRuntime({2, 1, 128 << 20}), 64 << 20);
+  session.Execute("CREATE TABLE memory AS SELECT i AS id, CASE WHEN i % 20 = 7 THEN 'hidden ' ELSE 'shown ' END || i % 40 AS s FROM range(3000) AS t(i)");
+  const auto path = (dir / "texts.parquet").string();
+  WriteParquet(session.Sql("SELECT * FROM memory ORDER BY id"), path, {.row_group_rows = 1000, .page_rows = 300});
+  session.RegisterQuery("file", ScanParquet(session, path));
+  session.Execute("CREATE TABLE names AS SELECT DISTINCT s, length(s) AS n FROM memory");
+  for (const std::string table : {"memory", "file"}) {
+    const std::string chosen = "SELECT id, CASE WHEN id % 20 <> 7 THEN s END AS c FROM " + table;
+    for (const auto& [sql, want] : std::vector<std::pair<std::string, uint64_t>>{
+             {chosen, 3000}, {chosen + " WHERE id < 2000", 2000}, {chosen + " ORDER BY id LIMIT 100", 100}, {"SELECT c, count(*) AS n FROM (" + chosen + ") GROUP BY c", 39},
+             {"SELECT c, n FROM (" + chosen + ") LEFT JOIN names ON s = c", 3000}, {"SELECT c FROM (" + chosen + ") WHERE c IS NULL OR c <> 'shown 1'", 2925}}) {
+      const auto result = session.Sql(sql).Collect();
+      uint64_t rows = 0;
+      for (const auto& batch : result.batches()) {
+        rows += batch.num_rows();
+        for (const auto& column : detail::Columns(batch)) {
+          const std::string_view bytes(reinterpret_cast<const char*>(column.values.data()), column.values.size());
+          if (bytes.find("hidden") != bytes.npos) throw std::runtime_error("a hidden text is in the result of " + sql);
+        }
+      }
+      if (rows != want) throw std::runtime_error(std::to_string(rows) + " rows: " + sql);
+    }
+  }
+  std::filesystem::remove_all(dir);
 }
 
+// The entries of the dictionary stay where they are, with and without a filter before.
+void NumbersAreHandedOn() {
+  using namespace detail;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 24);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  const std::vector<std::string> texts{"a", "b", "c"};
+  const auto entries = NestedColumns::MakeDictionary(budget, Type::Utf8, 3, MakeStrings(budget, 3, 4, [&](size_t i) { return StringValue(texts[i]); }));
+  auto numbers = MutableBuffer::Allocate(budget, 7 * 4), ids = MutableBuffer::Allocate(budget, 7 * 8);
+  for (size_t i = 0; i < 7; ++i) {
+    const auto number = static_cast<uint32_t>(i % 3);
+    const auto id = static_cast<int64_t>(i);
+    std::memcpy(numbers.data() + i * 4, &number, 4);
+    std::memcpy(ids.data() + i * 8, &id, 8);
+  }
+  Column text(std::move(numbers).Freeze(), {}, 0);
+  text.children = entries;
+  // True in every row, but NULL in rows 1 and 4.
+  auto yes = MutableBuffer::Allocate(budget, 1), known = MutableBuffer::Allocate(budget, 1);
+  yes.data()[0] = std::byte{0x7f}, known.data()[0] = std::byte{0x6d};
+  const std::vector<Column> input{Column(std::move(ids).Freeze(), {}, 0), text, Column(std::move(yes).Freeze(), std::move(known).Freeze(), 0)};
+  const auto column = [](size_t c, Type type) { BoundExpr e{Op::Column, type}; e.column = c; return std::make_shared<const BoundExpr>(std::move(e)); };
+  auto five = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Int64});
+  five->value = 5;
+  auto less = std::make_shared<BoundExpr>(BoundExpr{Op::Less, Type::Boolean});
+  less->left = column(0, Type::Int64), less->right = five;
+  const std::vector<uint32_t> odd{0, 2, 4};
+  // Rows 1 to 6, and of these the first, third and fifth.
+  struct Case { std::shared_ptr<const BoundExpr> condition; Selection selection; std::string want; };
+  for (const auto& [condition, selection, want] : std::vector<Case>{{less, {}, "b c a b NULL NULL "}, {less, Selection(odd), "b a NULL "},
+                                                                   {column(2, Type::Boolean), {}, "NULL c a NULL c a "}, {column(2, Type::Boolean), Selection(odd), "NULL a c "}}) {
+    auto chosen = std::make_shared<BoundExpr>(BoundExpr{Op::IfElse, Type::Utf8, true});
+    chosen->left = condition, chosen->right = column(1, Type::Utf8);
+    chosen->otherwise = std::make_shared<BoundExpr>(BoundExpr{Op::TypedNull, Type::Utf8, true});
+    BoundPlan plan;
+    plan.schema = {{{"c", Type::Utf8}}};
+    plan.values = {chosen};
+    const auto batch = Project(budget, &resource, scratch, plan, input, 1, 6, selection, true);
+    const auto& out = Columns(batch)[0];
+    CHECK(Dictionary(out) && out.children == entries);
+    std::string got;
+    for (uint64_t row = 0; row < batch.num_rows(); ++row) {
+      const auto value = StringColumnView(out).Get(row);
+      got += (value ? std::string(*value) : "NULL") + " ";
+    }
+    CHECK(got == want);
+  }
+}
+
+// Of the text itself in a table, and of its numbers in a file, which the join reads.
 void AnErrorInTheCondition() {
+  const auto dir = MakeTestDirectory("quixote-chosen-text-error");
   Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
-  std::string got;
-  try { (void)session.Sql("SELECT CASE WHEN 10 // (id - 5) > 1 THEN s END AS c FROM (SELECT range AS id, 'text' AS s FROM range(10))").Collect(); }
-  catch (const EngineError& error) { got = error.what(); }
-  CHECK(got.find("line 1, column 21") != got.npos && got.find("division") != got.npos);
+  session.Execute("CREATE TABLE memory AS SELECT i AS id, 'text ' || i % 4 AS s FROM range(3000) AS t(i)");
+  const auto path = (dir / "texts.parquet").string();
+  WriteParquet(session.Sql("SELECT * FROM memory ORDER BY id"), path);
+  session.RegisterQuery("file", ScanParquet(session, path));
+  session.Execute("CREATE TABLE names AS SELECT DISTINCT s, length(s) AS n FROM memory");
+  for (const std::string sql : {"SELECT CASE WHEN 10 // (id - 5) > 1 THEN s END AS c FROM memory",
+                                "SELECT count(n) AS n\nFROM file LEFT JOIN names ON CASE WHEN 10 // (id - 5) > 1 THEN file.s END = names.s"}) {
+    std::string got;
+    try { (void)session.Sql(sql).Collect(); }
+    catch (const EngineError& error) { got = error.what(); }
+    const bool join = sql.find("JOIN") != sql.npos;
+    if (got.find(join ? "line 2, column 43" : "line 1, column 21") == got.npos || got.find("division") == got.npos) throw std::runtime_error(sql + ": " + got);
+  }
+  std::filesystem::remove_all(dir);
 }
 }  // namespace
 
 int main() {
   RUN(TheAnswersAreRight());
-  RUN(OnlyMuchTextIsHandedOn());
+  RUN(RejectedTextsStayBehind());
+  RUN(NumbersAreHandedOn());
   RUN(AnErrorInTheCondition());
 }
