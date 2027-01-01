@@ -85,6 +85,7 @@ struct ColumnSummary {
   ChunkBounds bounds;
   int64_t nan_count = 0;
   int32_t locations_size = 0, bounds_size = 0;
+  int32_t bloom_length = 0;
   int64_t level_count = 0;
   int32_t coded_pages = 0;  // How many data pages there are, if all of them have the numbers of dictionary entries.
 };
@@ -100,7 +101,7 @@ void AppendIndexes(ByteBuffer&, Type, std::span<const PageSummary>, std::string_
 // `field_ids` are those of the options.
 void AppendFooter(ByteBuffer&, const Schema&, ParquetCompression,
     std::span<const int64_t> rows, std::span<const ColumnSummary> columns, std::string_view bounds = {},
-    int64_t index_offset = 0, std::span<const std::vector<int32_t>> field_ids = {});
+    int64_t index_offset = 0, std::span<const std::vector<int32_t>> field_ids = {}, int64_t bloom_offset = 0);
 // Throws if the options have IDs that do not fit the schema.
 void CheckFieldIds(const Schema&, std::span<const std::vector<int32_t>> field_ids);
 // What the footer of these row groups says about each column of the file.

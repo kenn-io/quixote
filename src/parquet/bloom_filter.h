@@ -14,6 +14,10 @@
 namespace quixote::detail::parquet_scan {
 // Hard cap on one serialized Parquet Bloom filter (header + bitset).
 inline constexpr int32_t kMaxBloomBytes = 16 << 20;
+// Writer defaults and maximum bitset size (8 MiB + header stays below kMaxBloomBytes).
+inline constexpr uint32_t kDefaultBloomMaxBytes = 1u << 20;
+inline constexpr uint32_t kMaxBloomBitsetBytes = 8u << 20;
+inline constexpr double kDefaultBloomRatio = 0.01;
 // Bounded prefix read when optional bloom_filter_length is absent.
 inline constexpr size_t kBloomHeaderProbeBytes = 256;
 // Hard cap on distinct candidates probed per Bloom clause.
@@ -65,6 +69,17 @@ uint64_t BloomHashBytes(std::string_view value) noexcept;
 // Parquet split-block Bloom filter probe. Returns false only when the value is
 // definitely absent; invalid bitset lengths conservatively return true.
 bool ProbeSplitBlockBloom(std::span<const uint8_t> bitset, uint64_t hash) noexcept;
+
+// Power-of-two bitset size in [32, floor_pow2(max_bytes)] for distinct_values at target_ratio.
+uint32_t BloomBitsetBytes(uint64_t distinct_values, double target_ratio, uint32_t max_bytes) noexcept;
+// Inserts one 64-bit hash into a split-block Bloom bitset (power-of-two length >= 32).
+void InsertSplitBlockBloom(std::span<uint8_t> bitset, uint64_t hash) noexcept;
+// Folds a power-of-two split-block Bloom bitset in half in-place while the exact
+// false positive probability stays <= target_ratio. Returns the final byte length.
+size_t FoldSplitBlockBloom(std::span<uint8_t> bitset, double target_ratio) noexcept;
+// Writes a Thrift Compact BloomFilterHeader (BLOCK, XXHASH, UNCOMPRESSED) into `out`.
+// Returns the number of bytes written (at most 24).
+uint8_t WriteBloomHeader(std::span<std::byte, 24> out, uint32_t num_bytes) noexcept;
 
 // Bounded, thread-safe cache of validated Bloom bitsets shared across wrapper
 // views of one file's FooterColumns. Charges kept bytes to MemoryLedger.
