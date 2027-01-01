@@ -247,9 +247,9 @@ class WindowJoin final : public SeriesProbe {
     if (time < INT64_MIN) return rows.begin;
     if (time > INT64_MAX) return rows.end;
     // A series that was never searched has no hint yet.
-    const auto near = std::clamp(static_cast<uint32_t>(hint), rows.begin, rows.end);
-    return at ? SearchTime<true>(all, rows.begin, rows.end, static_cast<int64_t>(time), near)
-              : SearchTime<false>(all, rows.begin, rows.end, static_cast<int64_t>(time), near);
+    const auto from = std::clamp(static_cast<uint32_t>(hint), rows.begin, rows.end);
+    return at ? SearchTime<true>(all, rows.begin, rows.end, static_cast<int64_t>(time), from)
+              : SearchTime<false>(all, rows.begin, rows.end, static_cast<int64_t>(time), from);
   }
 
   static constexpr Int128 kFar = kInt128Max / 4;  // Before all times.
