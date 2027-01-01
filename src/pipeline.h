@@ -253,10 +253,11 @@ struct OutputState {
 struct ReadAheadLimits {
   // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
   std::atomic<uint64_t> first_rows{4 * 32768};
-  // The memory for each context that batches can take which wait for their turn. With large row groups,
-  // more would be faster but take much more memory.
+  // The memory for each context that batches can take which wait for their turn, but all together at most a quarter of the limit.
+  // With large row groups, more would be faster but take much more memory.
   std::atomic<uint64_t> ahead_bytes{16 << 20};
-  // A query with less memory for each context does not read ahead. It needs all of it to get by.
+  // A query with less memory for each context needs all of it to get by. So it reads ahead only for the caller, and the branches of a
+  // union and the parts of a row group wait for each other.
   std::atomic<uint64_t> query_bytes{64 << 20};
   // A row group that several contexts share has parts of 65,536 rows, or smaller ones if each of them still has
   // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
@@ -290,6 +291,8 @@ void OweWake();
 bool TakeOwedWake();
 // What an ordered scan may read ahead, in bytes.
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
+// Whether a query has memory for more than it needs to get by. See ReadAheadLimits::query_bytes.
+bool HasPlenty(size_t contexts, uint64_t limit);
 
 // Per execution. The output mutex guards publication and the readers.
 struct StoredRows;

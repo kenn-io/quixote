@@ -805,11 +805,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                   (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
                    input_->scan->HidesRows())),
         scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
-                    (MaxReadAhead(contexts, budget_->state()->limit) ||
+                    (HasPlenty(contexts, budget_->state()->limit) || ForTheCaller() ||
                      (filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))))),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
-        ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
+        ordered_(contexts, !scan_ahead_ ? 1 : filtered_ || HasPlenty(contexts, budget_->state()->limit) ? kScanAhead : 2, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), replay_(std::move(replay)), replay_places_(resource_.get()) {
     if (replay_ && KeepsRowByPlace(*plan_)) {
@@ -959,10 +959,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if (direct_unordered_ && (projection.filtering || !plan_->predicates.empty() || !payload_filters_.empty()) && GathersRows())
       MakeGathered(contexts);
-    if (const auto bytes = MaxReadAhead(contexts, budget_->state()->limit);
-        bytes && scan_ahead_ && !input_->scan->IsPositionFetch()) {
+    const bool plenty = HasPlenty(contexts, budget_->state()->limit);
+    if (scan_ahead_ && (plenty || ForTheCaller()) && !input_->scan->IsPositionFetch()) {
       ahead_ = std::make_unique<ReadAhead>();
-      ahead_->max_bytes = std::min(bytes, output_->ahead_bytes);
+      ahead_->max_bytes = std::min(MaxReadAhead(contexts, budget_->state()->limit), output_->ahead_bytes);
+      ahead_->counts_steps = !plenty;
       ahead_->end = RowsEnd();
       ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
       // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
@@ -999,7 +1000,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // The application would have to read the dictionaries again for each part. And nobody knows how far a limit behind a
       // filter has to read, so more readers would only read more for nothing.
       const bool stops_early = filtered_ && (output_->may_stop & OutputState::kLimit);
-      if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
+      if (ahead_ && plenty && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = rows_stay_;
       parts.batch_waits = !rows_stay_ && !plan_->aggregate && ordered_.ordered();
       // Nobody knows how long texts and lists will be.
@@ -3754,8 +3755,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // The first rows among those that contexts want to read and that are too far ahead.
     uint64_t wanted = UINT64_MAX;
     // The rows and the size of the batches so far.
-    uint64_t seen_rows = 0, seen_bytes = 0;
+    uint64_t seen_rows = 0, seen_bytes = 0, seen_batches = 0;
+    // With little memory, the batches that are in the making count too, with the usual size. Otherwise all contexts could find room
+    // for one more at the same time.
+    bool counts_steps = false;
   };
+  // The result goes to the caller, and not to another stage or to a file.
+  bool ForTheCaller() const { return collect_ || !output_->internal_sink; }
 
   // How many of the rows that this stage takes from a scan the consumer needs, if each of them stays one row and it wants the
   // first ones.
@@ -3769,9 +3775,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t RowsEnd() const { return filtered_ ? UINT64_MAX : FirstRows(); }
 
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
-  bool HasRoom() const {
+  bool HasRoom(uint64_t coming = 0) const {
     const auto& state = budget_->state();
-    return state->Available() >= state->limit / (rows_stay_ ? 8 : 2);
+    return state->Available() >= state->limit / (rows_stay_ ? 8 : 2) + coming;
   }
 
   // Whether the rows that wait for their turn leave room for one more batch.
@@ -3790,7 +3796,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ahead_->wanted = std::min(ahead_->wanted, *next);
       return SIZE_MAX;
     }
-    const bool fits = HasRoom() && (rows_stay_ || (ordered_.waiting_bytes() < ahead_->max_bytes && OneMoreCanWait(index)));
+    const uint64_t coming = ahead_->counts_steps && ahead_->seen_batches ? (active_ + 1) * (ahead_->seen_bytes / ahead_->seen_batches) : 0;
+    const bool fits = HasRoom(coming) && (rows_stay_ || (ordered_.waiting_bytes() + coming <= ahead_->max_bytes && OneMoreCanWait(index)));
     const auto slot = next && fits ? ordered_.SlotAhead(index) : SIZE_MAX;
     if (slot == SIZE_MAX) ordered_waiting_ = true;
     return slot;
@@ -3807,8 +3814,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // none left, while contexts wait because they are too far ahead. A consumer that is slower than the
   // scan, or stops early, never gets there.
   uint64_t FollowConsumer(uint64_t ordinal, const Batch& batch) {
-    if (rows_stay_) return 0;
     auto& ahead = *ahead_;
+    if (rows_stay_ && !ahead.counts_steps) return 0;
     const auto columns = Columns(batch);
     uint64_t bytes = columns.size() * sizeof(Column);
     // Rows that a filter left can keep whole pages. All others share their pages with the batches around them.
@@ -3817,6 +3824,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                          : ColumnRangeBytes(plan_->schema.fields[c].type, columns[c], 0, batch.num_rows());
     ahead.seen_bytes += bytes;
     ahead.seen_rows += batch.num_rows();
+    ++ahead.seen_batches;
+    if (rows_stay_) return 0;
     if (ahead.wanted == UINT64_MAX || ordinal != ordered_.next() || !ordinal) return bytes;
     {
       std::lock_guard lock(output_->mutex);
@@ -6442,8 +6451,9 @@ ReadAheadLimits& ReadAheadSettings() {
 
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit) {
   const auto& limits = ReadAheadSettings();
-  return limit / contexts >= limits.query_bytes ? contexts * limits.ahead_bytes : 0;
+  return std::min(contexts * limits.ahead_bytes, limit / 4);
 }
+bool HasPlenty(size_t contexts, uint64_t limit) { return limit / contexts >= ReadAheadSettings().query_bytes; }
 
 static Invocation Timed(ProfileSlot* slot, Invocation invoke) {
   if (!slot) return invoke;
@@ -8380,7 +8390,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // A limit further up stops the query after the first rows, and nobody reads more than these. A query with little memory
     // for each context needs all of it to get by.
     const bool at_once = contexts > 1 && leaves.size() > 1 && !ordered && !takes_first && !(stops & OutputState::kLimit) &&
-        !projection && !quota && limit / contexts >= ReadAheadSettings().query_bytes;
+        !projection && !quota && HasPlenty(contexts, limit);
     // Nothing between the union and the result leaves out rows or makes others of them.
     const bool rows_stay = (collect || output->rows_stay) && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
     std::vector<UnionBranch> branches;
