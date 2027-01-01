@@ -2,6 +2,7 @@
 #include "cancel_token.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -21,12 +22,68 @@ struct CancelEntry {
   std::thread::id runner;  // while it runs
 };
 struct CancelState {
-  bool IsCancelled() const noexcept {
-    for (auto* state = this; state; state = state->ended ? nullptr : state->outer.get())
+  [[gnu::noinline]] static bool IsCancelledDag(const CancelState* start) noexcept {
+    constexpr std::size_t kInline = 64;
+    std::array<const CancelState*, kInline> visited_buf{};
+    std::array<const CancelState*, kInline> stack_buf{};
+    std::size_t visited_count = 0, stack_count = 0;
+    std::vector<const CancelState*> visited_heap, stack_heap;
+    bool use_heap = false;
+    bool found = false;
+    auto push = [&](const CancelState* node) noexcept {
+      if (!node || found) return;
+      if (!use_heap) {
+        for (std::size_t i = 0; i < visited_count; ++i)
+          if (visited_buf[i] == node) return;
+        if (visited_count < kInline && stack_count < kInline) {
+          visited_buf[visited_count++] = node;
+          stack_buf[stack_count++] = node;
+          return;
+        }
+        try {
+          visited_heap.assign(visited_buf.begin(), visited_buf.begin() + visited_count);
+          stack_heap.assign(stack_buf.begin(), stack_buf.begin() + stack_count);
+          use_heap = true;
+        } catch (...) {
+          for (auto* s = node; s; s = s->ended ? nullptr : s->outer.get())
+            if (s->cancelled) { found = true; return; }
+          return;
+        }
+      }
+      if (std::ranges::find(visited_heap, node) != visited_heap.end()) return;
+      try {
+        visited_heap.push_back(node);
+        stack_heap.push_back(node);
+      } catch (...) {
+        for (auto* s = node; s; s = s->ended ? nullptr : s->outer.get())
+          if (s->cancelled) { found = true; return; }
+      }
+    };
+    push(start);
+    while (!found && (use_heap ? !stack_heap.empty() : stack_count > 0)) {
+      const CancelState* state = nullptr;
+      if (use_heap) {
+        state = stack_heap.back();
+        stack_heap.pop_back();
+      } else {
+        state = stack_buf[--stack_count];
+      }
       if (state->cancelled) return true;
+      if (state->ended) continue;
+      push(state->outer.get());
+      push(state->extra_outer.get());
+    }
+    return found;
+  }
+  bool IsCancelled() const noexcept {
+    for (auto* state = this; state; state = state->ended ? nullptr : state->outer.get()) {
+      if (state->cancelled) return true;
+      if (state->extra_outer && !state->ended) return IsCancelledDag(state);
+    }
     return false;
   }
   std::shared_ptr<const CancelState> outer;
+  std::shared_ptr<const CancelState> extra_outer;
   std::atomic<bool> cancelled{false}, ended{false};
   std::mutex mutex;  // guards what follows and the runners
   std::condition_variable returned;
@@ -34,9 +91,16 @@ struct CancelState {
   std::shared_ptr<CancelState> next_to_tell;  // for the one that cancelled it, see CancelledTokens
 };
 
-CancelSource::CancelSource(const CancelToken& outer) {
+CancelSource::CancelSource(const CancelToken& outer) : CancelSource(outer, CancelToken{}) {}
+
+CancelSource::CancelSource(const CancelToken& outer, const CancelToken& extra) {
   token_.state_ = std::make_shared<CancelState>();
-  token_.state_->outer = outer.state_;
+  if (outer.state_) {
+    token_.state_->outer = outer.state_;
+    if (extra.state_ && extra.state_ != outer.state_) token_.state_->extra_outer = extra.state_;
+  } else {
+    token_.state_->outer = extra.state_;
+  }
 }
 
 void CancelSource::Cancel(CancelledTokens& to_tell) noexcept {
@@ -121,5 +185,27 @@ CancelCallback& CancelCallback::operator=(CancelCallback&& other) noexcept {
   state_ = std::move(other.state_);
   entry_ = std::move(other.entry_);
   return *this;
+}
+
+CancelSource::CancelSource() : state_(std::make_shared<detail::CancelState>()) {}
+
+CancelToken CancelSource::token() const noexcept {
+  CancelToken token;
+  token.state_ = state_;
+  return token;
+}
+
+bool CancelSource::cancelled() const noexcept { return state_ && state_->IsCancelled(); }
+
+void CancelSource::Cancel() noexcept {
+  if (!state_) return;
+  detail::CancelledTokens to_tell;
+  {
+    std::lock_guard lock(state_->mutex);
+    if (state_->cancelled || state_->ended) return;
+    state_->cancelled = true;
+    state_->next_to_tell = std::exchange(to_tell.first_, state_);
+  }
+  to_tell.Tell();
 }
 }  // namespace quixote

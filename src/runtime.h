@@ -11,6 +11,7 @@
 #include "memory.h"
 #include "executor.h"
 #include "regex_engine.h"
+#include "quixote/cancel_token.h"
 #include "quixote/runtime.h"
 
 namespace quixote {
@@ -157,6 +158,8 @@ class QueryState {
   // context that runs.
   RegexTable* TableOf(const std::shared_ptr<const RegexProgram>& program) const { return regexes_.Find(program, budget_); }
   void Cancel() noexcept;
+  // Request-only cancellation for token callbacks: never runs cancel hooks or cleanup inline.
+  void CancelAsync() noexcept;
   // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
   // running a cancel hook in the code of the host that destroys the stream.
   bool MayWait() const noexcept;
@@ -175,6 +178,7 @@ class QueryState {
   uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
+  friend struct RuntimeAccess;
   void WakeTeam(std::size_t size) noexcept;
   enum class Whom { All, Busy, BusyOrOne };
   void WakeWaiting(Whom whom) noexcept;
@@ -229,6 +233,9 @@ class QueryState {
   bool published_ = false;
   bool serial_start_;
   bool waits_ = false;  // In MemoryLedger::waiting.
+  bool registered_ = false;
+  bool has_cancel_callback_ = false;
+  CancelCallback cancel_callback_;
 };
 
 struct SessionBinding {
@@ -272,7 +279,7 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
-      const std::atomic<bool>* complete = nullptr, uint64_t most = 0);
+      const std::atomic<bool>* complete = nullptr, uint64_t most = 0, const CancelToken& cancel = {});
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

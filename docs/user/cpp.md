@@ -95,7 +95,7 @@ the query uses them.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
-  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`. Without the second, a query
+  cursor; both accept `ExecutionOptions` with `memory_limit`, `max_contexts` and `cancel`. Without `max_contexts`, a query
   [takes as many threads as its work is worth](python.md#how-many-threads-a-query-takes).
   Without a limit of its own, a query gets that of its session, which is 128 MiB for
   `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
@@ -602,6 +602,12 @@ committed: mine=2/42 other=2/42
 `Session::Close()`. `Runtime::Close()` does it for all sessions. A statement that is still being planned fails with
 `ErrorCode::Cancelled`, whether it waits for a lookup or not. What you start after
 `Cancel()` is not affected. After `Close()` you cannot start any.
+
+To cancel one execution without stopping the rest of the session, create a
+`CancelSource` and pass `source.token()` in `ExecutionOptions::cancel` (experimental).
+`source.Cancel()` may be called from any thread, including from a callback of a query,
+and returns before the cancelled query has ended. Copies share state, and destroying a
+`CancelSource` does not cancel its token.
 
 Quixote cannot interrupt your function. The statement ends when the function returns,
 and its answer or exception no longer counts. So let a function that waits for a server

@@ -969,6 +969,7 @@ struct RuntimeState : MemoryObserver {
       // `queries` still holds the query, so nothing is destroyed under the lock.
     } else {
       // Captures may release foreign arrays or call host code; keep locks free.
+      if (cleanup->has_cancel_callback_) cleanup->cancel_callback_ = {};
       cleanup->contexts_.reset();
       cleanup->regexes_.Clear();
       cleanup->context_resource_.reset();
@@ -1426,6 +1427,14 @@ void QueryState::Cancel() noexcept {
   runtime_->PumpAfterStop(lock);
 }
 
+void QueryState::CancelAsync() noexcept {
+  if (IsForkedChild()) return;
+  std::unique_lock lock(runtime_->mutex);
+  if (!registered_) return;
+  runtime_->CancelLocked(*this);
+  runtime_->PumpTasksLocked(lock);
+}
+
 bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }
 
 void QueryState::Drop() noexcept {
@@ -1578,29 +1587,47 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
-    std::size_t usual_contexts, const std::atomic<bool>* complete, uint64_t most) {
+    std::size_t usual_contexts, const std::atomic<bool>* complete, uint64_t most, const CancelToken& cancel) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
     throw EngineError(ErrorCode::Invalid, "query requires a body and positive working grant within its budget");
   if (profiler) grant = profiler->Reservation(grant, limit);
   auto runtime = binding.runtime->state_;
+  if (runtime->IsForkedChild()) {
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+  }
   auto query = std::make_shared<QueryState>(runtime, binding.session, limit, grant,
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
   query->SetExtra(usual_contexts);
   query->SetMostMemory(most);
   query->SetComplete(complete);
+  const bool has_cancel = CancelSource::HasSource(cancel);
+  if (has_cancel && !cancel.cancelled()) {
+    query->cancel_callback_ = cancel.OnCancel([weak = std::weak_ptr<QueryState>(query)] {
+      if (const auto live = weak.lock()) live->CancelAsync();
+    });
+    query->has_cancel_callback_ = true;
+  }
+  bool closed = false;
+  bool cancelled = false;
   {
-    if (runtime->IsForkedChild()) {
-      throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
-    }
     std::lock_guard lock(runtime->mutex);
     if (runtime->closed || binding.session->closed) {
-      throw EngineError(ErrorCode::Invalid, "runtime or session is closed");
+      closed = true;
+    } else if (has_cancel && cancel.cancelled()) {
+      cancelled = true;
+    } else {
+      runtime->RegisterLocked(query);
+      query->registered_ = true;
+      QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_queue, query.get());)
     }
-    runtime->RegisterLocked(query);
-    QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::query_queue, query.get());)
+  }
+  if (closed || cancelled) {
+    if (query->has_cancel_callback_) query->cancel_callback_ = {};
+    if (closed) throw EngineError(ErrorCode::Invalid, "runtime or session is closed");
+    throw EngineError(QueryCancelled());
   }
   runtime->PumpTasks();
   return query;

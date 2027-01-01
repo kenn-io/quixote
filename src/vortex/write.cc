@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "batch.h"
+#include "cancel_token.h"
 #include "kernels.h"
 #include "pipeline.h"
 #include "profile.h"
@@ -168,6 +169,13 @@ SinkExecution StartWrite(const Query& query, const std::string& path, VortexWrit
       throw EngineError(ErrorCode::NotImplemented,
                         "Vortex nested columns with string or binary values are not supported yet: column " +
                             field.name);
+  if (execution.cancel.cancelled() || (cancelled && cancelled()))
+    throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
+  if (detail::CancelSource::HasSource(execution.cancel)) {
+    cancelled = [prev = std::move(cancelled), token = execution.cancel] {
+      return token.cancelled() || (prev && prev());
+    };
+  }
   auto writer = std::make_shared<Writer>(schema, path, options.overwrite, std::move(cancelled));
   return QueryAccess::StartSink(query, [writer](const Schema&, std::shared_ptr<QueryBudget> budget, std::size_t) {
     writer->Bind(std::move(budget));

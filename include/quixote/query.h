@@ -111,6 +111,9 @@ struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
   bool profile = false;
+  // EXPERIMENTAL: this field can still change.
+  // Cancels only this execution when its CancelSource cancels, leaving the rest of the session running.
+  CancelToken cancel = {};
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full, RightSemi, RightAnti };
 // One end of a window frame, counted from the current row: a negative offset lies

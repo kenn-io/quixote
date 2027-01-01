@@ -36,21 +36,25 @@ void ActiveStatements::CancelLocked(const SessionState* session, CancelledTokens
     if (!session || s->session_ == session) s->cancel_.Cancel(to_tell);
 }
 
-ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* script)
+ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* script, const CancelToken& extra)
     : all_(RuntimeAccess::Statements(session)), session_(RuntimeAccess::State(session)),
-      cancel_(OuterToken(script) ? *OuterToken(script) : CancelToken{}),
+      cancel_(OuterToken(script) ? *OuterToken(script) : extra,
+              OuterToken(script) ? extra : CancelToken{}),
       context_(session, cancel_.token()), asked_by_(asking_host) {
   // A thread that no longer exists can have held the lock below when the process forked.
   if (RuntimeAccess::IsForkedChild(session))
     throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
   (void)StatementCancelled();  // before it is needed
-  // The token counts as cancelled as soon as the outer one is. This is for its callbacks.
-  if (const auto* outer = OuterToken(script))
-    with_outer_ = outer->OnCancel([this] {
-      CancelledTokens to_tell;
-      cancel_.Cancel(to_tell);
-      to_tell.Tell();
-    });
+  // The token counts as cancelled as soon as either parent is. This is for its callbacks.
+  const auto forward = [this] {
+    CancelledTokens to_tell;
+    cancel_.Cancel(to_tell);
+    to_tell.Tell();
+  };
+  const auto* outer = OuterToken(script);
+  if (outer && CancelSource::HasSource(*outer)) with_outer_ = outer->OnCancel(forward);
+  if (CancelSource::HasSource(extra) && (!outer || !CancelSource::SameSource(*outer, extra)))
+    with_extra_ = extra.OnCancel(forward);
   std::lock_guard lock(all_.mutex_);
   // Close() cancels the outer statement and closes the session in one step. The next statement of a script says
   // the first of these.
@@ -64,8 +68,9 @@ ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* 
 
 ActiveStatement::~ActiveStatement() {
   Leave();
-  // The host can have kept a callback for longer than this. If the outer statement was cancelled and nobody has
+  // The host can have kept a callback for longer than this. If a parent token was cancelled and nobody has
   // told this one yet, nobody would after it is gone.
+  with_extra_ = {};
   with_outer_ = {};
   if (!cancelled()) return;
   CancelledTokens to_tell;

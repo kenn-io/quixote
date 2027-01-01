@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "write.h"
 #include "bloom_filter.h"
+#include "cancel_token.h"
 #include "nested.h"
 #include "dremel.h"
 #include "block_codec.h"
@@ -2018,12 +2019,18 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
 namespace quixote {
 void WriteParquet(const Query& query, const std::string& path, ParquetWriteOptions options, ExecutionOptions execution) {
   using namespace detail::parquet_write;
-  StartWrite(query, OpenWriteFile(path, options.overwrite), options, execution).Finish();
+  std::function<bool()> cancelled;
+  if (detail::CancelSource::HasSource(execution.cancel))
+    cancelled = [token = execution.cancel] { return token.cancelled(); };
+  StartWrite(query, OpenWriteFile(path, options.overwrite, std::move(cancelled)), options, execution).Finish();
 }
 QueryProfile WriteParquetWithProfile(const Query& query, const std::string& path,
                                      ParquetWriteOptions options, ExecutionOptions execution) {
   using namespace detail::parquet_write;
   execution.profile = true;
-  return StartWrite(query, OpenWriteFile(path, options.overwrite), options, execution).Finish().value();
+  std::function<bool()> cancelled;
+  if (detail::CancelSource::HasSource(execution.cancel))
+    cancelled = [token = execution.cancel] { return token.cancelled(); };
+  return StartWrite(query, OpenWriteFile(path, options.overwrite, std::move(cancelled)), options, execution).Finish().value();
 }
 }  // namespace quixote

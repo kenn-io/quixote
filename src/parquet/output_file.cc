@@ -49,7 +49,7 @@ ParquetFileInfo WriteParquet(const Query& query, std::shared_ptr<OutputFile> fil
     // This thread waits for the write, which a thread of the runtime must not. Known before the write starts, or
     // Abandon() could run beside a call of the file.
     detail::RuntimeAccess::CheckExternal(detail::QueryAccess::Data(query).binding);
-    target = std::make_shared<HostWriteFile>(*file);
+    target = std::make_shared<HostWriteFile>(*file, execution.cancel);
     info = std::make_shared<ParquetFileInfo>();
     StartWrite(query, target, std::move(options), execution, info).Finish();
   } catch (...) {
