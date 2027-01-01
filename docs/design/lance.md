@@ -38,7 +38,9 @@ other work, so they say nothing exact about the scan of today.
 - **Memory.** Batches of Lance are charged while the scan holds them, and what the query keeps
   is copied into its budget. The cache of a table has at most 64 MB, or a sixteenth
   of the memory limit of the session. It is charged to the query as long as there is room. What Lance
-  allocates while it decodes a batch is not counted.
+  allocates while it decodes a batch is not counted. When several threads
+  need the same page at the same moment, `moka`, the cache crate of Lance, can lose about
+  300 bytes. In a test that provokes it, that was 5 bytes for each query.
 - **Errors.** An unsupported column fails only if it is selected. Damaged files fail the
   query with the name of the table. If the table says format 2.3, the error adds that a
   preview version may have written it.
