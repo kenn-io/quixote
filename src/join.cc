@@ -4010,11 +4010,11 @@ class GraceJoin {
       const auto free = FreeForIndex(), others = state.will_need.load() - claimed_.load();
       return index + probe_bytes_ < free / 2 && (!others || index + probe_bytes_ + others + state.limit / 8 < free);
     };
-    if (fits(nullptr)) return !NeedsOrderOnDisk();
+    if (fits(nullptr)) return !NeedsOrderOnDisk(store);
     if (!store.SingleInteger() || null_keys_) return false;
     // It takes a moment to look at all keys, so only if it matters.
     while (ranged_ < staged_.size()) LookAtKeys(store);
-    return fits(&range_) && !NeedsOrderOnDisk();
+    return fits(&range_) && !NeedsOrderOnDisk(store);
   }
 
   bool HasRange() {
@@ -4023,22 +4023,29 @@ class GraceJoin {
   }
   // Whether the rows and their index fit into memory, but not the order that a join with a range needs, and it would compare so many pairs
   // one by one that it is faster on disk. There each part has an order that fits. With very little memory, that would need more than there is.
-  bool NeedsOrderOnDisk() {
-    const auto index = claimed_.load(), free = FreeForIndex();
+  bool NeedsOrderOnDisk(const BuildStore& store) {
     if (build_rows_ < RangeSearch::kFewest || budget_->state()->limit < 1 << 19 || !HasRange()) return false;
-    // Until the search begins, the join and others take some more.
-    if (RangeSearch::Bytes(*terms_, build_rows_) <= (free - std::min(free, index)) / (RangeSearch::kShare + 1)) return false;
+    const auto fits = [&, order = RangeSearch::Bytes(*terms_, build_rows_)] {
+      const auto index = claimed_.load(), free = FreeForIndex();
+      // Until the search begins, the join and others take some more.
+      return order <= (free - std::min(free, index)) / (RangeSearch::kShare + 1);
+    };
+    if (fits()) return false;
+    if (store.SingleInteger() && !null_keys_) {  // The index can be much smaller than most are.
+      while (ranged_ < staged_.size()) LookAtKeys(store);
+      Claim(store.IndexBytes(build_rows_, all_contexts_, null_keys_, &range_) + key_bytes_);
+      if (fits()) return false;
+    }
     KeyCounts keys{};
     for (const auto& batch : staged_)
       for (uint32_t row = 0; row < batch.num_rows(); ++row) {
         uint8_t valid;
         if (const auto hash = JoinHash(Columns(batch), batch.schema(), plan_.right_keys, row, valid); valid) keys.Add(hash);
       }
-    const auto rows_of_a_key = keys.RowsOfAKey();
-    // To write and read a row takes about as long as to compare so many pairs.
-    constexpr double kPairs = RangeSearch::kMany;
-    const auto asking = KnownRows(*plan_.left.input);  // or 0
-    return asking ? asking * rows_of_a_key > kPairs * (asking + build_rows_) : rows_of_a_key >= kPairs;
+    // To write a row and read it takes about as long as to compare 16 pairs. All threads compare pairs, and writing takes as long with
+    // several of them.
+    const double pairs_for_a_row = 16.0 * all_contexts_, known = KnownRows(*plan_.left.input), asking = known ? known : build_rows_;
+    return asking * keys.RowsOfAKey() > pairs_for_a_row * (asking + build_rows_);
   }
 
   void AddPartitions(uint8_t depth) {

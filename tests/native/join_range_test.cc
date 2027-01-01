@@ -539,7 +539,8 @@ void EachLimitHasAnOrder() {
   // Few rows that ask, or few rows for a key, are not worth the way over the disk. So these go there only if they do without the search.
   session.Execute("CREATE TABLE five AS SELECT * FROM p WHERE i < 5");
   session.Execute("CREATE TABLE single AS SELECT j, j // 4 AS k, t FROM b");
-  for (const auto& few : {query("SELECT * FROM five", "SELECT * FROM b"), query("SELECT * FROM p", "SELECT * FROM single"), query("SELECT * FROM p UNION ALL SELECT * FROM five", "SELECT * FROM single")})
+  const auto unknown = query("SELECT * FROM p UNION ALL SELECT * FROM five", "SELECT * FROM single");
+  for (const auto& few : {query("SELECT * FROM five", "SELECT * FROM b"), query("SELECT * FROM p", "SELECT * FROM single"), unknown})
     for (double limit = 1 << 19; limit < 8 << 20; limit *= 1.15) {
       const auto goes_to_disk = [&] {
         const auto spilled = runtime->stats().total_spilled_bytes;
@@ -548,6 +549,15 @@ void EachLimitHasAnOrder() {
       };
       CHECK(goes_to_disk() == OneByOne(goes_to_disk));
     }
+  // Without a directory the join compares the pairs one by one, as before, and no limit makes it fail for that.
+  Session nowhere(MakeTestRuntime({.cpu_threads = 1, .memory_limit = 2 * kMuch}), kMuch);
+  for (const std::string name : {"p", "b"}) nowhere.RegisterTable(name, session.Sql("SELECT * FROM " + name).Collect());
+  const auto alone = nowhere.Sql("SELECT p.i, b.j FROM p LEFT JOIN b ON p.k = b.k AND b.t <= p.t AND b.t > p.t - 3");
+  const auto rows = RowsWithin(alone, kMuch);
+  for (double limit = 1 << 19; limit < 4 << 20; limit *= 1.4) {
+    const auto with = RowsWithin(alone, static_cast<uint64_t>(limit));
+    CHECK(with ? with == rows : !OneByOne([&] { return RowsWithin(alone, static_cast<uint64_t>(limit)); }));
+  }
 }
 
 // One thread stands still with an order that is ready, but that it has not published. The others see nothing of the order, and do
