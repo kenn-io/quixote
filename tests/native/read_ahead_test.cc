@@ -222,7 +222,7 @@ void LittleMemoryIsEnoughForTheCaller() {
 }
 
 // A join and a union hand the rows on as they come. So the scan below them reads ahead for the caller, too. But it does not below a
-// sort, which needs the memory for its rows.
+// sort, which needs the memory for its rows, or below a limit, which may need no more of them.
 void StepsOnTheWayToTheCallerDoNotMatter() {
   constexpr uint64_t little = 2 * kContextMemory - 2;
   const Schema other{{{"y", Type::Int64, false, {}}}, {}};
@@ -230,12 +230,14 @@ void StepsOnTheWayToTheCallerDoNotMatter() {
   const Over join = [&](Query scan, Session& session) { return scan.Join(few(session), {"x"}, {"y"}, JoinType::Left).Select({Col("x")}); };
   const Over sorted = [&](Query scan, Session& session) { return join(std::move(scan), session).Sort({{"x"}}); };
   const Over both = [&](Query scan, Session& session) { return scan.UnionAll(few(session).Filter(Col("y").Less(Lit(int64_t{0}))).Select({Col("y").Alias("x")})); };
+  const Over limited = [&](Query scan, Session& session) { return both(std::move(scan), session).Limit(1000); };
   for (const auto& over : {join, both}) {
     CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller, over) == 3);
     CHECK(PagesBeforeWaiting(kPage, little, little / 2, Consumer::Caller, over) == 1);
     CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Stage, over) == 1);
   }
   CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller, sorted) == 1);
+  CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller, limited) == 1);
   // If nobody needs the order of a union, as below a grouping, its parts do not keep one, and nobody waits for a turn.
   CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::AnyOrder, both) == 4);
 }
