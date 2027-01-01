@@ -2,6 +2,7 @@
 #include "bindings.h"
 #include "python_names.h"
 #include "batch.h"
+#include "command/command.h"
 #include "expression.h"
 #include "file_error.h"
 #include "path_text.h"
@@ -889,6 +890,12 @@ void Bind(nb::module_& module) {
   module.def("_finish_queries", &FinishQueries,
              "Cancel running queries and wait for them, except for Python sources that do not return. Returns whether all have finished.");
   module.def("_after_fork_in_child", &AfterForkInChild);
+  module.def("_run_command", [](const std::vector<nb::bytes>& arguments) {
+    std::vector<const char*> texts;
+    for (const auto& argument : arguments) texts.push_back(argument.c_str());
+    WithoutGil unlock;
+    return command::Main(static_cast<int>(texts.size()), texts.data());
+  }, "arguments"_a, "Runs the program quixote with these arguments and returns its exit code. See quixote._command.");
   RegisterErrors(module);
   BindTypes(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. In a small container, 96 MiB or half\nof it stay free. Thread counts are positive integers. memory_limit accepts integer bytes\nor a KiB/MiB/GiB string. Caller-held output can exceed this admission limit.\nkept_memory_limit is the most memory to keep between queries, and zero keeps none. It\ndefaults to a quarter of memory_limit and at most 8 GiB. Only Linux with 4 KiB pages keeps\nmemory so far.")

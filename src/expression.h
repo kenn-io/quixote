@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -709,6 +710,11 @@ Int128 LargestInteger(const BoundExpr&);
 bool IsShort(const BoundExpr&, int& room);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
+// The least and the greatest value that a column has, or nothing if that is not known for sure.
+using ColumnBounds = std::function<std::optional<std::pair<int64_t, int64_t>>(size_t column)>;
+// The same if the columns have such bounds, and those of an integer that the expression gives. Not for unsigned ones.
+bool MayOverflow(const BoundExpr&, const ColumnBounds&);
+std::optional<std::pair<int64_t, int64_t>> BoundsOf(const BoundExpr&, const ColumnBounds&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }
 // Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
 // computed only for the rows that take it.
