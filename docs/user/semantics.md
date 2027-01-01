@@ -106,7 +106,8 @@ A value that fails is an error only if a row needs it. You can rely on this:
 - A filter outside of a subquery drops its rows before the subquery computes a value for them,
   also above a `UNION`, `GROUP BY`, `DISTINCT` or `ORDER BY`. This needs a condition that cannot
   fail itself and has no subquery. It does not reach through a `LIMIT`, `EXCEPT` or `INTERSECT`,
-  into a recursive query, or to the values that a window function reads.
+  into a recursive query, to the values that a window function reads, or into the side of an
+  outer join that gives NULLs to a row without a partner.
 - The conditions in `WHERE` on the same table can stand in any order.
 - A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
