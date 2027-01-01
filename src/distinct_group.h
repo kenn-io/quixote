@@ -5,11 +5,13 @@
 #include "host_defaults.h"
 #include "swiss_table.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
@@ -342,12 +344,13 @@ class DistinctState {
     uint64_t chunk_bytes = 0, tuples = 0;  // All together.
     std::vector<Task> tasks;
   };
-  // Call both only while no context runs.
+  // Only while no context runs, as GroupCount.
   FinalWork WorkToFinish() const;
-  // Whether the sets can tell all groups with a value. Then nobody else needs to look them up. And about how many these are, within a
-  // few percent.
+  // Whether the sets can tell all groups with a value. Then nobody else needs to look them up.
   bool KnowsGroups() const { return operands_.size() == 1 && operands_[0].layout.kind == DistinctParts::Kind::Pair; }
-  uint64_t GroupCount() const;
+  // About how many these are, within a few percent. That looks at all rows, unless `stop()`. With `rough` it looks at one block of 16
+  // and says how many there can be: the other blocks have as many at most, one like the other. Another call repeats the answer.
+  uint64_t GroupCount(bool rough, const std::function<bool()>& stop);
   void StopAsking() {
     asks_ = false;
     for (auto& op : operands_) if (op.parts) op.parts->AskForRoom(nullptr);
@@ -590,6 +593,7 @@ class DistinctState {
   size_t most_adders_ = SIZE_MAX;
   std::atomic<size_t> adders_{0};
   std::pmr::vector<FinalTask> final_tasks_;
+  std::array<std::optional<uint64_t>, 2> group_counts_;  // The exact one, and the rough one.
   std::atomic<size_t> next_final_task_{0};
   std::atomic<size_t> final_tasks_done_{0};
 };

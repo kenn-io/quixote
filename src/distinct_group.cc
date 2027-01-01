@@ -2124,20 +2124,25 @@ bool DistinctState::RunFinalStep(size_t context, GroupState* groups,
 }
 
 // Each of 4,096 registers keeps the longest run of zeros among its hashes (HyperLogLog, by Flajolet and others).
-uint64_t DistinctState::GroupCount() const {
+uint64_t DistinctState::GroupCount(bool rough, const std::function<bool()>& stop) {
+  if (group_counts_[rough]) return *group_counts_[rough];
   constexpr unsigned kBits = 12;
   constexpr size_t kRegisters = size_t{1} << kBits;
   std::vector<uint8_t> longest(kRegisters);
   const auto add = [&](int64_t key) {
-    const uint64_t hash = HashNumber(static_cast<uint64_t>(key));
-    auto& most = longest[hash >> (64 - kBits)];
-    most = std::max(most, static_cast<uint8_t>(std::countl_zero(hash << kBits | uint64_t{1} << (kBits - 1)) + 1));
+    const uint64_t hash = MixDistinctHash64(static_cast<uint64_t>(key));  // HashNumber divides keys in a row too evenly.
+    const auto zeros = static_cast<uint8_t>(std::countl_zero(hash << kBits | uint64_t{1} << (kBits - 1)) + 1);
+    if (auto& most = longest[hash >> (64 - kBits)]; zeros > most) most = zeros;
   };
   for (const auto& w : workers_)
     if (const auto& local = w.ops[0].local)
       for (size_t i = 0; i < local->size(); ++i) add(local->KeyAt(2 * i));
+  bool stopped = false;
+  const size_t each = rough ? 16 : 1;
+  size_t block = 0;
   if (operands_[0].parts)
     operands_[0].parts->EachRow([&](const DistinctParts::Rows& rows) {
+      if (block++ % each || stopped || (stopped = stop())) return;
       for (size_t i = 0; i < rows.count; ++i) add(rows.words[2 * i]);
     });
   double sum = 0;
@@ -2145,7 +2150,9 @@ uint64_t DistinctState::GroupCount() const {
   for (const auto most : longest) sum += std::ldexp(1.0, -most), empty += !most;
   constexpr double m = kRegisters;
   const double count = 0.7213 / (1 + 1.079 / m) * m * m / sum;
-  return static_cast<uint64_t>(count <= 2.5 * m && empty ? m * std::log(m / static_cast<double>(empty)) : count) + 1;  // One has no key.
+  const auto groups = static_cast<uint64_t>(count <= 2.5 * m && empty ? m * std::log(m / static_cast<double>(empty)) : count) + 1;  // One has no key.
+  if (!stopped) group_counts_[rough] = groups * each;
+  return groups * each;
 }
 
 std::optional<Batch> DistinctState::PopSpillKeyFrame(size_t d, const Schema& frame_schema,

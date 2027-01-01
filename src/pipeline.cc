@@ -4570,8 +4570,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (sets_have_groups_) {
       // There are at most as many as pairs. To count them takes a while as well.
       const auto pairs = distinct_->WorkToFinish().tuples;
-      const auto fewest = ContextsToAddUp(sum + pairs);
-      return fewest == locals_.size() ? fewest : ContextsToAddUp(sum + std::min<uint64_t>(pairs, distinct_->GroupCount() / 10 * 11 + 16));
+      const auto with = [&](uint64_t groups) { return ContextsToAddUp(sum + std::min(pairs, groups / 10 * 11 + 16)); };
+      const auto stop = [&] { return query.IsTerminal(); };
+      if (with(pairs) == locals_.size() || with(distinct_->GroupCount(true, stop)) == locals_.size()) return locals_.size();
+      return with(distinct_->GroupCount(false, stop));
     }
     const auto fewest = ContextsToAddUp(sum);
     if (most == sum || fewest == locals_.size() || ContextsToAddUp(most) == fewest) return fewest;

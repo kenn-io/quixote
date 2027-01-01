@@ -9,8 +9,12 @@
 #include "scan.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <functional>
 #include <memory_resource>
 #include <set>
+#include <stdexcept>
+#include <string>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -359,7 +363,42 @@ void SetsWithoutRoomGoToDiskAndStartAgain() {
   CHECK(!state.KeepRoomForNextBatches(limit) && state.Full());
 }
 
+// The pairs say how many groups there are. Keys are often all numbers up to some limit, or far apart by the same step.
+void PairsTellTheNumberOfGroups() {
+  const Schema schema{{{"k", Type::Int64, true}, {"v", Type::Int64, false}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  const auto count = [&](int64_t rows, const std::function<Cell(int64_t)>& key) {
+    std::vector<Cell> keys, values;
+    for (int64_t i = 0; i < rows; ++i) keys.push_back(key(i)), values.push_back(i);
+    const auto input = FixtureBatch(schema, {keys, values});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 30);
+    BudgetResource resource(budget);
+    DistinctState state(&resource, budget, *plan, operands, 2);
+    KernelScratch scratch(&resource);
+    CHECK(state.KnowsGroups());
+    // The other context keeps its few rows for itself.
+    state.IngestBatch(0, scratch, Columns(input), 0, rows - 100, {});
+    state.IngestBatch(1, scratch, Columns(input), rows - 100, 100, {});
+    const auto exact = state.GroupCount(false, [] { return false; });
+    CHECK(state.GroupCount(true, [] { return false; }) >= std::min<uint64_t>(exact, rows) * 9 / 10);
+    return static_cast<double>(exact);
+  };
+  constexpr int64_t rows = 100'000;
+  for (const int64_t step : {1, 7, 4096, 1'000'003})
+    for (const int64_t groups : {1, 20, 3'000, 30'000, 100'000}) {
+      const auto found = count(rows, [&](int64_t i) { return Cell{i % groups * step}; });
+      if (std::abs(found - static_cast<double>(groups)) > 2 + 0.08 * static_cast<double>(groups))
+        throw std::runtime_error(std::to_string(groups) + " groups, " + std::to_string(step) + " apart: " + std::to_string(found));
+    }
+  CHECK(count(rows, [](int64_t) { return Cell{}; }) < 3);  // No key at all.
+}
+
 int main() {
+  PairsTellTheNumberOfGroups();
   PackedRowsCountAsAllThatWereRead();
   SetsWithoutRoomGoToDiskAndStartAgain();
   LateNullKeys();

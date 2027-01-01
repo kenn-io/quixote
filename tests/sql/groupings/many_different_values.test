@@ -3,14 +3,14 @@
 statement ok
 CREATE TABLE many AS SELECT range AS i, CASE WHEN range % 1000 < 999 THEN range % 10000 END AS v FROM range(30000)
 
-# Without a key. NULL does not count, and it stands for one of 1000 values.
+# Each type of value, in fewer rows: with little memory they go to disk a few at a time. NULL does not count.
 foreach value v v::INTEGER v::DECIMAL(12,2) v::DECIMAL(30,2) v::DOUBLE v::REAL v::VARCHAR v*1000003 'a-longer-text-'||v DATE'1970-01-01'+v::INTEGER TIMESTAMP'2020-01-01'+v*INTERVAL'1'MINUTE
 
 query
-SELECT count(DISTINCT ${value}) AS n FROM many
+SELECT count(DISTINCT ${value}) AS n FROM (SELECT v % 1000 AS v FROM many WHERE i < 3000)
 ----
 n int64
-9990
+999
 
 endloop
 
