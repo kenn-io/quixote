@@ -16,6 +16,7 @@
 #include "check.h"
 #include "list_apply.h"
 #include "program.h"
+#include "run.h"
 #include "running.h"
 #include "runtime_factory.h"
 #include "sort.h"
@@ -353,6 +354,8 @@ i int64  name utf8
   Expect(outcome.code == 1 && outcome.out == expected, "this picture:\n" + expected, outcome);
   const auto stress = Call({"--stress", path});
   Expect(Contains(stress.out, path + ":5  the rows differ (with --stress --threads 2)\n") && Contains(stress.out, "    again: sqltest --stress --threads 2 " + path + ":5\n"), "a failure that says how it ran", stress);
+  const auto ordered = Call({"--stress", "--threads", "2", "--order", "7", path});
+  Expect(ordered.code == 1 && Contains(ordered.out, "    again: sqltest --stress --threads 2 --order 7 " + path + ":5\n"), "a failure that says in which order it ran", ordered);
   const auto terminal = Call({path}, true);
   Expect(Contains(terminal.out, "\x1b[31m- 4        for   <- expected\x1b[0m"), "colors at a terminal", terminal);
 
@@ -501,6 +504,7 @@ void TestArguments() {
   refuses({"--complete", folder}, "--complete needs one file");
   Write("folder/a/three.tests", "");
   refuses({folder}, "three.tests would never run");
+  refuses({"--order", "1", good}, "--order needs --stress");
   refuses({"--list", good + ":1"}, "--list needs whole files");
   refuses({"--list", "--complete", good}, "--list needs whole files");
   const auto list = Call({"--list", Write("list.test", "foreach x a b\n\n# Why\nskipif duckdb\nquery rowsort\nSELECT '\t${x}' AS \"y\"\n----\ny utf8\n\"\\t${x}\"\n\nendloop\n\n"
@@ -645,7 +649,7 @@ void TestLittleMemory() {
     Words arguments{"--memory", "256", sort};
     if (!stress.empty()) arguments.insert(arguments.begin(), stress);
     const auto written = Call(arguments);
-    Expect(written.code == 0 && Contains(written.out, stress.empty() ? "1 query wrote to disk and 0 needed more memory" : "2 queries wrote to disk and 0 needed more memory"), "a sort that writes to disk", written);
+    Expect(written.code == 0 && Contains(written.out, stress.empty() ? "1 query wrote to disk and 0 needed more memory" : sqltest::ContextsCanStand() ? "3 queries wrote to disk and 0 needed more memory" : "2 queries wrote to disk and 0 needed more memory"), "a sort that writes to disk", written);
   }
   const auto none = Call({"--memory", "1", sort});
   Expect(none.code == 0 && Contains(none.out, "0 queries wrote to disk and 1 needed more memory"), "a sort without memory", none);
