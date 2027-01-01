@@ -29,7 +29,7 @@ For large inputs the contexts also count their groups together
 (`GroupCensus`), and switch as soon as there are more than that limit.
 Once 85% of the input is read they keep their tables, since to move the groups
 would cost more than the rest of the rows can gain. That share is counted for all
-contexts together. How much one of them has read, or how many rows it has for each
+contexts together, without what the scan skips. How much one of them has read, or how many rows it has for each
 group, is chance, and the same query has to divide in every run or in none.
 Other groupings and the initial per-context tables keep the original lookup.
 Its [measurements](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md#hash-partitioned-grouping-for-many-groups)

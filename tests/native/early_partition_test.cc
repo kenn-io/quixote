@@ -313,9 +313,10 @@ void AnyContextDecidesAlike() {
       [](uint64_t slice) -> size_t { return slice % 8 < 4; }, [](uint64_t slice) -> size_t { return slice < 48; }};
   for (const auto reader : readers) {
     CHECK(partitions({reader}) && partitions({reader}, " WHERE k <> 1"));
-    // The new keys come near the end. That does not depend on how many rows before them a filter has left, or the scan has read.
+    // The new keys come near the end. That does not depend on how many rows before them a filter has left.
     CHECK(!partitions({reader, 56}) && !partitions({reader, 56}, " WHERE k <> 1"));
-    CHECK(!partitions({reader, 0, 9 * kRows, 10 * kRows}));
+    // Rows that the scan has skipped do not bring the end nearer, and the last ones of the others are still the last.
+    CHECK(partitions({reader, 0, 9 * kRows, 10 * kRows}) && !partitions({reader, 56, 9 * kRows, 10 * kRows}));
     // Nobody knows how near the end is.
     CHECK(partitions({reader, 0, 1'000'000, {}}));
   }

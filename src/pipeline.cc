@@ -1103,10 +1103,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // So many rows of the input are behind this context, before any filter and also if nothing of them is left. An estimate of
   // what the filter leaves over needs this number: a scan can hand on what passed without the rows between. Rows that the
   // scan hides do not belong to the input, and input_rows_ does not count them either. See ScanWork::count_hidden.
-  void CountInput(std::size_t index, uint64_t rows) {
+  void CountInput(std::size_t index, uint64_t rows, bool skipped = false) {
     if (distinct_) distinct_->CountInput(index, rows);
     if (census_) groups_[index].read_rows += rows;
-    if (!groups_.empty()) read_input_.fetch_add(rows, std::memory_order_relaxed);
+    if (!groups_.empty()) (skipped ? skipped_input_ : read_input_).fetch_add(rows, std::memory_order_relaxed);
   }
 
   // From so many groups in a context on, the grouping makes partitions.
@@ -1122,17 +1122,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether the contexts should go on with their own tables although there are many groups. All groups so far would have to
   // move to the partitions, and only the rows that still come gain from it. Near the end of the input they are too few. How
-  // near is counted for all contexts together, since it is chance which of them asks and how much that one has read. The
-  // tables may take a quarter of the free memory for more groups, if the rest of the input is like the rows so far. If nobody
-  // knows how many rows come, or more came than were expected, the end can be far away. Call it with the lock.
+  // near is counted for all contexts together, since it is chance which of them asks and how much that one has read. Rows that
+  // the scan skips do not count: it can rule out most of a file before the first row is grouped. The tables may take a quarter
+  // of the free memory for more groups, if the rest of the input is like the rows so far. If nobody knows how many rows come,
+  // or more came than were expected, the end can be far away. Call it with the lock.
   bool TablesPay() const {
     constexpr double kNearTheEnd = 0.85;
-    if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups) return false;
-    const auto read = static_cast<double>(read_input_.load(std::memory_order_relaxed)) / static_cast<double>(input_rows_);
-    if (read < kNearTheEnd || read > 1) return false;
+    const auto read = read_input_.load(std::memory_order_relaxed), skipped = skipped_input_.load(std::memory_order_relaxed);
+    if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups || read + skipped > input_rows_) return false;
+    const auto share = static_cast<double>(read) / static_cast<double>(input_rows_ - skipped);
+    if (share < kNearTheEnd) return false;
     uint64_t groups = 0;
     for (const auto& context : groups_) groups += context.settled;
-    return static_cast<double>(groups * GroupRowBytes()) * (1 / read - 1) <= static_cast<double>(GroupHeadroom()) / 4;
+    return static_cast<double>(groups * GroupRowBytes()) * (1 / share - 1) <= static_cast<double>(GroupHeadroom()) / 4;
   }
 
   // Adds the new groups of this context to the census. Returns whether there are so many that the partitions should not
@@ -1624,7 +1626,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
-      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows - next.hidden);
+      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)
+        CountInput(index, next.rows - next.hidden, next.status == ScanStatus::Skipped);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -5717,7 +5720,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
-  std::atomic<uint64_t> read_input_{0};  // So many of the input_rows_ all contexts of a grouping have behind them.
+  // So many of the input_rows_ all contexts of a grouping have behind them, and so many the scan has skipped.
+  std::atomic<uint64_t> read_input_{0}, skipped_input_{0};
   bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
