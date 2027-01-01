@@ -167,20 +167,26 @@ void PagesOfTinyBatches() {
   Session session(MakeTestRuntime({4, 1, 256 << 20}), 128 << 20);
   for (const auto& [value, rows, page, memory] : {Case{"range / 3.0", 100, {2250, 15'000}, 3 << 20}, {"range / 3.0", 15, {2250, 15'000}, 3 << 20}, {"[range]", 15, {15'000, 5625}, 4 << 20}}) {
     session.RegisterTable("t", InBatchesOf(rows, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s, " + value + " AS d FROM range(" + std::to_string(kAll) + ")").Collect()));
-    const std::string sorted = "SELECT i, d FROM t ORDER BY s, i";
-    const auto all = Values(session.Sql(sorted).Collect());
-    const auto looks = BatchesAddedUp().load();
-    const auto got = session.Sql(sorted + Sql(page)).Collect({.memory_limit = memory, .profile = true});
-    CHECK(std::ranges::equal(Values(got), std::span(all).subspan(page.offset, page.limit)));
-    CHECK(BatchesAddedUp() - looks < 5 * kAll / rows);  // Not all of them again for each new one.
-    const auto profile = got.profile();
-    const auto steps = [&](std::string_view name) { return std::ranges::count(profile->spans, name, &TraceSpan::name); };
-    CHECK(steps("Sort.Order") > 0 && steps("TopK.Order") == 0);
+    // Behind a filter there are no more rows than before it. It copies them, so small batches need some more memory.
+    for (const std::string filter : {"", "WHERE i % 10 < 9 "}) {
+      if (!filter.empty() && value == "[range]") continue;
+      const std::string sorted = "SELECT i, d FROM t " + filter + "ORDER BY s, i";
+      const auto all = Values(session.Sql(sorted).Collect());
+      const auto looks = BatchesAddedUp().load();
+      const auto got = session.Sql(sorted + Sql(page)).Collect({.memory_limit = memory + (filter.empty() || rows > 15 ? 0 : 1 << 20), .profile = true});
+      CHECK(std::ranges::equal(Values(got), std::span(all).subspan(page.offset, page.limit)));
+      CHECK(BatchesAddedUp() - looks < 5 * kAll / rows);  // Not all of them again for each new one.
+      const auto profile = got.profile();
+      const auto steps = [&](std::string_view name) { return std::ranges::count(profile->spans, name, &TraceSpan::name); };
+      CHECK(steps("Sort.Order") > 0 && steps("TopK.Order") == 0);
+    }
   }
-  // Behind a filter nobody knows how many rows come, and all batches may be too many. A heap for a few rows lets go of most of them.
+  // If not all of them fit, or nobody knows how many come, a heap for a few rows lets go of most batches.
   session.RegisterTable("t", InBatchesOf(15, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s, range / 3.0 AS d FROM range(90000)").Collect()));
-  const std::string first = "SELECT i, d FROM t WHERE i >= 0 ORDER BY s, i LIMIT 2100";
-  CHECK(Values(session.Sql(first).Collect({.memory_limit = 1100 << 10})) == Values(session.Sql(first).Collect()));
+  for (const std::string from : {"t WHERE i >= 0", "(SELECT * FROM t UNION ALL SELECT * FROM t WHERE i < 0) AS u"}) {
+    const auto first = "SELECT i, d FROM " + from + " ORDER BY s, i LIMIT 2100";
+    CHECK(Values(session.Sql(first).Collect({.memory_limit = 1100 << 10})) == Values(session.Sql(first).Collect()));
+  }
 }
 }  // namespace
 

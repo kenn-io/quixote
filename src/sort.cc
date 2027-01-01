@@ -2269,11 +2269,12 @@ class SortState {
     return true;
   }
 
-  // Whether the sort knows how many rows come and has room for all of them and an index, if the others take as much as those that it has.
+  // Whether the sort knows how many rows come at most, and has room for all of them and an index, if the others take as much as those
+  // that it has.
   // To order them can take as much again as the index. If that fails, the rows still go through a heap, see RetryWithHeap().
   bool AllFit() const {
     const auto& state = *budget_->state();
-    const auto all = double(input_->channel->all_rows), share = std::max(all / double(cut_.rows), 1.0);
+    const auto all = double(input_->channel->most_rows), share = std::max(all / double(cut_.rows), 1.0);
     return all && share * (double(state.Used()) + double(cut_.rows) * sizeof(SortRow)) <= double(state.limit);
   }
 
