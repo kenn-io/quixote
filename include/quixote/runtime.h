@@ -70,6 +70,33 @@ struct RuntimeOptions {
   QUIXOTE_EXPORT static uint64_t DefaultKeptMemoryLimit(uint64_t runtime_memory_limit) noexcept;
 };
 
+enum class ExecutionState : uint8_t {
+  Queued,    // Waiting for memory before starting work.
+  Admitted,  // Has memory and is running.
+  Stopping,  // Cancelled, failed, or finishing cleanup.
+};
+
+// Point-in-time snapshot of one in-flight query execution.
+// Entries in one Executions() list are read while walking active queries and
+// do not represent a single simultaneous instant across all entries.
+struct ExecutionInfo {
+  uint64_t execution_id = 0;  // Unique within the runtime (starts at 1, never reused).
+  uint64_t session_id = 0;    // Session::id() of the session that started the query.
+  ExecutionState state = ExecutionState::Queued;
+  // Wall-clock nanoseconds since the runtime registered this execution.
+  uint64_t elapsed_ns = 0;
+  // Wall-clock nanoseconds spent waiting for memory before starting work; stops counting
+  // once admitted or once the execution stops waiting.
+  uint64_t admission_wait_ns = 0;
+  // Current working-memory budget of this execution in bytes (may grow while running when
+  // no explicit per-query limit was set).
+  uint64_t memory_limit = 0;
+  // Working-memory bytes currently in use by this execution (0 while Queued).
+  uint64_t reserved_bytes = 0;
+  // Caller-supplied label from ExecutionOptions::tag (empty if unset).
+  std::string tag{};
+};
+
 class QUIXOTE_EXPORT Runtime {
  public:
   static std::shared_ptr<Runtime> Make(RuntimeOptions options = {});
@@ -78,6 +105,9 @@ class QUIXOTE_EXPORT Runtime {
   Runtime& operator=(const Runtime&) = delete;
   void Close();
   MemoryStats stats() const;
+  // Returns read-only snapshots of in-flight executions on this runtime.
+  // Safe to call from any thread, including while queries run or after Close().
+  std::vector<ExecutionInfo> Executions() const;
   std::size_t cpu_threads() const noexcept;
   std::size_t io_threads() const noexcept;
   uint64_t memory_limit() const noexcept;
@@ -161,6 +191,11 @@ class QUIXOTE_EXPORT Session {
   // is not affected.
   void Cancel() noexcept;
   void Close();
+  // Unique identifier of this session within its runtime (starts at 1, never reused).
+  uint64_t id() const noexcept;
+  // Returns read-only snapshots of in-flight executions started by this session.
+  // Safe to call from any thread, including while queries run or after Close().
+  std::vector<ExecutionInfo> Executions() const;
   uint64_t query_memory_limit() const noexcept;
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;

@@ -197,6 +197,10 @@ struct RuntimeState : MemoryObserver {
   }
 
   void RegisterLocked(const std::shared_ptr<QueryState>& query) {
+    if (query->visible_) {
+      query->execution_id_ = next_execution_id++;
+      query->registered_at_ = std::chrono::steady_clock::now();
+    }
     query->registry_position_ = queries.insert(queries.end(), query);
     if (ledger->pages) ledger->pages->QueryBegins();
   }
@@ -322,6 +326,10 @@ struct RuntimeState : MemoryObserver {
 
   void StopLocked(QueryState& query) noexcept {
     WaitsNoMore(query);
+    if (query.phase_ == QueryState::Phase::Admission && query.visible_ && !query.admission_ended_) {
+      query.admission_ended_at_ = std::chrono::steady_clock::now();
+      query.admission_ended_ = true;
+    }
     if (query.phase_ != QueryState::Phase::Stopping) ++stopping_queries;
     query.phase_ = QueryState::Phase::Stopping;
     query.terminal_.store(true, std::memory_order_release);
@@ -405,6 +413,10 @@ struct RuntimeState : MemoryObserver {
           query->wake_state_.fetch_or(1);
         }
         query->phase_ = QueryState::Phase::Active;
+        if (query->visible_ && !query->admission_ended_) {
+          query->admission_ended_at_ = std::chrono::steady_clock::now();
+          query->admission_ended_ = true;
+        }
         WaitsNoMore(*query);
         query->cpu_ready_ = query->serial_start_ ? 1 : query->context_count_;
         RefreshCpu(*query);
@@ -1220,8 +1232,82 @@ struct RuntimeState : MemoryObserver {
   // query. That can take any time, so nobody may count on them to look for ready contexts soon.
   std::size_t cpu_away = 0;
   KeptContext* kept_contexts = nullptr;  // See ReleaseBetweenTurns().
+  std::vector<ExecutionInfo> Executions(std::optional<uint64_t> session_id) {
+    if (IsForkedChild()) {
+      throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+    }
+    struct Snapshot {
+      std::shared_ptr<QueryState> query;
+      std::shared_ptr<QueryBudget> budget;
+      QueryState::Phase phase;
+      uint64_t limit;
+      bool admission_ended;
+      std::chrono::steady_clock::time_point admission_ended_at;
+    };
+    std::vector<Snapshot> captured;
+    std::chrono::steady_clock::time_point now;
+    {
+      std::lock_guard lock(mutex);
+      now = std::chrono::steady_clock::now();
+      captured.reserve(queries.size());
+      for (const auto& query : queries) {
+        if (!query->visible_ || query->execution_id_ == 0) continue;
+        if (query->phase_ == QueryState::Phase::Done) continue;
+        if (session_id && query->session_id_ != *session_id) continue;
+        captured.push_back({query, query->budget_, query->phase_, query->limit_,
+                            query->admission_ended_, query->admission_ended_at_});
+      }
+    }
+    std::vector<ExecutionInfo> result;
+    result.reserve(captured.size());
+    for (const auto& item : captured) {
+      ExecutionInfo info;
+      info.execution_id = item.query->execution_id_;
+      info.session_id = item.query->session_id_;
+      switch (item.phase) {
+        case QueryState::Phase::Admission:
+          info.state = ExecutionState::Queued;
+          break;
+        case QueryState::Phase::Active:
+          info.state = ExecutionState::Admitted;
+          break;
+        case QueryState::Phase::Stopping:
+        case QueryState::Phase::Finalizing:
+          info.state = ExecutionState::Stopping;
+          break;
+        case QueryState::Phase::Done:
+          continue;
+      }
+      const auto reg = item.query->registered_at_;
+      info.elapsed_ns = now > reg
+          ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - reg).count())
+          : 0;
+      if (item.admission_ended) {
+        const auto wait = item.admission_ended_at > reg
+            ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  item.admission_ended_at - reg).count())
+            : 0;
+        info.admission_wait_ns = std::min(wait, info.elapsed_ns);
+      } else {
+        info.admission_wait_ns = info.elapsed_ns;
+      }
+      if (item.budget) {
+        const auto& budget_state = *item.budget->state();
+        info.memory_limit = budget_state.limit.load(std::memory_order_acquire);
+        info.reserved_bytes = budget_state.Used();
+      } else {
+        info.memory_limit = item.limit;
+        info.reserved_bytes = 0;
+      }
+      info.tag = item.query->tag_;
+      result.push_back(std::move(info));
+    }
+    return result;
+  }
+
   std::size_t stopping_queries = 0;
   std::atomic<uint64_t> next_session_id{1};
+  uint64_t next_execution_id = 1;
   bool closed = false, external_cpu_submitting = false;
   bool handed_over = false;  // A task of HandOverLocked is on its way and has not started.
   std::shared_ptr<RuntimeState> kept_by_itself;  // see CloseElsewhere
@@ -1578,7 +1664,8 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
-    std::size_t usual_contexts, const std::atomic<bool>* complete, uint64_t most) {
+    std::size_t usual_contexts, const std::atomic<bool>* complete, uint64_t most, std::string tag,
+    bool visible) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1591,6 +1678,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
   query->SetExtra(usual_contexts);
   query->SetMostMemory(most);
   query->SetComplete(complete);
+  query->SetSnapshotMeta(std::move(tag), visible);
   {
     if (runtime->IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
@@ -1657,7 +1745,7 @@ void RuntimeAccess::Share(const SessionBinding& binding, std::size_t helpers, co
   const auto grant = CheckedSize(helpers + 1, sizeof(ExecutionContext));
   try {
     leave.query = Start(binding, [gate](QueryState&, std::size_t) { gate->Help(); return InvokeResult::Finished; },
-                        grant, {}, helpers, grant);
+                        grant, {}, helpers, grant, false, {}, SIZE_MAX, nullptr, 0, {}, /*visible=*/false);
   } catch (...) {}  // A closed session, for example. The caller works alone.
   work();
 }
@@ -1744,6 +1832,9 @@ MemoryStats Runtime::stats() const {
   }
   return state_->ledger->stats();
 }
+std::vector<ExecutionInfo> Runtime::Executions() const {
+  return state_->Executions(std::nullopt);
+}
 std::size_t Runtime::cpu_threads() const noexcept { return state_->options.cpu_threads; }
 std::size_t Runtime::io_threads() const noexcept { return state_->options.io_threads; }
 uint64_t Runtime::memory_limit() const noexcept { return state_->options.memory_limit; }
@@ -1802,6 +1893,10 @@ void Session::Close() {
     return;
   }
   runtime_->state_->CloseSession(state_);
+}
+uint64_t Session::id() const noexcept { return state_->id; }
+std::vector<ExecutionInfo> Session::Executions() const {
+  return runtime_->state_->Executions(state_->id);
 }
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
