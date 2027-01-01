@@ -20,12 +20,31 @@
 #include <latch>
 #include <optional>
 #include <span>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#else
+#include <sys/syscall.h>
+#endif
 #include <thread>
 #include <utility>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <mutex>
+
+// Stands in for the one of the system, as if there were no hard links.
+static bool no_hard_links = false;
+extern "C" int linkat(int a, const char* from, int b, const char* to, int flags) {
+  if (no_hard_links) return errno = EPERM, -1;
+#if defined(__APPLE__)
+  return reinterpret_cast<decltype(&linkat)>(dlsym(RTLD_NEXT, "linkat"))(a, from, b, to, flags);
+#else
+  return static_cast<int>(syscall(SYS_linkat, a, from, b, to, flags));
+#endif
+}
 
 namespace {
 using namespace quixote;
@@ -391,13 +410,12 @@ void StagingUsesOwnerOnlyDirectoryAndFile() {
   struct stat published_st{};
   CHECK(::lstat(target.c_str(), &published_st) == 0);
   CHECK(S_ISREG(published_st.st_mode));
-  CHECK((published_st.st_mode & 0777) == 0600);
   CHECK(OnlyFile(dir, "private.vortex"));
 
   // Simulate another user renaming the staging directory aside in a shared
   // parent and substituting a decoy directory before Vortex opens the sink:
   // writing through the retained fd must leak nothing to the decoy and must
-  // still publish the real 0600 Vortex file.
+  // still publish the real Vortex file.
   const auto sub_target = dir.File("substituted.vortex");
   std::filesystem::path moved_aside;
   std::filesystem::path decoy_dir;
@@ -428,7 +446,6 @@ void StagingUsesOwnerOnlyDirectoryAndFile() {
   struct stat sub_st{};
   CHECK(::lstat(sub_target.c_str(), &sub_st) == 0);
   CHECK(S_ISREG(sub_st.st_mode));
-  CHECK((sub_st.st_mode & 0777) == 0600);
   CHECK(CountRows(ScanVortex(session, sub_target)) == 32);
   std::filesystem::remove_all(moved_aside);
   std::filesystem::remove_all(decoy_dir);
@@ -436,6 +453,17 @@ void StagingUsesOwnerOnlyDirectoryAndFile() {
   // Deterministic pre-open substitution checks: if staging setup fails because
   // a substituted directory has wrong permissions or already contains a private
   // data.vortex, cleanup must never unlink or modify existing files.
+  {
+    // Others could put a file into this one.
+    const auto open_dir = dir.path() / "substituted-0770";
+    std::filesystem::create_directory(open_dir);
+    ::chmod(open_dir.c_str(), 0770);
+    ExpectThrows([&] {
+      (void)detail::vortex::TemporaryPath::OpenStaged(dir.File("open-dir.vortex"), false, open_dir.string());
+    }, ErrorCode::IO);
+    CHECK(std::filesystem::is_empty(open_dir));
+    std::filesystem::remove_all(open_dir);
+  }
   {
     const auto bad_perm_dir = dir.path() / "substituted-0755";
     std::filesystem::create_directory(bad_perm_dir);
@@ -461,6 +489,48 @@ void StagingUsesOwnerOnlyDirectoryAndFile() {
     std::filesystem::remove_all(pre_populated_dir);
   }
 }
+// Not every file system has hard links.
+void WithoutHardLinks(const Session& session) {
+  TempDir dir;
+  const auto path = dir.File("new.vortex");
+  no_hard_links = true;
+  WriteVortex(Ids(session, 16), path);
+  CHECK(no_hard_links && CountRows(ScanVortex(session, path)) == 16 && OnlyFile(dir, "new.vortex"));
+  // Another writer was first. The check for an old file came before that.
+  const auto target = dir.File("late.vortex");
+  {
+    detail::vortex::TemporaryPath staged(target, false);
+    { std::ofstream out(target); out << "other"; }
+    ExpectThrows([&] { staged.Publish(); }, ErrorCode::IO);
+  }
+  CHECK(FileBytes(target) == "other");
+  no_hard_links = false;
+}
+
+// As with Parquet files: a new file has the usual permissions, and one that replaces another keeps those of the old one.
+void PermissionsOfThePublishedFile(const Session& session) {
+  TempDir dir;
+  const auto mode = [](const std::string& path) {
+    struct stat info{};
+    CHECK(::stat(path.c_str(), &info) == 0);
+    return static_cast<int>(info.st_mode & 0777);
+  };
+  const auto before = ::umask(027);
+  const auto path = dir.File("new.vortex"), link = dir.File("link.vortex");
+  WriteVortex(Ids(session, 16), path);
+  CHECK(mode(path) == 0640);
+  for (const int old : {0600, 0644, 0444}) {
+    ::chmod(path.c_str(), old);
+    WriteVortex(Ids(session, 32), path, {.overwrite = true});
+    CHECK(mode(path) == old && CountRows(ScanVortex(session, path)) == 32);
+  }
+  // A link is replaced itself, and nobody gets more than the file behind it allowed.
+  ::chmod(path.c_str(), 0600);
+  std::filesystem::create_symlink(path, link);
+  WriteVortex(Ids(session, 8), link, {.overwrite = true});
+  CHECK(!std::filesystem::is_symlink(link) && mode(link) == 0600 && CountRows(ScanVortex(session, path)) == 32);
+  ::umask(before);
+}
 }  // namespace
 
 int main() {
@@ -477,6 +547,8 @@ int main() {
   RUN(WaitsForAReadAfterALimit());
   RUN(SmallBudget());
   RUN(CancelledOverwriteKeepsOriginal());
+  RUN(WithoutHardLinks(session));
+  RUN(PermissionsOfThePublishedFile(session));
   RUN(StagingUsesOwnerOnlyDirectoryAndFile());
 #ifdef QUIXOTE_TEST_PARQUET
   RUN(ParquetDecimalsToVortex(session));
