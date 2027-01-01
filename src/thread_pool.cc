@@ -156,7 +156,6 @@ class ThreadPool final : public Executor {
             wake = park_->idle;
             park_->idle = wake->next_idle;
             wake->next_idle = nullptr;
-            wake->parked = false;
             wake->woken = true;
             parked_.fetch_sub(1, std::memory_order_relaxed);
           }
@@ -214,7 +213,6 @@ class ThreadPool final : public Executor {
         while (auto* slot = park_->idle) {
           park_->idle = slot->next_idle;
           slot->next_idle = nullptr;
-          slot->parked = false;
           slot->woken = true;
           parked_.fetch_sub(1, std::memory_order_relaxed);
           slot->ready.notify_one();
@@ -238,7 +236,6 @@ class ThreadPool final : public Executor {
   struct Slot {
     std::condition_variable ready;
     Slot* next_idle = nullptr;
-    bool parked = false;
     bool woken = false;
   };
 
@@ -281,20 +278,26 @@ class ThreadPool final : public Executor {
 
   void SpawnWorker(std::size_t index) {
 #ifndef _WIN32
-    // Apply the constructor's signal mask around pthread_create so the new worker
-    // inherits it atomically without a window before its entry point runs.
+    // Block all signals around pthread_create so the caller never receives a signal
+    // it had blocked, and let the new worker install the constructor's mask first.
     struct SigMaskGuard {
       sigset_t saved{};
       bool active = false;
-      explicit SigMaskGuard(const sigset_t& desired, bool enabled) noexcept {
-        if (enabled && pthread_sigmask(SIG_SETMASK, &desired, &saved) == 0) active = true;
+      explicit SigMaskGuard(bool enabled) noexcept {
+        if (!enabled) return;
+        sigset_t all;
+        sigfillset(&all);
+        if (pthread_sigmask(SIG_SETMASK, &all, &saved) == 0) active = true;
       }
       ~SigMaskGuard() {
         if (active) (void)pthread_sigmask(SIG_SETMASK, &saved, nullptr);
       }
-    } mask_guard(ctor_sigmask_, has_sigmask_);
+    } mask_guard(has_sigmask_);
 #endif
     (*workers_)[index].emplace(Task([this, index] {
+#ifndef _WIN32
+      if (has_sigmask_) (void)pthread_sigmask(SIG_SETMASK, &ctor_sigmask_, nullptr);
+#endif
 #ifdef __linux__
       ctor_affinity_.Apply();
 #endif
@@ -373,6 +376,8 @@ class ThreadPool final : public Executor {
         if (!SpawnAndFinishParent(indices[i], unused)) ok = false;
       }
       if (!ok) {
+        // A creation failed; stop growing this burst rather than spinning on persistent
+        // EAGAIN. Existing workers drain queued work and a later Submit can grow again.
         std::lock_guard lock(park_->mutex);
         if (--park_->creating == 0 && park_->closed) park_->create_done.notify_all();
         return;
@@ -461,15 +466,9 @@ class ThreadPool final : public Executor {
           continue;
         }
         slot.woken = false;
-        slot.parked = true;
         slot.next_idle = park_->idle;
         park_->idle = &slot;
-        slot.ready.wait(lock, [&] { return slot.woken || park_->closed; });
-        if (slot.parked) {
-          // Woken by Close() while still on park_->idle.
-          slot.parked = false;
-          parked_.fetch_sub(1, std::memory_order_relaxed);
-        }
+        slot.ready.wait(lock, [&] { return slot.woken; });
         const bool closing = available_.load(std::memory_order_relaxed) <= 0 &&
                              queued_.load(std::memory_order_relaxed) == closed_bit;
         lock.unlock();
