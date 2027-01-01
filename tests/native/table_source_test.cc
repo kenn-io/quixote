@@ -1699,6 +1699,9 @@ void FloatFilterHints() {
   CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->inclusive &&
         last[0].max->value.as_double() == -std::numeric_limits<float>::denorm_min());
 
+  // Adjacent float open intervals are empty and emit no min/max hint.
+  expect("f32 > 16777216 AND f32 < 16777218", "");
+  expect("f32 > '-inf'::FLOAT AND f32 < -3.4028234663852886e38", "");
   // Unsupported / unsafe cases omit min/max hints.
   expect("CAST(f64 AS FLOAT) >= 20.0::FLOAT", "");
   expect("f64 <> 20.0", "");
@@ -1856,6 +1859,8 @@ void FloatFilterHints() {
       {"WHERE lat IS NULL", 2, 2, int64_t{1040}},
       // Float32 non-exact interval [0.1, 0.2): hits only chunk 1 (f01->32, f02_lo->64; excludes f01_lo and f02).
       {"WHERE lat32 >= 0.1 AND lat32 < 0.2", 1, 2, int64_t{96}},
+      // Strict non-exact lower bound rounds up to inclusive f02_lo (must keep f02_lo->64, plus f02, +inf, NaN, NaN).
+      {"WHERE lat32 > 0.19999998", 3, 5, int64_t{3008}},
       // Float32 = 0.1 matches nothing (all chunks scanned since contradictory hint is omitted).
       {"WHERE lat32 = 0.1", 4, 0, std::nullopt},
   };

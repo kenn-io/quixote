@@ -76,10 +76,17 @@ struct FloatLimits {
     if (!high || v < high->value || (v == high->value && !inclusive)) high = {v, inclusive};
   }
 
-  bool NonEmpty() const {
+  bool NonEmpty(bool float32) const {
     if (empty) return false;
-    return !(low && high && (low->value > high->value ||
-                             (low->value == high->value && (!low->inclusive || !high->inclusive))));
+    if (!low || !high) return true;
+    if (low->value > high->value || (low->value == high->value && (!low->inclusive || !high->inclusive))) return false;
+    if (!low->inclusive && !high->inclusive) {
+      const double next = float32 ? static_cast<double>(std::nextafter(static_cast<float>(low->value),
+                                                                       std::numeric_limits<float>::infinity()))
+                                  : std::nextafter(low->value, std::numeric_limits<double>::infinity());
+      if (next >= high->value) return false;
+    }
+    return true;
   }
 };
 
@@ -373,7 +380,7 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
       const auto all = LimitsOf(type);
       if (limits->low > all.low) filter.min = {ValueAccess::Make(type, limits->low)};
       if (limits->high < all.high) filter.max = {ValueAccess::Make(type, limits->high)};
-    } else if (const auto& fl = conditions.float_limits; fl && fl->NonEmpty()) {
+    } else if (const auto& fl = conditions.float_limits; fl && fl->NonEmpty(type == Type::Float32)) {
       if (fl->low) filter.min = {MakeFloatValue(type, fl->low->value), fl->low->inclusive};
       if (fl->high) filter.max = {MakeFloatValue(type, fl->high->value), fl->high->inclusive};
     }

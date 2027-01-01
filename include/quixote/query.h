@@ -77,7 +77,7 @@ struct ScanRequest {
   // EXPERIMENTAL: these two structs can still change.
   struct Bound {
     Value value;
-    bool inclusive = true;         // Whether `value` itself can pass (false for strict `<` or `>` on floats).
+    bool inclusive = true;         // Whether `value` itself can pass.
   };
   // What a row needs in one column to pass the query's filter, and with
   // SourceOptions::allow_join_bounds, to find a match in its joins. Each member is a condition
@@ -86,10 +86,11 @@ struct ScanRequest {
   // give conditions for more types, so ignore a filter on a column whose type you do not
   // handle. Values have the type of the column and are not NULL. Compare them as they are:
   // texts byte by byte, zeros included, and dates by as_int64(), since the bound of a Date64
-  // can lie within a day. For Float32 and Float64, read bounds with as_double(); bounds are
-  // never NaN or -0.0, -0.0 equals 0.0, and NaN is greater than every number (including +inf),
-  // so a row with NaN passes min (for example `x > 5`) and fails max. If conditions of the
-  // query contradict each other, some of them are left out.
+  // can lie within a day. For Float32 and Float64, read bounds with as_double(); `inclusive`
+  // describes the emitted endpoint (adjusted to a representable value of the column's type
+  // and never NaN or -0.0), -0.0 equals 0.0, and NaN is greater than every number (including
+  // +inf), so a row with NaN passes min (for example `x > 5`) and fails max. If conditions of
+  // the query contradict each other, some of them are left out.
   struct Filter {
     enum class Nulls : uint8_t { Any, None, Only };
     std::size_t column;            // Position in the registered schema, not in `columns`, which has it too.
