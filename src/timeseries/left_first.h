@@ -62,7 +62,7 @@ class LeftFirst {
   explicit LeftFirst(const JoinPlan& join) : join_(join) {}
   void AddNumbers(size_t left, size_t right, std::optional<Int128> add_to_first, std::optional<Int128> add_to_last);
   std::shared_ptr<const BoundExpr> ValueAt(size_t place, const Type& type);
-  void Add(const Batch& batch);
+  void Add(const Batch& batch, const QueryBudget& budget);
   void SetValues();
   void MakePieces(QueryState& query);
 
@@ -80,5 +80,6 @@ class LeftFirst {
   // Of the context that looks.
   std::pmr::vector<Batch> batches_;
   uint64_t rows_ = 0, bytes_ = 0;
+  std::vector<const void*> buffers_;  // of the last batch
 };
 }  // namespace quixote::detail
