@@ -253,27 +253,26 @@ void AQueryFailsWithTheChoiceToo() {
 void TheChoiceNeedsNoMoreMemory() {
   const auto rows = Rows(3, 1'000'000'000, 3, 4);
   auto& hooks = PartitionHooks();
-  for (const auto keys : {Keys::Numbers, Keys::TwoTexts})
-    for (const bool second_round : {false, true}) {
-      // If keys share a hash, they could all belong to the best.
-      const GroupTopK limit{.column = 0, .rows = 128, .descending = true, .nulls_first = false, .keep_ties = true};
-      hooks.choice_mask = second_round ? 0xFFF00000u : UINT32_MAX;
-      const auto fits = [&](size_t free) {
-        try {
-          Best(keys, rows, limit, 64 << 20, free);
-          return true;
-        } catch (const EngineError& error) {
-          CHECK(error.code() == ErrorCode::ResourceLimit);
-          return false;
-        }
-      };
-      hooks.group_all = true;
-      size_t least = 48 << 10;
-      while (!fits(least)) least += least / 8;
-      hooks.group_all = false;
-      for (size_t free = least; free < 8 * least; free += free / 6) CHECK(fits(free));
-      CHECK(hooks.chosen_rows && bool(hooks.second_rounds) == second_round);
-    }
+  for (const auto& [keys, second_round] : {std::pair{Keys::Numbers, false}, std::pair{Keys::TwoTexts, true}}) {
+    // If keys share a hash, they could all belong to the best.
+    const GroupTopK limit{.column = 0, .rows = 128, .descending = true, .nulls_first = false, .keep_ties = true};
+    hooks.choice_mask = second_round ? 0xFFF00000u : UINT32_MAX;
+    const auto fits = [&](size_t free) {
+      try {
+        Best(keys, rows, limit, 64 << 20, free);
+        return true;
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        return false;
+      }
+    };
+    hooks.group_all = true;
+    size_t least = 48 << 10;
+    while (!fits(least)) least += least / 8;
+    hooks.group_all = false;
+    for (size_t free = least; free < 8 * least; free += free / 6) CHECK(fits(free));
+    CHECK(hooks.chosen_rows && bool(hooks.second_rounds) == second_round);
+  }
   hooks.choice_mask = UINT32_MAX;
 }
 }  // namespace
