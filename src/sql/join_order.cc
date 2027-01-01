@@ -100,15 +100,29 @@ bool HasThrowingMultiLeafPred(PlannerState& st,
 
 namespace {
 // Whether an integer that overflows in the query can go unnoticed while an inner join reads it row by row: the keys of the side in memory drop
-// rows before that. If the join kept this side in memory, the error would be back. All other errors keep the rows where they are.
+// rows before that. If the join kept this side in memory, the error would be back. This follows the way of the keys down to a scan, see
+// FindProbeKey() in pipeline.cc: through inner joins, and not past anything else that can fail.
 bool HidesOverflow(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
-  if (!data.plan || data.plan->aggregate) return false;
-  const auto all = [&](detail::Overflow overflow) {
-    const auto safe = [&](const auto& e) { return detail::IsNonThrowingScanExpr(*e, overflow); };
-    return std::ranges::all_of(data.plan->predicates, safe) && std::ranges::all_of(data.plan->values, safe);
-  };
-  return all(detail::Overflow::MayHide) && !all(detail::Overflow::Fails);
+  const auto* plan = data.plan.get();
+  const auto* input = data.input.get();
+  while (plan && !plan->aggregate) {
+    const auto all = [&](detail::Overflow overflow) {
+      const auto safe = [&](const auto& e) { return detail::IsNonThrowingScanExpr(*e, overflow); };
+      return std::ranges::all_of(plan->predicates, safe) && std::ranges::all_of(plan->values, safe);
+    };
+    if (!all(detail::Overflow::MayHide)) return false;
+    if (!all(detail::Overflow::Fails)) return true;
+    if (plan->upstream) {
+      plan = plan->upstream.get();
+      continue;
+    }
+    const auto* join = input ? input->join.get() : nullptr;
+    if (!join || (join->type != JoinType::Inner && join->type != JoinType::LeftSemi) || join->filter) return false;
+    plan = join->left.plan.get();
+    input = join->left.input.get();
+  }
+  return false;
 }
 }  // namespace
 

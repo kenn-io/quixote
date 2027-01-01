@@ -213,7 +213,12 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
     session.Execute("COPY (SELECT " + columns + " FROM " + name + ") TO '" + folder + "/" + name + ".parquet' (FORMAT PARQUET)");
     session.Execute("CREATE VIEW " + name + "_file AS SELECT * FROM read_parquet('" + folder + "/" + name + ".parquet')");
   }
-  Check(session, {{"SELECT count(*) AS n FROM (SELECT * FROM few_file WHERE n * 2 >= 0) f JOIN many_file m " + both, {}, {{5000}}, {}, {}, {{"259"}}}});
+  // The keys also get to the file through a join in the subquery.
+  const std::string file = "(SELECT * FROM few_file WHERE n * 2 >= 0) f";
+  for (const auto& [from, built] : std::map<std::string, std::vector<uint64_t>>{
+           {file, {5000}}, {"(SELECT f.* FROM " + file + " JOIN (SELECT * FROM few WHERE id < 15) g ON g.id = f.id) f", {15, 5000}},
+           {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
+    Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
 }
 
 // A join keeps the side in memory that it expects to be smaller.
