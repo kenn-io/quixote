@@ -151,16 +151,16 @@ def reader(batches, kind=pa.int64()):
 
 
 def test_a_stream_keeps_only_the_batch_it_is_at():
-    size = 32768
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime, query_memory_limit="16 MiB") as session:
-        table = pa.table({"v": pa.array(range(20 * size))})
+    size = 1024
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        table = pa.Table.from_batches([pa.record_batch({"v": range(first, first + size)}) for first in range(0, 5 * size, size)])
         with session.from_arrow(table).select(qe.col("v") + 1).stream() as stream:
             held = []
             for at, (value,) in enumerate(stream.rows()):
                 assert value == at + 1
                 if at % size == size // 2:
                     held.append(runtime.stats()["held_bytes"])
-        assert len(held) == 20 and 0 < max(held) < 3 * 8 * size
+        assert len(held) == 5 and 8 * size <= min(held) and max(held) < 2 * 8 * size, held
         assert runtime.stats()["held_bytes"] == 0
 
 
