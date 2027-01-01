@@ -272,15 +272,19 @@ Two values cost more than they seem to:
 
 - **A small limit makes queries slower than none.** Keep at least 32 MiB for each
   thread. With 1 MiB for all of them, queries take more than half as long again.
-- **Zero can end the process in a small container.** The C library then holds back
-  some of what queries have freed, no limit counts that, and the system stops a
-  process that exceeds the memory of its container.
+- **With zero, each query gets its memory from the system again.** That makes short
+  queries slower: a join of 30 ms can take twice as long. Use zero if the memory
+  matters more, such as for a process that runs few queries beside others. While
+  queries run, the runtime still uses up to 4 MiB for each thread again.
+
+In both cases the C library can keep small pieces of memory, in our tests up to
+250 MiB with 64 threads.
 
 The runtime reserves addresses for this memory, far more than it can ever use:
 16 TiB with 64 threads and a `memory_limit` of 64 GiB, and never more than 32 TiB.
 No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
 column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
-instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
+instead (`RSS` or `RES`).
 If the program crashes, neither these addresses nor the rows in them are in its
 core dump on Linux.
 
