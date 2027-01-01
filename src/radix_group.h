@@ -607,6 +607,7 @@ class RadixGroupState {
       std::optional<HashCounts> counts;
       size_t at = 0;  // How far the step is.
       HashCounts::ByCount by_count{};
+      uint64_t rows = 0;  // All that are counted.
       // Hashes with at least so many rows get a mark, and `more` of those with one row less.
       uint32_t least = 1;
       size_t more = 0;
@@ -809,6 +810,8 @@ class RadixGroupState {
   std::atomic<double> groups_per_row_{1};
   // As many groups as the limit wants have at least so many rows, in some partition.
   std::atomic<uint64_t> best_count_{0};
+  // How many partitions have gained by GroupTheBest, and how many have grouped all or most rows in spite of it.
+  std::atomic<uint32_t> gainful_choices_{0}, vain_choices_{0};
   // See Defer. Changes only before rows wait.
   std::optional<uint64_t> expected_rows_;
   uint64_t cheap_bytes_ = 0;

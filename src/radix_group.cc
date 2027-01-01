@@ -2596,6 +2596,7 @@ bool RadixGroupState::CanChoose(size_t p, const GroupTopK* limit) const {
          // Nobody knows early whether a sum of wide decimals fits into 38 digits.
          std::ranges::none_of(plan_.values, [](const auto& e) { return e->op == Op::Sum && e->type.id() == TypeId::Decimal128 && !e->exact_sum &&
                                                                        e->left->type.id() == TypeId::Decimal128 && e->left->type.precision() > 18; }) &&
+         (part.choice || vain_choices_.load(std::memory_order_relaxed) <= gainful_choices_.load(std::memory_order_relaxed)) &&
          !PartitionHooks().group_all.load(std::memory_order_relaxed);
 }
 
@@ -2653,6 +2654,7 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
     for (const size_t end = c.at + rows; c.at < end; ++c.at) {
       const auto* group = state.accumulators().data() + c.at * aggs;
       c.counts->Add(static_cast<uint32_t>(state.RadixKeyHash(c.at)) & mask, group[count].count);
+      c.rows += group[count].count;
       for (size_t a = 0; a < aggs; ++a) {
         if (!CanOverflow(layout_.aggs[a])) continue;
         const Int128 total = ExactTotal(group[a]);
@@ -2670,7 +2672,9 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
         for (size_t r = 0; r < chunk.count; ++r) {
           const auto* row = chunk.rows + r * stride;
           if (r + kAhead < chunk.count) c.counts->Prefetch(LoadSlot<uint32_t>(row + kAhead * stride) & mask);
-          c.counts->Add(LoadSlot<uint32_t>(row) & mask, merged ? uint64_t{static_cast<uint8_t>(row[kRepeatOffset])} + 1 : 1);
+          const uint64_t stands_for = merged ? uint64_t{static_cast<uint8_t>(row[kRepeatOffset])} + 1 : 1;
+          c.counts->Add(LoadSlot<uint32_t>(row) & mask, stands_for);
+          c.rows += stands_for;
         }
         for (const auto& agg : layout_.aggs) {
           if (!CanOverflow(agg)) continue;
@@ -2685,15 +2689,29 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
   }
   if (c.step == Step::CountHashes) {
     if (c.counts->CountHashes(c.at, quick, c.by_count)) return false;
-    // As many of the most frequent hashes as are quick to group.
+    const uint32_t last = static_cast<uint32_t>(c.by_count.size()) - 1;
+    double hashes = 0;
+    uint64_t marked_rows = c.rows;
+    for (uint32_t rows = 1; rows <= last; ++rows) {
+      hashes += c.by_count[rows];
+      if (rows < last) marked_rows -= uint64_t{rows} * c.by_count[rows];
+    }
+    // So many hashes are about to be shared by chance. They look more frequent than their keys are.
+    const size_t shared = static_cast<size_t>(hashes * hashes / 0x1p33), wanted = limit.rows + 2 * shared;
+    // As many of the most frequent hashes as are quick to group, but no more than are wanted if they have many of the rows.
     constexpr size_t kQuick = 1024;
-    c.least = static_cast<uint32_t>(c.by_count.size()) - 1;
-    size_t chosen = c.by_count[c.least];
-    while (c.least > 1 && chosen + c.by_count[c.least - 1] <= kQuick) chosen += c.by_count[--c.least];
-    if (chosen < limit.rows && c.least > 1) {
+    c.least = last;
+    size_t chosen = c.by_count[last];
+    const auto add = [&] {
+      chosen += c.by_count[--c.least];
+      marked_rows += uint64_t{c.least} * c.by_count[c.least];
+    };
+    while (c.least > 1 && chosen + c.by_count[c.least - 1] <= kQuick &&
+           (chosen < wanted || marked_rows + uint64_t{c.least - 1} * c.by_count[c.least - 1] <= c.rows / 4)) add();
+    if (chosen < wanted && c.least > 1) {
       // Very many have one row less. If only the count decides, any of them will do, and a few more make up for those that two
       // keys share.
-      if (limit.keep_ties) --c.least;
+      if (limit.keep_ties) add();
       else c.more = limit.rows + 64;
     }
     // Another partition can have enough groups that are as good.
@@ -2701,6 +2719,9 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
     if (const uint64_t needed = c.enough + !limit.keep_ties; c.enough && needed > c.least - (c.more > 0)) {
       c.least = static_cast<uint32_t>(std::min<uint64_t>(needed, HashCounts::kMany));
       c.more = 0;
+    } else if (marked_rows > c.rows / 2) {
+      vain_choices_.fetch_add(1, std::memory_order_relaxed);
+      return group_all();
     }
     // A key without a mark has fewer rows. So much its sum can be at most.
     if (c.largest_total + UInt128{c.largest_value} * (c.least - 1) > static_cast<uint64_t>(INT64_MAX)) return group_all();
@@ -2761,9 +2782,11 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
     const uint64_t worst = c.found == best.size() ? best[0] : 0, enough = std::max(worst, c.enough);
     if (others && (limit.keep_ties ? enough <= others : enough < others)) {
       PartitionHooks().second_rounds.fetch_add(1, std::memory_order_relaxed);
+      vain_choices_.fetch_add(1, std::memory_order_relaxed);
       ReserveGroups(p, state.size() + NewGroups(part.queued_rows.load(std::memory_order_relaxed)));
       return next(Step::GroupOthers);
     }
+    gainful_choices_.fetch_add(1, std::memory_order_relaxed);
     for (auto last = best_count_.load(std::memory_order_relaxed); worst > last && !best_count_.compare_exchange_weak(last, worst);) {}
     if (others) return next(Step::Drop);
   }

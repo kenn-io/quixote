@@ -104,6 +104,11 @@ largest value too, so that is known without its sum. If the sums might not fit, 
 if there is no room for the counts and a group for each row, all rows become
 groups.
 
+The counts are of no use if most rows would have to become groups anyway. That is
+so if all keys have equally many rows and a second sort key decides between them.
+A partition sees that after the count and groups all rows at once. If that happens
+in more partitions than gain by the counts, the next ones do not count.
+
 Compared with a group for each key, best times in turns, x86-64 with 16 threads:
 
 | ClickBench query | all groups | the best |

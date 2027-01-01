@@ -149,8 +149,8 @@ std::vector<Row> Rows(uint64_t seed, int64_t groups, int frequent, size_t batche
   std::mt19937_64 random(seed);
   std::vector<Row> rows;
   for (size_t r = 0; r < kBatchRows * batches; ++r) {
-    // One row of `frequent` has one of 40 keys, and the others one of `groups`.
-    const auto key = int64_t(random() % (random() % frequent ? groups : 40));
+    // One row of `frequent` has one of 80 keys, and the others one of `groups`.
+    const auto key = int64_t(random() % (random() % frequent ? groups : 80));
     Row row{key * 1'000'003, "text " + std::to_string(key), std::string(key % 50, 'x'), key % 5};
     if (key % 11 == 3) row.n.reset();
     if (key % 13 == 5) row.a.reset();
@@ -172,19 +172,33 @@ void TheBestGroupsAreFound() {
         const auto limit = [&](uint16_t rows) { return GroupTopK{.column = 0, .rows = rows, .descending = true, .nulls_first = false, .keep_ties = keep_ties}; };
         Best(keys, kinds[turn % 3], limit(kWanted[turn / 3 % 3]));
         ++turn;
-        // 40 frequent keys have a third of these rows. Of the other ones nearly each has a key of its own.
+        // 80 frequent keys have a third of these rows, so each partition has more than ten of them. Of the other ones nearly each has
+        // a key of its own.
         const auto& rows = kinds[2];
         if (mask == UINT32_MAX) {
           const auto outcome = Best(keys, rows, limit(10));
           CHECK(outcome.chosen > 0 && outcome.chosen < rows.size() / 2 && !outcome.second_rounds);
         } else if (mask == 0xFFF00000u) {
-          // More groups are wanted than there are frequent keys, and of the other keys several share a hash. With ties each of them
-          // could belong to the best.
-          const auto outcome = Best(keys, rows, limit(128));
+          // More groups are wanted than there are frequent keys in a partition, and of the other keys several share a hash. So these
+          // look as if they had more rows than they have. With ties each of them could belong to the best.
+          const auto outcome = Best(keys, rows, limit(30));
           CHECK(outcome.second_rounds > 0 || !keep_ties);
         }
       }
   PartitionHooks().choice_mask = UINT32_MAX;
+}
+
+// If all keys have as many rows, and each could belong to the best because there is a second sort key, the counts are of no use. Then
+// all rows become groups at once, and not in two rounds.
+void EqualCountsAreGroupedAtOnce() {
+  for (const int64_t each : {1, 2}) {
+    std::vector<Row> rows;
+    for (int64_t r = 0; r < int64_t(kBatchRows * kBatches); ++r) rows.push_back({r / each * 1'000'003, "text " + std::to_string(r / each), "", 1});
+    for (const bool keep_ties : {false, true}) {
+      const auto outcome = Best(Keys::TextAndNumber, rows, {.column = 0, .rows = 10, .descending = true, .nulls_first = false, .keep_ties = keep_ties});
+      CHECK(!outcome.second_rounds && (keep_ties ? !outcome.chosen : outcome.chosen > 0 && outcome.chosen < rows.size() / 4));
+    }
+  }
 }
 
 // Each row could have a hash of its own, so the counts ask for that much room. Without it all rows of a partition become groups,
@@ -253,9 +267,9 @@ void AQueryFailsWithTheChoiceToo() {
 void TheChoiceNeedsNoMoreMemory() {
   const auto rows = Rows(3, 1'000'000'000, 3, 4);
   auto& hooks = PartitionHooks();
-  for (const auto& [keys, second_round] : {std::pair{Keys::Numbers, false}, std::pair{Keys::TwoTexts, true}}) {
-    // If keys share a hash, they could all belong to the best.
-    const GroupTopK limit{.column = 0, .rows = 128, .descending = true, .nulls_first = false, .keep_ties = true};
+  for (const auto& [keys, second_round] : {std::pair{Keys::Numbers, true}, std::pair{Keys::TwoTexts, false}}) {
+    // Each partition has about 20 frequent keys. Beside these, those that share a hash look frequent.
+    const GroupTopK limit{.column = 0, .rows = uint16_t(second_round ? 30 : 10), .descending = true, .nulls_first = false, .keep_ties = true};
     hooks.choice_mask = second_round ? 0xFFF00000u : UINT32_MAX;
     const auto fits = [&](size_t free) {
       try {
@@ -270,7 +284,7 @@ void TheChoiceNeedsNoMoreMemory() {
     size_t least = 48 << 10;
     while (!fits(least)) least += least / 8;
     hooks.group_all = false;
-    for (size_t free = least; free < 8 * least; free += free / 6) CHECK(fits(free));
+    for (size_t free = least; free < 8 * least; free += free / 8) CHECK(fits(free));
     CHECK(hooks.chosen_rows && bool(hooks.second_rounds) == second_round);
   }
   hooks.choice_mask = UINT32_MAX;
@@ -280,6 +294,7 @@ void TheChoiceNeedsNoMoreMemory() {
 int main() try {
   RUN(AHashCountsItsRows());
   RUN(TheBestGroupsAreFound());
+  RUN(EqualCountsAreGroupedAtOnce());
   RUN(WithoutMemoryForTheCounts());
   RUN(SumsThatDoNotFitAreFound());
   RUN(AQueryFailsWithTheChoiceToo());
