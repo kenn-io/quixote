@@ -23,8 +23,8 @@ def error_programs(random, count: int) -> tuple[list[Input], list[str]]:
     pick, chance = random.choice, random.random
     inputs = [Sizes(random, "trades", 12, 0), Sizes(random, "quotes", 20, pick([1, 1, 2]))]
     head = "\n\n".join(f"input {table.name}\n  key id : int\n  series sym : text\n  time ts : instant\n  size : int?\n  flag : bool" for table in inputs)
-    fails = ["{r}size * {r}size > 5", "{r}size * {r}size != 4", "not ({r}size * 3_000_000_000 > {r}id)", "{r}flag or {r}size * {r}size * 2 < 10"]
-    values = ["{r}size * {r}size", "{r}size * 3_000_000_000", "-{r}size", "({r}size * {r}size if {r}flag else {r}size)", "({r}size * {r}size if {r}size < 1_000_000_000 else 0)"]
+    fails = ["{r}size * {r}size > 5", "abs({r}size) * {r}size != 4", "not ({r}size * 3_000_000_000 > {r}id)", "{r}flag or {r}size * {r}size * 2 < 10"]
+    values = ["{r}size * {r}size", "abs({r}size) * {r}size", "{r}size * 3_000_000_000", "-{r}size", "({r}size * {r}size if {r}flag else {r}size)", "({r}size * {r}size if {r}size < 1_000_000_000 else 0)"]
 
     def a_program() -> str:
         groups = chance() < 0.2

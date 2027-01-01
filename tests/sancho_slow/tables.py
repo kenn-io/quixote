@@ -11,7 +11,7 @@ from .aggregates import Options, Step, aggregate, mean
 from .core import Aggregate, Expr, Members, Own, Pick, Rows, Table
 from .lines import (cut_rows, end_of_time, first_for_each, groups, known_at, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
                     stretches, valid_row, with_keys)
-from .values import (EPOCH, NeverMissing, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
+from .values import (EPOCH, NeverMissing, ProgramFails, TooLarge, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
                      stably_sorted, to_float)
 
 
@@ -58,12 +58,6 @@ def by_key(expressions: list[Expr]):
 def of_row_only(e: Expr, name: str) -> bool:
     """Whether an expression reads nothing but this walked row."""
     return e.info[0] == name if e.op == "column" else e.op not in ("pick", "there", "aggregate", "shift", "line", "at") and all(of_row_only(part, name) for part in e.parts)
-
-
-def only_overflows(e: Expr) -> bool:
-    """Whether the only error in an expression can be an int that does not fit in a sum, a difference, a product or a minus."""
-    plain = ("value", "column", "float", "if", "otherwise", "and", "or", "not", "is_missing", "same", "in", *COMPARISONS)
-    return (e.op in plain or e.op in ("+", "-", "*", "minus") and e.type.name in ("int", "duration", "float")) and all(map(only_overflows, e.parts))
 
 
 def in_parts(e: Expr | None) -> list[Expr]:
@@ -199,12 +193,23 @@ class Making:
                 for part in in_parts(e.info.line.condition):
                     if of_row_only(part, name):
                         self.value(part, row, walked)
-                open_parts = [part for part in e.parts if of_row_only(part, name) and not all(map(only_overflows, [part, *guards]))]
-                if open_parts and all(self.holds(part, row, walked) for part in guards):
-                    for part in open_parts:
-                        self.value(part, row, walked)
             except ProgramFails as error:
                 self.program.open = str(error)
+            try:
+                if not all(self.holds(part, row, walked) for part in guards):
+                    continue
+            except ProgramFails as error:
+                if not isinstance(error, TooLarge):
+                    self.program.open = str(error)
+                continue
+            for part in e.parts:
+                try:
+                    if of_row_only(part, name):
+                        self.value(part, row, walked)
+                except TooLarge:
+                    pass
+                except ProgramFails as error:
+                    self.program.open = str(error)
         if e.info.line.valid:
             line = replace(e.info.line, valid=False, cut=[(word, bound) for word, bound in e.info.line.cut if word not in ("from", "after")])
             try:

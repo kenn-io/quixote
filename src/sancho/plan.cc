@@ -1111,7 +1111,8 @@ class Planner {
     const auto around = cut && alone && !other.needs_join ? AroundOne(work, lookup) : std::nullopt;
     const auto between = cut && alone && !other.needs_join && !around ? Between(lookup, other) : std::nullopt;
     // An argument is computed for all rows, before anybody knows which ones the rows of this table ask for. So an int that does not fit is missing at first,
-    // and the rows with one are looked at below. There are seldom any. Behind a join there are only rows that somebody asks for.
+    // and the rows with one are looked at below. There are seldom any. What else can fail in such an argument waits with it. Behind a join there are only
+    // rows that somebody asks for.
     std::vector<Expr> fails, errors;
     if (around || between || (!cut && alone)) {
       const auto input = detail::BindInput(rows.schema());
@@ -1119,7 +1120,7 @@ class Planner {
         for (std::size_t i = 0; i < std::max<std::size_t>(Arguments(*value), value->filtered); ++i) {
           const auto of = Argument(work, *value, i);
           detail::ChargePlanWork(input.schema.fields.size());
-          if (!detail::OnlyOverflows(*detail::BindSelect(input, {of.Alias("")}).values[0])) continue;
+          if (!detail::MayOverflow(*detail::BindSelect(input, {of.Alias("")}).values[0])) continue;
           work.can_fail.insert({value, i});
           fails.push_back(detail::ExprAccess::Fails(of));
           errors.push_back(of.IsNull().And(of.IsNotNull()));  // That is false, or it fails.
