@@ -134,8 +134,6 @@ class DistinctParts {
     std::atomic<size_t> waiting_rows{0}, kept_rows{0}, seen_rows{0};
     std::atomic<bool> busy{false};  // A context makes a pass.
     std::atomic<uint32_t> round{0};  // Of the last pass.
-    // Only for texts, from the first pass on. It is small beside them, and with it a pass need not add those that are kept again.
-    std::optional<RowLookup<Text>> lookup;
     explicit Part(std::pmr::memory_resource* r) : waiting(r), kept(r), kept_texts(r) {}
   };
   struct Cursor {
@@ -174,7 +172,7 @@ class DistinctParts {
   size_t words() const { return RowBytes(kind_) / sizeof(int64_t); }
   size_t BlockBytes() const { return block_rows_ * RowBytes(kind_); }
   size_t SlabBlocks() const;  // In one allocation.
-  template <class Use> auto WithLookup(Context& c, Part& part, Use use);
+  template <class Use> auto WithLookup(Context& c, Use use);
   template <class Row, bool kFilter> size_t AddRows(Context& c, size_t count, size_t first_part, unsigned bits, auto row_at);
   template <class Row> void AddFiltered(Context& c, size_t count, auto row_at);
   void Start(Context& c, size_t part);
@@ -191,8 +189,8 @@ class DistinctParts {
   size_t DifferentRows(size_t part) const;
   size_t ExpectedRows(size_t part, size_t waiting) const;
   void MakePass(Context& c, size_t part);
-  void Fill(Context& c, Part& part, size_t blocks, size_t room);
-  void MakeDistinct(Context& c, Part& part, size_t block, size_t& have, size_t most);
+  void Fill(Context& c, const Part& part, size_t blocks, size_t room);
+  void MakeDistinct(Context& c, const Part& part, size_t block, size_t& have, size_t most);
   void Keep(Context& c, Part& part);
   std::optional<Rows> FinishBlock(size_t context, Progress& at, size_t first, size_t count);
 
@@ -216,7 +214,7 @@ class DistinctParts {
   // Only for texts. A block of them has those of many partitions, and it is there until all these have made a pass. So the first
   // one that is due begins a round for all.
   std::atomic<uint32_t> round_{0};
-  std::atomic<uint32_t> text_length_{0};  // On average, in the last pass.
+  std::atomic<size_t> text_length_{0};  // On average, of those that were new in the last pass.
   alignas(64) std::atomic<uint64_t> waiting_bytes_{0}, text_bytes_{0};
   size_t spill_part_ = 0;
   Progress spill_;

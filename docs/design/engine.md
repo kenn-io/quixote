@@ -352,9 +352,8 @@ file or a table with a dictionary, a context takes the text of an entry only the
 A context puts texts one after the other into large blocks, whatever their partition, and a
 pass moves only those that are new. At the end their number is enough, so nothing moves. A
 block has texts of many partitions and is free only when all of them have made a pass. So the
-first partition that is due begins a round for all. Long texts take far more memory than
-their lookup. So a partition of texts that has made a pass keeps its lookup, and the next
-passes come early, as they look only at the rows that wait.
+first partition that is due begins a round for all. Texts take far more memory than numbers,
+so the longer they are, the fewer repeats it takes for a pass.
 
 For a count beside other keys or aggregates there are two ways. A grouping with
 `count(DISTINCT x)` and other aggregates runs in one step, with a set of

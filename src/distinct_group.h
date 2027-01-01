@@ -238,14 +238,12 @@ class DistinctState {
   // How many partitions of DistinctParts it takes until the rows of each fit into the cache of a thread with their lookup, if all
   // are different. It is about the nearest power of two. Often there are fewer different ones, and partitions that are not
   // needed cost time, on an Apple M2 much of it. So rows count only up to so many bytes, each partition gets a fair number of
-  // them, and more than 128 are worth it only for many numbers. Every context also has a block for each of them, and for texts the
-  // memory of these weighs more than the cache.
+  // them, and more than 128 are worth it only for many. Every context also has a block for each of them.
   static constexpr uint64_t kMostBytes = 192 << 20, kFewestValues = 20'000, kManyValues = 1 << 23;
   static size_t PartitionsThatFit(uint64_t values, DistinctParts::Kind kind, size_t cache_bytes) {
     const uint64_t row_bytes = DistinctParts::BytesPerRow(kind);
     const uint64_t fit = std::min(values, kMostBytes / row_bytes) * row_bytes * 3 / 2 / cache_bytes;
-    const uint64_t most = values < kManyValues || kind == DistinctParts::Kind::Text ? 128
-                          : values < 4 * kManyValues || kind == DistinctParts::Kind::Pair ? 256 : 512;
+    const uint64_t most = values < kManyValues ? 128 : values < 4 * kManyValues || kind != DistinctParts::Kind::Number ? 256 : 512;
     return std::bit_floor(static_cast<size_t>(std::min({fit, values / kFewestValues, most})));
   }
   static constexpr size_t kChunkTextBytes = 64 << 10;

@@ -10,8 +10,8 @@
 #include "quixote/error.h"
 #include "raw_array.h"
 
-// Hash tables that find the rows which a set does not have yet: see DistinctParts. Most are for one pass. They are filled with
-// the rows of the set and then see the new ones, and the next pass forgets all of it and uses the same memory.
+// Hash tables that find the rows which a set does not have yet: see DistinctParts. Each one is for one pass. It is filled with
+// the rows of the set and then sees the new ones, and the next pass forgets all of it and uses the same memory.
 namespace quixote::detail {
 
 // Rows come in blocks of at most so many.
@@ -25,22 +25,21 @@ inline uint64_t HashNumber(uint64_t number) noexcept {
 }
 inline uint64_t HashPair(uint64_t key, uint64_t value) noexcept { return HashNumber(HashNumber(key) + value); }
 
-// The slots of both tables below. Every other one stays empty, so most rows find their place at the first look. In a dense table
-// it is one in four.
+// The slots of both tables below. Every other one stays empty, so most rows find their place at the first look.
 template <class Slot>
 class DistinctSlots {
  public:
-  explicit DistinctSlots(std::pmr::memory_resource* resource, bool dense = false) : slots_(resource), dense_(dense) {}
+  explicit DistinctSlots(std::pmr::memory_resource* resource) : slots_(resource) {}
   static uint64_t BytesFor(size_t rows) { return 2 * std::max(rows, kFewest) * sizeof(Slot); }
   // So many rows have room.
-  size_t room() const { return dense_ ? slots_.size() / 4 * 3 : slots_.size() / 2; }
+  size_t room() const { return slots_.size() / 2; }
   uint64_t bytes() const { return slots_.capacity() * sizeof(Slot); }
   // Until the next Reset it has no room.
   void Release() { slots_.Release(); }
 
  protected:
   void Clear(size_t rows) {
-    const size_t slots = dense_ ? std::max(rows, kFewest) / 3 * 4 + 4 : 2 * std::max(rows, kFewest);
+    const size_t slots = 2 * std::max(rows, kFewest);
     if (slots > slots_.capacity()) slots_ = RawArray<Slot>(slots_.resource());  // The old and the new ones are never there together.
     slots_.resize_uninitialized(slots);
     std::memset(slots_.data(), 0, slots * sizeof(Slot));
@@ -59,7 +58,6 @@ class DistinctSlots {
   RawArray<Slot> slots_;
 
  private:
-  const bool dense_;
   static constexpr size_t kFewest = 1024, kPrefetchFrom = 256 << 10;
 };
 
@@ -124,7 +122,7 @@ class NumberLookup : public DistinctSlots<int64_t> {
 template <class Row>
 class RowLookup : public DistinctSlots<uint64_t> {
  public:
-  explicit RowLookup(std::pmr::memory_resource* resource, bool dense = false) : DistinctSlots(resource, dense), blocks_(resource) {}
+  explicit RowLookup(std::pmr::memory_resource* resource) : DistinctSlots(resource), blocks_(resource) {}
   void Reset(size_t rows) {
     Clear(rows);
     blocks_.resize(0);
@@ -173,19 +171,6 @@ class RowLookup : public DistinctSlots<uint64_t> {
       }
     }
     return found;
-  }
-
-  // For a table that stays when the pass is over. The rows that were new move behind the others of the set. Both places count all
-  // rows that the blocks before them can have.
-  void Move(uint64_t hash, size_t from, size_t to) {
-    size_t at = First(hash);
-    while (slots_[at] != Slot(hash, from + 1)) at = After(at);
-    slots_[at] = Slot(hash, to + 1);
-  }
-  // Then these are the blocks from `first` on, `count` in all.
-  void SetBlocks(size_t first, size_t count, auto block) {
-    blocks_.resize(first);
-    for (size_t i = first; i < count; ++i) blocks_.push_back(block(i));
   }
 
  private:

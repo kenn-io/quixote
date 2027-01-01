@@ -77,7 +77,7 @@ std::vector<Input> Inputs() {
       {"pairs of zeros", Kind::Pair, 5'000, [](size_t i) { return Row{static_cast<int64_t>(i % 3 == 0 ? i : 0), static_cast<int64_t>(i % 3 == 1 ? i : 0)}; }},
       {"most without a key", Kind::Pair, 8'000, [](size_t i) { return i % 4 ? Row{{}, static_cast<int64_t>(i % 2'003)} : Row{0, static_cast<int64_t>(i % 503)}; }},
       {"texts", Kind::Text, 8'000, [=](size_t i) { return text(i % 2'003 ? std::to_string(i % 2'003) : std::string()); }},
-      // So many that a context needs several blocks for them, and each partition makes several passes.
+      // A context needs several blocks for these, and each partition makes several passes.
       {"long texts", Kind::Text, 12'000, [=](size_t i) { return text(std::string(i % 3 ? 200 : 2'000, 'x') + std::to_string(i % 5 ? i : i % 999)); }, 16},
       {"one very long text", Kind::Text, 2'000, [=](size_t i) { return text(i == 1'000 ? std::string(3 << 20, 'y') : std::to_string(i)); }},
       // Many texts have the same hash, so that only their bytes tell them apart.

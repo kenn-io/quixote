@@ -308,11 +308,13 @@ bool DistinctParts::IsDue(size_t p, size_t waiting) {
   return waiting >= kept / 2 && waiting_bytes_.load(std::memory_order_relaxed) + text_bytes_.load(std::memory_order_relaxed) >= budget_->state()->Room() / 8;
 }
 
-// One repeat for so many different rows makes a pass worth it. The first one of a partition of texts makes a lookup that stays, so
-// the repeats have to take more memory than that. Those after it cost little.
+// One repeat for so many different rows makes a pass worth it. A pass reads only the hashes of the texts that are kept. So it takes
+// as long for short ones as for long ones, and saves more memory the longer they are. The first one copies all texts, and if few
+// repeat, it need not come.
 size_t DistinctParts::Share(size_t p) const {
   if (kind_ != Kind::Text) return 1;
-  return KeptRows(p) ? 32 : std::clamp<size_t>(text_length_.load(std::memory_order_relaxed) / 16, 4, 16);
+  const size_t share = std::clamp<size_t>(text_length_.load(std::memory_order_relaxed) / 16, 4, 8);
+  return KeptRows(p) ? share : share / 2;
 }
 
 // How many different rows a partition seems to have, with those that wait. Nothing knows that for rows without a key.
@@ -330,17 +332,17 @@ size_t DistinctParts::ExpectedRows(size_t p, size_t waiting) const {
 }
 
 template <class Use>
-auto DistinctParts::WithLookup(Context& c, Part& part, Use use) {
+auto DistinctParts::WithLookup(Context& c, Use use) {
   switch (kind_) {
     case Kind::Number: return use(c.numbers, [](const Block& block) { return block.rows; });
     case Kind::Pair: return use(c.pairs, [](const Block& block) { return reinterpret_cast<Pair*>(block.rows); });
-    default: return use(part.lookup ? *part.lookup : c.texts, [](const Block& block) { return reinterpret_cast<Text*>(block.rows); });
+    default: return use(c.texts, [](const Block& block) { return reinterpret_cast<Text*>(block.rows); });
   }
 }
 
 // Begins a lookup of `room` rows with those that the partition keeps and the new ones of the first blocks of the pass.
-void DistinctParts::Fill(Context& c, Part& part, size_t blocks, size_t room) {
-  WithLookup(c, part, [&](auto& lookup, auto rows) {
+void DistinctParts::Fill(Context& c, const Part& part, size_t blocks, size_t room) {
+  WithLookup(c, [&](auto& lookup, auto rows) {
     lookup.Reset(room);
     for (const auto& block : part.kept) lookup.AddDifferent(rows(block), block.count);
     for (const auto& block : std::span(c.pass).first(blocks)) lookup.AddDifferent(rows(block), block.count);
@@ -348,11 +350,11 @@ void DistinctParts::Fill(Context& c, Part& part, size_t blocks, size_t room) {
 }
 
 // Leaves the rows of a block that are new, after those of the blocks before it. `have` is the number of rows so far.
-void DistinctParts::MakeDistinct(Context& c, Part& part, size_t block, size_t& have, size_t most) {
+void DistinctParts::MakeDistinct(Context& c, const Part& part, size_t block, size_t& have, size_t most) {
   auto& rows = c.pass[block];
-  const auto room = WithLookup(c, part, [](auto& lookup, auto) { return lookup.room(); });
-  if (room < have + rows.count) Fill(c, part, block, std::max(have + rows.count, part.lookup ? room + room / 2 : std::min(most, 2 * room)));
-  rows.count = static_cast<uint32_t>(WithLookup(c, part, [&](auto& lookup, auto at) { return lookup.AddNew(at(rows), rows.count); }));
+  const auto room = WithLookup(c, [](auto& lookup, auto) { return lookup.room(); });
+  if (room < have + rows.count) Fill(c, part, block, std::max(have + rows.count, std::min(most, 2 * room)));
+  rows.count = static_cast<uint32_t>(WithLookup(c, [&](auto& lookup, auto at) { return lookup.AddNew(at(rows), rows.count); }));
   have += rows.count;
 }
 
@@ -370,7 +372,7 @@ void DistinctParts::MakePass(Context& c, size_t p) {
     }
     const size_t before = KeptRows(p), most = before + waiting;
     size_t kept = before;
-    const auto needed = LookupBytes(most), has = WithLookup(c, part, [](auto& lookup, auto) { return lookup.bytes(); });
+    const auto needed = LookupBytes(most), has = WithLookup(c, [](auto& lookup, auto) { return lookup.bytes(); });
     const auto room = room_ && needed > has ? room_->Take(*budget_->state(), needed - has) : std::optional<GrowthRoom::Taken>(std::in_place);
     if (!room) {
       std::lock_guard lock(part.mutex);
@@ -381,10 +383,7 @@ void DistinctParts::MakePass(Context& c, size_t p) {
     }
     waiting_bytes_.fetch_sub(waiting * RowBytes(kind_), std::memory_order_relaxed);
     part.round.store(round_.load(std::memory_order_relaxed), std::memory_order_relaxed);
-    if (kind_ != Kind::Text || !part.lookup) {
-      if (kind_ == Kind::Text) part.lookup.emplace(resource_, true);
-      Fill(c, part, 0, ExpectedRows(p, waiting));
-    }
+    Fill(c, part, 0, ExpectedRows(p, waiting));
     for (size_t b = 0; b < c.pass.size(); ++b) MakeDistinct(c, part, b, kept, most);
     Keep(c, part);
     part.kept_rows.store(kept, std::memory_order_relaxed);
@@ -407,26 +406,14 @@ void DistinctParts::Keep(Context& c, Part& part) {
     size_t count = 0;
     each([&](const Text& text) { bytes += sizeof(uint32_t) + text.View().size(), ++count; });
     if (bytes) {
-      text_length_.store(static_cast<uint32_t>(std::min<size_t>(bytes / count, UINT32_MAX)), std::memory_order_relaxed);
+      text_length_.store(bytes / count, std::memory_order_relaxed);
       part.kept_texts.reserve(part.kept_texts.size() + 1);
       auto& texts = *part.kept_texts.emplace_back(NewTextBlock(bytes));
       each([&](Text& text) { text.bytes = Write(texts, text.View()); });
     }
     for (auto& block : c.pass) LeaveTexts(block);
   }
-  const size_t blocks = part.kept.size();
-  for (size_t b = 0; b < c.pass.size(); ++b) {
-    auto& block = c.pass[b];
-    if (part.lookup) {
-      // The blocks of the pass came after those that are kept. The rows go behind the last one.
-      const size_t from = (blocks + b) * kDistinctBlockRows;
-      const auto* const texts = reinterpret_cast<const Text*>(block.rows);
-      size_t at = part.kept.empty() ? 0 : (part.kept.size() - 1) * kDistinctBlockRows + part.kept.back().count;
-      for (size_t i = 0; i < block.count; ++i, ++at) {
-        if (at % kDistinctBlockRows == block_rows_) at += kDistinctBlockRows - block_rows_;
-        part.lookup->Move(texts[i].hash, from + i, at);
-      }
-    }
+  for (auto& block : c.pass) {
     size_t moved = 0;
     if (!part.kept.empty()) {
       auto& last = part.kept.back();
@@ -443,7 +430,6 @@ void DistinctParts::Keep(Context& c, Part& part) {
     }
   }
   c.pass.clear();
-  if (part.lookup) part.lookup->SetBlocks(blocks, part.kept.size(), [&](size_t b) { return reinterpret_cast<const Text*>(part.kept[b].rows); });
   // A context that makes more passes than others must not collect all blocks.
   if (const size_t most = parts_.size() + 64; c.free.size() > 2 * most) {
     std::lock_guard lock(slabs_mutex_);
@@ -465,7 +451,7 @@ std::optional<DistinctParts::Rows> DistinctParts::FinishBlock(size_t context, Pr
       parts_[p].waiting.clear();
       at.most += WaitingRows(p);
     }
-    if (!c.pass.empty() && !part.lookup) Fill(c, part, 0, ExpectedRows(first, at.most - at.rows));
+    if (!c.pass.empty()) Fill(c, part, 0, ExpectedRows(first, at.most - at.rows));
   }
   const bool without_key = first >= hashed_;
   const size_t next = at.block++;
@@ -476,7 +462,6 @@ std::optional<DistinctParts::Rows> DistinctParts::FinishBlock(size_t context, Pr
   }
   for (auto& block : c.pass) LeaveTexts(block);
   c.pass.clear();
-  part.lookup.reset();
   at = {};
   return std::nullopt;
 }
@@ -491,7 +476,7 @@ std::optional<DistinctParts::Rows> DistinctParts::NextToSpill() {
       const size_t waiting = WaitingRows(spill_part_), most = kept + waiting;
       c.pass.swap(part.waiting);
       if (waiting && budget_->state()->Room() / 2 >= LookupBytes(most)) {
-        if (!part.lookup) Fill(c, part, 0, ExpectedRows(spill_part_, waiting));
+        Fill(c, part, 0, ExpectedRows(spill_part_, waiting));
         for (size_t b = 0; b < c.pass.size(); ++b) MakeDistinct(c, part, b, kept, most);
       }
       part.kept.insert(part.kept.end(), c.pass.begin(), c.pass.end());

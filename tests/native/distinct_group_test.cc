@@ -191,7 +191,7 @@ void PartitionsFitTheCache() {
   CHECK(partitions({.input_rows = 15'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
   // Pairs and texts take more memory on their way.
   CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 256);
-  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 128);
+  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 256);
   // With a small limit, additional ones have to be small beside it.
   CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 64);
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
