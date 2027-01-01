@@ -1012,7 +1012,9 @@ void JoinsTellTheSourceTheirKeys() {
       {"SELECT k FROM keys WHERE k IN (SELECT n FROM events)", "1:2..8"},
       {"SELECT k FROM mixed WHERE NOT EXISTS (SELECT 1 FROM events WHERE n = k)", "1:7..11"},
       {"SELECT k FROM mixed WHERE EXISTS (SELECT 1 FROM events WHERE n = k)", "1:7..11"},
-      {"SELECT k, id FROM mixed LEFT JOIN events ON id = k", ""},
+      {"SELECT k, id FROM mixed LEFT JOIN events ON id = k", "0:7..11"},
+      {"SELECT k, id FROM events RIGHT JOIN keys ON id = k", "0:2..8"},
+      {"SELECT k, id FROM nulls LEFT JOIN events ON id = k", "-"},
       {"SELECT k, (SELECT max(id) FROM events WHERE n = k) FROM mixed", "1:7..11"},
       // The order below the join has to see every row.
       {"SELECT id FROM (SELECT id FROM events ORDER BY id DESC LIMIT 95) e JOIN keys ON id = k", ""},
