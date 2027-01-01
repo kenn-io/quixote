@@ -193,19 +193,19 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
   EnableParquetSql(session);
   Run(session, {"CREATE TABLE few AS SELECT range AS id, range % 5 AS k, TIMESTAMP '2026-01-05 10:00:00' + range * INTERVAL 7 MINUTE AS ts FROM range(20)",
                 "CREATE TABLE many AS SELECT range AS id, range % 5 AS k, TIMESTAMP '2026-01-05 10:00:00' + range * INTERVAL 1 SECOND AS ts FROM range(5000)"});
-  const std::string near = " m.ts BETWEEN f.ts - INTERVAL 1 MINUTE AND f.ts + INTERVAL 1 MINUTE", both = "ON f.k = m.k AND" + near;
+  const std::string around = " m.ts BETWEEN f.ts - INTERVAL 1 MINUTE AND f.ts + INTERVAL 1 MINUTE", both = "ON f.k = m.k AND" + around;
   const auto counts = [](const std::string& from) { return "SELECT count(*) AS n, count(m.id) AS found, count(f.id) AS few FROM " + from; };
   Check(session, {
       {counts("few f JOIN many m " + both), {}, {{20}}, {{"inner"}}}, {counts("many m JOIN few f " + both), {}, {{20}}, {{"inner"}}},
-      {counts("few f, many m WHERE f.k = m.k AND" + near), {}, {{20}}, {{"inner"}}},
+      {counts("few f, many m WHERE f.k = m.k AND" + around), {}, {{20}}, {{"inner"}}},
       {counts("few f LEFT JOIN many m " + both), {}, {{20}}, {{"right"}}}, {counts("many m LEFT JOIN few f " + both), {}, {{20}}, {{"left"}}},
       {counts("few f RIGHT JOIN many m " + both), {}, {{20}}, {{"left"}}}, {counts("few f FULL JOIN many m " + both), {}, {{20}}, {{"full"}}},
       // The tables come in the order of FROM, and each join can keep either side.
       {counts("many m JOIN few f " + both + " JOIN few g ON g.id = f.id"), {}, {{20, 20}}}, {counts("few f JOIN many m " + both + " JOIN many o ON o.id = m.id"), {}, {{20, 283}}},
-      {"SELECT f.id, EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND" + near + ") AS found FROM few f", {}, {{20}}},
-      {"SELECT f.id, m.id FROM few f LEFT JOIN LATERAL (SELECT * FROM many m WHERE m.k = f.k AND" + near + ") m ON true", {}, {{20, 20}}},
+      {"SELECT f.id, EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND" + around + ") AS found FROM few f", {}, {{20}}},
+      {"SELECT f.id, m.id FROM few f LEFT JOIN LATERAL (SELECT * FROM many m WHERE m.k = f.k AND" + around + ") m ON true", {}, {{20, 20}}},
       // A semi join stops at the first match, and another one could come first.
-      {"SELECT f.id FROM few f WHERE EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND" + near + ")", {}, {{5000}}}});
+      {"SELECT f.id FROM few f WHERE EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND" + around + ")", {}, {{5000}}}});
 
   // One row of a file has no partner, and its product does not fit. The keys of the other side drop the row before the product, so it is no error,
   // and it must not become one. So here the larger side stays in memory.
