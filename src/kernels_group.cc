@@ -95,7 +95,8 @@ void InternText(StringPool& pool, const StringColumnView& strings, uint64_t begi
   }
 }
 
-// Interns the texts of up to 16 bytes that `known` has, and lists the other rows in `rest`. Returns how many those are.
+// Finds the strings of the texts that `known` has, and lists the other rows in `rest`. Returns how many those are. Reads the buffer of
+// the column 16 bytes at a time, but never behind its end.
 template <class Offset, bool nullable, bool chosen>
 size_t FindShortTexts(const ShortTexts& known, const Column& column, uint64_t begin, size_t first, size_t count, Selection selection, size_t stride,
                       int64_t* ids, uint8_t* valid, uint32_t* rest) {
@@ -125,11 +126,11 @@ size_t FindShortTexts(const ShortTexts& known, const Column& column, uint64_t be
   return left;
 }
 
-// Makes the table, if it takes little of the memory that is left.
-bool MakeShortTexts(const KernelScratch& kernels, ShortTexts& known, size_t places) {
-  if (!TakesLittle(kernels, ShortTexts::Bytes(places) / sizeof(uint32_t))) return false;
+// Runs `make` and returns true, or returns false if the query does not have the memory that it takes.
+template <class Make>
+bool HasMemoryTo(Make make) {
   try {
-    known.Make(places);
+    make();
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
     return false;
@@ -137,19 +138,18 @@ bool MakeShortTexts(const KernelScratch& kernels, ShortTexts& known, size_t plac
   return true;
 }
 
+// Makes the table, if it takes little of the memory that is left.
+bool MakeShortTexts(const KernelScratch& kernels, ShortTexts& known, size_t places) {
+  return TakesLittle(kernels, ShortTexts::Bytes(places) / sizeof(uint32_t)) && HasMemoryTo([&] { known.Make(places); });
+}
+
 // What is known of the short texts of a key, or null if the next batch does better without that. Each context has one.
 ShortTexts* ShortTextsOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, size_t rows) {
   if (rows < 256) return nullptr;
   auto& all = scratch.short_texts;
-  try {
-    while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
-    if (all[key].Rests()) return nullptr;
-    if (!all[key].places() && !MakeShortTexts(kernels, all[key], ShortTexts::kPlaces)) return nullptr;
-  } catch (const EngineError& error) {
-    if (error.code() != ErrorCode::ResourceLimit) throw;
-    return nullptr;
-  }
-  return &all[key];
+  while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  auto& known = all[key];
+  return !known.Rests() && (known.places() || MakeShortTexts(kernels, known, ShortTexts::kPlaces)) ? &known : nullptr;
 }
 
 // The same as InternText for a column of plain texts, many of which are short and come again.
@@ -161,6 +161,7 @@ void InternShortTexts(const KernelScratch& kernels, ShortTexts& known, StringPoo
   std::array<uint8_t, kTile> new_valid;
   const StringColumnView strings(column);
   const auto intern = [&](size_t left) {
+    for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
     InternText(pool, strings, begin, left, std::span<const uint32_t>(numbers).first(left), 1, new_ids.data(), new_valid.data());
     for (size_t i = 0; i < left; ++i) {
       ids[rest[i] * stride] = new_ids[i];
@@ -182,19 +183,14 @@ void InternShortTexts(const KernelScratch& kernels, ShortTexts& known, StringPoo
     const auto left = column.offset_width == 8 ? find.template operator()<int64_t>() : find.template operator()<int32_t>();
     found += count - left;
     if (first + count == kLook && 2 * found < kLook &&
-        // If one of twelve rows has a text that came before, there are up to about 5,000 different ones. The large table has room for them.
-        // With more it would still have some, but it would be slower than the pool.
-        !(12 * found >= kLook && known.places() < ShortTexts::kMostPlaces && MakeShortTexts(kernels, known, ShortTexts::kMostPlaces))) {
+        !(known.WantsMore(kLook, found) && MakeShortTexts(kernels, known, ShortTexts::kMostPlaces))) {
       // The first rows tell that it does not pay. These have been looked for already, so the others only have to be interned.
       known.Judge(kLook, found);
-      for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
       intern(left);
       const auto others = selection ? Selection(selection->subspan(kLook)) : Selection{};
       return InternText(pool, strings, begin + (selection ? 0 : kLook), rows - kLook, others, stride, ids + kLook * stride, valid + kLook * stride);
     }
-    if (!left) continue;
-    for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
-    intern(left);
+    if (left) intern(left);
   }
   known.Judge(rows, found);
 }
@@ -208,12 +204,7 @@ EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, siz
   auto& known = all[key];
   known.dictionary.reset();
   if (known.ids.capacity() < column.children->length && !TakesLittle(kernels, column.children->length)) return nullptr;
-  try {
-    known.ids.assign(column.children->length, 0);
-  } catch (const EngineError& error) {
-    if (error.code() != ErrorCode::ResourceLimit) throw;
-    return nullptr;
-  }
+  if (!HasMemoryTo([&] { known.ids.assign(column.children->length, 0); })) return nullptr;
   known.dictionary = column.children;
   return &known;
 }

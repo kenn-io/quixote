@@ -173,22 +173,32 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         continue;
       }
       const StringColumnView strings(column);
+      StringValue previous;
+      int64_t previous_id = 0;
+      const auto intern = [&](const StringValue& text) {
+        if (text != previous) {
+          previous_id = group.InternKey(*text);
+          previous = text;
+        }
+        return previous_id;
+      };
       if (auto*& known = short_texts[c]) {
         for (size_t i = 0; i < n; ++i) {
           const auto text = strings.Get(begin + row(i));
           if (!text) {
+            ++found[c];
             add(i, false, 0);
             continue;
           }
           if (text->size() > ShortText::kMost) {
-            add(i, true, group.InternKey(*text));
+            add(i, true, intern(text));
             continue;
           }
           const auto words = strings.HasBytes(*text, ShortText::kMost) ? ShortText::ReadAll(text->data(), text->size()) : ShortText::Read(*text);
           auto id = int64_t{known->Find(words, text->size())} - 1;
           found[c] += id >= 0;
           if (id < 0) {
-            id = group.InternKey(*text);
+            id = intern(text);
             known->Add(words, text->size(), id);
           }
           add(i, true, id);
@@ -199,8 +209,6 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         }
         continue;
       }
-      StringValue previous;
-      int64_t previous_id = 0;
       for (size_t i = 0; i < n; ++i) {
         const auto r = row(i);
         bool present;
@@ -208,13 +216,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         if (type.has_byte_offsets()) {
           const auto text = strings.Get(begin + r);
           present = text.has_value();
-          if (present) {
-            if (text != previous) {
-              previous_id = group.InternKey(*text);
-              previous = text;
-            }
-            value = previous_id;
-          }
+          if (present) value = intern(text);
         } else {
           present = !column.validity.size() || bits::GetBit(bitmap, lanes.offset + r);
           if (present) value = lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r);

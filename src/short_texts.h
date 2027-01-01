@@ -78,7 +78,12 @@ class ShortTexts {
   bool TakeOffer() noexcept { return std::exchange(offered_, false); }
   // A grouping by long or by many different texts finds few of its rows here. Then it tries only some batches.
   bool Rests() noexcept { return rest_ && rest_--; }
+  // Whether the larger table would have room for all texts, where so few of these rows were found that the small one does not pay. If one
+  // of twelve rows has a text that came before among the first 1,024 ones, there are about 5,000 different texts. Later, the small table
+  // is full, and a third of the rows tells the same. With more texts the large table would still find some, but be slower than the pool.
+  bool WantsMore(size_t rows, size_t found) const noexcept { return places() < kMostPlaces && (judged_ ? 3 : 12) * found >= rows; }
   void Judge(size_t rows, size_t found) noexcept {
+    judged_ = true;
     if (2 * found >= rows) pause_ = 1;
     else rest_ = pause_ = std::min(2 * pause_, 64u);
   }
@@ -90,6 +95,6 @@ class ShortTexts {
   std::pmr::vector<Entry> entries_;
   int shift_ = 0;
   uint32_t rest_ = 0, pause_ = 1;
-  bool offered_ = false;
+  bool offered_ = false, judged_ = false;
 };
 }  // namespace quixote::detail
