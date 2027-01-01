@@ -1730,8 +1730,8 @@ class State final : public ScanState {
     }
     claims_.push_back(parts_.size());
     // Joined parts are read as a whole, also the columns that otherwise wait for a row to pass. With texts that can take longer than it
-    // saves. And it can fail where nobody would have looked at a damaged text, or at a number that is not in its dictionary.
-    bool waits = later_columns_->size && NeedsNormalize(&later_columns_->others.schema);
+    // saves.
+    bool waits = false;
     for (size_t i = 0; i < outputs_.size(); ++i) waits = waits || (!outputs_[i].early && table_->schema.fields[wanted_outputs_[i]].type.has_byte_offsets());
     if (parts_.size() < kManyBatches || waits || !first_columns_->keys.empty() || !later_columns_->keys.empty() ||
         std::ranges::any_of(columns_, [&](size_t column) { return table_->schema.fields[column].type.is_nested(); })) joins_ = false;
@@ -1907,39 +1907,38 @@ class State final : public ScanState {
     const auto& budget = *budget_->state();
     if (c.part == c.last || c.apart || (!kept_tables_ && budget.Used() > budget.limit / 4)) return false;
     const auto most = JoinedBytes(budget);
-    std::array<std::vector<Batch>, 2> read;  // The columns that are read at once, and the others.
-    const std::array<const ColumnSet*, 2> sets{&*first_columns_, &*later_columns_};
+    const std::array<const ColumnSet*, 2> sets{&*first_columns_, &*later_columns_};  // The columns that are read at once, and the others.
+    std::array<std::vector<Column>, 2> columns;
     uint64_t rows = 0, bytes = 0;
     size_t count = 0;
-    for (; c.part - 1 + count != c.last; ++count) {
-      const auto& next = parts_[c.part - 1 + count];
-      uint64_t more = 0;
-      for (size_t s = 0; s < sets.size(); ++s) {
-        if (!sets[s]->size) continue;
-        const auto& batch = read[s].emplace_back(ReadRows(batches_, sets[s]->others, next.batch, next.begin, next.rows));
-        for (size_t i = 0; i < Columns(batch).size(); ++i) more += ColumnRangeBytes(batch.schema().fields[i].type, Columns(batch)[i], 0, next.rows);
-      }
-      if (count && bytes + more + (rows + next.rows) * made_row_bytes_ > most) break;
-      rows += next.rows;
-      bytes += more;
-    }
-    // As if all rows were as long as these.
-    if (count == 1 || bytes > SmallBytes(kept_tables_ && !filtering_) * count || (kept_tables_ && !CopiesFit(budget, kept_tables_, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
-      c.apart = true;
-      return false;
-    }
-    std::array<std::vector<Column>, 2> columns;
     try {
-      for (size_t s = 0; s < sets.size(); ++s) {
+      std::array<std::vector<Batch>, 2> read;
+      for (; c.part - 1 + count != c.last; ++count) {
+        const auto& next = parts_[c.part - 1 + count];
+        uint64_t more = 0;
+        for (size_t s = 0; s < sets.size(); ++s) {
+          if (!sets[s]->size) continue;
+          const auto& batch = read[s].emplace_back(ReadRows(batches_, sets[s]->others, next.batch, next.begin, next.rows));
+          for (size_t i = 0; i < Columns(batch).size(); ++i) more += ColumnRangeBytes(batch.schema().fields[i].type, Columns(batch)[i], 0, next.rows);
+        }
+        if (count && bytes + more + (rows + next.rows) * made_row_bytes_ > most) break;
+        rows += next.rows;
+        bytes += more;
+      }
+      // As if all rows were as long as these.
+      c.apart = count == 1 || bytes > SmallBytes(kept_tables_ && !filtering_) * count || (kept_tables_ && !CopiesFit(budget, kept_tables_, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)));
+      for (size_t s = 0; s < sets.size() && !c.apart; ++s) {
         if (!sets[s]->size) continue;
         const auto joined = JoinBatches(budget_, std::span(read[s]).first(count));
         columns[s].assign(Columns(joined).begin(), Columns(joined).end());
       }
     } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
-      c.apart = true;  // The query can do without the copies.
-      return false;
+      // The query can do without the copies if there is no memory for them. And a value that is damaged only counts if a row of its part
+      // passes the filter. The parts tell that, one by one.
+      if (error.code() == ErrorCode::Cancelled) throw;
+      c.apart = true;
     }
+    if (c.apart) return false;
     c.first = std::move(columns[0]);
     c.later = std::move(columns[1]);
     c.first_dicts.assign(c.first.size(), nullptr);
