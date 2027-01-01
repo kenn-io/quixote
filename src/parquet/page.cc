@@ -79,16 +79,20 @@ bool FindPages(const File& file, const ColumnRange& column, int64_t rows, int64_
       if (!size && (to.size() > usual.size() || wanted < to.size())) return false;
       if (!size) larger.resize(PageInput::kLookahead);
     }
-    const auto next = offset + static_cast<int64_t>(size) + header.compressed_page_size;
-    if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0 || next > chunk_end) return false;
+    const auto bytes = static_cast<int64_t>(size) + header.compressed_page_size, next = offset + bytes;
+    if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0 || next > chunk_end || bytes > INT32_MAX) return false;
     int64_t here = 0;
-    if (header.type == parquet_format::PageType::DATA_PAGE && header.__isset.data_page_header) here = header.data_page_header.num_values;
-    else if (header.type == parquet_format::PageType::DATA_PAGE_V2 && header.__isset.data_page_header_v2 &&
-             header.data_page_header_v2.num_rows == header.data_page_header_v2.num_values) here = header.data_page_header_v2.num_rows;
-    else if (header.type != parquet_format::PageType::DICTIONARY_PAGE || !header.__isset.dictionary_page_header || row) return false;
-    if (here < 0 || here > rows - row) return false;
+    if (header.type == parquet_format::PageType::DICTIONARY_PAGE) {
+      if (!header.__isset.dictionary_page_header || row) return false;
+    } else {
+      if (header.type == parquet_format::PageType::DATA_PAGE && header.__isset.data_page_header) here = header.data_page_header.num_values;
+      else if (header.type == parquet_format::PageType::DATA_PAGE_V2 && header.__isset.data_page_header_v2 &&
+               header.data_page_header_v2.num_rows == header.data_page_header_v2.num_values) here = header.data_page_header_v2.num_rows;
+      // A page without rows is allowed, but a reader that has the places of its pages takes them one after the other.
+      if (here <= 0 || here > rows - row) return false;
+    }
     for (; mark != marks.end() && mark->row < row + here; ++mark) mark->Set(offset, row);
-    if (here && (!row || row + here > begin)) pages.push_back({offset, row, static_cast<int32_t>(next - offset), static_cast<int32_t>(here)});
+    if (here && (!row || row + here > begin)) pages.push_back({offset, row, static_cast<int32_t>(bytes), static_cast<int32_t>(here)});
     const bool first = here && !row;
     row += here;
     offset = next;

@@ -72,6 +72,7 @@ struct PageLayout {
   bool page_counts = false;  // Whether the footer says how many pages of each column have which encoding.
   std::optional<Schema> arrow = {};  // What the footer says about the types, as Arrow writers do. It tells 64-bit offsets.
   std::function<void(PageParts&, size_t row)> page = {};  // Changes the page of each column that begins with this row.
+  std::function<std::string(const PageParts&, size_t row)> after = {};  // What follows this page, before the next one.
 };
 
 inline format::SchemaElement PageType(const std::string& name, format::Type::type type, bool nullable = false) {
@@ -515,6 +516,7 @@ inline std::shared_ptr<const Bytes> MakeFile(const std::vector<PageColumn>& colu
         all.push_back({groups.size(), chunks.size(), row, stop - row, file.size(), bytes.size(), file.size() + header});
         whole += static_cast<int64_t>(page.values.size() + page.definition.value_or("").size());
         file += bytes;
+        if (layout.after) file += layout.after(page, row);
       }
       meta.__set_type(type.type);
       meta.__set_encodings({encodings.begin(), encodings.end()});

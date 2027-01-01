@@ -185,6 +185,26 @@ void WrongRows(const KindRows& rows, bool version_2) {
     CHECK(!as_before.error.empty() && as_before == Ask(file, SIZE_MAX, above));
   }
 }
+// A page without rows is allowed, and the reader passes over it.
+void EmptyPages(bool version_2) {
+  std::vector<int64_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  std::vector<std::optional<std::string>> texts;
+  for (const auto id : ids) texts.push_back(id % 7 ? std::optional("text " + std::to_string(id % 50)) : std::nullopt);
+  const std::vector<PageColumn> columns{Integers("id", ids), Texts("plain", texts, Coding::Plain, true), Texts("coded", texts, Coding::Dictionary, true)};
+  const PageLayout layout{.group_rows = kGroup, .page_rows = 100, .version_2 = version_2, .page_counts = true, .after = [&](const PageParts& page, size_t row) {
+    if (row % 1000 != 300) return std::string();
+    PageParts empty{.values = page.encoding == format::Encoding::RLE_DICTIONARY ? page.values.substr(0, 1) : "", .encoding = page.encoding};
+    if (page.definition) empty.definition = "";
+    return DataPage(empty, version_2);
+  }};
+  const auto file = MakeFile(columns, layout);
+  for (const auto& above : {std::function<Query(Query)>(kAll), std::function<Query(Query)>(Most)}) {
+    const auto as_before = Ask(file, 0, above);
+    CHECK(as_before.error.empty() && as_before.cells[0].size() >= kRows - 100);
+    CHECK(as_before == Ask(file, SIZE_MAX, above));
+  }
+}
 }  // namespace
 
 int main() {
@@ -205,4 +225,6 @@ int main() {
   RUN(DamagedPages(rows, {.group_rows = kGroup, .page_rows = 100, .page_counts = true}));
   RUN(WrongRows(rows, false));
   RUN(WrongRows(rows, true));
+  RUN(EmptyPages(false));
+  RUN(EmptyPages(true));
 }

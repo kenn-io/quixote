@@ -728,7 +728,7 @@ class State final : public ScanState {
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   std::span<const uint64_t> PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const;
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, const ScanProjection& projection);
-  bool SeemInMemory(std::span<const size_t> large) const;
+  bool SeemInMemory(std::span<const size_t> unindexed) const;
   struct Range { size_t group; uint64_t begin, end; bool split; };
   std::optional<Range> RangeAt(size_t ticket) const;
   // What a reader can take next: the ticket, the one behind it, and the rows. No rows if none are left that the query needs.
@@ -2275,7 +2275,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   const auto& groups = plan_.metadata.groups;
   auto split = [&](size_t g, uint64_t count, bool located) {
     const uint64_t rows = groups[GroupAt(g)].rows, step = rows / count, extra = rows % count;
-    auto* marks = located && count > 1 && !groups[GroupAt(g)].indexed
+    auto* marks = located && count > 1
         ? &page_marks_.try_emplace(GroupAt(g), selected_.size() * (count - 1)).first->second : nullptr;
     for (uint64_t i = 1; i < count; ++i) {
       const auto row = static_cast<int64_t>(step * i + std::min(extra, i));
@@ -2285,20 +2285,26 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   };
   const bool filters = !predicates_.empty() || !keys.empty();
   // How many parts the group has if a context may read so much ahead. If the pages are not known, each part walks over all of them
-  // before its own, and a filter can leave so little to do that this takes longer than all the rest.
+  // before its own, and a filter can leave so little to do that this takes longer than all the rest. `located` says that contexts
+  // can find the pages at once although the group has no index.
   const auto parts_of = [&](const RowGroup& group, bool located) -> uint64_t {
-    return located || !filters ? plan_.PartsAhead(group, selected_, part_bytes, contexts, located) : 1;
+    return group.indexed || located || !filters ? plan_.PartsAhead(group, selected_, part_bytes, contexts, located) : 1;
   };
-  // Divides the groups that `survives` names. `count_of` says into how many parts, if contexts can find any page at once or not.
+  // Divides the groups that `survives` names. `count_of` says into how many parts, see parts_of.
   const auto split_all = [&](const auto& survives, const auto& count_of) {
-    std::pmr::vector<size_t> large(&resource_);
-    for (size_t g = 0; g < groups.size(); ++g)
-      if (const auto& group = groups[GroupAt(g)]; count_of(group, true) > 1 && survives(group)) large.push_back(g);
+    std::pmr::vector<size_t> large(&resource_), unindexed(&resource_);
+    for (size_t g = 0; g < groups.size(); ++g) {
+      const auto& group = groups[GroupAt(g)];
+      if (count_of(group, !group.indexed) < 2 || !survives(group)) continue;
+      large.push_back(g);
+      if (!group.indexed) unindexed.push_back(g);
+    }
     // Without an index they go from header to header. If these are not in memory, each one is a read that waits for the last one.
-    const bool in_memory = !plan_.positions && SeemInMemory(large);
+    const bool in_memory = !plan_.positions && !unindexed.empty() && SeemInMemory(unindexed);
     for (const auto g : large) {
-      const bool located = groups[GroupAt(g)].indexed || in_memory;
-      split(g, count_of(groups[GroupAt(g)], located), located);
+      const auto& group = groups[GroupAt(g)];
+      const bool located = !group.indexed && in_memory;
+      split(g, count_of(group, located), located);
     }
   };
   // All contexts have a row group to read, but few of these fit in memory at once.
@@ -2332,12 +2338,11 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
 
 // Looks at eight places in the columns that the scan reads, of 16 of these row groups at most. Opening a thousand files would take
 // longer than some queries.
-bool State::SeemInMemory(std::span<const size_t> large) const {
+bool State::SeemInMemory(std::span<const size_t> unindexed) const {
   if (nested_selected_ || plan_.ReadsHostFiles()) return false;
-  const auto looks = std::min<size_t>(large.size(), 16);
+  const auto looks = std::min<size_t>(unindexed.size(), 16);
   for (size_t look = 0; look < looks; ++look) try {
-    const auto& group = plan_.metadata.groups[GroupAt(large[look * large.size() / looks])];
-    if (group.indexed) continue;
+    const auto& group = plan_.metadata.groups[GroupAt(unindexed[look * unindexed.size() / looks])];
     std::unique_ptr<LocalFile> opened;  // Of several local files each reader opens its own.
     const File* file = plan_.file.get();
     if (!file) {
