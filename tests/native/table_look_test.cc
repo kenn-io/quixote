@@ -86,11 +86,14 @@ void ValuesThatNobodySaw(const std::shared_ptr<Runtime>& runtime) {
 void AYearOfTheCalendar(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
   MakeTables(session);
-  for (const std::string from : {"five_years AS s JOIN days ON s.day = days.day", "days JOIN five_years AS s ON s.day = days.day"}) {
-    const auto rows = [&](const std::string& condition) { return sql::EstimateQueryStats(session.Sql("SELECT * FROM " + from + condition), {}, true).rows; };
-    CHECK(rows(" WHERE year = 101") > 3000.0 && rows(" WHERE year = 101") < 5000.0);  // There are 4,001.
-    CHECK(rows("") > 15000.0 && rows("") < 25000.0);  // And 20,000 in all.
-  }
+  session.Execute("CREATE TABLE holidays AS SELECT range * 73 AS day FROM range(1000)");
+  const auto near_to = [](double rows, double actual) { return rows > 0.75 * actual && rows < 1.25 * actual; };
+  const auto estimate = [&](const std::string& from) { return sql::EstimateQueryStats(session.Sql("SELECT * FROM five_years AS s JOIN " + from), {}, true); };
+  const auto year = estimate("days ON s.day = days.day WHERE year = 101"), all = estimate("days ON s.day = days.day");
+  CHECK(near_to(year.rows, 4015) && near_to(year.base_rows, 20000) && near_to(all.rows, 20000) && near_to(all.base_rows, 20000));
+  // 25 of the holidays are in these years, with 274 sales. If all 1,000 counted, it would be a hundred times as many.
+  const auto some = estimate("holidays ON s.day = holidays.day").rows;
+  CHECK(some > 100.0 && some < 1000.0);
 }
 
 // Whoever stores days as numbers makes dates of them in a view. A condition on such a date says as much about the column as one on
