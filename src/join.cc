@@ -4529,8 +4529,10 @@ class GraceJoin {
   }
 
   // The next rows of a file. With little memory they lie in pieces of a few hundred bytes, and each task for a read takes longer than to
-  // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one.
+  // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one. The build side does not
+  // use this: there, the size of a piece says how closely a chunk can fill the memory.
   std::optional<Batch> NextRows(SpillReader& reader, const SpillFile& file, const Schema& schema) const {
+    if (std::ranges::any_of(schema.fields, [](const Field& field) { return field.type.is_nested(); })) return reader.Next(file, schema, budget_);
     const auto begin = reader.offset();
     try {
       std::pmr::vector<Batch> pieces(r_);
@@ -4920,7 +4922,7 @@ class GraceJoin {
     const auto row_bytes = wants_order_ ? RangeSearch::RowBytes(*terms_, index_bytes) : index_bytes;
     if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * row_bytes, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
-        frame_ = NextRows(build_reader_, *part.build, plan_.right.plan->schema);
+        frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
         if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
       });
     }

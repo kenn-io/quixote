@@ -460,7 +460,8 @@ void ReadsManySmallPieces(const std::filesystem::path& disk) {
     uint64_t written = 0, read = 0;
     for (const auto& step : result.profile()->operators) written += step.spill_bytes_written, read += step.spill_bytes_read;
     std::cout << "  " << type << ": " << written << " bytes written, " << read << " read" << std::endl;
-    CHECK(written > 300'000 && read < 2 * written);
+    // One by one, it would be 15 times as much as it has written. The pieces of the build side still are read like that.
+    CHECK(written > 300'000 && read < 5 * written);
   }
   const auto usual = join.Run(sums("FULL JOIN"));
   CHECK(!usual.failed);

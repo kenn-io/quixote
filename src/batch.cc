@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "batch.h"
+#include "decimal.h"
 #include "stack_guard.h"
 #include "string_ops_view.h"
 #include "table_input.h"
@@ -1212,7 +1213,10 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
       if (batch.num_rows()) visit(batch, rows), rows += batch.num_rows();
     return rows;
   };
-  const auto rows = each([](const Batch& batch, uint64_t) { RequireCanonicalBatch(batch); });
+  const auto rows = each([](const Batch& batch, uint64_t) {
+    for (const auto& column : Columns(batch))
+      if (Dictionary(column)) throw EngineError(ErrorCode::Internal, "the texts of a dictionary cannot be joined");
+  });
   auto data = std::make_shared<BatchData>(budget, schema, rows, std::span<const Column>{});
   data->columns.reserve(schema.fields.size());
   for (size_t c = 0; c < schema.fields.size(); ++c) {
@@ -1267,7 +1271,16 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
       auto values = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
       each([&](const Batch& batch, uint64_t before) {
         const auto& from = Columns(batch)[c];
-        std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
+        // Decimals can be stored as narrower numbers, in each batch with another width.
+        const auto widen = [&]<class Narrow>() {
+          for (uint64_t row = 0; row < batch.num_rows(); ++row) {
+            const Int128 value = LoadOffset<Narrow>(from.values.data(), from.offset + row);
+            std::memcpy(values.data() + (before + row) * width, &value, sizeof(value));
+          }
+        };
+        if (from.value_width == 4) widen.template operator()<int32_t>();
+        else if (from.value_width == 8) widen.template operator()<int64_t>();
+        else std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
       });
       to.values = std::move(values).Freeze();
     }
