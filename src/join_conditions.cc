@@ -7,6 +7,7 @@
 #include "stack_guard.h"
 #include <algorithm>
 #include <memory_resource>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <unordered_map>
@@ -144,9 +145,21 @@ void SetPairs(JoinPlan& join, const Exprs& pairs, size_t old_left) {
   join.filter = std::move(filter);
 }
 
+// What the new keys may take. Each context makes a batch of them, whatever the limit is: up to 32,768 keys, built and copied, and what the
+// condition says about each row. A query that runs with little memory would fail for them. The join needs none to test its pairs.
+struct KeyRoom {
+  uint64_t for_a_side, left;
+  bool Take(uint64_t sides) {
+    if (!sides || sides * for_a_side > left) return false;
+    left -= sides * for_a_side;
+    return true;
+  }
+};
+
 class Rewriter {
  public:
-  explicit Rewriter(bool keys) : keys_(keys) {}
+  // Without room there are filters, and else keys, as many as fit into it.
+  explicit Rewriter(std::optional<KeyRoom> room) : room_(room) {}
   JoinChild Visit(const JoinChild& part) { return {VisitInput(part.input), part.plan}; }
   void Visit(std::vector<SharedProducer>& producers) {
     for (auto& producer : producers) producer.input = VisitInput(producer.input);
@@ -181,8 +194,8 @@ class Rewriter {
     const auto& join = *input->join;
     auto left = Visit(join.left), right = Visit(join.right);
     auto conditions = SortConditions(join);
-    const bool filters = !keys_ && (conditions.settled || !conditions.left_filter.empty() || !conditions.right_filter.empty());
-    const bool keys = keys_ && !(conditions.left_key.empty() && conditions.right_key.empty());
+    const bool filters = !room_ && (conditions.settled || !conditions.left_filter.empty() || !conditions.right_filter.empty());
+    const bool keys = room_ && room_->Take(!conditions.left_key.empty() + !conditions.right_key.empty());
     if (!filters && !keys && left.input == join.left.input && right.input == join.right.input) return input;
     auto plan = std::make_shared<JoinPlan>(join);
     plan->left = std::move(left);
@@ -204,12 +217,12 @@ class Rewriter {
     return std::make_shared<Input>(input->schema, std::shared_ptr<const JoinPlan>(std::move(plan)));
   }
 
-  const bool keys_;
+  std::optional<KeyRoom> room_;
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
 };
 
-void Rewrite(JoinChild& root, std::vector<SharedProducer>& producers, bool keys) {
-  Rewriter rewriter(keys);
+void Rewrite(JoinChild& root, std::vector<SharedProducer>& producers, std::optional<KeyRoom> room) {
+  Rewriter rewriter(room);
   root = rewriter.Visit(root);
   rewriter.Visit(producers);
 }
@@ -254,6 +267,8 @@ JoinConditions SortConditions(const JoinPlan& join) {
   return out;
 }
 
-void FilterBelowJoins(JoinChild& root, std::vector<SharedProducer>& producers) { Rewrite(root, producers, false); }
-void LeaveKeysOut(JoinChild& root, std::vector<SharedProducer>& producers) { Rewrite(root, producers, true); }
+void FilterBelowJoins(JoinChild& root, std::vector<SharedProducer>& producers) { Rewrite(root, producers, {}); }
+void LeaveKeysOut(JoinChild& root, std::vector<SharedProducer>& producers, size_t contexts, uint64_t limit) {
+  Rewrite(root, producers, KeyRoom{contexts << 20, limit / 4});
+}
 }  // namespace quixote::detail

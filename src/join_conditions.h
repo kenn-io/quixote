@@ -24,6 +24,7 @@ JoinConditions SortConditions(const JoinPlan& join);
 void FilterBelowJoins(JoinChild& root, std::vector<SharedProducer>& producers);
 // Gives the rows that do not pass a missing key. That is a new column: the old key stays for all who read it. This runs after the
 // conditions on a key have gone from one side to the other, because nobody recognizes the key in the new column, and before
-// PruneColumns, which drops the old key if nobody reads it.
-void LeaveKeysOut(JoinChild& root, std::vector<SharedProducer>& producers);
+// PruneColumns, which drops the old key if nobody reads it. The new keys may take a quarter of the memory limit. The conditions of a join
+// for which that is too little stay with its pairs.
+void LeaveKeysOut(JoinChild& root, std::vector<SharedProducer>& producers, size_t contexts, uint64_t limit);
 }  // namespace quixote::detail

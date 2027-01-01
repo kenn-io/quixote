@@ -962,7 +962,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   ComputeOverflowsAboveJoins(root, producers);
   FilterBelowJoins(root, producers);
   PushFiltersBelowGroupings(root, producers);
-  LeaveKeysOut(root, producers);
+  LeaveKeysOut(root, producers, contexts, limit);
   PruneColumns(root, producers);
   ReadNeededParts(root, producers);
   MoveFiltersIntoUnions(root, producers);
