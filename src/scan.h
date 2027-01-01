@@ -328,6 +328,9 @@ class ScanPlan {
   virtual TextSize TextBytes(size_t /*column*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const { return {}; }
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
+  // About how many different values a column has at most, if it has few: then each one has many rows. It can be several times the real number,
+  // but is rarely less. Nothing if there are many values, or metadata does not tell.
+  virtual std::optional<double> MostValues(size_t /*column*/) const { return {}; }
   // Nothing if metadata does not tell.
   virtual std::optional<ScanCosts> CostsOf(std::span<const size_t> /*columns*/) const { return {}; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.

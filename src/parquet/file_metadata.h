@@ -80,6 +80,9 @@ struct ColumnRange {
   int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
   // The chunk begins with a dictionary, and the footer says that every data page has the numbers of its entries.
   bool all_coded = false;
+  bool full_dictionary = false;  // The same, or the list of encodings has no other one for values.
+  // Nobody says so, and the list has PLAIN as well. That can be the encoding of the dictionary itself, or of pages that do not use it.
+  bool plain_or_dictionary = false;
   void Validate(int64_t rows, int64_t footer_start) const;
   bool operator==(const ColumnRange&) const = default;
 };

@@ -118,19 +118,22 @@ jobs:
           cmake -S . -B build/tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1" \
             -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
-          cmake --build build/tsan --target sqltest query_test sort_test sort_memory_test sort_refusals_test sort_many_batches_test \
-            window_frame_test window_join_test topk_cutoff_test \
-            grouping_test grouped_runs_test distinct_group_test group_model_test join_rows_test join_order_test join_range_test \
-            arrow_dictionary_keys_test
+          # The programs of all tests that the next step runs, so that a new test needs no second entry here.
+          names='^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order|join_range|arrow_dictionary_keys)$'
+          programs=$(sed -nE 's|^add_test\(\[=\[(.*)\]=\] "[^"]*/([^"/]+)".*|\1 \2|p' build/tsan/CTestTestfile.cmake | awk -v names="$names" '$1 ~ names {print $2}' | sort -u)
+          echo "$programs"
+          cmake --build build/tsan --target sqltest $programs
+          echo "names=$names" >> "$GITHUB_OUTPUT"
           # The limits of the tests are for a build that is many times faster.
           sed -i -E 's/TIMEOUT "[0-9]+"/TIMEOUT "1200"/' build/tsan/CTestTestfile.cmake
           # ThreadSanitizer cannot place its own memory if the system spreads addresses more than this.
           sudo sysctl vm.mmap_rnd_bits=28
       - name: Look for races in queries, groupings, sorts, windows and joins
         if: always() && steps.tsan.outcome == 'success'
+        env:
+          NAMES: ${{ steps.tsan.outputs.names }}
         run: |
-          ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 \
-            -R '^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order|join_range|arrow_dictionary_keys)$'
+          ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 -R "$NAMES"
       - name: Look for races in the SQL tests
         # Not with --little-memory: a std::call_once that throws hangs under ThreadSanitizer.
         if: always() && steps.tsan.outcome == 'success'
