@@ -9,7 +9,6 @@
 #include "parquet/write.h"
 #include "parquet/write_metadata.h"
 #include "parquet/write_delta.h"
-#include "parquet/file.h"
 #include "runtime.h"
 #include "utf8.h"
 #include <arrow/api.h>
