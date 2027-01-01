@@ -410,8 +410,12 @@ void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
   const auto path = (dir / "lists.parquet").string();
   // Each text is in the file once for its row group, so the column takes far less there than in memory.
   const std::string text = "repeat(CAST(i % 50 + 100 AS VARCHAR), 20)";
+  // The places of such small values take far more than these do: one for each item while a page is read, and some for each list.
+  std::string flags = "[i % 2 = 0", several = "{'a': [i % 2 = 0]";
+  for (int k = 3; k < 42; ++k) flags += ", i % " + std::to_string(k) + " = 0";
+  for (const char* name : {"b", "c", "d", "e", "f", "g", "h"}) several += std::string(", '") + name + "': [i % 3 = 0]";
   WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql(
-                   "SELECT i, [" + text + ", " + text + ", " + text + "] AS texts, [i, i + 1, i + 2, i + 3] AS numbers FROM range(" + std::to_string(kRows * kRowGroups) + ") t(i)"),
+                   "SELECT i, [" + text + ", " + text + ", " + text + "] AS texts, [i, i + 1, i + 2, i + 3] AS numbers, " + flags + "] AS flags, " + several + "} AS several FROM range(" + std::to_string(kRows * kRowGroups) + ") t(i)"),
                path, {.row_group_rows = kRows, .page_rows = kRows / 2});
   const auto works = [&](size_t contexts, const char* columns, bool filters, uint64_t limit, uint64_t seed) {
     const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 64 << 20});
@@ -426,7 +430,7 @@ void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
     }
     return true;
   };
-  for (const auto& [columns, filters] : {std::pair("texts", false), {"numbers", false}, {"numbers, i, texts", true}}) {
+  for (const auto& [columns, filters] : {std::pair("texts", false), {"numbers", false}, {"flags", false}, {"several", false}, {"numbers, i, texts", true}}) {
     uint64_t limit = 256 << 10;
     while (!works(1, columns, filters, limit, 0)) limit += limit / 4;
     for (const auto more : {1.25, 3.0})

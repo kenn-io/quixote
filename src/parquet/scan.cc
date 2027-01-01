@@ -1372,6 +1372,29 @@ class Plan final : public ScanPlan {
         : std::max(positive(column.uncompressed_bytes), values * kUsualText);
     return values * type.offset_width() + texts;
   }
+  // What it takes to put a leaf of a nested column into lists and structs: for each of these around it, whether a row is there, and
+  // where the items of a list begin. Each item of a page writes a place, and only the first of a row keeps it. And the levels of a
+  // page say where each item belongs. The first number is for all of that while the leaf is read, the second one for what stays and
+  // does not belong to the leaf before as well. Nobody knows how many lists there are inside of others: at most one for each item.
+  std::pair<double, double> PlacesOf(const RowGroup& group, size_t c, size_t leaf, double rows, double items, double pages) const {
+    const auto& leaves = Layout(group).leaves[c];
+    const auto& path = leaves[leaf].path.children;
+    const auto* type = &Layout(group).schema.fields[c].type;
+    const double page = items / pages;
+    double all = 2 * sizeof(int16_t) * page, own = 0;
+    bool shared = leaf > 0;
+    for (size_t depth = 0; depth < path.size(); ++depth) {
+      const bool list = type->has_list_offsets();
+      const auto bytes = (list ? sizeof(int64_t) + 1 : 1) * (rows + page);
+      all += bytes;
+      if (!shared) own += bytes;
+      if (list) rows = std::max(rows, items);
+      const auto& before = leaves[leaf ? leaf - 1 : 0].path.children;
+      shared = shared && depth < before.size() && before[depth] == path[depth];
+      type = &type->fields()[path[depth]].type;
+    }
+    return {all, own};
+  }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A batch ends with the first page that does. That page is gone before the next
   // column needs one, and those of the columns with larger pages stay. The first `early` columns are read for the conditions,
@@ -1395,14 +1418,15 @@ class Plan final : public ScanPlan {
         if (type.is_nested()) {
           const auto& leaves = Layout(group).leaves[c];
           const auto ranges = group.Nested(c);
-          double lists = 0;
+          double read = 0;
           for (size_t i = 0; i < ranges.size(); ++i) {
-            visit(ranges[i], std::max(positive(ranges[i].data_pages), 1.0), 0, false, 1.0, LeafBytes(leaves[i], ranges[i]));
-            const auto depth = leaves[i].path.repetition;
-            lists = std::max(lists, depth ? all + (depth > 1 ? positive(ranges[i].values) : 0) : 0);
+            const auto pages = std::max(positive(ranges[i].data_pages), 1.0);
+            visit(ranges[i], pages, 0, false, 1.0, LeafBytes(leaves[i], ranges[i]));
+            const auto [all_places, own] = PlacesOf(group, c, i, all, positive(ranges[i].values), pages);
+            places += own;
+            read = std::max(read, all_places);
           }
-          // Where each list begins, and whether it is NULL. Those of the leaf that is read exist beside those of the column.
-          places += 2 * (sizeof(int64_t) + 1) * lists;
+          places += read;
         } else {
           const auto& encoding = Layout(group).encodings[c];
           const auto growth = encoding.fixed ? (sizeof(uint32_t) + double(encoding.fixed_length())) / encoding.fixed : 1;
