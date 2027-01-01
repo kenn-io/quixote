@@ -359,6 +359,10 @@ class OrderedBatches {
     return total.bytes();
   }
   bool available(std::size_t slot) const { return !At(slot).reserved; }
+  // How many of the first `contexts` slots are free. Each context can fill its own at any time.
+  std::size_t FreeFirstSlots(std::size_t contexts) const {
+    return static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.begin() + static_cast<std::ptrdiff_t>(contexts), [](const Slot& slot) { return !slot.reserved; }));
+  }
   // A slot `context` may fill next, or SIZE_MAX. Its first slot is always
   // eligible. Another one is while fewer than `ahead_rows` rows are waiting.
   std::size_t FreeSlot(std::size_t context, uint64_t ahead_rows) const {

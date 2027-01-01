@@ -804,12 +804,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         filtered_(input_->scan &&
                   (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
                    input_->scan->HidesRows())),
+        few_wait_(filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))),
         scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
-                    (HasPlenty(contexts, budget_->state()->limit) || ForTheCaller() ||
-                     (filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))))),
+                    (HasPlenty(contexts, budget_->state()->limit) || ForTheCaller() || few_wait_)),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
-        ordered_(contexts, !scan_ahead_ ? 1 : filtered_ || HasPlenty(contexts, budget_->state()->limit) ? kScanAhead : 2, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
+        ordered_(contexts, !scan_ahead_ ? 1 : few_wait_ || HasPlenty(contexts, budget_->state()->limit) ? kScanAhead : 2, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), replay_(std::move(replay)), replay_places_(resource_.get()) {
     if (replay_ && KeepsRowByPlace(*plan_)) {
@@ -972,7 +972,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         // Many batches can be complete when the turn of their row group comes. The caller need not wake
         // the contexts for each of them.
         std::lock_guard lock(output_->mutex);
-        output_->max_buffered = 4;
+        if (plenty) output_->max_buffered = 4;
       }
     }
     if (scan_ahead_ && filtered_ && ordered_.ordered() && output_->internal_sink && !collect_ &&
@@ -1574,7 +1574,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         // A filtered scan may finish later row groups while an earlier one is
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
-        slot = ordered_.FreeSlot(index, filtered_ && OneMoreCanWait(index) ? locals_.size() * RowsHeldBack() : 0);
+        slot = ordered_.FreeSlot(index, few_wait_ && OneMoreCanWait(index) ? locals_.size() * RowsHeldBack() : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
         bool full = !ahead_ && ordered_.full(output_->Unread() + in_flight);
         if (ahead_ && scan_) {
@@ -3756,8 +3756,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t wanted = UINT64_MAX;
     // The rows and the size of the batches so far.
     uint64_t seen_rows = 0, seen_bytes = 0, seen_batches = 0;
-    // With little memory, the batches that are in the making count too, with the usual size. Otherwise all contexts could find room
-    // for one more at the same time.
+    // With little memory, the batches that are still to come count too, with the usual size: those in the making, and the first one of
+    // each context that has none, which it can begin at any time.
     bool counts_steps = false;
   };
   // The result goes to the caller, and not to another stage or to a file.
@@ -3775,9 +3775,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t RowsEnd() const { return filtered_ ? UINT64_MAX : FirstRows(); }
 
   // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
-  bool HasRoom(uint64_t coming = 0) const {
+  bool HasRoom() const {
     const auto& state = budget_->state();
-    return state->Available() >= state->limit / (rows_stay_ ? 8 : 2) + coming;
+    return state->Available() >= state->limit / (rows_stay_ ? 8 : 2);
   }
 
   // Whether the rows that wait for their turn leave room for one more batch.
@@ -3796,8 +3796,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       ahead_->wanted = std::min(ahead_->wanted, *next);
       return SIZE_MAX;
     }
-    const uint64_t coming = ahead_->counts_steps && ahead_->seen_batches ? (active_ + 1) * (ahead_->seen_bytes / ahead_->seen_batches) : 0;
-    const bool fits = HasRoom(coming) && (rows_stay_ || (ordered_.waiting_bytes() + coming <= ahead_->max_bytes && OneMoreCanWait(index)));
+    bool fits;
+    if (ahead_->counts_steps) {
+      const auto& state = budget_->state();
+      const auto coming = (ordered_.FreeFirstSlots(locals_.size()) + active_ + 1) * (ahead_->seen_bytes / std::max<uint64_t>(1, ahead_->seen_batches));
+      // Half of the memory stays free for a collected result too. If all contexts went on side by side until it is complete, the pages
+      // that each of them reads would come on top of it. In order, one context after the other lets go of its own.
+      fits = state->Available() >= state->limit / 2 + coming && (rows_stay_ || ordered_.waiting_bytes() + coming <= ahead_->max_bytes);
+    } else {
+      fits = HasRoom() && (rows_stay_ || ordered_.waiting_bytes() < ahead_->max_bytes);
+    }
+    fits = fits && (rows_stay_ || OneMoreCanWait(index));
     const auto slot = next && fits ? ordered_.SlotAhead(index) : SIZE_MAX;
     if (slot == SIZE_MAX) ordered_waiting_ = true;
     return slot;
@@ -6366,7 +6375,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<PayloadFilter> payload_filters_;
   // Slots per context for a filtered scan that feeds another stage.
   static constexpr std::size_t kScanAhead = 16;
-  const bool filtered_, scan_ahead_, direct_unordered_;
+  const bool filtered_;
+  const bool few_wait_;  // Whether rows that a filter has left can wait for their turn without a look at the memory.
+  const bool scan_ahead_, direct_unordered_;
   std::unique_ptr<ReadAhead> ahead_;
   std::unique_ptr<LongTexts> texts_;  // Only if this stage makes some. Guarded by mutex_.
   OrderedBatches ordered_;
