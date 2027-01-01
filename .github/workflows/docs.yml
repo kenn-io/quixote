@@ -26,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          # The check of the benchmark numbers reads a commit of the branch benchmark-data.
           fetch-depth: 0
           persist-credentials: false
       - uses: jdx/mise-action@v5.6.2

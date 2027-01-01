@@ -250,12 +250,16 @@ existing shell hook.
   draw charts from a checkout of it at `build/benchmark-data`.
 - Prioritize measured throughput, CPU use, memory and latency. Code size is a
   diagnostic, not an independent acceptance gate.
-- TPC-H and ClickBench are alarms, not goals. A change that clearly helps other
-  real work may cost TPC-H a little: a loss of about 1% does not hold it back.
-  Give the loss and the gain in the pull request. If the PR smoke reports a
-  regression (3% in total, or 8% and 100 ms in one query), ask the maintainer.
+- Real work counts more than TPC-H. A change that makes ClickBench, the NYC taxi
+  trips or other real data faster may cost TPC-H 1 to 2%. Give the loss and the
+  gain in the pull request. If the PR smoke reports a regression (3% in total, or
+  8% and 100 ms in one query), ask the maintainer.
+- Never hack a benchmark. The engine does not recognize the queries, names or data
+  of one, and an entry uses no setting that a user would not get by default or from
+  the guide. If a change helps only one benchmark query, show the same gain on other
+  data first.
 - Look for slow and missing parts on real data sets of different kinds, and not
-  only in these two benchmarks.
+  only in the benchmarks.
 
 ## Maintainer research and release qualification
 
