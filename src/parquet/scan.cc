@@ -3265,7 +3265,7 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
           const auto& rg = plan_.metadata.groups[gg];
           if (bloom_states_[gg].load(std::memory_order_relaxed) != kBloomUnchecked) return true;
           int64_t next_lo = batch_lo, next_hi = batch_hi, rg_avoidable = 0;
-          bool near = false, saw_far = false;
+          bool joins = false, too_far = false;
           for (const auto& clause : bloom_clauses_) {
             const size_t c = selected_[clause.slot];
             if (rg.MadeUp(c)) continue;
@@ -3286,12 +3286,12 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
               next_lo = lo;
               next_hi = hi;
               rg_avoidable = std::max(rg_avoidable, chunk_len);
-              near = true;
+              joins = true;
             } else {
-              saw_far = true;
+              too_far = true;
             }
           }
-          if (!near) return !saw_far;
+          if (!joins) return !too_far;
           if (!MayMatch(layout, rg, selected_, predicates_)) return true;
           uint8_t exp = kBloomUnchecked;
           if (bloom_states_[gg].compare_exchange_strong(exp, kBloomLoading, std::memory_order_acq_rel)) {

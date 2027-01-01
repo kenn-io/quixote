@@ -185,11 +185,13 @@ def test_predicates_nulls_negation_or_casts_and_error_fence(tmp_path):
     other = [i % 10 for i in range(n)]
     flt = [-0.0 if i == 0 else (float("nan") if i == 1 else float(i)) for i in range(n)]
     bad_txt = ["not_an_int" if i == 10 else "1" for i in range(n)]
+    z = [None if i == 10 else 1 for i in range(n)]
     table = pa.table({
         "k": pa.array(k, type=pa.int64()),
         "other": pa.array(other, type=pa.int64()),
         "flt": pa.array(flt, type=pa.float64()),
         "bad": pa.array(bad_txt, type=pa.string()),
+        "z": pa.array(z, type=pa.int64()),
     })
     path = tmp_path / "preds.parquet"
     _write_pyarrow_plain(path, table, rg, ["k", "other", "flt", "bad"])
@@ -231,7 +233,25 @@ def test_predicates_nulls_negation_or_casts_and_error_fence(tmp_path):
         assert r.to_arrow().column(0).to_pylist() == [1]
         assert _scan_op(r.profile)["bloom_filter_row_groups_pruned"] == 0
 
-        # Error ordering: a failing arm in OR must NOT be hidden by the Bloom predicate!
+        # Error ordering with AND: failing non-Invalid predicate first must raise (not be hidden by Bloom pruning),
+        # while absent-key equality first prunes via Bloom without raising.
+        with pytest.raises(qe.ResourceLimitError):
+            s.sql(
+                "SELECT count(*) FROM t WHERE length(repeat('x', coalesce(z, 2000000000))) = 1 AND k = 1001"
+            ).collect(memory_limit="32 MiB")
+        r = s.sql(
+            "SELECT count(*) FROM t WHERE k = 1001 AND length(repeat('x', coalesce(z, 2000000000))) = 1"
+        ).collect(memory_limit="32 MiB", profile=True)
+        assert r.to_arrow().column(0).to_pylist() == [0]
+        assert _scan_op(r.profile)["bloom_filter_row_groups_pruned"] == 2
+        # Failing cast before absent-key equality: error fence keeps Bloom off (0 pruned) vs active when reversed (2 pruned).
+        r = s.sql("SELECT count(*) FROM t WHERE CAST(bad AS BIGINT) = 1 AND k = 1001").collect(profile=True)
+        assert r.to_arrow().column(0).to_pylist() == [0]
+        assert _scan_op(r.profile)["bloom_filter_row_groups_pruned"] == 0
+        r = s.sql("SELECT count(*) FROM t WHERE k = 1001 AND CAST(bad AS BIGINT) = 1").collect(profile=True)
+        assert r.to_arrow().column(0).to_pylist() == [0]
+        assert _scan_op(r.profile)["bloom_filter_row_groups_pruned"] == 2
+        # Cross-column OR with a failing arm must also preserve the error.
         with pytest.raises(ValueError):
             s.sql("SELECT count(*) FROM t WHERE k = 1001 OR CAST(bad AS BIGINT) = 1").collect()
 

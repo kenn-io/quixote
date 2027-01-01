@@ -537,13 +537,34 @@ void HostErrorsAndCancellation() {
   {
     const auto ferr_path = (tmp.dir / "err_fence.parquet").string();
     WriteParquet(session.Sql("SELECT ((range * 2654435761) % 1000000000) * 2 AS k, "
-                             "CASE WHEN range = 10 THEN 'not_an_int' ELSE '1' END AS bad FROM range(0, 8192)"),
+                             "CASE WHEN range = 10 THEN 'not_an_int' ELSE '1' END AS bad, "
+                             "CASE WHEN range = 10 THEN NULL ELSE 1 END AS z FROM range(0, 8192)"),
                  ferr_path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 8192, .page_rows = 4096});
     const auto raw_ef = Load(ferr_path);
     std::vector<int64_t> ks_ef;
     for (int64_t r = 0; r < 8192; ++r) ks_ef.push_back(((r * 2654435761LL) % 1000000000LL) * 2);
     const auto ef_bloom = AttachBloomFilters(*raw_ef, {{0, 0, BuildInt64Bloom(ks_ef, 8192)}});
     session.RegisterQuery("t_ef", ScanParquet(session, {InMemory(ef_bloom, "ef.parquet")}));
+    // Non-Invalid error BEFORE absent-key equality: error fence must prevent Bloom pruning from hiding the error.
+    Fails(ErrorCode::ResourceLimit, [&] {
+      (void)session.Sql("SELECT count(*) FROM t_ef WHERE length(repeat('x', coalesce(z, 2000000000))) = 1 AND k = 1000000001").Collect();
+    });
+    // Absent-key equality BEFORE that predicate: Bloom pruning skips the group and no error occurs.
+    const auto r_ef_short = session.Sql("SELECT count(*) FROM t_ef WHERE k = 1000000001 AND length(repeat('x', coalesce(z, 2000000000))) = 1")
+                                .Collect({.profile = true});
+    CHECK(Rows(r_ef_short) == std::vector<std::string>{"0"});
+    CHECK(ScanOp(*r_ef_short.profile()).bloom_filter_row_groups_pruned == 1);
+    // Cast error BEFORE absent-key equality: SelectRows drops row-value Invalid errors when another AND conjunct is false,
+    // and the error fence still stops Bloom from pruning ahead of the throwing cast (0 vs 1 pruned when reversed).
+    const auto r_cast_first = session.Sql("SELECT count(*) FROM t_ef WHERE CAST(bad AS BIGINT) = 1 AND k = 1000000001")
+                                  .Collect({.profile = true});
+    CHECK(Rows(r_cast_first) == std::vector<std::string>{"0"});
+    CHECK(ScanOp(*r_cast_first.profile()).bloom_filter_row_groups_pruned == 0);
+    const auto r_key_first = session.Sql("SELECT count(*) FROM t_ef WHERE k = 1000000001 AND CAST(bad AS BIGINT) = 1")
+                                 .Collect({.profile = true});
+    CHECK(Rows(r_key_first) == std::vector<std::string>{"0"});
+    CHECK(ScanOp(*r_key_first.profile()).bloom_filter_row_groups_pruned == 1);
+    // Cross-column OR with a failing arm must also preserve the error.
     Fails(ErrorCode::Invalid, [&] {
       (void)session.Sql("SELECT count(*) FROM t_ef WHERE k = 1000000001 OR CAST(bad AS BIGINT) = 1").Collect();
     });
