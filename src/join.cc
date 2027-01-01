@@ -5317,7 +5317,7 @@ class JoinState {
     auto& p = *own;
     const auto all = static_cast<uint32_t>(batch.num_rows());
     const bool membership = LeftOnly(plan_.type);
-    const bool whole = !membership && all <= kMaxHandOnRows && !HasDictLeftOutput(batch);
+    const bool whole = !membership && all <= kMaxHandOnRows;
     if (output.op) output.op->ProbeInput(all);
     p.left = batch;
     p.most = taker_most_;

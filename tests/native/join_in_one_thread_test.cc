@@ -40,7 +40,7 @@ namespace {
 constexpr uint64_t kMemory = uint64_t{1} << 30;
 constexpr int64_t kBatches = 120, kBatchRows = 50, kRows = kBatches * kBatchRows;
 
-// `f` has the numbers from zero on in `v`. Its keys go from 0 to 6, or are missing. `z` has the keys from 0 to 4, each once, and `twice` has
+// `f` has the numbers from zero on in `v`. Its keys go from 0 to 6, or are missing. Its texts come from a file as numbers of a dictionary. `z` has the keys from 0 to 4, each once, and `twice` has
 // some of them two times. A step takes one batch of `f`.
 struct Tables {
   Tables() {
@@ -48,7 +48,7 @@ struct Tables {
     const auto make = [&](const std::string& sql) { return session.Sql(sql).Collect(); };
     std::vector<Batch> batches;
     for (int64_t first = 0; first < kRows; first += kBatchRows) {
-      const auto some = make("SELECT CASE WHEN range % 11 <> 5 THEN range % 7 END AS k, range AS v, range * 7 % 3 AS w, (range % 100)::DECIMAL(9, 2) / 4 AS d FROM range(" +
+      const auto some = make("SELECT CASE WHEN range % 11 <> 5 THEN range % 7 END AS k, range AS v, range * 7 % 3 AS w, (range % 100)::DECIMAL(9, 2) / 4 AS d, CASE WHEN range % 13 > 0 THEN 'text ' || range % 5 END AS t FROM range(" +
                              std::to_string(first) + ", " + std::to_string(first + kBatchRows) + ")");
       batches.insert(batches.end(), some.batches().begin(), some.batches().end());
     }
@@ -121,7 +121,7 @@ struct Statement {
   std::optional<bool> few_locks;  // or the usual way, or it ends early
 };
 // The last digits of a deviation depend on which thread has which rows.
-const std::string kSums = "count(*), count(v), sum(v), min(v), max(v), avg(v), sum(d), round(stddev_pop(w), 9)";
+const std::string kSums = "count(*), count(v), sum(v), min(v), max(v), avg(v), sum(d), round(stddev_pop(w), 9), count(t), min(t), max(t), sum(length(t))";
 std::vector<Statement> Statements(const std::string& f) {
   return {
       {"SELECT " + kSums + ", sum(n), min(name), count(name) FROM " + f + " JOIN z ON k = z.id", true},
