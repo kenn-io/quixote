@@ -1548,23 +1548,24 @@ def test_the_first_builds_can_be_enough(
     assert (result.status, result.builds) == (status, 1) and bench.builds == ALL_BUILDS[:2]
 
 
+@pytest.mark.parametrize("driver", ["libquixote_adbc.so", "libquixote_adbc.dylib"])
 @pytest.mark.parametrize(("head_files", "headline", "line"), [
-    ({"_native.so": 21_500_000, "libquixote_adbc.so": 20_042_000}, "no regression", "+42 KB (+0.1%), now 41.5 MB"),
-    ({"_native.so": 21_500_000, "libquixote_adbc.so": 20_000_000}, "no regression", "no change (41.5 MB)"),
+    ({"_native.so": 21_500_000, "driver": 20_042_000}, "no regression", "+42 KB (+0.1%), now 41.5 MB"),
+    ({"_native.so": 21_500_000, "driver": 20_000_000}, "no regression", "no change (41.5 MB)"),
     # The package has the engine only once.
     ({"_native.so": 21_580_000}, "no regression", "-19.9 MB (-48.0%), now 21.6 MB"),
-    ({"_native.so": 21_580_000, "libquixote_adbc.so": 20_080_000}, "no regression, 160 KB larger",
+    ({"_native.so": 21_580_000, "driver": 20_080_000}, "no regression, 160 KB larger",
      "+160 KB (+0.4%), now 41.7 MB. Please say in the description what it is for. `scripts/code_size.py` shows where it is from"),
 ])
 def test_the_comment_says_how_much_larger_the_libraries_get(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head_files: dict[str, int], headline: str, line: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head_files: dict[str, int], headline: str, line: str, driver: str
 ) -> None:
     bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0})
-    for side, files in (("base", {"_native.so": 21_500_000, "libquixote_adbc.so": 20_000_000}), ("head", head_files)):
+    for side, files in (("base", {"_native.so": 21_500_000, "driver": 20_000_000}), ("head", head_files)):
         package = bench.work / "worktrees" / side / ".venv" / "lib" / "python3.14" / "site-packages" / "quixote"
         package.mkdir(parents=True)
         for name, size in files.items():
-            with (package / name).open("wb") as library:
+            with (package / name.replace("driver", driver)).open("wb") as library:
                 library.truncate(size)  # Takes no space on the disk.
         (package / "sql.py").write_text("not a library", encoding="utf-8")
     comment = pr_smoke.render_comment(bench.compare())

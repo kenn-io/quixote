@@ -2238,7 +2238,8 @@ def _run_clickbench_once(
 
 def _library_bytes(worktree_dir: Path) -> int:
     """How large the compiled libraries of the package installed in `worktree_dir` are, without symbols."""
-    return sum(path.stat().st_size for path in worktree_dir.glob(".venv/lib/python*/site-packages/quixote/*.so"))
+    files = worktree_dir.glob(".venv/lib/python*/site-packages/quixote/*")
+    return sum(path.stat().st_size for path in files if path.suffix in {".so", ".dylib"})
 
 
 def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
