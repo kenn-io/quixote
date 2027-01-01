@@ -1980,7 +1980,7 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
-  bool ComesAsNumbers(size_t column) const override { return column < table_->dictionary_columns.size() && table_->dictionary_columns[column]; }
+  bool ComesAsNumbers(size_t column) const override { return column < table_->dictionary_columns.size() && table_->dictionary_columns[column] == 2; }
   NoValues HasNoValues(size_t column) const override {
     const auto batches = table_->open(std::span(&column, 1));
     CheckBatches(*batches, table_->schema, std::span(&column, 1));
@@ -2173,7 +2173,7 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   table->dictionary_columns.resize(schema.fields.size(), 0);
   for (size_t c = 0; c < schema.fields.size(); ++c) {
     const auto* child = batches->schema.value.children[batches->places[c]];
-    if (child && child->dictionary) table->dictionary_columns[c] = 1;
+    if (child && child->dictionary) table->dictionary_columns[c] = HasTextEntries(*child) ? 2 : 1;
   }
   table->open = [batches = std::move(batches)](std::span<const size_t> columns) {
     auto view = std::make_shared<ForeignBatches>();

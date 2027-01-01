@@ -3443,9 +3443,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       for (const auto& field : e.fields) part(field);
     };
     // The scan gives these as the numbers of dictionary entries, and this stage only hands them on. So such a text takes what a number
-    // takes. But a join writes out all those of a batch at once, and with little memory it needs small batches for that.
+    // takes. But a join writes out all those of a batch at once, and with little memory it needs small batches for that. Where a thread has
+    // next to none, even numbers need small batches.
+    constexpr uint64_t kLeastForThread = 4 << 20;
+    const bool large_steps = scan && output_->before_sort && budget_->state()->limit / locals_.size() >= kLeastForThread;
     const auto is_number = [&](size_t c) {
-      return output_->before_sort && std::ranges::find(projection.gathered_text, c) != projection.gathered_text.end();
+      return large_steps && input_->scan->ComesAsNumbers(c) && std::ranges::find(projection.gathered_text, c) != projection.gathered_text.end();
     };
     // A column that is passed on without a filter takes no memory. One of a scan is decoded.
     const auto copied = [&](const BoundExpr& value) {

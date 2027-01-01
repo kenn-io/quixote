@@ -54,7 +54,8 @@ struct ForeignBatches {
 struct TableInMemory {
   Schema schema;
   uint64_t rows = 0;
-  // Per-column flag (1/0) indicating which columns have Arrow dictionaries.
+  // For each column: 0 if it has no Arrow dictionary, 2 if it has one with texts whose numbers can go on (see HasTextEntries), and 1 for
+  // any other, such as one of string views.
   std::vector<uint8_t> dictionary_columns;
   // True when every batch's dictionary indices and non-nullability were already validated (e.g. CaptureRegisteredScan).
   bool validated = false;
