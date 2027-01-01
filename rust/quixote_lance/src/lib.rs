@@ -21,7 +21,7 @@ use lance_table_runtime::{FragReadConfig, FragmentReader, Table, TableBuilder, T
 use tokio::runtime::{Builder, Runtime};
 
 const ABI: u32 = 1;
-const LANCE_VERSION: &CStr = c"16.0.0-rc.3";
+const LANCE_VERSION: &CStr = c"16.0.0-rc.4";
 
 /// Lance decompresses large dictionaries in a pool with a thread for almost every CPU. Eight were as fast as 32.
 const DICTIONARY_THREADS: usize = 8;
