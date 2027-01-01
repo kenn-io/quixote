@@ -93,9 +93,9 @@ def test_tables_can_come_from_parquet_files(tmp_path, monkeypatch):
         query("SELECT count(*) AS n, sum(i) AS s FROM t", ("n int64", "s int64"), ("3", "6")),
         {"sql": "SELECT ('x' || i)::INTEGER FROM t", "kind": "Invalid", "error": "cannot be converted to int32"}]
     right = compare(tmp_path, *tests, engine="quixote-parquet")
-    assert right.returncode == 0 and right.stdout.count("agrees with 8 tests") == 3, right.stdout + right.stderr
+    assert right.returncode == 0 and right.stdout.count("agrees with 8 tests") == 4, right.stdout + right.stderr
     wrong = compare(tmp_path, *tests[:-1], tests[-1] | {"kind": "Type"}, query("SELECT max(i) AS m FROM t", ("m int64",), ("2",)), engine="quixote-parquet")
-    assert wrong.returncode == 1 and "another error" in wrong.stdout and wrong.stdout.count("and differs in 2") == 3, wrong.stdout + wrong.stderr
+    assert wrong.returncode == 1 and "another error" in wrong.stdout and wrong.stdout.count("and differs in 2") == 4, wrong.stdout + wrong.stderr
 
 
 def test_tables_can_come_in_other_arrow_layouts(tmp_path):

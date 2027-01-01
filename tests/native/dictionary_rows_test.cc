@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "check.h"
+#include "chosen_order.h"
 #include "interchange/table_scan.h"
 #include "query.h"
 #include "quixote/query.h"
@@ -50,6 +52,7 @@ struct Shape {
   size_t empty = 1;            // This batch has no entries, and no texts.
   bool small_numbers = false;  // The numbers have 8 bits, and the query makes wider ones from them.
   bool registered = false;     // All numbers are checked before the queries.
+  bool unaligned = false;      // Numbers and offsets begin at an odd address, as they may.
 };
 struct Coded {
   explicit Coded(const Shape& shape, uint32_t seed) : random(seed), registered(shape.registered) {
@@ -63,7 +66,7 @@ struct Coded {
     rows = uint64_t(row);
     table.schema = schema;
     table.rows = rows;
-    table.dictionary_columns = {1, 1, 0, 0};
+    table.dictionary_columns = {2, 2, 0, 0};
     const char* format = shape.small_numbers ? "C" : "i";
     table.open = [this, format](std::span<const size_t> wanted) {
       static const auto keep = [](auto* value) { value->release = nullptr; };
@@ -130,9 +133,15 @@ struct Coded {
         small.push_back(uint8_t(present ? numbers.back() : 255));
         row_valid[size_t(r) / 8] |= uint8_t(present << (r % 8));
       }
-      const auto* const number_bytes = shape.small_numbers ? add(std::move(small)) : add(std::move(numbers));
+      const auto add_numbers = [&](std::vector<int32_t> values) -> const void* {
+        if (!shape.unaligned) return add(std::move(values));
+        std::vector<char> bytes_of(values.size() * sizeof(int32_t) + 1);
+        std::memcpy(bytes_of.data() + 1, values.data(), bytes_of.size() - 1);
+        return static_cast<const char*>(add(std::move(bytes_of))) + 1;
+      };
+      const auto* const number_bytes = shape.small_numbers ? add(std::move(small)) : add_numbers(std::move(numbers));
       part->dictionaries[c] = ArrowArray{words, shape.entry_nulls ? -1 : 0, skipped, 3, 0,
-                                         lists({shape.entry_nulls ? add(std::move(valid)) : nullptr, add(std::move(offsets)), add(std::vector<char>(bytes.begin(), bytes.end()))}),
+                                         lists({shape.entry_nulls ? add(std::move(valid)) : nullptr, add_numbers(std::move(offsets)), add(std::vector<char>(bytes.begin(), bytes.end()))}),
                                          nullptr, nullptr, keep, nullptr};
       part->columns[c] = ArrowArray{count, shape.nulls ? -1 : 0, before, 2, 0, lists({shape.nulls ? add(std::move(row_valid)) : nullptr, number_bytes}),
                                     nullptr, &part->dictionaries[c], keep, nullptr};
@@ -303,6 +312,28 @@ void StepsByTheLengthOfTheTexts() {
   }
 }
 
+// A table made of these rows has the texts, and the numbers beside them. Batches with dictionaries of their own keep these.
+void TablesKeepTheNumbers() {
+  auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
+  uint32_t seed = 50;
+  for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .registered = true}, Shape{.empty = 0, .small_numbers = true}, Shape{.entry_nulls = false, .unaligned = true}}) {
+    const Coded coded(shape, ++seed);
+    const Both both(coded, runtime);
+    const auto run = [&](const std::string& sql) {
+      for (const auto* session : {&both.numbers, &both.texts}) (void)const_cast<Session*>(session)->Execute(sql);
+    };
+    run("CREATE TABLE s AS SELECT * FROM t");
+    const auto stored = std::get<detail::TableCatalogEntry>(detail::CatalogAccess::Get(both.numbers)->database->Lookup("main", "s")->payload).table;
+    size_t numbered = 0;
+    for (const auto& batch : stored.batches()) numbered += detail::TextEntriesOf(detail::Columns(batch)[0]) != nullptr;
+    CHECK(numbered + 1 >= stored.batches().size());  // One has no texts.
+    run("INSERT INTO s SELECT * FROM t WHERE i < 150; DELETE FROM s WHERE i % 11 = 3; UPDATE s SET d = e WHERE v % 7 = 2");
+    for (const std::string sql : {"SELECT * FROM s", "SELECT d, e, count(*) AS n FROM s GROUP BY d, e", "SELECT max(d) AS a, min(e) AS b, count(d) AS c FROM s",
+                                  "SELECT s.d, count(*) AS n FROM s JOIN u ON s.d = u.name WHERE s.e <> 'x' GROUP BY s.d", "SELECT d, e, i FROM s ORDER BY d, e, i, v LIMIT 30"})
+      both.Check(sql, true);
+  }
+}
+
 // Some rows are longer than a block of a file, and those go to disk without a copy of their texts. With `heaps`, each thread has best rows
 // of its own, and with a full sort or one thread they are all together.
 void SortsThatWriteToDisk(size_t threads, bool heaps) {
@@ -378,6 +409,29 @@ void SortsTakeNumbersFromJoins() {
     CHECK(sums.SameRows(Both::Sums(both.texts, sql)));
   }
 }
+
+// The scan borrows the numbers of each batch from the application and gives them back after it. That is no news for those who sleep. So
+// each context takes its batches, looks once more at the end, and nobody is woken in between. With 64 threads and as many batches, most
+// threads slept and were woken after each batch.
+void ABatchThatIsDoneWakesNobody() {
+  constexpr size_t contexts = 32, batches = 24;
+  const Coded coded({.rows = 2000 * batches, .batches = batches}, 7);
+  const auto [runtime, order] = ChosenOrder::Make({contexts, 1, uint64_t{1} << 30});
+  Session session(runtime, 1 << 28);
+  coded.AddTo(session, "t");
+  for (const std::string sql : {"SELECT i, d FROM t WHERE v % 3 = 0", "SELECT d, count(*) AS n FROM t GROUP BY d"})
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+      order->Seed(seed);
+      const auto before = order->steps();
+      auto result = detail::QueryAccess::StartCollect(session.Sql(sql));
+      CHECK(order->waiting() == contexts);
+      order->RunAll();
+      CHECK(result.WaitFor(std::chrono::milliseconds(0)) && result.Finish().num_rows());
+      order->RunAll();
+      const auto steps = order->steps() - before;
+      if (steps > 2 * contexts + 2) throw std::runtime_error(std::to_string(steps) + " steps of " + std::to_string(contexts) + " contexts: " + sql);
+    }
+}
 }  // namespace
 
 int main() {
@@ -385,12 +439,14 @@ int main() {
     RUN(TheSameRowsAsPlainTexts(1));
     RUN(TheSameRowsAsPlainTexts(4));
     RUN(StepsByTheLengthOfTheTexts());
+    RUN(TablesKeepTheNumbers());
     RUN(SortsThatWriteToDisk(1, false));
     RUN(SortsThatWriteToDisk(4, false));
     RUN(SortsThatWriteToDisk(4, true));
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
     RUN(SortsTakeNumbersFromJoins());
+    RUN(ABatchThatIsDoneWakesNobody());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

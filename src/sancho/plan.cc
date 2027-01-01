@@ -1197,6 +1197,11 @@ class Planner {
       auto failed = all_rows.Filter(sql::FoldBalanced(std::move(fails), &Expr::Or));
       if (!inner.empty()) failed = failed.Filter(sql::FoldBalanced(std::move(inner), &Expr::And));
       auto conditions = in_cut(!lookup.valid);
+      if (lookup.valid) {
+        // Without a start, or with one after the end, there is no range for which an earlier row could count.
+        conditions.push_back(Col(other.lower).IsNotNull());
+        if (lookup.upper) conditions.push_back(Col(other.lower).LessEqual(Col(other.upper)));
+      }
       conditions.push_back(sql::FoldBalanced(std::move(errors), &Expr::Or));
       join(failed, other.left, other.right, JoinType::LeftAnti, sql::FoldBalanced(std::move(conditions), &Expr::And));
     }

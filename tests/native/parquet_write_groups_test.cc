@@ -22,9 +22,12 @@
 
 #include "check.h"
 #include "chosen_order.h"
+#include "parquet/file.h"
 #include "parquet/write.h"
+#include "parquet_files.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime.h"
@@ -97,6 +100,7 @@ struct Outcome {
   // be there when the next one begins.
   size_t alone = 0;
   uint64_t spilled = 0;
+  size_t ahead = 0;  // How many row groups of a file had been read before the one in front of them.
 };
 
 struct Setting {
@@ -108,11 +112,12 @@ struct Setting {
   std::filesystem::path disk = {};  // For a sort that does not fit.
   const Table* table = nullptr;     // Instead of Rows().
   size_t odds = 1;                  // See ChosenOrder::LetSomeWait().
+  std::shared_ptr<const test::Bytes> copied = nullptr;  // A Parquet file, as table `file`. Each of its reads is a step of its own.
 };
 
 Outcome Write(const std::string& sql, const Setting& setting) {
   Outcome out;
-  auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk});
+  auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk}, setting.copied ? ChosenOrder::Calls::AreSteps : ChosenOrder::Calls::HaveThreads);
   order->Seed(setting.seed);
   order->LetSomeWait(setting.odds);
   std::shared_ptr<Refusing> state;
@@ -121,6 +126,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
   {
     Session session(runtime, 128 << 20);
     session.RegisterTable("t", setting.table ? *setting.table : Rows());
+    if (setting.copied) session.RegisterQuery("file", ScanParquet(session, {{.file = std::make_shared<test::Remote>(setting.copied)}}));
     ParquetWriteOptions options;
     options.row_group_rows = setting.group_rows;
     options.page_rows = std::min(setting.group_rows, setting.page_rows);
@@ -141,17 +147,23 @@ Outcome Write(const std::string& sql, const Setting& setting) {
       }
       const auto profile = write.Finish();
       for (const auto& step : profile->operators) out.spilled += step.spill_bytes_written;
-      std::vector<std::pair<uint64_t, uint64_t>> spans;
-      for (const auto& span : profile->spans)
-        if (std::string_view(span.name) == "ParquetWrite.RowGroup") spans.emplace_back(span.start_ns, span.end_ns);
-      std::ranges::sort(spans);
+      // When each row group began and ended.
+      const auto groups = [&](std::string_view name) {
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        for (const auto& span : profile->spans)
+          if (span.name == name) spans.emplace_back(span.start_ns, span.end_ns);
+        std::ranges::sort(spans);
+        return spans;
+      };
       std::vector<uint64_t> open;
-      for (const auto& [start, end] : spans) {
+      for (const auto& [start, end] : groups("ParquetWrite.RowGroup")) {
         std::erase_if(open, [&](uint64_t other) { return other <= start; });
         open.push_back(end);
         out.groups = std::max(out.groups, open.size());
         out.alone += open.size() < 3;
       }
+      uint64_t before = 0;
+      for (const auto& [start, end] : groups("ParquetScan.RowGroup")) out.ahead += end < std::exchange(before, end);
       CHECK(file->finished);
       out.bytes = std::move(file->bytes);
     } catch (const EngineError& error) {
@@ -441,6 +453,36 @@ void ThreadsForSmallFiles() {
   CHECK(contexts("SELECT a, b, f FROM t", 128) == 64);
   CHECK(contexts("SELECT a, unnest(e) AS e FROM t", 12'000) == 64);
 }
+
+// A copy of a file reads the next row groups while an earlier one is not complete, also with not much more memory than a scan needs to
+// read ahead at all. The writer finds out by itself how many of its own fit beside them. Each read is a step of its own here. A file by
+// its path would not do: if the system has it in memory, a context reads a whole row group in one step, and nobody can overtake it.
+void CopiesReadAhead() {
+  std::shared_ptr<const test::Bytes> file;
+  {
+    const test::Directory folder;
+    const auto path = folder.dir / "rows.parquet";
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    session.RegisterTable("t", Rows());
+    WriteParquet(session.Sql("SELECT a, b, c, d, f FROM t WHERE a < 1200"), path.string(), {.row_group_rows = 50, .page_rows = 10});
+    file = test::Load(path);
+  }
+  // With the usual ones, the limit would have to be much larger than such a small file.
+  struct Smaller {
+    ~Smaller() { ReadAheadSettings().query_bytes = query; parquet_scan::HostReadAhead().window = window; }
+    const uint64_t query = ReadAheadSettings().query_bytes.exchange(2 << 20);
+    const int64_t window = parquet_scan::HostReadAhead().window.exchange(4096);
+  } const smaller;
+  const std::string sql = "SELECT * FROM file";
+  const auto expected = Write(sql, {.group_rows = 50, .copied = file}).bytes;
+  size_t ahead = 0;
+  for (uint64_t seed = 0; seed < 6; ++seed) {
+    const auto got = Write(sql, {.threads = 4, .seed = seed, .limit = 9 << 20, .group_rows = 50, .odds = 6, .copied = file});
+    CHECK(!got.error && got.bytes == expected);
+    ahead += got.ahead;
+  }
+  CHECK(ahead >= 30);  // Of 24 row groups in each run. Without reading ahead it is 3 in all six runs together.
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -461,4 +503,5 @@ int main(int argc, char** argv) {
   if (mine()) RUN(BrokenFiles());
   if (mine()) RUN(Cancelled());
   if (mine()) RUN(ThreadsForSmallFiles());
+  if (mine()) RUN(CopiesReadAhead());
 }

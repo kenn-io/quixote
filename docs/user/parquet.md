@@ -62,9 +62,15 @@ Two changes can go unnoticed:
   its size and its footer are the same as before, the query reads the new values, or
   some old and some new ones.
 
-Registering a path reads the footers as well. The session keeps them, up to
-64 MiB, until its next statement that reads files. That statement uses them if
-the files have not changed, and drops the rest.
+A session keeps the footers that registering a path and its statements have read, up
+to 64 MiB in all, or an eighth of the memory limit of the runtime if that is less. This
+comes on top of that limit. Those go first that were not used for the longest time. The next
+statement over the same files opens each of them to see whether it has changed, and
+if one has, it reads all footers of these files again. So a registered path, a view
+and `read_parquet(...)` always read the files as they are, and a pattern also finds
+new ones. The footers of a file that has changed less than two seconds ago are not
+kept. `metadata_logical_bytes` in `runtime.stats()` counts what is kept, and closing
+the session gives it back.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
@@ -72,6 +78,12 @@ per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to c
 Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level from 1 to 22,
 for smaller files that take more time and memory to write. In SQL, write
 `COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
+To write split-block Bloom filters for unsorted whole-number, text or binary columns,
+pass `bloom_filter_columns=["id"]` (in SQL, `BLOOM_FILTER_COLUMNS (id)`). By default no
+Bloom filters are written. `bloom_filter_false_positive_ratio` sets the target false
+positive ratio (default `0.01`), and `bloom_filter_max_bytes` caps each column chunk's
+bitset up to `8 MiB` (default `1 MiB`). When memory is very tight, the writer omits a
+chunk's filter rather than failing the write and counts it in `bloom_filters_omitted`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. Columns with long texts, blobs or lists get fewer rows per page, so
 that a page has about 16 MiB at most. A dictionary takes at most as much space as two pages without

@@ -6,7 +6,6 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -50,9 +49,6 @@ struct SortStepRows {
   // A sort that just misses its memory divides its batches to write only the last rows to disk. To divide smaller batches than this, on
   // average, takes longer than to write all rows. So it does that then.
   std::size_t divided = 32 << 10;
-  // If a test sets this, a sort calls it right after it has woken the other contexts to put out the sorted rows with it. They can be done
-  // before the first one goes on.
-  const std::function<void()>* shared_out = nullptr;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
@@ -71,8 +67,8 @@ std::atomic<uint64_t>& HeapsBytes();
 
 // How often a sort has kept the first rows in memory and written the others to disk, for tests.
 std::atomic<uint64_t>& SortsSplit();
-// How many batches the sorts have looked at to add up their rows or bytes, for tests. There can be very many, so a sort must not do that
-// for each step.
+// How many batches the sorts have looked at to add up their rows or bytes, or to find one that takes memory, for tests. There can be very
+// many, so a sort must not do that for each step.
 std::atomic<uint64_t>& BatchesAddedUp();
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,

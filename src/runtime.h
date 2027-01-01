@@ -17,7 +17,8 @@ namespace quixote {
 class Batch;
 namespace detail {
 class ActiveStatements;
-enum class InvokeResult { Ready, Waiting, OutputBlocked, Finished, Cancelled };
+// A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy.
+enum class InvokeResult { Ready, Waiting, Resting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
 struct QueryQueueLink {
@@ -49,12 +50,16 @@ struct ExecutionContext {
   ProfileSlot* io_profile = nullptr;
   Phase phase = Phase::Ready;
   bool io_pending = false, io_running = false;
+  bool rests = false;  // Its last result was Resting. Only while it waits.
   uint32_t begun_io = 0;  // See QueryState::BegunIO(). Only the thread that runs the context looks at it.
   // Set by I/O completion while its CPU callback is still running.
   bool io_wake = false;
   // How many wakes were for the first few contexts alone, and this one is among them. See QueryState::Team.
   uint64_t news = 0;
 };
+
+// Each QueryState::Wake() calls this as the last thing, if a test sets it.
+inline constinit void (*after_wake)() noexcept = nullptr;
 
 class QueryState {
  public:
@@ -73,7 +78,12 @@ class QueryState {
   void RestrictWorkingMemory(uint64_t additional_bytes);
   // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
   // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
-  void Wake() noexcept;
+  // The others can be done with everything before this returns, and have given back what they shared. So whoever calls it in
+  // the middle of a step looks again afterwards at what there is to do. tests/support/stands_at_wakes.h finds who does not.
+  void Wake() noexcept { WakeWaiting(Whom::All); }
+  // Leaves those alone that rest. For what happens with each batch: there can be many that rest, and they would find nothing. With
+  // `one`, it starts one of them if nobody else waits, because rows can be ready that somebody has to hand on.
+  void WakeBusy(bool one = false) noexcept { WakeWaiting(one ? Whom::BusyOrOne : Whom::Busy); }
   // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
   // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
   // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
@@ -166,6 +176,9 @@ class QueryState {
  private:
   friend struct RuntimeState;
   void WakeTeam(std::size_t size) noexcept;
+  enum class Whom { All, Busy, BusyOrOne };
+  void WakeWaiting(Whom whom) noexcept;
+  void WakeAll(Whom whom) noexcept;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;
@@ -245,6 +258,8 @@ struct RuntimeAccess {
   static std::size_t CpuCapacity(const SessionBinding& binding);
   // How many queries the runtime has now, those that wait for memory included.
   static std::size_t Queries(const SessionBinding& binding);
+  // Whether a thread from outside is handing steps to the CPU executor now, and has not finished. For a test that runs them.
+  static bool HandsOverSteps(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
   // The limit of this session is the usual one, and nobody has asked for it.
   static void LetQueriesGrow(const Session& session) noexcept;

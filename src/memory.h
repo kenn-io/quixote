@@ -102,6 +102,7 @@ class MetadataCharge {
   ~MetadataCharge();
   void Resize(uint64_t bytes);
   void Release() noexcept;
+  uint64_t bytes() const noexcept { return bytes_; }
   MetadataCharge(const MetadataCharge&) = delete;
   MetadataCharge& operator=(const MetadataCharge&) = delete;
  private:
@@ -256,7 +257,17 @@ class QueryBudget {
 };
 
 std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept;
-std::size_t CheckedSize(std::size_t count, std::size_t width);
+[[noreturn]] void ThrowSizeOverflow();
+inline std::size_t CheckedSize(uint64_t bytes) {
+  if constexpr (sizeof(std::size_t) < sizeof(uint64_t)) {
+    if (bytes > std::numeric_limits<std::size_t>::max()) ThrowSizeOverflow();
+  }
+  return static_cast<std::size_t>(bytes);
+}
+inline std::size_t CheckedSize(uint64_t count, uint64_t width) {
+  if (width != 0 && count > std::numeric_limits<std::size_t>::max() / width) ThrowSizeOverflow();
+  return static_cast<std::size_t>(count * width);
+}
 
 // Unknown or overflowing bounds retain the caller's original query budget.
 class WorkingBound {
@@ -394,6 +405,8 @@ class Buffer {
     std::size_t bytes = 0;
   };
   Storage storage() const noexcept;
+  // Whether it is memory of the application. A view of it can keep much more alive, for example all columns of an Arrow table.
+  bool FromApplication() const noexcept;
   // Whether another view keeps the same allocation alive too.
   bool shared() const noexcept { return owner_.use_count() > 1; }
   bool ChargedTo(const QueryBudget& budget) const noexcept;

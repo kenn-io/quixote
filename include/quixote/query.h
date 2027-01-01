@@ -85,14 +85,14 @@ struct ScanRequest {
   // use only some members or none: the query checks every row again. A later release can
   // give conditions for more types, so ignore a filter on a column whose type you do not
   // handle. Values have the type of the column and are not NULL. Compare them as they are:
-  // texts byte by byte, zeros included, and dates by as_int64(), since the bound of a Date64
-  // can lie within a day. If conditions of the query contradict each other, some of them are
-  // left out.
+  // texts byte by byte, zeros included, and dates and unzoned timestamps by as_int64() in
+  // the unit of the column, since the bound of a Date64 or timestamp can lie within a day or
+  // second. If conditions of the query contradict each other, some of them are left out.
   struct Filter {
     enum class Nulls : uint8_t { Any, None, Only };
     std::size_t column;            // Position in the registered schema, not in `columns`, which has it too.
     Nulls nulls = Nulls::Any;      // None if a null cannot pass, so also beside each condition below. Only stands alone.
-    std::optional<Bound> min, max; // For integers but UInt64, and dates. min <= max.
+    std::optional<Bound> min, max; // For integers (except UInt64), dates, and unzoned timestamps. min <= max.
     // For text. No value comes twice, and at most one of the two lists has values.
     std::vector<Value> one_of;     // The value is one of these. Empty if there is no such condition.
     std::vector<Value> none_of;    // The value is none of these. There can be more that cannot pass.

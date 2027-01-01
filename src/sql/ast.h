@@ -265,6 +265,7 @@ struct TableRefAst {
   detail::TreePtr<TableRefAst> right;
   JoinType join_type = JoinType::Inner;
   bool comma_join = false;
+  bool asof = false;  // each row meets at most one of the other table, the nearest one in time
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
   bool natural = false;  // USING every column name both inputs have, known once they are planned
@@ -477,6 +478,9 @@ struct CopyAst {
   std::string compression;  // Empty: the format's default.
   std::optional<int> compression_level;
   bool overwrite = true;
+  std::vector<std::string> bloom_filter_columns;
+  std::optional<double> bloom_filter_false_positive_ratio;
+  std::optional<uint32_t> bloom_filter_max_bytes;
 };
 
 struct ShowTablesAst {

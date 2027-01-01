@@ -496,6 +496,13 @@ memory for its index while the rows come in, so that a scan does not count on it
 What is missing then, the sorts and joins of a query add up (`BudgetState::will_need`).
 Once any stage of the query has written to disk, a third of Q is the limit again.
 
+A sort with a limit has few rows, but the pages of the scan below it can take more than
+that third all the time. So it goes to disk only if that frees more than an eighth of what
+is free already. For this it counts whole allocations, because a few rows can keep a large
+page in memory. If that eighth is less than 2 MiB, the third decides alone. With k up to
+16384, such a sort first looks for a bound and drops the rows after it. If that does not
+help, it goes on with a heap.
+
 A stage above can need the memory while the sort still has all its rows, and it
 does not ask before: a list that is full asks for twice its size at once. So
 before each batch of output the sort looks whether twice what the query has taken
@@ -640,6 +647,24 @@ dictionary representations only with corresponding kernels. Avoid constructing
 an Arrow array or scalar object at each operator boundary. Retain coarse shared
 ownership where independent consumers need it; no new intrusive pointer scheme
 or general allocator is justified by current measurements.
+
+A text column in a stored table is always text. If its rows came with a dictionary,
+from a Parquet file, an Arrow table or another stored table, it also says which entry
+each row has (`TextEntries`). The statement that makes the table takes these numbers
+from its scans and joins as a grouping does, and its last step writes the texts out and
+keeps the numbers beside them (`StoreTexts`). Nothing is hashed for that. Equal
+dictionaries become one, and others stay apart, so a number means something only
+together with its dictionary. Groupings, extremes, joins and comparisons read the
+numbers where these are enough. Everything else may ignore them: slices keep them, a
+column that is computed or copied has none, and none leave the engine. The one danger
+is a number that does not fit its text, so builds with assertions compare both for each
+batch that a query reads.
+
+The numbers must earn their memory. `TextEntries::WorthKeeping` has the limits for a
+dictionary, and all numbers and dictionaries of a table together take at most a tenth of
+it, the longest texts first. That is decided when the rows of a statement are all there.
+Until then the numbers are memory that the query gives up before anything fails
+(`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
 Parquet page views retain their backing allocation. A refill may reclaim that
 allocation only when it has one owner, belongs to the same active query budget,
@@ -834,6 +859,13 @@ seconds without a request. A thread that watches for this runs only while
 something is kept, and has ended when `Close()` returns. After a fork the
 child's copy takes no lock, gives nothing back and leaves its lists alone, since
 another thread may have been changing them.
+
+With a limit of zero the heap still serves the queries: without it, glibc would
+keep what they free, and a process became larger with zero than by default. While
+queries run, K is then at most 4 MiB for each thread, and the last query that ends
+gives all of it back before its caller goes on. To give back each block at once
+made a short join take three times as long as by default. This way it takes twice
+as long.
 
 Under the address sanitizer nothing is kept by default, so that the C++ allocator
 can hold freed blocks back and find a use after free. The heap's own tests switch
