@@ -83,7 +83,14 @@ struct GroupScratch {
   // After AccumulateGroups, the group of each row that it grouped, in the order of the selection.
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
+  // That of a key if it is for the dictionary of `column`. See EntriesOf.
+  EntryStrings* KnownEntries(size_t key, const Column& column) {
+    if (key >= entries.size()) return nullptr;
+    auto& known = entries[key];
+    return !known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary) ? &known : nullptr;
+  }
   std::pmr::vector<ShortTexts> short_texts;  // Of each key, if it comes as plain text.
+||||||| 83fb4c8f1
   SmallKeys small_keys;
   RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
   // Whether two keys are single bytes or take few values, which both have a faster way than runs. The first batch finds

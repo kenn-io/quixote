@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory_resource>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace quixote::detail {
@@ -72,6 +73,9 @@ class ShortTexts {
     if (entries_[place].id && !entries_[place ^ 1].id) place ^= 1;
     entries_[place] = {text, static_cast<uint32_t>(size), static_cast<uint32_t>(id + 1)};
   }
+  // For a function that the caller cannot tell whether to look here. It holds for the next batch only.
+  void Offer(bool offered) noexcept { offered_ = offered; }
+  bool TakeOffer() noexcept { return std::exchange(offered_, false); }
   // A grouping by long or by many different texts finds few of its rows here. Then it tries only some batches.
   bool Rests() noexcept { return rest_ && rest_--; }
   void Judge(size_t rows, size_t found) noexcept {
@@ -86,5 +90,6 @@ class ShortTexts {
   std::pmr::vector<Entry> entries_;
   int shift_ = 0;
   uint32_t rest_ = 0, pause_ = 1;
+  bool offered_ = false;
 };
 }  // namespace quixote::detail

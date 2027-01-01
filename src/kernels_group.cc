@@ -182,9 +182,9 @@ void InternShortTexts(const KernelScratch& kernels, ShortTexts& known, StringPoo
     const auto left = column.offset_width == 8 ? find.template operator()<int64_t>() : find.template operator()<int32_t>();
     found += count - left;
     if (first + count == kLook && 2 * found < kLook &&
-        // Some thousand different texts fit into the large table.
-        !(known.places() < ShortTexts::kMostPlaces && pool.size() >= ShortTexts::kPlaces / 4 && pool.size() <= ShortTexts::kMostPlaces / 2 &&
-          MakeShortTexts(kernels, known, ShortTexts::kMostPlaces))) {
+        // If one of twelve rows has a text that came before, there are up to about 5,000 different ones. The large table has room for them.
+        // With more it would still have some, but it would be slower than the pool.
+        !(12 * found >= kLook && known.places() < ShortTexts::kMostPlaces && MakeShortTexts(kernels, known, ShortTexts::kMostPlaces))) {
       // The first rows tell that it does not pay. These have been looked for already, so the others only have to be interned.
       known.Judge(kLook, found);
       for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
@@ -204,8 +204,8 @@ void InternShortTexts(const KernelScratch& kernels, ShortTexts& known, StringPoo
 EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, const Column& column) {
   auto& all = scratch.entries;
   while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  if (auto* const same = scratch.KnownEntries(key, column)) return same;
   auto& known = all[key];
-  if (!known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary)) return &known;
   known.dictionary.reset();
   if (known.ids.capacity() < column.children->length && !TakesLittle(kernels, column.children->length)) return nullptr;
   try {
@@ -381,6 +381,8 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
   const bool observe = groups.MayAppend() && !groups.Appending();
   const auto has_dictionary = [&](const auto& key) { return key->op == Op::Column && Dictionary(input[key->column]); };
   const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
+  // For MapFixedKeys. The other ways ask for them themselves.
+  if (!groups.Appending() && (keys == 3 || keys == 4)) PrepareTexts(scratch, plan, input, rows, groups);
   if (groups.Appending()) {
     AppendGroups(scratch, plan, input, begin, count, selection, groups);
   } else if (keys == 2 && (work.fast_pairs = std::ranges::none_of(plan.keys, has_dictionary) &&
@@ -593,6 +595,15 @@ void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Co
 [[gnu::noinline]] static void CountEachRow(std::span<const uint32_t> ids, Accumulator* states, size_t stride) {
   if (stride == 1) for (const auto id : ids) ++states[id].count;
   else for (const auto id : ids) ++states[id * stride].count;
+}
+
+void PrepareTexts(const KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, size_t rows, GroupState& groups) {
+  for (size_t c = 0; c < plan.keys.size(); ++c) {
+    const auto& key = *plan.keys[c];
+    if (key.op != Op::Column || !key.type.has_byte_offsets()) continue;
+    if (Dictionary(input[key.column])) EntriesOf(scratch, groups.scratch, c, input[key.column]);
+    else if (auto* const known = ShortTextsOf(scratch, groups.scratch, c, rows)) known->Offer(true);
+  }
 }
 
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
