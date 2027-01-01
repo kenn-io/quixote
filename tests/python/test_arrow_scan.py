@@ -95,6 +95,21 @@ def test_small_batches_keep_their_values():
             assert pa.table(pairs.collect()).to_pylist() == [row for row, before in zip(want[1:], tiny) if before is not None and before > 90], name
 
 
+def test_small_batches_without_a_row_that_passes_are_not_read():
+    """A number of batch 30 is not in the dictionary. The engine joins batches, but not if that reads what no row needs."""
+    def batch(b):
+        index = [99 if b == 30 and i == 5 else i % 3 for i in range(100)]
+        number = pa.DictionaryArray.from_arrays(pa.array(index, pa.int32()), pa.array([10, 20, 30], pa.int64()), safe=False)
+        return pa.record_batch({"id": pa.array(range(b * 100, (b + 1) * 100)), "number": number})
+
+    table = pa.Table.from_batches([batch(b) for b in range(40)])
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        rows = session.sql("SELECT id, number FROM given WHERE id < 250 ORDER BY id DESC", tables={"given": table}).collect()
+        assert pa.table(rows).to_pydict() == {"id": list(range(249, -1, -1)), "number": [10 * (i % 100 % 3 + 1) for i in range(249, -1, -1)]}
+        with pytest.raises(ValueError, match="dictionary index"):
+            session.sql("SELECT id, number FROM given WHERE id > 2950 ORDER BY id", tables={"given": table}).collect()
+
+
 def test_rows_without_a_condition_keep_their_order():
     table = SHAPES["small batches"](TABLE)
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
