@@ -112,7 +112,6 @@ void TheRightSideGivesWhatCounts(Session& session) {
     }
   }
 }
-<<<<<<< HEAD
 
 // The same for a hash join with a range. The few rows are in memory there, and the scan of the other side hears where their ranges begin and end.
 void TheScanOfAJoinGivesWhatCounts(Session& session) {
@@ -151,8 +150,6 @@ void TheScanOfAJoinGivesWhatCounts(Session& session) {
     }
   }
 }
-||||||| 5cab312dc
-=======
 
 // A batch takes memory even if it has only one row. So twelve trades in one batch each can be too many where twelve in one batch are few.
 void SmallBatchesCount(Session& session) {
@@ -170,7 +167,6 @@ void SmallBatchesCount(Session& session) {
     if (got.rows.size() != 12 || got.taken != static_cast<uint64_t>(taken)) throw std::runtime_error(std::string(left) + ": the join got " + std::to_string(got.taken) + " rows");
   }
 }
->>>>>>> perf/few-left-rows
 }  // namespace
 
 int main() {
@@ -178,10 +174,6 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   Tables tables(dir.generic_string());
   RUN(TheRightSideGivesWhatCounts(tables.session));
-<<<<<<< HEAD
   RUN(TheScanOfAJoinGivesWhatCounts(tables.session));
-||||||| 5cab312dc
-=======
   RUN(SmallBatchesCount(tables.session));
->>>>>>> perf/few-left-rows
 }

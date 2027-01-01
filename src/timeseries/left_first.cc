@@ -7,13 +7,7 @@
 #include "series_index.h"
 #include "window_join.h"
 #include <algorithm>
-<<<<<<< HEAD
-||||||| 5cab312dc
-#include <limits>
-=======
-#include <limits>
 #include <utility>
->>>>>>> perf/few-left-rows
 
 namespace quixote::detail {
 namespace {
