@@ -94,6 +94,7 @@ enum class Op {
   Coalesce,
   Greatest,
   Least,
+  LookUpKey,  // the key of an equality, which is NULL if + - * or a minus gives an integer that does not fit. See ExprAccess::LookUpKey
   Abs,
   Floor,
   Ceil,
@@ -420,6 +421,11 @@ struct ExprAccess {
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
   static Expr NullIfEqual(Expr a, Expr b);
+  // What a join looks up for an ordinary equality. An integer outside of the type that both sides have is equal to none of the other side,
+  // so the row has no partner, and that is no error. Only the operation that gives the key may do so: what comes after one that does not
+  // fit could fit again. Not for a key that takes NULL for equal to NULL, and not for NOT IN. And not if the other side can leave the type
+  // as well, because two such numbers can be equal. See sql::LookUpKeys.
+  static Expr LookUpKey(Expr key);
   // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
   // of `a` that has no cast to that one is NULL in every row: see kCastOnlyNulls.
   static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);

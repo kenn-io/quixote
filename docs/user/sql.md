@@ -919,6 +919,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
   same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in
   place of an `ANTI JOIN`.
+- In `a JOIN b ON a.x + 1 = b.y`, a row whose `a.x + 1` does not fit into its integer type
+  has no partner in `b`, because no value of `b.y` is equal to it. If both sides calculate,
+  two such numbers could be equal, so that is an [error](semantics.md#types-and-overflow) as
+  everywhere else.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as

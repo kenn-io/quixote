@@ -338,6 +338,20 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     }
     return result;
   }
+  if (expr.op == Op::LookUpKey) {
+    auto result = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    if (!result.errors) return result;
+    auto& validity = scratch.slots[slot].validity;
+    validity.assign((count + 7) / 8, 0);
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      bits::SetBitTo(validity.data(), row, IsValid(result, row) && !HasError(result, row));
+    }
+    result.validity = validity.data();
+    result.offset = 0;
+    result.errors = nullptr;
+    return result;
+  }
   if (expr.op == Op::InExprs) {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     std::pmr::vector<Vector> candidates(scratch.slots.get_allocator().resource());
