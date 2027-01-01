@@ -7,17 +7,11 @@
 #include "series_index.h"
 #include "window_join.h"
 #include <algorithm>
-#include <limits>
 
 namespace quixote::detail {
 namespace {
 using ExprPtr = std::shared_ptr<const BoundExpr>;
 constexpr size_t kMostText = 64 << 10;  // of a key that the scan compares its rows with
-
-// Whether the values are signed numbers that a condition can be compared with.
-bool IsNumber(const Type& type) {
-  return (type.integer_bits() && !type.is_unsigned_integer()) || type.is_date() || type.id() == TypeId::Timestamp;
-}
 
 ExprPtr LessEqual(ExprPtr a, ExprPtr b) {
   auto out = std::make_shared<BoundExpr>(BoundExpr{Op::LessEqual, Type::Boolean, true});
@@ -40,7 +34,7 @@ ExprPtr LeftFirst::ValueAt(size_t place, const Type& type) {
 
 void LeftFirst::AddNumbers(size_t left, size_t right, std::optional<Int128> add_to_first, std::optional<Int128> add_to_last) {
   const auto& type = join_.right.plan->schema.fields[right].type;
-  if (!IsNumber(type) || join_.left.plan->schema.fields[left].type != type || (!add_to_first && !add_to_last)) return;
+  if (!IsPlainNumber(type) || join_.left.plan->schema.fields[left].type != type || (!add_to_first && !add_to_last)) return;
   numbers_.push_back({left, add_to_first, add_to_last, type, places_});
   const auto column = std::make_shared<const BoundExpr>(BoundExpr{Op::Column, type, join_.right.plan->schema.fields[right].nullable, right});
   if (add_to_first) conditions_.exprs.push_back(LessEqual(ValueAt(places_, type), column));
@@ -148,16 +142,11 @@ void LeftFirst::Add(const Batch& batch) {
 }
 
 void LeftFirst::SetValues() {
-  const auto null = [](const Type& type) { return std::make_shared<const BoundExpr>(BoundExpr{Op::TypedNull, type, true}); };
   for (const auto& number : numbers_) {
+    // Without a value no left row takes any right row.
+    const bool none = number.first > number.last;
     const auto set = [&](size_t place, int64_t value, const std::optional<Int128>& add) {
-      if (!add) return;
-      // Without a value no left row takes any right row.
-      if (number.first > number.last) return values_->SetValue(place, null(number.type));
-      const auto wide = ValueBitWidth(number.type) == 64;
-      const Int128 least = wide ? std::numeric_limits<int64_t>::min() : -(Int128{1} << (ValueBitWidth(number.type) - 1)), most = -least - 1;
-      values_->SetValue(place, std::make_shared<const BoundExpr>(BoundExpr{Op::Literal, number.type, false, 0,
-                                                                           static_cast<int64_t>(std::clamp(Int128{value} + *add, least, most))}));
+      if (add) values_->SetValue(place, NumberOrNull(number.type, none ? std::nullopt : std::optional(Int128{value} + *add)));
     };
     set(number.place, number.first, number.add_to_first);
     set(number.place + 1, number.last, number.add_to_last);
@@ -165,7 +154,7 @@ void LeftFirst::SetValues() {
   for (const auto& text : texts_) {
     if (text.differ) continue;
     if (!text.value) {
-      values_->SetValue(text.place, null(text.type));
+      values_->SetValue(text.place, std::make_shared<const BoundExpr>(BoundExpr{Op::TypedNull, text.type, true}));
       continue;
     }
     BoundExpr literal{Op::Literal, text.type, false};
