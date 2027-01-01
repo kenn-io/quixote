@@ -327,7 +327,7 @@ void BoundsBesideTexts() {
                                          "(" + regex("e") + " AND id > 3) OR id = 9"})
       Same(Ask({nothing}, "SELECT id FROM t WHERE " + condition), {}, condition);
     for (const auto& condition : Lines{escaped("be%"), escaped("b_!_"), escaped("ant"), escaped("%!_"), escaped(""), "k ILIKE 'Z!_%' ESCAPE '!'", "NOT (" + escaped("z!_%") + ")",
-                                         regex("^bz*"), regex("^bz?"), regex("^bz{0,2}"), regex("^b\xc3\xa4?"), regex("^z|b"), regex("^(z|b)"), regex("(^z)?b"), regex("(?i)^z"), regex("(?m)^z"), regex("z"), regex("^an"),
+                                         regex("^bz*"), regex("^bz?"), regex("^bz{0,2}"), regex("^b\xc3\xa4?"), regex("^z|b"), regex("^(z|b)"), regex("(^z)?b"), regex("(?i)^z"), regex("(?m)^z"), regex("z"), regex("^an"), regex("^an."), escaped("an%x"),
                                          regex("^[bz]"), regex("^$"), regex("^z") + " OR id = 1", "NOT " + regex("^z")})
       CannotRead({nothing}, "SELECT id FROM t WHERE " + condition);
     for (const auto& condition : Lines{escaped("b%e"), escaped("bee"), escaped("b!ee"), regex("^be+$"), regex("^(b|z)"), regex("^bee$")})
