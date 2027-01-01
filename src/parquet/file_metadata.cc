@@ -2670,6 +2670,15 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                                             converted_bounds_.capacity() * sizeof(converted_bounds_[0]) + bound_bytes);
 }
 
+void FooterColumns::CountIn(std::shared_ptr<HeldBytes> held) const {
+  auto bytes = charge_ ? charge_->bytes() : 0;
+  for (size_t c = 0; c < sources_->size(); ++c)
+    if (const auto* kept = columns_[c].load(std::memory_order_acquire); kept && kept->charge) bytes += kept->charge->bytes();
+  held->Add(bytes);
+  if (bloom_cache_) bloom_cache_->CountIn(held);
+  held_ = std::move(held);
+}
+
 bool FooterColumns::IsFooterOf(const File& file) const {
   // Behind it come its length and the magic number.
   std::array<uint8_t, 8> trailer{0, 0, 0, 0, 'P', 'A', 'R', '1'};
@@ -2809,8 +2818,9 @@ void FooterColumns::Keep(size_t c) const {
     column->charge.emplace(ledger_, sizeof(Column) + column->ranges.capacity() * sizeof(ColumnRange) + bytes);
   // Another thread may have kept the column in the meantime. Then drop this copy.
   const Column* none = nullptr;
-  if (columns_[c].compare_exchange_strong(none, column.get(), std::memory_order_release, std::memory_order_relaxed))
-    column.release();
+  if (!columns_[c].compare_exchange_strong(none, column.get(), std::memory_order_release, std::memory_order_relaxed)) return;
+  const auto* kept = column.release();
+  if (held_ && kept->charge) held_->Add(kept->charge->bytes());
 }
 
 FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,

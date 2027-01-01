@@ -25,6 +25,8 @@ class OnlyRow {
   // Tells which columns are wanted. While the stages of a run are made.
   void Want(size_t column) { values_.emplace_back(column, nullptr); }
   void Set(const Schema& schema, std::span<const Column> columns);
+  // The same for one value, such as an end of a range, where the values are no columns of a row. All others stay unknown.
+  void SetValue(size_t column, std::shared_ptr<const BoundExpr> value);
   // A constant, or null if the join has no row or several, or if the value is too long to be worth it.
   std::shared_ptr<const BoundExpr> Value(size_t column) const;
 

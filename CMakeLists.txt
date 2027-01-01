@@ -104,7 +104,7 @@ set(quixote_compiled_for_size
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/left_first.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/needed_parts.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -577,6 +577,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_include_directories(sql_plans_test PRIVATE src tests/support)
     target_link_libraries(sql_plans_test PRIVATE Quixote::parquet)
     add_test(NAME sql_plans COMMAND sql_plans_test)
+    add_executable(few_left_rows_test tests/native/few_left_rows_test.cc)
+    target_include_directories(few_left_rows_test PRIVATE src tests/support)
+    target_link_libraries(few_left_rows_test PRIVATE Quixote::parquet)
+    add_test(NAME few_left_rows COMMAND few_left_rows_test)
+    set_tests_properties(few_left_rows PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(overflowing_keys_test tests/native/overflowing_keys_test.cc)
     target_include_directories(overflowing_keys_test PRIVATE src tests/support)
     target_link_libraries(overflowing_keys_test PRIVATE Quixote::parquet)
@@ -616,6 +621,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(readers_fit_test PRIVATE Quixote::parquet)
     add_test(NAME readers_fit COMMAND readers_fit_test)
     set_tests_properties(readers_fit PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(resting_contexts_test tests/native/resting_contexts_test.cc)
+    target_include_directories(resting_contexts_test PRIVATE src tests/support)
+    target_link_libraries(resting_contexts_test PRIVATE Quixote::parquet)
+    add_test(NAME resting_contexts COMMAND resting_contexts_test)
+    set_tests_properties(resting_contexts PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(parquet_first_rows_test tests/native/parquet_first_rows_test.cc)
     target_include_directories(parquet_first_rows_test PRIVATE src tests/support third_party/zstd/lib)
     target_link_libraries(parquet_first_rows_test PRIVATE Quixote::parquet)

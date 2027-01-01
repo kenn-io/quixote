@@ -1155,7 +1155,7 @@ std::optional<Batch> ResultStream::Next() {
     }
     if (result) {
       data_->query->CallerGotRows();
-      if (wake) data_->query->Wake();
+      if (wake) data_->query->WakeBusy(true);
       if (std::exchange(data_->took_one, true)) data_->query->WantMore();
     } else {
       data_->query->Wait();
@@ -1222,7 +1222,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   execution->output->internal_sink = true;
   if (options.profile) execution->StartProfile(data.binding, producers, counts.seconds);
   auto output = execution->output;
-  output->retained_rows = overlap.working_bytes ? overlap.retained_rows : 0;
+  output->retained_rows = overlap.retained_rows;
   output->sink_bytes = overlap.preparation_bytes;
   struct LazySink {
     std::mutex mutex;
@@ -1236,17 +1236,6 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     writer = execution->profiler->Operator(overlap.profile_name, overlap.profile_detail);
     if (output->op) output->op->Parent(writer);
     else output->op_above = writer;
-  }
-  if (output->producer_bound) {
-    auto& bound = *output->producer_bound;
-    const size_t count = std::min({overlap.preparations, capacity, options.max_contexts.value_or(capacity)});
-    const auto overlaps = [&](uint64_t producer_bytes) {
-      return producer_bytes < limit && count < std::numeric_limits<size_t>::max() - producers &&
-             overlap.working_bytes(bound, count, limit) < limit - producer_bytes;
-    };
-    // What a scan reads ahead takes memory too. If there is not enough for both, a second row group goes first.
-    const auto ahead = HasPlenty(producers, limit) ? MaxReadAhead(producers, limit) : 0, with_ahead = bound.working_bytes + ahead;
-    output->ahead_bytes = (overlaps(bound.working_bytes) ? overlaps(with_ahead) : with_ahead < limit / 2) ? ahead : 0;
   }
   auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();

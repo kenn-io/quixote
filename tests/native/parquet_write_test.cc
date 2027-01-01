@@ -9,7 +9,6 @@
 #include "parquet/write.h"
 #include "parquet/write_metadata.h"
 #include "parquet/write_delta.h"
-#include "parquet/file.h"
 #include "runtime.h"
 #include "utf8.h"
 #include <arrow/api.h>
@@ -319,7 +318,6 @@ void ByteArraySizeStatistics(const std::filesystem::path& dir) {
   auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, rows, columns)});
   auto runtime = MakeTestRuntime({4, 2, 128 << 20});
   Session session(runtime, 64 << 20);
-  const ScanProjection projection{.outputs = {0, 1, 2}};
   constexpr int64_t expected[][2] = {{192 * 160, 128 * 2}, {256 * 15, 256 * 2}, {0, 0}, {3, 2}};
   for (auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Snappy,
                      ParquetCompression::Lz4Raw, ParquetCompression::Gzip, ParquetCompression::Zstd}) {
@@ -366,10 +364,6 @@ void ByteArraySizeStatistics(const std::filesystem::path& dir) {
       CHECK(encoding(1, 1) == parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY);
       CHECK(encoding(3, 1) == parquet::Encoding::PLAIN);
     }
-    auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), std::make_shared<MemoryLedger>());
-    auto bound = plan->SinkBound(projection, 4, 2 * group_rows, 64 << 20);
-    CHECK(bound && bound->variable_bytes == 35333 && bound->rows == rows);
-    CHECK(!plan->SinkBound(projection, 4, 2 * group_rows, 32768));
     std::filesystem::remove(path);
   }
 }
