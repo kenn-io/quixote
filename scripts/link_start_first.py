@@ -25,6 +25,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 # What the package does in most programs. Code that runs here lies together, and all other code is where it was. With one thread, so that
 # the same functions run each time and two builds of one source are the same. Some 100 that only several threads need are left out.
@@ -201,6 +202,7 @@ def main():
     objcopy, objdump, package, *command = sys.argv[1:]
     # A release has no names of functions. The first link keeps them, to find the functions.
     subprocess.run([word for word in command if word not in ("-s", "-Wl,-s", "-Wl,--strip-all")], check=True)
+    began = time.monotonic()
     library = Path(command[command.index("-o") + 1])
     inputs = [word for word in command if word.endswith((".o", ".a")) and Path(word).is_file()]
     # The wheels of all Python versions come from one folder, and only the binding differs. They get the same order.
@@ -229,7 +231,8 @@ def main():
             again.append("-Wl,-z,keep-text-section-prefix")  # GNU ld keeps these sections together by itself.
         subprocess.run(again, check=True)
         os.replace(folder / library.name, library)
-    print(f"{len(names)} functions of a start lie side by side")
+    how = "the list was there" if first == key.hexdigest() else "recorded"
+    print(f"{len(names)} functions of a start lie side by side ({how}, {time.monotonic() - began:.1f} s)")
 
 
 if __name__ == "__main__":
