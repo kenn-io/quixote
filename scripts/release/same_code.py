@@ -1,0 +1,57 @@
+"""same_code.py EARLIER LATER: whether the packages of two runs hold the same code. Each is a folder with the packages of one run.
+
+Two builds of one commit never give the same files, because a package has the times of its build inside. What counts is the library or
+the program in it. Those can differ as well: the order of the functions in the Linux packages depends on the processor that built
+them (see scripts/link_start_first.py), and a library for Windows has a number of its build. Then the object files of the engine
+tell, whose hash lies beside the packages. It ends with 1 if something holds other code, or is in one of the folders only.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tarfile
+import zipfile
+
+CODE = (".so", ".dylib", ".pyd", ".dll", ".exe", "/quixote")
+
+
+def packages(folder: Path) -> dict[str, Path]:
+    return {path.name: path for end in ("*.whl", "quixote-*.tar.gz", "quixote-*.zip") for path in folder.glob(f"quixote-wheels-*/*/{end}")}
+
+
+def code(path: Path) -> dict[str, bytes]:
+    """The libraries or the program in a package."""
+    if path.suffix == ".gz":
+        with tarfile.open(path) as archive:
+            return {member.name: archive.extractfile(member).read() for member in archive if member.isfile() and member.name.endswith(CODE)}
+    with zipfile.ZipFile(path) as archive:
+        return {name: archive.read(name) for name in archive.namelist() if name.endswith(CODE)}
+
+
+def engine(path: Path) -> str | None:
+    """The hash of the engine's object files. All packages of a system have the same, and release_bundle.py checks that."""
+    records = [json.loads(record.read_text()) for record in path.parent.glob("evidence/*/artifact.json")]
+    return next((record["engine"] for record in records if record.get("engine")), None)
+
+
+def compare(earlier: Path, later: Path) -> str:
+    old, new = code(earlier), code(later)
+    if not new or old.keys() != new.keys():
+        return "OTHER FILES"
+    if old == new:
+        return "the same code, byte for byte"
+    hashes = engine(earlier), engine(later)
+    return "the same object files of the engine, linked anew" if hashes[0] and hashes[0] == hashes[1] else "OTHER CODE"
+
+
+def main() -> int:
+    earlier, later = (packages(Path(folder)) for folder in sys.argv[1:3])
+    answers = {name: compare(earlier[name], later[name]) if name in earlier and name in later else "ONLY IN ONE RUN" for name in sorted(earlier | later)}
+    for name, answer in answers.items():
+        print(f"{answer:50} {name}")
+    return int(not answers or any(answer.isupper() for answer in answers.values()))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

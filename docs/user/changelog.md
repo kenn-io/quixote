@@ -118,8 +118,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
   not 1.0 ms, and 8.9 and not 5.0 (#1702).
 - **A few joins get a worse order than before.** Of 5,760 random ones, 32 take more than one and a half times the work, and the worst 8.8 times. All
   together take at most a fifth of the work (#1641).
-- **A filter on a sorted file with large pages,** as PyArrow writes them, can take 30 to 40 % more processor time with 8 threads for 5 to 7 % less time
-  (#1675).
+- **A filter on a sorted file without a page index,** as PyArrow writes it if nobody asks for one, takes 7 to 20 % more processor time. With 8 threads it
+  gets 13 to 26 % faster for that. With 4, one of two examples takes 5.7 and not 5.2 ms (#1675).
 - **Writing a small Parquet file** still wakes all threads on a large machine, as in 0.9.0.
 - **A join of orders with their lines in memory** can keep the lines and not the few orders. TPC-H query 3 with 10 GB then holds 1.9 GiB and not 98 MiB
   (#1601).

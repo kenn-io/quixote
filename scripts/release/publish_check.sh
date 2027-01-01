@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Try exactly the files that a run of publish.yml would upload to PyPI, before somebody approves the upload. It approves nothing.
 #
-#   scripts/release/publish_check.sh RUN COMMIT VERSION
+#   scripts/release/publish_check.sh RUN COMMIT VERSION [EARLIER_RUN]
 #
+# EARLIER_RUN is a run of wheels.yml at the same commit, if something was measured with its packages. Then it also compares the code.
 # It waits until the run has built and verified the packages, runs candidate.sh on them, and stages the files as the run does.
 # Their checksums are then in build/release-check/SHA256SUMS-VERSION, for from_pypi.sh. It takes gh and all that candidate.sh takes.
 set -uo pipefail
 
-usage="usage: publish_check.sh RUN COMMIT VERSION"
-run=${1:?$usage} commit=${2:?$usage} version=${3:?$usage}
+usage="usage: publish_check.sh RUN COMMIT VERSION [EARLIER_RUN]"
+run=${1:?$usage} commit=${2:?$usage} version=${3:?$usage} earlier=${4:-}
 repository=kenn-io/quixote
 here=$(cd "$(dirname "$0")" && pwd)
 work=${QUIXOTE_RELEASE_WORK:-$(cd "$here/../.." && pwd)/build}/release-check
@@ -50,4 +51,11 @@ if checksums "$work"/packages/quixote-wheels-*/*/*.whl "$work"/packages/quixote-
 else
   echo "OTHER FILES would be uploaded than those that were tried."
   exit 1
+fi
+
+if [ -n "$earlier" ]; then
+  [ "$(gh run view "$earlier" --repo "$repository" --json headSha --jq .headSha)" = "$commit" ] || { echo "Run $earlier has another commit."; exit 1; }
+  rm -rf "$work/earlier"
+  gh run download "$earlier" -R "$repository" -p 'quixote-wheels-*' -D "$work/earlier" || exit 1
+  python3 -I "$here/same_code.py" "$work/earlier" "$work/packages" || { echo "Run $earlier had other code than the files that would be uploaded."; exit 1; }
 fi

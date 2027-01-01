@@ -198,6 +198,8 @@ After that commit, only documents, examples, tests and the version may change, a
 
 - **macOS:** with `QUIXOTE_RELEASE_MAC=<host>`, `candidate.sh` and `from_pypi.sh` also use the packages on a Mac with Apple silicon, by
   `ssh`. Without it they say that no Mac was tried. **Windows** is tried only by the workflow.
+- **Measured before the tag?** The tag builds all packages anew. `publish_check.sh RUN COMMIT VERSION EARLIER_RUN` says whether they hold the
+  same code as those of a run of `wheels.yml` at the same commit. The files themselves always differ, because they have times inside.
 - **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
   release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
 - **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
