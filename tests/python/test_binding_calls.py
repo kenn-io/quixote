@@ -25,6 +25,7 @@ def test_objects_have_the_public_types():
         result = query.collect(profile=True)
         assert isinstance(result, qe.Result) and isinstance(result.profile, qe.QueryProfile)
         assert result.profile.peak_spilled_bytes == 0 and runtime.stats()["peak_spilled_bytes"] >= 0
+        assert result.profile.query_threads >= 1 and result.profile.estimated_cpu_ns == 0  # Three rows need no estimate.
         with query.stream() as stream:
             assert isinstance(stream, qe.Stream) and all(isinstance(batch, qe.Batch) for batch in stream)
 

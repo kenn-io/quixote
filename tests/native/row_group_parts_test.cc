@@ -336,7 +336,8 @@ int main() {
   struct Case { uint64_t ahead; unsigned threads; Other other; int64_t parts; std::string file; size_t contexts = 4; };
   for (const auto& [ahead, threads, other, parts, file, contexts] : {
            // Each part decodes the dictionary again. That of five values takes too long for a hundred rows.
-           Case{kGroupBytes / 5, 1, Other::None, 2 * kGroups, two},
+           // One of two values has eight pages in each row group, and a part needs three of them.
+           Case{kGroupBytes / 5, 1, Other::None, 3 * kGroups, two},
            Case{kGroupBytes / 5, 1, Other::None, 0, five},
            Case{kGroupBytes, 1, Other::None, 0, path},  // One context can hold a row group.
            Case{kGroupBytes - 1, 1, Other::None, 2 * kGroups, path},

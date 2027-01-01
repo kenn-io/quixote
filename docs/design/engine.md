@@ -359,15 +359,20 @@ exact sum once at the end, so that it is rounded once. Sums and averages of floa
 numbers depend on the order of the rows and stay in one step.
 
 If `count(DISTINCT x)` is the only aggregate, the first step makes the pairs of keys and `x`
-distinct, and the keys alone choose the partition of a pair (`RadixGroupState::DivideByPrefix`).
-So each partition counts its pairs for good, and the second step passes the counts on. A key
-with very many pairs would then keep one context busy while the others wait. Its partition is
-crowded: from then on its rows go to further partitions, which all columns of the pair choose.
-Then a pair can be in both. So at the end all contexts look up the pairs of the crowded
-partitions in the further ones, and those that are there too count only there. That copies no
-pair, which matters if the keys are long texts. Then the counts of both are added up. A key can
-become frequent at any time, so nothing here relies on a sample. Without memory for the counts,
-the pairs go on to the second step, which then counts them.
+distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
+a tenth of its pairs have a key that no other pair has, there are many keys. Then the keys
+alone choose the partition of a pair (`RadixGroupState::DivideByPrefix`), each partition counts
+its pairs for good, and the second step passes the counts on. Else the whole pair chooses the
+partition, its rows wait until the input ends if there is memory for them, and the second step
+adds up what the partitions have counted for each key.
+
+If the keys choose, a key with very many pairs would keep one context busy while the others
+wait. Its partition is crowded: from then on its rows go to further partitions, which all
+columns of the pair choose. Then a pair can be in both. So at the end all contexts look up the
+pairs of the crowded partitions in the further ones, and those that are there too count only
+there. That copies no pair, which matters if the keys are long texts. Then the counts of both
+are added up. A key can become frequent at any time, so this does not rely on the sample.
+Without memory for the counts, the pairs go on to the second step, which then counts them.
 
 With two or three different arguments of `count(DISTINCT)`, each gets a grouping of its own
 in two steps, and an inner join by the keys puts them together (`distinct_join.h`). All

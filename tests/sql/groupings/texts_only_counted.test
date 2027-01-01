@@ -1,0 +1,123 @@
+# A step that makes groups by a text need not hand that text on if the next step only counts it.
+
+statement ok
+CREATE TABLE searches AS
+SELECT i, i % 5 AS region, CASE WHEN i % 10 = 9 THEN NULL WHEN i % 10 = 8 THEN '' ELSE 'phrase ' || i % 70 END AS phrase,
+       CASE WHEN i % 3 > 0 THEN 'model ' || i % 11 END AS model
+FROM range(2000) AS r(i)
+
+# 56 different phrases, the empty one, and NULL, which does not count.
+query
+SELECT count(DISTINCT phrase) AS phrases FROM searches
+----
+phrases int64
+57
+
+query
+SELECT count(*) AS n, count(phrase) AS phrases, count(model) AS models FROM (SELECT DISTINCT phrase, model FROM searches) AS t
+----
+n int64  phrases int64  models int64
+696      684            638
+
+query
+SELECT count(*) AS n, count(phrase) AS phrases FROM (SELECT phrase, count(*) AS c FROM searches GROUP BY phrase) AS t
+----
+n int64  phrases int64
+58       57
+
+# Nothing but NULL, and nothing at all.
+query
+SELECT count(DISTINCT phrase) AS phrases FROM searches WHERE i % 10 = 9
+----
+phrases int64
+0
+
+query
+SELECT count(DISTINCT phrase) AS phrases FROM searches WHERE i < 0
+----
+phrases int64
+0
+
+query
+SELECT count(*) AS n, count(phrase) AS phrases FROM (SELECT DISTINCT phrase FROM searches WHERE i % 10 = 9) AS t
+----
+n int64  phrases int64
+1        0
+
+# One text is counted, and another one is the key.
+query
+SELECT model, count(phrase) AS phrases, count(*) AS n FROM (SELECT DISTINCT phrase, model, region FROM searches) AS t GROUP BY model ORDER BY model NULLS LAST
+----
+model utf8  phrases int64  n int64
+model 0     57             58
+model 1     57             58
+model 10    57             58
+model 2     57             58
+model 3     57             58
+model 4     57             58
+model 5     57             58
+model 6     57             58
+model 7     57             58
+model 8     57             58
+model 9     57             58
+NULL        57             58
+
+# The key is counted, too.
+query
+SELECT phrase, count(phrase) AS n, count(model) AS models, count(*) AS rows
+FROM (SELECT DISTINCT phrase, model FROM searches WHERE i % 100 > 95) AS t GROUP BY phrase ORDER BY phrase NULLS LAST
+----
+phrase utf8  n int64  models int64  rows int64
+""           11       10            11
+phrase 16    3        2             3
+phrase 17    3        2             3
+phrase 26    3        2             3
+phrase 27    3        2             3
+phrase 36    3        2             3
+phrase 37    3        2             3
+phrase 46    3        2             3
+phrase 47    3        2             3
+phrase 56    3        2             3
+phrase 57    3        2             3
+phrase 6     3        2             3
+phrase 66    2        1             2
+phrase 67    2        2             2
+phrase 7     3        2             3
+NULL         0        10            11
+
+# What is read in any other way has to be there.
+query
+SELECT count(phrase) AS n, min(phrase) AS low, max(phrase) AS high, count(model) AS models FROM (SELECT DISTINCT phrase, model FROM searches) AS t
+----
+n int64  low utf8  high utf8  models int64
+684      ""        phrase 7   638
+
+query
+SELECT count(phrase) AS n, sum(length(phrase))::BIGINT AS letters, count(nullif(phrase, '')) AS full, count(*) FILTER (WHERE phrase > 'phrase 5') AS late
+FROM (SELECT DISTINCT phrase, region FROM searches) AS t
+----
+n int64  letters int64  full int64  late int64
+57       496            56          18
+
+query
+SELECT length(phrase) AS letters, count(phrase) AS n, count(model) AS models FROM (SELECT DISTINCT phrase, model FROM searches) AS t GROUP BY 1 ORDER BY 1 NULLS LAST
+----
+letters int64  n int64  models int64
+0              12       11
+8              96       88
+9              576      528
+NULL           0        11
+
+query
+SELECT count(phrase) AS n, count(DISTINCT model) AS models FROM (SELECT DISTINCT phrase, model FROM searches) AS t
+----
+n int64  models int64
+684      11
+
+# Lists and bytes are keys of the same kind inside.
+query
+SELECT count(*) AS n, count(l) AS lists, count(b) AS bytes
+FROM (SELECT DISTINCT CASE WHEN i % 4 > 0 THEN [i % 6, NULL] END AS l, CAST(phrase AS BLOB) AS b FROM searches) AS t
+----
+n int64  lists int64  bytes int64
+203      174          200

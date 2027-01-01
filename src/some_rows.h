@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <vector>
 
@@ -51,5 +52,30 @@ bool VisitSomeRows(const Input& input, const std::vector<bool>& wanted, std::spa
   FindPieces(batches.size(), begins, [&](size_t) { return rows; }, [&](size_t i) { return batches[i].num_rows(); },
              [&](size_t piece, size_t i, uint64_t row, uint64_t count) { see(piece, Columns(batches[i]), row, count); });
   return true;
+}
+
+template <typename T>
+void AddBounds(const Column& column, uint64_t row, uint64_t rows, ScanColumnStats& bounds) {
+  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  for (row += column.offset; rows; --rows, ++row) {
+    if (valid && !(valid[row / 8] >> (row % 8) & 1)) continue;
+    T value;
+    std::memcpy(&value, column.values.data() + row * sizeof(T), sizeof(T));
+    if (!bounds.has_int_bounds) bounds.min_int = bounds.max_int = value;
+    bounds.has_int_bounds = true;
+    bounds.min_int = std::min<int64_t>(bounds.min_int, value);
+    bounds.max_int = std::max<int64_t>(bounds.max_int, value);
+  }
+}
+
+// Widens the bounds with the values of these rows, if they are whole numbers or dates.
+inline void AddIntBounds(const Column& column, const Type& type, uint64_t row, uint64_t rows, ScanColumnStats& bounds) {
+  switch (type.id()) {
+    case TypeId::Int8: AddBounds<int8_t>(column, row, rows, bounds); break;
+    case TypeId::Int16: AddBounds<int16_t>(column, row, rows, bounds); break;
+    case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(column, row, rows, bounds); break;
+    case TypeId::Int64: case TypeId::Timestamp: case TypeId::kDuration: AddBounds<int64_t>(column, row, rows, bounds); break;
+    default: break;
+  }
 }
 }  // namespace quixote::detail

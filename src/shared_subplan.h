@@ -79,6 +79,15 @@ struct HostFunction;
 // A host function that some part of the step of a recursion calls, or null.
 const HostFunction* HostFunctionIn(const QueryData& step);
 
+// A part of a query that several others read, and that each of them computes for itself, because its rows would take too much memory.
+struct PartNotHeld {
+  double rows, bytes;  // by the planner's estimate
+  size_t times;        // How often it is computed, at most four times.
+};
+// What the parts that a query holds only to save time may take together, if their rows cannot go to disk.
+inline uint64_t RoomForParts(uint64_t limit) { return limit / 4; }
+std::vector<PartNotHeld> PartsNotHeld(const QueryData& query, uint64_t limit);
+
 PreparedPipeline PrepareQuery(const QueryData&, std::shared_ptr<OutputState>, bool collect,
                               size_t contexts, uint64_t limit);
 // A plan whose shared parts are found.

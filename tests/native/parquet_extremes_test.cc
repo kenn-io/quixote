@@ -467,6 +467,39 @@ void LongTextsThatOurWriterCuts() {
   CHECK(Rows(range.table) == Lines{std::string(3000, 'x') + "z|b|5"} && range.groups_skipped == 1);
 }
 
+// Our writer counts NaN, and says that the limits are values. Which zero a column has only its dictionary shows, if each page uses it.
+void FloatsThatOurWriterWrites() {
+  auto session = MakeSession();
+  struct Case { std::string name, value; bool answered; };
+  for (const auto& type : {"REAL", "DOUBLE"})
+    for (const auto& [name, value, answered] : std::vector<Case>{
+             {"all different", "i * 0.75 - 100", true},
+             {"few", "i % 7 - 3.5", true},
+             {"few, with NULL", "CASE WHEN i % 5 <> 0 THEN i % 7 + 1.5 END", true},
+             {"all different, from zero", "i % 1000 * 0.75", false},
+             {"few, from zero", "i % 7", true},
+             {"few, from zero with a sign", "CASE WHEN i % 7 = 0 THEN '-0'::DOUBLE ELSE i % 7 END", true},
+             {"both zeros", "CASE i % 3 WHEN 0 THEN '-0'::DOUBLE ELSE i % 3 - 1 END", false},
+             {"a page of NULL, from zero", "CASE WHEN i % 1000 < 500 THEN i % 7 END", false},
+             {"a page of NULL", "CASE WHEN i % 1000 < 500 THEN i % 7 + 1 END", true},
+             {"a NaN among many", "CASE WHEN i % 1000 = 77 THEN 'nan'::DOUBLE ELSE i * 0.75 - 100 END", false},
+             {"a NaN among few", "CASE WHEN i % 7 = 3 THEN 'nan'::DOUBLE ELSE i % 7 + 1 END", false},
+             {"only NaN", "'nan'::DOUBLE", false}, {"only NULL", "NULL", true}}) {
+      const auto rows = session.Sql("SELECT i, (" + value + ")::" + type + " AS x FROM range(3000) r(i)").Collect();
+      const std::string sql = "SELECT min(x)::DOUBLE AS a, max(x)::DOUBLE AS b, count(x) AS c, count(*) AS d FROM t";
+      session.RegisterQuery("t", session.FromTable(rows));
+      auto want = Rows(session.Sql(sql).Collect());
+      SetFiles(session, "t", {Own(session, "SELECT x FROM t ORDER BY i", {.row_group_rows = 1000, .page_rows = 100})});
+      const auto asked = Ask(session, sql);
+      auto got = Rows(asked.table);
+      // Two zeros are equal, and which of them comes out depends on the threads. With one kind in the column it has to be that one.
+      if (name == "both zeros")
+        for (auto* rows : {&want, &got}) if (rows->front().starts_with('-')) rows->front().erase(0, 1);
+      if (got != want || (asked.groups_skipped == 3) != answered || (asked.groups_skipped == 0) == answered)
+        throw std::runtime_error(std::string(type) + ", " + name + ": " + got[0] + ", not " + want[0] + ", and " + std::to_string(asked.groups_skipped) + " row groups are not read");
+    }
+}
+
 // The texts of the statistics take 100 KB in the first group. The second group, without any, still has to find room for its pages.
 void StatisticsLeaveTheMemoryToThePages() {
   std::vector<PageColumn> columns;
@@ -698,6 +731,7 @@ int main() {
   RUN(FloatsUnderAFilterAndInDamagedFiles());
   RUN(TextsNeedMarksAndCounts());
   RUN(LongTextsThatOurWriterCuts());
+  RUN(FloatsThatOurWriterWrites());
   RUN(StatisticsLeaveTheMemoryToThePages());
   RUN(UnderAFilter());
   RUN(OnlyOpenColumnsAreRead());

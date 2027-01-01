@@ -10,6 +10,10 @@
 #include "interchange/internal.h"
 #include "quixote/query.h"
 
+namespace quixote::detail {
+struct RegisteredScan;
+}
+
 namespace quixote::detail::interop {
 struct DictFilterTestHooks {
   std::atomic<uint64_t> cache_budget_cap{0};
@@ -54,4 +58,7 @@ struct TableInMemory {
 
 // Each thread checks and converts the rows that it reads, and of the columns only those that the query needs for them.
 Query ScanTable(const Session& session, std::shared_ptr<const TableInMemory> table);
+
+// Validates all readable columns of `batches` upfront and wraps them as an immutable, GIL-free RegisteredScan.
+std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<const ForeignBatches> batches, Schema schema);
 }  // namespace quixote::detail::interop

@@ -668,20 +668,6 @@ struct FewRows {
   std::vector<const BoundExpr*> tried, untried;
 };
 
-template <typename T>
-void AddBounds(const detail::Column& column, uint64_t row, uint64_t rows, ScanColumnStats& bounds) {
-  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-  for (row += column.offset; rows; --rows, ++row) {
-    if (valid && !(valid[row / 8] >> (row % 8) & 1)) continue;
-    T value;
-    std::memcpy(&value, column.values.data() + row * sizeof(T), sizeof(T));
-    if (!bounds.has_int_bounds) bounds.min_int = bounds.max_int = value;
-    bounds.has_int_bounds = true;
-    bounds.min_int = std::min<int64_t>(bounds.min_int, value);
-    bounds.max_int = std::max<int64_t>(bounds.max_int, value);
-  }
-}
-
 uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
   const auto offset = [&](uint64_t at) -> uint64_t {
     uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
@@ -749,13 +735,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
     seen += rows;
     for (size_t c = 0; c < fields.size() && c < bounds.size(); ++c) {
       if (!bounds[c]) continue;
-      switch (fields[c].type.id()) {
-        case TypeId::Int8: AddBounds<int8_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int16: AddBounds<int16_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int64: case TypeId::Timestamp: case TypeId::kDuration: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        default: break;
-      }
+      detail::AddIntBounds(columns[c], fields[c].type, row, rows, out.stats.columns[c]);
     }
   });
   if (!looked) return {};
@@ -1322,5 +1302,10 @@ double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_p
 double EstimateCardinality(const Query& query) {
   return EstimateQueryStats(query).rows;
 }
+
+struct PartEstimates::Known { EstimateMemo memo; };
+PartEstimates::PartEstimates() : known_(std::make_unique<Known>()) {}
+PartEstimates::~PartEstimates() = default;
+double PartEstimates::RowsOf(const Input& input, const BoundPlan& plan) { return EstimatePlan(input, plan, {}, known_->memo).rows; }
 
 }  // namespace quixote::sql

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <barrier>
 #include <array>
 #include <cstring>
@@ -539,6 +540,20 @@ void VectorFailureAndRollback() {
   CHECK(ledger->stats().active_reserved_bytes == 0);
 }
 
+void ShrinksOnlyWithMemoryForACopy() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 256);
+  BudgetResource resource(budget);
+  std::pmr::vector<int64_t> values({13, 29, 47}, &resource), others(&resource);
+  values.reserve(16);
+  others.reserve(14);  // Now 16 bytes are left, and the copy takes 24.
+  ShrinkIfPossible(values);
+  CHECK(values.capacity() == 16 && std::ranges::equal(values, std::array{13, 29, 47}));
+  std::pmr::vector<int64_t>(&resource).swap(others);
+  ShrinkIfPossible(values);
+  CHECK(std::ranges::equal(values, std::array{13, 29, 47}) && ledger->stats().working_live_bytes == 24);
+}
+
 void SharedAllocationHandoff() {
   auto ledger = std::make_shared<MemoryLedger>();
   auto upstream = std::make_shared<FailingResource>();
@@ -1076,6 +1091,7 @@ void TableInputLeaseOwnsOriginalBuffers() {
 int main() {
   try {
     RUN(VectorFailureAndRollback());
+    RUN(ShrinksOnlyWithMemoryForACopy());
     RUN(SharedAllocationHandoff());
     RUN(OwnerOutlivesRuntime());
     RUN(WaitingBufferOutlivesItsQuery());

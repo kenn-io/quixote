@@ -2386,7 +2386,7 @@ void SpilledCountsAndCancellation() {
     auto runtime = MakeTestRuntime({1, 1, 16 << 20, path});
     Session session(runtime, 3 << 20);
     const auto binding = RuntimeAccess::Bind(session);
-    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1, 1, std::nullopt);
     auto input = std::make_shared<MergeInput>(batch);
     auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();
@@ -3914,8 +3914,9 @@ void RepeatedTextKeysShareAStagedRow() {
   const std::vector<StringValue> single{"a", "", {}, "b", "a", "", {}, "b", "ab", "a", large, large};
   std::array column{MakeStrings(budget, single.size(), 4, [&](size_t i) { return single[i]; })};
   const auto texts = MakeSinkBatch(budget, one, single.size(), column);
-  for (const auto& key : {Col("a"), Col("a").Lower()})
-    CHECK((StageAndDrain(one, texts, {key}, {CountRows()}, 7, 2) == std::vector<std::vector<std::string>>{
+  // The two long ones stand together. In a column they are one row.
+  for (const auto& [key, staged] : {std::pair(Col("a"), 6), std::pair(Col("a").Lower(), 7)})
+    CHECK((StageAndDrain(one, texts, {key}, {CountRows()}, staged, 2) == std::vector<std::vector<std::string>>{
         {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 

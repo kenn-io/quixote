@@ -3701,7 +3701,7 @@ void ProfileStorageLifetime() {
 void BoundedProfileSpans() {
   for (const uint64_t limit : {1U << 20, 512U << 20}) {
     auto ledger = std::make_shared<MemoryLedger>();
-    QueryProfiler profiler(ledger, 1, 1);
+    QueryProfiler profiler(ledger, 1, 1, 1, {});
     auto* op = profiler.Operator("TableScan");
     auto budget = std::make_shared<QueryBudget>(ledger, limit, limit, &profiler);
     CHECK(ledger->stats().working_live_bytes == 0);
@@ -3742,7 +3742,7 @@ void BoundedProfileSpans() {
 void ProfileSnapshotUnderPressure() {
   constexpr uint64_t limit = 1 << 20;
   auto ledger = std::make_shared<MemoryLedger>();
-  QueryProfiler profiler(ledger, 1, 1);
+  QueryProfiler profiler(ledger, 1, 1, 1, {});
   auto* op = profiler.Operator("TableScan");
   auto budget = std::make_shared<QueryBudget>(ledger, limit, limit, &profiler);
   profiler.Admit(budget);

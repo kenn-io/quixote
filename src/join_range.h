@@ -118,6 +118,20 @@ class RangeSearch {
     Prepare(context, build, build_rows, free, query);
   }
 
+  // The same at once, for build rows that came back from disk. The join has read only as many of them as leave room for the order.
+  // Returns whether it is ready. Nobody else has the search yet.
+  bool PrepareNow(std::span<const Batch> build, uint32_t build_rows, uint64_t free, const QueryState& query) {
+    from_disk_ = making_ = true;
+    Prepare(0, build, build_rows, free, query);
+    return ready();
+  }
+  // The order takes at most half of what is free, and gives it back if the query needs it.
+  static constexpr uint64_t kShare = 2;
+  // What the order of so many rows takes.
+  static uint64_t Bytes(const RangeTerms& terms, uint64_t rows) noexcept { return (terms.end ? 2 : 1) * 8 * (rows + Places(rows)) + 8 * ((rows + 63) / 64) + 4 * (rows + Places(rows)); }
+  // What the order takes for a build row then, and a sort of its key for a while.
+  static constexpr uint64_t kRowBytes = 40;
+
   // After that: counts the rows of one key, and makes its order if that is worth it now. `next(row)` is the next build row with
   // the same key, or `none`. Not while the caller has a Reading. Returns whether others can wait for this. Then the caller has to
   // wake the query.
@@ -161,6 +175,8 @@ class RangeSearch {
   std::pmr::vector<int64_t> KeysOf(std::span<const Column> both, std::span<const uint32_t> rows, uint32_t count) const;
 
  private:
+  // Each order has at least kFewest rows, and one place in front of them.
+  static constexpr uint64_t Places(uint64_t rows) noexcept { return rows + rows / kFewest + 1; }
   static constexpr uint32_t kPlaced = uint32_t{1} << 31, kLongSort = kPlaced - 1, kWorking = kPlaced - 2, kExact = kPlaced;
   // How many tests a sort of so many rows is worth.
   static uint64_t SortCost(uint32_t rows) noexcept { return uint64_t{rows} * std::max(1, static_cast<int>(std::bit_width(rows)) / 4); }
@@ -213,6 +229,6 @@ class RangeSearch {
     Bounds* bounds = nullptr;  // The context uses it only while it reads.
   };
   std::vector<Reader> readers_;
-  bool registered_ = false;
+  bool registered_ = false, from_disk_ = false;
 };
 }  // namespace quixote::detail

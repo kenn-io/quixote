@@ -374,6 +374,7 @@ struct EncodedColumn {
   std::pmr::vector<ByteBuffer> chunk;
   size_t chunk_size = 0;
   std::pmr::vector<PageSummary> pages;
+  size_t coded_pages = 0;  // Those of `pages` with the numbers of dictionary entries.
   std::pmr::string bounds;
   bool column_index_usable = true;
   // The bounds of the whole chunk for the footer, set by FinishBounds.
@@ -401,6 +402,7 @@ class ColumnEncoder : public EncodedColumn {
     chunk_bounds = {};
     chunk_bound_bytes.clear();
     level_count = null_count = nan_count = 0;
+    coded_pages = 0;
     byte_array_data_bytes = 0;
     column_index = index; uncompressed = 0; encodings = 0;
     chunk.clear();
@@ -1232,6 +1234,7 @@ class ColumnEncoder : public EncodedColumn {
                      repetition_bytes, logical_rows ? logical_rows : count);
     uncompressed += part.size() - before + levels.size() + raw_values;
     encodings |= encoding;
+    coded_pages += encoding == Dictionary;
     part.Append(levels);
     part.Append(values);
     auto& page = pages.back();
@@ -1435,8 +1438,8 @@ class Writer final : public QuerySink {
       query.Wake();  // This context may be one too many for a single group. Then another one has to take the column.
       return InvokeResult::Ready;
     }
-    encoder.column_index.reset();
     lock.lock();
+    encoder.column_index.reset();  // From here on GiveBack() may take its memory.
     --working_;
     group.done[column] = std::move(result);
     // The context that writes can wait for this column. After a refusal others can wait for the place of this encoder, which may
@@ -1465,6 +1468,7 @@ class Writer final : public QuerySink {
                                     found->byte_array_data_bytes,
                                     {}, found->nan_count};
         summary.level_count = found->level_count;
+        if (found->dictionary_bytes && found->coded_pages == found->pages.size()) summary.coded_pages = static_cast<int32_t>(found->coded_pages);
         const auto type = layout_.leaves[next_write_].type;
         summary.bounds = found->chunk_bounds;
         summary.bounds.start = bounds_.size();
@@ -1500,8 +1504,9 @@ class Writer final : public QuerySink {
         }
       }
       for (size_t i = 0; i < sealed_; ++i) work |= groups_[(front_ + i) % groups_.size()].HasColumn();
+      if (!taken) return InvokeResult::Waiting;
+      writing_ = true;
     }
-    if (!taken) return InvokeResult::Waiting;
     // The next columns can need the memory of these batches.
     for (auto& chunk : std::span(chunks).first(taken)) std::pmr::vector<Slice>(resource_.get()).swap(chunk->rows);
     const bool last = chunks[0]->final;
@@ -1523,6 +1528,7 @@ class Writer final : public QuerySink {
         chunk.reset();
       }
       std::unique_lock lock(mutex_);
+      writing_ = false;
       const bool wake = std::exchange(wait_for_chunk_, false) || written_;
       lock.unlock();
       // This context goes on by itself.
@@ -1545,6 +1551,7 @@ class Writer final : public QuerySink {
     Chunk(std::pmr::vector<ByteBuffer> value, bool last, std::pmr::memory_resource* resource)
         : bytes(std::move(value)), indexes(resource), rows(resource), final(last) {}
   };
+  bool writing_ = false;  // Whether columns are on their way to the file.
   bool wait_for_chunk_ = false;
   int64_t index_bytes_ = 0;
   struct Group {
@@ -1618,20 +1625,23 @@ class Writer final : public QuerySink {
     need.Add(budget_->will_need.load(std::memory_order_relaxed));
     return need.bytes() < all;
   }
-  // After a request was refused. The encoder gives back what it has, and so do the finished columns of all groups but the oldest.
-  // Then there is one group at a time, with fewer encoders, until enough of them went well. If there was only one encoder, the
-  // oldest group gives its columns back as well. False if it had none.
+  // After a request was refused. The encoder gives back what it has, and so do those without a column and the finished columns of
+  // all groups but the oldest. Then there is one group at a time, with fewer encoders, until enough of them went well. If there
+  // was only one encoder, the oldest group gives its columns back as well. And what goes to the file now gives its memory back
+  // soon, so all wait for that. False if there is nothing of all this.
   bool GiveBack(ColumnEncoder& encoder) {
-    const auto column = *encoder.column_index;
-    encoder.Release();
     std::lock_guard lock(mutex_);
-    groups_[encoder.group_slot].again.push_back(uint32_t(column));
+    groups_[encoder.group_slot].again.push_back(uint32_t(*encoder.column_index));
+    encoder.Release();
+    const auto held = resource_->live();
+    for (auto& other : encoders_) if (!other.column_index) other.Release();
     --working_;
     const bool alone = tight_ && allowed_ == 1;
     if (!std::exchange(tight_, true)) calm_for_ *= 2;
     calm_groups_ = 0;
     allowed_ = std::clamp<size_t>(working_, 1, allowed_);
-    bool any = !alone || working_;
+    bool any = !alone || working_ || writing_ || resource_->live() < held;
+    wait_for_chunk_ |= writing_;
     for (size_t i = alone ? 0 : 1; i < sealed_; ++i) any |= groups_[(front_ + i) % groups_.size()].Forget();
     return any;
   }

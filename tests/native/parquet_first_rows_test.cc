@@ -2,6 +2,8 @@
 // A LIMIT behind a filter takes the first rows that pass, in the order of the file. Once a scan knows enough of them, it reads
 // nothing for the rows behind them, however long the first ones take.
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -23,6 +25,7 @@
 #include "query.h"
 #include "quixote/file.h"
 #include "quixote/parquet.h"
+#include "quixote/sql.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -58,7 +61,10 @@ struct Watched {
   std::shared_ptr<const Bytes> bytes;
   std::vector<std::vector<parquet_scan::ColumnRange>> chunks;
   std::function<void(size_t group, size_t column)> on_read;
+  bool slow = false;  // Each read takes longer than one from memory may take.
   void Read(int64_t offset, std::span<std::byte> to) const {
+    // Not asleep: Windows would take many milliseconds.
+    for (const auto began = std::chrono::steady_clock::now(); slow && std::chrono::steady_clock::now() - began < std::chrono::microseconds(70);) {}
     if (on_read)
       for (size_t g = 0; g < chunks.size(); ++g)
         for (size_t c = 0; c < chunks[g].size(); ++c)
@@ -96,7 +102,6 @@ struct Fixture {
       auto& chunks = file->chunks.emplace_back();
       for (size_t c = 0; c < 6; ++c) chunks.push_back(group.Column(c));
     }
-    CHECK(file->chunks.size() == kGroups);
     if (of_application) {
       scan = ScanParquet(*session, std::vector<ParquetFile>{{.file = std::make_shared<WatchedObject>(file)}});
     } else {
@@ -170,6 +175,65 @@ void RowGroupsThatWereBegun(const TwelveGroups& table, uint64_t seed, bool of_ap
   CHECK(known && !behind);
 }
 
+// Every second match finds a partner.
+Query Partners(Fixture& f, const Query& matches) {
+  return matches.Join(f.session->Sql("SELECT range * 200 AS even FROM range(60)").Select({Col("even")}), {"row"}, {"even"});
+}
+bool HasPartner(size_t row) { return TwelveGroups::Passes(row) && row % 200 == 0; }
+
+// Nobody knows how many matches the limit needs, as some find no partner. The disk is slow, and the first row group takes very long.
+// The others do not begin one row group after the other meanwhile, since its reads would have to wait behind theirs. Once it is
+// out, all go on, and not only the one who has read it, also if none of the first row groups has a match.
+void ASlowFirstRowGroupBelowAJoin(const TwelveGroups& table, uint64_t seed, bool matches) {
+  Fixture f(table);
+  f.order->Seed(seed);
+  f.file->slow = true;
+  std::set<size_t> read;
+  bool waited = false;
+  size_t go_on = 0;
+  f.file->on_read = [&](size_t group, size_t column) {
+    if (!waited) read.insert(group);
+    else if (group > *read.rbegin() && !go_on) go_on = 1 + f.order->waiting();
+    if (group || waited || (matches && !column)) return;
+    f.order->RunOthers();
+    waited = true;
+  };
+  const auto first = matches ? 0 : 6 * kGroup;
+  CHECK(f.Rows([&](const Query& scan) { return Partners(f, Matches(scan).Filter(Col("row").GreaterEqual(Lit(int64_t(first))))).Limit(10); }) ==
+        Expected(10, 0, [&](size_t row) { return HasPartner(row) && row >= first; }));
+  // One of them can begin a second one, if it does not know yet that the disk is slow.
+  CHECK(waited && *read.rbegin() <= kContexts);
+  CHECK(go_on > 1);
+}
+
+// One row group is all there is. Without an index it is not divided, so three of the four contexts have nothing to read.
+void MoreContextsThanRowGroups() {
+  const TwelveGroups table({.group_rows = kRows, .page_rows = 200});
+  for (uint64_t seed = 0; seed < 10; ++seed) {
+    Fixture f(table);
+    CHECK(f.file->chunks.size() == 1);
+    f.order->Seed(seed);
+    f.file->slow = seed % 2;
+    CHECK(f.Rows([&](const Query& scan) { return Partners(f, Matches(scan)).Limit(3); }) == Expected(3, 0, HasPartner));
+    CHECK(f.Rows([](const Query& scan) { return Matches(scan).Limit(3); }) == Expected(3));
+  }
+}
+
+// However many row groups the limit needs, those who wait for the first ones go on in time.
+void BelowAJoinInAnyOrder(const TwelveGroups& table) {
+  for (uint64_t seed = 0; seed < 60; ++seed) {
+    const size_t limit = std::array{1, 3, 6, 11, 12, 20}[seed % 6];
+    Fixture f(table);
+    CHECK(f.file->chunks.size() == kGroups);
+    f.order->Seed(seed);
+    f.order->LetSomeWait(1 + seed % 5);
+    f.file->slow = true;
+    const auto query = Partners(f, Matches(*f.scan)).Limit(limit);
+    if (seed % 2) CHECK(f.Rows([&](const Query&) { return query; }) == Expected(limit, 0, HasPartner));
+    else CHECK(f.order->RunForASlowCaller(*f.session, query, 128 << 20) == std::min<size_t>(limit, kGroups));
+  }
+}
+
 // In any order of steps, with an offset, and with more rows than there are.
 void AnyOrder(const TwelveGroups& table) {
   const size_t limits[]{1, 2, 5, 6, 11, 23, 59, 60, 61, 1000, 3000, 7000};
@@ -218,8 +282,11 @@ void OnlyRightUnderTheLimit(const TwelveGroups& table) {
 
 int main() {
   parquet_scan::HostReadAhead().window = 0;  // Column by column, as without memory to read ahead.
+  MoreContextsThanRowGroups();
   for (const bool index : {false, true}) {
     const TwelveGroups table({.group_rows = kGroup, .page_rows = 200, .index = index});
+    for (uint64_t seed = 0; seed < 20; ++seed) ASlowFirstRowGroupBelowAJoin(table, seed, seed % 2);
+    BelowAJoinInAnyOrder(table);
     for (uint64_t seed = 0; seed < 50; ++seed) ASlowFirstRowGroup(table, seed), RowGroupsThatWereBegun(table, seed, false), RowGroupsThatWereBegun(table, seed, true);
     AnyOrder(table);
     OnlyRightUnderTheLimit(table);

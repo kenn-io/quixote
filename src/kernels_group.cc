@@ -587,11 +587,17 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
 namespace {
 std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
                                     const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count,
-                                    uint64_t coded_text_mask = 0) {
+                                    uint64_t coded_text_mask = 0, uint64_t counted_text_mask = 0) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
     if (plan.keys[c]->type.has_byte_offsets()) {
+      if (c < 64 && (counted_text_mask & (uint64_t{1} << c))) {
+        columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) {
+          return groups.Valid(begin + r)[c] ? StringValue(std::string_view()) : std::nullopt;
+        }));
+        continue;
+      }
       if (const auto* dict = groups.KeyDictionary(c)) {
         if (c < 64 && (coded_text_mask & (uint64_t{1} << c))) {
           auto values = MutableBuffer::Allocate(budget, CheckedSize(count, sizeof(uint32_t)));
@@ -766,8 +772,8 @@ Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
 
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count, const QueryState* query,
-    uint64_t coded_text_mask) {
-  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count, coded_text_mask);
+    uint64_t coded_text_mask, uint64_t counted_text_mask) {
+  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count, coded_text_mask, counted_text_mask);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& field = plan.schema.fields[plan.keys.size() + c];

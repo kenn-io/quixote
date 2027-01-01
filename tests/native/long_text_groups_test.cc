@@ -140,6 +140,10 @@ void Batches() {
   numbers.Check("SELECT s, max(length(concat(s, 'x'))) AS x, count(*) AS n FROM t GROUP BY s", {{1, 16 << 10, true, true}}, 1000);
   Texts two({"SELECT repeat(lpad(CAST(range % 80 AS VARCHAR), 4, '0'), 500) AS s, repeat(lpad(CAST(range % 80 AS VARCHAR), 4, '0'), 500) AS u FROM range(20000)", 4096, 20000});
   two.Check("SELECT s, u, count(*) AS n FROM t GROUP BY s, u", {{1, 4 << 10, true, true}}, 1000);
+  // 2 MB of different texts, which the second step only counts. It needs none of them, so they come at once and not in many parts.
+  Texts different({"SELECT CASE WHEN range > 0 THEN lpad(CAST(range AS VARCHAR), 2000, 'x') END AS s, range % 3 AS u FROM range(1000)", 100, 0});
+  for (const std::string query : {"SELECT count(DISTINCT s) AS n FROM t", "SELECT count(*) AS n, count(s) AS m, max(u) AS u FROM (SELECT DISTINCT s, u FROM t) x"})
+    different.Check(query, {{1, 4 << 10, false}}, 2);
 }
 
 // With 128 MiB for each thread they write long keys to disk side by side, but not if one is longer than 1 MiB.

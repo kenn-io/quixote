@@ -41,6 +41,8 @@ class StringPool {
     return pool;
   }
   uint32_t tag_mask_for_test() const { return tag_mask_; }
+  // Another pool on the same resources.
+  StringPool Empty() const { return {blocks_.get_allocator().resource(), pages_.get_allocator().resource()}; }
   int64_t Intern(std::string_view text) { return Intern(text, HashText(text)); }
   // `hash` is HashText(text), already computed by the caller.
   int64_t Intern(std::string_view text, size_t hash) {
@@ -95,8 +97,9 @@ class StringPool {
   }
   std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
-  // The bytes of its longest string.
+  // The bytes of its longest string, and of all of them.
   size_t longest() const { return longest_; }
+  size_t bytes() const { return bytes_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
@@ -131,7 +134,7 @@ class StringPool {
   std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<std::pmr::vector<Entry>> pages_;
   size_t size_ = 0;
-  size_t longest_ = 0;
+  size_t longest_ = 0, bytes_ = 0;
   size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };
@@ -301,5 +304,5 @@ Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const B
                    const GroupState& tuples, size_t begin, size_t count, uint64_t coded_text_mask = 0);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,
     const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr,
-    uint64_t coded_text_mask = 0);
+    uint64_t coded_text_mask = 0, uint64_t counted_text_mask = 0);
 }  // namespace quixote::detail
