@@ -214,10 +214,10 @@ bool Holds(const ExprPtr& condition) {
 }
 
 // What is left of a condition after its parts without columns are decided. Nothing if all of it is, and then `holds` says how.
-// A part that is null passes no row, as one that is false.
+// A part that is null passes no row, as one that is false. One that fails is an error only if there is a row, so it is left.
 ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
   CheckStack();
-  if (!ReadsColumns(*condition)) {
+  if (!ReadsColumns(*condition) && !CanFailOnAnyRow(*condition)) {
     holds = Holds(condition);
     return nullptr;
   }
@@ -226,7 +226,7 @@ ExprPtr Undecided(const ExprPtr& condition, bool& holds) {
   bool left_holds = false, right_holds = false;
   auto left = Undecided(condition->left, left_holds), right = Undecided(condition->right, right_holds);
   if (left && right) return Both(condition->op, std::move(left), std::move(right));
-  // Here at most one of them has columns. What the other one says can be enough.
+  // Here at most one of them is left. What the other one says can be enough.
   const bool other = left ? right_holds : left_holds;
   if (left || right) {
     if (other == both) return left ? left : right;
