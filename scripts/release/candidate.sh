@@ -77,7 +77,7 @@ on_mac() {
 }
 
 pypi_page() {
-  uvx -q --with 'readme-renderer[md]' --from readme-renderer python "$here/readme.py" \
+  "$work/pypi/bin/python" "$here/readme.py" \
     "$(ls "$packages"/quixote-wheels-linux/linux/*-cp314-*.whl)" "$site"
 }
 
@@ -96,6 +96,7 @@ echo "${#wheels[@]} wheels, $(basename "$packages"/quixote-source/*.tar.gz)"
 
 # The uv of this machine can be a link to a program that a container does not have.
 uv pip install -q --target "$work/tools" "uv==$(uv --version | cut -d ' ' -f 2)" || exit 1
+UV_PROJECT_ENVIRONMENT=$work/pypi uv sync -q --project "$here/../.." --locked --only-group release-check || exit 1
 docker build -q -t quixote-release-arm - < "$here/inside/arm.Dockerfile" > /dev/null || exit 1
 export UV_NO_PROGRESS=1
 
@@ -125,7 +126,7 @@ check arm-files python3 -I "$here/arm_files.py" "$packages/quixote-wheels-linux-
 check arm-3.11 on_arm 3.11
 check arm-3.15 on_arm 3.15
 [ -z "$mac" ] || check mac on_mac
-check metadata uvx -q twine check --strict "${wheels[@]}" "$packages"/quixote-source/*.tar.gz
+check metadata "$work/pypi/bin/twine" check --strict "${wheels[@]}" "$packages"/quixote-source/*.tar.gz
 check pypi-page pypi_page
 check website python3 -I "$here/check_site.py" "$site"
 wait

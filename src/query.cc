@@ -701,20 +701,40 @@ Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
     return out;
   }));
 }
-bool detail::QueryAccess::HasNoNulls(const Query& query, std::string_view column) {
-  const auto* stage = query.data_->plan.get();
+namespace {
+// The column of the input that this one of the query is, if nothing between them changes its values.
+std::optional<size_t> ColumnOfInput(const detail::BoundPlan& last, std::string_view column) {
+  const auto* stage = &last;
   const auto field = std::ranges::find(stage->schema.fields, column, &Field::name);
-  if (field == stage->schema.fields.end()) return false;
-  if (!field->nullable) return true;
+  if (field == stage->schema.fields.end()) return {};
   for (size_t at = field - stage->schema.fields.begin();; stage = stage->upstream.get()) {
     // Each stage that only drops, sorts or renames leaves the values as they are.
-    if (stage->aggregate || stage->ExtendsRows() || stage->single_row || at >= stage->values.size() || stage->values[at]->op != Op::Column) return false;
+    if (stage->aggregate || stage->ExtendsRows() || stage->single_row || at >= stage->values.size() || stage->values[at]->op != detail::Op::Column) return {};
     at = stage->values[at]->column;
-    if (stage->upstream) continue;
-    const auto& input = *query.data_->input;
-    if (input.scan) return at < input.schema.fields.size() && input.scan->HasNoNulls(at);
-    return input.table && std::ranges::all_of(input.table->batches(), [&](const auto& batch) { return !Columns(batch)[at].validity.size(); });
+    if (!stage->upstream) return at;
   }
+}
+}  // namespace
+bool detail::QueryAccess::HasNoNulls(const Query& query, std::string_view column) {
+  const auto& fields = query.schema().fields;
+  if (const auto field = std::ranges::find(fields, column, &Field::name); field != fields.end() && !field->nullable) return true;
+  const auto at = ColumnOfInput(*query.data_->plan, column);
+  if (!at) return false;
+  const auto& input = *query.data_->input;
+  if (input.scan) return *at < input.schema.fields.size() && input.scan->HasNoNulls(*at);
+  return input.table && std::ranges::all_of(input.table->batches(), [&](const auto& batch) { return !Columns(batch)[*at].validity.size(); });
+}
+detail::NoValues detail::QueryAccess::HasNoValues(const Query& query, std::string_view column) {
+  const auto at = ColumnOfInput(*query.data_->plan, column);
+  const auto& input = *query.data_->input;
+  if (!at || (!input.scan && !input.table) || *at >= input.schema.fields.size()) return NoValues::Unknown;
+  if (input.scan) return input.scan->HasNoValues(*at);
+  for (const auto& batch : input.table->batches()) {
+    const auto& values = Columns(batch)[*at];
+    for (uint64_t row = 0; row < batch.num_rows(); ++row)
+      if (!values.validity.size() || bits::GetBit(reinterpret_cast<const uint8_t*>(values.validity.data()), values.offset + row)) return NoValues::Unknown;
+  }
+  return NoValues::InRows;
 }
 Query detail::QueryAccess::ReadWhole(const Query& query) {
   if (query.data_->read_whole) return query;

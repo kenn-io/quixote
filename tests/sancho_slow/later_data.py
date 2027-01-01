@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 
 import pyarrow as pa
 
-from . import zones
+from .answers import period_of, type_of
+from .lines import known_at
 
 SECOND = 10**9
 START = datetime(2026, 1, 5, 14, 30, tzinfo=timezone.utc)  # Before all times of random_programs.py, which lie within 12 seconds.
@@ -63,16 +64,12 @@ def listed(values: pa.ChunkedArray) -> list:
     return (values.cast(pa.int64()) if pa.types.is_timestamp(values.type) or pa.types.is_duration(values.type) else values).to_pylist()
 
 
-def seen_by(core: dict, rows: pa.Table, moment: int, marked: bool = False, delay: int | None = None) -> list[tuple]:
+def seen_by(core: dict, rows: pa.Table, moment: int, marked: bool = False, at_once: bool = False) -> list[tuple]:
     """The rows of a timed table that are known by `moment`, as texts, because NaN is not equal to itself. Without the columns that have the mark
-    `hindsight`, unless they are asked for."""
-    delay = core.get("delay", 0) if delay is None else delay
-    times = rows.column(core["time"])
-    if pa.types.is_date(times.type):  # A day counts from its end in its time zone.
-        zone = core["columns"][core["time"]]["type"].split('"')[1]
-        times = [zones.end(zone, day) for day in times.cast(pa.int32()).to_pylist()]
-    else:
-        times = times.cast(pa.int64()).to_pylist()
+    `hindsight`, unless they are asked for. Or those whose time has ended by then, if all rows were known `at_once`."""
+    delay, period = (0, None) if at_once else (core.get("delay", 0), period_of(core))
+    times, clock = rows.column(core["time"]), type_of(core["columns"][core["time"]])
+    times = [known_at(time, clock, period) for time in times.cast(pa.int32() if clock.name == "date" else pa.int64()).to_pylist()]
     columns = [map(repr, listed(rows.column(i))) for i, column in enumerate(core["columns"]) if marked or not column.get("hindsight")]
     return [row for time, *row in zip(times, *columns, strict=True) if time + delay <= moment]
 
@@ -83,13 +80,13 @@ def timed(core: list[dict] | None) -> bool:
 
 
 def compare(core: list[dict], before: pa.Table, after: pa.Table, moment: int, counts: Counter) -> str:
-    """What is wrong, or nothing. `counts` also learns how often there would be a difference without the mark and without the delay: if that is
-    never, this test sees nothing."""
+    """What is wrong, or nothing. `counts` also learns how often there would be a difference without the mark, and without the delay and the period: if
+    that is never, this test sees nothing."""
     last = core[-1]
     a, b = seen_by(last, before, moment), seen_by(last, after, moment)
     counts["compared"] += 1
     counts["with rows that were known"] += bool(a)
     counts["where the later rows differ"] += str(before) != str(after)
     counts["where a mark hides a difference"] += seen_by(last, before, moment, marked=True) != seen_by(last, after, moment, marked=True)
-    counts["where the delay does"] += seen_by(last, before, moment, delay=0) != seen_by(last, after, moment, delay=0)
+    counts["where the delay does"] += seen_by(last, before, moment, at_once=True) != seen_by(last, after, moment, at_once=True)
     return "" if a == b else f"the rows that are known by {written(moment)} differ if later data change:\n  {a}\n  {b}"

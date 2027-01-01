@@ -2,6 +2,7 @@
 // Medians and lists of numbers keep all values of a group. They go to disk only if the memory does not last.
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "collected.h"
 #include "failing_resource.h"
 #include "grouping.h"
@@ -38,27 +39,31 @@ const std::string kMedian = "SELECT k, quantile_disc(x, 0.5) AS m FROM t GROUP B
 // The same by way of a list, which has a condition and a sort key with each value.
 const std::string kList = "SELECT k, l[(len(l) + 1) // 2] AS m FROM (SELECT k, array_agg(x ORDER BY x) AS l FROM t GROUP BY k) AS q";
 
-// The median of each group. `limit`: times the size of all values.
-Outcome Medians(size_t threads, int64_t groups, double limit, const std::string& sql = kMedian) {
+int64_t Key(int64_t row, int64_t groups) { return row * 7919 % groups; }
+int64_t Number(int64_t row) { return row * 104'729 % 1'000'003; }
+
+Table Rows(int64_t groups, int64_t rows = kRows) {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
   std::vector<Batch> batches;
-  std::map<int64_t, std::vector<int64_t>> values;
-  for (int64_t row = 0; row < kRows;) {
-    std::vector<Cell> keys, cells;
-    for (const auto end = row + kBatchRows; row < end; ++row) {
-      const auto key = row * 7919 % groups, x = row * 104'729 % 1'000'003;
-      keys.push_back(key), cells.push_back(x);
-      values[key].push_back(x);
-    }
-    batches.push_back(FixtureBatch(schema, {std::move(keys), std::move(cells)}));
+  for (int64_t row = 0; row < rows;) {
+    std::vector<Cell> keys, numbers;
+    for (const auto end = row + kBatchRows; row < end; ++row) keys.push_back(Key(row, groups)), numbers.push_back(Number(row));
+    batches.push_back(FixtureBatch(schema, {std::move(keys), std::move(numbers)}));
   }
+  return Table::FromBatches(schema, std::move(batches));
+}
+
+// The median of each group. `limit`: times the size of all values.
+Outcome Medians(size_t threads, int64_t groups, double limit, const std::string& sql = kMedian) {
+  std::map<int64_t, std::vector<int64_t>> values;
+  for (int64_t row = 0; row < kRows; ++row) values[Key(row, groups)].push_back(Number(row));
   const auto directory = MakeTestDirectory("quixote-collected-values");
   Outcome outcome{};
   {
     const auto bytes = static_cast<uint64_t>(limit * double(kValueBytes));
     const auto runtime = MakeTestRuntime({threads, 1, 4 * bytes, directory, 64 << 20});
     Session session(runtime, bytes);
-    session.RegisterTable("t", Table::FromBatches(schema, std::move(batches)));
+    session.RegisterTable("t", Rows(groups));
     const auto result = session.Sql(sql).Collect();
     const auto keys = Values(result, 0), medians = Values(result, 1);
     outcome.right = keys.size() == values.size();
@@ -92,6 +97,28 @@ void ListsOfNumbersStayToo() {
     const auto tight = Medians(threads, 12, 5, kList);
     CHECK(tight.right && tight.spilled);
   }
+}
+
+// One thread collects the first batches and is held, and the others do the rest meanwhile. They have to judge how much it can add. If
+// all its strings have just doubled, it holds most of the memory and has not looked at them yet.
+void OthersJudgeAThreadThatIsHeld() {
+  constexpr int64_t rows = 16 * kBatchRows, groups = 12;
+  constexpr uint64_t limit = 20 * rows * sizeof(int64_t);
+  const auto directory = MakeTestDirectory("quixote-held-thread");
+  const auto table = Rows(groups, rows);
+  for (int64_t held_after = 1; held_after <= rows / kBatchRows; ++held_after) {
+    auto [runtime, order] = ChosenOrder::Make({4, 1, 4 * limit, directory, 64 << 20});
+    Session session(runtime, limit);
+    session.RegisterTable("t", table);
+    order->LetSomeWait(1 << 30);  // So one thread goes on alone until then.
+    int64_t collected = 0;
+    AfterCollecting() = [&, order = order] { if (++collected == held_after) order->RunOthers(); };
+    auto stream = session.Sql(kList).Stream({.max_contexts = 4});
+    CHECK(order->TakeAll(stream) == uint64_t(groups));
+    AfterCollecting() = nullptr;
+    CHECK(collected >= held_after && !runtime->stats().total_spilled_bytes);
+  }
+  CHECK(std::filesystem::remove(directory));
 }
 
 // Has room for so many bytes at once.
@@ -186,6 +213,7 @@ void SmallBlocksGrowInSmallSteps() {
 int main() try {
   RUN(ValuesStayWhileTheyFit());
   RUN(ListsOfNumbersStayToo());
+  RUN(OthersJudgeAThreadThatIsHeld());
   RUN(ALargeStringGrowsByWhatThereIs());
   RUN(SmallBlocksGrowInSmallSteps());
 } catch (const std::exception& e) {

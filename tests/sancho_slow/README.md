@@ -153,7 +153,8 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `same`, `is_missing` | `parts` | `x same as y` and `x is missing`, which are never missing themselves |
 | `not`, `and`, `or` | `parts` | with three values, as in SQL |
 | `if`, `otherwise` | `parts` | the condition and both values, and a value with the one that takes its place |
-| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all. A `sum` of nothing is 0 |
+| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all, and one with `"distinct": true` each value once. A `sum` of nothing is 0 |
+| `any`, `every` | `parts` | whether the part is true for one of them, and whether it is false for none. False and true for nothing |
 | `quantile` | `q`, `parts` | also a `median`, with 0.5. Between two values in proportion. This one and the next two take floats |
 | `std`, `corr` | `parts` | the deviation of a sample, and the correlation of two parts. Both are missing for one row, and `corr` also if a part never changes |
 | `first`, `last` | `parts` | the value of the first or last member that has one, in the order of the source |

@@ -230,19 +230,13 @@ class Planner {
   }
 
   // Whether each value of the type has the same value in the type of the input. Nothing is rounded.
-  static bool Fits(const quixote::Type& type, const Column& column, const std::string& shown) {
+  static bool Fits(const quixote::Type& type, const Column& column) {
     switch (column.type.kind) {
       case Kind::Bool: return type == quixote::Type::Boolean;
       case Kind::Int: return type.integer_bits() != 0;
       case Kind::Float: return type.is_floating() || (type.integer_bits() && type.integer_bits() <= 32);
       case Kind::Text: return type.is_text();
-      case Kind::Instant:
-        if (type.id() != TypeId::Timestamp) return false;
-        if (type.timezone().empty())
-          // Not a CAST: that has microseconds, and then a row can find another one that is only later.
-          Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
-                 "if it is UTC, a view in SQL can say so: `\"" + column.name + "\" AT TIME ZONE 'UTC'`", ErrorCode::Type);
-        return true;
+      case Kind::Instant: return type.id() == TypeId::Timestamp && !type.timezone().empty();
       case Kind::Decimal: {
         const auto before = column.type.precision - column.type.scale;
         if (type.id() == TypeId::Decimal128) return type.scale() <= column.type.scale && type.precision() - type.scale() <= before;
@@ -255,6 +249,16 @@ class Planner {
       case Kind::Period: case Kind::Missing: break;
     }
     return false;
+  }
+
+  [[noreturn]] static void RefuseType(const quixote::Type& type, const Column& column, const std::string& shown, bool no_values) {
+    if (no_values)
+      Refuse(column.place, shown + " is a " + type.ToString() + " without any value in the data, which is no " + Name(column.type), "write `" + Name(column.type) + "?` if the values can be missing", ErrorCode::Type);
+    if (column.type.kind == Kind::Instant && type.id() == TypeId::Timestamp)
+      // Not a CAST: that has microseconds, and then a row can find another one that is only later.
+      Refuse(column.place, shown + " is a " + type.ToString() + ", which names no moment without its time zone",
+             "if it is UTC, a view in SQL can say so: `\"" + column.name + "\" AT TIME ZONE 'UTC'`", ErrorCode::Type);
+    Refuse(column.place, shown + " is a " + type.ToString() + " in the data, which is no " + Name(column.type), OtherType(type, column), ErrorCode::Type);
   }
 
   // Nanoseconds since midnight. The engine has no number for a time of day, but for a difference in microseconds.
@@ -291,10 +295,22 @@ class Planner {
       if (same->second.size() > 1)
         Refuse(column.place, "the table '" + input.name + "' has several columns '" + column.name + "'");
       const auto* const at = same->second.front();
-      if (at->unreadable) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
-      if (!Fits(at->type, column, shown))
-        Refuse(column.place, shown + " is a " + at->type.ToString() + " in the data, which is no " + Name(column.type), OtherType(at->type, column), ErrorCode::Type);
+      // The type of a column without any value says nothing. PyArrow has one for that, and pandas makes numbers of it.
+      using detail::NoValues;
+      auto known = at->untyped_null || (at->unreadable && at->unreadable->no_values) ? NoValues::OfType : NoValues::Unknown;
+      if (at->unreadable && known == NoValues::Unknown) Refuse(column.place, at->unreadable->why, {}, ErrorCode::NotImplemented);
+      const bool fits = known == NoValues::Unknown && Fits(at->type, column);
+      if (!fits && known == NoValues::Unknown) known = detail::QueryAccess::HasNoValues(found->query, at->physical);
+      if (!fits && known != NoValues::OfType && !(known == NoValues::InRows && column.type.optional)) RefuseType(at->type, column, shown, known == NoValues::InRows);
       if (!needs.columns[c]) continue;
+      if (!fits) {
+        if (!column.type.optional)  // Then there may be no row.
+          checks.push_back(detail::ExprAccess::Assert(Lit(false), Message(column.place, shown + " has no value in the data, and its type allows none to be missing",
+                                                                          needed[c] ? "" : "write `" + Name(column.type) + "?`")));
+        out.names[c] = Fresh();
+        columns.push_back(LitNull(TypeOf(column.type)).Alias(out.names[c]));
+        continue;
+      }
       auto value = Col(at->physical);  // The texts of these checks say their place themselves.
       if (at->nullable && !column.type.optional && !detail::QueryAccess::HasNoNulls(found->query, at->physical))
         checks.push_back(detail::ExprAccess::Assert(value.IsNotNull(), Message(column.place, "a value of " + shown + " is missing, and its type allows none",
@@ -668,6 +684,9 @@ class Planner {
     const auto of = Argument(work, value, 0);
     switch (value.op) {
       case Op::Count: return of.Count();
+      case Op::CountDistinct: return of.CountDistinct();
+      // How many rows settle it. Compile() makes true or false of the number.
+      case Op::Any: case Op::Every: return IfElse(value.op == Op::Any ? of : of.Not(), Lit(true), LitNull(quixote::Type::Boolean)).Count();
       case Op::Sum: return of.Sum();
       case Op::Mean: return (value.type.kind == Kind::Duration ? of.Cast(quixote::Type::Duration(TimeUnit::Nano)) : of).Avg();
       case Op::Min: return of.Min();
@@ -775,7 +794,7 @@ class Planner {
   // The name of the column that has `value`, if there is one.
   static std::optional<std::string> Plain(const Work& work, const Value& value) {
     if (LooksAlong(value) && (value.window.full || value.op == Op::Sum)) return {};
-    if (OfOther(value) && (value.op == Op::Sum || value.op == Op::Count)) return {};
+    if (OfOther(value) && OfNothing(value.op)) return {};
     if (value.op == Op::Mean && value.type.kind == Kind::Duration) return {};  // It is no number of nanoseconds yet.
     switch (value.op) {
       case Op::Source: return There(work, work.source, value.index);
@@ -786,7 +805,7 @@ class Planner {
         // The engine has no sum of nothing, and here that is 0.
         if (value.parts[0]->type.optional || value.filtered || work.table.kind == TableCore::Kind::OneGroup) return {};
         [[fallthrough]];
-      case Op::Count: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::Count: case Op::CountDistinct: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
       case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax:
       case Op::Prior: case Op::Next:
         if (const auto name = work.aggregates.find(&value); name != work.aggregates.end()) return name->second;
@@ -914,6 +933,7 @@ class Planner {
   static Expr LatestKnown(const TableCore& table, const Expr& by) {
     const auto& type = table.columns[*table.time].type;
     const auto end = Earlier(by, table.delay);
+    if (table.period) return LastEndedPeriod(end, *table.period, type.kind == Kind::Instant);
     return type.kind == Kind::Date ? LastEndedDay(end, type.zone) : end;
   }
 
@@ -1001,7 +1021,7 @@ class Planner {
   std::optional<Around> AroundOne(const Work& work, const Lookup& lookup) const {
     Around out;
     int64_t start = 0;
-    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date) return {};
+    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date || (other.period && lookup.known)) return {};
     const auto same = [&](const Value* a) {
       if (!out.moment) out.moment = a;
       const auto& b = *out.moment;
@@ -1381,11 +1401,13 @@ class Planner {
         for (std::size_t i = 0; i < value.parts.size(); ++i) parts.push_back(part(i));
         return FindFunction(value.text)->plan(value, std::move(parts));
       }
-      case Op::Count: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
+      case Op::Count: case Op::CountDistinct: case Op::Any: case Op::Every: case Op::Sum: case Op::Mean: case Op::Min: case Op::Max: case Op::Quantile: case Op::Std: case Op::Corr:
       case Op::First: case Op::Last: case Op::TimeMean: case Op::ArgMin: case Op::ArgMax: {
         auto out = Col(AggregateThere(work, value));
         if ((OfOther(value) && value.op == Op::Sum && value.type.kind == Kind::Int) || (value.op == Op::Mean && value.type.kind == Kind::Duration)) out = out.Cast(quixote::Type::Int64);
-        if (value.op == Op::Sum || value.op == Op::Count) out = Coalesce({out, Constant({.op = Op::Literal, .type = value.type, .text = "0"})});
+        const bool any = value.op == Op::Any, settled = any || value.op == Op::Every;
+        if (OfNothing(value.op)) out = Coalesce({out, Constant({.op = Op::Literal, .type = settled ? Type{Kind::Int} : value.type, .text = "0"})});
+        if (settled) out = any ? out.Greater(Lit(int64_t{0})) : out.Equal(Lit(int64_t{0}));
         return value.window.full ? IfElse(Col(work.number).GreaterEqual(Lit(value.window.length)), out, LitNull(TypeOf(value.type))) : out;
       }
       case Op::Missing: return LitNull(TypeOf(value.type));

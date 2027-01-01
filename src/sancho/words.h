@@ -30,20 +30,20 @@ inline constexpr auto kLinesLater = std::to_array<std::string_view>({
     "expect"});
 
 // Elsewhere, such as in `each group of trades by sym` or `last 20 rows of price`.
-inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known", "rows", "last", "next", "history", "up", "to", "for", "down", "only", "valid"});
+inline constexpr auto kInPlace = std::to_array<std::string_view>({"each", "one", "row", "group", "by", "except", "same", "at", "known", "rows", "last", "next", "history", "up", "to", "for", "down", "only", "valid", "distinct"});
 inline constexpr auto kInPlaceLater = std::to_array<std::string_view>({
-    "pair", "every", "split", "when", "distinct"});
+    "pair", "every", "split", "when"});
 
 inline constexpr auto kFunctions = std::to_array<std::string_view>({
-    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max", "prior", "next", "exists",
+    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "any", "every", "first", "last", "time_mean", "arg_min", "arg_max", "prior", "next", "exists",
     "abs", "sign", "mod", "floor", "ceil", "round", "sqrt", "exp", "ln", "log10", "least", "greatest", "float", "int", "decimal", "text",
     "length", "lower", "upper", "trim", "left", "right", "substring", "replace", "concat", "starts_with", "ends_with", "contains",
     "date", "time_of_day", "midnight", "instant", "year", "quarter", "month", "day", "weekday"});
 // Those of many rows.
 inline constexpr auto kFunctionsOfRows = std::to_array<std::string_view>({
-    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "first", "last", "time_mean", "arg_min", "arg_max"});
+    "count", "sum", "mean", "min", "max", "median", "quantile", "std", "corr", "any", "every", "first", "last", "time_mean", "arg_min", "arg_max"});
 inline constexpr auto kFunctionsLater = std::to_array<std::string_view>({
-    "single", "any", "every", "rank", "place", "decayed_mean"});
+    "single", "rank", "place", "decayed_mean"});
 
 template <class Words>
 constexpr bool Has(const Words& words, std::string_view word) {

@@ -231,10 +231,13 @@ class GroupMemory final : public std::pmr::memory_resource {
  public:
   explicit GroupMemory(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
   size_t size() const { return bytes_.load(std::memory_order_relaxed); }
+  // The largest block that one context has ever had here, so no string of its groups takes more.
+  size_t largest() const { return largest_.load(std::memory_order_relaxed); }
  private:
   void* do_allocate(size_t n, size_t alignment) override {
     auto* p = upstream_->allocate(n, alignment);
     bytes_.fetch_add(n, std::memory_order_relaxed);
+    if (n > largest()) largest_.store(n, std::memory_order_relaxed);
     return p;
   }
   void do_deallocate(void* p, size_t n, size_t alignment) override {
@@ -243,7 +246,7 @@ class GroupMemory final : public std::pmr::memory_resource {
   }
   bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
   std::pmr::memory_resource* upstream_;
-  std::atomic<size_t> bytes_{0};
+  std::atomic<size_t> bytes_{0}, largest_{0};
 };
 
 // Complete each input morsel before its context flushes any partials.
@@ -1934,7 +1937,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                 GroupState& group;
               } asks{group};
               if (spillable && SumPredicate()) group.before_expanding = &ask;
-              if (prefix_) PrepareEntries(local.scratch, group.plan, columns, group);
+              if (prefix_ && !has_distinct_) PrepareTexts(local.scratch, group.plan, columns, selection ? selection->size() : count, group);
               if (has_distinct_ ||
                   (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
                        budget_->state()->limit / groups_.size() / 32)) &&
@@ -1998,7 +2001,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     std::optional<GroupState::CollectedRoom> collected;
-    // Long before GroupMemoryPressure asks for it, so that all contexts have done it then.
+    if (const auto& hold = AfterCollecting(); hold && spillable && collects_numbers_) hold();
+    // Before GroupMemoryPressure asks for it, so that most contexts have done it then.
     if (spillable && collects_numbers_ && groups_[index].state && spill_->memory.size() >= GroupHeadroom() / 6)
       if ((collected = groups_[index].state->RoomForCollected(CollectedWidth() * spill_->input_rows, spill_->input_rows)))
         collected->more += groups_[index].key_storage->NextBlock();
@@ -4858,11 +4862,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether the values that the contexts collect can be too much after their next batches. Each context can copy a string into one
   // twice as large. And to write the largest string takes two copies of it: the frame, and the part of that for one file.
+  // If all strings double in one batch, a context can hold most of the memory before it has looked at them. Then it counts as if
+  // everything that it holds could double.
   bool CollectedMemoryPressure() const {
     uint64_t more = 0, largest = 0, together = 0;
     for (size_t i = 0; i < spill_->collected.size(); ++i) {
-      const uint64_t all = spill_->context_memory[i].size();
-      const auto room = spill_->collected[i].value_or(GroupState::CollectedRoom{.more = all, .largest = all});
+      const auto& memory = spill_->context_memory[i];
+      const auto room = spill_->collected[i].value_or(GroupState::CollectedRoom{.more = memory.size(), .largest = std::min(memory.size(), memory.largest())});
       more += room.more;
       together += room.largest;
       largest = std::max(largest, room.largest);

@@ -115,6 +115,26 @@ table result: each row of trades
 line 10, column 7: 'x' is not known yet when its row is (at ts): it uses rows of 'bars' that can become known up to 1 min after this row
     a row of 'bars' is known 1 min after its time: write `known by ts` at the end of the cut, or write `hindsight x = …` if that is meant
 
+# A list without a time is known from the beginning. But what counts here depends on a price that comes later.
+program error Invalid
+input limits
+  name : text
+  price : float
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+
+table marked: each row of trades
+  hindsight later = last(trades of sym from ts + 1 ns).price
+
+table result: each row of marked
+  below = count(limits as l where l.price < later)
+----
+line 14, column 17: 'below' is not known yet when its row is (at ts): the condition for the rows of 'limits' depends on later data
+    write `hindsight below = …` if that is meant
+
 # Data that come late say so, and the rows of the table are then known later, too.
 program
 input quotes

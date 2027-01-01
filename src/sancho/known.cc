@@ -19,7 +19,8 @@ namespace {
 using Op = Value::Op;
 using Status = TableCore::Status;
 // Nanoseconds after the end of the time that is measured from. A moment is its own end, and a day ends with the first moment from
-// which on every date in its time zone is later. A day without a zone has no end. Never and Always are far outside of what 64 bits can add up to.
+// which on every date in its time zone is later. A day without a zone has no end. If the time begins a period (TableCore::period), it is measured from the
+// end of the last day of that. Never and Always are far outside of what 64 bits can add up to.
 using Span = detail::Int128;
 constexpr Span kAlways = Span{1} << 100, kNever = -kAlways;
 Span Plus(Span a, Span b) { return a <= kNever || b <= kNever ? kNever : a >= kAlways || b >= kAlways ? kAlways : a + b; }
@@ -88,11 +89,11 @@ class Known {
     const bool day = value.type.kind == Kind::Date;
     if (value.type.kind != Kind::Instant && !(day && !value.type.zone.empty())) return kAlways;
     switch (value.op) {
-      case Op::Source:
-        if (value.index != source_.time) return kAlways;
-        if (mode == kSource || table_.kind == TableCore::Kind::Rows) return 0;
-        return table_.time ? table_.delay - source_.delay : kAlways;  // A member of a group comes so much later at most.
-      case Op::Key: return value.index == table_.time ? 0 : kAlways;
+      case Op::Source: case Op::Key: {
+        const auto* timed = TableOfTime(value);
+        if (!timed) return kAlways;
+        return Plus(OfTime(*timed, mode), timed->period ? -Span{LeastRestOfPeriod(*timed->period, !day)} : 0);
+      }
       case Op::Own: return ends_[mode][value.step];
       case Op::Found: {
         const auto& lookup = std::get<Lookup>(table_.steps[value.step]);
@@ -103,7 +104,10 @@ class Known {
         if (day) {
           const auto [months, days] = MonthsAndDays(value.parts[1]->text);
           if (value.op == Op::Subtract && (months || days)) return BeforeDay(*value.parts[0], mode);
-          return months ? kAlways : Plus(Of(*value.parts[0], mode), Span{days} * Lengths(value.type.zone).step);
+          if (months) return kAlways;
+          const auto added = Plus(Of(*value.parts[0], mode), Span{days} * Lengths(value.type.zone).step);
+          const auto* timed = TableOfPeriod(*value.parts[0]);
+          return timed && days <= LeastDaysAfterFirst(timed->period->length) ? std::min(added, OfTime(*timed, mode)) : added;  // A day of the same period.
         }
         const bool turned = value.parts[0]->type.kind == Kind::Duration;
         const auto &time = *value.parts[turned], &length = *value.parts[!turned];
@@ -123,10 +127,57 @@ class Known {
         return OfSome(value.parts, mode, value.text == "least");
       }
       case Op::If: return OfSome({value.parts[1], value.parts[2]}, mode, false);
-      case Op::Prior: return IsTime(*value.parts[0]) ? 0 : kAlways;
+      case Op::Prior: return IsTime(*value.parts[0]) ? Of(*value.parts[0], mode) : kAlways;  // No row before has a later time.
       case Op::Otherwise: return OfSome(value.parts, mode, false);
       default: return kAlways;
     }
+  }
+
+  // The value without the names that it has in this table.
+  const Value& Named(const Value& value) const {
+    const auto* at = &value;
+    while (at->op == Op::Own) at = std::get<ValuePtr>(table_.steps[at->step]).get();
+    return *at;
+  }
+  // The table of which the value is the time: this one, or its source.
+  const TableCore* TableOfTime(const Value& value) const {
+    return value.op == Op::Source && value.index == source_.time ? &source_ : value.op == Op::Key && value.index == table_.time ? &table_ : nullptr;
+  }
+  // The moment of which the value is the day in this time zone, or the value itself.
+  const Value& MomentOf(const Value& value, const std::string& zone) const {
+    const auto& at = Named(value);
+    return IsDayOf(at) && at.type.zone == zone ? Named(*at.parts[0]) : at;
+  }
+  // The table whose time begins a period with the value, or with a moment of that day.
+  const TableCore* TableOfPeriod(const Value& value) const {
+    const auto* timed = TableOfTime(MomentOf(value, value.type.zone));
+    return timed && timed->period && (value.type.kind == Kind::Instant || value.type.zone == timed->period->zone) ? timed : nullptr;
+  }
+  // The same as Of() for the end of the time of such a table, or of its period.
+  Span OfTime(const TableCore& timed, Mode mode) const {
+    if (&timed == &table_ || mode == kSource || table_.kind == TableCore::Kind::Rows) return 0;
+    return table_.time ? Span{table_.delay} - source_.delay : kAlways;  // A member of a group comes so much later at most.
+  }
+  // Whether it is certainly the beginning of such a period. Before and after one there are others, a whole number of them away.
+  bool Begins(const Value& value, const Period& period) const {
+    for (const auto* at = &value;; at = at->parts[0].get()) {
+      at = &MomentOf(*at, period.zone);
+      if (FloorsToPeriod(*at)) return Divides(period, PeriodOf(*at));
+      if (const auto* timed = TableOfPeriod(*at)) return Divides(period, *timed->period);
+      if ((at->op != Op::Add && at->op != Op::Subtract) || at->type.kind != Kind::Date || !Divides(period, {at->parts[1]->text, period.zone})) return false;
+    }
+  }
+  // The most that the last of these periods before the one that begins with the value ends after the one that is measured from.
+  Span BeforePeriod(const Value& beginning, const Period& period, Mode mode) const {
+    return beginning.type.kind == Kind::Date ? BeforeDay(beginning, mode) : Plus(Of(beginning, mode), Lengths(period.zone).back);
+  }
+  // The same for the period in which the time lies.
+  Span InPeriod(const Value& time, const Period& period, Mode mode) const {
+    const auto& at = Named(time);
+    if (const auto* timed = TableOfPeriod(at); timed && Divides(period, *timed->period)) return OfTime(*timed, mode);
+    // Each day before the beginning of a period lies in an earlier one.
+    if (at.op == Op::Subtract && at.type.kind == Kind::Date && MonthsAndDays(at.parts[1]->text) != std::pair<int64_t, int64_t>{} && Begins(*at.parts[0], period)) return BeforePeriod(*at.parts[0], period, mode);
+    return Plus(Of(at, mode), RestOfPeriod(period, at.type.kind == Kind::Instant));
   }
 
   // The most that the end of the day before this one lies after the one that is measured from. Those of earlier days come no later.
@@ -138,6 +189,9 @@ class Known {
       else if (FloorsToPeriod(*at)) at = at->parts[0].get();  // The first day of a period is no later than any day in it.
       else break;
     }
+    // The day before the next period is the last one of this period.
+    if (at->op == Op::Add)
+      if (const auto* timed = TableOfPeriod(*at->parts[0]); timed && at->parts[1]->text == timed->period->length) return OfTime(*timed, mode);
     // Any moment of a day comes after the end of the day before, but for so much where a date can come back.
     if (IsDayOf(*at)) return Plus(Of(*at->parts[0], mode), Lengths(at->type.zone).back);
     return Of(*at, mode);
@@ -188,26 +242,81 @@ class Known {
         at = part;
         continue;
       }
-      if (Cut(lookup, mode) <= limit && other.status != Status::Open) return {lookup.place, "the condition for the rows of '" + other.name + "' depends on later data", ""};
+      // A constant table has no row that comes later, whatever its cut is, and maybe no time.
+      if (other.status == Status::Constant || (other.status == Status::Timed && Cut(lookup, mode) <= limit)) return {lookup.place, "the condition for the rows of '" + other.name + "' depends on later data", ""};
       return Beyond(lookup, mode, limit);
     }
   }
 
   std::string TimeName() const { return table_.columns[*table_.time].name; }
+  // In words, when a row of a table is known: so long after its time, or at the end of its period, or so long after that.
+  static std::string WhenKnown(const TableCore& table, const std::string& time) {
+    const auto after = table.delay ? Shown(table.delay) + " after " : "at ";
+    return after + (table.period ? "the end of its " + InWords(*table.period) : time);
+  }
 
  private:
-  // Why the cut of a lookup lets through what is not known yet.
+  static std::string InWords(const Period& period) {
+    const auto [months, days] = MonthsAndDays(period.length);
+    return months == 12 ? "year" : months == 3 ? "quarter" : months ? "month" : days == 7 ? "week" : "day";
+  }
+  // As a program writes it: the first day after the day or the period of a row.
+  static std::string DayAfter(const TableCore& table) {
+    const auto& time = table.columns[*table.time];
+    return (time.type.kind == Kind::Date ? time.name : "date(" + time.name + ", \"" + table.period->zone + "\")") + " + 1 " + (table.period ? InWords(*table.period) : "day");
+  }
+  // The moment from which on a row is known, but for the delay of its table.
+  static std::string EndOf(const TableCore& table) {
+    const auto& time = table.columns[*table.time];
+    if (time.type.kind == Kind::Instant && !table.period) return time.name;
+    return "midnight(" + DayAfter(table) + ", \"" + (table.period ? table.period->zone : time.type.zone) + "\")";
+  }
+  // The table whose time begins a period, if the value is so much later than that time.
+  const TableCore* AfterBeginning(const Value& value) const {
+    bool later = false;
+    for (const auto* at = &Named(value);; at = &Named(*at->parts[0])) {
+      if (const auto* timed = TableOfTime(*at)) return later && timed->period ? timed : nullptr;
+      later |= at->op == Op::Add;
+      if (at->op != Op::Add && !IsDayOf(*at) && !FloorsToPeriod(*at) && !(at->op == Op::Function && (at->text == "midnight" || at->text == "instant"))) return nullptr;
+    }
+  }
+  const TableCore* AfterBeginning(const Lookup& lookup) const {
+    const auto& other = above_[lookup.table];
+    if (lookup.known) return AfterBeginning(*lookup.known);
+    if (lookup.upper) return AfterBeginning(*lookup.upper);
+    for (std::size_t k = 0; lookup.by_key && k < lookup.keys.size(); ++k)
+      if (other.keys[k] == other.time) return AfterBeginning(*lookup.keys[k]);
+    return nullptr;
+  }
+
+  // Why the cut of a lookup into a table that is not constant lets through what is not known yet.
   Reason Beyond(const Lookup& lookup, Mode mode, Span limit) const {
     const auto& other = above_[lookup.table];
     if (other.status == Status::Open) return {lookup.place, "'" + other.name + "' is complete only at the end of the data", ""};
     const auto end = Cut(lookup, mode);
-    if (end >= kAlways)
-      return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
+    auto example = "write `" + lookup.example + "`";
+    const auto& type = other.columns[*other.time].type;
+    const auto* begun = AfterBeginning(lookup);
+    const bool whole = begun && (type.kind == Kind::Instant ? !other.period : type.zone == begun->period->zone && (!other.period || Divides(*other.period, *begun->period)));
+    if (whole && Plus(OfTime(*begun, mode), other.delay) <= limit) {
+      const auto period = InWords(*begun->period);
+      const auto& zone = begun->period->zone;
+      example = "a " + period + " can end before that: write `before " + (type.kind == Kind::Date ? DayAfter(*begun) : EndOf(*begun)) + "` for ";
+      const auto back = type.kind == Kind::Instant ? Lengths(zone).back : 0;
+      example += back ? "what comes before that midnight, after which a day in " + zone + " can come back for " + Shown(back) : "the whole " + period;
+    } else {
+      begun = nullptr;
+    }
+    if (end >= kAlways) return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", example};
     const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
-    if (const auto& zone = other.columns[*other.time].type.zone; !zone.empty() && !lookup.through && !other.delay && Lengths(zone).back)
-      return {lookup.place, text, "a day in " + zone + " can come back for " + Shown(Lengths(zone).back) + " after it seemed over: write `known by " + TimeName() + "`"};
-    if (!other.delay) return {lookup.place, text, "write `" + lookup.example + "`"};
-    return {lookup.place, text, "a row of '" + other.name + "' is known " + Shown(other.delay) + " after its time: write `known by " + TimeName() + "` at the end of the cut"};
+    if (begun) return {lookup.place, text, example};
+    const auto by = "write `known by " + EndOf(mode == kSource ? source_ : table_) + "`";
+    const auto& period = other.period;
+    if (const auto& zone = period ? period->zone : type.zone;
+        !zone.empty() && !lookup.through && !other.delay && Lengths(zone).back && (!period || (lookup.upper && Begins(*lookup.upper, *period))))
+      return {lookup.place, text, "a day in " + zone + " can come back for " + Shown(Lengths(zone).back) + " after it seemed over: " + by};
+    if (!other.delay && !period) return {lookup.place, text, example};
+    return {lookup.place, text, "a row of '" + other.name + "' is known " + WhenKnown(other, "its time") + ": " + by + " at the end of the cut"};
   }
 
   // Whether it is the time of the row itself.
@@ -266,8 +375,15 @@ class Known {
     if (lookup.known) out = Of(*lookup.known, mode);
     // A time in the key is a cut, too.
     for (std::size_t k = 0; lookup.by_key && k < lookup.keys.size(); ++k)
-      if (other.keys[k] == other.time) out = std::min(out, Plus(Of(*lookup.keys[k], mode), other.delay));
+      if (other.keys[k] == other.time) out = std::min(out, Plus(other.period ? InPeriod(*lookup.keys[k], *other.period, mode) : Of(*lookup.keys[k], mode), other.delay));
     if (!lookup.upper) return out;
+    if (const auto& period = other.period) {
+      const auto& upper = *lookup.upper;
+      if (lookup.through) return std::min(out, Plus(InPeriod(upper, *period, mode), other.delay));
+      if (Begins(upper, *period)) return std::min(out, Plus(BeforePeriod(upper, *period, mode), other.delay));
+      const bool day = upper.type.kind == Kind::Date;
+      return std::min(out, Plus(Plus(day ? BeforeDay(upper, mode) : Of(upper, mode), RestOfPeriod(*period, !day)), other.delay));
+    }
     if (other.columns[*other.time].type.kind == Kind::Date)
       return std::min(out, Plus(lookup.through ? Of(*lookup.upper, mode) : BeforeDay(*lookup.upper, mode), other.delay));
     // On a grid the row before a point is a whole step before it.
@@ -366,7 +482,7 @@ void Settle(TableCore& table, const Core& above, std::vector<Place>* needless) {
       const auto reason = known.Why(*column.value, Known::kRow, table.delay);
       const auto time = known.TimeName();
       Refuse(reason.place.line ? reason.place : column.place,
-             "'" + column.name + "' is not known yet when its row is (" + (table.delay ? Shown(table.delay) + " after " : "at ") + time + "): " + reason.text,
+             "'" + column.name + "' is not known yet when its row is (" + Known::WhenKnown(table, time) + "): " + reason.text,
              after(reason) + "write `hindsight " + column.name + " = …` if that is meant");
     }
     if (!late && column.hindsight) {

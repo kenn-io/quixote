@@ -301,7 +301,7 @@ id int64  close float64?  earlier float64?
 4         28.0            28.0
 5         29.0            28.0
 
-# Weeks and months of days: they are known when their last day has ended.
+# Weeks and months of days: they are known when their last day has ended. Trade 5 comes at that moment of the week before.
 program
 input daily
   series sym : text
@@ -333,7 +333,7 @@ id int64  week float64?  month int64?  start float64?  exact float64?
 2         NULL           NULL          10.0            10.0
 3         NULL           NULL          10.0            11.0
 4         NULL           NULL          10.0            NULL
-5         NULL           NULL          10.0            13.0
+5         13.0           NULL          10.0            13.0
 6         NULL           NULL          NULL            NULL
 7         21.0           1             21.0            NULL
 
@@ -514,7 +514,7 @@ table result: each row of trades
   most = last(weeks of sym before date(ts, "America/New_York")).most
 ----
 line 14, column 10: 'most' is not known yet when its row is (at ts): it uses rows of 'weeks' that can become known up to 150 h after this row
-    a row of 'weeks' is known 150 h after its time: write `known by ts` at the end of the cut
+    a row of 'weeks' is known at the end of its week: write `known by ts` at the end of the cut
 
 # The closing price at four in the afternoon is not there in the morning.
 program error Invalid
@@ -652,7 +652,7 @@ table result: each row of trades
 line 14, column 11: 'close' is not known yet when its row is (at ts): the rows of 'daily' have no end in time that can be compared with this row
     write `last(daily of sym before date(ts, "America/New_York"))`, or write `hindsight close = …` if that is meant
 
-# A week of trades is known when its longest last day can have ended.
+# The same for a week of trades. The longest one has 169 hours, and the rule takes each day for as long as the longest one.
 program error Invalid
 input trades
   key id : int
@@ -668,7 +668,7 @@ table result: each row of trades
   n = last(weeks of sym through ts).n
 ----
 line 12, column 7: 'n' is not known yet when its row is (at ts): it uses rows of 'weeks' that can become known up to 175 h after this row
-    a row of 'weeks' is known 175 h after its time: write `known by ts` at the end of the cut, or write `hindsight n = …` if that is meant
+    a row of 'weeks' is known at the end of its week: write `known by ts` at the end of the cut, or write `hindsight n = …` if that is meant
 
 # The case of the letters in the name of a zone does not matter: these are the same weeks, and they are known at the same time.
 program
@@ -686,7 +686,7 @@ table by_day: each group of daily by sym, week = floor(day, 1 week)
 table result: each group of trades by sym, week = floor(ts, 1 week, "AMERICA/New_York")
   trades = count()
   days  = by_day[sym, date(week, "America/New_York")].days
-  known = last(by_day of sym known by week + 175 h).days
+  known = last(by_day of sym known by midnight(date(week, "America/New_York") + 1 week, "America/New_York")).days
 ----
 sym utf8  week timestamp(ns, UTC)  trades int64  days int64?  known int64?
 A         2024-10-28 04:00:00+00   4             3            3
@@ -923,8 +923,8 @@ table result: each row of trades
 line 11, column 3: 'low' is not known yet when its row is (at ts): 'days' is complete only at the end of the data
     write `hindsight low = …` if that is meant
 
-# The longest delay is 292 years. If the days of a group make it longer than that, the program is refused. It must not come out short,
-# or a trade would see a week that still goes on.
+# The longest delay is 292 years. A week can reach into the next month, and if its days make the delay longer than that, the program is refused. It must not
+# come out short, or a trade would see a month that still goes on.
 program error Invalid
 input daily
   series sym : text
@@ -941,10 +941,13 @@ input trades
 table weeks: each group of daily by sym, week = floor(day, 1 week)
   most = max(close)
 
+table months: each group of weeks by sym, month = floor(week, 1 month)
+  most = max(most)
+
 table result: each row of trades
-  most = last(weeks of sym through date(ts, "America/New_York")).most
+  most = last(months of sym through date(ts, "America/New_York")).most
 ----
-line 13, column 42: a group would be known more than 292 years after its beginning
+line 16, column 43: a group would be known more than 292 years after its beginning
 
 program error Invalid
 input trades
@@ -956,10 +959,13 @@ input trades
 table bars: each group of trades by sym, bar = floor(ts, 2562000 h)
   high = max(price)
 
-table months: each group of bars by sym, month = floor(bar, 1 month, "America/New_York")
+table weeks: each group of bars by sym, week = floor(bar, 1 week, "America/New_York")
+  high = max(high)
+
+table months: each group of weeks by sym, month = floor(week, 1 month, "America/New_York")
   high = max(high)
 ----
-line 10, column 42: a group would be known more than 292 years after its beginning
+line 13, column 43: a group would be known more than 292 years after its beginning
 
 program error Invalid
 input trades
@@ -974,12 +980,15 @@ table bars: each group of trades by sym, bar = floor(ts, 2562000 h)
 table days: each group of bars by sym, day = date(bar, "America/New_York")
   high = max(high)
 
-table years: each group of days by sym, year = floor(day, 1 year)
+table weeks: each group of days by sym, week = floor(day, 1 week)
+  high = max(high)
+
+table years: each group of weeks by sym, year = floor(week, 1 year)
   high = max(high)
 ----
-line 13, column 41: a group would be known more than 292 years after its beginning
+line 16, column 42: a group would be known more than 292 years after its beginning
 
-# A week more than the days still fits.
+# This still fits, and nobody knows such a month.
 program
 input daily
   series sym : text
@@ -996,9 +1005,12 @@ input trades
 table weeks: each group of daily by sym, week = floor(day, 1 week)
   most = max(close)
 
+table months: each group of weeks by sym, month = floor(week, 1 month)
+  most = max(most)
+
 table result: each row of trades
   keep id
-  most = last(weeks of sym known by ts).most
+  most = last(months of sym known by ts).most
   keep only id, most
 ----
 id int64  most float64?

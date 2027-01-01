@@ -190,7 +190,7 @@ NodePtr WrittenOut::Copy(const Node& node, bool given) {
   const auto place = [&](Place at) { return given ? at : Moved(at); };
   Node made{.kind = node.kind, .place = place(node.place), .text = node.text, .upper = copy(node.upper), .through = node.through,
             .lower = copy(node.lower), .known = copy(node.known), .from = node.from, .at = node.at, .valid = node.valid, .valid_for = copy(node.valid_for), .lower_word = node.lower_word,
-            .upper_word = node.upper_word, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .bare = given ? node.bare : nullptr,
+            .upper_word = node.upper_word, .distinct = node.distinct, .condition = copy(node.condition), .over = copy(node.over), .alias = node.alias, .bare = given ? node.bare : nullptr,
             .accepted = node.accepted || (accepted_ && !given), .first = node.first, .sign = node.sign,
             .bracketed = node.bracketed};
   if (tables_ && !given && (node.kind == Node::Kind::Table || node.kind == Node::Kind::Source || node.kind == Node::Kind::Rows || node.kind == Node::Kind::ByKey))
@@ -1142,9 +1142,16 @@ class Parser {
   QUIXOTE_OWN_FRAME NodePtr Call() {
     auto node = Make(Node::Kind::Call, place(), token().text);
     at_ += 2;
-    if (Sees("distinct") && !Sees(")", 1) && !Sees(",", 1)) NotYet(place(), "`distinct` in a function");
+    // By itself it is the name of a column.
+    const auto distinct = [&] { return Sees("distinct") && !Sees(")", 1) && !Sees(",", 1) && !Sees("where", 1) && !Sees("within", 1); };
+    if (distinct()) {
+      if (node.text != "count") NotYet(place(), "`distinct` in `" + node.text + "`", "make a table with one row for each value first, such as `each group of trades by size`");
+      node.distinct = true;
+      ++at_;
+    }
     if (!Sees(")") && !Sees("where")) {
       node.along = Window();
+      if (node.along && distinct()) Refuse(place(), "`distinct` stands in front of the window", "write for example `count(distinct last 20 rows of venue)`");
       // `this` is the rows themselves.
       if (!Sees("this") || !(node.along || Sees("within", 1)) || !Take("this")) {
         do {
