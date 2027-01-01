@@ -744,8 +744,6 @@ void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
     CheckPartition(p, queued);
 }
 
-// A group in its table takes as much memory as about two queued rows. So queued rows
-// take less only while clearly more than half of them start a group.
 uint64_t RadixGroupState::BytesOfGroups(size_t p) const {
   const auto& state = targets_[p].state;
   return state ? state->FilledBytes() * (groups_stay_ ? 2 : 1) : 0;
@@ -2233,7 +2231,8 @@ void RadixGroupState::SampleGroups(size_t rows, size_t bytes) {
 bool RadixGroupState::RowsTakeTooMuch(uint64_t rows_so_far) const {
   const auto& groups = *targets_[kSampledPartition].state;
   const double rows = double(sampled_rows_), row_bytes = double(sampled_bytes_), group_bytes = double(BytesOfGroups(kSampledPartition));
-  if (row_bytes / rows * double(*expected_rows_) <= double(cheap_bytes_)) return false;
+  // Not with texts: to copy a long one takes longer than to find it in the table.
+  if (layout_.text_offsets.empty() && row_bytes / rows * double(*expected_rows_) <= double(cheap_bytes_)) return false;
   if (group_bytes < row_bytes || !groups_stay_) return group_bytes < row_bytes;
   // Later rows start fewer groups than the first ones, so this looks ahead to the end of the input. The first eighth of it
   // shows too little for that.

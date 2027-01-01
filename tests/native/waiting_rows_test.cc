@@ -113,18 +113,28 @@ void KeysThatComeOftenStopWaiting() {
   CHECK(Group([](size_t row) { return Padded(row % 2000, 1); }, 16 * kRows, 64 << 20, [](size_t) { return 0; }, 64 << 10, true).waiting < 0.1);
 }
 
-// So few bytes that it does not matter how often a key comes. Here the same keys come so close together that most rows are added
-// to one that waits already. The rows have to fit into the memory: they do not if the keys get long after the first fifth.
-void RowsWithFewBytesWaitInAnyCase() {
-  constexpr size_t kKeys = 300;
-  const auto waiting = [](size_t long_key, uint64_t cheap_bytes, bool groups_stay, size_t memory) {
-    const auto text = [&](size_t row) { return Padded(row % kKeys, row < kRows / 5 ? 1 : long_key); };
-    return Group(text, kRows, memory, [](size_t) { return 0; }, cheap_bytes, groups_stay).waiting;
+// Few bytes wait however often a key comes, if they have no text. Here each key comes twenty times. The minimum keeps rows with
+// the same key apart until they are grouped.
+void FewBytesWithoutTextsWait() {
+  const Schema numbers{{{"n", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(numbers), {Col("n")}, {Col("n").Min(), CountRows()});
+  const auto waiting = [&](uint64_t cheap_bytes, bool groups_stay) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+    radix.Defer(kRows, cheap_bytes, groups_stay);
+    for (size_t first = 0; first < kRows; first += kBatchRows) {
+      std::vector<Cell> batch;
+      for (size_t row = first; row < first + kBatchRows; ++row) batch.push_back(int64_t(row * 7919 % (kRows / 20)));
+      const auto input = FixtureBatch(numbers, {batch});
+      CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, kBatchRows, {}, 4 * kBatchRows).empty());
+    }
+    return double(radix.PendingRows()) / kRows;
   };
-  for (const bool groups_stay : {false, true}) {
-    CHECK(waiting(1, 64 << 20, groups_stay, 64 << 20) > 0.1 && waiting(1, 64 << 10, groups_stay, 64 << 20) < 0.05);
-    CHECK(waiting(400, 64 << 20, groups_stay, 64 << 20) > 0.1 && waiting(400, 64 << 20, groups_stay, 6 << 20) < 0.05);
-  }
+  for (const bool groups_stay : {false, true}) CHECK(waiting(4 << 20, groups_stay) > 0.5 && waiting(64 << 10, groups_stay) < 0.2);
+  // The same with a text.
+  CHECK(Group([](size_t row) { return Padded(row % (kRows / 20), 100); }, kRows, 64 << 20, [](size_t) { return 0; }, 64 << 20, true).waiting < 0.2);
 }
 
 // Each row starts a group, but all share one long text. The sample must notice that after a few rows: as many as show how
@@ -264,7 +274,7 @@ int main() try {
   RUN(LongTextsDoNotWaitTwice());
   RUN(RowsThatGetLongerStopWaiting());
   RUN(KeysThatComeOftenStopWaiting());
-  RUN(RowsWithFewBytesWaitInAnyCase());
+  RUN(FewBytesWithoutTextsWait());
   RUN(ManyGroupsShareALongText());
   RUN(ALateSampleKeepsNoSharedTexts());
   RUN(MovedTextsStayTheSame());

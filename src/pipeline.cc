@@ -2025,11 +2025,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           const auto groups = static_cast<double>(input_rows_) * static_cast<double>(g.size()) / static_cast<double>(std::max<uint64_t>(seen, g.size()));
           if (cfg && input_rows_known_ && RadixGroupState::TablesNeedLess(*plan_, g, groups_.size(), *cfg, static_cast<uint64_t>(groups),
                                                                          GroupRowBytes(), headroom)) cfg.reset();
-          // Rows wait for the end if there is memory for all of them. If almost every row starts a group, they take less
+          // Tuples whose first keys are counted next are better divided by these if they are many.
+          const bool divides = prefix_ && cfg && RadixGroupState::ManyPrefixes(g, prefix_->keys.size(), resource_.get());
+          // Other rows wait for the end if there is memory for all of them. If almost every row starts a group, they take less
           // than their groups, so without a spill directory they wait in any case. With one they wait in the form in
           // which they go to disk. If any groups will do, only a few are made.
-          // Tuples whose first keys are counted next are better divided by these if they are many. Such rows do not wait.
-          const bool divides = prefix_ && cfg && RadixGroupState::ManyPrefixes(g, prefix_->keys.size(), resource_.get());
           const bool all_fit = cfg && !divides && !Page() && RowsCanWait(cfg->first, g);
           const bool rows_wait = all_fit || (mostly_new && !spillable && cfg && !divides && !Page());
           if (spillable && !rows_wait && spill_->parallel_flush && headroom / groups_.size() >= numeric_headroom &&
@@ -2060,7 +2060,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
             if (divides) radix_->DivideByPrefix(prefix_->keys.size(), g, headroom);
-            // Rows that wait are faster to group, and with so few bytes it does not matter if they take more than their groups.
+            // Rows that wait are faster to group, and such a number of bytes may be more than their groups take.
             constexpr uint64_t kCheapBytes = uint64_t{1} << 30;
             if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, kCheapBytes, GroupsStay());
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());

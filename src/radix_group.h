@@ -200,9 +200,9 @@ double ExpectedGroups(double groups, double seen, double rows);
 // query keeps few groups of each partition, only those tables take memory. One
 // partition drains all the same, as a sample. If its rows take more memory than
 // its groups, the others drain from then on too: a long text that repeats is
-// better kept once. If there is memory for all rows, only the first quarter of
-// the input decides that: whoever gives up later has used most of that memory
-// and gains nothing. Rows beyond those that were expected decide again, since
+// better kept once. Only few bytes without texts wait in any case. If there is
+// memory for all rows, only the first quarter of the input decides that: whoever
+// gives up later has used most of that memory and gains nothing. Rows beyond those that were expected decide again, since
 // nobody knows how many follow, and so do texts that take half of the memory. A
 // partition that gets far more rows than the sampled one is looked at itself: if
 // its latest rows repeat groups, it drains alone.
@@ -294,8 +294,9 @@ class RadixGroupState {
 
   // Leaves rows in the queues; see above. Call it before any worker scatters
   // rows. `input_rows` is how many are expected at most, if there is memory for
-  // all of them. If they will take more than `cheap_bytes`, they do not wait
-  // where a key comes often: they would take far more memory than their groups.
+  // all of them. If they have texts or will take more than `cheap_bytes`, they do
+  // not wait where a key comes often: they would take far more memory than their
+  // groups.
   // If `groups_stay`, the groups of all partitions are in memory in the end, and
   // not only those that a limit keeps.
   void Defer(std::optional<uint64_t> input_rows = {}, uint64_t cheap_bytes = 0, bool groups_stay = false);
