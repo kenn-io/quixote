@@ -278,7 +278,13 @@ void PreparationsForRows() {
   for (const std::string count : {"count", "acme_count"})
     CHECK(preparations("SELECT c0, n FROM t, (SELECT " + count + "(c0) AS n FROM t LIMIT 1) AS one") == 30 &&
           preparations("SELECT c0, n FROM t, (SELECT " + count + "(c0) AS n FROM (SELECT c0 FROM t LIMIT 0) AS none) AS one") == 30);
-  CHECK(preparations("SELECT unnest([c0, c0]) AS c FROM t") == 64);  // Nobody knows.
+  const std::string unknown = "SELECT unnest([c0, c0]) AS c0 FROM t";
+  CHECK(preparations(unknown) == 64 && preparations(unknown + " LIMIT 20") == 6);  // Nobody knows how many a list gives.
+  // But one side is enough if no more than its rows can come.
+  CHECK(preparations("SELECT c0 FROM t EXCEPT " + unknown) == 30 && preparations("SELECT c0 FROM t INTERSECT " + unknown) == 30 && preparations(unknown + " INTERSECT SELECT c0 FROM t") == 30);
+  for (const std::string some : {"IN", "NOT IN"}) CHECK(preparations("SELECT c0 FROM t WHERE c0 " + some + " (" + unknown + ")") == 30);
+  CHECK(preparations(unknown + " EXCEPT SELECT c0 FROM t") == 64 && preparations("SELECT c0 FROM t UNION ALL " + unknown) == 64);
+  CHECK(preparations("SELECT t.c0 FROM t LEFT JOIN (" + unknown + ") AS u ON t.c0 = u.c0") == 64);
   RowsPerContext() = usual;
 }
 

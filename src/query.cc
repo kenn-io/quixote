@@ -440,20 +440,17 @@ std::optional<uint64_t> MostResultRows(const Input& input, const BoundPlan& plan
   if (!parts) return {};
   --parts;
   std::optional<uint64_t> rows;
-  const auto sides = [&](const auto& both) -> std::optional<std::pair<uint64_t, uint64_t>> {
-    const auto left = MostResultRows(*both.left.input, *both.left.plan, parts);
-    const auto right = left ? MostResultRows(*both.right.input, *both.right.plan, parts) : std::nullopt;
-    return right ? std::optional(std::pair(*left, *right)) : std::nullopt;
-  };
+  // Of a side, or as many as there can be if nobody knows. One side alone can be enough to say how many come.
+  const auto side = [&](const auto& child) { return MostResultRows(*child.input, *child.plan, parts).value_or(UINT64_MAX); };
   if (input.table) rows = input.table->num_rows();
   else if (input.scan) rows = input.scan->EstimatedRows();
   else if (input.set_op) {
     const auto kind = input.set_op->kind;
-    if (const auto both = sides(*input.set_op))
-      rows = kind == SetKind::UnionAll ? Plus(both->first, both->second) :
-             kind == SetKind::Except || kind == SetKind::ExceptAll ? both->first : std::min(both->first, both->second);
+    const auto left = side(input.set_op->left), right = side(input.set_op->right);
+    rows = kind == SetKind::UnionAll ? Plus(left, right) : kind == SetKind::Except || kind == SetKind::ExceptAll ? left : std::min(left, right);
   }
-  else if (input.join) { if (const auto both = sides(*input.join)) rows = RowLimits::Join(*input.join, {.rows = both->first}, {.rows = both->second}).rows; }
+  else if (input.join) rows = RowLimits::Join(*input.join, {.rows = side(input.join->left)}, {.rows = side(input.join->right)}).rows;
+  if (rows == UINT64_MAX) rows.reset();
   std::vector<const BoundPlan*> steps;
   for (auto step = &plan; step; step = step->upstream.get()) steps.push_back(step);
   for (const auto* step : std::views::reverse(steps)) {
