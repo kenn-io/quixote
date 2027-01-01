@@ -572,8 +572,9 @@ struct ColumnCursor {
   ColumnReader reader;
 };
 // About what a reader takes. `passing` is the part of `all` that the next stage takes for a batch, once it has that. A batch of
-// `rows` rows takes `batch` with its texts.
-struct ReaderNeeds { uint64_t all = 0, passing = 0, batch = 0, rows = 1; };
+// `rows` rows takes `batch` with its texts. `shared` of that is a part of a nested column, which the reader holds until the end of its
+// row group.
+struct ReaderNeeds { uint64_t all = 0, passing = 0, batch = 0, rows = 1, shared = 0; };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
       : decoder(budget), columns(resource), chunks(resource), needed_all(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
@@ -1383,7 +1384,7 @@ class Plan final : public ScanPlan {
     // A page takes `growth` times as much once its values are converted. Each column is read from the footer once: to decode its entry
     // takes longer than all of this.
     struct Seen { ColumnRange column; double pages, width; bool text; double growth, nested; };
-    double bytes = 0, largest = 0, passing = 0, texts = 0, pieces = 0, places = 0;
+    double bytes = 0, largest = 0, passing = 0, texts = 0, pieces = 0, places = 0, shared = 0;
     std::vector<Seen> seen;
     const auto visit = [&](const ColumnRange& column, double pages, size_t width, bool text, double growth, double nested = 0) { seen.push_back({column, pages, static_cast<double>(width), text, growth, nested}); };
     const auto look = [&](std::span<const size_t> of) {
@@ -1429,6 +1430,7 @@ class Plan final : public ScanPlan {
         // Two batches exist while the stage after this one works on the first. Those of a nested column are parts of it.
         const auto values = nested ? nested / all * batch : batch * width;
         bytes += dictionary + values + (nested ? nested : values);
+        if (nested && !early) shared += values;  // A condition copies the rows that it leaves.
         if (pages > 1 || positive(column.values) > 32768) pieces = std::max(pieces, nested);
         passing += values;
         if (text) texts += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
@@ -1437,7 +1439,7 @@ class Plan final : public ScanPlan {
     // A damaged footer can say anything.
     bytes += texts + largest + pieces + places + zstd + gzip + brotli;
     const auto whole = [](double n) { return static_cast<uint64_t>(std::min(n, 1e15)); };
-    return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1)};
+    return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1), whole(shared)};
   }
   // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
   // boundary between them, and each part decodes the dictionaries again.
@@ -2805,7 +2807,7 @@ ReaderNeeds State::Needs(const Range& range) const {
   const auto made = needs.rows * made_row_bytes_;
   needs.all += made;
   needs.batch += made;
-  if (batch_waits_) needs.all += needs.batch;
+  if (batch_waits_) needs.all += needs.batch - needs.shared;
   return needs;
 }
 
