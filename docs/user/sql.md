@@ -924,7 +924,7 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   has no partner in `b`, because no value of `b.y` is equal to it. The same holds for such an
   equality in `WHERE` and in `EXISTS`. In all other places it is an
   [error](semantics.md#types-and-overflow): if both sides calculate, as two such numbers could
-  be equal, and in a part of an `OR`.
+  be equal, and in an equality that not all parts of an `OR` have.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
