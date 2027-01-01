@@ -357,12 +357,14 @@ a table of its own there, so a group with many rows is in all of them, each time
 What counts is the part of a thread's rows that start a group in its table. If that is two
 fifths or more, two steps take a fifth to two thirds of the memory of one step, by measurement
 with 2 to 128 threads. With texts in `x`, `min()` or `max()` it has to be half, and then they
-take up to as much. With a third or less they can take up to four times as much. The keys of the rows that a look reads
-can all differ and come again elsewhere, for instance if each of many devices has a row for each
-minute. So the query looks once more, at a thousand or more random places of 32 rows, and takes
-the lower of the two answers. That works only for a table in memory: in a file it would read too
-much. With a filter, with nested keys, and with texts of more than about 170 bytes for a row in
-`x`, `min()` and `max()` together, it stays with one step.
+take up to as much. With a third or less they can take up to four times as much.
+
+The keys of the rows that a look reads can all differ and come again elsewhere, for instance if
+each of many devices has a row for each minute. So the query looks once more, at a thousand or
+more random places of 32 rows, and takes the lower of the two answers. That works only for a
+table in memory: in a file it would read too much. With a filter, with nested keys, and with
+texts of more than about 170 bytes for a row in `x`, `min()` and `max()` together, it stays
+with one step.
 
 Two steps must give exactly what one step gives. The sum of a part can leave 64 bits where
 the whole does not, so the first step can keep it in 128 (`BoundExpr::exact_sum`). The

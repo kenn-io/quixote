@@ -65,7 +65,7 @@ uint64_t TextLength(const Column& column, uint64_t row) { return TextEnd(column,
 // A query takes nearly as long for a batch with a few rows as for one with thousands. So this copies the wanted columns into one batch.
 // Nothing if that is much to copy, or if a column is nested or a dictionary.
 std::optional<Batch> InOneBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, const std::vector<bool>& wanted, std::span<const Batch> batches, uint64_t rows) {
-  constexpr uint64_t kMostBytes = 16 << 20;
+  constexpr uint64_t kMostBytes = 4 << 20;  // Nobody counts them as memory of the query.
   uint64_t bytes = 0;
   BudgetResource resource(budget);
   std::pmr::vector<ColumnRun> runs(&resource);
