@@ -724,9 +724,10 @@ if(QUIXOTE_BUILD_ADBC)
   install(FILES third_party/adbc/NOTICE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/quixote/licenses
     RENAME adbc-NOTICE.txt COMPONENT Development)
   if(QUIXOTE_BUILD_PYTHON)
-    # quixote.adbc.driver_path() loads this copy; it links no Python or Arrow library.
-    install(TARGETS quixote_adbc_shared LIBRARY DESTINATION quixote COMPONENT Python
-      RUNTIME DESTINATION quixote COMPONENT Python)
+    if(WIN32)
+      # Windows cannot load the Python module without Python, so the driver is a file of its own there.
+      install(TARGETS quixote_adbc_shared RUNTIME DESTINATION quixote COMPONENT Python)
+    endif()
     install(FILES third_party/adbc/LICENSE.txt DESTINATION quixote/licenses RENAME adbc-LICENSE.txt COMPONENT Python)
     install(FILES third_party/adbc/NOTICE.txt DESTINATION quixote/licenses RENAME adbc-NOTICE.txt COMPONENT Python)
   endif()
@@ -816,6 +817,25 @@ if(QUIXOTE_BUILD_PYTHON)
   # Other packages that use nanobind keep their own types, error handlers and leak report.
   target_compile_definitions(_native PRIVATE NANOARROW_DLL= NB_DOMAIN=quixote)
   target_link_libraries(_native PRIVATE Quixote::interchange)
+  if(QUIXOTE_BUILD_ADBC AND NOT WIN32)
+    # The module is the ADBC driver as well, so that the package has the engine only once. quixote.adbc.driver_path() returns it.
+    target_sources(_native PRIVATE src/adbc/shared.cc)
+    target_link_libraries(_native PRIVATE Quixote::adbc)
+    foreach(target _native nanobind-static)
+      target_compile_options(${target} PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/python/bindings/optional_python.h\"")
+    endforeach()
+    if(NOT APPLE)
+      # As for the driver of the C++ library, above.
+      target_link_options(_native PRIVATE
+        "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/python/bindings/exports.map" "LINKER:-Bsymbolic-functions" "LINKER:-z,nodelete")
+      set_property(TARGET _native APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/python/bindings/exports.map")
+    endif()
+    if(BUILD_TESTING)
+      # A C program without Python.
+      add_test(NAME adbc_dlopen_module COMMAND adbc_dlopen_test $<TARGET_FILE:_native>)
+      set_tests_properties(adbc_dlopen_module PROPERTIES LABELS adbc TIMEOUT 30)
+    endif()
+  endif()
   if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(_native PRIVATE Quixote::parquet)
     target_compile_definitions(_native PRIVATE QUIXOTE_WITH_PARQUET=1)

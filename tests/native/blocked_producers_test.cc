@@ -402,7 +402,8 @@ void NewsAtAnyMoment() {
 }
 
 // A step takes two rows of a batch, which belongs to the application. The next batch comes only when all rows of this one have gone on
-// and the application has its memory back. The channel is empty all that time.
+// and the application has its memory back. The channel is empty all that time. That the memory is back is news for this producer alone,
+// so the release function says so.
 void ABatchOfSeveralSteps() {
   struct SmallSteps {
     ~SmallSteps() { ReadAheadSettings().step_rows = before; }
@@ -418,14 +419,20 @@ void ABatchOfSeveralSteps() {
       const auto ledger = std::make_shared<MemoryLedger>();
       uint64_t given = 0, told = 0, rows = 0;
       std::atomic<uint64_t> back = 0;
+      std::atomic<QueryState*> running = nullptr;
       const auto give = [&] {
-        const std::shared_ptr<std::vector<int64_t>> numbers(new std::vector<int64_t>(kSize, int64_t(given)), [&back](std::vector<int64_t>* data) { delete data; ++back; });
+        const std::shared_ptr<std::vector<int64_t>> numbers(new std::vector<int64_t>(kSize, int64_t(given)), [&](std::vector<int64_t>* data) {
+          delete data;
+          ++back;
+          running.load()->Wake();
+        });
         const Column column(Buffer::Import(ledger, numbers, std::as_bytes(std::span(*numbers))));
         return MakeBatch(std::make_shared<QueryBudget>(ledger, kLimit), kRows, kSize, {&column, 1});
       };
       std::vector<Invocation> invocations(contexts, MakePipeline(std::make_shared<Input>(kRows, channel), plan, output, false, contexts, kLimit).invoke);
       const GiveWayAtOnce others;
       const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+        running = &state;
         if (output->finished) return InvokeResult::Finished;
         if (index < contexts) {
           const auto result = invocations[index](state, index);

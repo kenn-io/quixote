@@ -67,8 +67,8 @@ std::atomic<uint64_t>& HeapsBytes();
 
 // How often a sort has kept the first rows in memory and written the others to disk, for tests.
 std::atomic<uint64_t>& SortsSplit();
-// How many batches the sorts have looked at to add up their rows or bytes, for tests. There can be very many, so a sort must not do that
-// for each step.
+// How many batches the sorts have looked at to add up their rows or bytes, or to find one that takes memory, for tests. There can be very
+// many, so a sort must not do that for each step.
 std::atomic<uint64_t>& BatchesAddedUp();
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,

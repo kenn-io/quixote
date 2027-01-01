@@ -1,0 +1,8 @@
+{
+  global:
+    PyInit__native;
+    AdbcDriverInit;
+    QuixoteAdbcDriverInit;
+  local:
+    *;
+};
