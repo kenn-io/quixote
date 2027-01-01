@@ -15,8 +15,8 @@ only need [AGENTS.md](../AGENTS.md).
   exact binaries and hashes. Preserve executable permissions when copying a
   control; a matching byte hash alone does not make it runnable.
   Never build, profile or transfer during unprofiled
-  measurements. Native timings use -O2, as the Linux packages do. The macOS
-  packages have -O3, so tests of them do not prove Python speed.
+  measurements. Native timings use -O2, as the package for Linux on x86-64
+  does. Those for ARM and macOS have -O3, so tests of them do not prove Python speed.
 - Keep both original and matched Acero/page controls. Do not substitute a slower
   relinked control. Preserve original Q512/R1024 retained-result boundary cases;
   Q511 and varied arrivals are diagnostics, not replacement gates.

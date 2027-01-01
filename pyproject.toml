@@ -89,9 +89,10 @@ BUILD_TESTING = false
 
 [[tool.scikit-build.overrides]]
 if.platform-system = "^linux"
+if.platform-machine = "^x86_64$"
 inherit.cmake.define = "append"
 # CMake's default is -O3. With GCC that makes the package a seventh larger, and neither TPC-H nor ClickBench takes less time.
-# The benchmarks of pull requests and of each day use -O2 as well.
+# The benchmarks of pull requests and of each day use -O2 as well. Nobody has measured it on ARM, so the package there keeps -O3.
 cmake.define.CMAKE_C_FLAGS_RELEASE = "-O2 -DNDEBUG"
 cmake.define.CMAKE_CXX_FLAGS_RELEASE = "-O2 -DNDEBUG"
 
