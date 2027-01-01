@@ -86,6 +86,8 @@ std::vector<Shape> SmallShapes() {
       {"a boolean and a number", 8000, "i // 2 % 3000", "CASE WHEN g % 5 > 0 THEN g % 2 = 0 END AS k0, CASE WHEN g % 40 > 1 THEN g // 3 END AS k1"},
       {"a text", 8000, "i * 7919 % 3000", kText + " AS k0"},
       {"texts in runs", 8000, "i // 5 % 1400", kText + " AS k0"},
+      {"NULL and an empty text in runs of 300", 8000, "CASE i // 300 % 3 WHEN 0 THEN 1 WHEN 1 THEN 2 ELSE i END", kText + " AS k0"},
+      {"the same text in runs of 300, without NULL", 8000, "CASE i // 300 % 3 WHEN 0 THEN -1 WHEN 1 THEN 0 ELSE i END", "CASE WHEN g < 0 THEN '' ELSE 'text ' || g END AS k0"},
       {"different texts, then few", 8000, "CASE WHEN i < 4000 THEN i ELSE i % 300 END", "'customer ' || g AS k0"},
       {"bytes", 8000, "i % 3000", "CAST('a' || chr(0) || g % 1500 AS BLOB) AS k0, g // 1500 AS k1"},
       {"few combinations", 8000, "i * 7919 % 60", "CASE WHEN g % 6 > 0 THEN 'tag ' || g % 6 END AS k0, CAST(g // 6 AS SMALLINT) AS k1, g % 2 = 0 AS k2"},

@@ -2,16 +2,21 @@
 // Rows with texts that wait until the input ends, and the memory that a partition gives back.
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "grouping.h"
 #include "kernels.h"
 #include "plans.h"
 #include "query.h"
 #include "utf8.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "radix_group.h"
 #include "run_test.h"
+#include "runtime_factory.h"
+#include "test_platform.h"
 #include <algorithm>
 #include <bit>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -34,7 +39,7 @@ struct Outcome {
 
 // Groups rows with the texts that `text` gives by a text and a number, and keeps the ten groups with the most rows.
 Outcome Group(const std::function<std::string(size_t row)>& text, size_t expected_rows, size_t memory = 64 << 20,
-              const std::function<int64_t(size_t row)>& number = [](size_t) { return 0; }) {
+              const std::function<int64_t(size_t row)>& number = [](size_t) { return 0; }, uint64_t cheap_bytes = 0, bool groups_stay = false) {
   constexpr GroupTopK kMost{.column = 2, .rows = 10, .descending = true, .nulls_first = false};
   const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("n")}, {CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), memory);
@@ -42,7 +47,7 @@ Outcome Group(const std::function<std::string(size_t row)>& text, size_t expecte
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
   RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
-  radix.Defer(expected_rows);
+  radix.Defer(expected_rows, cheap_bytes, groups_stay);
   std::map<std::pair<std::string, int64_t>, uint64_t> expected;
   for (size_t first = 0; first < kRows; first += kBatchRows) {
     std::vector<Cell> numbers;
@@ -101,6 +106,47 @@ void RowsThatGetLongerStopWaiting() {
   const auto text = [](size_t row) { return row < kRows / 3 ? Padded(row, 1) : Padded(row % 1000, 400); };
   CHECK(Group(text, kRows).waiting > 0.4);
   CHECK(Group(text, kRows, 6 << 20).waiting < 0.4);
+}
+
+// In the first eighth of the input few keys come twice, so the rows take less memory than the groups. In the end each comes three
+// or six times. If all groups stay, the rows must see that ahead. If a limit drops them, only the first quarter counts.
+void KeysThatComeOftenStopWaiting() {
+  const auto waiting = [](size_t keys, bool groups_stay) {
+    const auto random = [](uint64_t row) { return (row * 0x9E3779B97F4A7C15 ^ row << 20) >> 24; };
+    return Group([&](size_t row) { return Padded(random(row) % keys, 1); }, kRows, 64 << 20, [](size_t) { return 0; }, 64 << 10, groups_stay).waiting;
+  };
+  CHECK(waiting(kRows / 3, true) > 0.6 && waiting(kRows / 6, true) < 0.05);
+  CHECK(waiting(kRows / 6, false) > 0.3);
+  // Far more rows are to come, but these keys are too frequent already.
+  CHECK(Group([](size_t row) { return Padded(row % 2000, 1); }, 16 * kRows, 64 << 20, [](size_t) { return 0; }, 64 << 10, true).waiting < 0.1);
+}
+
+// Few bytes wait however often a key comes, if they have no text. Here each key comes in 20 places. Neighbors with the same key
+// become one row, so if a key comes in two rows each time, half of the bytes wait.
+void FewBytesWithoutTextsWait() {
+  const Schema numbers{{{"n", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(numbers), {Col("n")}, {CountRows()});
+  const auto waits = [&](uint64_t cheap_bytes, bool groups_stay, size_t neighbors) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+    radix.Defer(kRows, cheap_bytes, groups_stay);
+    for (size_t first = 0; first < kRows; first += kBatchRows) {
+      std::vector<Cell> batch;
+      for (size_t row = first; row < first + kBatchRows; ++row) batch.push_back(int64_t(row / neighbors * 7919 % (kRows / neighbors / 20)));
+      const auto input = FixtureBatch(numbers, {batch});
+      CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, kBatchRows, {}, 4 * kBatchRows).empty());
+    }
+    return radix.Deferring();
+  };
+  const size_t bytes = kRows * RadixGroupLayout::Build(plan).row_stride;
+  for (const bool groups_stay : {false, true}) {
+    CHECK(waits(bytes, groups_stay, 1) && !waits(bytes / 2, groups_stay, 1));
+    CHECK(waits(bytes / 2, groups_stay, 2) && !waits(bytes / 4, groups_stay, 2));
+  }
+  // The same with a text.
+  CHECK(Group([](size_t row) { return Padded(row % (kRows / 20), 100); }, kRows, 64 << 20, [](size_t) { return 0; }, 64 << 20, true).waiting < 0.2);
 }
 
 // Each row starts a group, but all share one long text. The sample must notice that after a few rows: as many as show how
@@ -261,6 +307,37 @@ void RowsWithTextsWaitInLargeBlocks() {
   CHECK(radix.Deferring() && tables.small - before < 3 * kRows / kPartitions / kChunkRows);
 }
 
+// A quantile keeps all its values beside the groups. If each row has a key of its own, that takes far more memory than the rows do
+// while they wait, and after the input no group goes to disk any more. So these rows do not wait. With these limits there is room
+// for the rows that would wait, but not for the groups with their values.
+void RowsWithValuesToKeepDoNotWait() {
+  constexpr int64_t kKeys = 30'000, kAtOnce = 500;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kKeys;) {
+    std::vector<Cell> keys, values;
+    for (const auto end = row + kAtOnce; row < end; ++row) keys.push_back(row * 7919 % 1'000'003 * 1'000'003), values.push_back(row);
+    batches.push_back(FixtureBatch(schema, {std::move(keys), std::move(values)}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  auto& hooks = PartitionHooks();
+  PartitionedGroupingActivationGroups() = 256;
+  hooks.chunk_rows = 16;
+  hooks.queue_bytes = 1 << 10;
+  const auto directory = MakeTestDirectory("quixote-values-to-keep");
+  for (const bool limited : {false, true}) {
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 64 << 20, directory, 64 << 20});
+    Session session(runtime, limited ? 9 << 20 : 10 << 20);
+    session.RegisterTable("t", table);
+    auto stream = session.Sql(std::string("SELECT k, median(x) AS a, quantile_cont(x * 2, 0.9) AS b, quantile_cont(x + k, 0.1) AS c, quantile_cont(x + 1, 0.1) AS d, "
+                                          "quantile_cont(x - k, 0.1) AS e, count(*) AS n FROM t GROUP BY k") + (limited ? " ORDER BY n DESC LIMIT 5" : "")).Stream({.max_contexts = 2});
+    CHECK(order->TakeAll(stream) == (limited ? 5 : kKeys));
+  }
+  CHECK(std::filesystem::remove(directory));
+  hooks.chunk_rows = hooks.queue_bytes = 0;
+  PartitionedGroupingActivationGroups() = 0;
+}
+
 // The groups that stay must not lose anything when their texts move: texts and wide numbers, NULL, and what an aggregate needs
 // until the end, some of which lies outside of the group.
 void MovedTextsStayTheSame() {
@@ -350,11 +427,14 @@ int main() try {
   RUN(APartitionGivesItsTextsBack());
   RUN(LongTextsDoNotWaitTwice());
   RUN(RowsThatGetLongerStopWaiting());
+  RUN(KeysThatComeOftenStopWaiting());
+  RUN(FewBytesWithoutTextsWait());
   RUN(ManyGroupsShareALongText());
   RUN(ALateSampleKeepsNoSharedTexts());
   RUN(TheSampleLooksAtWhatItsRowsAdd());
   RUN(BlocksHaveTextsOfAnyLength());
   RUN(RowsWithTextsWaitInLargeBlocks());
+  RUN(RowsWithValuesToKeepDoNotWait());
   RUN(MovedTextsStayTheSame());
   RUN(TextsMoveOnlyIfThatHelps());
 } catch (const std::exception& e) {

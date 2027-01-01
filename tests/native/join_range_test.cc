@@ -513,6 +513,53 @@ void NoLimitFailsForTheOrderOnDisk() {
   CHECK(enough == 4);
 }
 
+// Between the limit for which the order fits into memory and the one for which the rows do not, the join goes to disk for the order.
+void EachLimitHasAnOrder() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({1, 1, 2 * kMuch, directory.path});
+  Session session(runtime, kMuch);
+  session.Execute("CREATE TABLE b AS SELECT j, 1 AS k, 'a key of text' AS s, j * 7919 % 9973 AS t FROM range(12000) AS r(j)");
+  session.Execute("CREATE TABLE p AS SELECT i, 1 AS k, 'a key of text' AS s, i * 104729 % 9973 AS t FROM range(3000) AS r(i)");
+  const auto query = [&](const std::string& probe, const std::string& build, const std::string& key = "k") {
+    const auto t = Col("t"), other = Col("t_right");
+    return session.Sql(probe).Join(session.Sql(build), {key}, {key}, JoinType::Inner, other.LessEqual(t).And(other.Greater(t.Subtract(Lit(int64_t{3}))))).Select({Col("i"), Col("j")});
+  };
+  for (const std::string key : {"k", "s"}) {
+    const auto searched = query("SELECT * FROM p", "SELECT * FROM b", key);
+    const auto expected = PairsOf(searched.Stream());
+    bool in_memory = false, on_disk = false;
+    for (double limit = 1 << 19; limit < 8 << 20; limit *= 1.15) {
+      const auto orders = RangeLimits().orders.load(), spilled = runtime->stats().total_spilled_bytes;
+      CHECK(PairsOf(searched.Stream({.memory_limit = static_cast<uint64_t>(limit)})) == expected);
+      if (RangeLimits().orders == orders) throw std::runtime_error("no order for " + key + " with " + std::to_string(static_cast<uint64_t>(limit)) + " bytes");
+      (runtime->stats().total_spilled_bytes > spilled ? on_disk : in_memory) = true;
+    }
+    CHECK(in_memory && on_disk);
+  }
+  // Few rows that ask, or few rows for a key, are not worth the way over the disk. So these go there only if they do without the search.
+  session.Execute("CREATE TABLE five AS SELECT * FROM p WHERE i < 5");
+  session.Execute("CREATE TABLE single AS SELECT j, j // 4 AS k, t FROM b");
+  const auto unknown = query("SELECT * FROM p UNION ALL SELECT * FROM five", "SELECT * FROM single");
+  for (const auto& few : {query("SELECT * FROM five", "SELECT * FROM b"), query("SELECT * FROM p", "SELECT * FROM single"), unknown})
+    for (double limit = 1 << 19; limit < 8 << 20; limit *= 1.15) {
+      const auto goes_to_disk = [&] {
+        const auto spilled = runtime->stats().total_spilled_bytes;
+        PairsOf(few.Stream({.memory_limit = static_cast<uint64_t>(limit)}));
+        return runtime->stats().total_spilled_bytes > spilled;
+      };
+      CHECK(goes_to_disk() == OneByOne(goes_to_disk));
+    }
+  // Without a directory the join compares the pairs one by one, as before, and no limit makes it fail for that.
+  Session nowhere(MakeTestRuntime({.cpu_threads = 1, .memory_limit = 2 * kMuch}), kMuch);
+  for (const std::string name : {"p", "b"}) nowhere.RegisterTable(name, session.Sql("SELECT * FROM " + name).Collect());
+  const auto alone = nowhere.Sql("SELECT p.i, b.j FROM p LEFT JOIN b ON p.k = b.k AND b.t <= p.t AND b.t > p.t - 3");
+  const auto rows = RowsWithin(alone, kMuch);
+  for (double limit = 1 << 19; limit < 4 << 20; limit *= 1.4) {
+    const auto with = RowsWithin(alone, static_cast<uint64_t>(limit));
+    CHECK(with ? with == rows : !OneByOne([&] { return RowsWithin(alone, static_cast<uint64_t>(limit)); }));
+  }
+}
+
 // One thread stands still with an order that is ready, but that it has not published. The others see nothing of the order, and do
 // all that is left in the meantime. If the sort is a long one, they wait for it, and have to be woken after that. Without a key, they
 // have taken blocks of thousands of rows by then, which are larger than those of a search.
@@ -581,6 +628,7 @@ int main() {
   RUN(OnDisk(1));
   RUN(OnDisk(4));
   RUN(NoLimitFailsForTheOrderOnDisk());
+  RUN(EachLimitHasAnOrder());
   std::size_t steps = 0;
   RUN(steps = StepsWhileOneSorts(false));
   RUN(CHECK(StepsWhileOneSorts(true) < steps / 2));
