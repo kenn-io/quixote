@@ -49,7 +49,7 @@ class ShortTexts {
   };
 
  public:
-  // Of the small table and of the large one. The small one stays in the first cache of a core, and the large one in the second.
+  // Of the small table and of the large one. They take 48 and 384 KiB, about as much as the first and the second cache of a core have.
   static constexpr size_t kPlaces = 2048, kMostPlaces = 16384;
   static constexpr size_t Bytes(size_t places) { return places * sizeof(Entry); }
   explicit ShortTexts(std::pmr::memory_resource* resource) : entries_(resource) {}
@@ -74,7 +74,7 @@ class ShortTexts {
     entries_[place] = {text, static_cast<uint32_t>(size), static_cast<uint32_t>(id + 1)};
   }
   // For a function that the caller cannot tell whether to look here. It holds for the next batch only.
-  void Offer(bool offered) noexcept { offered_ = offered; }
+  void Offer() noexcept { offered_ = true; }
   bool TakeOffer() noexcept { return std::exchange(offered_, false); }
   // A grouping by long or by many different texts finds few of its rows here. Then it tries only some batches.
   bool Rests() noexcept { return rest_ && rest_--; }

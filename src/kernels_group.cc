@@ -593,7 +593,7 @@ void PrepareTexts(const KernelScratch& scratch, const BoundPlan& plan, std::span
     const auto& key = *plan.keys[c];
     if (key.op != Op::Column || !key.type.has_byte_offsets()) continue;
     if (Dictionary(input[key.column])) EntriesOf(scratch, groups.scratch, c, input[key.column]);
-    else if (auto* const known = ShortTextsOf(scratch, groups.scratch, c, rows)) known->Offer(true);
+    else if (auto* const known = ShortTextsOf(scratch, groups.scratch, c, rows)) known->Offer();
   }
 }
 
