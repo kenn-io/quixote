@@ -157,6 +157,10 @@ class ScanState {
   // Next has nothing but Finished for this context, and nothing if the scan cannot say.
   static constexpr uint64_t no_more_rows = UINT64_MAX;
   virtual std::optional<uint64_t> NextOrdinal(std::size_t /*context*/) const { return {}; }
+  // For a consumer that may soon have enough, while the rows before `ordinal` are out. If reads are slow, those of the first part
+  // that is still open should not wait behind many others. So only as many parts can be open as have ended, and `more`. This gives
+  // the source row that has to be out before this context takes another part, or nothing if it need not wait.
+  virtual std::optional<uint64_t> WaitsForRow(std::size_t /*context*/, uint64_t /*ordinal*/, std::size_t /*more*/) const { return {}; }
   // Consume all rows and borrow immutable source-positioned output, or miss
   // without advancing any payload. Call once after Ready, instead of Hydrate.
   virtual std::optional<std::span<const Column>> BorrowOutput(std::size_t context,
