@@ -32,7 +32,7 @@ jobs:
       - uses: jdx/mise-action@v5.6.2
         if: github.event_name == 'pull_request'
         with:
-          version: 2026.12.16
+          version: 2026.12.23
           install: false
       - name: Check changed Markdown before building the site
         if: github.event_name == 'pull_request'
@@ -52,6 +52,7 @@ jobs:
           uv run --no-sync python scripts/workspace.py check
           uv run --no-sync python scripts/publish_benchmarks.py check
           uv run --no-sync zensical build --strict
+          uv run --no-sync python scripts/release/check_site.py build/docs/site
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: quixote-user-docs

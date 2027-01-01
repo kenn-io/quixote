@@ -236,6 +236,7 @@ you already have an Arrow C Stream of the requested columns, return
     days since 1970 for Date32 and as milliseconds for Date64. Compare those numbers and
     not whole days: for `day < DATE '1970-01-03'`, the largest value is the last
     millisecond of the day before. Text is compared byte by byte, zeros included.
+
 - **What leaves the machine.** A hint contains values from the query: its literals and the
   values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
@@ -254,15 +255,17 @@ you already have an Arrow C Stream of the requested columns, return
   table has no key, or none within the filter of the query, it does not call `open`. A
   range comes under these conditions:
     - A row of your table counts only if it has a match, as in an inner join,
-      `IN (SELECT ...)` or `EXISTS`. A list such as `IN (2, 5)` is not a join.
+      `IN (SELECT ...)` or `EXISTS`, or if it comes second in a `LEFT JOIN` with a
+      smaller table. A list such as `IN (2, 5)` is not a join.
     - The keys are compared as `INTEGER`, `BIGINT` or `DATE`. Your column can have a smaller
       whole-number type if the other side has one of these.
     - The query reads your table only once, and the other side fits in memory.
 
-  It is off because it shows your source values of another table: with a single key, the
-  key itself. If the source asks a server, the server sees them. So the application
-  should decide about it. A library that provides the source should ask and not turn it
-  on by itself.
+    It is off because it shows your source values of another table: with a single key, the
+    key itself. If the source asks a server, the server sees them. So the application
+    should decide about it. A library that provides the source should ask and not turn it
+    on by itself.
+
 - **Waiting.** `open` and `Next()` may wait for a server as long as they like. Each
   call runs on a thread that has nothing else to do, so other queries, files and
   [your functions](#call-your-own-function) go on meanwhile. Quixote starts such a thread

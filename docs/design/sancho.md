@@ -434,6 +434,7 @@ program must not rely on either.
   is computed only for the rows that are asked for. An int that does not fit counts only for them, too,
   but not in a condition behind `as o where`. With `valid from` and in a `time_mean` it can count for
   an earlier row of the same series as well, because somebody has to look for the one that is valid.
+  But not if the start is missing or lies after the end, as no row counts then.
 - *A `where` reads a line of the table, but only in the branch of an `if` that is not taken.* The
   line can have been computed before the condition is.
 

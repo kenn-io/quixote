@@ -673,17 +673,18 @@ is special about some of them.
   You can compare lengths, sort, group and join by them, store them in a table, and use
   `min`, `max`, `sum`, `avg`, `median` and window functions. DuckDB has no `sum` for them.
 
-  ```sql
-  SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
-  FROM trips
-  WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
-  GROUP BY zone;
-  ```
+    ```sql
+    SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
+    FROM trips
+    WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
+    GROUP BY zone;
+    ```
 
-  `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
-  `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
-  `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
-  days, and `hour`, `minute` and `second` are those beside the days.
+    `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
+    `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
+    `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
+    days, and `hour`, `minute` and `second` are those beside the days.
+
 - **An `INTERVAL` as a value has no months.** It is a number of seconds, milliseconds,
   microseconds or nanoseconds, the finer unit of the two times, and a day is 24 hours. So
   `SELECT INTERVAL 1 MONTH` is an error, while `ts + INTERVAL 1 MONTH` works. Only in a
@@ -951,12 +952,46 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
 
-Not supported yet: `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
-the `ON` of an outer join, and an equality between two lists or structs in `ON`. To look up
-the latest row at a time, use [`asof_join`](semantics.md#the-latest-row-at-a-time) in Python
-or C++.
+Not supported yet: `POSITIONAL JOIN`, a subquery in the `ON` of an outer join, and an
+equality between two lists or structs in `ON`.
 `LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
 after a comma.
+
+### The nearest row in time
+
+`ASOF JOIN` gives each row at most one of the other table: the last one at or before its
+time. Run `examples/sql_asof_join.py` to find the quote that was valid at each trade:
+
+```python
+--8<-- "examples/sql_asof_join.py"
+```
+
+- `ON` takes any number of equalities and one comparison of a time of each table. `t.ts >= q.ts`
+  finds the last quote at or before the trade, and `t.ts > q.ts` the last one before it. `<=` and
+  `<` find the next one. The time can be a timestamp, a date, a time of day or a whole number.
+- `ASOF JOIN` keeps the rows with a match, and `ASOF LEFT JOIN` keeps all. `ASOF SEMI JOIN` and
+  `ASOF ANTI JOIN` keep those with and without a match.
+- `USING (sym, ts)` joins on equal `sym` and on the last `ts` at or before that of the row. The
+  result has the `ts` of the first table. The other one is `quotes.ts`.
+- Say how old the match can be with `t.ts - q.ts <= INTERVAL 5 MINUTE`, or with
+  `q.ts >= t.ts - INTERVAL 5 MINUTE`.
+- A condition in `ON` that reads only the second table, such as `q.bid > 0`, holds before the
+  nearest row is chosen, so an older row can match. In `WHERE` it is tested on the row that was chosen.
+- Of several rows with the nearest time, the last one of the table counts, or the first one with
+  `<=` or `<`. DuckDB can take any of them.
+- DuckDB refuses a second comparison such as `q.ts >= t.ts - INTERVAL 5 MINUTE`, and takes only
+  the distance.
+
+These work in DuckDB and are errors here:
+
+- a time that is a floating-point number, a decimal, a text or a boolean. Write
+  `to_timestamp(t.seconds) >= to_timestamp(q.seconds)` for seconds since 1970
+- a key that is a floating-point number or a decimal, and `IS NOT DISTINCT FROM` between two keys
+- any other condition that reads both tables, such as `q.venue <> t.venue`, and a subquery in `ON`
+- `ASOF RIGHT JOIN` and `ASOF FULL JOIN`, and a second table that is `LATERAL`
+
+[`asof_join`](semantics.md#the-latest-row-at-a-time) does the same in Python and C++, and its
+rules for memory and nulls hold here too.
 
 ### Recursive queries
 
@@ -1057,7 +1092,7 @@ all 22 TPC-H queries. With Quixote 0.8.0 on 64 cores, SQL takes <!-- benchmarks:
   The size of the dictionaries there tells whether a column has few different values,
   such as a country. Of a table in memory it looks at 1,024 rows from all parts of it.
   It does so if the tables of a join have a million rows or more together, or if there
-  are three or more and two of them make 100 million pairs of rows. All of this can be
+  are three or more and two of them make 10 million pairs of rows. All of this can be
   far off, and a query then joins its tables in a slower order.
 - **Some plans are slower than hand-written ones.** The
   [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
