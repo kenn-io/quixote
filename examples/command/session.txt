@@ -1,0 +1,7 @@
+region  amount
+------  ------
+north      120
+
+n
+-
+3

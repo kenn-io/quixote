@@ -169,10 +169,14 @@ class DatabaseCatalog {
 
   Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
   // Publishes the object again with `columns` as its declared primary key. Returns
-  // null when the name is absent; throws Invalid for a view or an unknown column.
-  Version DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns);
-  // Returns null when nothing matched; throws Invalid when the object has another kind.
-  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
+  // null when the name is absent; throws Invalid for a view or an unknown column,
+  // or Cancelled when `cancelled()` is true under the catalog lock.
+  Version DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns,
+                            const std::function<bool()>& cancelled = {});
+  // Returns null when nothing matched; throws Invalid when the object has another kind,
+  // or Cancelled when `cancelled()` is true under the catalog lock.
+  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {},
+                 const std::function<bool()>& cancelled = {});
   // Publishes an empty version without allocating.
   Version TakeAll() noexcept;
 

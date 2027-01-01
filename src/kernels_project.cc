@@ -250,7 +250,7 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
                        column.offset + begin);
   }
   if (auto range = BindIntegerRange(predicate, input, begin)) {
-    if (!all) return range->Refine({rows, active});
+    if (!all) return range->Refine({rows, static_cast<size_t>(active)});
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows),
                         [&](size_t row, unsigned n) { return range->Mask(row, n); });
   }
@@ -259,7 +259,7 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
   const bool text = ((predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets()) || IsTextRange(predicate);
   if (pair || text || predicate.op == Op::And || predicate.op == Op::Or ||
       predicate.op == Op::Not || predicate.op == Op::IsIn) {
-    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))
+    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, static_cast<size_t>(active)}, all))
       return *matched;
   }
   if ((predicate.op == Op::IsNull || predicate.op == Op::IsNotNull) &&
@@ -373,9 +373,10 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   ProfileScope filter_scope(filter);
   if (selection.size() < count) {
     // Discard old indices and reserve directly; growth must not double scratch capacity.
+    const auto needed = CheckedSize(count);
     selection.clear();
-    selection.reserve(count);
-    selection.resize(count);
+    selection.reserve(needed);
+    selection.resize(needed);
   }
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
@@ -405,11 +406,11 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
       else std::ranges::copy(before, selection.begin());
       for (const bool can_fail : {false, true})
         for (const auto& condition : rest) AddConditions(*condition, can_fail, conditions);
-      return {selection.data(), NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active)};
+      return {selection.data(), static_cast<size_t>(NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active))};
     }
     all = active == count;
   }
-  return {selection.data(), active};
+  return {selection.data(), static_cast<size_t>(active)};
 }
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,

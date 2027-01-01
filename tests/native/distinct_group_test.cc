@@ -9,8 +9,12 @@
 #include "scan.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <functional>
 #include <memory_resource>
 #include <set>
+#include <stdexcept>
+#include <string>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -135,7 +139,7 @@ void PartitionLeftHalfFilledIsNotUsedAgain() {
   CHECK(failures > 0);
 }
 
-// Numbers without groups get as many partitions as it takes until the table of each fits into the cache of a thread.
+// There are as many partitions as it takes until the rows of each fit into the cache of a thread.
 void PartitionsFitTheCache() {
   const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, false}}, {}};
   constexpr int64_t rows = 10'000;
@@ -182,18 +186,18 @@ void PartitionsFitTheCache() {
     CHECK(state.TotalFinalTasks() <= 3 && state.TotalFinalTasks() <= state.NumPartitions(0));
     return state.NumPartitions(0);
   };
-  // 24 bytes for a value: 120 MB take 114 parts of 1 MiB, or 29 of 4 MiB.
+  // 24 bytes for a number and its slots, and half as much again: 5 million take 171 parts of 1 MiB, or 42 of 4 MiB.
   CHECK(partitions({5'000'000, 1 << 20}) == 128 && partitions({5'000'000, 4 << 20}) == 32);
-  // A million take 46 parts of 512 KiB. That is closer to 64 than to 32, but none is for less than 20,000 values.
+  // A million take 68 parts of 512 KiB, but none is for less than 20,000 values.
   CHECK(partitions({1'500'000}) == 64 && partitions({1'000'000}) == 32 && partitions({600'000}) == 16);
-  CHECK(partitions({UINT64_MAX}) == 256 && partitions({UINT64_MAX, 4 << 20}) == 32);
+  CHECK(partitions({20'000'000}) == 256 && partitions({UINT64_MAX}) == 512 && partitions({UINT64_MAX, 4 << 20}) == 64);
   CHECK(partitions({0}) == 16 && partitions({.input_rows = 0, .contexts = 20}) == 128);  // As many as the contexts need.
   CHECK(partitions({.input_rows = 15'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
-  // Groups and texts keep theirs.
-  CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 16);
-  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 16);
+  // Pairs and texts take more memory on their way.
+  CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 256);
+  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 256);
   // With a small limit, additional ones have to be small beside it.
-  CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 32);
+  CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 64);
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
 }
 
@@ -359,7 +363,54 @@ void SetsWithoutRoomGoToDiskAndStartAgain() {
   CHECK(!state.KeepRoomForNextBatches(limit) && state.Full());
 }
 
+// A set from disk that takes more than a part of the memory is divided and written again. With a limit of 64 KiB, a first table
+// of 16 KiB went on with that until each file had one number.
+void AFewNumbersTakeLittle() {
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  DistinctTable table(&resource, std::array{Type::Int64}, 0);
+  const auto before = budget->state()->Used();
+  table.InsertBatch(std::array<int64_t, 3>{5, 0, 5}, std::array<uint8_t, 3>{1, 1, 1}, std::array<uint32_t, 3>{});
+  CHECK(table.size() == 2 && budget->state()->Used() - before <= 2048);
+}
+
+// The pairs say how many groups there are. Keys are often all numbers up to some limit, or far apart by the same step.
+void PairsTellTheNumberOfGroups() {
+  const Schema schema{{{"k", Type::Int64, true}, {"v", Type::Int64, false}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  const auto count = [&](int64_t rows, const std::function<Cell(int64_t)>& key) {
+    std::vector<Cell> keys, values;
+    for (int64_t i = 0; i < rows; ++i) keys.push_back(key(i)), values.push_back(i);
+    const auto input = FixtureBatch(schema, {keys, values});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 30);
+    BudgetResource resource(budget);
+    DistinctState state(&resource, budget, *plan, operands, 2);
+    KernelScratch scratch(&resource);
+    CHECK(state.KnowsGroups());
+    // The other context keeps its few rows for itself.
+    state.IngestBatch(0, scratch, Columns(input), 0, rows - 100, {});
+    state.IngestBatch(1, scratch, Columns(input), rows - 100, 100, {});
+    const auto exact = state.GroupCount(false, [] { return false; });
+    CHECK(state.GroupCount(true, [] { return false; }) >= std::min<uint64_t>(exact, rows) * 9 / 10);
+    return static_cast<double>(exact);
+  };
+  constexpr int64_t rows = 100'000;
+  for (const int64_t step : {1, 7, 4096, 1'000'003})
+    for (const int64_t groups : {1, 20, 3'000, 30'000, 100'000}) {
+      const auto found = count(rows, [&](int64_t i) { return Cell{i % groups * step}; });
+      if (std::abs(found - static_cast<double>(groups)) > 2 + 0.08 * static_cast<double>(groups))
+        throw std::runtime_error(std::to_string(groups) + " groups, " + std::to_string(step) + " apart: " + std::to_string(found));
+    }
+  CHECK(count(rows, [](int64_t) { return Cell{}; }) < 3);  // No key at all.
+}
+
 int main() {
+  PairsTellTheNumberOfGroups();
+  AFewNumbersTakeLittle();
   PackedRowsCountAsAllThatWereRead();
   SetsWithoutRoomGoToDiskAndStartAgain();
   LateNullKeys();
@@ -370,8 +421,8 @@ int main() {
     SpillAcrossContexts(type, 3, 1024, {3, 2});
     SpillAcrossContexts(type, 8, 1, {1, 1, 1, 1, 1});
     // A byte remains after the first context. Retry the next key in a fresh frame.
-    SpillAcrossContexts(type, 8, 2 * type.offset_width() + 21, {2, 2, 1});
-    // Two small integer pairs and one null-key pair fit exactly.
-    SpillAcrossContexts(type, 8, 3 * type.offset_width() + 26, {3, 2});
+    SpillAcrossContexts(type, 8, 2 * type.offset_width() + 21, {2, 1, 2});
+    // Three pairs of small integers fit exactly.
+    SpillAcrossContexts(type, 8, 3 * type.offset_width() + 30, {3, 2});
   }
 }

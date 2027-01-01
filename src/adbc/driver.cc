@@ -969,13 +969,6 @@ void ReferencedBytes::Add(const ArrowArrayView& view, const ArrowArray& array) {
   if (view.dictionary && array.dictionary) Add(*view.dictionary, *array.dictionary);
 }
 
-bool ProducesRows(const sql::StatementAst& stmt) {
-  return std::holds_alternative<sql::QueryAst>(stmt.body) ||
-         std::holds_alternative<sql::ShowTablesAst>(stmt.body) ||
-         std::holds_alternative<sql::DescribeAst>(stmt.body) ||
-         (std::holds_alternative<sql::ExplainAst>(stmt.body) && !std::get<sql::ExplainAst>(stmt.body).analyze);
-}
-
 // --------------------------------------------------------------------------
 // Ingest
 // --------------------------------------------------------------------------
@@ -1243,7 +1236,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     }
     if (out && param_rows.size() > 1 && std::holds_alternative<sql::ExplainAst>(statements.back().body))
       Fail(ADBC_STATUS_NOT_IMPLEMENTED, "EXPLAIN cannot run for several rows of bound parameters");
-    if (out && param_rows.size() > 1 && ProducesRows(statements.back())) {
+    if (out && param_rows.size() > 1 && sql::ProducesRows(statements.back())) {
       // A query runs once per bound row; its results arrive in row order as one stream.
       if (statements.size() != 1)
         Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a script cannot return a result set for several rows of bound parameters");
@@ -1319,7 +1312,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
           if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
           const auto& stmt = statements[i];
           const bool last = i + 1 == statements.size();
-          if (ProducesRows(stmt)) {
+          if (sql::ProducesRows(stmt)) {
             const auto execution = start(sql::PlanStatement(session, stmt, no_tables, params, {}, batch_time_us));
             if (!(last && out)) Drain(*execution);
             continue;
@@ -1362,7 +1355,7 @@ Schema ExecuteSchema(StatementState& st) {
   const auto& statements = Parsed(st);
   const auto& stmt = statements.back();
   if (std::holds_alternative<sql::ExplainAst>(stmt.body)) return Schema{{{"plan", Type::Utf8, false, {}}}, {}};
-  if (!ProducesRows(stmt)) {
+  if (!sql::ProducesRows(stmt)) {
     // Plan DDL and DML without running them, so an unknown table or column fails here,
     // with the bound values when there are any.
     std::vector<sql::BoundParam> params;

@@ -45,6 +45,24 @@ jobs:
     needs: check-ref
     uses: ./.github/workflows/wheels.yml
 
+  attest:
+    # Says for each program of the release from which commit and workflow it comes. Who has one can ask for that with
+    # `gh attestation verify FILE --repo kenn-io/quixote`.
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: quixote-release-bundle
+          path: build/release/candidate
+      - uses: actions/attest@v4.2.2
+        with:
+          subject-path: build/release/candidate/command/quixote-*
+
   publish:
     needs: [check-ref, build]
     runs-on: ubuntu-24.04
