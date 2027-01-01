@@ -289,13 +289,16 @@ void TheChoiceNeedsNoMoreMemory() {
         return false;
       }
     };
+    // With enough memory there are two rounds. Best() sets both numbers back each time.
+    CHECK(fits(16 << 20) && hooks.chosen_rows && hooks.second_rounds);
     hooks.group_all = true;
     size_t least = 48 << 10;
     while (!fits(least)) least += least / 8;
     hooks.group_all = false;
-    // Up to where the counts begin, and beyond.
-    for (size_t free = least, begin = SIZE_MAX / 2; free < 2 * begin; free += free / (free < 2 * least ? 24 : 4)) {
-      CHECK(free < (32 << 20) && fits(free));
+    // From the least memory to twice as much as the counts need to begin. How far that is apart depends on how the arrays of a
+    // library grow.
+    for (size_t free = least, begin = 16 << 20; free < 2 * begin; free += free / (free < 2 * least ? 24 : 4)) {
+      CHECK(fits(free));
       if (hooks.second_rounds) begin = std::min(begin, free);
     }
   }
