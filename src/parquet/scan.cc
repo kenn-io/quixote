@@ -2661,7 +2661,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     uint64_t most = contexts / survivors;
     // Contexts that are done early take further parts. But two of them decompress each page at a boundary, as for PartsAhead. With pages of
     // 1 MiB that is up to a third more CPU time for little. A boundary for eight pages would avoid half of these cases, but files with
-    // small pages lost up to half of what they gain. With one or two contexts there is next to nothing to share out, and the parts took up
+    // small pages lost about half of what they gain. With one or two contexts there is next to nothing to share out, and the parts took up
     // to 13 % longer.
     if (contexts > 2 && in_one_place(group)) most = std::clamp(1 + plan_.PagingOf(group, selected_).pages / 3, most, 3 * most);
     const auto count = std::min(plan_.PartsShared(group, selected_, shared_bytes, located), most);
