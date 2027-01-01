@@ -243,17 +243,19 @@ void StepsOnTheWayToTheCallerDoNotMatter() {
 }
 
 // How many pages of 40 kB the second context has read when it finds that it has to wait, with a memory of 1 MiB. All other contexts
-// stay in their first page until then.
+// stay in their first page until then, and it begins when they are there: what they are about to finish counts.
 size_t LargePagesBeforeWaiting(size_t contexts, Consumer consumer) {
   auto& rows = ReadAheadSettings().first_rows;
   const uint64_t usual = rows.exchange(1'000'000), page = 5000, count = 30;
   std::vector<std::vector<Page>> scripts;
   for (size_t c = 0; c < contexts; ++c) scripts.push_back(Pages((c < 2 ? c : c + count - 1) * page, c == 1 ? count : 1, page));
   auto source = std::make_shared<PagedScan>(std::move(scripts));
-  std::atomic<size_t> read = 0;
+  std::atomic<size_t> read = 0, begun = 0;
+  source->scripts[1][0].until = [&] { return begun == contexts - 1; };
   for (size_t c = 0; c < contexts; ++c)
     if (c != 1)
-      source->scripts[c][0].until = [&, s = source.get()] {
+      source->scripts[c][0].until = [&, s = source.get(), first = true]() mutable {
+        if (std::exchange(first, false)) ++begun;
         if (!read && (s->waits[1] || s->read[1] == count)) read = s->read[1].load();
         return read > 0;
       };
