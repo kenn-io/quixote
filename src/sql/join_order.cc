@@ -12,6 +12,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -99,41 +100,44 @@ bool HasThrowingMultiLeafPred(PlannerState& st,
 }
 
 namespace {
-// Whether an integer that overflows in the query can go unnoticed while an inner join reads it row by row: the keys of the side in memory drop
-// rows before that. If the join kept this side in memory, the error would be back. This follows the way of the keys down to a scan, see
-// FindProbeKey() in pipeline.cc: through inner joins, and not past anything else that can fail.
-bool HidesOverflow(const Query& query) {
+bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
+  return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
+}
+// Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could.
+bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
+  detail::CheckStack();
+  detail::ChargePlanWork();
+  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get())
+    if (MayOverflow(plan->predicates) || MayOverflow(plan->values)) return true;
+  if (!part.input || !seen.insert(part.input.get()).second) return false;
+  if (part.input->iterate || part.input->shared) return true;
+  if (const auto& join = part.input->join)
+    return (join->filter && MayOverflow(join->filter->predicates)) || MayOverflow(join->left, seen) || MayOverflow(join->right, seen);
+  const auto& set_op = part.input->set_op;
+  return set_op && (MayOverflow(set_op->left, seen) || MayOverflow(set_op->right, seen));
+}
+bool MayOverflow(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
-  const auto* plan = data.plan.get();
-  const auto* input = data.input.get();
-  while (plan && !plan->aggregate) {
-    const auto all = [&](detail::Overflow overflow) {
-      const auto safe = [&](const auto& e) { return detail::IsNonThrowingScanExpr(*e, overflow); };
-      return std::ranges::all_of(plan->predicates, safe) && std::ranges::all_of(plan->values, safe);
-    };
-    if (!all(detail::Overflow::MayHide)) return false;
-    if (!all(detail::Overflow::Fails)) return true;
-    if (plan->upstream) {
-      plan = plan->upstream.get();
-      continue;
-    }
-    const auto* join = input ? input->join.get() : nullptr;
-    if (!join || (join->type != JoinType::Inner && join->type != JoinType::LeftSemi) || join->filter) return false;
-    plan = join->left.plan.get();
-    input = join->left.input.get();
-  }
-  return false;
+  std::unordered_set<const detail::Input*> seen;
+  return MayOverflow({data.input, data.plan}, seen);
+}
+bool MayOverflow(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  Schema schema;
+  for (const auto& c : cols) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+  return MayOverflow(detail::BindSelect(detail::BindInput(schema), {expr}).values);
 }
 }  // namespace
 
 bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,
               const std::vector<ColumnRef>& both, const std::optional<Expr>& condition) {
-  if (st.inferred_params) return false;
-  if (condition && !IsNonThrowingBound(both, *condition, detail::Overflow::MayHide)) {
-    const bool all_pairs = type == JoinType::Inner || type == JoinType::Cross || type == JoinType::Left || type == JoinType::Right || type == JoinType::Full;
-    if (!all_pairs || (type == JoinType::Inner && HidesOverflow(left))) return false;
+  if (st.inferred_params || !(EstimateCardinality(left) < EstimateCardinality(right))) return false;
+  if (!condition || IsNonThrowingBound(both, *condition, detail::Overflow::MayHide)) return true;
+  switch (type) {
+    // Every row of `left` comes out, so nothing drops one before it is computed.
+    case JoinType::Left: case JoinType::Full: case JoinType::Cross: return true;
+    case JoinType::Inner: case JoinType::Right: return !MayOverflow(left);
+    default: return false;
   }
-  return EstimateCardinality(left) < EstimateCardinality(right);
 }
 
 JoinType FlipJoinType(JoinType type) {
@@ -383,7 +387,6 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
   Relation current = std::move(leaves[0]);
   std::vector<bool> used(leaves.size(), false);
   used[0] = true;
-  bool hides = HidesOverflow(current.query);
 
   auto is_eq_between = [&](const MultiLeafPred& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
                            ExprAst& out_l, ExprAst& out_r) -> bool {
@@ -437,9 +440,9 @@ Relation ExecuteFromOrderInnerJoins(PlannerState& st,
         pi.consumed = true;
       }
     }
-    const bool keep = !hides && KeepLeft(st, current.query, leaf.query, JoinType::Inner);
-    hides = hides || HidesOverflow(leaf.query);
-    if (keep) {
+    const auto& columns = current.columns;
+    const auto key_may_overflow = [&](const auto& eq) { return MayOverflow(columns, BindExpr(st, eq.first, columns).expr); };
+    if (KeepLeft(st, current.query, leaf.query, JoinType::Inner) && !MayOverflow(current.query) && std::ranges::none_of(eqs, key_may_overflow)) {
       for (auto& [l, r] : eqs) std::swap(l, r);
       std::swap(current, leaf);
     }
