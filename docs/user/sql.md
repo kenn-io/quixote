@@ -978,8 +978,15 @@ time. Run `examples/sql_asof_join.py` to find the quote that was valid at each t
 - Of several rows with the nearest time, the last one of the table counts, or the first one with
   `<=` or `<`. DuckDB can take any of them.
 - DuckDB refuses a second comparison such as `q.ts >= t.ts - INTERVAL 5 MINUTE`, and takes only
-  the distance. It also has `ASOF RIGHT JOIN` and `ASOF FULL JOIN`, other conditions that read both
-  tables, and keys and times that are floating-point numbers or decimals. Here they are errors.
+  the distance.
+
+These work in DuckDB and are errors here:
+
+- a time that is a floating-point number, a decimal, a text or a boolean. Cast seconds since
+  1970 to `BIGINT`, if whole seconds are enough, or multiply them first
+- a key that is a floating-point number or a decimal, and `IS NOT DISTINCT FROM` between two keys
+- any other condition that reads both tables, such as `q.venue <> t.venue`, and a subquery in `ON`
+- `ASOF RIGHT JOIN` and `ASOF FULL JOIN`, and a second table that is `LATERAL`
 
 [`asof_join`](semantics.md#the-latest-row-at-a-time) does the same in Python and C++, and its
 rules for memory and nulls hold here too.
