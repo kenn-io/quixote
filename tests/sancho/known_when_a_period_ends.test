@@ -170,6 +170,54 @@ table result: each row of monthly
   day_29 = last(daily of sym through month + 28 days).day
 ----
 line 9, column 12: 'day_29' is not known yet when its row is (at the end of its month): it uses rows of 'daily' that can become known up to 53 h after this row
+    a month can end before that: write `before month + 1 month` for the whole month, or write `hindsight day_29 = …` if that is meant
+
+# The advice is one that helps: what comes two hours late is known here, and the week of a moment ends with a midnight.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  known day + 2 h
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of monthly
+  days = count(daily of sym from month through month + 1 month)
+----
+line 10, column 16: 'days' is not known yet when its row is (2 h after the end of its month): the rows of 'daily' have no end in time that can be compared with this row
+    a month can end before that: write `before month + 1 month` for the whole month, or write `hindsight days = …` if that is meant
+
+program error Invalid
+input trades
+  series sym : text
+  time ts : instant
+
+table weekly: each group of trades by sym, week = floor(ts, 1 week, "America/New_York")
+  n = count()
+
+table result: each row of weekly
+  ts = last(trades of sym known by week + 175 h).ts
+----
+line 9, column 8: 'ts' is not known yet when its row is (at the end of its week): it uses rows of 'trades' that can become known up to 8 h after this row
+    a week can end before that: write `before midnight(date(week, "America/New_York") + 1 week, "America/New_York")` for the whole week, or write `hindsight ts = …` if that is meant
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+
+table weekly: each group of daily by sym, week = floor(day, 1 week)
+  days = count()
+
+table monthly: each group of daily by sym, month = floor(day, 1 month)
+  days = count()
+
+table result: each row of monthly
+  week = last(weekly of sym before month + 1 month).week
+----
+line 12, column 10: 'week' is not known yet when its row is (at the end of its month): it uses rows of 'weekly' that can become known up to 150 h after this row
+    a row of 'weekly' is known at the end of its week: write `known by midnight(month + 1 month, "America/New_York")` at the end of the cut, or write `hindsight week = …` if that is meant
 
 # The month of today still goes on, whatever its last day is.
 program error Invalid

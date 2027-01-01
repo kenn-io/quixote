@@ -249,26 +249,68 @@ class Known {
   // In words, when a row of a table is known: so long after its time, or at the end of its period, or so long after that.
   static std::string WhenKnown(const TableCore& table, const std::string& time) {
     const auto after = table.delay ? Shown(table.delay) + " after " : "at ";
-    if (!table.period) return after + time;
-    const auto [months, days] = MonthsAndDays(table.period->length);
-    return after + "the end of its " + (months == 12 ? "year" : months == 3 ? "quarter" : months ? "month" : days == 7 ? "week" : "day");
+    return after + (table.period ? "the end of its " + InWords(*table.period) : time);
   }
 
  private:
+  static std::string InWords(const Period& period) {
+    const auto [months, days] = MonthsAndDays(period.length);
+    return months == 12 ? "year" : months == 3 ? "quarter" : months ? "month" : days == 7 ? "week" : "day";
+  }
+  // As a program writes it: the first day after the day or the period of a row.
+  static std::string DayAfter(const TableCore& table) {
+    const auto& time = table.columns[*table.time];
+    return (time.type.kind == Kind::Date ? time.name : "date(" + time.name + ", \"" + table.period->zone + "\")") + " + 1 " + (table.period ? InWords(*table.period) : "day");
+  }
+  // The moment from which on a row is known, but for the delay of its table.
+  static std::string EndOf(const TableCore& table) {
+    const auto& time = table.columns[*table.time];
+    if (time.type.kind == Kind::Instant && !table.period) return time.name;
+    return "midnight(" + DayAfter(table) + ", \"" + (table.period ? table.period->zone : time.type.zone) + "\")";
+  }
+  // The table whose time begins a period, if the value is so much later than that time.
+  const TableCore* AfterBeginning(const Value& value) const {
+    bool later = false;
+    for (const auto* at = &Named(value);; at = &Named(*at->parts[0])) {
+      if (const auto* timed = TableOfTime(*at)) return later && timed->period ? timed : nullptr;
+      later |= at->op == Op::Add;
+      if (at->op != Op::Add && !IsDayOf(*at) && !FloorsToPeriod(*at) && !(at->op == Op::Function && (at->text == "midnight" || at->text == "instant"))) return nullptr;
+    }
+  }
+  const TableCore* AfterBeginning(const Lookup& lookup) const {
+    const auto& other = above_[lookup.table];
+    if (lookup.known) return AfterBeginning(*lookup.known);
+    if (lookup.upper) return AfterBeginning(*lookup.upper);
+    for (std::size_t k = 0; lookup.by_key && k < lookup.keys.size(); ++k)
+      if (other.keys[k] == other.time) return AfterBeginning(*lookup.keys[k]);
+    return nullptr;
+  }
+
   // Why the cut of a lookup lets through what is not known yet.
   Reason Beyond(const Lookup& lookup, Mode mode, Span limit) const {
     const auto& other = above_[lookup.table];
     if (other.status == Status::Open) return {lookup.place, "'" + other.name + "' is complete only at the end of the data", ""};
     const auto end = Cut(lookup, mode);
-    if (end >= kAlways)
-      return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
+    auto example = "write `" + lookup.example + "`";
+    const auto& type = other.columns[*other.time].type;
+    const auto* begun = AfterBeginning(lookup);
+    const bool whole = begun && (type.kind == Kind::Instant ? !other.period : type.zone == begun->period->zone && (!other.period || Divides(*other.period, *begun->period)));
+    if (whole && Plus(OfTime(*begun, mode), other.delay) <= limit) {
+      const auto period = InWords(*begun->period);
+      example = "a " + period + " can end before that: write `before " + (type.kind == Kind::Date ? DayAfter(*begun) : EndOf(*begun)) + "` for the whole " + period;
+    } else {
+      begun = nullptr;
+    }
+    if (end >= kAlways) return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", example};
     const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
+    if (begun) return {lookup.place, text, example};
+    const auto by = "write `known by " + EndOf(mode == kSource ? source_ : table_) + "`";
     const auto& period = other.period;
-    if (const auto& zone = period ? period->zone : other.columns[*other.time].type.zone;
+    if (const auto& zone = period ? period->zone : type.zone;
         !zone.empty() && !lookup.through && !other.delay && Lengths(zone).back && (!period || (lookup.upper && Begins(*lookup.upper, *period))))
-      return {lookup.place, text, "a day in " + zone + " can come back for " + Shown(Lengths(zone).back) + " after it seemed over: write `known by " + TimeName() + "`"};
-    if (!other.delay && !period) return {lookup.place, text, "write `" + lookup.example + "`"};
-    return {lookup.place, text, "a row of '" + other.name + "' is known " + WhenKnown(other, "its time") + ": write `known by " + TimeName() + "` at the end of the cut"};
+      return {lookup.place, text, "a day in " + zone + " can come back for " + Shown(Lengths(zone).back) + " after it seemed over: " + by};
+    if (!other.delay && !period) return {lookup.place, text, example};
+    return {lookup.place, text, "a row of '" + other.name + "' is known " + WhenKnown(other, "its time") + ": " + by + " at the end of the cut"};
   }
 
   // Whether it is the time of the row itself.
