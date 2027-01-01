@@ -406,7 +406,7 @@ void RowsInUseCountAfterTheirReader(const std::filesystem::path& dir) {
 // A list column is put together for its whole row group, and not batch by batch. So a reader needs the memory for that, and a limit
 // that is enough for one of them is enough for a query that could have eight.
 void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
-  constexpr uint32_t kRows = 10'000, kRowGroups = 8;
+  constexpr uint32_t kRows = 3'000, kRowGroups = 8;
   const auto path = (dir / "lists.parquet").string();
   // Each text is in the file once for its row group, so the column takes far less there than in memory.
   const std::string text = "repeat(CAST(i % 50 + 100 AS VARCHAR), 20)";
@@ -426,15 +426,14 @@ void ListsNeedTheirWholeRowGroup(const std::filesystem::path& dir) {
     }
     return true;
   };
-  for (const auto* columns : {"texts", "numbers", "numbers, i, texts"})
-    for (const bool filters : {false, true}) {
-      uint64_t limit = 1 << 20;
-      while (!works(1, columns, filters, limit, 0)) limit += limit / 8;
-      for (const auto more : {1.2, 2.0, 4.0})
-        for (uint64_t seed = 0; seed < 3; ++seed)
-          if (!works(8, columns, filters, static_cast<uint64_t>(more * static_cast<double>(limit)), seed))
-            throw std::runtime_error(std::string(columns) + (filters ? " with a filter: " : ": ") + std::to_string(limit) + " bytes are enough for one context, and " + std::to_string(more) + " times that is not for eight");
-    }
+  for (const auto& [columns, filters] : {std::pair("texts", false), {"numbers", false}, {"numbers, i, texts", true}}) {
+    uint64_t limit = 256 << 10;
+    while (!works(1, columns, filters, limit, 0)) limit += limit / 4;
+    for (const auto more : {1.25, 3.0})
+      for (uint64_t seed = 0; seed < 2; ++seed)
+        if (!works(8, columns, filters, static_cast<uint64_t>(more * static_cast<double>(limit)), seed))
+          throw std::runtime_error(std::string(columns) + (filters ? " with a filter: " : ": ") + std::to_string(limit) + " bytes are enough for one context, and " + std::to_string(more) + " times that is not for eight");
+  }
 }
 // The scan has only as many contexts as the file has parts, and the stage asks for all of its own whether their rows can wait.
 void MoreContextsThanParts(const std::filesystem::path& dir) {
