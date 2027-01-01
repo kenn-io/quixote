@@ -232,11 +232,15 @@ struct JoinTreeNode {
 
 constexpr double kBuildCost = 4.0;
 constexpr double kProbeCost = 1.0;
+// A lookup takes longer the more rows are kept: the table no longer fits into the caches. Measured, that grows about with the square
+// root of the rows, and by more than this. But a steeper cost outweighs how many rows each join leaves, which the planner only
+// guesses. With twice of it, one of 99 queries took four times as long.
+constexpr double kLookupGrowth = 0.001;
+constexpr double kMostLookup = 3.0;
 constexpr double kOutputCost = 0.5;
 // Of a table in memory whose keys are close together, such as numbers from 1 on. The join then has an array with a place for
-// each key, and no hash table. With 200,000 rows, that takes a seventh of the cycles. But the cost of a lookup grows with the
-// rows that are kept, which this formula leaves out. So this is no lower: with 1, twelve queries of TPC-H got another order,
-// and took 13 % more cycles together.
+// each key, and no hash table. With 200,000 rows, that takes a seventh of the cycles. This is no lower all the same: with 1,
+// twelve queries of TPC-H got another order, and took 13 % more cycles together.
 constexpr double kArrayBuildCost = 2.0;
 constexpr double kMaxArrayBytes = 4 << 20;
 constexpr double kResidualSel = 0.5;
@@ -263,9 +267,10 @@ double SafeAdd(double a, double b) {
 
 double ComputeJoinStepCost(double probe_rows, bool probe_is_parquet,
                            double build_rows, double out_rows, double build_cost = kBuildCost) {
-  double probe_factor = 1.0;
+  double probe_factor = std::min(kMostLookup, 1.0 + kLookupGrowth * std::sqrt(build_rows));
   if (probe_is_parquet && probe_rows > 0.0 && std::isfinite(probe_rows)) {
     const double sel = std::isfinite(out_rows) ? std::clamp(out_rows / probe_rows, 0.0, 1.0) : 1.0;
+    // The scan drops most rows without a partner by itself, and few are looked up. So it hardly matters how many are kept.
     probe_factor = (0.5 + 0.5 * sel) * 0.99;
   }
   const double build_part = SafeMul(build_cost, build_rows);
