@@ -91,7 +91,8 @@ struct ExecutionInfo {
   // Current working-memory budget of this execution in bytes (may grow while running when
   // no explicit per-query limit was set).
   uint64_t memory_limit = 0;
-  // Working-memory bytes currently in use by this execution (0 while Queued).
+  // Working-memory bytes reserved for this execution in the runtime's admission ledger
+  // (0 while Queued or once the reservation has been released during cleanup).
   uint64_t reserved_bytes = 0;
   // Caller-supplied label from ExecutionOptions::tag (empty if unset).
   std::string tag{};

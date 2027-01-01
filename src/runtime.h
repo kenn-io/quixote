@@ -130,8 +130,8 @@ class QueryState {
   // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
   // query starts.
   void SetComplete(const std::atomic<bool>* complete) noexcept { complete_ = complete; }
-  void SetSnapshotMeta(std::string tag, bool visible) noexcept {
-    tag_ = std::move(tag);
+  void SetSnapshotMeta(std::string tag, bool visible) {
+    tag_ = tag.empty() ? nullptr : std::make_shared<const std::string>(std::move(tag));
     visible_ = visible;
   }
   std::size_t UsualContexts() const noexcept { return usual_contexts_; }
@@ -239,7 +239,7 @@ class QueryState {
   uint64_t execution_id_ = 0;
   std::chrono::steady_clock::time_point registered_at_{};
   std::chrono::steady_clock::time_point admission_ended_at_{};
-  std::string tag_{};
+  std::shared_ptr<const std::string> tag_{};
 };
 
 struct SessionBinding {

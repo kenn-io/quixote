@@ -162,9 +162,20 @@ void AdmittedQueuedStoppingAndSessionFiltering() {
     CHECK(info.state == ExecutionState::Admitted);
     CHECK(info.tag == "alpha");
     CHECK(info.memory_limit == kQueryLimit);
-    CHECK(info.reserved_bytes > 0);
-    CHECK(info.reserved_bytes <= info.memory_limit);
+    CHECK(info.reserved_bytes == kQueryLimit);
     CHECK(info.admission_wait_ns <= info.elapsed_ns);
+
+    // Admission wait must remain fixed once admitted, even as elapsed_ns advances.
+    ExecutionInfo later;
+    do {
+      const auto again = s1.Executions();
+      CHECK(again.size() == 1);
+      later = again[0];
+      if (later.elapsed_ns <= info.elapsed_ns) std::this_thread::yield();
+    } while (later.elapsed_ns <= info.elapsed_ns);
+    CHECK(later.state == ExecutionState::Admitted);
+    CHECK(later.admission_wait_ns == info.admission_wait_ns);
+    CHECK(later.admission_wait_ns < later.elapsed_ns);
   }
 
   // Start a second query on s2 that must queue behind query 1 for admission.
@@ -217,7 +228,7 @@ void AdmittedQueuedStoppingAndSessionFiltering() {
     CHECK(only2.size() == 1);
     CHECK(only2[0].execution_id == id2);
     CHECK(only2[0].state == ExecutionState::Admitted);
-    CHECK(only2[0].reserved_bytes > 0);
+    CHECK(only2[0].reserved_bytes == kQueryLimit);
     CHECK(only2[0].admission_wait_ns <= only2[0].elapsed_ns);
   }
   release2.count_down();

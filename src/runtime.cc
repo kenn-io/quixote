@@ -1237,12 +1237,15 @@ struct RuntimeState : MemoryObserver {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
     }
     struct Snapshot {
-      std::shared_ptr<QueryState> query;
-      std::shared_ptr<QueryBudget> budget;
+      uint64_t execution_id;
+      uint64_t session_id;
       QueryState::Phase phase;
-      uint64_t limit;
+      uint64_t memory_limit;
+      uint64_t reserved_bytes;
       bool admission_ended;
+      std::chrono::steady_clock::time_point registered_at;
       std::chrono::steady_clock::time_point admission_ended_at;
+      std::shared_ptr<const std::string> tag;
     };
     std::vector<Snapshot> captured;
     std::chrono::steady_clock::time_point now;
@@ -1254,16 +1257,26 @@ struct RuntimeState : MemoryObserver {
         if (!query->visible_ || query->execution_id_ == 0) continue;
         if (query->phase_ == QueryState::Phase::Done) continue;
         if (session_id && query->session_id_ != *session_id) continue;
-        captured.push_back({query, query->budget_, query->phase_, query->limit_,
-                            query->admission_ended_, query->admission_ended_at_});
+        uint64_t mem_limit = query->limit_;
+        uint64_t reserved = 0;
+        if (query->budget_) {
+          const auto& budget_state = *query->budget_->state();
+          mem_limit = budget_state.limit.load(std::memory_order_acquire);
+          if (budget_state.active.load(std::memory_order_acquire)) {
+            reserved = budget_state.reservation.load(std::memory_order_acquire);
+          }
+        }
+        captured.push_back({query->execution_id_, query->session_id_, query->phase_, mem_limit,
+                            reserved, query->admission_ended_, query->registered_at_,
+                            query->admission_ended_at_, query->tag_});
       }
     }
     std::vector<ExecutionInfo> result;
     result.reserve(captured.size());
     for (const auto& item : captured) {
       ExecutionInfo info;
-      info.execution_id = item.query->execution_id_;
-      info.session_id = item.query->session_id_;
+      info.execution_id = item.execution_id;
+      info.session_id = item.session_id;
       switch (item.phase) {
         case QueryState::Phase::Admission:
           info.state = ExecutionState::Queued;
@@ -1278,7 +1291,7 @@ struct RuntimeState : MemoryObserver {
         case QueryState::Phase::Done:
           continue;
       }
-      const auto reg = item.query->registered_at_;
+      const auto reg = item.registered_at;
       info.elapsed_ns = now > reg
           ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - reg).count())
           : 0;
@@ -1291,15 +1304,9 @@ struct RuntimeState : MemoryObserver {
       } else {
         info.admission_wait_ns = info.elapsed_ns;
       }
-      if (item.budget) {
-        const auto& budget_state = *item.budget->state();
-        info.memory_limit = budget_state.limit.load(std::memory_order_acquire);
-        info.reserved_bytes = budget_state.Used();
-      } else {
-        info.memory_limit = item.limit;
-        info.reserved_bytes = 0;
-      }
-      info.tag = item.query->tag_;
+      info.memory_limit = item.memory_limit;
+      info.reserved_bytes = item.reserved_bytes;
+      if (item.tag) info.tag = *item.tag;
       result.push_back(std::move(info));
     }
     return result;

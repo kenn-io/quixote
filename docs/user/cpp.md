@@ -135,8 +135,9 @@ in-flight queries as `ExecutionInfo` snapshots. Each entry reports a runtime-uni
 EOF or `Close()`), `session_id` (matching `Session::id()`), `state` (`Queued`,
 `Admitted`, or `Stopping`), `elapsed_ns` (since registration), `admission_wait_ns`
 (time spent waiting for memory before starting), `memory_limit` (the execution's
-current working-memory budget), `reserved_bytes` (working memory currently in
-use, zero while queued), and the optional `ExecutionOptions::tag` string. Entries
+current working-memory budget), `reserved_bytes` (working-memory bytes reserved
+for this execution in the runtime's admission ledger, zero while queued or once
+released during cleanup), and the optional `ExecutionOptions::tag` string. Entries
 in one list are read as active queries are walked and do not represent a single
 simultaneous instant.
 
