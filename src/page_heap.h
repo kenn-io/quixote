@@ -148,7 +148,7 @@ class PageHeap {
     std::size_t huge_step = kShardLargePageStep;
     std::size_t empty_reused = 0;            // Bytes reused from `empty` since the last re-advise attempt.
     uint64_t shrink_epoch = 0;               // Bumped whenever pages are returned to the OS from this shard.
-    bool huge_advising = false;              // At most one in-flight RequestLargePages per shard.
+    std::size_t huge_busy = 0;               // In-flight RequestLargePages / ReleaseLargePages calls on this shard.
     std::vector<std::pair<uintptr_t, std::size_t>> huge_ranges;  // Disjoint advised [begin, length) chunks.
     Extents kept, empty;          // With and without pages.
     std::atomic<uint64_t> uses{0};
