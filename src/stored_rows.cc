@@ -240,6 +240,7 @@ class RowStore {
         row += batch.num_rows();
       }
       stored_->rest = std::move(rest);
+      stored_->readers = std::max<size_t>(1, part_->readers.size());
       part_->stored = std::move(stored_);
     } else {
       part_->output->table = MakeTable(schema_, resource_, std::move(rest));
@@ -270,10 +271,12 @@ class State final : public ScanState {
         const ScanProjection& projection, size_t contexts)
       : schema_(schema), rows_(std::move(rows)), budget_(std::move(budget)), resource_(budget_),
         outputs_(projection.outputs), first_(projection.filtering ? projection.filters : projection.outputs) {
-    // Each context holds the piece that it works on. With little memory, fewer of them read.
+    // Each context holds the piece that it works on, and all readers can be at work at the same time. Together their pieces
+    // may take a quarter of the memory, because each context needs more than that for what it makes of the rows. With little
+    // memory, fewer of them read.
     uint64_t largest = 1;
     for (const auto& piece : rows_->pieces) largest = std::max({largest, piece.bytes, piece.memory});
-    const auto readers = std::clamp<uint64_t>(budget_->state()->Available() / 4 / largest, 1, contexts);
+    const auto readers = std::clamp<uint64_t>(budget_->state()->Available() / 4 / rows_->readers / largest, 1, contexts);
     contexts_.reserve(readers);
     while (contexts_.size() < readers) contexts_.push_back(std::make_unique<Context>(&resource_));
   }

@@ -599,6 +599,55 @@ void AStoppedReaderFreesTheRows() {
   }
 }
 
+// Two parts of a query can go through the rows at the same time. A context whose first part has to wait goes on with the second,
+// and holds a piece for each. What it makes of them needs memory, too. So all these pieces may take a quarter together.
+void ReadersShareTheRoomForTheirPieces() {
+  constexpr size_t kContexts = 4, kReaders = 2;
+  const Directory directory;
+  auto runtime = MakeTestRuntime({kContexts, 2, 64 << 20, directory.path});
+  Session session(runtime, 32 << 20);
+  const auto rows = Numbers(session, 80'000).Collect();
+  const auto from = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  from->internal_sink = true;
+  part->readers.resize(kReaders);
+  const auto store = StoreRows(from, part, rows.schema(), kContexts);
+  const ScanProjection projection{.outputs = {0}};
+  std::vector<std::shared_ptr<ScanPlan>> plans;
+  std::vector<std::unique_ptr<ScanState>> scans;
+  std::array<size_t, kContexts> taken{};
+  std::atomic<size_t> ready{0};
+  size_t next = 0;
+  uint64_t free = 0, left = 0;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto& memory = state.budget()->state();
+    if (!ready.load()) {
+      if (index) return InvokeResult::Waiting;
+      {
+        std::lock_guard lock(from->mutex);
+        if (next == rows.batches().size()) from->finished = true;
+        else if (!from->batch) from->PushBatch(rows.batches()[next++]);
+      }
+      if (store(state, index) != InvokeResult::Finished) return state.HasOutstandingIO(index) ? InvokeResult::Waiting : InvokeResult::Ready;
+      CHECK(part->stored && part->stored->pieces.size() >= kReaders * kContexts);
+      free = memory->Available();
+      for (size_t i = 0; i < kReaders; ++i) plans.push_back(ScanStoredRows(rows.schema(), part->stored));
+      for (const auto& plan : plans) scans.push_back(plan->Open(state.budget(), projection, kContexts, {}));
+      ready = 1;
+      state.Wake();
+    }
+    while (taken[index] < kReaders) {
+      ScanWork work;
+      if (scans[taken[index]]->Next(state, index, 1, work).status == ScanStatus::Waiting) return InvokeResult::Waiting;
+      ++taken[index];
+    }
+    if (ready.fetch_add(1) == kContexts) left = memory->Available();
+    return InvokeResult::Finished;
+  }, 1 << 20, {}, kContexts);
+  query->Wait();
+  CHECK(left && free - left <= free / 4);
+}
+
 // The number of readers goes by the memory that the largest piece takes, and not by its size on disk. For small batches of
 // nested values, most of it is what describes their columns.
 void APieceKnowsItsSizeInMemory() {
@@ -710,6 +759,7 @@ int main() {
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
   RUN(AStoppedReaderFreesTheRows());
+  RUN(ReadersShareTheRoomForTheirPieces());
   RUN(APieceKnowsItsSizeInMemory());
   RUN(ACancelLeavesTheRestOfABatch());
   RUN(ManySmallBatches());
