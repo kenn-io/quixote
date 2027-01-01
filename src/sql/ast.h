@@ -265,6 +265,7 @@ struct TableRefAst {
   detail::TreePtr<TableRefAst> right;
   JoinType join_type = JoinType::Inner;
   bool comma_join = false;
+  bool asof = false;  // each row meets at most one of the other table, the nearest one in time
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
   bool natural = false;  // USING every column name both inputs have, known once they are planned
