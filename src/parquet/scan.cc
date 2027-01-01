@@ -1736,7 +1736,7 @@ class Plan final : public ScanPlan {
       if (!group.rows) continue;
       sampled += rows;
       if (const auto* made_up = group.MadeUp(c)) {
-        if (!made_up->constant()) return {};
+        if (!made_up->constant()) return all_rows;
         sum += 1;
         most = std::max(most, 1.0);
         alike = false;
@@ -1749,7 +1749,7 @@ class Plan final : public ScanPlan {
       if (!chunk.full_dictionary) {
         // Some pages may not use the dictionary, and nobody says so. Each value that is only there takes four bytes in them, or for a text
         // four for its length and one more. They can have no more values than that leaves room for.
-        if (!chunk.plain_or_dictionary || chunk.uncompressed_bytes < 0) return {};
+        if (!chunk.plain_or_dictionary || chunk.uncompressed_bytes < 0) return all_rows;
         values += static_cast<double>(std::max<int64_t>(chunk.uncompressed_bytes - chunk.dictionary_bytes, 0)) / (text ? 5 : 4);
       }
       most = std::max(most, values);
@@ -1767,8 +1767,7 @@ class Plan final : public ScanPlan {
     if (!sampled) return {};
     alike = alike && !(numbers && numbers->first > numbers->second) && !(texts && texts->first > texts->second);
     const double values = std::max(1.0, alike ? most : sum * all_rows / sampled);
-    if (values * kRows > all_rows) return {};
-    return values;
+    return values * kRows > all_rows ? all_rows : values;
   }
   std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
     // A few row groups stand for all. A wide table has too many chunks to look at each.
@@ -5794,12 +5793,15 @@ void EnableParquetSql(Session& session) {
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
     return ScanExpandedParquet(s, paths, std::nullopt, {}, Reader::Sql).schema();
   };
-  hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
-                   std::optional<int> compression_level, bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
+  hooks.write = [](const Query& query, const std::string& path, const detail::CopyWriteOptions& copy,
+                   ExecutionOptions options, const std::function<bool()>& cancelled) {
     ParquetWriteOptions wo;
-    wo.overwrite = overwrite;
-    wo.compression_level = compression_level;
-    if (!compression.empty()) wo.compression = detail::ParquetCodec(compression).value();  // The parser has checked it.
+    wo.overwrite = copy.overwrite;
+    wo.compression_level = copy.compression_level;
+    wo.bloom_filter_columns = copy.bloom_filter_columns;
+    wo.bloom_filter_false_positive_ratio = copy.bloom_filter_false_positive_ratio;
+    wo.bloom_filter_max_bytes = copy.bloom_filter_max_bytes;
+    if (!copy.compression.empty()) wo.compression = detail::ParquetCodec(copy.compression).value();  // The parser has checked it.
     return detail::parquet_write::StartWrite(query, detail::parquet_write::OpenWriteFile(path, wo.overwrite, cancelled),
                                              wo, options);
   };

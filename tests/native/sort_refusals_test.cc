@@ -414,7 +414,7 @@ void RareCases(Chosen& chosen, const std::filesystem::path& disk) {
   const Shape few{"few keys", std::vector<int64_t>(20, 2000)};
   for (const uint64_t memory : {1000 << 10, 1400 << 10}) {
     const auto divided = MergeParts::Divided().load(), shared = RunWriter::Shared().load();
-    const auto got = Sort{few, By::Codes, 5000, false, 4, false}.Run(memory, disk);
+    const auto got = Sort{few, By::Codes, 16000, false, 4, false}.Run(memory, disk);
     CHECK(!got.failed && MergeParts::Divided() > divided && RunWriter::Shared() > shared);
   }
   // If there is no memory for what several contexts share when they write a run, one of them writes it. What the library adds to

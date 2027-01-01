@@ -30,8 +30,8 @@ struct QueryStats {
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
   // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
   std::vector<std::optional<std::pair<double, double>>> col_range;
-  // About how many different values an output column has at most, as far as somebody has counted: as many as there are rows if it has many.
-  // This is known for the same plans. See NdvOfKeys for what it says about a join.
+  // About how many different values an output column has at most, as far as somebody has counted or knows its bounds: as many as there are
+  // rows if it has many. Nobody knows it of computed values. See NdvOfKeys for what it says about a join.
   std::vector<std::optional<double>> col_most;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;
@@ -68,7 +68,7 @@ double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_p
 std::atomic<uint64_t>& RowsWorthALook();
 // But among three tables or more, a bad order can first join two that have little to do with each other. Then fewer rows are worth a look
 // as well, if two of the tables have so many pairs.
-inline constexpr double kPairsWorthALook = 1e8;
+inline constexpr double kPairsWorthALook = 1e7;
 
 // The NDVs of two columns that a join compares. Bounds can be far too high, so they only make NDVs smaller than they are without them. The
 // larger one of the two counts. So a join gets more rows than without bounds if both columns have few values, and never fewer. If one of
