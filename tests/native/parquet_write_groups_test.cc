@@ -33,6 +33,7 @@
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "stands_at_wakes.h"
 #include "test_platform.h"
 #include "utf8.h"
 
@@ -49,9 +50,12 @@ struct Refusing final : BudgetState {
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     }
-    return BudgetState::Reserve(bytes, optional);
+    const auto granted = BudgetState::Reserve(bytes, optional);
+    if (stands && after_wake) after_wake();
+    return granted;
   }
   size_t asked = 0;
+  bool stands = false;  // See Setting::stand.
   Refused refused;
 };
 
@@ -111,6 +115,7 @@ struct Setting {
   std::filesystem::path disk = {};  // For a sort that does not fit.
   const Table* table = nullptr;     // Instead of Rows().
   size_t odds = 1;                  // See ChosenOrder::LetSomeWait().
+  size_t stand = 0;  // If not 0: at one in so many requests for memory, a context stands still with it while the others go on.
   std::shared_ptr<const test::Bytes> copied = nullptr;  // A Parquet file, as table `file`. Each of its reads is a step of its own.
 };
 
@@ -119,6 +124,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
   auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk}, setting.copied ? ChosenOrder::Calls::AreSteps : ChosenOrder::Calls::HaveThreads);
   order->Seed(setting.seed);
   order->LetSomeWait(setting.odds);
+  order->StandAtWakes(setting.stand);
   std::shared_ptr<Refusing> state;
   auto file = std::make_shared<File>();
   file->broken = setting.broken;
@@ -135,6 +141,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
         if (state) return;
         state = std::make_shared<Refusing>(budget.state()->ledger, setting.limit, budget.state()->reservation);
         state->refused = setting.refused;
+        state->stands = setting.stand;
         const_cast<std::shared_ptr<BudgetState>&>(budget.state()) = state;
       });
       if (setting.cancel == SIZE_MAX) {
@@ -420,21 +427,27 @@ void Cancelled() {
 }
 
 // What a file needs for the list of its columns grows with it. If there is no memory for a list twice as long, one that is a little longer
-// has to do. So a ninth row group, for which the list with eight places has to grow, takes hardly more than the eighth.
+// has to do. So a ninth row group, for which the list with eight places has to grow, takes hardly more than the eighth. And with little
+// more than that, a write fits in whatever order its threads come. How many batches wait for the writer depends on it.
 void LongerLists() {
-  const auto smallest = [](int groups) {
+  const auto numbers = [](int groups) {
     Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
-    const auto table = session.Sql("SELECT range AS i FROM range(" + std::to_string(groups * 4096) + ")").Collect();
-    uint64_t low = 1024, high = 64 << 10;
-    while (high - low > 8) {
-      const auto middle = (low + high) / 2;
-      (Write("SELECT i FROM t", {.limit = middle, .group_rows = 4096, .page_rows = 257, .compression = ParquetCompression::Uncompressed, .table = &table}).error ? low : high) = middle;
-    }
-    return high;
+    return session.Sql("SELECT range AS i FROM range(" + std::to_string(groups * 4096) + ")").Collect();
   };
-  const auto eight = smallest(8), nine = smallest(9);
-  std::cout << "  eight row groups need " << eight << " bytes, nine " << nine << std::endl;
-  CHECK(nine < eight + 600);  // To double the list, it would be about 1,400 more.
+  const auto fits = [](const Table& table, uint64_t limit, uint64_t seed = 0, size_t stand = 0) {
+    return !Write("SELECT i FROM t", {.threads = 8, .seed = seed, .limit = limit, .group_rows = 4096, .page_rows = 257,
+                                      .compression = ParquetCompression::Uncompressed, .table = &table, .stand = stand}).error;
+  };
+  const auto eight = numbers(8), nine = numbers(9);
+  uint64_t low = 1024, high = 64 << 10;
+  while (high - low > 8) {
+    const auto middle = (low + high) / 2;
+    (fits(eight, middle) ? high : low) = middle;
+  }
+  std::cout << "  eight row groups need " << high << " bytes" << std::endl;
+  CHECK(fits(nine, high + 600));  // To double the list, it would be about 1,400 more.
+  for (const size_t stand : {2, 8})
+    for (uint64_t seed = 0; seed < 8; ++seed) CHECK(fits(nine, high + 1000, seed, stand));
 }
 
 // A copy of a file reads the next row groups while an earlier one is not complete, also with not much more memory than a scan needs to
