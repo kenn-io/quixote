@@ -3,6 +3,7 @@
 // Polars are in tests/python/test_arrow_scan.py.
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -16,8 +17,10 @@
 #include "group_look.h"
 #include "interchange/table_scan.h"
 #include "query.h"
+#include "query_work.h"
 #include "shared_subplan.h"
 #include "quixote/interchange.h"
+#include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "some_rows.h"
@@ -176,6 +179,23 @@ void ThePlannerSeesTheSameRows(const std::shared_ptr<Runtime>& runtime) {
         CHECK(seen(interop::ScanTable(session, host.Table()), begins, rows) == want);
       }
     }
+  }
+}
+
+// Long texts are much work, also in a table of the application, where only a few rows tell how long they are.
+void TextsCountAsWork(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime);
+  for (const bool pieces : {false, true}) {
+    Host host(session, {3000, 1, 5000});
+    host.gives_pieces = pieces;
+    session.RegisterQuery("t", interop::ScanTable(session, host.Table()));
+    session.Execute("CREATE OR REPLACE TABLE own AS SELECT * FROM t");
+    const auto seconds = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql)))->seconds; };
+    for (const std::string sql : {"SELECT text, count(*) FROM # GROUP BY text", "SELECT count(*) FROM # WHERE text LIKE '%9%'"}) {
+      const auto of = [&](const std::string& table) { return seconds(std::string(sql).replace(sql.find('#'), 1, table)); };
+      CHECK(of("t") > 0 && std::abs(of("t") - of("own")) < 0.05 * of("own"));
+    }
+    CHECK(seconds("SELECT text, count(*) FROM t GROUP BY text") > 1.05 * seconds("SELECT id, count(*) FROM t GROUP BY id"));
   }
 }
 
@@ -1107,6 +1127,7 @@ int main() {
   try {
     RUN(ManyThreads(runtime));
     RUN(ThePlannerSeesTheSameRows(runtime));
+    RUN(TextsCountAsWork(runtime));
     RUN(AGroupingLooksAtItsKeys(runtime));
     RUN(DictionaryPredicatesAndHydration(runtime));
     RUN(Failures(runtime));

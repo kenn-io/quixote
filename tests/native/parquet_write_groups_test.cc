@@ -4,7 +4,8 @@
 // rows are the same. Or the write ends in the memory error.
 //
 //   parquet_write_groups_test      a sample of the orders, limits and requests, in a few seconds
-//   parquet_write_groups_test all  many more orders and limits, and every request
+//   parquet_write_groups_test all  many more orders and limits, and every request, in more than an hour
+//   parquet_write_groups_test all 7 56  the part with the number 7 of 56, which are from 0 to 55
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +13,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,6 +31,7 @@
 #include "runtime_factory.h"
 #include "show_row.h"
 #include "test_platform.h"
+#include "utf8.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -100,18 +104,21 @@ struct Setting {
   size_t broken = SIZE_MAX, cancel = SIZE_MAX;  // The call of the file that fails, and after how many steps somebody cancels.
   uint32_t group_rows = 500, page_rows = 128;
   std::filesystem::path disk = {};  // For a sort that does not fit.
+  const Table* table = nullptr;     // Instead of Rows().
+  size_t odds = 1;                  // See ChosenOrder::LetSomeWait().
 };
 
 Outcome Write(const std::string& sql, const Setting& setting) {
   Outcome out;
   auto [runtime, order] = ChosenOrder::Make({setting.threads, 1, 256 << 20, setting.disk});
   order->Seed(setting.seed);
+  order->LetSomeWait(setting.odds);
   std::shared_ptr<Refusing> state;
   auto file = std::make_shared<File>();
   file->broken = setting.broken;
   {
     Session session(runtime, 128 << 20);
-    session.RegisterTable("t", Rows());
+    session.RegisterTable("t", setting.table ? *setting.table : Rows());
     ParquetWriteOptions options;
     options.row_group_rows = setting.group_rows;
     options.page_rows = std::min(setting.group_rows, setting.page_rows);
@@ -182,6 +189,7 @@ std::vector<std::string> Read(const std::string& bytes) {
 
 size_t simpler = 0;  // How many files had other bytes and the same rows.
 bool all = false;    // Whether to try more than a sample.
+size_t part = 0, parts = 1;  // Which part of `all`.
 
 // Whether the file is complete. If not, the error is one of these.
 bool Same(const std::string& sql, const Setting& setting, const std::string& expected, std::initializer_list<ErrorCode> errors, Outcome* outcome = nullptr) try {
@@ -225,13 +233,14 @@ void SameBytes() {
 }
 
 void RefusedRequests() {
-  size_t runs = 0, failed = 0, single = 0, alone = 0;
+  size_t request = 0, runs = 0, failed = 0, single = 0, alone = 0;
   for (const auto& sql : kSources) {
     const auto expected = Alone(sql);
     for (const size_t threads : {1, 6}) {
       const auto asked = Write(sql, {threads, 3}).asked;
       for (const size_t times : all ? std::vector<size_t>{1, 5, 40, SIZE_MAX} : std::vector<size_t>{1, SIZE_MAX})
         for (size_t first = 1; first <= asked; first += all ? 1 : 1 + asked / 5) {
+          if (request++ % parts != part) continue;
           const bool complete = Same(sql, {threads, 3, 64 << 20, {first, times}}, expected, {ErrorCode::ResourceLimit});
           ++runs, failed += !complete, single += times == 1, alone += !complete && times == 1;
         }
@@ -292,6 +301,30 @@ void BackToManyGroups() {
     }
     CHECK(once && anew && twice);
   }
+}
+
+// Row groups of 64 KiB and then two of 2 MiB, whose texts no codec makes smaller. One thread needs nearly 7 MiB for them. When the
+// first large one is refused memory, the one before it can still be on its way to the file, and threads that have nothing to do
+// have the buffers of the last column. All of that has to come back before the write may fail.
+void LongTextsAfterShort() {
+  std::vector<size_t> ends{0};
+  for (size_t row = 0; row < 112; ++row) ends.push_back(ends.back() + (row < 96 ? 8 << 10 : 256 << 10));
+  std::vector<uint64_t> words(ends.back() / 8);
+  std::mt19937_64 random(7);
+  for (auto& word : words) word = random();
+  const std::string_view bytes(reinterpret_cast<const char*>(words.data()), ends.back());
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+  const auto texts = MakeStrings(budget, ends.size() - 1, 4, [&](size_t row) { return StringValue(bytes.substr(ends[row], ends[row + 1] - ends[row])); });
+  const Schema schema{{{"x", Type::Binary(), true, {}}}, {}};
+  const auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, ends.size() - 1, std::span(&texts, 1))});
+  const std::string sql = "SELECT * FROM t";
+  const auto expected = Write(sql, {.group_rows = 8, .table = &table}).bytes;
+  CHECK(expected.size() > ends.back());
+  for (const uint64_t limit : {15 << 19, 9 << 20, 12 << 20})
+    for (const size_t threads : all ? std::vector<size_t>{1, 2, 8, 16} : std::vector<size_t>{8})
+      for (uint64_t seed = 0; seed < (all ? 60 : 8); ++seed)
+        CHECK(Same(sql, {.threads = threads, .seed = seed, .limit = limit, .group_rows = 8, .table = &table, .odds = seed % 2 ? size_t{100} : 1}, expected,
+                   {ErrorCode::ResourceLimit}));
 }
 
 // Rows cannot be given back. So a further group must not begin if the stages before the writer, or the encoders of the groups that
@@ -373,16 +406,21 @@ void Cancelled() {
 }
 }  // namespace
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
   all = argc > 1;
-  RUN(SameBytes());
-  RUN(RefusedRequests());
-  RUN(LastColumns());
-  RUN(BackToManyGroups());
-  RUN(RoomForTheRows());
-  RUN(RoomForTheFooter());
-  RUN(WideTable());
-  RUN(SortOnDisk());
-  RUN(BrokenFiles());
-  RUN(Cancelled());
+  if (argc > 3) part = std::stoul(argv[2]), parts = std::stoul(argv[3]);
+  CHECK(part < parts);
+  RUN(RefusedRequests());  // Nearly all of the time.
+  size_t others = 0;
+  const auto mine = [&] { return others++ % parts == part; };
+  if (mine()) RUN(SameBytes());
+  if (mine()) RUN(LastColumns());
+  if (mine()) RUN(BackToManyGroups());
+  if (mine()) RUN(LongTextsAfterShort());
+  if (mine()) RUN(RoomForTheRows());
+  if (mine()) RUN(RoomForTheFooter());
+  if (mine()) RUN(WideTable());
+  if (mine()) RUN(SortOnDisk());
+  if (mine()) RUN(BrokenFiles());
+  if (mine()) RUN(Cancelled());
 }

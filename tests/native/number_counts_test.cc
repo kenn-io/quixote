@@ -226,7 +226,7 @@ void ATableCanBeginTooSmall() {
   // must not need more memory for that than with the other lookup.
   const GroupTopK most{.column = 1, .rows = 10, .descending = true, .nulls_first = false};
   const GroupTopK first{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
-  for (const auto& [counts, limit] : {std::pair{1, most}, {4, first}}) {
+  for (const auto& [counts, limit] : {std::pair{1, most}, {4, first}, {0, first}}) {
     std::vector<Expr> values;
     for (int i = 0; i < counts; ++i) values.push_back(CountRows().Alias("n" + std::to_string(i)));
     for (const size_t contexts : {1, 2}) {
