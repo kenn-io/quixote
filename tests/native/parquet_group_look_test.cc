@@ -333,7 +333,7 @@ void LittleMemoryTakesTheWayThatNeedsLess(const Folder& folder) {
     WriteParquet(maker.FromTable(*rows), folder.File("more"), {.row_group_rows = 25000});
     texts = maker.Sql("SELECT r, r % 1009 AS x, rpad(r::VARCHAR, 100, '.') AS long, left(r::VARCHAR, 5) AS short FROM (SELECT range AS r FROM range(100000)) AS q").Collect();
   }
-  for (const size_t contexts : {4, 16}) {
+  for (const size_t contexts : {2, 16}) {
     const auto runtime = MakeTestRuntime({contexts, 2, uint64_t{1} << 30});
     Session session(runtime, 256 << 20), more(runtime, 768 << 20);
     for (auto* each : {&session, &more}) each->RegisterTable("t", *rows), each->RegisterTable("texts", *texts);
@@ -347,8 +347,8 @@ void LittleMemoryTakesTheWayThatNeedsLess(const Folder& folder) {
     };
     for (const std::string key : {"r", "each", "chance", "twice"}) takes(true, key);
     takes(true, "each", "min(word) AS a, max(word) AS b");
-    // Three rows for each group: a few threads have most groups once in their tables, and many have nearly each row of one.
-    takes(contexts == 16, "chance // 3");
+    // With six rows for each group, nearly each group is in the tables of both threads, but only in a few of sixteen.
+    takes(contexts == 16, "chance // 6");
     // The same keys come again and again in the same order. At places with equal distances they would all differ.
     takes(contexts == 16, "r % 50000");
     for (const std::string key : {"r // 4", "r % 10000", "r % 100", "CASE WHEN r % 2 = 0 THEN -1 ELSE r END"}) takes(false, key);
@@ -368,8 +368,8 @@ void LittleMemoryTakesTheWayThatNeedsLess(const Folder& folder) {
     const std::string fails = "SELECT CASE WHEN r BETWEEN 5000 AND 9000 THEN CAST(each AS INTEGER) ELSE r END AS k, count(DISTINCT x) AS xs, count(*) AS n FROM t GROUP BY 1";
     Fails(ErrorCode::Invalid, [&] { session.Sql(fails).Collect(); });
     CHECK(session.Sql("SELECT * FROM (SELECT 1 AS k, 2 AS xs, 3 AS n UNION ALL " + fails + ") LIMIT 1").Collect().num_rows() == 1);
-    // One step needs about 80 MiB with 4 threads and 90 with 16, and two need half of that.
-    Session little(runtime, 64 << 20);
+    // One step needs 70 MiB with 2 threads and 95 with 16, and two steps need 31 and 47.
+    Session little(runtime, (contexts == 2 ? 48 : 66) << 20);
     little.RegisterTable("t", *rows);
     const auto query = little.Sql("SELECT each, count(DISTINCT x) AS xs, count(*) AS n FROM t GROUP BY each");
     CHECK(query.Collect().num_rows() == kMore);

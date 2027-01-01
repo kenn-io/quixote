@@ -488,10 +488,10 @@ class Looks {
   //
   // Nothing if they may need more than that, but one step could need even more. There each thread has a table of its own. If most of its
   // rows start a group in it, a group with several rows is in the tables of several threads, each time with its key, its aggregates
-  // and a set. By measurement with 2 to 128 threads, two steps then take a fifth to all of that. But beside long texts the rest
+  // and a set. By measurement with 2 to 128 threads, two steps then take a fifth to all of that, and below 0.4 up to four times as much. But beside long texts the rest
   // does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows are left, the
   // looks may have seen others. A second look can only find that fewer rows start a group.
-  static constexpr double kMostStart = 2.0 / 3, kShortTexts = 170;
+  static constexpr double kMostStart = 0.5, kShortTexts = 170;
   std::optional<bool> TwoSteps(const LookAt& at, const GroupGuess& guess) {
     if (IsSmall(guess.rows)) return at.many;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
