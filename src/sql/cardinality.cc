@@ -949,12 +949,20 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
 
     std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
     key_ndvs.reserve(j.left_keys.size());
+    // As in OrderAndExecuteInnerJoins: a row finds a partner only in the range that both sides have, and as many as possible of the rows that
+    // a condition leaves lie there. The days of one year are among those with sales, although the calendar has 200 years.
+    double part_l = 1.0, part_r = 1.0;
     for (size_t i = 0; i < j.left_keys.size(); ++i) {
-      key_ndvs.push_back(NdvOfKeys(left, j.left_keys[i], right, j.right_keys[i]));
+      const auto side = [](const QueryStats& stats, size_t c, std::optional<double> ndv) { return SideKey{ndv, c < stats.col_range.size() ? stats.col_range[c] : std::nullopt}; };
+      const auto [ndv_l, ndv_r] = NdvOfKeys(left, j.left_keys[i], right, j.right_keys[i]);
+      auto key_l = side(left, j.left_keys[i], ndv_l), key_r = side(right, j.right_keys[i], ndv_r);
+      const auto range_l = key_l.range;
+      part_l *= key_l.Narrow(key_r.range);
+      part_r *= key_r.Narrow(range_l);
+      key_ndvs.emplace_back(key_l.ndv, key_r.ndv);
     }
-
-    JoinCardEstimate inner = EstimateEquiJoinCardinality(
-        left.rows, left.base_rows, right.rows, right.base_rows, key_ndvs);
+    const auto in_range = [](const QueryStats& stats, double part) { return std::min(stats.rows, stats.base_rows * part); };
+    JoinCardEstimate inner = EstimateEquiJoinCardinality(in_range(left, part_l), left.base_rows * part_l, in_range(right, part_r), right.base_rows * part_r, key_ndvs);
     double inner_rows = inner.rows;
     if (j.filter) {
       ApplyPredicates(inner_rows, j.filter->predicates, {});

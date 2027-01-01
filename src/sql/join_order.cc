@@ -162,29 +162,13 @@ std::optional<ResolvedLeafCol> ResolveUniqueLeafColumn(const ExprAst& ast,
   return found;
 }
 
-using Range = std::pair<double, double>;
+using Range = ValueRange;
 
 struct EquivMember {
   size_t leaf = 0;
   size_t col_idx = 0;
   std::optional<double> ndv;
   std::optional<Range> range;
-};
-
-// What is known of a key in the join of some leaves.
-struct SideKey {
-  std::optional<double> ndv;
-  std::optional<Range> range;
-  // Only the values in the other range are left, at least one. Returns which part of all it is.
-  double Narrow(const std::optional<Range>& other) {
-    if (!range || !other) return 1.0;
-    const double low = std::max(range->first, other->first), high = std::max(low, std::min(range->second, other->second));
-    const double part = (high - low + 1.0) / (range->second - range->first + 1.0);
-    if (part >= 1.0) return 1.0;
-    if (ndv) ndv = std::max(1.0, *ndv * part);
-    range = {low, high};
-    return part;
-  }
 };
 
 struct LookupFilter {

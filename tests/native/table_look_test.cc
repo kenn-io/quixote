@@ -82,6 +82,17 @@ void ValuesThatNobodySaw(const std::shared_ptr<Runtime>& runtime) {
   }
 }
 
+// A fifth of the sales are in one of their five years. That year is only one of the 200 years of the calendar.
+void AYearOfTheCalendar(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  MakeTables(session);
+  for (const std::string from : {"five_years AS s JOIN days ON s.day = days.day", "days JOIN five_years AS s ON s.day = days.day"}) {
+    const auto rows = [&](const std::string& condition) { return sql::EstimateQueryStats(session.Sql("SELECT * FROM " + from + condition), {}, true).rows; };
+    CHECK(rows(" WHERE year = 101") > 3000.0 && rows(" WHERE year = 101") < 5000.0);  // There are 4,001.
+    CHECK(rows("") > 15000.0 && rows("") < 25000.0);  // And 20,000 in all.
+  }
+}
+
 // Whoever stores days as numbers makes dates of them in a view. A condition on such a date says as much about the column as one on
 // the column itself. A series tells its first and last number, so the number of rows is exact here.
 void ColumnsWithAConstantAdded(const std::shared_ptr<Runtime>& runtime) {
@@ -156,6 +167,7 @@ int main() {
   RUN(ConditionsOnTables(runtime));
   RUN(TheSameRowsEachTime(runtime));
   RUN(ValuesThatNobodySaw(runtime));
+  RUN(AYearOfTheCalendar(runtime));
   RUN(ColumnsWithAConstantAdded(runtime));
   RUN(ConsecutiveKeys(runtime));
   RUN(NothingFailsWhilePlanning(runtime));

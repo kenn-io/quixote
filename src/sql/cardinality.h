@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -18,6 +19,8 @@ class ScanPlan;
 struct BoundExpr;
 }  // namespace quixote::detail
 namespace quixote::sql {
+
+using ValueRange = std::pair<double, double>;  // The least and the greatest value.
 
 struct QueryStats {
   double rows = 0.0;
@@ -74,6 +77,22 @@ inline constexpr double kPairsWorthALook = 1e8;
 // larger one of the two counts. So a join gets more rows than without bounds if both columns have few values, and never fewer. If one of
 // them may be the key of a table, each row has one partner, however few values the other one has.
 std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column);
+
+// What is known of a key on one side of a join.
+struct SideKey {
+  std::optional<double> ndv;
+  std::optional<ValueRange> range;
+  // Only the values in the other range are left, at least one. Returns which part of all it is.
+  double Narrow(const std::optional<ValueRange>& other) {
+    if (!range || !other) return 1.0;
+    const double low = std::max(range->first, other->first), high = std::max(low, std::min(range->second, other->second));
+    const double part = (high - low + 1.0) / (range->second - range->first + 1.0);
+    if (part >= 1.0) return 1.0;
+    if (ndv) ndv = std::max(1.0, *ndv * part);
+    range = {low, high};
+    return part;
+  }
+};
 
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
 JoinCardEstimate EstimateEquiJoinCardinality(
