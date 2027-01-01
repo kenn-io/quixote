@@ -616,8 +616,7 @@ class RadixGroupState {
       size_t more = 0;
       uint64_t enough = 0;  // best_count_ at that time.
       // Of the sums that can overflow: the largest total of a group from before the partitions, and the largest value of a row.
-      UInt128 largest_total = 0;
-      uint64_t largest_value = 0;
+      UInt128 largest_total = 0, largest_value = 0;
       // The counts of the best marked groups, as a heap with the least one first.
       std::array<uint64_t, GroupTopK::max_rows> best{};
       size_t found = 0, kept = 0;

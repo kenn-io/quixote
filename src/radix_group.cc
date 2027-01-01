@@ -2591,8 +2591,7 @@ void RadixGroupState::CopyRow(const StagedRows& from, size_t row, StagedChunk& t
 }
 
 namespace {
-// Whether the total of a group can leave the 64 bits of the result. A total with 128 bits fits always.
-bool CanOverflow(const RadixGroupLayout::AggSlot& agg) { return agg.exact == 1 || agg.exact == 2; }
+UInt128 Magnitude(Int128 value) { return value < 0 ? -static_cast<UInt128>(value) : static_cast<UInt128>(value); }
 }  // namespace
 
 bool RadixGroupState::CanChoose(size_t p, const GroupTopK* limit) const {
@@ -2600,9 +2599,9 @@ bool RadixGroupState::CanChoose(size_t p, const GroupTopK* limit) const {
   const size_t keys = layout_.keys.size();
   return limit && limit->descending && !limit->having && limit->column >= keys && p != kSampledPartition && !part.no_choice &&
          !layout_.counts_of_number && deferring_.load(std::memory_order_relaxed) && plan_.values[limit->column - keys]->op == Op::CountRows &&
-         // Nobody knows early whether a sum of wide decimals fits into 38 digits.
-         std::ranges::none_of(plan_.values, [](const auto& e) { return e->op == Op::Sum && e->type.id() == TypeId::Decimal128 && !e->exact_sum &&
-                                                                       e->left->type.id() == TypeId::Decimal128 && e->left->type.precision() > 18; }) &&
+         // Nobody knows early whether a sum of wide decimals fits into 38 digits. For one of integers the counts look at the values.
+         std::ranges::none_of(plan_.values, [](const auto& e) { return LimitOfTotal(*e) == TotalLimit::Digits38 && e->left->type.id() == TypeId::Decimal128 &&
+                                                                       e->left->type.precision() > 18; }) &&
          (part.choice || vain_choices_.load(std::memory_order_relaxed) <= gainful_choices_.load(std::memory_order_relaxed)) &&
          !PartitionHooks().group_all.load(std::memory_order_relaxed);
 }
@@ -2645,6 +2644,7 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
     c.step = step;
     return false;
   };
+  const auto can_overflow = [&](size_t a) { return LimitOfTotal(*plan_.values[a]) == TotalLimit::Bits64; };
   const auto marked = [&](size_t id) { return c.counts->Marked(static_cast<uint32_t>(state.RadixKeyHash(id)) & mask); };
   if (c.step == Step::MergePartials) {
     // What the contexts had grouped before there were partitions.
@@ -2667,11 +2667,8 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
       const auto* group = state.accumulators().data() + c.at * aggs;
       c.counts->Add(static_cast<uint32_t>(state.RadixKeyHash(c.at)) & mask, group[count].count);
       c.rows += group[count].count;
-      for (size_t a = 0; a < aggs; ++a) {
-        if (!CanOverflow(layout_.aggs[a])) continue;
-        const Int128 total = ExactTotal(group[a]);
-        c.largest_total = std::max(c.largest_total, total < 0 ? -static_cast<UInt128>(total) : static_cast<UInt128>(total));
-      }
+      for (size_t a = 0; a < aggs; ++a)
+        if (can_overflow(a)) c.largest_total = std::max(c.largest_total, Magnitude(ExactTotal(group[a])));
     }
     return c.at < state.size() ? false : next(Step::CountRows);
   }
@@ -2688,12 +2685,17 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
           c.counts->Add(LoadSlot<uint32_t>(row) & mask, stands_for);
           c.rows += stands_for;
         }
-        for (const auto& agg : layout_.aggs) {
-          if (!CanOverflow(agg)) continue;
-          for (size_t r = 0; r < chunk.count; ++r) {
-            const auto value = LoadSlot<uint64_t>(chunk.rows + r * stride + agg.offset);
-            c.largest_value = std::max(c.largest_value, agg.exact == 1 && static_cast<int64_t>(value) < 0 ? -value : value);
-          }
+        for (size_t a = 0; a < aggs; ++a) {
+          if (!can_overflow(a)) continue;
+          const auto& agg = layout_.aggs[a];
+          const auto look = [&]<class T>(T) {
+            UInt128 largest = 0;
+            for (size_t r = 0; r < chunk.count; ++r) largest = std::max(largest, Magnitude(LoadSlot<T>(chunk.rows + r * stride + agg.offset)));
+            c.largest_value = std::max(c.largest_value, largest);
+          };
+          if (agg.exact == 3) look(Int128{});
+          else if (agg.exact == 2) look(uint64_t{});
+          else look(int64_t{});
         }
       });
     }
@@ -2735,8 +2737,9 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
       vain_choices_.fetch_add(1, std::memory_order_relaxed);
       return group_all();
     }
-    // A key without a mark has fewer rows. So much its sum can be at most.
-    if (c.largest_total + UInt128{c.largest_value} * (c.least - 1) > static_cast<uint64_t>(INT64_MAX)) return group_all();
+    // A key without a mark has fewer rows. So its sum can be at most so many times the largest value. That can leave 128 bits, too.
+    constexpr UInt128 kMost = INT64_MAX;
+    if (c.largest_total > kMost || (c.least > 1 && c.largest_value > (kMost - c.largest_total) / (c.least - 1))) return group_all();
     return next(Step::Mark);
   }
   if (c.step == Step::Mark) {

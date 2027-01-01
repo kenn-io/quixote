@@ -3027,10 +3027,11 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     // Validate before discarding a row, even if HAVING would also reject it.
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& e = *plan.values[c];
-      if (e.exact_sum)
+      const auto limit = LimitOfTotal(e);
+      if (limit == TotalLimit::Bits64)
         for (size_t i = begin; i < end; ++i)
           if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow(e.place);
-      if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128 || e.exact_sum) continue;
+      if (limit != TotalLimit::Digits38) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
         if (!Decimal(i, c).Get(e.type, checked)) ThrowAt(e.place, ErrorCode::Invalid, "decimal sum overflow");

@@ -68,9 +68,11 @@ struct RefusesOne : std::pmr::memory_resource {
 
 // Groups the rows, keeps the best as a query does, and checks them. The first batches are grouped by a context and handed over.
 // `refuse`: which request for memory is refused after the input. It is zero in the end if there were so many.
+// `totals`: as in the second step of a count of distinct values, which adds up totals of the first one. These have 128 bits, but the
+// result has 64.
 Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t memory = 64 << 20, std::optional<size_t> free = {},
-             size_t* refuse = nullptr) {
-  const Schema schema{{{"n", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"a", Type::Utf8, true, {}}, {"b", Type::Utf8, true, {}}}, {}};
+             size_t* refuse = nullptr, bool totals = false) {
+  const Schema schema{{{"n", Type::Int64, true, {}}, {"v", totals ? Type::Decimal128(38, 0) : Type::Int64, false, {}}, {"a", Type::Utf8, true, {}}, {"b", Type::Utf8, true, {}}}, {}};
   const std::map<Keys, std::vector<const char*>> names{{Keys::Numbers, {"n", "v"}}, {Keys::TextAndNumber, {"a", "n"}}, {Keys::Text, {"a"}}, {Keys::TwoTexts, {"b", "n", "a"}}, {Keys::WideNumber, {"n", "a"}}};
   std::vector<Expr> exprs;
   const bool wide = keys == Keys::WideNumber;
@@ -79,7 +81,14 @@ Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t me
   std::vector<Expr> values{Col("v").Sum(), CountRows()};
   if (keys != Keys::Numbers) values.push_back(Col("a").Max());
   if (wide) for (int i = 0; i < 4; ++i) values.push_back(Col("n").Max().Alias("m" + std::to_string(i)));
-  const auto plan = BindGroupBy(BindInput(schema), exprs, values);
+  auto plan = BindGroupBy(BindInput(schema), exprs, values);
+  if (totals) {
+    auto sum = *plan.values[0];
+    sum.type = Type::Int64;
+    sum.exact_sum = true;
+    plan.values[0] = std::make_shared<const BoundExpr>(std::move(sum));
+    plan.schema.fields[exprs.size()].type = Type::Int64;
+  }
   limit.column = static_cast<uint32_t>(exprs.size() + 1);
   using Key = std::tuple<std::optional<int64_t>, int64_t, std::optional<std::string>, std::optional<std::string>>;
   const auto key_of = [&](const Row& row) {
@@ -245,10 +254,10 @@ void WithoutMemoryForTheCounts() {
 // A query fails if the sum of any group does not fit, also of one that is not among the best. So such a group may not be left out.
 void SumsThatDoNotFitAreFound() {
   const GroupTopK limit{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
-  for (const auto keys : {Keys::TextAndNumber, Keys::Text}) {
+  for (const auto& [keys, totals] : {std::pair{Keys::TextAndNumber, false}, std::pair{Keys::Text, false}, std::pair{Keys::Text, true}}) {
     auto rows = Rows(4, 1'000'000'000, 3);
     for (auto& row : rows) row.v = row.v % 2 ? int64_t{1} << 50 : -(int64_t{1} << 50);
-    const auto fits = Best(keys, rows, limit);
+    const auto fits = Best(keys, rows, limit, 64 << 20, {}, nullptr, totals);
     CHECK(fits.chosen > 0 && fits.chosen < rows.size() / 2);
     // Two rows of a key that no other row has. First both wait, and then a context has grouped the first one before.
     for (const size_t first : {3 * kBatchRows, size_t{5}})
@@ -258,7 +267,7 @@ void SumsThatDoNotFitAreFound() {
         with[rows.size() - 9] = {77, "text of two rows", "", last};
         bool failed = false;
         try {
-          Best(keys, with, limit);
+          Best(keys, with, limit, 64 << 20, {}, nullptr, totals);
         } catch (const EngineError& error) {
           CHECK(error.code() == ErrorCode::Invalid);
           failed = true;
@@ -312,7 +321,6 @@ void ARefusalLeavesNothingHalfMade() {
       if (left) break;  // There were not so many requests.
       ++went_on;
     }
-    if (std::getenv("QX_SHOW")) std::cerr << int(keys) << ": " << ended << " ended, " << went_on << " went on\n";
     CHECK(ended && went_on);
   }
 }
