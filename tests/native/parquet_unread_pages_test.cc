@@ -313,8 +313,13 @@ void BoundsBesideTexts() {
     const auto file = MakeFile({id, Texts("s", {"ok", "no", "ok", "no"}, Coding::Plain), words}, {.group_rows = 2, .index = indexed}, &places);
     Same(Ask({Destroy(file, places, [](const PagePlace& page) { return page.group == 0; })}, "SELECT id FROM t WHERE id >= 2 AND NOT (s LIKE 'n%')"), {"2"}, "bounds and a text");
     const auto nothing = Destroy(file, places, [](const PagePlace&) { return true; });
-    for (const std::string prefix : {"key-003%", "ab%"}) Same(Ask({nothing}, "SELECT id FROM t WHERE k LIKE '" + prefix + "'"), {}, "a prefix");
-    CannotRead({nothing}, "SELECT id FROM t WHERE k LIKE 'be%'");
+    // What stands before the first wildcard has to be at the beginning, whatever follows, and without one it is the whole text.
+    for (const std::string pattern : {"key-003%", "ab%", "ab%z", "key-00_-%", "c_", "b\xc3\xa4%r", "an", "bef"})
+      Same(Ask({nothing}, "SELECT id FROM t WHERE k LIKE '" + pattern + "'"), {}, pattern);
+    for (const std::string pattern : {"be%", "b%e", "be_", "an%x", "ant", "%z", "_ey-003", ""}) CannotRead({nothing}, "SELECT id FROM t WHERE k LIKE '" + pattern + "'");
+    for (const std::string condition : {"k ILIKE 'B%E'", "k ILIKE 'KEY%3'", "NOT (k LIKE 'b%e')"}) CannotRead({nothing}, "SELECT id FROM t WHERE " + condition);
+    Same(Ask({file}, "SELECT id FROM t WHERE k ILIKE 'B%E'"), {"1"}, "without regard to case");
+    Same(Ask({file}, "SELECT id FROM t WHERE NOT (k LIKE 'key%3')"), {"0", "1"}, "all but the NULLs");
   }
 }
 
@@ -369,7 +374,8 @@ void BoundsInTheWrongOrder(bool text, bool indexed) {
   Lines ten;
   for (int i = 30; i < 40; ++i) ten.push_back(std::to_string(i));
   for (const auto& file : {right, wrong}) {
-    if (text) Same(Ask({file}, "SELECT i FROM t WHERE k LIKE 'key-013%'"), ten, "a prefix");
+    if (text)
+      for (const std::string pattern : {"key-013%", "key-013_", "key-01%3_"}) Same(Ask({file}, "SELECT i FROM t WHERE k LIKE '" + pattern + "' AND i < 40"), ten, pattern);
     Same(Ask({file}, "SELECT i FROM t WHERE k = " + literal("key-0130")), {"30"}, "one key");
     Same(Ask({file}, "SELECT i FROM t WHERE k >= " + literal("key-0130") + " AND k <= " + literal("key-0139")), ten, "a range");
     Same(Ask({file}, "SELECT i FROM t WHERE k BETWEEN " + literal("key-0130") + " AND " + literal("key-0139")), ten, "BETWEEN");
@@ -384,7 +390,7 @@ void BoundsInTheWrongOrder(bool text, bool indexed) {
   const auto at = bytes.find("key-0132", places.back().offset + places.back().bytes);
   CHECK(at != bytes.npos);
   std::memcpy(file->data() + at, "zzz", 3);
-  Same(Ask({file}, "SELECT i FROM t WHERE k LIKE 'key-013%'"), ten, "a prefix, with a wrong index");
+  for (const std::string pattern : {"key-013%", "key-013_"}) Same(Ask({file}, "SELECT i FROM t WHERE k LIKE '" + pattern + "'"), ten, pattern + ", with a wrong index");
 }
 // The same for every type, and with each kind of condition.
 void SwappedBounds() {
