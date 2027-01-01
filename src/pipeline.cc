@@ -7367,6 +7367,9 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   // feeding a downstream stage) with disk spilling enabled, they have to fit
   // comfortably inside the query working budget. Nobody knows that of texts, so
   // those rows go to another TopK, which can spill like the one of a single pass.
+  // With less than this for each thread, there is no room for both steps, and some
+  // queries failed that one pass can answer.
+  constexpr uint64_t kLeastForThread = 4 << 20;
   bool sorts_rows = false;
   if (!last_collect && spill_enabled) {
     WorkingBound gather_bound(limit);
@@ -7379,7 +7382,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
       gather_bound.Add(k, width * 2);
     }
     gather_bound.Add(k, 32);
-    if (!sorts_rows && gather_bound.bytes() > limit / 4) return false;
+    if (sorts_rows ? limit / contexts < kLeastForThread : gather_bound.bytes() > limit / 4) return false;
   }
 
   const size_t num_outputs = scan_stage->values.size();

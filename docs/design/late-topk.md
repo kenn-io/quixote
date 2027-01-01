@@ -193,6 +193,9 @@ stage 4 is split:
   It writes to disk when it has to, like that of a single pass. Equal keys keep the
   order of the source in both top-K stages.
 
+The two steps need some room beside each other. With a limit of less than 4 MiB for
+each thread, one pass is taken instead.
+
 It sorts K rows once more, which takes little beside the reads. An upper bound of the
 fetched texts was tried instead. Large chunks of a file often have a dictionary and
 plain pages, and then the footer only tells that a text is not longer than its chunk.
