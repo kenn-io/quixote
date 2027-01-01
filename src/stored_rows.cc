@@ -97,8 +97,11 @@ class RowStore {
       took = true;
       if (source_->num_rows()) {
         auto piece = OwnPiece(budget, frame_bytes);
-        waiting_bytes_ += RangeBytes(piece, 0, piece.num_rows()) + HeaderBytes(piece);
+        const auto rows = piece.num_rows(), bytes = RangeBytes(piece, 0, rows) + HeaderBytes(piece);
         batches_->push_back(std::move(piece));
+        // Not before, since this can fail for want of memory, too. Then these rows are still to be taken.
+        source_row_ += rows;
+        waiting_bytes_ += bytes;
       }
       if (source_row_ == source_->num_rows()) {
         copied.swap(source_);
@@ -138,17 +141,12 @@ class RowStore {
   // since such a batch can be larger than the limit.
   Batch OwnPiece(const std::shared_ptr<QueryBudget>& budget, uint64_t frame_bytes) {
     auto rows = source_->num_rows() - source_row_;
-    if (Charged(*source_, *budget)) {
-      source_row_ += rows;
-      return *source_;
-    }
+    if (Charged(*source_, *budget)) return *source_;
     const auto most = std::max(frame_bytes, budget->state()->Available() / 8);
     while (rows > 1 && RangeBytes(*source_, source_row_, rows) > most) rows /= 2;
     for (;; rows -= rows / 2) {
       try {
-        auto piece = OwnSharedBuffers(budget, resource_.get(), Slice(budget, resource_.get(), *source_, source_row_, rows));
-        source_row_ += rows;
-        return piece;
+        return OwnSharedBuffers(budget, resource_.get(), Slice(budget, resource_.get(), *source_, source_row_, rows));
       } catch (const EngineError& error) {
         // The copy needs some memory for each row besides, which counts for narrow ones.
         if (error.code() != ErrorCode::ResourceLimit || rows == 1) throw;
