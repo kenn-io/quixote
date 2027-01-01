@@ -240,6 +240,7 @@ constexpr double kOutputCost = 0.5;
 constexpr double kArrayBuildCost = 2.0;
 constexpr double kMaxArrayBytes = 4 << 20;
 constexpr double kResidualSel = 0.5;
+constexpr double kUnknownValues = 10.0;
 constexpr double kMaxPlanMetric = 1e300;
 constexpr size_t kMaxDpccpLeaves = 12;
 constexpr double kSaferOrder = 1.25;
@@ -758,13 +759,13 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     }
   }
 
-  // An equality of which nobody knows anything does not make a join smaller. Otherwise each value of it would count as unique, and the join
-  // that makes billions of pairs would look like the smallest one.
+  // Of an equality of which nobody knows anything, a tenth of all pairs is left, as of a comparison with a constant. If each value counted
+  // as unique, the join that makes billions of pairs would look like the smallest one.
   if (std::ranges::any_of(equiv_classes, &EquivClass::counted) || std::ranges::any_of(direct_eqs, &DirectEq::counted)) {
     for (auto& ec : equiv_classes)
-      if (!ec.counted) for (auto& m : ec.members) m.ndv = 1.0;
+      if (!ec.counted) for (auto& m : ec.members) m.ndv = kUnknownValues;
     for (auto& de : direct_eqs)
-      if (!de.counted) de.lhs_ndv = de.rhs_ndv = 1.0;
+      if (!de.counted) de.lhs_ndv = de.rhs_ndv = kUnknownValues;
   }
 
   // For each set of columns that is unique in a leaf: the leaves that each of its columns is compared with.

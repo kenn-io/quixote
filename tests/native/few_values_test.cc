@@ -89,6 +89,15 @@ void NotKnowingIsNotSmall(Session& session) {
   RunAll(session, {"DROP TABLE a", "DROP TABLE b"});
 }
 
+// Nobody knows how many of the 1,200 shops have a prefix on the list. But that is no reason to read all sales before: the join of the two
+// small tables leaves two shops.
+void SmallUnknownJoinsComeFirst(Session& session) {
+  RunAll(session, {"CREATE TABLE sales AS SELECT i % 1200 AS shop FROM range(12000) AS r(i)", "CREATE TABLE shops AS SELECT range AS shop FROM range(1200)", "CREATE TABLE list AS SELECT range * 1000 AS prefix FROM range(10)"});
+  NoLargeJoin(session, "two small tables", "sales JOIN (SELECT shop, shop % 50000 AS prefix FROM shops) s ON sales.shop = s.shop"
+                                           " JOIN (SELECT prefix % 50000 AS prefix FROM list) l ON s.prefix = l.prefix", 1'000);
+  RunAll(session, {"DROP TABLE sales", "DROP TABLE shops", "DROP TABLE list"});
+}
+
 // Each row of `b` meets at most one group, although `x` has only 100 values. So that join comes first and leaves 360 rows. The one of `b` with
 // itself gives 144,000.
 void AGroupingIsUnique(Session& session) {
@@ -189,6 +198,9 @@ void BoundsOnlyMakeJoinsLarger() {
   CHECK(rows(side(200'000, {}, 20), side(300, {}, 60)) == 1'000'000);
   CHECK(rows(side(200'000, 1000, 2000), side(300, 300, {})) == 60'000);  // The range is tighter.
   CHECK(rows(side(200'000, 200'000, 20), side(300, 300, 10)) == 3'000'000);  // Integers far apart.
+  // Eight people and the twelve shops, all in one county and state. That these are eight rows does not mean that there are only so many
+  // pairs of a county and a state.
+  CHECK(sql::EstimateEquiJoinCardinality(8, 8, 12, 12, {{12, 1}, {12, 1}}).rows == 8);
 }
 }  // namespace
 
@@ -201,6 +213,7 @@ int main() {
   RUN(TheLookCountsValues(session));
   RUN(CountsAreHandedOn(session));
   RUN(NotKnowingIsNotSmall(session));
+  RUN(SmallUnknownJoinsComeFirst(session));
   RUN(AGroupingIsUnique(session));
   RUN(ManyValuesInAFile(folder, session));
   RUN(InFiles(folder, session));

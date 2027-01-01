@@ -1329,6 +1329,9 @@ JoinCardEstimate EstimateEquiJoinCardinality(
   }
   const double lb = std::min(kMaxEstimate, std::max(1.0, left_base_rows));
   const double rb = std::min(kMaxEstimate, std::max(1.0, right_base_rows));
+  // One key has no more values than its side has rows. Several keys together can have more than a side with a few rows shows, but no more than
+  // the larger side has rows.
+  const double most_l = key_ndvs.size() > 1 ? std::max(lb, rb) : lb, most_r = key_ndvs.size() > 1 ? most_l : rb;
   double prod_l = 1.0;
   double prod_r = 1.0;
   for (const auto& [nl, nr] : key_ndvs) {
@@ -1348,8 +1351,8 @@ JoinCardEstimate EstimateEquiJoinCardinality(
       prod_l = SafeProduct(prod_l, d);
       prod_r = SafeProduct(prod_r, d);
     }
-    prod_l = std::min(prod_l, lb);
-    prod_r = std::min(prod_r, rb);
+    prod_l = std::min(prod_l, most_l);
+    prod_r = std::min(prod_r, most_r);
   }
   const double denom = std::max({1.0, prod_l, prod_r});
   const double base_prod = SafeProduct(left_base_rows, right_base_rows);
