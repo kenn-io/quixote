@@ -2554,6 +2554,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if (next.status == ScanStatus::Skipped) {
       if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
+      if (gathered && output_->has_places && !gathered->batches.empty() && next.ordinal == gathered->end_ordinal)
+        gathered->end_ordinal += next.rows;
       remaining -= std::min(remaining, next.rows);
       return InvokeResult::Ready;
     }
@@ -2614,6 +2616,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if (output_->op && survivors) output_->op->Input(survivors);
     if (!survivors) {
+      if (gathered && output_->has_places && !gathered->batches.empty() && next.ordinal == gathered->end_ordinal)
+        gathered->end_ordinal += next.rows;
       // Without this, a guess that is far too high would make small batches for as long as no row is left.
       if (texts_) NoteScanned(scan_work, filter_input, index, local, nullptr);
       return InvokeResult::Ready;
@@ -2629,6 +2633,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
       for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
       if (bytes < Gathered::max_bytes) {
+        if (output_->has_places && !gathered->batches.empty() && next.ordinal != gathered->end_ordinal) {
+          const auto flush = PublishGathered(*gathered);
+          if (flush != InvokeResult::Ready) {
+            if (flush == InvokeResult::OutputBlocked) {
+              pending = std::move(result);
+              ordered_.DirectOrdinal(index) = next.ordinal;
+            }
+            return flush;
+          }
+        }
+        if (output_->has_places) {
+          gathered->ordinals.push_back(next.ordinal);
+          gathered->end_ordinal = next.ordinal + next.rows;
+        }
         gathered->rows += result.num_rows();
         gathered->bytes += bytes;
         gathered->batches.push_back(std::move(result));
@@ -2726,14 +2744,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   struct Gathered {
     static constexpr uint64_t small_batch = 2048, max_rows = 4096, max_bytes = 1 << 20;
     static constexpr size_t max_batches = 64;
-    explicit Gathered(std::pmr::memory_resource* resource) : batches(resource) {}
+    explicit Gathered(std::pmr::memory_resource* resource) : batches(resource), ordinals(resource) {}
     void Clear() {
       batches.clear();
-      rows = bytes = published = 0;
+      ordinals.clear();
+      rows = bytes = end_ordinal = published = 0;
       publishing = false;
     }
     std::pmr::vector<Batch> batches;
-    uint64_t rows = 0, bytes = 0;
+    std::pmr::vector<uint64_t> ordinals;
+    uint64_t rows = 0, bytes = 0, end_ordinal = 0;
     size_t published = 0, wanted = 1;
     // The context is handing its batches on, and its input has ended.
     bool publishing = false, ended = false;
@@ -2953,8 +2973,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (gathered.batches.size() > 1) {
         // Without room for the copy, hand the batches on as they are.
         if (auto combined = Combine(gathered.batches, gathered.rows)) {
+          const uint64_t first_ordinal = gathered.ordinals.empty() ? 0 : gathered.ordinals.front();
           gathered.batches.clear();
           gathered.batches.push_back(std::move(*combined));
+          if (!gathered.ordinals.empty()) {
+            gathered.ordinals.clear();
+            gathered.ordinals.push_back(first_ordinal);
+          }
         }
       }
     }
@@ -2964,8 +2989,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         for (; gathered.published < gathered.batches.size(); ++gathered.published) {
           if (output_->Full()) return output_->BlockProducer();
           auto& batch = gathered.batches[gathered.published];
+          const uint64_t ord = gathered.published < gathered.ordinals.size() ? gathered.ordinals[gathered.published] : 0;
           output_->CountOutput(batch.num_rows());
-          output_->PushBatch(std::move(batch));
+          output_->PushBatch(std::move(batch), ord);
           output_->Notify();
         }
       }
@@ -8430,11 +8456,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->may_stop = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti ? 0 : stops;
     // Among rows with the same time, the order decides which one an as-of join takes. It keeps all of them until
     // it has the last, so a scan can hand over its batches as they come: they carry their place in the source.
+    // Hash joins also retain build batches until build EOF, so a multi-context build scan can run unordered and
+    // let the join sort build batches by place before indexing.
     const auto& rows = *join->right.plan;
-    const bool placed = join->asof && join->right.input->scan && !rows.upstream && !rows.aggregate && !rows.ExtendsRows() &&
-                        !rows.single_row && !rows.row_limit && rows.order.empty() && rows.distinct == BoundPlan::Distinct::None;
-    right->ordered_output = !placed && (ordered || join->asof || KeepsBuildOrder(*join));
-    right->accepts_gathered = !right->ordered_output && !placed;
+    const bool right_scan = join->right.input->scan && !join->right.input->shared && !rows.upstream && !rows.aggregate &&
+                            !rows.ExtendsRows() && !rows.single_row && !rows.row_limit && rows.order.empty() &&
+                            rows.distinct == BoundPlan::Distinct::None;
+    const bool needs_right_order = ordered || join->asof || KeepsBuildOrder(*join);
+    const bool placed = right_scan && (join->asof || (contexts > 1 && (!ordered || !choices.spill) && needs_right_order));
+    right->ordered_output = !placed && needs_right_order;
+    right->has_places = placed && !join->asof;
+    right->accepts_gathered = !right->ordered_output && (!placed || !join->asof);
     left->accepts_gathered = !ordered;
     if (!join->asof && join->left_keys.size() == 1) {
       const auto key = join->left_keys.front();

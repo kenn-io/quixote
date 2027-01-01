@@ -645,22 +645,30 @@ class IntegerIndex {
   KeyRange second_range() const { return second_range_; }
   // Staging has reached EOF. Verify the complete sequence before dropping
   // the key copy: a duplicate or gap in the last batch still needs an index.
-  bool UseStagedSequence(const std::pmr::deque<Batch>& batches, size_t key, size_t rows,
+  template<class Batches, class GetBatch>
+  bool UseStagedSequence(const Batches& batches, GetBatch&& get_batch, size_t key, size_t rows,
                          QueryState& query) {
-    if (membership_ || paired_ || !rows) return false;
-    const auto type = batches.front().schema().fields[key].type;
-    const auto low = static_cast<int64_t>(KeyValue(type, Columns(batches.front())[key], 0));
+    if (membership_ || paired_ || !rows || batches.empty()) return false;
+    const Batch& first = get_batch(batches.front());
+    const Batch& last = get_batch(batches.back());
+    const auto type = first.schema().fields[key].type;
+    const auto low = static_cast<int64_t>(KeyValue(type, Columns(first)[key], 0));
     const auto high = Int128(low) + rows - 1;
-    if (high > INT64_MAX || KeyValue(type, Columns(batches.back())[key],
-                                    batches.back().num_rows() - 1) != high) return false;
+    if (high > INT64_MAX || KeyValue(type, Columns(last)[key], last.num_rows() - 1) != high) return false;
     uint64_t position = 0;
-    for (const auto& batch : batches) {
+    for (const auto& entry : batches) {
+      const Batch& batch = get_batch(entry);
       if (!ConsecutiveKeys(batch, key, static_cast<int64_t>(Int128(low) + position), query)) return false;
       position += batch.num_rows();
     }
     SetSequence({low, static_cast<int64_t>(high)});
     return true;
   }
+  bool UseStagedSequence(const std::pmr::deque<Batch>& batches, size_t key, size_t rows,
+                         QueryState& query) {
+    return UseStagedSequence(batches, [](const Batch& b) -> const Batch& { return b; }, key, rows, query);
+  }
+  bool consecutive() const { return consecutive_; }
   void SetSequence(KeyRange range) { range_ = range; consecutive_ = true; }
   size_t KeyCount() const {
     return consecutive_ ? uint64_t(range_.high) - uint64_t(range_.low) + 1 : first_.size();
@@ -1612,6 +1620,23 @@ class BuildStore {
       integer_.ReserveKeys(valid_rows);
     }
   }
+
+  bool UsePlacedSequence(const std::pmr::vector<std::pair<uint64_t, Batch>>& batches, QueryState& query) {
+    if (!integer_.enabled || batches.empty()) return false;
+    const auto key = plan_.right_keys.front();
+    size_t rows = 0;
+    for (const auto& [_, batch] : batches) {
+      if (query.IsTerminal() || batch.num_rows() > missing - rows) return false;
+      if (Columns(batch)[key].validity.size()) return false;
+      rows += batch.num_rows();
+    }
+    return integer_.UseStagedSequence(
+        batches, [](const std::pair<uint64_t, Batch>& entry) -> const Batch& { return entry.second; },
+        key, rows, query);
+  }
+
+  bool IntegerMembership() const { return integer_.enabled && integer_.membership(); }
+  bool IsConsecutive() const { return integer_.consecutive(); }
 
   void SetSequence(KeyRange range) { integer_.SetSequence(range); }
 
@@ -4023,7 +4048,7 @@ class GraceJoin {
         contexts_(budget->state()->limit / contexts >= steps.context_bytes ? contexts : 1), steps_(steps),
         filter_non_throwing_(FilterNeverThrows(plan)),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
-        roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r_),
+        roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r_), staged_ordinals_(r_),
         buffer_(r_), flush_(r_), matches_(r_), others_(r_), emitted_(plan, r_), parts_(r_),
         left_hits_(r_), read_hits_(r_), right_hits_(r_) {
     const auto nleft = plan.left.plan->schema.fields.size();
@@ -4102,39 +4127,77 @@ class GraceJoin {
     }
     if (build_eof_ && !buffer_.frames.empty()) return Flush(q, index);
     if (build_eof_) return {};
-    std::optional<Batch> batch;
-    {
-      std::lock_guard lock(right.mutex);
-      batch = right.TakeBatch();
-      if (auto* op = ProfileScope::Current(); op && batch) op->BuildInput(batch->num_rows());
-      if (!batch && !right.finished) return InvokeResult::Waiting;
-    }
-    if (batch && batch->num_rows()) {
-      staged_.push_back(*batch);
-      build_rows_ += batch->num_rows();
-      if (!spilled_) {
-        for (auto key : plan_.right_keys) {
-          const auto& col = Columns(*batch)[key];
-          null_keys_ |= col.validity.size() != 0;
-          // The join keeps a copy of texts that belong to somebody else.
-          if (batch->schema().fields[key].type.has_byte_offsets() && !col.values.ChargedTo(*budget_))
-            key_bytes_ += StringOffset(col, col.offset + batch->num_rows()) -
-                          StringOffset(col, col.offset) + col.offset_width * batch->num_rows();
+    uint64_t appended_rows = 0;
+    bool wake_producer = false;
+    constexpr uint64_t burst = 524288;
+    for (;;) {
+      std::optional<Batch> batch;
+      uint64_t ordinal = 0;
+      {
+        std::lock_guard lock(right.mutex);
+        batch = right.TakeBatch(&wake_producer, &ordinal);
+        if (auto* op = ProfileScope::Current(); op && batch) op->BuildInput(batch->num_rows());
+        if (!batch && !right.finished) {
+          if (appended_rows) break;
+          return InvokeResult::Waiting;
         }
-        for (size_t c = 0; c < Columns(*batch).size(); ++c) {
-          const auto& col = Columns(*batch)[c];
-          owned_ &= col.ChargedTo(*budget_);
-          staged_bytes_ += ColumnRangeBytes(batch->schema().fields[c].type, col, 0, batch->num_rows());
-        }
-        if (may_settle_ || steps_.always || budget_->state()->StaysShort([&] { return !MayFit(store, right); })) SettleOrSpill(store, filters);
       }
-    } else if (!batch) {
-      build_eof_ = true;
-      if (build_rows_ && !spilled_ && !may_settle_ && budget_->state()->StaysShort([&] { return !Fits(q, store); })) SettleOrSpill(store, filters);
-      if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
+      if (batch && batch->num_rows()) {
+        const auto rows = batch->num_rows();
+        staged_.push_back(std::move(*batch));
+        const auto& b = staged_.back();
+        if (right.has_places && !spilled_) staged_ordinals_.push_back(ordinal);
+        build_rows_ += rows;
+        appended_rows += rows;
+        if (!spilled_) {
+          for (auto key : plan_.right_keys) {
+            const auto& col = Columns(b)[key];
+            null_keys_ |= col.validity.size() != 0;
+            // The join keeps a copy of texts that belong to somebody else.
+            if (b.schema().fields[key].type.has_byte_offsets() && !col.values.ChargedTo(*budget_))
+              key_bytes_ += StringOffset(col, col.offset + rows) -
+                            StringOffset(col, col.offset) + col.offset_width * rows;
+          }
+          for (size_t c = 0; c < Columns(b).size(); ++c) {
+            const auto& col = Columns(b)[c];
+            owned_ &= col.ChargedTo(*budget_);
+            staged_bytes_ += ColumnRangeBytes(b.schema().fields[c].type, col, 0, rows);
+          }
+          if (may_settle_ || steps_.always || budget_->state()->StaysShort([&] { return !MayFit(store, right); })) {
+            SettleOrSpill(store, filters);
+            if (spilled_) staged_ordinals_.clear();
+          }
+        }
+        if (spilled_ || may_settle_ || appended_rows >= burst || q.IsTerminal() ||
+            !right.has_batch.load(std::memory_order_acquire))
+          break;
+      } else if (!batch) {
+        build_eof_ = true;
+        if (build_rows_ && !spilled_ && !may_settle_ && budget_->state()->StaysShort([&] { return !Fits(q, store); }))
+          SettleOrSpill(store, filters);
+        if (!spilled_ && !may_settle_) {
+          SortStagedByOrdinal();
+          store.ReserveStaged(staged_, q);
+        } else {
+          staged_ordinals_.clear();
+        }
+        break;
+      }
     }
-    q.Wake();
+    if (wake_producer || spilled_ || may_settle_ || build_eof_) q.Wake();
     return InvokeResult::Ready;
+  }
+
+  void SortStagedByOrdinal() {
+    if (staged_ordinals_.size() == staged_.size() && staged_.size() > 1 && !std::ranges::is_sorted(staged_ordinals_)) {
+      std::pmr::vector<size_t> order(staged_.size(), r_);
+      std::iota(order.begin(), order.end(), 0);
+      std::ranges::sort(order, {}, [&](size_t i) { return staged_ordinals_[i]; });
+      std::pmr::deque<Batch> sorted(r_);
+      for (size_t i : order) sorted.push_back(std::move(staged_[i]));
+      staged_.swap(sorted);
+    }
+    staged_ordinals_.clear();
   }
 
   template<class Local>
@@ -5187,6 +5250,7 @@ class GraceJoin {
   uint64_t probed_rows_ = 0, probed_pairs_ = 0;
   std::optional<Batch> probe_frame_, read_frame_;
   std::pmr::deque<Batch> staged_;
+  std::pmr::vector<uint64_t> staged_ordinals_;
   // buffer_ collects slices under the lock. flush_ is read-only while writing_.
   SpillBuffer buffer_, flush_;
   // Slices whose rows a context is assigning outside the lock.
@@ -5271,7 +5335,7 @@ class JoinState {
         left_in_memory_(plan.left.input->table || (plan.left.input->scan && plan.left.input->scan->IsInMemory())),
         tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
         publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()), copied_(resource_.get()),
-        emitted_(plan, resource_.get(), 0, counted_mask_) {
+        emitted_(plan, resource_.get(), 0, counted_mask_), placed_batches_(resource_.get()) {
     // The left side knows what the next step reads as codes, see AppendStages. Those of the right side follow with its rows.
     const auto nleft = plan.left.plan->schema.fields.size();
     if (!RightOnly(plan.type))
@@ -5390,6 +5454,8 @@ class JoinState {
             !right.has_batch.load(std::memory_order_acquire) && !right.finished.load(std::memory_order_acquire))
           return InvokeResult::Waiting;
         std::optional<Batch> batch;
+        // Declared before StateLock so any foreign batch handles released from it destruct after the lock.
+        std::pmr::vector<PlacedBatch> released(resource_.get());
         // Serialize channel removal and append so the index retains build order.
         // A context decoding the next scan batch need not drain this one first.
         StateLock append(mutex_, broken_, std::try_to_lock);
@@ -5407,10 +5473,12 @@ class JoinState {
         uint64_t appended_rows = 0;
         bool wake_producer = false;
         const uint64_t burst = defer_keys ? 524288 : 65536;
+        const bool collect_placed = right.has_places && !placed_flushed_;
         for (;;) {
+          uint64_t ordinal = 0;
           {
             std::lock_guard lock(right.mutex);
-            batch = right.TakeBatch(&wake_producer);
+            batch = right.TakeBatch(&wake_producer, &ordinal);
             if (!batch && !right.finished) {
               if (appended_rows) break;
               return InvokeResult::Waiting;
@@ -5424,6 +5492,31 @@ class JoinState {
               output.op->BuildInput(rows);
             }
             received_build_batch_.store(true, std::memory_order_relaxed);
+            if (collect_placed) {
+              if (rows) {
+                if (store_->IntegerMembership()) {
+                  for (auto key : plan_.right_keys)
+                    placed_bytes_ += ColumnRangeBytes(batch->schema().fields[key].type, Columns(*batch)[key], 0, rows);
+                }
+                placed_batches_.emplace_back(ordinal, std::move(*batch));
+                if (store_->IntegerMembership() && placed_bytes_ > budget_->state()->limit / 4) {
+                  placed_flushed_ = true;
+                  released.swap(placed_batches_);
+                  for (auto& [_, b] : released) {
+                    if (query.IsTerminal()) return InvokeResult::Cancelled;
+                    const bool foreign = IsForeign(b, *budget_);
+                    store_->Append(foreign ? b : std::move(b), Local(0).lookup, query, false);
+                    wake |= foreign;
+                  }
+                  appended_rows += rows;
+                  break;
+                }
+              }
+              appended_rows += rows;
+              if (appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
+                break;
+              continue;
+            }
             if (sequence_ && sequence_->matches && rows) {
               const auto key = plan_.right_keys.front();
               const auto& col = Columns(*batch)[key];
@@ -5460,6 +5553,26 @@ class JoinState {
             if (foreign || appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
               break;
           } else {
+            if (!placed_batches_.empty()) {
+              released.swap(placed_batches_);
+              if (released.size() > 1 &&
+                  !std::ranges::is_sorted(released, {}, &PlacedBatch::first)) {
+                std::ranges::sort(released, {}, &PlacedBatch::first);
+              }
+              if (sequence_) {
+                if (store_->UsePlacedSequence(released, query)) deferred_keys_ = false;
+                sequence_.reset();
+              }
+              const bool consecutive = store_->IsConsecutive();
+              for (auto& [_, b] : released) {
+                if (query.IsTerminal()) return InvokeResult::Cancelled;
+                const auto b_rows = b.num_rows();
+                const bool foreign = IsForeign(b, *budget_);
+                store_->Append(foreign ? b : std::move(b), Local(0).lookup, query, defer_keys || consecutive);
+                wake |= foreign;
+                if (defer_keys && !consecutive && b_rows) deferred_keys_ = true;
+              }
+            }
             if (sequence_) {
               if (sequence_->active) {
                 append.unlock();
@@ -5488,6 +5601,7 @@ class JoinState {
           }
         }
         append.unlock();
+        released.clear();
         if (wake || wake_producer) query.Wake();
         return InvokeResult::Ready;
       } else if (phase_state == BuildPhase::Extract) {
@@ -6866,6 +6980,10 @@ class JoinState {
   uint64_t left_bytes_ = 0;
   Emitted emitted_;
   uint64_t tail_bytes_ = 0;  // the usual size of a row that it emits
+  using PlacedBatch = std::pair<uint64_t, Batch>;
+  std::pmr::vector<PlacedBatch> placed_batches_;
+  uint64_t placed_bytes_ = 0;
+  bool placed_flushed_ = false;
 };
 
 class SpillableJoinState final : public JoinState {
