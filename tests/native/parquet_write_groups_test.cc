@@ -422,6 +422,11 @@ void Cancelled() {
 // Each column of a row group is work for one thread. A write takes no more than that, since to wake 100 threads takes longer than to
 // write a small file.
 void ThreadsForSmallFiles() {
+  const auto few = [] {
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    session.RegisterTable("t", Rows());
+    return session.Sql("SELECT * FROM t WHERE a < 120").Collect();
+  }();
   struct Usual {
     ~Usual() { RowsPerContext() = 1; }  // As ChosenOrder leaves it.
   } const restore;
@@ -429,10 +434,10 @@ void ThreadsForSmallFiles() {
     const auto [runtime, order] = ChosenOrder::Make({64, 1, uint64_t{4} << 30});
     RowsPerContext() = kUsualRows;
     Session session(runtime, uint64_t{2} << 30);
-    session.RegisterTable("t", Rows());
+    session.RegisterTable("t", few);
     ParquetWriteOptions options;
     options.row_group_rows = group_rows;
-    options.page_rows = 128;
+    options.page_rows = std::min<uint32_t>(group_rows, 16);
     auto write = parquet_write::StartWrite(session.Sql(sql), std::make_shared<File>(), options, {}, nullptr, {});
     const auto waiting = order->waiting();
     order->RunAll();
@@ -440,18 +445,18 @@ void ThreadsForSmallFiles() {
     return waiting;
   };
   // One context reads the table and one writes to the file. So three columns make five.
-  CHECK(contexts("SELECT a, b, f FROM t", 12'000) == 5);
-  CHECK(contexts("SELECT a, b, f FROM t", 6000) == 8);
-  CHECK(contexts("SELECT a, b, f FROM t", 5999) == 11);  // The third row group has two rows.
-  CHECK(contexts("SELECT a, b, f FROM t WHERE b > 1", 12'000) == 5);
-  CHECK(contexts("SELECT a, b, f FROM t LIMIT 10", 128) == 5);
-  CHECK(contexts("SELECT a, b, f FROM t UNION ALL SELECT a, b, f FROM t", 12'000) == 9);  // Here two contexts read.
-  CHECK(contexts("SELECT a, count(*) OVER () AS b, f FROM t", 12'000) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t", 120) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t", 60) == 8);
+  CHECK(contexts("SELECT a, b, f FROM t", 59) == 11);  // The third row group has two rows.
+  CHECK(contexts("SELECT a, b, f FROM t WHERE b > 1", 120) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t LIMIT 10", 16) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t UNION ALL SELECT a, b, f FROM t", 120) == 8);
+  CHECK(contexts("SELECT a, count(*) OVER () AS b, f FROM t", 120) == 5);
   // A struct has a column of the file for each field.
-  CHECK(contexts("SELECT a, {'x': b, 'y': [f], 'z': {'u': a, 'v': c}} AS s FROM t", 12'000) == 7);
+  CHECK(contexts("SELECT a, {'x': b, 'y': [f], 'z': {'u': a, 'v': c}} AS s FROM t", 120) == 7);
   // Here all of them have something to do, or nobody knows.
-  CHECK(contexts("SELECT a, b, f FROM t", 128) == 64);
-  CHECK(contexts("SELECT a, unnest(e) AS e FROM t", 12'000) == 64);
+  CHECK(contexts("SELECT a, b, f FROM t", 4) == 64);
+  CHECK(contexts("SELECT a, unnest(e) AS e FROM t", 120) == 64);
 }
 
 // A copy of a file reads the next row groups while an earlier one is not complete, also with not much more memory than a scan needs to

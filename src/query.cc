@@ -8,6 +8,7 @@
 #include "kernels_ext.h"
 #include "distinct_join.h"
 #include "distinct_steps.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "list_unnest.h"
 #include "plan_work.h"
@@ -414,7 +415,8 @@ std::optional<uint64_t> MostResultRows(const Input& input, const BoundPlan& plan
   for (auto step = &plan; step; step = step->upstream.get()) steps.push_back(step);
   for (const auto* step : std::views::reverse(steps)) {
     if (step->unnest) rows.reset();
-    if (step->single_row || (step->aggregate && step->keys.empty())) rows = 1;
+    // Without keys it is one row, also over none.
+    if (step->single_row || (step->aggregate && step->keys.empty()) || (step->host_groups && !step->host_groups->has_keys)) rows = 1;
     if (step->row_limit) rows = std::min(rows.value_or(UINT64_MAX), *step->row_limit);
   }
   return rows;

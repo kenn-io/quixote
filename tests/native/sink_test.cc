@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
+#include "chosen_order.h"
 #include "pipeline.h"
 #include "query.h"
 #include "sink.h"
 #include "runtime_factory.h"
+#include "quixote/aggregate_function.h"
 #include "quixote/error.h"
 #include <atomic>
 #include <latch>
@@ -231,7 +233,50 @@ void JoinReleasesBuildRowsOutsidePublication() {
   }
 }
 
+const uint64_t kUsualRows = RowsPerContext();  // Before a test changes it.
+
+// How many contexts a target gets to prepare rows, three for each twelve rows that the query gives at most.
+void PreparationsForRows() {
+  using Counts = AggregateStates<int64_t>;
+  const AggregateFunction counting = Aggregate<int64_t>{
+      .arguments = {Type::Int64}, .result = Type::Int64, .create = [](const AggregateRequest&) { return int64_t{0}; },
+      .update = [](const Batch&, Counts states) { for (size_t i = 0; i < states.size(); ++i) ++states[i]; },
+      .merge = [](Counts from, Counts into) { for (size_t i = 0; i < from.size(); ++i) into[i] += from[i]; },
+      .finish = [](AggregateStates<const int64_t> states) {
+        std::vector<Cell> counts;
+        for (size_t i = 0; i < states.size(); ++i) counts.push_back(states[i]);
+        return FixtureBatch(Schema{{{"n", Type::Int64, true, {}}}, {}}, {counts});
+      }};
+  const auto rows = Session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20).Sql("SELECT range AS c0 FROM range(120)").Collect();
+  const auto [runtime, order] = ChosenOrder::Make({64, 1, uint64_t{4} << 30}, ChosenOrder::Calls::AreSteps);
+  const auto usual = RowsPerContext().exchange(kUsualRows);
+  Session session(runtime, uint64_t{2} << 30);
+  session.RegisterTable("t", rows);
+  session.RegisterAggregate("acme_count", counting);
+  const auto preparations = [&](const std::string& sql) {
+    std::size_t got = 0;
+    auto operation = QueryAccess::StartSink(session.Sql(sql), [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t count) -> std::shared_ptr<QuerySink> {
+      got = count;
+      throw EngineError(ErrorCode::IO, "the test has seen enough");
+    }, 3, {}, {.preparation_bytes = 1 << 20, .part_rows = 12, .parts = 3});
+    order->RunAll();
+    try { operation.Finish(); CHECK(false); } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::IO); }
+    return got;
+  };
+  CHECK(preparations("SELECT c0 FROM t") == 30);
+  CHECK(preparations("SELECT c0 FROM t WHERE c0 < 0") == 30);
+  CHECK(preparations("SELECT c0 FROM t LIMIT 20") == 6);
+  CHECK(preparations("SELECT c0 FROM t LIMIT 0") == 3);
+  // Without keys, an aggregate gives one row also for none. So does one of the application.
+  for (const std::string count : {"count", "acme_count"})
+    CHECK(preparations("SELECT c0, n FROM t, (SELECT " + count + "(c0) AS n FROM t LIMIT 1) AS one") == 30 &&
+          preparations("SELECT c0, n FROM t, (SELECT " + count + "(c0) AS n FROM (SELECT c0 FROM t LIMIT 0) AS none) AS one") == 30);
+  CHECK(preparations("SELECT unnest([c0, c0]) AS c FROM t") == 64);  // Nobody knows.
+  RowsPerContext() = usual;
+}
+
 int main() {
+  PreparationsForRows();
   ParallelPreparation();
   PublishesAfterAllOtherWork();
   JoinReleasesBuildRowsOutsidePublication();
