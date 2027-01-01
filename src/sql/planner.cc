@@ -1468,7 +1468,7 @@ Relation PlanAsofJoin(PlannerState& st, JoinInputs source) {
   }
   // The distance itself: a.ts - b.ts < INTERVAL 5 MINUTE, or b.ts - a.ts if the next row is looked for.
   for (const auto& c : others) {
-    if (c.kind != ExprKind::Binary || c.args.size() != 2 || (c.text[0] != '<' && c.text[0] != '>') || c.text == "<>") refuse(c);
+    if (c.kind != ExprKind::Binary || c.args.size() != 2 || (c.text != "<" && c.text != "<=" && c.text != ">" && c.text != ">=")) refuse(c);
     const auto &distance = c.args[c.text[0] == '<' ? 0 : 1], &limit = c.args[c.text[0] == '<' ? 1 : 0];
     const bool abs = distance.kind == ExprKind::Call && distance.text == "abs" && distance.args.size() == 1;
     const auto& difference = abs ? distance.args[0] : distance;
@@ -2247,7 +2247,6 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
         }
         return rel;
       }
-      if (ref.asof && IsLateralJoin(ref)) Fail(ref.pos, "the second table of an ASOF JOIN cannot be LATERAL", ErrorCode::NotImplemented);
       if (IsLateralJoin(ref)) return PlanLateralJoin(st, ref, [](const auto&) { return std::vector<ExprAst>(); });
       return PlanOuterOrUsingJoin(st, ref);
     }

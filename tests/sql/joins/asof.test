@@ -290,6 +290,32 @@ id int64  n int64
 5         NULL
 6         NULL
 
+# Two trades at one time, and a quote one second before them: too old for the first trade, and not for the second.
+# DuckDB takes no second comparison.
+skipif duckdb
+query
+SELECT a.n, b.n AS m FROM (VALUES (1, 10, 0), (2, 10, 2)) a(n, t, most) ASOF LEFT JOIN (VALUES (7, 9)) b(n, t) ON a.t >= b.t AND b.t >= a.t - a.most ORDER BY 1
+----
+n int64  m int64
+1        NULL
+2        7
+
+query
+SELECT a.n, b.n AS m FROM (VALUES (1, 10, 0), (2, 10, 2)) a(n, t, most) ASOF LEFT JOIN (VALUES (7, 9)) b(n, t) ON a.t >= b.t AND a.t - b.t <= a.most ORDER BY 1
+----
+n int64  m int64
+1        NULL
+2        7
+
+# The same with a fixed limit beside it. Both count.
+query
+SELECT a.n, b.n AS m FROM (VALUES (1, 10, 0), (2, 10, 2), (3, 15, 9)) a(n, t, most) ASOF LEFT JOIN (VALUES (7, 9)) b(n, t) ON a.t >= b.t AND a.t - b.t < 3 AND a.t - b.t <= a.most ORDER BY 1
+----
+n int64  m int64
+1        NULL
+2        7
+3        NULL
+
 # A constant end beside it is a condition on the second table.
 query
 SELECT t.id, q.n FROM trades t ASOF LEFT JOIN quotes q ON t.sym = q.sym AND q.ts BETWEEN TIMESTAMP '2026-01-05 10:00:00' AND t.ts ORDER BY ALL
@@ -375,6 +401,31 @@ SELECT s.sym, (SELECT sum(q.bid)::BIGINT FROM trades t ASOF JOIN quotes q USING 
 sym utf8  bids int64
 A         24
 B         NULL
+
+# The second table reads the outer row. The nearest row is one of its own rows, and not of those for another outer row.
+query
+SELECT o.sym, (SELECT q.n FROM (SELECT TIMESTAMP '2026-01-05 10:00:07' AS ts) t ASOF JOIN (SELECT * FROM quotes WHERE sym = o.sym) q ON t.ts >= q.ts) AS n FROM (VALUES ('A'), ('B'), ('C')) o(sym) ORDER BY 1
+----
+sym utf8  n int64
+A         2
+B         4
+C         NULL
+
+query
+SELECT o.sym, l.n FROM (VALUES ('A'), ('B'), (NULL)) o(sym), LATERAL (SELECT q.n FROM (SELECT TIMESTAMP '2026-01-05 10:00:07' AS ts) t ASOF JOIN (SELECT * FROM quotes WHERE sym IS NOT DISTINCT FROM o.sym) q ON t.ts >= q.ts) l ORDER BY 1
+----
+sym utf8  n int64
+A         2
+B         4
+NULL      5
+
+query
+SELECT o.sym, EXISTS (SELECT 1 FROM (SELECT TIMESTAMP '2026-01-05 10:00:07' AS ts) t ASOF SEMI JOIN (SELECT * FROM quotes WHERE sym = o.sym) q ON t.ts >= q.ts) AS found FROM (VALUES ('A'), ('B'), ('C')) o(sym) ORDER BY 1
+----
+sym utf8  found boolean
+A         true
+B         true
+C         false
 
 query
 SELECT sym, count(*) AS n, sum(q.bid)::BIGINT AS bids FROM trades t ASOF JOIN quotes q USING (sym, ts) GROUP BY sym
@@ -561,3 +612,24 @@ statement error Invalid
 SELECT * FROM trades NATURAL ASOF JOIN quotes
 ----
 NATURAL cannot stand before asof joins
+
+# DuckDB gives all rows at or before the time here, not the nearest one.
+skipif duckdb
+statement error NotImplemented
+SELECT t.id, q.n FROM trades t ASOF JOIN LATERAL (SELECT * FROM quotes WHERE quotes.sym = t.sym) q ON t.ts >= q.ts
+----
+the second table of an ASOF JOIN cannot be LATERAL
+
+# The same with a WHERE.
+skipif duckdb
+statement error NotImplemented
+SELECT t.id, q.n FROM trades t ASOF JOIN LATERAL (SELECT * FROM quotes WHERE quotes.sym = t.sym) q ON t.ts >= q.ts WHERE t.id > 0
+----
+the second table of an ASOF JOIN cannot be LATERAL
+
+# A shift is no comparison.
+skipif duckdb
+statement error NotImplemented
+SELECT * FROM range(5) a(i) ASOF JOIN range(5) b(i) ON a.i >= b.i AND ((a.i - b.i) << 1)
+----
+how far away the row can be
