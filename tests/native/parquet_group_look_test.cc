@@ -285,7 +285,7 @@ void GroupingsShareTheLimit(const Folder& folder, const Tables& tables) {
 void WhatNobodySawNeedsMemory(const Folder& folder) {
   const Looks looks(true);
   Session maker(MakeTestRuntime({4, 2, uint64_t{4} << 30}), uint64_t{1} << 30);
-  const auto rows = maker.Sql("SELECT range AS r, rpad(range::VARCHAR, 400, '.') AS k, range * range % 1009 AS x FROM range(100000)").Collect();
+  const auto rows = maker.Sql("SELECT range AS r, rpad((range // 4)::VARCHAR, 400, '.') AS k, range * range % 1009 AS x FROM range(100000)").Collect();
   const auto groupings = [&](uint64_t limit) {
     Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), limit);
     session.RegisterTable("t", rows);
@@ -299,7 +299,7 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
   // Here the keys are short where it looks, in a table and in a file with eight row groups. In all they have 28 MB.
   maker.RegisterTable("t", rows);
   for (const std::string apart : {"13700", "12500"}) {
-    const auto keys = maker.Sql("SELECT CASE WHEN r % " + apart + " < 4200 THEN 'k' || r ELSE k END AS k, x FROM t").Collect();
+    const auto keys = maker.Sql("SELECT CASE WHEN r % " + apart + " < 4200 THEN 'k' || r // 4 ELSE k END AS k, x FROM t").Collect();
     const bool file = apart == "12500";
     if (file) {
       maker.RegisterTable("keys", keys);
@@ -317,6 +317,100 @@ void WhatNobodySawNeedsMemory(const Folder& folder) {
     if (steps(480 << 20, "k", "substr(k, 2)") != 2 || steps(380 << 20, "k", "substr(k, 2)") != 1) throw std::runtime_error("texts that are counted, every " + apart + " rows");
     if (steps(480 << 20) != 2 || steps(300 << 20) != 1) throw std::runtime_error("keys that are short in every " + apart + " rows");
   }
+}
+
+// With less memory than two steps could need at worst, they still need less than one step if most rows of each thread start a group
+// in its table. To know that of a table in memory, the query looks once more, all around it.
+void LittleMemoryTakesTheWayThatNeedsLess(const Folder& folder) {
+  constexpr int64_t kMore = 200'000;  // A look sees 32,768 of them.
+  const Looks looks(true);
+  std::optional<Table> rows, texts;
+  {
+    Session maker(MakeTestRuntime({4, 2, uint64_t{1} << 30}), 512 << 20);
+    // `chance` has nearly as many values as rows, in no order.
+    rows = maker.Sql("SELECT r, 'page ' || r AS each, r % 100000 AS twice, (r * r % 200003 * r + r) % 200003 AS chance, r * 7919 % 1009 AS x, "
+                     "'word ' || r * 31 % 977 AS word FROM (SELECT range AS r FROM range(" + std::to_string(kMore) + ")) AS q").Collect();
+    WriteParquet(maker.FromTable(*rows), folder.File("more"), {.row_group_rows = 25000});
+    texts = maker.Sql("SELECT r, r % 1009 AS x, rpad(r::VARCHAR, 100, '.') AS long, left(r::VARCHAR, 5) AS short FROM (SELECT range AS r FROM range(100000)) AS q").Collect();
+  }
+  for (const size_t contexts : {2, 16}) {
+    const auto runtime = MakeTestRuntime({contexts, 2, uint64_t{1} << 30});
+    Session session(runtime, 256 << 20), more(runtime, 768 << 20);
+    for (auto* each : {&session, &more}) each->RegisterTable("t", *rows), each->RegisterTable("texts", *texts);
+    RegisterParquet(session, "file", folder.File("more"));
+    const auto takes = [&](bool two, const std::string& key, const std::string& values = "count(*) AS n", const std::string& from = "t") {
+      const auto sql = "SELECT " + key + " AS k, count(DISTINCT x) AS xs, " + values + " FROM " + from + " GROUP BY 1";
+      const auto looked = session.Sql(sql).Collect({.profile = true});
+      if (Groupings(*looked.profile()) != (two ? 2 : 1)) throw std::runtime_error(std::to_string(contexts) + " threads take " + (two ? "one step: " : "two steps: ") + sql);
+      const Looks none(false);
+      if (two && !Sums(more.Sql(sql).Collect()).SameRows(Sums(looked))) throw std::runtime_error("other rows: " + sql);
+    };
+    for (const std::string key : {"r", "each", "chance", "twice"}) takes(true, key);
+    takes(true, "each", "min(word) AS a, max(word) AS b");
+    // With six rows for each group, nearly each group is in the tables of both threads, but only in a few of sixteen.
+    takes(contexts == 16, "chance // 6");
+    // The same keys come again and again in the same order. At places with equal distances they would all differ.
+    takes(contexts == 16, "r % 50000", "min(word) AS a");
+    for (const std::string key : {"r // 4", "r % 10000", "r % 100"}) takes(false, key);
+    // The rest of the rows have one key. Two steps have the texts of a min() for each pair, so they pay a little later.
+    takes(true, "CASE WHEN r % 2 = 0 THEN -1 ELSE r END");
+    takes(false, "CASE WHEN r % 2 = 0 THEN -1 ELSE r END", "min(word) AS a");
+    // All rows differ at the eight places of the first look, and only there.
+    takes(false, "CASE WHEN r % 27986 < 4200 THEN r ELSE -1 END");
+    // Nobody knows enough here. In a file it would take too long to look all around.
+    takes(false, "[r]");
+    takes(true, "r", "min(short) AS a", "texts");
+    takes(false, "r", "min(long) AS a", "texts");
+    takes(false, "r", "count(*) AS n", "t WHERE x < 1000");
+    takes(false, "each", "count(*) AS n", "file");
+    // Each grouping of a query has its own looks.
+    const std::string one = "SELECT r % 10000 AS k, count(DISTINCT x) AS xs, count(*) AS n FROM t GROUP BY 1", two = "SELECT r AS k, count(DISTINCT x) AS xs, count(*) AS n FROM t GROUP BY 1";
+    for (const auto& both : {one + " UNION ALL " + two, two + " UNION ALL " + one})
+      CHECK(Groupings(*session.Sql(both).Collect({.profile = true}).profile()) == 3);
+    // Only the second look meets these rows. If the query does not get there, nobody hears of it.
+    const std::string fails = "SELECT CASE WHEN r BETWEEN 5000 AND 9000 THEN CAST(each AS INTEGER) ELSE r END AS k, count(DISTINCT x) AS xs, count(*) AS n FROM t GROUP BY 1";
+    Fails(ErrorCode::Invalid, [&] { session.Sql(fails).Collect(); });
+    CHECK(session.Sql("SELECT * FROM (SELECT 1 AS k, 2 AS xs, 3 AS n UNION ALL " + fails + ") LIMIT 1").Collect().num_rows() == 1);
+    // One step needs 70 MiB with 2 threads and 95 with 16, and two steps need 31 and 47.
+    Session little(runtime, (contexts == 2 ? 48 : 66) << 20);
+    little.RegisterTable("t", *rows);
+    const auto query = little.Sql("SELECT each, count(DISTINCT x) AS xs, count(*) AS n FROM t GROUP BY each");
+    CHECK(query.Collect().num_rows() == kMore);
+    const Looks none(false);
+    Fails(ErrorCode::ResourceLimit, [&] { query.Collect(); });
+  }
+}
+
+// What a look copies is not counted for the query. So it has to be little, whatever it is made of, and it is known before.
+void LooksCopyLittle() {
+  Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  // 1,024 batches with 32 rows each, as from a look at random places.
+  const auto copied = [&](const std::string& columns) {
+    const auto table = session.Sql("SELECT " + columns + " FROM range(32768) AS r(r)").Collect();
+    std::vector<Batch> pieces;
+    const auto owner = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
+    for (const auto& batch : table.batches())
+      for (uint64_t row = 0; row < batch.num_rows(); row += 32) {
+        std::vector<Column> part(Columns(batch).begin(), Columns(batch).end());
+        for (auto& column : part) column.offset += row;
+        pieces.push_back(MakeUncheckedBatch(owner, table.schema(), std::min<uint64_t>(32, batch.num_rows() - row), part));
+      }
+    const std::vector<bool> wanted(table.schema().fields.size(), true);
+    // It fails if it takes more.
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), kMostBytesInOneBatch + (1 << 20));
+    const auto one = InOneBatch(budget, table.schema(), wanted, pieces);
+    if (one) CHECK(Sums(MakeTable(table.schema(), std::make_shared<BudgetResource>(owner), {*one})).SameRows(Sums(table)));
+    return one.has_value();
+  };
+  const auto many = [](const std::string& column, int count) {
+    std::string all;
+    for (int i = 0; i < count; ++i) all += (i ? ", " : "") + column + " AS c" + std::to_string(i);
+    return all;
+  };
+  CHECK(copied("r, r // 7 AS k, 'word ' || r AS t, CASE WHEN r % 3 > 0 THEN r::SMALLINT END AS s, r % 2 = 0 AS b, r::DECIMAL(30, 2) AS d, CASE WHEN r % 5 > 0 THEN 'x' || r % 9 END AS u"));
+  CHECK(copied(many("r + 1", 15)) && !copied(many("r + 1", 17)) && !copied(many("r::DECIMAL(30, 2)", 9)));
+  CHECK(copied(many("'x'", 20)) && !copied(many("'x'", 32)) && !copied("rpad(r::VARCHAR, 200, '.') AS t"));
+  CHECK(!copied("[r] AS l") && !copied("struct_pack(a := r) AS st"));
 }
 
 // Two parts of a query can share the rows that a filter leaves of a table. Then a grouping reads rows that no file and no table has,
@@ -573,6 +667,24 @@ void ItEndsLikeAQuery(const Folder& folder, const Tables& tables) {
   for (int read = 0; read < all; ++read) CHECK(run(read).second);
   Session session(MakeTestRuntime({4, 2, uint64_t{1} << 30}), 256 << 20);
   tables.Register(session, folder);
+  // A table in memory takes no reads, and with so little memory two looks. Here the cancel comes after any number of steps.
+  const auto few = session.Sql("SELECT each, x FROM memory LIMIT 2000").Collect();
+  for (size_t steps = 0, more = 1; more; ++steps) {
+    const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20});
+    order->Seed(1);
+    {
+      Session little(runtime, 200 << 20);
+      little.RegisterTable("few", few);
+      auto stream = little.Sql("SELECT each, count(DISTINCT x) AS xs, count(*) AS n FROM few GROUP BY each").Stream();
+      order->RunSteps(steps);
+      more = order->waiting();
+      QueryAccess::CancelHandle(stream)();
+      if (more) Fails(ErrorCode::Cancelled, [&] { order->TakeAll(stream); });
+    }
+    order->RunAll();
+    CHECK(runtime->stats().working_live_bytes == 0);
+    if (!more && steps < 10) throw std::runtime_error("only " + std::to_string(steps) + " steps");
+  }
   const auto message = [&](const std::string& key) {
     try { session.Sql("SELECT " + key + " AS k, count(DISTINCT x) AS xs, count(*) AS n FROM rows GROUP BY 1").Collect(); }
     catch (const EngineError& error) { return std::string(error.what()); }
@@ -698,6 +810,8 @@ int main() {
     RUN(NoQueryFailsBecauseOfTwoSteps(folder));
     RUN(GroupingsShareTheLimit(folder, tables));
     RUN(WhatNobodySawNeedsMemory(folder));
+    RUN(LittleMemoryTakesTheWayThatNeedsLess(folder));
+    RUN(LooksCopyLittle());
     RUN(SharedRowsHaveNoLengths(folder, tables));
     RUN(RepeatedTextsNeedMemory());
     RUN(FixedBytesInAStructNeedMemory());

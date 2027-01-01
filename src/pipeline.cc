@@ -292,7 +292,7 @@ struct GroupSpill {
         partitions(fanout, resource),
         runs(resource), numeric(resource), next_growth(contexts, resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
-        grouped_rows(contexts, resource), deferred_bitmaps(contexts, resource), expanding(contexts, resource),
+        grouped_rows(contexts, resource), put_aside(contexts, resource), expanding(contexts, resource),
         nested_values(resource), collected(contexts, resource),
         input_bytes(limit / contexts / 16),
         read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
@@ -566,8 +566,10 @@ struct GroupSpill {
   std::atomic<bool> oversized_keys{false};
   // Set by BoundRows for the only context, which clears it before it goes on.
   bool flush_first = false;
-  std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
-  // For each context that turns its arrays into a hash table now, the most that it takes. If there is no memory for all of
+  // The bitmap of a context, or its sums of keys in order, if there is no memory to make a hash table of them. They go to disk
+  // as they are.
+  std::pmr::vector<std::shared_ptr<GroupState>> put_aside;
+  // For each context that turns these into a hash table now, the most that it takes. If there is no memory for all of
   // them, one goes after the other: it holds `expansions` alone.
   std::pmr::vector<std::atomic<uint64_t>> expanding;
   std::shared_mutex expansions;
@@ -781,7 +783,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(DistinctState::HasDistinct(*plan) ? DistinctStoragePlan(plan) : plan),
         output_(std::move(output)), collect_(collect), rows_stay_(collect || output_->rows_stay), pruning_(group_output.pruning),
-        prefix_(group_output.prefix),
+        prefix_(group_output.prefix), contexts_(contexts),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         join_filters_(filters), runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         filtered_(input_->scan &&
@@ -1020,6 +1022,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     FindLongTexts(projection);
     if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
         [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
+    direct_scan_agg_ = scan_ && plan_->aggregate && groups_.empty() && contexts > 1 &&
+                       !output_->joined && !plan_->row_limit && !Page() && !near_ && !ahead_ &&
+                       runtime_filters_.empty() && payload_filters_.empty() &&
+                       !spill_ && !has_distinct_ && !distinct_ && !replay_ &&
+                       !choice_ && !held_ && !PassesGroups() && !KeepsRowByPlace(*plan_) &&
+                       collections_.empty() && !eof_;
+    if (direct_scan_agg_) direct_finished_ = std::make_unique<bool[]>(contexts_);
     direct_table_agg_ = input_->table && plan_->aggregate && groups_.empty() && contexts > 1 &&
                         !spill_ && !texts_ && !has_distinct_ && !distinct_ && !replay_ && !scan_ &&
                         !plan_->row_limit && !Page() && !choice_ &&
@@ -1216,7 +1225,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         sample.context_rows += static_cast<double>(spill.grouped_rows[context]) * static_cast<double>(spill.grouped_rows[context]);
         if (spill.grouped_rows[context] > spill.grouped_rows[most]) most = context;
         for (const auto* state : {groups_[context].state ? &*groups_[context].state : nullptr,
-                                  spill.deferred_bitmaps[context] ? &*spill.deferred_bitmaps[context] : nullptr}) {
+                                  spill.put_aside[context] ? &*spill.put_aside[context] : nullptr}) {
           if (!state) continue;
           sample.groups += state->size();
           sample.key_text = std::max<uint64_t>(sample.key_text, state->KeyTextBytes());
@@ -1286,6 +1295,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     if (direct_unordered_) return InvokeDirectUnordered(query, index, remaining, scan_work);
+    if (direct_scan_agg_ && !scan_eof_.load(std::memory_order_acquire))
+      return InvokeDirectScanAgg(query, index, remaining, scan_work);
     if (direct_table_rows_) return InvokeDirectTableRows(query, index, remaining);
     if (direct_table_agg_ && !table_eof_.load(std::memory_order_acquire))
       return InvokeDirectTableAgg(query, index, remaining);
@@ -1892,12 +1903,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                        std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
                                        groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider)) {
               // An out-of-domain key can expand one membership bit into a full
-              // hash entry. Keep the bitmap for the disk writer before that jump.
+              // hash entry, and a key out of order the sums of all before it. Keep
+              // these for the disk writer before that jump.
               // Other contexts can be at the same point, and each sees the same
               // free memory. So they only go on together if it is enough for all.
+              // That is asked once in a batch at most, or a context would wait for its
+              // own lock: such sums have no bitmap, and begin only with an empty state
+              // or go on from the batch before, at the start of AccumulateNarrowSum.
               std::shared_lock<std::shared_mutex> together;
               std::unique_lock<std::shared_mutex> alone;
-              if (spillable && group.DistinctWords()) {
+              const auto make_room = [&] {
                 together = std::shared_lock(spill_->expansions);
                 spill_->expanding[index] = group.MaterializePeak();
                 if (!ExpansionsFit()) {
@@ -1906,12 +1921,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                   alone = std::unique_lock(spill_->expansions);
                 }
                 if (MergeWouldExceedShare(group.size())) {
-                  auto& bitmap = spill_->deferred_bitmaps[index];
+                  auto& aside = spill_->put_aside[index];
                   auto* mem = &spill_->context_memory[index];
-                  bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_), mem, *plan_, mem);
-                  group.MoveBitmapTo(*bitmap);
+                  aside = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_), mem, *plan_, mem);
+                  group.PutAside(*aside);
                 }
-              }
+              };
+              if (spillable && group.DistinctWords()) make_room();
+              const std::function<void()> ask = std::ref(make_room);
+              const struct Asks {
+                ~Asks() { group.before_expanding = nullptr; }
+                GroupState& group;
+              } asks{group};
+              if (spillable && SumPredicate()) group.before_expanding = &ask;
               if (prefix_) PrepareEntries(local.scratch, group.plan, columns, group);
               if (has_distinct_ ||
                   (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
@@ -2020,7 +2042,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               GroupMemoryPressure(*groups_[index].state, true, false, spill_->context_memory[index].size());
         };
         // These have to go to disk whatever is free.
-        const bool must = flush_first || (!numbers && !groups_.empty() && (spill_->deferred_bitmaps[index] ||
+        const bool must = flush_first || (!numbers && !groups_.empty() && (spill_->put_aside[index] ||
             (!radix_ && groups_[index].state && groups_[index].state->size() && &groups_[index].state->plan != plan_.get())));
         if (must || budget_->state()->StaysShort(short_of_memory)) {
           spill_->spilled = true;
@@ -2305,6 +2327,140 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const bool drained = (prev & kTableNextMask) >= total;
     if (drained && (prev >> kTableActiveShift) == 1) return EnterTableEof(query);
     return drained ? InvokeResult::Waiting : InvokeResult::Ready;
+  }
+
+  InvokeResult EnterScanEof(QueryState& query) {
+    {
+      StateLock lock(*this);
+      if (output_->stopped) return InvokeResult::Finished;
+      if (broken_) return InvokeResult::Waiting;
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (!eof_) {
+        eof_ = true;
+        scan_eof_.store(true, std::memory_order_release);
+      }
+      if (!finished_) Finish(query);
+      if (!finished_) return InvokeResult::OutputBlocked;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  // Lock-free scan and accumulation for unordered scalar aggregates over a scan (no groups,
+  // LIMIT, runtime filters, spilling, distinct, or collections). Each context reads from `scan_`
+  // and accumulates into its own `locals_[index]` without taking `mutex_`; the last context whose
+  // acq_rel increment of `finished_inputs_` reaches `locals_.size()` synchronizes with all earlier
+  // contexts and transitions once into EOF.
+  InvokeResult InvokeDirectScanAgg(QueryState& query, std::size_t index,
+                                   uint64_t& remaining, ScanWork& scan_work) {
+    if (auto* const hook = ReadAheadSettings().on_direct_scan_agg_enter.load(std::memory_order_relaxed)) hook(index);
+    if (output_->stopped.load(std::memory_order_acquire)) return InvokeResult::Finished;
+    if (broken_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
+    if (output_->failed.load(std::memory_order_acquire)) return InvokeResult::Cancelled;
+    if (direct_finished_[index]) return InvokeResult::Waiting;
+    if (scan_->IsReading(index) || scan_->HasToRest(query, index)) return InvokeResult::Waiting;
+    auto& local = locals_[index];
+    struct FailGuard {
+      Pipeline& self;
+      bool armed = true;
+      ~FailGuard() {
+        if (armed) self.broken_.store(true, std::memory_order_release);
+      }
+    } guard{*this};
+    PrepareScratch(local.scratch, query);
+    std::optional<ProfileScope> work_phase;
+    if (!plan_->predicates.empty()) {
+      scan_work.runtime_filters = {};
+      scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
+      scan_work.filter_plan = plan_.get();
+      scan_work.scratch = &local.scratch;
+      scan_work.selection = &local.selection;
+    }
+    if (output_->scan_op) work_phase.emplace(output_->scan_op);
+    auto next = NextScanned(query, index, remaining, scan_work);
+    if (work_phase) {
+      if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
+      else work_phase.reset();
+    }
+    if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
+      scan->Input(next.rows - next.hidden);
+      if (output_->filter_op) scan->Output(next.rows - next.hidden);
+    }
+    if (next.summary) {
+      AddSummary(local, *next.summary, next.rows);
+      if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(next.rows);
+      if (output_->op) output_->op->Input(next.rows);
+    }
+    if (next.status == ScanStatus::Skipped) {
+      if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
+      guard.armed = false;
+      remaining -= std::min(remaining, next.rows);
+      return InvokeResult::Ready;
+    }
+    if (next.status != ScanStatus::Ready) {
+      guard.armed = false;
+      if (next.status == ScanStatus::Finished) {
+        direct_finished_[index] = true;
+        local.finished = true;
+        if (finished_inputs_.fetch_add(1, std::memory_order_acq_rel) + 1 == contexts_)
+          return EnterScanEof(query);
+        return InvokeResult::Waiting;
+      }
+      if (next.status == ScanStatus::Yield) {
+        scan_work.read_bytes = 0;
+        return InvokeResult::Ready;
+      }
+      return InvokeResult::Waiting;
+    }
+    if (!next.rows || next.rows > remaining)
+      throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
+    uint64_t count = next.rows;
+    const uint64_t filter_input = next.rows - next.hidden;
+    std::span<const Column> columns = next.columns;
+    Selection selection;
+    local.scratch.place = next.ordinal;
+    remaining -= count;
+    bool reduced = false, borrowed_output = false;
+    uint64_t reduction_rows = 0;
+    if (!next.selection && decimal_product_) {
+      reduced = ReduceDecimal(local, columns, 0, count, index, reduction_rows);
+    } else if (!next.selection && masked_reduction_) {
+      if (auto borrowed = scan_->BorrowOutput(index, count)) {
+        const auto filters = columns;
+        columns = *borrowed;
+        reduced = ReduceMasked(local, filters, columns, 0, count, reduction_rows);
+        if (!reduced)
+          selection = SelectRows(local.scratch, *plan_, filters, 0, count, local.selection, output_->filter_op);
+        borrowed_output = true;
+      }
+    }
+    if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty())) {
+      const auto selected = next.selection ? *next.selection :
+          SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
+      const auto hydrated = [&] {
+        ProfileScope scan(output_->scan_op);
+        return scan_->Hydrate(index, count, selected);
+      }();
+      columns = hydrated.columns;
+      if (hydrated.compacted) count = selected.size();
+      else selection = selected;
+    }
+    const auto survivors = reduced ? reduction_rows : selection ? selection->size() : count;
+    if (filter_input && output_->scan_op) {
+      if (output_->filter_op) {
+        output_->filter_op->Input(filter_input);
+        if (survivors) output_->filter_op->Output(survivors);
+      } else if (survivors) output_->scan_op->Output(survivors);
+    }
+    if (output_->op && survivors) output_->op->Input(survivors);
+    if (!reduced) {
+      SizeScalarState(local);
+      Accumulate(local.scratch, InputPlan(), columns, 0, count,
+                 selection, local.accumulators, local.decimals, collections_);
+    }
+    if (texts_) NoteScanned(scan_work, filter_input, index, local, nullptr);
+    guard.armed = false;
+    return InvokeResult::Ready;
   }
 
   // What a context of the direct path has to do before it takes more rows, if anything.
@@ -4899,7 +5055,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const size_t w = claim;
       lock.unlock();
       if (cursor.stage == 0) {
-        if (auto& bitmap = spill.deferred_bitmaps[w]) {
+        if (auto& bitmap = spill.put_aside[w]) {
           if (cursor.offset < bitmap->SpillExtent()) return write(*bitmap);
           bitmap.reset();
         }
@@ -5159,7 +5315,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     auto& position = spill.flush_offsets[index];
     if (position == SIZE_MAX) return InvokeResult::Waiting;
     auto& group = groups_[index];
-    auto& bitmap = spill.deferred_bitmaps[index];
+    auto& bitmap = spill.put_aside[index];
     auto& state = bitmap ? *bitmap : *group.state;
     if (position == 0) locals_[index].scratch = KernelScratch(resource_.get());
     if (position < state.SpillExtent()) {
@@ -5432,7 +5588,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       while (spill.source < groups_.size()) {
         auto& group = groups_[spill.source];
-        auto& bitmap = spill.deferred_bitmaps[spill.source];
+        auto& bitmap = spill.put_aside[spill.source];
         auto& state = bitmap ? *bitmap : *group.state;
         if (position < state.SpillExtent()) {
           const size_t prefix = &state.plan == plan_.get() ? 0 : plan_->keys.size();
@@ -6136,6 +6292,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       local.accumulators[c].count += summary.present[column] - (summary.extremes[column].validity.size() ? 0 : 2);
     }
   }
+  const std::size_t contexts_;
   std::pmr::vector<Local> locals_;
   // Null unless the scan combines small batches, the first in any order and the second in order.
   std::unique_ptr<std::pmr::vector<Gathered>> gathered_;
@@ -6230,6 +6387,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool reading_ = false, came_in_vain_ = false, has_received_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
+  bool direct_scan_agg_ = false;
+  std::unique_ptr<bool[]> direct_finished_;
+  std::atomic<bool> scan_eof_{false};
   bool direct_table_agg_ = false, direct_table_rows_ = false;
   alignas(64) std::atomic<uint64_t> next_slice_{0};
   std::pmr::vector<TableSlice> table_slices_{resource_.get()};
@@ -8344,6 +8504,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->ordered_output = false;
       }
       if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
+      if (next != plans.rend() && !(*next)->order.empty() && (input->scan || input->table) && !filters && stage->predicates.empty() && !stage->aggregate &&
+          !stage->ExtendsRows() && !stage->single_row && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None)
+        destination->all_rows = input->table ? input->table->num_rows() : input->scan->EstimatedRows().value_or(0);
       if (next != plans.rend() && (*next)->window && !stage->order.empty() && !stage->row_limit)
         destination->totals = WindowTotals::For(stage->schema, *next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))

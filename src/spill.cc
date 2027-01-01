@@ -408,7 +408,8 @@ void EachField(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, P
     write(write, Columns(batch)[c], batch.schema().fields[c].type, 0, rows);
 }
 
-void HasWritten(const std::shared_ptr<QueryBudget>& budget) {
+void HasWritten(const SpillFile& file, const std::shared_ptr<QueryBudget>& budget) {
+  if (file.keeps_others) return;
   // Not before: there may be no room for a frame that the query can do without.
   if (auto& on_disk = budget->state()->on_disk; !on_disk.load(std::memory_order_relaxed)) on_disk.store(true, std::memory_order_relaxed);
 }
@@ -447,7 +448,7 @@ void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::sha
   put(std::as_bytes(std::span(&checksum, 1)));
   flush();
   file.rows_ += batch.num_rows();
-  HasWritten(budget);
+  HasWritten(file, budget);
 }
 
 std::span<const std::byte> SpillWriter::Encode(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, MutableBuffer& into) {
@@ -473,7 +474,7 @@ std::span<const std::byte> SpillWriter::Encode(const Batch& batch, const std::sh
 
 uint64_t SpillWriter::WriteEncoded(SpillFile& file, std::span<const std::byte> frame, uint64_t rows, const std::shared_ptr<QueryBudget>& budget) {
   const auto offset = file.AppendShared(frame, rows);
-  HasWritten(budget);
+  HasWritten(file, budget);
   return offset;
 }
 

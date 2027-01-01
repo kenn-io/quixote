@@ -828,10 +828,7 @@ LENGTH = re.compile(r"(?:(?<= [+-] )|(?<=last )|(?<=up to )|(?<=^  first ))(\d+(
 
 
 def with_long_lengths(random, program):
-    """The same with some lengths of time near the limit, so that their sums do not fit. Not beside `known by`: the engine calculates that moment minus
-    the delay, and ends with an error if that lies more than 292 years ago."""
-    if "known by" in program:
-        return program
+    """The same with some lengths of time near the limit, so that their sums do not fit. The delays stay, as all programs of a file have the same inputs."""
     return "\n".join(line if line.startswith("  known") else re.sub(r"\b\d+(\.\d+)? (ms|s|min|h)\b", lambda match: random.choice(LONG) if random.random() < 0.5 else match[0], line)
                      for line in program.split("\n"))
 

@@ -4197,6 +4197,22 @@ void ParallelSortMaterializeStreamCloseAndLimitStop() {
   }
 }
 
+// A list of no rows is fine for each type, whether there are batches or not. Then nothing has an address.
+void NoRowsOfAnyType() {
+  using namespace quixote::detail;
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const auto table = session.Sql("SELECT nullif(i, 3) AS i, i > 2 AS b, nullif(i > 2, true) AS nb, i::DECIMAL(30,2) AS d, nullif(i, 1)::DECIMAL(9,2) AS nd, i / 2 AS f, "
+                                 "'text ' || i AS s, nullif('a', 'a') AS ns, [i, NULL] AS l, {'a': i, 'b': 'x'} AS st, MAP {'k': i} AS m FROM range(5) AS t(i)").Collect();
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  for (const bool narrow : {true, false}) {
+    for (const auto& batches : {table.batches(), {}}) {
+      const auto none = MaterializeRows(budget, &resource, table.schema(), batches, {}, narrow);
+      CHECK(none.num_rows() == 0 && Columns(none).size() == table.schema().fields.size());
+    }
+  }
+}
+
 void ParallelSortMaterializeNarrowDecimals() {
   using namespace quixote::detail;
   const Schema schema{{
@@ -4800,6 +4816,7 @@ void SortsWithParallelOutput() {
   ParallelSortMaterializeCollectAndStream();
   ParallelSortMaterializeStreamCloseAndLimitStop();
   ParallelSortMaterializeNarrowDecimals();
+  NoRowsOfAnyType();
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
   SortWakesProducersOnceForHalfAQueue();

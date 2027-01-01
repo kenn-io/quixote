@@ -46,6 +46,9 @@ class SpillFile {
   // The same for several threads at once. Returns where the bytes are. Nobody else may append meanwhile.
   uint64_t AppendShared(std::span<const std::byte> bytes, uint64_t rows);
   void Read(uint64_t offset, std::span<std::byte> bytes) const;
+  // Whether these rows go to disk so that the others of their sort can stay in memory. Then the query does not count as one
+  // that goes to disk.
+  bool keeps_others = false;
   // Drops what was appended after the file had this size.
   void Truncate(uint64_t size, uint64_t rows);
  private:
