@@ -504,6 +504,54 @@ void TheOthersRestWhileAFewRead(const std::filesystem::path& dir) {
     }
   }
 }
+// Most of the second row group is not in the cache of the system, so its reads are steps of their own, which the test holds back. The
+// index behind it is there.
+struct HalfInCache final : parquet_scan::File {
+  explicit HalfInCache(const std::string& path) : file(path) {}
+  int64_t size() const override { return static_cast<int64_t>(file.size()); }
+  bool CanReadAvailable() const noexcept override { return true; }
+  size_t ReadAvailable(int64_t offset, std::span<std::byte> to) const override {
+    const auto wanted = static_cast<int64_t>(to.size()), there = offset > size() / 100 * 98 ? wanted : std::clamp<int64_t>(size() / 100 * 52 - offset, 0, wanted);
+    Read(offset, to.first(static_cast<size_t>(there)));
+    return static_cast<size_t>(there);
+  }
+  void Read(int64_t offset, std::span<std::byte> to) const override { std::memcpy(to.data(), file.bytes.data() + offset, to.size()); }
+  const InMemory file;
+};
+// One context has read the first row group, and its last rows wait behind those that the caller has. With much memory, several batches can. The only other one that is not
+// at rest waits for the disk. So one that rests has to hand these rows on. Otherwise the caller waits for a read that they do not need.
+void RowsGoOutWhileAnotherOneReads(const std::filesystem::path& dir) {
+  constexpr uint32_t kRows = 50'000;
+  const auto path = (dir / "half.parquet").string();
+  WriteParquet(Session(MakeTestRuntime({1, 1, 128 << 20}), 128 << 20).Sql("SELECT repeat(CAST(100000 + i AS VARCHAR), 30) AS s FROM range(" + std::to_string(2 * kRows) + ") t(i)"),
+               path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = kRows, .page_rows = 5'000});
+  const auto [runtime, order] = ChosenOrder::Make({2, 1, uint64_t{1} << 30});
+  Session session(runtime, uint64_t{512} << 20);
+  const auto plan = parquet_scan::MakeScan(std::make_shared<HalfInCache>(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kRows);
+  for (uint64_t seed = 0; seed < 20; ++seed) {
+    order->Seed(seed);
+    order->HoldIo();
+    auto stream = QueryAccess::Make(session, std::make_shared<Input>(plan)).Stream();
+    uint64_t rows = 0;
+    const auto take = [&] {
+      order->RunAll();
+      if (!stream.WaitFor(std::chrono::milliseconds(0))) throw std::runtime_error("seed " + std::to_string(seed) + ": the caller waits for the disk after " + std::to_string(rows) + " rows");
+      const auto batch = stream.Next();
+      rows += batch ? batch->num_rows() : 0;
+      return batch.has_value();
+    };
+    // The index of the pages is always a read of its own.
+    for (order->RunAll(); !stream.WaitFor(std::chrono::milliseconds(0)); order->RunAll()) CHECK(order->LetIoGo());
+    // Once the first context is at rest, the other one goes on to its next read.
+    for (size_t batches = 1; rows < kRows; ++batches) {
+      CHECK(take());
+      if (batches == 2 + seed % 5) CHECK(order->LetIoGo());
+    }
+    do order->RunAll(); while (order->LetIoGo());
+    while (take()) while (order->RunAll(), order->LetIoGo()) {}
+    CHECK(rows == 2 * kRows);
+  }
+}
 // The scan of such a source does not say whether rows can wait. So a stream only lets them wait if each context has plenty of memory.
 void OtherSourcesNeedNoMore() {
   const auto [runtime, order] = ChosenOrder::Make({8, 2, 256 << 20});
@@ -549,5 +597,6 @@ int main() {
   RUN(MoreContextsThanParts(dir));
   RUN(LargerLimitsAreEnoughToo(dir));
   RUN(TheOthersRestWhileAFewRead(dir));
+  RUN(RowsGoOutWhileAnotherOneReads(dir));
   RUN(OtherSourcesNeedNoMore());
 }

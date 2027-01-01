@@ -744,8 +744,10 @@ struct RuntimeState : MemoryObserver {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
     std::size_t index = 0, first_parked = SIZE_MAX;
     const auto waits = [](const ExecutionContext& context) { return context.phase == ExecutionContext::Phase::Waiting; };
-    if (whom == QueryState::Whom::BusyOrOne && std::ranges::none_of(*query.contexts_, [&](const auto& context) { return waits(context) && !context.rests; }))
-      if (const auto one = std::ranges::find_if(*query.contexts_, waits); one != query.contexts_->end()) one->rests = false;
+    // One that waits for its own read does not get up before that is over.
+    const auto could_run = [&](const ExecutionContext& context) { return waits(context) && !context.io_pending && !context.io_running; };
+    if (whom == QueryState::Whom::BusyOrOne && std::ranges::none_of(*query.contexts_, [&](const auto& context) { return could_run(context) && !context.rests; }))
+      if (const auto one = std::ranges::find_if(*query.contexts_, could_run); one != query.contexts_->end()) one->rests = false;
     for (auto& context : *query.contexts_) {
       const auto place = index++;
       if (!waits(context)) continue;
