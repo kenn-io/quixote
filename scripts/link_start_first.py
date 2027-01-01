@@ -208,7 +208,7 @@ def main():
     # The wheels of all Python versions come from one folder, and only the binding differs. They get the same order.
     key = hashlib.sha256(Path(__file__).read_bytes())
     for word in inputs:
-        if word.endswith(".a"):
+        if word.endswith(".a") and "nanobind" not in word:
             key.update(Path(word).read_bytes())
     known = library.parent / "start_functions.txt"
     first, *names = (known.read_text().splitlines() if known.is_file() else None) or [""]

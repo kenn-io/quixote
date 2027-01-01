@@ -85,6 +85,10 @@ def test_the_list_is_made_again_only_for_another_library(link, script, monkeypat
     first = places(link())
     monkeypatch.setattr(script, "record", lambda *_: pytest.fail("recorded again"))
     assert places(link()) == first
+    # The binding to Python is another one for each version, and the library that it uses too.
+    shutil.copy(tmp_path / "part1.o", tmp_path / "extra.o")
+    subprocess.run(["ar", "rcs", tmp_path / "libnanobind-static.a", tmp_path / "extra.o"], check=True)
+    assert places(link(str(tmp_path / "libnanobind-static.a"))).keys() == first.keys()
     subprocess.run(["ar", "ds", tmp_path / "libparts.a", "part0.o"], check=True)
     subprocess.run(["ar", "rs", tmp_path / "libparts.a", tmp_path / "part0.o"], check=True)  # The same files, in another order.
     with pytest.raises(pytest.fail.Exception, match="recorded again"):
