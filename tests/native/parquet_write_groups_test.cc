@@ -107,6 +107,7 @@ struct Setting {
   Refused refused = {};
   size_t broken = SIZE_MAX, cancel = SIZE_MAX;  // The call of the file that fails, and after how many steps somebody cancels.
   uint32_t group_rows = 500, page_rows = 128;
+  ParquetCompression compression = ParquetWriteOptions().compression;
   std::filesystem::path disk = {};  // For a sort that does not fit.
   const Table* table = nullptr;     // Instead of Rows().
   size_t odds = 1;                  // See ChosenOrder::LetSomeWait().
@@ -126,6 +127,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
     session.RegisterTable("t", setting.table ? *setting.table : Rows());
     if (setting.copied) session.RegisterQuery("file", ScanParquet(session, {{.file = std::make_shared<test::Remote>(setting.copied)}}));
     ParquetWriteOptions options;
+    options.compression = setting.compression;
     options.row_group_rows = setting.group_rows;
     options.page_rows = std::min(setting.group_rows, setting.page_rows);
     try {
@@ -417,6 +419,24 @@ void Cancelled() {
   }
 }
 
+// What a file needs for the list of its columns grows with it. If there is no memory for a list twice as long, one that is a little longer
+// has to do. So a ninth row group, for which the list with eight places has to grow, takes hardly more than the eighth.
+void LongerLists() {
+  const auto smallest = [](int groups) {
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    const auto table = session.Sql("SELECT range AS i FROM range(" + std::to_string(groups * 4096) + ")").Collect();
+    uint64_t low = 1024, high = 64 << 10;
+    while (high - low > 8) {
+      const auto middle = (low + high) / 2;
+      (Write("SELECT i FROM t", {.limit = middle, .group_rows = 4096, .page_rows = 257, .compression = ParquetCompression::Uncompressed, .table = &table}).error ? low : high) = middle;
+    }
+    return high;
+  };
+  const auto eight = smallest(8), nine = smallest(9);
+  std::cout << "  eight row groups need " << eight << " bytes, nine " << nine << std::endl;
+  CHECK(nine < eight + 600);  // To double the list, it would be about 1,400 more.
+}
+
 // A copy of a file reads the next row groups while an earlier one is not complete, also with not much more memory than a scan needs to
 // read ahead at all. The writer finds out by itself how many of its own fit beside them. Each read is a step of its own here. A file by
 // its path would not do: if the system has it in memory, a context reads a whole row group in one step, and nobody can overtake it.
@@ -465,5 +485,6 @@ int main(int argc, char** argv) {
   if (mine()) RUN(SortOnDisk());
   if (mine()) RUN(BrokenFiles());
   if (mine()) RUN(Cancelled());
+  if (mine()) RUN(LongerLists());
   if (mine()) RUN(CopiesReadAhead());
 }
