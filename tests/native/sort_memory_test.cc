@@ -277,6 +277,21 @@ void OthersTakeMemoryAtAnyMoment(const std::filesystem::path& disk) {
   CHECK(nothing && some && all);
 }
 
+// A scan below the sort reads because there was room for all that it needs. It takes the last of that later, while the sort merges the first runs
+// on disk and rows still come. So such a merge has to leave some room, and takes fewer runs for that.
+void AnEarlyMergeLeavesRoomForTheInput(const std::filesystem::path& disk) {
+  const Free free(4 << 10);
+  for (const uint64_t held : {700, 740, 780}) {
+    Driver sort{.disk = disk, .batches = 60};
+    sort.before_step = [&, taken = std::make_shared<MutableBuffer>()](QueryBudget& budget) {
+      const std::shared_ptr<QueryBudget> own(std::shared_ptr<void>(), &budget);
+      if (!taken->size()) *taken = MutableBuffer::Allocate(own, held << 10);
+      if (sort.given < sort.batches) CHECK(MutableBuffer::Allocate(own, 100 << 10).size());
+    };
+    CHECK(sort.Run() > uint64_t{60} * kBatchRows * 24);  // Some rows went to disk twice.
+  }
+}
+
 // What a sort learns from the rest of the query.
 void ASortHeedsTheOthers(const std::filesystem::path& disk) {
   const Free free(4 << 10);
@@ -513,6 +528,7 @@ int main(int argc, char** argv) {
   }
   RUN(ASortHeedsTheOthers(disk.path));
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
+  RUN(AnEarlyMergeLeavesRoomForTheInput(disk.path));
   RUN(ShortRunsFindABound(disk.path));
   RUN(FewRowsStayInMemory(disk.path));
   RUN(AllThatTheRowsKeepCounts(disk.path));

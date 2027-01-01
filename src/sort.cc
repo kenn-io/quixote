@@ -3349,17 +3349,14 @@ class SortState {
     });
   }
 
-  // The same for a merge while rows still come. The stages below take memory up and down, and a scan lets a thread read if there is room for
-  // what it needs in all at that moment. A merge that takes this room later would let that thread fail. They can get back to the most that
-  // they have had.
-  bool LeavesNothingBelow() const {
-    if (input_finished_) return false;
-    uint64_t heads = 0;
-    for (const auto& run : external_->runs) if (run.head) heads += OwnBytes(*run.head) + NoteBytes();
-    return budget_->state()->StaysShort([&] {
-      const auto below = Below(), now = below - std::min(below, heads);
-      return budget_->state()->Available() < std::max(most_below_ - std::min(most_below_, now), budget_->state()->limit / 8);
-    });
+  // The same for a merge while rows still come, which has the first blocks of `have` runs. A scan lets a thread read if all that it needs has room
+  // at that moment. If the merge took this room later, that thread would fail. Returns how many of the runs leave an eighth of the limit.
+  size_t RunsBesideInput(size_t have) const {
+    if (input_finished_) return have;
+    const auto& state = *budget_->state();
+    if (!budget_->state()->StaysShort([&] { return budget_->state()->Available() < state.limit / 8; })) return have;
+    const auto free = budget_->state()->Available(), kept = state.limit / 8;
+    return have - std::min<uint64_t>(have, (kept - std::min(kept, free) + external_->largest_frame - 1) / external_->largest_frame);
   }
 
   // Whether the index of a merge can take one more row. If there is no memory for that, a smaller frame goes out first.
@@ -3392,7 +3389,12 @@ class SortState {
             external_->refused = 0;
             run.eof = !run.head;
             run.row = 0;
-            if (!external_->emitted && (external_->final_merge ? LeavesNothingAbove() : LeavesNothingBelow())) MergeFewer(have + 1);
+            if (external_->emitted) return;
+            if (external_->final_merge) {
+              if (LeavesNothingAbove()) MergeFewer(have + 1);
+            } else if (const auto fit = RunsBesideInput(have + 1); fit <= have) {
+              MergeFewer(2 * std::max<size_t>(fit, 1));  // It takes half of these.
+            }
           });
           return InvokeResult::Ready;
         }
