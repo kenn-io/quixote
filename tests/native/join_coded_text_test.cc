@@ -22,6 +22,7 @@
 
 #include "batch.h"
 #include "check.h"
+#include "join.h"
 #include "memory.h"
 #include "pipeline.h"
 #include "query.h"
@@ -449,18 +450,20 @@ void LongTextsTakeNoRoom() {
 // The left rows of a join that does not fit into memory wait on disk, as texts. What comes out of it can go on through another join.
 void LeftTextsOnDisk() {
   const Directory directory;
-  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 2, .memory_limit = 64 << 20, .spill_directory = directory.path});
-  Session session(runtime, 32 << 20);
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 2, .spill_directory = directory.path});
+  Session session(runtime);
   const auto scan = std::make_shared<TextScan>(6000);
   session.RegisterQuery("f", QueryAccess::Make(session, std::make_shared<Input>(scan)));
-  session.Execute("CREATE TABLE w AS SELECT i AS wid, 'w' || i % 3 || repeat('x', 90) AS wide FROM range(1500, 7500) AS t(i)");
+  session.Execute("CREATE TABLE w AS SELECT i AS wid, 'w' || i % 3 AS wide FROM range(1500, 7500) AS t(i)");
   session.Execute("CREATE TABLE a AS SELECT i AS aid, 'name ' || i % 8 AS name FROM range(100) AS t(i)");
-  for (const std::string type : {"", "FULL "}) {
+  for (const std::string type : {"", "LEFT ", "FULL "}) {
     const auto query = session.Sql("SELECT s, wide, name, count(*), sum(v) FROM f " + type + "JOIN w ON v = wid LEFT JOIN a ON k = aid GROUP BY ALL");
     const auto wanted = SortedRows(query.Collect());
-    const auto groups = query.Collect({.memory_limit = 512 << 10, .profile = true});
+    const JoinsGoToDisk always;
+    const auto groups = query.Collect({.profile = true});
     CHECK(scan->coded == std::set<std::string>{"s"});
-    CHECK(SortedRows(groups) == wanted && groups.profile()->total_spilled_bytes > 0);
+    CHECK(groups.profile()->total_spilled_bytes > 0);
+    CHECK(SortedRows(groups) == wanted);
   }
 }
 
