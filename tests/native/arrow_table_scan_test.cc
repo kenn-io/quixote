@@ -15,6 +15,7 @@
 
 #include "check.h"
 #include "group_look.h"
+#include "interchange/dictionary_keys.h"
 #include "interchange/table_scan.h"
 #include "query.h"
 #include "query_work.h"
@@ -857,23 +858,16 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
     CHECK(Number(tight.Sql("SELECT count(*) AS n FROM big WHERE k = k").Collect()) == kRows);
   }
 
-  // 6c. Low-reuse dictionary (entries > rows, WorthADictionary == false) still splits by decoded bytes and charges budget_.
+  // 6c. Low-reuse dictionary (WorthADictionary == false) still splits by decoded bytes and charges budget_.
   {
-    constexpr int64_t kEntries = 300;
+    constexpr int64_t kEntries = 8000;
     constexpr int64_t kRows = 200;
+    CHECK(!interop::WorthADictionary(kEntries, static_cast<uint64_t>(kRows)));
     const std::string payload(32768, 'z');
-    std::string dict_bytes;
-    dict_bytes.reserve(kEntries * payload.size());
-    std::vector<int32_t> dict_off;
-    dict_off.reserve(kEntries + 1);
-    dict_off.push_back(0);
-    for (int64_t i = 0; i < kEntries; ++i) {
-      dict_bytes.append(payload);
-      dict_off.push_back(static_cast<int32_t>(dict_bytes.size()));
-    }
-    std::vector<int32_t> codes(kRows);
-    std::iota(codes.begin(), codes.end(), 0);
-    const void* dbufs[3] = {nullptr, dict_off.data(), dict_bytes.data()};
+    std::vector<int32_t> dict_off(static_cast<size_t>(kEntries + 1), static_cast<int32_t>(payload.size()));
+    dict_off[0] = 0;
+    std::vector<int32_t> codes(kRows, 0);
+    const void* dbufs[3] = {nullptr, dict_off.data(), payload.data()};
     const void* kbufs[2] = {nullptr, codes.data()};
     const void* rbufs[1] = {nullptr};
     auto drop_a = [](ArrowArray* a) { a->release = nullptr; };

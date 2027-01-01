@@ -326,8 +326,8 @@ def test_large_repeated_dictionary_splits_bytes_and_computes_char_lengths():
                         batches += 1
                         del b, batch
                 assert rows == n
-                assert batches >= n // 4
-                assert max_batch_rows <= 4
+                assert batches >= n // 8
+                assert max_batch_rows <= 8
 
             # length(d) and octet_length(d) evaluate per dictionary entry without decoding 2.56 GiB.
             session.register("fa", session.from_arrow(tbl))
@@ -335,8 +335,22 @@ def test_large_repeated_dictionary_splits_bytes_and_computes_char_lengths():
             assert pa.table(session.sql("SELECT sum(octet_length(d)) AS s FROM t").collect())["s"].to_pylist() == [n * 65_536]
             assert pa.table(session.sql("SELECT sum(length(d)) AS s FROM fa").collect())["s"].to_pylist() == [n * 65_536]
 
-            # Multi-column predicate (cannot use coded entry filter) still decodes in byte-bounded slices.
-            assert pa.table(session.sql("SELECT count(*) AS n FROM t WHERE d = d").collect())["n"].to_pylist() == [n]
+            # Multi-column predicate across two distinct dictionary columns (hits filter_decode_ rather than
+            # single-column entry filters) decodes in byte-bounded slices with both matches and mismatches.
+            pair_tbl = pa.table({
+                "d": pa.DictionaryArray.from_arrays(
+                    pa.array([i & 1 for i in range(n)], type=pa.int32()),
+                    pa.array([big_str, "y" * 65_536], type=pa.string()),
+                ),
+                "e": pa.DictionaryArray.from_arrays(
+                    pa.array([i & 1 for i in range(n)], type=pa.int32()),
+                    pa.array([big_str, "z" * 65_536], type=pa.string()),
+                ),
+            })
+            session.register("pair_t", pair_tbl)
+            assert pa.table(session.sql("SELECT count(*) AS n FROM pair_t WHERE d = e").collect())["n"].to_pylist() == [n // 2]
+            session.unregister("pair_t")
+            del pair_tbl
 
             # GROUP BY keeps dictionary codes without decoding.
             grouped = pa.table(session.sql("SELECT d, count(*) AS c FROM t GROUP BY d").collect())
@@ -348,17 +362,17 @@ def test_large_repeated_dictionary_splits_bytes_and_computes_char_lengths():
 
 
 def test_insert_into_large_repeated_dictionary_splits_offsets_and_preserves_on_limit():
-    # 2,000 rows referencing one 32 KiB string = 64 MiB decoded (< 100 KiB in Arrow).
+    # 256 rows referencing one 16 KiB string = 4 MiB decoded (~17 KiB in Arrow).
     # Newly decoded text buffers must be charged to the query budget so tight limits raise
     # ResourceLimitError on both collect() and a single-row INSERT, leaving the table unchanged.
-    n = 2_000
-    big_str = "x" * (32 * 1024)
+    n = 256
+    big_str = "x" * (16 * 1024)
     tbl = pa.table({
         "k": pa.DictionaryArray.from_arrays(pa.array([0] * n, pa.int16()), pa.array([big_str], pa.string())),
     })
 
-    with make_runtime(cpu_threads=1, memory_limit=32 << 20) as runtime:
-        with qe.Session(runtime, query_memory_limit=4 << 20) as session:
+    with make_runtime(cpu_threads=1, memory_limit=16 << 20) as runtime:
+        with qe.Session(runtime, query_memory_limit=1 << 20) as session:
             with pytest.raises(qe.ResourceLimitError):
                 session.from_arrow(tbl).select("k").collect()
 
@@ -367,19 +381,19 @@ def test_insert_into_large_repeated_dictionary_splits_offsets_and_preserves_on_l
                 session.execute("INSERT INTO t VALUES ('tiny')")
             assert pa.table(session.sql("SELECT count(*) AS n, sum(length(k)) AS s FROM t").collect()).to_pydict() == {
                 "n": [n],
-                "s": [n * 32 * 1024],
+                "s": [n * 16 * 1024],
             }
             session.unregister("t")
     assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
 
     # With enough budget, INSERT materializes through the byte-split scan and preserves exact totals.
-    with make_runtime(cpu_threads=2, memory_limit=512 << 20) as runtime:
-        with qe.Session(runtime, query_memory_limit=256 << 20) as session:
+    with make_runtime(cpu_threads=2, memory_limit=64 << 20) as runtime:
+        with qe.Session(runtime, query_memory_limit=16 << 20) as session:
             session.register("t", tbl)
             session.execute("INSERT INTO t VALUES ('tiny')")
             assert pa.table(session.sql("SELECT count(*) AS n, sum(length(k)) AS s FROM t").collect()).to_pydict() == {
                 "n": [n + 1],
-                "s": [n * 32 * 1024 + 4],
+                "s": [n * 16 * 1024 + 4],
             }
             session.unregister("t")
     assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0

@@ -760,7 +760,8 @@ class State final : public ScanState {
     if (!ready_.load(std::memory_order_acquire)) OpenOnce();
     const uint64_t share = PerContextShare();
     const uint64_t entry_budget = std::min<uint64_t>(256 * 1024, share);
-    const uint64_t byte_budget = DecodeByteBudget(work, entry_budget);
+    const uint64_t decode_cap = std::min<uint64_t>(2 * 1024 * 1024, share);
+    const uint64_t byte_budget = DecodeByteBudget(work, decode_cap);
     if (byte_length_cols_) {
       max_rows = std::min(max_rows, std::max<uint64_t>(64, share / (9 * byte_length_cols_)));
     }
