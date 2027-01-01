@@ -948,7 +948,7 @@ class SortState {
           cut_.first = batches_.size();
           batches_.push_back(*batch);
           batch_numbers_.push_back(batch_ordinal);
-          StartCutPass(query, Cut::Phase::Take, 1);
+          StartTake(query);
           return InvokeResult::Ready;
         }
         const auto index = batches_.size();
@@ -2159,7 +2159,9 @@ class SortState {
   // are there, the input is so large that all rows go to disk.
   struct Split {
     bool active = false, tried = false;
-    std::pmr::vector<std::optional<Batch>> parts;  // Of a pass: the rows after the bound, for each batch.
+    // Of a pass: the rows after the bound, for each batch. If that are all of its rows, the batch itself is not changed.
+    struct Part { std::optional<Batch> rows; uint64_t number = 0; bool whole = false; };
+    std::pmr::vector<Part> parts;
     std::pmr::vector<Batch> batches;               // The lists after a pass. They have their memory before it begins.
     std::pmr::vector<uint64_t> numbers;
     std::pmr::vector<Batch> last;                  // Rows after the bound that are not on disk yet.
@@ -2492,7 +2494,8 @@ class SortState {
       if (output_->totals) output_->totals->Add(batches_[b]);
       if (!unordered_input_) batch_numbers_[b] = NextNumber(batches_[b].num_rows());
     }
-    StartCutPass(query, split_.active ? Cut::Phase::Take : Cut::Phase::Drop, batches_.size() - cut_.first);
+    if (split_.active) StartTake(query);
+    else StartCutPass(query, Cut::Phase::Drop, batches_.size() - cut_.first);
   }
 
   uint64_t CountBeforeCandidate(const Batch& batch, uint64_t number) const {
@@ -2612,12 +2615,31 @@ class SortState {
     return true;
   }
 
+  // Room for some more entries. A list at least doubles, so that it is not copied for every few of them.
+  template <class T>
+  static void MakeListRoom(std::pmr::vector<T>& list, std::size_t more) {
+    if (const auto all = list.size() + more; all > list.capacity()) list.reserve(std::max(all, 2 * list.capacity()));
+  }
+
+  // Divides the new batches too. All lists get their room before, so that EndSplit() needs none. If there is none, no row stays.
+  void StartTake(QueryState& query) {
+    const auto passed = batches_.size() - cut_.first;
+    if (GetsMemory([&] {
+          MakeListRoom(split_.last, passed), MakeListRoom(split_.last_numbers, passed);
+          MakeListRoom(batches_, passed), MakeListRoom(batch_numbers_, passed);
+        })) return StartCutPass(query, Cut::Phase::Take, passed);
+    cut_.rows = RowsOf(batches_);
+    WriteAll(cut_.first);
+    query.Wake();
+  }
+
   // Takes the rows after the bound out of a batch. If there is no memory for that, the batch stays as it is.
-  void SplitBatch(Batch& batch, uint64_t number, std::optional<Batch>& last) {
+  void SplitBatch(Batch& batch, uint64_t number, Split::Part& last) {
     if (!GetsMemory([&] { Divide(batch, number, last); })) split_refused_.store(true, std::memory_order_relaxed);
   }
-  // `batch` keeps the rows before the bound, and `last` gets the others.
-  void Divide(Batch& batch, uint64_t number, std::optional<Batch>& last) const {
+  // `batch` keeps the rows before the bound, and `last` gets the others. Equal rows of both keep their order, because those that
+  // the batch keeps are the first of them.
+  void Divide(Batch& batch, uint64_t number, Split::Part& last) const {
     const auto rows = batch.num_rows();
     std::pmr::vector<SortRow> first(resource_.get()), others(resource_.get());
     uint64_t next = 0;
@@ -2627,21 +2649,20 @@ class SortState {
     });
     for (; next < rows; ++next) others.push_back({0, next});
     if (others.empty()) return;
+    last.number = spill_ordinals_ ? number + first.size() : number;
+    last.whole = first.empty();
+    if (last.whole) {
+      last.rows = batch;
+      return;
+    }
     const auto gather = [&](const auto& list) {
       return GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1), std::span<const SortRow>(list), true);
     };
-    if (first.empty()) {
-      last.emplace(std::exchange(batch, gather(first)));
-      return;
-    }
     auto kept = gather(first);
-    last.emplace(gather(others));
+    last.rows = gather(others);
     batch = std::move(kept);
   }
-  // Equal rows of both parts keep their order: those that the batch keeps are the first of them.
-  uint64_t NumberOfLast(uint64_t number, const Batch& first) const { return spill_ordinals_ ? number + first.num_rows() : number; }
 
-  // Equal rows of one batch keep their order if its last rows stand behind the others.
   InvokeResult EndSplit(QueryState& query) {
     const bool takes = std::exchange(cut_.phase, Cut::Phase::None) == Cut::Phase::Take;
     const bool refused = split_refused_.exchange(false, std::memory_order_relaxed);
@@ -2652,12 +2673,9 @@ class SortState {
       for (std::size_t b = 0; b < passed; ++b) {
         auto& batch = batches_[cut_.first + b];
         const auto number = batch_numbers_[cut_.first + b];
-        if (auto& part = split_.parts[b]) {
-          split_.last_numbers.push_back(NumberOfLast(number, batch));
-          split_.last.push_back(*part);
-          part.reset();
-        }
-        if (!batch.num_rows()) continue;
+        const auto part = std::exchange(split_.parts[b], {});
+        if (part.rows) split_.last.push_back(*part.rows), split_.last_numbers.push_back(part.number);
+        if (part.whole) continue;
         cut_.rows += batch.num_rows();
         if (kept < cut_.first + b) batches_[kept] = std::move(batch);
         batch_numbers_[kept++] = number;
@@ -2669,34 +2687,33 @@ class SortState {
       MaybeFlush(query);
       return InvokeResult::Ready;
     }
-    split_.batches.clear(), split_.numbers.clear();
-    if (!refused) {
+    if (takes) {
+      // A batch in one piece can have rows of both kinds. So none of the new ones may stay among those that the sort keeps.
       for (std::size_t b = 0; b < passed; ++b) {
-        if (!split_.parts[b]) continue;
-        split_.batches.push_back(*split_.parts[b]);
-        split_.numbers.push_back(NumberOfLast(batch_numbers_[b], batches_[b]));
+        const auto part = std::exchange(split_.parts[b], {});
+        if (part.rows && !part.whole) batches_.push_back(*part.rows), batch_numbers_.push_back(part.number);
       }
-      split_.writes = split_.batches.size();
-    } else {
-      split_.batches.insert(split_.batches.end(), batches_.begin(), batches_.begin() + std::ptrdiff_t(cut_.first));
-      split_.numbers.insert(split_.numbers.end(), batch_numbers_.begin(), batch_numbers_.begin() + std::ptrdiff_t(cut_.first));
+      cut_.rows = RowsOf(batches_);
+      WriteAll(cut_.first);
+      return InvokeResult::Ready;
     }
+    split_.batches.clear(), split_.numbers.clear();
+    for (std::size_t b = 0; b < passed && !refused; ++b)
+      if (const auto& part = split_.parts[b]; part.rows) split_.batches.push_back(*part.rows), split_.numbers.push_back(part.number);
+    split_.writes = split_.batches.size();
     for (std::size_t b = 0; b < passed; ++b) {
-      const auto& batch = batches_[cut_.first + b];
-      const auto number = batch_numbers_[cut_.first + b];
-      if (batch.num_rows()) split_.batches.push_back(batch), split_.numbers.push_back(number);
-      if (refused && split_.parts[b]) split_.batches.push_back(*split_.parts[b]), split_.numbers.push_back(NumberOfLast(number, batch));
-      split_.parts[b].reset();
+      const auto part = std::exchange(split_.parts[b], {});
+      if (refused || !part.whole) split_.batches.push_back(batches_[b]), split_.numbers.push_back(batch_numbers_[b]);
+      if (refused && part.rows && !part.whole) split_.batches.push_back(*part.rows), split_.numbers.push_back(part.number);
     }
     batches_.swap(split_.batches);
     batch_numbers_.swap(split_.numbers);
     std::pmr::vector<Batch>(resource_.get()).swap(split_.batches);
     cut_.rows = RowsOf(batches_);
     indexed_batches_ = 0;
-    claims_.Has(OwnBytes(batches_) + OwnBytes(split_.last));
+    claims_.Has(OwnBytes(batches_));
     if (refused) {
-      // A batch in one piece can have rows of both kinds. So none of the new ones may stay among those that the sort keeps.
-      WriteAll(takes ? cut_.first : batches_.size());
+      WriteAll();
       return InvokeResult::Ready;
     }
     split_.active = true;
@@ -2707,14 +2724,22 @@ class SortState {
 
   // Writes the rows after the bound that have come since the last time.
   void WriteLast() {
+    if (!GetsMemory([&] {
+          MakeListRoom(batches_, split_.last.size()), MakeListRoom(batch_numbers_, split_.last.size());
+        })) return WriteAll();
     split_.writes = split_.last.size();
+    JoinLast();
+    ForgetOrder();
+    BeginRun(split_.writes);
+  }
+
+  // Puts these rows before the others, as batches like them.
+  void JoinLast() {
     batches_.insert(batches_.begin(), split_.last.begin(), split_.last.end());
     batch_numbers_.insert(batch_numbers_.begin(), split_.last_numbers.begin(), split_.last_numbers.end());
     cut_.rows += RowsOf(split_.last);
     split_.last.clear();
     split_.last_numbers.clear();
-    ForgetOrder();
-    BeginRun(split_.writes);
   }
 
   // From now on, the sort treats all rows alike. The first `kept` batches are those that it has kept, and come before the rows
@@ -2722,18 +2747,16 @@ class SortState {
   void EndKeeping(std::size_t kept) {
     split_.active = false;
     split_.writes = kept;
-    batches_.insert(batches_.begin() + std::ptrdiff_t(kept), split_.last.begin(), split_.last.end());
-    batch_numbers_.insert(batch_numbers_.begin() + std::ptrdiff_t(kept), split_.last_numbers.begin(), split_.last_numbers.end());
-    cut_.rows += RowsOf(split_.last);
-    split_.last.clear();
-    split_.last_numbers.clear();
     cut_.bound.reset();
     budget_->state()->on_disk.store(true, std::memory_order_relaxed);
   }
 
   void WriteAll(std::size_t kept = SIZE_MAX) {
     if (split_.active) EndKeeping(std::min(kept, batches_.size()));
-    if (!split_.writes) return BeginRun();
+    if (!split_.writes) {
+      JoinLast();
+      return BeginRun();
+    }
     ForgetOrder();
     BeginRun(split_.writes);
   }
@@ -2905,7 +2928,7 @@ class SortState {
       AddRun(0, front);
     };
     const bool front = split_.writes && !split_.active;  // See EndKeeping().
-    if (run_batches_ && run_batches_ < batches_.size()) {
+    if (run_batches_ && (run_batches_ < batches_.size() || !split_.last.empty())) {
       cut_.rows -= RowsOf(std::span(batches_).first(run_batches_));
       batches_.erase(batches_.begin(), batches_.begin() + run_batches_);
       batch_numbers_.erase(batch_numbers_.begin(), batch_numbers_.begin() + run_batches_);
@@ -2914,14 +2937,19 @@ class SortState {
       split_.writes -= std::min(split_.writes, run_batches_);
       if (split_.writes) {
         BeginRun(split_.writes);
-      } else if (!split_.active) {
-        BeginRun();
-      } else if (!split_.last.empty()) {
+      } else if (split_.active && !split_.last.empty()) {
         WriteLast();
-      } else {  // The other rows stay.
-        run_batches_ = 0;
-        if (input_finished_) FinishIndex();
-        else TakeIndex();
+      } else {
+        if (!split_.active) JoinLast();
+        // The other rows stay: those before the bound or, after a split that was no use, as the first ones of the next run. Each
+        // run more is one that the contexts may not be able to merge together.
+        if (split_.active || (front && !input_finished_)) {
+          run_batches_ = 0;
+          if (input_finished_) FinishIndex();
+          else TakeIndex();
+        } else {
+          BeginRun();
+        }
       }
       return InvokeResult::Ready;
     }
@@ -5309,7 +5337,7 @@ std::optional<Column> TryGatherFixedColumn(const std::shared_ptr<QueryBudget>& b
     MutableBuffer validity;
     if (any_nulls && field.nullable) {
       validity = MutableBuffer::Allocate(budget, (rows.size() + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
+      std::fill_n(validity.data(), validity.size(), std::byte{});
     }
     auto* out = values.data();
     auto* valid = reinterpret_cast<uint8_t*>(validity.data());
@@ -5411,7 +5439,7 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
     MutableBuffer validity;
     if (has_null) {
       validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
+      std::fill_n(validity.data(), validity.size(), std::byte{});
     }
     auto* valid = reinterpret_cast<uint8_t*>(validity.data());
 
@@ -5521,11 +5549,11 @@ Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_re
     auto values = MutableBuffer::Allocate(budget, field.type == Type::Boolean ?
         (count + 7) / 8 : CheckedSize(count, width));
     auto* out = values.data();
-    std::memset(out, 0, values.size());
+    std::fill_n(out, values.size(), std::byte{});  // Without rows there is no address, which memset() does not take.
     MutableBuffer validity;
     if (field.nullable) {
       validity = MutableBuffer::Allocate(budget, (count + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
+      std::fill_n(validity.data(), validity.size(), std::byte{});
     }
     auto* valid = validity.data();
     for (std::size_t i = 0; i < count; ++i) {

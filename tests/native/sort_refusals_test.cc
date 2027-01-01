@@ -331,7 +331,13 @@ int main(int argc, char** argv) {
       const auto before = SortsSplit().load();
       const auto got = sort.Run(kib << 10, disk.path);
       CHECK(!got.failed && SortsSplit() == before + 1);
-      RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, tally, all ? std::vector<size_t>{1, 3, 12, SIZE_MAX} : std::vector<size_t>{1, 12}), CancelEach(sort, kib << 10, disk.path, !all);
+      // One refusal hardly ever ends in the memory error. It did in every second place when the sort left so many runs that only one
+      // context could merge them, because that one cannot begin again.
+      Tally once;
+      RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, once, {1}), CancelEach(sort, kib << 10, disk.path, !all);
+      CHECK(once.failed * 4 < once.runs);
+      tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
+      RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, tally, all ? std::vector<size_t>{3, 12, SIZE_MAX} : std::vector<size_t>{12});
     }
   }
   // Rows with equal keys stay in the order of the input, which comes in another order here, also where a border between two parts
