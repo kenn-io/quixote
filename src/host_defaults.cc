@@ -264,26 +264,29 @@ std::optional<std::string> ReadSmallFileAt(int dirfd, const char* path) {
   return bytes < 0 ? std::nullopt : std::optional(std::move(text));
 }
 
-struct ProcessCgroups {
-  CgroupPaths paths;
+struct ProcessCgroupMounts {
   CgroupMounts mounts;
   bool have_mountinfo = false;
 };
 
-// Read /proc/self/cgroup and /proc/self/mountinfo once per process so
-// HostDefaults(), PhysicalCores(), and AvailableMemory() do not each re-parse mountinfo.
-const ProcessCgroups& CurrentCgroups() {
+// Read /proc/self/mountinfo once per process so HostDefaults(), PhysicalCores(),
+// and AvailableMemory() do not each re-parse mountinfo.
+const ProcessCgroupMounts& CurrentCgroupMounts() {
   return MadeOnce([] {
-    ProcessCgroups out;
-    if (auto proc_cgroup = ReadSmallFile("/proc/self/cgroup")) {
-      out.paths = ParseProcSelfCgroup(*proc_cgroup);
-    }
+    ProcessCgroupMounts out;
     if (auto proc_mountinfo = ReadSmallFile("/proc/self/mountinfo")) {
       out.mounts = ParseProcSelfMountinfo(*proc_mountinfo);
       out.have_mountinfo = true;
     }
     return out;
   });
+}
+
+CgroupPaths CurrentCgroupPaths() {
+  if (auto proc_cgroup = ReadSmallFile("/proc/self/cgroup")) {
+    return ParseProcSelfCgroup(*proc_cgroup);
+  }
+  return {};
 }
 #endif
 
@@ -425,9 +428,10 @@ std::size_t PhysicalCores() {
   return MadeOnce([]() -> std::size_t {
 #ifdef __linux__
     // Where each core has one thread, one small file says so. Else it takes one for each core via openat.
-    const auto& cgroups = CurrentCgroups();
+    const auto paths = CurrentCgroupPaths();
+    const auto& mounts = CurrentCgroupMounts();
     return CountPhysicalCores("/sys/devices/system/cpu", AffinityCpus(),
-                              ReadCgroupCpuLimit(cgroups.paths, cgroups.mounts, cgroups.have_mountinfo));
+                              ReadCgroupCpuLimit(paths, mounts.mounts, mounts.have_mountinfo));
 #elif defined(__APPLE__)
     uint32_t cores = 0;
     std::size_t size = sizeof(cores);
@@ -674,13 +678,14 @@ namespace {
 struct MemoryGroup { std::filesystem::path dir; bool v2; };
 std::vector<MemoryGroup> MemoryGroups() {
   std::vector<MemoryGroup> groups;
-  const auto& cgroups = CurrentCgroups();
+  const auto paths = CurrentCgroupPaths();
+  const auto& mounts = CurrentCgroupMounts();
   const auto add = [&](const std::vector<CgroupMount>& found, const char* usual, const std::string& path, bool v2) {
-    for (const auto& target : ResolveWithFallback(found, cgroups.have_mountinfo, usual, path))
+    for (const auto& target : ResolveWithFallback(found, mounts.have_mountinfo, usual, path))
       WalkCgroupHierarchy(target.mount_point, target.relative_path, [&](const std::filesystem::path& dir) { groups.push_back({dir, v2}); });
   };
-  if (cgroups.paths.v2) add(cgroups.mounts.v2, "/sys/fs/cgroup", *cgroups.paths.v2, true);
-  if (cgroups.paths.v1_memory) add(cgroups.mounts.v1_memory, "/sys/fs/cgroup/memory", *cgroups.paths.v1_memory, false);
+  if (paths.v2) add(mounts.mounts.v2, "/sys/fs/cgroup", *paths.v2, true);
+  if (paths.v1_memory) add(mounts.mounts.v1_memory, "/sys/fs/cgroup/memory", *paths.v1_memory, false);
   return groups;
 }
 }  // namespace
@@ -692,7 +697,7 @@ std::optional<uint64_t> AvailableMemory([[maybe_unused]] FilePages free) noexcep
   const auto meminfo = ReadSmallFile("/proc/meminfo");
   auto available = meminfo ? ParseMemAvailable(*meminfo) : std::nullopt;
   if (!available) return std::nullopt;
-  for (const auto& [dir, v2] : MadeOnce([] { return MemoryGroups(); })) {
+  for (const auto& [dir, v2] : MemoryGroups()) {
     const auto limit = ReadSmallFile(dir / (v2 ? "memory.max" : "memory.limit_in_bytes"));
     const auto bytes = limit ? ParseCgroupMemoryMax(*limit, 0) : std::nullopt;
     if (!bytes) continue;
@@ -749,9 +754,10 @@ RuntimeOptions RuntimeOptions::HostDefaults() {
   constexpr uint64_t kFallbackMemoryLimit = 512ULL * 1024 * 1024;
   RuntimeOptions options;
 #ifdef __linux__
-  const auto& cgroups = detail::CurrentCgroups();
+  const auto paths = detail::CurrentCgroupPaths();
+  const auto& mounts = detail::CurrentCgroupMounts();
   options.cpu_threads = detail::DetectHostCpuThreads(
-      detail::ReadCgroupCpuLimit(cgroups.paths, cgroups.mounts, cgroups.have_mountinfo));
+      detail::ReadCgroupCpuLimit(paths, mounts.mounts, mounts.have_mountinfo));
 #else
   options.cpu_threads = detail::DetectHostCpuThreads();
 #endif
@@ -761,7 +767,7 @@ RuntimeOptions RuntimeOptions::HostDefaults() {
   uint64_t limit = host_memory / 10 * 8;
 #ifdef __linux__
   // It is less than the memory of the host.
-  if (const auto container = detail::ReadCgroupMemoryLimit(cgroups.paths, cgroups.mounts, cgroups.have_mountinfo, host_memory))
+  if (const auto container = detail::ReadCgroupMemoryLimit(paths, mounts.mounts, mounts.have_mountinfo, host_memory))
     limit = detail::DefaultLimitInContainer(*container);
 #endif
   options.memory_limit = limit ? limit : kFallbackMemoryLimit;
