@@ -1287,7 +1287,13 @@ void QueryState::WakeTeam(std::size_t size) noexcept {
 }
 
 void QueryState::Wake() noexcept {
-  if (team_here && team_here->query_ == this) return WakeTeam(team_here->size_);
+  if (team_here && team_here->query_ == this) WakeTeam(team_here->size_);
+  else WakeAll();
+  // The query can have ended by now.
+  if (after_wake) after_wake();
+}
+
+void QueryState::WakeAll() noexcept {
   auto state = wake_state_.load();
   while (!(state & 1)) {
     if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
