@@ -732,7 +732,7 @@ class ColumnEncoder : public EncodedColumn {
         const auto& column = Columns(slice.batch)[source_index_];
         const auto index = column.offset + slice.begin + slice_offset_;
         // The row group's batch leases remain live through chunk publication.
-        input = {column.values.data() + index * sizeof(Word), count * sizeof(Word)};
+        input = {column.values.data() + index * sizeof(Word), static_cast<size_t>(count * sizeof(Word))};
         row = valid_rows = count;
         slice_offset_ += count;
         if (slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
