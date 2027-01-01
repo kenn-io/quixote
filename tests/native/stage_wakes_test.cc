@@ -562,6 +562,24 @@ void LockFreeTableAggregateEndsCleanly() {
       }
     }
   }
+
+  // 8. Tight query memory limit falls back to the locked path instead of failing on table_slices_.
+  {
+    const struct ResetStep {
+      ~ResetStep() { ReadAheadSettings().step_rows = rows; }
+      const uint64_t rows = ReadAheadSettings().step_rows.exchange(4);
+    } reset;
+    // 10,000 rows at step_rows=4 -> 2,500 slices (~80 KiB), exceeding a 64 KiB query memory limit.
+    constexpr size_t kRows = 10000;
+    const Table table = make_table(1, kRows, 3);
+    constexpr uint64_t kTight = 64 << 10;
+    const auto runtime = MakeTestRuntime({4, 1, 16 << 20});
+    Session session(runtime, kTight);
+    session.RegisterTable("tight_t", table);
+    const auto got = session.Sql("SELECT sum(b), count(a) FROM tight_t").Collect();
+    CHECK(Values(got, 0) == Cells{static_cast<int64_t>(kRows * 3)} &&
+          Values(got, 1) == Cells{static_cast<int64_t>(kRows)});
+  }
 }
 // A step takes two rows of a table or a stage, and all threads take part in each round of a recursion.
 struct SmallSteps {

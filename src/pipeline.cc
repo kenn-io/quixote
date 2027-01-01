@@ -1017,47 +1017,59 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
       const auto batches = input_->table->batches();
       bool needs_slices = false;
-      for (size_t b = 0; b < batches.size(); ++b) {
+      size_t slice_count = 0;
+      for (size_t b = 0; b < batches.size();) {
         const uint64_t n = batches[b].num_rows();
         if (n > step) {
           needs_slices = true;
-          break;
-        }
-        if (n && b + 1 < batches.size()) {
-          const uint64_t next_n = batches[b + 1].num_rows();
-          if (next_n && n + next_n <= step) {
-            needs_slices = true;
-            break;
+          slice_count += static_cast<size_t>((n + step - 1) / step);
+          ++b;
+        } else if (!n) {
+          ++slice_count;
+          ++b;
+        } else {
+          const size_t first = b;
+          uint64_t left = step - n;
+          ++b;
+          while (b < batches.size() && (b - first) <= 32) {
+            const uint64_t next_n = batches[b].num_rows();
+            if (!next_n || next_n > left) break;
+            left -= next_n;
+            ++b;
           }
+          if (b - first > 1) needs_slices = true;
+          ++slice_count;
         }
       }
       if (needs_slices) {
-        const uint64_t total_rows = input_->table->num_rows();
-        const size_t est_by_rows = static_cast<size_t>((total_rows + step - 1) / step);
-        const size_t est_by_batches = (batches.size() + 32) / 33;
-        table_slices_.reserve(std::max<size_t>({size_t{1}, est_by_rows, est_by_batches}));
-        for (size_t b = 0; b < batches.size();) {
-          const uint64_t n = batches[b].num_rows();
-          if (n > step) {
-            for (uint64_t off = 0; off < n; off += step) {
-              table_slices_.push_back({b, 1, off, std::min(step, n - off)});
-            }
-            ++b;
-          } else if (!n) {
-            table_slices_.push_back({b, 1, 0, 0});
-            ++b;
-          } else {
-            const size_t first = b;
-            uint64_t left = step - n;
-            ++b;
-            // Group adjacent whole small batches up to `step` rows (at most 32 following, matching Acquire).
-            while (b < batches.size() && (b - first) <= 32) {
-              const uint64_t next_n = batches[b].num_rows();
-              if (!next_n || next_n > left) break;
-              left -= next_n;
+        const uint64_t slice_bytes = static_cast<uint64_t>(slice_count) * sizeof(TableSlice);
+        if (slice_bytes > budget_->state()->Available() / 8) {
+          direct_table_agg_ = false;
+        } else {
+          table_slices_.reserve(slice_count);
+          for (size_t b = 0; b < batches.size();) {
+            const uint64_t n = batches[b].num_rows();
+            if (n > step) {
+              for (uint64_t off = 0; off < n; off += step) {
+                table_slices_.push_back({b, 1, off, std::min(step, n - off)});
+              }
               ++b;
+            } else if (!n) {
+              table_slices_.push_back({b, 1, 0, 0});
+              ++b;
+            } else {
+              const size_t first = b;
+              uint64_t left = step - n;
+              ++b;
+              // Group adjacent whole small batches up to `step` rows (at most 32 following, matching Acquire).
+              while (b < batches.size() && (b - first) <= 32) {
+                const uint64_t next_n = batches[b].num_rows();
+                if (!next_n || next_n > left) break;
+                left -= next_n;
+                ++b;
+              }
+              table_slices_.push_back({first, static_cast<uint32_t>(b - first), 0, n});
             }
-            table_slices_.push_back({first, static_cast<uint32_t>(b - first), 0, n});
           }
         }
       }
