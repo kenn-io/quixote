@@ -261,6 +261,9 @@ struct GroupSpill {
 #else
   static constexpr size_t most_files = 64;
 #endif
+  // The least memory for each context with which all of them write groups by text at once. With 16 MiB that was faster or
+  // much slower, depending on the texts.
+  static constexpr uint64_t text_flush_bytes = 32 << 20;
   using Files = std::pmr::vector<std::optional<SpillFile>>;
   struct BufferedRun {
     explicit BufferedRun(std::pmr::memory_resource* resource) : frames(resource) {}
@@ -453,6 +456,7 @@ struct GroupSpill {
   void Write(QueryState& query, const std::shared_ptr<QueryBudget>& budget, Files& files,
              std::optional<Batch>& frame, unsigned level, BudgetResource* resource, size_t context = 0) {
     if (!frame->num_rows()) return;
+    if (context) ParallelSpillFrames().fetch_add(1, std::memory_order_relaxed);
     std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
     GroupState::Buckets buckets(files.size(), resource);
     GroupState::PartitionPartials(*frame, level, buckets);
@@ -898,14 +902,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
       const auto per_context = budget_->state()->limit / contexts;
-      if (!has_distinct_ && has_variable_groups_ && contexts > 1 && per_context >= (128u << 20) &&
+      if (!has_distinct_ && has_variable_groups_ && contexts > 1 &&
           std::ranges::all_of(plan_->keys, [](const auto& e) {
             return !InternedGroupKey(e->type) || e->op == Op::Column;
           }) &&
           std::ranges::all_of(plan_->values, [](const auto& e) {
             return !e->type.has_byte_offsets() && !e->type.is_nested();
           })) {
-        // Even repeated copies of a direct key fit inside half a flush frame.
+        // Even repeated copies of a direct key fit inside a small part of a flush frame.
         spill_->long_key_bytes = LongestText();
       }
       BindLargeTable(projection);
@@ -1280,7 +1284,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // are not enough, each has to be divided again in any case, and few files are better.
     const uint64_t frame = spill.parallel_flush ? ParallelFlushFrameBytes() : SerialFlushFrameBytes();
     const auto most = std::min<uint64_t>(GroupSpill::most_files, frame / 1024);
-    const auto files = FilesNeeded(at_most);
+    auto files = FilesNeeded(at_most);
+    // Contexts that merge texts at the same time share the memory, so more of them can do that if the files are smaller.
+    if (files <= most && spill.parallel_flush && spill.long_key_bytes)
+      files = std::max(files, std::min<uint64_t>(64, std::bit_floor((budget_->state()->limit / groups_.size()) >> 20)));
     if (files > most || files <= spill.partitions.size()) return;
     spill.usual_files = spill.partitions.size();
     try {
@@ -5191,13 +5198,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto texts = std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }) +
         std::ranges::count_if(plan_->values, [](const auto& e) { return e->type.has_byte_offsets(); });
     const auto per_context = budget_->state()->limit / locals_.size();
-    return per_context < (128u << 20) ? 0 : std::min<uint64_t>(8 << 20, per_context / 64) / 2 / std::max<size_t>(1, texts);
+    return per_context < GroupSpill::text_flush_bytes ? 0 : std::min<uint64_t>(8 << 20, per_context / 64) / 2 / std::max<size_t>(1, texts);
   }
 
   // Whether GroupState::GrowthOfPartition knows all that the groups of this plan take. It does not see the bytes that some
-  // aggregates store.
+  // aggregates store. With texts, only from 128 MiB for each context: with less, a single long text would often find too little
+  // memory free if the groups had stayed until then.
   bool GrowthIsKnown() const {
-    return (!has_variable_groups_ || (LongestText() && !spill_->oversized_keys.load(std::memory_order_relaxed))) &&
+    return (!has_variable_groups_ || (budget_->state()->limit / locals_.size() >= (128u << 20) && LongestText() &&
+                                      !spill_->oversized_keys.load(std::memory_order_relaxed))) &&
            std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op) || e->type.is_nested(); });
   }
 
@@ -5522,7 +5531,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   size_t ParallelFlushFrameBytes() const {
     const auto free_bytes = GroupHeadroom();
     const auto per_context = budget_->state()->limit / groups_.size();
-    const uint64_t target = per_context >= (128u << 20)
+    const uint64_t target = per_context >= (128u << 20) || spill_->long_key_bytes
         ? std::min<uint64_t>(16 << 20, per_context / 16)
         : std::min<uint64_t>(8 << 20, per_context / 64);
     const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
