@@ -299,14 +299,14 @@ class Lines:
             if not conditions and self.now:
                 return None
             rows = f"{table.name} as o{cut}{' where ' * bool(conditions)}{pick([' and ', ' and ', ' and ', ' or ']).join(conditions)}"
-        if kind == "bool":
+        if kind == "bool" and (self.busy or chance() < 0.5):
             return f"exists({rows})", "bool"
         if kind == "int" and chance() < 0.4:
             return f"count({rows})", "int"
         exact = [name for name in columns if bare(columns[name]) == kind and (kind in ("int", "decimal") or name in table.exact)]
         own = [name for name in columns if bare(columns[name]) == kind]
         numbers = [name for name in columns if bare(columns[name]) in ("int", "decimal", "float")]
-        if self.busy or not own and not (kind == "float" and numbers):
+        if self.busy or not own and not (kind == "float" and numbers) and kind != "bool":
             return None
         self.fresh += 1
         many = f"rows_{self.fresh}"
@@ -316,6 +316,12 @@ class Lines:
             name, of = pick(sorted(columns.items()))
             others = [text for text, _ in self.names(bare(of))]
             where = f" where {many}.{name} {pick(['==', '<=', '>'])} {pick(others)}" if others else f" where {many}.{name} is present"
+        if kind == "bool":
+            name, of = pick(sorted(columns.items()))
+            others = [text for text, _ in self.names(bare(of))]
+            return f"{pick(['any', 'every'])}({many}.{name} {f'{pick(['==', '<=', '>'])} {pick(others)}' if others else 'is present'}{where})", "bool"
+        if kind == "int" and chance() < 0.25:
+            return f"count(distinct {many}.{pick(sorted(columns))}{where})", "int"
         if kind == "float" and numbers and (chance() < 0.3 or not own):
             which = f"{many}.{pick(sorted(columns))} is present" if chance() < 0.7 or not (there := self.names("int", "float")) else f"{many}.{pick(numbers)} > {pick(there)[0]}"
             small, exact = ([f"{many}.{name}" for name in some if name in columns] for some in (table.small, table.exact))
@@ -360,6 +366,10 @@ class Lines:
                     of = made[0], bare(kind)
                 where = f" where {made[1]} is present" if chance() < 0.6 else where
             optional = "?" if full or where or window.startswith("next") else ""
+            if kind == "bool" and chance() < 0.4:
+                return f"{pick(['any', 'every'])}({window}{of[0]}{behind}{where})", "bool" + "?" * full
+            if chance() < 0.15:
+                return (f"count(distinct {window}{of[0]}{behind}{where})", "int" + "?" * full) if kind == "int" else None
             if kind == "int" and chance() < 0.5:
                 rows = window + "this" if window else "this"
                 return f"count({pick([window + of[0], rows])}{behind}{where})", "int" + "?" * full
@@ -630,11 +640,12 @@ class Lines:
             else:
                 by = self.value(self.random.choice(["int", "float", "text"]), 2) or ("1", "int")
                 pair = f"{argument}, {by[0]}", ")", bare(kind) + missing(("", kind), by)
-                forms = [*((f"{name}(", argument, ")", kind) for name in ("first", "last", "min", "max")), ("arg_min(", *pair), ("arg_max(", *pair), ("count(", "", ")", "int"), ("count(", argument, ")", "int")]
+                forms = [*((f"{name}(", argument, ")", kind) for name in ("first", "last", "min", "max")), ("arg_min(", *pair), ("arg_max(", *pair), ("count(", "", ")", "int"), ("count(", argument, ")", "int"), ("count(distinct ", argument, ")", "int"),
+                         *((name, argument, ")", "bool") for name in ("any(", "every(", "any(", "every(") if bare(kind) == "bool")]
             before, of, after, kind = self.random.choice(forms)
             if self.random.random() < 0.2:
                 of += f"{' ' * bool(of)}where {self.condition(2)[0]}"
-                kind = kind if before in ("count(", "sum(") or "is missing" in after else bare(kind) + "?"
+                kind = kind if before in ("count(", "count(distinct ", "any(", "every(", "sum(") or "is missing" in after else bare(kind) + "?"
             value = f"{before}{of}{after}"
             self.scope = own = {name: kind for name, kind in self.made.items() if name in own or name not in self.source.columns}
             self.members, before, self.now = False, self.now, self.time
@@ -860,7 +871,7 @@ def with_parameters(random, program):
 # from the last two. Then the names in it that the function can get as values. A value that looks into a table or along rows stays.
 CALCULATED = re.compile(r"^(?P<column>  (?:hindsight )?\w+ = |  known )(?P<value>.+)$|(?P<key>(?: by |, )\w+ = )(?P<of_time>(?:floor|date)\((?:[^()]|\([^()]*\))*\))(?=,| where |$)")
 NAME = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\w.]*(?: (?:ns|us|ms|s|min|h|days?|weeks?|months?|quarters?|years?)\b)?|(?<![\w.])[A-Za-z_]\w*(?:\.\w+)?(?![\w(\[])')
-NO_NAMES = {"and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "same", "true", "false", "missing", "present"}
+NO_NAMES = {"and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "same", "true", "false", "missing", "present", "distinct"}
 NO_VALUE = re.compile(r"\b(of|as|from|after|before|through|where|within|known|this|rows?|down|at)\b|\[")
 
 
@@ -907,7 +918,7 @@ def with_functions(random, program, share=0.3):
 
 
 # The functions of many rows, and those that look along them.
-OF_MANY = re.compile(r"\b(count|sum|mean|min|max|median|quantile|std|corr|first|last|arg_min|arg_max)\(")
+OF_MANY = re.compile(r"\b(count|any|every|sum|mean|min|max|median|quantile|std|corr|first|last|arg_min|arg_max)\(")
 INSIDE = r"(?:[^()\[\]]|\((?:[^()\[\]]|\([^()\[\]]*\))*\))*"
 LOOKED_UP = re.compile(rf"\blast\((?P<by_time>\w+) of (?P<series>{INSIDE})\)\.\w+|\b(?P<by_key>\w+)\[(?P<keys>{INSIDE})\]\.\w+")
 ALONG = re.compile(r"\b(prior|next|exists)\(|\b(of|as|from|after|before|through|within|known|this|rows?|at)\b|\[")

@@ -2,7 +2,7 @@
 type: Reference
 title: "Sancho reference"
 description: "Complete language rules for Sancho: grammar, types, roles, tables, lookups, windows, operators, missing values, and calling from Python, C++, and ADBC."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-29T08:00:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-29T08:00:00Z" }
 ---
 
 # Sancho reference
@@ -454,8 +454,8 @@ These belong to the language, and the message for them ends with `is not support
 - **Declarations:** a [table with parameters](reuse.md#tables-with-parameters) that is made without a name of its own
 - **Tables:** sessions (`split when`), pairs of rows, a table made from several tables, a row for each point in time
 - **Lines:** `expect`
-- **Functions:** `single`, `any`, `every`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, and `distinct`, `weight:` or `down` inside of a function.
-  For a weighted mean, write `sum(price * size) / sum(size)`. For different values, make
+- **Functions:** `single`, `rank`, `place`, `decayed_mean`, [`time_mean`](functions.md#time_mean) over a group, a window or days, `distinct` in another function than `count`, and `weight:` or `down` inside of a function.
+  For a weighted mean, write `sum(price * size) / sum(size)`. For the sum of different values, make
   [a table of groups](functions.md#count).
 - **Lookups:** by a `float`, `last(T through ts)` for a table without a series
   ([write this](#many-rows)), and a `where` for a single row

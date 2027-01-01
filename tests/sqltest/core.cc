@@ -58,6 +58,9 @@ std::string Show(const ValuePtr& value) {
     case Op::Subtract: op = "-"; break;
     case Op::Multiply: op = "*"; break;
     case Op::Count: op = "count"; break;
+    case Op::CountDistinct: op = "count", more = ", \"distinct\": true"; break;
+    case Op::Any: op = "any"; break;
+    case Op::Every: op = "every"; break;
     case Op::Sum: op = "sum"; break;
     case Op::Mean: op = "mean"; break;
     case Op::Min: op = "min"; break;
