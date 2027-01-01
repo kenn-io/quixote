@@ -147,13 +147,20 @@ c       ["c"]               1        [1]
 NULL    [NULL]              0        [NULL]
 
 # A list has values that are there, and no 0.0 for a -0.0, as a key of a grouping would be.
+# Each query has one argument, and a filter of the same type. With two, or with `f < 2`, it would take one step.
 foreach keys "" "GROUP BY one"
 
 query
-SELECT list(DISTINCT d ORDER BY d)[1]::VARCHAR AS zero, list(DISTINCT f ORDER BY f)[1]::VARCHAR AS narrow, len(list(DISTINCT d)) AS n, count(DISTINCT d) AS known, list(DISTINCT d ORDER BY d DESC) FILTER (WHERE d < 2)[2]::VARCHAR AS last FROM (VALUES (1, '-0.0'::DOUBLE, '-0.0'::REAL), (1, '-0.0'::DOUBLE, '-0.0'::REAL), (1, 1.5::DOUBLE, 1.5::REAL), (1, NULL, NULL)) AS v(one, d, f) ${keys}
+SELECT list(DISTINCT d ORDER BY d)[1]::VARCHAR AS zero, len(list(DISTINCT d)) AS n, count(DISTINCT d) AS known, list(DISTINCT d ORDER BY d DESC) FILTER (WHERE d < 2)[2]::VARCHAR AS last FROM (VALUES (1, '-0.0'::DOUBLE), (1, '-0.0'::DOUBLE), (1, 1.5::DOUBLE), (1, NULL)) AS v(one, d) ${keys}
 ----
-zero utf8  narrow utf8  n int64  known int64  last utf8
--0.0       -0.0         3        2            -0.0
+zero utf8  n int64  known int64  last utf8
+-0.0       3        2            -0.0
+
+query
+SELECT list(DISTINCT f ORDER BY f)[1]::VARCHAR AS zero, len(list(DISTINCT f)) AS n, count(DISTINCT f) AS known, list(DISTINCT f ORDER BY f DESC) FILTER (WHERE f < 2::REAL)[2]::VARCHAR AS last FROM (VALUES (1, '-0.0'::REAL), (1, '-0.0'::REAL), (1, 1.5::REAL), (1, NULL)) AS v(one, f) ${keys}
+----
+zero utf8  n int64  known int64  last utf8
+-0.0       3        2            -0.0
 
 endloop
 
