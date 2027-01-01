@@ -608,6 +608,15 @@ uint64_t KnownRows(const Input& input) {
   return (input.scan ? input.scan->EstimatedRows() : input.estimated_rows).value_or(0);
 }
 
+// What the tables of an index may take for more free places than they need. Then the many rows without a partner find out sooner. Nothing if
+// `probe_rows`, zero if nobody knows, are less than twice as many as the keys: to fill a larger table would take longer than it saves. The
+// join has not announced this, so what others will need is not free.
+uint64_t RoomForTables(BudgetState& state, uint64_t probe_rows, uint64_t keys) {
+  if (probe_rows && probe_rows / 2 < keys) return 0;
+  const auto free = std::min(state.Room(), state.Available());
+  return (free - std::min<uint64_t>(free, state.will_need.load(std::memory_order_relaxed))) / 16;
+}
+
 class IntegerIndex {
   struct Chunk { uint32_t start, count; KeyRange range; };
   struct ExtractTask {
@@ -1129,6 +1138,7 @@ class IntegerIndex {
       parts_.emplace_back(first_.resource(),
                           KeyRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)});
     }
+    table_bytes_ = probe_rows ? RoomForTables(*query.budget()->state(), *probe_rows, first_.size()) / count : 0;
     return count;
   }
 
@@ -1275,6 +1285,7 @@ class IntegerIndex {
         chain.last = row;
       }
     }
+    part.table.loosen(table_bytes_);
   }
 
   // Whether Probe sets `partners` as well.
@@ -1530,6 +1541,7 @@ class IntegerIndex {
   std::pmr::vector<ExtractTask> extract_tasks_;
   std::pmr::vector<PairedRange> paired_ranges_;
   std::pmr::vector<Partition> parts_;
+  uint64_t table_bytes_ = 0;  // What the table of each part may take, see RoomForTables.
   RawArray<uint32_t> slots_;
   std::atomic<size_t> populated_{0};
   std::atomic<bool> ordered_duplicates_{false};
@@ -2138,6 +2150,7 @@ class BuildStore {
   void FinishBuild(const std::shared_ptr<QueryBudget>& budget = {}, uint64_t coded_mask = 0,
                    std::optional<uint64_t> probe_rows = std::nullopt, size_t contexts = 1) {
     integer_.FinishBuild(next_);
+    if (budget && !integer_.enabled) index_.loosen(RoomForTables(*budget->state(), probe_rows.value_or(0), index_.num_inserted()));
     if (!keyless_ && !integer_.enabled && !next_.empty() && !has_duplicates_) next_.Release();
     if (!budget || !coded_mask || !rows_.size() || rows_.size() > kMaxBuildDictRows || KeysOnly() || batches_.empty())
       return;
@@ -2211,7 +2224,8 @@ class BuildStore {
   }
   // The number of tasks that put the tables of all parts into one. None if one thread has to insert the rows.
   size_t PrepareMerge() {
-    if (partitioned_) TryPartitioned([&] { partitioned_->BeginMerge(index_, chains_); });
+    if (partitioned_)
+      TryPartitioned([&] { partitioned_->BeginMerge(index_, chains_, RoomForTables(*budget_state_, KnownRows(*plan_.left.input), rows_.size())); });
     DropFailedPartitions();
     return partitioned_ ? partitioned_->parts() : 0;
   }
@@ -4669,11 +4683,15 @@ class GraceJoin {
     uint64_t distinct = 0;
     if (filter) {
       const auto& col = columns[filter_key_];
-      const bool wide = schema.fields[filter_key_].type == Type::Int64;
+      const auto key_type = schema.fields[filter_key_].type;
+      const auto key = [&](uint32_t i) -> int64_t {
+        if (key_type == Type::Int64) return Read<int64_t>(col, i);
+        return IntegerKey(key_type) ? Read<int32_t>(col, i) : static_cast<int64_t>(KeyValue(key_type, col, i));
+      };
       std::array<int64_t, 256> values;
       size_t count = 0;
       for (uint32_t i = 0; i < n; ++i) {
-        if (Valid(col, i)) values[count++] = wide ? Read<int64_t>(col, i) : Read<int32_t>(col, i);
+        if (Valid(col, i)) values[count++] = key(i);
         if (count == values.size() || (count && i + 1 == n)) {
           distinct += filter->InsertRangeAtomic(std::span(values).first(count));
           count = 0;
