@@ -1960,6 +1960,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                   group.MoveBitmapTo(*bitmap);
                 }
               }
+              if (prefix_) PrepareEntries(local.scratch, group.plan, columns, group);
               if (has_distinct_ ||
                   (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
                        budget_->state()->limit / groups_.size() / 32)) &&
