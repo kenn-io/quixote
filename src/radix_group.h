@@ -601,7 +601,7 @@ class RadixGroupState {
     // See GroupTheBest. It takes some KiB, so only the partitions have one on which a context works.
     struct Choice {
       explicit Choice(std::pmr::memory_resource* resource) : picked(resource) {}
-      enum class Step : uint8_t { MergePartials, CountGroups, CountRows, CountHashes, Mark, GroupMarked, GroupOthers } step = Step::MergePartials;
+      enum class Step : uint8_t { MergePartials, CountGroups, CountRows, CountHashes, Mark, GroupMarked, Check, GroupOthers, Drop } step = Step::MergePartials;
       std::optional<HashCounts> counts;
       size_t at = 0;  // How far the step is.
       HashCounts::ByCount by_count{};
@@ -609,6 +609,12 @@ class RadixGroupState {
       uint32_t least = 1;
       size_t more = 0;
       uint64_t enough = 0;  // best_count_ at that time.
+      // Of the sums that can overflow: the largest total of a group from before the partitions, and the largest value of a row.
+      UInt128 largest_total = 0;
+      uint64_t largest_value = 0;
+      // The counts of the best marked groups, as a heap with the least one first.
+      std::array<uint64_t, GroupTopK::max_rows> best{};
+      size_t found = 0, kept = 0;
       // Whether a hash can have a mark, by some of its bits. So most rows need no look at the counts.
       std::array<uint64_t, 1024> bits{};
       StagedChunk picked;
@@ -693,8 +699,10 @@ class RadixGroupState {
   // counts the rows of each hash, which takes far less time and memory than groups do. Keys can share a hash, so a key has at most
   // as many rows. The rows of the most frequent hashes become groups. If as many of these as are wanted have at least as many
   // rows as any other hash, they are the best. Else all other rows become groups, too. Like the others it takes steps.
+  // All rows become groups also if a sum could overflow in one that is left out, because the query then has to fail.
   bool GroupTheBest(size_t p, const GroupTopK& limit, size_t max_rows);
-  bool BestAreGrouped(size_t p, const GroupTopK& limit);
+  // Makes room in the table of a partition for so many groups in all.
+  void ReserveGroups(size_t p, size_t groups);
   // Calls `take` with the rows of each chunk.
   template <class Take> void EachChunk(const StagedChunk& block, Take take) const;
   // Copies a row with its texts to the end of a chunk.

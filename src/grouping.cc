@@ -2561,25 +2561,26 @@ size_t GroupState::MoveGroups(std::span<const uint8_t> marked, size_t begin, siz
   return kept;
 }
 
-void GroupState::DropGroups(const std::function<bool(size_t group)>& dropped) {
-  size_t kept = 0;
+bool GroupState::DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped) {
   const auto move = [&](auto& data, size_t width, size_t from) {
     if (width && from != kept) std::copy_n(data.data() + from * width, width, data.data() + kept * width);
   };
-  for (size_t id = 0, groups = size(); id < groups; ++id) {
-    if (dropped(id)) continue;
-    move(keys_, key_count_, id);
-    move(valid_, key_count_, id);
-    move(accumulators_, aggregate_count_, id);
-    move(decimal_sums_, decimal_count_, id);
-    if (!hashes_.empty()) move(hashes_, 1, id);
+  for (const size_t end = next + std::min(size() - next, most); next < end; ++next) {
+    if (dropped(next)) continue;
+    move(keys_, key_count_, next);
+    move(valid_, key_count_, next);
+    move(accumulators_, aggregate_count_, next);
+    move(decimal_sums_, decimal_count_, next);
+    if (!hashes_.empty()) move(hashes_, 1, next);
     ++kept;
   }
+  if (next < size()) return false;
   keys_.resize(kept * key_count_);
   valid_.resize(kept * key_count_);
   accumulators_.resize(kept * aggregate_count_);
   decimal_sums_.resize(kept * decimal_count_);
   if (!hashes_.empty()) hashes_.resize(kept);
+  return true;
 }
 
 void GroupState::KeepFirst(size_t groups) {

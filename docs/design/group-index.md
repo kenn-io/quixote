@@ -97,6 +97,13 @@ groups, too. With ties that matter, because there is a second sort key, they nee
 more rows than any such hash. `PartitionHooks().choice_mask` leaves fewer bits of
 the hashes, so that a test can see all of that.
 
+A query fails if the sum of any group does not fit into its type, also of a group
+that nobody gets to see. So a group may be left out only if its sums fit. It has
+fewer rows than the hashes that were chosen, and the count has looked for the
+largest value too, so that is known without its sum. If the sums might not fit, or
+if there is no room for the counts and a group for each row, all rows become
+groups.
+
 Compared with a group for each key, best times in turns, x86-64 with 16 threads:
 
 | ClickBench query | all groups | the best |

@@ -2469,7 +2469,16 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
     }
     MaterializeDirectPartition(p);
   } else if (CanChoose(p, limit)) {
-    if (!GroupTheBest(p, *limit, max_rows)) return false;
+    using Step = Partition::Choice::Step;
+    try {
+      if (!GroupTheBest(p, *limit, max_rows)) return false;
+    } catch (const EngineError& error) {
+      // The counts are only an aid. All rows are still there until the first ones become groups.
+      if (error.code() != ErrorCode::ResourceLimit || (part.choice && (part.choice->step == Step::MergePartials || part.choice->step > Step::Mark))) throw;
+      part.choice.reset();
+      part.no_choice = true;
+      return false;
+    }
   } else if (!DrainQueue(p, max_rows) || (part.numbers && !FinishCounts(p, limit, max_rows))) {
     return false;
   }
@@ -2499,11 +2508,19 @@ void RadixGroupState::CopyRow(const StagedRows& from, size_t row, StagedChunk& t
   }
 }
 
+namespace {
+// Whether the total of a group can leave the 64 bits of the result. A total with 128 bits fits always.
+bool CanOverflow(const RadixGroupLayout::AggSlot& agg) { return agg.exact == 1 || agg.exact == 2; }
+}  // namespace
+
 bool RadixGroupState::CanChoose(size_t p, const GroupTopK* limit) const {
   const auto& part = partitions_[p];
   const size_t keys = layout_.keys.size();
   return limit && limit->descending && !limit->having && limit->column >= keys && p != kSampledPartition && !part.no_choice &&
          !layout_.counts_of_number && deferring_.load(std::memory_order_relaxed) && plan_.values[limit->column - keys]->op == Op::CountRows &&
+         // Nobody knows early whether a sum of wide decimals fits into 38 digits.
+         std::ranges::none_of(plan_.values, [](const auto& e) { return e->op == Op::Sum && e->type.id() == TypeId::Decimal128 && !e->exact_sum &&
+                                                                       e->left->type.id() == TypeId::Decimal128 && e->left->type.precision() > 18; }) &&
          !PartitionHooks().group_all.load(std::memory_order_relaxed);
 }
 
@@ -2515,16 +2532,11 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
   const size_t stride = layout_.row_stride;
   const uint32_t mask = PartitionHooks().choice_mask.load(std::memory_order_relaxed);
   if (!part.choice) {
-    try {
-      const std::pmr::polymorphic_allocator<Partition::Choice> allocator(table_resource_);
-      part.choice = std::allocate_shared<Partition::Choice>(allocator, table_resource_);
-    } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
-      part.no_choice = true;
-      return false;
-    }
+    const std::pmr::polymorphic_allocator<Partition::Choice> allocator(table_resource_);
+    part.choice = std::allocate_shared<Partition::Choice>(allocator, table_resource_);
   }
   auto& c = *part.choice;
+  const size_t aggs = layout_.aggs.size(), count = limit.column - layout_.keys.size();
   // To look at a row or at a slot takes far less than to group a row.
   const size_t quick = max_rows > SIZE_MAX / 8 ? SIZE_MAX : max_rows * 8;
   const auto next = [&](Step step) {
@@ -2532,6 +2544,12 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
     c.step = step;
     return false;
   };
+  const auto group_all = [&] {
+    part.choice.reset();
+    part.no_choice = true;
+    return false;
+  };
+  const auto marked = [&](size_t id) { return c.counts->Marked(static_cast<uint32_t>(state.RadixKeyHash(id)) & mask); };
   if (c.step == Step::MergePartials) {
     // What the contexts had grouped before there were partitions.
     for (size_t rows = 0; !part.partial_batches.empty();) {
@@ -2543,21 +2561,27 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
       MergePartitionPartials(p, batch);
       rows += batch.num_rows();
     }
-    // When the table grows, the last one is there too, which is half as large.
+    // When the table grows, the last one is there too, which is half as large. And in the end each row may have to become a
+    // group while the counts are there.
     const size_t queued = part.queued_rows.load(std::memory_order_relaxed);
-    if (HashCounts::Bytes(state.size() + queued) / 2 * 3 > FreeBytes() / std::min(workers_.size(), num_partitions_)) {
-      part.choice.reset();
-      part.no_choice = true;
-      return false;
-    }
-    c.counts.emplace(table_resource_, state.size() + NewGroups(queued));
+    uint64_t groups = queued * (group_bytes_ / 2);
+    for (const auto& block : part.queue) groups += 2 * block.text_bytes();
+    if (HashCounts::Bytes(state.size() + queued) / 2 * 3 + groups > FreeBytes() / std::min(workers_.size(), num_partitions_)) return group_all();
     return next(Step::CountGroups);
   }
   if (c.step == Step::CountGroups) {
-    const size_t rows = std::min(max_rows, state.size() - c.at), aggs = layout_.aggs.size(), count = limit.column - layout_.keys.size();
+    if (!c.counts) c.counts.emplace(table_resource_, state.size() + NewGroups(part.queued_rows.load(std::memory_order_relaxed)));
+    const size_t rows = std::min(max_rows, state.size() - c.at);
     c.counts->Expect(rows);
-    for (const size_t end = c.at + rows; c.at < end; ++c.at)
-      c.counts->Add(static_cast<uint32_t>(state.RadixKeyHash(c.at)) & mask, state.accumulators()[c.at * aggs + count].count);
+    for (const size_t end = c.at + rows; c.at < end; ++c.at) {
+      const auto* group = state.accumulators().data() + c.at * aggs;
+      c.counts->Add(static_cast<uint32_t>(state.RadixKeyHash(c.at)) & mask, group[count].count);
+      for (size_t a = 0; a < aggs; ++a) {
+        if (!CanOverflow(layout_.aggs[a])) continue;
+        const Int128 total = ExactTotal(group[a]);
+        c.largest_total = std::max(c.largest_total, total < 0 ? -static_cast<UInt128>(total) : static_cast<UInt128>(total));
+      }
+    }
     return c.at < state.size() ? false : next(Step::CountRows);
   }
   if (c.step == Step::CountRows) {
@@ -2570,6 +2594,13 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
           const auto* row = chunk.rows + r * stride;
           if (r + kAhead < chunk.count) c.counts->Prefetch(LoadSlot<uint32_t>(row + kAhead * stride) & mask);
           c.counts->Add(LoadSlot<uint32_t>(row) & mask, merged ? uint64_t{static_cast<uint8_t>(row[kRepeatOffset])} + 1 : 1);
+        }
+        for (const auto& agg : layout_.aggs) {
+          if (!CanOverflow(agg)) continue;
+          for (size_t r = 0; r < chunk.count; ++r) {
+            const auto value = LoadSlot<uint64_t>(chunk.rows + r * stride + agg.offset);
+            c.largest_value = std::max(c.largest_value, agg.exact == 1 && static_cast<int64_t>(value) < 0 ? -value : value);
+          }
         }
       });
     }
@@ -2594,6 +2625,8 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
       c.least = static_cast<uint32_t>(std::min<uint64_t>(needed, HashCounts::kMany));
       c.more = 0;
     }
+    // A key without a mark has fewer rows. So much its sum can be at most.
+    if (c.largest_total + UInt128{c.largest_value} * (c.least - 1) > static_cast<uint64_t>(INT64_MAX)) return group_all();
     return next(Step::Mark);
   }
   if (c.step == Step::Mark) {
@@ -2605,31 +2638,60 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
     });
     return left ? false : next(Step::GroupMarked);
   }
-  const bool others = c.step == Step::GroupOthers;
-  const auto group_picked = [&] {
-    if (!c.picked.count) return;
-    if (!others) PartitionHooks().chosen_rows.fetch_add(c.picked.count, std::memory_order_relaxed);
-    IngestStagedChunk(p, c.picked, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf, part.drain_gids);
-    c.picked.count = 0;
-    c.picked.text.clear();
-  };
-  for (size_t rows = 0; c.at < part.queue.size() && rows < (others ? max_rows : quick); rows += part.queue[c.at++].count) {
-    EachChunk(part.queue[c.at], [&](const StagedRows& chunk) {
-      for (size_t r = 0; r < chunk.count; ++r) {
-        const auto hash = LoadSlot<uint32_t>(chunk.rows + r * stride) & mask;
-        const bool marked = (c.bits[hash / 64 % c.bits.size()] >> hash % 64 & 1) && c.counts->Marked(hash);
-        if (marked == others) continue;
-        CopyRow(chunk, r, c.picked);
-        if (c.picked.count == chunk_rows_ || c.picked.text.size() >= kChunkTextBytes) group_picked();
+  if (c.step == Step::GroupMarked || c.step == Step::GroupOthers) {
+    const bool others = c.step == Step::GroupOthers;
+    const auto group_picked = [&] {
+      if (!c.picked.count) return;
+      if (!others) PartitionHooks().chosen_rows.fetch_add(c.picked.count, std::memory_order_relaxed);
+      IngestStagedChunk(p, c.picked, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf, part.drain_gids);
+      c.picked.count = 0;
+      c.picked.text.clear();
+    };
+    for (size_t rows = 0; c.at < part.queue.size() && rows < (others ? max_rows : quick); rows += part.queue[c.at++].count) {
+      EachChunk(part.queue[c.at], [&](const StagedRows& chunk) {
+        for (size_t r = 0; r < chunk.count; ++r) {
+          const auto hash = LoadSlot<uint32_t>(chunk.rows + r * stride) & mask;
+          const bool chosen = (c.bits[hash / 64 % c.bits.size()] >> hash % 64 & 1) && c.counts->Marked(hash);
+          if (chosen == others) continue;
+          // The places of the texts have 32 bits.
+          if (c.picked.text.size() + chunk.text.size() > UINT32_MAX) group_picked();
+          CopyRow(chunk, r, c.picked);
+          if (c.picked.count == chunk_rows_ || c.picked.text.size() >= kChunkTextBytes) group_picked();
+        }
+      });
+    }
+    group_picked();
+    if (c.at < part.queue.size()) return false;
+    if (!others) return next(Step::Check);
+  }
+  // The most rows that a key without a mark can have. Zero means that there is none.
+  const uint64_t others = c.least - 1;
+  if (c.step == Step::Check) {
+    const auto best = std::span(c.best).first(limit.rows);
+    for (const size_t end = std::min(state.size(), c.at + quick); c.at < end; ++c.at) {
+      if (others && !marked(c.at)) continue;
+      const uint64_t rows = state.accumulators()[c.at * aggs + count].count;
+      if (c.found < best.size()) {
+        best[c.found++] = rows;
+        std::push_heap(best.begin(), best.begin() + c.found, std::greater{});
+      } else if (rows > best[0]) {
+        std::ranges::pop_heap(best, std::greater{});
+        best.back() = rows;
+        std::ranges::push_heap(best, std::greater{});
       }
-    });
+    }
+    if (c.at < state.size()) return false;
+    const uint64_t worst = c.found == best.size() ? best[0] : 0, enough = std::max(worst, c.enough);
+    if (others && (limit.keep_ties ? enough <= others : enough < others)) {
+      PartitionHooks().second_rounds.fetch_add(1, std::memory_order_relaxed);
+      ReserveGroups(p, state.size() + NewGroups(part.queued_rows.load(std::memory_order_relaxed)));
+      return next(Step::GroupOthers);
+    }
+    for (auto last = best_count_.load(std::memory_order_relaxed); worst > last && !best_count_.compare_exchange_weak(last, worst);) {}
+    if (others) return next(Step::Drop);
   }
-  group_picked();
-  if (c.at < part.queue.size()) return false;
-  if (!others && !BestAreGrouped(p, limit)) {
-    PartitionHooks().second_rounds.fetch_add(1, std::memory_order_relaxed);
-    return next(Step::GroupOthers);
-  }
+  // Not all rows of the other groups, which the contexts had made before, are in them.
+  if (c.step == Step::Drop && !state.DropGroups(c.at, c.kept, quick, [&](size_t id) { return !marked(id); })) return false;
   uint64_t bytes = 0;
   for (const auto& block : part.queue) bytes += block.queued_bytes;
   queued_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
@@ -2639,28 +2701,12 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
   return true;
 }
 
-// After the rows of all marked hashes: whether no other key can be better. Then this removes the other groups, which the contexts had
-// made before. Not all of their rows are in them.
-bool RadixGroupState::BestAreGrouped(size_t p, const GroupTopK& limit) {
-  const auto& c = *partitions_[p].choice;
-  auto& state = *targets_[p].state;
-  const uint32_t mask = PartitionHooks().choice_mask.load(std::memory_order_relaxed);
-  const size_t aggs = layout_.aggs.size(), column = limit.column - layout_.keys.size();
-  const auto marked = [&](size_t id) { return c.counts->Marked(static_cast<uint32_t>(state.RadixKeyHash(id)) & mask); };
-  std::pmr::vector<uint64_t> counts(table_resource_);
-  for (size_t id = 0; id < state.size(); ++id) if (marked(id)) counts.push_back(state.accumulators()[id * aggs + column].count);
-  uint64_t worst = 0;  // Of the best ones, if there are enough.
-  if (counts.size() >= limit.rows) {
-    std::ranges::nth_element(counts, counts.begin() + limit.rows - 1, std::greater{});
-    worst = counts[limit.rows - 1];
-  }
-  // The most rows that a key without a mark can have. Zero means that there is none.
-  const uint64_t others = c.least - 1;
-  const auto best = std::max(worst, c.enough);
-  if (others && (limit.keep_ties ? best <= others : best < others)) return false;
-  for (auto last = best_count_.load(std::memory_order_relaxed); worst > last && !best_count_.compare_exchange_weak(last, worst);) {}
-  if (others) state.DropGroups([&](size_t id) { return !marked(id); });
-  return true;
+void RadixGroupState::ReserveGroups(size_t p, size_t groups) {
+  auto& part = partitions_[p];
+  targets_[p].state->Reserve(groups);
+  if (!part.swiss) return;
+  part.swiss->share(FreeBytes(), std::min(workers_.size(), num_partitions_));
+  part.swiss->reserve(groups);
 }
 
 bool RadixGroupState::DrainQueue(size_t p, size_t max_rows) {
@@ -2698,11 +2744,7 @@ bool RadixGroupState::DrainQueue(size_t p, size_t max_rows) {
             NumberCounts::Bytes(most) + std::max(NumberCounts::Bytes(most) / 2, most * group_bytes) <= FreeBytes() / tables) {
           part.numbers.emplace(table_resource_, groups);
         } else {
-          targets_[p].state->Reserve(groups);
-          if (part.swiss) {
-            part.swiss->share(FreeBytes(), tables);
-            part.swiss->reserve(groups);
-          }
+          ReserveGroups(p, groups);
         }
       }
     } else {

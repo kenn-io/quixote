@@ -8,8 +8,10 @@
 #include "plans.h"
 #include "query.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "radix_group.h"
 #include "run_test.h"
+#include "runtime_factory.h"
 #include "utf8.h"
 #include <algorithm>
 #include <array>
@@ -82,7 +84,8 @@ Outcome Best(Keys keys, const std::vector<Row>& rows, GroupTopK limit, size_t me
       const auto& row = rows[r];
       n.push_back(row.n), v.push_back(row.v);
       auto& group = expected[key_of(row)];
-      ++group.rows, group.sum += row.v;
+      ++group.rows;
+      if (__builtin_add_overflow(group.sum, row.v, &group.sum)) group.sum = 0;  // Then the query has to fail.
       if (row.a && keys != Keys::Numbers) group.last = std::max(group.last, row.a);
     }
     const auto text = [&](std::optional<std::string> Row::*field) {
@@ -194,12 +197,93 @@ void WithoutMemoryForTheCounts() {
   for (const size_t free : {64 << 10, 128 << 10, 256 << 10}) least = std::min(least, Best(Keys::Numbers, rows, limit, 64 << 20, free).chosen);
   CHECK(least < with_room);
 }
+
+// A query fails if the sum of any group does not fit, also of one that is not among the best. So such a group may not be left out.
+void SumsThatDoNotFitAreFound() {
+  const GroupTopK limit{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
+  for (const auto keys : {Keys::TextAndNumber, Keys::Text}) {
+    auto rows = Rows(4, 1'000'000'000, 3);
+    for (auto& row : rows) row.v = row.v % 2 ? int64_t{1} << 50 : -(int64_t{1} << 50);
+    const auto fits = Best(keys, rows, limit);
+    CHECK(fits.chosen > 0 && fits.chosen < rows.size() / 2);
+    // Two rows of a key that no other row has. First both wait, and then a context has grouped the first one before.
+    for (const size_t first : {3 * kBatchRows, size_t{5}})
+      for (const auto& [v, last] : {std::pair{INT64_MAX - 5, int64_t{6}}, std::pair{INT64_MIN + 5, int64_t{-6}}}) {
+        auto with = rows;
+        with[first] = {77, "text of two rows", "", v};
+        with[rows.size() - 9] = {77, "text of two rows", "", last};
+        bool failed = false;
+        try {
+          Best(keys, with, limit);
+        } catch (const EngineError& error) {
+          CHECK(error.code() == ErrorCode::Invalid);
+          failed = true;
+        }
+        CHECK(failed);
+      }
+  }
+}
+
+// The same with whole queries, and with sums of decimals, which have 38 digits. The key with the large values has the fewest rows.
+void AQueryFailsWithTheChoiceToo() {
+  auto& hooks = PartitionHooks();
+  PartitionedGroupingActivationGroups() = 300;
+  for (const bool decimal : {false, true})
+    for (const bool large : {false, true}) {
+      Session session(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+      const std::string type = decimal ? "DECIMAL(38, 0)" : "BIGINT", value = !large ? "1000000" : decimal ? "5" + std::string(37, '0') : "4611686018427387904";
+      session.Execute("CREATE TABLE t AS SELECT range * 7919 % 20000 * 1000003 AS k, (range % 7)::" + type + " AS v FROM range(80000) "
+                  "UNION ALL SELECT -5, " + value + "::" + type + " FROM range(3)");
+      hooks.chosen_rows = 0;
+      bool failed = false;
+      try {
+        CHECK(session.Sql("SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k ORDER BY n DESC LIMIT 10").Collect().num_rows() == 10);
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::Invalid);
+        failed = true;
+      }
+      CHECK(failed == large);
+      CHECK(large || decimal || hooks.chosen_rows);
+    }
+  PartitionedGroupingActivationGroups() = 0;
+}
+
+// If all rows become groups after all, they do with the counts beside them. So with any amount of memory that is enough without the
+// choice, the query may not fail with it.
+void TheChoiceNeedsNoMoreMemory() {
+  const auto rows = Rows(3, 1'000'000'000, 3, 6);
+  auto& hooks = PartitionHooks();
+  for (const auto keys : {Keys::Numbers, Keys::TwoTexts})
+    for (const auto& [keep_ties, mask] : {std::pair{true, UINT32_MAX}, std::pair{false, 0u}}) {
+      const GroupTopK limit{.column = 0, .rows = 128, .descending = true, .nulls_first = false, .keep_ties = keep_ties};
+      hooks.choice_mask = mask;
+      const auto fits = [&](size_t free) {
+        try {
+          Best(keys, rows, limit, 64 << 20, free);
+          return true;
+        } catch (const EngineError& error) {
+          CHECK(error.code() == ErrorCode::ResourceLimit);
+          return false;
+        }
+      };
+      hooks.group_all = true;
+      size_t least = 16 << 10;
+      while (!fits(least)) least += least / 8;
+      hooks.group_all = false;
+      for (size_t free = least; free < 8 * least; free += free / 16) CHECK(fits(free));
+      CHECK(hooks.chosen_rows);
+    }
+  hooks.choice_mask = UINT32_MAX;
+}
 }  // namespace
 
 int main() try {
   RUN(AHashCountsItsRows());
   RUN(TheBestGroupsAreFound());
   RUN(WithoutMemoryForTheCounts());
+  RUN(SumsThatDoNotFitAreFound());
+  RUN(AQueryFailsWithTheChoiceToo());
+  RUN(TheChoiceNeedsNoMoreMemory());
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
   return 1;
