@@ -147,6 +147,9 @@ class ScanState {
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
   virtual bool EnableKeyOrderCheck(size_t /*column*/) { return false; }
+  // Whether the values of this column of the files are surely not in order over all rows that Next returns, also if each part is
+  // sorted. False if nobody knows. On any thread.
+  virtual bool IsOutOfOrder(size_t /*column*/) const { return false; }
   virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
                           ScanWork&) = 0;
   // The first source row that Next would return on this context, which is not reading at the moment. For
@@ -264,11 +267,6 @@ struct Parts {
 // The type of a value of which only these parts are read.
 Type Narrowed(const Type& type, const Parts& parts);
 
-// The smallest and the largest key of a part of the input.
-struct KeySpan { int64_t low, high; };
-// Whether many keys are in several of these parts, going by how much of their ranges others have too. Puts them in order.
-bool KeysRepeat(std::span<KeySpan> parts);
-
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
@@ -293,9 +291,6 @@ class ScanPlan {
   // Complete row groups belong to one context. When certified for this key,
   // only their endpoints can also belong to any other row group.
   virtual bool HasDisjointKeyInteriors(size_t) const { return false; }
-  // Whether many of its keys are in several parts of the input, as with files that are each sorted by the same key. False if nobody
-  // knows. See KeysRepeat.
-  virtual bool KeysComeAgain(size_t) const { return false; }
   // Distributed endpoints from ordered row groups, for estimating the cost of
   // a second membership check. A scan may decline to supply a sample.
   virtual size_t SampleKeyBounds(size_t, std::span<int64_t>) const { return 0; }

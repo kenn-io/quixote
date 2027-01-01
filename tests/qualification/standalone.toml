@@ -211,6 +211,7 @@ group_model_test = [
 distinct_group_test = ["distinct_group"]
 coded_text_test = ["coded_text"]
 early_partition_test = ["early_partition"]
+keys_out_of_order_test = ["keys_out_of_order"]
 own_tables_test = ["own_tables"]
 query_alone_test = ["query_alone"]
 growing_groups_test = ["growing_groups"]

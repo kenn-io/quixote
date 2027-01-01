@@ -1126,35 +1126,49 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                 RadixGroupState::TableLimit(*plan_, contexts, LastCacheBytes(contexts), memory));
   }
 
-  // Whether keys that come in order come again later. Then the groups of all contexts have to be merged after all, and nearly all rows
-  // would be groups of their own until then. The row groups of a file tell it, and some keys of a table in memory. Of other inputs
-  // nobody knows it. Call it with the lock.
-  bool OrderedKeysComeAgain() {
-    if (!keys_come_again_) {
-      const auto& key = *plan_->keys.front();
-      keys_come_again_ = plan_->keys.size() == 1 && key.op == Op::Column &&
-          (scan_key_ ? input_->scan->KeysComeAgain(*scan_key_) : input_->table && TableKeysComeAgain(*input_->table, key));
+  // Groups whose keys came in order need no lookup, and no merge if the next context goes on where this one ends.
+  static bool InOrder(const GroupState& groups) { return !groups.KeyRanges().empty() || !groups.OrderedKeys().empty(); }
+
+  // Whether keys that each context meets in order are not in order over the whole input, as with several sorted files. Then the groups
+  // of all contexts have to be merged after all, and until then nearly every row is a group of its own. The row groups of a file tell
+  // it, and a few keys of a table in memory. Of other inputs nobody knows it. Two contexts that ask for the first time find the same.
+  bool OutOfOrder() {
+    auto known = out_of_order_.load(std::memory_order_relaxed);
+    if (known == Known::Nothing) {
+      const bool out = plan_->keys.size() == 1 && plan_->keys.front()->op == Op::Column &&
+          (scan_key_ ? scan_->IsOutOfOrder(*scan_key_) : input_->table && OutOfOrder(*input_->table, *plan_));
+      known = out ? Known::Yes : Known::No;
+      out_of_order_.store(known, std::memory_order_relaxed);
     }
-    return *keys_come_again_;
+    return known == Known::Yes;
   }
-  static bool TableKeysComeAgain(const Table& table, const BoundExpr& key) {
-    if (key.type.is_unsigned_integer()) return false;
-    const uint64_t rows = table.num_rows(), step = std::max<uint64_t>(4096, rows / 256);
-    std::vector<KeySpan> spans;
+  static bool OutOfOrder(const Table& table, const BoundPlan& plan) {
+    const auto& key = *plan.keys.front();
+    if (key.type.is_unsigned_integer() ||
+        !std::ranges::all_of(plan.predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); })) return false;
+    std::pmr::monotonic_buffer_resource memory;
+    KernelScratch scratch(&memory);
+    std::pmr::vector<uint32_t> kept(&memory);
+    const uint64_t step = std::max<uint64_t>(1, table.num_rows() / 512);
+    std::optional<int64_t> previous;
+    uint64_t begin = 0, next = 0;
     for (const auto& batch : table.batches()) {
-      RequireCanonicalBatch(batch);
-      const auto& column = Columns(batch)[key.column];
-      const auto at = [&](uint64_t row) -> std::optional<int64_t> {
-        const auto values = ColumnVector(key.type, column);
-        return IsValid(values, row) ? std::optional(static_cast<int64_t>(ReadLane(values, row))) : std::nullopt;
-      };
-      for (uint64_t first = 0; first < batch.num_rows(); first += step) {
-        const auto low = at(first), high = at(std::min(first + step, batch.num_rows()) - 1);
-        // Not in a part where they begin again.
-        if (low && high && *low <= *high) spans.push_back({*low, *high});
+      if (const auto end = begin + batch.num_rows(); next < end) {
+        RequireCanonicalBatch(batch);
+        const auto columns = Columns(batch);
+        const auto keys = ColumnVector(key.type, columns[key.column]);
+        for (; next < end; next += step) {
+          const auto row = next - begin;
+          // Of several sorted parts a condition can leave one.
+          if (!IsValid(keys, row) || (!plan.predicates.empty() && SelectRows(scratch, plan, columns, row, 1, kept, nullptr).empty())) continue;
+          const auto value = static_cast<int64_t>(ReadLane(keys, row));
+          if (previous && value < *previous) return true;
+          previous = value;
+        }
       }
+      begin += batch.num_rows();
     }
-    return KeysRepeat(spans);
+    return false;
   }
 
   // Whether the contexts should go on with their own tables although there are many groups. All groups so far would have to
@@ -1182,8 +1196,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     context.kept_rows += rows;
     if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done()) return false;
     const auto& state = *context.state;
-    if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords() || !state.KeyRanges().empty() ||
-        !state.OrderedKeys().empty()) return false;
+    if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords()) return false;
+    if (InOrder(state) && !OutOfOrder()) return false;
     census_->Add(context);
     return census_->ManyGroups(input_rows_, groups_.size());
   }
@@ -2060,10 +2074,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         size_t threshold = partition_limit_;
         if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
           threshold = set;
-        // Groups whose keys came in order need no lookup, and no merge if the next context goes on where this one ends.
-        const bool in_order = !g.KeyRanges().empty() || !g.OrderedKeys().empty();
         if (!g.compact_sums() && (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
-            (!in_order || OrderedKeysComeAgain()) && !TablesPay() &&
+            (!InOrder(g) || OutOfOrder()) && !TablesPay() &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
@@ -5789,7 +5801,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
   std::optional<size_t> scan_key_;  // The only key of a grouping, as the scan knows it.
-  std::optional<bool> keys_come_again_;  // See OrderedKeysComeAgain.
+  enum class Known : uint8_t { Nothing, No, Yes };
+  std::atomic<Known> out_of_order_{Known::Nothing};  // See OutOfOrder.
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
   // So many of the input_rows_ are in the groups of all contexts, or a filter has dropped them. And so many the scan has skipped.
   uint64_t grouped_input_ = 0;

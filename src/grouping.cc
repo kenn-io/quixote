@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include "grouping.h"
-#include "scan.h"
 #include "collected.h"
 #include "distinct_group.h"
 #include "group_keys.h"
@@ -1813,21 +1812,6 @@ bool CanMergeOrderedQuantiles(std::span<const GroupContext> groups, std::span<co
   return true;
 }
 }  // namespace
-
-bool KeysRepeat(std::span<KeySpan> parts) {
-  std::ranges::sort(parts, {}, &KeySpan::low);
-  double all = 0, different = 0;
-  int64_t end = 0;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    const auto [low, high] = parts[i];
-    const auto length = [](int64_t from, int64_t to) { return static_cast<double>(static_cast<uint64_t>(to) - static_cast<uint64_t>(from)); };
-    all += length(low, high);
-    if (!i || low >= end) different += length(low, high);
-    else if (high > end) different += length(end, high);
-    end = i ? std::max(end, high) : high;
-  }
-  return all - different > all / 4;
-}
 
 bool MergeOrderedGroups(std::span<GroupContext> groups, size_t max_slices, uint64_t max_copy_bytes,
                         std::pmr::vector<GroupSlice>& slices) {
