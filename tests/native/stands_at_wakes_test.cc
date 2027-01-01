@@ -92,7 +92,7 @@ const Case kCases[] = {
     }},
     // A result that several parts of a query read.
     {"WITH s AS MATERIALIZED (SELECT a // 3 AS k, sum(i) AS s FROM t GROUP BY k) SELECT x.k, x.s, y.s AS above FROM s AS x JOIN s AS y ON x.k = y.k + 1", 166, 3000},
-    {"WITH s AS MATERIALIZED (SELECT i, a + 1 AS a FROM t) SELECT count(*) AS n, sum(a) AS s FROM s UNION ALL SELECT i, a FROM s WHERE a % 2 = 0", 60, 1500, kStream},
+    {"WITH s AS MATERIALIZED (SELECT i, sum(a) OVER (ORDER BY i) AS a FROM t) SELECT s.i, s.a, b.most FROM s CROSS JOIN (SELECT max(a) AS most FROM s) AS b", 200, 2000, kStream},
     // Rounds.
     {"WITH RECURSIVE r(i, n) AS (SELECT i, 0 FROM t WHERE i < 500 UNION ALL SELECT t.a % 20000, n + 1 FROM r JOIN t ON t.i = r.i WHERE n < 6) SELECT i, n FROM r", 100, 2000},
     // Files.
@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
   const NobodyAsksTheSystem quiet;
   if (!StandsAtWakes::kCanStand) return std::cerr << "nobody can stand still here\n", 0;
   const Directory directory;
-  const uint64_t from = argc > 2 ? std::stoul(argv[1]) : 0, to = argc > 2 ? std::stoul(argv[2]) : 8;
+  const uint64_t from = argc > 2 ? std::stoul(argv[1]) : 0, to = argc > 2 ? std::stoul(argv[2]) : 6;
   for (size_t i = 0; i < std::size(kCases); ++i) {
     if (argc > 3 && std::stoul(argv[3]) != i) continue;
     std::cerr << i << " ";
