@@ -6,8 +6,10 @@
 #include <filesystem>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "batches_source.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "quixote/query.h"
@@ -186,6 +188,20 @@ void ALeftSideThatNeedsMemoryWaits() {
   }
 }
 
+// Nobody knows how many rows a stream of the application has. So a grouping of them counts as large, and the right side comes first.
+void AStreamCountsAsLarge(Session& session) {
+  const auto trades = session.Sql("SELECT k, at FROM trades").Collect();
+  const auto taken = [&](const Query& left, const Query& right) {
+    return Run(left.WindowJoin(right, {"k"}, {"k"}, "at", "ts", {CountRows().Alias("n")}, {Seconds(-30), Seconds(0)})).taken;
+  };
+  const auto stream = [&] { return session.FromSource(std::make_shared<BatchesSource>(trades)); };
+  const auto grouped = [](const Query& rows) { return rows.GroupBy({Col("k"), Col("at")}, {CountRows().Alias("c")}); };
+  const auto table = session.Sql("SELECT k, ts, bid FROM memory");
+  for (const auto& [name, got, want] : {std::tuple{"a stream", taken(stream(), table), 94}, {"a grouping of a table", taken(grouped(session.Sql("SELECT k, at FROM trades")), table), 94},
+                                        {"a grouping of a stream", taken(grouped(stream()), table), 3000}})
+    if (got != static_cast<uint64_t>(want)) throw std::runtime_error(std::string(name) + ": the join got " + std::to_string(got) + " rows");
+}
+
 // A limit ends the join before it has taken all the left rows that it looked at. They must go then, and not stay until the end of the query: here
 // that would be half a megabyte for each of forty joins, one after the other, in 16 MiB.
 void ALimitFreesTheLeftRows() {
@@ -210,5 +226,6 @@ int main() {
   RUN(TheScanOfAJoinGivesWhatCounts(tables.session));
   RUN(SmallBatchesCount(tables.session));
   RUN(ALeftSideThatNeedsMemoryWaits());
+  RUN(AStreamCountsAsLarge(tables.session));
   RUN(ALimitFreesTheLeftRows());
 }
