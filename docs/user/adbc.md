@@ -116,9 +116,19 @@ wrote there:
 
 Pass `--dir` to pick another directory in `ADBC_DRIVER_PATH`. Re-run after
 moving or recreating that Python environment, because the manifest points to it.
-On Linux and macOS, also re-run after an upgrade from 0.8.0 or older, whose
-driver was a file of its own.
 Run `python -m quixote.adbc path` to print the library path for direct loading.
+
+After an upgrade of the Python package, a tool may say that it cannot find the
+file `libquixote_adbc.so`, or `libquixote_adbc.dylib` on a Mac:
+
+```text
+Could not load `.../quixote/libquixote_adbc.so`: dlopen() failed:
+.../quixote/libquixote_adbc.so: cannot open shared object file: No such file or directory
+```
+
+Older releases had the driver in that file. Now it is part of the package's Python
+module on Linux and macOS. Run `python -m quixote.adbc install` once more. If you
+wrote the path down yourself, replace it with what `python -m quixote.adbc path` prints.
 
 Query files, directories, or globs directly with `FROM 'data/*.parquet'` or
 `read_parquet(...)`, including bound `read_parquet(?)` parameters, or create

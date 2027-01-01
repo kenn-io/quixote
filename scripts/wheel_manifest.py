@@ -131,6 +131,8 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
     ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
+    ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
+     "Windows does not import a module with an unknown function"),
 }
 
 EXPECTED_SKIPS = {
@@ -173,6 +175,7 @@ BINDING_TESTS = (
     "test_map",
     "test_math_expr",
     "test_nested_parquet",
+    "test_optional_python",
     "test_package",
     "test_pair_aggregates",
     "test_parquet_brotli",
