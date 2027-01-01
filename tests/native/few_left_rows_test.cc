@@ -61,6 +61,7 @@ struct Case {
   std::string name;
   Query query;
   uint64_t taken, skipped;
+  uint64_t more = 0;  // of a file, where each batch has a newest or an oldest row of each series, and some batches stay whole
 };
 void Check(const std::vector<Case>& cases, bool file) {
   for (const auto& test : cases) {
@@ -70,7 +71,7 @@ void Check(const std::vector<Case>& cases, bool file) {
     need(!all.rows.empty() || test.name == "no left rows", "no rows");
     need(some.rows == all.rows, "another answer");
     need(all.taken == 3000, "without it the join got " + std::to_string(all.taken) + " rows");
-    need(some.taken == test.taken, "the join got " + std::to_string(some.taken) + " rows");
+    need(some.taken >= test.taken && some.taken <= test.taken + (file ? test.more : 0), "the join got " + std::to_string(some.taken) + " rows");
     need(!file || some.skipped == test.skipped, "the scan left out " + std::to_string(some.skipped) + " row groups");
   }
 }
@@ -93,12 +94,12 @@ void TheRightSideGivesWhatCounts(Session& session) {
            {"a window without a start", window(trades, {{}, Seconds(0)}), 474, 22},
            {"a window without an end", window(trades, {Seconds(0), {}}), 1600, 6},
            {"a window whose ends are columns", ends.WindowJoin(quotes, {"k"}, {"k"}, "", "ts", sums, {Col("a"), Col("b")}), 91, 27},
-           {"the row that is valid at the start", window(trades, held({})), 474, 22},
+           {"the row that is valid at the start", window(trades, held({})), 96, 22, 378},
            {"that row if it is not too old", window(trades, held(Seconds(15))), 104, 27},
-           {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 474, 22},
-           {"the last quote", asof(trades, {}), 474, 22},
+           {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 96, 22, 378},
+           {"the last quote", asof(trades, {}), 76, 22, 398},
            {"the last quote of ten seconds", asof(trades, {.within = Seconds(10)}), 80, 27},
-           {"the next quote", asof(trades, {.forward = true}), 1600, 6},
+           {"the next quote", asof(trades, {.forward = true}), 76, 6, 1524},
            {"the next quote of ten seconds", asof(trades, {.forward = true, .within = Seconds(10)}), 81, 28},
            {"the last quote of one text", asof(one, {.within = Seconds(10)}, "sym"), 37, 28},
            {"no left rows", window(none, {Seconds(-30), Seconds(0)}), 0, 0},
@@ -125,7 +126,7 @@ void TradesFarApart(Session& session) {
       const auto all = [&] { const Few none(0); return Run(query); }();
       const auto some = Run(query);
       if (some.rows != all.rows || some.rows.size() != 10) throw std::runtime_error(name + " over " + source + ": another answer");
-      // A batch of which more than half can count stays whole.
+      // A batch of which nearly all rows can count stays whole.
       if (all.taken != 3000 || some.taken > 1500) throw std::runtime_error(name + " over " + source + ": the join got " + std::to_string(some.taken) + " rows");
     };
     const std::vector<std::string> number{"k"}, text{"sym"}, both{"sym", "k"};
@@ -135,6 +136,17 @@ void TradesFarApart(Session& session) {
       check("the last quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.within = Seconds(10)}));
       check("the next quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true, .within = Seconds(10)}));
     }
+    const auto held = [](FrameBound start) { return TimeRange{.start = std::move(start), .end = Seconds(0), .valid_at_start = true}; };
+    for (const auto& by : {number, text, both, std::vector<std::string>{}}) {
+      const auto name = std::to_string(by.size()) + " keys";
+      check("the last quote, " + name, trades.AsofJoin(quotes, by, by, "at", "ts"));
+      check("the last quote before it, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.strict = true}));
+      check("the next quote, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true}));
+      check("the next quote after it, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true, .strict = true}));
+      check("the row that is valid at the start, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", sums, held(Seconds(-30))));
+      check("a mean over time, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {Seconds(-30), Seconds(0)}));
+    }
+    check("the row that is valid at a start that is a column", ends.WindowJoin(quotes, number, number, "", "ts", sums, {.start = Col("a"), .end = Col("b"), .valid_at_start = true}));
     check("a quote at the same time", trades.AsofJoin(quotes, number, number, "at", "ts", {.within = Seconds(0)}));
     check("a window whose ends are columns", ends.WindowJoin(quotes, number, number, "", "ts", sums, {Col("a"), Col("b")}));
     check("rows without a time or a key", gaps.WindowJoin(quotes, text, text, "at", "ts", sums, {Seconds(-30), Seconds(30)}));

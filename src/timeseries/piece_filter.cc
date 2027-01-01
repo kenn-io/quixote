@@ -57,13 +57,16 @@ uint64_t Number(uint64_t series, uint64_t piece) {
   return mixed ^ (mixed >> 29);
 }
 uint64_t Bits(uint64_t place) { return uint64_t{1} << (place & 63) | uint64_t{1} << ((place >> 6) & 63); }
-int64_t Within64(Int128 value) {
-  return static_cast<int64_t>(std::clamp<Int128>(value, std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()));
+// The sum, or the largest or smallest number if it is too large or too small.
+int64_t Add(int64_t a, int64_t b) {
+  int64_t sum;
+  return __builtin_add_overflow(a, b, &sum) ? (b < 0 ? INT64_MIN : INT64_MAX) : sum;
 }
 
 // Calls visit(begin, count, first, last, valid) for some left rows at a time, with the ends of their ranges.
 template <class Visit>
 void ForEachRange(const Schema& schema, const PieceFilter::Ends& ends, std::span<const Column> columns, uint64_t rows, Visit visit) {
+  const auto to_first = static_cast<int64_t>(ends.add_to_first), to_last = static_cast<int64_t>(ends.add_to_last);
   std::array<int64_t, kStep> first, last;
   std::array<uint8_t, kStep> valid;
   for (uint64_t begin = 0; begin < rows; begin += kStep) {
@@ -73,7 +76,7 @@ void ForEachRange(const Schema& schema, const PieceFilter::Ends& ends, std::span
     ReadTimes(schema.fields[ends.first].type, columns[ends.first], begin, std::span(first).first(count));
     ReadTimes(schema.fields[ends.last].type, columns[ends.last], begin, std::span(last).first(count));
     for (size_t i = 0; i < count; ++i) {
-      first[i] = Within64(Int128{first[i]} + ends.add_to_first), last[i] = Within64(Int128{last[i]} + ends.add_to_last);
+      first[i] = Add(first[i], to_first), last[i] = Add(last[i], to_last);
       valid[i] &= uint8_t(first[i] <= last[i]);
     }
     visit(begin, count, first.data(), last.data(), valid.data());
@@ -104,46 +107,53 @@ std::optional<size_t> CountSeries(const Schema& schema, std::span<const size_t> 
 }
 }  // namespace
 
-PieceFilter::PieceFilter(const std::shared_ptr<BudgetResource>& resource, int shift, uint64_t pieces)
-    : resource_(resource), shift_(shift), words_(resource_.get()) {
-  // Sixteen bits or more for each piece, of which it sets two. So one in a hundred rows passes by chance.
-  const auto words = std::bit_ceil(std::max<uint64_t>(pieces / 4, 16));
-  words_.resize(words);
-  word_shift_ = 64 - std::countr_zero(words);
-}
-
 std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys,
-                                                     const Ends& ends, std::span<const Batch> batches, bool inside) {
+                                                     const Ends& ends, std::span<const Batch> batches, uint64_t right_rows, bool inside) {
+  for (const auto add : {ends.add_to_first, ends.add_to_last}) if (add != static_cast<int64_t>(add)) return nullptr;
+  const bool takes_one = ends.beyond != Ends::Beyond::Nothing;
+  inside = inside && !takes_one;  // The scan then knows one end only.
   uint64_t ranges = 0;
-  Int128 length = 0;
+  double length = 0;
   int64_t earliest = INT64_MAX, latest = INT64_MIN;
   for (const auto& batch : batches)
     ForEachRange(schema, ends, Columns(batch), batch.num_rows(), [&](uint64_t, size_t count, const int64_t* first, const int64_t* last, const uint8_t* valid) {
-      for (size_t i = 0; i < count; ++i)
-        if (valid[i]) ++ranges, length += Int128{last[i]} - first[i], earliest = std::min(earliest, first[i]), latest = std::max(latest, last[i]);
+      for (size_t i = 0; i < count; ++i) {
+        if (!valid[i]) continue;
+        ++ranges, length += static_cast<double>(last[i]) - static_cast<double>(first[i]);
+        earliest = std::min(earliest, first[i]), latest = std::max(latest, last[i]);
+      }
     });
-  if (!ranges) return nullptr;
-  // A piece is as long as the average range or up to twice that. So a range touches two pieces at most in the average, wherever it begins.
-  const auto average = static_cast<uint64_t>(length / ranges);
-  const int shift = std::min(static_cast<int>(std::bit_width(average)), 62);
-  if (inside) {
-    // If the pieces lie anywhere in the time of all series, half of that is free of them as long as they are seven tenths as long together.
-    const auto series = CountSeries(schema, keys, batches);
-    const auto pieces = static_cast<double>(ranges) * (static_cast<double>(average) + std::ldexp(1.0, shift));
-    if (series && pieces > 0.7 * static_cast<double>(*series) * static_cast<double>(Int128{latest} - earliest)) return nullptr;
-  }
-  std::shared_ptr<PieceFilter> out(new PieceFilter(resource, shift, 2 * ranges));
+  std::shared_ptr<PieceFilter> out(new PieceFilter(resource, ends.beyond, earliest, latest));
+  if (!ranges) return inside ? nullptr : out;
+
+  // The time of all series together, in which the ranges lie, and how many pieces there should be of it. A piece is as long as the average
+  // range or up to twice that, so a range touches two pieces at most in the average. If one row is enough of all others, longer pieces are
+  // better, as long as the ranges touch few of them.
+  const auto count = static_cast<double>(ranges), average = length / count;
+  const auto span = (static_cast<double>(latest) - static_cast<double>(earliest)) * static_cast<double>(CountSeries(schema, keys, batches).value_or(ranges));
+  const auto pieces = takes_one ? std::min<uint64_t>(right_rows / ranges / 8, 64) : 0;
+  const auto shortest = std::max(average, pieces ? span / count / static_cast<double>(pieces) : 0.0);
+  out->shift_ = std::clamp(std::ilogb(std::max(shortest, 0.5)) + 1, int(takes_one), 62);
+  // With few right rows for each left one, no piece has enough of them to drop some. And if the touched pieces lie anywhere, half of the time
+  // is free of them as long as they are seven tenths as long together.
+  const bool most = (takes_one && pieces < 4) || count * (average + std::ldexp(1.0, out->shift_)) > 0.7 * span;
+  if (most) return inside ? nullptr : out;
+
+  // Sixteen bits or more for each piece. So one in a hundred rows passes by chance.
+  const auto words = std::bit_ceil(std::max<uint64_t>(ranges / 2, 16));
+  out->words_.resize(words);
+  out->word_shift_ = 64 - std::countr_zero(words);
   std::array<uint64_t, kStep> series;
   std::array<uint8_t, kStep> named;
   for (const auto& batch : batches) {
     const auto columns = Columns(batch);
-    ForEachRange(schema, ends, columns, batch.num_rows(), [&](uint64_t begin, size_t count, const int64_t* first, const int64_t* last, const uint8_t* valid) {
-      HashSeries(schema, keys, columns, begin, count, series.data(), named.data());
-      for (size_t i = 0; i < count; ++i) {
+    ForEachRange(schema, ends, columns, batch.num_rows(), [&](uint64_t begin, size_t rows, const int64_t* first, const int64_t* last, const uint8_t* valid) {
+      HashSeries(schema, keys, columns, begin, rows, series.data(), named.data());
+      for (size_t i = 0; i < rows; ++i) {
         if (!(valid[i] & named[i])) continue;
-        const auto begin_piece = static_cast<uint64_t>(first[i] >> shift), pieces = static_cast<uint64_t>(last[i] >> shift) - begin_piece + 1;
-        for (uint64_t piece = 0; piece < pieces; ++piece) {
-          const auto place = Number(series[i], begin_piece + piece);
+        const auto piece = static_cast<uint64_t>(first[i] >> out->shift_), after = static_cast<uint64_t>(last[i] >> out->shift_) + 1;
+        for (uint64_t p = piece; p != after; ++p) {
+          const auto place = Number(series[i], p);
           out->words_[place >> out->word_shift_] |= Bits(place);
         }
       }
@@ -152,34 +162,119 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
   return out;
 }
 
-std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<BudgetResource>& resource, const Schema& schema,
-                                         std::span<const size_t> keys, size_t time, const Batch& batch) const {
-  // If most rows pass, it only looks at one batch of sixteen, to see whether that changes.
-  const auto number = batches_.fetch_add(1, std::memory_order_relaxed);
-  const auto tested = tested_.load(std::memory_order_relaxed), passed = passed_.load(std::memory_order_relaxed);
-  if (number % 16 && passed > tested / 2) return {};
+namespace {
+// The newest or the oldest row of each piece of a series, among the rows of one batch.
+class OneOfEach {
+ public:
+  OneOfEach(std::pmr::memory_resource* resource, size_t most) : most_(most), slots_(1024, 0, resource), kept_(resource) {}
+  struct Kept {
+    uint64_t series, piece;
+    int64_t time;
+    uint32_t row;
+  };
+  std::span<const Kept> kept() const { return kept_; }
+  // False if there are too many. `same(a, b)` tells whether two rows have equal keys.
+  template <class Same>
+  bool Add(const Kept& row, bool newest, Same same) {
+    for (auto slot = Number(row.series, row.piece);; ++slot) {
+      auto& at = slots_[slot & (slots_.size() - 1)];
+      if (!at) {
+        kept_.push_back(row);
+        at = static_cast<uint32_t>(kept_.size());
+        if (2 * kept_.size() > slots_.size()) Grow();
+        return kept_.size() <= most_;
+      }
+      auto& old = kept_[at - 1];
+      if (old.series != row.series || old.piece != row.piece || !same(old.row, row.row)) continue;
+      // Of rows with the same time the last one is the newest, and the first one the oldest.
+      if (newest ? row.time >= old.time : row.time < old.time) old = row;
+      return true;
+    }
+  }
+
+ private:
+  void Grow() {
+    slots_.assign(2 * slots_.size(), 0);
+    for (uint32_t k = 0; k < kept_.size(); ++k) {
+      auto slot = Number(kept_[k].series, kept_[k].piece);
+      while (slots_[slot & (slots_.size() - 1)]) ++slot;
+      slots_[slot & (slots_.size() - 1)] = k + 1;
+    }
+  }
+  const size_t most_;
+  std::pmr::vector<uint32_t> slots_;  // Each one the number of an entry of kept_, from one on.
+  std::pmr::vector<Kept> kept_;
+};
+}  // namespace
+
+size_t PieceFilter::Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time,
+                           const Batch& batch, std::span<uint32_t> chosen) const {
+  constexpr uint64_t kOutside = uint64_t{1} << 63;  // No piece has this number, as they are longer than one unit of time if this is needed.
   const auto columns = Columns(batch);
   const auto rows = batch.num_rows();
-  std::pmr::vector<uint32_t> chosen(rows, resource.get());
-  size_t some = 0;
   std::array<uint64_t, kStep> series;
   std::array<int64_t, kStep> times;
   std::array<uint8_t, kStep> valid;
-  for (uint64_t begin = 0; begin < rows; begin += kStep) {
-    const auto count = static_cast<size_t>(std::min<uint64_t>(kStep, rows - begin));
-    HashSeries(schema, keys, columns, begin, count, series.data(), valid.data());
-    ClearNulls(columns[time], begin, count, valid.data());
-    ReadTimes(schema.fields[time].type, columns[time], begin, std::span(times).first(count));
-    for (size_t i = 0; i < count; ++i) {
-      const auto place = Number(series[i], static_cast<uint64_t>(times[i] >> shift_)), bits = Bits(place);
-      chosen[some] = static_cast<uint32_t>(begin + i);
-      some += valid[i] & uint8_t((words_[place >> word_shift_] & bits) == bits);
+  const bool all = words_.empty(), takes_one = beyond_ != Ends::Beyond::Nothing, newest = beyond_ == Ends::Beyond::Newest;
+  size_t some = 0;
+  // Calls visit(row, place, piece) for the rows that no range touches, and gives all others to `chosen`.
+  const auto go = [&](auto visit) {
+    for (uint64_t begin = 0; begin < rows; begin += kStep) {
+      const auto count = static_cast<size_t>(std::min<uint64_t>(kStep, rows - begin));
+      HashSeries(schema, keys, columns, begin, count, series.data(), valid.data());
+      ClearNulls(columns[time], begin, count, valid.data());
+      ReadTimes(schema.fields[time].type, columns[time], begin, std::span(times).first(count));
+      for (size_t i = 0; i < count; ++i) {
+        const auto piece = static_cast<uint64_t>(times[i] >> shift_);
+        bool touched = times[i] >= earliest_ && times[i] <= latest_;
+        if (!all) {
+          const auto place = Number(series[i], piece), bits = Bits(place);
+          touched &= (words_[place >> word_shift_] & bits) == bits;
+        }
+        chosen[some] = static_cast<uint32_t>(begin + i);
+        some += size_t(touched & bool(valid[i]));
+        if constexpr (!std::is_same_v<decltype(visit), std::nullptr_t>)
+          if (!touched && valid[i] && !visit(i, static_cast<uint32_t>(begin + i), piece)) return false;
+      }
     }
+    return true;
+  };
+  if (!takes_one) {
+    go(nullptr);
+    return some;
   }
-  tested_.fetch_add(rows, std::memory_order_relaxed);
-  passed_.fetch_add(some, std::memory_order_relaxed);
-  if (some > rows / 2) return {};
+  OneOfEach each(resource.get(), rows / 2);
+  // Two series can have one number. With a single number as the key they cannot.
+  const bool exact = keys.empty() || (keys.size() == 1 && !schema.fields[keys[0]].type.has_byte_offsets());
+  const auto same = [&](uint32_t a, uint32_t b) { return exact || EqualKeys(schema, keys, columns, a, keys, columns, b); };
+  const bool fits = go([&](size_t i, uint32_t row, uint64_t piece) {
+    // On the other side of all ranges nobody takes a row.
+    if (newest ? times[i] > latest_ : times[i] < earliest_) return true;
+    if (newest ? times[i] < earliest_ : times[i] > latest_) piece = kOutside;
+    return each.Add({series[i], piece, times[i], row}, newest, same);
+  });
+  if (!fits) return rows;
+  const auto middle = some;
+  for (const auto& kept : each.kept()) chosen[some++] = kept.row;
+  std::ranges::sort(chosen.subspan(middle, some - middle));
+  std::inplace_merge(chosen.begin(), chosen.begin() + static_cast<std::ptrdiff_t>(middle), chosen.begin() + static_cast<std::ptrdiff_t>(some));
+  return some;
+}
+
+std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<BudgetResource>& resource, const Schema& schema,
+                                         std::span<const size_t> keys, size_t time, const Batch& batch) const {
+  // To test a row takes far less than to keep it and to sort it, so it is worth it if a quarter of the rows can go. Once it was not for some
+  // batches, it only looks at one of sixteen, until that changes.
+  const auto patience = patience_.load(std::memory_order_relaxed);
+  if (batches_.fetch_add(1, std::memory_order_relaxed) % 16 && !patience) return {};
+  const auto rows = batch.num_rows();
+  std::pmr::vector<uint32_t> chosen(rows + 1, resource.get());
+  const auto some = Choose(resource, schema, keys, time, batch, chosen);
+  const bool drops = some <= rows - rows / 4;
+  patience_.store(drops ? std::min(patience + 3, kPatience) : std::max(patience - 1, 0), std::memory_order_relaxed);
+  if (!drops) return {};
   chosen.resize(some);
+  const auto columns = Columns(batch);
   std::pmr::vector<Column> out(resource.get());
   for (size_t c = 0; c < columns.size(); ++c) out.push_back(GatherColumn(budget, schema.fields[c], columns[c], chosen));
   return MakeSinkBatch(budget, schema, some, out);
