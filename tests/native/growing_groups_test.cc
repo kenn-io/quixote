@@ -526,16 +526,30 @@ void TextGroupsFitBelowPerContextThreshold() {
   const std::array many_expected{Values(many_base, 0), Values(many_base, 1), Values(many_base, 2)};
   for (const uint64_t limit : {uint64_t{4} << 20, uint64_t{8} << 20, uint64_t{12} << 20})
     CHECK(run(many, false, limit, many_expected) > 0);
-  // A late 2 MiB text arriving after per-context tables cross the conservative share triggers
+  // A late 3 MiB text arriving after per-context tables cross the conservative share triggers
   // a flush before the oversized row is ingested instead of exceeding the memory limit.
   const auto giant = session.Sql(
-      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', 200) AS d, range AS v FROM range(100000) "
-      "UNION ALL SELECT 'G' || repeat('z', 2097152) AS d, 100000 AS v").Collect();
+      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', 200) AS d, range AS v FROM range(200000) "
+      "UNION ALL SELECT 'G' || repeat('z', 3145728) AS d, 200000 AS v").Collect();
   session.RegisterQuery("t", session.FromTable(giant));
   const auto giant_base = session.Sql(sql).Collect({.memory_limit = uint64_t{256} << 20, .max_contexts = 4});
   const std::array giant_expected{Values(giant_base, 0), Values(giant_base, 1), Values(giant_base, 2)};
+  CHECK(run(giant, false, 10 << 20, giant_expected) > 0);
   CHECK(run(giant, false, 12 << 20, giant_expected) > 0);
-  CHECK(run(giant, false, 16 << 20, giant_expected) > 0);
+  // Expressions that build unreserved temporary strings (such as repeat()) stay on the
+  // conservative share so a late expanding row still has headroom to spill instead of OOMing.
+  const auto expanding = session.Sql(
+      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', 200) AS d, 1::BIGINT AS c FROM range(320000) "
+      "UNION ALL SELECT '0000' || repeat('x', 200) AS d, 60000::BIGINT AS c").Collect();
+  session.RegisterQuery("t", session.FromTable(expanding));
+  const auto before_rep = runtime->stats().total_spilled_bytes;
+  const auto got_rep = session.Sql(
+      "SELECT count(*), max(m) FROM (SELECT d, max(length(repeat(d, c))) AS m FROM t GROUP BY d)")
+      .Collect({.memory_limit = uint64_t{18} << 20, .max_contexts = 16});
+  CHECK(Values(got_rep, 0) == std::vector<Cell>{int64_t{1000}});
+  CHECK(Values(got_rep, 1) == std::vector<Cell>{int64_t{12240000}});
+  CHECK(runtime->stats().total_spilled_bytes > before_rep);
+  CHECK(!runtime->stats().spilled_bytes);
 }
 
 struct FewRowsWait {
