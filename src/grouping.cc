@@ -1257,7 +1257,9 @@ std::optional<GroupState::CollectedRoom> GroupState::RoomForCollected(uint64_t n
     room.largest = std::max(room.largest, capacity);
     room.merged += string.size() * (small ? 4 : 2);
   }
-  room.more = next_bytes + GrowthBytes(rows).value_or(0);
+  // A string can double several times in one batch. In the end it takes less than twice what it holds, so it grows by what it took
+  // and twice its part of the batch. A small one leaves as much again behind.
+  room.more = 4 * next_bytes + GrowthBytes(rows).value_or(0);
   for (uint64_t share = 0; share <= kShares; ++share) {
     if (left[share] > next_bytes) {
       room.more += share ? std::min(held[share], 2 * next_bytes * kShares / share) : held[share];
