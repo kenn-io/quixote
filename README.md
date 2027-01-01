@@ -145,6 +145,16 @@ print(table.to_pydict())
 
 It prints `{'shop': ['east', 'west'], 'sold': [11, 2]}`.
 
+To run SQL in a terminal, take the program `quixote` from the
+[latest release](https://github.com/kenn-io/quixote/releases/latest). It is one file
+and needs no Python. With `uv`, the same program runs without an installation:
+
+```sh
+uvx quixote-engine "SELECT 42 AS answer"
+```
+
+See [Command line](https://quixote.sh/command/) for what it can do.
+
 Wheels for `0.10.0` cover CPython 3.11 through 3.15 on Linux x86-64 and ARM
 (`manylinux_2_28`), Apple Silicon (macOS 15+), and Windows x86-64. For Go, Java,
 R, Rust, and other languages, run `dbc install quixote` for the
