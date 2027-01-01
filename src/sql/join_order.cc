@@ -54,6 +54,20 @@ bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& ex
   return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0], overflow);
 }
 
+std::pair<Expr, Expr> LookUpKeys(const std::vector<ColumnRef>& left_cols, Expr left, const std::vector<ColumnRef>& right_cols, Expr right) {
+  const auto leaves_type = [](const std::vector<ColumnRef>& cols, const Expr& key) {
+    if (detail::ExprAccess::Get(key).op != detail::Op::LookUpKey) return false;
+    Schema sc;
+    sc.fields.reserve(cols.size());
+    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    return detail::BindSelect(detail::BindInput(sc), {key}).values[0]->op == detail::Op::LookUpKey;
+  };
+  auto l = detail::ExprAccess::LookUpKey(left), r = detail::ExprAccess::LookUpKey(right);
+  // Two rows can have the same number outside of the type. Then only the error is right.
+  if (leaves_type(left_cols, l) && leaves_type(right_cols, r)) return {std::move(left), std::move(right)};
+  return {std::move(l), std::move(r)};
+}
+
 bool CanSafelyPushFilterOntoLeaf(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
   if (!data.plan) return false;

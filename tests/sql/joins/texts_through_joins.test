@@ -1,0 +1,203 @@
+# Texts that come from any of several joined tables, and that the last step groups or counts. Two places have the same region, and
+# two items the same kind.
+
+statement ok
+CREATE TABLE sales (place INTEGER, item INTEGER, note VARCHAR, n INTEGER)
+
+statement ok
+INSERT INTO sales VALUES (1, 10, 'a', 1), (2, 10, NULL, 2), (3, 11, 'a', 4), (4, 12, 'b', 8), (1, 12, 'b', 16), (NULL, 11, 'a', 32), (9, 99, '', 64)
+
+statement ok
+CREATE TABLE places AS SELECT * FROM (VALUES (1, 'north', 'Ada'), (2, 'north', NULL), (3, 'south', 'Ada'), (4, NULL, 'Bo'), (5, 'west', 'Cy')) AS t(pid, region, manager)
+
+statement ok
+CREATE TABLE items AS SELECT * FROM (VALUES (10, 'tea', 'kg'), (11, 'tea', NULL), (12, 'jam', 'kg'), (13, 'oil', 'l')) AS t(iid, kind, unit)
+
+# A text of each small table.
+query rowsort
+SELECT region, kind, sum(n)::BIGINT AS n FROM sales JOIN places ON place = pid JOIN items ON item = iid GROUP BY region, kind
+----
+region utf8  kind utf8  n int64
+NULL         jam        8
+north        jam        16
+north        tea        3
+south        tea        4
+
+query rowsort
+SELECT region, kind, sum(n)::BIGINT AS n FROM sales LEFT JOIN places ON place = pid LEFT JOIN items ON item = iid GROUP BY region, kind
+----
+region utf8  kind utf8  n int64
+NULL         NULL       64
+NULL         jam        8
+NULL         tea        32
+north        jam        16
+north        tea        3
+south        tea        4
+
+query rowsort
+SELECT region, kind, sum(n)::BIGINT AS n FROM sales RIGHT JOIN places ON place = pid LEFT JOIN items ON item = iid GROUP BY region, kind
+----
+region utf8  kind utf8  n int64
+NULL         jam        8
+north        jam        16
+north        tea        3
+south        tea        4
+west         NULL       NULL
+
+query rowsort
+SELECT region, kind, sum(n)::BIGINT AS n FROM sales LEFT JOIN places ON place = pid RIGHT JOIN items ON item = iid GROUP BY region, kind
+----
+region utf8  kind utf8  n int64
+NULL         jam        8
+NULL         oil        NULL
+NULL         tea        32
+north        jam        16
+north        tea        3
+south        tea        4
+
+query rowsort
+SELECT region, kind, sum(n)::BIGINT AS n FROM sales FULL JOIN places ON place = pid FULL JOIN items ON item = iid GROUP BY region, kind
+----
+region utf8  kind utf8  n int64
+NULL         NULL       64
+NULL         jam        8
+NULL         oil        NULL
+NULL         tea        32
+north        jam        16
+north        tea        3
+south        tea        4
+west         NULL       NULL
+
+# A text of the first table goes through both joins.
+query rowsort
+SELECT note, region, kind, count(*) AS n FROM sales LEFT JOIN places ON place = pid LEFT JOIN items ON item = iid GROUP BY note, region, kind
+----
+note utf8  region utf8  kind utf8  n int64
+""         NULL         NULL       1
+NULL       north        tea        1
+a          NULL         tea        1
+a          north        tea        1
+a          south        tea        1
+b          NULL         jam        1
+b          north        jam        1
+
+# Each text is a key, is counted, or both.
+query rowsort
+SELECT region, count(region) AS regions, count(manager) AS managers, count(unit) AS units, count(note) AS notes
+FROM sales FULL JOIN places ON place = pid FULL JOIN items ON item = iid GROUP BY region
+----
+region utf8  regions int64  managers int64  units int64  notes int64
+NULL         0              1               2            3
+north        3              2               3            2
+south        1              1               0            1
+west         1              1               0            0
+
+query
+SELECT count(region) AS regions, count(manager) AS managers, count(kind) AS kinds, count(note) AS notes, count(*) AS n
+FROM sales LEFT JOIN places ON place = pid LEFT JOIN items ON item = iid
+----
+regions int64  managers int64  kinds int64  notes int64  n int64
+4              4               6            6            7
+
+# The second join reads a text of the first one, as a key or in its condition.
+query rowsort
+SELECT p.region, q.region AS other, count(*) AS n FROM sales JOIN places p ON place = p.pid LEFT JOIN places q ON p.manager = q.manager AND p.pid <> q.pid GROUP BY p.region, q.region
+----
+region utf8  other utf8  n int64
+NULL         NULL        1
+north        NULL        1
+north        south       2
+south        north       1
+
+query rowsort
+SELECT region, manager, kind, count(*) AS n FROM sales JOIN places ON place = pid LEFT JOIN items ON item = iid AND kind < region GROUP BY region, manager, kind
+----
+region utf8  manager utf8  kind utf8  n int64
+NULL         Bo            NULL       1
+north        Ada           NULL       1
+north        Ada           jam        1
+north        NULL          NULL       1
+south        Ada           NULL       1
+
+# The step between the joins also computes something of a text.
+query rowsort
+SELECT region, unit, sum(n)::BIGINT AS n
+FROM (SELECT region, upper(region) AS loud, item, n FROM sales LEFT JOIN places ON place = pid) AS s LEFT JOIN items ON item = iid AND loud <> 'SOUTH'
+GROUP BY region, unit
+----
+region utf8  unit utf8  n int64
+NULL         NULL       104
+north        kg         19
+south        NULL       4
+
+# One text stands in two columns, and one of them has to be a text.
+query rowsort
+SELECT a, kind, max(b) AS b, count(*) AS n
+FROM (SELECT region AS a, region AS b, item FROM sales LEFT JOIN places ON place = pid) AS s LEFT JOIN items ON item = iid GROUP BY a, kind
+----
+a utf8  kind utf8  b utf8  n int64
+NULL    NULL       NULL    1
+NULL    jam        NULL    1
+NULL    tea        NULL    1
+north   jam        north   1
+north   tea        north   2
+south   tea        south   1
+
+# Only rows with a partner, or without one.
+query rowsort
+SELECT region, note, sum(n)::BIGINT AS n FROM sales LEFT JOIN places ON place = pid WHERE item IN (SELECT iid FROM items WHERE kind = 'tea') GROUP BY region, note
+----
+region utf8  note utf8  n int64
+NULL         a          32
+north        NULL       2
+north        a          1
+south        a          4
+
+query rowsort
+SELECT region, note, sum(n)::BIGINT AS n FROM sales LEFT JOIN places ON place = pid WHERE NOT EXISTS (SELECT 1 FROM items WHERE iid = item AND unit = 'kg') GROUP BY region, note
+----
+region utf8  note utf8  n int64
+NULL         ""         64
+NULL         a          32
+south        a          4
+
+# One row of another table beside each.
+query rowsort
+SELECT region, best, count(manager) AS managers FROM sales LEFT JOIN places ON place = pid CROSS JOIN (SELECT max(kind) AS best FROM items) AS b GROUP BY region, best
+----
+region utf8  best utf8  managers int64
+NULL         tea        1
+north        tea        2
+south        tea        1
+
+# Other steps than a grouping get the texts.
+query
+SELECT note, region, kind FROM sales LEFT JOIN places ON place = pid LEFT JOIN items ON item = iid ORDER BY n
+----
+note utf8  region utf8  kind utf8
+a          north        tea
+NULL       north        tea
+a          south        tea
+b          NULL         jam
+b          north        jam
+a          NULL         tea
+""         NULL         NULL
+
+query rowsort
+SELECT DISTINCT region, kind FROM sales LEFT JOIN places ON place = pid LEFT JOIN items ON item = iid
+----
+region utf8  kind utf8
+NULL         NULL
+NULL         jam
+NULL         tea
+north        jam
+north        tea
+south        tea
+
+query rowsort
+SELECT kind, count(DISTINCT region) AS regions, min(manager) AS manager FROM sales LEFT JOIN places ON place = pid LEFT JOIN items ON item = iid GROUP BY kind
+----
+kind utf8  regions int64  manager utf8
+NULL       0              NULL
+jam        1              Ada
+tea        2              Ada

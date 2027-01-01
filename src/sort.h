@@ -236,10 +236,10 @@ class RowOrder {
   bool pair_ = false;
 };
 
-// Whether a sort and the limit after it run as one top-K stage. Larger offset
-// pages use a full sort followed by the streaming limit.
+// Whether a sort and the limit after it run as one top-K stage, which then also
+// leaves out the rows before an offset.
 bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit);
-// A top-K for more rows than this reads all columns of the scan below it at once.
+// A top-K that gives out more rows than this reads all columns of the scan below it at once.
 inline constexpr uint64_t kLateTopKMaxRows = 16384;
 
 // Orders rows by sort keys without comparing them pairwise. For the first key

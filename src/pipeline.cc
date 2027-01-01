@@ -2512,19 +2512,47 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // The rows of all these batches in one, or nothing if the budget has no room for a copy.
   std::optional<Batch> Combine(std::span<const Batch> batches, uint64_t count) {
-    for (const auto& batch : batches)
-      for (const auto& col : Columns(batch))
-        if (Dictionary(col)) return {};
     try {
       std::pmr::vector<SortRow> rows(resource_.get());
       rows.reserve(count);
       for (size_t b = 0; b < batches.size(); ++b)
         for (uint64_t row = 0; row < batches[b].num_rows(); ++row) rows.push_back({b, row});
-      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches, rows, true);
+      const auto is_coded = [&](size_t c) { return std::ranges::any_of(batches, [&](const auto& batch) { return Dictionary(Columns(batch)[c]) != nullptr; }); };
+      const auto& fields = plan_->schema.fields;
+      std::pmr::vector<size_t> coded(resource_.get());
+      for (size_t c = 0; c < fields.size(); ++c) if (is_coded(c)) coded.push_back(c);
+      if (coded.empty()) return MaterializeRows(budget_, resource_.get(), plan_->schema, batches, rows, true);
+      return CombineCoded(batches, rows, coded);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       return {};
     }
+  }
+
+  // The same if some texts come as codes. Those of one dictionary stay codes, and are copied as the numbers that they are. Codes of
+  // several dictionaries, as at the end of a row group, become texts.
+  Batch CombineCoded(std::span<const Batch> batches, std::span<const SortRow> rows, std::span<const size_t> coded) {
+    auto schema = plan_->schema;
+    std::pmr::vector<bool> stays(schema.fields.size(), resource_.get());
+    for (const auto c : coded) {
+      const auto& first = Columns(batches.front())[c];
+      stays[c] = std::ranges::all_of(batches, [&](const auto& batch) { return Dictionary(Columns(batch)[c]) && Columns(batch)[c].children == first.children; });
+      if (stays[c]) schema.fields[c].type = Type::Int32;
+    }
+    std::pmr::vector<Batch> plain(resource_.get());
+    plain.reserve(batches.size());
+    for (const auto& batch : batches) {
+      std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), resource_.get());
+      for (const auto c : coded) {
+        if (stays[c]) columns[c].children.reset();
+        else columns[c] = MakeStrings(budget_, batch.num_rows(), schema.fields[c].type.offset_width(), [view = StringColumnView(columns[c])](size_t row) { return view.Get(row); });
+      }
+      plain.push_back(MakeSinkBatch(budget_, schema, batch.num_rows(), columns));
+    }
+    const auto combined = MaterializeRows(budget_, resource_.get(), schema, plain, rows, true);
+    std::pmr::vector<Column> columns(Columns(combined).begin(), Columns(combined).end(), resource_.get());
+    for (const auto c : coded) if (stays[c]) columns[c].children = Columns(batches.front())[c].children;
+    return MakeSinkBatch(budget_, plan_->schema, rows.size(), columns);
   }
 
   // Rows of an ordered scan that a context has read one after the other and holds back, to hand
@@ -7236,14 +7264,14 @@ std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan
 
 // Whether a top-K should first find its rows by the columns that it needs for that, and then fetch these rows.
 // The other way is one pass that reads the other columns too, for each row that is among the best so far. The first
-// `known` columns of `costs` are read in either way before that.
-bool FetchPays(const ScanCosts& costs, size_t known, uint64_t limit, size_t filters, const TopKCutoff* cutoff) {
+// `known` columns of `costs` are read in either way before that. Of the `best` rows only the last `page` are wanted.
+bool FetchPays(const ScanCosts& costs, size_t known, uint64_t page, uint64_t best, size_t filters, const TopKCutoff* cutoff) {
   if (!costs.rows) return false;
-  const auto wanted = static_cast<double>(limit);
+  const auto wanted = static_cast<double>(page), kept = static_cast<double>(best);
   // Nobody knows how many rows the filters keep. Only the logarithm of that counts.
-  const auto rows = std::max(wanted, costs.rows * std::pow(0.2, static_cast<double>(filters)));
-  // In random order, row number n is among the best `wanted` so far with a probability of wanted / n.
-  const auto candidates = cutoff ? wanted * (1 + std::log(rows / wanted)) : rows;
+  const auto rows = std::max(kept, costs.rows * std::pow(0.2, static_cast<double>(filters)));
+  // In random order, row number n is among the best `kept` so far with a probability of kept / n.
+  const auto candidates = cutoff ? kept * (1 + std::log(rows / kept)) : rows;
   // How much of a column is read for some rows anywhere in it.
   const auto part = [](double some, double pages) { return 1 - std::exp(-some / pages); };
   // The scan compares numbers with the worst of the best rows, but texts only the bounds of a row group.
@@ -7263,13 +7291,13 @@ bool FetchPays(const ScanCosts& costs, size_t known, uint64_t limit, size_t filt
 }
 
 // Whether a top-K may need more than a quarter of its limit, in one pass or with a fetch.
-bool ShortOfMemory(const ScanCosts& costs, uint64_t limit_rows, size_t contexts, uint64_t limit) {
-  const auto wanted = static_cast<double>(limit_rows), threads = static_cast<double>(contexts);
+bool ShortOfMemory(const ScanCosts& costs, uint64_t page, uint64_t best, size_t contexts, uint64_t limit) {
+  const auto wanted = static_cast<double>(page), threads = static_cast<double>(contexts);
   // Most of the fetched rows come alone, from a page of their own. Then each value has buffers of its own, which take
   // about 160 bytes.
   const auto fetch = wanted * (costs.most_row_bytes + 160. * static_cast<double>(costs.columns.size()));
   // Each context holds up to four batches of 32,768 rows, and about twice the best rows.
-  const auto one_pass = (std::min(costs.rows, threads * 4 * 32768) + threads * 2 * wanted) * costs.row_bytes;
+  const auto one_pass = (std::min(costs.rows, threads * 4 * 32768) + threads * 2 * static_cast<double>(best)) * costs.row_bytes;
   return std::max(fetch, one_pass) > static_cast<double>(limit) / 4;
 }
 
@@ -7294,10 +7322,9 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
       !IsPassThroughValues(*limit_stage, sort_stage->schema)) return false;
   const uint64_t k = *limit_stage->row_limit;
   const uint64_t offset = limit_stage->row_offset;
-  if (offset && (k > RowOrder::run_rows || offset > RowOrder::run_rows - k)) return false;
   if (offset > UINT64_MAX - k) return false;
   const uint64_t total_k = k + offset;
-  if (total_k > kLateTopKMaxRows) return false;
+  if (k > kLateTopKMaxRows) return false;
   // RankGather retains fetched rows in memory until emission. When streaming (or
   // feeding a downstream stage) with disk spilling enabled, keep the spill-capable
   // Sort/TopK plan unless the fetched fixed-width payload and gather state fit
@@ -7342,9 +7369,9 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (known == columns.size()) return false;
   auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
   const auto costs = input->scan->CostsOf(columns);
-  if (costs && !ShortOfMemory(*costs, total_k, contexts, limit)) {
-    if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
-  } else if (const auto rows = input->scan->EstimatedRows(); rows && total_k > *rows / kLateTopKMaxRatio) {
+  if (costs && !ShortOfMemory(*costs, k, total_k, contexts, limit)) {
+    if (!FetchPays(*costs, known, k, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
+  } else if (const auto rows = input->scan->EstimatedRows(); rows && k > *rows / kLateTopKMaxRatio) {
     return false;
   }
 
@@ -7814,6 +7841,48 @@ ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan&
   return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
 }
 
+// The same for the input columns that a step hands on to `output` as they are: output column i is input column sources[i], if the input
+// has that. What the step behind it does with them counts then. A column that the step reads itself is not among them.
+ConsumerTextMasks PassedTexts(const Schema& input_schema, std::span<const size_t> sources, uint64_t read, const OutputState& output) {
+  ConsumerTextMasks passed{~uint64_t{0}, ~uint64_t{0}};
+  uint64_t texts = 0;
+  for (size_t out = 0; out < sources.size(); ++out) {
+    if (sources[out] >= std::min<size_t>(64, input_schema.fields.size()) || !input_schema.fields[sources[out]].type.has_byte_offsets()) continue;
+    const auto source = uint64_t{1} << sources[out], bit = out < 64 ? uint64_t{1} << out : 0;
+    texts |= source;
+    if (!(output.accepts_coded_text & bit)) passed.coded &= ~source;
+    if (!(output.counted_text & bit)) passed.counted &= ~source;
+  }
+  return {passed.coded & texts & ~read, passed.counted & texts & ~read};
+}
+
+void MarkColumns(uint64_t& columns, const BoundExpr& expr) {
+  VisitColumnRefs(expr, [&](size_t column) { if (column < 64) columns |= uint64_t{1} << column; });
+}
+
+// For the left side of a join.
+ConsumerTextMasks PassedTexts(const JoinPlan& join, const OutputState& output) {
+  if (join.asof || join.type == JoinType::RightSemi || join.type == JoinType::RightAnti) return {};
+  auto sources = join.output_columns;
+  if (sources.empty()) for (size_t c = 0; c < join.schema.fields.size(); ++c) sources.push_back(c);
+  uint64_t read = 0;
+  for (const auto key : join.left_keys) if (key < 64) read |= uint64_t{1} << key;
+  if (join.filter) for (const auto& predicate : join.filter->predicates) MarkColumns(read, *predicate);
+  return PassedTexts(join.left.plan->schema, sources, read, output);
+}
+
+// For a projection, as there is one between two outer joins.
+ConsumerTextMasks PassedTexts(const Schema& input_schema, const BoundPlan& plan, const OutputState& output) {
+  if (!IsProjection(plan) || plan.distinct != BoundPlan::Distinct::None || plan.emit_row_position) return {};
+  std::vector<size_t> sources;
+  uint64_t read = 0;
+  for (const auto& value : plan.values) {
+    sources.push_back(value->op == Op::Column ? value->column : SIZE_MAX);
+    if (value->op != Op::Column) MarkColumns(read, *value);
+  }
+  return PassedTexts(input_schema, sources, read, output);
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
@@ -8000,7 +8069,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->ordered_output = ordered;
     joined->may_stop = stops;
     if (!forward && !join->asof && !plans.empty()) {
-      const auto text_masks = ConsumerTextUsage(join->schema, *plans.back());
+      const auto text_masks = plans.back()->aggregate ? ConsumerTextUsage(join->schema, *plans.back())
+                            : plans.size() == 1       ? PassedTexts(join->schema, *plan, *output)
+                                                      : ConsumerTextMasks{};
       joined->accepts_coded_text = text_masks.coded;
       joined->counted_text = text_masks.counted;
     }
@@ -8024,6 +8095,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       if (!filter_uses_key && key < 64 && join->left.plan->schema.fields[key].type.has_byte_offsets())
         left->accepts_coded_text = uint64_t{1} << key;
     }
+    const auto passed = PassedTexts(*join, *joined);
+    left->accepts_coded_text |= passed.coded;
+    left->counted_text |= passed.counted & ~left->accepts_coded_text;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.

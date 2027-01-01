@@ -831,13 +831,12 @@ class SortState {
         buffered_(resource_.get()), buffered_numbers_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
-        collected_(collected_resource_.get()),
+        collected_(collected_resource_.get()), position_(plan_->row_offset), offset_(plan_->row_offset),
         emit_collected_(collected_resource_.get()),
         emit_ring_(resource_.get()),
         emit_resources_(resource_.get()), sources_(budget_->state()), emit_chunk_rows_(std::max<std::size_t>(1, steps.output)) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
     heap_ = plan_->row_limit && *plan_->row_limit <= steps.heap;
-    if (heap_) position_ = plan_->row_offset;
     if (resource_->ledger()->spill) {
       external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get(), *plan_);
       external_->output_chunk_rows = emit_chunk_rows_;
@@ -1393,9 +1392,10 @@ class SortState {
     return memory.Free(claims_.OthersNeed()) < grows;
   }
 
-  // They make a run like any other, and the last one. So it only has to be read.
+  // They make a run like any other, and the last one. So it only has to be read. The rows before an offset are not in it.
   void WriteRest() {
     external_->run_position = position_;
+    offset_ = 0;
     external_->flush = true;
     run_batches_ = batches_.size();
     position_ = emit_output_rows_ = 0;
@@ -2750,7 +2750,7 @@ class SortState {
       claims_.Needs(most);
       const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()), kept = std::min(kept_free_, state.limit / 8);
       ext.parts = std::allocate_shared<MergeParts>(ResourceAllocator<MergeParts>(resource_), resource_.get(), MergeParts::Sort{
-          budget_, *plan_, ext.spill_schema, ext.words, ext.sizes, spill_ordinals_, output_->internal_sink && !collect_, FrameBudget(), output_->op,
+          budget_, *plan_, offset_, ext.spill_schema, ext.words, ext.sizes, spill_ordinals_, output_->internal_sink && !collect_, FrameBudget(), output_->op,
           [this](const Batch& batch) { return Give(batch); },
           [this](const Batch& batch, uint64_t begin, uint64_t rows) { return SliceBatch(batch, begin, rows); },
           [this](uint64_t bytes) { claims_.Needs(bytes); }});
@@ -2917,8 +2917,8 @@ class SortState {
         auto rows = std::span<const SortRow>(order_.rows);
         // Intermediate runs keep the whole candidate prefix. Only a final
         // merge knows which ranks belong before the requested page.
-        if (ext.final_merge && ext.emitted < plan_->row_offset)
-          rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
+        if (ext.final_merge && ext.emitted < offset_)
+          rows = rows.subspan(std::min<uint64_t>(rows.size(), offset_ - ext.emitted));
         std::optional<Batch> batch;
         const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
         try {
@@ -3090,7 +3090,8 @@ class SortState {
   bool from_end_ = false;  // KeepBest takes the rows of the pending batch from its end.
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
-  std::size_t position_ = 0, heap_size_ = 0;
+  std::size_t position_, heap_size_ = 0;
+  uint64_t offset_;  // How many rows the last merge has to leave out at the start.
   // Parallel materialization state. Protected by emit_mutex_ once emit_mode_
   // transitions from Pending to ParallelCollect or ParallelStream.
   std::atomic<EmitMode> emit_mode_{EmitMode::Pending};
@@ -5340,7 +5341,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
       size_t workers = 0;
       if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&
           *plan->row_limit <= std::clamp<uint64_t>(contexts * lazy->steps.heaps / 20, lazy->steps.heap, lazy->steps.heaps) &&
-          (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
+          input->channel) {
         const uint64_t k = *plan->row_limit, heaps_bytes = HeapsBytes();
         bool fixed_only = true;
         bool has_nested = false;
@@ -5402,7 +5403,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
   };
 }
 bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
-  const auto k = limit.row_limit.value_or(0), offset = limit.row_offset;
-  return !sort.order.empty() && k && (!offset || (k <= RowOrder::run_rows && offset <= RowOrder::run_rows - k));
+  const auto k = limit.row_limit.value_or(0);
+  return !sort.order.empty() && k && limit.row_offset <= UINT64_MAX - k;
 }
 }  // namespace quixote::detail
