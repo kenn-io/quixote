@@ -78,6 +78,7 @@ void FormatsWriteEachType() {
   SAME(Call({"--format=jsonl", "types.sql"}).out,
        "{\"i\": 1, \"nothing\": null, \"f\": 1.5, \"d\": -0.05, \"t\": \"a \\\"b\\\", c\", \"l\": [1, null], \"s\": {\"u\": \"x \\\"y\\\"\", \"v\": \"2026-01-02\"}, "
        "\"z\": \"2026-01-02 03:04:00+00\", \"b\": \"0x6162\", \"iv\": \"00:05:00\", \"n\": \"nan\", \"e\": \"\", \"y\": true, \"big\": 9223372036854775807, \"far\": 1e+300}\n");
+  SAME(Call({"--format", "jsonl", "SELECT 'inf'::DOUBLE AS a, -'inf'::DOUBLE AS b, 9007199254740993 AS c"}).out, "{\"a\": \"inf\", \"b\": \"-inf\", \"c\": 9007199254740993}\n");
   // A map, and a text with an end of line in each of them.
   Store("map.sql", "SELECT map([1, 2], ['q', NULL]) AS m, 'a\nb' AS t");
   SAME(Call({"map.sql"}).out, "m                    t\n-------------------  ----\n{1 = \"q\", 2 = NULL}  a\\nb\n");
@@ -268,12 +269,19 @@ void CtrlCEndsItBesideAReaderThatStandsStill() {
 }
 
 void AClosedPipeEndsIt() {
-  const auto child = Start({"SELECT range AS a FROM range(1000000000000)"});
-  char byte;
-  CHECK(::read(child.out, &byte, 1) == 1);
-  ::close(child.out);
-  const int status = Ended(child);
-  CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+  // The second one has sorted its rows on disk. What it wrote there is gone, although the signal ends it at once.
+  fs::create_directory("sorted");
+  for (const std::vector<std::string>& arguments :
+       {std::vector<std::string>{"SELECT range AS a FROM range(1000000000000)"},
+        {"--memory-limit", "16MiB", "--threads", "1", "--temp-directory", "sorted", "SELECT repeat('x', 100) || range AS t FROM range(300000) ORDER BY t DESC"}}) {
+    const auto child = Start(arguments);
+    char byte;
+    CHECK(::read(child.out, &byte, 1) == 1);
+    ::close(child.out);
+    const int status = Ended(child);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE);
+  }
+  CHECK(fs::is_empty("sorted"));
 }
 
 void AFullDiskIsAnError() {

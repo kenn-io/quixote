@@ -60,6 +60,8 @@ after the other, in one session. The first error ends the program.
   --format table|csv|jsonl   How to write the rows. The default is table, also if another program reads them. For a
                              program, take jsonl, which writes one JSON object for each row:
                                quixote --format jsonl "SELECT 1 AS a, 'x' AS b"   writes   {"a": 1, "b": "x"}
+                             Whole numbers have all their digits, also those that JavaScript would round. JSON has no
+                             number for NaN and infinity, so they are the texts "nan", "inf" and "-inf".
   --threads N                How many threads to use. By default one for each processor.
   --memory-limit SIZE        The most memory for all, such as 500MiB or 4GiB. By default 80 % of that of the machine.
   --temp-directory FOLDER    Write here what does not fit into the memory, and remove it again.
