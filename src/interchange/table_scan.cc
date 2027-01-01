@@ -1729,7 +1729,11 @@ class State final : public ScanState {
       }
     }
     claims_.push_back(parts_.size());
-    if (parts_.size() < kManyBatches || !first_columns_->keys.empty() || !later_columns_->keys.empty() ||
+    // Joined parts are read as a whole, also the columns that otherwise wait for a row to pass. With texts that can take longer than it
+    // saves, and it can fail where nobody would have looked at a damaged one.
+    bool waits = false;
+    for (size_t i = 0; i < outputs_.size(); ++i) waits = waits || (!outputs_[i].early && table_->schema.fields[wanted_outputs_[i]].type.has_byte_offsets());
+    if (parts_.size() < kManyBatches || waits || !first_columns_->keys.empty() || !later_columns_->keys.empty() ||
         std::ranges::any_of(columns_, [&](size_t column) { return table_->schema.fields[column].type.is_nested(); })) joins_ = false;
     if (rows != table_->rows) throw EngineError(ErrorCode::Invalid, "an Arrow table has another number of rows than it said");
     for (auto& [col, key] : keys_) key->InitParts(parts_);

@@ -195,6 +195,10 @@ void FewerBatches(const std::shared_ptr<Runtime>& runtime) {
   CHECK((Both(table, 100).Handed(session, kSort) == Counts{1, 1}));
   CHECK((Both(table, 100).Handed(session, "SELECT count(*) FROM t JOIN range(20000) AS r ON k + id = range") == Counts{1, 1}));
   CHECK((Both(table, 100).Handed(session, "SELECT max(id) FROM (SELECT id, lag(id) OVER (ORDER BY k) FROM t WHERE k < 5) AS q") == Counts{1, 1}));
+  // A scan reads a text only if a row of its batch passes the filter. That saves more than to join all of them.
+  const auto with_texts = Numbers(session, 30'000, ", 'text ' || range AS text");
+  CHECK(Both(with_texts, 100).Handed(session, "SELECT max(text) FROM (SELECT text, lag(id) OVER (ORDER BY id) AS l FROM t WHERE k < 5) AS q").first == 300);
+  CHECK(Both(with_texts, 100).Handed(session, "SELECT max(l) FROM (SELECT lag(id) OVER (ORDER BY id) AS l FROM t WHERE text < 'text 2') AS q").first == 1);
   // Nobody hands these rows on.
   CHECK(Both(table, 300).Handed(session, "SELECT sum(k) FROM t").first == 100);
   // The step makes 800 bytes more for each row. What it reads and makes has at most 1 MiB.
