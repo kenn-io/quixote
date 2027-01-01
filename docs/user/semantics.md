@@ -869,8 +869,9 @@ series comes, or until the end of the range. Only `window_join()` has it, and th
   does not change comes out as it is. Of several rows with one time the last one counts.
 - The time cannot be a date yet.
 
-The left rows can be in any order. If they are many, it is quicker to sort them by time
-first: `news.sort("ts").window_join(...)`. In any other order the join goes through the
+The left rows can be in any order. It costs little if only neighboring rows are mixed up, as in
+a file that several programs wrote. If many rows come in no order at all, it is quicker to sort
+them by time first: `news.sort("ts").window_join(...)`. Otherwise the join goes through the
 right rows again for each batch of left rows.
 
 ### Missing rows of a series
