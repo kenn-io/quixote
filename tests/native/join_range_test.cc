@@ -189,6 +189,8 @@ void TheSameErrorsAsOneByOne(std::size_t threads, bool disk = false) {
            "b.x BETWEEN p.t AND p.y + 9223372036854775804", "b.x >= p.t AND b.x <= 100 // (b.y - p.y)", "b.x >= p.t AND 100 // (b.y - p.y) > 3", "b.x >= p.t + 9223372036854774000",
            // The difference is too large for some pairs.
            "(p.t + 9223372036854771800) - (b.x - 90) > 5", "(p.t + 9223372036854771800) - (b.x - 90) < 5", "abs((b.x - 90) - (p.t + 9223372036854771800)) < 5",
+           // The same with the least whole number. It has no positive counterpart, so abs() fails as well, here for the last row.
+           "p.t - (b.x - 9223372036854775807 - 1) > 5", "abs((b.x - 9223372036854775807 - 1) - (p.i - 2999)) < 5",
            // Some pairs are in the range. The semi joins find a match in one pair and fail on another one.
            "b.t <= p.t AND 100 // (b.y - p.y) > -200", "b.t BETWEEN p.t - 900 AND p.t AND 100 // (b.x - 5 * p.w) < 500"})
     for (const std::string rows : {"3", "3000"})
