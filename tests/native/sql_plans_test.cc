@@ -207,6 +207,9 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
       // A semi join stops at the first match, and another one could come first.
       {"SELECT f.id FROM few f WHERE EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND" + around + ")", {}, {{5000}}}});
 
+  // Without a key nothing drops a row early, so the order is free even if an integer could overflow.
+  Check(session, {{counts("(SELECT *, id * 2 AS twice FROM few WHERE id * 3 >= 0) f RIGHT JOIN many m ON" + around), {}, {{20}}, {{"left"}}}});
+
   // One row of a file has no partner, and its product does not fit. The keys of the other side drop the row before the product, so it is no error,
   // and it must not become one. So here the larger side stays in memory.
   for (const auto& [name, columns] : std::map<std::string, std::string>{{"few", "ts, id, if(id = 7, 77, k) AS k, if(id = 7, 9223372036854775807, id) AS n"}, {"many", "*"}}) {

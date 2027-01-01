@@ -1551,8 +1551,10 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
   if (eqs.empty() && !res_expr) res_expr = Lit(true);
   const auto type = eqs.empty() && ref.join_type == JoinType::Inner ? JoinType::Cross : ref.join_type;
 
-  // Without keys, the order matters even more: the input kept in memory cannot spill.
-  Query joined = KeepLeft(st, left.query, right.query, type, combined, res_expr)
+  // Without keys, the order matters even more: the input kept in memory cannot spill. And then nothing drops a row before the join tests it, so a
+  // RIGHT JOIN is as free as one of all pairs.
+  const bool free = eqs.empty() && type == JoinType::Right;
+  Query joined = KeepLeft(st, left.query, right.query, free ? JoinType::Cross : type, combined, res_expr)
       ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(type), res_expr)
       : left.query.Join(right.query, lkeys, rkeys, type, res_expr);
   // Semi and anti joins output only the matching side's input.
