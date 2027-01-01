@@ -283,8 +283,12 @@ void SaysWhatItTakes() {
 
 int main() {
   try {
-    for (const auto& [name, run] : {std::pair{"each row once", FindsEachRowOnce}, {"repeats do not pile up", RepeatsDoNotPileUp}, {"to disk", SpillsAllRows},
-                                    {"without room", WithoutRoomRowsWait}, {"after an error", FreesAllAfterAnError}, {"growth", SaysWhatItTakes}}) {
+    struct Test {
+      const char* name;
+      void (*run)();
+    };
+    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"to disk", SpillsAllRows},
+                                    Test{"without room", WithoutRoomRowsWait}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}}) {
       std::cerr << name << "\n";
       run();
     }
