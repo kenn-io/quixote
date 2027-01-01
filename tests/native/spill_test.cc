@@ -524,6 +524,38 @@ void CheckLargeKeyOfTheBound() {
   for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
 }
 
+// There is no room to order all rows, so the sort drops most of them after the input has ended. The bound is a row with a second key
+// of 32 KiB again, and it has to go before the output of 200 KiB.
+void CheckLargeKeyOfTheLastBound() {
+  SmallLimits limits;
+  sort_step_rows.cut = 1000;
+  constexpr int64_t kRows = 8192, kBatch = 512, kLimit = 50;
+  const auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  const Schema schema{{{"k", Type::Int64}, {"t", Type::Utf8}, {"s", Type::Utf8}}};
+  const std::string text(32 << 10, 'x');
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < kRows; first += kBatch) {
+    std::vector<Cell> keys;
+    for (int64_t i = 0; i < kBatch; ++i) keys.push_back(first + i * 5 % kBatch);
+    const auto texts = [&](int64_t from, int64_t to, size_t length) {
+      return MakeStrings(storage, kBatch, 4, [&, from, to, length](size_t i) {
+        return StringValue(std::string_view(text).substr(0, *keys[i] >= from && *keys[i] < to ? length : 1));
+      });
+    };
+    batches.push_back(MakeBatch(storage, schema, kBatch, std::array{Columns(FixtureBatch(Schema{{schema.fields[0]}}, {keys}))[0],
+                                                                    texts(kLimit, 200, 32 << 10), texts(0, kLimit, 4 << 10)}));
+  }
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 242 << 10);
+  const auto result = session.FromTable(Table::FromBatches(schema, batches)).Sort({{"k"}, {"t"}}).Limit(kLimit)
+      .Select({Col("k"), Col("s")}).Collect({.max_contexts = 1, .profile = true});
+  const auto keys = Values(result, 0);
+  CHECK(keys.size() == kLimit);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+  const auto [cuts, heap] = CutsAndHeap(result);
+  CHECK(cuts && !heap);
+}
+
 // The query computes a text, which is long for the rows that can win and empty for all others. So a copy of these rows frees
 // next to nothing, and needs room for their payload.
 void CheckLargeLimitWithUnevenTexts() {
@@ -1411,6 +1443,7 @@ int main(int argc, char** argv) {
     RUN(CheckLargeLimitOfRowsInOrder());
     RUN(CheckLargeLimitLeavesRoomForOutput());
     RUN(CheckLargeKeyOfTheBound());
+    RUN(CheckLargeKeyOfTheLastBound());
     RUN(CheckLargeLimitWithUnevenTexts());
     RUN(CheckLargeLimitOfManyBatches());
     RUN(CheckLargeLimitOfSmallBatches());

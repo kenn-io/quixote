@@ -2465,6 +2465,7 @@ class SortState {
       query.Wake();
       return InvokeResult::Ready;
     }
+    if (input_finished_) cut_.bound.reset();  // As at the end of the input.
     MaybeFlush();  // The search took the place of a look at the memory after the last batch.
     return InvokeResult::Ready;
   }
