@@ -48,6 +48,7 @@ enum class Op {
   Between,
   InExprs,
   Assert,
+  OrNull, Fails,  // the operand, which is null on a row on which it fails, and whether it fails there
   // A column that the files have and that cannot be read. The query fails if it computes this. Until then nothing can go
   // wrong with it, so it is pruned like any other column, and filters pass it.
   Unreadable,
@@ -464,6 +465,8 @@ struct ExprAccess {
   // Expr::Round, where a number exactly in the middle goes to the even digit.
   static Expr RoundEven(const Expr& value, int32_t digits) { return Make({Op::RoundEven, {}, digits, Type::Int64, value.node_}); }
   static Expr Assert(Expr condition, std::string message);
+  static Expr OrNull(Expr value) { return Make({.op = Op::OrNull, .left = value.node_}); }
+  static Expr Fails(Expr value) { return Make({.op = Op::Fails, .type = Type::Boolean, .left = value.node_}); }
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   // One of the operators that take any number of values, as a balanced tree of two each.

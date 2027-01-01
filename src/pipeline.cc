@@ -8151,9 +8151,11 @@ void ExtremesBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, 
 
 void SplitDistinctCounts(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Input& input, const StageChoices& choices) {
   for (size_t at = plans.size(); at-- > 0;) {
-    if (!choices.InTwoSteps(*plans[at])) continue;
-    const auto steps = DistinctInTwoSteps(*plans[at], input);
+    const auto stage = plans[at];
+    if (!AlwaysInTwoSteps(*stage) && !choices.InTwoSteps(*stage)) continue;
+    const auto steps = DistinctInTwoSteps(*stage, input);
     if (steps.empty()) continue;
+    if (at && AlwaysInTwoSteps(*stage)) plans[at - 1] = ReadingEachOnce(plans[at - 1], *stage);
     plans.erase(plans.begin() + static_cast<std::ptrdiff_t>(at));
     plans.insert(plans.begin() + static_cast<std::ptrdiff_t>(at), steps.begin(), steps.end());
     for (size_t p = at; p-- > 0;) {
@@ -8207,14 +8209,13 @@ ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan&
   return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
 }
 
-// For OutputState::gathers_text: the texts that a sort does not read itself. All of its rows leave it through one function, which takes
-// both forms.
+// For OutputState::gathers_text: a sort compares its keys in both forms, and all of its rows leave it through one function, which takes
+// both, too.
 std::vector<bool> TextsToGather(const Schema& input_schema, const BoundPlan& consumer) {
   if (consumer.order.empty() || consumer.aggregate || consumer.ExtendsRows() || consumer.single_row || !consumer.predicates.empty() ||
       consumer.distinct != BoundPlan::Distinct::None || !IsPassThroughValues(consumer, input_schema)) return {};
   std::vector<bool> texts;
   for (const auto& field : input_schema.fields) texts.push_back(field.type.has_byte_offsets());
-  for (const auto& key : consumer.order) texts[key.column] = false;
   if (std::ranges::find(texts, true) == texts.end()) texts.clear();
   return texts;
 }
