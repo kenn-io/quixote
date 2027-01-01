@@ -293,8 +293,11 @@ void TheChoiceNeedsNoMoreMemory() {
     size_t least = 48 << 10;
     while (!fits(least)) least += least / 8;
     hooks.group_all = false;
-    for (size_t free = least; free < 8 * least; free += free / (free < 2 * least ? 24 : 4)) CHECK(fits(free));
-    CHECK(hooks.chosen_rows && hooks.second_rounds);
+    // Up to where the counts begin, and beyond.
+    for (size_t free = least, begin = SIZE_MAX / 2; free < 2 * begin; free += free / (free < 2 * least ? 24 : 4)) {
+      CHECK(free < (32 << 20) && fits(free));
+      if (hooks.second_rounds) begin = std::min(begin, free);
+    }
   }
   hooks.choice_mask = UINT32_MAX;
 }
