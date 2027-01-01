@@ -143,3 +143,41 @@ id int64  sym utf8  ts timestamp(ns, UTC)             late float64?  there float
 1         A         1677-09-21 00:12:43.145224192+00  NULL           1.0             NULL              0
 2         A         1877-08-04 00:12:43.145224191+00  NULL           1.0             1.0               1
 3         A         1877-08-04 00:12:43.145224192+00  1.0            1.0             1.0               1
+
+# The year of the first instant began before it. No period that begins with a moment has ended then, and that is no error. January 1970 ends at 05:00 UTC.
+statement ok
+CREATE TABLE sizes AS SELECT 'A' AS sym, TIMESTAMPTZ '1970-01-15 00:00:00+00' AS ts, 7 AS size
+
+statement ok
+CREATE TABLE at_ends AS SELECT * FROM (VALUES (1, 'A', TIMESTAMP_NS '1677-09-21 00:12:43.145224192'), (2, 'A', TIMESTAMP_NS '1970-02-01 04:59:59.999999999'), (3, 'A', TIMESTAMP_NS '1970-02-01 05:00:00'), (4, 'A', TIMESTAMP_NS '1971-01-01 04:59:59.999999999'), (5, 'A', TIMESTAMP_NS '1971-01-01 05:00:00')) AS t(id, sym, ts)
+
+statement ok
+CREATE VIEW ends AS SELECT id, sym, "ts" AT TIME ZONE 'UTC' AS ts FROM at_ends
+
+program
+input sizes
+  series sym : text
+  time ts : instant
+  size : int
+
+input ends
+  key id : int
+  series sym : text
+  time ts : instant
+
+table monthly: each group of sizes by sym, month = floor(ts, 1 month, "America/New_York")
+  total = sum(size)
+
+table yearly: each group of sizes by sym, year = floor(date(ts, "America/New_York"), 1 year)
+  total = sum(size)
+
+table result: each row of ends
+  month = last(monthly of sym known by ts).total
+  year = last(yearly of sym known by ts).total
+----
+id int64  sym utf8  ts timestamp(ns, UTC)             month int64?  year int64?
+1         A         1677-09-21 00:12:43.145224192+00  NULL          NULL
+2         A         1970-02-01 04:59:59.999999999+00  NULL          NULL
+3         A         1970-02-01 05:00:00+00            7             NULL
+4         A         1971-01-01 04:59:59.999999999+00  7             NULL
+5         A         1971-01-01 05:00:00+00            7             7
