@@ -33,8 +33,6 @@ namespace quixote::detail::interop {
 namespace {
 // Threads take at most so many rows at once, from one large batch or from several small ones.
 constexpr uint64_t kPartRows = 32768;
-// If batches have fewer rows than this on average, threads copy those that they take at once into one of at most kJoinedBytes.
-constexpr uint64_t kSmallBatch = 2048, kJoinedBytes = 1 << 20;
 // Entries evaluated per cooperative dictionary-filter claim (multiple of 64 for disjoint bitset words).
 constexpr uint64_t kDictFilterBlock = 4096;
 
@@ -925,7 +923,7 @@ class State final : public ScanState {
  public:
   State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
       : table_(std::move(table)), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
-        end_row_(projection.end_row), joins_(projection.hands_on && !projection.filtering), may_stay_(projection.may_stay),
+        end_row_(projection.end_row), joins_(projection.hands_on), may_stay_(projection.may_stay), made_row_bytes_(projection.made_row_bytes),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
         coded_filters_(projection.coded_filters), byte_lengths_(projection.byte_lengths),
         char_lengths_(projection.char_lengths), validity_only_(projection.validity_only),
@@ -958,12 +956,13 @@ class State final : public ScanState {
         const auto claim = next_.fetch_add(1, std::memory_order_relaxed);
         if (claim + 1 >= claims_.size()) return {ScanStatus::Finished, {}, 0, 0};
         c.part = claims_[claim];
+        c.apart = false;
         c.last = claims_[claim + 1];
       }
       c.current = parts_[c.part++];
       c.has_current = true;
       ProfileScope read(work.scan_profile, "ArrowScan.Read");
-      if (!joins_.load(std::memory_order_relaxed) || !ReadJoined(c)) Read(*first_columns_, c.current, c.first, c.first_dicts, true);
+      if (!joins_ || !ReadJoined(c)) Read(*first_columns_, c.current, c.first, c.first_dicts, true);
       c.rows = read.rows = c.current.rows;
     }
     const bool filter_in_scan =
@@ -1211,6 +1210,7 @@ class State final : public ScanState {
     explicit Context(std::pmr::memory_resource* r) : pending_sel(r) {}
     const QueryState* query = nullptr;
     size_t part = 0, last = 0;  // The parts left of its claim.
+    bool apart = false;         // They are too large to be joined.
     Part current{};
     bool has_current = false;
     uint64_t begin = 0, rows = 0;  // The next row of the part, and how many it has.
@@ -1727,7 +1727,7 @@ class State final : public ScanState {
       }
     }
     claims_.push_back(parts_.size());
-    if (rows >= parts_.size() * kSmallBatch || !first_columns_->keys.empty() || first_columns_->others.fields.empty() ||
+    if (parts_.size() < kManyBatches || !first_columns_->keys.empty() || !later_columns_->keys.empty() ||
         std::ranges::any_of(columns_, [&](size_t column) { return table_->schema.fields[column].type.is_nested(); })) joins_ = false;
     if (rows != table_->rows) throw EngineError(ErrorCode::Invalid, "an Arrow table has another number of rows than it said");
     for (auto& [col, key] : keys_) key->InitParts(parts_);
@@ -1892,35 +1892,50 @@ class State final : public ScanState {
     }
     out = std::move(columns);
   }
-  // Reads the part that the context has taken and copies the rows of the next ones of its claim behind it. False if it has read
-  // nothing, because the copies could take much of the memory, or because there is only one part.
+  // Reads the part that the context has taken together with the next ones of its claim, and copies them into one, if they are small. See
+  // kSmallBytes. Otherwise it has read nothing and returns false.
   bool ReadJoined(Context& c) {
     const auto& budget = *budget_->state();
-    if (c.part == c.last || budget.Used() > budget.limit / 4) return false;
-    const auto& wanted = first_columns_->others;
-    std::vector<Batch> read;
+    if (c.part == c.last || c.apart || (!may_stay_ && budget.Used() > budget.limit / 4)) return false;
+    const auto most = JoinedBytes(budget);
+    std::array<std::vector<Batch>, 2> read;  // The columns that are read at once, and the others.
+    const std::array<const ColumnSet*, 2> sets{&*first_columns_, &*later_columns_};
     uint64_t rows = 0, bytes = 0;
-    for (auto part = c.part - 1; part != c.last; ++part) {
-      const auto& next = parts_[part];
-      auto batch = ReadRows(batches_, wanted, next.batch, next.begin, next.rows);
+    size_t count = 0;
+    for (; c.part - 1 + count != c.last; ++count) {
+      const auto& next = parts_[c.part - 1 + count];
       uint64_t more = 0;
-      for (size_t i = 0; i < wanted.fields.size(); ++i) more += ColumnRangeBytes(batch.schema().fields[i].type, Columns(batch)[i], 0, next.rows);
-      if (!read.empty() && bytes + more > kJoinedBytes) break;
-      read.push_back(std::move(batch));
+      for (size_t s = 0; s < sets.size(); ++s) {
+        if (!sets[s]->size) continue;
+        const auto& batch = read[s].emplace_back(ReadRows(batches_, sets[s]->others, next.batch, next.begin, next.rows));
+        for (size_t i = 0; i < Columns(batch).size(); ++i) more += ColumnRangeBytes(batch.schema().fields[i].type, Columns(batch)[i], 0, next.rows);
+      }
+      if (count && bytes + more + (rows + next.rows) * made_row_bytes_ > most) break;
       rows += next.rows;
       bytes += more;
     }
-    // As if all rows were as long as these, and with room for what the next stage notes about each.
-    if (may_stay_ && static_cast<double>(table_->rows) * (static_cast<double>(bytes) / static_cast<double>(rows) + 64) > static_cast<double>(budget.most) / 4) {
-      joins_.store(false, std::memory_order_relaxed);
+    // As if all rows were as long as these.
+    if (bytes > kSmallBytes * count || (may_stay_ && !CopiesFit(budget, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
+      c.apart = true;
       return false;
     }
-    if (read.size() == 1) return false;
-    const auto joined = JoinBatches(budget_, read);
-    c.first.assign(first_columns_->size, Column{});
-    c.first_dicts.assign(first_columns_->size, nullptr);
-    for (size_t i = 0; i < first_columns_->slots.size(); ++i) c.first[first_columns_->slots[i]] = Columns(joined)[i];
-    c.part += read.size() - 1;
+    if (count == 1) return false;
+    std::array<std::vector<Column>, 2> columns;
+    try {
+      for (size_t s = 0; s < sets.size(); ++s) {
+        if (!sets[s]->size) continue;
+        const auto joined = JoinBatches(budget_, std::span(read[s]).first(count));
+        columns[s].assign(Columns(joined).begin(), Columns(joined).end());
+      }
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;  // The query can do without the copy.
+    }
+    c.first = std::move(columns[0]);
+    c.later = std::move(columns[1]);
+    c.first_dicts.assign(c.first.size(), nullptr);
+    c.later_dicts.assign(c.later.size(), nullptr);
+    c.part += count - 1;
     c.current.rows = rows;
     return true;
   }
@@ -1962,8 +1977,9 @@ class State final : public ScanState {
   BudgetResource resource_;
   const bool filtering_;
   const uint64_t end_row_;
-  std::atomic<bool> joins_;  // Whether the contexts still copy small batches into larger ones.
+  bool joins_;  // Whether the contexts copy small batches into larger ones.
   const bool may_stay_;
+  const uint64_t made_row_bytes_;  // See ScanProjection.
   std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_, char_lengths_,
       validity_only_, validity_filters_;  // See ScanProjection.
   std::vector<std::shared_ptr<const BoundExpr>> predicates_;

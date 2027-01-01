@@ -904,12 +904,21 @@ MutableBuffer ZeroBits(const std::shared_ptr<QueryBudget>& budget, uint64_t coun
 }
 }  // namespace
 
-Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches) {
+bool CopiesFit(const BudgetState& budget, uint64_t rows, double row_bytes) {
+  return static_cast<double>(rows) * (row_bytes + 64) <= static_cast<double>(std::max(budget.limit.load(std::memory_order_relaxed), budget.most)) / 8;
+}
+
+uint64_t JoinedBytes(const BudgetState& budget) {
+  return std::min<uint64_t>(1 << 20, std::max(budget.limit.load(std::memory_order_relaxed), budget.most) / 256);
+}
+
+Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches, std::span<const uint8_t> needed) {
   const auto& schema = batches.front().schema();
-  // Calls visit(batch, the number of rows before it), and returns how many rows there are.
+  // Calls visit(batch, the number of rows before it), and returns how many rows there are. A batch without rows need not have buffers.
   const auto each = [&](const auto& visit) {
     uint64_t rows = 0;
-    for (const auto& batch : batches) visit(batch, rows), rows += batch.num_rows();
+    for (const auto& batch : batches)
+      if (batch.num_rows()) visit(batch, rows), rows += batch.num_rows();
     return rows;
   };
   const auto rows = each([](const Batch& batch, uint64_t) { RequireCanonicalBatch(batch); });
@@ -917,6 +926,7 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
   data->columns.reserve(schema.fields.size());
   for (size_t c = 0; c < schema.fields.size(); ++c) {
     auto& to = data->columns.emplace_back();
+    if (!needed.empty() && !needed[c]) continue;
     const auto& type = schema.fields[c].type;
     bool nulls = false;
     each([&](const Batch& batch, uint64_t) { nulls = nulls || Columns(batch)[c].validity.size(); });
@@ -959,7 +969,7 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
       auto values = ZeroBits(budget, rows);
       each([&](const Batch& batch, uint64_t before) {
         const auto& from = Columns(batch)[c];
-        if (batch.num_rows()) AppendBits(values.data(), before, from.values, from.offset, batch.num_rows());
+        AppendBits(values.data(), before, from.values, from.offset, batch.num_rows());
       });
       to.values = std::move(values).Freeze();
     } else {
@@ -967,7 +977,7 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
       auto values = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
       each([&](const Batch& batch, uint64_t before) {
         const auto& from = Columns(batch)[c];
-        if (batch.num_rows()) std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
+        std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
       });
       to.values = std::move(values).Freeze();
     }

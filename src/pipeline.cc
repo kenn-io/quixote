@@ -814,6 +814,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       needed_columns_.resize(input_->schema.fields.size());
       for (const auto* list : {&plan->keys, &plan->values, &plan->predicates})
         for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { needed_columns_[c] = 1; });
+      if (HandsOn()) ChooseJoins();
     }
     if (input_->source && !input_->source_replay && !filters && plan->aggregate) {
       // A source gives the same columns to the filter and the grouping. Keep only keys whose
@@ -985,14 +986,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = rows_stay_;
       parts.batch_waits = !rows_stay_ && !plan_->aggregate && ordered_.ordered();
-      // Nobody knows how long texts and lists will be.
-      if (!plan_->aggregate)
-        for (const auto& value : plan_->values)
-          if (const auto& type = value->type; value->op != Op::Column)
-            parts.made_row_bytes += type.is_nested() ? 2 * sizeof(int64_t) : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8;
+      parts.made_row_bytes = MadeRowBytes();
       parts.consumer_rows = output_->retained_rows / 2;
       parts.consumer_bytes = output_->sink_bytes;
-      parts.hands_on = output_->internal_sink && !plan_->aggregate && !collect_ && ReadsAhead();
+      parts.hands_on = HandsOn();
       parts.may_stay = !output_->accepts_gathered;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
@@ -2940,13 +2937,64 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t place = 0;  // See KernelScratch.
     std::span<const Batch> following{};  // More whole batches of a table, for the same step.
     bool unbound = false;                // All of these are still the batches of the table. See unbound_.
+    bool joined = false;                 // The step copies them into one, and `following` has the first one too.
   };
+
+  // What the stage makes for each row, beside the columns that it passes on. Nobody knows how long texts and lists will be.
+  uint64_t MadeRowBytes() const {
+    uint64_t bytes = 0;
+    if (!plan_->aggregate)
+      for (const auto& value : plan_->values)
+        if (const auto& type = value->type; value->op != Op::Column)
+          bytes += type.is_nested() ? 2 * sizeof(int64_t) : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8;
+    return bytes;
+  }
+  bool MemoryIsShort() const { return budget_->state()->Used() > budget_->state()->limit / 4; }
+  // Whether the batches of this stage go to another one that needs all rows.
+  bool HandsOn() const { return !plan_->aggregate && !collect_ && output_->internal_sink && ReadsAhead(); }
+  // Sets how many rows and batches of a table a step joins, if they are small. See kSmallBytes.
+  void ChooseJoins() {
+    const auto batches = input_->table->batches();
+    const auto rows = input_->table->num_rows();
+    if (batches.size() < kManyBatches || !rows) return;
+    uint64_t bits = 0, texts = 0, longest = 1;  // Of a row without texts, of all texts, and of the texts of one batch.
+    for (size_t c = 0; c < needed_columns_.size(); ++c) {
+      const auto& type = input_->schema.fields[c].type;
+      if (!needed_columns_[c]) continue;
+      if (type.is_nested()) return;
+      bits += 8 + (type.has_byte_offsets() ? 8 * type.offset_width() : ValueBitWidth(type));  // As ColumnRangeBytes counts.
+    }
+    for (const auto& batch : batches) {
+      uint64_t bytes = 0;
+      for (size_t c = 0; c < needed_columns_.size(); ++c)
+        if (needed_columns_[c] && input_->schema.fields[c].type.has_byte_offsets() && batch.num_rows())
+          bytes += static_cast<uint64_t>(StringOffset(Columns(batch)[c], Columns(batch)[c].offset + batch.num_rows()) -
+                                         StringOffset(Columns(batch)[c], Columns(batch)[c].offset));
+      texts += bytes;
+      longest = std::max(longest, bytes);
+    }
+    const auto row_bytes = static_cast<double>(bits) / 8 + static_cast<double>(texts) / static_cast<double>(rows);
+    const auto& budget = *budget_->state();
+    if (row_bytes * static_cast<double>(rows) > static_cast<double>(kSmallBytes * batches.size())) return;
+    if (!output_->accepts_gathered && !CopiesFit(budget, rows, row_bytes)) return;
+    const auto bytes = JoinedBytes(budget);
+    joined_rows_ = std::min<uint64_t>(ReadAheadSettings().step_rows.load(std::memory_order_relaxed),
+                                      static_cast<uint64_t>(static_cast<double>(bytes) / (row_bytes + static_cast<double>(MadeRowBytes()) + 1)));
+    // The texts can be much longer in some places than in others.
+    joined_batches_ = std::clamp<uint64_t>(4 * bytes / longest, 1, 1024);
+  }
 
   // Binds what this step has taken of a table to the query, but only the columns that the plan names, as a scan would
   // deliver them. The others are empty. Called without mutex_.
   void Bind(Work& work) {
     ProfileScope acquire(output_->scan_op);
-    work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_);
+    if (work.joined) {
+      work.input = JoinBatches(budget_, work.following, needed_columns_);
+      work.count = work.input.num_rows();
+      work.following = {};
+    } else {
+      work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_);
+    }
     if (auto* count = ReadAheadSettings().bound_by_steps.load(std::memory_order_relaxed)) count->fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -3147,13 +3195,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if constexpr (!spillable) {
       if (unbound_ && plan_->aggregate && !texts_ && !Page())
         most = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
+      // If the order does not matter, the next stage gets the batches as they are once the query has much of its memory.
+      work.joined = unbound_ && joined_rows_ && !(output_->accepts_gathered && MemoryIsShort());
+      if (work.joined) most = joined_rows_;
     }
+    const size_t most_batches = work.joined ? joined_batches_ : 33;
     if (count < most && position_ == current_->num_rows()) {
       const auto batches = input_->table->batches();
       const auto first = table_index_;
       auto left = most - count;
       // Bound the work under the lock even for one-row batches.
-      while (table_index_ < batches.size() && table_index_ - first < 32) {
+      while (table_index_ < batches.size() && table_index_ - first + 1 < most_batches) {
         const auto n = batches[table_index_].num_rows();
         if (!n || n > left) break;
         left -= n;
@@ -3161,7 +3213,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         ++table_index_;
       }
       work.following = batches.subspan(first, table_index_ - first);
+      if (work.joined && !work.following.empty()) work.following = batches.subspan(first - 1, table_index_ - first + 1);
     }
+    if (work.following.empty()) work.joined = false;
     return work;
   }
 
@@ -6087,6 +6141,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<CollectedColumn> collections_{resource_.get()};
   std::optional<TableInputLease> collection_input_;
   size_t copy_rows_ = 0;
+  uint64_t joined_rows_ = 0, joined_batches_ = 0;  // See ChooseJoins.
   // Outlives locals_, whose kept results refer to it.
   std::unique_ptr<const RepeatedParts> repeated_;
   size_t moment_bytes_per_group_ = 0;
