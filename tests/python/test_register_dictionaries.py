@@ -175,9 +175,12 @@ def test_register_isolates_caller_mutations_and_supports_batch_and_reader():
             "k": ["a", "b", "a", None],
         }
 
-        # Single RecordBatch and one-shot RecordBatchReader both keep dictionaries and can be queried repeatedly.
+        # Single RecordBatch keeps dictionaries and one-shot RecordBatchReader still registers through the engine.
         session.register("from_batch", batch)
         session.register("from_reader", reader)
+        prof_b = session.sql("SELECT k, sum(v) AS s FROM from_batch GROUP BY k").collect(profile=True)
+        assert "ArrowScan" in [op["name"] for op in prof_b.profile.operators]
+        del prof_b
         for _ in range(2):
             out_b = pa.table(session.sql("SELECT k, sum(v) AS s FROM from_batch GROUP BY k ORDER BY k").collect())
             assert out_b.schema.types == [pa.large_string(), pa.int64()]
@@ -288,4 +291,46 @@ def test_registered_dictionary_table_with_unread_column():
             session.sql("SELECT * FROM t").collect()
         with pytest.raises(NotImplementedError, match="bad_type"):
             session.execute("DELETE FROM t")
+    assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
+
+
+def test_insert_into_large_repeated_dictionary_splits_offsets_and_preserves_on_limit():
+    # 65,536 rows referencing one 32 KiB dictionary string would overflow 32-bit offsets (2 GiB)
+    # if decoded in one flat batch. Materializing through the scan splits batches cleanly; it must
+    # either succeed with exact totals or raise ResourceLimitError leaving the table unchanged.
+    n = 65_536
+    big_str = "x" * (32 * 1024)
+    tbl = pa.Table.from_batches([
+        pa.record_batch({
+            "k": pa.DictionaryArray.from_arrays(pa.array([0] * n, pa.int8()), pa.array([big_str], pa.string())),
+        })
+    ])
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("t", tbl)
+        try:
+            session.execute("INSERT INTO t VALUES ('tiny')")
+        except qe.ResourceLimitError:
+            assert pa.table(session.sql("SELECT count(*) AS n, max(octet_length(k)) AS m FROM t").collect()).to_pydict() == {
+                "n": [n],
+                "m": [32 * 1024],
+            }
+        else:
+            assert pa.table(session.sql("SELECT count(*) AS n, sum(octet_length(k)) AS s FROM t").collect()).to_pydict() == {
+                "n": [n + 1],
+                "s": [n * 32 * 1024 + 4],
+            }
+        session.unregister("t")
+    del tbl
+    assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
+
+    # When INSERT hits a tight memory limit, ResourceLimitError is raised and the table stays intact.
+    tbl_small = pa.table({
+        "k": pa.DictionaryArray.from_arrays(pa.array([0, 1, 0, 1] * 256, pa.int8()), pa.array(["alpha", "beta"], pa.string())),
+    })
+    with make_runtime(cpu_threads=1, memory_limit=16 << 20) as runtime:
+        with qe.Session(runtime, query_memory_limit=4 << 20) as session:
+            session.register("ts", tbl_small)
+            with pytest.raises(qe.ResourceLimitError):
+                session.execute("INSERT INTO ts SELECT repeat('z', 100000) FROM range(100)")
+            assert pa.table(session.sql("SELECT count(*) AS n FROM ts").collect()).to_pydict() == {"n": [1024]}
     assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0

@@ -28,12 +28,11 @@ struct UnreadColumn;
 class ScanPlan;
 
 // A registered in-memory table scanned through a ScanPlan (for example, keeping Arrow text/binary dictionaries),
-// materialized on demand when DML mutates it.
+// materialized through the engine on demand when DML mutates it.
 struct RegisteredScan {
   Schema schema;
   std::shared_ptr<ScanPlan> plan;
   uint64_t rows = 0;
-  std::function<Table()> materialize;
 };
 
 std::string FoldAscii(std::string_view text);
@@ -278,7 +277,8 @@ class SessionCatalog {
   // Rows appended to a table take its schema: they may differ in which fields may be null and in metadata. A null
   // where the table allows none throws Invalid.
   DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
-                                       DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {});
+                                       DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {},
+                                       const std::function<Table(const RegisteredScan&)>& materialize_scan = {});
   DatabaseCatalog::RewriteStatus Rewrite(DatabaseCatalog& target, std::string_view schema, std::string_view name,
                                          uint64_t expected_version, Table replacement,
                                          const std::function<bool()>& cancelled = {});

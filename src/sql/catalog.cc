@@ -196,10 +196,10 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   if (!existing) return IngestStatus::AlreadyExists;
   if (existing->unread) return IngestStatus::SchemaMismatch;
   if (appended && appended->version == it->second.version) return publish(appended->table);
+  if (existing->scan) return IngestStatus::SchemaMismatch;
   const auto& added = rows ? *rows : data;
   if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;
-  const Table& base = existing->scan ? existing->scan->materialize() : existing->table;
-  return publish(WithBatches(base, base.batches().size(), added.batches()));
+  return publish(WithBatches(existing->table, existing->table.batches().size(), added.batches()));
 }
 
 namespace {
@@ -353,7 +353,8 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
 
 DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
                                                     Table data, DatabaseCatalog::IngestMode mode,
-                                                    const std::function<bool()>& cancelled) {
+                                                    const std::function<bool()>& cancelled,
+                                                    const std::function<Table(const RegisteredScan&)>& materialize_scan) {
   using Mode = DatabaseCatalog::IngestMode;
   const bool appends = mode == Mode::Append || mode == Mode::CreateAppend;
   for (;;) {
@@ -366,7 +367,8 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
     std::optional<DatabaseCatalog::Appended> appended;
     if (const auto& added = rows ? *rows : data; columns && *columns == added.schema() && !table->unread) {
       if (table->scan) {
-        const Table base = table->scan->materialize();
+        if (!materialize_scan) return DatabaseCatalog::IngestStatus::SchemaMismatch;
+        const Table base = materialize_scan(*table->scan);
         try {
           if (ledger_) {
             if (auto joined = AppendRows(ledger_, base, added))

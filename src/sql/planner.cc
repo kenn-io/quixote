@@ -5864,15 +5864,23 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return {std::nullopt, write->Write(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
-      rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
+      rows = detail::WithSchema(run.collect(prepared.query), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
     }
     const auto inserted = static_cast<int64_t>(rows->num_rows());
+    auto materialize_scan = [&](const detail::RegisteredScan& scan) {
+      try {
+        return run.collect(detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan.plan)));
+      } catch (const EngineError& e) {
+        if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;
+        throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
+      }
+    };
     using Status = detail::DatabaseCatalog::IngestStatus;
     switch (cat->Ingest(*prepared.target.db, prepared.target.schema, ins->name, std::move(*rows),
-                        detail::DatabaseCatalog::IngestMode::Append, cancelled)) {
+                        detail::DatabaseCatalog::IngestMode::Append, cancelled, materialize_scan)) {
       case Status::Ok: break;
       case Status::Cancelled: detail::ThrowCancelled();
       case Status::NotFound: Fail(ins->pos, "table does not exist: " + ins->name);

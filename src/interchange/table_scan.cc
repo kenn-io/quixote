@@ -1506,23 +1506,6 @@ Query ScanTable(const Session& session, std::shared_ptr<const TableInMemory> tab
   return QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<Plan>(std::move(table))));
 }
 
-namespace {
-Table MaterializeTableInMemory(const TableInMemory& table) {
-  std::vector<size_t> all(table.schema.fields.size());
-  std::iota(all.begin(), all.end(), size_t{0});
-  const auto batches = table.open(all);
-  CheckBatches(*batches, table.schema, all);
-  const Selected selected(*batches, all);
-  std::vector<Batch> out;
-  out.reserve(batches->arrays.size());
-  for (size_t i = 0; i < batches->arrays.size(); ++i) {
-    const auto rows = static_cast<uint64_t>(batches->arrays[i].length);
-    if (rows) out.push_back(ReadRows(batches, selected, i, 0, rows));
-  }
-  return Table::FromBatches(table.schema, std::move(out));
-}
-}  // namespace
-
 std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<const ForeignBatches> batches, Schema schema) {
   if (!batches) throw EngineError(ErrorCode::Invalid, "missing Arrow batches");
   std::vector<size_t> all_cols(schema.fields.size());
@@ -1531,8 +1514,10 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   const auto& c_schema = batches->schema.value;
   uint64_t total_rows = 0;
   for (const auto& array : batches->arrays) {
-    if (array.n_buffers != 1 || !array.buffers)
+    if (array.null_count < -1 || array.null_count > array.length || array.n_buffers != 1 || !array.buffers ||
+        array.offset + array.length > (INT64_MAX - 7))
       throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array");
+    if (array.dictionary) throw EngineError(ErrorCode::NotImplemented, "dictionary arrays are unsupported");
     if (array.null_count > 0 && !array.buffers[0])
       throw EngineError(ErrorCode::Invalid, "nulls require a validity buffer");
     if (array.buffers[0]) {
@@ -1617,15 +1602,16 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   table->rows = total_rows;
   table->open = [batches = std::move(batches)](std::span<const size_t> columns) {
     auto view = std::make_shared<ForeignBatches>();
-    view->schema.value = batches->schema.value;
-    view->arrays = batches->arrays;
-    view->places.reserve(columns.size());
-    for (const auto col : columns) view->places.push_back(batches->places[col]);
+    // Install cleanup first so any subsequent copy/allocation failure never frees borrowed arrays.
     view->free = [owner = batches](ForeignBatches& v) mutable {
       v.schema.value.release = nullptr;
       v.arrays.clear();
       owner.reset();
     };
+    view->schema.value = batches->schema.value;
+    view->arrays = batches->arrays;
+    view->places.reserve(columns.size());
+    for (const auto col : columns) view->places.push_back(batches->places[col]);
     return std::shared_ptr<const ForeignBatches>(std::move(view));
   };
   table->look = [open = table->open](std::span<const size_t> columns, std::span<const uint64_t>, uint64_t) {
@@ -1634,8 +1620,7 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   auto out = std::make_shared<RegisteredScan>();
   out->schema = std::move(schema);
   out->rows = total_rows;
-  out->plan = std::make_shared<Plan>(table);
-  out->materialize = [table = std::move(table)] { return MaterializeTableInMemory(*table); };
+  out->plan = std::make_shared<Plan>(std::move(table));
   return out;
 }
 }  // namespace quixote::detail::interop
