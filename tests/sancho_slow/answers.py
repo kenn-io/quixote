@@ -117,7 +117,7 @@ class Reader:
         name = [column["name"] for column in printed["columns"]]
         order = [*([printed["time"]] if "time" in printed else []), *printed["ties"]]
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], type_of(printed["columns"][printed["time"]]) if printed["clock"] else None)
-        made.timed, made.delay = "time" in printed, printed.get("delay", 0)
+        made.timed, made.delay, made.period = "time" in printed, printed.get("delay", 0), period_of(printed)
         keys = printed["keys"] if made.kind == "group" else []
         columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}
@@ -219,6 +219,14 @@ def type_of(printed: dict) -> Type:
     name, _, zone = printed["type"].partition(" in ")
     name, *digits = re.findall(r"\w+", name)
     return Type(name, printed["optional"], *map(int, digits), **({"zone": zone.strip('"')} if zone else {}))
+
+
+def period_of(printed: dict) -> tuple[int, int, str] | None:
+    """The months, the days and the time zone of the periods that the times of a table begin."""
+    if "period" not in printed:
+        return None
+    length, zone = printed["period"]
+    return (*literal(length, Type("period")), zone)
 
 
 def literal(text: str, kind: Type):

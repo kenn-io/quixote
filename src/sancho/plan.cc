@@ -910,6 +910,7 @@ class Planner {
   static Expr LatestKnown(const TableCore& table, const Expr& by) {
     const auto& type = table.columns[*table.time].type;
     const auto end = Earlier(by, table.delay);
+    if (table.period) return LastEndedPeriod(end, *table.period, type.kind == Kind::Instant);
     return type.kind == Kind::Date ? LastEndedDay(end, type.zone) : end;
   }
 
@@ -997,7 +998,7 @@ class Planner {
   std::optional<Around> AroundOne(const Work& work, const Lookup& lookup) const {
     Around out;
     int64_t start = 0;
-    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date) return {};
+    if (const auto& other = core_[lookup.table]; other.columns[*other.time].type.kind == Kind::Date || (other.period && lookup.known)) return {};
     const auto same = [&](const Value* a) {
       if (!out.moment) out.moment = a;
       const auto& b = *out.moment;

@@ -9,7 +9,7 @@ import operator
 from . import functions, zones
 from .aggregates import Options, Step, aggregate, mean
 from .core import Aggregate, Expr, Members, Own, Pick, Rows, Table
-from .lines import (cut_rows, end_of_time, first_for_each, groups, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
+from .lines import (cut_rows, end_of_time, first_for_each, groups, known_at, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
                     stretches, valid_row, with_keys)
 from .values import (EPOCH, NeverMissing, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
                      stably_sorted, to_float)
@@ -381,7 +381,7 @@ class Making:
             chosen = [r for r in rows if line.condition is None or self.holds(line.condition, row, {**walked, line.row: r})]
         if line.cut:
             time, clock = table.seen.order[0][0], table.seen.clock
-            cut = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: end_of_time(r.values[time], clock) + table.delay
+            cut = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: known_at(r.values[time], clock, table.period) + table.delay
             rows = cut_rows(rows, *cut)
             valid = valid_row(chosen, *cut, None if line.valid is True else line.valid) if line.valid else None
         if line.condition is not None:

@@ -15,6 +15,11 @@ bool Number(Kind kind);
 std::pair<int64_t, int64_t> MonthsAndDays(const std::string& period);
 // The most days that lie between the first and the last day of a week, month, quarter or year, given as a Period. 0 for a day.
 int64_t DaysAfterFirst(const std::string& period);
+int64_t LeastDaysAfterFirst(const std::string& period);
+// The period of a value that FloorsToPeriod.
+Period PeriodOf(const Value& value);
+// Whether each `part` lies within one `whole`, as a month does in a quarter, and a week in no month.
+bool Divides(const Period& part, const Period& whole);
 // Whether it is `date(at, Z)`, the day of a moment.
 inline bool IsDayOf(const Value& value) { return value.op == Value::Op::Function && value.text == "date"; }
 // Whether it is `floor` with a Period, of a day or with a time zone of a moment.

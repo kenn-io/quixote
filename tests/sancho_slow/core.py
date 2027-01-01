@@ -103,3 +103,4 @@ class Table:
     first: tuple[int, list[str]] | None = None
     seen: Lines = field(default_factory=Lines)  # For the tables below. `keep only` can take the lines away.
     delay: int = 0
+    period: tuple[int, int, str] | None = None  # The months and the days of the periods that its times begin, and their time zone.

@@ -39,6 +39,8 @@ ValuePtr Strict(Called call, Type type);
 Expr AddDays(const Expr& day, const std::string& period, int sign);
 // The last day of the zone that has ended by a moment.
 Expr LastEndedDay(const Expr& at, const std::string& zone);
+// No beginning of a period that has ended by then is later, and that of each other one is. They are days or `moments`.
+Expr LastEndedPeriod(const Expr& at, const Period& period, bool moments);
 // Refuses the argument in this place if it has another type.
 void Need(const Called& call, std::size_t place, Kind kind);
 void NeedNumber(const Called& call, std::size_t place);

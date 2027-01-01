@@ -158,6 +158,11 @@ struct Defined {
   std::shared_ptr<const Node> body;
 };
 
+// A week, a month or another part of the calendar in a time zone.
+struct Period {
+  std::string length, zone;  // `length` is the text of a Period.
+};
+
 struct TableCore {
   enum class Kind : uint8_t { Input, Rows, Groups, OneGroup };
   Kind kind;
@@ -173,6 +178,10 @@ struct TableCore {
   std::optional<std::size_t> time = {};
   bool clock = false;  // Whether a row is known `delay` nanoseconds after its `time`. Without it, `time` is only an order.
   int64_t delay = 0;
+  // If this is set, each time is the beginning of such a period, and a row is known `delay` nanoseconds after the end of its period instead. Only a group
+  // key `floor(…, 1 month)` sets it. Tables made from that one copy the time as it is, and no table has the rows of two others, so no other time can get in.
+  // An input never has one, as nobody knows whether its dates are beginnings.
+  std::optional<Period> period = {};
   // Constant: nothing in it changes with time, by assumption for an input. Timed: a row uses only what is known when it is, but for
   // the columns that are marked. Open: complete only at the end of the data.
   enum class Status : uint8_t { Constant, Timed, Open } status = Status::Constant;
