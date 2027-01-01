@@ -257,7 +257,7 @@ void BestRowsOnDiskSurviveTheBound(size_t contexts, uint64_t memory, int64_t row
 }
 
 // The pages of the scan fill the memory, so the sort writes runs that are too short to find a bound in one of them. Their marks give
-// one together, and the scan drops most rows.
+// one together, and the scan drops rows. How many depends on how far ahead it is. See ShortRunsFindABound() in sort_memory_test.cc.
 void ShortRunsBoundTheScan(size_t contexts, const std::string& key, int64_t limit, uint64_t memory) {
   constexpr int64_t kRows = 300000;
   Folder folder;
@@ -277,10 +277,7 @@ void ShortRunsBoundTheScan(size_t contexts, const std::string& key, int64_t limi
   auto stream = session.Sql(sql).Stream({.memory_limit = memory, .max_contexts = contexts, .profile = true}), in_memory = session.Sql(sql).Stream({.max_contexts = 1});
   const auto rows = read(stream);
   CHECK(rows == read(in_memory) && int64_t(rows.size()) == limit);
-  const auto profile = *stream.profile();
-  CHECK(profile.total_spilled_bytes > 0);
-  // With several threads, the scan can be far ahead of the sort.
-  CHECK(contexts > 1 || Find(profile, "ParquetScan")->rows_out < kRows * 2 / 3);
+  CHECK(stream.profile()->total_spilled_bytes > 0);
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
