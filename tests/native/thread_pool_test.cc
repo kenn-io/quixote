@@ -74,6 +74,18 @@ void EveryCountOfThreadsStarts() {
   AllWorkersWork(*MakeThreadPool(100));
 }
 
+// The next task often comes just when the only thread goes to sleep, after the one before. If that wake got lost, this would stand still.
+void NoWakeIsLost() {
+  const auto pool = MakeThreadPool(1);
+  for (int i = 0; i < 400'000; ++i) {
+    std::atomic<bool> done{false};
+    CHECK(pool->Submit([&] { done.store(true, std::memory_order_release); }));
+    while (!done.load(std::memory_order_acquire)) std::this_thread::yield();
+    // A little later each time, so that it meets every step of the thread on its way to sleep.
+    for (volatile int spin = i % 400; spin; spin = spin - 1) {}
+  }
+}
+
 void UnusedPoolsClose() {
   for (std::size_t count = 1; count <= 20; ++count) {
     MakeThreadPool(count);
@@ -120,6 +132,7 @@ void FailedCreationReachesTheCaller() {
 
 int main() {
   EveryCountOfThreadsStarts();
+  NoWakeIsLost();
   UnusedPoolsClose();
   PoolsStartSideBySide();
 #ifndef _WIN32
