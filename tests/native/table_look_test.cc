@@ -82,6 +82,28 @@ void ValuesThatNobodySaw(const std::shared_ptr<Runtime>& runtime) {
   }
 }
 
+// A fifth of the sales are in one of their five years. That year is only one of the 200 years of the calendar.
+void AYearOfTheCalendar(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  MakeTables(session);
+  session.Execute("CREATE TABLE holidays AS SELECT range * 73 AS day FROM range(1000)");
+  const auto near_to = [](double rows, double actual) { return rows > 0.75 * actual && rows < 1.25 * actual; };
+  const auto estimate = [&](const std::string& from) { return sql::EstimateQueryStats(session.Sql("SELECT * FROM five_years AS s JOIN " + from), {}, true); };
+  const auto year = estimate("days ON s.day = days.day WHERE year = 101"), all = estimate("days ON s.day = days.day");
+  CHECK(near_to(year.rows, 4015) && near_to(year.base_rows, 20000) && near_to(all.rows, 20000) && near_to(all.base_rows, 20000));
+  // Two keys can grow together. Then their ranges say nothing about how many rows have both, and it goes by the number of rows alone.
+  Run(session, {"CREATE TABLE lines AS SELECT range AS receipt, range * 3 AS line FROM range(20000)", "CREATE TABLE first_lines AS SELECT * FROM lines WHERE receipt < 1000",
+                "CREATE TABLE early_again AS SELECT range % 1000 AS receipt, range % 1000 * 3 AS line FROM range(20000)"});
+  for (const auto& [early, rows] : std::vector<std::pair<std::string, double>>{{"first_lines", 1000}, {"early_again", 20000}})
+    for (const auto& from : {"lines AS a JOIN " + early + " AS b", early + " AS a JOIN lines AS b"}) {
+      const auto lines = session.Sql("SELECT * FROM " + from + " ON a.receipt = b.receipt AND a.line = b.line");
+      CHECK(near_to(sql::EstimateQueryStats(lines, {}, true).rows, rows));
+    }
+  // 25 of the holidays are in these years, with 274 sales. If all 1,000 counted, it would be a hundred times as many.
+  const auto some = estimate("holidays ON s.day = holidays.day").rows;
+  CHECK(some > 100.0 && some < 1000.0);
+}
+
 // Whoever stores days as numbers makes dates of them in a view. A condition on such a date says as much about the column as one on
 // the column itself. A series tells its first and last number, so the number of rows is exact here.
 void ColumnsWithAConstantAdded(const std::shared_ptr<Runtime>& runtime) {
@@ -156,6 +178,7 @@ int main() {
   RUN(ConditionsOnTables(runtime));
   RUN(TheSameRowsEachTime(runtime));
   RUN(ValuesThatNobodySaw(runtime));
+  RUN(AYearOfTheCalendar(runtime));
   RUN(ColumnsWithAConstantAdded(runtime));
   RUN(ConsecutiveKeys(runtime));
   RUN(NothingFailsWhilePlanning(runtime));
