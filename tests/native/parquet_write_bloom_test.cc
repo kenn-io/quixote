@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -461,10 +463,10 @@ void TightMemoryOmitsBloomAndReports() {
   const auto footer = ReadFooter(*Load(path));
   CHECK(footer.num_rows == 131072);
   CHECK(!footer.row_groups[0].columns[0].meta_data.__isset.bloom_filter_offset);
-  // Written file still reads back all 131,072 rows cleanly.
+  // Written file still reads back all 131,072 rows with exact decoded values.
   session.RegisterQuery("t_tight", ScanParquet(session, path));
-  const auto count = session.Sql("SELECT count(*) FROM t_tight").Collect();
-  CHECK(RowsOf(count) == std::vector<std::string>{"131072"});
+  const auto decoded = session.Sql("SELECT count(*), sum(k) FROM t_tight").Collect();
+  CHECK(RowsOf(decoded) == std::vector<std::string>{"131072 | 65374112"});
 
   // Same via OutputFile (#624): ParquetFileInfo::bloom_filters_omitted reports the omitted filter.
   auto out = std::make_shared<MemoryOutput>();
@@ -528,21 +530,59 @@ void CancellationAndHostError() {
   }
   CHECK(failed && out->abandons == 1 && out->finishes == 0);
 
-  // Cancel after several Prepare steps (once page encoding and Bloom steps have started running).
+  // Cancel deterministically mid-Bloom build: watch for the exact Bloom bitset allocation
+  // (256 KiB for 131,072 rows at 1% ratio, distinct from 64 KiB pages) and cancel on the next
+  // Prepare step boundary while >100k rows remain unhashed.
   Directory tmp;
   const auto cancel_path = (tmp.dir / "cancel.parquet").string();
-  std::atomic<int> steps{0};
-  std::optional<detail::SinkExecution> exec;
-  exec.emplace(detail::parquet_write::StartWrite(
+  const size_t expected_bitset = detail::parquet_scan::BloomBitsetBytes(131072, 0.01, kDefaultBloomMaxBytes);
+  struct CancelState {
+    std::atomic<bool> bloom_allocated{false};
+    std::atomic<bool> cancel_triggered{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::function<void()> cancel;
+  };
+  struct WatchingResource final : std::pmr::memory_resource {
+    explicit WatchingResource(std::shared_ptr<CancelState> s, size_t target) : state(std::move(s)), target_bytes(target) {}
+    std::shared_ptr<CancelState> state;
+    size_t target_bytes;
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+      if (bytes == target_bytes) state->bloom_allocated.store(true, std::memory_order_release);
+      return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    }
+    void do_deallocate(void* p, std::size_t bytes, std::size_t alignment) override {
+      std::pmr::new_delete_resource()->deallocate(p, bytes, alignment);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  };
+  auto state = std::make_shared<CancelState>();
+  auto watcher = std::make_shared<WatchingResource>(state, expected_bitset);
+  auto exec = detail::parquet_write::StartWrite(
       session.Sql("SELECT range AS k FROM range(0, 131072)"),
       detail::parquet_write::OpenWriteFile(cancel_path, true),
       {.row_group_rows = 131072, .page_rows = 8192, .overwrite = true, .bloom_filter_columns = {"k"}},
-      {.max_contexts = 1}, {}, [&](detail::QueryBudget&) {
-        // 16 pages of encoding + 1+ Bloom steps -> cancelling at step 20 hits mid-Bloom build.
-        if (steps.fetch_add(1, std::memory_order_relaxed) == 20 && exec) exec->Cancel();
-      }));
-  Fails(ErrorCode::Cancelled, [&] { (void)exec->Finish(); });
-  CHECK(steps.load() > 20);
+      {.max_contexts = 1}, {},
+      [state](detail::QueryBudget&) {
+        if (!state->bloom_allocated.load(std::memory_order_acquire)) return;
+        if (state->cancel_triggered.exchange(true, std::memory_order_acq_rel)) return;
+        std::function<void()> fn;
+        {
+          std::unique_lock lk(state->mu);
+          state->cv.wait(lk, [&] { return static_cast<bool>(state->cancel); });
+          fn = state->cancel;
+        }
+        fn();
+      },
+      watcher);
+  {
+    std::lock_guard lk(state->mu);
+    state->cancel = exec.Canceller();
+  }
+  state->cv.notify_all();
+  Fails(ErrorCode::Cancelled, [&] { (void)exec.Finish(); });
+  CHECK(state->bloom_allocated.load());
+  CHECK(state->cancel_triggered.load());
   CHECK(!std::filesystem::exists(cancel_path));
   CHECK(rt->stats().working_live_bytes == 0);
 }

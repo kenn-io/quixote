@@ -233,7 +233,9 @@ def test_sql_copy_python_validation_and_tight_memory_omission(tmp_path):
         )
         assert _op(prof, "ParquetWrite")["bloom_filters_omitted"] == 1
         assert "1 bloom omitted" in prof.summary()
-        assert pq.read_table(tight_path).num_rows == 131072
+        tight_tbl = pq.read_table(tight_path)
+        assert tight_tbl.num_rows == 131072
+        assert sum(tight_tbl["k"].to_pylist()) == 65374112
 
     con = duckdb.connect()
     meta = con.execute(
