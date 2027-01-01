@@ -27,7 +27,6 @@ void HostWriteFile::Finish() {
     throw;
   }
   cancel_.End();
-  if (cancel_.token().cancelled()) RequestCancel();
 }
 void HostWriteFile::RequestCancel() noexcept {
   CancelledTokens cancelled;

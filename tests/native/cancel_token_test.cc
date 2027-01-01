@@ -79,6 +79,68 @@ void AnEndedTokenStaysAsItIs() {
   CHECK(!ended.token().cancelled() && calls == 0);
 }
 
+// Ending a child whose outer token was already cancelled preserves cancellation and fires retained callbacks.
+void EndedChildWithCancelledOuterFiresRetainedCallback() {
+  quixote::CancelSource outer;
+  detail::CancelSource child(outer.token());
+  std::atomic<int> calls{0};
+  const auto held = child.token().OnCancel([&] { ++calls; });
+  outer.Cancel();
+  child.End();
+  CHECK(child.token().cancelled());
+  CHECK(calls.load() == 1);
+  // A second End() or Cancel() is a no-op and does not re-run callbacks.
+  child.End();
+  Cancel(child);
+  CHECK(child.token().cancelled() && calls.load() == 1);
+}
+
+// Concurrent outer Cancel() and child End() must be monotonic for readers and never lose callbacks.
+void ConcurrentEndAndOuterCancelStayMonotonic() {
+  for (int run = 0; run < 2000; ++run) {
+    quixote::CancelSource outer;
+    quixote::CancelSource extra;
+    const bool use_dag = (run & 1) != 0;
+    detail::CancelSource child = use_dag ? detail::CancelSource(outer.token(), extra.token())
+                                         : detail::CancelSource(outer.token());
+    const CancelToken token = child.token();
+    std::atomic<int> calls{0};
+    const auto held = token.OnCancel([&] { ++calls; });
+    std::latch start{3};
+    std::atomic<bool> done_cancel{false}, done_end{false};
+    bool reverted = false;
+    bool reader_saw_true = false;
+    std::thread canceller([&] {
+      start.arrive_and_wait();
+      if (use_dag) extra.Cancel();
+      else outer.Cancel();
+      done_cancel.store(true, std::memory_order_release);
+    });
+    std::thread ender([&] {
+      start.arrive_and_wait();
+      child.End();
+      done_end.store(true, std::memory_order_release);
+    });
+    std::thread reader([&] {
+      start.arrive_and_wait();
+      while (!done_cancel.load(std::memory_order_acquire) || !done_end.load(std::memory_order_acquire)) {
+        const bool c = token.cancelled();
+        if (reader_saw_true && !c) reverted = true;
+        if (c) reader_saw_true = true;
+      }
+      const bool final_c = token.cancelled();
+      if (reader_saw_true && !final_c) reverted = true;
+    });
+    canceller.join();
+    ender.join();
+    reader.join();
+    CHECK(!reverted);
+    const bool final_cancelled = token.cancelled();
+    if (reader_saw_true) CHECK(final_cancelled);
+    CHECK(calls.load() == (final_cancelled ? 1 : 0));
+  }
+}
+
 void TokensWithoutASourceStayQuiet() {
   const CancelToken never;
   int calls = 0;
@@ -195,6 +257,8 @@ int main() {
     RUN(CallbacksRunOnce());
     RUN(ADecisionRunsNoCallback());
     RUN(AnEndedTokenStaysAsItIs());
+    RUN(EndedChildWithCancelledOuterFiresRetainedCallback());
+    RUN(ConcurrentEndAndOuterCancelStayMonotonic());
     RUN(TokensWithoutASourceStayQuiet());
     RUN(TakenBackCallbacksDoNotRun());
     RUN(TakingBackWaitsForARunningCallback());

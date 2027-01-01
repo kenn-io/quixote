@@ -82,12 +82,15 @@ ActiveStatement::~ActiveStatement() {
 void ActiveStatement::Leave() noexcept {
   if (!listed_) return;  // Only this thread changes it.
   if (RuntimeAccess::IsForkedChild(context_.session())) return;  // see the constructor
-  std::lock_guard lock(all_.mutex_);
-  (previous_ ? previous_->next_ : all_.first_) = next_;
-  if (next_) next_->previous_ = previous_;
-  listed_ = false;
-  // Under the lock, so that nobody sees it cancelled and then not, unless the outer one is of another runtime.
-  if (!cancelled()) cancel_.End();
+  CancelledTokens to_tell;
+  {
+    std::lock_guard lock(all_.mutex_);
+    (previous_ ? previous_->next_ : all_.first_) = next_;
+    if (next_) next_->previous_ = previous_;
+    listed_ = false;
+    cancel_.End(to_tell);
+  }
+  to_tell.Tell();
 }
 
 void ActiveStatement::Finish() {

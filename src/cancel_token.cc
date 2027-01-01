@@ -22,69 +22,161 @@ struct CancelEntry {
   std::thread::id runner;  // while it runs
 };
 struct CancelState {
+  enum class Phase : uint8_t { Open, Ending, Ended, Cancelled };
+
+  static Phase WaitPhase(const CancelState* state) noexcept {
+    auto p = state->phase.load(std::memory_order_seq_cst);
+    while (p == Phase::Ending) {
+      std::this_thread::yield();
+      p = state->phase.load(std::memory_order_seq_cst);
+    }
+    return p;
+  }
+
+  // Confirms no node on the linear `outer` chain from `start` up to `witness` ended before
+  // `witness` was observed cancelled. Restarts from any closer cancelled node on the chain.
+  static bool VerifyLinear(const CancelState* start, const CancelState* witness) noexcept {
+    while (witness != start) {
+      const CancelState* closer = nullptr;
+      for (const CancelState* s = start; s != witness; s = s->outer.get()) {
+        const auto p = WaitPhase(s);
+        if (p == Phase::Ended) return false;
+        if (p == Phase::Cancelled) {
+          closer = s;
+          break;
+        }
+      }
+      if (!closer) return true;
+      witness = closer;
+    }
+    return true;
+  }
+
   [[gnu::noinline]] static bool IsCancelledDag(const CancelState* start) noexcept {
     constexpr std::size_t kInline = 64;
-    std::array<const CancelState*, kInline> visited_buf{};
-    std::array<const CancelState*, kInline> stack_buf{};
-    std::size_t visited_count = 0, stack_count = 0;
-    std::vector<const CancelState*> visited_heap, stack_heap;
-    bool use_heap = false;
-    bool found = false;
-    auto push = [&](const CancelState* node) noexcept {
-      if (!node || found) return;
-      if (!use_heap) {
-        for (std::size_t i = 0; i < visited_count; ++i)
-          if (visited_buf[i] == node) return;
-        if (visited_count < kInline && stack_count < kInline) {
-          visited_buf[visited_count++] = node;
-          stack_buf[stack_count++] = node;
-          return;
-        }
-        try {
-          visited_heap.assign(visited_buf.begin(), visited_buf.begin() + visited_count);
-          stack_heap.assign(stack_buf.begin(), stack_buf.begin() + stack_count);
-          use_heap = true;
-        } catch (...) {
-          for (auto* s = node; s; s = s->ended ? nullptr : s->outer.get())
-            if (s->cancelled) { found = true; return; }
-          return;
-        }
-      }
-      if (std::ranges::find(visited_heap, node) != visited_heap.end()) return;
-      try {
-        visited_heap.push_back(node);
-        stack_heap.push_back(node);
-      } catch (...) {
-        for (auto* s = node; s; s = s->ended ? nullptr : s->outer.get())
-          if (s->cancelled) { found = true; return; }
-      }
+    constexpr std::size_t kNoParent = static_cast<std::size_t>(-1);
+    struct Entry {
+      const CancelState* node;
+      std::size_t parent;
     };
-    push(start);
-    while (!found && (use_heap ? !stack_heap.empty() : stack_count > 0)) {
-      const CancelState* state = nullptr;
-      if (use_heap) {
-        state = stack_heap.back();
-        stack_heap.pop_back();
-      } else {
-        state = stack_buf[--stack_count];
+    for (;;) {
+      std::array<Entry, kInline> visited_buf{};
+      std::array<std::size_t, kInline> stack_buf{};
+      std::size_t visited_count = 0, stack_count = 0;
+      std::vector<Entry> visited_heap;
+      std::vector<std::size_t> stack_heap;
+      bool use_heap = false;
+      bool retry = false;
+
+      auto entry_at = [&](std::size_t idx) noexcept -> const Entry& {
+        return use_heap ? visited_heap[idx] : visited_buf[idx];
+      };
+      auto verify_ancestors = [&](std::size_t parent_idx) noexcept -> bool {
+        for (std::size_t idx = parent_idx; idx != kNoParent;) {
+          const auto& e = entry_at(idx);
+          if (WaitPhase(e.node) == Phase::Ended) return false;
+          idx = e.parent;
+        }
+        return true;
+      };
+      auto linear_oom = [&](const CancelState* node, std::size_t parent_idx) noexcept -> int {
+        for (const CancelState* s = node; s; s = s->outer.get()) {
+          const auto p = WaitPhase(s);
+          if (p == Phase::Cancelled) {
+            if ((s == node || VerifyLinear(node, s)) && verify_ancestors(parent_idx)) return 1;
+            return -1;
+          }
+          if (p == Phase::Ended) return 0;
+        }
+        return 0;
+      };
+      auto push = [&](const CancelState* node, std::size_t parent_idx) noexcept -> int {
+        if (!node) return 0;
+        const auto p = WaitPhase(node);
+        if (p == Phase::Ended) return 0;
+        if (p == Phase::Cancelled) return verify_ancestors(parent_idx) ? 1 : -1;
+        if (!use_heap) {
+          for (std::size_t i = 0; i < visited_count; ++i)
+            if (visited_buf[i].node == node) return 0;
+          if (visited_count < kInline && stack_count < kInline) {
+            const std::size_t idx = visited_count;
+            visited_buf[visited_count++] = {node, parent_idx};
+            stack_buf[stack_count++] = idx;
+            return 0;
+          }
+          try {
+            visited_heap.assign(visited_buf.begin(), visited_buf.begin() + visited_count);
+            stack_heap.assign(stack_buf.begin(), stack_buf.begin() + stack_count);
+            use_heap = true;
+          } catch (...) {
+            return linear_oom(node, parent_idx);
+          }
+        }
+        for (const auto& e : visited_heap)
+          if (e.node == node) return 0;
+        try {
+          const std::size_t idx = visited_heap.size();
+          visited_heap.push_back({node, parent_idx});
+          stack_heap.push_back(idx);
+          return 0;
+        } catch (...) {
+          return linear_oom(node, parent_idx);
+        }
+      };
+
+      const int first = push(start, kNoParent);
+      if (first == 1) return true;
+      if (first == -1) continue;
+      while (use_heap ? !stack_heap.empty() : stack_count > 0) {
+        std::size_t idx = 0;
+        if (use_heap) {
+          idx = stack_heap.back();
+          stack_heap.pop_back();
+        } else {
+          idx = stack_buf[--stack_count];
+        }
+        const CancelState* state = entry_at(idx).node;
+        const int r1 = push(state->outer.get(), idx);
+        if (r1 == 1) return true;
+        if (r1 == -1) {
+          retry = true;
+          break;
+        }
+        const int r2 = push(state->extra_outer.get(), idx);
+        if (r2 == 1) return true;
+        if (r2 == -1) {
+          retry = true;
+          break;
+        }
       }
-      if (state->cancelled) return true;
-      if (state->ended) continue;
-      push(state->outer.get());
-      push(state->extra_outer.get());
+      if (!retry) return false;
     }
-    return found;
   }
+
+  bool ParentsCancelled() const noexcept {
+    return (outer && outer->IsCancelled()) || (extra_outer && extra_outer->IsCancelled());
+  }
+
   bool IsCancelled() const noexcept {
-    for (auto* state = this; state; state = state->ended ? nullptr : state->outer.get()) {
-      if (state->cancelled) return true;
-      if (state->extra_outer && !state->ended) return IsCancelledDag(state);
+    for (;;) {
+      bool retry = false;
+      for (const CancelState* state = this; state; state = state->outer.get()) {
+        const auto p = WaitPhase(state);
+        if (p == Phase::Cancelled) {
+          if (state == this || VerifyLinear(this, state)) return true;
+          retry = true;
+          break;
+        }
+        if (p == Phase::Ended) return false;
+        if (state->extra_outer) return IsCancelledDag(this);
+      }
+      if (!retry) return false;
     }
-    return false;
   }
+
   std::shared_ptr<const CancelState> outer;
   std::shared_ptr<const CancelState> extra_outer;
-  std::atomic<bool> cancelled{false}, ended{false};
+  std::atomic<Phase> phase{Phase::Open};
   std::mutex mutex;  // guards what follows and the runners
   std::condition_variable returned;
   std::vector<std::shared_ptr<CancelEntry>> waiting;
@@ -106,15 +198,30 @@ CancelSource::CancelSource(const CancelToken& outer, const CancelToken& extra) {
 void CancelSource::Cancel(CancelledTokens& to_tell) noexcept {
   auto& state = token_.state_;
   std::lock_guard lock(state->mutex);
-  if (state->cancelled || state->ended) return;
-  state->cancelled = true;
+  if (state->phase.load(std::memory_order_relaxed) != CancelState::Phase::Open) return;
+  state->phase.store(CancelState::Phase::Cancelled, std::memory_order_seq_cst);
   state->next_to_tell = std::exchange(to_tell.first_, state);
 }
 
+void CancelSource::End(CancelledTokens& to_tell) noexcept {
+  auto& state = token_.state_;
+  std::lock_guard lock(state->mutex);
+  if (state->phase.load(std::memory_order_relaxed) != CancelState::Phase::Open) return;
+  // Publish Ending before inspecting outer tokens so concurrent readers cannot observe a parent
+  // cancellation and then see this token revert to uncancelled.
+  state->phase.store(CancelState::Phase::Ending, std::memory_order_seq_cst);
+  if (state->ParentsCancelled()) {
+    state->phase.store(CancelState::Phase::Cancelled, std::memory_order_seq_cst);
+    state->next_to_tell = std::exchange(to_tell.first_, state);
+  } else {
+    state->phase.store(CancelState::Phase::Ended, std::memory_order_seq_cst);
+  }
+}
+
 void CancelSource::End() noexcept {
-  std::lock_guard lock(token_.state_->mutex);
-  if (token_.state_->IsCancelled()) return;
-  token_.state_->ended = true;
+  CancelledTokens to_tell;
+  End(to_tell);
+  to_tell.Tell();
 }
 
 void CancelledTokens::Tell() noexcept {
@@ -155,12 +262,14 @@ CancelCallback CancelToken::OnCancel(std::function<void()> callback) const {
   auto entry = std::make_shared<detail::CancelEntry>(std::move(callback));
   {
     std::lock_guard lock(state_->mutex);
-    if (!state_->cancelled) {
+    const auto p = state_->phase.load(std::memory_order_relaxed);
+    if (p == detail::CancelState::Phase::Open) {
       state_->waiting.push_back(entry);
       held.state_ = state_;
       held.entry_ = std::move(entry);
       return held;
     }
+    if (p == detail::CancelState::Phase::Ended) return held;
   }
   detail::RunCallback(entry->callback);
   return held;
@@ -203,8 +312,8 @@ void CancelSource::Cancel() noexcept {
   detail::CancelledTokens to_tell;
   {
     std::lock_guard lock(state_->mutex);
-    if (state_->cancelled || state_->ended) return;
-    state_->cancelled = true;
+    if (state_->phase.load(std::memory_order_relaxed) != detail::CancelState::Phase::Open) return;
+    state_->phase.store(detail::CancelState::Phase::Cancelled, std::memory_order_seq_cst);
     state_->next_to_tell = std::exchange(to_tell.first_, state_);
   }
   to_tell.Tell();

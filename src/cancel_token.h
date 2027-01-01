@@ -37,7 +37,10 @@ class CancelSource {
   // From now on the token is cancelled. The first call adds it to `to_tell`. Does not allocate, and can be
   // called under a lock.
   void Cancel(CancelledTokens& to_tell) noexcept;
-  // From now on the token stays as it is, whatever happens to `outer`.
+  // From now on the token stays as it is, whatever happens to `outer`. If an outer token was already
+  // cancelled before this completed, the token becomes cancelled and is added to `to_tell`.
+  void End(CancelledTokens& to_tell) noexcept;
+  // Same as End(to_tell) followed by to_tell.Tell(); call with no lock held.
   void End() noexcept;
 
  private:
