@@ -1902,7 +1902,7 @@ class State final : public ScanState {
     out = std::move(columns);
   }
   // Reads the part that the context has taken together with the next ones of its claim, and copies them into one, if they are small. See
-  // kSmallBytes. Otherwise it has read nothing and returns false.
+  // SmallBytes(). Otherwise it has read nothing and returns false.
   bool ReadJoined(Context& c) {
     const auto& budget = *budget_->state();
     if (c.part == c.last || c.apart || (!kept_tables_ && budget.Used() > budget.limit / 4)) return false;
@@ -1924,7 +1924,7 @@ class State final : public ScanState {
       bytes += more;
     }
     // As if all rows were as long as these.
-    if (count == 1 || bytes > kSmallBytes * count || (kept_tables_ && !CopiesFit(budget, kept_tables_, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
+    if (count == 1 || bytes > SmallBytes(kept_tables_ && !filtering_) * count || (kept_tables_ && !CopiesFit(budget, kept_tables_, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
       c.apart = true;
       return false;
     }

@@ -210,17 +210,21 @@ void FewerBatches(const std::shared_ptr<Runtime>& runtime) {
   const auto made = Both(table, 100).Handed(session, many + " FROM t ORDER BY k, id");
   CHECK(made.first >= 24 && made.first < 30 && made.second >= 24 && made.second < 30);
 
-  // A few batches are not worth it, and one of more than 128 KiB costs more to copy than to hand on. Here a row has 18 bytes.
+  // A few batches are not worth it. A sort keeps the copies, so it only gets those of batches with at most 32 KiB. Behind a filter nobody
+  // keeps them, and one of more than 128 KiB costs more to copy than to hand on. Here a row has 18 bytes.
+  const std::string filtered = "SELECT max(l) FROM (SELECT lag(id) OVER (ORDER BY k) AS l FROM t WHERE k >= 0) AS q";
   CHECK((Both(table, 3000).Handed(session, kSort) == Counts{10, 10}));
   const auto longer = Numbers(session, 200'000);
-  const auto of_7000 = Both(longer, 7000).Handed(session, kSort), of_10000 = Both(longer, 10'000).Handed(session, kSort);
-  CHECK(of_7000.first < 12 && of_7000.second < 12 && of_10000.first >= 20 && of_10000.second >= 20);
-  // A copy has at most 1 MiB. Here that is ten batches. The table can come in several parts, and each ends with a smaller batch.
+  for (const auto& [sql, few, many_rows] : {std::tuple(kSort, 1700, 2000), std::tuple(filtered, 7000, 10'000)}) {
+    const auto joined = Both(longer, few).Handed(session, sql), alone = Both(longer, many_rows).Handed(session, sql);
+    CHECK(joined.first < 12 && joined.second < 12 && alone.first >= 20 && alone.second >= 20);
+  }
+  // A copy has at most 1 MiB. Here that is about a hundred rows. The table can come in several parts, and each ends with a smaller batch.
   const auto texts = Numbers(session, 2'000, ", repeat('x', 10000) AS text");
   const std::string with_text = "SELECT id, text FROM t ORDER BY k, id";
-  const auto small = Both(texts, 10).Handed(session, with_text), large = Both(texts, 20).Handed(session, with_text);
+  const auto small = Both(texts, 3).Handed(session, with_text), large = Both(texts, 4).Handed(session, with_text);
   CHECK(small.first >= 20 && small.first < 30 && small.second >= 20 && small.second < 30);
-  CHECK(large.first >= 100 && large.second == large.first);
+  CHECK(large.first >= 500 && large.second == large.first);
   CHECK((Both(texts, 20).Handed(session, kSort) == Counts{1, 1}));  // Nobody reads the texts.
   CHECK((Both(Numbers(session, 3'000, ", [range] AS list"), 10).Handed(session, "SELECT id, list FROM t ORDER BY k, id") == Counts{300, 300}));
 }

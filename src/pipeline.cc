@@ -3134,7 +3134,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool MemoryIsShort() const { return budget_->state()->Used() > budget_->state()->limit / 4; }
   // Whether the batches of this stage go to another one that needs all rows.
   bool HandsOn() const { return !plan_->aggregate && !collect_ && output_->internal_sink && ReadsAhead(); }
-  // Sets how many rows of a table a step joins, if its batches are small. See kSmallBytes.
+  // Sets how many rows of a table a step joins, if its batches are small. See SmallBytes().
   void ChooseJoins() {
     const auto batches = input_->table->batches();
     const auto rows = input_->table->num_rows();
@@ -3154,7 +3154,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     const auto text = static_cast<double>(texts) / static_cast<double>(rows), row_bytes = static_cast<double>(bits) / 8 + text;
     const auto& budget = *budget_->state();
-    if (row_bytes * static_cast<double>(rows) > static_cast<double>(kSmallBytes * batches.size())) return;
+    // A filter copies the rows that pass, so nobody keeps the others.
+    const bool copies_stay = output_->kept_tables && plan_->predicates.empty();
+    if (row_bytes * static_cast<double>(rows) > static_cast<double>(SmallBytes(copies_stay) * batches.size())) return;
     if (output_->kept_tables && !CopiesFit(budget, output_->kept_tables, rows, row_bytes)) return;
     const auto bytes = JoinedBytes(budget);
     joined_row_bytes_ = static_cast<double>(bits) / 8 + static_cast<double>(MadeRowBytes()) + 1;

@@ -171,9 +171,12 @@ uint64_t ExportTableBuffers(const Table& table);
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
                   const Batch& input, bool check = true, std::span<const uint8_t> needed = {});
 // Each batch that goes from one stage to the next costs a few microseconds and wakes threads. That is more than it takes to copy a small
-// one. So if a table has at least kManyBatches with at most kSmallBytes on average, a step copies some of them into one. Only the
+// one. So if a table has at least kManyBatches with at most SmallBytes() on average, a step copies some of them into one. Only the
 // columns count that the query reads. Batches of 128 KiB gained from it with sorts and joins, and some of 200 KiB lost.
-inline constexpr uint64_t kManyBatches = 16, kSmallBytes = 128 << 10;
+inline constexpr uint64_t kManyBatches = 16;
+// If the next stage can keep the copies as they are, a sort takes up to twice the memory, for it would only point to the rows of the
+// table. With batches of 100 KiB it got a third faster for that, with 25 KiB two to three times, and with fewer bytes up to 20 times.
+constexpr uint64_t SmallBytes(bool copies_stay) { return copies_stay ? 32 << 10 : 128 << 10; }
 // How large that one is. The order of some results follows from it, so it does not depend on how many threads there are, nor on the
 // memory that is free right now.
 uint64_t JoinedBytes(const BudgetState& budget);
