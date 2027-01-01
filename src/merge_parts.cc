@@ -314,7 +314,7 @@ void MergeParts::ShrinkLocked() {
 }
 
 void MergeParts::GiveLocked(bool& wake, bool& full, bool& failed) {
-  const auto limit = sort_.plan.row_limit.value_or(UINT64_MAX), offset = sort_.plan.row_offset;
+  const auto limit = sort_.plan.row_limit.value_or(UINT64_MAX), offset = sort_.offset;
   while (!ended_) {
     auto& part = At(first_);
     for (; part.given < part.ready.size(); ++part.given) {
