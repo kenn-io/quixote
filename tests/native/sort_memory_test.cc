@@ -138,6 +138,8 @@ struct Driver {
   bool ordered = true;       // Batches in another order say where their rows belong. Then the runs hold the places.
   int64_t long_texts = 0;    // Then a batch has two rows with texts of this many bytes.
   int64_t caller_texts = 0;  // Then the texts belong to the caller. Two of them, next to each other in the output, have this many bytes.
+  int64_t other_texts = 1;   // The bytes of the others.
+  size_t fields = 0;         // Then a batch has two rows with a record of so many fields.
   uint64_t limit = 1 << 20;
   int64_t batches = kBatches;
   uint64_t page = 0;         // Then each column of a batch is a small part of so many bytes.
@@ -152,10 +154,12 @@ struct Driver {
   bool failed = false;         // whether the memory was not enough for a sort without rows
 
   uint64_t Run() {
-    const auto third = long_texts || caller_texts ? Type::Utf8 : Type::Int64;
+    std::vector<Field> record_fields;
+    for (size_t f = 0; f < fields; ++f) record_fields.push_back({"f" + std::to_string(f), Type::Int64, false, {}});
+    const auto third = fields ? Type::Struct(record_fields) : long_texts || caller_texts ? Type::Utf8 : Type::Int64;
     const auto caller = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     const Schema schema{{{"k", Type::Int64, false, {}}, {"i", Type::Int64, false, {}}, {"v", third, false, {}}}, {}};
-    const int64_t rows = long_texts ? 2 : kBatchRows, all = batches * rows;
+    const int64_t rows = long_texts || fields ? 2 : kBatchRows, all = batches * rows;
     const auto key = [&](int64_t i) { return (long_texts ? i / 2 : i) * 7919 % (long_texts ? 5 : keys); };  // Two long rows of a batch are equal.
     const auto runtime = MakeTestRuntime({1, 1, 16 << 20, disk});
     Session session(runtime, limit);
@@ -188,8 +192,13 @@ struct Driver {
         const std::string large(caller_texts, 'x');
         columns.push_back(MakeStrings(caller, rows, 4, [&](size_t row) {
           const auto i = first + int64_t(row);
-          return StringValue(std::string_view(large).substr(0, i == all - 1 || i == all - 51 ? large.size() : 1));
+          return StringValue(std::string_view(large).substr(0, i == all - 1 || i == all - 51 ? caller_texts : other_texts));
         }));
+      } else if (fields) {
+        numbers([](int64_t i) { return i * 3; });
+        Column record;
+        record.children = NestedColumns::Make(budget, third, rows, [&](size_t) { return columns.back(); });
+        columns.back() = std::move(record);
       } else if (long_texts) columns.push_back(MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(text); }));
       else numbers([](int64_t i) { return i * 3; });
       return MakeSinkBatch(budget, schema, rows, columns);
@@ -357,6 +366,28 @@ void FewRowsStayInMemory(const std::filesystem::path& disk) {
       }
 }
 
+// Records with many fields: what describes their columns takes more than the two rows of a batch. And texts of the caller take no memory
+// at first. Then the sort copies the best ones, before the others take theirs.
+void AllThatTheRowsKeepCounts(const std::filesystem::path& disk) {
+  constexpr uint64_t kLimit = 12 << 20, kFree = 6 << 20;
+  for (const size_t heap : {0, 16384})
+    for (const bool records : {true, false}) {
+      if (heap && !records) continue;  // A heap copies no texts.
+      const Free free(4 << 10);
+      sort_step_rows.spill_heap = sort_step_rows.heap = heap;
+      sort_step_rows.piece = 32 << 10;
+      Driver sort{.disk = disk, .ordered = false, .caller_texts = records ? 0 : 4000, .other_texts = 4000, .fields = records ? size_t{60} : 0, .limit = kLimit, .batches = records ? 800 : kBatches, .keys = 11987, .wanted = 400};
+      auto least = std::make_shared<uint64_t>(kFree);
+      sort.before_step = [&sort, records, least, taken = std::make_shared<MutableBuffer>()](QueryBudget& budget) {
+        if (!records && sort.given < kBatches / 2) return;
+        if (!taken->size()) *taken = MutableBuffer::Allocate(std::shared_ptr<QueryBudget>(std::shared_ptr<void>(), &budget), kLimit - kFree);
+        *least = std::min(*least, Driver::Room(budget));
+      };
+      CHECK(sort.Run());
+      CHECK(!records || *least >= kFree * 3 / 4);
+    }
+}
+
 // Without rows there is nothing to write that would give memory back.
 void NoRowsAndNoMemory(const std::filesystem::path& disk) {
   Driver sort{.disk = disk, .batches = 0};
@@ -484,6 +515,7 @@ int main(int argc, char** argv) {
   RUN(OthersTakeMemoryAtAnyMoment(disk.path));
   RUN(ShortRunsFindABound(disk.path));
   RUN(FewRowsStayInMemory(disk.path));
+  RUN(AllThatTheRowsKeepCounts(disk.path));
   RUN(NoRowsAndNoMemory(disk.path));
   RUN(LongTextsOfTheCaller(disk.path));
   RUN(LongRowsKeepTheirPlaces(disk.path));

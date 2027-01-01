@@ -2084,13 +2084,16 @@ class SortState {
   // What a batch takes beside its buffers.
   uint64_t NoteBytes() const { return 64 + plan_->schema.fields.size() * sizeof(Column); }
 
-  // Calls `visit` with each buffer of a batch that counts towards the memory of the query.
+  // Calls `visit` with each allocation of a batch that counts towards the memory of the query, and its bytes. A view without any bytes
+  // keeps its allocation, too.
   template <class Visit>
-  void VisitBuffers(std::span<const Column> columns, const Visit& visit) const {
+  void VisitAllocations(std::span<const Column> columns, const Visit& visit) const {
     for (const auto& column : columns) {
       for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
-        if (buffer->size() && buffer->ChargedTo(*budget_)) visit(*buffer);
-      if (column.children) VisitBuffers(column.children->columns, visit);
+        if (buffer->capacity() && buffer->ChargedTo(*budget_)) visit(buffer->storage().origin, buffer->capacity());
+      if (!column.children) continue;
+      visit(column.children.get(), sizeof(NestedColumns) + column.children->columns.size() * sizeof(Column));
+      VisitAllocations(column.children->columns, visit);
     }
   }
 
@@ -2098,7 +2101,7 @@ class SortState {
   void Keeps(const Batch& batch) {
     if (!external_ || !plan_->row_limit) return;
     kept_most_ += NoteBytes();
-    VisitBuffers(Columns(batch), [&](const Buffer& buffer) { kept_most_ += buffer.capacity(); });
+    VisitAllocations(Columns(batch), [&](const void*, uint64_t bytes) { kept_most_ += bytes; });
   }
 
   // Whether hardly more memory would be free if the rows went to disk. The pages of a scan can take most of the memory of a query, and
@@ -2114,20 +2117,20 @@ class SortState {
     // Two batches can share a page, and the heap can have let go of others. To count takes a while, so there has to be room for more
     // batches after that.
     return GetsMemory([&] {
-      std::pmr::vector<std::pair<const void*, uint64_t>> buffers(resource_.get());
+      std::pmr::vector<std::pair<const void*, uint64_t>> kept(resource_.get());
       uint64_t lists = 0;
       const Batch* last = nullptr;
       for (const auto& batch : batches_) {
         if (last && Columns(*last).data() == Columns(batch).data()) continue;  // A heap has a batch once for each row.
         last = &batch;
         lists += NoteBytes();
-        VisitBuffers(Columns(batch), [&](const Buffer& buffer) { buffers.emplace_back(buffer.storage().origin, buffer.capacity()); });
+        VisitAllocations(Columns(batch), [&](const void* origin, uint64_t bytes) { kept.emplace_back(origin, bytes); });
       }
       BatchesAddedUp().fetch_add(batches_.size(), std::memory_order_relaxed);
-      std::ranges::sort(buffers);
+      std::ranges::sort(kept);
       kept_most_ = lists;
-      for (std::size_t i = 0; i < buffers.size(); ++i)
-        if (!i || buffers[i].first != buffers[i - 1].first) kept_most_ += buffers[i].second;
+      for (std::size_t i = 0; i < kept.size(); ++i)
+        if (!i || kept[i].first != kept[i - 1].first) kept_most_ += kept[i].second;
     }) && index + kept_most_ <= little / 2;
   }
 
@@ -2567,6 +2570,7 @@ class SortState {
     batches_.erase(batches_.begin() + kept, batches_.end());
     batch_numbers_.resize(kept);
     if (external_) claims_.Has(OwnBytes(batches_));
+    kept_most_ = kUnknownBytes;  // The texts of the caller count only once they are copied.
     if (cut_.phase == Cut::Phase::Copy) {
       indexed_batches_ = 0;
       cut_.next = 2 * cut_.rows;
@@ -3140,6 +3144,7 @@ class SortState {
     run_batches_ = 0;
     beyond_third_ = false;
     kept_most_ = 0;
+    pending_kept_ = false;  // The heap can take more rows of that batch.
     claims_.Has(0);
     output_->ReleaseBatches();
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
@@ -3508,6 +3513,7 @@ class SortState {
   SortClaims claims_;
   uint64_t most_below_ = 0;  // The most that these stages have taken.
   uint64_t kept_most_ = 0;   // What the batches keep in memory at most, of a sort with a limit. See Keeps().
+  static constexpr uint64_t kUnknownBytes = UINT64_MAX / 2;
   // Whether it has stayed in memory with more than a third of it. And what the query used when the output began.
   bool beyond_third_ = false;
   size_t run_batches_ = 0;  // How many of the batches the run has that goes to disk.
