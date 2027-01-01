@@ -4,7 +4,9 @@ It prints one line for each case, with the installed package. Run it with the la
 difference: each changed line has to be in the changelog, and if the changelog says that nothing in the code of a user has to
 change, only errors, messages and types may differ. Add the cases of a release here when you write its section.
 
-  uv run --no-project --isolated --with quixote-engine==0.7.0 --with pyarrow --with numpy python scripts/release/claims.py
+  uv venv build/claims
+  uv pip install --python build/claims quixote-engine==0.7.0 pyarrow numpy
+  uv run --no-project --python build/claims python scripts/release/claims.py
 
 It needs PyArrow and numpy.
 """

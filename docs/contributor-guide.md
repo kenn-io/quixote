@@ -43,8 +43,8 @@ same work.
 
 You need [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja, and a
 C++20 compiler. The development build also uses `ccache` and, on Linux, the
-`mold` linker. Put them on `PATH` or install them into `prefix/` inside the
-checkout by following [development.md](development.md).
+`mold` linker. [development.md](development.md) shows how mise installs all but
+uv and the compiler inside the checkout.
 
 On Linux and macOS, once those tools are in place:
 

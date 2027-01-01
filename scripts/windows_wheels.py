@@ -96,14 +96,11 @@ def verify_pe_dependencies(wheel, *, abi, objdump):
     return results
 
 
-def _find_llvm_tool(root, name):
+def _find_llvm_tool(name):
     found = shutil.which(name)
-    if found:
-        return Path(found).resolve()
-    candidate = root / "prefix/llvm/bin" / f"{name}.exe"
-    if candidate.is_file():
-        return candidate.resolve()
-    raise ValueError(f"missing {name}; install LLVM clang-cl toolchain first")
+    if not found:
+        raise ValueError(f"missing {name}; see docs/development.md")
+    return Path(found).resolve()
 
 
 def build(root, sdist, output, pythons, only, ccache):
@@ -112,8 +109,8 @@ def build(root, sdist, output, pythons, only, ccache):
     from wheel_manifest import capture_artifacts
 
     selected = validate_pythons(pythons, only)
-    _find_llvm_tool(root, "clang-cl")
-    objdump = _find_llvm_tool(root, "llvm-objdump")
+    _find_llvm_tool("clang-cl")
+    objdump = _find_llvm_tool("llvm-objdump")
     output.mkdir(parents=True, exist_ok=True)
     work = root / "build/release/native"
     parent = work / "source"
