@@ -42,6 +42,22 @@ TimeSlices& TimeSliceSettings();
 // up than many steps of a query last. It gives way at once to anybody who has work. A test can change this.
 std::atomic<int64_t>& LookTime();
 
+// An open result that nobody reads gives back the memory it does not use if another query waits for memory. In nanoseconds. Tests
+// change these and move the clock.
+struct IdleTimes {
+  // So long after the last read, if another thread reads it than the one that waits. A reader who comes sooner keeps the memory, so
+  // nothing is given back and taken again for each batch. The thread that waits cannot read meanwhile.
+  std::atomic<int64_t> until_idle{50'000'000};
+  // So long a query waits if only open results are in its way and nobody reads any of them. Then it fails.
+  std::atomic<int64_t> patience{30'000'000'000};
+  // How often a thread looks that waits for a query without memory: nothing else happens when one of these times is over. This one
+  // is real time.
+  std::atomic<int64_t> look{50'000'000};
+  std::atomic<int64_t (*)()> now;
+  IdleTimes();
+};
+IdleTimes& IdleTimeSettings();
+
 struct ExecutionContext {
   explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}
   enum class Phase { Ready, Running, Waiting, Finished };
@@ -168,6 +184,15 @@ class QueryState {
   void FinishOutput() noexcept;
   bool WaitFor(std::chrono::milliseconds duration) const;
   void Wait() const;
+  // For a stream, whose reader comes when it likes, or never. Comes before the query starts.
+  void SetReader() noexcept;
+  // The reader takes rows or waits for some. Only one thread at a time reads.
+  void BeginRead() noexcept;
+  void EndRead() noexcept;
+  // Whether the query has no memory to run with: it has not begun, or has given some back and wants to go on. While that is so, the
+  // thread that waits for it calls LookForMemory() now and then.
+  bool WaitsForMemory() const noexcept { return waits_.load(std::memory_order_acquire); }
+  void LookForMemory() noexcept;
   void Export(const Buffer& buffer);
   void Export(const Batch& batch);
   // Both return the bytes that the caller holds now, without storage that it shares with others.
@@ -175,10 +200,12 @@ class QueryState {
   uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
+  friend struct RuntimeAccess;
   void WakeTeam(std::size_t size) noexcept;
   enum class Whom { All, Busy, BusyOrOne };
   void WakeWaiting(Whom whom) noexcept;
   void WakeAll(Whom whom) noexcept;
+  bool WaitUntil(std::unique_lock<std::mutex>& lock, std::optional<std::chrono::steady_clock::time_point> end) const;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;
@@ -228,7 +255,16 @@ class QueryState {
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
   bool serial_start_;
-  bool waits_ = false;  // In MemoryLedger::waiting.
+  std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
+  int64_t waits_since_ = 0;
+  // Of a stream. What it gives back, and when: see RuntimeState::IsIdle.
+  bool has_reader_ = false;
+  bool gave_back_ = false;  // Its contexts do not run until it has its memory again.
+  bool counts_as_giver_ = false;  // In RuntimeState::givers.
+  std::atomic<bool> reading_{false};
+  std::atomic<int64_t> last_read_{0};
+  // The thread that waits for this query, or reads its rows, or did so last. At first the one that has started it.
+  mutable std::atomic<uintptr_t> reader_{0};
 };
 
 struct SessionBinding {
@@ -273,7 +309,7 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
-      const std::atomic<bool>* complete = nullptr, uint64_t most = 0);
+      const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for
