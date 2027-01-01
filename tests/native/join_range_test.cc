@@ -199,6 +199,8 @@ void TheSameErrorsAsOneByOne(std::size_t threads, bool disk = false) {
            "b.x BETWEEN p.t AND p.y + 9223372036854775804", "b.x >= p.t AND b.x <= 100 // (b.y - p.y)", "b.x >= p.t AND 100 // (b.y - p.y) > 3", "b.x >= p.t + 9223372036854774000",
            // The difference is too large for some pairs.
            "(p.t + 9223372036854771800) - (b.x - 90) > 5", "(p.t + 9223372036854771800) - (b.x - 90) < 5", "abs((b.x - 90) - (p.t + 9223372036854771800)) < 5",
+           // Distances of floating-point numbers. Only the upper half is a bound, and the other one fails for the last rows.
+           "p.t / 1 - b.x / 1 BETWEEN 100 // (b.y + p.i - 3005) AND 5", "p.t / 1 - b.x / 1 BETWEEN b.y AND 920",
            // The same with the least whole number. It has no positive counterpart, so abs() fails as well, here for the last row.
            "p.t - (b.x - 9223372036854775807 - 1) > 5", "abs((b.x - 9223372036854775807 - 1) - (p.i - 2999)) < 5",
            // Some pairs are in the range. The semi joins find a match in one pair and fail on another one.

@@ -199,18 +199,22 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
   }
   RangeTerms out;
   out.key = key->build;
-  std::vector<bool> open(terms.size(), true);
-  std::vector<unsigned> used(terms.size());  // which halves
+  // Which halves the search uses, and which of them need no test after that.
+  std::vector<unsigned> used(terms.size()), settled(terms.size());
+  const auto use = [&](const Comparison& c) {
+    used[c.term] |= c.half;
+    if (c.probe.is_exact()) settled[c.term] |= c.half;
+  };
   for (const auto& c : comparisons) {
     if (!BoundExprEqual(c.build, out.key)) continue;
     (c.upper ? out.upper : out.lower).push_back(c.probe);
-    if (c.probe.is_exact()) used[c.term] |= c.half;
+    use(c);
   }
   if (end) {
     out.end = end->build;
     out.reach = end->probe;
     out.end_term = terms[end->term];
-    if (end->probe.is_exact()) used[end->term] |= end->half;
+    use(*end);
   }
   // A search leaves out pairs that would be tested one by one. An error in another condition does not count for these, since an AND
   // is false as soon as one part is. But a BETWEEN with an error in one half fails also if the other half is false. And a semi join
@@ -221,8 +225,9 @@ std::optional<RangeTerms> RangeTerms::Find(const JoinPlan& plan) {
   const bool stops_early = plan.type == JoinType::LeftSemi || plan.type == JoinType::LeftAnti;
   for (size_t i = 0; i < terms.size(); ++i) {
     const auto& term = *terms[i];
-    if (used[i] == (halves[i] == 2 ? 3u : 1u)) continue;
-    if (used[i] ? CanFailOnAnyRow(used[i] == 1 ? *term.otherwise : *term.right) : stops_early && CanFailOnAnyRow(term, Overflow::MayHide)) return {};
+    const unsigned all = halves[i] == 2 ? 3 : 1;
+    if (settled[i] == all) continue;
+    if (used[i] && used[i] != all ? CanFailOnAnyRow(used[i] == 1 ? *term.otherwise : *term.right) : stops_early && CanFailOnAnyRow(term, Overflow::MayHide)) return {};
     out.rest.push_back(terms[i]);
   }
   return out;
