@@ -487,6 +487,57 @@ void GroupsThatFitStayInMemory() {
   CHECK(!written);
 }
 
+// Per-context tables over a text key column stay in memory well below 128 MiB per thread
+// when all contexts' worst-case next morsels and serial merge fit, while tighter limits,
+// high cardinality, and late oversized keys still flush to disk without running out of memory.
+void TextGroupsFitBelowPerContextThreshold() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({16, 1, uint64_t{1} << 30, directory.path});
+  Session session(runtime, uint64_t{512} << 20);
+  const auto stored = session.Sql(
+      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', (range % 1000) * 397 % 400) AS d, "
+      "       range AS v FROM range(200000)").Collect();
+  const std::string sql =
+      "SELECT count(*), sum(n), sum(s) FROM (SELECT d, count(*) AS n, sum(v) AS s FROM t GROUP BY d)";
+  auto run = [&](const Table& table, bool source, uint64_t limit, const std::array<std::vector<Cell>, 3>& expected) {
+    session.RegisterQuery("t", source ? session.FromSource(std::make_shared<BatchesSource>(table))
+                                      : session.FromTable(table));
+    const auto before = runtime->stats().total_spilled_bytes;
+    const auto got = session.Sql(sql).Collect({.memory_limit = limit, .max_contexts = 16});
+    CHECK((std::array{Values(got, 0), Values(got, 1), Values(got, 2)}) == expected);
+    CHECK(!runtime->stats().spilled_bytes);
+    return runtime->stats().total_spilled_bytes - before;
+  };
+  session.RegisterQuery("t", session.FromTable(stored));
+  const auto base = session.Sql(sql).Collect({.memory_limit = uint64_t{256} << 20, .max_contexts = 4});
+  const std::array expected{Values(base, 0), Values(base, 1), Values(base, 2)};
+  // 16 contexts x 1,000 ~200 B texts take ~6 MiB; fits in 16 MiB and 24 MiB without spilling.
+  CHECK(!run(stored, false, 16 << 20, expected));
+  CHECK(!run(stored, false, 24 << 20, expected));
+  CHECK(!run(stored, true, 16 << 20, expected));
+  // Tighter limits still spill cleanly.
+  CHECK(run(stored, false, 6 << 20, expected) > 0);
+  // Many distinct texts spill cleanly across tight limits.
+  const auto many = session.Sql(
+      "SELECT lpad((range % 15000)::VARCHAR, 5, '0') || repeat('y', 195) AS d, "
+      "       range AS v FROM range(60000)").Collect();
+  session.RegisterQuery("t", session.FromTable(many));
+  const auto many_base = session.Sql(sql).Collect({.memory_limit = uint64_t{256} << 20, .max_contexts = 4});
+  const std::array many_expected{Values(many_base, 0), Values(many_base, 1), Values(many_base, 2)};
+  for (const uint64_t limit : {uint64_t{4} << 20, uint64_t{8} << 20, uint64_t{12} << 20})
+    CHECK(run(many, false, limit, many_expected) > 0);
+  // A late 2 MiB text arriving after per-context tables cross the conservative share triggers
+  // a flush before the oversized row is ingested instead of exceeding the memory limit.
+  const auto giant = session.Sql(
+      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', 200) AS d, range AS v FROM range(100000) "
+      "UNION ALL SELECT 'G' || repeat('z', 2097152) AS d, 100000 AS v").Collect();
+  session.RegisterQuery("t", session.FromTable(giant));
+  const auto giant_base = session.Sql(sql).Collect({.memory_limit = uint64_t{256} << 20, .max_contexts = 4});
+  const std::array giant_expected{Values(giant_base, 0), Values(giant_base, 1), Values(giant_base, 2)};
+  CHECK(run(giant, false, 12 << 20, giant_expected) > 0);
+  CHECK(run(giant, false, 16 << 20, giant_expected) > 0);
+}
+
 struct FewRowsWait {
   FewRowsWait() {
     NumericPartitionHooks().headroom_per_context = 1;
@@ -674,6 +725,7 @@ int main() {
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
+    RUN(TextGroupsFitBelowPerContextThreshold());
     RUN(AnEighthStaysFree());
     RUN(WaitingRowsReachTheDisk());
     RUN(ASortLeavesWaitingRowsAlone());
