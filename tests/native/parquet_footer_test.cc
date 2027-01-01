@@ -895,18 +895,18 @@ void DictionariesTellTheNumberOfValues(const std::string& dir) {
   CHECK(most([](int64_t g) { return Chunk{g == 4 ? 60 : 40, 1 + g % 3, 9 - g % 2}; }) == Most(30));
   // Each group has values of its own.
   CHECK(most([](int64_t g) { return Chunk{40, g * 10, g * 10 + 9}; }) == Most(200));
-  // Many values, each with few rows. Or nobody knows how many: a writer has given up a dictionary, or there is none.
-  CHECK(most([](int64_t) { return Chunk{600, 1, 1'000'000}; }) == Most());
-  CHECK(most([](int64_t g) { return Chunk{40, 1, 9, g == 9 ? 0 : 1}; }) == Most());
-  CHECK(most([](int64_t) { return Chunk{0, 1, 9}; }) == Most());
+  // Many values, each with few rows. Or a writer has given up a dictionary, or there is none. Then there can be as many as rows.
+  CHECK(most([](int64_t) { return Chunk{600, 1, 1'000'000}; }) == Most(10'000));
+  CHECK(most([](int64_t g) { return Chunk{40, 1, 9, g == 9 ? 0 : 1}; }) == Most(10'000));
+  CHECK(most([](int64_t) { return Chunk{0, 1, 9}; }) == Most(10'000));
   // Without page counts, the list of encodings can say it. PLAIN is the encoding of the dictionary itself, or of pages that do not use it.
   CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {}}; }) == Most(20));
   CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::RLE}}; }) == Most(20));
   // Then each group can have as many more values as its pages have room for, at four bytes each.
   CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::PLAIN}, 440}; }) == Most(1200));
-  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::PLAIN}, 8040}; }) == Most());
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::PLAIN}, 8040}; }) == Most(10'000));
   // Other encodings need less room for a value.
-  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::DELTA_BINARY_PACKED}, 440}; }) == Most());
+  CHECK(most([](int64_t) { return Chunk{40, 1, 9, 0, false, {format::Encoding::DELTA_BINARY_PACKED}, 440}; }) == Most(10'000));
 }
 
 // Bounds of the whole table and of the row groups that a predicate leaves. A row group
