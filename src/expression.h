@@ -48,6 +48,7 @@ enum class Op {
   Between,
   InExprs,
   Assert,
+  OrNull, Fails,  // the operand, which is null on a row on which it fails, and whether it fails there
   // A column that the files have and that cannot be read. The query fails if it computes this. Until then nothing can go
   // wrong with it, so it is pruned like any other column, and filters pass it.
   Unreadable,
@@ -464,6 +465,8 @@ struct ExprAccess {
   // Expr::Round, where a number exactly in the middle goes to the even digit.
   static Expr RoundEven(const Expr& value, int32_t digits) { return Make({Op::RoundEven, {}, digits, Type::Int64, value.node_}); }
   static Expr Assert(Expr condition, std::string message);
+  static Expr OrNull(Expr value) { return Make({.op = Op::OrNull, .left = value.node_}); }
+  static Expr Fails(Expr value) { return Make({.op = Op::Fails, .type = Type::Boolean, .left = value.node_}); }
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   // One of the operators that take any number of values, as a balanced tree of two each.
@@ -699,6 +702,9 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
 // The largest value, without its sign, that an integer expression can have by its types and literals.
 Int128 LargestInteger(const BoundExpr&);
+// Whether the expression has no more than `room` nodes, where a shared one counts each time. A pass that puts expressions
+// in place of columns needs a limit: each of some nested selects can use a column twice.
+bool IsShort(const BoundExpr&, int& room);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }

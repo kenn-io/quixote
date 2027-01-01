@@ -1036,7 +1036,9 @@ order of the list says nothing about the order in which they happen:
   determined `GROUP BY` keys when a table declares a primary key, and pushes
   grouping below key-lookup joins.
 - **Top-K fusion.** Fuses `ORDER BY ... LIMIT` into a bounded top-K operator
-  even when sort keys are not selected.
+  even when sort keys are not selected. A scan of Parquet files leaves out rows that
+  cannot be among the first, also if the key is a conversion of a column, such as
+  `epoch_ms(t * 1000)` or `date_trunc('day', t)`.
 - **Limit before the select list.** Computes `SELECT f(x) FROM t LIMIT 10` for ten
   rows. A limit also reaches a sort below a select list, as in
   `SELECT f(x) FROM (SELECT * FROM t ORDER BY y) LIMIT 10`.

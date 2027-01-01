@@ -372,6 +372,24 @@ second one checks the whole, with the same error as in one step. An average divi
 exact sum once at the end, so that it is rounded once. Sums and averages of floating-point
 numbers depend on the order of the rows and stay in one step.
 
+A list such as `list(DISTINCT x)` or `string_agg(DISTINCT x, ',')` always takes the two steps,
+whatever the number of groups, because one step keeps every row of a group until the end
+(`CollectsEachOnce`). The first step leaves one row for each value, and the second one collects
+these. What makes the list then need not look for equal values again, if it takes `x` itself.
+Something made of `x`, as in `count(DISTINCT x), list(DISTINCT x % 2)`, can be the same for two
+of them (`TakesArgument`). Without keys the two steps are a grouping by `x` and a reduction.
+
+A list stays in one step if it needs more than `x`, such as an order or a filter by another
+column, or if there is a second distinct argument beside it. The same goes for a filter, an
+order or a value that differs for equal `x` (`SameForEqual`): the first step keeps one of 0.0
+and -0.0, and their texts are not the same. The key itself is 0.0 for both. So the list takes
+`any_value(x)` of the first step instead, which is a value that is there.
+
+If there are very many small groups and nearly all values differ, two steps take up to a third
+longer. A look at some rows, as for `count(DISTINCT x)`, could find such a query. But it can be
+wrong, above all if the same rows come again further on, and then one step takes up to hundreds
+of times as long. That is too much to lose for a third.
+
 If `count(DISTINCT x)` is the only aggregate, the first step makes the pairs of keys and `x`
 distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
 a tenth of its pairs have a key that no other pair has, there are many keys. Then the keys
