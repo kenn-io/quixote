@@ -130,12 +130,9 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         x = value->left;
         break;
       case Op::CountRows: case Op::Count: break;
-      case Op::Sum: case Op::Avg: {
-        const auto type = TypeOfParts(*value->left, rows);
-        // Without keys nothing adds up exact totals to another one, or finds that it leaves 64 bits.
-        if (!type || (stage.keys.empty() && (value->op == Op::Avg || (value->left->type.integer_bits() && !type->integer_bits())))) return {};
+      case Op::Sum: case Op::Avg:
+        if (!TypeOfParts(*value->left, rows)) return {};
         break;
-      }
       case Op::Min: case Op::Max:
         // 0.0 and -0.0 are equal, and so are some lists, structs and maps that differ. The operand of those is a key in bytes.
         if (value->type.is_floating() || value->type.is_nested()) return {};

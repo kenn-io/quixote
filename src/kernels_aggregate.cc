@@ -496,6 +496,16 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     // The values of a distinct aggregate are reduced once its operand's set is complete.
     if (IsDistinctAggregate(expr.op)) continue;
     if (expr.op == Op::CountRows) { state[c].count += rows; continue; }
+    if (expr.exact_sum && expr.left->type.id() == TypeId::Decimal128) {
+      // A total of such totals, see DistinctInTwoSteps.
+      VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+        VisitExpression(scratch, *expr.left, input, begin, count, selection, [&](auto get, auto is_valid) {
+          for (uint64_t r = 0; r < rows; ++r)
+            if (const auto row = index(r); is_valid(row)) AddExact(state[c], static_cast<Int128>(get(row)), true);
+        });
+      });
+      continue;
+    }
     if (expr.left->op == Op::Column) {
       const auto& col = input[expr.left->column];
       const auto& type = expr.left->type;
@@ -765,7 +775,8 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     }
     if (plan.values[c]->type.id() == TypeId::Decimal128) {
       Int128 decimal = 0;
-      if (valid && !decimals[c].Get(plan.values[c]->type, decimal))
+      if (expr.exact_sum) decimal = ExactTotal(state[c]);
+      else if (valid && !decimals[c].Get(plan.values[c]->type, decimal))
         ThrowAt(expr.place, ErrorCode::Invalid, "decimal sum overflow");
       Write(output, plan.schema.fields[c].type, 1, [](uint64_t row) { return row; },
             [=](uint64_t) { return decimal; }, [=](uint64_t) { return valid; });

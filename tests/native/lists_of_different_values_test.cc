@@ -26,9 +26,9 @@ const std::string kMade = "SELECT r % 100 AS k, r // 100 % 7 AS x, 'text ' || r 
 // The rows that each grouping hands on, the largest number first. Explain() has to say the same.
 std::vector<uint64_t> Groupings(Session& session, const std::string& values, const std::string& rest = " GROUP BY k") {
   const auto query = session.Sql("SELECT " + values + " FROM t" + rest);
-  const auto result = query.Collect({.profile = true});
+  const auto profile = *query.Collect({.profile = true}).profile();
   std::vector<uint64_t> rows;
-  for (const auto& step : result.profile()->operators) if (step.name == "GroupBy") rows.push_back(step.rows_out);
+  for (const auto& step : profile.operators) if (step.name == "GroupBy") rows.push_back(step.rows_out);
   std::ranges::sort(rows, std::greater());
   if ((query.Explain().find("group in two steps [") != std::string::npos) != (rows.size() == 2)) throw std::runtime_error("the plan is another one: " + values);
   return rows;
@@ -48,15 +48,13 @@ void EachValueGoesOnOnce() {
     check("k, string_agg(DISTINCT s, '|')", {500, 100});
     check("k, string_agg(DISTINCT s, '|' ORDER BY s), list(DISTINCT s)", {500, 100});
     check("list(DISTINCT x)", {7, 1}, "");
-    check("string_agg(DISTINCT s, '|'), count(*), sum(y::INTEGER), max(y)", {5, 1}, "");
+    check("string_agg(DISTINCT s, '|'), count(*), sum(y), avg(y), max(y)", {5, 1}, "");
     check("k, list(DISTINCT x)", {700, 100}, " GROUP BY k HAVING len(list(DISTINCT x)) > 3");
     // These need more than one row for each value, or two steps could give something else.
     for (const std::string list : {"k, list(x)", "k, list(DISTINCT x), list(x)", "k, list(DISTINCT x ORDER BY y)", "k, list(DISTINCT x) FILTER (WHERE y > 10)", "k, list(DISTINCT x), list(DISTINCT s)",
                                    "k, list(DISTINCT x), sum(d)", "k, list(DISTINCT x), count(DISTINCT s)", "k, list(DISTINCT x), median(y)"})
       check(list, {100});
     check("list(DISTINCT x), list(DISTINCT s)", {1}, "");
-    check("list(DISTINCT x), avg(y)", {1}, "");
-    check("list(DISTINCT x), sum(y)", {1}, "");
   }
 }
 

@@ -97,16 +97,16 @@ xs list<item: int64>  n int64  known int64  different int64  total int64  mean f
 [1, 3, 5, 7, NULL]    10       9            4                450          50.0          z
 
 query
-SELECT list(DISTINCT x ORDER BY x) AS xs, count(*) AS n, count(y) AS known, count(DISTINCT x) AS different, sum(y)::BIGINT AS total, max(s) AS last FROM t
+SELECT list(DISTINCT x ORDER BY x) AS xs, count(*) AS n, count(y) AS known, count(DISTINCT x) AS different, sum(y)::BIGINT AS total, avg(y) AS mean, max(s) AS last FROM t
 ----
-xs list<item: int64>  n int64  known int64  different int64  total int64  last utf8
-[1, 3, 5, 7, NULL]    10       9            4                450          z
+xs list<item: int64>  n int64  known int64  different int64  total int64  mean float64  last utf8
+[1, 3, 5, 7, NULL]    10       9            4                450          50.0          z
 
 query
-SELECT list(DISTINCT x) AS xs, count(*) AS n, count(y) AS known, count(DISTINCT x) AS different, sum(y)::BIGINT AS total, max(s) AS last FROM t WHERE id > 10
+SELECT list(DISTINCT x) AS xs, count(*) AS n, count(y) AS known, count(DISTINCT x) AS different, sum(y)::BIGINT AS total, avg(y) AS mean, max(s) AS last FROM t WHERE id > 10
 ----
-xs list<item: int64>  n int64  known int64  different int64  total int64  last utf8
-NULL                  0        0            0                NULL         NULL
+xs list<item: int64>  n int64  known int64  different int64  total int64  mean float64  last utf8
+NULL                  0        0            0                NULL         NULL          NULL
 
 query
 SELECT list(DISTINCT x) AS xs, string_agg(DISTINCT s, '|') AS texts FROM t WHERE id > 10
@@ -123,10 +123,16 @@ k utf8  xs list<item: int64>
 foreach keys "" "GROUP BY one"
 
 query
-SELECT len(list(DISTINCT x)) AS n, sum(y)::BIGINT AS total FROM (VALUES (1, 1, 4611686018427387904), (1, 2, 4611686018427387904), (1, 1, -4611686018427387904), (1, 2, -4611686018427387904), (1, 3, 5)) AS v(one, x, y) ${keys}
+SELECT len(list(DISTINCT x)) AS n, sum(y)::BIGINT AS total, avg(y) AS mean FROM (VALUES (1, 1, 4611686018427387904), (1, 2, 4611686018427387904), (1, 1, -4611686018427387904), (1, 2, -4611686018427387904), (1, 3, 5)) AS v(one, x, y) ${keys}
 ----
-n int64  total int64
-3        5
+n int64  total int64  mean float64
+3        5            1.0
+
+query
+SELECT len(list(DISTINCT x)) AS n, avg(y) AS mean FROM (VALUES (1, 1, 9223372036854775807), (1, 2, 9223372036854775807), (1, 1, 9223372036854775807)) AS v(one, x, y) ${keys}
+----
+n int64  mean float64
+2        9.223372036854776e+18
 
 # DuckDB adds up in 128 bits.
 skipif duckdb
