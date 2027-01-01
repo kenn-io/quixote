@@ -2953,6 +2953,14 @@ Int128 LargestInteger(const BoundExpr& e) {
   const auto [least, most] = IntegerBounds(e);
   return std::max(-least, most);
 }
+
+bool IsShort(const BoundExpr& e, int& room) {
+  CheckStack();
+  return --room >= 0 && (!e.left || IsShort(*e.left, room)) && (!e.right || IsShort(*e.right, room)) &&
+         (!e.otherwise || IsShort(*e.otherwise, room)) && std::ranges::all_of(e.fields, [&](const auto& field) { return IsShort(*field, room); }) &&
+         std::ranges::all_of(e.part_casts, [&](const auto& cast) { return !cast || IsShort(*cast, room); });
+}
+
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
   if (e.op == Op::OrNull || e.op == Op::Fails) return false;
@@ -4499,8 +4507,9 @@ void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool di
     for (size_t out = 0; out < plan.values.size(); ++out) {
       const bool accepted = out < 64 && (projection.accepts_coded_text & (uint64_t{1} << out)) != 0;
       const auto& value = *plan.values[out];
+      const bool gathered = out < projection.gathers_text.size() && projection.gathers_text[out];  // A join key can go out twice.
       if (accepted && ChosenText(value)) reads(*value.left);
-      else if (!accepted || value.op != Op::Column) reads(value);
+      else if (!(accepted || gathered) || value.op != Op::Column) reads(value);
     }
     for (size_t out = 0; out < plan.values.size() && out < 64; ++out) {
       if (!(projection.accepts_coded_text & (uint64_t{1} << out))) continue;

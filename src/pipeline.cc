@@ -1842,6 +1842,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t rows_added = 0;  // By all batches of this step, after the filter.
     // One batch, or several small ones of a table.
     do {
+      const KeptResults::SameColumns same(local.scratch, !scan_);
       if (!scan_) {
         columns = Columns(work->input);
         local.scratch.place = work->place;
@@ -2312,6 +2313,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           output_->scan_op->Output(count);
         }
         remaining -= std::min(remaining, count);
+        const KeptResults::SameColumns same(local.scratch);
         bool reduced = false;
         uint64_t reduction_rows = 0;
         if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index, reduction_rows);
@@ -2691,6 +2693,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         output_->scan_op->Output(work.count);
       }
       remaining -= std::min(remaining, work.count);
+      const KeptResults::SameColumns same(local.scratch);
       const auto selected = SelectRows(local.scratch, *plan_, columns, work.begin, work.count, local.selection, output_->filter_op);
       if (output_->filter_op && work.count) {
         output_->filter_op->Input(work.count);
@@ -3652,6 +3655,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::optional<Batch> result;
     uint64_t rows = own.now;
     try {
+      const KeptResults::SameColumns same(local.scratch);
       const auto selected = SelectRows(local.scratch, *plan_, columns, own.begin, own.now, local.selection, output_->filter_op);
       if (filters) rows = selected.size();
       if (rows) {
@@ -7603,9 +7607,21 @@ std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan
       !IsPassThroughValues(sort, scan.schema)) return {};
   const auto& key = sort.order.front();
   const auto& value = *scan.values[key.column];
-  if (value.op != Op::Column || !TopKCutoff::Supports(value.type) || !input.scan->CanUseCutoff(value.column)) return {};
-  auto safe = [](const auto& expr) { return IsNonThrowingScanExpr(*expr, Overflow::MayHide); };
+  // A conversion such as epoch_ms(t * 1000) gives a bound of its column. Most can only fail for values that the file does not have.
+  const ColumnBounds bounds = [&](size_t c) -> std::optional<std::pair<int64_t, int64_t>> {
+    std::vector<bool> wanted(input.scan->schema().fields.size());
+    wanted[c] = true;
+    const auto known = input.scan->EstimateScan({}, wanted);
+    if (!known || !known->columns.at(c).has_total_bounds) return {};
+    return std::pair(known->columns[c].total_min_int, known->columns[c].total_max_int);
+  };
+  const auto back = WayBack::Of(value, bounds);
+  if (value.op != Op::Column && !back) return {};
+  const auto column = back ? back->column : value.column;
+  if (!TopKCutoff::Supports(input.scan->schema().fields[column].type) || !input.scan->CanUseCutoff(column)) return {};
+  auto safe = [&](const auto& expr) { return IsNonThrowingScanExpr(*expr, Overflow::MayHide) || WayBack::Of(*expr, bounds); };
   if (!std::ranges::all_of(scan.predicates, safe) || !std::ranges::all_of(scan.values, safe)) return {};
+  if (back) return std::make_shared<TopKCutoff>(back, key, sort.order.size() == 1);
   return std::make_shared<TopKCutoff>(value.column, value.type, key, sort.order.size() == 1);
 }
 
@@ -8025,15 +8041,22 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
       !plain(*select) || !select->order.empty() || select->row_limit) return;
   const bool first = at + 3 == plans.size();
   const auto& input = (first ? source.schema : plans[at + 3]->schema).fields;
-  std::vector<bool> moves(select->values.size());
+  const bool few = *limit->row_limit + limit->row_offset <= kLateTopKMaxRows;
+  const bool in_memory = first && (source.table || (source.scan && source.scan->IsInMemory()));
+  // What the sort carries in any case, and what costs it little: it only refers to the rows of a table in memory. A filter copies them, but
+  // not the texts of a dictionary.
+  std::vector<bool> carried(input.size()), moves(select->values.size());
+  for (size_t c = 0; in_memory && few && c < input.size(); ++c)
+    carried[c] = select->predicates.empty() || (source.scan && source.scan->ComesAsNumbers(c));
+  for (const auto& value : select->values) if (value->op == Op::Column) carried[value->column] = true;
   for (size_t v = 0; v < moves.size(); ++v) {
     const auto& value = *select->values[v];
     if (value.op == Op::Column || value.op == Op::Literal || value.op == Op::TypedNull ||
         std::ranges::any_of(sort->order, [&](const auto& key) { return key.column == v; })) continue;
     // A text or a list can be far larger than what is computed from it. And a scan gets the columns of many winners later,
     // from many places of the file.
-    bool wide = first && source.scan && *limit->row_limit + limit->row_offset > kLateTopKMaxRows;
-    VisitColumnRefs(value, [&](size_t c) { wide = wide || input[c].type.has_byte_offsets() || input[c].type.is_nested(); });
+    bool wide = first && source.scan && !in_memory && !few;
+    VisitColumnRefs(value, [&](size_t c) { wide = wide || (!carried[c] && (input[c].type.has_byte_offsets() || input[c].type.is_nested())); });
     moves[v] = !wide || CanFailOnAnyRow(value);
   }
   if (std::ranges::none_of(moves, std::identity{})) return;
@@ -8180,6 +8203,8 @@ struct ConsumerTextMasks {
   uint64_t coded = 0;
   // Columns whose texts the consumer only checks for NULL (or does not read).
   uint64_t counted = 0;
+  // See OutputState::gathers_text.
+  uint64_t gathered = 0;
 };
 
 // Which text columns of `input_schema` (within the first `limit` columns)
@@ -8218,31 +8243,37 @@ std::vector<bool> TextsToGather(const Schema& input_schema, const BoundPlan& con
   return texts;
 }
 
-// The same for the input columns that a step hands on to `output` as they are: output column i is input column sources[i], if the input
-// has that. What the step behind it does with them counts then. A column that the step reads itself is not among them.
-ConsumerTextMasks PassedTexts(const Schema& input_schema, std::span<const size_t> sources, uint64_t read, const OutputState& output) {
-  ConsumerTextMasks passed{~uint64_t{0}, ~uint64_t{0}};
+ConsumerTextMasks TextMasks(const OutputState& output) {
+  return {output.accepts_coded_text, output.counted_text, ColumnMask(output.gathers_text)};
+}
+
+// The same for the input columns that a step hands on as they are: output column i is input column sources[i], if the input has that.
+// What the step behind it does with them, `next`, counts then. A column that the step reads itself is not among them.
+ConsumerTextMasks PassedTexts(const Schema& input_schema, std::span<const size_t> sources, uint64_t read, const ConsumerTextMasks& next) {
+  ConsumerTextMasks passed{~uint64_t{0}, ~uint64_t{0}, ~uint64_t{0}};
   uint64_t texts = 0;
   for (size_t out = 0; out < sources.size(); ++out) {
     if (sources[out] >= std::min<size_t>(64, input_schema.fields.size()) || !input_schema.fields[sources[out]].type.has_byte_offsets()) continue;
     const auto source = uint64_t{1} << sources[out], bit = out < 64 ? uint64_t{1} << out : 0;
     texts |= source;
-    if (!(output.accepts_coded_text & bit)) passed.coded &= ~source;
-    if (!(output.counted_text & bit)) passed.counted &= ~source;
+    if (!(next.coded & bit)) passed.coded &= ~source;
+    if (!(next.counted & bit)) passed.counted &= ~source;
+    if (!((next.coded | next.gathered) & bit)) passed.gathered &= ~source;
   }
-  return {passed.coded & texts & ~read, passed.counted & texts & ~read};
+  return {passed.coded & texts & ~read, passed.counted & texts & ~read, passed.gathered & texts & ~read};
 }
 
 void MarkColumns(uint64_t& columns, const BoundExpr& expr) {
   VisitColumnRefs(expr, [&](size_t column) { if (column < 64) columns |= uint64_t{1} << column; });
 }
 
-// For the left side of a join, whatever the step behind the join takes. It looks at the texts of its keys and of its condition.
+// For the left side of a join, whatever the step behind the join takes. It looks at the texts of its condition. A single key has a way of
+// its own for numbers, which wants none of a dictionary that is too large.
 std::vector<bool> TextsToGather(const JoinPlan& join) {
   if (join.asof || join.type == JoinType::RightSemi || join.type == JoinType::RightAnti) return {};
   std::vector<bool> texts;
   for (const auto& field : join.left.plan->schema.fields) texts.push_back(field.type.has_byte_offsets());
-  for (const auto key : join.left_keys) texts[key] = false;
+  if (join.left_keys.size() == 1) texts[join.left_keys.front()] = false;
   if (join.filter)
     for (const auto& predicate : join.filter->predicates)
       VisitColumnRefs(*predicate, [&](size_t column) { if (column < texts.size()) texts[column] = false; });
@@ -8258,11 +8289,11 @@ ConsumerTextMasks PassedTexts(const JoinPlan& join, const OutputState& output) {
   uint64_t read = 0;
   for (const auto key : join.left_keys) if (key < 64) read |= uint64_t{1} << key;
   if (join.filter) for (const auto& predicate : join.filter->predicates) MarkColumns(read, *predicate);
-  return PassedTexts(join.left.plan->schema, sources, read, output);
+  return PassedTexts(join.left.plan->schema, sources, read, TextMasks(output));
 }
 
-// For a projection, as there is one between two outer joins.
-ConsumerTextMasks PassedTexts(const Schema& input_schema, const BoundPlan& plan, const OutputState& output) {
+// For a projection, as there is one between two outer joins, or between a join and a sort.
+ConsumerTextMasks PassedTexts(const Schema& input_schema, const BoundPlan& plan, const ConsumerTextMasks& next) {
   if (!IsProjection(plan) || plan.distinct != BoundPlan::Distinct::None || plan.emit_row_position) return {};
   std::vector<size_t> sources;
   uint64_t read = 0;
@@ -8270,7 +8301,7 @@ ConsumerTextMasks PassedTexts(const Schema& input_schema, const BoundPlan& plan,
     sources.push_back(value->op == Op::Column ? value->column : SIZE_MAX);
     if (value->op != Op::Column) MarkColumns(read, *value);
   }
-  return PassedTexts(input_schema, sources, read, output);
+  return PassedTexts(input_schema, sources, read, next);
 }
 
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
@@ -8459,11 +8490,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     left->ordered_output = ordered;
     joined->may_stop = stops;
     if (!forward && !join->asof && !plans.empty()) {
-      const auto text_masks = plans.back()->aggregate ? ConsumerTextUsage(join->schema, *plans.back())
-                            : plans.size() == 1       ? PassedTexts(join->schema, *plan, *output)
-                                                      : ConsumerTextMasks{};
+      const auto& next = *plans.back();
+      const auto text_masks = next.aggregate    ? ConsumerTextUsage(join->schema, next)
+                            : plans.size() == 1 ? PassedTexts(join->schema, *plan, TextMasks(*output))
+                            : PassedTexts(join->schema, next, {0, 0, ColumnMask(TextsToGather(next.schema, *plans[plans.size() - 2]))});
       joined->accepts_coded_text = text_masks.coded;
       joined->counted_text = text_masks.counted;
+      for (size_t c = 0; text_masks.gathered && c < 64; ++c) joined->gathers_text.push_back(text_masks.gathered & (uint64_t{1} << c));
     }
     // These need all probe rows before their first result.
     left->may_stop = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti ? 0 : stops;
