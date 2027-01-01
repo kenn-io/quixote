@@ -259,12 +259,13 @@ inline Values AnyValues(const Kind& kind, size_t rows, size_t group, bool nulls,
   return out;
 }
 
-// A column for each kind behind one with the number of the row.
+// A column for each kind, or for those that a test wants, behind one with the number of the row.
 struct KindRows {
   std::vector<PageColumn> columns;
   std::vector<Cells> cells;  // As a result has them.
+  std::vector<const Kind*> kinds;  // Without the first column.
 };
-inline KindRows AnyRows(size_t count, size_t group, bool nulls, uint64_t seed) {
+inline KindRows AnyRows(size_t count, size_t group, bool nulls, uint64_t seed, const std::function<bool(const Kind&)>& wanted = {}) {
   Random random(seed);
   KindRows out;
   std::vector<int64_t> ids(count);
@@ -272,6 +273,8 @@ inline KindRows AnyRows(size_t count, size_t group, bool nulls, uint64_t seed) {
   out.columns.push_back(Integers("id", ids));
   out.cells.push_back(out.columns[0].values);
   for (const auto& kind : Kinds()) {
+    if (wanted && !wanted(kind)) continue;
+    out.kinds.push_back(&kind);
     PageColumn column{kind.type, AnyValues(kind, count, group, nulls, random)};
     column.type.__set_repetition_type(nulls ? format::FieldRepetitionType::OPTIONAL : format::FieldRepetitionType::REQUIRED);
     column.page_rows = 40 + random() % 200;  // Pages of two columns end at different rows.

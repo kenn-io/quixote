@@ -185,7 +185,7 @@ void WhichStageTakesIt(const Session& session) {
       detail::JoinChild root{data.input, data.plan};
       std::vector<detail::SharedProducer> none;
       detail::FilterBelowJoins(root, none);
-      detail::LeaveKeysOut(root, none);
+      detail::LeaveKeysOut(root, none, 1, 64 << 20);
       const auto &before = *data.input->join, &now = *root.input->join;
       const auto got = now.filter ? Pairs : now.left.plan->upstream == before.left.plan ? Behind : Same;
       // The key of a row that stays is computed behind a column that the condition reads. No scan has to be reached there.
@@ -233,7 +233,7 @@ void AlsoInRecursions(Session& session) {
     detail::JoinChild root{std::make_shared<detail::Input>(part.plan->schema, std::shared_ptr<const detail::IteratePlan>(std::move(plan))), part.plan};
     std::vector<detail::SharedProducer> none;
     detail::FilterBelowJoins(root, none);
-    detail::LeaveKeysOut(root, none);
+    detail::LeaveKeysOut(root, none, 1, 64 << 20);
     const auto& now = *root.input->iterate;
     CHECK(!tested(now.seed) && !tested(now.round.root));
     CHECK(!tested({now.inputs[0].input, {}}) && !tested({now.round.producers[0].input, {}}));
@@ -284,6 +284,52 @@ void TheErrorsStay(const Session& session) {
   }
 }
 
+// A new key takes memory in each thread, whatever the limit is. So it needs 1 MiB for each of them in a quarter of the limit, and the joins
+// take that in the order of the plan. The others test their pairs, and then a query needs no more memory than one without new keys.
+void KeysNeedMemory() {
+  constexpr size_t kThreads = 4;
+  constexpr uint64_t kOneKey = kThreads * 4 << 20;
+  const auto runtime = MakeTestRuntime({kThreads, 1, 256 << 20});
+  Session session(runtime, 128 << 20);
+  const auto a = session.FromTable(session.Sql("SELECT range % 265 AS k, range % 100 AS x, range % 7 AS m FROM range(262144)").Collect());
+  const auto b = session.FromTable(session.Sql("SELECT range AS l, range % 50 AS y FROM range(265)").Collect());
+  const auto c = session.FromTable(session.Sql("SELECT range AS n, range AS z FROM range(7)").Collect());
+  const auto few = Col("x").Less(Lit(int64_t{10})), right = Col("y").Less(Lit(int64_t{5}));
+  const auto one = a.Join(b, {"k"}, {"l"}, JoinType::Left, few), two = one.Join(c, {"m"}, {"n"}, JoinType::Left, few);
+  const auto both_sides = a.Join(b, {"k"}, {"l"}, JoinType::Full, few.And(right));
+  // Which joins still test pairs, the upper one first.
+  const auto tested = [](const Query& query, uint64_t limit) {
+    const auto& data = detail::QueryAccess::Data(query);
+    detail::JoinChild root{data.input, data.plan};
+    std::vector<detail::SharedProducer> none;
+    detail::FilterBelowJoins(root, none);
+    detail::LeaveKeysOut(root, none, kThreads, limit);
+    std::vector<bool> out;
+    for (const auto* join = root.input->join.get(); join; join = join->left.input->join.get()) out.push_back(join->filter.has_value());
+    return out;
+  };
+  using Tested = std::vector<bool>;
+  CHECK(tested(one, kOneKey - 1) == Tested{true} && tested(one, kOneKey) == Tested{false});
+  CHECK(tested(two, kOneKey - 1) == (Tested{true, true}) && tested(two, kOneKey) == (Tested{true, false}));
+  CHECK(tested(two, 2 * kOneKey - 1) == (Tested{true, false}) && tested(two, 2 * kOneKey) == (Tested{false, false}));
+  CHECK(tested(both_sides, 2 * kOneKey - 1) == Tested{true} && tested(both_sides, 2 * kOneKey) == Tested{false});
+
+  const auto sums = [&](const Query& query, const Strings& columns, uint64_t limit) {
+    std::vector<Expr> values{CountRows().Alias("rows")};
+    for (const auto& column : columns) values.push_back(Col(column).Sum().Alias(column));
+    const auto result = query.Select(values).Collect({.memory_limit = limit});
+    const auto& batch = FirstBatch(result);
+    std::vector<int64_t> out;
+    for (size_t i = 0; i < values.size(); ++i) out.push_back(static_cast<int64_t>(detail::CellAt(batch.schema().fields[i].type, detail::Columns(batch)[i], 0).number));
+    return out;
+  };
+  for (const auto& [query, columns] : std::vector<std::pair<Query, Strings>>{{one, {"x", "y"}}, {two, {"x", "y", "z"}}, {both_sides, {"x", "y"}}}) {
+    const auto want = sums(query, columns, 128 << 20);
+    // The keys of four threads alone would take more than the least of these limits.
+    for (const uint64_t limit : {uint64_t{1} << 20, kOneKey - 1, kOneKey, 2 * kOneKey - 1, 2 * kOneKey}) CHECK(sums(query, columns, limit) == want);
+  }
+}
+
 // All rows have one key, and few pass. A join that looks at each pair would have 900 million of them here.
 void NoPairIsTested() {
   Session session(MakeTestRuntime({4, 1, 256 << 20}), 128 << 20);
@@ -306,5 +352,6 @@ int main() {
   RUN(WhichStageTakesIt(session));
   RUN(AlsoInRecursions(session));
   RUN(TheErrorsStay(session));
+  RUN(KeysNeedMemory());
   RUN(NoPairIsTested());
 }

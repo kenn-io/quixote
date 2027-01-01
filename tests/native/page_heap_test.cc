@@ -207,6 +207,9 @@ void ShardLargePagesSkipSmallAndClearOnShrink() {
   const auto* probe = large_blocks.back() + kSmall / 2;
   const bool got_huge = HasFlag(probe, "hg");
   if (got_huge) {
+#if defined(MADV_DONTDUMP)
+    CHECK(HasFlag(probe, "dd"));
+#endif
     CHECK(large_page_account.TrackedBlocks() == base_blocks + 1);
     CHECK(large_page_account.TrackedBytes() - base_bytes == FlaggedBytesInRange(heap_lo, heap_hi, "hg"));
   }
@@ -220,6 +223,9 @@ void ShardLargePagesSkipSmallAndClearOnShrink() {
   CHECK(large_page_account.TrackedBlocks() == base_blocks);
   CHECK(large_page_account.TrackedBytes() == base_bytes);
   CHECK(FlaggedBytesInRange(heap_lo, heap_hi, "hg") == 0);
+#if defined(MADV_DONTDUMP)
+  CHECK(HasFlag(probe, "dd"));
+#endif
 
   // Reuse from `empty`, then grow fresh space past `huge_end`, then shrink:
   // every advised byte is tracked once (account bytes == smaps `hg` bytes) and clears completely on shrink.
@@ -241,6 +247,31 @@ void ShardLargePagesSkipSmallAndClearOnShrink() {
   CHECK(large_page_account.TrackedBlocks() == base_blocks);
   CHECK(large_page_account.TrackedBytes() == base_bytes);
   CHECK(FlaggedBytesInRange(heap_lo, heap_hi, "hg") == 0);
+}
+#endif
+
+#if defined(__linux__)
+// How much the kernel would write if this process crashed now: each mapping of its own with a page in use, in full, unless it
+// has the flag "dd".
+uint64_t BytesOfADump() {
+  std::ifstream maps("/proc/self/smaps");
+  uint64_t all = 0, size = 0, used = 0;
+  for (std::string line; std::getline(maps, line);) {
+    if (line.starts_with("Size:")) size = std::stoull(line.substr(5)) << 10;
+    if (line.starts_with("Anonymous:")) used = std::stoull(line.substr(10));
+    if (line.starts_with("VmFlags:") && used && (line + ' ').find(" dd ") == std::string::npos) all += size;
+  }
+  CHECK(all);
+  return all;
+}
+
+// The heap has 4 GiB of addresses here, and uses a block. A crash must not write all of them.
+void ACrashLeavesTheAddressesOut() {
+  const auto before = BytesOfADump();
+  auto heap = PageHeap::Make(Manual(64 * MiB));
+  auto* const block = Take(*heap, kBlock, true);
+  CHECK(BytesOfADump() < before + (uint64_t{1} << 30));
+  heap->Free(block, kBlock);
 }
 #endif
 
@@ -962,6 +993,9 @@ int main() {
     RUN(ClosedHeapKeepsNothingThatIsFreedMeanwhile());
     RUN(MakingRoomWaitsForOtherThreads());
     RUN(ReleasedPagesLeaveTheProcess());
+#if defined(__linux__)
+    RUN(ACrashLeavesTheAddressesOut());
+#endif
 #if defined(QUIXOTE_LINUX_LARGE_PAGES)
     RUN(AddressesForgetThatTheyAskedForLargePages());
     RUN(TouchedMemoryIsSeen());

@@ -152,7 +152,7 @@ hook.
 
 ## Internal design
 
-- Groupings have three hash tables, each for the case where it is the fastest.
+- Groupings have four hash tables, each for the case where it is the fastest.
   `docs/design/group-index.md` says which and why. Another one for a case of its
   own is welcome if whole queries on Linux and Apple Silicon gain from it. Do not
   replace the linear lookup of the contexts for every grouping: two attempts

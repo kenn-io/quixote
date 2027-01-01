@@ -2861,7 +2861,7 @@ class SortState {
   // would let that one fail, although the query works with less memory, where the merge does not fit and takes fewer runs.
   bool LeavesNothingAbove() const {
     return budget_->state()->StaysShort([&] {
-      return budget_->state()->Available() < std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
+      return budget_->state()->Available() < output_->reader_bytes + std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
     });
   }
 

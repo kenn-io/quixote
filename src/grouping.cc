@@ -2561,6 +2561,28 @@ size_t GroupState::MoveGroups(std::span<const uint8_t> marked, size_t begin, siz
   return kept;
 }
 
+bool GroupState::DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped) {
+  const auto move = [&](auto& data, size_t width, size_t from) {
+    if (width && from != kept) std::copy_n(data.data() + from * width, width, data.data() + kept * width);
+  };
+  for (const size_t end = next + std::min(size() - next, most); next < end; ++next) {
+    if (dropped(next)) continue;
+    move(keys_, key_count_, next);
+    move(valid_, key_count_, next);
+    move(accumulators_, aggregate_count_, next);
+    move(decimal_sums_, decimal_count_, next);
+    if (!hashes_.empty()) move(hashes_, 1, next);
+    ++kept;
+  }
+  if (next < size()) return false;
+  keys_.resize(kept * key_count_);
+  valid_.resize(kept * key_count_);
+  accumulators_.resize(kept * aggregate_count_);
+  decimal_sums_.resize(kept * decimal_count_);
+  if (!hashes_.empty()) hashes_.resize(kept);
+  return true;
+}
+
 void GroupState::KeepFirst(size_t groups) {
   keys_.resize(groups * key_count_);
   valid_.resize(groups * key_count_);
@@ -3005,10 +3027,11 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     // Validate before discarding a row, even if HAVING would also reject it.
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& e = *plan.values[c];
-      if (e.exact_sum)
+      const auto limit = LimitOfTotal(e);
+      if (limit == TotalLimit::Bits64)
         for (size_t i = begin; i < end; ++i)
           if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow(e.place);
-      if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128 || e.exact_sum) continue;
+      if (limit != TotalLimit::Digits38) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
         if (!Decimal(i, c).Get(e.type, checked)) ThrowAt(e.place, ErrorCode::Invalid, "decimal sum overflow");
