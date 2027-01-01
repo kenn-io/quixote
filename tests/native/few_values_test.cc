@@ -42,6 +42,8 @@ int64_t Number(const Table& table) {
   return static_cast<int64_t>(detail::CellAt(batch.schema().fields[0].type, detail::Columns(batch)[0], 0).number);
 }
 
+void RunAll(Session& session, const std::vector<std::string>& statements) { for (const auto& sql : statements) session.Execute(sql); }
+
 // The condition on `c` leaves fewer rows. It must not make the planner join two tables over `c` alone, which would give millions of pairs.
 // Each table can be a file or in memory. All columns have 7 different values or fewer, in any order or sorted.
 const std::map<std::string, std::string> kColumns{
@@ -51,18 +53,35 @@ const std::map<std::string, std::string> kColumns{
 const std::map<std::string, std::string> kOnlyInMemory{{"integers far apart", "i * 31 % 7 * 1000000007"}, {"a decimal", "(i * 31 % 7 * 1000000007)::DECIMAL(30, 2)"}};
 std::string Rows(const std::string& value) { return "SELECT i * 7919 % 2000 AS k, i * 13 % 100 AS x, " + value + " AS c FROM range(6000) AS t(i)"; }
 
+void NoLargeJoin(Session& session, const std::string& name, const std::string& from) {
+  const auto query = session.Sql("SELECT count(*) AS n FROM " + from);
+  const auto result = query.Collect({.profile = true});
+  uint64_t most = 0;
+  const auto profile = result.profile();
+  for (const auto& op : profile->operators) if (op.name == "HashJoin") most = std::max(most, op.rows_out);
+  // The joins over `k` and `x` give less than 200,000 rows each, and the one over `c` several millions.
+  if (most > 400'000) throw std::runtime_error(name + ": a join gives " + std::to_string(most) + " rows: " + query.Explain());
+  CHECK(Number(result) > 0);
+}
+
 void NoJoinOverFewValues(Session& session, const std::string& name, const std::string& a, const std::string& b) {
   for (const auto& from : {a + " a JOIN " + b + " b ON a.k = b.k JOIN " + b + " e ON a.k = e.k JOIN " + b + " h ON e.x = h.k WHERE b.c = h.c",
-                           a + " a JOIN " + b + " b ON a.x = b.k JOIN " + b + " h ON a.k = h.k WHERE b.c = h.c"}) {
-    const auto query = session.Sql("SELECT count(*) AS n FROM " + from);
-    const auto result = query.Collect({.profile = true});
-    uint64_t most = 0;
-    const auto profile = result.profile();
-    for (const auto& op : profile->operators) if (op.name == "HashJoin") most = std::max(most, op.rows_out);
-    // The joins over `k` and `x` give less than 200,000 rows each, and the one over `c` several millions.
-    if (most > 400'000) throw std::runtime_error(name + ": a join gives " + std::to_string(most) + " rows: " + query.Explain());
-    CHECK(Number(result) > 0);
-  }
+                           a + " a JOIN " + b + " b ON a.x = b.k JOIN " + b + " h ON a.k = h.k WHERE b.c = h.c"})
+    NoLargeJoin(session, name, from);
+}
+
+// The planner knows that `h.c` has two values, and that the other keys come again. Of the same column behind an outer join or a grouping it
+// knows nothing. If it took each value there for unique, the join over `c` would look like the smallest one, and it gives 72 million rows.
+void KnowingOneSideIsNotEnough(Session& session) {
+  RunAll(session, {"CREATE TABLE b AS SELECT i * 7919 % 4000 AS k, 'zone ' || i % 2 AS c, i * 31 % 100 AS x, i FROM range(12000) AS r(i)", "CREATE TABLE a AS SELECT range AS k FROM range(10)"});
+  const std::string rest = " JOIN b e ON b.x = e.k JOIN b h ON e.x = h.k WHERE b.c = h.c";
+  NoLargeJoin(session, "three outer joins", "a FULL JOIN b ON a.k = b.k RIGHT JOIN b e ON b.x = e.k FULL JOIN b h ON e.x = h.k WHERE b.c = h.c");
+  for (const auto& [name, b] : std::map<std::string, std::string>{
+           {"as it is", "b"}, {"an outer join", "b LEFT JOIN a ON a.k = b.k"}, {"an inner join", "(SELECT b.* FROM b JOIN b o ON o.i = b.i) b"}, {"computed", "(SELECT k, x, lower(c) AS c FROM b) b"},
+           {"a grouping", "(SELECT k, x, i, c FROM b GROUP BY k, x, i, c) b"}, {"an aggregate", "(SELECT k, x, i, max(c) AS c FROM b GROUP BY k, x, i) b"}, {"DISTINCT", "(SELECT DISTINCT * FROM b) b"},
+           {"UNION ALL", "(SELECT * FROM b WHERE i < 6000 UNION ALL SELECT * FROM b WHERE i >= 6000) b"}, {"a window", "(SELECT *, row_number() OVER (ORDER BY i) AS n FROM b) b"}, {"LIMIT", "(SELECT * FROM b ORDER BY i LIMIT 20000) b"}})
+    NoLargeJoin(session, name, b + rest);
+  RunAll(session, {"DROP TABLE a", "DROP TABLE b"});
 }
 
 void InFiles(const Folder& folder, Session& session) {
@@ -95,9 +114,11 @@ void TheLookCountsValues(Session& session) {
            {"one value", "'same'", 1, 1}, {"seven", "'zone ' || i * 7919 % 7", 7, 7}, {"seven, sorted", "'zone ' || i // 8600", 7, 7}, {"integers far apart", "i * 7919 % 7 * 1000000007", 7, 7},
            {"one value in the first half", "CASE WHEN i < 30000 THEN 0 ELSE i * 7919 % 50 END", 50, 75}, {"200 in any order", "'country ' || i * 7919 % 200", 190, 300},
            {"3,000, sorted", "'city ' || i // 20", 3000, 7500}, {"half of them NULL", "CASE WHEN i % 2 = 0 THEN 'zone ' || i * 7919 % 14 END", 7, 7},
-           // These have many values, or the look cannot tell. Then each one counts as unique, as without a look.
-           {"a key", "'key ' || i", {}, {}}, {"a key in any order", "i * 7919 % 60000", {}, {}}, {"two rows for each value, sorted", "i // 2", {}, {}},
-           {"30,000 in any order", "'name ' || i * 7919 % 30000", {}, {}}, {"only NULL", "NULL::VARCHAR", {}, {}}, {"texts of 2,000 bytes", "repeat('x', 2000) || i % 7", {}, {}}}) {
+           // These have many values. Then each one counts as unique, as without a look.
+           {"a key", "'key ' || i", 60000, 60000}, {"a key in any order", "i * 7919 % 60000", 60000, 60000}, {"two rows for each value, sorted", "i // 2", 60000, 60000},
+           {"30,000 in any order", "'name ' || i * 7919 % 30000", 60000, 60000}, {"only NULL", "NULL::VARCHAR", 60000, 60000},
+           // Nobody reads so much.
+           {"texts of 2,000 bytes", "repeat('x', 2000) || i % 7", {}, {}}}) {
     const auto table = session.FromTable(session.Sql("SELECT " + value + " AS c FROM range(60000) AS t(i)").Collect());
     const std::string column = "c";
     const auto got = sql::EstimateQueryStats(table, std::span(&column, 1), true).col_most.at(0);
@@ -137,6 +158,7 @@ int main() {
   EnableParquetSql(session);
   WriteParquet(session.Sql("SELECT i * 7919 % 6000 AS k, i * 17 % 100 AS x FROM range(20000) AS t(i)"), folder.File("a"));
   RUN(TheLookCountsValues(session));
+  RUN(KnowingOneSideIsNotEnough(session));
   RUN(InFiles(folder, session));
   RUN(InMemory(folder, session));
 }

@@ -81,7 +81,7 @@ uv and pip install the Python package. [dbc](https://docs.columnar.tech/dbc/) in
     ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-light.svg#only-light)
     ![ClickBench on the server with 64 threads: total time of the 43 queries, for each engine and both sets of files](assets/clickbench-on-the-server-dark.svg#only-dark)
 
-    Who is ahead depends on the machine: ClickHouse is on a laptop, and on this server with 8 and 16 threads. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [All results](benchmarks.md#clickbench)
+    Who is ahead depends on the machine: ClickHouse is on a laptop, and on this server with 8 threads. V1 and V2 are the same rows in two Parquet formats. Most programs write V1. [All results](benchmarks.md#clickbench)
 
 </div>
 
