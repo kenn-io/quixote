@@ -2548,7 +2548,7 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows, const Group
     try {
       if (!GroupTheBest(p, *limit, max_rows)) return false;
     } catch (const EngineError& error) {
-      // The counts are only an aid. All rows are still there until the first ones become groups.
+      // The counts are only an aid. While they are made, no row becomes a group.
       if (error.code() != ErrorCode::ResourceLimit || (part.choice && (part.choice->step == Step::MergePartials || part.choice->step > Step::Mark))) throw;
       part.choice.reset();
       part.no_choice = true;
@@ -2606,7 +2606,20 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
   auto& state = *targets_[p].state;
   const size_t stride = layout_.row_stride;
   const uint32_t mask = PartitionHooks().choice_mask.load(std::memory_order_relaxed);
+  const auto group_all = [&] {
+    part.choice.reset();
+    part.no_choice = true;
+    return false;
+  };
   if (!part.choice) {
+    // When the table of the counts grows, the last one is there too, which is half as large. And in the end each row may have to
+    // become a group while the counts are there. Without room for that, nothing may have changed yet: DrainQueue makes its table as
+    // large as it has to be before the first group is in it.
+    const size_t queued = part.queued_rows.load(std::memory_order_relaxed);
+    uint64_t bytes = sizeof(Partition::Choice) + HashCounts::Bytes(state.size() + queued) / 2 * 3 + queued * (group_bytes_ / 2);
+    for (const auto& block : part.queue) bytes += 2 * block.text_bytes();
+    for (const auto& batch : part.partial_batches) bytes += EncodedBytes(batch);
+    if (bytes > FreeBytes() / std::min(workers_.size(), num_partitions_)) return group_all();
     const std::pmr::polymorphic_allocator<Partition::Choice> allocator(table_resource_);
     part.choice = std::allocate_shared<Partition::Choice>(allocator, table_resource_);
   }
@@ -2617,11 +2630,6 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
   const auto next = [&](Step step) {
     c.at = 0;
     c.step = step;
-    return false;
-  };
-  const auto group_all = [&] {
-    part.choice.reset();
-    part.no_choice = true;
     return false;
   };
   const auto marked = [&](size_t id) { return c.counts->Marked(static_cast<uint32_t>(state.RadixKeyHash(id)) & mask); };
@@ -2636,12 +2644,6 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
       MergePartitionPartials(p, batch);
       rows += batch.num_rows();
     }
-    // When the table grows, the last one is there too, which is half as large. And in the end each row may have to become a
-    // group while the counts are there.
-    const size_t queued = part.queued_rows.load(std::memory_order_relaxed);
-    uint64_t groups = queued * (group_bytes_ / 2);
-    for (const auto& block : part.queue) groups += 2 * block.text_bytes();
-    if (HashCounts::Bytes(state.size() + queued) / 2 * 3 + groups > FreeBytes() / std::min(workers_.size(), num_partitions_)) return group_all();
     return next(Step::CountGroups);
   }
   if (c.step == Step::CountGroups) {

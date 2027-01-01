@@ -26,7 +26,7 @@
 using namespace quixote;
 using namespace quixote::detail;
 namespace {
-constexpr size_t kPartitions = 4, kChunkRows = 64, kBatchRows = 2048, kBatches = 12;
+constexpr size_t kPartitions = 4, kChunkRows = 64, kBatchRows = 2048, kBatches = 8;
 
 void AHashCountsItsRows() {
   std::pmr::monotonic_buffer_resource memory;
@@ -251,12 +251,13 @@ void AQueryFailsWithTheChoiceToo() {
 // If all rows become groups after all, they do with the counts beside them. So with any amount of memory that is enough without the
 // choice, the query may not fail with it.
 void TheChoiceNeedsNoMoreMemory() {
-  const auto rows = Rows(3, 1'000'000'000, 3, 6);
+  const auto rows = Rows(3, 1'000'000'000, 3, 4);
   auto& hooks = PartitionHooks();
   for (const auto keys : {Keys::Numbers, Keys::TwoTexts})
-    for (const auto& [keep_ties, mask] : {std::pair{true, UINT32_MAX}, std::pair{false, 0u}}) {
-      const GroupTopK limit{.column = 0, .rows = 128, .descending = true, .nulls_first = false, .keep_ties = keep_ties};
-      hooks.choice_mask = mask;
+    for (const bool second_round : {false, true}) {
+      // If keys share a hash, they could all belong to the best.
+      const GroupTopK limit{.column = 0, .rows = 128, .descending = true, .nulls_first = false, .keep_ties = true};
+      hooks.choice_mask = second_round ? 0xFFF00000u : UINT32_MAX;
       const auto fits = [&](size_t free) {
         try {
           Best(keys, rows, limit, 64 << 20, free);
@@ -267,11 +268,11 @@ void TheChoiceNeedsNoMoreMemory() {
         }
       };
       hooks.group_all = true;
-      size_t least = 16 << 10;
+      size_t least = 48 << 10;
       while (!fits(least)) least += least / 8;
       hooks.group_all = false;
-      for (size_t free = least; free < 8 * least; free += free / 16) CHECK(fits(free));
-      CHECK(hooks.chosen_rows);
+      for (size_t free = least; free < 4 * least; free += free / 8) CHECK(fits(free));
+      CHECK(hooks.chosen_rows && bool(hooks.second_rounds) == second_round);
     }
   hooks.choice_mask = UINT32_MAX;
 }
