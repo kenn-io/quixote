@@ -828,7 +828,7 @@ class SortState {
         contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample), cut_times_(steps.cut), spill_heap_(steps.spill_heap), piece_bytes_(steps.piece), addresses_(steps.addresses),
         kept_free_(std::max<uint64_t>(contexts_ * steps.free, budget_->state()->limit / 16)), claims_(budget_->state()),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
-        buffered_(resource_.get()), buffered_numbers_(resource_.get()),
+        buffered_(resource_.get()), buffered_numbers_(resource_.get()), split_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), position_(plan_->row_offset), offset_(plan_->row_offset),
@@ -868,6 +868,7 @@ class SortState {
     if (mode == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
     if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
     if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
+    if (mode == EmitMode::Files) return index ? InvokeResult::Waiting : BeginFiles(query);
     if (merges_in_parts_.load(std::memory_order_acquire)) return MergePartsStep(query, index);
     if (writes_run_.load(std::memory_order_acquire)) return WriteRunStep(query, index);
     if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query, index);
@@ -887,7 +888,7 @@ class SortState {
     if (pending_ && (!external_ || !external_->flush)) {
       ProfileScope phase(output_->op);
       KeepBest();
-      if (buffered_.empty()) MaybeFlush();  // Until then there are fewer and fewer batches.
+      if (buffered_.empty()) MaybeFlush(query);  // Until then there are fewer and fewer batches.
       return InvokeResult::Ready;
     }
     if (cut_.phase != Cut::Phase::None) return CutStep(query);
@@ -939,10 +940,17 @@ class SortState {
           batch_number_ = batch_ordinal;
           pending_.swap(batch);
           KeepBest();
-          MaybeFlush();
+          MaybeFlush(query);
           return InvokeResult::Ready;
         }
         if (cut_.drops && !DropAfterBound(*batch, batch_ordinal)) return InvokeResult::Ready;
+        if (split_.active) {
+          cut_.first = batches_.size();
+          batches_.push_back(*batch);
+          batch_numbers_.push_back(batch_ordinal);
+          StartCutPass(query, Cut::Phase::Take, 1);
+          return InvokeResult::Ready;
+        }
         const auto index = batches_.size();
         cut_.rows += batch->num_rows();
         batches_.push_back(*batch);
@@ -958,17 +966,19 @@ class SortState {
           StartCutPass(query, Cut::Phase::Count, batches_.size());
           return InvokeResult::Ready;
         }
-        MaybeFlush();
+        MaybeFlush(query);
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
       ProfileScope phase(output_->op);
       input_finished_ = true;
       cut_.bound.reset();  // Its keys can be large, and no row is compared with them any more.
-      if (external_ && !external_->runs.empty() && !Collected()) {
+      if (!split_.last.empty()) {
+        WriteLast();
+      } else if (external_ && !external_->runs.empty() && !Collected()) {
         ScheduleMerge();
       } else {
-        if (external_ && !external_->runs.empty()) BeginRun();
+        if (external_ && !external_->runs.empty() && !split_.active) WriteAll();
         else FinishIndex();
       }
       return InvokeResult::Ready;
@@ -981,7 +991,7 @@ class SortState {
         // Others can have taken memory since the sort looked. Without rows there is nothing to write.
         if (external_ && !heap_ && !external_->flush && cut_.rows) {
           ForgetOrder();
-          BeginRun();
+          WriteAll();
         } else if (!CutForOrder(query) && !RetryWithHeap()) {
           throw;
         }
@@ -1043,6 +1053,7 @@ class SortState {
     // pump cancellation, whose hook needs output_->mutex.
     ReleaseEmitInputs();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (external_ && !external_->runs.empty()) return BeginFiles(query);
     if (collect_) {
       if (published_) return InvokeResult::Waiting;
       auto table = MakeTable(plan_->schema, collected_resource_, std::move(collected_));
@@ -1066,7 +1077,8 @@ class SortState {
   }
 
  private:
-  enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Done };
+  // After the rows in memory come those of the files, if the sort has split its rows.
+  enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Files, Done };
 
   // Puts some more rows into their order.
   InvokeResult OrderStep(QueryState& query) {
@@ -1396,6 +1408,7 @@ class SortState {
   void WriteRest() {
     external_->run_position = position_;
     offset_ = 0;
+    if (split_.active) EndKeeping(batches_.size());
     external_->flush = true;
     run_batches_ = batches_.size();
     position_ = emit_output_rows_ = 0;
@@ -1412,6 +1425,7 @@ class SortState {
       std::lock_guard lock(emit_mutex_);
       const auto mode = emit_mode_.load(std::memory_order_acquire);
       if (mode == EmitMode::Done) return InvokeResult::Waiting;
+      if (mode == EmitMode::Files) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (mode == EmitMode::Serial) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (output_->failed) return InvokeResult::Cancelled;
       if (emit_finishing_) return InvokeResult::Waiting;
@@ -1570,6 +1584,11 @@ class SortState {
       }
       ReleaseEmitInputs();
       if (query.IsTerminal()) return InvokeResult::Cancelled;
+      if (external_ && !external_->runs.empty()) {
+        emit_mode_.store(EmitMode::Files, std::memory_order_release);
+        query.Wake();
+        return InvokeResult::Waiting;
+      }
       auto table = MakeTable(plan_->schema, collected_resource_, std::move(collected_));
       {
         std::lock_guard lock(output_->mutex);
@@ -1666,6 +1685,11 @@ class SortState {
   InvokeResult FinishParallelStream(QueryState& query) {
     ReleaseEmitInputs();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (external_ && !external_->runs.empty()) {
+      emit_mode_.store(EmitMode::Files, std::memory_order_release);
+      query.Wake();
+      return InvokeResult::Waiting;
+    }
     {
       std::lock_guard lock(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
@@ -1691,6 +1715,7 @@ class SortState {
       std::lock_guard lock(emit_mutex_);
       const auto mode = emit_mode_.load(std::memory_order_acquire);
       if (mode == EmitMode::Done) return InvokeResult::Finished;
+      if (mode == EmitMode::Files) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (mode == EmitMode::Serial) return index == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
       if (emit_finishing_) return InvokeResult::Waiting;
       DrainRingLocked(drained_any, output_blocked, output_failed);
@@ -2002,10 +2027,10 @@ class SortState {
     most_below_ = std::max(most_below_, below);
     beyond_third_ = memory.Short(cut_.rows) || (more && used + more >= budget_->state()->limit / 3);
     if (!beyond_third_) return false;
-    if (budget_->state()->on_disk.load(std::memory_order_relaxed)) return true;
+    if (budget_->state()->on_disk.load(std::memory_order_relaxed)) return true;  // The last rows of a split do not count.
     // With long texts one batch can be most of what the stages below have. They make the next one out of another, and it takes a
     // copy to write one. With twice a batch, such queries failed.
-    const auto kept = std::max({kept_free_, BelowCanTake(below), 4 * OwnBytes(batches_.back())});
+    const auto kept = std::max({kept_free_, BelowCanTake(below), 4 * OwnBytes(batches_.empty() ? split_.last.back() : batches_.back())});
     const auto free = memory.Free(claims_.OthersNeed());
     if (BytesToOrder() + more + kept <= free) return false;
     if (!ranks_ || 2 * cut_.rows * sizeof(SortRow) + kept > free + index) return true;
@@ -2040,12 +2065,12 @@ class SortState {
 
   // Writes all rows to disk. The memory to order them comes in this step, before a stage below can take more. If there is not
   // enough for all of them, some go first. WriteRun begins again with the others.
-  void BeginRun() {
-    FinishIndex();
+  void BeginRun(std::size_t batches = SIZE_MAX) {
+    if (batches == SIZE_MAX) FinishIndex();
     external_->flush = true;
     external_->together = false;
     if (heap_) return;
-    run_batches_ = batches_.size();
+    run_batches_ = std::min(batches, batches_.size());
     if (ranks_ && !GetsMemory([&] { ranks_->Reserve(cut_.rows); })) DropRanks();
     if (ranks_) return;
     ReserveLargestRun();
@@ -2063,7 +2088,7 @@ class SortState {
         return ReserveLargestRun();
       }
       run_batches_ = half;
-      if (!ReserveRun()) return;
+      ReserveLargestRun();
     }
   }
   // Takes the memory to order as many of the batches as possible.
@@ -2115,7 +2140,7 @@ class SortState {
     uint64_t number = 0, row = 0;   // Its place in the input, which decides among rows with equal keys.
   };
   struct Cut {
-    enum class Phase : uint8_t { None, Count, Copy, Drop };
+    enum class Phase : uint8_t { None, Count, Copy, Drop, Split, Take };
     Phase phase = Phase::None;
     std::optional<Bound> bound, candidate;
     uint64_t rows = 0, before = 0;  // The rows that the sort has, and those before the candidate.
@@ -2127,6 +2152,26 @@ class SortState {
     bool for_room = false;          // Memory is short. So a pass has to leave out a fifth of the rows at least.
   };
   static constexpr uint64_t kCopyRows = 10;
+
+  // A sort that just misses its memory. It writes the rows to disk that come last in the order, and keeps the others. These go
+  // out as if nothing was on disk, and the files follow after them. All rows of a file come after those in memory, and equal
+  // ones too, because the bound between them also has a place. If memory gets short once more, the bound moves, and if that
+  // happens too often, the input is so large that all rows go to disk.
+  struct Split {
+    bool active = false, refused = false;
+    unsigned times = 0;
+    std::pmr::vector<std::optional<Batch>> parts;  // Of a pass: the rows after the bound, for each batch.
+    std::pmr::vector<Batch> batches;               // The lists after a pass. They have their memory before it begins.
+    std::pmr::vector<uint64_t> numbers;
+    std::pmr::vector<Batch> last;                  // Rows after the bound that are not on disk yet.
+    std::pmr::vector<uint64_t> last_numbers;
+    std::size_t writes = 0;  // How many of the first batches go to disk now, as runs of their own.
+    // Whether these rows come before equal ones of the older runs. Then `front_runs` of their runs are there already.
+    bool front = false;
+    std::size_t front_runs = 0;
+    explicit Split(std::pmr::memory_resource* resource) : parts(resource), batches(resource), numbers(resource), last(resource), last_numbers(resource) {}
+  };
+  static constexpr unsigned kMostSplits = 2;
   // The number of a batch of which no row comes before the bound.
   static constexpr uint64_t kDropped = UINT64_MAX;
 
@@ -2366,6 +2411,7 @@ class SortState {
       auto& number = batch_numbers_[cut_.first + available - 1];
       rows += batch.num_rows();
       if (cut_.phase == Cut::Phase::Count) before += CountBeforeCandidate(batch, number);
+      else if (cut_.phase >= Cut::Phase::Split) SplitBatch(batch, number, split_.parts[available - 1]);
       else if (!KeepBefore(batch, number)) number = kDropped;
       ++done;
     }
@@ -2397,6 +2443,7 @@ class SortState {
       StartCutPass(query, Cut::Phase::Copy, batches_.size());
       return InvokeResult::Ready;
     }
+    if (cut_.phase >= Cut::Phase::Split) return EndSplit(query);
     auto kept = cut_.first;
     for (size_t b = kept; b < batches_.size(); ++b) {
       if (batch_numbers_[b] == kDropped) continue;
@@ -2422,6 +2469,7 @@ class SortState {
   // Whether all contexts drop the rows of new batches after the bound. While they do, the query holds a few batches more.
   // A sort that can go to disk takes no more rows at once than it can order.
   bool DropsTogether() const {
+    if (split_.active) return !batches_.empty() && 2 * contexts_ * OwnBytes(batches_.back()) <= kept_free_ && contexts_ * batches_.back().num_rows() <= RowsWithRoom();
     return cut_.drops && !external_ && contexts_ > 1 && !ScanDropped() && !SortMemory{*budget_, input_->channel.get()}.Short();
   }
 
@@ -2445,7 +2493,7 @@ class SortState {
       if (output_->totals) output_->totals->Add(batches_[b]);
       if (!unordered_input_) batch_numbers_[b] = NextNumber(batches_[b].num_rows());
     }
-    StartCutPass(query, Cut::Phase::Drop, batches_.size() - cut_.first);
+    StartCutPass(query, split_.active ? Cut::Phase::Take : Cut::Phase::Drop, batches_.size() - cut_.first);
   }
 
   uint64_t CountBeforeCandidate(const Batch& batch, uint64_t number) const {
@@ -2466,7 +2514,7 @@ class SortState {
       return InvokeResult::Ready;
     }
     if (input_finished_) cut_.bound.reset();  // As at the end of the input.
-    MaybeFlush();  // The search took the place of a look at the memory after the last batch.
+    MaybeFlush(query);  // The search took the place of a look at the memory after the last batch.
     return InvokeResult::Ready;
   }
 
@@ -2525,10 +2573,182 @@ class SortState {
     return used + result * 64 < limit / 4 && used + result * (64 + copied / double(rows.size())) < limit * 3 / 4;
   }
 
-  void MaybeFlush() {
-    if (!external_ || !Collected()) return;
-    if (heap_ ? SortMemory{*budget_, input_->channel.get()}.StaysShort(order_.rows.size())
-              : budget_->state()->StaysShort([&] { return GoesToDisk(); })) BeginRun();
+  void MaybeFlush(QueryState& query) {
+    if (!external_ || (!Collected() && split_.last.empty())) return;
+    if (!(heap_ ? SortMemory{*budget_, input_->channel.get()}.StaysShort(order_.rows.size())
+                : budget_->state()->StaysShort([&] { return GoesToDisk(); }))) return;
+    if (!split_.last.empty() && 4 * RowsOf(split_.last) >= cut_.rows) WriteLast();
+    else if (!StartSplit(query)) WriteAll();
+  }
+
+  // Whether the contexts have begun to take the last rows out of the batches.
+  bool StartSplit(QueryState& query) {
+    // A file with all rows, or with those of a limit, does not get shorter by that. And the rows of a table take no memory
+    // that would be free without them.
+    if (split_.times == kMostSplits || (!split_.times && !external_->runs.empty()) || !HasRoomForParts() || heap_ || plan_->row_limit ||
+        batches_.size() < contexts_ || !KeyOrder::Supports(order_keys_)) return false;
+    uint64_t largest = 0;
+    for (const auto& batch : batches_) {
+      if (!std::ranges::all_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(*budget_); })) return false;
+      largest = std::max(largest, OwnBytes(batch));
+    }
+    ForgetOrder();
+    std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
+    if (2 * contexts_ * largest > SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed())) return false;
+    if (!GetsMemory([&] {
+          // First a quarter goes, and the second time as much as half of all rows need.
+          cut_.candidate = FindCandidate(cut_.rows - cut_.rows / (split_.times ? 3 : 4));
+          split_.parts.resize(std::max(contexts_, batches_.size()));
+          split_.batches.reserve(2 * batches_.size());
+          split_.numbers.reserve(2 * batches_.size());
+        }) || !cut_.candidate) return false;
+    cut_.bound.swap(cut_.candidate);
+    cut_.candidate.reset();
+    ++split_.times;
+    split_refused_.store(false, std::memory_order_relaxed);
+    StartCutPass(query, Cut::Phase::Split, batches_.size());
+    return true;
+  }
+
+  // Takes the rows after the bound out of a batch. If there is no memory for that, the batch stays as it is.
+  void SplitBatch(Batch& batch, uint64_t number, std::optional<Batch>& last) {
+    if (!GetsMemory([&] { Divide(batch, number, last); })) split_refused_.store(true, std::memory_order_relaxed);
+  }
+  // `batch` keeps the rows before the bound, and `last` gets the others.
+  void Divide(Batch& batch, uint64_t number, std::optional<Batch>& last) const {
+    const auto rows = batch.num_rows();
+    std::pmr::vector<SortRow> first(resource_.get()), others(resource_.get());
+    uint64_t next = 0;
+    VisitBefore(batch, number, *cut_.bound, [&](uint64_t row) {
+      for (; next < row; ++next) others.push_back({0, next});
+      first.push_back({0, next++});
+    });
+    for (; next < rows; ++next) others.push_back({0, next});
+    if (others.empty()) return;
+    const auto gather = [&](const auto& list) {
+      return GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1), std::span<const SortRow>(list), true);
+    };
+    if (first.empty()) {
+      last.emplace(std::exchange(batch, gather(first)));
+      return;
+    }
+    auto kept = gather(first);
+    last.emplace(gather(others));
+    batch = std::move(kept);
+  }
+  // Equal rows of both parts keep their order: those that the batch keeps are the first of them.
+  uint64_t NumberOfLast(uint64_t number, const Batch& first) const { return spill_ordinals_ ? number + first.num_rows() : number; }
+
+  // Equal rows of one batch keep their order if its last rows stand behind the others.
+  InvokeResult EndSplit(QueryState& query) {
+    const bool takes = std::exchange(cut_.phase, Cut::Phase::None) == Cut::Phase::Take;
+    const bool refused = split_refused_.exchange(false, std::memory_order_relaxed);
+    const auto passed = batches_.size() - cut_.first;
+    query.Wake();
+    if (takes && !refused) {
+      auto kept = cut_.first;
+      for (std::size_t b = 0; b < passed; ++b) {
+        auto& batch = batches_[cut_.first + b];
+        const auto number = batch_numbers_[cut_.first + b];
+        if (auto& part = split_.parts[b]) {
+          split_.last_numbers.push_back(NumberOfLast(number, batch));
+          split_.last.push_back(*part);
+          part.reset();
+        }
+        if (!batch.num_rows()) continue;
+        cut_.rows += batch.num_rows();
+        if (kept < cut_.first + b) batches_[kept] = std::move(batch);
+        batch_numbers_[kept++] = number;
+      }
+      batches_.erase(batches_.begin() + std::ptrdiff_t(kept), batches_.end());
+      batch_numbers_.resize(kept);
+      claims_.Has(OwnBytes(batches_) + OwnBytes(split_.last));
+      TakeIndex();
+      MaybeFlush(query);
+      return InvokeResult::Ready;
+    }
+    split_.batches.clear(), split_.numbers.clear();
+    if (!refused) {
+      for (std::size_t b = 0; b < passed; ++b) {
+        if (!split_.parts[b]) continue;
+        split_.batches.push_back(*split_.parts[b]);
+        split_.numbers.push_back(NumberOfLast(batch_numbers_[b], batches_[b]));
+      }
+      split_.writes = split_.batches.size();
+    } else {
+      split_.batches.insert(split_.batches.end(), batches_.begin(), batches_.begin() + std::ptrdiff_t(cut_.first));
+      split_.numbers.insert(split_.numbers.end(), batch_numbers_.begin(), batch_numbers_.begin() + std::ptrdiff_t(cut_.first));
+    }
+    for (std::size_t b = 0; b < passed; ++b) {
+      const auto& batch = batches_[cut_.first + b];
+      const auto number = batch_numbers_[cut_.first + b];
+      if (batch.num_rows()) split_.batches.push_back(batch), split_.numbers.push_back(number);
+      if (refused && split_.parts[b]) split_.batches.push_back(*split_.parts[b]), split_.numbers.push_back(NumberOfLast(number, batch));
+      split_.parts[b].reset();
+    }
+    batches_.swap(split_.batches);
+    batch_numbers_.swap(split_.numbers);
+    std::pmr::vector<Batch>(resource_.get()).swap(split_.batches);
+    cut_.rows = RowsOf(batches_);
+    indexed_batches_ = 0;
+    claims_.Has(OwnBytes(batches_) + OwnBytes(split_.last));
+    if (refused) {
+      // A batch in one piece can have rows of both kinds. So none of the new ones may stay among those that the sort keeps.
+      split_.times = kMostSplits;
+      WriteAll(takes ? cut_.first : batches_.size());
+      return InvokeResult::Ready;
+    }
+    split_.active = split_.front = true;
+    SortsSplit().fetch_add(1, std::memory_order_relaxed);
+    split_.front_runs = 0;
+    BeginRun(split_.writes);
+    return InvokeResult::Ready;
+  }
+
+  // Writes the rows after the bound that have come since the last time.
+  void WriteLast() {
+    split_.writes = split_.last.size();
+    split_.front = false;
+    batches_.insert(batches_.begin(), split_.last.begin(), split_.last.end());
+    batch_numbers_.insert(batch_numbers_.begin(), split_.last_numbers.begin(), split_.last_numbers.end());
+    cut_.rows += RowsOf(split_.last);
+    split_.last.clear();
+    split_.last_numbers.clear();
+    ForgetOrder();
+    BeginRun(split_.writes);
+  }
+
+  // From now on, the sort treats all rows alike. The first `kept` batches are those that it has kept, and come before the rows
+  // on disk.
+  void EndKeeping(std::size_t kept) {
+    split_.active = false;
+    split_.writes = kept;
+    split_.front = true;
+    split_.front_runs = 0;
+    batches_.insert(batches_.begin() + std::ptrdiff_t(kept), split_.last.begin(), split_.last.end());
+    batch_numbers_.insert(batch_numbers_.begin() + std::ptrdiff_t(kept), split_.last_numbers.begin(), split_.last_numbers.end());
+    cut_.rows += RowsOf(split_.last);
+    split_.last.clear();
+    split_.last_numbers.clear();
+    cut_.bound.reset();
+    budget_->state()->on_disk.store(true, std::memory_order_relaxed);
+  }
+
+  void WriteAll(std::size_t kept = SIZE_MAX) {
+    if (split_.active) EndKeeping(std::min(kept, batches_.size()));
+    if (!split_.writes) return BeginRun();
+    ForgetOrder();
+    BeginRun(split_.writes);
+  }
+
+  // The rows in memory are out. Those in the files follow.
+  InvokeResult BeginFiles(QueryState& query) {
+    sorted_ = false;
+    emit_mode_.store(EmitMode::Pending, std::memory_order_release);
+    budget_->state()->on_disk.store(true, std::memory_order_relaxed);
+    ScheduleMerge();
+    query.Wake();
+    return InvokeResult::Ready;
   }
 
   uint64_t FrameBudget() const {
@@ -2543,6 +2763,7 @@ class SortState {
     if (!shared.file || shared.runs == ExternalSort::runs_per_file) shared = {std::make_shared<SpillFile>(resource_->ledger())};
     ++shared.runs;
     ext.destination = shared.file;
+    ext.destination->keeps_others = split_.active && split_.writes;
     ext.begin = ext.destination->size();
     ext.rows_before = ext.destination->rows();
     if (HasRoomForParts()) ext.index.emplace(resource_.get());
@@ -2678,23 +2899,36 @@ class SortState {
     ForgetOrder();
     ext.run_position = 0;
     // Nobody can read the blocks of several contexts without the list of them. So the rows go first, to make room for it.
-    const auto add = [&] {
+    const auto add = [&](bool front) {
       if (shared) {
         auto [blocks, largest] = ext.writer->End(resource_.get());
         ext.index.emplace(std::move(blocks));
         ext.largest_frame = std::max(ext.largest_frame, largest);
       }
-      AddRun(0);
+      AddRun(0, front);
     };
+    const bool front = split_.writes && split_.front;
     if (run_batches_ && run_batches_ < batches_.size()) {
       cut_.rows -= RowsOf(std::span(batches_).first(run_batches_));
       batches_.erase(batches_.begin(), batches_.begin() + run_batches_);
       batch_numbers_.erase(batch_numbers_.begin(), batch_numbers_.begin() + run_batches_);
-      claims_.Has(OwnBytes(batches_));
-      add();
-      BeginRun();
+      claims_.Has(OwnBytes(batches_) + OwnBytes(split_.last));
+      add(front);
+      split_.writes -= std::min(split_.writes, run_batches_);
+      if (split_.writes) {
+        BeginRun(split_.writes);
+      } else if (!split_.active) {
+        BeginRun();
+      } else if (!split_.last.empty()) {
+        WriteLast();
+      } else {  // The other rows stay.
+        run_batches_ = 0;
+        if (input_finished_) FinishIndex();
+        else TakeIndex();
+      }
       return InvokeResult::Ready;
     }
+    split_.writes = 0;
     run_batches_ = 0;
     beyond_third_ = false;
     claims_.Has(0);
@@ -2702,16 +2936,17 @@ class SortState {
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
     cut_.rows = cut_.next = 0;
-    add();
+    add(front);
     ScheduleMerge();
     return InvokeResult::Ready;
   }
 
-  // What has been written becomes a run.
-  void AddRun(unsigned level) {
+  // What has been written becomes a run. Equal rows come in the order of the runs, and some of a split belong to the front.
+  void AddRun(unsigned level, bool front = false) {
     auto& ext = *external_;
-    ext.runs.push_back({ext.destination, ext.begin, ext.destination->size(), level, SpillReader(ext.begin)});
-    ext.runs.back().index = std::move(ext.index);
+    const auto place = front ? ext.runs.begin() + std::ptrdiff_t(split_.front_runs++) : ext.runs.end();
+    const auto run = ext.runs.insert(place, {ext.destination, ext.begin, ext.destination->size(), level, SpillReader(ext.begin)});
+    run->index = std::move(ext.index);
     ext.destination.reset();
     ext.index.reset();
     // All runs of lower levels are merged now. The next ones get new files, so that the space of the old ones is free.
@@ -3083,6 +3318,8 @@ class SortState {
   bool heap_ = false;
   std::optional<Batch> pending_;
   Cut cut_;
+  Split split_;
+  std::atomic<bool> split_refused_{false};
   // Of a pass over the batches: how many nobody has claimed yet, how many are not done, and the rows before the candidate.
   std::atomic<size_t> cut_available_{0}, cut_remaining_{0};
   std::atomic<uint64_t> cut_before_{0};
@@ -5401,6 +5638,10 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     if (lazy->parallel) return lazy->parallel->Invoke(query, index);
     return lazy->serial->Invoke(query, index);
   };
+}
+std::atomic<uint64_t>& SortsSplit() {
+  static constinit std::atomic<uint64_t> count{0};
+  return count;
 }
 bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
   const auto k = limit.row_limit.value_or(0);
