@@ -356,12 +356,7 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   auto& opened = st.statement.file_scans[{format, paths, options}];
   if (opened)
     return detail::QueryAccess::WithUnread(detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened)), opened->unread());
-  auto& left_open = st.statement.left_open;
-  if (!left_open) left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
-  std::shared_ptr<const detail::OpenedFiles> left;
-  if (left_open && options == detail::FileScanOptions{})  // Registering reads files without any.
-    if (const auto it = left_open->find({format, paths}); it != left_open->end()) left = it->second;
-  Query q = hooks.scan(st.session, paths, options, left);
+  Query q = hooks.scan(st.session, paths, options);
   opened = detail::QueryAccess::Data(q).input->scan;
   return opened ? detail::QueryAccess::WithUnread(q, opened->unread()) : q;
 }

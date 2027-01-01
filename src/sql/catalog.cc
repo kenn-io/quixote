@@ -542,13 +542,16 @@ bool SessionCatalog::UnregisterTableFunction(std::string_view name) { return Rem
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
-  std::unique_ptr<OpenedFilesMap> opened;
+  std::unique_ptr<KeptFiles> kept;
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
   std::lock_guard lock(admission_);
   closed_ = true;
-  opened = TakeOpened();
+  {
+    std::lock_guard kept_lock(kept_mutex_);
+    kept = std::move(kept_);
+  }
   hosts.swap(hosts_);
   functions.swap(functions_);
   table_functions.swap(table_functions_);
@@ -568,28 +571,55 @@ void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks
   format_hooks_[std::move(format)] = std::move(hooks);
 }
 
-void SessionCatalog::LeaveOpened(std::string format, std::vector<std::string> paths,
-                                 std::shared_ptr<const OpenedFiles> files) {
-  std::pair key(std::move(format), std::move(paths));
-  std::shared_ptr<const OpenedFiles> replaced;  // Released after the lock.
-  std::scoped_lock lock(admission_, opened_mutex_);
-  if (closed_) return;
-  if (!opened_) opened_ = std::make_unique<OpenedFilesMap>();
-  if (const auto it = opened_->find(key); it != opened_->end()) {
-    replaced = std::move(it->second);
-    opened_bytes_ -= replaced->bytes();
-    opened_->erase(it);
-  }
-  if (!files || files->bytes() > kMostOpenedBytes - opened_bytes_) return;
+std::shared_ptr<const OpenedFiles> SessionCatalog::FindOpened(const std::string& format, const std::vector<std::string>& paths,
+                                                              const FileScanOptions& options) {
+  std::list<KeptFiles::Entry> dropped;
+  std::lock_guard lock(kept_mutex_);
+  if (!kept_) return {};
+  const auto found = kept_->places.find(std::tie(format, paths, options));
+  if (found == kept_->places.end()) return {};
+  auto& entry = *found->second;
+  kept_->entries.splice(kept_->entries.begin(), kept_->entries, found->second);
+  auto files = entry.files;
   const auto bytes = files->bytes();
-  opened_->emplace(std::move(key), std::move(files));
-  opened_bytes_ += bytes;
+  kept_->bytes += bytes - std::exchange(entry.bytes, bytes);
+  DropOldest(dropped);
+  return files;
 }
 
-std::unique_ptr<OpenedFilesMap> SessionCatalog::TakeOpened() noexcept {
-  std::lock_guard lock(opened_mutex_);
-  opened_bytes_ = 0;
-  return std::move(opened_);
+void SessionCatalog::KeepOpened(std::string format, std::vector<std::string> paths, const FileScanOptions& options,
+                                std::shared_ptr<const OpenedFiles> files) {
+  KeptFiles::Key key{std::move(format), std::move(paths), options};
+  std::list<KeptFiles::Entry> dropped;
+  std::scoped_lock lock(admission_, kept_mutex_);
+  if (closed_) return;
+  if (!kept_) kept_ = std::make_unique<KeptFiles>();
+  auto& [entries, places, all] = *kept_;
+  if (const auto old = places.find(key); old != places.end()) {
+    all -= old->second->bytes;
+    dropped.splice(dropped.end(), entries, old->second);
+    places.erase(old);
+  }
+  const auto bytes = files ? files->bytes() : 0;
+  if (!files || bytes > kMostKeptBytes) return;
+  entries.push_front({std::move(files), bytes, {}});
+  try {
+    entries.front().place = places.emplace(std::move(key), entries.begin()).first;
+  } catch (...) {
+    entries.pop_front();
+    throw;
+  }
+  all += bytes;
+  DropOldest(dropped);
+}
+
+void SessionCatalog::DropOldest(std::list<KeptFiles::Entry>& dropped) noexcept {
+  while (kept_->bytes > kMostKeptBytes) {
+    const auto oldest = std::prev(kept_->entries.end());
+    kept_->bytes -= oldest->bytes;
+    kept_->places.erase(oldest->place);
+    dropped.splice(dropped.end(), kept_->entries, oldest);
+  }
 }
 
 bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }

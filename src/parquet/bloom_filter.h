@@ -109,6 +109,11 @@ class BloomCache {
     }
   }
 
+  uint64_t used_bytes() const {
+    std::lock_guard lock(mutex_);
+    return used_bytes_;
+  }
+
   void PutUnusable(size_t group, size_t leaf_slot) {
     const uint64_t cost = kEntryOverhead;
     std::lock_guard lock(mutex_);

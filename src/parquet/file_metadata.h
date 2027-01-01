@@ -133,7 +133,8 @@ class FooterColumns {
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
-  size_t footer_bytes() const { return footer_bytes_; }
+  // All that this keeps in memory, with what it has decoded for the statements so far.
+  uint64_t held_bytes() const;
   // Whether the file ends with this footer, byte for byte.
   bool IsFooterOf(const File&) const;
   const MadeUpColumn* MadeUp(size_t column) const { return made_up_.empty() ? nullptr : made_up_[column].get(); }

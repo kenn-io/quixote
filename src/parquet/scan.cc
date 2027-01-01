@@ -5580,12 +5580,16 @@ namespace {
 
 using detail::parquet_scan::LocalFile;
 
-// The footers that registering a table has read.
+// The footers that a statement has read, or registering a table.
 struct OpenedParquet final : detail::OpenedFiles {
   std::shared_ptr<const detail::parquet_scan::BoundMetadata> bound;
   std::optional<LocalFile::Version> version;  // Of a single file. Several have theirs in `bound`.
-  uint64_t footer_bytes = 0;
-  uint64_t bytes() const override { return footer_bytes; }
+  uint64_t bytes() const override {
+    if (version) return bound->data.columns->held_bytes();
+    uint64_t bytes = 0;
+    for (const auto& part : bound->parts) bytes += part->layout.columns->held_bytes();
+    return bytes;
+  }
 };
 
 // The footers of a new scan, unless one of the files could change without a trace. `now` is
@@ -5596,13 +5600,10 @@ std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Pla
   kept->bound = plan.bound;
   if (plan.file) {
     kept->version = static_cast<const LocalFile&>(*plan.file).version();
-    kept->footer_bytes = plan.metadata.columns->footer_bytes();
     return LocalFile::Settled(*kept->version, now) ? kept : nullptr;
   }
-  for (const auto& part : plan.bound->parts) {
+  for (const auto& part : plan.bound->parts)
     if (!LocalFile::Settled(*part->version, now)) return nullptr;
-    kept->footer_bytes += part->layout.columns->footer_bytes();
-  }
   return kept;
 }
 
@@ -5667,25 +5668,26 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
       session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns), options, reader)));
 }
 
+// Reads the footers for SQL. The session keeps them for its next statements.
+std::shared_ptr<detail::ScanPlan> OpenAndKeepParquet(const Session& session, const std::vector<std::string>& paths,
+                                                     const detail::FileScanOptions& options = {}) {
+  const auto now = std::chrono::system_clock::now() + detail::parquet_scan::footer_clock_ahead;
+  auto scan = OpenParquet(session, paths, std::nullopt, options, Reader::Sql);
+  detail::CatalogAccess::Get(session)->KeepOpened("parquet", paths, options,
+                                                  KeepFooters(static_cast<const detail::parquet_scan::Plan&>(*scan), now));
+  return scan;
+}
+
 void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
-                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now(),
                              const std::vector<std::string>& primary_key = {}) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
-  const auto scan = OpenParquet(session, expanded, std::nullopt, {}, Reader::Sql);
-  const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   // First what can fail without harm. Once the name reads the new files, this must not throw.
-  detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), plan.schema(), false,
-                                           primary_key);
+  const auto schema = OpenAndKeepParquet(session, expanded)->schema();
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), schema, false, primary_key);
 }
 
 }  // namespace
-
-void detail::parquet_scan::RegisterParquetAt(Session& session, std::string name, std::vector<std::string> paths,
-                                             std::chrono::system_clock::time_point now) {
-  RegisterExpandedParquet(session, std::move(name), std::move(paths), now);
-}
 
 Query ScanParquet(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns) {
@@ -5784,12 +5786,12 @@ void EnableParquetSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
   // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
   // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
-  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions& options,
-                  const std::shared_ptr<const detail::OpenedFiles>& opened) {
-    if (opened)
-      if (auto scan = UseFooters(static_cast<const OpenedParquet&>(*opened), paths))
-        return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
-    return ScanExpandedParquet(s, paths, std::nullopt, options, Reader::Sql);
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths, const detail::FileScanOptions& options) {
+    std::shared_ptr<detail::ScanPlan> scan;
+    if (const auto kept = detail::CatalogAccess::Get(s)->FindOpened("parquet", paths, options))
+      scan = UseFooters(static_cast<const OpenedParquet&>(*kept), paths);
+    if (!scan) scan = OpenAndKeepParquet(s, paths, options);
+    return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
     return ScanExpandedParquet(s, paths, std::nullopt, {}, Reader::Sql).schema();
@@ -5823,6 +5825,6 @@ void detail::parquet_scan::RegisterParquetWithKey(Session& session, std::string 
     auto ex = detail::CatalogAccess::ExpandFilePath(p, "parquet");
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
-  RegisterExpandedParquet(session, std::move(name), std::move(expanded), std::chrono::system_clock::now(), primary_key);
+  RegisterExpandedParquet(session, std::move(name), std::move(expanded), primary_key);
 }
 }  // namespace quixote

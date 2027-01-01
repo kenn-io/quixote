@@ -2668,6 +2668,14 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                                             converted_bounds_.capacity() * sizeof(converted_bounds_[0]) + bound_bytes);
 }
 
+uint64_t FooterColumns::held_bytes() const {
+  // A copy with other columns shares the footer and the Bloom filters.
+  auto bytes = (charge_ ? charge_->bytes() : 0) + (counted_ ? counted_->held_bytes() : bloom_cache_ ? bloom_cache_->used_bytes() : 0);
+  for (size_t c = 0; c < sources_->size(); ++c)
+    if (const auto* kept = columns_[c].load(std::memory_order_acquire); kept && kept->charge) bytes += kept->charge->bytes();
+  return bytes;
+}
+
 bool FooterColumns::IsFooterOf(const File& file) const {
   // Behind it come its length and the magic number.
   std::array<uint8_t, 8> trailer{0, 0, 0, 0, 'P', 'A', 'R', '1'};
