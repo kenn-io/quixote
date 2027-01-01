@@ -230,8 +230,9 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
   const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
   guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
   guess.density = different / part;
-  // If each half meets a group with a chance of its own, both meet first * second / groups of them. Rows that lie together meet others
-  // that do so. So two standard errors more are those of pieces, and three pieces that overlap by a half could be missing by chance.
+  // If each half meets a group with a chance of its own, both meet first * second / groups of them. That number varies, and by whole
+  // pieces, because rows that lie together often meet others that do. So it counts two standard errors more, and one and a half pieces
+  // that could be missing by chance.
   const double both = static_cast<double>(first + second - groups), piece = static_cast<double>(look.piece_rows);
   guess.least = static_cast<double>(first) * static_cast<double>(second) / (both + 2 * std::sqrt(both * piece) + 1.5 * piece);
   const auto fields = std::span(result.schema().fields).first(keys);
@@ -455,9 +456,9 @@ class Looks {
   // enough even if no two rows are alike, for all groupings of the query together. That goes by all rows that the statistics
   // leave, and by the length of all texts: the filter can keep, and the keys can have, much more where the look has not been.
   //
-  // Nothing if they may need more than that, but one step could need even more. In one step each thread has a table of its own. If most of
-  // its rows start a group there, nearly every group is in the tables of several threads, each time with its key, its aggregates and
-  // a set. By measurement with 2 to 32 threads, two steps then take a quarter to all of that. But beside long texts all the rest
+  // Nothing if they may need more than that, but one step could need even more. There each thread has a table of its own. If most of its
+  // rows start a group in it, a group with several rows is in the tables of several threads, each time with its key, its aggregates
+  // and a set. By measurement with 2 to 128 threads, two steps then take a fifth to all of that. But beside long texts the rest
   // does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows are left, the
   // looks may have seen others.
   static constexpr double kMostStart = 2.0 / 3, kShortTexts = 170;
