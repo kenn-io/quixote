@@ -136,7 +136,7 @@ jobs:
       # Only these tools: the SDKs for Linux and macOS are built with the CMake of the runner.
       - uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.16
+          version: 2026.12.23
           install_args: ${{ matrix.tools }}
           add_shims_to_path: false
           cache: false
@@ -259,7 +259,7 @@ jobs:
           mkdir -p build/release/validation/driver
           uv run --no-sync python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' \
             "$wheel" build/release/validation/driver
-          driver=$(find "$PWD/build/release/validation/driver" \( -name 'libquixote_adbc.*' -o -name 'quixote_adbc.dll' \) | head -1)
+          driver=$(find "$PWD/build/release/validation/driver" -name "$([ "$PLATFORM" = windows ] && echo 'quixote_adbc.dll' || echo '_native.*.so')" | head -1)
           test -n "$driver"
           if [ "$PLATFORM" = "windows" ]; then
             driver=$(cygpath -w "$driver")
