@@ -2098,12 +2098,14 @@ class BuildStore {
   static constexpr size_t kMaxBuildDictRows = 65536;
 
   void FinishBuild(const std::shared_ptr<QueryBudget>& budget = {}, uint64_t coded_mask = 0,
-                   std::optional<uint64_t> probe_rows = std::nullopt) {
+                   std::optional<uint64_t> probe_rows = std::nullopt, size_t contexts = 1) {
     integer_.FinishBuild(next_);
     if (!keyless_ && !integer_.enabled && !next_.empty() && !has_duplicates_) next_.Release();
     if (!budget || !coded_mask || !rows_.size() || rows_.size() > kMaxBuildDictRows || KeysOnly() || batches_.empty())
       return;
-    if (probe_rows && *probe_rows < rows_.size()) return;
+    // Each grouping worker allocates a per-entry table of `rows_.size()` entries; skip
+    // when the known probe side does not have enough rows per worker to amortize it.
+    if (probe_rows && *probe_rows < uint64_t{rows_.size()} * std::max<uint64_t>(2, uint64_t{contexts} * 2)) return;
     const auto nleft = RightOnly(plan_.type) ? 0 : plan_.left.plan->schema.fields.size();
     const auto& right_fields = plan_.right.plan->schema.fields;
     const auto ncols = std::min<size_t>(64, plan_.schema.fields.size());
@@ -5145,7 +5147,7 @@ class JoinState {
       auto complete_publish = [&] {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
-          store_->FinishBuild(budget_, coded_mask_, KnownRows(*plan_.left.input));
+          store_->FinishBuild(budget_, coded_mask_, KnownRows(*plan_.left.input), locals_.size());
           active_coded_ = store_->ActiveCodedMask(coded_mask_);
           if (active_coded_) RebuildOutputSizing();
           if (store_->row_count() >= RangeSearch::kFewest)

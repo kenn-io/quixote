@@ -226,30 +226,36 @@ void MultiBatchBuildAndNonAggregateConsumers() {
   auto runtime = Runtime::Make(opts);
   Session session(runtime);
 
-  // Build table spanning multiple batches (> 32,768 rows) with duplicate texts and NULLs.
+  // Multi-batch build table (explicitly two batches via INSERT) with duplicate texts and NULLs,
+  // small enough that FinishBuild concatenates both batches into a shared build dictionary.
   session.Execute(
-      "CREATE TABLE b40k AS "
+      "CREATE TABLE b2k AS "
       "SELECT range::INTEGER AS id, "
       "  CASE WHEN range % 13 = 0 THEN NULL ELSE 'dept_' || (range % 11) END AS name "
-      "FROM range(40000)");
+      "FROM range(1000)");
+  session.Execute(
+      "INSERT INTO b2k "
+      "SELECT (range + 1000)::INTEGER AS id, "
+      "  CASE WHEN (range + 1000) % 13 = 0 THEN NULL ELSE 'dept_' || ((range + 1000) % 11) END AS name "
+      "FROM range(1000)");
   session.Execute(
       "CREATE TABLE p50k AS "
-      "SELECT (range * 7919 % 45000)::INTEGER AS k, (range % 7)::BIGINT AS v "
+      "SELECT (range * 7919 % 2500)::INTEGER AS k, (range % 7)::BIGINT AS v "
       "FROM range(50000)");
 
   const auto got = CollectTextSums(
-      session.Sql("SELECT b.name, sum(p.v) FROM p50k p LEFT JOIN b40k b ON p.k = b.id GROUP BY 1").Collect());
+      session.Sql("SELECT b.name, sum(p.v) FROM p50k p LEFT JOIN b2k b ON p.k = b.id GROUP BY 1").Collect());
   const auto want = CollectTextSums(
       session.Sql("SELECT CASE WHEN b.name IS NULL THEN NULL ELSE b.name || '' END, sum(p.v) "
-                  "FROM p50k p LEFT JOIN b40k b ON p.k = b.id GROUP BY 1").Collect());
+                  "FROM p50k p LEFT JOIN b2k b ON p.k = b.id GROUP BY 1").Collect());
   CHECK(got == want);
 
   // Non-aggregate / unsafe consumers must receive canonical plain text (never dictionary codes).
-  const auto plain = session.Sql("SELECT b.name FROM p50k p JOIN b40k b ON p.k = b.id LIMIT 50").Collect();
+  const auto plain = session.Sql("SELECT b.name FROM p50k p JOIN b2k b ON p.k = b.id LIMIT 50").Collect();
   for (const auto& batch : plain.batches()) CHECK(!Dictionary(Columns(batch)[0]));
 
   const auto filtered = CollectTextSums(
-      session.Sql("SELECT b.name, count(*) FROM p50k p JOIN b40k b ON p.k = b.id "
+      session.Sql("SELECT b.name, count(*) FROM p50k p JOIN b2k b ON p.k = b.id "
                   "WHERE b.name IS NOT NULL GROUP BY 1").Collect());
   CHECK(filtered.find(std::nullopt) == filtered.end());
   CHECK(filtered.size() == 11u);
