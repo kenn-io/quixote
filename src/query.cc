@@ -119,6 +119,8 @@ uint64_t Times(uint64_t a, uint64_t b) {
 
 // What a query over tables can give its threads to do, at most.
 class RowLimits {
+  static constexpr uint64_t kFewRows = 4096;  // that one thread takes at a time
+
  public:
   explicit RowLimits(size_t contexts) : contexts_(contexts) {}
   struct Limits {
@@ -131,7 +133,8 @@ class RowLimits {
   };
   // Nothing where it is not certain. How many rows files, streams, tables of the host and recursions have is
   // not known here, and a function of the host may wait, so that other threads have to go on.
-  std::optional<Limits> Of(const Input& input, const BoundPlan& plan) {
+  // With `alone`, this part is the whole query.
+  std::optional<Limits> Of(const Input& input, const BoundPlan& plan, bool alone = true) {
     CheckStack();
     // A plan can read one part many times. Counting must not take longer than the threads save.
     if (!parts_left_) return {};
@@ -146,17 +149,17 @@ class RowLimits {
     } else if (input.scan && input.scan->IsInMemory()) {
       out.rows = RowsInMemory(input);
       out.pieces = Pieces(out.rows, 4096);
-      if (ReadsText(input, plan)) out.texts = out.pieces;
+      if (ReadsText(input, plan) && !(alone && TakesNumbers(input, plan))) out.texts = out.pieces;
     } else if (input.join) {
-      const auto left = Of(*input.join->left.input, *input.join->left.plan);
+      const auto left = Of(*input.join->left.input, *input.join->left.plan, false);
       if (!left) return {};
-      const auto right = Of(*input.join->right.input, *input.join->right.plan);
+      const auto right = Of(*input.join->right.input, *input.join->right.plan, false);
       if (!right) return {};
       out = Join(*input.join, *left, *right);
     } else if (input.set_op) {
-      const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
+      const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan, false);
       if (!left) return {};
-      const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan);
+      const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan, false);
       if (!right) return {};
       out = {Plus(left->rows, right->rows), std::max(left->most, right->most), Plus(left->pieces, right->pieces),
              Plus(left->texts, right->texts)};
@@ -226,8 +229,43 @@ class RowLimits {
     while (stage->upstream) stage = stage->upstream.get();
     bool text = false;
     for (const auto* list : {&stage->predicates, &stage->keys, &stage->values})
-      for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { text = text || input.schema.fields[c].type.has_byte_offsets(); });
+      for (const auto& e : *list) text = text || ReadsText(*e, input.schema.fields);
     return text;
+  }
+  static bool ReadsText(const BoundExpr& e, std::span<const Field> fields) {
+    bool text = false;
+    VisitColumnRefs(e, [&](size_t c) { text = text || fields[c].type.has_byte_offsets(); });
+    return text;
+  }
+  // Whether a query over one table takes the numbers that stand for its texts, and needs few of the texts themselves. It can group by such a
+  // number, test it or hand it on, which is no more work than for any other number. But to compute something from the texts or to write all
+  // of them out can be work for all threads. What the steps after a join or a UNION do with a text is not looked at.
+  static bool TakesNumbers(const Input& input, const BoundPlan& plan) {
+    const auto is_text = [](const Field& field) { return field.type.has_byte_offsets(); };
+    bool few = std::ranges::none_of(plan.schema.fields, is_text);
+    for (auto stage = &plan; stage; stage = stage->upstream.get()) {
+      if (stage->ExtendsRows()) return false;
+      few = few || stage->aggregate || (stage->row_limit && *stage->row_limit <= kFewRows);
+      const bool reads_table = !stage->upstream;
+      const auto& fields = (reads_table ? input.schema : stage->upstream->schema).fields;
+      const auto takes_number = [&](size_t c) { return !is_text(fields[c]) || !reads_table || input.scan->ComesAsNumbers(c); };
+      const auto hands_on = [&](const auto& value) {
+        const bool one = value->op == Op::Count || value->op == Op::Min || value->op == Op::Max;
+        const auto& e = one ? *value->left : *value;
+        return e.op == Op::Column ? takes_number(e.column) : !ReadsText(e, fields);
+      };
+      // The scan tests each entry of a dictionary instead of each row: see BindEntryFilters in table_scan.cc.
+      const auto tests_entries = [&](const auto& condition) {
+        const auto& e = *condition;
+        std::optional<size_t> only;
+        bool one = true;
+        VisitColumnRefs(e, [&](size_t c) { one = one && c == only.value_or(c), only = c; });
+        return !ReadsText(e, fields) || (reads_table && one && takes_number(*only) && !CanFailOnAnyRow(e) && !CanMakeLongText(e));
+      };
+      if (!std::ranges::all_of(stage->keys, hands_on) || !std::ranges::all_of(stage->values, hands_on) ||
+          !std::ranges::all_of(stage->predicates, tests_entries)) return false;
+    }
+    return few;
   }
   size_t contexts_, parts_left_ = 4096, batches_left_ = 1024;
 };

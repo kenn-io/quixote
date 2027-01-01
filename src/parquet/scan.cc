@@ -814,6 +814,7 @@ class State final : public ScanState {
   Column ReadColumn(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   Column LengthOutput(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   std::size_t eager_columns_;
+  std::pmr::vector<KeyLanes> key_lanes_{&resource_};  // Of each of these. The width is 0 if it cannot be the key of a join.
   bool late_search_ = false;
   size_t EarlyColumns() const { return eager_columns_ - late_search_; }
   // The key is the first filter column if a predicate reads it, otherwise the
@@ -1071,8 +1072,8 @@ struct BoundMetadata {
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
     const auto decode = [&](std::vector<Footer> some, std::optional<std::vector<std::string>> names, const TableColumns* as,
-                            std::span<const TableFile> of) {
-      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, of, options.binary_as_string);
+                            bool each_whole = false) {
+      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole);
     };
     std::vector<FileMetadata> decoded;
     // The types and rules for NULL of all files. False if a column has none for all. `noted` has the same types, but lengths of time
@@ -1098,7 +1099,7 @@ struct BoundMetadata {
     std::exception_ptr differs;
     const bool compare = !table && files.size() > 1;  // Files with the same columns need no more than this first look.
     try {
-      decoded = decode(compare ? footers : std::move(footers), columns, table, table_files);
+      decoded = decode(compare ? footers : std::move(footers), columns, table);
     } catch (const EngineError& error) {
       if (!compare || (error.code() != ErrorCode::Invalid && error.code() != ErrorCode::NotImplemented)) throw;
       differs = std::current_exception();
@@ -1106,13 +1107,13 @@ struct BoundMetadata {
     if (differs || !join(table)) {
       if (!compare) throw EngineError(ErrorCode::Internal, "a Parquet file does not have the types of its table");
       decoded.clear();
-      auto common = Compare(footers, table_files, columns, options.union_by_name, differs, decode);
+      auto common = Compare(decode(footers, std::nullopt, nullptr, true), table_files, columns, options.union_by_name, differs);
       std::vector<std::string> names;
       for (const auto& column : common.columns) names.push_back(column.name);
       std::optional<TableColumns> all;
       if (options.union_by_name) all = TableColumns::OfFiles(std::move(common.columns), ledger);
       for (size_t f = 0; f < files.size(); ++f) table_files[f].names = &common.names[f];
-      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr, table_files);
+      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr);
       if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
       data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
     }
@@ -1136,15 +1137,10 @@ struct BoundMetadata {
   }
 
   // What the files have in common, or those of `columns`. `differs` is why they are not all the same, if there is an error for that.
-  template <class Decode>
-  static CommonColumns Compare(const std::vector<Footer>& footers, std::span<const TableFile> files, const std::optional<std::vector<std::string>>& columns,
-                               bool union_by_name, const std::exception_ptr& differs, const Decode& decode) {
-    std::vector<FileMetadata> whole;
+  static CommonColumns Compare(const std::vector<FileMetadata>& whole, std::span<const TableFile> files,
+                               const std::optional<std::vector<std::string>>& columns, bool union_by_name, const std::exception_ptr& differs) {
     std::vector<std::string_view> names;
-    for (size_t f = 0; f < files.size(); ++f) {
-      whole.push_back(std::move(decode({footers[f]}, std::nullopt, nullptr, files.subspan(f, 1)).front()));
-      names.push_back(files[f].name);
-    }
+    for (const auto& file : files) names.push_back(file.name);
     auto common = CompareFiles(whole, names, union_by_name);
     if (!columns) return common;
     CommonColumns chosen;
@@ -1271,7 +1267,7 @@ class Plan final : public ScanPlan {
     int64_t low = 0, high = 0;
     for (size_t i = 0; i < metadata.groups.size(); ++i) {
       const auto& group = metadata.groups[i];
-      const auto bounds = IntegerBounds(group.Column(key), Layout(group).encodings[key]);
+      const auto bounds = IntegerBounds(group.Column(key), Layout(group).encodings[key], metadata.schema.fields[key].type);
       // Statistics nominate a short run of contiguous groups. Release requires
       // proof from the data and definition levels of every group.
       if (!bounds || group.rows <= 0 || group.rows > 131072 ||
@@ -1511,7 +1507,7 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) {
       const auto& key = group.Column(column);
       if (!key.exact_bounds || key.null_count != 0) return false;
-      const auto bounds = IntegerBounds(key, Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(key, Layout(group).encodings[column], metadata.schema.fields[column].type);
       if (!bounds || (previous && bounds->first < *previous)) return false;
       previous = bounds->second;
     }
@@ -1523,7 +1519,7 @@ class Plan final : public ScanPlan {
     size_t n = 0;
     for (size_t i = 0; i < groups; ++i) {
       const auto& group = metadata.groups[i * (metadata.groups.size() - 1) / (groups - 1)];
-      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column], metadata.schema.fields[column].type);
       // Overlapping group ranges repeatedly sample the same extremes.
       if (!bounds || bounds->first == bounds->second || (n && bounds->first < sample[n - 1])) return 0;
       sample[n++] = bounds->first;
@@ -1534,7 +1530,7 @@ class Plan final : public ScanPlan {
   bool NeedsRuntimeFilter(size_t column, const RuntimeFilter& filter) const override {
     if (positions) return false;
     for (const auto& group : metadata.groups) {
-      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column], metadata.schema.fields[column].type);
       if (!bounds || !filter.covers(bounds->first, bounds->second)) return true;
     }
     return false;
@@ -1545,7 +1541,7 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) {
       if (!group.rows) continue;
       const auto& key = group.Column(column);
-      const auto bounds = IntegerBounds(key, Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(key, Layout(group).encodings[column], metadata.schema.fields[column].type);
       if (!bounds || key.null_count != 0) return {};
       result = result ? std::pair(std::min(result->first, bounds->first), std::max(result->second, bounds->second)) : *bounds;
     }
@@ -1707,7 +1703,7 @@ class Plan final : public ScanPlan {
       if (text) {
         if (!chunk.lower || !chunk.upper) alike = false;
         else texts = texts ? std::pair{std::max(texts->first, *chunk.lower), std::min(texts->second, *chunk.upper)} : std::pair{*chunk.lower, *chunk.upper};
-      } else if (const auto bounds = IntegerBounds(chunk, Layout(group).encodings[c])) {
+      } else if (const auto bounds = IntegerBounds(chunk, Layout(group).encodings[c], metadata.schema.fields[c].type)) {
         numbers = numbers ? std::pair{std::max(numbers->first, bounds->first), std::min(numbers->second, bounds->second)} : *bounds;
       } else {
         alike = false;
@@ -1908,7 +1904,7 @@ class Plan final : public ScanPlan {
         if (supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
           const auto& column = group.Column(c);
           if (column.null_count == group.rows) continue;
-          bounds = IntegerBounds(column, layout.encodings[c]);
+          bounds = IntegerBounds(column, layout.encodings[c], metadata.schema.fields[c].type);
         }
         if (!bounds) {
           total = false;
@@ -2051,6 +2047,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       eager_columns_ = selected_.size();
     }
   }
+  for (size_t i = 0; i < eager_columns_; ++i) key_lanes_.push_back(KeyLanes::Of(plan.schema().fields[selected_[i]].type).value_or(KeyLanes{0, false}));
   (projection.cutoff && projection.cutoff->is_text() ? text_cutoff_ : cutoff_) = projection.cutoff;
   passes_places_ = projection.require_positions;
   batch_waits_ = projection.batch_waits;
@@ -2512,7 +2509,7 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
   for (const auto& binding : keys) {
     const auto c = selected[binding.column];
     const auto& stats = group.Column(c);
-    const auto bounds = IntegerBounds(stats, layout.encodings[c]);
+    const auto bounds = IntegerBounds(stats, layout.encodings[c], layout.schema.fields[c].type);
     if (stats.null_count == group.rows ||
         (bounds && !binding.filter->MayMatchRange(bounds->first, bounds->second))) return false;
   }
@@ -2599,7 +2596,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     for (const auto& key : keys) {
       const auto c = selected_[key.column];
       const auto range = group.Column(c);
-      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c]);
+      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c], plan_.schema().fields[c].type);
       const bool all_pass = range.null_count == 0 && bounds && key.filter->covers(bounds->first, bounds->second);
       if (!all_pass) look(key.column);
     }
@@ -3673,7 +3670,7 @@ std::optional<uint64_t> State::BestRank(const RowGroup& group) const {
   }
   const auto encoding = plan_.Layout(group).encodings[cutoff_->column];
   if (!encoding.bytes || encoding.bytes > 8) return 0;
-  const auto bounds = IntegerBounds(stats, encoding);
+  const auto bounds = IntegerBounds(stats, encoding, cutoff_->type);
   if (!bounds) return 0;
   auto rank = [&](int64_t bound) {
     return cutoff_->Rank(cutoff_->type == Type::UInt64 ? Int128{static_cast<uint64_t>(bound)} :
@@ -4256,7 +4253,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     auto status = Prepare(query, context, index, cursors.subspan(slot, 1), work);
     if (status != ScanStatus::Ready) return {status, {}, 0};
     context.observe_keys = false;
-    const auto low = IntegerBounds(group.Column(range.column), context.layout->encodings[range.column])->first;
+    const auto low = IntegerBounds(group.Column(range.column), context.layout->encodings[range.column], plan_.schema().fields[range.column].type)->first;
     if (cursors[slot].reader.ContainsConsecutiveKeys(low, group.rows) &&
         --plan_.coverage->remaining == 0) range.publish(query, range.low, range.high);
   }
@@ -4957,28 +4954,20 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       for (const auto& range : ranges.view()) word &= RangeMask(range, start, lanes);
       auto intersect = [&](size_t c, const RuntimeFilter& filter) {
         const auto& column = context.filters[c];
-        const auto bytes = context.layout->encodings[selected_[c]].bytes;
+        const auto key_lanes = key_lanes_[c];
         const auto offset = column.offset + start;
-        const auto* values = column.values.data() + bytes * offset;
+        const auto* values = column.values.data() + key_lanes.width * offset;
         if (std::popcount(word) <= 8) {
           // Earlier predicates already rejected most lanes. Probe only the
           // surviving keys instead of gathering a bitmap word for every lane.
           auto remaining = word;
           while (remaining) {
             const auto lane = std::countr_zero(remaining);
-            int64_t value;
-            if (bytes == 8) {
-              std::memcpy(&value, values + bytes * lane, sizeof(value));
-            } else {
-              int32_t narrow;
-              std::memcpy(&narrow, values + bytes * lane, sizeof(narrow));
-              value = narrow;
-            }
-            if (!filter.Contains(value)) word &= ~(uint64_t{1} << lane);
+            if (!filter.Contains(key_lanes.Load(values + key_lanes.width * lane))) word &= ~(uint64_t{1} << lane);
             remaining &= remaining - 1;
           }
         } else {
-          word &= filter.Mask(values, bytes, lanes);
+          word &= filter.Mask(values, key_lanes, lanes);
         }
         if (column.validity.size())
           word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);

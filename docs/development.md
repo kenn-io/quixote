@@ -70,6 +70,9 @@ uv pip install --no-build-isolation --no-deps -e .
 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile --max-worker-restart 0
 ```
 
+The build also has the program `quixote`, which runs SQL from a shell: see `build/dev/quixote --help`. It
+reads Parquet files only if the build has Parquet, as with the preset `parquet`.
+
 `-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
 of them. Without `--max-worker-restart 0`, a file that crashes is started again up to 16
 times. Leave all three out to stop in a debugger.
@@ -611,6 +614,12 @@ one if it reads bytes Quixote did not write. The full recipe runs in three jobs
 side by side, each with every third line of the file (`--part 1/3`), and the
 check `sanitizers` says whether all jobs passed. The label does nothing on a pull
 request that changes no engine code. Start the workflow by hand there.
+
+The [Vortex workflow](../.github/workflows/vortex.yml) builds the optional Vortex
+scan and writer once a night, by hand, and for pull requests that change their own
+files. It runs the native and Python tests of Vortex and the example of the guide. A
+change of the engine alone does not start it, so start it by hand if you expect an
+effect on that scan. It takes the pins from `cmake/Vortex.cmake`.
 
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one
 sdist, then one repaired and tested wheel for each supported version of Python
