@@ -106,6 +106,37 @@ void ManyGroupsShareALongText() {
   CHECK(Group([&](size_t) { return shared; }, 4 * kRows, 6 << 20, [](size_t row) { return int64_t(row); }).waiting < 0.1);
 }
 
+// With texts, the sample compares its rows only with the groups that they have added, and not with those that a context had
+// before. Its first look counts even if the first quarter of the input has passed by then. Numbers wait in both cases.
+void TheSampleLooksAtWhatItsRowsAdd() {
+  constexpr size_t kGroups = 8192, kAtOnce = 4096;
+  const auto waits = [&](bool groups_before, bool new_groups, size_t expected_rows, bool text = true) {
+    const auto plan = BindGroupBy(BindInput(kSchema), text ? std::vector<Expr>{Col("k"), Col("n")} : std::vector<Expr>{Col("n")}, {CountRows()});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    const auto batch = [&](size_t first) {
+      std::vector<Cell> numbers;
+      for (size_t row = first; row < first + kAtOnce; ++row) numbers.push_back(int64_t(row));
+      const auto fixed = FixtureBatch(Schema{{{"n", Type::Int64, false, {}}}, {}}, {numbers});
+      return std::array{MakeStrings(budget, kAtOnce, 4, [&](size_t i) -> StringValue { return std::string_view(numbers[i] && *numbers[i] % 2 ? "odd" : "even"); }), Columns(fixed)[0]};
+    };
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+    radix.Defer(expected_rows);
+    GroupContext own;
+    if (groups_before) {
+      own.Init(&resource, plan);
+      for (size_t first = 0; first < kGroups; first += kAtOnce) AccumulateGroups(scratch, plan, batch(first), 0, kAtOnce, {}, *own.state);
+      CHECK(radix.FlushLocalGroupState(0, own) && radix.PartialBytes());
+    }
+    CHECK(radix.ScatterBatch(0, scratch, batch(new_groups ? kGroups : 0), 0, kAtOnce, {}, 4 * kGroups).empty());
+    return radix.Deferring();
+  };
+  CHECK(waits(false, true, 100 * kAtOnce) && waits(true, true, 100 * kAtOnce));
+  CHECK(!waits(true, false, 100 * kAtOnce) && !waits(true, false, 2 * kAtOnce));
+  CHECK(waits(true, false, 100 * kAtOnce, false) && waits(true, false, 2 * kAtOnce, false));
+}
+
 // The groups that stay must not lose anything when their texts move: texts and wide numbers, NULL, and what an aggregate needs
 // until the end, some of which lies outside of the group.
 void MovedTextsStayTheSame() {
@@ -196,6 +227,7 @@ int main() try {
   RUN(LongTextsDoNotWaitTwice());
   RUN(RowsThatGetLongerStopWaiting());
   RUN(ManyGroupsShareALongText());
+  RUN(TheSampleLooksAtWhatItsRowsAdd());
   RUN(MovedTextsStayTheSame());
   RUN(TextsMoveOnlyIfThatHelps());
 } catch (const std::exception& e) {

@@ -603,7 +603,9 @@ class RadixGroupState {
   std::pair<size_t, size_t> HashedTextRange(const StagedChunk& chunk, size_t place) const;
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
-  void SampleGroups(size_t rows, size_t bytes);
+  // After the sampled partition has grouped so many rows. Those that came as groups, which a context had made before, have no
+  // bytes. The others say how many they took while they waited, and how many the groups take that they have added.
+  void SampleGroups(size_t rows, uint64_t bytes = 0, uint64_t new_bytes = 0);
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
   bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
@@ -668,8 +670,10 @@ class RadixGroupState {
   // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
   // groups them is late, the other partitions must look at themselves.
   std::atomic<size_t> sampled_input_rows_{0};
-  // All rows that the sampled partition has grouped, and what they took. Only the context that drains it uses this.
-  size_t sampled_rows_ = 0, sampled_bytes_ = 0;
+  // See SampleGroups. Only the context that drains the sampled partition uses this.
+  size_t sampled_rows_ = 0;
+  uint64_t sampled_bytes_ = 0, sampled_new_bytes_ = 0;
+  bool sample_decides_ = false;  // Whether it has looked at rows yet.
   // How many groups it has for each of them.
   std::atomic<double> groups_per_row_{1};
   // See Defer. Changes only before rows wait.
