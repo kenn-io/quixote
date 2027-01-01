@@ -165,7 +165,7 @@ std::vector<std::shared_ptr<std::atomic<bool>>> WaitingConditions::Gates() const
 
 void WaitingConditions::Add(const BoundExpr& condition, ExprPtr copy, Copy says) {
   if (closed) return;
-  closed = (!copy || says == Copy::Weaker) && !IsNonThrowingScanExpr(condition);
+  closed = (!copy || says == Copy::Weaker) && !IsNonThrowingScanExpr(condition, Overflow::TimesMayHide);
   if (copy && !closed) exprs.push_back(std::move(copy));
 }
 

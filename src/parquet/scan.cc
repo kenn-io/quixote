@@ -2410,7 +2410,7 @@ void State::BindBloomClauses() {
   };
   for (const auto& predicate : predicates_) {
     // Check the whole expression before descending so an earlier or sibling failing arm is never skipped.
-    if (!IsNonThrowingScanExpr(*predicate, Overflow::MayHide)) break;
+    if (!IsNonThrowingScanExpr(*predicate, Overflow::AllMayHide)) break;
     emit(emit, *predicate);
   }
   if (!bloom_clauses_.empty())
@@ -2467,7 +2467,7 @@ void State::BindDictionaryTests() {
   std::pmr::vector<uint32_t> selection(&resource_);
   for (size_t i = 0; i < predicates_.size(); ++i) {
     // Skipping a page must not hide an error of an earlier predicate.
-    if (i && !IsNonThrowingScanExpr(*predicates_[i - 1], Overflow::MayHide)) break;
+    if (i && !IsNonThrowingScanExpr(*predicates_[i - 1], Overflow::AllMayHide)) break;
     const auto& predicate = predicates_[i];
     std::optional<size_t> column;
     bool one = true;

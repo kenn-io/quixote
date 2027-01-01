@@ -565,9 +565,10 @@ struct BoundExpr {
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
 // Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
-// The same holds for a time to which a constant interval is added. It only leaves its type far outside of the times that data has.
+// The same can hold for a time to which a constant interval is added, as it only leaves its type far outside of the times that data has. But
+// whoever gives a condition to an earlier step has to say so: TimesMayHide for these alone, and AllMayHide for both.
 // Accepted also leaves out decimals that become too large. It is for whoever takes that error for a much faster plan.
-enum class Overflow { Fails, MayHide, Accepted };
+enum class Overflow { Fails, TimesMayHide, MayHide, AllMayHide, Accepted };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   CheckStack();
@@ -722,8 +723,8 @@ bool GroupingCanFail(const BoundPlan& grouping);
 // Whether the operator can fail on a row although its operands did not, or could if its result
 // were stored: text can outgrow the offsets of a batch.
 bool OperatorCanFail(const BoundExpr& expr, Overflow overflow = Overflow::Fails);
-// Whether this is a date or a time and an interval of constant length, such as ts + INTERVAL 5 HOUR.
-bool AddsFixedTime(const BoundExpr& expr);
+// Whether there is a date or a time in it to which a constant interval is added, such as ts + INTERVAL 5 HOUR.
+bool MayLeaveTimes(const BoundExpr& expr);
 // 1 if `expr` reads one column and nowhere falls as its values rise, and -1 if it nowhere rises. It cannot fail then, and a
 // NULL gives a NULL. 0 if that is not certain.
 int Direction(const BoundExpr& expr);

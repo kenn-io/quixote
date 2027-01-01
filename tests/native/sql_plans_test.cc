@@ -219,7 +219,7 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
   }
   // The keys also get to the file through a join in the subquery, and to one that another key computes. The same holds for a time to which an
   // interval is added.
-  for (const std::string condition : {"n * 2 >= 0", "last + INTERVAL 1 HOUR > TIMESTAMP '2000-01-01'", "CAST(last AS DATE) + 3000000 > DATE '2000-01-01'"}) {
+  for (const std::string condition : {"n * 2 >= 0", "last + INTERVAL 1 HOUR > ts", "last - INTERVAL 1 HOUR < last + INTERVAL 1 MONTH"}) {
     const auto file = "(SELECT * FROM few_file WHERE " + condition + ") f";
     for (const auto& [from, built] : std::map<std::string, std::vector<uint64_t>>{
              {file, {5000}}, {"(SELECT f.* FROM " + file + " JOIN (SELECT * FROM few WHERE id < 15) g ON g.id = f.id) f", {15, 5000}},

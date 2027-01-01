@@ -6974,7 +6974,7 @@ std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
   for (;;) {
     const auto& plan = *probe->plan;
     if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) return {};
-    const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); };
+    const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide); };
     if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) return {};
     const auto* e = plan.values[column].get();
     if (e->type != Type::Int64 && e->type != Type::Int32 && e->type != Type::Date32) return {};

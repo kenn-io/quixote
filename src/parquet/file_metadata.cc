@@ -937,7 +937,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   // filter column. A null count is exact on a subinterval only for all/none.
   const auto stats_at = [&](size_t slot) -> const PageStats& { return filters[slot].segment; };
   // As for a row group, only a condition that can fail keeps those behind it from being used.
-  const auto can_fail = std::ranges::find_if(predicates, [](const auto& e) { return CanFailOnAnyRow(*e, Overflow::MayHide); }) - predicates.begin();
+  const auto can_fail = std::ranges::find_if(predicates, [](const auto& e) { return CanFailOnAnyRow(*e, Overflow::AllMayHide); }) - predicates.begin();
   uint64_t runtime_pruned = 0;
   for (int64_t start = begin; start < limit;) {
     int64_t end = limit;
@@ -1042,7 +1042,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
       return true;
     };
     for (const auto& expr : projection.predicates) {
-      if (!intersect(intersect, *expr) && CanFailOnAnyRow(*expr, Overflow::MayHide)) break;
+      if (!intersect(intersect, *expr) && CanFailOnAnyRow(*expr, Overflow::AllMayHide)) break;
       if (lower.value && upper.value) {
         int cmp = compare(*lower.value, *upper.value);
         if (cmp > 0 || (cmp == 0 && (lower.open || upper.open))) return true;
@@ -1064,7 +1064,7 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     // A condition behind this one counts too, unless this one can fail: then its rows have to be computed.
-    if (!possible && CanFailOnAnyRow(*expr, Overflow::MayHide)) break;
+    if (!possible && CanFailOnAnyRow(*expr, Overflow::AllMayHide)) break;
     if (possible && !*possible) return expr.get();
   }
   return nullptr;

@@ -2849,7 +2849,14 @@ bool DecimalCanFail(const BoundExpr& e) {
 }
 }  // namespace
 
+namespace {
 bool AddsFixedTime(const BoundExpr& e) { return (e.op == Op::DateAddInterval || e.op == Op::DateAddDays) && e.right->op == Op::Literal; }
+}  // namespace
+bool MayLeaveTimes(const BoundExpr& e) {
+  CheckStack();
+  const auto may = [](const auto& part) { return part && MayLeaveTimes(*part); };
+  return AddsFixedTime(e) || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may);
+}
 
 bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   if (!IsComputed(e)) return false;
@@ -2859,8 +2866,9 @@ bool OperatorCanFail(const BoundExpr& e, Overflow overflow) {
   }
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
-    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: return e.can_overflow && overflow == Overflow::Fails;
-    case Op::DateAddInterval: case Op::DateAddDays: return !AddsFixedTime(e) || overflow == Overflow::Fails;
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate:
+      return e.can_overflow && (overflow == Overflow::Fails || overflow == Overflow::TimesMayHide);
+    case Op::DateAddInterval: case Op::DateAddDays: return !AddsFixedTime(e) || (overflow != Overflow::TimesMayHide && overflow != Overflow::AllMayHide);
     case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
@@ -2969,7 +2977,7 @@ bool MayOverflow(const BoundExpr& e) {
   if (e.op == Op::OrNull || e.op == Op::Fails) return false;
   const auto may = [](const auto& part) { return part && MayOverflow(*part); };
   if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
-  return e.can_overflow || AddsFixedTime(e) || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+  return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
 }
 
 bool MakesSeries(const BoundExpr& e) {
