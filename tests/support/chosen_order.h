@@ -108,17 +108,17 @@ class ChosenOrder : public quixote::detail::Executor {
   // for a query, such as Query::Collect(). The last one to hold the runtime must not be a step.
   void RunByItself(quixote::Runtime& runtime) {
     runs_ = std::thread([this, binding = quixote::detail::SessionBinding{{std::shared_ptr<void>(), &runtime}, {}}] {
-      std::unique_lock lock(mutex_);
-      while (!closed_) {
-        lock.unlock();
-        // Once all first steps of a query are there, nothing but the seed says which comes first.
-        while (quixote::detail::RuntimeAccess::HandsOverSteps(binding)) std::this_thread::yield();
-        Work();
-        lock.lock();
+      for (std::unique_lock lock(mutex_);;) {
         rests_ = tasks_.empty();
         changed_.notify_all();
         changed_.wait(lock, [&] { return closed_ || !tasks_.empty(); });
         rests_ = false;
+        if (closed_) return;
+        lock.unlock();
+        // The first step of a query is there. Once all of them are, nothing but the seed says which comes first.
+        while (quixote::detail::RuntimeAccess::HandsOverSteps(binding)) std::this_thread::yield();
+        Work();
+        lock.lock();
       }
     });
   }
