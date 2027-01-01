@@ -625,6 +625,7 @@ struct Context {
   Stays stays = Stays::No;
   std::array<size_t, 65> bloom_claimed{};
   uint8_t bloom_claimed_count = 0;
+  bool bloom_is_probe = false;
   // For each of State::summaries_, what it has found in the dictionary, and whether its extremes can be told without the others.
   std::pmr::vector<std::optional<FloatEntries>> entries;
   std::pmr::vector<bool> tellable;
@@ -848,6 +849,11 @@ class State final : public ScanState {
   std::vector<BloomClause> bloom_clauses_;
   std::unique_ptr<std::atomic<uint8_t>[]> bloom_states_;
   std::mutex bloom_claim_mutex_;
+  std::atomic<uint32_t> bloom_paid_{0}, bloom_in_vain_{0};
+  std::atomic<bool> bloom_probing_{false};
+  bool BloomPays() const noexcept {
+    return bloom_in_vain_.load(std::memory_order_relaxed) < 8 + 4 * bloom_paid_.load(std::memory_order_relaxed);
+  }
   void BindBloomClauses();
   std::optional<ScanResult> CheckBloom(QueryState&, std::size_t index, Context&, const RowGroup&, const FileLayout&);
   void ReadBloomFilters(QueryState&, Context&, const RowGroup&);
@@ -3180,7 +3186,7 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
     }
     auto* cache = layout.columns->bloom_cache();
     bool need_io = false;
-    int64_t batch_lo = INT64_MAX, batch_hi = 0;
+    int64_t batch_lo = INT64_MAX, batch_hi = 0, claimed_avoidable = 0;
     for (const auto& clause : bloom_clauses_) {
       const size_t c = selected_[clause.slot];
       if (group.MadeUp(c)) continue;
@@ -3213,30 +3219,48 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
       const int64_t min_read = desc.has_length ? desc.length : static_cast<int64_t>(kBloomHeaderProbeBytes);
       if (min_read * 2 > chunk.length) continue;
       need_io = true;
+      claimed_avoidable = std::max(claimed_avoidable, chunk.length);
       if (desc.has_length) {
         batch_lo = std::min(batch_lo, desc.offset);
         batch_hi = std::max(batch_hi, desc.offset + desc.length);
       }
     }
-    if (!need_io) {
+    if (!need_io || !BloomPays()) {
       uint8_t expected = kBloomUnchecked;
       bloom_states_[g].compare_exchange_strong(expected, kBloomKeep, std::memory_order_release);
       return std::nullopt;
     }
     {
       std::lock_guard lock(bloom_claim_mutex_);
+      if (!BloomPays()) {
+        uint8_t exp = kBloomUnchecked;
+        bloom_states_[g].compare_exchange_strong(exp, kBloomKeep, std::memory_order_release);
+        return std::nullopt;
+      }
+      const bool proven = bloom_paid_.load(std::memory_order_relaxed) > 0;
+      if (!proven && bloom_probing_.load(std::memory_order_acquire)) {
+        context.stays = Context::Stays::BloomWait;
+        return ScanResult{ScanStatus::Waiting, {}, 0};
+      }
       uint8_t expected = kBloomUnchecked;
       if (!bloom_states_[g].compare_exchange_strong(expected, kBloomLoading, std::memory_order_acq_rel)) continue;
+      context.bloom_is_probe = !proven;
+      if (!proven) bloom_probing_.store(true, std::memory_order_release);
       context.bloom_claimed[0] = g;
       context.bloom_claimed_count = 1;
       // Claim nearby contiguous groups in the same file (backward and forward) so concurrent workers coalesce into one read.
       if (batch_lo < batch_hi) {
         constexpr int64_t kBloomGap = 64 << 10, kMaxBatch = 2 << 20;
-        const size_t lookahead = caller_may_stop_ ? 8 : 64;
+        const bool slow = times_ && times_->AreLong();
+        const int64_t rt_target = slow ? HostReadAhead().cheap.load(std::memory_order_relaxed) / 2 : 0;
+        const auto can_claim_more = [&]() {
+          if (proven) return context.bloom_claimed_count < (caller_may_stop_ ? 8u : 64u);
+          return context.bloom_claimed_count < 8u || (slow && claimed_avoidable < rt_target && context.bloom_claimed_count < 16u);
+        };
         auto try_claim = [&](size_t gg) {
           const auto& rg = plan_.metadata.groups[gg];
           if (bloom_states_[gg].load(std::memory_order_relaxed) != kBloomUnchecked) return;
-          int64_t next_lo = batch_lo, next_hi = batch_hi;
+          int64_t next_lo = batch_lo, next_hi = batch_hi, rg_avoidable = 0;
           bool near = false;
           for (const auto& clause : bloom_clauses_) {
             const size_t c = selected_[clause.slot];
@@ -3252,6 +3276,7 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
             if (gap <= kBloomGap && hi - lo <= kMaxBatch) {
               next_lo = lo;
               next_hi = hi;
+              rg_avoidable = std::max(rg_avoidable, rg.Column(c).length);
               near = true;
             }
           }
@@ -3261,13 +3286,14 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
             context.bloom_claimed[context.bloom_claimed_count++] = gg;
             batch_lo = next_lo;
             batch_hi = next_hi;
+            claimed_avoidable += rg_avoidable;
           }
         };
-        for (size_t gg = g; gg > 0 && context.bloom_claimed_count <= lookahead; --gg) {
+        for (size_t gg = g; gg > 0 && can_claim_more(); --gg) {
           if (plan_.metadata.groups[gg - 1].file_index != group.file_index) break;
           try_claim(gg - 1);
         }
-        for (size_t gg = g + 1; gg < plan_.metadata.groups.size() && context.bloom_claimed_count <= lookahead; ++gg) {
+        for (size_t gg = g + 1; gg < plan_.metadata.groups.size() && can_claim_more(); ++gg) {
           if (plan_.metadata.groups[gg].file_index != group.file_index) break;
           try_claim(gg);
         }
@@ -3282,6 +3308,10 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
       for (uint8_t i = 1; i < context.bloom_claimed_count; ++i)
         bloom_states_[context.bloom_claimed[i]].store(kBloomUnchecked, std::memory_order_release);
       context.bloom_claimed_count = 0;
+      if (context.bloom_is_probe) {
+        bloom_probing_.store(false, std::memory_order_release);
+        context.bloom_is_probe = false;
+      }
       query.Wake();
       throw;
     }
@@ -3292,21 +3322,26 @@ std::optional<ScanResult> State::CheckBloom(QueryState& query, std::size_t index
 void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup& group) {
   const auto g = context.group;
   const uint8_t claimed_count = context.bloom_claimed_count;
+  const bool is_probe = context.bloom_is_probe;
+  context.bloom_is_probe = false;
   std::array<uint8_t, 65> final_states{};  // 0 = undecided.
   struct Guard {
     std::atomic<uint8_t>* states;
     const std::array<size_t, 65>& claimed;
     uint8_t count;
     const std::array<uint8_t, 65>& final_states;
+    std::atomic<bool>& probing;
+    bool is_probe;
     QueryState& query;
     ~Guard() {
       for (uint8_t i = 0; i < count; ++i) {
         const uint8_t st = final_states[i] ? final_states[i] : (i == 0 ? kBloomKeep : kBloomUnchecked);
         states[claimed[i]].store(st, std::memory_order_release);
       }
+      if (is_probe) probing.store(false, std::memory_order_release);
       query.Wake();
     }
-  } guard{bloom_states_.get(), context.bloom_claimed, claimed_count, final_states, query};
+  } guard{bloom_states_.get(), context.bloom_claimed, claimed_count, final_states, bloom_probing_, is_probe, query};
 
   if (query.IsTerminal() || PastEnd(context)) return;
   context.OpenForRead();
@@ -3370,11 +3405,16 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
   if (!sized.empty()) {
     std::vector<FileRange> wanted;
     wanted.reserve(sized.size());
-    for (const auto& item : sized) wanted.push_back({item.desc.offset, item.desc.offset + item.desc.length});
+    int64_t max_item = 0;
+    for (const auto& item : sized) {
+      wanted.push_back({item.desc.offset, item.desc.offset + item.desc.length});
+      max_item = std::max<int64_t>(max_item, item.desc.length);
+    }
     constexpr int64_t kBloomGap = 64 << 10, kMaxBatch = 2 << 20;
-    auto requests = PlanRequests(std::move(wanted), slow ? kBloomGap : 0, kBloomGap, kMaxBatch);
+    const int64_t max_req = std::max<int64_t>(kMaxBatch, max_item);
+    auto requests = PlanRequests(std::move(wanted), slow ? kBloomGap : 0, kBloomGap, max_req);
     const int64_t room = static_cast<int64_t>(budget_->state()->Room());
-    const int64_t batch_cap = std::max<int64_t>(kMaxBatch, room / 4);
+    const int64_t batch_cap = std::max<int64_t>(max_req, room / 4);
     int64_t total_read = 0;
     for (const auto& req : requests) {
       if (query.IsTerminal() || PastEnd(context)) return;
@@ -3502,10 +3542,11 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
     local.push_back({item.claim_idx, item.clause_idx, std::move(bitset), hdr->num_bytes});
   }
 
+  uint32_t batch_paid = 0, batch_in_vain = 0;
   for (uint8_t idx = 0; idx < claimed_count; ++idx) {
     const size_t gg = context.bloom_claimed[idx];
     const auto& rg = plan_.metadata.groups[gg];
-    bool pruned = false;
+    bool pruned = false, probed = false;
     for (size_t ci = 0; ci < bloom_clauses_.size(); ++ci) {
       const auto& clause = bloom_clauses_[ci];
       const size_t c = selected_[clause.slot];
@@ -3520,14 +3561,24 @@ void State::ReadBloomFilters(QueryState& query, Context& context, const RowGroup
         held = cache->Find(rg.index, source.leaves.front().slot);
         if (held && !held->unusable) bitset = {held->bitset.get(), held->num_bytes};
       }
-      if (!bitset.empty() && !ClauseMayMatchBloom(clause, layout, c, bitset)) {
-        pruned = true;
-        break;
+      if (!bitset.empty()) {
+        probed = true;
+        if (!ClauseMayMatchBloom(clause, layout, c, bitset)) {
+          pruned = true;
+          break;
+        }
       }
     }
-    if (pruned) final_states[idx] = kBloomPrunedUncounted;
-    else if (idx == 0 || (touched[idx] && !has_uncovered[idx])) final_states[idx] = kBloomKeep;
+    if (pruned) {
+      final_states[idx] = kBloomPrunedUncounted;
+      ++batch_paid;
+    } else if (idx == 0 || (touched[idx] && !has_uncovered[idx])) {
+      final_states[idx] = kBloomKeep;
+      if (probed) ++batch_in_vain;
+    }
   }
+  if (batch_paid) bloom_paid_.fetch_add(batch_paid, std::memory_order_relaxed);
+  if (batch_in_vain) bloom_in_vain_.fetch_add(batch_in_vain, std::memory_order_relaxed);
 }
 
 // Looks into the dictionaries that the bounds of the row group need. If that fails, the reader of the column will say why.

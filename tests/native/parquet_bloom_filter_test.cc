@@ -605,14 +605,15 @@ void OrderedExecutionSummariesAndSplitGroups() {
     }
   }
 
-  // Exact results & exact pruning count on split row groups (1 large group split across 4 contexts).
+  // Exact results & exact pruning count on split row groups (1 group of 262,144 rows > range_rows=65,536, split across 4 contexts).
   const auto split_path = (tmp.dir / "split1.parquet").string();
-  WriteParquet(setup.Sql("SELECT range AS id, ((range * 2654435761) % 1000000000) * 2 AS k FROM range(0, 16384)"),
-               split_path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 16384, .page_rows = 2048});
+  WriteParquet(setup.Sql("SELECT range AS id, (((range % 4096) * 2654435761) % 1000000000) * 2 AS k FROM range(0, 262144)"),
+               split_path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 262144, .page_rows = 4096});
   const auto raw_split = Load(split_path);
   std::vector<int64_t> ks_split;
-  for (int64_t r = 0; r < 16384; ++r) ks_split.push_back(((r * 2654435761LL) % 1000000000LL) * 2);
-  const auto split_bloom = AttachBloomFilters(*raw_split, {{0, 1, BuildInt64Bloom(ks_split, 8192)}});
+  ks_split.reserve(4096);
+  for (int64_t r = 0; r < 4096; ++r) ks_split.push_back(((r * 2654435761LL) % 1000000000LL) * 2);
+  const auto split_bloom = AttachBloomFilters(*raw_split, {{0, 1, BuildInt64Bloom(ks_split, 16384)}});
   for (uint64_t seed = 0; seed < 6; ++seed) {
     auto [crt, order] = ChosenOrder::Make({4, 1, 256 * MiB}, ChosenOrder::Calls::AreSteps);
     order->Seed(seed);
@@ -622,10 +623,55 @@ void OrderedExecutionSummariesAndSplitGroups() {
     order->RunAll();
     const auto res = running.Finish();
     CHECK(Rows(res) == std::vector<std::string>{"0"});
-    const auto& op = ScanOp(*res.profile());
-    // Must be counted EXACTLY ONCE even when 4 contexts share split ranges of the 1 row group!
+    const auto op = ScanOp(*res.profile());
+    // Must be counted EXACTLY ONCE even when 4 contexts share 4 split ranges of the 1 row group!
     CHECK(op.row_groups_total == 1 && op.row_groups_pruned == 1 && op.bloom_filter_row_groups_pruned == 1);
   }
+
+  // A 2 MiB bitset + Thrift header (> 2 MiB kMaxBatch) must NOT be split by PlanRequests.
+  const auto big_path = (tmp.dir / "big_bloom.parquet").string();
+  WriteParquet(setup.Sql("SELECT (((range % 4096) * 2654435761) % 1000000000) * 2 AS k FROM range(0, 1200000)"),
+               big_path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 1200000, .page_rows = 8192});
+  const auto raw_big = Load(big_path);
+  const auto big_bloom = AttachBloomFilters(*raw_big, {{0, 0, BuildInt64Bloom(ks_split, 2 << 20)}});
+  setup.RegisterQuery("t_2m", ScanParquet(setup, {InMemory(big_bloom, "big_bloom.parquet")}));
+  const auto r_2m = setup.Sql("SELECT count(*) FROM t_2m WHERE k = 1000000001").Collect({.profile = true});
+  CHECK(Rows(r_2m) == std::vector<std::string>{"0"});
+  CHECK(ScanOp(*r_2m.profile()).bloom_filter_row_groups_pruned == 1);
+
+  // Adaptive cutoff: when a value is present in every row group (24 groups, 4 threads),
+  // Bloom stops reading after the first 8 fruitless groups instead of reading all 24 filters.
+  const auto hitall_path = (tmp.dir / "hitall24.parquet").string();
+  WriteParquet(setup.Sql(
+      "SELECT CASE WHEN (range % 8192) = 0 THEN 0 "
+      "            ELSE ((((range % 4096) + 1) * 2654435761) % 1000000000) * 2 END AS k "
+      "FROM range(0, 196608)"),
+      hitall_path, {.compression = ParquetCompression::Uncompressed, .row_group_rows = 8192, .page_rows = 4096});
+  const auto raw_hitall = Load(hitall_path);
+  std::vector<int64_t> ks_ha = {0};
+  for (int64_t r = 1; r <= 4096; ++r) ks_ha.push_back(((r * 2654435761LL) % 1000000000LL) * 2);
+  const auto ha_filter = BuildInt64Bloom(ks_ha, 8192);
+  std::vector<BloomSpec> ha_specs;
+  for (size_t g = 0; g < 24; ++g) ha_specs.push_back({g, 0, ha_filter});
+  const auto hitall_bloom = AttachBloomFilters(*raw_hitall, ha_specs);
+  uint32_t ha_flen = 0;
+  for (int i = 0; i < 4; ++i)
+    ha_flen |= static_cast<uint32_t>(std::to_integer<uint8_t>((*hitall_bloom)[hitall_bloom->size() - 8 + i])) << (8 * i);
+  const uint64_t ha_bloom_start = hitall_bloom->size() - 8 - ha_flen - 24 * ha_filter.size();
+  auto halog = std::make_shared<ReadLog>();
+  setup.RegisterQuery("t_ha", ScanParquet(setup, {{.file = std::make_shared<CountingFile>(hitall_bloom, halog)}}));
+  halog->Clear();
+  const auto r_ha = setup.Sql("SELECT count(*) FROM t_ha WHERE k = 0").Collect({.profile = true});
+  CHECK(Rows(r_ha) == std::vector<std::string>{"24"});
+  CHECK(ScanOp(*r_ha.profile()).bloom_filter_row_groups_pruned == 0);
+  uint64_t bloom_region_bytes = 0;
+  {
+    std::lock_guard lock(halog->mutex);
+    for (const auto& [off, len] : halog->reads)
+      if (off >= ha_bloom_start) bloom_region_bytes += len;
+  }
+  // Only the first 8 filters (~66 KiB) should have been read, far less than all 24 (~197 KiB).
+  CHECK(bloom_region_bytes > 0 && bloom_region_bytes <= 9 * ha_filter.size());
 }
 
 // 8. Cache reuse on retained footer and invalidation on file replacement.
