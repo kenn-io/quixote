@@ -174,6 +174,22 @@ uint64_t FlaggedBytesInRange(uintptr_t lo, uintptr_t hi, const std::string& flag
 // blocks stay kept, clear the hint on ShrinkPart, re-advise reused empty space past the floor, and never
 // create duplicate or overlapping records in large_page_account across reuse -> grow -> shrink.
 void ShardLargePagesSkipSmallAndClearOnShrink() {
+  // Verify /proc/zoneinfo Normal-zone high-watermark parsing across multiple nodes and zones.
+  constexpr std::string_view kSampleZoneinfo =
+      "Node 0, zone      DMA\n"
+      "        high     6\n"
+      "Node 0, zone   Normal\n"
+      "  pages free     4898833\n"
+      "        boost    90624\n"
+      "        min      112442\n"
+      "        low      231923\n"
+      "        high     260780\n"
+      "Node 1, zone   Normal\n"
+      "        high     131072\n";
+  CHECK(ZoneNormalHighWatermark(kSampleZoneinfo, 0) == uint64_t{260780} * 4096);
+  CHECK(ZoneNormalHighWatermark(kSampleZoneinfo, 1) == uint64_t{131072} * 4096);
+  CHECK(!ZoneNormalHighWatermark(kSampleZoneinfo, 2).has_value());
+
   if (::sysconf(_SC_PAGESIZE) != 4096) {
     CHECK(!LargePagesAvailable());
     return;

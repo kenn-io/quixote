@@ -114,11 +114,11 @@ class PageHeap {
   }
   // First bytes of each shard stay on 4 KiB pages so small queries never round up to 2 MiB.
   // Once a shard grows past this floor (and the heap cap is at least kShardLargePageMinCap),
-  // shard space asks for MADV_HUGEPAGE in aligned 8 to 16 MiB chunks, with at most one record
+  // shard space asks for MADV_HUGEPAGE in aligned 8 to 32 MiB chunks, with at most one record
   // per address range and re-advising when reused space from `empty` grows past the floor.
   static constexpr std::size_t kShardLargePageFloor = std::size_t{8} << 20;
   static constexpr std::size_t kShardLargePageStep = std::size_t{8} << 20;
-  static constexpr std::size_t kShardLargePageMaxStep = std::size_t{16} << 20;
+  static constexpr std::size_t kShardLargePageMaxStep = std::size_t{32} << 20;
   static constexpr uint64_t kShardLargePageMinCap = uint64_t{32} << 20;
   bool UsesShardLargePages() const noexcept { return shard_large_pages_; }
   uint64_t cap() const noexcept { return cap_; }

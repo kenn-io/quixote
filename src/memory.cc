@@ -592,14 +592,58 @@ std::string_view ReadSystemFile(const char* name, std::span<char> text) noexcept
   return {text.data(), static_cast<std::size_t>(std::max<ssize_t>(size, 0))};
 }
 
-// The bytes in free blocks of at least 2 MiB. Nothing if the system does not say.
-std::optional<uint64_t> FreeLargeBlocks() noexcept {
+// The bytes in free blocks of at least 2 MiB on the caller's NUMA node, plus the node id.
+std::optional<std::pair<uint64_t, unsigned>> FreeLargeBlocksWithNode() noexcept {
   char text[16 << 10];
   const auto buddyinfo = ReadSystemFile("/proc/buddyinfo", text);
   // Threads of other nodes may touch the memory too. This node then keeps more than its share free.
   unsigned cpu = 0, node = 0;
   (void)::syscall(SYS_getcpu, &cpu, &node, nullptr);
-  return FreeInLargeBlocks(buddyinfo, node);
+  if (const auto bytes = FreeInLargeBlocks(buddyinfo, node)) return std::pair{*bytes, node};
+  return {};
+}
+
+std::optional<uint64_t> FreeLargeBlocks() noexcept {
+  if (const auto found = FreeLargeBlocksWithNode()) return found->first;
+  return {};
+}
+
+// High watermark (bytes) of `Node <node>, zone Normal`, streamed line-by-line from /proc/zoneinfo
+// (which can exceed 64 KiB on high-core-count hosts due to per-CPU pagesets). Cached per node.
+uint64_t ZoneNormalHighWatermarkCached(unsigned node) noexcept {
+  constexpr unsigned kCachedNodes = 16;
+  static constinit std::array<std::atomic<uint64_t>, kCachedNodes> cache{};
+  constexpr uint64_t kPresent = uint64_t{1} << 63;
+  if (node < kCachedNodes) {
+    const auto v = cache[node].load(std::memory_order_relaxed);
+    if (v & kPresent) return v & ~kPresent;
+  }
+  uint64_t found = 0;
+  const int file = ::open("/proc/zoneinfo", O_RDONLY | O_CLOEXEC);
+  if (file >= 0) {
+    char buf[4096];
+    char line[256];
+    std::size_t line_len = 0;
+    ZoneNormalHighParser parser(node, 4096ULL);
+    bool done = false;
+    while (!done) {
+      const auto n = ::read(file, buf, sizeof(buf));
+      if (n <= 0) break;
+      for (ssize_t i = 0; i < n && !done; ++i) {
+        if (buf[i] == '\n') {
+          done = parser.FeedLine({line, line_len});
+          line_len = 0;
+        } else if (line_len < sizeof(line)) {
+          line[line_len++] = buf[i];
+        }
+      }
+    }
+    if (!done && line_len) (void)parser.FeedLine({line, line_len});
+    ::close(file);
+    found = parser.result().value_or(0);
+  }
+  if (node < kCachedNodes) cache[node].store(kPresent | found, std::memory_order_relaxed);
+  return found;
 }
 
 uintptr_t NextLargePage(const void* data) noexcept {
@@ -750,11 +794,17 @@ bool LargePagesAvailable() noexcept {
 uint64_t RequestLargePages([[maybe_unused]] void* aligned, [[maybe_unused]] uint64_t bytes) noexcept {
 #if defined(QUIXOTE_LINUX_LARGE_PAGES)
   if (bytes < kLargePage || !SystemGivesLargePagesOnRequest()) return 0;
-  const auto free = FreeLargeBlocks();
-  if (!free) return 0;
+  const auto free_info = FreeLargeBlocksWithNode();
+  if (!free_info) return 0;
+  const auto [free, node] = *free_info;
+  // Keep a reserve of free 2 MiB+ blocks above the Normal zone's high watermark so MADV_HUGEPAGE
+  // faults stay out of Linux synchronous direct compaction when page cache fills most of RAM.
+  const uint64_t reserve = std::max<uint64_t>(uint64_t{256} << 20, 2 * ZoneNormalHighWatermarkCached(node));
+  const uint64_t usable = free > reserve ? free - reserve : 0;
+  if (usable < 2 * kLargePage) return 0;
   const auto length = bytes & ~(kLargePage - 1);
   const int saved_errno = errno;
-  const auto taken = large_page_account.Take(aligned, length, *free, UntouchedBytes);
+  const auto taken = large_page_account.Take(aligned, length, usable, UntouchedBytes);
   if (taken && ::madvise(aligned, taken, MADV_HUGEPAGE) != 0) {
     (void)large_page_account.GiveBack(aligned);
     errno = saved_errno;

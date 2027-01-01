@@ -56,6 +56,59 @@ inline std::optional<uint64_t> FreeInLargeBlocks(std::string_view buddyinfo, uns
   return bytes;
 }
 
+// Streaming parser for the `high` watermark (in bytes) of `Node <node>, zone Normal` in /proc/zoneinfo.
+class ZoneNormalHighParser {
+ public:
+  explicit ZoneNormalHighParser(unsigned node, uint64_t page_bytes = 4096) noexcept
+      : node_(node), page_bytes_(page_bytes) {}
+  // Feeds one line (without trailing '\n'). Returns true once the target watermark is found.
+  bool FeedLine(std::string_view line) noexcept {
+    if (result_) return true;
+    const auto word = [&] {
+      line.remove_prefix(std::min(line.find_first_not_of(" \t"), line.size()));
+      const auto found = line.substr(0, line.find_first_of(" \t\r"));
+      line.remove_prefix(found.size());
+      return found;
+    };
+    const auto number = [&]() -> std::optional<uint64_t> {
+      auto text = word();
+      if (text.ends_with(',')) text.remove_suffix(1);
+      uint64_t value = 0;
+      const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+      if (error != std::errc{} || end != text.data() + text.size()) return {};
+      return value;
+    };
+    const auto first = word();
+    if (first == "Node") {
+      in_target_ = (number() == node_ && word() == "zone" && word() == "Normal");
+    } else if (in_target_ && first == "high") {
+      if (const auto pages = number()) result_ = *pages * page_bytes_;
+      return true;
+    }
+    return false;
+  }
+  std::optional<uint64_t> result() const noexcept { return result_; }
+
+ private:
+  unsigned node_;
+  uint64_t page_bytes_;
+  bool in_target_ = false;
+  std::optional<uint64_t> result_;
+};
+
+// High watermark (in bytes) of the Normal zone on `node`, parsed from /proc/zoneinfo lines.
+inline std::optional<uint64_t> ZoneNormalHighWatermark(std::string_view zoneinfo, unsigned node,
+                                                       uint64_t page_bytes = 4096) noexcept {
+  ZoneNormalHighParser parser(node, page_bytes);
+  while (!zoneinfo.empty()) {
+    const auto end = zoneinfo.find('\n');
+    const auto line = zoneinfo.substr(0, end);
+    if (parser.FeedLine(line)) break;
+    zoneinfo.remove_prefix(end == zoneinfo.npos ? zoneinfo.size() : end + 1);
+  }
+  return parser.result();
+}
+
 // Whether a system with this in /sys/kernel/mm/transparent_hugepage/enabled gives large pages only to
 // those who ask. One with "[always]" gives them to everybody, as long as there are free ones, and
 // makes only those wait who ask.
