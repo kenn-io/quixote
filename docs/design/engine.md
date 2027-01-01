@@ -334,14 +334,14 @@ small part of the memory. A grouping looks at the order too if it takes the firs
 last of rows that tie. SQL does not ask for this: there a join promises no order.
 A downstream limit stops the stages in its own input subtree.
 
-`count(DISTINCT x)` without a key has one set of values, and with a key of 64 bits one set of
-pairs of key and `x`. A small set is a table in each context. Once one of these has more than
-8,192 rows, all move to `DistinctParts`, where a hash divides them into partitions. A context
-sends each partition its rows in blocks, and the blocks wait there. From time to time a context makes a pass: it
-adds the rows that the partition keeps to a lookup, adds those that wait, and keeps the new
-ones. The lookup stays with the context and serves one partition after the other, so it
-fits into the cache. A table of its own for each partition took two to three times the
-memory, and to let it grow took longer than all the rest.
+`count(DISTINCT x)` without a key has one set of values, and with a key of 64 bits one set
+of pairs of key and `x`. A small set is a table in each context. Once one of these has more
+than 8,192 rows, all move to `DistinctParts`, where a hash divides them into partitions. A
+context sends each partition its rows in blocks, and the blocks wait there. From time to
+time a context makes a pass: it adds the rows that the partition keeps to a lookup, adds
+those that wait, and keeps the new ones. The lookup stays with the context and serves one
+partition after the other, so it fits into the cache. A table of its own for each partition
+took two to three times the memory, and to let it grow took longer than all the rest.
 
 A pass is worth it only if it finds repeats, about as many as there are different rows.
 Nobody knows that before, but the hash divides the rows evenly. So one partition in 32 is a
