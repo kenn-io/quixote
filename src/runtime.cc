@@ -1261,9 +1261,16 @@ struct RuntimeState : MemoryObserver {
         uint64_t reserved = 0;
         if (query->budget_) {
           const auto& budget_state = *query->budget_->state();
-          mem_limit = budget_state.limit.load(std::memory_order_acquire);
           if (budget_state.active.load(std::memory_order_acquire)) {
             reserved = budget_state.reservation.load(std::memory_order_acquire);
+          }
+          mem_limit = budget_state.limit.load(std::memory_order_acquire);
+          if (reserved > mem_limit) {
+            std::lock_guard ledger_lock(budget_state.ledger->mutex);
+            mem_limit = budget_state.limit.load(std::memory_order_acquire);
+            reserved = budget_state.active.load(std::memory_order_acquire)
+                ? budget_state.reservation.load(std::memory_order_acquire)
+                : 0;
           }
         }
         captured.push_back({query->execution_id_, query->session_id_, query->phase_, mem_limit,
