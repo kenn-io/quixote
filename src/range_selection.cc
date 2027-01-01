@@ -492,9 +492,39 @@ bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, u
       leaf.other = &column;
       leaf.texts = equality ? std::span(&text->text, 1) : std::span(e.membership->strings);
       leaf.invert ^= e.op == Op::NotEqual;
+      leaf.dict_match = 2;
+      leaf.dict_code = 0;
       if (!equality && leaf.invert && e.membership->has_null) {
         leaf.texts = {};
         leaf.invert = false;
+      }
+      if (const auto* dict = Dictionary(column); dict && dict->offset_width == 4 && !dict->validity.size() &&
+          leaf.texts.size() == 1 && column.children->length <= 65536 && column.children->dictionary_identity &&
+          column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire)) {
+        const uint64_t entries = column.children->length;
+        const auto* offsets = dict->offsets.data();
+        const int64_t total_end = StringOffset(offsets, entries, 4);
+        if (total_end >= 0 && static_cast<uint64_t>(total_end) <= dict->values.size()) {
+          const auto* bytes = reinterpret_cast<const char*>(dict->values.data());
+          const std::string_view lit = leaf.texts.front();
+          uint32_t found = 0, code = 0;
+          int32_t start = 0;
+          if (entries) std::memcpy(&start, offsets, sizeof(int32_t));
+          for (uint64_t i = 0; i < entries; ++i) {
+            int32_t end;
+            std::memcpy(&end, offsets + (i + 1) * sizeof(int32_t), sizeof(int32_t));
+            if (static_cast<size_t>(end - start) == lit.size() &&
+                (lit.empty() || std::memcmp(bytes + start, lit.data(), lit.size()) == 0)) {
+              code = static_cast<uint32_t>(i);
+              if (++found > 1) break;
+            }
+            start = end;
+          }
+          if (found <= 1) {
+            leaf.dict_match = static_cast<uint8_t>(found);
+            leaf.dict_code = code;
+          }
+        }
       }
       leaf.range = {nullptr, Validity(column), offset, 0, 0, 0};
       return true;
@@ -581,6 +611,34 @@ uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_vie
 }  // namespace
 
 uint64_t PredicateMask::Leaf::Texts(uint64_t first, unsigned count, uint64_t open) const noexcept {
+  if (Dictionary(*other)) {
+    if (dict_match == 0) return 0;
+    if (dict_match == 1) {
+      const auto* numbers = other->values.data() + first * sizeof(uint32_t);
+      uint64_t mask = 0;
+      for (unsigned i = 0; i < count; ++i) {
+        uint32_t code;
+        std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+        mask |= uint64_t{code == dict_code} << i;
+      }
+      return mask & open;
+    }
+    const StringColumnView view(*other);
+    const uint64_t rel = first - other->offset;
+    uint64_t mask = 0;
+    for (uint64_t left = open; left; left &= left - 1) {
+      const auto i = static_cast<unsigned>(std::countr_zero(left));
+      if (const auto s = view.Get(rel + i)) {
+        for (const auto& text : texts) {
+          if (*s == text) {
+            mask |= uint64_t{1} << i;
+            break;
+          }
+        }
+      }
+    }
+    return mask;
+  }
   const auto* offsets = other->offsets.data() + first * other->offset_width;
   const auto* bytes = reinterpret_cast<const char*>(other->values.data());
   // It takes less time to test so few of 64 rows one by one.

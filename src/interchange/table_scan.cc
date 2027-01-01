@@ -375,9 +375,25 @@ Column GatherCodedColumn(const std::shared_ptr<QueryBudget>& budget, const Colum
   return out;
 }
 
+Column GatherValidityOnly(const std::shared_ptr<QueryBudget>& budget, const Column& col,
+                          std::span<const uint32_t> selection) {
+  if (!col.validity.size()) return {};
+  const size_t n = selection.size();
+  MutableBuffer vb = MutableBuffer::Allocate(budget, (n + 7) / 8);
+  std::memset(vb.data(), 0, vb.size());
+  const auto* validity = reinterpret_cast<const uint8_t*>(col.validity.data());
+  for (size_t i = 0; i < n; ++i) {
+    if (bits::GetBit(validity, col.offset + selection[i])) {
+      vb.data()[i / 8] |= std::byte(1u << (i % 8));
+    }
+  }
+  return {{}, std::move(vb).Freeze(), 0, 0};
+}
+
 Column DecodeStringsSelected(const std::shared_ptr<QueryBudget>& budget, const Column& col,
                              std::span<const uint32_t> selection) {
   const auto* dict = detail::Dictionary(col);
+  if (dict) DictFilterHooks().decoded_texts.fetch_add(selection.size(), std::memory_order_relaxed);
   const uint8_t width = dict ? dict->offset_width : col.offset_width;
   const StringColumnView view(col);
   return MakeStrings(budget, selection.size(), width, [&](size_t i) { return view.Get(selection[i]); });
@@ -621,6 +637,7 @@ struct KeyColumn {
   KeyColumn(const std::shared_ptr<const ForeignBatches>& batches, const Field& field, size_t column)
       : field(field), texts(*batches, std::span(&column, 1)) {
     if (!HasTextEntries(schema())) return;
+    has_any_dict = true;
     using Place = std::tuple<const void*, const void*, int64_t, int64_t>;
     // All batches stay where they are, so what is at the same place is the same.
     std::map<Place, uint32_t> known;
@@ -755,6 +772,22 @@ struct KeyColumn {
     }
   }
 
+  bool CanReadValidity(const ArrowArray& batch) const {
+    if (!has_any_dict) return false;
+    const auto* col = Array(batch);
+    const auto* values = col ? col->dictionary : nullptr;
+    return values && values->length >= 0 && values->length <= UINT32_MAX &&
+           values->n_buffers == 3 && values->buffers;
+  }
+
+  Column ReadValidity(const std::shared_ptr<const ForeignBatches>& batches, size_t batch, uint64_t begin,
+                      uint64_t rows, const std::shared_ptr<QueryBudget>& budget, bool validated) const {
+    const auto& array = batches->arrays[batch];
+    const std::shared_ptr<void> owner = std::const_pointer_cast<ForeignBatches>(batches);
+    return ReadKeyValidity(schema(), *Array(array), field, array.offset + static_cast<int64_t>(begin),
+                           static_cast<int64_t>(rows), {owner, budget, true}, validated);
+  }
+
   Column Read(const std::shared_ptr<const ForeignBatches>& batches, size_t batch, uint64_t begin, uint64_t rows,
               const std::shared_ptr<QueryBudget>& budget, bool allow_pin,
               std::shared_ptr<const Dictionary>& out_dict) const {
@@ -795,6 +828,7 @@ struct KeyColumn {
   mutable std::atomic<uint64_t> retained_dicts_{0};
   std::vector<uint64_t> filter_cache_min_ratio;
   std::vector<uint32_t> of_batch;  // Or kTexts, if the texts of the batch are read.
+  bool has_any_dict = false;
   bool has_dicts = false;
   bool use = false;
 };
@@ -803,15 +837,23 @@ struct KeyColumn {
 struct Wanted {
   size_t column;
   const KeyColumn* key = nullptr;
-  bool Is(const Wanted& other) const { return column == other.column && key == other.key; }
+  bool validity_only = false;
+  bool Is(const Wanted& other) const {
+    return column == other.column && key == other.key && validity_only == other.validity_only;
+  }
 };
 
 // Columns that are read together.
 struct ColumnSet {
+  struct KeySpec {
+    size_t slot;
+    const KeyColumn* key;
+    bool validity_only = false;
+  };
   ColumnSet(const ForeignBatches& batches, std::span<const size_t> asked, std::span<const Wanted> wanted)
       : size(wanted.size()), others(batches, Others(asked, wanted)) {
     for (size_t slot = 0; slot < size; ++slot) {
-      if (wanted[slot].key) keys.push_back({slot, wanted[slot].key});
+      if (wanted[slot].key) keys.push_back({slot, wanted[slot].key, wanted[slot].validity_only});
       else slots.push_back(slot);
     }
   }
@@ -822,7 +864,7 @@ struct ColumnSet {
     return out;
   }
   size_t size;
-  std::vector<std::pair<size_t, const KeyColumn*>> keys;
+  std::vector<KeySpec> keys;
   std::vector<size_t> slots;  // Of the others.
   Selected others;
 };
@@ -884,7 +926,8 @@ class State final : public ScanState {
         end_row_(projection.end_row),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
         coded_filters_(projection.coded_filters), byte_lengths_(projection.byte_lengths),
-        char_lengths_(projection.char_lengths),
+        char_lengths_(projection.char_lengths), validity_only_(projection.validity_only),
+        validity_filters_(projection.validity_filters),
         predicates_(projection.predicates.begin(), projection.predicates.end()) {
     if (!filtering_) wanted_filters_.clear();
     for (const auto* list : {&wanted_filters_, &wanted_outputs_})
@@ -1066,6 +1109,8 @@ class State final : public ScanState {
                                                all ? std::nullopt : std::optional(selection)));
         } else if (all) {
           c.output.push_back(src);
+        } else if (out.is_validity_only) {
+          c.output.push_back(GatherValidityOnly(budget_, src, selection));
         } else if (detail::Dictionary(src)) {
           c.output.push_back(GatherCodedColumn(budget_, src, selection));
         } else {
@@ -1157,6 +1202,7 @@ class State final : public ScanState {
     bool is_length = false;
     bool is_char_length = false;
     bool decode_selected = false;
+    bool is_validity_only = false;
     size_t at = 0;
   };
   struct alignas(64) Context {
@@ -1253,6 +1299,7 @@ class State final : public ScanState {
       const Column col = At(first_cols, filters_[fi], row);
       if (filter_decode_[fi]) {
         if (const auto* dict = detail::Dictionary(col)) {
+          DictFilterHooks().decoded_texts.fetch_add(count, std::memory_order_relaxed);
           const StringColumnView view(col);
           slice.push_back(MakeStrings(budget_, static_cast<size_t>(count), dict->offset_width,
                                       [&](size_t r) { return view.Get(r); }));
@@ -1277,6 +1324,8 @@ class State final : public ScanState {
       }
       if (out.is_length || out.is_char_length) {
         sizer.fixed_per_row += 9;
+      } else if (out.is_validity_only) {
+        if (compacting) sizer.fixed_per_row += 1;
       } else if (!compacting) {
         // Uncompacted non-decoded outputs are passed through zero-copy in Hydrate/Outputs.
       } else if (detail::Dictionary(col)) {
@@ -1524,6 +1573,7 @@ class State final : public ScanState {
         ++n;
       }
       hooks.lazy_blocks.fetch_add(1, std::memory_order_relaxed);
+      hooks.decoded_texts.fetch_add(n, std::memory_order_relaxed);
       const Column decoded = MakeStrings(budget_, n, width, [&](size_t i) {
         return view.Get(all ? (off + i) : out[off + i]);
       });
@@ -1653,7 +1703,9 @@ class State final : public ScanState {
     CheckBatches(*batches_, table_->schema, columns_);
     ChooseColumns();
     uint64_t part_rows = kPartRows;
-    const size_t coded_cols = first_columns_->keys.size() + later_columns_->keys.size();
+    size_t coded_cols = 0;
+    for (const auto& spec : first_columns_->keys) if (!spec.validity_only) ++coded_cols;
+    for (const auto& spec : later_columns_->keys) if (!spec.validity_only) ++coded_cols;
     if (coded_cols) {
       // ReadKey allocates ~4.125 bytes/row when dictionary entries have nulls or indices widen.
       part_rows = std::min<uint64_t>(kPartRows, std::max<uint64_t>(64, PerContextShare() / (coded_cols * 5)));
@@ -1691,14 +1743,16 @@ class State final : public ScanState {
   // What is read first, what only if a row passes, and which keys come as numbers.
   void ChooseColumns() {
     const auto contains = [](const std::vector<size_t>& set, size_t column) { return std::ranges::find(set, column) != set.end(); };
-    const auto wanted_key = [&](size_t column, bool require_worth = true) -> KeyColumn* {
+    const auto wanted_key = [&](size_t column, bool require_worth = true, bool allow_empty_dict = false) -> KeyColumn* {
       auto key = std::ranges::find(keys_, column, [](const auto& known) { return known.first; });
       if (key == keys_.end()) {
         const auto place = static_cast<size_t>(std::ranges::find(columns_, column) - columns_.begin());
         keys_.emplace_back(column, std::make_unique<KeyColumn>(batches_, table_->schema.fields[column], place));
         key = std::prev(keys_.end());
       }
-      return (require_worth ? key->second->use : key->second->has_dicts) ? key->second.get() : nullptr;
+      const bool ok = allow_empty_dict ? key->second->has_any_dict
+                                       : (require_worth ? key->second->use : key->second->has_dicts);
+      return ok ? key->second.get() : nullptr;
     };
     const auto wanted = [&](size_t column, const std::vector<size_t>& coded, bool require_worth = true) {
       Wanted out{column};
@@ -1715,40 +1769,70 @@ class State final : public ScanState {
       return static_cast<size_t>(at);
     };
     for (const auto column : wanted_filters_) {
-      auto w = wanted(column, coded_filters_);
+      Wanted w{column};
       bool decode_filter = false;
-      if (!w.key && table_->schema.fields[column].type.has_byte_offsets()) {
-        if (const auto* key = wanted_key(column, false)) {
+      if (contains(validity_filters_, column) && table_->schema.fields[column].type.has_byte_offsets()) {
+        if (const auto* key = wanted_key(column, false, true)) {
           w.key = key;
-          decode_filter = true;
-          has_decode_filter_ = true;
+          w.validity_only = true;
+        }
+      }
+      if (!w.key) {
+        w = wanted(column, coded_filters_);
+        if (!w.key && table_->schema.fields[column].type.has_byte_offsets()) {
+          if (const auto* key = wanted_key(column, false)) {
+            w.key = key;
+            decode_filter = true;
+            has_decode_filter_ = true;
+          }
         }
       }
       filters_.push_back(add(first, w));
-      filter_keys_.push_back(decode_filter ? nullptr : w.key);
+      filter_keys_.push_back((decode_filter || w.validity_only) ? nullptr : w.key);
       filter_decode_.push_back(decode_filter);
     }
     for (const auto column : wanted_outputs_) {
       const bool is_len = contains(byte_lengths_, column);
       const bool is_char_len = !is_len && contains(char_lengths_, column);
+      const bool is_valid_only = !is_len && !is_char_len && contains(validity_only_, column) &&
+                                 table_->schema.fields[column].type.has_byte_offsets();
       if (is_len || is_char_len) ++byte_length_cols_;
-      Wanted output = is_len        ? wanted(column, byte_lengths_, false)
-                    : is_char_len   ? wanted(column, char_lengths_, false)
-                                    : wanted(column, coded_text_, true);
-      // Keep dictionary text/binary outputs coded in first/later and decode in byte-bounded slices charged to budget_
-      // so 32-bit offsets cannot overflow and tight memory limits are enforced.
+      Wanted output{column};
       bool decode_sel = false;
-      if (!is_len && !is_char_len && !output.key && table_->schema.fields[column].type.has_byte_offsets()) {
-        if (const auto* key = wanted_key(column, false)) {
+      bool out_valid_only = false;
+      if (is_len) {
+        output = wanted(column, byte_lengths_, false);
+      } else if (is_char_len) {
+        output = wanted(column, char_lengths_, false);
+      } else if (is_valid_only) {
+        // Reuse an already-read key column in `first` rather than reading the column a second time.
+        const auto existing = std::ranges::find_if(first, [&](const Wanted& w) {
+          return w.column == column && w.key != nullptr;
+        });
+        if (existing != first.cend()) {
+          output = *existing;
+          out_valid_only = true;
+        } else if (const auto* key = wanted_key(column, false, true)) {
           output.key = key;
-          decode_sel = true;
-          has_decode_selected_ = true;
+          output.validity_only = true;
+          out_valid_only = true;
+        }
+      } else {
+        output = wanted(column, coded_text_, true);
+        // Keep dictionary text/binary outputs coded in first/later and decode in byte-bounded slices charged to budget_
+        // so 32-bit offsets cannot overflow and tight memory limits are enforced.
+        if (!output.key && table_->schema.fields[column].type.has_byte_offsets()) {
+          if (const auto* key = wanted_key(column, false)) {
+            output.key = key;
+            decode_sel = true;
+            has_decode_selected_ = true;
+          }
         }
       }
       const bool early = !filtering_ || find(first, output) != first.cend();
       const size_t at = add(early ? first : later, output);
-      outputs_.push_back({early, is_len, is_char_len, decode_sel, at});
-      output_keys_.push_back((is_len || is_char_len || decode_sel) ? nullptr : output.key);
+      outputs_.push_back({early, is_len, is_char_len, decode_sel, out_valid_only, at});
+      output_keys_.push_back((is_len || is_char_len || decode_sel || out_valid_only) ? nullptr : output.key);
       char_len_keys_.push_back(is_char_len ? output.key : nullptr);
     }
     // Keep only entry filters whose filter column actually resolved to a KeyColumn.
@@ -1789,10 +1873,19 @@ class State final : public ScanState {
         }
       }
     }
-    for (const auto& [slot, key] : set.keys)
-      columns[slot] = key->of_batch[part.batch] == KeyColumn::kTexts
-                          ? Columns(read(key->texts)).front()
-                          : key->Read(batches_, part.batch, part.begin, part.rows, budget_, allow_pin, out_dicts[slot]);
+    for (const auto& spec : set.keys) {
+      if (spec.validity_only) {
+        columns[spec.slot] = spec.key->CanReadValidity(batches_->arrays[part.batch])
+                                 ? spec.key->ReadValidity(batches_, part.batch, part.begin, part.rows, budget_,
+                                                          table_->validated)
+                                 : Columns(read(spec.key->texts)).front();
+      } else {
+        columns[spec.slot] = spec.key->of_batch[part.batch] == KeyColumn::kTexts
+                                 ? Columns(read(spec.key->texts)).front()
+                                 : spec.key->Read(batches_, part.batch, part.begin, part.rows, budget_, allow_pin,
+                                                  out_dicts[spec.slot]);
+      }
+    }
     out = std::move(columns);
   }
   static Column At(std::span<const Column> columns, size_t column, uint64_t row) {
@@ -1818,6 +1911,7 @@ class State final : public ScanState {
             DecodeCharLengths(c.query, budget_, dict_meta, dict_rows, col, c.count, selection, selection.has_value()));
       } else if (output.decode_selected && detail::Dictionary(col)) {
         const auto* dict = detail::Dictionary(col);
+        DictFilterHooks().decoded_texts.fetch_add(c.count, std::memory_order_relaxed);
         const StringColumnView view(col);
         c.output.push_back(MakeStrings(budget_, static_cast<size_t>(c.count), dict->offset_width,
                                        [&](size_t r) { return view.Get(r); }));
@@ -1832,7 +1926,8 @@ class State final : public ScanState {
   BudgetResource resource_;
   const bool filtering_;
   const uint64_t end_row_;
-  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_, char_lengths_;  // See ScanProjection.
+  std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, coded_filters_, byte_lengths_, char_lengths_,
+      validity_only_, validity_filters_;  // See ScanProjection.
   std::vector<std::shared_ptr<const BoundExpr>> predicates_;
   std::vector<EntryFilter> entry_filters_;
   bool errors_wait_ = false;
@@ -2046,6 +2141,7 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   auto table = std::make_shared<TableInMemory>();
   table->schema = schema;
   table->rows = total_rows;
+  table->validated = true;
   table->dictionary_columns.resize(schema.fields.size(), 0);
   for (size_t c = 0; c < schema.fields.size(); ++c) {
     const auto* child = batches->schema.value.children[batches->places[c]];

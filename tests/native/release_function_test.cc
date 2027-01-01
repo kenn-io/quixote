@@ -220,6 +220,32 @@ void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::strin
   CHECK(!stream.Next());
 }
 
+// The same for a batch of the left side, `t`. A context lets go of it when the first join is done with it, goes on with the rows in the
+// second join, and holds some of them there when its step ends. The function runs after the step, so another thread can go on with that
+// context. In the middle of the step nobody could, and there would be no result.
+const std::vector<std::string> kLeftSides{
+    "SELECT sum(u.i + v.i) AS n FROM t JOIN u USING (k) JOIN v USING (k)",
+    "SELECT sum(u.i + v.i) AS n FROM t LEFT JOIN u USING (k) LEFT JOIN v USING (k)",
+};
+void LeftSideWaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::string& statement) {
+  // Only one column of a batch tells when it goes. With two of them, two threads could wait for one batch.
+  const Size size{.batches = 6, .rows = 200, .only_keys = true}, one{.batches = 1, .rows = 100};
+  for (int waits = 0; waits < size.batches; ++waits) {
+    std::latch received(1);
+    std::atomic<bool> done = false;
+    const auto go_on = [&] { if (!done.exchange(true)) received.count_down(); };
+    Session session(runtime, 32 << 20);
+    session.RegisterQuery("t", session.FromSource(std::make_shared<ForeignRows>(size,
+        [&, caller = std::this_thread::get_id()](int batch) { if (batch == waits && std::this_thread::get_id() != caller) received.wait(); },
+        [&](int batch) { if (batch > size.batches) go_on(); })));  // As above, if the query fails.
+    for (const std::string name : {"u", "v"}) session.RegisterQuery(name, session.FromSource(std::make_shared<ForeignRows>(one)));
+    auto stream = session.Sql(statement).Stream({.max_contexts = 2});
+    CHECK(stream.Next()->num_rows() == 1);
+    go_on();
+    CHECK(!stream.Next());
+  }
+}
+
 // The query fails, for example because there is not enough memory. The release function of a batch waits until the source
 // has nothing more to do. If the step that fails holds this batch, the query has to know of the error before, or nobody
 // tells the source. Returns whether the release function has waited.
@@ -278,6 +304,11 @@ int main(int argc, char** argv) {
     for (const auto& statement : *statements)
       if (only.empty() || only == statement)
         for (const int at : {0, 3, Size{}.batches - 1}) Cancels(runtime, statement, at);
+  for (const auto& statement : kLeftSides) {
+    if (!only.empty() && only != statement) continue;
+    std::cerr << "left side: " << statement << "\n";
+    LeftSideWaitsForTheResult(runtime, statement);
+  }
   // The I/O threads read both sides, write what does not fit, and can wait in a release function.
   const auto directory = MakeTestDirectory("quixote-release");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};

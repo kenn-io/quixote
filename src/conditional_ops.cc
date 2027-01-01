@@ -52,6 +52,15 @@ void LoadBlock(const Vector& from, const LaneRows& rows, Block<std::string_view>
   }
   // The bytes under a null are never read, only their place.
   const auto& column = *from.string_column;
+  if (Dictionary(column)) {
+    const StringColumnView view(column);
+    const uint64_t base = from.offset - column.offset;
+    for (uint64_t i = 0; i < rows.count; ++i) {
+      const auto sv = view.Get(base + rows[i]);
+      to[i] = sv.value_or(std::string_view{});
+    }
+    return;
+  }
   const auto* bytes = reinterpret_cast<const char*>(column.values.data());
   for (uint64_t i = 0; i < rows.count; ++i) {
     const auto row = from.offset + rows[i];

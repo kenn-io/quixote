@@ -570,8 +570,9 @@ struct ColumnCursor {
   PageInput input;
   ColumnReader reader;
 };
-// About what a reader takes. `passing` is the part of `all` that the next stage takes for a batch, once it has that.
-struct ReaderNeeds { uint64_t all = 0, passing = 0; };
+// About what a reader takes. `passing` is the part of `all` that the next stage takes for a batch, once it has that. A batch of
+// `rows` rows takes `batch` with its texts.
+struct ReaderNeeds { uint64_t all = 0, passing = 0, batch = 0, rows = 1; };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
       : decoder(budget), columns(resource), chunks(resource), needed_all(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
@@ -716,6 +717,7 @@ class State final : public ScanState {
     return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
   }
   bool HasToRest(const QueryState&, std::size_t) const override;
+  bool OneMoreCanWait(std::size_t index, uint64_t rows) const override;
   void CallerMayStop() override { caller_may_stop_ = true; }
   size_t Readers(const QueryState&) const;
   bool IsSurplus(const QueryState&, std::size_t index) const;
@@ -743,7 +745,9 @@ class State final : public ScanState {
   // leaves their rows. That can happen to all of them at once. So all have to fit into the limit with all that they need,
   // whatever they have now. And beside the memory of the other stages as much as this one needs has to stay free, or what the
   // rows of all others take in the next stage.
-  bool HasRoom(uint64_t needed, uint64_t starting, uint64_t bytes) const;
+  bool HasRoom(uint64_t needed, uint64_t starting, const ReaderNeeds& needs) const;
+  uint64_t RowBytes(const ReaderNeeds& needs, uint64_t rows) const;
+  uint64_t ConsumerNeeds(const ReaderNeeds& needs) const { return 2 * RowBytes(needs, consumer_rows_) + consumer_bytes_; }
   ReaderNeeds Needs(const Range&) const;
   // Whether no context reads any more.
   bool EndRead(Context&);
@@ -808,6 +812,8 @@ class State final : public ScanState {
   // first payload column. The columns read with or after it stay contiguous.
   const TopKCutoff* cutoff_ = nullptr;
   bool passes_places_ = false;  // Whether the next stage makes a column with the place of each row.
+  bool batch_waits_ = false;  // See ScanProjection, also for the next ones.
+  uint64_t made_row_bytes_ = 0, consumer_rows_ = 0, consumer_bytes_ = 0;
   bool key_filter_ = false;
   // The bound of a text key, which selects row groups but no rows.
   const TopKCutoff* text_cutoff_ = nullptr;
@@ -1349,7 +1355,7 @@ class Plan final : public ScanPlan {
         }
       }
     };
-    double bytes = 0, largest = 0, passing = 0;
+    double bytes = 0, largest = 0, passing = 0, texts = 0;
     double zstd = 0, brotli = 0, gzip = 0;  // The working memory of these. All columns share the first one.
     auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     early = std::min(early, columns.size());
@@ -1368,12 +1374,13 @@ class Plan final : public ScanPlan {
         const auto values = batch * std::max(positive(column.values) / all, 1.0) * width;
         bytes += dictionary + 2 * values;
         passing += values;
-        if (text) bytes += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
+        if (text) texts += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
       });
     }
     // A damaged footer can say anything.
-    bytes += largest + zstd + gzip + brotli;
-    return {static_cast<uint64_t>(std::min(bytes, 1e15)), static_cast<uint64_t>(std::min(passing, 1e15))};
+    bytes += texts + largest + zstd + gzip + brotli;
+    const auto whole = [](double n) { return static_cast<uint64_t>(std::min(n, 1e15)); };
+    return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1)};
   }
   // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
   // boundary between them, and each part decodes the dictionaries again.
@@ -2011,6 +2018,10 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   }
   (projection.cutoff && projection.cutoff->is_text() ? text_cutoff_ : cutoff_) = projection.cutoff;
   passes_places_ = projection.require_positions;
+  batch_waits_ = projection.batch_waits;
+  made_row_bytes_ = projection.made_row_bytes;
+  consumer_rows_ = projection.consumer_rows;
+  consumer_bytes_ = projection.consumer_bytes;
   if (text_cutoff_) OrderByText();
   if (cutoff_) {
     key_filter_ = eager_columns_ && selected_.front() == cutoff_->column;
@@ -2497,17 +2508,33 @@ ReaderNeeds State::Needs(const Range& range) const {
     needs.all += places - needs.passing;
     needs.passing = places;
   }
+  const auto made = needs.rows * made_row_bytes_;
+  needs.all += made;
+  needs.batch += made;
+  if (batch_waits_) needs.all += needs.batch;
   return needs;
 }
 
-bool State::HasRoom(uint64_t needed, uint64_t starting, uint64_t bytes) const {
+// What so many rows take once they have been read. Texts are as long as they are on average.
+uint64_t State::RowBytes(const ReaderNeeds& needs, uint64_t rows) const {
+  return static_cast<uint64_t>(std::min(static_cast<double>(needs.batch) / static_cast<double>(needs.rows) * static_cast<double>(rows), 1e15));
+}
+
+bool State::HasRoom(uint64_t needed, uint64_t starting, const ReaderNeeds& needs) const {
   auto& state = *budget_->state();
   const uint64_t free = state.Available(), limit = state.limit;
-  if (limit - limit / 8 >= needed + bytes &&
-      free - free / 8 >= starting + bytes + std::max(bytes, counts_->passing.load(std::memory_order_seq_cst))) return true;
+  if (limit - limit / 8 >= needed + needs.all + ConsumerNeeds(needs) &&
+      free - free / 8 >= starting + needs.all + std::max(needs.all, counts_->passing.load(std::memory_order_seq_cst))) return true;
   // The memory of some queries is set aside before they start, and it is enough for all contexts.
   std::lock_guard lock(state.ledger->mutex);
   return state.reservation < state.limit;
+}
+
+bool State::OneMoreCanWait(size_t index, uint64_t rows) const {
+  if (index >= contexts_.size()) return true;  // It gets no rows.
+  const uint64_t limit = budget_->state()->limit;
+  const auto& needs = contexts_[index].needs;
+  return limit - limit / 8 >= counts_->needed.load(std::memory_order_relaxed) + RowBytes(needs, rows + needs.rows) + ConsumerNeeds(needs);
 }
 
 // The next part if a context may take it. Each one holds the pages and the values that it works on. So a further one
@@ -2526,7 +2553,7 @@ std::optional<State::Part> State::MayRead(Context& context, bool larger) {
     const bool first = counts_->readers.fetch_add(1, std::memory_order_seq_cst) == 0;
     const auto needed = counts_->needed.fetch_add(context.needs.all, std::memory_order_seq_cst);
     const auto starting = counts_->starting.fetch_add(context.starting, std::memory_order_seq_cst);
-    if (!part.range || (first && !counts_->InUse()) || HasRoom(needed, starting, context.needs.all)) {
+    if (!part.range || (first && !counts_->InUse()) || HasRoom(needed, starting, context.needs)) {
       if (noted) counts_->resting.fetch_sub(1, std::memory_order_seq_cst);
       return part;
     }
@@ -2563,7 +2590,7 @@ bool State::EndRead(Context& context) {
 void State::NoteRoom(QueryState& query, bool nobody_reads) {
   if (!counts_->resting.load(std::memory_order_seq_cst)) return;
   const auto part = NextPart(query.OthersWork());
-  if (!nobody_reads && part.range && !HasRoom(counts_->needed.load(std::memory_order_seq_cst), counts_->starting.load(std::memory_order_seq_cst), Needs(*part.range).all)) return;
+  if (!nobody_reads && part.range && !HasRoom(counts_->needed.load(std::memory_order_seq_cst), counts_->starting.load(std::memory_order_seq_cst), Needs(*part.range))) return;
   counts_->room.fetch_add(1, std::memory_order_seq_cst);
   query.Wake();
 }
