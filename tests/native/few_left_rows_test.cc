@@ -22,9 +22,9 @@ using namespace quixote;
 
 namespace {
 struct Few {
-  explicit Few(uint64_t rows) { detail::FewRows().rows = rows; }
-  ~Few() { detail::FewRows().rows = usual; }
-  const uint64_t usual = detail::FewRows().rows;
+  explicit Few(uint64_t rows, uint64_t bytes = detail::FewRows().bytes) { detail::FewRows().rows = rows, detail::FewRows().bytes = bytes; }
+  ~Few() { detail::FewRows().rows = usual_rows, detail::FewRows().bytes = usual_bytes; }
+  const uint64_t usual_rows = detail::FewRows().rows, usual_bytes = detail::FewRows().bytes;
 };
 struct Answer {
   std::vector<std::string> rows;
@@ -35,7 +35,8 @@ Answer Run(const Query& query) {
   Answer out;
   for (const auto& batch : table.batches())
     for (uint64_t row = 0; row < batch.num_rows(); ++row) out.rows.push_back(detail::ShowRow(batch, row));
-  for (const auto& op : table.profile()->operators) {
+  const auto profile = *table.profile();
+  for (const auto& op : profile.operators) {
     if (op.name == "WindowJoin" || op.name == "AsofJoin") out.taken = op.build_rows;
     if (op.name == "ParquetScan") out.skipped = op.row_groups_pruned;
   }
@@ -111,6 +112,7 @@ void TheRightSideGivesWhatCounts(Session& session) {
     }
   }
 }
+<<<<<<< HEAD
 
 // The same for a hash join with a range. The few rows are in memory there, and the scan of the other side hears where their ranges begin and end.
 void TheScanOfAJoinGivesWhatCounts(Session& session) {
@@ -137,7 +139,8 @@ void TheScanOfAJoinGivesWhatCounts(Session& session) {
       const auto query = session.Sql("WITH quotes AS (SELECT * FROM " + std::string(file ? "file" : "memory") + ") SELECT count(*) AS n, sum(q.bid)::BIGINT AS bids, min(q.ts) AS first, max(q.ts) AS last FROM " + join.sql);
       const auto run = [&](uint64_t& probed) {
         const auto table = query.Collect({.profile = true});
-        for (const auto& op : table.profile()->operators) if (op.name == "HashJoin") probed = op.probe_rows;
+        const auto profile = *table.profile();
+        for (const auto& op : profile.operators) if (op.name == "HashJoin") probed = op.probe_rows;
         return detail::ShowRow(table.batches().front(), 0);
       };
       uint64_t all = 0, some = 0;
@@ -148,6 +151,26 @@ void TheScanOfAJoinGivesWhatCounts(Session& session) {
     }
   }
 }
+||||||| 5cab312dc
+=======
+
+// A batch takes memory even if it has only one row. So twelve trades in one batch each can be too many where twelve in one batch are few.
+void SmallBatchesCount(Session& session) {
+  std::vector<Batch> rows;
+  for (int row = 0; row < 12; ++row) {
+    const auto one = session.Sql("SELECT * FROM trades ORDER BY at LIMIT 1 OFFSET " + std::to_string(row)).Collect();
+    rows.push_back(one.batches().front());
+  }
+  session.RegisterTable("single", Table::FromBatches(rows.front().schema(), rows));
+  const auto quotes = session.Sql("SELECT k, ts, bid FROM memory");
+  for (const auto& [left, taken] : {std::pair{"trades", 94}, {"single", 3000}}) {
+    const Few few(100, 4096);
+    const auto query = session.Sql(std::string("SELECT * FROM ") + left).WindowJoin(quotes, {"k"}, {"k"}, "at", "ts", {CountRows().Alias("n")}, {Seconds(-30), Seconds(0)});
+    const auto got = Run(query);
+    if (got.rows.size() != 12 || got.taken != static_cast<uint64_t>(taken)) throw std::runtime_error(std::string(left) + ": the join got " + std::to_string(got.taken) + " rows");
+  }
+}
+>>>>>>> perf/few-left-rows
 }  // namespace
 
 int main() {
@@ -155,5 +178,10 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   Tables tables(dir.generic_string());
   RUN(TheRightSideGivesWhatCounts(tables.session));
+<<<<<<< HEAD
   RUN(TheScanOfAJoinGivesWhatCounts(tables.session));
+||||||| 5cab312dc
+=======
+  RUN(SmallBatchesCount(tables.session));
+>>>>>>> perf/few-left-rows
 }
