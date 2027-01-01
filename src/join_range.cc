@@ -390,7 +390,8 @@ void RangeSearch::Free() noexcept {
 void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t rows, uint64_t free, const QueryState& query) {
   const auto places = Places(rows), words = (uint64_t{rows} + 63) / 64, bytes = Bytes(terms_, rows);
   const bool fits = from_disk_ ? bytes + readers_.size() * sizeof(Bounds) <= free / kShare : bytes <= free / kShare;
-  if (places >= kPlaced || bytes > std::numeric_limits<std::size_t>::max() || !fits)
+  if (places >= kPlaced || bytes > std::numeric_limits<std::size_t>::max() ||
+      bytes > RangeLimits().max_index_bytes.load(std::memory_order_relaxed) || !fits)
     return off_.store(true, std::memory_order_relaxed);
   try {
     budget_->state()->AddSpare(this, [](void* self) noexcept { static_cast<RangeSearch*>(self)->GiveBack(); });
