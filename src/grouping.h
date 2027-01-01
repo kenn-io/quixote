@@ -152,6 +152,8 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> parallel_headroom_spills{0};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
+// Lets a test hold a context that has collected the values of a batch and has not yet looked at what the next one can add.
+std::function<void()>& AfterCollecting();
 // The decoded text a scan can hold of a column with 32-bit offsets. A test
 // sets less, to let a small budget keep a large table.
 std::atomic<uint64_t>& LargestTextBatch();
