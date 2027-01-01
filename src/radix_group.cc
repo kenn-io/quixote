@@ -2613,17 +2613,19 @@ bool RadixGroupState::GroupTheBest(size_t p, const GroupTopK& limit, size_t max_
     return false;
   };
   if (!part.choice) {
-    // When the table of the counts grows, the last one is there too, which is half as large. And in the end each row may have to
-    // become a group while the counts are there. Without room for that, nothing may have changed yet: DrainQueue makes its table as
-    // large as it has to be before the first group is in it. As in Pipeline::WaitingGroupBytes a text has an entry in a pool, and a
-    // place in its lookup. A wide number is stored like a text. Arrays that grow are there twice for a moment.
-    const size_t queued = part.queued_rows.load(std::memory_order_relaxed);
+    // Ask for all that can be there at once beside the rows. Without room for it, nothing may have changed yet: DrainQueue makes its
+    // table as large as it has to be before the first group is in it. In the end each row may have to become a group while the
+    // counts are there. When a table grows, the last one is there too: of the counts it is half as large, and the arrays of the
+    // groups can be as large, also those of groups that are there already. As in Pipeline::WaitingGroupBytes a text has an entry in
+    // a pool, and a place in its lookup, and a wide number is stored like a text.
+    const size_t most = state.size() + part.queued_rows.load(std::memory_order_relaxed);
     size_t group = group_bytes_ / 2;
     for (const auto& key : layout_.keys) group += key.kind == RadixGroupLayout::KeyKind::Text ? 32 : key.kind == RadixGroupLayout::KeyKind::WideDecimal128 ? 48 : 0;
-    uint64_t groups = queued * group;
+    uint64_t groups = most * group;
     for (const auto& block : part.queue) groups += block.text_bytes();
     for (const auto& batch : part.partial_batches) groups += EncodedBytes(batch);
-    const auto needed = sizeof(Partition::Choice) + HashCounts::Bytes(state.size() + queued) / 2 * 3 + 2 * groups;
+    const uint64_t picked = chunk_rows_ * stride + (layout_.text_offsets.empty() ? 0 : kChunkTextBytes);
+    const uint64_t needed = sizeof(Partition::Choice) + picked + HashCounts::Bytes(most) / 2 * 3 + 2 * groups;
     if (needed > FreeBytes() / std::min(workers_.size(), num_partitions_)) return group_all();
     const std::pmr::polymorphic_allocator<Partition::Choice> allocator(table_resource_);
     part.choice = std::allocate_shared<Partition::Choice>(allocator, table_resource_);
