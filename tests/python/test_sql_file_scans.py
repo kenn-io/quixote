@@ -1,5 +1,6 @@
 """References to one file in a SQL statement share its metadata."""
 import os
+import time
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -46,6 +47,8 @@ def footer_bytes(path):
     "COPY (WITH unused AS (SELECT * FROM t) SELECT x FROM live) TO '{out}' (FORMAT PARQUET)",
 ])
 def test_a_running_statement_does_not_hold_a_file_it_does_not_read(session, path, tmp_path, statement):
+    # The session keeps the footers of files that have not changed for a while. Of one from the future it does not know that.
+    os.utime(path, (time.time() + 3600,) * 2)
     held = []
 
     def batches():

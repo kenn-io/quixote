@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+// A window join or an as-of join with few left rows tells the scan on its right side which times and keys it needs, see
+// timeseries/left_first.h. That changes what is read, and no answer. So every join here also runs without it, and that answer is right.
+// The random joins in window_join_test and asof_join_test, which know their answers, run with few rows and with more, too.
+#include <algorithm>
+#include <filesystem>
+#include <optional>
+#include <random>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "batches_source.h"
+#include "quixote/parquet.h"
+#include "quixote/profile.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "show_row.h"
+#include "test_platform.h"
+#include "timeseries/left_first.h"
+#include "timeseries/series_probe.h"
+
+using namespace quixote;
+
+namespace {
+struct Few {
+  explicit Few(uint64_t rows, uint64_t bytes = detail::FewRows().bytes) { detail::FewRows().rows = rows, detail::FewRows().bytes = bytes; }
+  ~Few() { detail::FewRows().rows = usual_rows, detail::FewRows().bytes = usual_bytes; }
+  const uint64_t usual_rows = detail::FewRows().rows, usual_bytes = detail::FewRows().bytes;
+};
+struct Answer {
+  std::vector<std::string> rows;
+  uint64_t taken = 0, skipped = 0;  // the right rows that the join gets, and the row groups that the last scan does not read
+};
+Answer Run(const Query& query) {
+  const auto table = query.Collect({.profile = true});
+  Answer out;
+  for (const auto& batch : table.batches())
+    for (uint64_t row = 0; row < batch.num_rows(); ++row) out.rows.push_back(detail::ShowRow(batch, row));
+  const auto profile = *table.profile();
+  for (const auto& op : profile.operators) {
+    if (op.name == "WindowJoin" || op.name == "AsofJoin") out.taken = op.build_rows;
+    if (op.name == "ParquetScan") out.skipped = op.row_groups_pruned;
+  }
+  return out;
+}
+FrameBound Seconds(int64_t n) { return {n, "second"}; }
+
+// A quote each second from 10:00 to 10:50, for three symbols in turn, in a table and in files with and without the smallest and the largest times.
+// A file has 30 row groups. There is a trade every ten seconds from 10:10:00 to 10:11:50, for two of the symbols.
+struct Tables {
+  explicit Tables(const std::string& folder) {
+    EnableParquetSql(session);
+    session.Execute("CREATE TABLE memory AS SELECT range % 3 AS k, 's' || range % 3 AS sym, TIMESTAMP '2026-01-05 10:00:00' + range * INTERVAL 1 SECOND AS ts, range % 7 AS bid FROM range(3000)");
+    session.Execute("CREATE TABLE trades AS SELECT range % 2 AS k, 's' || range % 2 AS sym, TIMESTAMP '2026-01-05 10:10:00' + range * INTERVAL 10 SECOND AS at FROM range(12)");
+    const auto path = folder + "/quotes.parquet";
+    WriteParquet(session.Sql("SELECT * FROM memory"), path, {.row_group_rows = 100, .page_rows = 50});
+    session.Execute("CREATE VIEW file AS SELECT * FROM read_parquet('" + path + "')");
+  }
+  Session session{Runtime::Make({2, 1, 256 << 20}), 128 << 20};
+};
+
+struct Case {
+  std::string name;
+  Query query;
+  uint64_t taken, skipped;
+};
+void Check(const std::vector<Case>& cases, bool file) {
+  for (const auto& test : cases) {
+    const auto all = [&] { const Few none(0); return Run(test.query); }();
+    const auto some = Run(test.query);
+    const auto need = [&](bool good, const std::string& what) { if (!good) throw std::runtime_error(test.name + (file ? " over a file: " : " over a table: ") + what); };
+    need(!all.rows.empty() || test.name == "no left rows", "no rows");
+    need(some.rows == all.rows, "another answer");
+    need(all.taken == 3000, "without it the join got " + std::to_string(all.taken) + " rows");
+    need(some.taken == test.taken, "the join got " + std::to_string(some.taken) + " rows");
+    need(!file || some.skipped == test.skipped, "the scan left out " + std::to_string(some.skipped) + " row groups");
+  }
+}
+
+void TheRightSideGivesWhatCounts(Session& session) {
+  const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids")}, mean{Col("bid").TimeMean().Alias("mean")};
+  const auto trades = session.Sql("SELECT * FROM trades"), one = session.Sql("SELECT * FROM trades WHERE k = 1"), none = session.Sql("SELECT * FROM trades WHERE k > 1"),
+             missing = session.Sql("SELECT k, sym, if(k = 9, at, NULL) AS at FROM trades"), ends = session.Sql("SELECT *, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM trades");
+  for (const bool file : {false, true}) {
+    const auto quotes = session.Sql(std::string("SELECT k, sym, ts, bid FROM ") + (file ? "file" : "memory"));
+    const auto window = [&](const Query& left, TimeRange range, const std::string& by = "k", const std::vector<Expr>& what = {}) {
+      return left.WindowJoin(quotes, {by}, {by}, "at", "ts", what.empty() ? sums : what, std::move(range));
+    };
+    const auto asof = [&](const Query& left, AsofOptions options, const std::string& by = "k") { return left.AsofJoin(quotes, {by}, {by}, "at", "ts", std::move(options)); };
+    const auto held = [](FrameBound age) { return TimeRange{.start = Seconds(-30), .end = Seconds(0), .valid_at_start = true, .valid_for = std::move(age)}; };
+    // The trades need the symbols 0 and 1, and only a number has a range. So two of three quotes are left: 94 of the 141 from 10:09:30 to 10:11:50.
+    Check({{"a window", window(trades, {Seconds(-30), Seconds(0)}), 94, 27},
+           {"a window by a text", window(trades, {Seconds(-30), Seconds(0)}, "sym"), 141, 27},
+           {"a window by one text", window(one, {Seconds(-30), Seconds(0)}, "sym"), 44, 27},
+           {"a window without a start", window(trades, {{}, Seconds(0)}), 474, 22},
+           {"a window without an end", window(trades, {Seconds(0), {}}), 1600, 6},
+           {"a window whose ends are columns", ends.WindowJoin(quotes, {"k"}, {"k"}, "", "ts", sums, {Col("a"), Col("b")}), 91, 27},
+           {"the row that is valid at the start", window(trades, held({})), 474, 22},
+           {"that row if it is not too old", window(trades, held(Seconds(15))), 104, 27},
+           {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 474, 22},
+           {"the last quote", asof(trades, {}), 474, 22},
+           {"the last quote of ten seconds", asof(trades, {.within = Seconds(10)}), 80, 27},
+           {"the next quote", asof(trades, {.forward = true}), 1600, 6},
+           {"the next quote of ten seconds", asof(trades, {.forward = true, .within = Seconds(10)}), 81, 28},
+           {"the last quote of one text", asof(one, {.within = Seconds(10)}, "sym"), 37, 28},
+           {"no left rows", window(none, {Seconds(-30), Seconds(0)}), 0, 0},
+           {"no times", window(missing, {Seconds(-30), Seconds(0)}), 0, 0}},
+          file);
+    // As many rows as the limit are few, and one more is not.
+    for (const uint64_t limit : {12, 11}) {
+      const Few few(limit);
+      Check({{"twelve rows with a limit of " + std::to_string(limit), window(trades, {Seconds(-30), Seconds(0)}), limit == 12 ? 94U : 3000U, limit == 12 ? 27U : 0U}}, file);
+    }
+  }
+}
+
+// A batch takes memory even if it has only one row. So twelve trades in one batch each can be too many where twelve in one batch are few.
+void SmallBatchesCount(Session& session) {
+  std::vector<Batch> rows;
+  for (int row = 0; row < 12; ++row) {
+    const auto one = session.Sql("SELECT * FROM trades ORDER BY at LIMIT 1 OFFSET " + std::to_string(row)).Collect();
+    rows.push_back(one.batches().front());
+  }
+  session.RegisterTable("single", Table::FromBatches(rows.front().schema(), rows));
+  const auto quotes = session.Sql("SELECT k, ts, bid FROM memory");
+  for (const auto& [left, taken] : {std::pair{"trades", 94}, {"single", 3000}}) {
+    const Few few(100, 4096);
+    const auto query = session.Sql(std::string("SELECT * FROM ") + left).WindowJoin(quotes, {"k"}, {"k"}, "at", "ts", {CountRows().Alias("n")}, {Seconds(-30), Seconds(0)});
+    const auto got = Run(query);
+    if (got.rows.size() != 12 || got.taken != static_cast<uint64_t>(taken)) throw std::runtime_error(std::string(left) + ": the join got " + std::to_string(got.taken) + " rows");
+  }
+}
+
+// A grouping takes the memory that is free when it starts. So with little memory the right side comes first, as it cannot make do with less. And
+// each thread needs some for the left rows at hand.
+void ALeftSideThatNeedsMemoryWaits() {
+  struct Limit { uint64_t kib, rows, plain, grouped; };  // and how many right rows the join gets for a left side without and with a grouping
+  for (const auto& [kib, rows, plain, grouped] : {Limit{64 << 10, 10'000, 2, 2}, {1 << 10, 10'000, 2, 10'000}, {400, 3'000, 3'000, 3'000}}) {
+    Session session(Runtime::Make({2, 1, 256 << 20}), kib << 10);
+    session.Execute("CREATE TABLE numbers AS SELECT range AS at FROM range(" + std::to_string(rows) + ")");
+    for (const auto& [left, want] : {std::pair{"SELECT at FROM numbers WHERE at = 1000", plain}, {"SELECT at, count(*) AS c FROM numbers WHERE at = 1000 GROUP BY at", grouped}}) {
+      const auto got = Run(session.Sql(left).WindowJoin(session.Sql("SELECT * FROM numbers"), {}, {}, "at", "at", {CountRows().Alias("n")}, {-1, 0}));
+      if (got.rows.size() != 1 || got.taken != want)
+        throw std::runtime_error(std::string(left) + " with " + std::to_string(kib) + " KiB: the join got " + std::to_string(got.taken) + " rows");
+    }
+  }
+}
+
+// Nobody knows how many rows a stream of the application has. So a grouping of them counts as large, and the right side comes first.
+void AStreamCountsAsLarge(Session& session) {
+  const auto trades = session.Sql("SELECT k, at FROM trades").Collect();
+  const auto taken = [&](const Query& left, const Query& right) {
+    return Run(left.WindowJoin(right, {"k"}, {"k"}, "at", "ts", {CountRows().Alias("n")}, {Seconds(-30), Seconds(0)})).taken;
+  };
+  const auto stream = [&] { return session.FromSource(std::make_shared<BatchesSource>(trades)); };
+  const auto grouped = [](const Query& rows) { return rows.GroupBy({Col("k"), Col("at")}, {CountRows().Alias("c")}); };
+  const auto table = session.Sql("SELECT k, ts, bid FROM memory");
+  for (const auto& [name, got, want] : {std::tuple{"a stream", taken(stream(), table), 94}, {"a grouping of a table", taken(grouped(session.Sql("SELECT k, at FROM trades")), table), 94},
+                                        {"a grouping of a stream", taken(grouped(stream()), table), 3000}})
+    if (got != static_cast<uint64_t>(want)) throw std::runtime_error(std::string(name) + ": the join got " + std::to_string(got) + " rows");
+}
+
+// A limit ends the join before it has taken all the left rows that it looked at. They must go then, and not stay until the end of the query: here
+// that would be 96 KiB for each of forty joins, one after the other, in 2 MiB.
+void ALimitFreesTheLeftRows() {
+  Session session(Runtime::Make({1, 1, 64 << 20}), 2 << 20);
+  session.Execute("CREATE TABLE numbers AS SELECT range AS at FROM range(16)");
+  std::vector<Batch> rows;
+  for (int row = 0; row < 16; ++row) {
+    const auto one = session.Sql("SELECT at FROM numbers WHERE at = " + std::to_string(row)).Collect();
+    rows.push_back(one.batches().front());
+  }
+  const auto table = Table::FromBatches(rows.front().schema(), rows);
+  std::optional<Query> all;
+  for (int part = 0; part < 40; ++part) {
+    // Each row comes in a batch of its own, and the query makes a long text for it.
+    const auto name = "stream_" + std::to_string(part);
+    session.RegisterQuery(name, session.FromSource(std::make_shared<BatchesSource>(table)));
+    const auto one = session.Sql("SELECT at, rpad(at::VARCHAR, 6144, 'x') AS note FROM " + name)
+                         .WindowJoin(session.Sql("SELECT * FROM numbers"), {}, {}, "at", "at", {CountRows().Alias("n")}, {-1, 0}).Limit(1);
+    all = all ? all->UnionAll(one) : one;
+  }
+  if (const auto got = all->Collect().num_rows(); got != 40) throw std::runtime_error(std::to_string(got) + " rows");
+}
+}  // namespace
+
+int main() {
+  const auto dir = MakeTestDirectory("quixote-few-left-rows");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  Tables tables(dir.generic_string());
+  RUN(TheRightSideGivesWhatCounts(tables.session));
+  RUN(SmallBatchesCount(tables.session));
+  RUN(ALeftSideThatNeedsMemoryWaits());
+  RUN(AStreamCountsAsLarge(tables.session));
+  RUN(ALimitFreesTheLeftRows());
+}

@@ -135,6 +135,10 @@ void OnlyRow::Set(const Schema& schema, std::span<const Column> columns) {
   for (auto& [column, value] : values_) value = Constant(schema.fields[column].type, columns[column]);
 }
 
+void OnlyRow::SetValue(size_t column, ExprPtr value) {
+  for (auto& [wanted, known] : values_) if (wanted == column) known = value;
+}
+
 ExprPtr OnlyRow::Value(size_t column) const {
   const auto found = std::ranges::find(values_, column, [](const auto& entry) { return entry.first; });
   return found == values_.end() ? nullptr : found->second;

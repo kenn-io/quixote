@@ -27,6 +27,11 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'astral-sh/setup-uv@v10.3.3'
         - 'jdx/mise-action@v5.6.2'
+    '.github/workflows/vortex.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'astral-sh/setup-uv@v10.3.3'
+        - 'jdx/mise-action@v5.6.2'
     '.github/workflows/wheels.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

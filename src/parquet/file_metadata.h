@@ -9,6 +9,7 @@
 #include <string_view>
 #include "bloom_filter.h"
 #include "file.h"
+#include "held_bytes.h"
 #include "scan.h"
 #include "dremel.h"
 
@@ -133,7 +134,8 @@ class FooterColumns {
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
-  size_t footer_bytes() const { return footer_bytes_; }
+  // Adds to `held` all that this keeps in memory, and later what it decodes more. Call it once, before other threads have this.
+  void CountIn(std::shared_ptr<HeldBytes> held) const;
   // Whether the file ends with this footer, byte for byte.
   bool IsFooterOf(const File&) const;
   const MadeUpColumn* MadeUp(size_t column) const { return made_up_.empty() ? nullptr : made_up_[column].get(); }
@@ -189,6 +191,7 @@ class FooterColumns {
   size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
   std::optional<MetadataCharge> charge_;
+  mutable std::shared_ptr<HeldBytes> held_;  // See CountIn.
   std::unique_ptr<std::atomic<const Column*>[]> columns_;
   bool has_bloom_ = false;
   std::shared_ptr<BloomCache> bloom_cache_;
@@ -254,6 +257,7 @@ class FooterReader {
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
 // With the columns of a `table`, every file must have those instead or a value for them.
+// With `each_whole`, and neither a projection nor a table, each file has its own columns, as if it was alone.
 struct TableFile {
   std::string_view name;  // for errors, also without a `table`
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
@@ -265,7 +269,7 @@ struct TableFile {
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false);
+                                        bool binary_as_string = false, bool each_whole = false);
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
@@ -283,7 +287,8 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
 bool ContradictoryRanges(const ScanProjection&);
 // A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
 Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
-std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
+// Of a column of this type. Nothing for UINT64 if it has numbers beyond INT64_MAX.
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding, const Type&);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,

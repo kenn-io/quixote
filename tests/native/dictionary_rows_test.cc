@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "show_row.h"
 #include "sort.h"
 #include "sql/catalog.h"
@@ -51,6 +53,7 @@ struct Shape {
   size_t empty = 1;            // This batch has no entries, and no texts.
   bool small_numbers = false;  // The numbers have 8 bits, and the query makes wider ones from them.
   bool registered = false;     // All numbers are checked before the queries.
+  bool unaligned = false;      // Numbers and offsets begin at an odd address, as they may.
 };
 struct Coded {
   explicit Coded(const Shape& shape, uint32_t seed) : random(seed), registered(shape.registered) {
@@ -131,9 +134,15 @@ struct Coded {
         small.push_back(uint8_t(present ? numbers.back() : 255));
         row_valid[size_t(r) / 8] |= uint8_t(present << (r % 8));
       }
-      const auto* const number_bytes = shape.small_numbers ? add(std::move(small)) : add(std::move(numbers));
+      const auto add_numbers = [&](std::vector<int32_t> values) -> const void* {
+        if (!shape.unaligned) return add(std::move(values));
+        std::vector<char> bytes_of(values.size() * sizeof(int32_t) + 1);
+        std::memcpy(bytes_of.data() + 1, values.data(), bytes_of.size() - 1);
+        return static_cast<const char*>(add(std::move(bytes_of))) + 1;
+      };
+      const auto* const number_bytes = shape.small_numbers ? add(std::move(small)) : add_numbers(std::move(numbers));
       part->dictionaries[c] = ArrowArray{words, shape.entry_nulls ? -1 : 0, skipped, 3, 0,
-                                         lists({shape.entry_nulls ? add(std::move(valid)) : nullptr, add(std::move(offsets)), add(std::vector<char>(bytes.begin(), bytes.end()))}),
+                                         lists({shape.entry_nulls ? add(std::move(valid)) : nullptr, add_numbers(std::move(offsets)), add(std::vector<char>(bytes.begin(), bytes.end()))}),
                                          nullptr, nullptr, keep, nullptr};
       part->columns[c] = ArrowArray{count, shape.nulls ? -1 : 0, before, 2, 0, lists({shape.nulls ? add(std::move(row_valid)) : nullptr, number_bytes}),
                                     nullptr, &part->dictionaries[c], keep, nullptr};
@@ -277,6 +286,44 @@ void TheSameRowsAsPlainTexts(size_t threads) {
   }
 }
 
+// A text that comes as a number is no more work than a number. So these queries take no more threads than one over a number, and the others
+// take all, because nobody knows how long their texts are. Nobody reads a row for that, and these tables have none to give.
+void NumbersTakeFewThreads() {
+  Session session(MakeTestRuntime({32, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);  // after the runtime, which changes it
+  const Schema schema{{Field{"d", Type::Utf8, true, {}}, Field{"e", Type::Utf8, true, {}}, Field{"v", Type::Int64, false, {}}, Field{"i", Type::Int64, false, {}}}, {}};
+  const auto no_rows = [](auto&&...) -> std::shared_ptr<const interop::ForeignBatches> { throw std::logic_error("a query is not run here"); };
+  const auto add = [&](const std::string& name, uint64_t rows, uint8_t texts) {
+    session.RegisterQuery(name, interop::ScanTable(session, std::make_shared<const interop::TableInMemory>(interop::TableInMemory{
+        .schema = schema, .rows = rows, .dictionary_columns = {texts, texts, 0, 0}, .open = no_rows, .look = no_rows})));
+  };
+  add("t", 100000, 2);
+  add("u", 1, 2);  // so that a join has no more pairs than `t` has rows
+  add("other", 100000, 1);  // The numbers of its dictionaries cannot go on.
+  const auto threads = [&](const std::string& sql) { return detail::InputContexts(detail::QueryAccess::Data(session.Sql(sql)), {}); };
+  const auto few = threads("SELECT v, count(*) AS n FROM t GROUP BY v");
+  CHECK(few == 4);
+  for (const std::string sql : {"SELECT d, count(*) AS n FROM t GROUP BY d", "SELECT v, max(d) AS m, count(e) AS n FROM t GROUP BY v", "SELECT i, d FROM t ORDER BY i LIMIT 10",
+                                "SELECT i FROM t WHERE d = 'x1' AND e LIKE '%2%'", "SELECT count(*) AS n FROM (SELECT d, i FROM t WHERE upper(d) <> 'X') q",
+                                "SELECT d, max(i) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q GROUP BY d"})
+    if (threads(sql) != few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  for (const std::string sql : {
+           "SELECT d, i FROM t", "SELECT d, i FROM t ORDER BY i", "SELECT d, i FROM t ORDER BY i LIMIT 50000",  // These return many texts.
+           "SELECT max(upper(d)) AS m FROM t", "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k", "SELECT max(d) FILTER (WHERE upper(d) > 'X') AS m FROM t",
+           "SELECT max(upper(d)) AS m FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q",
+           "SELECT max(n) AS m FROM (SELECT arg_max(i, d) OVER (PARTITION BY v) AS n FROM t) q",
+           // Here the scan tests each row, or makes long texts.
+           "SELECT i FROM t WHERE d || e > 'x' LIMIT 10", "SELECT count(*) AS n FROM t WHERE d || d > 'x'", "SELECT count(*) AS n FROM t WHERE CAST(d AS BIGINT) > 5",
+           "SELECT count(*) AS n FROM t WHERE d < e",
+           "SELECT count(*) AS n FROM (SELECT d, i FROM t ORDER BY i LIMIT 50000) q WHERE upper(d) <> 'X'",
+           "SELECT d, count(*) AS n FROM other GROUP BY d", "SELECT count(*) AS n FROM other WHERE d = 'x1'",
+           // A join or a UNION gives texts to the next step.
+           "SELECT d, count(*) AS n FROM (SELECT d FROM t UNION ALL SELECT d FROM t) q GROUP BY d",
+           "SELECT count(*) AS n FROM (SELECT d, count(*) AS n FROM t GROUP BY d) q JOIN u ON q.n = u.i AND q.d || u.d > 'x'"})
+    if (threads(sql) <= few) throw std::runtime_error(std::to_string(threads(sql)) + " threads: " + sql);
+  detail::RowsPerContext() = in_tests;
+}
+
 // The scan writes texts out and tells how long they were. From that the query finds how many rows fit into the next step. If a scan does
 // not tell it, a step soon has only a row or two, and these queries take thousands of steps.
 void StepsByTheLengthOfTheTexts() {
@@ -301,6 +348,28 @@ void StepsByTheLengthOfTheTexts() {
       if (op.name == "ArrowScan") steps += op.batches_out;
     if (!steps || steps > 300) throw std::runtime_error(std::to_string(steps) + " steps: " + sql);
     both.Check(sql, true);
+  }
+}
+
+// A table made of these rows has the texts, and the numbers beside them. Batches with dictionaries of their own keep these.
+void TablesKeepTheNumbers() {
+  auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
+  uint32_t seed = 50;
+  for (const Shape& shape : {Shape{}, Shape{.entry_nulls = false, .registered = true}, Shape{.empty = 0, .small_numbers = true}, Shape{.entry_nulls = false, .unaligned = true}}) {
+    const Coded coded(shape, ++seed);
+    const Both both(coded, runtime);
+    const auto run = [&](const std::string& sql) {
+      for (const auto* session : {&both.numbers, &both.texts}) (void)const_cast<Session*>(session)->Execute(sql);
+    };
+    run("CREATE TABLE s AS SELECT * FROM t");
+    const auto stored = std::get<detail::TableCatalogEntry>(detail::CatalogAccess::Get(both.numbers)->database->Lookup("main", "s")->payload).table;
+    size_t numbered = 0;
+    for (const auto& batch : stored.batches()) numbered += detail::TextEntriesOf(detail::Columns(batch)[0]) != nullptr;
+    CHECK(numbered + 1 >= stored.batches().size());  // One has no texts.
+    run("INSERT INTO s SELECT * FROM t WHERE i < 150; DELETE FROM s WHERE i % 11 = 3; UPDATE s SET d = e WHERE v % 7 = 2");
+    for (const std::string sql : {"SELECT * FROM s", "SELECT d, e, count(*) AS n FROM s GROUP BY d, e", "SELECT max(d) AS a, min(e) AS b, count(d) AS c FROM s",
+                                  "SELECT s.d, count(*) AS n FROM s JOIN u ON s.d = u.name WHERE s.e <> 'x' GROUP BY s.d", "SELECT d, e, i FROM s ORDER BY d, e, i, v LIMIT 30"})
+      both.Check(sql, true);
   }
 }
 
@@ -365,6 +434,29 @@ void JoinsHandOnTheOtherColumns() {
   }
 }
 
+// With little memory the scan takes few rows at a time if their texts are long. But here only the numbers of the texts go through the join to
+// the sort or the grouping, and a row of those is short.
+void LongTextsDoNotMakeShortSteps() {
+  auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 40000, .batches = 1, .words = 30, .longest = 900, .nulls = false, .entry_nulls = false, .empty = 9}, 61);
+  const Both both(coded, runtime);
+  const auto check = [&](const std::string& sql, bool few) {
+    const auto profile = both.numbers.Sql(sql).Collect({.memory_limit = uint64_t{6} << 20, .profile = true}).profile();
+    uint64_t steps = 0;
+    for (const auto& op : profile->operators)
+      if (op.name == "ArrowScan") steps += op.batches_out;
+    if (!steps || (steps <= 30) != few) throw std::runtime_error(std::to_string(steps) + " steps: " + sql);
+    both.Check(sql, true);
+  };
+  check("SELECT i FROM (SELECT d, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i LIMIT 50) q WHERE d > ''", true);
+  check("SELECT t.i, t.d FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i LIMIT 50", true);
+  check("SELECT t.d, count(*) AS n FROM t LEFT JOIN u ON t.i = u.i GROUP BY t.d ORDER BY n, t.d LIMIT 5", true);
+  check("SELECT d, i FROM t WHERE d <> 'x' AND EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i LIMIT 50", true);
+  // These joins write out the text of each row. So they get only a few rows at a time.
+  check("SELECT t.v % 5 AS k, max(t.d || coalesce(u.v, 0)) AS m FROM t LEFT JOIN u ON t.i = u.i GROUP BY k ORDER BY k", false);
+  check("SELECT t.i, t.d || 'x' AS e FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i LIMIT 50", false);
+}
+
 // The texts of all rows have about 20 MB. The sort has to keep all rows, but the result does not.
 void SortsTakeNumbersFromJoins() {
   auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
@@ -408,13 +500,16 @@ int main() {
   try {
     RUN(TheSameRowsAsPlainTexts(1));
     RUN(TheSameRowsAsPlainTexts(4));
+    RUN(NumbersTakeFewThreads());
     RUN(StepsByTheLengthOfTheTexts());
+    RUN(TablesKeepTheNumbers());
     RUN(SortsThatWriteToDisk(1, false));
     RUN(SortsThatWriteToDisk(4, false));
     RUN(SortsThatWriteToDisk(4, true));
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
     RUN(SortsTakeNumbersFromJoins());
+    RUN(LongTextsDoNotMakeShortSteps());
     RUN(ABatchThatIsDoneWakesNobody());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

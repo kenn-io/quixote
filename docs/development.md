@@ -311,6 +311,14 @@ ctest --preset arrow --output-on-failure
 uv run --no-sync python scripts/qualify_install.py --arrow-prefix "$QUIXOTE_ARROW_PREFIX"
 ```
 
+Without an SDK, the adapter and the tests that compare with Arrow's own Parquet library can take the
+libraries inside of PyArrow. CI does it like this for each pull request:
+
+```sh
+cmake --preset parquet -DQUIXOTE_TEST_ARROW_REFERENCE=ON -DQUIXOTE_BUILD_ARROW_ADAPTER=ON \
+  -DArrow_DIR="$PWD/tests/qualification/pyarrow" -DParquet_DIR="$PWD/tests/qualification/pyarrow"
+```
+
 The qualification command creates a fresh `build/qualify-install-*` directory and
 preserves all logs. `--work-dir` selects a directory inside
 `--workspace-build-directory`, which defaults to `build`. The latter sets the
@@ -326,8 +334,8 @@ inside the budgeted build directory. Qualification uses explicit
 `-O2 -g0 -DNDEBUG` native SDK flags and strips debug sections from consumer/module
 links. This keeps fresh CMake configurations from restoring large template debug
 data; profiling builds retain their separately selected symbols and flags.
-Optional components reset between configurations. The harness verifies an archive of native
-test executables before the next configuration replaces them. After freezing
+Optional components reset between configurations. Before the next configuration replaces the native
+tests, the harness records each of them with the SHA-256 and size of its program. After freezing
 completed artifacts, a reused work directory may contain only `sdk-build` and
 `wheel-build` caches. `--native-only` reruns native packages and consumers without
 rebuilding wheels. It installs and relocates native
@@ -606,6 +614,12 @@ one if it reads bytes Quixote did not write. The full recipe runs in three jobs
 side by side, each with every third line of the file (`--part 1/3`), and the
 check `sanitizers` says whether all jobs passed. The label does nothing on a pull
 request that changes no engine code. Start the workflow by hand there.
+
+The [Vortex workflow](../.github/workflows/vortex.yml) builds the optional Vortex
+scan and writer once a night, by hand, and for pull requests that change their own
+files. It runs the native and Python tests of Vortex and the example of the guide. A
+change of the engine alone does not start it, so start it by hand if you expect an
+effect on that scan. It takes the pins from `cmake/Vortex.cmake`.
 
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one
 sdist, then one repaired and tested wheel for each supported version of Python

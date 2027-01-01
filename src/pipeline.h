@@ -71,6 +71,8 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  // Set during planning. The query has no other stage, and the result goes to the caller.
+  bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
@@ -121,6 +123,12 @@ struct OutputState {
   }
   std::optional<Batch> TakeBatch(bool* wake_producer = nullptr, uint64_t* ordinal = nullptr) {
     std::optional<Batch> first;
+    if (next_returned < returned.size()) {
+      first.emplace(std::move(returned[next_returned++]));
+      if (next_returned == returned.size()) returned.clear(), next_returned = 0;
+      has_batch.store(batch.has_value() || !returned.empty(), std::memory_order_release);
+      return first;
+    }
     first.swap(batch);
     if (ordinal) *ordinal = batch_ordinal;
     if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
@@ -135,6 +143,12 @@ struct OutputState {
     if (wake_producer && first && 2 * Count() <= max_buffered && (!max_buffered_rows || 2 * buffered_rows <= max_buffered_rows))
       *wake_producer |= std::exchange(producer_blocked, false);
     return first;
+  }
+  // For a consumer that has looked at some batches first. It gets them again, before all others. They take none of the producer's room.
+  // They have no place number any more: TakeBatch() leaves `ordinal` as it is. So this is only for a consumer that does not ask for one.
+  void GiveBack(std::pmr::vector<Batch> batches) {
+    returned = std::move(batches);
+    if (!returned.empty()) has_batch.store(true, std::memory_order_release);
   }
   // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the
   // next stage takes rows. The stage before this one calls Hold() once it has got that far. `batches` is what it holds
@@ -168,6 +182,8 @@ struct OutputState {
   std::vector<std::optional<Batch>> extra;
   std::vector<uint64_t> extra_ordinals;
   size_t extra_head = 0, extra_count = 0;
+  std::pmr::vector<Batch> returned;
+  size_t next_returned = 0;
   std::atomic<bool> has_batch{false};
   std::atomic<bool> caller_waits{false};  // The caller of a stream has asked for rows, and there are none yet.
   size_t max_buffered = 1;
@@ -187,8 +203,9 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
-  // Set during planning. The next stage is a sort. It writes such texts out only for the rows that it returns.
-  bool before_sort = false;
+  // Set during planning. The consumer never writes out the texts of a whole batch that come as numbers: a sort or a grouping, or a join that
+  // hands them on to such a step. Then such a text counts as the number that it is.
+  bool keeps_numbers = false;
   // Bitmask of output columns with texts that the consumer does not read,
   // except for whether they are NULL.
   uint64_t counted_text = 0;
@@ -201,6 +218,8 @@ struct OutputState {
   std::atomic<bool> complete{false};
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
+  // Set during planning. The rows go on to the caller, and all steps on the way hand them on as they come.
+  bool for_caller = false;
   // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch
   // comes that does not count against its limit. Then the batches cannot wait here until memory is short, since nothing
   // would show that. OwnIfRoom copies them where that is possible. It counts in `copying` the bytes that contexts copy now.
@@ -213,6 +232,8 @@ struct OutputState {
   // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
   // next stages. Copies of them share the memory, see CopiesFit.
   uint32_t kept_tables = 0;
+  // The rows become a stored table, which later queries group by its columns: see TextEntries. Null for other results.
+  std::shared_ptr<StoredNumbers> stored;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
@@ -225,15 +246,12 @@ struct OutputState {
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
   uint64_t reader_bytes = 0;
-  // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
-  uint64_t ahead_bytes = UINT64_MAX;
   // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
   bool rows_stay = false;
   // Set during planning. Who can end the query before all of these rows are read, if anybody: a limit further up, or a
   // caller that takes the rows as they come.
   enum Stops : uint8_t { kLimit = 1, kCaller = 2 };
   uint8_t may_stop = 0;
-  std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;
   // Set during planning on a channel from a sort to a window that wants the totals of all rows.

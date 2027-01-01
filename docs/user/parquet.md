@@ -62,9 +62,15 @@ Two changes can go unnoticed:
   its size and its footer are the same as before, the query reads the new values, or
   some old and some new ones.
 
-Registering a path reads the footers as well. The session keeps them, up to
-64 MiB, until its next statement that reads files. That statement uses them if
-the files have not changed, and drops the rest.
+A session keeps the footers that registering a path and its statements have read, up
+to 64 MiB in all, or an eighth of the memory limit of the runtime if that is less. This
+comes on top of that limit. Those go first that were not used for the longest time. The next
+statement over the same files opens each of them to see whether it has changed, and
+if one has, it reads all footers of these files again. So a registered path, a view
+and `read_parquet(...)` always read the files as they are, and a pattern also finds
+new ones. The footers of a file that has changed less than two seconds ago are not
+kept. `metadata_logical_bytes` in `runtime.stats()` counts what is kept, and closing
+the session gives it back.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
