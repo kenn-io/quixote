@@ -761,6 +761,13 @@ def make_early_or_late(random, inputs, input_lines):
         column, by = pick(sorted(table.columns)), pick(sorted(table.columns))
         chosen = f"{pick(['arg_min', 'arg_max'])}(many.{column}, many.{by})"
         text.append(f"  m = {pick(['count(many)', 'exists(many)', f'last(many.{column})', f'max(many.{column})', f'count(many.{column} where many.{table.time} < {time})', chosen, chosen])}")
+    if chance() < 0.25:
+        # A list without a time is known from the beginning. What decides which of its rows count can still come later.
+        late, row = lines.lookup(early=chance() < 0.5)
+        text.append(f"  let limit = {row}")
+        moment = pick([time, f"limit.{late.time}", "later" if source.name == "marked" else time])
+        text.append(f"  let some = fixed as f where f.since {pick('<>')} {moment}")
+        text.append(f"  listed = {pick(['count(some)', 'exists(some)', 'max(some.n)'])}")
     lines.looking = True
     for number in range(pick([0, 1, 1])):
         if value := lines.along(pick(["int", "float", "text"]), 1, early=chance() < 0.4):
@@ -1255,6 +1262,10 @@ def write_file(sqltest, path, seed, count, counts):
             table, text = make_input(file, name, timed=late or anywhere or definitions or made)
             inputs.append(table)
             lines += [*text, ""]
+        if late:
+            file.statement("CREATE TABLE fixed AS SELECT * FROM (VALUES (1, TIMESTAMPTZ '2026-01-05 14:30:02+00'), (2, TIMESTAMPTZ '2026-01-05 14:30:05.5+00'), (3, NULL), "
+                           "(4, TIMESTAMPTZ '2026-01-05 14:30:09+00')) AS t(n, since)")
+            lines += ["input fixed", "  n : int", "  since : instant?", ""]
         if definitions or made:  # Whether both texts of a pair mean the same is known soon, so that is asked of many more.
             pairs = [(random_tables if made else random_definitions).a_pair(random, inputs, lines) for _ in range(20 * count)]
             if made:

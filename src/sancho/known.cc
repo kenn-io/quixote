@@ -160,10 +160,12 @@ class Known {
   }
   // Whether it is certainly the beginning of such a period. Before and after one there are others, a whole number of them away.
   bool Begins(const Value& value, const Period& period) const {
-    const auto& at = MomentOf(value, period.zone);
-    if (FloorsToPeriod(at)) return Divides(period, PeriodOf(at));
-    if (const auto* timed = TableOfPeriod(at)) return Divides(period, *timed->period);
-    return (at.op == Op::Add || at.op == Op::Subtract) && at.type.kind == Kind::Date && Divides(period, {at.parts[1]->text, period.zone}) && Begins(*at.parts[0], period);
+    for (const auto* at = &value;; at = at->parts[0].get()) {
+      at = &MomentOf(*at, period.zone);
+      if (FloorsToPeriod(*at)) return Divides(period, PeriodOf(*at));
+      if (const auto* timed = TableOfPeriod(*at)) return Divides(period, *timed->period);
+      if ((at->op != Op::Add && at->op != Op::Subtract) || at->type.kind != Kind::Date || !Divides(period, {at->parts[1]->text, period.zone})) return false;
+    }
   }
   // The most that the last of these periods before the one that begins with the value ends after the one that is measured from.
   Span BeforePeriod(const Value& beginning, const Period& period, Mode mode) const {
@@ -240,7 +242,8 @@ class Known {
         at = part;
         continue;
       }
-      if (Cut(lookup, mode) <= limit && other.status != Status::Open) return {lookup.place, "the condition for the rows of '" + other.name + "' depends on later data", ""};
+      // A constant table has no row that comes later, whatever its cut is, and maybe no time.
+      if (other.status == Status::Constant || (other.status == Status::Timed && Cut(lookup, mode) <= limit)) return {lookup.place, "the condition for the rows of '" + other.name + "' depends on later data", ""};
       return Beyond(lookup, mode, limit);
     }
   }
@@ -286,7 +289,7 @@ class Known {
     return nullptr;
   }
 
-  // Why the cut of a lookup lets through what is not known yet.
+  // Why the cut of a lookup into a table that is not constant lets through what is not known yet.
   Reason Beyond(const Lookup& lookup, Mode mode, Span limit) const {
     const auto& other = above_[lookup.table];
     if (other.status == Status::Open) return {lookup.place, "'" + other.name + "' is complete only at the end of the data", ""};
@@ -297,7 +300,10 @@ class Known {
     const bool whole = begun && (type.kind == Kind::Instant ? !other.period : type.zone == begun->period->zone && (!other.period || Divides(*other.period, *begun->period)));
     if (whole && Plus(OfTime(*begun, mode), other.delay) <= limit) {
       const auto period = InWords(*begun->period);
-      example = "a " + period + " can end before that: write `before " + (type.kind == Kind::Date ? DayAfter(*begun) : EndOf(*begun)) + "` for the whole " + period;
+      const auto& zone = begun->period->zone;
+      example = "a " + period + " can end before that: write `before " + (type.kind == Kind::Date ? DayAfter(*begun) : EndOf(*begun)) + "` for ";
+      const auto back = type.kind == Kind::Instant ? Lengths(zone).back : 0;
+      example += back ? "what comes before that midnight, after which a day in " + zone + " can come back for " + Shown(back) : "the whole " + period;
     } else {
       begun = nullptr;
     }
