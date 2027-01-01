@@ -18,6 +18,7 @@
 #include "runtime_factory.h"
 #include "sort.h"
 #include "sql/cardinality.h"
+#include "stands_at_wakes.h"
 #if defined(QUIXOTE_SQLTEST_PARQUET)
 #include "quixote/parquet.h"
 #endif
@@ -61,10 +62,10 @@ class Directory {
 constexpr uint64_t kUsual = 128 << 20, kMuch = uint64_t{1} << 30;
 
 // The same on every machine, so not the defaults for a host, which has more threads or fewer.
-std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const std::optional<Directory>& spill) {
+std::pair<std::shared_ptr<quixote::Runtime>, ChosenOrder*> MakeRuntime(const Settings& settings, const std::optional<Directory>& spill) {
   quixote::RuntimeOptions options{.cpu_threads = settings.threads, .memory_limit = uint64_t{1} << 30};
   if (spill) options.spill_directory = spill->path(), options.max_spill_bytes = uint64_t{1} << 30;
-  if (!settings.stress) return quixote::Runtime::Make(options);
+  if (!settings.stress) return {quixote::Runtime::Make(options), nullptr};
   options.memory_limit = 4 * kMuch;
   // What the engine does only for many rows or with much memory. A window gets its rows in batches of `output`, and each
   // thread takes a few of them.
@@ -74,7 +75,11 @@ std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const st
   quixote::detail::DistinctState::SmallSetRows() = 3;
   quixote::sql::RowsWorthALook() = 1;
   quixote::detail::ElementsAtOnce() = 3;
-  return MakeTestRuntime(options);
+  if (!settings.order) return {MakeTestRuntime(options), nullptr};
+  auto made = ChosenOrder::Make(options);
+  made.second->StandAtWakes(3);
+  made.second->RunByItself(*made.first);
+  return made;
 }
 
 std::unique_ptr<quixote::Session> MakeSession(std::shared_ptr<quixote::Runtime> runtime, uint64_t query_memory) {
@@ -202,15 +207,18 @@ std::vector<Failure> AnswerPlainly(std::vector<Record>& records, const At& at) {
   return failures;
 }
 
+bool ContextsCanStand() { return StandsAtWakes::kCanStand; }
+
 Result RunTests(std::vector<Record> records, std::size_t end, const Settings& settings, const At& at) {
   Result result;
   std::optional<Directory> spill, folder;
   if (settings.stress || settings.memory) spill.emplace();
-  const auto runtime = MakeRuntime(settings, spill);
+  const auto [runtime, order] = MakeRuntime(settings, spill);
   auto session = MakeSession(runtime, settings.stress ? kMuch : kUsual);
   for (std::size_t i = 0; i < records.size(); ++i) {
     auto& record = records[i];
     at(record.line);
+    if (order) order->Rest(), order->Seed(settings.order * 1000003 + record.line);  // So the test alone does the same.
     const auto written = runtime->stats().total_spilled_bytes;
     const std::size_t memory = Reads(record) ? settings.memory : 0;
     auto answer = Execute(*session, record, folder, memory);

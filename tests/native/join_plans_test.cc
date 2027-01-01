@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // What the planner makes of outer joins, subqueries, set operations and conditions: which join it chooses, how often it reads a
 // table, and that the work grows with a statement and not faster. The answers are in tests/sql and tests/sql_templates.
+#include <algorithm>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -137,6 +138,21 @@ void OrderOfJoins(const std::shared_ptr<Runtime>& runtime) {
   const auto profile = *session.Sql("SELECT count(*) AS n FROM items, shops WHERE items.item = shops.shop AND"
                                     " ((left(items.code, 1) = '1' AND shops.size = 1) OR (left(items.code, 1) = '1' AND shops.size = 2))").Collect({.profile = true}).profile();
   for (const auto& op : profile.operators) CHECK(!(op.name == "Filter" && op.rows_in == 12) && !(op.name == "HashJoin" && op.rows_in > 12 + 7));
+}
+
+// A lookup takes longer in a large table than in a small one. So of two joins that leave about as many rows, that with the small table
+// comes first, and then fewer rows are looked up in the large one. A join that leaves far fewer rows comes first in any case.
+void LookupsInASmallTableComeFirst(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE sales AS SELECT range * 7919 % 20000 AS item, range * 31 % 200 AS day FROM range(20000)",
+                "CREATE TABLE items AS SELECT range AS item FROM range(20000)", "CREATE TABLE days AS SELECT range AS day FROM range(200)"});
+  for (const auto& [items, first] : {std::pair<std::string, uint64_t>{"10000", 104}, {"2000", 2000}}) for (const std::string tables : {"items, days", "days, items"}) {
+    const auto result = session.Sql("SELECT count(*) AS n FROM sales, " + tables + " WHERE sales.item = items.item AND sales.day = days.day AND items.item < " + items + " AND days.day < 104")
+                            .Collect({.profile = true});
+    const auto profile = *result.profile();
+    const auto join = std::ranges::find(profile.operators, "HashJoin", &OperatorProfile::name);
+    CHECK(join != profile.operators.end() && join->build_rows == first);
+  }
 }
 
 // What the planner knows of the keys that come out of a UNION ALL, from the statistics of files.
@@ -551,6 +567,7 @@ int main() {
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   RUN(ConditionsAboveOuterJoins(runtime));
   RUN(OrderOfJoins(runtime));
+  RUN(LookupsInASmallTableComeFirst(runtime));
   RUN(KeysOfUnions(runtime, dir.generic_string()));
   RUN(SubqueriesReadOnce(runtime));
   RUN(KeysThatSubqueriesNeed(runtime));

@@ -1,6 +1,6 @@
 add_library(sqltest_parts STATIC cells.cc core.cc format.cc program.cc run.cc running.cc show.cc)
 target_include_directories(sqltest_parts PUBLIC . "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tests/support")
-target_link_libraries(sqltest_parts PUBLIC Quixote::interchange)
+target_link_libraries(sqltest_parts PUBLIC Quixote::interchange ${CMAKE_DL_LIBS})
 if(QUIXOTE_BUILD_PARQUET)
   target_link_libraries(sqltest_parts PRIVATE Quixote::parquet)
   target_compile_definitions(sqltest_parts PRIVATE QUIXOTE_SQLTEST_PARQUET=1)

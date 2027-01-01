@@ -522,6 +522,13 @@ memory for its index while the rows come in, so that a scan does not count on it
 What is missing then, the sorts and joins of a query add up (`BudgetState::will_need`).
 Once any stage of the query has written to disk, a third of Q is the limit again.
 
+A sort with a limit has few rows, but the pages of the scan below it can take more than
+that third all the time. So it goes to disk only if that frees more than an eighth of what
+is free already. For this it counts whole allocations, because a few rows can keep a large
+page in memory. If that eighth is less than 2 MiB, the third decides alone. With k up to
+16384, such a sort first looks for a bound and drops the rows after it. If that does not
+help, it goes on with a heap.
+
 A stage above can need the memory while the sort still has all its rows, and it
 does not ask before: a list that is full asks for twice its size at once. So
 before each batch of output the sort looks whether twice what the query has taken
@@ -860,6 +867,13 @@ seconds without a request. A thread that watches for this runs only while
 something is kept, and has ended when `Close()` returns. After a fork the
 child's copy takes no lock, gives nothing back and leaves its lists alone, since
 another thread may have been changing them.
+
+With a limit of zero the heap still serves the queries: without it, glibc would
+keep what they free, and a process became larger with zero than by default. While
+queries run, K is then at most 4 MiB for each thread, and the last query that ends
+gives all of it back before its caller goes on. To give back each block at once
+made a short join take three times as long as by default. This way it takes twice
+as long.
 
 Under the address sanitizer nothing is kept by default, so that the C++ allocator
 can hold freed blocks back and find a use after free. The heap's own tests switch
