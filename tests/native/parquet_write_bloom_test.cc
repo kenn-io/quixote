@@ -23,7 +23,9 @@
 #include "parquet/bloom_filter.h"
 #include "parquet/write.h"
 #include "parquet/write_file.h"
+#include "parquet/write_metadata.h"
 #include "parquet_files.h"
+#include "show_row.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/file.h"
@@ -98,6 +100,28 @@ OperatorProfile FindOp(const QueryProfile& profile, std::string_view name) {
   for (const auto& op : profile.operators)
     if (op.name == name) return op;
   throw std::runtime_error("missing operator in profile: " + std::string(name));
+}
+
+std::vector<std::string> RowsOf(const Table& table) {
+  std::vector<std::string> out;
+  for (const auto& batch : table.batches())
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) out.push_back(detail::ShowRow(batch, r));
+  return out;
+}
+
+double PopcountFpp(std::span<const uint8_t> bitset) {
+  const size_t blocks = bitset.size() / 32;
+  double sum = 0.0;
+  for (size_t b = 0; b < blocks; ++b) {
+    double p = 1.0;
+    for (size_t w = 0; w < 8; ++w) {
+      uint32_t word = 0;
+      std::memcpy(&word, bitset.data() + b * 32 + w * 4, 4);
+      p *= static_cast<double>(std::popcount(word)) / 32.0;
+    }
+    sum += p;
+  }
+  return sum / static_cast<double>(blocks);
 }
 
 // 1. Unit tests for sizing, header serialization, insertion, and exact popcount folding.
@@ -224,7 +248,10 @@ void ValidationAndDisabledIdentity() {
     session.Execute("COPY (SELECT range AS k FROM range(10)) TO '" + (tmp.dir / "v.vortex").string() + "' (FORMAT VORTEX, BLOOM_FILTER_COLUMNS (k))");
   });
 
-  // Disabled output must be byte-for-byte identical and emit no Bloom metadata.
+  // ColumnSummary must keep its 104-byte layout (reusing tail padding after coded_pages).
+  static_assert(sizeof(detail::parquet_write::ColumnSummary) <= 104);
+
+  // Disabled output must emit no Bloom metadata and place page indexes immediately after row-group data.
   const auto p_default = (tmp.dir / "def.parquet").string();
   const auto p_empty = (tmp.dir / "empty.parquet").string();
   const auto base_q = session.Sql("SELECT (range % 50) * 2 AS k, 's_' || CAST(range % 30 AS VARCHAR) AS s FROM range(0, 2000)");
@@ -233,9 +260,17 @@ void ValidationAndDisabledIdentity() {
   const auto b1 = Load(p_default), b2 = Load(p_empty);
   CHECK(*b1 == *b2);
   const auto footer = ReadFooter(*b1);
-  for (const auto& rg : footer.row_groups)
-    for (const auto& col : rg.columns)
+  int64_t data_end = 4;
+  for (const auto& rg : footer.row_groups) {
+    for (const auto& col : rg.columns) {
       CHECK(!col.meta_data.__isset.bloom_filter_offset && !col.meta_data.__isset.bloom_filter_length);
+      const int64_t start = col.meta_data.__isset.dictionary_page_offset
+                                ? col.meta_data.dictionary_page_offset
+                                : col.meta_data.data_page_offset;
+      data_end = std::max(data_end, start + col.meta_data.total_compressed_size);
+    }
+  }
+  CHECK(footer.row_groups[0].columns[0].column_index_offset == data_end);
 }
 
 // 3. Issue #1212 example (100k rows, 1k distinct Int64 keys), SQL COPY, and empty table.
@@ -265,8 +300,18 @@ void IssueExampleAndSqlCopy() {
   // Quixote's own reader prunes on absent odd key.
   session.RegisterQuery("t_ex", ScanParquet(session, path));
   const auto res = session.Sql("SELECT count(*) FROM t_ex WHERE k = 1001").Collect({.profile = true});
-  CHECK(res.num_rows() == 1);
+  CHECK(RowsOf(res) == std::vector<std::string>{"0"});
   CHECK(FindOp(*res.profile(), "ParquetScan").bloom_filter_row_groups_pruned == 1);
+
+  // Low target ratio (6,400 distinct BIGINTs at 1e-6): initial sizing headroom ensures actual FPP <= 1e-6 (64 KiB).
+  const auto low_path = (tmp.dir / "low_fpp.parquet").string();
+  WriteParquet(session.Sql("SELECT range AS k FROM range(0, 6400)"), low_path,
+               {.overwrite = true, .bloom_filter_columns = {"k"}, .bloom_filter_false_positive_ratio = 1e-6});
+  const auto low_raw = Load(low_path);
+  const auto low_footer = ReadFooter(*low_raw);
+  const auto low_bs = ExtractBitset(*low_raw, low_footer.row_groups[0].columns[0].meta_data);
+  CHECK(low_bs.size() == 65536u);
+  CHECK(PopcountFpp(low_bs) <= 1e-6);
 
   // SQL COPY with case-insensitive column name resolution and max_bytes cap.
   const auto sql_path = (tmp.dir / "copy_bloom.parquet").string();
@@ -419,7 +464,7 @@ void TightMemoryOmitsBloomAndReports() {
   // Written file still reads back all 131,072 rows cleanly.
   session.RegisterQuery("t_tight", ScanParquet(session, path));
   const auto count = session.Sql("SELECT count(*) FROM t_tight").Collect();
-  CHECK(count.num_rows() == 1);
+  CHECK(RowsOf(count) == std::vector<std::string>{"131072"});
 
   // Same via OutputFile (#624): ParquetFileInfo::bloom_filters_omitted reports the omitted filter.
   auto out = std::make_shared<MemoryOutput>();
@@ -427,9 +472,47 @@ void TightMemoryOmitsBloomAndReports() {
   stream_opts.overwrite = false;
   const auto info = WriteParquet(q, out, stream_opts, {.memory_limit = 3 * MiB, .max_contexts = 2});
   CHECK(info.rows == 131072 && info.bytes == out->bytes.size() && info.bloom_filters_omitted == 1);
+
+  // All-NULL chunk under tight memory must NOT allocate a filter or count as omitted!
+  const auto q_all_null = session.Sql("SELECT CAST(NULL AS BIGINT) AS k FROM range(0, 131072)");
+  auto out_null = std::make_shared<MemoryOutput>();
+  const auto info_null = WriteParquet(q_all_null, out_null, stream_opts, {.memory_limit = 3 * MiB, .max_contexts = 2});
+  CHECK(info_null.rows == 131072 && info_null.bloom_filters_omitted == 0);
+  CHECK(!ReadFooter(out_null->bytes).row_groups[0].columns[0].meta_data.__isset.bloom_filter_offset);
+
+  // Boundary memory limits where the Bloom bitset itself fits, but subsequent EncodedColumn (344 B)
+  // or page-index (~672 B) allocations would otherwise fail: must drop the optional filter and succeed!
+  const auto q_edge = session.Sql("SELECT range AS k FROM range(0, 16384)");
+  for (uint64_t tight_bytes : {uint64_t{170400}, uint64_t{171000}}) {
+    auto out_edge = std::make_shared<MemoryOutput>();
+    const auto edge_info = WriteParquet(
+        q_edge, out_edge,
+        {.compression = ParquetCompression::Uncompressed, .row_group_rows = 16384, .page_rows = 1024,
+         .bloom_filter_columns = {"k"}, .bloom_filter_false_positive_ratio = 0.01},
+        {.memory_limit = tight_bytes, .max_contexts = 1});
+    CHECK(edge_info.rows == 16384 && edge_info.bytes == out_edge->bytes.size());
+    CHECK(edge_info.bloom_filters_omitted == 1);
+  }
+
+  // Multi-encoder shedding: 4 contexts with enough memory for 1 encoder + Bloom (but not 4)
+  // must shed concurrency via GiveBack and STILL emit all Bloom filters (0 omitted).
+  const auto q_shed = session.Sql(
+      "SELECT range AS a, range * 2 AS b, range * 3 AS c, range * 4 AS d FROM range(0, 65536)");
+  auto out_shed = std::make_shared<MemoryOutput>();
+  const auto shed_info = WriteParquet(
+      q_shed, out_shed,
+      {.compression = ParquetCompression::Uncompressed, .row_group_rows = 32768, .page_rows = 4096,
+       .bloom_filter_columns = {"a", "b", "c", "d"}, .bloom_filter_false_positive_ratio = 0.01},
+      {.memory_limit = 6 * MiB, .max_contexts = 4});
+  CHECK(shed_info.rows == 65536 && shed_info.bloom_filters_omitted == 0);
+  const auto shed_footer = ReadFooter(out_shed->bytes);
+  CHECK(shed_footer.row_groups.size() == 2);
+  for (const auto& rg : shed_footer.row_groups)
+    for (const auto& col : rg.columns)
+      CHECK(col.meta_data.__isset.bloom_filter_offset && col.meta_data.__isset.bloom_filter_length);
 }
 
-// 6. Cancellation during Bloom build and host write failure both abandon cleanly with zero leaked bytes.
+// 6. Cancellation mid-Bloom build and host write failure both abandon cleanly with zero leaked bytes.
 void CancellationAndHostError() {
   auto rt = MakeTestRuntime({2, 1, 128 * MiB});
   Session session(rt, 64 * MiB);
@@ -445,17 +528,21 @@ void CancellationAndHostError() {
   }
   CHECK(failed && out->abandons == 1 && out->finishes == 0);
 
-  // Explicit SinkExecution cancellation while building Bloom filters.
+  // Cancel after several Prepare steps (once page encoding and Bloom steps have started running).
   Directory tmp;
   const auto cancel_path = (tmp.dir / "cancel.parquet").string();
   std::atomic<int> steps{0};
-  auto exec = detail::parquet_write::StartWrite(
+  std::optional<detail::SinkExecution> exec;
+  exec.emplace(detail::parquet_write::StartWrite(
       session.Sql("SELECT range AS k FROM range(0, 131072)"),
       detail::parquet_write::OpenWriteFile(cancel_path, true),
       {.row_group_rows = 131072, .page_rows = 8192, .overwrite = true, .bloom_filter_columns = {"k"}},
-      {.max_contexts = 1});
-  exec.Cancel();
-  Fails(ErrorCode::Cancelled, [&] { (void)exec.Finish(); });
+      {.max_contexts = 1}, {}, [&](detail::QueryBudget&) {
+        // 16 pages of encoding + 1+ Bloom steps -> cancelling at step 20 hits mid-Bloom build.
+        if (steps.fetch_add(1, std::memory_order_relaxed) == 20 && exec) exec->Cancel();
+      }));
+  Fails(ErrorCode::Cancelled, [&] { (void)exec->Finish(); });
+  CHECK(steps.load() > 20);
   CHECK(!std::filesystem::exists(cancel_path));
   CHECK(rt->stats().working_live_bytes == 0);
 }

@@ -124,8 +124,8 @@ def test_all_supported_types_duckdb_bloom_probe_and_two_way_roundtrip(tmp_path):
         else:
             assert off is not None, col
 
-    # DuckDB parquet_bloom_probe checks every edge value (present in RG0) and absent values across both groups.
-    probes_present = [
+    # DuckDB parquet_bloom_probe checks every edge value in RG0 specifically (and repeated values in BOTH RG0 & RG1).
+    probes_rg0 = [
         ("i8", "(-128)::TINYINT"), ("i8", "127::TINYINT"),
         ("i16", "(-32768)::SMALLINT"), ("i16", "32767::SMALLINT"),
         ("i32", "(-2147483648)::INTEGER"), ("i32", "2147483647::INTEGER"),
@@ -134,16 +134,26 @@ def test_all_supported_types_duckdb_bloom_probe_and_two_way_roundtrip(tmp_path):
         ("u16", "0::USMALLINT"), ("u16", "65535::USMALLINT"),
         ("u32", "0::UINTEGER"), ("u32", "4294967295::UINTEGER"),
         ("u64", "0::UBIGINT"), ("u64", "18446744073709551615::UBIGINT"),
-        ("s", "''::VARCHAR"), ("s", "'str_100'::VARCHAR"),
-        ("ls", "''::VARCHAR"), ("ls", "'lstr_100'::VARCHAR"),
+        ("s", "''::VARCHAR"), ("ls", "''::VARCHAR"),
         ("b", "''::BLOB"), ("b", "'a\\x00b'::BLOB"),
         ("lb", "''::BLOB"), ("lb", "'x\\x00y'::BLOB"),
     ]
-    for col, expr in probes_present:
+    for col, expr in probes_rg0:
         excludes = [r[0] for r in con.execute(
-            f"SELECT bloom_filter_excludes FROM parquet_bloom_probe('{out}', '{col}', {expr})"
+            f"SELECT bloom_filter_excludes FROM parquet_bloom_probe('{out}', '{col}', {expr}) ORDER BY row_group_id"
         ).fetchall()]
-        assert not all(excludes), f"present value {col}={expr} excluded in all row groups: {excludes}"
+        assert excludes[0] is False, f"RG0 present value {col}={expr} excluded: {excludes}"
+    probes_both_rgs = [
+        ("i8", "20::TINYINT"), ("i16", "100::SMALLINT"), ("i32", "100::INTEGER"), ("i64", "100::BIGINT"),
+        ("u8", "20::UTINYINT"), ("u16", "100::USMALLINT"), ("u32", "100::UINTEGER"), ("u64", "100::UBIGINT"),
+        ("s", "'str_100'::VARCHAR"), ("ls", "'lstr_100'::VARCHAR"),
+        ("b", "'bin_100'::BLOB"), ("lb", "'lbin_100'::BLOB"),
+    ]
+    for col, expr in probes_both_rgs:
+        excludes = [r[0] for r in con.execute(
+            f"SELECT bloom_filter_excludes FROM parquet_bloom_probe('{out}', '{col}', {expr}) ORDER BY row_group_id"
+        ).fetchall()]
+        assert excludes == [False, False], f"present value {col}={expr} excluded in a row group: {excludes}"
 
     probes_absent = [
         ("i8", "5::TINYINT"), ("i16", "101::SMALLINT"), ("i32", "501::INTEGER"), ("i64", "501::BIGINT"),

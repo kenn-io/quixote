@@ -114,8 +114,10 @@ bool ProbeSplitBlockBloom(std::span<const uint8_t> bitset, uint64_t hash) noexce
 uint32_t BloomBitsetBytes(uint64_t distinct_values, double target_ratio, uint32_t max_bytes) noexcept {
   const uint32_t cap = std::bit_floor(std::clamp<uint32_t>(max_bytes, 32u, kMaxBloomBitsetBytes));
   if (!distinct_values) return 32u;
+  // 1.25x headroom (-10.0 vs -8.0) covers split-block Poisson occupancy variance at low ratios;
+  // FoldSplitBlockBloom folds back down whenever a smaller power of two meets target_ratio.
   const double denom = std::log(-std::expm1(std::log(target_ratio) / 8.0));
-  const double raw_bytes = std::ceil((-8.0 * static_cast<double>(distinct_values)) / denom / 8.0);
+  const double raw_bytes = std::ceil((-10.0 * static_cast<double>(distinct_values)) / denom / 8.0);
   if (!std::isfinite(raw_bytes) || raw_bytes >= static_cast<double>(cap)) return cap;
   if (raw_bytes <= 32.0) return 32u;
   return static_cast<uint32_t>(std::bit_ceil(static_cast<uint64_t>(raw_bytes)));

@@ -24,6 +24,16 @@ class ByteBuffer {
   ByteBuffer(ByteBuffer&& other) noexcept
       : resource_(other.resource_), data_(std::exchange(other.data_, nullptr)),
         size_(std::exchange(other.size_, 0)), capacity_(std::exchange(other.capacity_, 0)) {}
+  ByteBuffer& operator=(ByteBuffer&& other) noexcept {
+    if (this != &other) {
+      if (data_) resource_->deallocate(data_, capacity_, alignof(std::byte));
+      resource_ = other.resource_;
+      data_ = std::exchange(other.data_, nullptr);
+      size_ = std::exchange(other.size_, 0);
+      capacity_ = std::exchange(other.capacity_, 0);
+    }
+    return *this;
+  }
   ~ByteBuffer() {
     if (data_) resource_->deallocate(data_, capacity_, alignof(std::byte));
   }
@@ -85,9 +95,9 @@ struct ColumnSummary {
   ChunkBounds bounds;
   int64_t nan_count = 0;
   int32_t locations_size = 0, bounds_size = 0;
-  int32_t bloom_length = 0;
   int64_t level_count = 0;
   int32_t coded_pages = 0;  // How many data pages there are, if all of them have the numbers of dictionary entries.
+  int32_t bloom_length = 0;
 };
 // For rows that are much longer than the others of their row group. Otherwise a page never gets so large.
 [[noreturn]] void PageTooLarge();

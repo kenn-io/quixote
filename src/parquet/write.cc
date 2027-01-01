@@ -585,6 +585,11 @@ class ColumnEncoder : public EncodedColumn {
     bloom.header_size = parquet_scan::WriteBloomHeader(bloom.header, static_cast<uint32_t>(bloom.bitset.size()));
     return true;
   }
+  void ResetBloomProgress() noexcept {
+    bloom_slice_ = 0;
+    bloom_offset_ = 0;
+    bloom_any_ = false;
+  }
   bool encoding_done_ = false;
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, EncodingOptions options) {
     if (!page_rows_) page_rows_ = PageRows(slices, rows, leaf, options.page_rows);
@@ -1439,11 +1444,11 @@ class ColumnEncoder : public EncodedColumn {
   double delta_share_ = 0, plain_sample_ = 0;  // Of the page that decided: what deltas took of it, and some plain values.
 };
 
-uint64_t MaxBloomBitset(const EncodingOptions& options, const BloomWriteConfig& bloom) {
-  return bloom.enabled() ? parquet_scan::BloomBitsetBytes(options.row_group_rows, bloom.ratio, bloom.max_bytes) : 0;
+uint64_t MaxBloomBitset(const EncodingOptions& options, const BloomWriteConfig* bloom) {
+  return bloom ? parquet_scan::BloomBitsetBytes(options.row_group_rows, bloom->ratio, bloom->max_bytes) : 0;
 }
 
-uint64_t EncoderAllowance(const Schema& schema, const EncodingOptions& options, const BloomWriteConfig& bloom) {
+uint64_t EncoderAllowance(const Schema& schema, const EncodingOptions& options, const BloomWriteConfig* bloom) {
   // Per-page dictionary nodes, value views, levels and length streams plus
   // the compressor workspace. Raw string bytes are counted from their spans.
   // A dictionary takes about 64 bytes for each entry with its table, and four for each number.
@@ -1467,7 +1472,7 @@ uint64_t FixedPayloadWidth(Type type) {
 // Extra contexts and codec buffers can outlive the first group. Admit them
 // only if the grant covers the largest possible later group and the final
 // footer, even when the first projected batch contains only short values.
-uint64_t WriterWorkingBytes(const Schema& schema, const EncodingOptions& options, const BloomWriteConfig& bloom,
+uint64_t WriterWorkingBytes(const Schema& schema, const EncodingOptions& options, const BloomWriteConfig* bloom,
                             const SinkProducerBound& input, size_t workers, uint64_t limit) {
   const uint64_t rows = std::min<uint64_t>(input.rows, options.row_group_rows);
   const uint64_t groups = input.rows ? (input.rows - 1) / options.row_group_rows + 1 : 0;
@@ -1477,9 +1482,9 @@ uint64_t WriterWorkingBytes(const Schema& schema, const EncodingOptions& options
   total.Add(input.variable_bytes, 32); // payload trials, retained min/max and footer copies
   total.Add(rows, 4 * sizeof(Slice));
   total.Add(2, IndexSpool::MostMemory(limit));  // Two while it grows.
-  if (bloom.enabled()) {
+  if (bloom) {
     total.Add(2, IndexSpool::MostMemory(limit));
-    total.Add(bloom.selected_count, MaxBloomBitset(options, bloom));
+    total.Add(bloom->selected_count, MaxBloomBitset(options, bloom));
   }
   for (const auto& field : schema.fields) {
     if (field.type.is_nested()) return limit;
@@ -1506,7 +1511,7 @@ class Writer final : public QuerySink {
         groups_(resource_.get()),
         group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
         spool_(resource_.get(), budget_->limit), encoders_(EncoderCount(preparations), resource_.get()) {
-    if (bloom_->enabled()) bloom_spool_.emplace(resource_.get(), budget_->limit);
+    if (bloom_) bloom_spool_.emplace(resource_.get(), budget_->limit);
     // So many that each encoder has a column, although some columns take much longer than others.
     const auto columns = layout_.leaves.size(), many = encoders_.size() > 1 ? std::min<size_t>(4 * encoders_.size() / columns + 2, 64) : 1;
     groups_.reserve(many);
@@ -1605,19 +1610,27 @@ class Writer final : public QuerySink {
         encoder.FinishBounds(leaf.type);
         encoder.encoding_done_ = true;
       }
-      if (bloom_->enabled() && bloom_->selected_leaves[column]) {
+      if (bloom_ && bloom_->selected_leaves[column] && encoder.null_count < static_cast<int64_t>(group.rows)) {
         try {
           if (!encoder.BuildBloomStep(group.slices, group.rows, schema_.fields[leaf.root], leaf.root,
                                       bloom_->ratio, bloom_->max_bytes))
             return InvokeResult::Ready;
         } catch (const EngineError& error) {
           if (error.code() != ErrorCode::ResourceLimit) throw;
-          if (CanShedForBloom()) throw;
-          encoder.bloom.Release();
-          encoder.bloom.omitted = true;
+          if (ShedOrOmitBloom(encoder)) {
+            query.Wake();
+            return InvokeResult::Ready;
+          }
         }
       }
-      result = std::allocate_shared<EncodedColumn>(ResourceAllocator<EncodedColumn>(resource_), std::move(static_cast<EncodedColumn&>(encoder)));
+      try {
+        result = std::allocate_shared<EncodedColumn>(ResourceAllocator<EncodedColumn>(resource_), std::move(static_cast<EncodedColumn&>(encoder)));
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit || !encoder.bloom.total_size()) throw;
+        encoder.bloom.Release();
+        encoder.bloom.omitted = true;
+        result = std::allocate_shared<EncodedColumn>(ResourceAllocator<EncodedColumn>(resource_), std::move(static_cast<EncodedColumn&>(encoder)));
+      }
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit || !GiveBack(encoder)) throw;
       query.Wake();  // This context may be one too many for a single group. Then another one has to take the column.
@@ -1657,8 +1670,26 @@ class Writer final : public QuerySink {
         const auto type = layout_.leaves[next_write_].type;
         summary.bounds = found->chunk_bounds;
         summary.bounds.start = bounds_.size();
+        // Prepare mandatory metadata/chunk allocations before committing any state so an
+        // optional Bloom filter can be dropped if its buffer crowds out page indexes or headers.
+        ByteBuffer indexes(resource_.get());
+        for (;;) {
+          try {
+            indexes = ByteBuffer(resource_.get());
+            summary.locations_size = summary.bounds_size = 0;
+            AppendIndexes(indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
+            bounds_.reserve(bounds_.size() + found->chunk_bound_bytes.size());
+            summaries_.reserve(summaries_.size() + 1);
+            chunk = TakeChunk(*found, false);
+            break;
+          } catch (const EngineError& error) {
+            if (error.code() != ErrorCode::ResourceLimit || !found->bloom.total_size()) throw;
+            found->bloom.Release();
+            found->bloom.omitted = true;
+          }
+        }
         bounds_.append(found->chunk_bound_bytes);
-        chunk = TakeChunk(*found, false);
+        chunk->indexes = std::move(indexes);
         if (found->bloom.omitted) {
           ++bloom_filters_omitted_;
           if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.bloom_filters_omitted, 1);
@@ -1670,14 +1701,13 @@ class Writer final : public QuerySink {
           bloom_bytes_ += static_cast<int64_t>(bloom_size);
           chunk->bloom = std::move(found->bloom);
         }
-        AppendIndexes(chunk->indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
         if (chunk->indexes.size() > uint64_t(INT64_MAX - index_bytes_) ||
             index_bytes_ + static_cast<int64_t>(chunk->indexes.size()) > INT64_MAX - offset_ - bloom_bytes_)
           throw EngineError(ErrorCode::ResourceLimit, "Parquet indexes exceed format limit");
         index_bytes_ += chunk->indexes.size();
         // A grant too small for overlapping groups must also retire the
         // previous I/O buffers before starting another column.
-        wait_for_chunk_ = encoders_.size() == 1 && budget_->limit < EncoderAllowance(schema_, options_, *bloom_);
+        wait_for_chunk_ = encoders_.size() == 1 && budget_->limit < EncoderAllowance(schema_, options_, bloom_.get());
         summaries_.push_back(std::move(summary));
         if (++next_write_ == layout_.leaves.size()) {
           auto& group = groups_[front_];
@@ -1792,7 +1822,7 @@ class Writer final : public QuerySink {
   size_t EncoderCount(size_t preparations) const {
     std::lock_guard lock(budget_->ledger->mutex);
     const auto remaining = budget_->reservation - budget_->Used();
-    const auto affordable = remaining / EncoderAllowance(schema_, options_, *bloom_);
+    const auto affordable = remaining / EncoderAllowance(schema_, options_, bloom_.get());
     // Together they may take a third of it.
     if (affordable / 3 > layout_.leaves.size()) return std::min<uint64_t>(affordable / 3, preparations);
     // Columns in one group can still encode in parallel at an intermediate grant.
@@ -1827,27 +1857,46 @@ class Writer final : public QuerySink {
     most_below_ = std::max(most_below_, below);
     WorkingBound need(all);
     need.Add(bytes, 6);
-    need.Add(encoders_.size(), EncoderAllowance(schema_, options_, *bloom_));
-    if (bloom_->enabled()) {
+    need.Add(encoders_.size(), EncoderAllowance(schema_, options_, bloom_.get()));
+    if (bloom_) {
       uint64_t queued_bloom = 0;
       for (size_t i = 0; i < sealed_; ++i)
         for (const auto& d : groups_[(front_ + i) % groups_.size()].done)
           if (d) queued_bloom += d->bloom.bitset.capacity();
       need.Add(queued_bloom);
-      need.Add(bloom_->selected_count, MaxBloomBitset(options_, *bloom_));
+      need.Add(bloom_->selected_count, MaxBloomBitset(options_, bloom_.get()));
     }
     need.Add(2 * most_below_);
     need.Add(3 * (summaries_.capacity() * sizeof(ColumnSummary) + bounds_.capacity() + group_rows_.capacity() * sizeof(int64_t)));
     need.Add(budget_->will_need.load(std::memory_order_relaxed));
     return need.bytes() < all;
   }
-  bool CanShedForBloom() {
+  // Under a single lock: if anything can be shed (concurrent work, idle buffers, or queued done
+  // columns), shed it and return true to retry. Otherwise omit only this column's Bloom filter
+  // in-place (preserving its already-encoded pages) and return false.
+  bool ShedOrOmitBloom(ColumnEncoder& encoder) {
     std::lock_guard lock(mutex_);
-    if ((encoders_.size() > 1 && !tight_) || allowed_ > 1 || working_ > 1 || writing_) return true;
-    for (size_t i = 0; i < sealed_; ++i)
+    const auto held = resource_->live();
+    for (auto& other : encoders_) if (!other.column_index) other.Release();
+    const bool freed_idle = resource_->live() < held;
+    const bool alone = tight_ && allowed_ == 1;
+    const bool can_shed_concurrent = (!alone && encoders_.size() > 1) || working_ > 1 || writing_;
+    bool has_done = false;
+    for (size_t i = alone ? 0 : 1; i < sealed_; ++i)
       for (const auto& d : groups_[(front_ + i) % groups_.size()].done)
-        if (d) return true;
-    return false;
+        if (d) has_done = true;
+    if (!can_shed_concurrent && !has_done && !freed_idle) {
+      encoder.bloom.Release();
+      encoder.bloom.omitted = true;
+      return false;
+    }
+    if (!can_shed_concurrent && !has_done && freed_idle) {
+      encoder.bloom.Release();
+      encoder.ResetBloomProgress();
+      return true;
+    }
+    GiveBackLocked(encoder);
+    return true;
   }
   // After a request was refused. The encoder gives back what it has, and so do those without a column and the finished columns of
   // all groups but the oldest. Then there is one group at a time, with fewer encoders, until enough of them went well. If there
@@ -1855,6 +1904,9 @@ class Writer final : public QuerySink {
   // soon, so all wait for that. False if there is nothing of all this.
   bool GiveBack(ColumnEncoder& encoder) {
     std::lock_guard lock(mutex_);
+    return GiveBackLocked(encoder);
+  }
+  bool GiveBackLocked(ColumnEncoder& encoder) {
     groups_[encoder.group_slot].again.push_back(uint32_t(*encoder.column_index));
     encoder.Release();
     const auto held = resource_->live();
@@ -1882,8 +1934,9 @@ class Writer final : public QuerySink {
     if (bloom_bytes_ > INT64_MAX - offset_ || index_bytes_ > INT64_MAX - offset_ - bloom_bytes_ ||
         encoder.chunk_size > uint64_t(INT64_MAX - offset_ - bloom_bytes_ - index_bytes_))
       throw EngineError(ErrorCode::ResourceLimit, "Parquet file exceeds format size limit");
+    auto result = std::allocate_shared<Chunk>(ResourceAllocator<Chunk>(resource_), std::move(encoder.chunk), final, resource_.get());
     offset_ += encoder.chunk_size;
-    return std::allocate_shared<Chunk>(ResourceAllocator<Chunk>(resource_), std::move(encoder.chunk), final, resource_.get());
+    return result;
   }
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<BudgetState> budget_;
@@ -1936,7 +1989,9 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
     if (auto wrong = WrongParquetLevel(options.compression, *options.compression_level); !wrong.empty())
       throw EngineError(ErrorCode::Invalid, std::move(wrong));
   CheckFieldIds(schema, options.field_ids);
-  auto bloom = std::make_shared<const BloomWriteConfig>(BuildBloomConfig(schema, options));
+  auto bloom_cfg = BuildBloomConfig(schema, options);
+  std::shared_ptr<const BloomWriteConfig> bloom;
+  if (bloom_cfg.enabled()) bloom = std::make_shared<const BloomWriteConfig>(std::move(bloom_cfg));
   constexpr const char* codecs[] = {"uncompressed", "zstd", "snappy", "lz4_raw", "gzip"};
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
   const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows, options.compression_level.value_or(1)};
@@ -1946,8 +2001,8 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer, bloom);
   }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
       [&schema, encoding, bloom](const SinkProducerBound& input, size_t workers, uint64_t limit) {
-        return WriterWorkingBytes(schema, encoding, *bloom, input, workers, limit);
-      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, *bloom), std::move(before_step)});
+        return WriterWorkingBytes(schema, encoding, bloom.get(), input, workers, limit);
+      }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, bloom.get()), std::move(before_step)});
 }
 }  // namespace quixote::detail::parquet_write
 
