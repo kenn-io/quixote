@@ -1989,10 +1989,12 @@ def prepare_worktree_and_build(
         if not source.is_file():
             raise BuildPhaseError("infra", f"there is no {SHIFTED_SOURCE} to shift the code with")
         with source.open("a", encoding="utf-8") as text:
-            # Each function has a section of its own, and the linker drops those that nobody uses. "R" keeps this one. On a Mac
-            # the bytes belong to the function before them.
-            section = ".text" if sys.platform == "darwin" else '.section .text.shift,\\"axR\\",@progbits'
-            text.write(f'\nasm("{section}\\n.skip {shift}, 0x90\\n.text");\n')
+            # Each function has a section of its own, and the linker drops those that nobody uses. "R" keeps these two. The linker
+            # puts the second one among the functions that a start runs: see scripts/link_start_first.py. On a Mac the bytes belong
+            # to the function before them.
+            sections = [".text"] if sys.platform == "darwin" else [
+                f'.section {name},\\"axR\\",@progbits' for name in (".text.shift", ".text.hot.shift")]
+            text.write('\nasm("' + "".join(f"{section}\\n.skip {shift}, 0x90\\n" for section in sections) + '.text");\n')
 
     # Clear previous build directory so stale CMake cache entries and orphaned
     # object files cannot affect builds or simd_audit.py.

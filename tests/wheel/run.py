@@ -49,6 +49,8 @@ def main():
         python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
         run(*python, ROOT / "examples/rows.py")
+        if sys.platform == "linux":
+            run(*python, ROOT / "tests/wheel/start_code.py")
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
             forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",

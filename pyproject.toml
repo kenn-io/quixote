@@ -73,6 +73,7 @@ sdist.include = [
   "/src/**", "/python/**", "/third_party/**", "/tests/**", "/examples/**",
   "/scripts/workspace.py", "/scripts/qualify_install.py", "/scripts/build_wheels.py",
   "/scripts/check_sql_tests.py",
+  "/scripts/link_start_first.py",
   "/scripts/loaded_libraries.py",
   "/scripts/macos_wheels.py",
   "/scripts/windows_wheels.py",
@@ -86,6 +87,11 @@ sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]
 QUIXOTE_BUILD_PYTHON = true
 QUIXOTE_BUILD_PARQUET = true
 BUILD_TESTING = false
+
+[[tool.scikit-build.overrides]]
+if.platform-system = "^linux"
+inherit.cmake.define = "append"
+cmake.define.QUIXOTE_START_TOGETHER = true
 
 [[tool.scikit-build.overrides]]
 if.platform-system = "^darwin"

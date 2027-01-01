@@ -179,6 +179,15 @@ and Python producer tests; it is not installed in the wheel. The wheel tag
 describes the local OS/CPython ABI. These builds do not establish manylinux,
 abi3, universal macOS binaries or support for older macOS releases.
 
+On Linux, a build of the package links `_native` twice. In between,
+`scripts/link_start_first.py` runs a few queries with a breakpoint on each
+function, and the second link puts the functions that ran side by side. So the
+first start after a boot, or in a new container, reads less of the library from
+the disk. Where a process may not trace another one, the script says so and links
+as usual. The list of functions is `start_functions.txt` in the build folder, and
+it is made again if the engine or the script changes. Development builds do not do
+this. For them, set `QUIXOTE_START_TOGETHER=ON`.
+
 Install native artifacts into a local prefix and use `find_package(Quixote
 CONFIG REQUIRED)` with `Quixote::core` or `Quixote::interchange`. The package
 exports public headers and static archives; its exceptions carry visible type information so catches
