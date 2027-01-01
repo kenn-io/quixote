@@ -326,8 +326,9 @@ class SessionCatalog {
   FileFormatSqlHooks GetFormatHooks(std::string_view format);
   void SetFormatHooks(std::string format, FileFormatSqlHooks hooks);
 
-  // Each statement needs the metadata of its files, and often they are the same as before. A session keeps at most this much of it, and
-  // what was not used for the longest time goes first. The format has to check that the files are still the same.
+  // A cache of what statements have read of their files to plan, such as the footers of Parquet files. It has a limit for the whole
+  // session, and what was not used for the longest time goes first. It does not know whether a file has changed: whoever takes something
+  // from here has to check each file, for each statement.
   static constexpr uint64_t kMostKeptBytes = 64 << 20;
   std::shared_ptr<const OpenedFiles> FindOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options);
   // Null files remove what is there for the same paths.
