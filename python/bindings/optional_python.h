@@ -5,3 +5,4 @@
 // only the driver runs and nothing uses them. Python.h has definitions of its own if there are none yet.
 #define PyAPI_FUNC(type) __attribute__((weak, visibility("default"))) type
 #define PyAPI_DATA(type) extern __attribute__((weak, visibility("default"))) type
+#define QUIXOTE_OPTIONAL_PYTHON 1

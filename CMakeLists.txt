@@ -719,10 +719,6 @@ if(QUIXOTE_BUILD_ADBC)
   install(FILES third_party/adbc/NOTICE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/quixote/licenses
     RENAME adbc-NOTICE.txt COMPONENT Development)
   if(QUIXOTE_BUILD_PYTHON)
-    if(WIN32)
-      # Windows cannot load the Python module without Python, so the driver is a file of its own there.
-      install(TARGETS quixote_adbc_shared RUNTIME DESTINATION quixote COMPONENT Python)
-    endif()
     install(FILES third_party/adbc/LICENSE.txt DESTINATION quixote/licenses RENAME adbc-LICENSE.txt COMPONENT Python)
     install(FILES third_party/adbc/NOTICE.txt DESTINATION quixote/licenses RENAME adbc-NOTICE.txt COMPONENT Python)
   endif()
@@ -812,14 +808,25 @@ if(QUIXOTE_BUILD_PYTHON)
   # Other packages that use nanobind keep their own types, error handlers and leak report.
   target_compile_definitions(_native PRIVATE NANOARROW_DLL= NB_DOMAIN=quixote)
   target_link_libraries(_native PRIVATE Quixote::interchange)
-  if(QUIXOTE_BUILD_ADBC AND NOT WIN32)
+  if(QUIXOTE_BUILD_ADBC)
     # The module is the ADBC driver as well, so that the package has the engine only once. quixote.adbc.driver_path() returns it.
     target_sources(_native PRIVATE src/adbc/shared.cc)
     target_link_libraries(_native PRIVATE Quixote::adbc)
-    foreach(target _native nanobind-static)
-      target_compile_options(${target} PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/python/bindings/optional_python.h\"")
-    endforeach()
-    if(NOT APPLE)
+    if(WIN32)
+      # Its references to Python are our own pointers and not those of an import table.
+      execute_process(COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/python_names.py" "${CMAKE_CURRENT_BINARY_DIR}/python_names.inc"
+        COMMAND_ERROR_IS_FATAL ANY)
+      target_sources(_native PRIVATE python/bindings/python_names.cc src/adbc/exports.def)
+      target_include_directories(_native PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+      target_compile_definitions(_native PRIVATE QUIXOTE_OPTIONAL_PYTHON=1)
+      # Without the names that nothing uses, also in a build with debug information.
+      target_link_options(_native PRIVATE "LINKER:/OPT:REF")
+    else()
+      foreach(target _native nanobind-static)
+        target_compile_options(${target} PRIVATE "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/python/bindings/optional_python.h\"")
+      endforeach()
+    endif()
+    if(NOT APPLE AND NOT WIN32)
       # As for the driver of the C++ library, above.
       target_link_options(_native PRIVATE
         "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/python/bindings/exports.map" "LINKER:-Bsymbolic-functions" "LINKER:-z,nodelete")
@@ -828,7 +835,9 @@ if(QUIXOTE_BUILD_PYTHON)
     if(BUILD_TESTING)
       # A C program without Python.
       add_test(NAME adbc_dlopen_module COMMAND adbc_dlopen_test $<TARGET_FILE:_native>)
-      set_tests_properties(adbc_dlopen_module PROPERTIES LABELS adbc TIMEOUT 30)
+      add_test(NAME adbc_before_python COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native/adbc_before_python.py"
+        $<TARGET_FILE:adbc_dlopen_test> $<TARGET_FILE:_native>)
+      set_tests_properties(adbc_dlopen_module adbc_before_python PROPERTIES LABELS adbc TIMEOUT 30 SKIP_RETURN_CODE 77)
     endif()
   endif()
   if(QUIXOTE_BUILD_PARQUET)
