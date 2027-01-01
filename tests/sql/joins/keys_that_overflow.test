@@ -106,6 +106,35 @@ i int64      other int64
 2            NULL
 7            NULL
 
+# As a value, too. DuckDB fails.
+skipif duckdb
+query
+SELECT id, EXISTS (SELECT 1 FROM b WHERE b.id = a.id + 1) AS found, NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id + 1 AND b.i > a.i) AS missing FROM a ORDER BY ALL
+----
+id int64             found boolean  missing boolean
+1                    true           false
+2                    true           false
+9223372036854775807  false          true
+NULL                 false          true
+
+# The sum of a subquery comes into the key here, and the last step gives the largest id again. So its overflow must not make the row lose
+# its partner.
+statement error Invalid
+SELECT a.id, b.id AS other FROM a JOIN (SELECT id, id + 1 AS k FROM a) s USING (id) LEFT JOIN b ON s.k - 1 = b.id
+----
+integer overflow
+
+statement error Invalid
+WITH s AS (SELECT id, k * 1 AS k FROM (SELECT id, id + 1 AS k FROM a)) SELECT a.id FROM a JOIN s USING (id) WHERE EXISTS (SELECT 1 FROM b WHERE b.id = s.k - 1)
+----
+integer overflow
+
+# An equality beside an OR looks nothing up. It is a condition like any other.
+statement error Invalid
+SELECT a.id, b.id AS other FROM a FULL JOIN b ON a.id + 1 = b.id OR a.i = b.i
+----
+integer overflow
+
 # Two sums outside of the type can be equal, so these stay an error.
 statement error Invalid
 SELECT count(*) AS n FROM a JOIN b ON a.id + 1 = b.id + 1

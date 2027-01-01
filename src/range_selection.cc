@@ -179,8 +179,9 @@ bool IsNonThrowingScanExpr(const BoundExpr& e, Overflow overflow) {
     return (e.left->op == Op::Column || TakesPart(e.left->op)) && IsNonThrowingScanExpr(*e.left, overflow) &&
            (!e.right || IsNonThrowingScanExpr(*e.right, overflow)) && (!e.otherwise || IsNonThrowingScanExpr(*e.otherwise, overflow));
   switch (e.op) {
-    // Nothing but what the key gives NULL for can fail in it.
-    case Op::Column: case Op::Literal: case Op::TypedNull: case Op::Unreadable: case Op::LookUpKey: return true;
+    case Op::Column: case Op::Literal: case Op::TypedNull: case Op::Unreadable: return true;
+    // Its last step gives NULL where it fails.
+    case Op::LookUpKey: return IsNonThrowingScanExpr(*e.left->left, overflow) && (!e.left->right || IsNonThrowingScanExpr(*e.left->right, overflow));
     // These fail for some types and operands only.
     case Op::Cast: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide:
     case Op::Modulo: case Op::Negate: case Op::Abs:

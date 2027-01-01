@@ -422,8 +422,8 @@ struct ExprAccess {
   // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
   static Expr NullIfEqual(Expr a, Expr b);
   // What a join looks up for an ordinary equality. An integer outside of the type that both sides have is equal to none of the other side,
-  // so the row has no partner, and that is no error. Only the operation that gives the key may do so: what comes after one that does not
-  // fit could fit again. Not for a key that takes NULL for equal to NULL, and not for NOT IN. And not if the other side can leave the type
+  // so the row has no partner, and that is no error. Only the last step that gives the key may do so: what comes after one that does not
+  // fit could fit again. That is decided when the key is computed, because passes over the plan put expressions in the place of columns. Not for a key that takes NULL for equal to NULL, and not for NOT IN. And not if the other side can leave the type
   // as well, because two such numbers can be equal. See sql::LookUpKeys.
   static Expr LookUpKey(Expr key);
   // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part

@@ -2912,7 +2912,8 @@ int Direction(const BoundExpr& e) {
 
 bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
-  if (e.op == Op::LookUpKey) return false;
+  // Its last step gives NULL where it fails. What is in its operands now can be more than when it was made.
+  if (e.op == Op::LookUpKey) return CanFailOnAnyRow(*e.left->left, overflow) || (e.left->right && CanFailOnAnyRow(*e.left->right, overflow));
   // The operand of another operator, unlike a result, is not stored as text.
   const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
@@ -2945,8 +2946,8 @@ Int128 LargestInteger(const BoundExpr& e) {
 }
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
-  if (e.op == Op::LookUpKey) return false;
   const auto may = [](const auto& part) { return part && MayOverflow(*part); };
+  if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
   return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
 }
 

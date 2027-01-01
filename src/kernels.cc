@@ -339,17 +339,27 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return result;
   }
   if (expr.op == Op::LookUpKey) {
-    auto result = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    const auto& key = *expr.left;
+    auto result = Evaluate(scratch, key, batch, begin, count, selection, narrow_decimals);
     if (!result.errors) return result;
-    auto& validity = scratch.slots[slot].validity;
-    validity.assign((count + 7) / 8, 0);
+    // Only the last step may leave the type. An operand that failed has no value at all, and the key could fit again after it. A pass over the
+    // plan can have put more into an operand than there was when the key was made, so this looks at what is there now.
+    const auto a = Evaluate(scratch, *key.left, batch, begin, count, selection, narrow_decimals);
+    const auto b = key.right ? Evaluate(scratch, *key.right, batch, begin, count, selection, narrow_decimals) : Vector{};
+    auto& out = scratch.slots[slot];
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    bool failed = false;
     for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
       const auto row = selection ? (*selection)[j] : j;
-      bits::SetBitTo(validity.data(), row, IsValid(result, row) && !HasError(result, row));
+      const bool no_value = HasError(a, row) || HasError(b, row);
+      bits::SetBitTo(out.errors.data(), row, no_value);
+      bits::SetBitTo(out.validity.data(), row, no_value || (IsValid(result, row) && !HasError(result, row)));
+      failed |= no_value;
     }
-    result.validity = validity.data();
+    result.validity = out.validity.data();
     result.offset = 0;
-    result.errors = nullptr;
+    result.errors = failed ? out.errors.data() : nullptr;
     return result;
   }
   if (expr.op == Op::InExprs) {
