@@ -943,9 +943,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             pos == projection.filters.end()) {
           auto output = std::ranges::find(projection.outputs, binding.source_column);
           if (output != projection.outputs.end()) {
-            auto type = input_->schema.fields[binding.source_column].type;
             payload_filters_.push_back({size_t(output - projection.outputs.begin()),
-                                        ValueBitWidth(type) / 8, &filter});
+                                        *KeyLanes::Of(input_->schema.fields[binding.source_column].type), &filter});
           }
           continue;
         }
@@ -3034,7 +3033,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return {std::move(buffer).Freeze(), {}};
   }
   struct PayloadFilter {
-    size_t column, width;
+    size_t column;
+    KeyLanes lanes;
     const RuntimeFilter* filter;
   };
   std::span<const uint32_t> SelectPayload(std::span<const Column> columns, uint64_t count,
@@ -3050,15 +3050,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         const auto offset = column.offset + row;
         if (column.validity.size() && !(uint8_t(column.validity.data()[offset / 8]) & (1u << (offset % 8))))
           return false;
-        const auto* value = column.values.data() + offset * key.width;
-        if (key.width == sizeof(int32_t)) {
-          int32_t narrow;
-          std::memcpy(&narrow, value, sizeof(narrow));
-          return key.filter->Contains(narrow);
-        }
-        int64_t wide;
-        std::memcpy(&wide, value, sizeof(wide));
-        return key.filter->Contains(wide);
+        return key.filter->Contains(key.lanes.Load(column.values.data() + offset * key.lanes.width));
       });
       if (keep) output.push_back(row);
     }
@@ -7089,30 +7081,27 @@ bool CanFilterProbe(JoinType type) {
 struct ProbeKey {
   const Input* input;
   size_t column;
-  bool widened;  // The join compares a larger integer type than that of the column.
 };
 // Follows a probe key through projections and left-side join outputs to the scan or the host's source that
 // gives it. Removing a row early must preserve every expression that would have run on that row.
 std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
   const JoinChild* probe = &join.left;
   auto column = join.left_keys[key];
-  bool widened = false;
   for (;;) {
     const auto& plan = *probe->plan;
     if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) return {};
     const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); };
     if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) return {};
     const auto* e = plan.values[column].get();
-    if (e->type != Type::Int64 && e->type != Type::Int32 && e->type != Type::Date32) return {};
+    if (!KeyLanes::Of(e->type)) return {};
+    // The join may compare a larger integer type than that of the column. Each value stays the same then.
     if (e->op == Op::Cast && e->type.integer_bits() && e->left->type.integer_bits() &&
         (e->left->type.is_unsigned_integer() ? e->left->type.integer_bits() < e->type.integer_bits()
-                                             : e->left->type.integer_bits() <= e->type.integer_bits())) {
+                                             : e->left->type.integer_bits() <= e->type.integer_bits() && !e->type.is_unsigned_integer()))
       e = e->left.get();
-      widened = true;
-    }
     if (e->op != Op::Column) return {};
     column = e->column;
-    if (probe->input->scan || probe->input->bounds) return {{probe->input.get(), column, widened}};
+    if (probe->input->scan || probe->input->bounds) return {{probe->input.get(), column}};
     const auto& nested = probe->input->join;
     if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter || nested->one_partner)
       return {};
@@ -7126,7 +7115,7 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   std::shared_ptr<JoinFilters> filters;
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
     const auto found = FindProbeKey(join, k);
-    if (!found || !found->input->scan || found->widened) continue;
+    if (!found || !found->input->scan) continue;
     if (!filters) {
       filters = std::make_shared<JoinFilters>();
       filters->scan = found->input->scan;
@@ -7141,6 +7130,9 @@ JoinBounds BindSourceBounds(const JoinPlan& join) {
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
     const auto found = FindProbeKey(join, k);
     if (!found || !found->input->bounds) continue;
+    // The table of a host only hears of keys that are compared as one of these.
+    const auto& type = join.left.plan->values[join.left_keys[k]]->type;
+    if (type != Type::Int64 && type != Type::Int32 && type != Type::Date32) continue;
     out.source = found->input->bounds;
     out.keys.push_back({k, out.source->keys.size()});
     out.source->keys.push_back({found->column});

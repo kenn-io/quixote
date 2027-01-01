@@ -665,13 +665,22 @@ bool ConvertNumbers(Type to_type, const ValueEncoding& encoding, std::span<const
   return true;
 }
 
-std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding) {
-  if (!stats.lower || !stats.upper || stats.lower->size() != encoding.bytes ||
-      stats.upper->size() != encoding.bytes) return {};
-  const int64_t lo = DecodeBound(*stats.lower, encoding.big_endian);
-  const int64_t hi = DecodeBound(*stats.upper, encoding.big_endian);
-  if (lo > hi) return {};
-  return std::pair{lo, hi};
+namespace {
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const std::optional<std::string_view>& lower, const std::optional<std::string_view>& upper,
+                                                         ValueEncoding encoding, const Type& type) {
+  if (!lower || !upper || lower->size() != encoding.bytes || upper->size() != encoding.bytes) return {};
+  int64_t low = DecodeBound(*lower, encoding.big_endian), high = DecodeBound(*upper, encoding.big_endian);
+  if (type == Type::UInt32) {
+    low = static_cast<uint32_t>(low);
+    high = static_cast<uint32_t>(high);
+  }
+  if (low > high) return {};
+  return std::pair{low, high};
+}
+}  // namespace
+
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding, const Type& type) {
+  return IntegerBounds(stats.lower, stats.upper, encoding, type);
 }
 
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats, ValueEncoding encoding, Type type) {
@@ -977,10 +986,8 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       const auto c = selected[key.column];
       const auto& s = stats_at(key.column);
       if (s.all_null) match = false;
-      if (!s.lower || !s.upper || s.lower->size() != layout.encodings[c].bytes ||
-          s.upper->size() != layout.encodings[c].bytes) continue;
-      const auto low = DecodeBound(*s.lower, false), high = DecodeBound(*s.upper, false);
-      if (low <= high && !key.filter->MayMatchRange(low, high)) match = false;
+      if (const auto bounds = IntegerBounds(s.lower, s.upper, layout.encodings[c], layout.schema.fields[c].type);
+          bounds && !key.filter->MayMatchRange(bounds->first, bounds->second)) match = false;
     }
     if (static_match && !match)
       runtime_pruned += rows - (hidden ? hidden->Count(group.ordinal + start, group.ordinal + end) : 0);
