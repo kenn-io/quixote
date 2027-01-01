@@ -118,6 +118,10 @@ Compared with a group for each key, best times in turns, x86-64 with 16 threads:
 | 18, two numbers and a text | 650 ms | 501 ms |
 | 32, two numbers, with a sum and an average | 570 ms | 396 ms |
 
+`RadixGroupState::GroupTheBestPrefixes` does the same for the keys with the most
+different values of a column. [engine.md](engine.md) says how that goes with
+`count(DISTINCT)`.
+
 One whole number that is only counted stays with `NumberCounts`, which reads each
 row once and is up to a tenth faster than this.
 

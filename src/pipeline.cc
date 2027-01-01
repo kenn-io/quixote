@@ -764,9 +764,11 @@ struct GroupPage {
   // A group is complete once it exists: there is nothing to aggregate.
   bool complete;
 };
+// Only the prefixes with the most tuples are wanted: `limit` is for the plan of GroupOutput::prefix.
+struct PrefixTopK { GroupTopK limit; };
 // A post-group filter, a direct TopK and a page are mutually exclusive. Keep
 // their storage shared so unrelated pipelines still fit small grants.
-using GroupPruning = std::variant<std::monostate, SumFilter, GroupTopK, GroupPage>;
+using GroupPruning = std::variant<std::monostate, SumFilter, GroupTopK, GroupPage, PrefixTopK>;
 struct GroupOutput {
   std::shared_ptr<const BoundPlan> prefix;
   GroupPruning pruning;
@@ -2181,7 +2183,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // than their groups, so without a spill directory they wait in any case. With one they wait in the form in
           // which they go to disk. If any groups will do, only a few are made. And some aggregates, such as a median, keep values
           // beside the groups. These can take far more than the rows do, and after the input no partition goes to disk any more.
-          const bool may_wait = cfg && !divides && !Page() &&
+          // Tuples of a prefix come to one partition, and are grouped as they come. If only the prefixes with the most are wanted, they
+          // wait as well, because most of them need no group then.
+          const bool may_wait = cfg && (!divides || PrefixLimit()) && !Page() &&
               std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op); });
           const bool all_fit = may_wait && RowsCanWait(cfg->first, g);
           const bool rows_wait = all_fit || (may_wait && mostly_new && !spillable);
@@ -2213,9 +2217,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             if (spillable && !spill_->files_chosen) spill_->sample = {g.size(), seen, g.KeyTextBytes(), static_cast<double>(seen),
                                                                         SlotBytes(index, g.KeyTextBytes())};
             if (divides) radix_->DivideByPrefix(prefix_->keys.size(), g, headroom);
+            const bool chooses = divides && rows_wait && radix_->CountTheBest(*prefix_, *PrefixLimit());
             // Rows that wait are faster to group, and such a number of bytes may be more than their groups take.
             constexpr uint64_t kCheapBytes = uint64_t{1} << 30;
-            if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, kCheapBytes, GroupsStay());
+            if (rows_wait && (!divides || chooses)) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, kCheapBytes, GroupsStay());
             if (spillable && GrowthIsKnown()) radix_->KeepFree(KeptFree(), LongestText());
             if (FewStillRead()) radix_->InputEnds();
             radix_active_.store(true, std::memory_order_release);
@@ -5198,7 +5203,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Whether a partition can keep most of its groups, or something of each, until all partitions are grouped. Else a limit
   // drops them, and the next partition gets their memory. With a second sort key all groups can tie, and the moments of a
   // variance stay in any case.
-  bool GroupsStay() const { return !GroupLimit() || GroupLimit()->keep_ties || moment_bytes_per_group_; }
+  bool GroupsStay() const { return !PrefixLimit() && (!GroupLimit() || GroupLimit()->keep_ties || moment_bytes_per_group_); }
   // Whether the whole input can wait and be grouped in three quarters of the memory that is left. A filter can only make
   // it fewer rows. All partitions are grouped before the first one is handed on. If the groups stay, they take the place of
   // the rows partition by partition, and each row can have a group of its own. `groups` are those that a context has so far.
@@ -6515,6 +6520,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
   const GroupTopK* GroupLimit() const { return std::get_if<GroupTopK>(&pruning_); }
+  const GroupTopK* PrefixLimit() const { const auto* top = std::get_if<PrefixTopK>(&pruning_); return top ? &top->limit : nullptr; }
   const GroupPage* Page() const { return std::get_if<GroupPage>(&pruning_); }
   std::optional<DecimalProduct> decimal_product_;
   // A plan with distinct aggregates as it was bound, and its operands. `plan_`
@@ -8891,7 +8897,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // One execution-local cursor for each logical use of a one-shot source.
     if (input->source) input = std::make_shared<Input>(*input);
     GroupOutput groups{prefix, {}};
-    if (auto filter = SumFilter::Bind(*stage, next == plans.rend() ? nullptr : next->get()))
+    if (auto top = prefix ? BindGroupTopK(*prefix, std::next(next), plans.rend()) : std::nullopt) {
+      // By the count itself. A condition on it could leave out the best.
+      if (top->descending && !top->having && top->column == prefix->keys.size()) groups.pruning = PrefixTopK{*top};
+    } else if (auto filter = SumFilter::Bind(*stage, next == plans.rend() ? nullptr : next->get()))
       groups.pruning = *filter;
     else if (auto top = BindGroupTopK(*stage, next, plans.rend()))
       groups.pruning = *top;
