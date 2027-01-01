@@ -16,6 +16,7 @@
 namespace quixote::detail {
 namespace {
 constexpr uint64_t kRowsPerInvocation = 32768;
+constexpr uint64_t kFewRows = 2048;  // For fewer, a search for what the expressions share takes longer than it saves.
 constexpr uint64_t kOutputBytes = 1 << 20;
 constexpr uint64_t kOutputRows = kOutputBytes / sizeof(int64_t);
 // After a batch was too large, so many must fit before the next ones get larger again.
@@ -32,7 +33,7 @@ class FilteredCollect {
         plan_(std::move(plan)), output_(std::move(output)),
         input_(budget_->state()->ledger, *input.table, resource_.get()),
         masked_(SupportsMaskedProjection(*plan_)),
-        repeated_(masked_ ? nullptr : RepeatedParts::Find(*plan_)),
+        repeated_(masked_ || input_.table().num_rows() < kFewRows ? nullptr : RepeatedParts::Find(*plan_)),
         locals_(resource_.get()) {
     locals_.reserve(contexts);
     const auto each = input_.table().num_rows() / contexts;

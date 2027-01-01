@@ -1,18 +1,18 @@
 # The outputs of a step use what its WHERE has computed for the same rows, as `n % 7` here. The WHERE can leave all rows, some or none.
 statement ok
-CREATE TABLE rows AS SELECT i, i // 40 AS block, CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 101 END AS n, ' Text ' || i % 5 AS s FROM range(0, 400) AS r(i)
+CREATE TABLE rows AS SELECT i, i // 300 AS block, CASE WHEN i % 11 = 0 THEN NULL ELSE i * 37 % 101 END AS n, ' Text ' || i % 5 AS s FROM range(0, 3000) AS r(i)
 
 query
 SELECT count(*) AS rows, count(n % 7) AS known, sum(n % 7)::BIGINT AS total, max(n % 7 * 10 + n % 7) AS most FROM rows WHERE n % 7 >= 0
 ----
 rows int64  known int64  total int64  most int64
-363         363          1070         66
+2727        2727         8020         66
 
 query
 SELECT count(*) AS rows, sum(n % 7)::BIGINT AS total, min(upper(trim(s))) AS first, max(upper(trim(s))) AS last FROM rows WHERE n % 7 < 3 AND upper(trim(s)) <> 'TEXT 0'
 ----
 rows int64  total int64  first utf8  last utf8
-128         132          TEXT 1      TEXT 4
+973         976          TEXT 1      TEXT 4
 
 query
 SELECT count(*) AS rows, sum(n % 7)::BIGINT AS total FROM rows WHERE n % 7 > 6
@@ -25,31 +25,31 @@ query
 SELECT n % 7 AS k, count(*) AS rows, sum(i)::BIGINT AS total FROM rows WHERE n % 7 <> 2 GROUP BY 1 ORDER BY 1
 ----
 k int64  rows int64  total int64
-0        53          10627
-1        53          10592
-3        51          10211
-4        51          10265
-5        50          9922
-6        50          9966
+0        405         608312
+1        404         606715
+3        378         566166
+4        378         566553
+5        378         566945
+6        378         567326
 
 query
 SELECT abs(block - 5) AS k, count(*) AS rows, min(i) AS first, max(n % 7) AS most FROM rows WHERE abs(block - 5) >= 0 AND n % 7 > 1 GROUP BY 1 ORDER BY 1
 ----
 k int64  rows int64  first int64  most int64
-0        28          200          6
-1        45          160          6
-2        54          120          6
-3        52          80           6
-4        52          40           6
-5        26          1            6
+0        193         1500         6
+1        381         1200         6
+2        384         903          6
+3        386         600          6
+4        382         301          6
+5        192         1            6
 
 query
 SELECT upper(s) AS k, upper(s) || '!' AS longer, count(*) AS rows FROM rows WHERE upper(s) > ' TEXT 1' GROUP BY 1, 2 ORDER BY 1
 ----
 k utf8     longer utf8  rows int64
-" TEXT 2"  " TEXT 2!"   80
-" TEXT 3"  " TEXT 3!"   80
-" TEXT 4"  " TEXT 4!"   80
+" TEXT 2"  " TEXT 2!"   600
+" TEXT 3"  " TEXT 3!"   600
+" TEXT 4"  " TEXT 4!"   600
 
 # As plain outputs, in rows that are not next to each other.
 query
@@ -63,23 +63,51 @@ i int64  x int64  y utf8
 76       1        Text 1
 100      1        Text 0
 
+query rowsort
+SELECT i, n % 7 * 2 AS x, lower(s) AS y, lower(s) || n % 7 AS z FROM rows WHERE n % 7 >= 1 AND i % 400 < 20 AND lower(s) < ' text 1'
+----
+i int64  x int64  y utf8     z utf8
+10       8        " text 0"  " text 04"
+1200     10       " text 0"  " text 05"
+1205     4        " text 0"  " text 02"
+1215     6        " text 0"  " text 03"
+15       2        " text 0"  " text 01"
+1610     8        " text 0"  " text 04"
+1615     2        " text 0"  " text 01"
+2000     10       " text 0"  " text 05"
+2005     4        " text 0"  " text 02"
+2010     12       " text 0"  " text 06"
+2015     6        " text 0"  " text 03"
+2405     8        " text 0"  " text 04"
+2410     8        " text 0"  " text 04"
+2415     2        " text 0"  " text 01"
+2800     10       " text 0"  " text 05"
+2810     12       " text 0"  " text 06"
+2815     6        " text 0"  " text 03"
+400      10       " text 0"  " text 05"
+405      4        " text 0"  " text 02"
+410      12       " text 0"  " text 06"
+415      6        " text 0"  " text 03"
+810      8        " text 0"  " text 04"
+815      2        " text 0"  " text 01"
+
 # A value that cannot be computed in a row that the WHERE drops is no error, neither there nor in the outputs.
 query
 SELECT sum(100 // n)::BIGINT AS total, count(*) AS rows FROM rows WHERE 100 // n > 3 AND n <> 0
 ----
 total int64  rows int64
-1270         89
+9960         672
 
 # Each part of a UNION ALL has a WHERE of its own.
 query
 SELECT x, count(*) AS rows FROM (SELECT n % 7 AS x FROM rows WHERE n % 7 < 2 UNION ALL SELECT n % 7 FROM rows WHERE n % 7 > 4 UNION ALL SELECT n % 7 FROM rows) GROUP BY x ORDER BY x
 ----
 x int64  rows int64
-0        106
-1        106
-2        55
-3        51
-4        51
-5        100
-6        100
-NULL     37
+0        810
+1        808
+2        406
+3        378
+4        378
+5        756
+6        756
+NULL     273
