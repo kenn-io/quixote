@@ -666,10 +666,6 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
     }
-    // As in NdvOfKeys.
-    if (std::ranges::all_of(ec.members, [&](const auto& m) { return m.ndv || most(m); }))
-      for (auto& m : ec.members)
-        if (const auto few = most(m)) m.ndv = std::min(m.ndv.value_or(*few), *few);
     for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
       ec_min_domain = std::min(ec_min_domain, dom);
@@ -682,6 +678,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (!m.ndv) m.ndv = std::max(1.0, ec_min_domain);
       }
     }
+    // As in NdvOfKeys.
+    for (auto& m : ec.members)
+      if (const auto few = most(m); few && m.ndv) m.ndv = std::min(*m.ndv, *few);
   }
 
   // 3. Classify remaining predicates into direct equalities vs residuals.

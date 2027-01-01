@@ -1691,11 +1691,9 @@ class Plan final : public ScanPlan {
     return true;
   }
   std::optional<double> MostValues(size_t c) const override {
-    // A few row groups stand for all. A value takes two bytes of a dictionary or more, however well it is compressed. Without a word about its
-    // pages, a chunk has all its values in the dictionary if that is small: a writer only gives up one that has become too large.
+    // A few row groups stand for all. A value takes two bytes of a dictionary or more, however well it is compressed.
     constexpr size_t kSample = 8;
     constexpr double kValueBytes = 2, kRowsInGroup = 16, kRows = 4;  // The last two are for each value.
-    constexpr int64_t kSmall = 64 << 10;
     const auto& groups = metadata.groups;
     if (metadata.schema.fields[c].type.is_nested()) return {};
     double most = 0, sum = 0, sampled = 0, all_rows = 0;
@@ -1719,16 +1717,22 @@ class Plan final : public ScanPlan {
       }
       const auto chunk = group.Column(c);
       if (chunk.null_count == group.rows) continue;
-      if (!chunk.dictionary_bytes || !(chunk.data_pages ? chunk.all_coded : chunk.dictionary_bytes <= kSmall)) return {};
-      const auto values = static_cast<double>(chunk.dictionary_bytes) / kValueBytes;
+      const bool text = metadata.schema.fields[c].type.has_byte_offsets();
+      auto values = static_cast<double>(chunk.dictionary_bytes) / kValueBytes;
+      if (!chunk.full_dictionary) {
+        // Some pages may not use the dictionary, and nobody says so. Each value that is only there takes four bytes in them, or for a text
+        // four for its length and one more. They can have no more values than that leaves room for.
+        if (!chunk.plain_or_dictionary || chunk.uncompressed_bytes < 0) return {};
+        values += static_cast<double>(std::max<int64_t>(chunk.uncompressed_bytes - chunk.dictionary_bytes, 0)) / (text ? 5 : 4);
+      }
       most = std::max(most, values);
       sum += std::min(values, rows);
       alike = alike && values * kRowsInGroup <= rows;
-      const auto& layout = Layout(group);
-      if (const auto bounds = IntegerBounds(chunk, layout.encodings[c])) {
+      if (text) {
+        if (!chunk.lower || !chunk.upper) alike = false;
+        else texts = texts ? std::pair{std::max(texts->first, *chunk.lower), std::min(texts->second, *chunk.upper)} : std::pair{*chunk.lower, *chunk.upper};
+      } else if (const auto bounds = IntegerBounds(chunk, Layout(group).encodings[c])) {
         numbers = numbers ? std::pair{std::max(numbers->first, bounds->first), std::min(numbers->second, bounds->second)} : *bounds;
-      } else if (chunk.lower && chunk.upper && metadata.schema.fields[c].type.has_byte_offsets()) {
-        texts = texts ? std::pair{std::max(texts->first, *chunk.lower), std::min(texts->second, *chunk.upper)} : std::pair{*chunk.lower, *chunk.upper};
       } else {
         alike = false;
       }

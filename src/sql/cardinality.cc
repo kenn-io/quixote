@@ -1233,10 +1233,13 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 
 std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column) {
   const auto known = [](const std::vector<std::optional<double>>& values, size_t c) { return c < values.size() ? values[c] : std::nullopt; };
-  auto l = known(left.col_ndv, left_column), r = known(right.col_ndv, right_column);
+  const auto l = known(left.col_ndv, left_column), r = known(right.col_ndv, right_column);
   const auto most_l = known(left.col_most, left_column), most_r = known(right.col_most, right_column);
-  if ((!l && !most_l) || (!r && !most_r)) return {l, r};
-  return {std::min(l.value_or(kMaxEstimate), most_l.value_or(kMaxEstimate)), std::min(r.value_or(kMaxEstimate), most_r.value_or(kMaxEstimate))};
+  if (!most_l && !most_r) return {l, r};
+  // What EstimateEquiJoinCardinality takes for a column of which nobody knows anything.
+  const double unknown = std::max(1.0, std::min(left.base_rows, right.base_rows));
+  const double ndv_l = l.value_or(r.value_or(unknown)), ndv_r = r.value_or(l.value_or(unknown));
+  return {std::min(ndv_l, most_l.value_or(ndv_l)), std::min(ndv_r, most_r.value_or(ndv_r))};
 }
 
 JoinCardEstimate EstimateEquiJoinCardinality(
