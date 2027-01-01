@@ -2034,7 +2034,7 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=21040)
     assert len(uv_calls) == 4 and not stale.exists()
     shifted = source.read_text(encoding="utf-8")
-    assert shifted.startswith("int f();\n") and "\\n.skip 21040, 0x90\\n" in shifted and ('\\"axR\\"' in shifted or sys.platform == "darwin")
+    assert shifted.startswith("int f();\n") and "\\n.skip 21040, 0x90\\n" in shifted and (".no_dead_strip _QxPad" if sys.platform == "darwin" else '\\"axR\\"') in shifted
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=9008)
     assert source.read_text(encoding="utf-8").count("asm") == 1 and ".skip 9008," in source.read_text(encoding="utf-8")
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)

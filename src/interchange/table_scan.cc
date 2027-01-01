@@ -924,7 +924,7 @@ class State final : public ScanState {
  public:
   State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
       : table_(std::move(table)), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
-        end_row_(projection.end_row),
+        end_row_(projection.end_row), joins_(projection.hands_on), kept_tables_(projection.kept_tables), made_row_bytes_(projection.made_row_bytes),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
         gathered_text_(projection.gathered_text),
         coded_filters_(projection.coded_filters), byte_lengths_(projection.byte_lengths),
@@ -958,12 +958,13 @@ class State final : public ScanState {
         const auto claim = next_.fetch_add(1, std::memory_order_relaxed);
         if (claim + 1 >= claims_.size()) return {ScanStatus::Finished, {}, 0, 0};
         c.part = claims_[claim];
+        c.apart = false;
         c.last = claims_[claim + 1];
       }
       c.current = parts_[c.part++];
       c.has_current = true;
       ProfileScope read(work.scan_profile, "ArrowScan.Read");
-      Read(*first_columns_, c.current, c.first, c.first_dicts, true);
+      if (!joins_ || !ReadJoined(c)) Read(*first_columns_, c.current, c.first, c.first_dicts, true);
       c.rows = read.rows = c.current.rows;
     }
     const bool filter_in_scan =
@@ -1220,6 +1221,7 @@ class State final : public ScanState {
     explicit Context(std::pmr::memory_resource* r) : pending_sel(r) {}
     const QueryState* query = nullptr;
     size_t part = 0, last = 0;  // The parts left of its claim.
+    bool apart = false;         // They are not joined.
     Part current{};
     bool has_current = false;
     uint64_t begin = 0, rows = 0;  // The next row of the part, and how many it has.
@@ -1742,6 +1744,12 @@ class State final : public ScanState {
       }
     }
     claims_.push_back(parts_.size());
+    // Joined parts are read as a whole, also the columns that otherwise wait for a row to pass. With texts that can take longer than it
+    // saves.
+    bool waits = false;
+    for (size_t i = 0; i < outputs_.size(); ++i) waits = waits || (!outputs_[i].early && table_->schema.fields[wanted_outputs_[i]].type.has_byte_offsets());
+    if (parts_.size() < kManyBatches || waits || !first_columns_->keys.empty() || !later_columns_->keys.empty() ||
+        std::ranges::any_of(columns_, [&](size_t column) { return table_->schema.fields[column].type.is_nested(); })) joins_ = false;
     if (rows != table_->rows) throw EngineError(ErrorCode::Invalid, "an Arrow table has another number of rows than it said");
     for (auto& [col, key] : keys_) key->InitParts(parts_);
     ready_.store(true, std::memory_order_release);
@@ -1908,6 +1916,52 @@ class State final : public ScanState {
     }
     out = std::move(columns);
   }
+  // Reads the part that the context has taken together with the next ones of its claim, and copies them into one, if they are small. See
+  // SmallBytes(). Otherwise it has read nothing and returns false.
+  bool ReadJoined(Context& c) {
+    const auto& budget = *budget_->state();
+    if (c.part == c.last || c.apart || (!kept_tables_ && budget.Used() > budget.limit / 4)) return false;
+    const auto most = JoinedBytes(budget);
+    const std::array<const ColumnSet*, 2> sets{&*first_columns_, &*later_columns_};  // The columns that are read at once, and the others.
+    std::array<std::vector<Column>, 2> columns;
+    uint64_t rows = 0, bytes = 0;
+    size_t count = 0;
+    try {
+      std::array<std::vector<Batch>, 2> read;
+      for (; c.part - 1 + count != c.last; ++count) {
+        const auto& next = parts_[c.part - 1 + count];
+        uint64_t more = 0;
+        for (size_t s = 0; s < sets.size(); ++s) {
+          if (!sets[s]->size) continue;
+          const auto& batch = read[s].emplace_back(ReadRows(batches_, sets[s]->others, next.batch, next.begin, next.rows));
+          for (size_t i = 0; i < Columns(batch).size(); ++i) more += ColumnRangeBytes(batch.schema().fields[i].type, Columns(batch)[i], 0, next.rows);
+        }
+        if (count && bytes + more + (rows + next.rows) * made_row_bytes_ > most) break;
+        rows += next.rows;
+        bytes += more;
+      }
+      // As if all rows were as long as these.
+      c.apart = count == 1 || bytes > SmallBytes(kept_tables_ && !filtering_) * count || (kept_tables_ && !CopiesFit(budget, kept_tables_, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)));
+      for (size_t s = 0; s < sets.size() && !c.apart; ++s) {
+        if (!sets[s]->size) continue;
+        const auto joined = JoinBatches(budget_, std::span(read[s]).first(count));
+        columns[s].assign(Columns(joined).begin(), Columns(joined).end());
+      }
+    } catch (const EngineError& error) {
+      // The query can do without the copies if there is no memory for them. And a value that is damaged only counts if a row of its part
+      // passes the filter. The parts tell that, one by one.
+      if (error.code() == ErrorCode::Cancelled) throw;
+      c.apart = true;
+    }
+    if (c.apart) return false;
+    c.first = std::move(columns[0]);
+    c.later = std::move(columns[1]);
+    c.first_dicts.assign(c.first.size(), nullptr);
+    c.later_dicts.assign(c.later.size(), nullptr);
+    c.part += count - 1;
+    c.current.rows = rows;
+    return true;
+  }
   static Column At(std::span<const Column> columns, size_t column, uint64_t row) {
     auto out = columns[column];
     out.offset += row;
@@ -1946,6 +2000,9 @@ class State final : public ScanState {
   BudgetResource resource_;
   const bool filtering_;
   const uint64_t end_row_;
+  bool joins_;  // Whether the contexts copy small batches into larger ones.
+  const uint32_t kept_tables_;     // See ScanProjection.
+  const uint64_t made_row_bytes_;
   std::vector<size_t> wanted_filters_, wanted_outputs_, coded_text_, gathered_text_, coded_filters_, byte_lengths_, char_lengths_,
       validity_only_, validity_filters_;  // See ScanProjection.
   std::vector<std::shared_ptr<const BoundExpr>> predicates_;

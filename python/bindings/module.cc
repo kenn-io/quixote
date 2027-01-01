@@ -1680,7 +1680,10 @@ void Bind(nb::module_& module) {
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
                             const std::string& compression, nb::handle compression_level,
                             nb::typed<nb::handle, int> row_group_rows,
-                            nb::typed<nb::handle, int> page_rows, bool overwrite, nb::handle memory, nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
+                            nb::typed<nb::handle, int> page_rows, bool overwrite,
+                            nb::handle bloom_filter_columns, nb::handle bloom_filter_false_positive_ratio,
+                            nb::handle bloom_filter_max_bytes,
+                            nb::handle memory, nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_PARQUET
       const auto native_path = FilePath(path);
       CheckSignals(); const auto execution = Options(memory, contexts, profile);
@@ -1699,6 +1702,21 @@ void Bind(nb::module_& module) {
         // The writer rejects zero with the levels that it takes.
         options.compression_level = overflow || !std::in_range<int>(level) ? 0 : static_cast<int>(level);
       }
+      options.bloom_filter_columns = ColumnNames(bloom_filter_columns);
+      if (!bloom_filter_false_positive_ratio.is_none()) {
+        if (PyBool_Check(bloom_filter_false_positive_ratio.ptr()) ||
+            (!PyFloat_Check(bloom_filter_false_positive_ratio.ptr()) && !PyLong_Check(bloom_filter_false_positive_ratio.ptr())))
+          throw nb::type_error("bloom_filter_false_positive_ratio must be a float or None");
+        const double ratio = PyFloat_AsDouble(bloom_filter_false_positive_ratio.ptr());
+        if (PyErr_Occurred()) throw nb::python_error();
+        options.bloom_filter_false_positive_ratio = ratio;
+      }
+      if (!bloom_filter_max_bytes.is_none()) {
+        const uint64_t bytes = Bytes(bloom_filter_max_bytes, "bloom_filter_max_bytes", /*allow_zero=*/true);
+        if (bytes < 32u || bytes > (8u << 20))
+          throw nb::value_error("bloom_filter_max_bytes must be between 32 and 8388608");
+        options.bloom_filter_max_bytes = static_cast<uint32_t>(bytes);
+      }
       return Run([&] {
         using namespace detail::parquet_write;
         return StartWrite(*self.value, OpenWriteFile(native_path, overwrite), options, execution);
@@ -1707,8 +1725,10 @@ void Bind(nb::module_& module) {
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
     }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "compression_level"_a = nb::none(), "row_group_rows"_a = 131072,
-       "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
-       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\ncompression_level is for zstd only, from 1 (the default) to 22.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
+       "page_rows"_a = 8192, "overwrite"_a = false, "bloom_filter_columns"_a = nb::none(),
+       "bloom_filter_false_positive_ratio"_a = nb::none(), "bloom_filter_max_bytes"_a = nb::none(),
+       "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
+       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\ncompression_level is for zstd only, from 1 (the default) to 22.\nbloom_filter_columns selects integer, text or binary columns for split-block Bloom filters.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
     .def("sink_vortex", [](const PyQuery& self, nb::handle path, bool overwrite, nb::handle memory,
                            nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_VORTEX
