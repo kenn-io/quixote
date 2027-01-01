@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "interchange/table_scan.h"
+#include "entry_values.h"
 
 #include <algorithm>
 #include <array>
@@ -100,6 +101,7 @@ struct Dictionary {
   mutable std::atomic<Offsets> offsets{kUnknown};
   mutable std::vector<std::unique_ptr<DictFilterCache>> filter_caches;
   mutable DictCharLenCache char_len_cache;
+  mutable std::vector<std::unique_ptr<SharedEntryResults>> values;  // One for each EntryValue of the scan.
   // The threads that need it at the same time each look, instead of waiting for one of them.
   bool Ascends() const {
     auto known = offsets.load(std::memory_order_relaxed);
@@ -708,6 +710,7 @@ struct KeyColumn {
   std::shared_ptr<const Dictionary> MakeSharedDict(uint32_t id, std::shared_ptr<const NestedColumns> entries) const {
     auto made = std::make_shared<Dictionary>();
     made->entries = std::move(entries);
+    for (size_t i = 0; i < entry_values; ++i) made->values.push_back(std::make_unique<SharedEntryResults>());
     if (!filter_cache_min_ratio.empty()) {
       const uint64_t rows = slots[id].rows;
       const uint64_t n_entries = slots[id].entries;
@@ -827,6 +830,7 @@ struct KeyColumn {
   mutable std::vector<Slot> slots;
   mutable std::atomic<uint64_t> retained_dicts_{0};
   std::vector<uint64_t> filter_cache_min_ratio;
+  size_t entry_values = 0;         // How many the scan has.
   std::vector<uint32_t> of_batch;  // Or kTexts, if the texts of the batch are read.
   bool has_any_dict = false;
   bool has_dicts = false;
@@ -922,8 +926,9 @@ Batch ReadRows(const std::shared_ptr<const ForeignBatches>& batches, const Selec
 
 class State final : public ScanState {
  public:
-  State(std::shared_ptr<const TableInMemory> table, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
-      : table_(std::move(table)), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
+  State(std::shared_ptr<const TableInMemory> table, const Schema& schema, std::span<const EntryValue> values, std::shared_ptr<QueryBudget> budget,
+        const ScanProjection& projection, size_t contexts)
+      : table_(std::move(table)), schema_(schema), entry_values_(values.begin(), values.end()), budget_(std::move(budget)), resource_(budget_), filtering_(projection.filtering),
         end_row_(projection.end_row), joins_(projection.hands_on), kept_tables_(projection.kept_tables), made_row_bytes_(projection.made_row_bytes),
         wanted_filters_(projection.filters), wanted_outputs_(projection.outputs), coded_text_(projection.coded_text),
         gathered_text_(projection.gathered_text),
@@ -933,8 +938,8 @@ class State final : public ScanState {
         predicates_(projection.predicates.begin(), projection.predicates.end()) {
     if (!filtering_) wanted_filters_.clear();
     for (const auto* list : {&wanted_filters_, &wanted_outputs_})
-      for (const auto column : *list)
-        if (std::ranges::find(columns_, column) == columns_.end()) columns_.push_back(column);
+      for (const auto wanted : *list)
+        if (const auto column = SourceOf(wanted); std::ranges::find(columns_, column) == columns_.end()) columns_.push_back(column);
     BindEntryFilters();
     for (size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>(&resource_));
   }
@@ -1108,7 +1113,12 @@ class State final : public ScanState {
       const bool all = selection.size() == rows;
       for (size_t i = 0; i < outputs_.size(); ++i) {
         const auto& out = outputs_[i];
-        const Column src = At(out.early ? c.first : c.later, out.at, c.row);
+        bool gathered = all;
+        const Column src = out.value ? ValueOf(c, out, all ? std::nullopt : std::optional(selection), &gathered) : At(out.early ? c.first : c.later, out.at, c.row);
+        if (gathered && !all) {
+          c.output.push_back(src);
+          continue;
+        }
         if (out.decode_selected && detail::Dictionary(src)) {
           c.output.push_back(DecodeStringsSelected(budget_, src, selection));
         } else if (out.is_length) {
@@ -1126,7 +1136,7 @@ class State final : public ScanState {
         } else if (detail::Dictionary(src)) {
           c.output.push_back(GatherCodedColumn(budget_, src, selection));
         } else {
-          c.output.push_back(GatherColumn(budget_, table_->schema.fields[wanted_outputs_[i]], src, selection));
+          c.output.push_back(GatherColumn(budget_, schema_.fields[wanted_outputs_[i]], src, selection));
         }
       }
       return {c.output, true};
@@ -1216,6 +1226,7 @@ class State final : public ScanState {
     bool decode_selected = false;
     bool is_validity_only = false;
     size_t at = 0;
+    std::optional<size_t> value{};  // The EntryValue that it is, of the texts at `at`.
   };
   struct alignas(64) Context {
     explicit Context(std::pmr::memory_resource* r) : pending_sel(r) {}
@@ -1270,6 +1281,7 @@ class State final : public ScanState {
     struct DecodeCol {
       StringColumnView view;
       uint8_t width;
+      double times = 1;  // See EntryValue.
     };
     struct WideCol {
       const Type* type;
@@ -1283,7 +1295,7 @@ class State final : public ScanState {
       uint64_t bytes = fixed_per_row;
       for (const auto& dc : decode_cols) {
         const auto v = dc.view.Get(row);
-        bytes += 1 + dc.width + (v ? v->size() : 0);
+        bytes += 1 + dc.width + (v ? dc.times == 1 ? v->size() : static_cast<uint64_t>(static_cast<double>(v->size()) * dc.times) : 0);
       }
       for (const auto& wc : wide_cols) {
         bytes += ColumnRangeBytes(*wc.type, *wc.col, row, 1);
@@ -1329,7 +1341,22 @@ class State final : public ScanState {
     for (size_t i = 0; i < outputs_.size(); ++i) {
       const auto& out = outputs_[i];
       const Column& col = (out.early ? c.first : c.later)[out.at];
-      if (out.decode_selected) {
+      if (out.value && IsText(out) && detail::Dictionary(col)) {
+        // How long the values are is known once they are there for all entries. Then they take memory only if they are written out.
+        const auto& value = entry_values_[*out.value];
+        if (const auto* const ready = ReadyValue(c, out); !ready) {
+          sizer.decode_cols.push_back({StringColumnView(col), value.value->type.offset_width(), value.times});
+          sizer.fixed_per_row += static_cast<uint64_t>(value.bytes);
+          continue;
+        } else if (out.decode_selected) {
+          auto numbers = col;
+          numbers.children = ready->texts;
+          sizer.decode_cols.push_back({StringColumnView(numbers), value.value->type.offset_width()});
+          if (!ready->only_null_gives_null) sizer.fixed_per_row += static_cast<uint64_t>(value.bytes);
+          continue;
+        }
+      }
+      if (out.decode_selected && !out.value) {
         if (const auto* dict = detail::Dictionary(col)) {
           sizer.decode_cols.push_back({StringColumnView(col), dict->offset_width});
           continue;
@@ -1344,7 +1371,7 @@ class State final : public ScanState {
       } else if (detail::Dictionary(col)) {
         sizer.fixed_per_row += 8;
       } else {
-        const auto& type = table_->schema.fields[wanted_outputs_[i]].type;
+        const auto& type = schema_.fields[wanted_outputs_[i]].type;
         if (type.has_byte_offsets() || type.is_nested()) {
           sizer.wide_cols.push_back({&type, &col});
         } else {
@@ -1454,7 +1481,7 @@ class State final : public ScanState {
       bool one = true;
       VisitColumnRefs(expr, [&](size_t c) { one &= !only || *only == c; only = c; });
       if (!one || !only || *only >= wanted_filters_.size()) return {};
-      if (!table_->schema.fields[wanted_filters_[*only]].type.has_byte_offsets()) return {};
+      if (!schema_.fields[wanted_filters_[*only]].type.has_byte_offsets()) return {};
       return only;
     };
     std::vector<bool> needs_text(wanted_filters_.size());
@@ -1747,9 +1774,9 @@ class State final : public ScanState {
     // Joined parts are read as a whole, also the columns that otherwise wait for a row to pass. With texts that can take longer than it
     // saves.
     bool waits = false;
-    for (size_t i = 0; i < outputs_.size(); ++i) waits = waits || (!outputs_[i].early && table_->schema.fields[wanted_outputs_[i]].type.has_byte_offsets());
+    for (size_t i = 0; i < outputs_.size(); ++i) waits = waits || (!outputs_[i].early && schema_.fields[wanted_outputs_[i]].type.has_byte_offsets());
     if (parts_.size() < kManyBatches || waits || !first_columns_->keys.empty() || !later_columns_->keys.empty() ||
-        std::ranges::any_of(columns_, [&](size_t column) { return table_->schema.fields[column].type.is_nested(); })) joins_ = false;
+        std::ranges::any_of(columns_, [&](size_t column) { return schema_.fields[column].type.is_nested(); })) joins_ = false;
     if (rows != table_->rows) throw EngineError(ErrorCode::Invalid, "an Arrow table has another number of rows than it said");
     for (auto& [col, key] : keys_) key->InitParts(parts_);
     ready_.store(true, std::memory_order_release);
@@ -1772,7 +1799,7 @@ class State final : public ScanState {
       auto key = std::ranges::find(keys_, column, [](const auto& known) { return known.first; });
       if (key == keys_.end()) {
         const auto place = static_cast<size_t>(std::ranges::find(columns_, column) - columns_.begin());
-        keys_.emplace_back(column, std::make_unique<KeyColumn>(batches_, table_->schema.fields[column], place));
+        keys_.emplace_back(column, std::make_unique<KeyColumn>(batches_, schema_.fields[column], place));
         key = std::prev(keys_.end());
       }
       const bool ok = allow_empty_dict ? key->second->has_any_dict
@@ -1796,7 +1823,7 @@ class State final : public ScanState {
     for (const auto column : wanted_filters_) {
       Wanted w{column};
       bool decode_filter = false;
-      if (contains(validity_filters_, column) && table_->schema.fields[column].type.has_byte_offsets()) {
+      if (contains(validity_filters_, column) && schema_.fields[column].type.has_byte_offsets()) {
         if (const auto* key = wanted_key(column, false, true)) {
           w.key = key;
           w.validity_only = true;
@@ -1804,7 +1831,7 @@ class State final : public ScanState {
       }
       if (!w.key) {
         w = wanted(column, coded_filters_);
-        if (!w.key && table_->schema.fields[column].type.has_byte_offsets()) {
+        if (!w.key && schema_.fields[column].type.has_byte_offsets()) {
           if (const auto* key = wanted_key(column, false)) {
             w.key = key;
             decode_filter = true;
@@ -1817,10 +1844,31 @@ class State final : public ScanState {
       filter_decode_.push_back(decode_filter);
     }
     for (const auto column : wanted_outputs_) {
+      if (const auto source = SourceOf(column); source != column) {
+        auto* const key = wanted_key(source, false);
+        if (key) key->entry_values = entry_values_.size();
+        const Wanted texts{source, key};
+        const bool text = schema_.fields[column].type.has_byte_offsets();
+        const bool early = !filtering_ || find(first, texts) != first.cend();
+        Output output{.early = early, .decode_selected = text && !contains(coded_text_, column) && !contains(gathered_text_, column)};
+        output.at = add(early ? first : later, texts);
+        output.value = column - table_->schema.fields.size();
+        of_null_.resize(entry_values_.size());
+        of_null_[*output.value] = ValueOfNull(budget_, &resource_, entry_values_[*output.value]);
+        // The steps are as large as the texts allow.
+        if (text) has_decode_selected_ = true;
+        else ++byte_length_cols_;
+        outputs_.push_back(output);
+        output_keys_.push_back(nullptr);
+        char_len_keys_.push_back(nullptr);
+        value_keys_.push_back(key);
+        continue;
+      }
+      value_keys_.push_back(nullptr);
       const bool is_len = contains(byte_lengths_, column);
       const bool is_char_len = !is_len && contains(char_lengths_, column);
       const bool is_valid_only = !is_len && !is_char_len && contains(validity_only_, column) &&
-                                 table_->schema.fields[column].type.has_byte_offsets();
+                                 schema_.fields[column].type.has_byte_offsets();
       if (is_len || is_char_len) ++byte_length_cols_;
       Wanted output{column};
       bool decode_sel = false;
@@ -1849,7 +1897,7 @@ class State final : public ScanState {
         if (!output.key && !contains(coded_text_, column)) output = wanted(column, gathered_text_, false);
         // Keep dictionary text/binary outputs coded in first/later and decode in byte-bounded slices charged to budget_
         // so 32-bit offsets cannot overflow and tight memory limits are enforced.
-        if (!output.key && table_->schema.fields[column].type.has_byte_offsets()) {
+        if (!output.key && schema_.fields[column].type.has_byte_offsets()) {
           if (const auto* key = wanted_key(column, false)) {
             output.key = key;
             decode_sel = true;
@@ -1969,12 +2017,45 @@ class State final : public ScanState {
   }
   // Without any column the table is not opened.
   bool ReadsLater() const { return later_columns_ && later_columns_->size; }
+  // The column of the table that a column of the scan is made of.
+  size_t SourceOf(size_t column) const {
+    const auto own = table_->schema.fields.size();
+    return column < own ? column : entry_values_[column - own].column;
+  }
+  bool IsText(const Output& output) const { return entry_values_[*output.value].value->type.has_byte_offsets(); }
+  static const SharedEntryResults* SharedValue(const Context& c, const Output& output) {
+    const auto& dictionaries = output.early ? c.first_dicts : c.later_dicts;
+    const auto* const dictionary = output.at < dictionaries.size() ? dictionaries[output.at].get() : nullptr;
+    return dictionary && *output.value < dictionary->values.size() ? dictionary->values[*output.value].get() : nullptr;
+  }
+  static const EntryResults* ReadyValue(const Context& c, const Output& output) {
+    const auto* const shared = SharedValue(c, output);
+    return shared ? shared->Ready() : nullptr;
+  }
+  // The values for the rows that Next gave. Those outside of `selection` can be anything, or are left out if it says that they are `gathered`.
+  Column ValueOf(Context& c, const Output& output, std::optional<std::span<const uint32_t>> selection, bool* gathered = nullptr) {
+    const auto& value = entry_values_[*output.value];
+    const Column texts = At(output.early ? c.first : c.later, output.at, c.row);
+    if (!detail::Dictionary(texts)) return ValuesOfTexts(budget_, &resource_, value, texts, c.count);
+    const auto& dictionaries = output.early ? c.first_dicts : c.later_dicts;
+    const auto* const dictionary = output.at < dictionaries.size() ? dictionaries[output.at].get() : nullptr;
+    if (dictionary && *output.value < dictionary->values.size() && dictionary->Ascends()) {
+      const auto& key = *value_keys_[static_cast<size_t>(&output - outputs_.data())];
+      if (const auto* results = dictionary->values[*output.value]->Get(c.query, budget_, value, of_null_[*output.value], *dictionary->entries, selection ? selection->size() : c.count,
+                                                                      c.count, key.DictRowsOfBatch(c.current.batch)))
+        return ValuesOfRows(budget_, value, *results, texts, c.count);
+    }
+    const bool compact = selection && gathered;
+    if (compact) *gathered = true;
+    return ValuesOfUsedEntries(budget_, &resource_, value, of_null_[*output.value], texts, c.count, selection, compact);
+  }
+
   void Outputs(Context& c, std::optional<std::span<const uint32_t>> selection = {}) {
     if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later, c.later_dicts, true);
     c.output.clear();
     for (size_t i = 0; i < outputs_.size(); ++i) {
       const auto& output = outputs_[i];
-      const Column col = At(output.early ? c.first : c.later, output.at, c.row);
+      const Column col = output.value ? ValueOf(c, output, selection) : At(output.early ? c.first : c.later, output.at, c.row);
       if (output.is_length) {
         c.output.push_back(DecodeByteLengths(budget_, col, c.count));
       } else if (output.is_char_length) {
@@ -1996,6 +2077,8 @@ class State final : public ScanState {
   }
 
   const std::shared_ptr<const TableInMemory> table_;
+  const Schema schema_;  // With the values of `entry_values_` behind the columns of the table.
+  const std::vector<EntryValue> entry_values_;
   const std::shared_ptr<QueryBudget> budget_;
   BudgetResource resource_;
   const bool filtering_;
@@ -2024,6 +2107,8 @@ class State final : public ScanState {
   std::vector<Output> outputs_;
   std::vector<const KeyColumn*> output_keys_;
   std::vector<const KeyColumn*> char_len_keys_;
+  std::vector<const KeyColumn*> value_keys_;
+  std::vector<Column> of_null_;  // The values of `entry_values_` for NULL.
   std::vector<Part> parts_;
   std::vector<size_t> claims_;  // The first part of each, and the end.
   std::atomic<size_t> next_{0};
@@ -2047,13 +2132,34 @@ void ProjectGatheredText(const BoundPlan& plan, ScanProjection& projection) {
 
 class Plan final : public ScanPlan {
  public:
-  explicit Plan(std::shared_ptr<const TableInMemory> table) : table_(std::move(table)) {}
-  const Schema& schema() const override { return table_->schema; }
+  explicit Plan(std::shared_ptr<const TableInMemory> table, std::span<const EntryValue> values = {})
+      : table_(std::move(table)), schema_(table_->schema), entry_values_(values.begin(), values.end()) {
+    for (const auto& value : entry_values_) schema_.fields.push_back({"\0value" + std::to_string(schema_.fields.size()), value.value->type, true, {}});
+  }
+  const Schema& schema() const override { return schema_; }
+  std::shared_ptr<ScanPlan> WithEntryValues(std::span<const EntryValue> values) const override {
+    return entry_values_.empty() ? std::make_shared<Plan>(table_, values) : nullptr;
+  }
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
-  bool ComesAsNumbers(size_t column) const override { return column < table_->dictionary_columns.size() && table_->dictionary_columns[column] == 2; }
+  bool ComesAsNumbers(size_t column) const override {
+    return IsValue(column) ? schema_.fields[column].type.has_byte_offsets() : column < table_->dictionary_columns.size() && table_->dictionary_columns[column] == 2;
+  }
+  bool HasFewEntries(size_t column) const override {
+    try {
+      const auto batches = table_->open(std::span(&column, 1));
+      CheckBatches(*batches, table_->schema, std::span(&column, 1));
+      const KeyColumn key(batches, table_->schema.fields[column], 0);
+      uint64_t entries = 0;
+      for (const auto& slot : key.slots) entries += slot.entries;
+      return key.has_dicts && entries <= table_->rows / 4;
+    } catch (const EngineError&) {
+      return false;  // If it matters, the query fails when it runs.
+    }
+  }
   NoValues HasNoValues(size_t column) const override {
+    if (IsValue(column)) return NoValues::Unknown;
     const auto batches = table_->open(std::span(&column, 1));
     CheckBatches(*batches, table_->schema, std::span(&column, 1));
     const auto only_nulls = [&](const auto& batch) {
@@ -2093,8 +2199,9 @@ class Plan final : public ScanPlan {
   std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t) const override { return 0; }
   std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& wanted, std::span<const uint64_t> begins, uint64_t rows) const override {
     std::vector<size_t> columns;
-    for (size_t c = 0; c < wanted.size() && c < table_->schema.fields.size(); ++c)
-      if (wanted[c]) columns.push_back(c);
+    for (size_t c = 0; c < wanted.size() && c < schema_.fields.size(); ++c)
+      if (const auto source = IsValue(c) ? entry_values_[c - table_->schema.fields.size()].column : c;
+          wanted[c] && std::ranges::find(columns, source) == columns.end()) columns.push_back(source);
     if (!table_->look) return {};
     try {
       const auto batches = table_->look(columns, begins, rows);
@@ -2117,9 +2224,12 @@ class Plan final : public ScanPlan {
                  [&](size_t piece, size_t i, uint64_t row, uint64_t count) {
         // Texts of a dictionary are written out here. If they are long, that takes longer than a look is worth.
         const auto batch = ReadRows(batches, selected, i, row, count, std::max<uint64_t>(1 << 20, count * 4096));
-        std::vector<Column> all(table_->schema.fields.size());
+        std::vector<Column> all(schema_.fields.size());
         for (size_t c = 0; c < columns.size(); ++c) all[columns[c]] = Columns(batch)[c];
-        out.push_back({piece, MakeUncheckedBatch(budget, table_->schema, count, all)});
+        BudgetResource resource(budget);
+        for (size_t v = 0; v < entry_values_.size(); ++v)
+          if (const auto c = table_->schema.fields.size() + v; c < wanted.size() && wanted[c]) all[c] = ValuesOfTexts(budget, &resource, entry_values_[v], all[entry_values_[v].column], count);
+        out.push_back({piece, MakeUncheckedBatch(budget, schema_, count, all)});
         missing -= count;
       });
       if (missing) return {};  // It has fewer rows than it said.
@@ -2130,11 +2240,14 @@ class Plan final : public ScanPlan {
   }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts,
                                   std::span<const ScanKeyFilter>) const override {
-    return std::make_unique<State>(table_, std::move(budget), projection, contexts);
+    return std::make_unique<State>(table_, schema_, entry_values_, std::move(budget), projection, contexts);
   }
 
  private:
+  bool IsValue(size_t column) const { return column >= table_->schema.fields.size(); }
   const std::shared_ptr<const TableInMemory> table_;
+  Schema schema_;  // With the values behind the columns of the table.
+  const std::vector<EntryValue> entry_values_;
 };
 }  // namespace
 

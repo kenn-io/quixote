@@ -692,6 +692,18 @@ it, the longest texts first. That is decided when the rows of a statement are al
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
+A scan can compute a function of a text once for each entry of its dictionary
+(`ReadEntryValues`). A query that groups by `upper(t)` then asks the scan for one more
+column. It has the numbers of `t` and a dictionary of its own, or plain values for a
+function such as `length(t)`, so no step behind the scan knows of it. So far only Arrow
+tables do this. The allowed functions are in a list, because a value has to be the same
+for the same text at any time. The values for all entries are made when enough rows
+want them. Until then the scan computes only what the rows of a step need, and an entry
+that no row has never fails a query. Two entries can get the same value, as `A` and `a`
+do from `lower`. So different numbers can stand for equal texts. Every step that reads
+numbers has to look at the texts of the entries, or to check the dictionary for equal
+ones first, as `DictCanonicalizer` does.
+
 Parquet page views retain their backing allocation. A refill may reclaim that
 allocation only when it has one owner, belongs to the same active query budget,
 has sufficient capacity and has never been exported. Reclamation consumes the

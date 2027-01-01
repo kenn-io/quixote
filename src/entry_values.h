@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "batch.h"
+#include "scan.h"
+#include "shared_subplan.h"
+
+namespace quixote::detail {
+// Lets a scan compute functions of a text, such as upper(t) as a key, as columns of its own (ScanPlan::WithEntryValues). If the texts come
+// as the numbers of dictionary entries, it does that once for each entry. The steps behind it see a column like any other.
+void ReadEntryValues(JoinChild& root, std::vector<SharedProducer>& producers);
+
+// The values of an expression for some entries of a dictionary.
+struct EntryResults {
+  // One for each of these entries, and one more behind them: that of NULL. Texts are in `texts` instead, as another dictionary.
+  Column values;
+  std::shared_ptr<const NestedColumns> texts;
+  uint64_t entries = 0;
+  bool only_null_gives_null = false;
+};
+
+// The values for the rows of a column with numbers of entries, as long as nobody has them for all entries. Rows outside of `selection` get any
+// value. With `compact` the column has only those inside. An entry that no row has is not computed.
+// `of_null` is the value of NULL.
+Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& of_null, const Column& rows,
+                           uint64_t count, std::optional<std::span<const uint32_t>> selection, bool compact);
+// The same for texts that do not come as numbers.
+Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint64_t count);
+// In the first row.
+Column ValueOfNull(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value);
+
+// The values for all entries of a dictionary, which all threads use. The first one that finds that they pay computes them. Until they are
+// there, the others go on without.
+class SharedEntryResults {
+ public:
+  // Some of the `count` rows that a thread works on want the value, `asked` of them. Of all rows, `all_rows` have this dictionary, `entries`. Null if
+  // the values are not there, because too few rows wanted them so far, or too few will, or because there is no memory for them. Then nobody
+  // asks again.
+  const EntryResults* Get(const QueryState* query, const std::shared_ptr<QueryBudget>& budget, const EntryValue& value, const Column& of_null, const NestedColumns& entries,
+                          uint64_t asked, uint64_t count, uint64_t all_rows);
+  const EntryResults* Ready() const { return state_.load(std::memory_order_acquire) == State::Ready ? &results_ : nullptr; }
+
+ private:
+  enum class State : uint8_t { None, Busy, Ready, Never };
+  std::atomic<State> state_{State::None};
+  std::atomic<uint64_t> asked_{0}, seen_{0};
+  EntryResults results_;
+};
+Column ValuesOfRows(const std::shared_ptr<QueryBudget>& budget, const EntryValue& value, const EntryResults& results, const Column& rows, uint64_t count);
+
+// How many values were computed for entries, and how often for all entries of a dictionary. For tests.
+struct EntryValueCounts {
+  std::atomic<uint64_t> values{0}, lists{0};
+};
+EntryValueCounts& CountsOfEntryValues();
+}  // namespace quixote::detail
