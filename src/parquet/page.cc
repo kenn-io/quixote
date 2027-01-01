@@ -62,7 +62,7 @@ size_t ReadHeader(std::span<const std::byte> bytes, parquet_format::PageHeader& 
 
 bool FindPages(const File& file, const ColumnRange& column, int64_t rows, int64_t begin, int64_t end, std::span<PageMark> marks,
                std::pmr::vector<PageLocation>& pages) try {
-  // Most headers have about 50 bytes. The statistics of long texts can make them much longer.
+  // Most headers have about 50 bytes. The statistics of long texts can make them much longer, and then more is read, in small steps.
   std::array<std::byte, 1024> usual;
   std::vector<std::byte> larger;
   const auto chunk_end = column.offset + column.length;
@@ -72,15 +72,19 @@ bool FindPages(const File& file, const ColumnRange& column, int64_t rows, int64_
   while (row < end) {
     parquet_format::PageHeader header;
     size_t size = 0;
-    for (std::span<std::byte> to = usual; !size; to = larger) {
-      const auto wanted = std::min<uint64_t>(to.size(), std::max<int64_t>(chunk_end - offset, 0));
-      if (!wanted || file.ReadAvailable(offset, to.first(wanted)) < wanted) return false;
-      size = ReadHeader(to.first(wanted), header);
-      if (!size && (to.size() > usual.size() || wanted < to.size())) return false;
-      if (!size) larger.resize(PageInput::kLookahead);
+    for (size_t known = 0; !size;) {
+      const auto at = offset + static_cast<int64_t>(known);
+      const size_t step = std::min<uint64_t>(known ? File::kSmallRead : usual.size(), std::max<int64_t>(chunk_end - at, 0));
+      if (!step || known >= PageInput::kLookahead) return false;
+      if (known == usual.size()) larger.assign(usual.begin(), usual.end());
+      if (known) larger.resize(known + step);
+      const auto to = known ? std::span<std::byte>(larger) : std::span<std::byte>(usual).first(step);
+      if (file.ReadAvailable(at, to.subspan(known)) < step) return false;
+      known += step;
+      size = ReadHeader(to, header);
     }
-    const auto bytes = static_cast<int64_t>(size) + header.compressed_page_size, next = offset + bytes;
-    if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0 || next > chunk_end || bytes > INT32_MAX) return false;
+    const auto length = static_cast<int64_t>(size) + header.compressed_page_size, next = offset + length;
+    if (header.compressed_page_size < 0 || header.uncompressed_page_size < 0 || next > chunk_end || length > INT32_MAX) return false;
     int64_t here = 0;
     if (header.type == parquet_format::PageType::DICTIONARY_PAGE) {
       if (!header.__isset.dictionary_page_header || row) return false;
@@ -92,7 +96,7 @@ bool FindPages(const File& file, const ColumnRange& column, int64_t rows, int64_
       if (here <= 0 || here > rows - row) return false;
     }
     for (; mark != marks.end() && mark->row < row + here; ++mark) mark->Set(offset, row);
-    if (here && (!row || row + here > begin)) pages.push_back({offset, row, static_cast<int32_t>(bytes), static_cast<int32_t>(here)});
+    if (here && (!row || row + here > begin)) pages.push_back({offset, row, static_cast<int32_t>(length), static_cast<int32_t>(here)});
     const bool first = here && !row;
     row += here;
     offset = next;

@@ -116,6 +116,44 @@ void TheRightSideGivesWhatCounts(Session& session) {
   }
 }
 
+// The same for a hash join with a range. The few rows are in memory there, and the scan of the other side hears where their ranges begin and end.
+void TheScanOfAJoinGivesWhatCounts(Session& session) {
+  struct Join { std::string sql; uint64_t table, file; };  // and how many rows come to the join
+  const std::string around = "q.ts BETWEEN t.at - INTERVAL 30 SECOND AND t.at";
+  const std::vector<Join> joins{
+      // The 141 quotes from 10:09:30 to 10:11:50. A scan of a file also knows that the trades have only two of the three keys.
+      {"trades t JOIN quotes q ON q.k = t.k AND " + around, 141, 94},
+      {"quotes q JOIN trades t ON q.k = t.k AND " + around, 141, 94},
+      {"trades t LEFT JOIN quotes q ON q.k = t.k AND " + around, 141, 94},
+      {"trades t JOIN quotes q ON q.sym = t.sym AND " + around, 141, 141},
+      {"trades t JOIN quotes q ON " + around, 141, 141},
+      {"trades t JOIN quotes q ON q.sym = t.sym AND q.ts >= t.at AND q.ts < t.at + INTERVAL 5 SECOND", 116, 116},
+      {"trades t JOIN quotes q ON q.sym = t.sym AND abs(q.ts - t.at) <= INTERVAL 10 SECOND", 131, 131},
+      {"trades t JOIN quotes q ON q.sym = t.sym AND q.ts < t.at - INTERVAL 1 MINUTE", 651, 651},
+      {"quotes q WHERE EXISTS (SELECT 1 FROM trades t WHERE q.sym = t.sym AND q.ts >= t.at AND q.ts <= t.at)", 111, 111},
+      {"(SELECT * FROM trades WHERE k > 5) t JOIN quotes q ON q.sym = t.sym AND " + around, 0, 0},
+      // Every quote comes out of these, or an end on the side of the quotes could fail, and that must not depend on the other one.
+      {"trades t FULL JOIN quotes q ON q.sym = t.sym AND " + around, 3000, 3000},
+      {"quotes q LEFT JOIN trades t ON q.sym = t.sym AND " + around, 3000, 3000},
+      {"trades t JOIN quotes q ON q.sym = t.sym AND t.at BETWEEN q.ts AND q.ts + INTERVAL 30 SECOND", 3000, 3000}};
+  for (const bool file : {false, true}) {
+    for (const auto& join : joins) {
+      const auto query = session.Sql("WITH quotes AS (SELECT * FROM " + std::string(file ? "file" : "memory") + ") SELECT count(*) AS n, sum(q.bid)::BIGINT AS bids, min(q.ts) AS first, max(q.ts) AS last FROM " + join.sql);
+      const auto run = [&](uint64_t& probed) {
+        const auto table = query.Collect({.profile = true});
+        const auto profile = *table.profile();
+        for (const auto& op : profile.operators) if (op.name == "HashJoin") probed = op.probe_rows;
+        return detail::ShowRow(table.batches().front(), 0);
+      };
+      uint64_t all = 0, some = 0;
+      const auto expected = [&] { const Few none(0); return run(all); }();
+      const auto got = run(some), about = join.sql + (file ? " (a file): " : " (a table): ");
+      if (got != expected) throw std::runtime_error(about + got + " and not " + expected);
+      if (some != (file ? join.file : join.table)) throw std::runtime_error(about + std::to_string(some) + " rows come to the join, and without the range " + std::to_string(all));
+    }
+  }
+}
+
 // A batch takes memory even if it has only one row. So twelve trades in one batch each can be too many where twelve in one batch are few.
 void SmallBatchesCount(Session& session) {
   std::vector<Batch> rows;
@@ -191,6 +229,7 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   Tables tables(dir.generic_string());
   RUN(TheRightSideGivesWhatCounts(tables.session));
+  RUN(TheScanOfAJoinGivesWhatCounts(tables.session));
   RUN(SmallBatchesCount(tables.session));
   RUN(ALeftSideThatNeedsMemoryWaits());
   RUN(AStreamCountsAsLarge(tables.session));

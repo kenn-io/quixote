@@ -599,7 +599,7 @@ void PrepareTexts(const KernelScratch& scratch, const BoundPlan& plan, std::span
 
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
-  const auto rows = selection ? selection->size() : count;
+  const std::size_t rows = CheckedSize(selection ? selection->size() : count);
   if (!rows) return;
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
   ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
