@@ -2,10 +2,12 @@
 // A table with many small batches, of the engine or of the application: how many of them a step copies into one before the next stage gets
 // them, and that the rows and their order stay the same, also if there is no memory for a copy.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -28,6 +30,7 @@
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "show_row.h"
 
 using namespace quixote;
@@ -287,19 +290,25 @@ void SeveralTables(const std::shared_ptr<Runtime>& runtime) {
     CHECK(session.Sql("SELECT max(text) AS t, count(d) AS n FROM (SELECT text, lag(id) OVER (ORDER BY k) AS d FROM (" + all + ") AS u) AS q").Collect({.memory_limit = mib << 20}).num_rows() == 1);
 }
 
-// Says no to large requests: to `times` of them from number `first` on.
+// Says no to the requests that the test names.
 struct Refusing final : detail::BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
-    if (bytes >= 20'000 && asked++ >= first && asked - first <= times) {
+    if (refuses && refuses(bytes)) {
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     }
     return BudgetState::Reserve(bytes, optional);
   }
-  size_t first = 0, times = 0;
-  std::atomic<size_t> asked{0};
+  std::function<bool(uint64_t)> refuses;
 };
+// Gives the query such a memory. Called by its first step.
+std::shared_ptr<Refusing> Refuse(detail::QueryState& query, uint64_t limit) {
+  auto& own = const_cast<std::shared_ptr<detail::BudgetState>&>(query.budget()->state());
+  auto state = std::make_shared<Refusing>(own->ledger, limit, own->reservation.load());
+  own = state;
+  return state;
+}
 
 // The batches of the table take no memory, so a stage that only hands them on can do without the copies.
 void NoMemoryForACopy(bool scan) {
@@ -326,15 +335,13 @@ void NoMemoryForACopy(bool scan) {
           const auto input = scan ? detail::QueryAccess::Data(interop::ScanTable(session, pieces.Scanned())).input : std::make_shared<detail::Input>(table);
           auto invoke = detail::MakePipeline(input, std::make_shared<detail::BoundPlan>(plan), output, false, contexts, 64 << 20).invoke;
           std::shared_ptr<Refusing> state;
+          size_t asked = 0;
           std::vector<Cell> got;
           size_t batches = 0;
           const auto query = detail::RuntimeAccess::Start(session, [&, invoke](detail::QueryState& query, size_t index) mutable {
             if (!state) {
-              auto& own = const_cast<std::shared_ptr<detail::BudgetState>&>(query.budget()->state());
-              state = std::make_shared<Refusing>(own->ledger, 64 << 20, own->reservation.load());
-              state->first = first;
-              state->times = times;
-              own = state;
+              state = Refuse(query, 64 << 20);
+              state->refuses = [&](uint64_t bytes) { return bytes >= 20'000 && asked++ >= first && asked - first <= times; };  // Large ones, from number `first` on.
             }
             {
               std::lock_guard lock(output->mutex);
@@ -356,14 +363,114 @@ void NoMemoryForACopy(bool scan) {
             return output->batch || output->finished ? detail::InvokeResult::Ready : result;  // The code above has something to do.
           }, {}, [output] { output->Fail(); }, contexts);
           order->RunToEnd(*query);
-          CHECK(state->asked > 0);
+          CHECK(asked > 0);
           if (!ordered) std::ranges::sort(got);
           CHECK(got == numbers);
           // After a refusal a step does not try that again with the batches that it has taken.
-          CHECK(!scan || state->asked == 1);
+          CHECK(!scan || asked == 1);
           const size_t joined = scan ? 1 : 4;
-          CHECK(times && state->asked > first ? batches > joined : batches == joined);
+          CHECK(times && asked > first ? batches > joined : batches == joined);
         }
+}
+
+// A context that could not copy the batches that it has taken hands them on one by one, in a step for each. Meanwhile the query can be
+// cancelled, which is also what happens if the caller closes its stream, and every other step can fail. Nobody may wait for those batches
+// then, and no memory may stay behind.
+class Waiting {
+ public:
+  static constexpr size_t kContexts = 3;
+  static constexpr uint64_t kRows = 3'180, kBatch = 53, kTogether = 20;  // A step takes so many batches. In the queries below nobody else asks for as much memory as one of their columns has.
+  struct Seen {
+    std::optional<ErrorCode> error;
+    uint64_t rows = 0;
+    size_t requests = 0;   // For memory, other than the copies and after the first one.
+    bool refused = false;  // Whether there was one.
+    size_t steps = 0;      // That the query took, until it was cancelled or at all.
+    bool waiting = false;  // Whether some context still had batches when it ended.
+  };
+  Waiting() : table_(Small()) {
+    detail::ReadAheadSettings().step_rows = kTogether * kBatch;
+    detail::ReadAheadSettings().bound_by_steps = &handed_;
+  }
+  ~Waiting() {
+    detail::ReadAheadSettings().step_rows = usual_;
+    detail::ReadAheadSettings().bound_by_steps = nullptr;
+  }
+  // Cancels the query after so many steps, or lets the request for memory with this number fail. They count from the first copy on.
+  Seen Run(const std::string& sql, uint64_t seed, size_t cancel_after = SIZE_MAX, size_t failing = SIZE_MAX) {
+    const auto [runtime, order] = ChosenOrder::Make({kContexts, 1, 256 << 20});
+    order->Seed(seed);
+    Seen seen;
+    {
+      Session session(runtime, 64 << 20);
+      session.RegisterTable("t", table_);
+      const auto output = std::make_shared<detail::OutputState>();
+      auto invoke = detail::PrepareQuery(detail::QueryAccess::Data(session.Sql(sql)), output, true, kContexts, 64 << 20).invoke;
+      std::array<uint64_t, kContexts> left{};
+      size_t runs = 0;
+      const auto query = detail::RuntimeAccess::Start(session, [&, invoke = std::move(invoke), state = std::shared_ptr<Refusing>()](detail::QueryState& query, size_t index) mutable {
+        if (output->table) return detail::InvokeResult::Finished;
+        if (!state) {
+          state = Refuse(query, 64 << 20);
+          state->refuses = [&](uint64_t bytes) {
+            if (bytes >= kTogether * kBatch * 8 && bytes <= kTogether * kBatch * 8 + 64) return left[runs] = kTogether, seen.refused = true;
+            if (!seen.refused || seen.requests++ != failing) return false;
+            seen.waiting = std::ranges::any_of(left, [](uint64_t n) { return n > 0; });
+            return true;
+          };
+        }
+        runs = index;
+        const auto before = handed_.load();
+        const auto result = invoke(query, index);
+        left[index] -= std::min(left[index], handed_ - before);
+        if (!output->table) return result;
+        query.Wake();
+        return detail::InvokeResult::Finished;
+      }, {}, [output] { output->Fail(); }, kContexts);
+      for (; seen.steps < cancel_after && order->RunSteps(1); ++seen.steps) {}
+      if (failing == SIZE_MAX) seen.waiting = std::ranges::any_of(left, [](uint64_t n) { return n > 0; });
+      if (cancel_after != SIZE_MAX) query->Cancel();
+      order->RunAll();
+      CHECK(query->WaitFor(std::chrono::milliseconds(0)));  // Nobody waits for the batches.
+      try { query->Wait(); } catch (const EngineError& error) { seen.error = error.code(); }
+      if (output->table) seen.rows = output->table->num_rows();
+      output->table.reset();
+    }
+    CHECK(runtime->stats().working_live_bytes == 0);
+    return seen;
+  }
+
+ private:
+  static Table Small() {
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+    return InBatchesOf(kBatch, Numbers(session, kRows));
+  }
+  const uint64_t usual_ = detail::ReadAheadSettings().step_rows;
+  std::atomic<uint64_t> handed_{0};
+  Table table_;
+};
+
+void EndsWhileBatchesWait() {
+  Waiting run;
+  for (const std::string sql : {"SELECT id, k FROM t ORDER BY k, id", "SELECT l.id, r.k FROM t AS l JOIN t AS r ON l.id = r.id + 1", "SELECT id, k FROM t ORDER BY k, id LIMIT 10"}) {
+    const auto all = run.Run(sql, 1);
+    CHECK(all.refused && !all.error && !all.waiting && all.rows >= 10);
+    size_t waited = 0, failed = 0;
+    for (size_t steps = 0; steps < all.steps; ++steps) {
+      const auto seen = run.Run(sql, 1, steps);
+      CHECK(seen.error == ErrorCode::Cancelled);
+      waited += seen.waiting;
+    }
+    // The query can do without some of the memory. It has all rows then.
+    for (size_t request = 0; request < all.requests; ++request) {
+      const auto seen = run.Run(sql, 1, SIZE_MAX, request);
+      CHECK(seen.error ? *seen.error == ErrorCode::ResourceLimit : seen.rows == all.rows);
+      failed += seen.error && seen.waiting;
+    }
+    CHECK(waited > 20 && failed > 20);  // Otherwise the table is too small for this test.
+  }
+  // A query that wants only some rows takes no more batches than it needs, so none can wait when it has enough.
+  for (const std::string sql : {"SELECT id FROM t LIMIT 100", "SELECT id, k FROM (SELECT * FROM t LIMIT 1000) AS q ORDER BY k"}) CHECK(!run.Run(sql, 1).refused);
 }
 }  // namespace
 
@@ -378,6 +485,7 @@ int main() {
     RUN(SeveralTables(runtime));
     RUN(NoMemoryForACopy(false));
     RUN(NoMemoryForACopy(true));
+    RUN(EndsWhileBatchesWait());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
