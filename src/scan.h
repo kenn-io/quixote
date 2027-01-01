@@ -324,7 +324,7 @@ class ScanPlan {
   // Whether metadata tell that each part of the file has at most one different value of a column for 256 rows.
   virtual bool HasFewValues(size_t /*column*/) const { return false; }
   // About how many different values a column has at most, if it has few: then each one has many rows. It can be several times the real number,
-  // but is rarely less. Nothing if there are many values, or metadata does not tell.
+  // but is rarely less. As many as there are rows if it has many: a writer uses dictionaries for a column with few. Nothing if nobody knows.
   virtual std::optional<double> MostValues(size_t /*column*/) const { return {}; }
   // Whether the texts of a column come as the numbers of dictionary entries to a step that takes these. Then a row with such a text costs
   // little to hand on.
