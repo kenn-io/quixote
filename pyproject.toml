@@ -88,6 +88,14 @@ QUIXOTE_BUILD_PARQUET = true
 BUILD_TESTING = false
 
 [[tool.scikit-build.overrides]]
+if.platform-system = "^linux"
+inherit.cmake.define = "append"
+# CMake's default is -O3. With GCC that makes the package a seventh larger, and neither TPC-H nor ClickBench takes less time.
+# The benchmarks of pull requests and of each day use -O2 as well.
+cmake.define.CMAKE_C_FLAGS_RELEASE = "-O2 -DNDEBUG"
+cmake.define.CMAKE_CXX_FLAGS_RELEASE = "-O2 -DNDEBUG"
+
+[[tool.scikit-build.overrides]]
 if.platform-system = "^darwin"
 inherit.cmake.define = "append"
 cmake.define.CMAKE_OSX_DEPLOYMENT_TARGET = "15.0"
