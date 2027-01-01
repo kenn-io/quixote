@@ -336,17 +336,20 @@ void MoreMemoryNeverFails(const std::filesystem::path& disk) {
   }
 }
 
-// The memory of a query that says no to one large request.
+// The memory of a query that says no to one large request, and until the step ends to all others that are not smaller.
 struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
-    if (bytes >= 20'000 && ++asked == refused) {
+    if (bytes >= 20'000 && ++asked == refused) too_much = bytes;
+    if (bytes >= too_much) {
+      if (++times > 100) throw std::logic_error("the step asks for as much again and again");
       if (optional) return {};
       throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
     }
     return BudgetState::Reserve(bytes, optional);
   }
-  size_t asked = 0, refused = 0;
+  size_t asked = 0, refused = 0, times = 0;
+  uint64_t too_much = UINT64_MAX;
 };
 
 // A join plans how many rows its next batch has by what is free when it begins with a range. Another stage can take that before the
@@ -374,6 +377,7 @@ void FewerRowsIfMemoryIsRefused() {
           own = state;
         }
         const auto result = invoke(query, index);
+        state->too_much = UINT64_MAX;
         if (!output->table) return result;
         query.Wake();
         return InvokeResult::Finished;
