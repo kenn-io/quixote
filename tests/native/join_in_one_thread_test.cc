@@ -26,6 +26,7 @@
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "small_stack.h"
 #include "state_lock.h"
 #include "test_platform.h"
 #include "utf8.h"
@@ -208,6 +209,17 @@ void ManyJoinsInARow() {
     for (int i = 0; i < joins; ++i) expected += " | 200000";
     CHECK(row == expected);
     if ((locks < 8000) != few_locks) throw std::runtime_error(std::to_string(joins) + " joins: " + std::to_string(locks) + " locks");
+    // Here there is room to plan the query, but the threads that run it have a quarter of the stack that macOS gives them. It still has to
+    // give an answer, and no error.
+    auto stream = f.session.Sql(sql + from).Stream();
+    const auto next = [&] {
+      OnSmallStack([&] { f.order.RunAll(); }, kSmallStack / 4);
+      CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+      return stream.Next();
+    };
+    const auto batch = next();
+    CHECK(batch && ShowRow(*batch, 0) == expected && !next());
+    f.order.RunAll();
   }
 }
 
