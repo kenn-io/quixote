@@ -103,7 +103,7 @@ struct Rows {
 // of `alone`, and half is enough. A fifth more or less changes neither.
 struct Kind { std::string name, sql; uint64_t disk, alone; };
 const std::vector<Kind> kKinds{{"groups", kGroups, 58, 50},
-                               {"groups of a text", "SELECT t, count(*) AS n, sum(v) AS s FROM t GROUP BY t", 240, 78},
+                               {"groups of a text", "SELECT t, min(t) AS n, sum(v) AS s FROM t GROUP BY t", 360, 104},
                                {"sort", "SELECT u, v, t FROM t ORDER BY u", 80, 28},
                                {"join", "SELECT a.v, b.v AS w, b.t FROM t AS a JOIN t AS b ON a.u = b.u", 60, 38},
                                {"window", "SELECT v, row_number() OVER (PARTITION BY v % 1000 ORDER BY u) AS r, t FROM t", 76, 30}};

@@ -74,6 +74,8 @@ struct RadixGroupLayout {
   bool foldable = false;
   // Whether the only key is one whole number, and all aggregates are count(*). See ScatterNumber.
   bool counts_of_number = false;
+  // Whether the only key is a column of texts, and all aggregates are count(*). See ScatterText.
+  bool counts_of_text = false;
   // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
   struct ExtremeText { size_t text, bit; bool largest; };
   std::vector<ExtremeText> extreme_texts;
@@ -195,17 +197,17 @@ double ExpectedGroups(double groups, double seen, double rows);
 // To group rows early saves memory only if many of them share a group: a
 // group in its table takes more than a queued row. It also takes more time. A
 // table that gets all its rows at once has its size from the beginning, and is
-// in the cache until its groups are handed on. So where the pipeline keeps few
-// groups of each partition, Defer leaves the rows in their queues until the
-// input ends. Then each context groups one partition at a time, and only those
-// tables take memory. One partition drains all the same, as a sample. If its
-// rows take more memory than its groups, the others drain from then on too: a
-// long text that repeats is better kept once. If there is memory for all rows,
-// only the first quarter of the input decides that: whoever gives up later has
-// used most of that memory and gains nothing. Rows beyond those that were
-// expected decide again, since nobody knows how many follow, and so do texts
-// that take half of the memory. A partition that gets far more rows than the sampled one is
-// looked at itself: if its latest rows repeat groups, it drains alone.
+// in the cache until its last row. So Defer leaves the rows in their queues until
+// the input ends, and then each context groups one partition at a time. If the
+// query keeps few groups of each partition, only those tables take memory. One
+// partition drains all the same, as a sample. If its rows take more memory than
+// its groups, the others drain from then on too: a long text that repeats is
+// better kept once. Only few bytes without texts wait in any case. If there is
+// memory for all rows, only the first quarter of the input decides that: whoever
+// gives up later has used most of that memory and gains nothing. Rows beyond those that were expected decide again, since
+// nobody knows how many follow, and so do texts that take half of the memory. A
+// partition that gets far more rows than the sampled one is looked at itself: if
+// its latest rows repeat groups, it drains alone.
 class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
@@ -306,14 +308,20 @@ class RadixGroupState {
 
   // Leaves rows in the queues; see above. Call it before any worker scatters
   // rows. `input_rows` is how many are expected at most, if there is memory for
-  // all of them.
-  void Defer(std::optional<uint64_t> input_rows = {});
+  // all of them. If they have texts or will take more than `cheap_bytes`, they do
+  // not wait where a key comes often: they would take far more memory than their
+  // groups.
+  // If `groups_stay`, the groups of all partitions are in memory in the end, and
+  // not only those that a limit keeps.
+  void Defer(std::optional<uint64_t> input_rows = {}, uint64_t cheap_bytes = 0, bool groups_stay = false);
   bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
   // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
   // `text` is the average of their keys.
   static std::optional<uint64_t> DeferredBytes(const BoundPlan& plan, uint64_t rows, size_t text);
   // The most that the rows of one partition need to be grouped, if a group takes `group_bytes` beside its text.
   uint64_t LargestPartition(size_t group_bytes) const;
+  // How much more the groups of all waiting rows take than these do now, going by the sample.
+  uint64_t GroupsToCome(size_t group_bytes) const;
 
   // From now on a table grows only if so many bytes stay free, so that everything can still go to disk. That needs copies of
   // the longest text, so LongText says whether a row had more than `longest_text` bytes of it. Call it before any worker
@@ -423,6 +431,10 @@ class RadixGroupState {
   // in the crowded partition and in a further one. So once all workers are flushed, all contexts together look up the tuples of the
   // crowded partitions in the further ones, and those that are there too count only there. JoinCounts adds up what both have counted.
   void DivideByPrefix(size_t keys, const GroupState& seen, uint64_t headroom_bytes);
+  // Whether that pays: if at least a tenth of these tuples have a prefix that no other has. Else each partition counts the tuples
+  // that it has of a prefix, and the next stage adds these counts up, which are few. How many prefixes there will be does not show
+  // in the first tuples if a few of them are frequent.
+  static bool ManyPrefixes(const GroupState& seen, size_t keys, std::pmr::memory_resource* memory);
   // Under the pipeline's lock, for each call of the pipeline: whether all of these lookups are done, or there are none.
   bool LookedUp();
   // Under the lock: a step, or SIZE_MAX if there is none for now.
@@ -616,6 +628,7 @@ class RadixGroupState {
   };
 
   template <class T> void ScatterNumber(WorkerState& w, const Vector& v, size_t rows, Selection selection, const auto& batch_row);
+  void ScatterText(WorkerState& w, const Column& column, uint64_t begin, size_t rows, Selection selection, const auto& batch_row);
   static size_t InitialPartitionCount(const BoundPlan& plan,
                                       std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries,
                                       size_t partitions, bool allow_direct_dict);
@@ -649,6 +662,8 @@ class RadixGroupState {
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   // After the sampled partition has grouped so many rows, or groups that a context has handed over.
   void SampleGroups(size_t rows);
+  // Whether the sample says that the rows take too much memory, though there is enough for all of them. Its groups have so many bytes.
+  bool RowsTakeTooMuch(uint64_t group_bytes, uint64_t rows_so_far) const;
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
   bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
@@ -657,6 +672,9 @@ class RadixGroupState {
   // row in `tile_rows`, without its key and hash, and returns how many there are. Else returns zero.
   size_t FoldRuns(WorkerState&, KernelScratch&, std::span<const Column> input, uint64_t begin, uint64_t count,
                   Selection, size_t rows);
+  // What groups with so many bytes take, to be compared with their rows. If all groups stay, this counts the room in their table
+  // too, which takes up to twice as much as what is in it.
+  uint64_t TableBytes(uint64_t group_bytes) const { return groups_stay_ ? 2 * group_bytes : group_bytes; }
   void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
   // Adds the rows of a chunk to the block where they wait, and empties the chunk. Returns whether the block is full.
@@ -746,6 +764,8 @@ class RadixGroupState {
   std::atomic<double> groups_per_row_{1};
   // See Defer. Changes only before rows wait.
   std::optional<uint64_t> expected_rows_;
+  uint64_t cheap_bytes_ = 0;
+  bool groups_stay_ = false;
   // How much of the input has come since rows wait.
   std::atomic<uint64_t> input_rows_{0};
   std::pmr::vector<GroupContext> targets_;

@@ -3654,7 +3654,17 @@ class GraceJoin {
     bool build = false;
   };
   // Rows by a part of the hash of their key.
-  using KeyCounts = std::array<uint32_t, 32>;
+  struct KeyCounts : std::array<uint32_t, 32> {
+    void Add(uint64_t hash) { ++(*this)[(hash >> 16) % size()]; }
+    // Among how many rows with its key a row stands, on average. One key with half of the rows counts for much, and many others beside
+    // it change little. This is a guess that can be wrong by a third.
+    double RowsOfAKey() const {
+      double rows = 0, squares = 0;
+      for (const double count : *this) rows += count, squares += count * count;
+      const double m = size();
+      return rows ? (m * squares - rows * rows) / (m - 1) / rows : 0;
+    }
+  };
   struct Partition {
     std::optional<SpillFile> build, probe;
     uint64_t build_rows = 0;
@@ -3662,14 +3672,6 @@ class GraceJoin {
     bool different_hashes = false, null_keys = false;
     uint8_t depth = 0;
     KeyCounts keys{};  // of the build rows, if the join has a range
-    // Among how many rows with its key a build row stands, on average. One key with half of the rows counts for much, and many others
-    // beside it change little. This is a guess that can be wrong by a third.
-    double RowsOfAKey() const {
-      double rows = 0, squares = 0;
-      for (const double count : keys) rows += count, squares += count * count;
-      constexpr double m = std::tuple_size_v<KeyCounts>;
-      return rows ? (m * squares - rows * rows) / (m - 1) / rows : 0;
-    }
   };
  public:
   // With `order` the rows come out with the number of their left row in one more column. The left rows get it when they are
@@ -4008,11 +4010,42 @@ class GraceJoin {
       const auto free = FreeForIndex(), others = state.will_need.load() - claimed_.load();
       return index + probe_bytes_ < free / 2 && (!others || index + probe_bytes_ + others + state.limit / 8 < free);
     };
-    if (fits(nullptr)) return true;
+    if (fits(nullptr)) return !NeedsOrderOnDisk(store);
     if (!store.SingleInteger() || null_keys_) return false;
     // It takes a moment to look at all keys, so only if it matters.
     while (ranged_ < staged_.size()) LookAtKeys(store);
-    return fits(&range_);
+    return fits(&range_) && !NeedsOrderOnDisk(store);
+  }
+
+  bool HasRange() {
+    if (!terms_known_) terms_ = RangeTerms::Find(plan_), terms_known_ = true;
+    return terms_.has_value();
+  }
+  // Whether the rows and their index fit into memory, but not the order that a join with a range needs, and it would compare so many pairs
+  // one by one that it is faster on disk. There each part has an order that fits. With very little memory, that would need more than there is.
+  bool NeedsOrderOnDisk(const BuildStore& store) {
+    if (build_rows_ < RangeSearch::kFewest || budget_->state()->limit < 1 << 19 || !HasRange()) return false;
+    const auto fits = [&, order = RangeSearch::Bytes(*terms_, build_rows_)] {
+      const auto index = claimed_.load(), free = FreeForIndex();
+      // Until the search begins, the join and others take some more.
+      return order <= (free - std::min(free, index)) / (RangeSearch::kShare + 1);
+    };
+    if (fits()) return false;
+    if (store.SingleInteger() && !null_keys_) {  // The index can be much smaller than most are.
+      while (ranged_ < staged_.size()) LookAtKeys(store);
+      Claim(store.IndexBytes(build_rows_, all_contexts_, null_keys_, &range_) + key_bytes_);
+      if (fits()) return false;
+    }
+    KeyCounts keys{};
+    for (const auto& batch : staged_)
+      for (uint32_t row = 0; row < batch.num_rows(); ++row) {
+        uint8_t valid;
+        if (const auto hash = JoinHash(Columns(batch), batch.schema(), plan_.right_keys, row, valid); valid) keys.Add(hash);
+      }
+    // To write a row and read it takes about as long as to compare 16 pairs. All threads compare pairs, and writing takes as long with
+    // several of them.
+    const double pairs_for_a_row = 16.0 * all_contexts_, known = KnownRows(*plan_.left.input), asking = known ? known : build_rows_;
+    return asking * keys.RowsOfAKey() > pairs_for_a_row * (asking + build_rows_);
   }
 
   void AddPartitions(uint8_t depth) {
@@ -4189,8 +4222,7 @@ class GraceJoin {
         budget_->state()->StaysShort([&] { return split_ ? Full(buffered_bytes_) : Pressure(buffered_bytes_); })) flush_due_ = true;
     const auto depth = parts_.back().depth;
     auto* filter = build && !split_ ? filter_.get() : nullptr;
-    if (build && !terms_known_) terms_ = RangeTerms::Find(plan_), terms_known_ = true;
-    const bool counts_keys = build && terms_;
+    const bool counts_keys = build && HasRange();
     ++assigning_;
     if (contexts_ > 1) {
       if (!flush_due_ && (!staged_.empty() || !(build ? build_eof_ : probe_eof_))) q.Wake();
@@ -4211,7 +4243,7 @@ class GraceJoin {
         bucket = (depth ? Mix(hash + depth) : hash) % kPartitions;
         if (!counts[bucket]) first_hash[bucket] = hash;
         else different[bucket] |= first_hash[bucket] != hash;
-        if (counts_keys) ++of_keys[bucket][(hash >> 16) % of_keys[bucket].size()];
+        if (counts_keys) of_keys[bucket].Add(hash);
       }
       buckets[i] = static_cast<uint8_t>(bucket);
       ++counts[bucket];
@@ -4444,7 +4476,7 @@ class GraceJoin {
     if (!chunk_) {
       part.different_hashes = false;  // Subsequent chunks share one probe match history.
       chunk_begin_ = build_reader_.offset();
-      wants_order_ = terms_ && part.RowsOfAKey() >= RangeSearch::kMany;
+      wants_order_ = terms_ && part.keys.RowsOfAKey() >= RangeSearch::kMany;
       chunk_.emplace(plan_, r_, budget_->state());
       matches_.build_largest = matches_.build_bytes = 0;
     }
@@ -6399,6 +6431,7 @@ class SpillableJoinState final : public JoinState {
       received_build_batch_ = true;
       in_memory_ = true;
     }
+    // This one could do the rest alone. But a scan on the left side ends only when all contexts have seen its end.
     query.Wake();
     return InvokeResult::Ready;
   }
