@@ -129,6 +129,13 @@ def test_a_day_without_rows_has_no_types_either(session, tmp_path):
             session.sancho(NOTES.format("text?"), **source)
 
 
+def test_rows_that_can_be_read_only_once_have_the_type_that_they_say(session):
+    table = pa.table({"i": [1, 2], "note": pa.nulls(2)})
+    assert pa.table(session.sancho(NOTES.format("text?"), tables={"days": table.to_reader()}).collect()).to_pydict() == table.to_pydict()
+    with pytest.raises(TypeError, match="days.note is a float64 in the data, which is no text"):
+        session.sancho(NOTES.format("text?"), tables={"days": table.set_column(1, "note", pa.array([None, None], pa.float64())).to_reader()})
+
+
 def test_one_value_is_enough_for_a_type(session, tmp_path):
     for source in sources(session, pa.table({"i": [1, 2, 3], "note": [None, None, 1.5]}), tmp_path):
         with pytest.raises(TypeError, match="days.note is a float64 in the data, which is no text"):
