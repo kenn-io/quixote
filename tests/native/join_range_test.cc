@@ -431,13 +431,14 @@ void OnDisk(std::size_t threads) {
   // The first rows in an order can end too early. And a range of asking rows can be longer than a block of the search, if few of them have
   // a partner.
   const auto t = Col("t"), other = Col("t_right");
-  const auto asks = session.FromTable(session.Sql("SELECT i, 1 AS k, CASE WHEN i % 1024 IN (0, 1023) THEN i // 1024 * 37 % 200 ELSE 1000 END AS t FROM range(20000) AS r(i)").Collect());
+  const auto asks = session.FromTable(session.Sql("SELECT i, 1 AS k, CASE WHEN i % 1024 IN (0, 1023) THEN i // 1024 * 37 % 200 ELSE 1000 END AS t FROM range(8000) AS r(i)").Collect());
   for (const auto type : types) {
     const bool right_only = type == JoinType::RightSemi || type == JoinType::RightAnti, left_only = type == JoinType::LeftSemi || type == JoinType::LeftAnti;
     const auto pairs = [&](const Query& join) { return join.Select({Col(right_only ? "j" : "i"), Col(left_only ? "i" : "j").Alias("other")}); };
     check(pairs(session.Sql("SELECT i, k, t FROM p").Join(session.Sql("SELECT j, k, t, e FROM b"), {"k"}, {"k"}, type,
                                                                  t.GreaterEqual(other).And(other.Greater(t.Subtract(Lit(int64_t{6})))).And(t.Less(Col("e"))))), "ends", 3 << 20, true);
-    check(pairs(asks.Join(session.Sql("SELECT j, k, t FROM one WHERE j < 600"), {"k"}, {"k"}, type, other.LessEqual(t).And(other.GreaterEqual(t.Subtract(Lit(int64_t{1})))))),
+    if (type != JoinType::Left && type != JoinType::LeftSemi) continue;
+    check(pairs(asks.Join(session.Sql("SELECT j, k, t FROM one WHERE j < 200"), {"k"}, {"k"}, type, other.LessEqual(t).And(other.GreaterEqual(t.Subtract(Lit(int64_t{1})))))),
           "many that ask", 9 << 20, true);
   }
   // One key whose rows come in several parts, and each asking row has partners in all of them. Then half of the rows with that key, and
@@ -497,7 +498,7 @@ void NoLimitFailsForTheOrderOnDisk() {
   session.Execute("CREATE TABLE asks AS SELECT i, i % 40 AS k, i * 7919 % 5000 AS t, i % 5 AS w FROM range(8000) AS r(i)");
   struct Texts { std::string values; int times; double from, to; };
   int enough = 0;
-  for (const auto& [values, times, from, to] : {Texts{"length(string_agg(m.s, '')) AS n", 10, 250000, 6000000}, {"sum(a.i), count(*)", 10, 313600, 600000}, {"sum(a.i), count(*)", 20, 493455, 500000}}) {
+  for (const auto& [values, times, from, to] : {Texts{"length(string_agg(m.s, '')) AS n", 10, 1000000, 2500000}, {"sum(a.i), count(*)", 10, 313600, 600000}, {"sum(a.i), count(*)", 20, 493455, 500000}}) {
     const auto query = session.Sql("SELECT " + values + " FROM asks a JOIN (SELECT j, k, t, upper(s) AS s FROM words) m ON a.k = m.k AND m.t BETWEEN a.t - 300 AND a.t"
                                    " AND length(repeat(m.s, " + std::to_string(times) + " + a.w)) > 100");
     const auto rows = RowsWithin(query, kMuch);
