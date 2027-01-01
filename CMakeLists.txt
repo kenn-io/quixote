@@ -695,8 +695,8 @@ if(QUIXOTE_BUILD_COMMAND)
     # With this, Windows gives the arguments and the names of files in UTF-8.
     target_sources(quixote_command PRIVATE src/command/windows.manifest)
   elseif(NOT APPLE AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
-    # A small container can lack the C++ library of GCC.
-    target_link_options(quixote_command PRIVATE -static-libstdc++ -static-libgcc)
+    # A small container can lack the C++ library of GCC. And the names of its functions are a sixth of the program.
+    target_link_options(quixote_command PRIVATE -static-libstdc++ -static-libgcc "LINKER:$<IF:$<CONFIG:Release>,--strip-all,--as-needed>")
   endif()
 endif()
 

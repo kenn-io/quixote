@@ -79,7 +79,7 @@ sdist.include = [
   "/scripts/loaded_libraries.py",
   "/scripts/macos_wheels.py",
   "/scripts/windows_wheels.py",
-  "/scripts/wheel_manifest.py",
+  "/scripts/wheel_manifest.py", "/scripts/command_archive.py",
   "/scripts/release_bundle.py", "/docs/release-bundle.md",
   "/zensical.toml", "/docs/user/**", "/docs/sancho-lexer/**",
 ]
