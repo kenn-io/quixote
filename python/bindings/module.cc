@@ -617,11 +617,18 @@ void RegisterSource(PySession& session, std::string name, nb::handle source, con
     Busy busy(stream);
     check_key(stream.value->schema());
   }
-  auto imported = FromArrowToRegister(session, source);
-  check_key(imported->value->schema());
-  auto table = Materialize(*imported->value);
-  auto unread = detail::QueryAccess::UnreadOf(*imported->value);
-  imported.reset();
+  auto prepared = PrepareArrowToRegister(session, name, source, primary_key);
+  if (prepared.scan) {
+    auto schema = prepared.scan->schema;
+    WithoutGil unlock;
+    Catalog::RegisterWithKey(*session.value, std::move(name), Table::FromBatches(std::move(schema), {}),
+                             primary_key, std::move(prepared.unread), std::move(prepared.scan));
+    return;
+  }
+  check_key(prepared.query->value->schema());
+  auto table = Materialize(*prepared.query->value);
+  auto unread = detail::QueryAccess::UnreadOf(*prepared.query->value);
+  prepared.query.reset();
   WithoutGil unlock;
   Catalog::RegisterWithKey(*session.value, std::move(name), std::move(table), primary_key, std::move(unread));
 }

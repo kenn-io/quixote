@@ -3,7 +3,10 @@
 #include "quixote/error.h"
 #include "array_fixture.h"
 #include "interchange/internal.h"
+#include "interchange/table_scan.h"
 #include "pipeline.h"
+#include "query.h"
+#include "sql/catalog.h"
 #include "string_ops_view.h"
 #include "run_test.h"
 #include "runtime_factory.h"
@@ -2477,6 +2480,112 @@ void MapDictionaryKeyNullability() {
   CHECK((norm_plain.children[0]->flags & ARROW_FLAG_NULLABLE) != 0);
   norm_plain.release(&norm_plain);
 }
+
+void RegisteredDictionaryScanAllocationFailureAndRootValidation() {
+  using detail::interop::CaptureRegisteredScan;
+  using detail::interop::ForeignBatches;
+
+  static const int32_t dict_offsets[3] = {0, 1, 2};
+  static const char dict_bytes[2] = {'a', 'b'};
+  static const int8_t idx_vals[3] = {0, 1, 0};
+
+  auto make_batches = [&](std::atomic<int>& releases, int64_t root_null_count, bool attach_root_dict) {
+    struct Owned {
+      std::atomic<int>* releases;
+      ArrowSchema dict_schema;
+      ArrowSchema col_schema;
+      ArrowSchema* col_ptrs[1];
+      ArrowArray dict_arr;
+      ArrowArray col_arr;
+      ArrowArray* child_ptrs[1];
+      const void* dict_bufs[3];
+      const void* idx_bufs[2];
+      const void* root_bufs[1];
+      ArrowArray extra_dict;
+    };
+    auto* state = new Owned{};
+    state->releases = &releases;
+    state->dict_bufs[0] = nullptr;
+    state->dict_bufs[1] = dict_offsets;
+    state->dict_bufs[2] = dict_bytes;
+    state->idx_bufs[0] = nullptr;
+    state->idx_bufs[1] = idx_vals;
+    state->root_bufs[0] = nullptr;
+    state->dict_schema = {"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, NoSchemaRelease, nullptr};
+    state->col_schema = {"c", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &state->dict_schema, NoSchemaRelease, nullptr};
+    state->col_ptrs[0] = &state->col_schema;
+    state->dict_arr = {2, 0, 0, 3, 0, state->dict_bufs, nullptr, nullptr, NoArrayRelease, nullptr};
+    state->col_arr = {3, 0, 0, 2, 0, state->idx_bufs, nullptr, &state->dict_arr, NoArrayRelease, nullptr};
+    state->child_ptrs[0] = &state->col_arr;
+    state->extra_dict = {1, 0, 0, 3, 0, state->dict_bufs, nullptr, nullptr, NoArrayRelease, nullptr};
+
+    auto batches = std::make_shared<ForeignBatches>();
+    batches->places = {0};
+    batches->schema.value = {"+s", "", nullptr, 0, 1, state->col_ptrs, nullptr,
+                             [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+    batches->arrays.push_back(ArrowArray{
+        3, root_null_count, 0, 1, 1, state->root_bufs, state->child_ptrs,
+        attach_root_dict ? &state->extra_dict : nullptr,
+        [](ArrowArray* a) {
+          a->release = nullptr;
+          auto* st = static_cast<Owned*>(a->private_data);
+          st->releases->fetch_add(1, std::memory_order_relaxed);
+          delete st;
+        },
+        state});
+    return batches;
+  };
+
+  const Schema schema{{{"k", Type::Utf8, true, {}}}, {}};
+
+  // 1. All-dictionary root array with invalid null_count (-2) or unexpected root dictionary must be rejected.
+  {
+    std::atomic<int> rel_bad_null{0};
+    bool rejected = false;
+    try {
+      (void)CaptureRegisteredScan(make_batches(rel_bad_null, -2, false), schema);
+    } catch (const EngineError& e) {
+      rejected = e.code() == ErrorCode::Invalid;
+    }
+    CHECK(rejected && rel_bad_null.load() == 1);
+
+    std::atomic<int> rel_bad_dict{0};
+    bool rejected_dict = false;
+    try {
+      (void)CaptureRegisteredScan(make_batches(rel_bad_dict, 0, true), schema);
+    } catch (const EngineError& e) {
+      rejected_dict = e.code() == ErrorCode::NotImplemented;
+    }
+    CHECK(rejected_dict && rel_bad_dict.load() == 1);
+  }
+
+  // 2. Allocation failure inside open() must never release the registered batches early or double-free them.
+  std::atomic<int> releases{0};
+  {
+    auto scan = CaptureRegisteredScan(make_batches(releases, 0, false), schema);
+    CHECK(releases.load() == 0);
+    // SomeRows calls table_->look -> table_->open synchronously on this thread, so FailOneNewAfter
+    // deterministically exercises std::bad_alloc at every allocation inside open().
+    const std::array<uint64_t, 1> begins{0};
+    const std::vector<bool> wanted{true};
+    for (int step = 0; step < 8; ++step) {
+      FailOneNewAfter(step);
+      try {
+        (void)scan->plan->SomeRows(wanted, begins, 1);
+      } catch (const std::bad_alloc&) {
+      }
+      FailNewAfter(-1);
+      CHECK(releases.load() == 0);
+    }
+    // Subsequent normal query still succeeds cleanly.
+    auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    const auto out = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan->plan)).Collect();
+    CHECK(out.num_rows() == 3);
+    CHECK(releases.load() == 0);
+  }
+  CHECK(releases.load() == 1);
+}
 }  // namespace converted
 
 int main() {
@@ -2498,6 +2607,7 @@ int main() {
   converted::FixedSizeListsStopOnACancel();
   converted::WrongFixedSizeLists();
   converted::MapDictionaryKeyNullability();
+  converted::RegisteredDictionaryScanAllocationFailureAndRootValidation();
   try { RUN(TypeValueSemantics()); RUN(MapSlice()); RUN(ReplayEmptyListStream()); RUN(NestedListSlices()); RUN(ImportAndExport()); RUN(TimestampArrays()); RUN(DateArrays()); RUN(StringSlices<int32_t>(false)); RUN(StringSlices<int32_t>(true)); RUN(StringSlices<int64_t>(false)); RUN(StringSlices<int64_t>(true)); RUN(RejectedOwnership()); RUN(Streams()); RUN(SelectedColumns()); RUN(AColumnThatCannotBeRead()); RUN(NoTypeIsDescribedWithoutAnEnd()); RUN(ThreadsCheckTheRowsThatTheyHandOn()); RUN(EachPartOfAStreamIsReleasedOnce()); RUN(ReleaseOfABatchReadsTheStream()); RUN(ReplayEmptyLargeStream()); RUN(PrimitiveAndEmpty());
         RUN(ArrowGroupKeys()); RUN(LargeDictionariesNeedRows()); RUN(AnEmptyDictionaryReplacesTheLast()); RUN(KeptDictionariesAreReleased()); RUN(AliasesAndChildMove()); RUN(MetadataAndNames()); RUN(FailedStreamImportAndClose()); RUN(AllocationRollback()); RUN(ErrorMapping());
         RUN(CancelDuringForeignCall()); RUN(CancelAfterForeignCallReturns()); RUN(ReleaseCallbackCancels()); RUN(ThrowingReleaseIsContained()); RUN(PrivateSinkStorageDoesNotExport());

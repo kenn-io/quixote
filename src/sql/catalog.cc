@@ -196,6 +196,7 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   if (!existing) return IngestStatus::AlreadyExists;
   if (existing->unread) return IngestStatus::SchemaMismatch;
   if (appended && appended->version == it->second.version) return publish(appended->table);
+  if (existing->scan) return IngestStatus::SchemaMismatch;
   const auto& added = rows ? *rows : data;
   if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;
   return publish(WithBatches(existing->table, existing->table.batches().size(), added.batches()));
@@ -352,7 +353,8 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
 
 DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
                                                     Table data, DatabaseCatalog::IngestMode mode,
-                                                    const std::function<bool()>& cancelled) {
+                                                    const std::function<bool()>& cancelled,
+                                                    const std::function<Table(const RegisteredScan&)>& materialize_scan) {
   using Mode = DatabaseCatalog::IngestMode;
   const bool appends = mode == Mode::Append || mode == Mode::CreateAppend;
   for (;;) {
@@ -363,12 +365,27 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
     std::optional<Table> rows;
     if (columns && *columns != data.schema() && SameColumns(*columns, data.schema())) rows = WithSchema(data, *columns);
     std::optional<DatabaseCatalog::Appended> appended;
-    if (const auto& added = rows ? *rows : data; ledger_ && columns && *columns == added.schema()) {
-      try {
-        if (auto joined = AppendRows(ledger_, table->table, added))
-          appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
-      } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+    if (const auto& added = rows ? *rows : data; columns && *columns == added.schema() && !table->unread) {
+      if (table->scan) {
+        if (!materialize_scan) return DatabaseCatalog::IngestStatus::SchemaMismatch;
+        const Table base = materialize_scan(*table->scan);
+        try {
+          if (ledger_) {
+            if (auto joined = AppendRows(ledger_, base, added))
+              appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+          }
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
+        if (!appended)
+          appended = DatabaseCatalog::Appended{stored->version, WithBatches(base, base.batches().size(), added.batches())};
+      } else if (ledger_) {
+        try {
+          if (auto joined = AppendRows(ledger_, table->table, added))
+            appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
       }
     }
     if (cancelled && cancelled()) return DatabaseCatalog::IngestStatus::Cancelled;

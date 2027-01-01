@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "interchange/dictionary_keys.h"
 #include "interchange/internal.h"
 #include "interchange/table_scan.h"
+#include "sql/catalog.h"
 #include "table_source.h"
 #include <cerrno>
+#include <cstring>
 #include <exception>
 #include <nanobind/stl/unique_ptr.h>
 
@@ -327,6 +330,23 @@ nb::object InMemory(nb::handle input) {
   return {};
 }
 
+bool HasTextDictionary(const ArrowSchema& schema, std::span<const std::size_t> places) {
+  if (!schema.release || !schema.format || std::strcmp(schema.format, "+s") != 0) return false;
+  for (const auto place : places) {
+    if (place < static_cast<std::size_t>(schema.n_children) && schema.children[place] &&
+        detail::interop::HasTextEntries(*schema.children[place]))
+      return true;
+  }
+  return false;
+}
+
+struct RegisterCapture {
+  std::string_view name;
+  const std::vector<std::string>& primary_key;
+  std::shared_ptr<const detail::RegisteredScan> scan;
+  std::shared_ptr<const detail::UnreadColumns> unread;
+};
+
 // Takes all batches that `table` gives now. Needs the GIL.
 void TakeBatches(nb::handle table, detail::interop::ForeignBatches& out) {
   using detail::interop::ForeignBatches;
@@ -420,7 +440,8 @@ std::shared_ptr<const detail::interop::TableInMemory> TableOf(nb::handle table, 
   return out;
 }
 
-std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader reader, bool keep_batches = false) {
+std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader reader, bool keep_batches = false,
+                                RegisterCapture* capture = nullptr) {
   if (nb::isinstance<Table>(input)) {
     return std::make_unique<PyQuery>(session.value->FromTable(nb::cast<Table>(input)), session.value);
   }
@@ -456,6 +477,37 @@ std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader rea
     }
     auto* schema = CapsulePointer<ArrowSchema>(nb::handle(PyTuple_GET_ITEM(pair.ptr(), 0)), "arrow_schema");
     auto* array = CapsulePointer<ArrowArray>(nb::handle(PyTuple_GET_ITEM(pair.ptr(), 1)), "arrow_array");
+    if (capture && schema->format && std::strcmp(schema->format, "+s") == 0) {
+      auto native_schema = detail::interop::ReadSchema(schema, &unread);
+      if (!capture->primary_key.empty())
+        (void)detail::ResolvePrimaryKey(capture->name, native_schema, capture->primary_key);
+      auto places = detail::PlacesOfOthers(&unread, native_schema.fields.size());
+      if (HasTextDictionary(*schema, places)) {
+        auto batches = std::make_shared<detail::interop::ForeignBatches>();
+        batches->places = std::move(places);
+        batches->arrays.reserve(1);
+        batches->free = [owner = std::make_shared<PythonOwner>(input)](detail::interop::ForeignBatches& b) mutable {
+          if (ReleaseScope scope; scope) {
+            b.Free();
+            owner.reset();
+          } else {
+            b.schema.value.release = nullptr;
+            b.arrays.clear();
+          }
+        };
+        batches->schema.value = *schema;
+        schema->release = nullptr;
+        batches->arrays.push_back(*array);
+        array->release = nullptr;
+        {
+          WithoutGil unlock;
+          capture->scan = detail::interop::CaptureRegisteredScan(std::move(batches), std::move(native_schema));
+        }
+        if (!unread.empty()) capture->unread = std::make_shared<const detail::UnreadColumns>(std::move(unread));
+        return {};
+      }
+      unread.clear();
+    }
     auto state = std::make_shared<ForeignOwner<ArrowArray>>();
     auto holder = std::make_unique<std::shared_ptr<ForeignOwner<ArrowArray>>>(state);
     state->producer = std::make_shared<PythonOwner>(input);
@@ -481,6 +533,52 @@ std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader rea
     // A Series can be a stream of one column that is not in a record batch.
     const bool selects = detail::interop::HasColumns(*first->inner);
     if (!selects && !again.is_valid()) return make(session.value->FromSource(first));
+    if (capture && selects && again.is_valid()) {
+      // Only tables already in memory are captured whole; one-shot streams go through the engine as before.
+      nb::object capsule = again.attr("__arrow_c_stream__")();
+      auto* stream = CapsulePointer<ArrowArrayStream>(capsule, "arrow_array_stream");
+      if (!stream->get_schema || !stream->get_next) throw nb::value_error("incomplete Arrow stream");
+      const auto check = [&](int code) {
+        if (PyErr_Occurred()) throw nb::python_error();
+        if (!code) return;
+        const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
+        throw EngineError(code == ENOMEM ? ErrorCode::ResourceLimit : ErrorCode::IO,
+                          message ? message : "Arrow stream callback failed");
+      };
+      Owned<ArrowSchema> raw_schema;
+      check(stream->get_schema(stream, &raw_schema.value));
+      auto places = detail::PlacesOfOthers(&unread, first->schema().fields.size());
+      if (HasTextDictionary(raw_schema.value, places)) {
+        auto native_schema = first->schema();
+        if (!capture->primary_key.empty())
+          (void)detail::ResolvePrimaryKey(capture->name, native_schema, capture->primary_key);
+        auto batches = std::make_shared<detail::interop::ForeignBatches>();
+        batches->places = std::move(places);
+        batches->free = [owner = std::make_shared<PythonOwner>(again)](detail::interop::ForeignBatches& b) mutable {
+          if (ReleaseScope scope; scope) {
+            b.Free();
+            owner.reset();
+          } else {
+            b.schema.value.release = nullptr;
+            b.arrays.clear();
+          }
+        };
+        raw_schema.MoveTo(&batches->schema.value);
+        for (;;) {
+          Owned<ArrowArray> next;
+          check(stream->get_next(stream, &next.value));
+          if (!next.value.release) break;
+          next.MoveTo(&batches->arrays.emplace_back());
+        }
+        capsule = nb::none();
+        {
+          WithoutGil unlock;
+          capture->scan = detail::interop::CaptureRegisteredScan(std::move(batches), std::move(native_schema));
+        }
+        if (!unread.empty()) capture->unread = std::make_shared<const detail::UnreadColumns>(std::move(unread));
+        return {};
+      }
+    }
     // The scan divides large batches. A registered table keeps those of the application: some functions need no copy of a
     // column that is in one piece.
     if (selects && again.is_valid() && !keep_batches) {
@@ -513,8 +611,14 @@ std::unique_ptr<PyQuery> Import(PySession& session, nb::handle input, Reader rea
 }  // namespace
 
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) { return Import(session, input, Reader::Other); }
-std::unique_ptr<PyQuery> FromArrowToRegister(PySession& session, nb::handle input) { return Import(session, input, Reader::Sql, true); }
 std::unique_ptr<PyQuery> FromArrowForSql(PySession& session, nb::handle input) { return Import(session, input, Reader::Sql); }
+
+PreparedArrowRegistration PrepareArrowToRegister(PySession& session, std::string_view name, nb::handle input,
+                                                 const std::vector<std::string>& primary_key) {
+  RegisterCapture capture{name, primary_key, {}, {}};
+  auto query = Import(session, input, Reader::Sql, true, &capture);
+  return {std::move(capture.scan), std::move(capture.unread), std::move(query)};
+}
 
 std::unique_ptr<PyQuery> FromPolars(PySession& session, nb::handle input) {
   return FromArrow(session, input);
