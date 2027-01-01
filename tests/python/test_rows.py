@@ -45,6 +45,8 @@ def columns():
         for zone in (None, "UTC", "+05:30", "-08:00", "+00:00", "Europe/Berlin", "America/New_York"):
             yield ticks(pa.timestamp(unit, zone), [None if at is None else at * second for at in INSTANTS])
     yield ticks(pa.timestamp("s"), [0, -62135596800, 253402300799])  # The first and the last second that Python has.
+    yield ticks(pa.timestamp("ns"), [0, -(2**63) + 808, 2**63 - 808])  # And of 64 bits, in whole microseconds.
+    yield ticks(pa.duration("us"), [0, -(2**63), 2**63 - 1])
     yield pa.array([[0], [1, None, 3], None, [], [4]], pa.list_(pa.int64()))
     yield pa.array([["a"], ["b", None], None, []], pa.large_list(pa.string()))
     yield pa.array([[1, 2], [3, None], None], pa.list_(pa.int16(), 2))
@@ -136,6 +138,12 @@ def test_values_that_python_does_not_have(session, kind, value, why):
     with pytest.raises(ValueError, match="column 'at' has") as error:
         result.rows()
     assert why in str(error.value)
+
+
+def test_a_zone_that_python_does_not_know_matters_only_for_a_time(session):
+    kind = pa.timestamp("us", "Nowhere/Land")
+    table = pa.table({"at": ticks(kind, [None, None]), "list": pa.array([[], None], pa.list_(kind)), "struct": pa.array([None, {"at": None}], pa.struct([("at", kind)]))})
+    assert session.from_arrow(table).collect().rows() == [(None, [], None), (None, None, {"at": None})]
 
 
 def reader(batches, kind=pa.int64()):

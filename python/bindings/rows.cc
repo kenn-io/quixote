@@ -32,7 +32,8 @@ struct DayAndTime {
   DayAndTime(int64_t ticks, TimeUnit unit) {
     const auto second = detail::TicksPerSecond(unit);
     days = detail::FloorQuotient(ticks, 86400 * second);
-    const auto rest = ticks - days * (86400 * second);
+    auto rest = ticks % (86400 * second);
+    if (rest < 0) rest += 86400 * second;
     seconds = static_cast<int>(rest / second);
     const auto part = rest % second;
     exact = unit != TimeUnit::Nano || part % 1000 == 0;
@@ -42,6 +43,13 @@ struct DayAndTime {
   int seconds, micros;
   bool exact;
 };
+
+// Now and then in a long result or list: lets other threads run, and hears of Ctrl+C.
+void TakeTurns(uint64_t& made) {
+  if (++made % 4096) return;
+  { WithoutGil turn; }
+  if (PyErr_CheckSignals() != 0) throw nb::python_error();
+}
 
 // The minutes east of UTC that a zone such as +05:30 says.
 std::optional<int> OffsetOf(std::string_view zone) {
@@ -61,7 +69,6 @@ class RowReader::Values {
     if (type_.has_unit() || type_.is_date()) {
       if (!PyDateTimeAPI) PyDateTime_IMPORT;
       if (!PyDateTimeAPI) throw nb::python_error();
-      if (type_.id() == TypeId::Timestamp && !type_.timezone().empty()) FindZone();
     } else if (type_.id() == TypeId::Decimal128) {
       decimal_ = nb::module_::import_("decimal").attr("Decimal");
     }
@@ -73,11 +80,7 @@ class RowReader::Values {
   }
 
   nb::object At(const Column& column, uint64_t row, uint64_t& made) const {
-    // Long lists and results: let other threads run, and hear of Ctrl+C.
-    if (++made % 4096 == 0) {
-      { WithoutGil turn; }
-      if (PyErr_CheckSignals() != 0) throw nb::python_error();
-    }
+    TakeTurns(made);
     if (column.validity.size() && !Bit(column.validity, column.offset + row)) return nb::none();
     switch (type_.id()) {
       case TypeId::Boolean: return nb::bool_(Bit(column.values, column.offset + row));
@@ -117,7 +120,8 @@ class RowReader::Values {
   }
 
  private:
-  void FindZone() {
+  // Only once there is a time in it. Python does not know every zone on every machine, and a null needs none.
+  void FindZone() const {
     const auto zone = type_.timezone();
     if (zone == "UTC") {
       zone_ = nb::borrow(PyDateTime_TimeZone_UTC);
@@ -161,6 +165,7 @@ class RowReader::Values {
     const DayAndTime at(value, type_.unit());
     if (at.days < kFirstDay || at.days > kLastDay) RefuseYear(value);
     if (!at.exact) RefuseNanoseconds(value);
+    if (!zone_.is_valid() && !type_.timezone().empty()) FindZone();
     const auto [year, month, day] = detail::GregorianDate(at.days);
     auto* zone = zone_.is_valid() ? zone_.ptr() : Py_None;
     auto time = Made(PyDateTimeAPI->DateTime_FromDateAndTime(static_cast<int>(year), static_cast<int>(month), static_cast<int>(day),
@@ -211,7 +216,8 @@ class RowReader::Values {
   const std::string column_;  // For errors.
   std::vector<Values> fields_;
   std::vector<nb::object> names_;  // Of the fields of a struct.
-  nb::object zone_, decimal_;
+  nb::object decimal_;
+  mutable nb::object zone_;
 };
 
 RowReader::RowReader(const Schema& schema) {
@@ -224,6 +230,7 @@ RowReader::RowReader(const Schema& schema) {
 RowReader::~RowReader() = default;
 
 nb::object RowReader::Read(const Batch& batch, uint64_t row) {
+  TakeTurns(made_);  // Also for rows without columns.
   const auto columns = detail::Columns(batch);
   auto values = Made(PyTuple_New(std::ssize(columns)));
   for (std::size_t i = 0; i < columns.size(); ++i)
