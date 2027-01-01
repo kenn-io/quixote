@@ -80,7 +80,7 @@ bool TakesArgument(const BoundExpr& list, const ExprPtr& x) {
          (BoundExprEqual(condition, value->left) || (condition->op == Op::And && BoundExprEqual(condition->left, value->left)));
 }
 
-// The first step keeps one of the values that are equal as keys, and 0.0 is equal to -0.0. Whether `expr` is the same for all of them, or
+// The first step keeps one of the values that are equal as keys, as 0.0 and -0.0 are. Whether `expr` is the same for all of them, or
 // with `compared`, at least equal. That is enough for what is only compared, and for the values of the list itself.
 bool SameForEqual(const ExprPtr& expr, const ExprPtr& x, bool compared = false) {
   CheckStack();
@@ -198,14 +198,18 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
   };
   // The total of a part. An average reads a sum and a count that other aggregates can have as well. A sum fails if its total does
   // not fit its type, and an average does not, so the same part can have two totals.
-  struct Total { size_t part; Type type; ExprPtr column; };
-  std::vector<Total> made;
-  const auto total = [&](Op op, const ExprPtr& part, const Type& type, bool nullable, bool exact, Place place = {}) {
+  const auto add_part = [&](const ExprPtr& part) {
     const size_t at = std::ranges::find_if(parts.values, [&](const auto& other) { return SameReduction(*other, *part); }) - parts.values.begin();
     if (at == parts.values.size()) {
       parts.schema.fields.push_back({"part" + std::to_string(at), part->type, part->nullable, {}});
       parts.values.push_back(part);
     }
+    return at;
+  };
+  struct Total { size_t part; Type type; ExprPtr column; };
+  std::vector<Total> made;
+  const auto total = [&](Op op, const ExprPtr& part, const Type& type, bool nullable, bool exact, Place place = {}) {
+    const auto at = add_part(part);
     for (const auto& known : made) if (known.part == at && known.type == type) return known.column;
     const auto column = keys + 1 + at;
     return made.emplace_back(at, type, add_total(Reduction(op, type, nullable, ColumnAt(parts.schema.fields[column], column), exact, place))).column;
@@ -237,9 +241,11 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         break;
       }
       case Op::Collect: {
+        // A key of -0.0 becomes 0.0. So a list of floating-point numbers takes a value that is really there.
+        const auto column = x->type.is_floating() ? keys + 1 + add_part(Reduction(Op::AnyValue, x->type, true, x)) : keys;
         auto list = std::make_shared<BoundExpr>(*value);
         list->value = 0;
-        list->left = WithColumn(value->left, x, ColumnAt(parts.schema.fields[keys], keys));
+        list->left = WithColumn(value->left, x, ColumnAt(parts.schema.fields[column], column));
         output.push_back(add_total(std::move(list)));
         break;
       }
