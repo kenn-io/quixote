@@ -319,6 +319,19 @@ void BoundsBesideTexts() {
     for (const std::string pattern : {"be%", "b%e", "be_", "an%x", "ant", "%z", "_ey-003", ""}) CannotRead({nothing}, "SELECT id FROM t WHERE k LIKE '" + pattern + "'");
     for (const std::string condition : {"k ILIKE 'B%E'", "k ILIKE 'KEY%3'", "NOT (k LIKE 'b%e')"}) CannotRead({nothing}, "SELECT id FROM t WHERE " + condition);
     Same(Ask({file}, "SELECT id FROM t WHERE k ILIKE 'B%E'"), {"1"}, "without regard to case");
+    // With ESCAPE, and a regular expression from the beginning of the text on. The bounds of k are "ant" and "bee".
+    const auto escaped = [](const std::string& pattern) { return "k LIKE '" + pattern + "' ESCAPE '!'"; };
+    const auto regex = [](const std::string& pattern) { return "regexp_matches(k, '" + pattern + "')"; };
+    for (const auto& condition : Lines{escaped("key!_%"), escaped("ab!%%z"), escaped("b\xc3\xa4!_%"), escaped("an"), escaped("a!!%"), "k ILIKE '1!_b%' ESCAPE '!'",
+                                         regex("^c"), regex("^bz+"), regex("^b\xc3\xa4+"), regex("^ab{2}"), regex("^(ab)"), regex("(^ab)c*"), regex("^a\\.n"), regex("^an$"), regex("^z|^y") + " AND id > 3",
+                                         "(" + regex("e") + " AND id > 3) OR id = 9"})
+      Same(Ask({nothing}, "SELECT id FROM t WHERE " + condition), {}, condition);
+    for (const auto& condition : Lines{escaped("be%"), escaped("b_!_"), escaped("ant"), escaped("%!_"), escaped(""), "k ILIKE 'Z!_%' ESCAPE '!'", "NOT (" + escaped("z!_%") + ")",
+                                         regex("^bz*"), regex("^bz?"), regex("^bz{0,2}"), regex("^b\xc3\xa4?"), regex("^z|b"), regex("^(z|b)"), regex("(^z)?b"), regex("(?i)^z"), regex("(?m)^z"), regex("z"), regex("^an"),
+                                         regex("^[bz]"), regex("^$"), regex("^z") + " OR id = 1", "NOT " + regex("^z")})
+      CannotRead({nothing}, "SELECT id FROM t WHERE " + condition);
+    for (const auto& condition : Lines{escaped("b%e"), escaped("bee"), escaped("b!ee"), regex("^be+$"), regex("^(b|z)"), regex("^bee$")})
+      Same(Ask({file}, "SELECT id FROM t WHERE " + condition), {"1"}, condition);
     Same(Ask({file}, "SELECT id FROM t WHERE NOT (k LIKE 'key%3')"), {"0", "1"}, "all but the NULLs");
   }
 }
