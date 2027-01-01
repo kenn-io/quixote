@@ -72,7 +72,7 @@ Each change was measured against the code right before it, mostly on workstation
   #1508, #1544, #1559). Grouped `min` and `max` of numbers are up to 5 times as fast if most rows have the same key (#1438).
 - **Arrow tables with a dictionary,** such as categorical columns, keep it in `session.register()`. To register 5 million rows takes 3 ms and not 291
   (#1484). Filters, lengths, joins, groupings and sorts read the numbers of the dictionary, and write the texts out only for the rows that stay (#1419,
-  #1444, #1523, #1576, #1587). @@1590: (#1590)@@
+  #1444, #1523, #1576, #1587, #1599). @@1590: (#1590)@@
 - **Totals without a `GROUP BY`** take up to half the time with many threads (#1550). A filter below a join is 1.7 to 3.9 times as fast over a table of
   many small pieces, such as `CREATE TABLE … AS SELECT` makes (#1534). `WHERE t.ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)` skips what it can also
   in the smaller table of a join (#1476).
@@ -113,11 +113,15 @@ Each change was measured against the code right before it, mostly on workstation
 
 - **Registered tables with categories are slower in two cases.** `SELECT *` of everything takes some milliseconds each time, 5 for 2 million rows, because
   it writes the texts out. And if a query computes a text for every row and has very little memory, it can take ten times as long: `GROUP BY upper(d)` over
-  a million rows 110 and not 9 ms, with 16 threads and 40 MiB. With enough memory it takes as long as before (#1484).
+  a million rows 110 and not 9 ms, with 16 threads and 40 MiB. With enough memory it takes as long as before (#1484, to be repaired with #1256).
 - **A filter on the key of a grouping whose values can fail** is tested for each row and not for each group. Mostly that is faster. In the worst case that
   we found it costs 2.3 times the work (#1574).
 - **Counts of different values beside the `min` or `max` of a text** take 1.2 to 1.4 times as long in a few cases, mostly with 64 threads and more (#1547).
 - **The matches of a row can come in another order** after a join with a range that goes to disk, if the query does not ask for one (#1482).
+- **Writing a very small Parquet file** wakes all threads. Three rows of a table take 1.8 and not 0.5 ms with 128 threads, and 0.55 and not 0.4 with 32.
+  From about a million rows on, writing is 2 to 5 times as fast (#1420).
+- **Some groupings with very many groups hold more memory,** mostly 15 to 45 %, and most of them take less work for it. The most that we found is
+  ClickBench query 8 over 12 files, with 163 and not 66 MiB (#1474, #1493).
 - **A few things need a little more:** some medians 10 % more memory (#1538). With 512 MiB, writing a Parquet file with 50 columns takes about 0.5 and not
   0.42 seconds (#1507).
 
