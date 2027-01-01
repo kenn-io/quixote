@@ -8457,12 +8457,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // Among rows with the same time, the order decides which one an as-of join takes. It keeps all of them until
     // it has the last, so a scan can hand over its batches as they come: they carry their place in the source.
     // Hash joins also retain build batches until build EOF, so a multi-context build scan can run unordered and
-    // let the join sort build batches by place before indexing.
+    // let the join sort build batches by place before indexing. Unfiltered left semi/anti joins never depend on
+    // build row order, so they run unordered without places and drop each batch as soon as its keys are noted.
     const auto& rows = *join->right.plan;
     const bool right_scan = join->right.input->scan && !join->right.input->shared && !rows.upstream && !rows.aggregate &&
                             !rows.ExtendsRows() && !rows.single_row && !rows.row_limit && rows.order.empty() &&
                             rows.distinct == BoundPlan::Distinct::None;
-    const bool needs_right_order = ordered || join->asof || KeepsBuildOrder(*join);
+    const bool membership = (join->type == JoinType::LeftSemi || join->type == JoinType::LeftAnti) && !join->filter;
+    const bool needs_right_order = !membership && (ordered || join->asof || KeepsBuildOrder(*join));
     const bool placed = right_scan && (join->asof || (contexts > 1 && (!ordered || !choices.spill) && needs_right_order));
     right->ordered_output = !placed && needs_right_order;
     right->has_places = placed && !join->asof;

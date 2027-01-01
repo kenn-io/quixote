@@ -93,6 +93,8 @@ struct JoinPartLimits {
   std::atomic<uint32_t> failing_task{0};
   std::atomic<uint64_t> dict_caches_allocated{0};
   std::atomic<uint64_t> dict_caches_dropped{0};
+  // For tests: counts integer build sides recognized as consecutive key sequences.
+  std::atomic<uint64_t> consecutive_sequences{0};
 };
 JoinPartLimits& PartLimits();
 // The first keys of `right` have the names in `right_key_names` in the result, if there are any.

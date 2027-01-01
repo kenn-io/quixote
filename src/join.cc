@@ -669,7 +669,11 @@ class IntegerIndex {
     return UseStagedSequence(batches, [](const Batch& b) -> const Batch& { return b; }, key, rows, query);
   }
   bool consecutive() const { return consecutive_; }
-  void SetSequence(KeyRange range) { range_ = range; consecutive_ = true; }
+  void SetSequence(KeyRange range) {
+    range_ = range;
+    consecutive_ = true;
+    PartLimits().consecutive_sequences.fetch_add(1, std::memory_order_relaxed);
+  }
   size_t KeyCount() const {
     return consecutive_ ? uint64_t(range_.high) - uint64_t(range_.low) + 1 : first_.size();
   }
@@ -1635,7 +1639,6 @@ class BuildStore {
         key, rows, query);
   }
 
-  bool IntegerMembership() const { return integer_.enabled && integer_.membership(); }
   bool IsConsecutive() const { return integer_.consecutive(); }
 
   void SetSequence(KeyRange range) { integer_.SetSequence(range); }
@@ -5473,7 +5476,6 @@ class JoinState {
         uint64_t appended_rows = 0;
         bool wake_producer = false;
         const uint64_t burst = defer_keys ? 524288 : 65536;
-        const bool collect_placed = right.has_places && !placed_flushed_;
         for (;;) {
           uint64_t ordinal = 0;
           {
@@ -5492,26 +5494,8 @@ class JoinState {
               output.op->BuildInput(rows);
             }
             received_build_batch_.store(true, std::memory_order_relaxed);
-            if (collect_placed) {
-              if (rows) {
-                if (store_->IntegerMembership()) {
-                  for (auto key : plan_.right_keys)
-                    placed_bytes_ += ColumnRangeBytes(batch->schema().fields[key].type, Columns(*batch)[key], 0, rows);
-                }
-                placed_batches_.emplace_back(ordinal, std::move(*batch));
-                if (store_->IntegerMembership() && placed_bytes_ > budget_->state()->limit / 4) {
-                  placed_flushed_ = true;
-                  released.swap(placed_batches_);
-                  for (auto& [_, b] : released) {
-                    if (query.IsTerminal()) return InvokeResult::Cancelled;
-                    const bool foreign = IsForeign(b, *budget_);
-                    store_->Append(foreign ? b : std::move(b), Local(0).lookup, query, false);
-                    wake |= foreign;
-                  }
-                  appended_rows += rows;
-                  break;
-                }
-              }
+            if (right.has_places) {
+              if (rows) placed_batches_.emplace_back(ordinal, std::move(*batch));
               appended_rows += rows;
               if (appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
                 break;
@@ -6982,8 +6966,6 @@ class JoinState {
   uint64_t tail_bytes_ = 0;  // the usual size of a row that it emits
   using PlacedBatch = std::pair<uint64_t, Batch>;
   std::pmr::vector<PlacedBatch> placed_batches_;
-  uint64_t placed_bytes_ = 0;
-  bool placed_flushed_ = false;
 };
 
 class SpillableJoinState final : public JoinState {

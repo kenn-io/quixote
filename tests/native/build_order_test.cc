@@ -258,34 +258,53 @@ void PlacedBuildScanRestoresOrderAndWakes(const std::filesystem::path& dir) {
     CHECK(Values(probe.Join(build, {"pk"}, {"k"}, JoinType::RightAnti).Select({Col("v")}).Collect({.max_contexts = 4})) == expected_ranti);
   }
 
-  // 2. Consecutive integer keys arriving in reverse ordinal order succeed both without spill dir
-  //    (JoinState::UsePlacedSequence) and with spill dir (GraceJoin::SortStagedByOrdinal + UseStagedSequence).
+  // 2. Consecutive integer keys (with no validity bitmap) arriving in reverse ordinal order
+  //    exercise JoinState::UsePlacedSequence (without spill dir) and
+  //    GraceJoin::SortStagedByOrdinal + UseStagedSequence (with spill dir).
   for (const bool with_spill : {false, true}) {
+    auto ledger = std::make_shared<detail::MemoryLedger>();
+    auto tmp_budget = std::make_shared<detail::QueryBudget>(ledger, 4 << 20);
+    const auto make_non_null_seq_batch = [&](int64_t start, int64_t count) {
+      std::vector<detail::Column> cols;
+      for (int c = 0; c < 3; ++c) {
+        auto buf = detail::MutableBuffer::Allocate(tmp_budget, static_cast<size_t>(count) * sizeof(int64_t));
+        auto* out = reinterpret_cast<int64_t*>(buf.data());
+        for (int64_t i = 0; i < count; ++i) {
+          const int64_t row = start + i;
+          out[i] = (c == 0) ? (100 + row) : (c == 1) ? (row * 10 + 3) : 1;
+        }
+        cols.push_back({std::move(buf).Freeze(), {}});
+      }
+      auto batch = detail::MakeBatch(tmp_budget, build_schema, static_cast<uint64_t>(count), cols);
+      CHECK(detail::Columns(batch)[0].validity.size() == 0);
+      return batch;
+    };
     auto scan = std::make_shared<PlacedChunksScan>();
     scan->fields = build_schema;
     scan->total_rows = 128;
     scan->per_context.resize(4);
     for (size_t c = 0; c < 4; ++c) {
       const uint64_t ord = static_cast<uint64_t>(3 - c) * 32;
-      scan->per_context[c].push_back({ord, 32, false, false, make_build_batch(static_cast<int64_t>(ord), 32, false)});
+      scan->per_context[c].push_back({ord, 32, false, false, make_non_null_seq_batch(static_cast<int64_t>(ord), 32)});
     }
     RuntimeOptions opts{4, 1, 512 << 20};
     if (with_spill) opts.spill_directory = (dir / "spill-seq").string();
     auto runtime = MakeTestRuntime(opts);
     Session session(runtime, 256 << 20);
-    std::vector<Cell> pks;
-    int64_t expected_sum = 0;
-    for (int64_t r = 0; r < 128; ++r) {
-      pks.push_back(100 + r);
-      expected_sum += r;
-    }
+    // Probe a sparse subset spanning all four reversed chunks plus two unmatched keys.
+    const std::vector<Cell> pks{99, 101, 131, 133, 165, 196, 227, 228};
     const auto probe = session.FromTable(Table::FromBatches(probe_schema, {FixtureBatch(probe_schema, {pks})}));
     const auto build = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan));
-    const auto agg = probe.Join(build, {"pk"}, {"k"}, JoinType::Inner)
-                         .Select({CountRows(), Col("v").Sum()})
-                         .Collect({.max_contexts = 4});
-    CHECK(Values(agg, 0) == (std::vector<Cell>{int64_t{128}}));
-    CHECK(Values(agg, 1) == (std::vector<Cell>{expected_sum}));
+    // Group by pk so output is unordered (enabling placed build scans even with a spill dir)
+    // and check exact per-key values and consecutive-sequence selection so any missing sort fails.
+    const uint64_t seq_before = detail::PartLimits().consecutive_sequences.load(std::memory_order_relaxed);
+    const auto grouped = probe.Join(build, {"pk"}, {"k"}, JoinType::Inner)
+                             .GroupBy({Col("pk")}, {Col("v").Sum().Alias("sv")})
+                             .Sort({{"pk"}})
+                             .Collect({.max_contexts = 4});
+    CHECK(detail::PartLimits().consecutive_sequences.load(std::memory_order_relaxed) == seq_before + 1);
+    CHECK(Values(grouped, 0) == (std::vector<Cell>{101, 131, 133, 165, 196, 227}));
+    CHECK(Values(grouped, 1) == (std::vector<Cell>{13, 313, 333, 653, 963, 1273}));
   }
 
   // 3. Filtered small batches in InvokeDirectUnordered: Gathered combines contiguous chunks
@@ -328,31 +347,76 @@ void PlacedBuildScanRestoresOrderAndWakes(const std::filesystem::path& dir) {
     CHECK(Values(out) == expected);
   }
 
-  // 4. Tight-memory LeftSemi with IntegerMembership flushes placed_batches_ early without OOM.
-  {
+  // 4. Unfiltered LeftSemi/LeftAnti joins run their build scan unordered without places,
+  //    so each build batch is noted and released before build EOF.
+  for (const auto type : {JoinType::LeftSemi, JoinType::LeftAnti}) {
     const Schema key_only{{{"k", Type::Int64, false, {}}}, {}};
-    auto scan = std::make_shared<PlacedChunksScan>();
+    constexpr int64_t kChunks = 16, kPerChunk = 512;
+    struct BudgetedKeysScan final : detail::ScanPlan {
+      Schema fields;
+      mutable std::atomic<int64_t> next_chunk{0};
+      mutable std::atomic<bool> released_before_eof{false};
+      const Schema& schema() const override { return fields; }
+      std::optional<uint64_t> EstimatedRows() const override { return kChunks * kPerChunk; }
+      struct State final : detail::ScanState {
+        const BudgetedKeysScan& plan;
+        std::shared_ptr<detail::QueryBudget> budget;
+        std::vector<std::optional<Batch>> held;
+        std::vector<std::vector<detail::Column>> cols;
+        std::optional<detail::Buffer> first_chunk_buf;
+        State(const BudgetedKeysScan& p, std::shared_ptr<detail::QueryBudget> b, size_t contexts)
+            : plan(p), budget(std::move(b)), held(contexts), cols(contexts) {}
+        detail::ScanResult Next(detail::QueryState&, size_t ctx, uint64_t, detail::ScanWork&) override {
+          held[ctx].reset();  // Release previous chunk so only the join retains it.
+          const int64_t idx = plan.next_chunk.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= kChunks) return {detail::ScanStatus::Finished, {}, 0};
+          if (first_chunk_buf && !first_chunk_buf->shared())
+            plan.released_before_eof.store(true, std::memory_order_release);
+          const int64_t start = (kChunks - 1 - idx) * kPerChunk;
+          auto buf = detail::MutableBuffer::Allocate(budget, static_cast<size_t>(kPerChunk) * sizeof(int64_t));
+          auto* out = reinterpret_cast<int64_t*>(buf.data());
+          for (int64_t j = 0; j < kPerChunk; ++j) out[j] = start + j;
+          auto frozen = std::move(buf).Freeze();
+          if (idx == 0) first_chunk_buf = frozen;
+          detail::Column col{std::move(frozen), {}};
+          held[ctx].emplace(detail::MakeBatch(budget, plan.fields, kPerChunk, {&col, 1}));
+          cols[ctx].assign(detail::Columns(*held[ctx]).begin(), detail::Columns(*held[ctx]).end());
+          detail::ScanResult r{detail::ScanStatus::Ready, cols[ctx], kPerChunk};
+          r.ordinal = static_cast<uint64_t>(start);
+          return r;
+        }
+        std::optional<std::span<const detail::Column>> BorrowOutput(size_t, uint32_t) override { return std::nullopt; }
+        detail::ScanOutput Hydrate(size_t ctx, uint32_t, std::span<const uint32_t>) override { return {cols[ctx], false}; }
+      };
+      std::unique_ptr<detail::ScanState> Open(std::shared_ptr<detail::QueryBudget> budget, const detail::ScanProjection&,
+                                              size_t contexts, std::span<const detail::ScanKeyFilter>) const override {
+        return std::make_unique<State>(*this, std::move(budget), contexts);
+      }
+    };
+    auto scan = std::make_shared<BudgetedKeysScan>();
     scan->fields = key_only;
-    constexpr int64_t kChunks = 64, kPerChunk = 1024;
-    scan->total_rows = kChunks * kPerChunk;
-    scan->per_context.resize(4);
-    for (int64_t i = 0; i < kChunks; ++i) {
-      std::vector<Cell> ks;
-      ks.reserve(kPerChunk);
-      const int64_t start = (kChunks - 1 - i) * kPerChunk;
-      for (int64_t j = 0; j < kPerChunk; ++j) ks.push_back(start + j);
-      scan->per_context[static_cast<size_t>(i % 4)].push_back(
-          {static_cast<uint64_t>(start), kPerChunk, false, false, FixtureBatch(key_only, {std::move(ks)})});
-    }
-    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
-    // 64K int64 keys = 512 KiB; 1.5 MiB limit triggers placed_bytes_ > limit / 4 (384 KiB) flush.
-    Session session(runtime, 1536 << 10);
+    auto [runtime, order] = ChosenOrder::Make({4, 1, 64 << 20});
+    order->Seed(11);
+    Session session(runtime, 16 << 20);
     std::vector<Cell> pks;
-    for (int64_t k = 0; k < 1000; ++k) pks.push_back(k * 60);
+    for (int64_t k = 0; k < 200; ++k) pks.push_back(k * 40);
+    pks.push_back(kChunks * kPerChunk + 10);  // Unmatched probe key.
     const auto probe = session.FromTable(Table::FromBatches(probe_schema, {FixtureBatch(probe_schema, {pks})}));
     const auto build = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan));
-    const auto semi = probe.Join(build, {"pk"}, {"k"}, JoinType::LeftSemi).Select({CountRows()}).Collect({.max_contexts = 4});
-    CHECK(Values(semi) == (std::vector<Cell>{int64_t{1000}}));
+    const auto query = probe.Join(build, {"pk"}, {"k"}, type).Select({CountRows()});
+    auto stream = query.Stream({.max_contexts = 4});
+    std::vector<Batch> batches;
+    for (;;) {
+      order->RunAll();
+      CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+      auto batch = stream.Next();
+      if (!batch) break;
+      batches.push_back(std::move(*batch));
+    }
+    order->RunAll();
+    const auto table = Table::FromBatches(stream.schema(), std::move(batches));
+    CHECK(scan->released_before_eof.load(std::memory_order_acquire));
+    CHECK(Values(table) == (std::vector<Cell>{int64_t{type == JoinType::LeftSemi ? 200 : 1}}));
   }
 
   // 5. Wake discipline with ChosenOrder + OneMoreWake on filtered Parquet build scan,
