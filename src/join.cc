@@ -4468,7 +4468,7 @@ class GraceJoin {
       auto& file = build ? part.build : part.probe;
       auto& reader = build ? build_reader_ : probe_reader_;
       const auto& input = build ? plan_.right.plan->schema : left_schema_;
-      auto batch = reader.Next(*file, input, budget_);
+      auto batch = NextRows(reader, *file, input);
       if (!batch) {
         file.reset();
         reader = {};
@@ -4502,7 +4502,7 @@ class GraceJoin {
     return IO(q, index, [this] {
       auto& file = splitting_build_ ? split_->build : split_->probe;
       const auto& schema = splitting_build_ ? plan_.right.plan->schema : left_schema_;
-      if (auto batch = split_reader_.Next(*file, schema, budget_)) staged_.push_back(*batch);
+      if (auto batch = NextRows(split_reader_, *file, schema)) staged_.push_back(std::move(*batch));
       else {
         file.reset();
         split_reader_ = {};
@@ -4526,6 +4526,22 @@ class GraceJoin {
     const auto free = state.Room();
     if (state.Used() < state.limit / 2) return estimate >= free / 2;
     return held + estimate >= free / 4;
+  }
+
+  // The next rows of a file. With little memory they lie in pieces of a few hundred bytes, and each task for a read takes longer than to
+  // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one.
+  std::optional<Batch> NextRows(SpillReader& reader, const SpillFile& file, const Schema& schema) const {
+    const auto begin = reader.offset();
+    try {
+      std::pmr::vector<Batch> pieces(r_);
+      reader.Next(file, schema, budget_, std::min<uint64_t>(64 << 10, budget_->state()->limit / 32), pieces);
+      if (pieces.empty()) return {};
+      return pieces.size() == 1 ? pieces.front() : JoinBatches(budget_, pieces);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+    reader = SpillReader(begin);
+    return reader.Next(file, schema, budget_);
   }
 
   template<class Work> InvokeResult IO(QueryState& q, size_t index, Work work) {
@@ -4904,7 +4920,7 @@ class GraceJoin {
     const auto row_bytes = wants_order_ ? RangeSearch::RowBytes(*terms_, index_bytes) : index_bytes;
     if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * row_bytes, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
-        frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
+        frame_ = NextRows(build_reader_, *part.build, plan_.right.plan->schema);
         if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
       });
     }
@@ -4937,7 +4953,7 @@ class GraceJoin {
 
   InvokeResult ReadProbe(QueryState& q, size_t index, Partition& part) {
     return IO(q, index, [this, &part] {
-      read_frame_ = probe_reader_.Next(*part.probe, left_schema_, budget_);
+      read_frame_ = NextRows(probe_reader_, *part.probe, left_schema_);
       // The numbers in a file grow, so a limit can have enough by now.
       if (read_frame_ && order_ && Read<int64_t>(Columns(*read_frame_).back(), 0) > order_->last_number()) read_frame_.reset();
       if (!read_frame_) { probe_done_ = true; return; }
