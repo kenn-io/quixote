@@ -2,8 +2,14 @@
 // How many threads a query takes, by an estimate of its work.
 #include "query_work.h"
 
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 
@@ -55,6 +61,19 @@ void CountsTheCoresOfTheProcess() {
   for (const std::string list : {"", "x", "7"}) CHECK(detail::CountCores(std::vector<size_t>{0, 1}, [&](size_t) { return list; }) == 0);
   const auto here = detail::PhysicalCores();
   CHECK(here <= RuntimeOptions::HostDefaults().cpu_threads);
+#ifdef __linux__
+  // The same as by the lists of the system, also where each core has one thread and it does not read them.
+  cpu_set_t allowed;
+  if (sched_getaffinity(0, sizeof(allowed), &allowed)) return;  // More CPUs than this set has room for.
+  std::vector<size_t> cpus;
+  for (size_t cpu = 0; cpu < CPU_SETSIZE; ++cpu) if (CPU_ISSET(cpu, &allowed)) cpus.push_back(cpu);
+  const auto listed = detail::CountCores(cpus, [](size_t cpu) {
+    std::string list;
+    std::ifstream("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list") >> list;
+    return list;
+  });
+  if (listed) CHECK(here == std::min<size_t>(listed, RuntimeOptions::HostDefaults().cpu_threads));
+#endif
 }
 
 struct Files {

@@ -367,7 +367,11 @@ std::size_t PhysicalCores() {
   if (const auto cores = CoresForTests().load(std::memory_order_relaxed)) return cores;
   return MadeOnce([]() -> std::size_t {
 #ifdef __linux__
-    return std::min(CountCores(AffinityCpus(), ThreadsOfCore), RuntimeOptions::HostDefaults().cpu_threads);
+    // Where each core has one thread, one small file says so. Else it takes one for each core, about 20 microseconds each.
+    const auto cpus = AffinityCpus();
+    std::string shared;
+    const bool alone = (std::ifstream("/sys/devices/system/cpu/smt/active") >> shared) && shared == "0";
+    return std::min(alone ? cpus.size() : CountCores(cpus, ThreadsOfCore), RuntimeOptions::HostDefaults().cpu_threads);
 #elif defined(__APPLE__)
     uint32_t cores = 0;
     std::size_t size = sizeof(cores);
