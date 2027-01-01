@@ -144,6 +144,7 @@ struct Driver {
   int64_t batches = kBatches;
   int64_t batch_rows = kBatchRows;  // without long texts or fields
   uint64_t page = 0;         // Then each column of a batch is a small part of so many bytes.
+  bool one_page = false;     // The keys of all batches are in the same page.
   std::mt19937 random{};
   std::function<void(QueryBudget&)> before_step = [](QueryBudget&) {};
   size_t contexts = 1;
@@ -179,14 +180,21 @@ struct Driver {
       channel->cutoff = std::make_shared<TopKCutoff>(0, Type::Int64, plan->order.front(), true);
     }
     auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false, contexts);
+    Buffer keys_page;
     const auto batch = [&](const std::shared_ptr<QueryBudget>& budget, int64_t first) {
       std::vector<Column> columns;
+      if (one_page && !keys_page.size()) {
+        auto values = MutableBuffer::Allocate(budget, all * sizeof(int64_t));
+        for (int64_t i = 0; i < all; ++i) reinterpret_cast<int64_t*>(values.data())[i] = key(i);
+        keys_page = std::move(values).Freeze();
+      }
       const auto numbers = [&](const auto& number) {
         auto values = MutableBuffer::Allocate(budget, std::max(page, rows * sizeof(int64_t)));
         for (int64_t row = 0; row < rows; ++row) reinterpret_cast<int64_t*>(values.data())[row] = number(first + row);
         columns.push_back({std::move(values).Freeze().Slice(0, rows * sizeof(int64_t)), {}});
       };
-      numbers(key);
+      if (one_page) columns.push_back({keys_page.Slice(first * sizeof(int64_t), rows * sizeof(int64_t)), {}});
+      else numbers(key);
       numbers([](int64_t i) { return i; });
       const std::string text(long_texts, 'x');
       if (caller_texts) {
@@ -208,7 +216,7 @@ struct Driver {
       const auto& budget = query.budget();
       before_step(*budget);
       if (!channel->batch && !channel->finished && Room(*budget) > uint64_t(32 << 10) + 4 * long_texts) {
-        if (given == batches) channel->finished = true;
+        if (given == batches) channel->finished = true, keys_page = {};
         else {
           const auto first = order[given++] * rows;
           channel->PushBatch(batch(budget, first), first);
@@ -355,14 +363,16 @@ void AHeapWritesInTheMiddleOfABatch(const std::filesystem::path& disk) {
   }
 }
 
-// The 100 best rows are in many batches, and each of these is a small part of three pages. All pages together do not fit, but the rows do. So
-// the heap has to go by what the pages take, and not by the rows of the batches.
+// The 100 best rows are in many batches, and each of these is a small part of large pages. All pages together do not fit, but the rows do. So
+// the heap has to go by what the pages take, and not by the rows of the batches. Some columns can stay in a page when others begin one.
 void AHeapLetsGoOfLargePages(const std::filesystem::path& disk) {
   const Free free(4 << 10);
   sort_step_rows.spill_heap = sort_step_rows.heap = 16384;
   sort_step_rows.piece = 32 << 10;
-  Driver sort{.disk = disk, .ordered = false, .limit = 6 << 20, .batches = 200, .batch_rows = 20, .page = 64 << 10, .keys = 11987, .wanted = 100};
-  CHECK(!sort.Run());
+  for (const bool one_page : {false, true}) {
+    Driver sort{.disk = disk, .ordered = false, .limit = 6 << 20, .batches = 200, .batch_rows = 20, .page = 160 << 10, .one_page = one_page, .keys = 11987, .wanted = 100};
+    CHECK(!sort.Run());
+  }
 }
 
 // Others have half of the memory. To write the few rows of a small limit would give next to nothing back, so they stay. But a
