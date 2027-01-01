@@ -643,7 +643,7 @@ void RadixGroupState::DrainPartials(size_t worker, size_t max_bytes) {
     const size_t p = (i + worker * num_partitions_ / workers_.size()) % num_partitions_;
     auto& part = partitions_[p];
     if (part.draining.exchange(true, std::memory_order_acquire)) continue;
-    size_t rows = 0, bytes = 0;
+    size_t rows = 0;
     while (merged < max_bytes) {
       auto batch = PopPartials(p);
       if (!batch) break;
@@ -656,10 +656,9 @@ void RadixGroupState::DrainPartials(size_t worker, size_t max_bytes) {
       }
       MergePartitionPartials(p, *batch);
       merged += EncodedBytes(*batch);
-      bytes += EncodedBytes(*batch);
       rows += batch->num_rows();
     }
-    if (rows && p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows, bytes);
+    if (rows && p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows);
     part.draining.store(false, std::memory_order_release);
   }
 }
@@ -717,24 +716,48 @@ void RadixGroupState::Defer(std::optional<uint64_t> input_rows, uint64_t cheap_b
   deferring_.store(true, std::memory_order_relaxed);
 }
 
-void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
-  auto& st = w.staging[p];
-  auto& block = w.blocks[p];
-  const bool text = !layout_.text_offsets.empty();
-  if (!block.count && !text) block.rows.reserve(block_bytes_);
-  const size_t before = block.rows.size(), bytes = st.count * layout_.row_stride;
-  block.rows.resize_uninitialized(before + bytes);
-  std::memcpy(block.rows.data() + before, st.rows.data(), bytes);
-  block.count += st.count;
-  st.count = 0;
-  if (text) {
-    // The rows say where their text begins in that of their chunk, so chunks do not join.
-    if (asks_ && st.text.size() > longest_text_) long_text_.store(true, std::memory_order_relaxed);
-    block.text.assign(st.text);
-    st.text.clear();
-  } else if (block.rows.size() < block_bytes_) {
-    return;
+namespace {
+// In front of each chunk of a packed block.
+struct PackedChunk {
+  uint32_t rows, text_bytes;
+  size_t size(size_t stride) const { return (sizeof(PackedChunk) + rows * stride + text_bytes + 7) / 8 * 8; }
+};
+}  // namespace
+
+// The runtime keeps blocks of this size for the next query. Smaller pieces would go back to the system.
+bool RadixGroupState::PackChunk(StagedChunk& block, StagedChunk& chunk, size_t p) {
+  const size_t row_bytes = chunk.count * layout_.row_stride;
+  auto& bytes = block.rows;
+  if (layout_.text_offsets.empty()) {
+    if (!block.count) bytes.reserve(block_bytes_);
+    const size_t before = bytes.size();
+    bytes.resize_uninitialized(before + row_bytes);
+    std::memcpy(bytes.data() + before, chunk.rows.data(), row_bytes);
+    block.count += std::exchange(chunk.count, 0);
+    return bytes.size() >= block_bytes_;
   }
+  if (asks_ && chunk.text.size() > longest_text_) long_text_.store(true, std::memory_order_relaxed);
+  const PackedChunk head{chunk.count, static_cast<uint32_t>(chunk.text.size())};
+  const size_t size = head.size(layout_.row_stride);
+  if (bytes.size() + size > bytes.capacity()) {
+    QueueBlock(block, p);
+    bytes.reserve((block_bytes_ + size - 1) / size * size);  // The chunks of a partition are about equally large.
+  }
+  auto* const to = bytes.end();
+  bytes.resize_uninitialized(bytes.size() + size);
+  std::memcpy(to, &head, sizeof(head));
+  std::memcpy(to + sizeof(head), chunk.rows.data(), row_bytes);
+  std::memcpy(to + sizeof(head) + row_bytes, chunk.text.data(), chunk.text.size());
+  block.packed = true;
+  block.packed_text += chunk.text.size();
+  block.count += std::exchange(chunk.count, 0);
+  chunk.text.clear();
+  return bytes.size() + size > bytes.capacity();
+}
+
+void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
+  auto& block = w.blocks[p];
+  if (!PackChunk(block, w.staging[p], p)) return;
   const size_t queued = QueueBlock(block, p);
   DrainPartitionTry(w, p);
   // Groups spread evenly over the partitions. So one that gets far more rows than the
@@ -744,11 +767,6 @@ void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
     CheckPartition(p, queued);
 }
 
-uint64_t RadixGroupState::BytesOfGroups(size_t p) const {
-  const auto& state = targets_[p].state;
-  return state ? state->FilledBytes() * (groups_stay_ ? 2 : 1) : 0;
-}
-
 // Groups the latest block of a partition whose rows wait. If its rows repeat groups, the
 // partition drains from now on. Else its input only comes in another order than that
 // of the sampled one, as the output of another partitioned grouping does.
@@ -756,10 +774,10 @@ void RadixGroupState::CheckPartition(size_t p, size_t queued) {
   auto& part = partitions_[p];
   if (part.draining.exchange(true, std::memory_order_acquire)) return;
   part.drains.store(true, std::memory_order_relaxed);
-  const uint64_t groups_before = BytesOfGroups(p), rows_before = part.grouped_bytes;
+  const uint64_t rows_before = part.grouped_bytes, groups_before = part.added_bytes;
   // A pass takes whole blocks. Those of rows with text are small, and a context has joined the rows of each group in them.
   const size_t rows = DrainPartitionPass(p, layout_.text_offsets.empty() ? 1 : kFewestPassRows);
-  if (!rows || BytesOfGroups(p) - groups_before >= part.grouped_bytes - rows_before) {
+  if (!rows || TableBytes(part.added_bytes - groups_before) >= part.grouped_bytes - rows_before) {
     part.checked_rows.store(queued, std::memory_order_relaxed);
     part.drains.store(false, std::memory_order_relaxed);
   }
@@ -776,7 +794,7 @@ size_t RadixGroupState::QueueBlock(StagedChunk& block, size_t p) {
   std::lock_guard lock(part.mu);
   part.waiting_bytes += DataBytes(block);
   part.queue.push_back(std::move(block));
-  block.count = 0;
+  block = StagedChunk(table_resource_);
   return part.queued_rows.fetch_add(rows, std::memory_order_relaxed) + rows;
 }
 
@@ -863,8 +881,8 @@ void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit)
   else w.own_part[p] = 1;
 }
 
-inline std::pair<size_t, size_t> RadixGroupState::HashedTextRange(const StagedChunk& chunk, size_t place) const {
-  const auto* row = chunk.rows.data() + place * layout_.row_stride;
+inline std::pair<size_t, size_t> RadixGroupState::HashedTextRange(const StagedRows& chunk, size_t place) const {
+  const auto* row = chunk.rows + place * layout_.row_stride;
   uint16_t begin;
   std::memcpy(&begin, row + kTextOffset, sizeof(begin));
   // The next string starts in this row or the next one. A second field can
@@ -943,7 +961,7 @@ bool RadixGroupState::SameTextKey(const StagedChunk& chunk, size_t place, const 
     size_t begin, end;
     if (c == layout_.hashed_text_key) [[likely]] {
       if (LoadWord(row + key.offset) != LoadWord(src + key.offset)) return false;
-      std::tie(begin, end) = HashedTextRange(chunk, place);
+      std::tie(begin, end) = HashedTextRange(chunk.view(), place);
     } else {
       RadixGroupLayout::StrRef ref;
       std::memcpy(&ref, row + key.offset, sizeof(ref));
@@ -1768,6 +1786,22 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
                                         std::pmr::vector<uint8_t>& vbuf,
                                         std::pmr::vector<uint32_t>& hbuf,
                                         std::pmr::vector<uint32_t>& gids) {
+  if (!chunk.packed) return IngestStagedRows(p, chunk.view(), kbuf, vbuf, hbuf, gids);
+  for (const auto* at = chunk.rows.begin(); at < chunk.rows.end();) {
+    PackedChunk head;
+    std::memcpy(&head, at, sizeof(head));
+    const auto* rows = at + sizeof(head);
+    const std::string_view text(reinterpret_cast<const char*>(rows + head.rows * layout_.row_stride), head.text_bytes);
+    IngestStagedRows(p, {rows, text, head.rows}, kbuf, vbuf, hbuf, gids);
+    at += head.size(layout_.row_stride);
+  }
+}
+
+void RadixGroupState::IngestStagedRows(size_t p, const StagedRows& chunk,
+                                       std::pmr::vector<int64_t>& kbuf,
+                                       std::pmr::vector<uint8_t>& vbuf,
+                                       std::pmr::vector<uint32_t>& hbuf,
+                                       std::pmr::vector<uint32_t>& gids) {
   const size_t n = chunk.count;
   if (!n) return;
   auto& part = partitions_[p];
@@ -1775,7 +1809,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
   const size_t K = layout_.keys.size();
   const size_t A = layout_.aggs.size();
   const size_t stride = layout_.row_stride;
-  const std::byte* rows = chunk.rows.data();
+  const std::byte* rows = chunk.rows;
 
   kbuf.resize(n * K);
   vbuf.resize(n * K);
@@ -2187,10 +2221,10 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   }
   partials.clear();
   const bool sample = p == kSampledPartition && deferring_.load(std::memory_order_relaxed);
-  const auto grouped_before = part.grouped_bytes;
+  const uint64_t filled_before = targets_[p].state->FilledBytes();
   for (size_t i = 0; i < chunks.size(); ++i) {
     auto& ch = chunks[i];
-    const auto room = MakeRoom(p, ch.count, ch.text.size());
+    const auto room = MakeRoom(p, ch.count, ch.text_bytes());
     if (!room) return put_back(0, i);
     if (sample) sampled_input_rows_.fetch_add(ch.count, std::memory_order_relaxed);
     part.grouped_bytes += DataBytes(ch);
@@ -2204,42 +2238,49 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   if (!chunks.empty()) {
     std::lock_guard lock(part.mu);
     for (auto& ch : chunks) {
-      if (part.free_chunks.size() < max_recycled_chunks_ && ch.rows.size() == chunk_rows_ * layout_.row_stride &&
+      if (part.free_chunks.size() < max_recycled_chunks_ && !ch.packed && ch.rows.size() == chunk_rows_ * layout_.row_stride &&
           ch.text.capacity() <= kChunkTextBytes * 2) {
         part.free_chunks.push_back(std::move(ch));
       }
     }
   }
   chunks.clear();
-  if (p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows, part.grouped_bytes - grouped_before);
+  part.added_bytes += targets_[p].state->FilledBytes() - filled_before;
+  if (p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows);
   return rows;
 }
 
-void RadixGroupState::SampleGroups(size_t rows, size_t bytes) {
+void RadixGroupState::SampleGroups(size_t rows) {
+  const auto& part = partitions_[kSampledPartition];
   sampled_rows_ += rows;
-  sampled_bytes_ += bytes;
-  if (sampled_rows_ < kSampleRows && sampled_bytes_ < kSampleBytes) return;
+  if (sampled_rows_ < kSampleRows && part.grouped_bytes < kSampleBytes) return;
   const auto& groups = *targets_[kSampledPartition].state;
   groups_per_row_.store(double(groups.size()) / double(sampled_rows_), std::memory_order_relaxed);
+  if (!part.grouped_bytes) return;
+  // A row copies its text, so it takes longer to wait than to find its group in the table. Then only the groups that the rows have
+  // added speak for that, and not those that the contexts had before. And the first look counts however late it comes: the first
+  // batches of many contexts can be a quarter of a small input. Without a text it is faster to wait in both cases.
+  const bool text = !layout_.text_offsets.empty(), first = text && !std::exchange(sample_decides_, true);
   const auto rows_so_far = input_rows_.load(std::memory_order_relaxed);
   // Texts can get longer than the first ones, so that there is no longer memory for all rows.
   const bool all_fit = expected_rows_ && rows_so_far <= *expected_rows_ && queued_bytes_.load(std::memory_order_relaxed) <= FreeBytes();
-  if (all_fit && rows_so_far > *expected_rows_ / 4) return;
-  if (all_fit ? RowsTakeTooMuch(rows_so_far) : groups.FilledBytes() < sampled_bytes_) deferring_.store(false, std::memory_order_relaxed);
+  if (all_fit && !first && rows_so_far > *expected_rows_ / 4) return;
+  const uint64_t counted = text ? part.added_bytes : groups.FilledBytes();
+  if (all_fit ? RowsTakeTooMuch(counted, rows_so_far) : counted < part.grouped_bytes) deferring_.store(false, std::memory_order_relaxed);
 }
 
-bool RadixGroupState::RowsTakeTooMuch(uint64_t rows_so_far) const {
-  const auto& groups = *targets_[kSampledPartition].state;
-  const double rows = double(sampled_rows_), row_bytes = double(sampled_bytes_), group_bytes = double(BytesOfGroups(kSampledPartition));
+bool RadixGroupState::RowsTakeTooMuch(uint64_t group_bytes, uint64_t rows_so_far) const {
   // Not with texts: to copy a long one takes longer than to find it in the table.
-  if (layout_.text_offsets.empty() && row_bytes / rows * double(*expected_rows_) <= double(cheap_bytes_)) return false;
-  if (group_bytes < row_bytes || !groups_stay_) return group_bytes < row_bytes;
-  // Later rows start fewer groups than the first ones, so this looks ahead to the end of the input. The first eighth of it
-  // shows too little for that.
-  if (rows_so_far < *expected_rows_ / 8) return false;
-  const double all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far));
-  const double more_groups = ExpectedGroups(double(groups.size()), rows, rows * all) / double(std::max<size_t>(1, groups.size()));
-  return group_bytes * more_groups < row_bytes * all;
+  if (layout_.text_offsets.empty() && *expected_rows_ <= cheap_bytes_ / layout_.row_stride) return false;
+  const uint64_t row_bytes = partitions_[kSampledPartition].grouped_bytes;
+  if (TableBytes(group_bytes) < row_bytes) return true;
+  // If all groups stay, this looks ahead to the end of the input, because later rows start fewer groups than the first ones. The
+  // first eighth of it shows too little for that.
+  if (!groups_stay_ || rows_so_far < *expected_rows_ / 8) return false;
+  const auto& groups = *targets_[kSampledPartition].state;
+  const double rows = double(sampled_rows_), all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far));
+  const double to_come = ExpectedGroups(double(groups.size()), rows, rows * all) / double(std::max<size_t>(1, groups.size())) - 1;
+  return double(TableBytes(group_bytes)) + double(TableBytes(groups.FilledBytes())) * to_come < double(row_bytes) * all;
 }
 
 // An eighth more than the sample has, because the partitions differ. A table that is too small still grows.
@@ -2761,7 +2802,7 @@ bool RadixGroupState::DrainSpillSlice(size_t p, size_t max_rows) {
   const auto fits = [&](const StagedChunk& next) {
     const auto arrays = targets_[p].state->GrowthOfPartition(next.count, false);
     const auto lookup = part.swiss ? part.swiss->GrowthBytes(next.count) : 0;
-    return arrays.more + arrays.moved + lookup + next.text.size() <= FreeBytes() / (2 * workers_.size());
+    return arrays.more + arrays.moved + lookup + next.text_bytes() <= FreeBytes() / (2 * workers_.size());
   };
   while (!part.queue.empty() && (drained == 0 || (drained < max_rows && fits(part.queue.back())))) {
     StagedChunk ch = std::move(part.queue.back());

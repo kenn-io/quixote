@@ -231,11 +231,23 @@ class RadixGroupState {
   // smaller blocks it piled up, and one context gave back all of it at the end.
   static constexpr size_t kBlockBytes = 64 << 10;
 
+  // Rows say where their text begins in `text`.
+  struct StagedRows {
+    const std::byte* rows;
+    std::string_view text;
+    uint32_t count;
+  };
   struct StagedChunk {
     RawArray<std::byte> rows;  // A vector with a memory resource would copy them byte by byte.
     std::pmr::string text;
     uint32_t count = 0;
     size_t queued_bytes = 0;
+    // A block of deferred rows with texts has several chunks in `rows`, one behind the other, and `text` is empty. See PackChunk.
+    bool packed = false;
+    size_t packed_text = 0;  // So many bytes of it are text.
+
+    size_t text_bytes() const { return packed_text + text.size(); }
+    StagedRows view() const { return {rows.data(), text, count}; }
 
     explicit StagedChunk(std::pmr::memory_resource* r) : rows(r), text(r) {}
   };
@@ -564,7 +576,9 @@ class RadixGroupState {
     bool direct_materialized = false;
     std::atomic<size_t> queued_rows{0};
     size_t waiting_bytes = 0;  // DataBytes of the queue while input arrives. Guarded by mu.
-    uint64_t grouped_bytes = 0;  // DataBytes of the rows that are grouped. Only for the context that drains the partition.
+    // DataBytes of the rows that are grouped, and what the groups take that they have added. Not of groups that a context had made
+    // before and handed over. Only for the context that drains the partition.
+    uint64_t grouped_bytes = 0, added_bytes = 0;
     // The rows queued since the last pass over this partition began, without
     // those that were deferred. Guarded by mu.
     size_t arrived_rows = 0;
@@ -629,7 +643,7 @@ class RadixGroupState {
   uint64_t FreeBytes() const;
   bool EnoughForAPass(size_t rows, size_t bytes) const;
   // The rows of a chunk with their text, without the room that is left in it.
-  size_t DataBytes(const StagedChunk& chunk) const { return chunk.count * layout_.row_stride + chunk.text.size(); }
+  size_t DataBytes(const StagedChunk& chunk) const { return chunk.count * layout_.row_stride + chunk.text_bytes(); }
   void FlushChunkToPartition(WorkerState& w, size_t p);
   // Adds the tile row `src` to row `place` of a chunk if that has the same key
   // and the same columns are null.
@@ -640,12 +654,13 @@ class RadixGroupState {
   // Adds the row's sums, or returns false and changes none if one overflows.
   bool AddStagedSums(std::byte* row, const std::byte* src) const;
   // The bytes of the first text key of a staged row, as begin and end.
-  std::pair<size_t, size_t> HashedTextRange(const StagedChunk& chunk, size_t place) const;
+  std::pair<size_t, size_t> HashedTextRange(const StagedRows& chunk, size_t place) const;
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
-  void SampleGroups(size_t rows, size_t bytes);
-  // Whether the sample says that the rows take too much memory, though there is enough for all of them.
-  bool RowsTakeTooMuch(uint64_t rows_so_far) const;
+  // After the sampled partition has grouped so many rows, or groups that a context has handed over.
+  void SampleGroups(size_t rows);
+  // Whether the sample says that the rows take too much memory, though there is enough for all of them. Its groups have so many bytes.
+  bool RowsTakeTooMuch(uint64_t group_bytes, uint64_t rows_so_far) const;
   void CountStagedRows(Partition& part, const StagedChunk& chunk);
   bool FinishCounts(size_t p, const GroupTopK* limit, size_t max_rows);
   // About how many groups so many rows start in a partition whose rows waited, going by the sample.
@@ -654,11 +669,13 @@ class RadixGroupState {
   // row in `tile_rows`, without its key and hash, and returns how many there are. Else returns zero.
   size_t FoldRuns(WorkerState&, KernelScratch&, std::span<const Column> input, uint64_t begin, uint64_t count,
                   Selection, size_t rows);
-  // What the groups of a partition take, to be compared with their rows. If all groups stay, this counts the room in their table
+  // What groups with so many bytes take, to be compared with their rows. If all groups stay, this counts the room in their table
   // too, which takes up to twice as much as what is in it.
-  uint64_t BytesOfGroups(size_t p) const;
+  uint64_t TableBytes(uint64_t group_bytes) const { return groups_stay_ ? 2 * group_bytes : group_bytes; }
   void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
+  // Adds the rows of a chunk to the block where they wait, and empties the chunk. Returns whether the block is full.
+  bool PackChunk(StagedChunk& block, StagedChunk& chunk, size_t p);
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
@@ -670,6 +687,11 @@ class RadixGroupState {
   bool GrowsTight(const GroupState& state, uint64_t free) const { return state.ReservedBytes() * num_partitions_ > free; }
   void MergePartitionPartials(size_t p, const Batch& batch);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
+                         std::pmr::vector<int64_t>& kbuf,
+                         std::pmr::vector<uint8_t>& vbuf,
+                         std::pmr::vector<uint32_t>& hbuf,
+                         std::pmr::vector<uint32_t>& gids);
+  void IngestStagedRows(size_t p, const StagedRows& chunk,
                          std::pmr::vector<int64_t>& kbuf,
                          std::pmr::vector<uint8_t>& vbuf,
                          std::pmr::vector<uint32_t>& hbuf,
@@ -732,8 +754,9 @@ class RadixGroupState {
   // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
   // groups them is late, the other partitions must look at themselves.
   std::atomic<size_t> sampled_input_rows_{0};
-  // All rows that the sampled partition has grouped, and what they took. Only the context that drains it uses this.
-  size_t sampled_rows_ = 0, sampled_bytes_ = 0;
+  // See SampleGroups. Only the context that drains the sampled partition uses this.
+  size_t sampled_rows_ = 0;
+  bool sample_decides_ = false;  // Whether it has looked at rows yet.
   // How many groups it has for each of them.
   std::atomic<double> groups_per_row_{1};
   // See Defer. Changes only before rows wait.

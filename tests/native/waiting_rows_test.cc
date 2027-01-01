@@ -15,8 +15,11 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory_resource>
 #include <numeric>
+#include <optional>
 #include <string>
+#include <tuple>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -184,6 +187,117 @@ void ALateSampleKeepsNoSharedTexts() {
   }
 }
 
+// With texts, the sample compares its rows only with the groups that they have added, and not with those that a context had
+// before. Its first look counts even if the first quarter of the input has passed by then. Numbers wait in both cases.
+void TheSampleLooksAtWhatItsRowsAdd() {
+  constexpr size_t kGroups = 8192, kAtOnce = 4096;
+  const auto waits = [&](bool groups_before, bool new_groups, size_t expected_rows, bool text = true) {
+    const auto plan = BindGroupBy(BindInput(kSchema), text ? std::vector<Expr>{Col("k"), Col("n")} : std::vector<Expr>{Col("n")}, {CountRows()});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    const auto batch = [&](size_t first) {
+      std::vector<Cell> numbers;
+      for (size_t row = first; row < first + kAtOnce; ++row) numbers.push_back(int64_t(row));
+      const auto fixed = FixtureBatch(Schema{{{"n", Type::Int64, false, {}}}, {}}, {numbers});
+      return std::array{MakeStrings(budget, kAtOnce, 4, [&](size_t i) -> StringValue { return std::string_view(numbers[i] && *numbers[i] % 2 ? "odd" : "even"); }), Columns(fixed)[0]};
+    };
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+    radix.Defer(expected_rows);
+    GroupContext own;
+    if (groups_before) {
+      own.Init(&resource, plan);
+      for (size_t first = 0; first < kGroups; first += kAtOnce) AccumulateGroups(scratch, plan, batch(first), 0, kAtOnce, {}, *own.state);
+      CHECK(radix.FlushLocalGroupState(0, own) && radix.PartialBytes());
+    }
+    CHECK(radix.ScatterBatch(0, scratch, batch(new_groups ? kGroups : 0), 0, kAtOnce, {}, 4 * kGroups).empty());
+    return radix.Deferring();
+  };
+  CHECK(waits(false, true, 100 * kAtOnce) && waits(true, true, 100 * kAtOnce));
+  CHECK(!waits(true, false, 100 * kAtOnce) && !waits(true, false, 2 * kAtOnce));
+  CHECK(waits(true, false, 100 * kAtOnce, false) && waits(true, false, 2 * kAtOnce, false));
+}
+
+// Rows with texts wait in blocks that have several chunks. These differ in size: many texts are empty or NULL, others short, and
+// one of 100 is longer than a block.
+void BlocksHaveTextsOfAnyLength() {
+  const Schema schema{{{"a", Type::Utf8, true, {}}, {"n", Type::Int64, false, {}}, {"b", Type::Utf8, true, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("a"), Col("n"), Col("b")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+  radix.Defer(4 * kBatchRows);
+  using Text = std::optional<std::string>;
+  std::map<std::tuple<Text, int64_t, Text>, uint64_t> expected, found;
+  const auto text = [](size_t row, size_t salt) -> Text {
+    switch ((row * 31 + salt) % 100 / 20) {
+      case 0: return std::nullopt;
+      case 1: return "";
+      case 2: return Padded(row % 50, 8);
+      case 3: return Padded(row, 200);
+      default: return Padded(row, row * 31 % 100 == 99 ? 70'000 : 1500);
+    }
+  };
+  for (size_t first = 0; first < 4 * kBatchRows; first += kBatchRows) {
+    std::vector<Text> a, b;
+    std::vector<Cell> n;
+    for (size_t row = first; row < first + kBatchRows; ++row) {
+      a.push_back(text(row, 0)), b.push_back(text(row, 50)), n.push_back(int64_t(row / 2));
+      ++expected[{a.back(), *n.back(), b.back()}];
+    }
+    const auto column = [&](const std::vector<Text>& texts) {
+      return MakeStrings(budget, kBatchRows, 4, [&](size_t i) -> StringValue { if (!texts[i]) return {}; return *texts[i]; });
+    };
+    const auto fixed = FixtureBatch(Schema{{schema.fields[1]}, {}}, {n});
+    const std::array columns{column(a), Columns(fixed)[0], column(b)};
+    CHECK(radix.ScatterBatch(0, scratch, columns, 0, kBatchRows, {}, 4 * kBatchRows).empty());
+  }
+  CHECK(radix.Deferring());
+  radix.FinishWorkerFlush(0);
+  for (size_t p = 0; p < kPartitions; ++p) {
+    while (!radix.DrainPartitionFinal(p, 1000)) {}
+    const auto& state = *radix.targets()[p].state;
+    for (size_t id = 0; id < state.size(); ++id) {
+      const auto key = [&](size_t c) { return state.Valid(id)[c] ? Text(state.KeyText(c, state.Key(id)[c])) : std::nullopt; };
+      found[{key(0), state.Key(id)[1], key(2)}] += state.accumulators()[id].count;
+    }
+  }
+  CHECK(found == expected);
+  CHECK(radix.queued_bytes() == 0);
+}
+
+// The runtime keeps blocks of 64 KiB for the next query, and smaller pieces go back to the system.
+void RowsWithTextsWaitInLargeBlocks() {
+  struct Counting : std::pmr::memory_resource {
+    explicit Counting(std::pmr::memory_resource* next) : next(next) {}
+    void* do_allocate(size_t bytes, size_t alignment) override { return small += bytes < (64 << 10), next->allocate(bytes, alignment); }
+    void do_deallocate(void* data, size_t bytes, size_t alignment) override { next->deallocate(data, bytes, alignment); }
+    bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
+    std::pmr::memory_resource* next;
+    size_t small = 0;
+  };
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("n")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  Counting tables(&resource);
+  KernelScratch scratch(&resource);
+  RadixGroupState radix(&tables, &resource, budget, plan, 1, kPartitions, kChunkRows, 64 << 10);
+  radix.Defer(kRows);
+  size_t before = 0;
+  for (size_t first = 0; first < kRows; first += kBatchRows) {
+    std::vector<Cell> numbers;
+    for (size_t row = first; row < first + kBatchRows; ++row) numbers.push_back(int64_t(row));
+    const auto fixed = FixtureBatch(Schema{{{"n", Type::Int64, false, {}}}, {}}, {numbers});
+    const std::array columns{MakeStrings(budget, kBatchRows, 4, [&](size_t) -> StringValue { return "a short text"; }), Columns(fixed)[0]};
+    // Nothing is grouped, also not the sample.
+    CHECK(radix.ScatterBatch(0, scratch, columns, 0, kBatchRows, {}, 0).empty());
+    if (!first) before = tables.small;
+  }
+  // The others are the chunks of the sample, which waits as it came.
+  CHECK(radix.Deferring() && tables.small - before < 3 * kRows / kPartitions / kChunkRows);
+}
+
 // The groups that stay must not lose anything when their texts move: texts and wide numbers, NULL, and what an aggregate needs
 // until the end, some of which lies outside of the group.
 void MovedTextsStayTheSame() {
@@ -277,6 +391,9 @@ int main() try {
   RUN(FewBytesWithoutTextsWait());
   RUN(ManyGroupsShareALongText());
   RUN(ALateSampleKeepsNoSharedTexts());
+  RUN(TheSampleLooksAtWhatItsRowsAdd());
+  RUN(BlocksHaveTextsOfAnyLength());
+  RUN(RowsWithTextsWaitInLargeBlocks());
   RUN(MovedTextsStayTheSame());
   RUN(TextsMoveOnlyIfThatHelps());
 } catch (const std::exception& e) {
