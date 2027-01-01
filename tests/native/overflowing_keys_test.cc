@@ -19,11 +19,11 @@ using namespace quixote;
 namespace {
 const std::string kMost = "9223372036854775807", kLeast = "(-9223372036854775807 - 1)";
 
-// Columns id and x of BIGINT and i of INTEGER: small numbers, the ends of the types, and NULL.
-void MakeTable(Session& session, const std::string& name, size_t rows, uint32_t seed) {
+// Columns id and x of BIGINT and i of INTEGER: small numbers, NULL, and the ends of the types. Of these there is each in one of `often` numbers.
+void MakeTable(Session& session, const std::string& name, size_t rows, uint32_t seed, uint32_t often = 20) {
   std::mt19937 random(seed);
   const auto number = [&](bool wide) {
-    const auto pick = random() % 20;
+    const auto pick = random() % often;
     if (pick == 0) return std::string("NULL");
     if (pick == 1) return wide ? kMost : std::string("2147483647");
     if (pick == 2) return wide ? kLeast : std::string("-2147483648");
@@ -31,7 +31,13 @@ void MakeTable(Session& session, const std::string& name, size_t rows, uint32_t 
     return std::to_string(random() % 12);
   };
   std::string values;
-  for (size_t i = 0; i < rows; ++i) values += (i ? ", (" : "(") + number(true) + ", " + number(true) + ", " + number(false) + ")";
+  for (size_t i = 0; i < rows; ++i) {
+    // One after the other, so that each compiler makes the same tables.
+    values += i ? ", (" : "(";
+    values += number(true) + ", ";
+    values += number(true) + ", ";
+    values += number(false) + ")";
+  }
   session.Execute("CREATE TABLE " + name + " AS SELECT id::BIGINT AS id, x::BIGINT AS x, i::INTEGER AS i FROM (VALUES " + values + ") AS v(id, x, i)");
 }
 
@@ -101,7 +107,7 @@ void ComputedColumnsAreExact() {
   size_t answers = 0, errors = 0;
   for (const size_t threads : {1, 4}) {
     Session session(MakeTestRuntime({threads, 1, 256 << 20}), 128 << 20);
-    MakeTable(session, "a", 40, 1);
+    MakeTable(session, "a", 40, 1, 40);
     MakeTable(session, "b", 30, 2);
     MakeTable(session, "c", 25, 3);
     for (const std::string inside : {"id + 1", "id", "-(id)", "x * 2"}) for (const std::string outside : {"k", "k + 1", "-(k)"}) for (const std::string key : {"s.k - 1", "s.k", "1 - s.k", "s.k * 2"}) {
@@ -128,7 +134,7 @@ void ComputedColumnsAreExact() {
       }
     }
   }
-  if (answers < 100 || errors < 100) throw std::runtime_error(std::to_string(answers) + " answers and " + std::to_string(errors) + " errors");
+  if (answers < 300 || errors < 300) throw std::runtime_error(std::to_string(answers) + " answers and " + std::to_string(errors) + " errors");
 }
 }  // namespace
 
