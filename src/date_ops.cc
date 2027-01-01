@@ -386,9 +386,9 @@ class DateBlocks {
     uint32_t last = 0;
     ForAll(rows.count, [&, length = Months()](uint64_t i) {
       // A number that is too large for the range must not come back into it by overflow.
-      const bool near = static_cast<uint64_t>(b_[i]) + kLaneMonths <= 2 * kLaneMonths;
+      const bool in_reach = static_cast<uint64_t>(b_[i]) + kLaneMonths <= 2 * kLaneMonths;
       const auto later = others_[i] + static_cast<uint64_t>(b_[i]) * length;
-      others_[i] = near & (later < kLaneMonths) ? static_cast<uint32_t>(later) : UINT32_MAX;
+      others_[i] = in_reach & (later < kLaneMonths) ? static_cast<uint32_t>(later) : UINT32_MAX;
       last = std::max(last, others_[i]);
     });
     if (last >= kLaneMonths) outside.Collect(others_, rows.count, kLaneMonths);
