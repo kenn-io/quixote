@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-// A table of the application with many small batches: how many of them one thread copies into one before the next step gets them, and that
-// the rows, their order and the memory stay the same.
+// A table with many small batches, of the engine or of the application: how many of them a step copies into one before the next stage gets
+// them, and that the rows and their order stay the same, also if there is no memory for a copy.
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <utility>
@@ -12,8 +17,11 @@
 
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "interchange/internal.h"
 #include "interchange/table_scan.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/interchange.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -24,7 +32,8 @@ using namespace quixote;
 namespace interop = quixote::detail::interop;
 
 namespace {
-// The batches of a table, each cut into pieces as an application does it: they share the buffers and begin anywhere.
+// The batches of a table, each cut into pieces as an application does it: they share the buffers and begin anywhere. The offsets of
+// texts need not be aligned.
 struct Pieces {
   template <class Size> Pieces(Table rows, Size&& next_size) : table(std::move(rows)) {
     for (size_t b = 0; b < table.batches().size(); ++b)
@@ -39,16 +48,29 @@ struct Pieces {
     out->schema = table.schema();
     out->rows = table.num_rows();
     out->open = [this](std::span<const size_t> columns) {
-      const auto whole = std::make_shared<std::deque<interop::Owned<ArrowArray>>>();
+      struct Whole {
+        std::deque<interop::Owned<ArrowArray>> arrays;
+        std::deque<std::vector<char>> offsets;
+      };
+      const auto whole = std::make_shared<Whole>();
       auto batches = std::make_shared<interop::ForeignBatches>();
       batches->places = {columns.begin(), columns.end()};
       for (const auto& batch : table.batches()) {
         interop::Owned<ArrowSchema> schema;
-        ExportArray(batch, &schema.value, &whole->emplace_back().value);
+        auto& array = whole->arrays.emplace_back().value;
+        ExportArray(batch, &schema.value, &array);
+        for (size_t c = 0; c < batch.schema().fields.size(); ++c) {
+          auto& column = *array.children[c];
+          const auto& type = batch.schema().fields[c].type;
+          if (!type.has_byte_offsets()) continue;
+          auto& offsets = whole->offsets.emplace_back(1 + static_cast<size_t>(column.offset + column.length + 1) * type.offset_width());
+          std::memcpy(offsets.data() + 1, column.buffers[1], offsets.size() - 1);
+          column.buffers[1] = offsets.data() + 1;
+        }
         if (!batches->schema.value.release) schema.MoveTo(&batches->schema.value);
       }
       for (const auto& cut : cuts) {
-        auto& array = batches->arrays.emplace_back((*whole)[cut.batch].value);
+        auto& array = batches->arrays.emplace_back(whole->arrays[cut.batch].value);
         array.offset += static_cast<int64_t>(cut.begin);
         array.length = static_cast<int64_t>(cut.rows);
         if (array.null_count > 0) array.null_count = -1;
@@ -165,7 +187,7 @@ void TheSameRows(const std::shared_ptr<Runtime>& runtime) {
 }
 
 void FewerBatches(const std::shared_ptr<Runtime>& runtime) {
-  Session session(runtime, 256 << 20);
+  Session session(runtime, 1 << 30);
   const auto table = Numbers(session, 30'000);
   // One step takes at most 32,768 rows, and these are all.
   CHECK((Both(table, 100).Handed(session, kSort) == Counts{1, 1}));
@@ -200,6 +222,88 @@ void LittleMemory(const std::shared_ptr<Runtime>& runtime) {
   const auto table = Numbers(session, 30'000);
   Session small(runtime, 8 << 20);
   CHECK((Both(table, 100).Handed(small, kSort) == Counts{300, 300}));
+  // With a little more there is room for all copies. Each has 1/256 of the limit, which is about 7,000 rows.
+  Session enough(runtime, 32 << 20);
+  CHECK((Both(table, 100).Handed(enough, kSort) == Counts{5, 5}));
+}
+
+// Says no to large requests: to `times` of them from number `first` on.
+struct Refusing final : detail::BudgetState {
+  using BudgetState::BudgetState;
+  std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
+    if (bytes >= 20'000 && asked++ >= first && asked - first <= times) {
+      if (optional) return {};
+      throw EngineError(ErrorCode::ResourceLimit, "refused by the test");
+    }
+    return BudgetState::Reserve(bytes, optional);
+  }
+  size_t first = 0, times = 0;
+  std::atomic<size_t> asked{0};
+};
+
+// The batches of the table take no memory, so a stage that only hands them on can do without the copies.
+void NoMemoryForACopy(bool scan) {
+  const Schema schema{{{"a", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> numbers;
+  for (int64_t i = 0; i < 12'000; ++i) numbers.push_back(i);
+  const auto table = InBatchesOf(50, Table::FromBatches(schema, {FixtureBatch(schema, {numbers})}));
+  const auto plan = detail::BindInput(schema);
+  struct Steps {  // Four steps take the 240 batches of the table. A scan takes them in one.
+    ~Steps() { detail::ReadAheadSettings().step_rows = usual; }
+    const uint64_t usual = detail::ReadAheadSettings().step_rows.exchange(3000);
+  } const steps;
+  for (const size_t contexts : {1, 4})
+    for (const bool ordered : {true, false})
+      for (const auto& [first, times] : {std::pair<size_t, size_t>{0, 0}, {0, 1}, {1, 1}, {0, SIZE_MAX}})
+        for (uint64_t seed = 0; seed < 10; ++seed) {
+          const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20});
+          order->Seed(seed);
+          Session session(runtime, 64 << 20);
+          const auto output = std::make_shared<detail::OutputState>();
+          output->internal_sink = true;
+          output->ordered_output = ordered;
+          const Pieces pieces(table, [] { return 50; });
+          const auto input = scan ? detail::QueryAccess::Data(interop::ScanTable(session, pieces.Scanned())).input : std::make_shared<detail::Input>(table);
+          auto invoke = detail::MakePipeline(input, std::make_shared<detail::BoundPlan>(plan), output, false, contexts, 64 << 20).invoke;
+          std::shared_ptr<Refusing> state;
+          std::vector<Cell> got;
+          size_t batches = 0;
+          const auto query = detail::RuntimeAccess::Start(session, [&, invoke](detail::QueryState& query, size_t index) mutable {
+            if (!state) {
+              auto& own = const_cast<std::shared_ptr<detail::BudgetState>&>(query.budget()->state());
+              state = std::make_shared<Refusing>(own->ledger, 64 << 20, own->reservation.load());
+              state->first = first;
+              state->times = times;
+              own = state;
+            }
+            {
+              std::lock_guard lock(output->mutex);
+              while (output->batch) {
+                bool wake = false;
+                const auto batch = output->TakeBatch(&wake);
+                const auto rows = Values(Table::FromBatches(schema, {*batch}));
+                got.insert(got.end(), rows.begin(), rows.end());
+                ++batches;
+                if (wake) query.Wake();
+              }
+              if (output->finished) {
+                query.Wake();
+                return detail::InvokeResult::Finished;
+              }
+            }
+            const auto result = invoke(query, index);
+            std::lock_guard lock(output->mutex);
+            return output->batch || output->finished ? detail::InvokeResult::Ready : result;  // The code above has something to do.
+          }, {}, [output] { output->Fail(); }, contexts);
+          order->RunToEnd(*query);
+          CHECK(state->asked > 0);
+          if (!ordered) std::ranges::sort(got);
+          CHECK(got == numbers);
+          // After a refusal a step does not try that again with the batches that it has taken.
+          CHECK(!scan || state->asked == 1);
+          const size_t joined = scan ? 1 : 4;
+          CHECK(times && state->asked > first ? batches > joined : batches == joined);
+        }
 }
 }  // namespace
 
@@ -208,8 +312,10 @@ int main() {
   try {
     RUN(TheSameRows(runtime));
     RUN(TheSameRows(MakeTestRuntime({1, 1, 512 << 20})));
-    RUN(FewerBatches(runtime));
+    RUN(FewerBatches(MakeTestRuntime({4, 1, 2ull << 30})));
     RUN(LittleMemory(runtime));
+    RUN(NoMemoryForACopy(false));
+    RUN(NoMemoryForACopy(true));
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

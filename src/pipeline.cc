@@ -1576,9 +1576,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        resumes = keeps_rows && texts_->own[index].count;
+        resumes = keeps_rows ? texts_->own[index].count > 0 : !locals_[index].apart.empty();
         if (!resumes) work = Acquire<spillable>(query, index, remaining, wake_after_lock);
-        if (resumes ? !TakeOwnRows(index) : !work) {
+        else if (!keeps_rows) work = NextApart(locals_[index]);
+        if (resumes && keeps_rows ? !TakeOwnRows(index) : !work) {
           if (eof_ && active_ == 0) {
             if (ordered_.empty()) return InvokeResult::Ready;
             std::lock_guard output_lock(output_->mutex);
@@ -1590,8 +1591,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         }
         if (keeps_rows) {
           if (!resumes) KeepOwnRows(index, std::move(*work));
-        } else if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
-        else if (PassesGroups()) {
+        } else if (!plan_->aggregate) {
+          const auto batches = work->joined ? work->following.size() : 1;
+          if (!resumes) work->ordinal = std::exchange(next_ordinal_, next_ordinal_ + batches);
+          ordered_.Reserve(slot, work->ordinal, batches);
+        } else if (PassesGroups()) {
           position_ = work->input.num_rows();
           remaining -= std::min<uint64_t>(remaining, position_);
           ordered_.Reserve(index, next_ordinal_++, 1);
@@ -1604,6 +1608,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!resumes) ++active_;
     }
     if (keeps_rows) return MakeTexts(query, index);
+    if (work && work->joined && !Join(*work)) LeaveApart(*work, index, slot);
     if (work && work->unbound) Bind(*work);
 
     std::optional<ProfileScope> work_phase;
@@ -2127,7 +2132,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
-      --active_;
+      if (locals_[index].apart.empty()) --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
       if ((!scan_ && OthersMayWait()) || (eof_ && !active_)) wake_all = true;
@@ -2554,6 +2559,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::pmr::vector<DecimalSum> decimals;
     std::pmr::vector<std::pmr::vector<std::pmr::string>> collection_blocks;
     bool finished = false, pruning = false;
+    // Batches of a table that the context has taken and could not join. Each of its next steps hands on one. Until then it counts as
+    // active.
+    std::span<const Batch> apart;
+    uint64_t apart_ordinal = 0, apart_place = 0;
   };
 
   // A filter can leave a few rows of every page. Handed on as they are, each of
@@ -2938,6 +2947,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::span<const Batch> following{};  // More whole batches of a table, for the same step.
     bool unbound = false;                // All of these are still the batches of the table. See unbound_.
     bool joined = false;                 // The step copies them into one, and `following` has the first one too.
+    uint64_t ordinal = 0;                // Of the first batch, for the order of what a stage hands on.
   };
 
   // What the stage makes for each row, beside the columns that it passes on. Nobody knows how long texts and lists will be.
@@ -2988,14 +2998,47 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // deliver them. The others are empty. Called without mutex_.
   void Bind(Work& work) {
     ProfileScope acquire(output_->scan_op);
-    if (work.joined) {
-      work.input = JoinBatches(budget_, work.following, needed_columns_);
-      work.count = work.input.num_rows();
-      work.following = {};
-    } else {
-      work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_);
-    }
+    work.input = ImportBatch(budget_, resource_.get(), work.input, false, needed_columns_);
+    CountBound();
+  }
+  static void CountBound() {
     if (auto* count = ReadAheadSettings().bound_by_steps.load(std::memory_order_relaxed)) count->fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Copies the batches that this step has taken into one. The query can do without that if there is no memory for it. Then it returns
+  // false. Called without mutex_.
+  bool Join(Work& work) {
+    ProfileScope acquire(output_->scan_op);
+    try {
+      work.input = JoinBatches(budget_, work.following, needed_columns_);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    }
+    work.count = work.input.num_rows();
+    work.following = {};
+    work.unbound = false;
+    CountBound();
+    return true;
+  }
+  // The step goes on with only the first batch.
+  void LeaveApart(Work& work, size_t index, size_t slot) {
+    StateLock lock(*this);
+    auto& local = locals_[index];
+    local.apart = std::exchange(work.following, {}).subspan(1);
+    local.apart_ordinal = work.ordinal + 1;
+    local.apart_place = work.place + work.count;
+    work.joined = false;
+    ordered_.Shorten(slot, 1);
+    joined_rows_ = 0;  // The other batches of the table need no memory either.
+  }
+  Work NextApart(Local& local) {
+    const auto& batch = local.apart.front();
+    Work work{batch, 0, batch.num_rows(), local.apart_place, {}, true};
+    work.ordinal = local.apart_ordinal++;
+    local.apart_place += batch.num_rows();
+    local.apart = local.apart.subspan(1);
+    return work;
   }
 
   // Goes on with the next batch that the step has taken, if there is one. So a step holds one bound batch at a time.

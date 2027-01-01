@@ -954,9 +954,8 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
         each([&](const Batch& batch, uint64_t before) {
           const auto& from = Columns(batch)[c];
           const auto [begin, end] = range(batch);
-          const auto* source = reinterpret_cast<const Offset*>(from.offsets.data()) + from.offset;
           const auto shift = static_cast<Offset>(ends[before] - static_cast<Offset>(begin));
-          for (uint64_t row = 1; row <= batch.num_rows(); ++row) ends[before + row] = static_cast<Offset>(source[row] + shift);
+          for (uint64_t row = 1; row <= batch.num_rows(); ++row) ends[before + row] = static_cast<Offset>(LoadOffset<Offset>(from.offsets.data(), from.offset + row) + shift);
           if (end > begin) std::memcpy(texts.data() + ends[before], from.values.data() + begin, static_cast<size_t>(end - begin));
         });
         to.values = std::move(texts).Freeze();

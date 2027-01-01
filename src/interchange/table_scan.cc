@@ -1210,7 +1210,7 @@ class State final : public ScanState {
     explicit Context(std::pmr::memory_resource* r) : pending_sel(r) {}
     const QueryState* query = nullptr;
     size_t part = 0, last = 0;  // The parts left of its claim.
-    bool apart = false;         // They are too large to be joined.
+    bool apart = false;         // They are not joined.
     Part current{};
     bool has_current = false;
     uint64_t begin = 0, rows = 0;  // The next row of the part, and how many it has.
@@ -1915,11 +1915,10 @@ class State final : public ScanState {
       bytes += more;
     }
     // As if all rows were as long as these.
-    if (bytes > kSmallBytes * count || (may_stay_ && !CopiesFit(budget, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
+    if (count == 1 || bytes > kSmallBytes * count || (may_stay_ && !CopiesFit(budget, table_->rows, static_cast<double>(bytes) / static_cast<double>(rows)))) {
       c.apart = true;
       return false;
     }
-    if (count == 1) return false;
     std::array<std::vector<Column>, 2> columns;
     try {
       for (size_t s = 0; s < sets.size(); ++s) {
@@ -1929,7 +1928,8 @@ class State final : public ScanState {
       }
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
-      return false;  // The query can do without the copy.
+      c.apart = true;  // The query can do without the copies.
+      return false;
     }
     c.first = std::move(columns[0]);
     c.later = std::move(columns[1]);
