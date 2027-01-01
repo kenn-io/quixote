@@ -132,7 +132,7 @@ def stage_pypi_dist(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", type=Path, required=True, help="Downloaded quixote-alpha-candidate directory")
+    parser.add_argument("--candidate", type=Path, required=True, help="Downloaded quixote-release-bundle directory")
     parser.add_argument("--output", type=Path, required=True, help="New directory for PyPI upload distributions")
     parser.add_argument("--revision", required=True, help="Expected Git commit SHA")
     parser.add_argument("--tag", default=None, help="Optional Git tag (must equal v<version>)")
