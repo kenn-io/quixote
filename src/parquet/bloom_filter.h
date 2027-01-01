@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -61,9 +62,52 @@ struct BloomHeader {
 // Returns nullopt on truncation, corruption, or unsupported algorithm/hash/compression.
 std::optional<BloomHeader> ParseBloomHeader(std::span<const std::byte> prefix) noexcept;
 
-// xxHash64 (seed 0) of Parquet PLAIN physical encodings.
-uint64_t BloomHashInt32(uint32_t value) noexcept;
-uint64_t BloomHashInt64(uint64_t value) noexcept;
+inline constexpr uint32_t kBloomSalt[8] = {
+    0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
+    0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U,
+};
+
+inline uint32_t SwapLE32(uint32_t v) noexcept {
+  if constexpr (std::endian::native == std::endian::little) return v;
+  return ((v & 0x000000ffu) << 24) | ((v & 0x0000ff00u) << 8) |
+         ((v & 0x00ff0000u) >> 8) | ((v & 0xff000000u) >> 24);
+}
+
+inline uint64_t BloomHashAvalanche(uint64_t h) noexcept {
+  constexpr uint64_t kPrime2 = 0xC2B2AE3D27D4EB4FULL;
+  constexpr uint64_t kPrime3 = 0x165667B19E3779F9ULL;
+  h ^= h >> 33;
+  h *= kPrime2;
+  h ^= h >> 29;
+  h *= kPrime3;
+  h ^= h >> 32;
+  return h;
+}
+
+// xxHash64 (seed 0) of Parquet PLAIN physical encodings. Fixed-width integer forms are
+// inlined directly (the little-endian wire value equals the numeric value).
+inline uint64_t BloomHashInt32(uint32_t value) noexcept {
+  constexpr uint64_t kPrime1 = 0x9E3779B185EBCA87ULL;
+  constexpr uint64_t kPrime2 = 0xC2B2AE3D27D4EB4FULL;
+  constexpr uint64_t kPrime3 = 0x165667B19E3779F9ULL;
+  constexpr uint64_t kPrime5 = 0x27D4EB2F165667C5ULL;
+  uint64_t h = kPrime5 + 4;
+  h ^= static_cast<uint64_t>(value) * kPrime1;
+  h = std::rotl(h, 23) * kPrime2 + kPrime3;
+  return BloomHashAvalanche(h);
+}
+
+inline uint64_t BloomHashInt64(uint64_t value) noexcept {
+  constexpr uint64_t kPrime1 = 0x9E3779B185EBCA87ULL;
+  constexpr uint64_t kPrime2 = 0xC2B2AE3D27D4EB4FULL;
+  constexpr uint64_t kPrime4 = 0x85EBCA77C2B2AE63ULL;
+  constexpr uint64_t kPrime5 = 0x27D4EB2F165667C5ULL;
+  uint64_t h = kPrime5 + 8;
+  h ^= std::rotl(value * kPrime2, 31) * kPrime1;
+  h = std::rotl(h, 27) * kPrime1 + kPrime4;
+  return BloomHashAvalanche(h);
+}
+
 uint64_t BloomHashBytes(std::string_view value) noexcept;
 
 // Parquet split-block Bloom filter probe. Returns false only when the value is
@@ -73,7 +117,27 @@ bool ProbeSplitBlockBloom(std::span<const uint8_t> bitset, uint64_t hash) noexce
 // Power-of-two bitset size in [32, floor_pow2(max_bytes)] for distinct_values at target_ratio.
 uint32_t BloomBitsetBytes(uint64_t distinct_values, double target_ratio, uint32_t max_bytes) noexcept;
 // Inserts one 64-bit hash into a split-block Bloom bitset (power-of-two length >= 32).
-void InsertSplitBlockBloom(std::span<uint8_t> bitset, uint64_t hash) noexcept;
+inline void InsertSplitBlockBloom(std::span<uint8_t> bitset, uint64_t hash) noexcept {
+  const uint64_t num_blocks = bitset.size() / 32;
+  const size_t block = static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(hash >> 32)) * num_blocks) >> 32);
+  const uint32_t key = static_cast<uint32_t>(hash);
+  uint8_t* dst = bitset.data() + block * 32;
+  auto set_word = [dst, key](size_t i) noexcept {
+    uint32_t w;
+    std::memcpy(&w, dst + i * 4, 4);
+    const uint32_t mask = uint32_t{1} << ((key * kBloomSalt[i]) >> 27);
+    w = SwapLE32(SwapLE32(w) | mask);
+    std::memcpy(dst + i * 4, &w, 4);
+  };
+  set_word(0);
+  set_word(1);
+  set_word(2);
+  set_word(3);
+  set_word(4);
+  set_word(5);
+  set_word(6);
+  set_word(7);
+}
 // Folds a power-of-two split-block Bloom bitset in half in-place while the exact
 // false positive probability stays <= target_ratio. Returns the final byte length.
 size_t FoldSplitBlockBloom(std::span<uint8_t> bitset, double target_ratio) noexcept;

@@ -24,20 +24,6 @@ bool ReadEmptyUnionField1(CompactReader& in) {
   }
   return saw_one;
 }
-
-uint32_t LoadLE32(const uint8_t* p) noexcept {
-  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-}
-void StoreLE32(uint8_t* p, uint32_t v) noexcept {
-  p[0] = static_cast<uint8_t>(v);
-  p[1] = static_cast<uint8_t>(v >> 8);
-  p[2] = static_cast<uint8_t>(v >> 16);
-  p[3] = static_cast<uint8_t>(v >> 24);
-}
-constexpr uint32_t kBloomSalt[8] = {
-    0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
-    0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U,
-};
 }  // namespace
 
 std::optional<BloomHeader> ParseBloomHeader(std::span<const std::byte> prefix) noexcept {
@@ -70,30 +56,6 @@ std::optional<BloomHeader> ParseBloomHeader(std::span<const std::byte> prefix) n
   }
 }
 
-uint64_t BloomHashInt32(uint32_t value) noexcept {
-  const uint8_t bytes[4] = {
-      static_cast<uint8_t>(value),
-      static_cast<uint8_t>(value >> 8),
-      static_cast<uint8_t>(value >> 16),
-      static_cast<uint8_t>(value >> 24),
-  };
-  return ZSTD_XXH64(bytes, sizeof(bytes), 0);
-}
-
-uint64_t BloomHashInt64(uint64_t value) noexcept {
-  const uint8_t bytes[8] = {
-      static_cast<uint8_t>(value),
-      static_cast<uint8_t>(value >> 8),
-      static_cast<uint8_t>(value >> 16),
-      static_cast<uint8_t>(value >> 24),
-      static_cast<uint8_t>(value >> 32),
-      static_cast<uint8_t>(value >> 40),
-      static_cast<uint8_t>(value >> 48),
-      static_cast<uint8_t>(value >> 56),
-  };
-  return ZSTD_XXH64(bytes, sizeof(bytes), 0);
-}
-
 uint64_t BloomHashBytes(std::string_view value) noexcept {
   return ZSTD_XXH64(value.empty() ? "" : value.data(), value.size(), 0);
 }
@@ -103,10 +65,11 @@ bool ProbeSplitBlockBloom(std::span<const uint8_t> bitset, uint64_t hash) noexce
   const uint64_t num_blocks = bitset.size() / 32;
   const size_t block = static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(hash >> 32)) * num_blocks) >> 32);
   const uint32_t key = static_cast<uint32_t>(hash);
-  const uint8_t* words = bitset.data() + block * 32;
+  uint32_t words[8];
+  std::memcpy(words, bitset.data() + block * 32, sizeof(words));
   for (size_t i = 0; i < 8; ++i) {
     const uint32_t mask = uint32_t{1} << ((key * kBloomSalt[i]) >> 27);
-    if ((LoadLE32(words + i * 4) & mask) == 0) return false;
+    if ((SwapLE32(words[i]) & mask) == 0) return false;
   }
   return true;
 }
@@ -121,17 +84,6 @@ uint32_t BloomBitsetBytes(uint64_t distinct_values, double target_ratio, uint32_
   if (!std::isfinite(raw_bytes) || raw_bytes >= static_cast<double>(cap)) return cap;
   if (raw_bytes <= 32.0) return 32u;
   return static_cast<uint32_t>(std::bit_ceil(static_cast<uint64_t>(raw_bytes)));
-}
-
-void InsertSplitBlockBloom(std::span<uint8_t> bitset, uint64_t hash) noexcept {
-  const uint64_t num_blocks = bitset.size() / 32;
-  const size_t block = static_cast<size_t>((static_cast<uint64_t>(static_cast<uint32_t>(hash >> 32)) * num_blocks) >> 32);
-  const uint32_t key = static_cast<uint32_t>(hash);
-  uint8_t* words = bitset.data() + block * 32;
-  for (size_t i = 0; i < 8; ++i) {
-    const uint32_t mask = uint32_t{1} << ((key * kBloomSalt[i]) >> 27);
-    StoreLE32(words + i * 4, LoadLE32(words + i * 4) | mask);
-  }
 }
 
 size_t FoldSplitBlockBloom(std::span<uint8_t> bitset, double target_ratio) noexcept {

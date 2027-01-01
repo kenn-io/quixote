@@ -514,6 +514,7 @@ class ColumnEncoder : public EncodedColumn {
                       double ratio, uint32_t max_bytes) {
     if (bloom.bitset.empty())
       bloom.bitset.assign(parquet_scan::BloomBitsetBytes(rows, ratio, max_bytes), 0);
+    const std::span<uint8_t> bitset(bloom.bitset.data(), bloom.bitset.size());
     constexpr uint64_t kBloomStepRows = 16384;
     uint64_t done = 0;
     const auto type = field.type;
@@ -526,28 +527,45 @@ class ColumnEncoder : public EncodedColumn {
                               ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
       auto feed_int = [&]<class T>() {
         const auto* values = col.values.data() + idx * sizeof(T);
-        for (uint64_t i = 0; i < n; ++i) {
-          if (valid && !bits::GetBit(valid, idx + i)) continue;
+        auto hash_one = [](const std::byte* src) noexcept -> uint64_t {
           T v;
-          std::memcpy(&v, values + i * sizeof(T), sizeof(T));
-          uint64_t h;
-          if constexpr (sizeof(T) == 8) h = parquet_scan::BloomHashInt64(static_cast<uint64_t>(v));
-          else if constexpr (std::is_signed_v<T>) h = parquet_scan::BloomHashInt32(static_cast<uint32_t>(static_cast<int32_t>(v)));
-          else h = parquet_scan::BloomHashInt32(static_cast<uint32_t>(v));
-          parquet_scan::InsertSplitBlockBloom(bloom.bitset, h);
-          bloom_any_ = true;
+          std::memcpy(&v, src, sizeof(T));
+          if constexpr (sizeof(T) == 8) return parquet_scan::BloomHashInt64(static_cast<uint64_t>(v));
+          else if constexpr (std::is_signed_v<T>) return parquet_scan::BloomHashInt32(static_cast<uint32_t>(static_cast<int32_t>(v)));
+          else return parquet_scan::BloomHashInt32(static_cast<uint32_t>(v));
+        };
+        if (!valid) {
+          for (uint64_t i = 0; i < n; ++i)
+            parquet_scan::InsertSplitBlockBloom(bitset, hash_one(values + i * sizeof(T)));
+          if (n) bloom_any_ = true;
+        } else {
+          for (uint64_t i = 0; i < n; ++i) {
+            if (!bits::GetBit(valid, idx + i)) continue;
+            parquet_scan::InsertSplitBlockBloom(bitset, hash_one(values + i * sizeof(T)));
+            bloom_any_ = true;
+          }
         }
       };
       if (type.has_byte_offsets()) {
         const auto* data = reinterpret_cast<const char*>(col.values.data());
         const auto* offsets = col.offsets.data();
-        for (uint64_t i = 0; i < n; ++i) {
-          if (valid && !bits::GetBit(valid, idx + i)) continue;
-          const auto start = StringOffset(offsets, idx + i, col.offset_width);
-          const auto end = StringOffset(offsets, idx + i + 1, col.offset_width);
-          const std::string_view sv(end == start ? "" : data + start, end - start);
-          parquet_scan::InsertSplitBlockBloom(bloom.bitset, parquet_scan::BloomHashBytes(sv));
-          bloom_any_ = true;
+        if (!valid) {
+          for (uint64_t i = 0; i < n; ++i) {
+            const auto start = StringOffset(offsets, idx + i, col.offset_width);
+            const auto end = StringOffset(offsets, idx + i + 1, col.offset_width);
+            const std::string_view sv(end == start ? "" : data + start, end - start);
+            parquet_scan::InsertSplitBlockBloom(bitset, parquet_scan::BloomHashBytes(sv));
+          }
+          if (n) bloom_any_ = true;
+        } else {
+          for (uint64_t i = 0; i < n; ++i) {
+            if (!bits::GetBit(valid, idx + i)) continue;
+            const auto start = StringOffset(offsets, idx + i, col.offset_width);
+            const auto end = StringOffset(offsets, idx + i + 1, col.offset_width);
+            const std::string_view sv(end == start ? "" : data + start, end - start);
+            parquet_scan::InsertSplitBlockBloom(bitset, parquet_scan::BloomHashBytes(sv));
+            bloom_any_ = true;
+          }
         }
       } else {
         switch (type.id()) {

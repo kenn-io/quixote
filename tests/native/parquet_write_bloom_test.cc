@@ -145,6 +145,21 @@ void CodecAndFoldingUnit() {
     CHECK(thrift_hdr.algorithm.__isset.BLOCK && thrift_hdr.hash.__isset.XXHASH && thrift_hdr.compression.__isset.UNCOMPRESSED);
   }
 
+  // Inline 4-byte and 8-byte integer xxHash64 must agree bit-for-bit with ZSTD_XXH64 over LE bytes.
+  for (uint32_t v : {0u, 1u, 42u, 0x7fffffffu, 0x80000000u, 0xffffffffu, 0x12345678u, 0xdeadbeefu}) {
+    const char le[4] = {static_cast<char>(v), static_cast<char>(v >> 8),
+                        static_cast<char>(v >> 16), static_cast<char>(v >> 24)};
+    CHECK(BloomHashInt32(v) == BloomHashBytes(std::string_view(le, 4)));
+  }
+  for (uint64_t v : {0ULL, 1ULL, 42ULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL,
+                     0xffffffffffffffffULL, 0x0123456789abcdefULL, 0xfedcba9876543210ULL}) {
+    const char le[8] = {static_cast<char>(v), static_cast<char>(v >> 8),
+                        static_cast<char>(v >> 16), static_cast<char>(v >> 24),
+                        static_cast<char>(v >> 32), static_cast<char>(v >> 40),
+                        static_cast<char>(v >> 48), static_cast<char>(v >> 56)};
+    CHECK(BloomHashInt64(v) == BloomHashBytes(std::string_view(le, 8)));
+  }
+
   // Numerical edge cases for BloomBitsetBytes (zero overflow, power-of-two clamping).
   CHECK(BloomBitsetBytes(0, 0.01, kDefaultBloomMaxBytes) == 32u);
   CHECK(BloomBitsetBytes(1, 0.01, kDefaultBloomMaxBytes) == 32u);
