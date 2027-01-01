@@ -104,7 +104,7 @@ install(TARGETS sdk ARCHIVE DESTINATION lib COMPONENT Development)
 install(FILES sdk.h DESTINATION include COMPONENT Development)
 ''')
     build, prefix = tmp_path / 'build', tmp_path / 'installed'
-    ccache = shutil.which('ccache') or str(root / 'prefix/ccache/ccache')
+    ccache = shutil.which('ccache')
     subprocess.run(['cmake', '-S', source, '-B', build, '-G', 'Ninja',
                     f'-DCMAKE_CXX_COMPILER_LAUNCHER={ccache};max_size={qualify_install.CCACHE_MAX_SIZE};compiler_check=content'],
                    check=True)
@@ -180,8 +180,8 @@ find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 Python_add_library(_rebuild_probe MODULE WITH_SOABI probe.cc)
 install(TARGETS _rebuild_probe LIBRARY DESTINATION .)
 ''')
-    ccache = shutil.which('ccache') or str(root / 'prefix/ccache/ccache')
-    assert Path(ccache).is_file(), 'Native tooling regression requires the configured ccache'
+    ccache = shutil.which('ccache')
+    assert ccache, 'Native tooling regression requires the configured ccache'
     environment = os.environ.copy()
     # Keep the installed build tools and their shared caches; isolate artifacts.
     environment['CMAKE_BUILD_PARALLEL_LEVEL'] = '2'
@@ -223,9 +223,8 @@ PyMODINIT_FUNC PyInit__rebuild_probe() { return PyModule_Create(&module); }
 def test_staged_nanobind_avoids_rebuilds_and_ccache_misses_across_venvs(tmp_path):
     """Ephemeral build/test venvs must share staged nanobind paths for Ninja and ccache."""
     root = Path(__file__).resolve().parents[2]
-    ccache_name = 'prefix/ccache/ccache.exe' if sys.platform == 'win32' else 'prefix/ccache/ccache'
-    ccache = shutil.which('ccache') or str(root / ccache_name)
-    assert Path(ccache).is_file(), 'Native tooling regression requires the configured ccache'
+    ccache = shutil.which('ccache')
+    assert ccache, 'Native tooling regression requires the configured ccache'
     nanobind_pkg = Path(subprocess.check_output(
         [sys.executable, '-c', 'import nanobind, pathlib; print(pathlib.Path(nanobind.__file__).parent)'],
         text=True).strip())
