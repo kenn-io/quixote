@@ -56,30 +56,33 @@ def test_pass_through_left_with_empty_batches_and_nested():
 
 
 def test_pass_through_left_skips_dictionary_left_outputs():
-    # A dictionary-encoded left output column must still materialize to plain strings
-    # (never passed through unmaterialized when the consumer expects plain Utf8).
+    # Joining on a dictionary-encoded text key keeps that column coded out of ArrowScan.
+    # Projecting it into the join output must materialize plain strings (HasDictLeftOutput guard),
+    # rather than handing coded columns through to MakeSinkBatch / RequireCanonicalBatch.
     n = 12_000
     dvals = pa.array([f"cat_{i}" for i in range(50)], type=pa.string())
     left_dict = pa.table({
         "id": pa.array(list(range(n)), type=pa.int64()),
-        "k": pa.array([i % 10 for i in range(n)], type=pa.int32()),
         "cat": pa.DictionaryArray.from_arrays(pa.array([i % 50 for i in range(n)], type=pa.int32()), dvals),
     })
-    left_flat = left_dict.set_column(2, "cat", left_dict["cat"].cast(pa.string()))
-    dim = pa.table({"k": pa.array(list(range(10)), type=pa.int32()), "w": pa.array([i * 3 for i in range(10)], type=pa.int64())})
+    left_flat = left_dict.set_column(1, "cat", left_dict["cat"].cast(pa.string()))
+    dim = pa.table({
+        "cat": pa.array([f"cat_{i}" for i in range(50)], type=pa.string()),
+        "w": pa.array([i * 3 for i in range(50)], type=pa.int64()),
+    })
 
     with qe.Runtime(cpu_threads=4) as rt, qe.Session(rt) as sess:
         sess.register("ld", sess.from_arrow(left_dict))
         sess.register("lf", sess.from_arrow(left_flat))
         sess.register("d", sess.from_arrow(dim))
         for sql in [
-            "SELECT id, cat, v FROM {L}, (SELECT 9 AS v) s ORDER BY id LIMIT 20",
-            "SELECT l.id, l.cat, d.w FROM {L} l JOIN d ON l.k = d.k ORDER BY l.id LIMIT 20",
-            "SELECT l.id, l.cat, d.w FROM {L} l LEFT JOIN (SELECT * FROM d WHERE k < 5) d ON l.k = d.k ORDER BY l.id LIMIT 20",
+            "SELECT l.id, l.cat, d.w FROM {L} l JOIN d ON l.cat = d.cat ORDER BY l.id LIMIT 20",
+            "SELECT l.id, l.cat, d.w FROM {L} l LEFT JOIN (SELECT * FROM d WHERE w < 75) d ON l.cat = d.cat ORDER BY l.id LIMIT 20",
         ]:
             got = sess.sql(sql.format(L="ld")).collect().to_arrow()
             exp = sess.sql(sql.format(L="lf")).collect().to_arrow()
             assert got.equals(exp), sql
+            assert got.schema.types == [pa.int64(), pa.string(), pa.int64()]
 
 
 def test_pass_through_left_fallback_when_right_strings_exceed_share():
@@ -143,3 +146,30 @@ def test_pass_through_left_long_text_bounded_memory():
                     assert row["mn"] == exp_max_note
                     assert row["n"] == (n - 10 if "id >= s.v" in sql else n)
                     assert res.profile.peak_working_bytes < 4 << 20
+
+
+def test_pass_through_single_row_nested_tight_limits():
+    # A 32,768-row batch crossed with a single-row nested build side must succeed at tight
+    # limits (1 MiB for empty list [], 2 MiB for [1], plus multi-element list fallback) on 1 thread.
+    n = 32_768
+    left = pa.Table.from_batches([pa.record_batch({"i": pa.array(range(n), type=pa.int64())})])
+    cases = [
+        (pa.array([[]], type=pa.list_(pa.int64())), 1 << 20, []),
+        (pa.array([[1]], type=pa.list_(pa.int64())), 2 << 20, [1]),
+        (pa.array([[1, 2, 3]], type=pa.list_(pa.int64())), 2 << 20, [1, 2, 3]),
+        (pa.array([{"x": 7, "s": "ok"}], type=pa.struct([("x", pa.int64()), ("s", pa.string())])), 2 << 20, {"x": 7, "s": "ok"}),
+    ]
+    for q_arr, limit, expected in cases:
+        right = pa.table({"q": q_arr})
+        with qe.Runtime(cpu_threads=1, memory_limit=64 << 20) as rt:
+            with qe.Session(rt, query_memory_limit=limit) as sess:
+                sess.register("a", sess.from_arrow(left))
+                sess.register("b", sess.from_arrow(right))
+                with sess.sql("SELECT a.i, b.q FROM a CROSS JOIN b").stream(memory_limit=limit) as stream:
+                    rows = 0
+                    for batch in stream:
+                        arr = batch.to_arrow()
+                        rows += arr.num_rows
+                        assert arr["q"][0].as_py() == expected
+                        assert arr["q"][-1].as_py() == expected
+                    assert rows == n
