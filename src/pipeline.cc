@@ -857,8 +857,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           std::ranges::none_of(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }) &&
           std::ranges::any_of(plan_->values, [](const auto& e) { return e->op == Op::Collect; }) &&
           std::ranges::all_of(plan_->values, [](const auto& e) {
-            return e->op == Op::Collect ? !e->left->type.has_byte_offsets() && !e->left->type.is_nested()
-                                        : !e->type.has_byte_offsets() && !e->type.is_nested();
+            return e->op == Op::Collect ? MostCollected(e->left->type).has_value() : !e->type.has_byte_offsets() && !e->type.is_nested();
           });
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
@@ -4611,7 +4610,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // What a row adds to the values that quantiles and lists of numbers collect.
   uint64_t CollectedWidth() const {
     uint64_t width = 0;
-    for (const auto& e : plan_->values) if (e->op == Op::Collect) width += VisitCollectedType(e->left->type, [](auto value) { return sizeof(value); });
+    for (const auto& e : plan_->values) if (e->op == Op::Collect) width += *MostCollected(e->left->type);
     return width;
   }
 

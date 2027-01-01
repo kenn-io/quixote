@@ -90,6 +90,9 @@ inline void MakeRoom(std::pmr::string& values, size_t more) {
   constexpr size_t kLargeString = 64 << 10;
   if (values.capacity() >= kLargeString && values.capacity() - values.size() < more) [[unlikely]] GrowCollected(values, more);
 }
+// The most bytes that a row adds to what an aggregate collects, if all of its values are numbers: a quantile, or a list with its
+// condition and its sort keys.
+std::optional<size_t> MostCollected(const Type& type);
 // Collects a batch of numbers if they are already in their stored representation.
 bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selection selection, const RowStates& to);
 // Appends the state that a StoresBytes aggregate has after this row alone.

@@ -34,8 +34,12 @@ struct Outcome {
   bool right;
 };
 
-// The median of each group, where the values of a group are consecutive multiples of it. `limit`: times the size of all values.
-Outcome Medians(size_t threads, int64_t groups, double limit) {
+const std::string kMedian = "SELECT k, quantile_disc(x, 0.5) AS m FROM t GROUP BY k";
+// The same by way of a list, which has a condition and a sort key with each value.
+const std::string kList = "SELECT k, l[(len(l) + 1) // 2] AS m FROM (SELECT k, array_agg(x ORDER BY x) AS l FROM t GROUP BY k) AS q";
+
+// The median of each group. `limit`: times the size of all values.
+Outcome Medians(size_t threads, int64_t groups, double limit, const std::string& sql = kMedian) {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
   std::vector<Batch> batches;
   std::map<int64_t, std::vector<int64_t>> values;
@@ -55,7 +59,7 @@ Outcome Medians(size_t threads, int64_t groups, double limit) {
     const auto runtime = MakeTestRuntime({threads, 1, 4 * bytes, directory, 64 << 20});
     Session session(runtime, bytes);
     session.RegisterTable("t", Table::FromBatches(schema, std::move(batches)));
-    const auto result = session.Sql("SELECT k, quantile_disc(x, 0.5) AS m FROM t GROUP BY k").Collect();
+    const auto result = session.Sql(sql).Collect();
     const auto keys = Values(result, 0), medians = Values(result, 1);
     outcome.right = keys.size() == values.size();
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -76,6 +80,16 @@ void ValuesStayWhileTheyFit() {
     const auto fits = Medians(threads, groups, enough);
     CHECK(fits.right && !fits.spilled);
     const auto tight = Medians(threads, groups, 1.5);
+    CHECK(tight.right && tight.spilled);
+  }
+}
+
+// Each value of such a list takes 24 bytes.
+void ListsOfNumbersStayToo() {
+  for (const auto& [threads, enough] : {std::pair{size_t{1}, 12.}, std::pair{size_t{4}, 20.}}) {
+    const auto fits = Medians(threads, 12, enough, kList);
+    CHECK(fits.right && !fits.spilled);
+    const auto tight = Medians(threads, 12, 5, kList);
     CHECK(tight.right && tight.spilled);
   }
 }
@@ -121,6 +135,15 @@ void ALargeStringGrowsByWhatThereIs() {
     refused = error.code() == ErrorCode::ResourceLimit;
   }
   CHECK(refused && values == std::pmr::string(kBytes, 'x'));
+  // Values that are not stored as they come take another way: booleans, and the rows of a list.
+  const auto flags = FixtureBatch(Schema{{{"b", Type::Boolean, false, {}}}, {}}, {{1, 0, 1}});
+  Limited tight(kBytes + kFew);
+  std::pmr::string collected(kBytes, '\0', &tight);
+  collected.resize(collected.capacity());
+  tight.room += kBytes * 5 / 4;
+  const auto before = collected.size();
+  CollectValue(Type::Boolean, ColumnVector(Type::Boolean, Columns(flags)[0]), 0, collected);
+  CHECK(collected.size() == before + 1 && collected.back() == 1 && collected.capacity() < kBytes * 5 / 4);
 }
 
 // Small strings share blocks. The next one is never large beside what there is, and all go back.
@@ -162,6 +185,7 @@ void SmallBlocksGrowInSmallSteps() {
 
 int main() try {
   RUN(ValuesStayWhileTheyFit());
+  RUN(ListsOfNumbersStayToo());
   RUN(ALargeStringGrowsByWhatThereIs());
   RUN(SmallBlocksGrowInSmallSteps());
 } catch (const std::exception& e) {
