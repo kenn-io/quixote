@@ -1,5 +1,4 @@
 """Assemble usable artifacts without rebuilding or changing qualified bytes."""
-from compression import zstd
 import hashlib
 import importlib.util
 import io
@@ -56,18 +55,8 @@ def artifacts(candidates, tmp_path):
         }}))
         for name in ("dev", "parquet", "consumer-core", "consumer-parquet",
                      "consumer-parquet-core-only"):
-            payload = b"qualified consumer image"
-            archive = sdk / f"native-{name}.tar.zst"
-            with zstd.open(archive, "wb") as stream:
-                with tarfile.open(fileobj=stream, mode="w|") as tar:
-                    member = tarfile.TarInfo("consumer")
-                    member.size = len(payload)
-                    tar.addfile(member, io.BytesIO(payload))
-            archive.with_suffix("").with_suffix(".json").write_text(json.dumps({
-                "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-                "members": {"consumer": hashlib.sha256(payload).hexdigest()},
-                "retired_images": {}, "tests": {"tests": [{"name": "consumer"}]},
-            }))
+            (sdk / f"native-{name}.json").write_text(json.dumps({
+                "tests": {"tests": [{"name": "consumer"}]}, "files": {"consumer": {"sha256": "0" * 64, "size": 3}}}))
     return root
 
 
@@ -112,7 +101,7 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     assert json.loads((output / "qualification.json").read_text()) == receipt
 
 
-@pytest.mark.parametrize("fault", ["wheel", "windows-wheel", "sdk", "capsule", "native-member", "empty-native", "guide"])
+@pytest.mark.parametrize("fault", ["wheel", "windows-wheel", "sdk", "no-native", "no-native-tests", "no-native-files", "guide"])
 def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, fault):
     if fault == "wheel":
         next((artifacts / "quixote-wheels-linux/linux").glob("*.whl")).write_bytes(b"changed wheel")
@@ -120,15 +109,15 @@ def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, faul
         next((artifacts / "quixote-wheels-windows/windows").glob("*.whl")).unlink()
     elif fault == "sdk":
         shutil.rmtree(artifacts / "quixote-sdk-macos/sdk-qualified/relocated-parquet")
-    elif fault == "capsule":
-        (artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.tar.zst").write_bytes(b"changed image")
-    elif fault in ("native-member", "empty-native"):
+    elif fault == "no-native":
+        (artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.json").unlink()
+    elif fault in ("no-native-tests", "no-native-files"):
         path = artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.json"
         record = json.loads(path.read_text())
-        if fault == "native-member":
-            record["members"]["consumer"] = "0" * 64
-        else:
+        if fault == "no-native-tests":
             record["tests"]["tests"] = []
+        else:
+            record["files"] = {}
         path.write_text(json.dumps(record))
     else:
         (artifacts / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site/index.html").unlink()

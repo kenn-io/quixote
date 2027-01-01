@@ -6042,11 +6042,17 @@ class JoinState {
   // them fit. So copy first, and count the bytes of each pair only if that finds too many.
   template <class Make>
   auto Fit(const ProbeContext& p, std::span<const Pair>& pairs, const Make& make) const {
-    const auto beside = pairs.size() * (copied_.fixed + copied_.text_nulls);
-    if (!copied_.nested && beside <= p.share)
-      if (auto made = make(p.share - beside)) return std::move(*made);
-    pairs = pairs.first(FitPairs(copied_, *store_, *p.left, pairs, p.share, kUnknown));
-    return *make(UINT64_MAX);
+    for (;;) try {
+      const auto beside = pairs.size() * (copied_.fixed + copied_.text_nulls);
+      if (!copied_.nested && beside <= p.share)
+        if (auto made = make(p.share - beside)) return std::move(*made);
+      pairs = pairs.first(FitPairs(copied_, *store_, *p.left, pairs, p.share, kUnknown));
+      return *make(UINT64_MAX);
+    } catch (const EngineError& error) {
+      // The share was there when this range began. The stages below can have taken it since then.
+      if (error.code() != ErrorCode::ResourceLimit || pairs.size() < 2) throw;
+      pairs = pairs.first(pairs.size() / 2);
+    }
   }
   void RebuildOutputSizing() {
     copied_.Reset();

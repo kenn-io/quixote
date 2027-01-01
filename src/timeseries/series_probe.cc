@@ -15,6 +15,7 @@ InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState&
                                  OutputState& output, std::atomic<bool>& built) {
   // In this order: a spill also sets `built`, but later.
   const bool ready = built.load(std::memory_order_acquire);
+  if (!ready && left_first_ && !left_first_->Look(query, left)) return InvokeResult::Waiting;
   if (spilled_.load(std::memory_order_acquire)) return spill_->Invoke(query, context, left, right, output, built);
   if (!ready) return Build(query, right, output, built);
   return Probe(query, context, left, output);
@@ -228,7 +229,7 @@ InvokeResult SeriesProbe::Finish(OutputState& output) {
 }
 
 Invocation RunSeriesProbe(MakeSeriesProbe make, std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
-                          std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built) {
+                          std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built, std::shared_ptr<LeftFirst> left_first) {
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<SeriesProbe> state;
@@ -236,6 +237,7 @@ Invocation RunSeriesProbe(MakeSeriesProbe make, std::shared_ptr<OutputState> lef
   return [=, make = std::move(make), lazy = std::make_shared<Lazy>()](QueryState& query, size_t context) {
     std::call_once(lazy->init, [&] {
       lazy->state = make(std::make_shared<BudgetResource>(query.budget()), query.budget());
+      lazy->state->BeginWith(left_first);
     });
     return lazy->state->Invoke(query, context, *left, *right, *output, *built);
   };

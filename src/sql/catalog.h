@@ -10,10 +10,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <variant>
 #include <vector>
 
 #include "file_scan_options.h"
+#include "held_bytes.h"
 #include "quixote/sql.h"
 #include "quixote/value.h"
 #include "sink.h"
@@ -41,13 +43,23 @@ bool KnownFileFormat(std::string_view format);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
 std::string FileFormatLabel(std::string_view format);
 
-// What a file format learned about files when they were registered, for the first statement that
-// reads them. Only the format knows what is inside. It holds no file open.
+// What a file format has read of files to plan a statement, for later ones that read the same files. Only the format knows what is
+// inside, and says in `held` how many bytes it takes. It can grow while statements use it. It holds no file open.
 struct OpenedFiles {
   virtual ~OpenedFiles() = default;
-  virtual uint64_t bytes() const = 0;
+  const std::shared_ptr<HeldBytes> held = std::make_shared<HeldBytes>();
 };
-using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
+// The same of all files that a session has read lately.
+struct KeptFiles {
+  using Key = std::tuple<std::string, std::vector<std::string>, FileScanOptions>;  // The format, and the files in their order.
+  struct Entry {
+    std::shared_ptr<const OpenedFiles> files;
+    std::map<Key, std::list<Entry>::iterator, std::less<>>::iterator place;
+  };
+  std::list<Entry> entries;  // The one that was used last comes first.
+  std::map<Key, std::list<Entry>::iterator, std::less<>> places;
+  const std::shared_ptr<HeldBytes::Sum> bytes = std::make_shared<HeldBytes::Sum>(0);  // Of all entries.
+};
 
 // Options parsed from SQL COPY ... TO ... (...).
 struct CopyWriteOptions {
@@ -62,8 +74,7 @@ struct CopyWriteOptions {
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
-  // The last argument may be null. The format has to check that the files are still the same.
-  std::function<Query(const Session&, const std::vector<std::string>&, const FileScanOptions&, const std::shared_ptr<const OpenedFiles>&)> scan;
+  std::function<Query(const Session&, const std::vector<std::string>&, const FileScanOptions&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
   std::function<SinkExecution(const Query&, const std::string&, const CopyWriteOptions&,
                               ExecutionOptions, const std::function<bool()>& cancelled)>
@@ -325,13 +336,17 @@ class SessionCatalog {
   FileFormatSqlHooks GetFormatHooks(std::string_view format);
   void SetFormatHooks(std::string format, FileFormatSqlHooks hooks);
 
-  // Registering files reads their metadata, and the next statement needs it again. It takes
-  // everything that is here and drops what it does not read, so nothing stays for long. Until
-  // then a session holds at most kMostOpenedBytes. Files beyond that are read twice. Null
-  // files remove what an earlier registration of the same paths has left.
-  static constexpr uint64_t kMostOpenedBytes = 64 << 20;
-  void LeaveOpened(std::string format, std::vector<std::string> paths, std::shared_ptr<const OpenedFiles> files);
-  std::unique_ptr<OpenedFilesMap> TakeOpened() noexcept;  // Null if there is nothing.
+  // A cache of what statements have read of their files to plan, such as the footers of Parquet files. It has a limit for the whole
+  // session, and what was not used for the longest time goes first. If a statement makes something grow beyond the limit, the next one
+  // that asks for any files makes room. It does not know whether a file has changed: whoever takes something from here has to check each
+  // file, for each statement.
+  // It is not part of the memory limit of the runtime, so with a small one it gets less. Only tests change it, before the first statement.
+  uint64_t most_kept_bytes = 64 << 20;
+  std::shared_ptr<const OpenedFiles> FindOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options);
+  // Null files remove what is there for the same paths.
+  void KeepOpened(std::string format, std::vector<std::string> paths, const FileScanOptions& options, std::shared_ptr<const OpenedFiles> files);
+  // For files that are not the same any more, unless another thread has replaced them already.
+  void DropOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options, const OpenedFiles& files) noexcept;
 
  private:
   // Set or remove one name of what the host has registered.
@@ -350,9 +365,12 @@ class SessionCatalog {
   std::shared_ptr<const HostAggregates> aggregates_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
-  std::mutex opened_mutex_;
-  std::unique_ptr<OpenedFilesMap> opened_;  // Moving a map allocates on Windows, and Close must not.
-  uint64_t opened_bytes_ = 0;
+  // What is taken out goes into `dropped`, to be released after the lock.
+  void Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept;
+  // From the end, until the others fit.
+  void DropOldest(std::list<KeptFiles::Entry>& dropped) noexcept;
+  std::mutex kept_mutex_;
+  std::unique_ptr<KeptFiles> kept_;  // Moving a map allocates on Windows, and Close must not.
 };
 
 // Internal access for file-format hooks, ADBC shared catalogs, and SQL planner.

@@ -93,6 +93,8 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<vo
   // the entire selected string range with memcpy before taking ownership.
   Check(ArrowArrayViewSetArrayMinimal(&view.value, array, &error), error);
   if (root && array->buffers[0]) {
+    const uint64_t root_end = static_cast<uint64_t>(array->offset) + static_cast<uint64_t>(array->length);
+    (void)CheckedSize(root_end / 8 + (root_end % 8 != 0));
     const auto* bits = static_cast<const uint8_t*>(array->buffers[0]);
     for (int64_t i = 0; i < array->length; ++i) {
       if (!bits::GetBit(bits, array->offset + i)) {
@@ -122,7 +124,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<vo
     column.offset = rows ? child->offset + skip : 0;
     column.offset_width = type.offset_width();
     const uint64_t end = column.offset + rows;
-    const auto bitmap_bytes = end / 8 + (end % 8 != 0);
+    const auto bitmap_bytes = CheckedSize(end / 8 + (end % 8 != 0));
     // Some producers (DuckDB) send a bitmap also without nulls. Every query would have to read it.
     if (child->null_count != 0) column.validity = import(child->buffers[0], bitmap_bytes);
     // An empty byte array has no referenced bytes, even if its first offset
@@ -136,10 +138,11 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<vo
         if (last < 0) throw EngineError(ErrorCode::Invalid, "negative byte end offset");
         // Nothing says how long the values are but the last offset of the array. These rows can end before it.
         if (const auto whole = static_cast<uint64_t>(child->offset + child->length); whole != end) {
+          (void)CheckedSize(whole + 1, column.offset_width);
           const auto limit = column.offset_width == 8 ? foreign::Load<int64_t>(child->buffers[1], whole) : foreign::Load<int32_t>(child->buffers[1], whole);
           if (last > limit) throw EngineError(ErrorCode::Invalid, "text offsets exceed the end of their array");
         }
-        column.values = import(child->buffers[2], last);
+        column.values = import(child->buffers[2], CheckedSize(static_cast<uint64_t>(last)));
       }
     }
     if (type.is_nested()) {
