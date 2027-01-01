@@ -429,22 +429,28 @@ void ArrowAndBatchBoundsPreserveOwnership() {
     c1_array.release(&c1_array);
   }
 
-  // 2d. MakeProjectedBatch (check_offsets = false) rejects negative/overflowing StringOffset with Invalid
-  // (including -4294967296 and +4294967296 that would wrap to 0 on 32-bit), and MakeBatch rejects
-  // overflowing offset + rows with ResourceLimit.
+  // 2d. MakeProjectedBatch (check_offsets = false) rejects negative/out-of-bounds StringOffset with Invalid
+  // (including -4294967296 that would wrap to 0 on 32-bit, and +4294967296 which raises ResourceLimit on
+  // 32-bit targets because it exceeds size_t), and MakeBatch rejects overflowing offset + rows with ResourceLimit.
   {
     auto ledger = std::make_shared<MemoryLedger>();
     auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
     const Schema schema{{{"s", Type::LargeUtf8(), false, {}}}, {}};
     const uint8_t checked[1] = {1};
-    for (int64_t bad_end : {int64_t{-1}, -(int64_t{1} << 32), int64_t{1} << 32}) {
+    const std::pair<int64_t, ErrorCode> cases[]{
+        {int64_t{-1}, ErrorCode::Invalid},
+        {-(int64_t{1} << 32), ErrorCode::Invalid},
+        {int64_t{16}, ErrorCode::Invalid},
+        {int64_t{1} << 32, sizeof(size_t) < 8 ? ErrorCode::ResourceLimit : ErrorCode::Invalid},
+    };
+    for (const auto& [bad_end, expected] : cases) {
       auto offs = MutableBuffer::Allocate(budget, 2 * sizeof(int64_t));
       int64_t raw[2] = {0, bad_end};
       std::memcpy(offs.data(), raw, sizeof(raw));
       Column col;
       col.offsets = std::move(offs).Freeze();
       col.offset_width = 8;
-      Fails(ErrorCode::Invalid, [&] {
+      Fails(expected, [&] {
         (void)MakeProjectedBatch(budget, schema, 1, std::span(&col, 1), std::span(checked, 1), false);
       });
     }
