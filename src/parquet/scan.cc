@@ -1354,12 +1354,9 @@ class Plan final : public ScanPlan {
   }
   // How many pages with values a column has that is not nested, or 0 if the file does not tell. Without a count in the footer, the
   // index tells about how many there are. An entry takes up to 18 bytes, and some more if a writer adds the size of the strings.
-  int64_t DataPages(const RowGroup& group, size_t c) const { return DataPages(group, c, group.Column(c)); }
-  int64_t DataPages(const RowGroup& group, size_t c, const ColumnRange& column) const {
-    if (const auto pages = column.data_pages) return pages;
-    if (!group.indexed) return 0;
-    const auto offsets = group.Indexes(c).offsets;
-    return offsets.valid(Layout(group).footer_start) ? offsets.length / 18 : 0;
+  int64_t DataPages(const RowGroup& group, const ColumnRange& column) const {
+    if (column.data_pages) return column.data_pages;
+    return group.indexed && column.offset_index.valid(Layout(group).footer_start) ? column.offset_index.length / 18 : 0;
   }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A batch ends with the first page that does. That page is gone before the next
@@ -1384,7 +1381,7 @@ class Plan final : public ScanPlan {
           const auto& encoding = Layout(group).encodings[c];
           const auto growth = encoding.fixed ? (sizeof(uint32_t) + double(encoding.fixed_length())) / encoding.fixed : 1;
           const auto column = group.Column(c);
-          visit(column, std::max(static_cast<double>(DataPages(group, c, column)), 1.0),
+          visit(column, std::max(static_cast<double>(DataPages(group, column)), 1.0),
                 type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8, type.has_byte_offsets(), growth);
         }
       }
@@ -1435,13 +1432,8 @@ class Plan final : public ScanPlan {
       const auto column = group.Column(c);
       const auto size = static_cast<uint64_t>(std::max<int64_t>(column.uncompressed_bytes, 0));
       stored.Add(size);
-      const auto offsets = group.indexed ? group.Indexes(c).offsets : IndexBlock{};
-      const bool located = offsets.valid(end);
-      // Without a count in the footer, the index tells about how many there are. An entry takes up to 18 bytes,
-      // and some more if a writer adds the size of the strings.
-      const auto pages = column.data_pages ? column.data_pages : located ? offsets.length / 18 : 0;
-      at_boundary.Add(size / std::max<int64_t>(pages, 1));
-      indexed = indexed && located;
+      at_boundary.Add(size / std::max<int64_t>(DataPages(group, column), 1));
+      indexed = indexed && column.offset_index.valid(end);
       const auto& type = metadata.schema.fields[c].type;
       const bool text = type.has_byte_offsets(), known = !text || column.logical_string_bytes >= 0;
       values.Add(group.rows, text ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);

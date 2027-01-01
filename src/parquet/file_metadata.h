@@ -78,6 +78,7 @@ struct ColumnRange {
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   int64_t data_pages = 0;  // Zero if the footer does not tell.
+  IndexBlock offset_index;  // As in Indexes(), for those who only want to know about how many pages there are.
   int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
   // The chunk begins with a dictionary, and the footer says that every data page has the numbers of its entries.
   bool all_coded = false;
@@ -93,9 +94,9 @@ struct ColumnIndexes {
   bool operator==(const ColumnIndexes&) const = default;
 };
 
-// How often a scan has decoded what the footer says of a column in a row group, for tests. That takes longer than to work with it, so a
-// scan must not do it for all columns again and again.
-std::atomic<uint64_t>& EntriesDecoded();
+// For tests: if it is set, it counts how often somebody decodes what a footer says of a column in a row group. That takes longer than to
+// work with it, so a scan must not do it for all columns again and again.
+std::atomic<std::atomic<uint64_t>*>& EntriesDecoded();
 
 // The metadata of the selected columns of one file. A footer describes every
 // column of every row group, and a query reads few of them. This keeps the

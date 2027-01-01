@@ -308,26 +308,29 @@ void NoReadersWithoutAPart(const std::string& path) {
     return InvokeResult::Finished;
   }, kLimit, {}, 1)->Wait();
 }
-// Threads read several files of a union at the same time. One page of each fits into the memory of the query, and those of
-// all threads do not. So they have to count their readers together.
 // A scan asks what a reader needs for each part of a row group. With many columns it takes longer to decode their entries in the footer
-// than to read a few rows, so it does that once each time.
+// than to read a few rows, so it does that once each time. The columns have no dictionary, so the footer does not tell how many pages
+// they have, and the scan looks at the place of the index as well.
 void WideTablesDecodeFewEntries(const std::filesystem::path& dir) {
   constexpr uint64_t kColumns = 60, kWideGroups = 40;
   const auto path = (dir / "wide.parquet").string();
   std::string columns = "i";
   for (uint64_t c = 1; c < kColumns; ++c) columns += ", i + " + std::to_string(c) + " AS c" + std::to_string(c);
-  Session session(MakeTestRuntime({4, 1, 256 << 20}), 128 << 20);
+  Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
   WriteParquet(session.Sql("SELECT " + columns + " FROM range(" + std::to_string(kWideGroups * 50) + ") t(i)"), path, {.row_group_rows = 50, .page_rows = 50});
   EnableParquetSql(session);
+  static std::atomic<uint64_t> decoded;
+  parquet_scan::EntriesDecoded() = &decoded;
   for (const auto& [sql, rows] : {std::pair("SELECT * FROM '" + path + "'", kWideGroups * 50), {"SELECT * FROM '" + path + "' WHERE c1 % 90 = 7 ORDER BY c2 DESC LIMIT 5", 5}}) {
-    const auto before = parquet_scan::EntriesDecoded().load();
+    const auto before = decoded.load();
     CHECK(session.Sql(sql).Collect().num_rows() == rows);
-    // Two to four times for all steps together. It was 8 and 11 times when each look decoded the entries four times.
-    CHECK(parquet_scan::EntriesDecoded() - before < 5 * kColumns * kWideGroups);
+    CHECK(decoded - before <= 2 * kColumns * kWideGroups);  // Once for the memory of a reader, and once to read.
   }
+  parquet_scan::EntriesDecoded() = nullptr;
 }
 
+// Threads read several files of a union at the same time. One page of each fits into the memory of the query, and those of
+// all threads do not. So they have to count their readers together.
 void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
   constexpr int kFiles = 12;
   // A page has 1.2 MiB, and its reader needs 3. Two more pages can be in use then, by threads that stand still with a batch

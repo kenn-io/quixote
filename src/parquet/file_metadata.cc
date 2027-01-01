@@ -32,6 +32,12 @@
 #include <utility>
 
 namespace quixote::detail::parquet_scan {
+
+std::atomic<std::atomic<uint64_t>*>& EntriesDecoded() {
+  static constinit std::atomic<std::atomic<uint64_t>*> count{nullptr};
+  return count;
+}
+
 namespace {
 namespace format = parquet_format;
 namespace thrift = quixote_thrift::thrift;
@@ -1550,6 +1556,7 @@ class GroupDecoder {
 
   // Decodes a chunk that Read has passed over.
   static Chunk ReadChunk(In in) {
+    if (auto* count = EntriesDecoded().load(std::memory_order_relaxed)) count->fetch_add(1, std::memory_order_relaxed);
     Chunk chunk;
     ChunkCheck check;
     ReadChunk<true>(in, chunk, check, nullptr);
@@ -2274,6 +2281,7 @@ ColumnRange MakeRange(const Chunk& chunk) {
       chunk.external, chunk.encrypted, chunk.supported_encodings};
   range.wire_codec = chunk.codec;
   range.data_pages = chunk.data_pages;
+  if (chunk.offset_index_offset && chunk.offset_index_length) range.offset_index = {*chunk.offset_index_offset, *chunk.offset_index_length};
   // Nobody has checked these numbers yet.
   if (const auto from = chunk.dictionary_page_offset.value_or(-1); from >= 0 && chunk.data_page_offset > from)
     range.dictionary_bytes = std::max<int64_t>(std::min(chunk.data_page_offset - from, chunk.compressed_bytes), 0);
@@ -2686,13 +2694,7 @@ FooterColumns::~FooterColumns() {
   for (size_t c = 0; c < sources_->size(); ++c) delete columns_[c].load(std::memory_order_relaxed);
 }
 
-std::atomic<uint64_t>& EntriesDecoded() {
-  static constinit std::atomic<uint64_t> count{0};
-  return count;
-}
-
 ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
-  EntriesDecoded().fetch_add(1, std::memory_order_relaxed);
   if (const auto* made_up = MadeUp(c)) return made_up->Range(group, rows_[group]);
   const auto& source = (*sources_)[c];
   if (source.type.is_nested()) return {};
