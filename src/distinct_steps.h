@@ -12,7 +12,7 @@ struct Input;
 // with a part of each other aggregate, and put the parts together by the keys. These are the stages in place of `stage`, the
 // last one first. None if two steps could give anything else than one: a second distinct argument, an aggregate that has no
 // parts, a sum of floating-point numbers or long decimals, or equal values that differ, of which another one could come first.
-// A list of each x once is such an aggregate as well, see CollectsEachOnce. Then there may be no keys, but no average either.
+// A list of each x once is such an aggregate as well, see CollectsEachOnce. Then there may be no keys, but then neither an average nor a sum that can leave 64 bits.
 // It has to run after everything that reasons about the plan. `input` is what the stages below read.
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input);
 // Whether two steps are better however many groups there are: a list of each x once would else keep all rows until the end.

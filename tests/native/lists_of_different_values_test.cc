@@ -48,7 +48,7 @@ void EachValueGoesOnOnce() {
     check("k, string_agg(DISTINCT s, '|')", {500, 100});
     check("k, string_agg(DISTINCT s, '|' ORDER BY s), list(DISTINCT s)", {500, 100});
     check("list(DISTINCT x)", {7, 1}, "");
-    check("string_agg(DISTINCT s, '|'), count(*), sum(y)", {5, 1}, "");
+    check("string_agg(DISTINCT s, '|'), count(*), sum(y::INTEGER), max(y)", {5, 1}, "");
     check("k, list(DISTINCT x)", {700, 100}, " GROUP BY k HAVING len(list(DISTINCT x)) > 3");
     // These need more than one row for each value, or two steps could give something else.
     for (const std::string list : {"k, list(x)", "k, list(DISTINCT x), list(x)", "k, list(DISTINCT x ORDER BY y)", "k, list(DISTINCT x) FILTER (WHERE y > 10)", "k, list(DISTINCT x), list(DISTINCT s)",
@@ -56,6 +56,7 @@ void EachValueGoesOnOnce() {
       check(list, {100});
     check("list(DISTINCT x), list(DISTINCT s)", {1}, "");
     check("list(DISTINCT x), avg(y)", {1}, "");
+    check("list(DISTINCT x), sum(y)", {1}, "");
   }
 }
 
