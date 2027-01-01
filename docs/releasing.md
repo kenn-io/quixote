@@ -157,7 +157,7 @@ does not establish that it ran against an installed artifact.
 | Arrow interchange and independent result lifetimes | `tests/python/test_capsules.py`, `test_lifecycle.py`; installed `tests/consumer/interchange_consumer.cc` and optional `arrow_query.cc` |
 | Retained streams beyond budgets, failures and interruption | `tests/python/test_parallel.py`, `test_errors.py`, `test_cancellation.py`, `test_parquet.py`; native lifecycle/runtime tests |
 | Parquet read/query/write and exact Q6 | `tests/python/test_parquet_write.py`, installed `tests/consumer/parquet.cc`, actual `examples/tpch/q6.py` |
-| SQL queries, scripts and files | `tests/python/test_sql_*.py`; `examples/sql.py`, `sql_parquet.py`, `sql_merge.py`, `sql_recursive.py` and `sql_window_frames.py` |
+| SQL queries, scripts and files | `tests/python/test_sql_*.py`; `examples/sql.py`, `sql_asof_join.py`, `sql_parquet.py`, `sql_merge.py`, `sql_recursive.py` and `sql_window_frames.py` |
 | ADBC connections, ingest, parameters and options | `tests/python/test_adbc*.py` |
 | Ordinary Python/C++ installation | `examples/getting_started.py`, `examples/cpp`; bare repaired-wheel checks and relocated CMake consumers |
 

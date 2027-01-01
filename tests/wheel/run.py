@@ -104,6 +104,7 @@ def main():
         run(*python, ROOT / "examples/mean_over_time.py")
         run(*python, ROOT / "examples/trailing_price.py")
         run(*python, ROOT / "examples/named_calculation.py")
+        run(*python, ROOT / "examples/sql_asof_join.py")
         run(*python, ROOT / "examples/sql_recursive.py")
         platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]
         counts = manifest["validate_checks"]("checks.xml", platform=platform_name, abi=abi)
