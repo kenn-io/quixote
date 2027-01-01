@@ -1021,6 +1021,20 @@ void ReadLanes(const Type& type, const Vector& values, size_t count, Selection s
 }
 }  // namespace
 
+std::span<const uint32_t> DistinctState::RowsWithoutValue(size_t worker, std::span<const Column> input, uint64_t begin, uint64_t count,
+                                                          Selection selection) {
+  const auto& value = *operands_[0].layout.expr;
+  if (!value.nullable || !input[value.column].validity.size()) return {};
+  const auto* const valid = reinterpret_cast<const uint8_t*>(input[value.column].validity.data());
+  const auto first = input[value.column].offset + begin;
+  auto& rows = workers_[worker].without_value;
+  rows.clear();
+  const auto visit = [&](uint32_t row) { if (!bits::GetBit(valid, first + row)) rows.push_back(row); };
+  if (selection) std::ranges::for_each(*selection, visit);
+  else for (uint32_t row = 0; row < count; ++row) visit(row);
+  return rows;
+}
+
 // The entries of a dictionary whose numbers are new to this context.
 size_t DistinctState::TakeEntries(WorkerState& w, WorkerOperandState& wo, const Column& column, const Column& texts, uint64_t begin,
                                   size_t count, Selection selection) {
@@ -1103,7 +1117,8 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
       w.texts.resize(kTileRows);
       w.tile_h64.resize(std::max(w.tile_h64.size(), kTileRows));
       const auto* entries = value.op == Op::Column ? Dictionary(input[value.column]) : nullptr;
-      if (entries) {
+      // Each context remembers which entries it has seen. That of an application can have far more of them than there are rows.
+      if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 64) {
         taken = TakeEntries(w, w.ops[d], input[value.column], *entries, from, rows, chosen);
       } else if (value.op == Op::Column) {
         taken = TakeTexts(w, rows, chosen, [&, texts = StringColumnView(input[value.column])](uint64_t row) { return texts.Get(from + row); });

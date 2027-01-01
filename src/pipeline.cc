@@ -1944,7 +1944,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             // sets may add: they are for a plan without distinct aggregates.
             if (sets_have_groups_) {
               // A group is in the set as soon as one of its rows has a value.
-              if (const auto missing = RowsWithoutValue(local, columns, begin, count, selection); !missing.empty())
+              if (const auto missing = distinct_->RowsWithoutValue(index, columns, begin, count, selection); !missing.empty())
                 AccumulateGroups(local.scratch, InputPlan(), columns, begin, count, missing, group);
             } else if (has_distinct_ ||
                 !group.AccumulateDense(columns, begin, count, selection,
@@ -2753,10 +2753,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   struct Local {
     explicit Local(std::pmr::memory_resource* resource)
-        : scratch(resource), selection(resource), payload_rows(resource), missing_rows(resource), accumulators(resource), decimals(resource),
+        : scratch(resource), selection(resource), payload_rows(resource), accumulators(resource), decimals(resource),
           collection_blocks(resource) {}
     KernelScratch scratch;
-    std::pmr::vector<uint32_t> selection, payload_rows, missing_rows;
+    std::pmr::vector<uint32_t> selection, payload_rows;
     double filter_bytes = 0;  // The texts that a scan built to test a row of its last filter batch.
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
@@ -6441,6 +6441,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // without them than arrays of the size that so many rows allow can cost.
   static constexpr uint64_t kUnknownRows = uint64_t{1} << 23;
   bool input_rows_known_ = false;
+  // Whether the set of a distinct aggregate knows all groups but those without a value, and nothing else needs them.
+  bool sets_have_groups_ = false;
   size_t partition_limit_ = RadixGroupState::kActivateGroups;  // See PartitionLimit.
   bool passes_on_ = false;  // See PassesAllOn.
   std::optional<GroupCensus> census_;  // If the partitions can start early.
@@ -6455,21 +6457,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // distinct aggregates the kernels skip, and everything after that sees the
   // plain reductions. Allocated only for such a plan: every pipeline pays for
   // a member here.
-  // Of the rows that a context groups, those without a value for the only distinct aggregate.
-  std::span<const uint32_t> RowsWithoutValue(Local& local, std::span<const Column> columns, uint64_t begin, uint64_t count, Selection selection) const {
-    const auto& value = *distinct_plan_->operands.front().expr;
-    if (!value.nullable || !columns[value.column].validity.size()) return {};
-    const auto* valid = reinterpret_cast<const uint8_t*>(columns[value.column].validity.data());
-    const auto first = columns[value.column].offset + begin;
-    auto& rows = local.missing_rows;
-    rows.clear();
-    const auto visit = [&](uint32_t row) { if (!bits::GetBit(valid, first + row)) rows.push_back(row); };
-    if (selection) std::ranges::for_each(*selection, visit);
-    else for (uint32_t row = 0; row < count; ++row) visit(row);
-    return rows;
-  }
-  // Whether the set of a distinct aggregate knows all groups but those without a value, and nothing else needs them.
-  bool sets_have_groups_ = false;
   struct DistinctPlan {
     std::shared_ptr<const BoundPlan> input;
     std::vector<DistinctOperand> operands;

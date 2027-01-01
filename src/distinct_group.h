@@ -297,6 +297,10 @@ class DistinctState {
     workers_[worker].last_read = rows;
   }
 
+  // Those of the rows where the only operand, a column, is NULL.
+  std::span<const uint32_t> RowsWithoutValue(size_t worker, std::span<const Column> input, uint64_t begin, uint64_t count,
+                                             Selection selection);
+
   // Evaluates group keys (once per tile) and each distinct operand, ingesting
   // non-null rows into either the operand's local table or partitioned chunks.
   void IngestBatch(size_t worker, KernelScratch& scratch, std::span<const Column> input,
@@ -515,6 +519,7 @@ class DistinctState {
     // For IngestPlain: the numbers of the keys and values of a tile, those without a key, and texts.
     std::pmr::vector<int64_t> keys, values, without_key;
     std::pmr::vector<std::string_view> texts;
+    std::pmr::vector<uint32_t> without_value;  // See RowsWithoutValue.
     std::pmr::vector<int64_t> local_kbuf;
     std::pmr::vector<uint8_t> local_vbuf;
     std::pmr::vector<uint32_t> local_hbuf;
@@ -528,7 +533,7 @@ class DistinctState {
         : ops(r), tile_keys(r), tile_key_valid(r), tile_key_hash(r), tile_wide_keys(r),
           tile_key_strs(r), tile_key_text_copy(r), tile_val64(r), tile_val128(r),
           tile_val_valid(r), tile_val_strs(r), tile_val_text_copy(r), tile_h64(r),
-          tile_h32(r), keys(r), values(r), without_key(r), texts(r), local_kbuf(r), local_vbuf(r), local_hbuf(r), row_scratch(r) {}
+          tile_h32(r), keys(r), values(r), without_key(r), texts(r), without_value(r), local_kbuf(r), local_vbuf(r), local_hbuf(r), row_scratch(r) {}
   };
 
   struct FinalTask {

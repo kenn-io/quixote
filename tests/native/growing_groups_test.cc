@@ -559,14 +559,16 @@ void SetsReachTheDisk(size_t threads, bool source) {
 
 // A sort sees that the memory in use is that of the waiting rows, and does not begin to write its own few rows to disk.
 // There are so many files that each set fits into memory when it comes back. A file that does not fit is divided and written
-// once more. A number takes 13 bytes on disk, and a pair 18.
+// once more. A number takes 13 bytes on disk, and a pair 18 and up to 9 for the groups beside it.
 void SetsAreWrittenOnce() {
   constexpr size_t count = 400'000;
   Rows rows(4, false, count);
+  // With another aggregate beside it, there is one set of pairs and not a grouping by both first.
+  const std::string by = "SELECT sum(a), count(*), max(n) FROM (SELECT v % 1000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)";
   for (const uint64_t limit : {2 << 20, 3 << 20, 4 << 20})
-    for (const auto& sql : {kDistinct, kDistinctBy}) {
+    for (const auto& sql : {kDistinct, by}) {
       const auto written = rows.WrittenBy(sql, limit);
-      if (!written || written > (sql == kDistinct ? 18 : 27) * count) throw std::runtime_error(sql + " wrote " + std::to_string(written) + " bytes with " + std::to_string(limit));
+      if (!written || written > (sql == kDistinct ? 18 : 33) * count) throw std::runtime_error(sql + " wrote " + std::to_string(written) + " bytes with " + std::to_string(limit));
     }
 }
 
