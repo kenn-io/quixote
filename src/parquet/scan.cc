@@ -2652,7 +2652,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     for (const auto& key : keys) {
       const auto c = selected_[key.column];
       const auto range = group.Column(c);
-      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c]);
+      const auto bounds = IntegerBounds(range, plan_.Layout(group).encodings[c], plan_.schema().fields[c].type);
       const bool all_pass = range.null_count == 0 && bounds && key.filter->covers(bounds->first, bounds->second);
       if (!all_pass) look(key.column);
     }
