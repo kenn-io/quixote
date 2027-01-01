@@ -52,6 +52,7 @@ jobs:
           uv run --no-sync python scripts/workspace.py check
           uv run --no-sync python scripts/publish_benchmarks.py check
           uv run --no-sync zensical build --strict
+          uv run --no-sync python scripts/release/check_site.py build/docs/site
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: quixote-user-docs

@@ -673,17 +673,18 @@ is special about some of them.
   You can compare lengths, sort, group and join by them, store them in a table, and use
   `min`, `max`, `sum`, `avg`, `median` and window functions. DuckDB has no `sum` for them.
 
-  ```sql
-  SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
-  FROM trips
-  WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
-  GROUP BY zone;
-  ```
+    ```sql
+    SELECT zone, avg(dropoff - pickup) AS typical, epoch(sum(dropoff - pickup)) / 3600 AS hours
+    FROM trips
+    WHERE dropoff - pickup BETWEEN INTERVAL 1 MINUTE AND INTERVAL 5 HOUR
+    GROUP BY zone;
+    ```
 
-  `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
-  `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
-  `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
-  days, and `hour`, `minute` and `second` are those beside the days.
+    `epoch(x)` gives the seconds as a `DOUBLE`, and `x / INTERVAL 1 MINUTE` the minutes.
+    `x // INTERVAL 1 MINUTE` counts whole minutes, and `x % INTERVAL 1 MINUTE` is the rest.
+    `x * 2`, `x / 2`, `-x` and `abs(x)` are lengths again. `EXTRACT(day FROM x)` counts whole
+    days, and `hour`, `minute` and `second` are those beside the days.
+
 - **An `INTERVAL` as a value has no months.** It is a number of seconds, milliseconds,
   microseconds or nanoseconds, the finer unit of the two times, and a day is 24 hours. So
   `SELECT INTERVAL 1 MONTH` is an error, while `ts + INTERVAL 1 MONTH` works. Only in a
