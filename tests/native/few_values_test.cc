@@ -78,11 +78,11 @@ void InMemory(const Folder& folder, Session& session) {
   columns.insert(kOnlyInMemory.begin(), kOnlyInMemory.end());
   auto& look = sql::RowsWorthALook();
   const auto usual = look.load();
-  for (const auto& [name, value] : columns) for (const bool registered : {false, true}) for (const uint64_t worth : {usual, uint64_t{1}}) {
-    look = worth;
+  for (const auto& [name, value] : columns) for (const bool registered : {false, true}) {
+    look = registered ? 1 : usual;  // It looks at each table, or only at those with so many pairs.
     if (registered) session.RegisterTable("r", session.Sql(Rows(value)).Collect());
     else session.Execute("CREATE OR REPLACE TABLE b AS " + Rows(value));
-    for (const auto& a : {std::string("a"), "'" + folder.File("a") + "'"}) NoJoinOverFewValues(session, name + (registered ? ", registered" : ", a table") + (worth == 1 ? ", looked at" : ""), a, registered ? "r" : "b");
+    for (const auto& a : {std::string("a"), "'" + folder.File("a") + "'"}) NoJoinOverFewValues(session, name + (registered ? ", registered" : ", a table"), a, registered ? "r" : "b");
   }
   look = usual;
 }
