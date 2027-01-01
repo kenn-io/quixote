@@ -96,7 +96,7 @@ accompany native installs and Parquet wheels.
 Standalone native/Python qualification disables Arrow and Parquet discovery for
 consumer and wheel builds. The independent SDK remains in fixture/reference
 tests, the optional Arrow adapter and an explicit host-first consumer. Python
-interop checks PyArrow 26.0.0's own mapped libraries. Zstandard's selected
+interop checks PyArrow's own mapped libraries. Zstandard's selected
 compression/decompression build has hidden symbols, tracing disabled, and no
 shared runtime dependency. Decoder workspace uses the query's budgeted
 `MutableBuffer` and a static Zstd context; see the memory contract for accounting
