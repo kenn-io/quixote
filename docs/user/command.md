@@ -53,10 +53,12 @@ not need Python.
     The Python package has the same program as a command. Run it without an installation:
 
     ```sh
-    uvx --from quixote-engine quixote --version
+    uvx quixote-engine "SELECT 42 AS answer"
     ```
 
-    Or install the command for your user:
+    The package named `quixote` on PyPI is another project, so do not run `uvx quixote`.
+
+    Or install the command `quixote` for your user:
 
     ```sh
     uv tool install quixote-engine

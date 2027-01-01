@@ -32,6 +32,8 @@ classifiers = [
 
 [project.scripts]
 quixote = "quixote._command:main"
+# The same under the name of the package, because `uvx NAME` runs the command NAME of the package NAME.
+quixote-engine = "quixote._command:main"
 
 [project.urls]
 Homepage = "https://quixote.sh/"

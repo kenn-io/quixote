@@ -64,11 +64,14 @@ The standard wheel and source build omit Vortex. To read or write
 
 To run SQL from a terminal or a script, take the program `quixote` from the
 [latest release](https://github.com/kenn-io/quixote/releases/latest). It is one file and
-does not need Python. The Python package has it, too, as a command:
+does not need Python. The Python package has it, too. With `uv`, you can run it without
+an installation:
 
 ```sh
-uvx --from quixote-engine quixote "SELECT 42 AS answer"
+uvx quixote-engine "SELECT 42 AS answer"
 ```
+
+The package named `quixote` on PyPI is another project, so do not run `uvx quixote`.
 
 See [Command line](command.md) for each system, and for what the program can do.
 

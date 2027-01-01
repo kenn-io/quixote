@@ -49,10 +49,12 @@ def main():
         python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
         run(*python, ROOT / "examples/rows.py")
-        # The command that the installer has made beside this Python.
-        command = Path(sys.executable).with_name("quixote.exe" if sys.platform == "win32" else "quixote")
-        answer = subprocess.run([command, "--format", "jsonl", "SELECT 1 AS a"], capture_output=True, text=True, check=True).stdout
-        assert json.loads(answer) == {"a": 1}, answer
+        # The commands that the installer has made beside this Python. Both are the same one.
+        command, second = (Path(sys.executable).with_name(name + (".exe" if sys.platform == "win32" else "")) for name in ("quixote", "quixote-engine"))
+        for arguments, code, answer in ((["--format", "jsonl", "SELECT 1 AS a"], 0, '{"a": 1}\n'), (["SELECT a"], 1, ""), (["--no-such-option"], 2, "")):
+            for name in (command, second):
+                result = subprocess.run([name, *arguments], capture_output=True, text=True)
+                assert (result.returncode, result.stdout) == (code, answer) and bool(result.stderr) == bool(code), result
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
             forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",
