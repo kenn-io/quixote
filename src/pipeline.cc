@@ -6633,6 +6633,8 @@ class OpenBranches : public std::enable_shared_from_this<OpenBranches> {
     }
     if (moved) output_->Notify();
     lock.unlock();
+    // For a context that sleeps with a batch. Each one comes here before it reads, so its branch is full only if another one has
+    // put a batch there in the meantime. That takes two threads at the same moment, and no test gets there at will.
     if (wake) query.Wake();
     return moved || !retired.empty() ? InvokeResult::Ready : InvokeResult::Waiting;
   }

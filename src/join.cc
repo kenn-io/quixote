@@ -6399,6 +6399,7 @@ class SpillableJoinState final : public JoinState {
       received_build_batch_ = true;
       in_memory_ = true;
     }
+    // This one could do the rest alone. But a scan on the left side ends only when all contexts have seen its end.
     query.Wake();
     return InvokeResult::Ready;
   }

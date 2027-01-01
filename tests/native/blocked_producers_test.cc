@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 // A context that has a batch for the next stage and finds its channel full goes to sleep with the batch. Whoever makes room has
-// to wake it. In a query somebody else often does that a little later, for another reason, so a missing wake stays unseen until it
-// is the only one. Here the test is the stage before, and nobody but the stage under test can wake it.
+// to wake it. Others sleep until there are rows, or until the rows before theirs are done. In a query somebody else often wakes
+// them a little later, for another reason, so a missing wake stays unseen until it is the only one. Here the test is the stage
+// before, or chooses the moment, so that nobody but the stage under test can wake them.
+#include <atomic>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -13,18 +17,31 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "chosen_order.h"
+#include "give_way.h"
+#include "iterate.h"
 #include "join.h"
 #include "pipeline.h"
 #include "query.h"
+#include "quixote/aggregate_function.h"
+#include "quixote/error.h"
 #include "quixote/sql.h"
 #include "runtime.h"
+#include "runtime_factory.h"
+#include "scan.h"
+#include "shared_subplan.h"
+#include "sort.h"
 #include "test_platform.h"
+#include "timeseries/asof_join.h"
+#include "window.h"
 
 using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
 constexpr uint64_t kLimit = 16 << 20;
+constexpr uint64_t kSeeds = 5;
+// For a wake that is the only one in some orders of the steps: in a third to a sixth of them.
+constexpr uint64_t kManySeeds = 30;
 const Schema kRows{{{"k", Type::Int64, false, {}}}, {}};
 
 std::shared_ptr<OutputState> Channel() {
@@ -33,16 +50,20 @@ std::shared_ptr<OutputState> Channel() {
   return channel;
 }
 
-// Gives `batches` to `channel`, one at a time. This context sleeps while there is no room, and when it has given all.
+// Gives `batches` to `channel`, one at a time. This context sleeps while there is no room.
 struct Producer {
   std::shared_ptr<OutputState> channel;
   std::vector<Batch> batches;
+  std::function<void(QueryState&)> half_time{};  // Called when half of them are given.
+  bool ends = true;  // Otherwise the input stays open after the last batch.
   size_t next = 0;
 
   InvokeResult Step(QueryState& query) {
+    if (half_time && 2 * next >= batches.size()) std::exchange(half_time, {})(query);
     {
       std::lock_guard lock(channel->mutex);
-      if (channel->finished) return InvokeResult::Finished;
+      if (channel->finished || channel->stopped) return InvokeResult::Finished;
+      if (next == batches.size() && !ends) return InvokeResult::Waiting;
       if (next == batches.size()) channel->finished = true;
       else if (channel->Full()) return channel->BlockProducer();
       else channel->PushBatch(batches[next++]);
@@ -53,18 +74,9 @@ struct Producer {
   }
 };
 
-// Runs `stage` with one context and the producer with another one, in the order that the seed says. Returns how many rows come out.
-uint64_t Run(ChosenOrder& order, Session& session, Invocation stage, const std::shared_ptr<OutputState>& output, Producer producer) {
+uint64_t CountRows(const std::vector<Batch>& batches) {
   uint64_t rows = 0;
-  const auto query = RuntimeAccess::Start(session, [&, stage = std::move(stage)](QueryState& state, size_t index) mutable {
-    if (index) return producer.Step(state);
-    const auto result = stage(state, 0);
-    std::lock_guard lock(output->mutex);
-    while (const auto batch = output->TakeBatch()) rows += batch->num_rows();
-    // It takes what the stage has made, so there is room again at once.
-    return result == InvokeResult::OutputBlocked ? InvokeResult::Ready : result;
-  }, kLimit, [output] { output->Fail(); }, 2);
-  order.RunToEnd(*query);  // Throws if both sleep.
+  for (const auto& batch : batches) rows += batch.num_rows();
   return rows;
 }
 
@@ -78,41 +90,448 @@ std::vector<Batch> Batches(int64_t count, int64_t rows) {
   return batches;
 }
 
+// A runtime with one context more than the stage under test has, for the producer. The seed chooses the order of the steps.
+struct Fixture {
+  Fixture(uint64_t seed, size_t contexts, uint64_t limit = kLimit, std::filesystem::path spill = {})
+      : contexts(contexts), limit(limit),
+        made(ChosenOrder::Make({contexts + 1, 1, 4 * limit, std::move(spill)}, ChosenOrder::Calls::AreSteps)), session(made.first, limit) {
+    made.second->Seed(seed);
+    session.RegisterTable("t", Table::FromBatches(kRows, Batches(20, 10)));
+  }
+
+  // Runs the stage and the producer, and returns what comes out. Throws if all contexts sleep.
+  std::vector<Batch> Run(Invocation stage, const std::shared_ptr<OutputState>& output, Producer producer, size_t threads = 1) {
+    const GiveWayAtOnce others;  // Otherwise a context does all it can before another one comes.
+    std::vector<Batch> rows;
+    std::vector<Invocation> invocations(contexts, std::move(stage));
+    const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      if (index == contexts) return producer.Step(state);
+      // As in the loop of the stages, the end of a step is news for all, and it stops the steps before.
+      if (output->finished) return InvokeResult::Finished;
+      const auto result = invocations[index](state, index);
+      if (output->finished && !producer.channel->stopped.exchange(true)) state.Wake();
+      // What the stage has made is taken at once, and whoever waits for that hears of it.
+      bool room = false;
+      {
+        std::lock_guard lock(output->mutex);
+        while (auto batch = output->TakeBatch(&room)) rows.push_back(std::move(*batch));
+      }
+      if (room) state.Wake();
+      return result;
+    }, limit, [output] { output->Fail(); }, contexts + 1);
+    made.second->RunToEnd(*query, threads);
+    return rows;
+  }
+
+  std::vector<Batch> RunSteps(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan, Producer producer, size_t threads = 1) {
+    const auto output = Channel();
+    return Run(MakePipeline(std::move(input), std::move(plan), output, false, contexts, limit).invoke, output, std::move(producer), threads);
+  }
+
+  const size_t contexts;
+  const uint64_t limit;
+  const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made;
+  Session session;
+};
+
+// Calls `test` with the numbers of contexts and seeds, and says with which one it failed.
+void ForEachOrder(const std::string& what, const std::function<void(size_t contexts, uint64_t seed)>& test, std::initializer_list<size_t> contexts = {1, 3},
+                  uint64_t seeds = kSeeds) {
+  for (const auto count : contexts)
+    for (uint64_t seed = 0; seed < seeds; ++seed) {
+      try {
+        test(count, seed);
+      } catch (const std::exception& error) {
+        throw std::runtime_error(what + ", " + std::to_string(count) + " contexts, seed " + std::to_string(seed) + ": " + error.what());
+      }
+    }
+}
+
+// A side of a join that is there from the start.
+std::shared_ptr<OutputState> Complete(Batch batch) {
+  auto channel = Channel();
+  channel->PushBatch(std::move(batch));
+  channel->finished = true;
+  return channel;
+}
+
+struct Directory {
+  ~Directory() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-blocked-producers");
+};
+
 // Each side of a join comes in small batches, without a spill directory, with one, and on disk. All of them together are too few for
 // a write before the end, which would wake the producer too.
 void Joins() {
-  struct Directory {
-    ~Directory() { std::error_code ignored; std::filesystem::remove(path, ignored); }
-    const std::filesystem::path path = MakeTestDirectory("quixote-blocked-producers");
-  } const directory;
+  const Directory directory;
   enum class Mode { Memory, Directory, Disk };
-  for (const auto mode : {Mode::Memory, Mode::Directory, Mode::Disk})
+  for (const auto& [name, mode] : {std::pair{"in memory", Mode::Memory}, {"with a directory", Mode::Directory}, {"on disk", Mode::Disk}})
     for (const bool left : {false, true})
-      for (uint64_t seed = 0; seed < 5; ++seed) {
-        auto [runtime, order] = ChosenOrder::Make({2, 1, 4 * kLimit, mode == Mode::Memory ? std::filesystem::path() : directory.path});
-        order->Seed(seed);
-        Session session(runtime, kLimit);
-        const auto table = session.FromTable(Table::FromBatches(kRows, Batches(1, 1)));
+      ForEachOrder(std::string("the ") + (left ? "left" : "right") + " side of a join " + name, [&](size_t contexts, uint64_t seed) {
+        Fixture f(seed, contexts, kLimit, mode == Mode::Memory ? std::filesystem::path() : directory.path);
+        const auto table = f.session.Sql("SELECT k FROM t");
         const auto plan = QueryAccess::Data(table.Join(table, {"k"}, {"k"})).input->join;
-        const auto one = Channel(), many = Channel(), output = Channel();
-        one->PushBatch(Batches(1, 50).front());
-        one->finished = true;
+        const auto one = Complete(Batches(1, 50).front()), many = Channel(), output = Channel();
         const JoinsGoToDisk disk(mode == Mode::Disk);
-        auto join = MakeJoinPipeline(plan, left ? many : one, left ? one : many, output, std::make_shared<std::atomic<bool>>(false), 1, nullptr);
-        const auto what = std::string(left ? "left" : "right") + " side, mode " + std::to_string(int(mode)) + ", seed " + std::to_string(seed);
-        try {
-          CHECK(Run(*order, session, std::move(join), output, {many, Batches(20, 10)}) == 50);
-        } catch (const std::exception& error) {
-          throw std::runtime_error(what + ": " + error.what());
+        auto join = MakeJoinPipeline(plan, left ? many : one, left ? one : many, output, std::make_shared<std::atomic<bool>>(false), contexts, nullptr);
+        CHECK(CountRows(f.Run(std::move(join), output, {many, Batches(20, 10)})) == 50);
+        CHECK((f.made.first->stats().total_spilled_bytes > 0) == (mode == Mode::Disk));
+      });
+}
+
+// A scan that calls `asked` when a join asks it, for the first time, whether a filter would be of use.
+struct AskedScan final : ScanPlan {
+  AskedScan(std::shared_ptr<ScanPlan> scan, std::function<void()> asked) : scan(std::move(scan)), asked(std::move(asked)) {}
+  const Schema& schema() const override { return scan->schema(); }
+  bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const override {
+    if (asked) std::exchange(asked, {})();
+    return true;
+  }
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts,
+                                  std::span<const ScanKeyFilter> keys) const override {
+    return scan->Open(std::move(budget), projection, contexts, keys);
+  }
+  const std::shared_ptr<ScanPlan> scan;
+  mutable std::function<void()> asked;
+};
+
+// The scan of the left side begins when one context has ended the right side, and ends only when all contexts have seen that. So
+// those that have looked too early have to hear of it. Here they all look during the last step for the right side. It asks the scan
+// if there is too little memory for an index, but enough for a bitmap.
+void LeftSideAfterTheRightOne() {
+  const Directory directory;
+  ForEachOrder("a join whose filter is enough", [&](size_t contexts, uint64_t seed) {
+    constexpr uint64_t kMemory = 32 << 20;
+    // Without a directory, the join would not think of its memory.
+    Fixture f(seed, contexts, kMemory, directory.path);
+    // Four full batches, all with a partner. After a smaller one at the end, the scan would wake all.
+    const auto left = f.session.Sql("SELECT k FROM generate_series(0, (4 * 32768 - 1) * 15, 15) AS t(k)");
+    const auto right = f.session.Sql("SELECT i * 7919 % 400000 * 15 AS k FROM generate_series(0, 399999) AS t(i)");
+    auto data = QueryAccess::Data(left.Join(right, {"k"}, {"k"}, JoinType::LeftSemi).GroupBy({}, std::vector<Expr>{quixote::CountRows().Alias("n")}));
+    const auto input = std::make_shared<Input>(*data.input), scanned = std::make_shared<Input>(*input->join->left.input);
+    const auto join = std::make_shared<JoinPlan>(*input->join);
+    size_t looks = 0;
+    scanned->scan = std::make_shared<AskedScan>(scanned->scan, [&] { looks = f.made.second->RunOthers(); });
+    join->left.input = scanned;
+    input->join = join;
+    data.input = input;
+    auto stream = QueryAccess::Of(std::make_shared<QueryData>(std::move(data))).Stream();
+    CHECK(f.made.second->TakeAll(stream) == 1);
+    CHECK(looks >= contexts && !f.made.first->stats().total_spilled_bytes);
+  }, {3});
+}
+
+void AsofJoins() {
+  for (const bool left : {false, true})
+    ForEachOrder(std::string("the ") + (left ? "left" : "right") + " side of an as-of join", [&](size_t contexts, uint64_t seed) {
+      Fixture f(seed, contexts);
+      const auto plan = QueryAccess::Data(f.session.Sql("SELECT k FROM t").AsofJoin(f.session.Sql("SELECT k AS m FROM t"), {}, {}, "k", "m")).input->join;
+      const auto one = Complete(Batches(1, 50).front()), many = Channel(), output = Channel();
+      auto join = MakeAsofPipeline(plan, left ? many : one, left ? one : many, output, std::make_shared<std::atomic<bool>>(false), contexts);
+      CHECK(CountRows(f.Run(std::move(join), output, {many, Batches(20, 10)})) == (left ? 200 : 50));
+    });
+}
+
+// Without the wake, a subquery with two rows would stand still and not give its error.
+void OneRow() {
+  ForEachOrder("a subquery with two rows", [](size_t contexts, uint64_t seed) {
+    Fixture f(seed, contexts);
+    const auto channel = Channel();
+    const auto query = QueryAccess::SingleRow(f.session.Sql("SELECT k FROM t"));
+    auto step = std::make_shared<BoundPlan>(*QueryAccess::Data(query).plan);
+    step->upstream = {};
+    std::string message;
+    try { f.RunSteps(std::make_shared<Input>(kRows, channel), step, {channel, Batches(2, 1)}); }
+    catch (const EngineError& error) { message = error.what(); }
+    CHECK(message.find("more than one row") != std::string::npos);
+  });
+}
+
+// The query needs no more rows than the first part of the recursion gives, so no round begins.
+void Recursions() {
+  ForEachOrder("the first part of a recursion", [](size_t contexts, uint64_t seed) {
+    Fixture f(seed, contexts);
+    const auto query = f.session.Sql("WITH RECURSIVE s(k) AS (SELECT k FROM t UNION ALL SELECT k + 1 FROM s) SELECT k FROM s");
+    auto plan = std::make_shared<IteratePlan>(*QueryAccess::Data(query).input->iterate);
+    plan->round.root = {std::make_shared<Input>(kRows), std::make_shared<BoundPlan>(BindInput(kRows))};
+    const auto channel = Channel(), output = Channel();
+    const auto recursion = std::make_shared<Iteration>(plan, channel, std::vector<SharedReader>{}, output, kRows, contexts, kLimit, 200, false);
+    const auto rows = f.Run([recursion](QueryState& state, size_t index) { return recursion->Invoke(state, index); }, output, {channel, Batches(20, 10)});
+    CHECK(CountRows(rows) == 200);
+  });
+}
+
+// Contexts work on ranges of rows side by side, and hand them on in turn or as they are ready. In the middle the memory gets short.
+// Then one context takes all rows that are left, and has to wait for the ranges before. Nobody waits for room in the output.
+void RangesOfWindows() {
+  struct SmallRanges {
+    ~SmallRanges() { sort_step_rows = before; }
+    const SortStepRows before = sort_step_rows;
+  } const restore;
+  sort_step_rows.output = 16;
+  constexpr uint64_t kLarge = 256 << 20, kUsed = 200 << 20;
+  for (const bool ordered : {false, true})
+    for (const std::string sql : {"SELECT row_number() OVER (ORDER BY k) AS n FROM t", "SELECT sum(k) OVER (PARTITION BY k) AS n FROM t"})
+      ForEachOrder(sql + (ordered ? ", in order" : ""), [&](size_t contexts, uint64_t seed) {
+        Fixture f(seed, contexts, kLarge);
+        const auto query = f.session.Sql(sql);
+        const auto* window = QueryAccess::Data(query).plan.get();
+        while (!window->window) window = window->upstream.get();
+        auto step = std::make_shared<BoundPlan>(*window);
+        step->upstream = {};
+        const auto channel = Channel(), output = Channel();
+        output->ordered_output = ordered;
+        output->max_buffered = 1000;
+        std::shared_ptr<BudgetState> budget;
+        const auto use = [&](QueryState& state) { (budget = state.budget()->state())->Reserve(kUsed); };
+        const auto rows = f.Run(MakeWindowPipeline(std::make_shared<Input>(window->upstream->schema, channel), step, output, contexts), output, {channel, Batches(40, 10), use});
+        budget->ReleaseWorking(kUsed);
+        CHECK(CountRows(rows) == 400);
+      }, {3}, kManySeeds);
+}
+
+// The stages that read a channel, for the two tests below: a grouping, which keeps what it reads, and a step that hands it on, in any
+// order and in the order of the rows.
+struct Reader { const char* sql; bool ordered; };
+constexpr Reader kReaders[] = {{"SELECT count(k) AS n FROM t", false}, {"SELECT k + 1 AS n FROM t", false}, {"SELECT k + 1 AS n FROM t", true}, {"SELECT k, count(*) AS n FROM t GROUP BY k", false}};
+
+// Takes what a stage has made, as the next one would, and tells those who wait for room or for the end. Returns how many rows that were.
+uint64_t TakeAll(OutputState& output, QueryState& query) {
+  uint64_t rows = 0;
+  bool news = false;
+  {
+    std::lock_guard lock(output.mutex);
+    while (const auto batch = output.TakeBatch(&news)) rows += batch->num_rows();
+    news |= output.finished;
+  }
+  if (news) query.Wake();
+  return rows;
+}
+
+std::shared_ptr<const BoundPlan> OnlyStep(const Query& query) {
+  auto step = std::make_shared<BoundPlan>(*QueryAccess::Data(query).plan);
+  while (step->upstream && !step->aggregate) step = std::make_shared<BoundPlan>(*step->upstream);
+  step->upstream = {};
+  return step;
+}
+
+// A context looks at its channel, finds nothing, and sleeps. Each batch and the end of the input come right after such a look, when
+// the stage has returned and the runtime does not know yet that this context has nothing to do. Nobody tells it later.
+void NewsRightAfterALook() {
+  for (const auto& [sql, ordered] : kReaders)
+    ForEachOrder(std::string(sql) + (ordered ? ", in order" : "") + ", news right after a look", [&, sql = sql, ordered = ordered](size_t contexts, uint64_t seed) {
+      Fixture f(seed, contexts);
+      const auto plan = OnlyStep(f.session.Sql(sql));
+      const auto channel = Channel(), output = Channel();
+      output->ordered_output = ordered;
+      const auto stage = MakePipeline(std::make_shared<Input>(kRows, channel), plan, output, false, contexts, kLimit).invoke;
+      const auto batches = Batches(7, 3);
+      size_t given = 0, fruitless = 0;
+      uint64_t rows = 0;
+      std::vector<Invocation> invocations(contexts, stage);
+      const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+        if (output->finished) return InvokeResult::Finished;
+        const auto result = invocations[index](state, index);
+        rows += TakeAll(*output, state);
+        if (result != InvokeResult::Waiting || output->finished || channel->finished) return result;
+        ++fruitless;
+        {
+          std::lock_guard lock(channel->mutex);
+          if (channel->batch) return result;
+          if (given == batches.size()) channel->finished = true;
+          else channel->PushBatch(batches[given++]);
+          channel->Notify();
         }
-        CHECK((runtime->stats().total_spilled_bytes > 0) == (mode == Mode::Disk));
-      }
+        state.Wake();
+        return result;
+      }, kLimit, [output] { output->Fail(); }, contexts);
+      f.made.second->RunToEnd(*query);
+      CHECK(given == batches.size() && fruitless > given && rows == (sql == kReaders[0].sql ? 1 : 21));
+    });
+}
+
+// The same with two threads, and the news at any moment: one context gives a batch whenever the channel is empty, a little later each
+// time, and sleeps until somebody has taken it. So each of them sleeps again and again, and a lost wake leaves both asleep.
+void NewsAtAnyMoment() {
+  constexpr int64_t kBatches = 4000;
+  for (const auto& [sql, ordered] : kReaders)
+    ForEachOrder(std::string(sql) + (ordered ? ", in order" : "") + ", news at any moment", [&, sql = sql, ordered = ordered](size_t contexts, uint64_t seed) {
+      if (seed > 1) return;
+      Fixture f(seed, contexts);
+      const auto plan = OnlyStep(f.session.Sql(sql));
+      const auto channel = Channel(), output = Channel();
+      output->ordered_output = ordered;
+      const auto stage = MakePipeline(std::make_shared<Input>(kRows, channel), plan, output, false, contexts, kLimit).invoke;
+      const auto batches = Batches(1, 1);
+      std::atomic<int64_t> rows = 0;
+      int64_t given = 0;
+      std::vector<Invocation> invocations(contexts, stage);
+      const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+        if (output->finished) return InvokeResult::Finished;
+        if (index == contexts) {
+          for (volatile int64_t wait = given * 7 % 400; wait > 0; wait = wait - 1) {}
+          {
+            std::lock_guard lock(channel->mutex);
+            if (channel->finished) return InvokeResult::Waiting;
+            if (channel->Full()) return channel->BlockProducer();
+            if (given == kBatches) channel->finished = true;
+            else channel->PushBatch(batches.front()), ++given;
+            channel->Notify();
+          }
+          state.Wake();
+          return InvokeResult::Ready;
+        }
+        const auto result = invocations[index](state, index);
+        rows += TakeAll(*output, state);
+        return result;
+      }, kLimit, [output] { output->Fail(); }, contexts + 1);
+      f.made.second->RunToEnd(*query, 2);
+      CHECK(given == kBatches && rows == (plan->aggregate ? 1 : kBatches));
+    });
+}
+
+// A step takes two rows of a batch, which belongs to the application. The next batch comes only when all rows of this one have gone on
+// and the application has its memory back. The channel is empty all that time.
+void ABatchOfSeveralSteps() {
+  struct SmallSteps {
+    ~SmallSteps() { ReadAheadSettings().step_rows = before; }
+    const uint64_t before = ReadAheadSettings().step_rows.exchange(2);
+  } const small;
+  constexpr uint64_t kSize = 7, kCount = 5;
+  for (const bool ordered : {false, true})
+    ForEachOrder(std::string("a batch of several steps") + (ordered ? ", in order" : ""), [&](size_t contexts, uint64_t seed) {
+      Fixture f(seed, contexts);
+      const auto plan = OnlyStep(f.session.Sql("SELECT k + 1 AS n FROM t"));
+      const auto channel = Channel(), output = Channel();
+      output->ordered_output = ordered;
+      const auto ledger = std::make_shared<MemoryLedger>();
+      uint64_t given = 0, told = 0, rows = 0;
+      std::atomic<uint64_t> back = 0;
+      const auto give = [&] {
+        const std::shared_ptr<std::vector<int64_t>> numbers(new std::vector<int64_t>(kSize, int64_t(given)), [&back](std::vector<int64_t>* data) { delete data; ++back; });
+        const Column column(Buffer::Import(ledger, numbers, std::as_bytes(std::span(*numbers))));
+        return MakeBatch(std::make_shared<QueryBudget>(ledger, kLimit), kRows, kSize, {&column, 1});
+      };
+      std::vector<Invocation> invocations(contexts, MakePipeline(std::make_shared<Input>(kRows, channel), plan, output, false, contexts, kLimit).invoke);
+      const GiveWayAtOnce others;
+      const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+        if (output->finished) return InvokeResult::Finished;
+        if (index < contexts) {
+          const auto result = invocations[index](state, index);
+          rows += TakeAll(*output, state);
+          // The producer waits for both.
+          if (rows == given * kSize && back == given && std::exchange(told, given) != given) state.Wake();
+          return result;
+        }
+        if (channel->finished || rows < given * kSize || back < given) return InvokeResult::Waiting;
+        {
+          std::lock_guard lock(channel->mutex);
+          if (given == kCount) channel->finished = true;
+          else channel->PushBatch(give()), ++given;
+          channel->Notify();
+        }
+        state.Wake();
+        return InvokeResult::Ready;
+      }, kLimit, [output] { output->Fail(); }, contexts + 1);
+      f.made.second->RunToEnd(*query);
+      CHECK(rows == kSize * kCount);
+    });
+}
+
+// A LIMIT has all rows that it needs after the first batch. Nobody gives more and nobody ends the input, and still the query has to end.
+// The batch is large and wakes all contexts, so the others look at the empty channel while one of them still works on it.
+void EnoughIsTheEnd() {
+  for (const std::string sql : {"SELECT DISTINCT k FROM t LIMIT 7", "SELECT k FROM t WHERE k > 0 LIMIT 7"})
+    ForEachOrder(sql + " without an end of the input", [&](size_t contexts, uint64_t seed) {
+      Fixture f(seed, contexts);
+      const auto query = f.session.Sql(sql);
+      const auto channel = Channel();
+      const auto rows = f.RunSteps(std::make_shared<Input>(kRows, channel), QueryAccess::Data(query).plan, {.channel = channel, .batches = Batches(1, 30000), .ends = false}, contexts + 1);
+      CHECK(CountRows(rows) == 7);
+    });
+}
+
+// Counts its rows.
+AggregateFunction Counting() {
+  using Counts = AggregateStates<int64_t>;
+  return Aggregate<int64_t>{
+      .arguments = {Type::Int64}, .result = Type::Int64, .create = [](const AggregateRequest&) { return int64_t{0}; },
+      .update = [](const Batch&, Counts states) { for (size_t i = 0; i < states.size(); ++i) ++states[i]; },
+      .merge = [](Counts from, Counts into) { for (size_t i = 0; i < from.size(); ++i) into[i] += from[i]; },
+      .finish = [](AggregateStates<const int64_t> states) {
+        std::vector<Cell> counts;
+        for (size_t i = 0; i < states.size(); ++i) counts.push_back(states[i]);
+        return FixtureBatch(Schema{{{"n", Type::Int64, true, {}}}, {}}, {counts});
+      }};
+}
+
+struct Same : FunctionEvaluator {
+  Batch Evaluate(const Batch& arguments) override { return arguments; }
+  void RequestCancel() noexcept override {}
+};
+
+// The steps from number `first` on and before number `end`.
+std::shared_ptr<const BoundPlan> Steps(const std::vector<const BoundPlan*>& steps, size_t first, size_t end) {
+  std::shared_ptr<const BoundPlan> plan;
+  for (size_t i = first; i < end; ++i) {
+    auto step = std::make_shared<BoundPlan>(*steps[i]);
+    step->upstream = plan;
+    plan = std::move(step);
+  }
+  return plan;
+}
+
+// Each step of a query gets the rows of the steps before it from the producer, in batches of ten rows.
+void EachStepOf(const std::string& sql, uint64_t seeds) {
+  Fixture alone(0, 1);
+  alone.session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Same>(); }});
+  alone.session.RegisterAggregate("acme_count", Counting());
+  const auto query = alone.session.Sql(sql);
+  const auto& data = QueryAccess::Data(query);
+  const auto expected = CountRows(alone.RunSteps(data.input, data.plan, {Channel(), {}}));
+  std::vector<const BoundPlan*> steps;
+  for (auto* step = data.plan.get(); step; step = step->upstream.get()) steps.insert(steps.begin(), step);
+  const Session plain(MakeTestRuntime());
+  for (size_t at = 0; at < steps.size(); ++at) {
+    const auto schema = at ? steps[at - 1]->schema : data.input->schema;
+    const auto before = at ? alone.RunSteps(data.input, Steps(steps, 0, at), {Channel(), {}}) : Batches(20, 10);
+    const auto table = plain.FromTable(Table::FromBatches(schema, before));
+    std::vector<Batch> small;
+    for (uint64_t offset = 0; offset < CountRows(before); offset += 10) {
+      const auto some = table.Limit(10, offset).Collect();
+      small.insert(small.end(), some.batches().begin(), some.batches().end());
+    }
+    ForEachOrder(sql + ", step " + std::to_string(at), [&](size_t contexts, uint64_t seed) {
+      Fixture f(seed, contexts);
+      const auto channel = Channel();
+      CHECK(CountRows(f.RunSteps(std::make_shared<Input>(schema, channel), Steps(steps, at, steps.size()), {channel, small})) == expected);
+    }, {1, 3}, seeds);
+  }
+}
+
+void EachStep() {
+  for (const std::string sql :
+       {"SELECT k FROM t ORDER BY k LIMIT 7", "SELECT k, row_number() OVER (ORDER BY k) AS n FROM t",
+        "SELECT k, sum(k) OVER (PARTITION BY k % 3 ORDER BY k) AS n FROM t", "SELECT unnest([k, k + 1]) AS n FROM t",
+        "SELECT unnest(range(k - k)) AS n FROM t", "SELECT k % 7 AS a, acme_count(k) AS n FROM t GROUP BY a", "SELECT acme_same(k) AS n FROM t",
+        "SELECT k, count(*) AS n FROM t GROUP BY k LIMIT 7", "SELECT DISTINCT k FROM t LIMIT 7"}) EachStepOf(sql, kSeeds);
+  EachStepOf("SELECT k % 7 AS a, count(DISTINCT k) AS n FROM t GROUP BY a", kManySeeds);
 }
 }  // namespace
 
 int main() {
   try {
     Joins();
+    LeftSideAfterTheRightOne();
+    AsofJoins();
+    OneRow();
+    Recursions();
+    RangesOfWindows();
+    EachStep();
+    ABatchOfSeveralSteps();
+    EnoughIsTheEnd();
+    NewsRightAfterALook();
+    NewsAtAnyMoment();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
