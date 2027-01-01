@@ -29,7 +29,7 @@ constexpr uint64_t kMany = 1'000'000'000;
 template<class Key>
 bool FindsMany(uint64_t rows, Key key, uint64_t input_rows = kMany, size_t contexts = 4, uint64_t sparse = 1,
                size_t usual = kLimit, size_t limit = kLimit) {
-  const uint64_t slice = std::min<uint64_t>(32'768, limit);
+  const uint64_t slice = std::min<uint64_t>(32'768, limit / 4);
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
   std::pmr::monotonic_buffer_resource memory;
@@ -70,17 +70,20 @@ void FewRowsShowHowManyGroupsCome() {
 void AllContextsTogetherCountTheGroups() {
   const auto scattered = [](uint64_t groups) { return [=](uint64_t row) { return Scattered(row, groups); }; };
   const auto in_turn = [](uint64_t groups) { return [=](uint64_t row) { return int64_t(row % groups); }; };
-  constexpr uint64_t enough = 4 * kLimit;
   // The limit is 131,072. Of 150,000 groups, so many rows meet 145,000.
-  CHECK(FindsMany(enough, scattered(150'000)) && FindsMany(enough, scattered(100'000'000)));
-  CHECK(!FindsMany(enough, scattered(125'000)) && !FindsMany(enough, scattered(1'000)));
-  // Each context finds no key twice in its slice of 32,768 rows, but the others find the same ones.
-  CHECK(!FindsMany(enough, in_turn(40'000)) && !FindsMany(enough, in_turn(125'000)));
-  CHECK(FindsMany(enough, in_turn(200'000)));
+  CHECK(FindsMany(4 * kLimit, scattered(150'000)) && !FindsMany(4 * kLimit, scattered(125'000)));
+  // The same with an eighth of all numbers.
+  constexpr uint64_t limit = kLimit / 8, enough = 4 * limit;
+  const auto many = [](uint64_t rows, auto key) { return FindsMany(rows, key, kMany, 4, 1, limit, limit); };
+  CHECK(many(enough, scattered(18'750)) && many(enough, scattered(12'500'000)));
+  CHECK(!many(enough, scattered(15'625)) && !many(enough, scattered(125)));
+  // Each context finds no key twice in its slice of 4,096 rows, but the others find the same ones.
+  CHECK(!many(enough, in_turn(5'000)) && !many(enough, in_turn(15'625)));
+  CHECK(many(enough, in_turn(25'000)));
   // That holds at any time, also before the keys come again.
-  for (uint64_t rows = 32'768; rows < enough; rows += 32'768) CHECK(!FindsMany(rows, in_turn(125'000)));
+  for (uint64_t rows = 4'096; rows < enough; rows += 4'096) CHECK(!many(rows, in_turn(15'625)));
   // Groups that repeat do not look like more after more rows.
-  CHECK(!FindsMany(4 * enough, scattered(100'000)));
+  CHECK(!many(4 * enough, scattered(12'500)));
   // The count goes on for so long that it also finds them if each key comes in ten rows, one after the other. With a limit of
   // 1,024 groups that takes more than 13,000 rows. But if a filter drops others, the contexts keep such groups in their tables.
   const auto ten_each = [](uint64_t row) { return int64_t(row / 10) * 1237; };
@@ -88,16 +91,17 @@ void AllContextsTogetherCountTheGroups() {
 }
 
 void GroupsThatRepeatStayInTheirTable() {
-  const auto many = [](uint64_t groups, uint64_t input_rows, uint64_t sparse = 1) {
-    return FindsMany(4 * kLimit, [=](uint64_t row) { return int64_t(row % groups); }, input_rows, 4, sparse, 32'768);
+  const auto many = [](uint64_t groups, uint64_t input_rows, uint64_t sparse = 1, size_t usual = 8'192, size_t limit = kLimit / 4) {
+    return FindsMany(4 * limit, [=](uint64_t row) { return int64_t(row % groups); }, input_rows, 4, sparse, usual, limit);
   };
-  // Of 1.6 million rows, each of four contexts gets 400,000. It meets 90,000 groups four times, but not 110,000.
-  CHECK(!many(90'000, 1'600'000) && many(110'000, 1'600'000));
+  // Of 400,000 rows, each of four contexts gets 100,000. It meets 22,500 groups four times, but not 27,500.
+  CHECK(!many(22'500, 400'000) && many(27'500, 400'000));
   // The same if a filter leaves so many.
-  CHECK(!many(90'000, 12'800'000, 8) && many(110'000, 12'800'000, 8));
-  // The usual number may stay in any case, and more than the limit never.
-  CHECK(!many(30'000, 400'000) && many(40'000, 400'000));
-  CHECK(many(150'000, kMany));
+  CHECK(!many(22'500, 3'200'000, 8) && many(27'500, 3'200'000, 8));
+  // More than the limit never stay.
+  CHECK(many(37'500, kMany));
+  // The usual number may stay in any case. Here each context meets a group two or three times.
+  CHECK(!many(30'000, 400'000, 1, 32'768, kLimit) && many(40'000, 400'000, 1, 32'768, kLimit));
 }
 
 // Keys that come in turn and ascend are first kept as ranges, which nobody counts. These rows are not lost to a filter.
@@ -160,10 +164,11 @@ void ThreadsShareTheLastCaches() {
 
 void SmallInputsDoNotRepayPartitions() {
   const auto unique = [](uint64_t row) { return int64_t(row); };
-  constexpr uint64_t rows = 2 * kLimit, enough = 4 * GroupCensus::kFewestContextRows;
-  CHECK(FindsMany(rows, unique, enough) && !FindsMany(rows, unique, enough - 1));
+  constexpr uint64_t limit = kLimit / 8, enough = 4 * GroupCensus::kFewestContextRows;
+  const auto many = [&](uint64_t input_rows, uint64_t sparse = 1) { return FindsMany(2 * limit, unique, input_rows, 4, sparse, limit, limit); };
+  CHECK(many(enough) && !many(enough - 1));
   // An eighth passes the filter, and so it will of the rest.
-  CHECK(FindsMany(rows, unique, 8 * enough, 4, 8) && !FindsMany(rows, unique, 8 * enough - 8, 4, 8));
+  CHECK(many(8 * enough, 8) && !many(8 * enough - 8, 8));
 }
 
 bool MadePartitions(const std::optional<QueryProfile>& profile) {
@@ -445,7 +450,7 @@ void RowsWaitIfFewOfThemShareAGroup() {
 // Two groupings at once in one runtime. Each has its own part of the memory from the beginning, so they decide independently of
 // each other whether their rows wait. With enough for each, all rows wait. With less, both go to disk. The groups are right.
 void TwoGroupingsShareTheMemory() {
-  constexpr int64_t kRows = 40'000, kBatchRows = 500;
+  constexpr int64_t kRows = 20'000, kBatchRows = 500;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   std::vector<Batch> batches;
   for (int64_t row = 0; row < kRows;) {
@@ -460,7 +465,7 @@ void TwoGroupingsShareTheMemory() {
   hooks.queue_bytes = 1 << 10;
   const auto directory = MakeTestDirectory("quixote-two-groupings");
   for (const bool enough : {true, false}) {
-    const uint64_t limit = enough ? 4 << 20 : 2 << 20;
+    const uint64_t limit = enough ? 3 << 20 : 3 << 19;
     for (uint64_t seed = 0; seed < 5; ++seed) {
       hooks.rows_at_end = 0;
       auto [runtime, order] = ChosenOrder::Make({2, 1, 2 * limit, directory, 64 << 20});
