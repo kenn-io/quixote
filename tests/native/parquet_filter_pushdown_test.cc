@@ -90,18 +90,24 @@ void ConditionsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(read("SELECT sum(n) FROM all_sales WHERE n = 5 AND d BETWEEN 60 AND 69") == Expected(1, 50));
   const auto fails = [&](const std::string& sql) { try { Run(session, sql); } catch (const EngineError&) { return true; } return false; };
   CHECK(fails("SELECT sum(n) FROM all_sales WHERE d >= 50"));
-  // A condition that can fail itself is still tested where it stands, and a branch tests its own ones first.
+  // A condition that can fail itself is still tested where it stands.
   CHECK(fails("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0"));
   CHECK(read("SELECT count(*) FROM all_sales WHERE 100 // (d - 50) > 0 AND d <> 50 AND d < 60") == Expected(6, 9));
-  CHECK(fails("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day = 5"));
-  // So also if its constant says that nobody wants its rows, and in a step before it.
+  // A condition of a branch can fail as well. It does so only for a day that the one above the union wants.
+  const std::string own = "SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE ";
+  CHECK(read(own + "day = 5").second == 1 && read(own + "day < 50").second == 50 && read(own + "day <> 50").second == 99 + 100);
+  CHECK(fails(own + "day = 50") && fails(own + "day >= 50"));
+  // So also if its constant says that nobody wants its rows, and in a step before it. But nothing reaches below a LIMIT.
   const std::string bad = "SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5", other = " UNION ALL SELECT 2, day FROM year1) t WHERE k = 2";
   // The condition can also be about a value that a step before it computes, and that one can fail.
   const std::string cast = "SELECT day, shop, CAST(amount AS INTEGER) AS n FROM year0";
-  for (const auto& branch : std::vector<std::string>{bad, bad + " LIMIT 1000", "SELECT DISTINCT day FROM (" + bad + ") b", "SELECT * FROM (" + bad + " UNION ALL SELECT day FROM year2) b",
-                             "SELECT day FROM (" + cast + " LIMIT 1000) b WHERE n = 5", "SELECT day FROM (SELECT * FROM (" + cast + " UNION ALL " + cast + ") c LIMIT 1000) b WHERE n = 5",
+  const auto beside = [&](const std::string& branch) { return "SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other; };
+  for (const auto& branch : std::vector<std::string>{bad, "SELECT DISTINCT day FROM (" + bad + ") b", "SELECT * FROM (" + bad + " UNION ALL SELECT day FROM year2) b",
                              "SELECT shop AS day FROM year0 GROUP BY shop HAVING sum(CAST(amount AS INTEGER)) > 0", "SELECT * FROM (SELECT max(n) AS day FROM (" + cast + ") c GROUP BY shop) b WHERE day > 0"})
-    CHECK(fails("SELECT count(*) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other));
+    CHECK(read(beside(branch)).second == 100);
+  for (const auto& branch : std::vector<std::string>{bad + " LIMIT 1000", "SELECT day FROM (" + cast + " LIMIT 1000) b WHERE n = 5",
+                             "SELECT day FROM (SELECT * FROM (" + cast + " UNION ALL " + cast + ") c LIMIT 1000) b WHERE n = 5"})
+    CHECK(fails(beside(branch)));
   // Nobody asks for these values, so the branch goes with them.
   for (const auto& branch : std::vector<std::string>{"SELECT day FROM (" + cast + " LIMIT 1000) b WHERE shop = 1", "SELECT max(n) AS day FROM (" + cast + ") b GROUP BY shop"})
     CHECK(read("SELECT count(*) FILTER (WHERE day >= 0) FROM (SELECT 1 AS k, day FROM (" + branch + ") a" + other) == Expected(10, 100));
@@ -122,12 +128,13 @@ void TotalsAboveUnions(Session& session, const std::filesystem::path& dir) {
   CHECK(read("SELECT max(day) FROM (SELECT day FROM year0 UNION ALL SELECT day FROM year1 WHERE shop = 1 UNION ALL SELECT -day FROM year2) t") == Expected(20, 197));
   CHECK(read("SELECT max(n) FROM (SELECT day AS n FROM year0 UNION ALL SELECT day * day FROM year1 UNION ALL SELECT 7 FROM year2) t") == Expected(10, 199 * 199));
   CHECK(read("SELECT count(day) FROM (SELECT day FROM year0 UNION ALL (SELECT day FROM year1 LIMIT 5)) t") == Expected(10, 105));
-  // Of this one, the condition of the first file fails on day 50. The one above leaves that day out, but only after it.
+  // Of this one, the condition of the first file fails on day 50. The one above can leave that day out.
   const auto cannot = [&](const std::string& sql) {
     try { (void)session.Sql(sql).Collect(); } catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
     return false;
   };
-  CHECK(cannot("SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t WHERE day <> 50"));
+  const std::string own = "SELECT count(*) FROM (SELECT day FROM year0 WHERE CAST(amount AS INTEGER) = 5 UNION ALL SELECT day FROM year1) t";
+  CHECK(cannot(own) && cannot(own + " WHERE day <> 51") && read(own + " WHERE day <> 50").second == 99 + 100);
   CHECK(read("SELECT count(*) FROM (SELECT day FROM year0 WHERE shop = 1 UNION ALL SELECT day FROM year1) t WHERE 100 // (day - 50) < 5") == Expected(20, 120));
   // A bound of a DOUBLE says nothing about NaN, but how many values there are is known.
   CHECK(read("SELECT CAST(max(price) AS BIGINT)" + all) == Expected(30, 693));
