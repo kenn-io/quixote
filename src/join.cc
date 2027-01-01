@@ -609,9 +609,12 @@ uint64_t KnownRows(const Input& input) {
 }
 
 // What the tables of an index may take for more free places than they need. Then the many rows without a partner find out sooner. Nothing if
-// `probe_rows`, zero if nobody knows, are less than twice as many as the keys: to fill a larger table would take longer than it saves.
+// `probe_rows`, zero if nobody knows, are less than twice as many as the keys: to fill a larger table would take longer than it saves. The
+// join has not announced this, so what others will need is not free.
 uint64_t RoomForTables(BudgetState& state, uint64_t probe_rows, uint64_t keys) {
-  return probe_rows && probe_rows / 2 < keys ? 0 : std::min(state.Room(), state.Available()) / 16;
+  if (probe_rows && probe_rows / 2 < keys) return 0;
+  const auto free = std::min(state.Room(), state.Available());
+  return (free - std::min<uint64_t>(free, state.will_need.load(std::memory_order_relaxed))) / 16;
 }
 
 class IntegerIndex {

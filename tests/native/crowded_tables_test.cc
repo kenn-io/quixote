@@ -102,7 +102,8 @@ void AMergedTableHasRoomFromTheStart() {
 void JoinsGiveTheirTablesRoom() {
   const auto peak = [](Session& session, const std::string& keys, const std::string& rows) {
     const auto result = session.Sql("SELECT count(*) AS n FROM " + rows + " f JOIN " + keys + " d ON f.k = d.k").Collect({.profile = true});
-    for (const auto& op : result.profile()->operators) if (op.name == "HashJoin") return static_cast<int64_t>(op.peak_working_bytes);
+    const auto profile = result.profile();
+    for (const auto& op : profile->operators) if (op.name == "HashJoin") return static_cast<int64_t>(op.peak_working_bytes);
     throw std::runtime_error("no join");
   };
   // One thread fills the table of a text one key after the other, and four put it together. Of numbers, each thread has its own part.
