@@ -6,6 +6,7 @@
 #include "list_unnest.h"
 #include "sort.h"
 #include "stored_rows.h"
+#include "build_range.h"
 #include "timeseries/asof_join.h"
 #include "timeseries/left_first.h"
 #include "timeseries/window_join.h"
@@ -8944,6 +8945,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left_first = join->asof && !join->left.input->shared ? LeftFirst::Make(*join, limit, contexts) : nullptr;
     auto right_waiting = left_first ? left_first->conditions() : OnRightRows(*join, *plans.back(), waiting);
     if (only_row || !waiting.empty()) waiting = BesideRow(*join, *plans.back(), waiting, only_row);
+    const auto build_range = !join->asof && !join->left.input->shared ? BuildRange::Make(*join, built) : nullptr;
+    if (build_range) build_range->AddTo(waiting);
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
                  probe_filters ? probe_filters : filters, choices, std::move(waiting));
     waiting = {};
@@ -8993,7 +8996,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     stages.push_back({join->asof && join->asof->aggregates ? MakeWindowJoinPipeline(join, left, right, joined, built, contexts, std::move(left_first))
                       : join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts, std::move(left_first))
                                    : MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters),
-                                                      BindSourceBounds(*join), only_row),
+                                                      BindSourceBounds(*join), only_row, build_range),
                       joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
