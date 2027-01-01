@@ -3442,8 +3442,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       part(e.otherwise);
       for (const auto& field : e.fields) part(field);
     };
+    // The scan gives these as the numbers of dictionary entries, and this stage only hands them on. So such a text takes what a number
+    // takes. But a join writes out all those of a batch at once, and with little memory it needs small batches for that.
+    const auto is_number = [&](size_t c) {
+      return output_->before_sort && std::ranges::find(projection.gathered_text, c) != projection.gathered_text.end();
+    };
     // A column that is passed on without a filter takes no memory. One of a scan is decoded.
-    const auto copied = [&](const BoundExpr& value) { return value.op != Op::Column || !plan_->predicates.empty() || scan; };
+    const auto copied = [&](const BoundExpr& value) {
+      if (value.op != Op::Column) return true;
+      return scan ? !is_number(projection.outputs[value.column]) : !plan_->predicates.empty();
+    };
     for (const auto& predicate : plan_->predicates) look(look, *predicate);
     for (const auto& value : plan_->values) {
       if (!copied(*value)) continue;
@@ -3458,7 +3466,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // need the text.
       const auto is_text = [&](size_t c) { return input_->scan->schema().fields[c].type.has_byte_offsets(); };
       found |= std::ranges::any_of(projection.filters, is_text) || std::ranges::any_of(projection.outputs, [&](size_t c) {
-        return is_text(c) &&
+        return is_text(c) && !is_number(c) &&
                std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end() &&
                std::ranges::find(projection.char_lengths, c) == projection.char_lengths.end();
       });
@@ -8632,6 +8640,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->accepts_coded_text = text_masks.coded;
         destination->counted_text = text_masks.counted;
         destination->gathers_text = TextsToGather(stage->schema, **next);
+        destination->before_sort = !(*next)->order.empty();
       }
       // The batches of a scan carry their places, and need not wait for each other.
       if (by_place && input->scan && !stage->row_limit) {
