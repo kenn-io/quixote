@@ -908,17 +908,23 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   `q.ts <= t.ts AND q.ts > t.ts - INTERVAL 5 MINUTE`, `x BETWEEN r.low AND r.high`, or
   only one end. The value to look for can be calculated, but from the columns of one
   table. Or write the distance: `t.ts - q.ts < INTERVAL 5 MINUTE` and
-  `abs(a.day - b.day) <= 7` are ranges as well. With a distance of floating-point
-  numbers or decimals, or with two ranges and an `OR`, the join tests all rows with
-  equal keys. Without an equality and a range between the two tables, it tests every
+  `abs(a.day - b.day) <= 7` are ranges as well. With a distance of decimals, or with two
+  ranges and an `OR`, the join tests all rows with equal keys. Without an equality and
+  a range between the two tables, it tests every
   pair of rows, so its time grows with the product of their row counts. Comparisons of
   numbers, dates and times are much faster there than functions and texts. Without an
-  equality, the join keeps one of the tables in memory
-  and does not spill. An outer join keeps the one it estimates to be smaller.
+  equality, the join keeps one of the tables in memory. If that does not fit, it goes to
+  disk if there is a range, and else the query fails. An outer join keeps the table that it
+  estimates to be smaller.
   A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
   condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
   same rows as a `SEMI JOIN` and is much faster, and so is `WHERE NOT EXISTS` in
   place of an `ANTI JOIN`.
+- In `a JOIN b ON a.x + 1 = b.y`, a row whose `a.x + 1` does not fit into its integer type
+  has no partner in `b`, because no value of `b.y` is equal to it. The same holds for such an
+  equality in `WHERE` and in `EXISTS`. In all other places it is an
+  [error](semantics.md#types-and-overflow): if both sides calculate, as two such numbers could
+  be equal, and in a part of an `OR`.
 - A name in `ON` belongs to the two sides of its join, and never to a table that is
   joined later. Among inner joins it can also belong to a table before them, as in
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
@@ -1015,6 +1021,14 @@ order of the list says nothing about the order in which they happen:
   Parquet pruning and SIMD range selection. A condition on the first table of a
   `LEFT JOIN` filters that table before the join. If `WHERE` drops every row that
   found no match, a `LEFT JOIN` is planned as a `JOIN`.
+- **Conditions of `ON` on one table.** In `ON a.k = b.k AND a.x > 5`, the second
+  condition is tested once for each row of `a`, and not for each pair of rows with equal
+  keys. If rows that fail it still come out, as in a `LEFT JOIN`, `EXPLAIN` says
+  `partners only for left rows that pass a filter`. That takes some memory in each
+  thread. If the memory limit is below 4 MiB for each thread and each table with such a
+  condition, the pairs are tested, which can take several times as long. They are also
+  tested for a condition that can stop the query with an error, such as `a.x + 1 > 5`
+  if the sum is too large.
 - **Correlated subquery scoping and self-group rewrites.** Scopes correlated
   aggregate subqueries to matching outer keys when the outer side is smaller,
   and answers a subquery about a row's own group from the outer rows.
@@ -1031,7 +1045,7 @@ order of the list says nothing about the order in which they happen:
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
 The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare SQL with Quixote's hand-written plans for
-all 22 TPC-H queries. With Quixote 0.6.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
+all 22 TPC-H queries. With Quixote 0.8.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.29 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.08 s<!-- /benchmarks -->.
 
 ## Known limits
 

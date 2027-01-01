@@ -13,13 +13,13 @@
 #include "kernels_ext.h"
 #include "nested_key.h"
 #include "query.h"
-#include "sort.h"
 #include "string_search_block.h"
 #include "temporal.h"
 
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include "quixote/error.h"
@@ -143,6 +143,12 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
+Expr detail::ExprAccess::LookUpKey(Expr key) {
+  const auto* e = key.node_.get();
+  while (e->op == Op::Cast && e->left) e = e->left.get();
+  const bool computes = e->op == Op::Add || e->op == Op::Subtract || e->op == Op::Multiply || e->op == Op::Negate;
+  return computes ? Make({.op = Op::LookUpKey, .left = key.node_}) : key;
+}
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
   return Make({Op::NullIf, {}, only_nulls ? kCastOfSql | kCastOnlyNulls : kCastOfSql, std::move(type), a.node_, b.node_});
 }
@@ -860,6 +866,9 @@ void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
 }
 
 bool CanOverflow(const BoundExpr& e);
+
+// See ExprAccess::LookUpKey. If the key is converted to a wider type, it is computed there, where it can have a partner.
+std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key);
 
 // For two values that no operator `op` takes, or no comparison.
 [[noreturn]] void ThrowOperands(Op op, const Type& a, const Type& b) {
@@ -1731,6 +1740,11 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     result->nullable = left.field.nullable || op != Op::Count;
     result->type = op == Op::StringAgg ? item : AggregateType(op, item);
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::LookUpKey) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    auto key = KeyThatFits(left.expr);
+    const bool nullable = key->nullable;
+    return {std::move(key), {left.field.name, left.field.type, nullable}};
   }();
   if (node.op == Op::NullIf) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto right = Bind(*node.right, input, false, extract);
@@ -2762,6 +2776,31 @@ bool CanOverflow(const BoundExpr& e) {
   const auto type = IntegerRange(e.type);
   return least < type.first || most > type.second;
 }
+std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key) {
+  auto e = key;
+  const auto holds = [](const Type& type, const Type& other) {
+    return type.integer_bits() && other.integer_bits() && IntegerRange(type).first <= IntegerRange(other).first && IntegerRange(type).second >= IntegerRange(other).second;
+  };
+  while (e->op == Op::Cast && holds(e->type, e->left->type)) e = e->left;
+  if (!e->can_overflow || CanFailOnAnyRow(*e->left, Overflow::Fails) || (e->right && CanFailOnAnyRow(*e->right, Overflow::Fails))) return key;
+  auto wide = std::make_shared<BoundExpr>(*e);
+  const auto widen = [&](std::shared_ptr<const BoundExpr>& operand) {
+    if (!operand || operand->type == key->type) return;
+    auto cast = std::make_shared<BoundExpr>(BoundExpr{Op::Cast, key->type, operand->nullable});
+    cast->left = operand;
+    operand = std::move(cast);
+  };
+  if (e->type != key->type) {
+    wide->type = key->type;
+    widen(wide->left);
+    widen(wide->right);
+    wide->can_overflow = CanOverflow(*wide);
+  }
+  if (!wide->can_overflow) return wide;
+  auto out = std::make_shared<BoundExpr>(BoundExpr{Op::LookUpKey, key->type, true});
+  out->left = std::move(wide);
+  return out;
+}
 bool NeverZero(const BoundExpr& expr) {
   const auto& e = WithoutIntegerCasts(expr);
   if (e.op == Op::Literal && e.type.id() == TypeId::Decimal128) return e.decimal != 0;
@@ -2873,6 +2912,8 @@ int Direction(const BoundExpr& e) {
 
 bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
+  // Its last step gives NULL where it fails. What is in its operands now can be more than when it was made.
+  if (e.op == Op::LookUpKey) return CanFailOnAnyRow(*e.left->left, overflow) || (e.left->right && CanFailOnAnyRow(*e.left->right, overflow));
   // The operand of another operator, unlike a result, is not stored as text.
   const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
@@ -2906,6 +2947,7 @@ Int128 LargestInteger(const BoundExpr& e) {
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
   const auto may = [](const auto& part) { return part && MayOverflow(*part); };
+  if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
   return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
 }
 
@@ -3753,18 +3795,10 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   return plan;
 }
 
-// Whether a stage sorts by a column that the stage before made for this, the key of a list, struct or map.
-static bool SortsByNestedKeys(const BoundPlan& sort) {
-  return sort.upstream && std::ranges::any_of(sort.order, [&](const auto& key) {
-    return key.column < sort.upstream->values.size() && sort.upstream->values[key.column]->op == Op::EncodeKey;
-  });
-}
-
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
-  // A sort by the keys of lists ends with a projection that drops them. The limit goes below it, next to the sort,
-  // which then keeps only the first rows. That pays as long as they are few: beyond that a sort of all rows is faster.
-  if (input.upstream && SortsByNestedKeys(*input.upstream) && rows <= RowOrder::run_rows && offset <= RowOrder::run_rows - rows &&
-      !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
+  // A selection of columns can stand after a sort, for example to drop the keys. The limit goes below it, next to the sort,
+  // which then keeps only the rows up to the end of the page.
+  if (input.upstream && !input.upstream->order.empty() && !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
       input.distinct == BoundPlan::Distinct::None && std::ranges::all_of(input.values, [](const auto& v) { return v->op == Op::Column; })) {
     auto plan = input;
     plan.upstream = std::make_shared<BoundPlan>(BindLimit(*input.upstream, rows, offset));
@@ -4334,26 +4368,46 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
   return projection;
 }
 
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types) {
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types,
+                        std::span<const uint8_t> char_length_columns) {
   // Direct projections and aggregate operands can use the same length slot.
-  // Leave a slot alone if any key or other output needs the actual strings.
+  // Leave a slot alone if any key or other output needs the actual strings or mixes byte/char lengths.
   auto length = [&](const auto& expr) -> const BoundExpr* {
     const auto* arg = plan.aggregate ? expr->left.get() : expr.get();
-    if (!arg || arg->op != Op::ByteLength || arg->left->op != Op::Column) return nullptr;
-    const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
-    return ok ? arg : nullptr;
+    if (!arg || !arg->left || arg->left->op != Op::Column) return nullptr;
+    if (arg->op == Op::ByteLength) {
+      const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
+      return ok ? arg : nullptr;
+    }
+    if (arg->op == Op::Length && arg->left->type.is_text()) {
+      const size_t phys = projection.outputs[arg->left->column];
+      if (phys < char_length_columns.size() && char_length_columns[phys]) return arg;
+    }
+    return nullptr;
   };
   if (std::ranges::none_of(plan.values, length)) return;
-  std::vector<bool> needs_bytes(projection.outputs.size());
-  auto keep = [&](size_t slot) { needs_bytes[slot] = true; };
-  for (const auto& key : plan.keys) VisitColumnRefs(*key, keep);
-  for (const auto& value : plan.values)
-    if (!length(value)) VisitColumnRefs(*value, keep);
+  enum Kind : uint8_t { kNone = 0, kByte = 1, kChar = 2, kBlocked = 3 };
+  std::vector<uint8_t> kinds(projection.outputs.size(), kNone);
+  auto block = [&](size_t slot) { kinds[slot] = kBlocked; };
+  for (const auto& key : plan.keys) VisitColumnRefs(*key, block);
+  for (const auto& value : plan.values) {
+    if (const auto* arg = length(value)) {
+      const size_t slot = arg->left->column;
+      const uint8_t want = arg->op == Op::ByteLength ? kByte : kChar;
+      if (kinds[slot] == kNone) kinds[slot] = want;
+      else if (kinds[slot] != want) kinds[slot] = kBlocked;
+    } else {
+      VisitColumnRefs(*value, block);
+    }
+  }
   for (auto& value : plan.values) {
     const auto* arg = length(value);
-    if (!arg || needs_bytes[arg->left->column]) continue;
-    const auto slot = arg->left->column;
-    projection.byte_lengths.push_back(projection.outputs[slot]);
+    if (!arg) continue;
+    const size_t slot = arg->left->column;
+    if (kinds[slot] != kByte && kinds[slot] != kChar) continue;
+    auto& target = kinds[slot] == kByte ? projection.byte_lengths : projection.char_lengths;
+    const size_t phys = projection.outputs[slot];
+    if (std::ranges::find(target, phys) == target.end()) target.push_back(phys);
     auto column = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, arg->nullable, slot});
     if (plan.aggregate) {
       auto aggregate = std::make_shared<BoundExpr>(*value);
@@ -4366,16 +4420,57 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_by
 }
 
 void ProjectCounts(const BoundPlan& plan, ScanProjection& projection) {
-  if (!plan.aggregate) return;
-  std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
-  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
-  for (const auto& key : plan.keys) reads(*key);
-  for (const auto& value : plan.values) {
-    if (value->op == Op::Count && value->left->op == Op::Column) counted[value->left->column] = true;
-    else reads(*value);
+  auto mark_validity_usage = [&](const BoundExpr& expr, std::vector<bool>& valid_used, std::vector<bool>& value_used) {
+    auto walk = [&](auto& self, const BoundExpr& e) -> void {
+      if ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left && e.left->op == Op::Column) {
+        if (e.left->column < valid_used.size()) valid_used[e.left->column] = true;
+        return;
+      }
+      if (e.op == Op::Column) {
+        if (e.column < value_used.size()) value_used[e.column] = true;
+        return;
+      }
+      if (e.left) self(self, *e.left);
+      if (e.right) self(self, *e.right);
+      if (e.otherwise) self(self, *e.otherwise);
+      for (const auto& f : e.fields) if (f) self(self, *f);
+    };
+    walk(walk, expr);
+  };
+  if (projection.filtering && !plan.predicates.empty()) {
+    std::vector<bool> valid_used(projection.filters.size()), value_used(projection.filters.size());
+    for (const auto& pred : plan.predicates) mark_validity_usage(*pred, valid_used, value_used);
+    for (size_t slot = 0; slot < valid_used.size(); ++slot)
+      if (valid_used[slot] && !value_used[slot]) projection.validity_filters.push_back(projection.filters[slot]);
   }
-  for (size_t slot = 0; slot < counted.size(); ++slot)
-    if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
+  if (!plan.order.empty() || plan.window) return;
+  std::vector<bool> valid_out(projection.outputs.size()), value_out(projection.outputs.size());
+  const auto reads_out = [&](const BoundExpr& expr) {
+    VisitColumnRefs(expr, [&](size_t slot) {
+      if (slot < value_out.size()) value_out[slot] = true;
+    });
+  };
+  for (const auto& key : plan.keys) reads_out(*key);
+  if (plan.aggregate) {
+    std::vector<bool> counted(projection.outputs.size()), needs_values(projection.outputs.size());
+    const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_values[slot] = true; }); };
+    for (const auto& key : plan.keys) reads(*key);
+    for (const auto& value : plan.values) {
+      if (value->op == Op::Count && value->left->op == Op::Column) {
+        counted[value->left->column] = true;
+        if (value->left->column < valid_out.size()) valid_out[value->left->column] = true;
+      } else {
+        reads(*value);
+        mark_validity_usage(*value, valid_out, value_out);
+      }
+    }
+    for (size_t slot = 0; slot < counted.size(); ++slot)
+      if (counted[slot] && !needs_values[slot]) projection.counted.push_back(projection.outputs[slot]);
+  } else {
+    for (const auto& value : plan.values) mark_validity_usage(*value, valid_out, value_out);
+  }
+  for (size_t slot = 0; slot < valid_out.size(); ++slot)
+    if (valid_out[slot] && !value_out[slot]) projection.validity_only.push_back(projection.outputs[slot]);
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct) {
@@ -4401,17 +4496,71 @@ void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool di
     }
     return;
   }
-  std::vector<bool> needs_text(projection.outputs.size());
-  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
-  for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
-  const auto counted = [&](const BoundExpr& value) { return distinct && IsDistinctAggregate(value.op) && value.left->op == Op::Column; };
-  for (const auto& value : plan.values) if (!counted(*value)) reads(*value);
-  const auto add = [&](const BoundExpr& column) {
-    if (column.op != Op::Column || !column.type.has_byte_offsets() || needs_text[column.column]) return;
-    projection.coded_text.push_back(projection.outputs[column.column]);
-    needs_text[column.column] = true;  // Listed once.
+  std::vector<bool> needs_text(projection.outputs.size()), uses_coded(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) {
+    VisitColumnRefs(expr, [&](size_t slot) {
+      if (slot < needs_text.size()) needs_text[slot] = true;
+    });
   };
-  for (const auto& key : plan.keys) add(*key);
-  for (const auto& value : plan.values) if (counted(*value)) add(*value->left);
+  auto visit_value = [&](auto& self, const BoundExpr& expr) -> void {
+    if ((expr.op == Op::IsNull || expr.op == Op::IsNotNull) && expr.left && expr.left->op == Op::Column) {
+      if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+      return;
+    }
+    if ((expr.op == Op::Equal || expr.op == Op::NotEqual || expr.op == Op::Less || expr.op == Op::LessEqual) &&
+        expr.left && expr.right) {
+      const bool l_col = expr.left->op == Op::Column && expr.left->type.has_byte_offsets();
+      const bool r_col = expr.right->op == Op::Column && expr.right->type.has_byte_offsets();
+      if (l_col && expr.right->op == Op::Literal) {
+        if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+        return;
+      }
+      if (r_col && expr.left->op == Op::Literal) {
+        if (expr.right->column < uses_coded.size()) uses_coded[expr.right->column] = true;
+        return;
+      }
+      if (l_col && r_col) {
+        if (expr.left->column < uses_coded.size()) uses_coded[expr.left->column] = true;
+        if (expr.right->column < uses_coded.size()) uses_coded[expr.right->column] = true;
+        return;
+      }
+    }
+    if (expr.op == Op::Column) {
+      if (expr.column < needs_text.size()) needs_text[expr.column] = true;
+      return;
+    }
+    if (expr.left) self(self, *expr.left);
+    if (expr.right) self(self, *expr.right);
+    if (expr.otherwise) self(self, *expr.otherwise);
+    for (const auto& f : expr.fields) if (f) self(self, *f);
+  };
+  for (const auto& key : plan.keys) {
+    if (key->op == Op::Column) {
+      if (key->column < uses_coded.size() && key->type.has_byte_offsets()) uses_coded[key->column] = true;
+    } else {
+      reads(*key);
+    }
+  }
+  for (const auto& value : plan.values) {
+    if ((value->op == Op::Count || value->op == Op::Min || value->op == Op::Max || value->op == Op::AnyValue ||
+         (distinct && IsDistinctAggregate(value->op))) &&
+        value->left && value->left->op == Op::Column) {
+      if (value->left->column < uses_coded.size() && value->left->type.has_byte_offsets())
+        uses_coded[value->left->column] = true;
+    } else if (value->op == Op::KeepFirst && value->left && value->left->op == Op::StructPack) {
+      for (const auto& f : value->left->fields) {
+        if (f && f->op == Op::Column && f->type.has_byte_offsets()) {
+          if (f->column < uses_coded.size()) uses_coded[f->column] = true;
+        } else if (f) {
+          visit_value(visit_value, *f);
+        }
+      }
+    } else {
+      visit_value(visit_value, *value);
+    }
+  }
+  for (size_t slot = 0; slot < uses_coded.size(); ++slot) {
+    if (uses_coded[slot] && !needs_text[slot]) projection.coded_text.push_back(projection.outputs[slot]);
+  }
 }
 }  // namespace quixote::detail

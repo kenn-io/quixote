@@ -264,6 +264,8 @@ The runtime reserves addresses for this memory, far more than it can ever use:
 No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
 column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
 instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
+If the program crashes, neither these addresses nor the rows in them are in its
+core dump on Linux.
 
 ## Match rows by time
 

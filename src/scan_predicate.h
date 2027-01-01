@@ -40,6 +40,8 @@ bool IsNonThrowingScanExpr(const BoundExpr&, Overflow overflow = Overflow::Fails
 // Whether the operator gives a part of its first operand, a text.
 bool TakesPart(Op op);
 void SplitScanConjunctions(BoundPlan&);
+// One condition of one or more, as a balanced tree, so that many of them do not nest deeply.
+std::shared_ptr<const BoundExpr> AllOf(std::span<const std::shared_ptr<const BoundExpr>> conditions);
 // The conditions of a filter over rows in memory, with the simple ones on numbers before the first costly one on a text,
 // as far as no error can appear or vanish by that. All others keep their order. Nothing if none moves. Not for a scan of
 // a file: a condition on a text can cost nothing there, because the scan tests each entry of a dictionary once, and

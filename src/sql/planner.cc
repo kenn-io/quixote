@@ -1061,8 +1061,9 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
     auto lb = BindExpr(st, la, left.columns);
     auto rb = BindExpr(st, ra, right.columns);
     auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
-    add_key(std::move(lu.expr), left, left_keys, left_computed);
-    add_key(std::move(ru.expr), right, right_keys, right_computed);
+    auto [lk, rk] = LookUpKeys(left.columns, std::move(lu.expr), right.columns, std::move(ru.expr));
+    add_key(std::move(lk), left, left_keys, left_computed);
+    add_key(std::move(rk), right, right_keys, right_computed);
   }
   // Leave an input that already has exactly its columns as it is. A projection between
   // two joins, even one that changes nothing but a name, is a pipeline stage of its own.
@@ -1526,8 +1527,9 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
         detail::ExprAccess::Get(ru.expr).op != detail::Op::Column) plain_keys = false;
     std::string lk = st.FreshCol("__jk");
     std::string rk = st.FreshCol("__jk");
-    lproj.push_back(std::move(lu.expr).Alias(lk));
-    rproj.push_back(std::move(ru.expr).Alias(rk));
+    auto [lkey, rkey] = LookUpKeys(left.columns, std::move(lu.expr), right.columns, std::move(ru.expr));
+    lproj.push_back(std::move(lkey).Alias(lk));
+    rproj.push_back(std::move(rkey).Alias(rk));
     lkeys.push_back(std::move(lk));
     rkeys.push_back(std::move(rk));
   }

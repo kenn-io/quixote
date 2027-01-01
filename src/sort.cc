@@ -831,13 +831,12 @@ class SortState {
         buffered_(resource_.get()), buffered_numbers_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
-        collected_(collected_resource_.get()),
+        collected_(collected_resource_.get()), position_(plan_->row_offset), offset_(plan_->row_offset),
         emit_collected_(collected_resource_.get()),
         emit_ring_(resource_.get()),
         emit_resources_(resource_.get()), sources_(budget_->state()), emit_chunk_rows_(std::max<std::size_t>(1, steps.output)) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
     heap_ = plan_->row_limit && *plan_->row_limit <= steps.heap;
-    if (heap_) position_ = plan_->row_offset;
     if (resource_->ledger()->spill) {
       external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get(), *plan_);
       external_->output_chunk_rows = emit_chunk_rows_;
@@ -950,10 +949,7 @@ class SortState {
         batch_numbers_.push_back(batch_ordinal);
         if (external_) claims_.Has(claims_.has() + OwnBytes(*batch));
         // Before the sort makes anything else for these rows.
-        if (plan_->row_limit && UseHeap()) {
-          query.Wake();
-          return InvokeResult::Ready;
-        }
+        if (plan_->row_limit && MakeRoom(query)) return InvokeResult::Ready;
         // KeyOrder builds its index in source order from the batches.
         // Only the dictionary sort needs one during input.
         if (ranks_ && !AddToRanks(index)) DropRanks();
@@ -986,7 +982,7 @@ class SortState {
         if (external_ && !heap_ && !external_->flush && cut_.rows) {
           ForgetOrder();
           BeginRun();
-        } else if (!RetryWithHeap()) {
+        } else if (!CutForOrder(query) && !RetryWithHeap()) {
           throw;
         }
         query.Wake();
@@ -1396,9 +1392,10 @@ class SortState {
     return memory.Free(claims_.OthersNeed()) < grows;
   }
 
-  // They make a run like any other, and the last one. So it only has to be read.
+  // They make a run like any other, and the last one. So it only has to be read. The rows before an offset are not in it.
   void WriteRest() {
     external_->run_position = position_;
+    offset_ = 0;
     external_->flush = true;
     run_batches_ = batches_.size();
     position_ = emit_output_rows_ = 0;
@@ -2109,8 +2106,9 @@ class SortState {
   // A sort with a limit that is too large for a heap. It collects rows like any other sort. Once it has several times as
   // many as the limit, it looks for a bound: a row with at least that many before it. Neither the bound nor any row after
   // it can be in the result. Once such a row leaves out nine of ten rows, the sort drops those it has and new ones that
-  // come after it. So its time and memory depend on the limit more than on the input. If memory is short nevertheless, it
-  // can go on with a heap, which is slow for a large limit but needs no more than an index of that many rows.
+  // come after it. So its time and memory depend on the limit more than on the input. If memory is short and the sort cannot
+  // write to disk, it does so as soon as it has twice as many rows as the limit, and again each time. Only if that does not
+  // help, it goes on with a heap, which is slow for a large limit.
   struct Bound {
     explicit Bound(std::pmr::memory_resource* resource) : keys(resource) {}
     std::pmr::vector<Column> keys;  // One row. Only the columns of the sort keys have it, the others are empty.
@@ -2121,10 +2119,12 @@ class SortState {
     Phase phase = Phase::None;
     std::optional<Bound> bound, candidate;
     uint64_t rows = 0, before = 0;  // The rows that the sort has, and those before the candidate.
+    uint64_t had = 0;               // The rows that it had when it began to copy.
     uint64_t next = 0;              // How many rows it has when it looks again.
     size_t first = 0;               // The first batch of a pass. Those before it have been cut.
     bool exact = false;
     bool drops = false;             // Whether new rows have to come before the bound.
+    bool for_room = false;          // Memory is short. So a pass has to leave out a fifth of the rows at least.
   };
   static constexpr uint64_t kCopyRows = 10;
   // The number of a batch of which no row comes before the bound.
@@ -2141,10 +2141,11 @@ class SortState {
     return MakeSinkBatch(budget_, plan_->schema, rows, columns);
   }
 
-  // Whether the rest of the rows goes through a heap, after those that the sort has. That can take many times as long as to
-  // sort all rows, so it is only for the case that they do not fit. A sort that can write to disk does that, unless the
-  // heap is small. The last batch has no index yet.
-  bool UseHeap() {
+  // Lets go of rows after the limit if memory is short. Then a pass of all contexts has begun, or the rest of the rows goes
+  // through a heap, after those that the sort has. That can take many times as long as to sort all rows, so it is only for the
+  // case that nothing else helps. A sort that can write to disk does that, unless the heap is small. The last batch has no index
+  // yet.
+  bool MakeRoom(QueryState& query) {
     const auto limit = *plan_->row_limit;
     if (cut_.rows <= limit || cut_.rows - limit <= limit) return false;
     const auto& state = *budget_->state();
@@ -2163,9 +2164,25 @@ class SortState {
       const bool many = batches * note >= double(state.limit) / 16 && expected > double(state.limit) / 4;
       if (!many && (state.Used() < state.limit / 3 ||
                     std::ranges::none_of(batches_, [&](const Batch& batch) { return TakesMemory(batch); }))) return false;
+      if (!many && StartCutForRoom(query)) return true;
     }
     StartHeap();
+    query.Wake();
     return true;
+  }
+
+  bool StartCutForRoom(QueryState& query) {
+    cut_.for_room = true;
+    if (StartCut()) StartCutPass(query, Cut::Phase::Count, batches_.size());
+    else cut_.for_room = false;
+    return cut_.for_room;
+  }
+
+  // The index of all rows did not fit. One of about as many as the limit can.
+  bool CutForOrder(QueryState& query) {
+    if (heap_ || external_ || !plan_->row_limit || cut_.rows / 5 * 4 <= *plan_->row_limit) return false;
+    ForgetOrder();
+    return StartCutForRoom(query);
   }
 
   // Whether any column of a batch counts towards the memory of the query. Those of a table in memory do not.
@@ -2192,7 +2209,7 @@ class SortState {
     cut_ = {};
   }
 
-  // The index of all rows did not fit. An index of as many as the limit may.
+  // No cut has helped. An index of as many rows as the limit may fit.
   bool RetryWithHeap() {
     if (heap_ || external_ || !plan_->row_limit || cut_.rows <= *plan_->row_limit) return false;
     ForgetOrder();
@@ -2206,7 +2223,7 @@ class SortState {
     const auto limit = *plan_->row_limit;
     // A scan drops rows on all threads, so any bound helps it.
     const auto times = input_->channel->cutoff ? std::min<uint64_t>(4, cut_times_) : cut_times_;
-    if (cut_.rows / times < limit || cut_.rows < cut_.next) return false;
+    if (!cut_.for_room && (cut_.rows / times < limit || cut_.rows < cut_.next)) return false;
     cut_.next = 2 * cut_.rows;
     try {
       cut_.candidate = FindCandidate(limit);
@@ -2364,7 +2381,7 @@ class SortState {
       cut_.before = cut_before_.load(std::memory_order_relaxed);
       if (cut_.before < *plan_->row_limit) {
         // Too many rows tie with the candidate on the first key, or the sample was misleading.
-        if (std::exchange(cut_.exact, true)) return EndCut();
+        if (std::exchange(cut_.exact, true)) return EndCut(query);
         StartCutPass(query, Cut::Phase::Count, batches_.size());
         return InvokeResult::Ready;
       }
@@ -2372,9 +2389,9 @@ class SortState {
       if (auto* cutoff = input_->channel->cutoff.get())
         PublishCutoff(*cutoff, *plan_, cut_.bound->keys, 0, cut_.bound->number + cut_.bound->row);
       // To copy the rows that stay takes longer than to sort all, if they are many. The scan drops rows in any case.
-      if (cut_.before > cut_.rows / kCopyRows) return EndCut();
+      if (cut_.before > (cut_.for_room ? cut_.rows / 5 * 4 : cut_.rows / kCopyRows)) return EndCut(query);
       cut_.drops = true;
-      cut_.rows = 0;
+      cut_.had = std::exchange(cut_.rows, 0);
       ranks_.reset();
       order_.rows.clear();
       StartCutPass(query, Cut::Phase::Copy, batches_.size());
@@ -2394,11 +2411,11 @@ class SortState {
     if (cut_.phase == Cut::Phase::Copy) {
       indexed_batches_ = 0;
       cut_.next = 2 * cut_.rows;
-      return EndCut();
+      if (cut_.rows <= cut_.had / 5 * 4) cut_.for_room = false;
+      return EndCut(query);
     }
     cut_.phase = Cut::Phase::None;
-    if (UseHeap()) query.Wake();
-    else if (StartCut()) StartCutPass(query, Cut::Phase::Count, batches_.size());
+    if (!MakeRoom(query) && StartCut()) StartCutPass(query, Cut::Phase::Count, batches_.size());
     return InvokeResult::Ready;
   }
 
@@ -2438,9 +2455,17 @@ class SortState {
     return before;
   }
 
-  InvokeResult EndCut() {
+  InvokeResult EndCut(QueryState& query) {
     cut_.phase = Cut::Phase::None;
     cut_.candidate.reset();
+    if (cut_.for_room) {
+      // It did not help enough. If the input has ended, its end comes once more after the rows that the heap takes.
+      StartHeap();
+      input_finished_ = false;
+      query.Wake();
+      return InvokeResult::Ready;
+    }
+    if (input_finished_) cut_.bound.reset();  // As at the end of the input.
     MaybeFlush();  // The search took the place of a look at the memory after the last batch.
     return InvokeResult::Ready;
   }
@@ -2725,7 +2750,7 @@ class SortState {
       claims_.Needs(most);
       const auto free = SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()), kept = std::min(kept_free_, state.limit / 8);
       ext.parts = std::allocate_shared<MergeParts>(ResourceAllocator<MergeParts>(resource_), resource_.get(), MergeParts::Sort{
-          budget_, *plan_, ext.spill_schema, ext.words, ext.sizes, spill_ordinals_, output_->internal_sink && !collect_, FrameBudget(), output_->op,
+          budget_, *plan_, offset_, ext.spill_schema, ext.words, ext.sizes, spill_ordinals_, output_->internal_sink && !collect_, FrameBudget(), output_->op,
           [this](const Batch& batch) { return Give(batch); },
           [this](const Batch& batch, uint64_t begin, uint64_t rows) { return SliceBatch(batch, begin, rows); },
           [this](uint64_t bytes) { claims_.Needs(bytes); }});
@@ -2836,7 +2861,7 @@ class SortState {
   // would let that one fail, although the query works with less memory, where the merge does not fit and takes fewer runs.
   bool LeavesNothingAbove() const {
     return budget_->state()->StaysShort([&] {
-      return budget_->state()->Available() < std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
+      return budget_->state()->Available() < output_->reader_bytes + std::min(4 * external_->largest_frame, budget_->state()->limit / 8);
     });
   }
 
@@ -2892,8 +2917,8 @@ class SortState {
         auto rows = std::span<const SortRow>(order_.rows);
         // Intermediate runs keep the whole candidate prefix. Only a final
         // merge knows which ranks belong before the requested page.
-        if (ext.final_merge && ext.emitted < plan_->row_offset)
-          rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
+        if (ext.final_merge && ext.emitted < offset_)
+          rows = rows.subspan(std::min<uint64_t>(rows.size(), offset_ - ext.emitted));
         std::optional<Batch> batch;
         const auto mode = (ext.final_merge || !spill_ordinals_) ? MaterializeMode::Public : MaterializeMode::SpillFromRuns;
         try {
@@ -3065,7 +3090,8 @@ class SortState {
   bool from_end_ = false;  // KeepBest takes the rows of the pending batch from its end.
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
-  std::size_t position_ = 0, heap_size_ = 0;
+  std::size_t position_, heap_size_ = 0;
+  uint64_t offset_;  // How many rows the last merge has to leave out at the start.
   // Parallel materialization state. Protected by emit_mutex_ once emit_mode_
   // transitions from Pending to ParallelCollect or ParallelStream.
   std::atomic<EmitMode> emit_mode_{EmitMode::Pending};
@@ -5315,7 +5341,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
       size_t workers = 0;
       if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&
           *plan->row_limit <= std::clamp<uint64_t>(contexts * lazy->steps.heaps / 20, lazy->steps.heap, lazy->steps.heaps) &&
-          (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
+          input->channel) {
         const uint64_t k = *plan->row_limit, heaps_bytes = HeapsBytes();
         bool fixed_only = true;
         bool has_nested = false;
@@ -5377,7 +5403,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
   };
 }
 bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
-  const auto k = limit.row_limit.value_or(0), offset = limit.row_offset;
-  return !sort.order.empty() && k && (!offset || (k <= RowOrder::run_rows && offset <= RowOrder::run_rows - k));
+  const auto k = limit.row_limit.value_or(0);
+  return !sort.order.empty() && k && limit.row_offset <= UINT64_MAX - k;
 }
 }  // namespace quixote::detail

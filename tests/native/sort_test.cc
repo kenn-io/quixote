@@ -2136,7 +2136,7 @@ void HeapsTakeLongBatchesFromEitherEnd() {
   }
 }
 
-// With a small offset the sort leaves out the first rows itself, otherwise the next stage does.
+// The sort leaves out the rows before the offset itself.
 void OffsetsOfLongLimits() {
   constexpr int64_t kRows = 3000;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
@@ -4182,12 +4182,12 @@ void ParallelSortMaterializeStreamCloseAndLimitStop() {
     CHECK(retained.front() == 0 && retained.back() == 32767);
   }
 
-  // 2. Full sort feeding a streaming Limit with large offset (not pushed into TopK):
+  // 2. Full sort feeding a filter, and then a streaming Limit, which the sort does not know about:
   //    downstream Limit sets output->stopped mid-materialization.
   {
     auto runtime = MakeTestRuntime({4, 1, 64 << 20});
     Session session(runtime, 32 << 20);
-    auto result = session.FromTable(table).Sort({{"k"}}).Limit(100, 5000).Collect();
+    auto result = session.FromTable(table).Sort({{"k"}}).Filter({Col("k").Greater(Lit(int64_t{-1}))}).Limit(100, 5000).Collect();
     const auto vals = Values(result, 0);
     CHECK(vals.size() == 100);
     CHECK(vals.front() == 5000 && vals.back() == 5099);

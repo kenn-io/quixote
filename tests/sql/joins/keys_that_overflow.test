@@ -1,0 +1,196 @@
+# An integer outside of a type is equal to none in it. So a row whose key overflows has no partner, and that is no error, in any order of the
+# tables. tests/native/overflowing_keys_test.cc compares this with sums that cannot overflow.
+
+statement ok
+CREATE TABLE a AS SELECT * FROM (VALUES (1::BIGINT, 1::INTEGER, '1'), (2, 2, '2'), (9223372036854775807, -2147483648, 'x'), (NULL, 7, '4')) AS v(id, i, t)
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (2::BIGINT, 2::INTEGER), (3, 3), (9223372036854775807, 4), (-9223372036854775808, 5), (NULL, 6), (2147483648, 7)) AS v(id, i)
+
+statement ok
+CREATE TABLE c AS SELECT * FROM (VALUES (1::BIGINT), (2), (5)) AS v(id)
+
+# DuckDB fails.
+skipif duckdb
+query
+SELECT a.id, b.id AS other FROM a JOIN b ON a.id + 1 = b.id ORDER BY ALL
+----
+id int64  other int64
+1         2
+2         3
+
+# DuckDB fails.
+skipif duckdb
+query
+SELECT a.id, b.id AS other FROM a, b WHERE b.id = a.id + 1 ORDER BY ALL
+----
+id int64  other int64
+1         2
+2         3
+
+# DuckDB fails.
+skipif duckdb
+query
+SELECT a.id, b.id AS other FROM a LEFT JOIN b ON a.id + 1 = b.id ORDER BY ALL
+----
+id int64             other int64
+1                    2
+2                    3
+9223372036854775807  NULL
+NULL                 NULL
+
+# DuckDB fails.
+skipif duckdb
+query
+SELECT a.id, b.id AS other FROM a FULL JOIN b ON a.id + 1 = b.id ORDER BY ALL
+----
+id int64             other int64
+1                    2
+2                    3
+9223372036854775807  NULL
+NULL                 -9223372036854775808
+NULL                 2147483648
+NULL                 9223372036854775807
+NULL                 NULL
+NULL                 NULL
+
+# DuckDB fails.
+skipif duckdb
+query
+SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.id = a.id + 1) ORDER BY ALL
+----
+id int64
+1
+2
+
+# The key is known, and equal to none. So the row stays, as the one without a key does. DuckDB fails.
+skipif duckdb
+query
+SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id + 1) ORDER BY ALL
+----
+id int64
+9223372036854775807
+NULL
+
+# The join with c drops the row with the largest id. It may come first or last.
+query
+SELECT c.id, b.id AS other FROM c JOIN a ON a.id = c.id JOIN b ON b.id = a.id + 1 ORDER BY ALL
+----
+id int64  other int64
+1         2
+2         3
+
+query
+SELECT c.id, b.id AS other FROM b JOIN a ON b.id = a.id + 1 JOIN c ON a.id = c.id ORDER BY ALL
+----
+id int64  other int64
+1         2
+2         3
+
+# The other side is wider, and has the number that does not fit into an INTEGER. DuckDB fails.
+skipif duckdb
+query
+SELECT a.i, b.id FROM a JOIN b ON -(a.i) = b.id
+----
+i int64      id int64
+-2147483648  2147483648
+
+# DuckDB fails.
+skipif duckdb
+query
+SELECT a.i, b.i AS other FROM a LEFT JOIN b ON -(a.i) = b.i ORDER BY ALL
+----
+i int64      other int64
+-2147483648  NULL
+1            NULL
+2            NULL
+7            NULL
+
+# As a value, too. DuckDB fails.
+skipif duckdb
+query
+SELECT id, EXISTS (SELECT 1 FROM b WHERE b.id = a.id + 1) AS found, NOT EXISTS (SELECT 1 FROM b WHERE b.id = a.id + 1 AND b.i > a.i) AS missing FROM a ORDER BY ALL
+----
+id int64             found boolean  missing boolean
+1                    true           false
+2                    true           false
+9223372036854775807  false          true
+NULL                 false          true
+
+# The sum of a subquery comes into the key here, and the last step gives the largest id again. So its overflow must not make the row lose
+# its partner.
+statement error Invalid
+SELECT a.id, b.id AS other FROM a JOIN (SELECT id, id + 1 AS k FROM a) s USING (id) LEFT JOIN b ON s.k - 1 = b.id
+----
+integer overflow
+
+statement error Invalid
+WITH s AS (SELECT id, k * 1 AS k FROM (SELECT id, id + 1 AS k FROM a)) SELECT a.id FROM a JOIN s USING (id) WHERE EXISTS (SELECT 1 FROM b WHERE b.id = s.k - 1)
+----
+integer overflow
+
+# An equality beside an OR looks nothing up. It is a condition like any other.
+statement error Invalid
+SELECT a.id, b.id AS other FROM a FULL JOIN b ON a.id + 1 = b.id OR a.i = b.i
+----
+integer overflow
+
+# Two sums outside of the type can be equal, so these stay an error.
+statement error Invalid
+SELECT count(*) AS n FROM a JOIN b ON a.id + 1 = b.id + 1
+----
+integer overflow
+
+# What comes after a sum that does not fit could fit again.
+statement error Invalid
+SELECT count(*) AS n FROM a JOIN b ON (a.id + 1) - 1 = b.id
+----
+integer overflow
+
+# The value itself is wanted.
+statement error Invalid
+SELECT a.id + 1 AS next, b.id FROM a LEFT JOIN b ON a.id + 1 = b.id
+----
+integer overflow
+
+statement error Invalid
+SELECT a.id FROM a LEFT JOIN b ON a.id + 1 = b.id WHERE a.id + 1 > 5
+----
+integer overflow
+
+# Where NULL counts as equal to NULL, or as unknown, a key that overflows must not become one.
+statement error Invalid
+SELECT a.id FROM a JOIN b ON a.id + 1 IS NOT DISTINCT FROM b.id
+----
+integer overflow
+
+statement error Invalid
+SELECT id FROM a WHERE id + 1 NOT IN (SELECT id FROM b WHERE id IS NOT NULL)
+----
+integer overflow
+
+statement error Invalid
+SELECT id + 1 AS n FROM a INTERSECT SELECT id FROM b
+----
+integer overflow
+
+statement error Invalid
+SELECT id + 1 AS n FROM a EXCEPT SELECT id FROM b
+----
+integer overflow
+
+statement error Invalid
+SELECT id + 1 AS n, count(*) AS rows FROM a GROUP BY 1
+----
+integer overflow
+
+statement error Invalid
+SELECT count(*) AS n FROM (SELECT id + 1 AS n FROM a) x FULL JOIN (SELECT id AS n FROM b) y USING (n)
+----
+integer overflow
+
+# Another error stays one.
+statement error Invalid
+SELECT count(*) AS n FROM a JOIN b ON a.t::BIGINT + 1 = b.id
+----
+cannot be converted

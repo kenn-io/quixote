@@ -83,6 +83,16 @@ inline std::pmr::string& CollectedBytes(Accumulator& state, AggregateStorage& st
   state.sum = storage.strings.size();
   return storage.strings.emplace_back();
 }
+// Makes room for so many more bytes. A string doubles like any other, but if there is no memory for a large one twice its size, it
+// grows by half, or by an eighth, or only as far as it has to.
+void GrowCollected(std::pmr::string& values, size_t more);
+inline void MakeRoom(std::pmr::string& values, size_t more) {
+  constexpr size_t kLargeString = 64 << 10;
+  if (values.capacity() >= kLargeString && values.capacity() - values.size() < more) [[unlikely]] GrowCollected(values, more);
+}
+// The most bytes that a row adds to what an aggregate collects, if all of its values are numbers: a quantile, or a list with its
+// condition and its sort keys.
+std::optional<size_t> MostCollected(const Type& type);
 // Collects a batch of numbers if they are already in their stored representation.
 bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selection selection, const RowStates& to);
 // Appends the state that a StoresBytes aggregate has after this row alone.
@@ -201,7 +211,9 @@ void CollectGroupedNumbers(const RowStates& to, size_t rows, size_t width, Get g
     const auto* data = get(r);
     if (!data) continue;
     auto& state = to.states[to.ids[r] * to.stride];
-    CollectedBytes(state, to.storage).append(data, width);
+    auto& out = CollectedBytes(state, to.storage);
+    MakeRoom(out, width);
+    out.append(data, width);
     ++state.count;
   }
 }

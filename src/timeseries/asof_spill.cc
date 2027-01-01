@@ -71,6 +71,11 @@ AsofSpill::AsofSpill(std::shared_ptr<BudgetResource> resource, std::shared_ptr<Q
   auto by_number = std::make_shared<BoundPlan>(BindInput(matched_schema_));
   by_number->order.push_back({matched_schema_.fields.size() - 1, false, false});
   rows_->ordered_output = ordered;
+  // Each batch has a list of its columns. With many columns and little memory these lists take more than the rows. Match() has about
+  // eight of them at once, and Deliver() and a projection above it have a few. The sorts must not take the room for them: with a little
+  // more memory one more run fits into their last merge, and then the join would fail, although it works with less.
+  sorted_->reader_bytes = 10 * rows_schema_.fields.size() * sizeof(Column);
+  ordered_->reader_bytes = 4 * matched_schema_.fields.size() * sizeof(Column);
   // The sorts take their sizes from the thread that makes them.
   const auto before = std::exchange(sort_step_rows, steps);
   sort_rows_ = MakeSortPipeline(std::make_shared<Input>(rows_schema_, rows_), std::move(by_time), sorted_, false, contexts);
@@ -182,6 +187,7 @@ InvokeResult AsofSpill::Feed(QueryState& query, OutputState& left, OutputState& 
 // Some of the columns. All of them can have nulls here, those of the other input.
 Batch AsofSpill::View(const Batch& batch, std::span<const size_t> slots) const {
   std::pmr::vector<Column> columns(resource_.get());
+  columns.reserve(slots.size());
   for (const auto slot : slots) columns.push_back(Columns(batch)[slot]);
   return MakeSinkBatch(budget_, Pick(rows_schema_, slots), batch.num_rows(), columns);
 }
@@ -255,6 +261,7 @@ InvokeResult AsofSpill::Match(QueryState& query) {
   }
   if (!nothing_) {
     std::pmr::vector<Column> columns(resource_.get());
+    columns.reserve(rows_schema_.fields.size());
     for (const auto& field : rows_schema_.fields) columns.push_back(NullColumn(budget_, field.type, 1));
     nothing_ = MakeSinkBatch(budget_, rows_schema_, 1, columns);
   }
@@ -288,12 +295,16 @@ InvokeResult AsofSpill::Match(QueryState& query) {
     } else rights.push_back({Nothing, 0});
   }
   if (!lefts.empty()) {
-    const auto left = View(*current_, left_out_);
-    const Batch right[] = {View(*nothing_, right_out_), View(kept_ ? *kept_ : *nothing_, right_out_),
-                           View(*current_, right_out_)};
-    const auto a = MaterializeRows(budget_, resource_.get(), left_schema_, {&left, 1}, lefts, true);
-    const auto b = MaterializeRows(budget_, resource_.get(), right_schema_, right, rights, true);
+    const auto a = [&] {
+      const auto left = View(*current_, left_out_);
+      return MaterializeRows(budget_, resource_.get(), left_schema_, {&left, 1}, lefts, true);
+    }();
+    const auto b = [&] {
+      const Batch right[] = {View(*nothing_, right_out_), View(kept_ ? *kept_ : *nothing_, right_out_), View(*current_, right_out_)};
+      return MaterializeRows(budget_, resource_.get(), right_schema_, right, rights, true);
+    }();
     std::pmr::vector<Column> out(resource_.get());
+    out.reserve(matched_schema_.fields.size());
     size_t next_left = 0, next_right = 0;
     for (size_t c = 0; c < plan_.schema.fields.size(); ++c) {
       const auto source = plan_.output_columns.empty() ? c : plan_.output_columns[c];

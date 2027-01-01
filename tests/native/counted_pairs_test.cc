@@ -235,10 +235,12 @@ void WithLittleMemory() {
         for (size_t q = 0; q < kQueries.size(); ++q) {
           try {
             const auto table = session.Sql(kQueries[q]).Collect();
-            if (!Sums(table).SameRows(expected.sums[q])) throw std::runtime_error("other rows with " + kind.name + " and " + std::to_string(kib) + " KiB: " + kQueries[q]);
+            if (!Sums(table).SameRows(expected.sums[q])) throw std::runtime_error("other rows");
             ++worked;
-          } catch (const EngineError& error) {
-            if (error.code() != ErrorCode::ResourceLimit || disk) throw;
+          } catch (const std::exception& error) {
+            const auto* refused = dynamic_cast<const EngineError*>(&error);
+            if (disk || !refused || refused->code() != ErrorCode::ResourceLimit)
+              throw std::runtime_error(kind.name + ", " + std::to_string(kib) + " KiB, " + (disk ? "a" : "no") + " directory, " + kQueries[q] + ": " + error.what());
           }
           CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
         }

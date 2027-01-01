@@ -6,6 +6,7 @@
 // SQL keeps the smaller table in memory, which has the order then: b if the other one is p, and p if it is f. A test that needs one
 // side joins with Query::Join, which keeps the right one.
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -40,10 +41,10 @@ constexpr uint64_t kMuch = 512 << 20;
 void MakeTables(Session& session) {
   for (const std::string sql : {
            "p AS SELECT i, CASE WHEN i % 41 = 0 THEN NULL WHEN i % 50 = 7 THEN 3 WHEN i % 50 = 8 THEN 9 ELSE i % 3 END AS k,"
-           " CASE WHEN i % 29 <> 5 THEN i * 7919 % 200 END AS t, i % 5 AS w, CAST(i * 7919 % 200 AS INTEGER) AS n, i * 7919 % 200 / 4.0 AS d FROM range(600) AS r(i)",
+           " CASE WHEN i % 29 <> 5 THEN i * 7919 % 200 END AS t, i % 5 AS w, CAST(i * 7919 % 200 AS INTEGER) AS n, i * 7919 % 200 / 4.0 AS d, CAST(i * 7919 % 200 / 12.0 AS REAL) AS r FROM range(600) AS r(i)",
            "b AS SELECT j, CASE WHEN j % 37 = 0 THEN NULL WHEN j < 4 THEN 3 ELSE j % 3 END AS k, CASE WHEN j % 31 <> 5 THEN j * 104729 % 200 END AS t,"
            " CASE WHEN j % 43 <> 5 THEN j * 104729 % 200 + j % 9 - 1 END AS e, j % 4 AS x, CAST(j * 104729 % 200 AS INTEGER) AS n,"
-           " j * 104729 % 200 / 4.0 AS d, 'text ' || j AS s FROM range(400) AS r(j)",
+           " j * 104729 % 200 / 4.0 AS d, CAST(j * 104729 % 200 / 12.0 AS REAL) AS r, 'text ' || j AS s FROM range(400) AS r(j)",
            // Already in order, and the ends as well.
            "f AS SELECT j, j % 2 AS k, j // 4 AS t, j // 4 + 5 AS e, j % 7 AS x FROM range(800) AS r(j)",
            // One key. Each row of p finds thousands of rows, more than fit into one batch of the result.
@@ -130,10 +131,17 @@ const std::vector<Shape> shapes{
     {"p.k = b.k AND p.t - b.t BETWEEN 1 AND 4"},
     {"p.k = b.k AND p.t - b.t <= 5 AND p.t > b.t"}, {"p.k = b.k AND b.t - p.t < 4 AND p.t - b.t < 9"}, {"p.k = b.k AND 3 > p.t - b.t AND -2 <= p.t - b.t"},
     {"p.k = b.k AND p.n - b.n BETWEEN p.w - 3 AND p.w"}, {"p.k = b.k AND p.w BETWEEN b.n - p.n AND p.i"}, {"p.k = b.k AND abs(p.t - b.t) <= 3"}, {"p.k = b.k AND abs(b.n - p.n) < p.w - 1"},
-    {"p.k = b.k AND abs(p.n - b.n) <= 2 AND p.t >= b.t"}, {"p.k = b.k AND p.t - b.t >= 0 AND p.t - b.e < 0"}, {"p.k = b.k AND p.n - b.n <= 5 AND b.n <= p.n"}, {"p.k = b.k AND p.n - b.n <= p.t - 150 AND b.n <= p.n"},
+    {"p.k = b.k AND abs(p.n - b.n) <= 2 AND p.t >= b.t"}, {"p.k = b.k AND abs(CAST(p.n - b.n AS BIGINT)) <= 2"}, {"p.k = b.k AND p.t - b.t >= 0 AND p.t - b.e < 0"}, {"p.k = b.k AND p.n - b.n <= 5 AND b.n <= p.n"}, {"p.k = b.k AND p.n - b.n <= p.t - 150 AND b.n <= p.n"},
     {"p.k = b.k AND (DATE '2026-01-01' + p.n) - (DATE '2026-01-03' + b.n) BETWEEN 0 AND 4"},
     {"p.k = b.k AND (TIMESTAMP '2026-01-01' + p.t * INTERVAL 1 SECOND) - (TIMESTAMP '2026-01-01' + b.t * INTERVAL 1 SECOND) < INTERVAL 5 SECOND AND b.t <= p.t"},
-    {"p.k = b.k AND p.n - b.n <= b.x", false}, {"p.k = b.k AND abs(p.d - b.d) < 1", false}, {"p.k = b.k AND abs(p.t - b.t) > 90", false}, {"p.k = b.k AND p.t - b.t <> 3", false},
+    {"p.k = b.k AND p.n - b.n <= b.x", false}, {"p.k = b.k AND p.d - b.d > 3", false},
+    // Floating-point numbers. The distance is rounded, so the pairs near the end need a look.
+    {"p.k = b.k AND abs(p.d - b.d) < 1"}, {"p.k = b.k AND p.d / 3 - b.d / 3 <= 0.25 AND b.d <= p.d"}, {"p.k = b.k AND abs(p.r - b.r) <= 0.25"},
+    {"p.k = b.k AND b.r - p.r <= CAST(0.25 AS REAL) AND b.d >= p.d"}, {"p.k = b.k AND abs(p.r - b.d) < 0.5"},
+    // Between 16 and the number of 32 bits before it, there is room for many of the numbers that are subtracted here.
+    {"p.k = b.k AND p.r - p.r + CAST(16 AS REAL) - b.r * CAST(1e-7 AS REAL) <= 16 - p.w * 4e-7"}, {"p.k = b.k AND b.d - p.d < p.w / 2.0 AND p.d - b.d <= 0.5"},
+    {"p.k = b.k AND abs(p.d - b.d) <= CASE p.w WHEN 0 THEN CAST('inf' AS DOUBLE) WHEN 1 THEN CAST('nan' AS DOUBLE) ELSE 0.5 END"},
+    {"p.k = b.k AND abs(p.t - b.t) > 90", false}, {"p.k = b.k AND p.t - b.t <> 3", false},
     // One side is cast to the type of the other. Numbers without a sign have an order of their own.
     {"p.k = b.k AND CAST(b.n AS UINTEGER) BETWEEN CAST(p.n AS UBIGINT) AND greatest(CAST(p.n AS UBIGINT), CAST(7 AS UBIGINT))"}, {"p.k = b.k AND CAST(b.n AS BIGINT) <= p.t AND b.n > p.n - 4"},
     // No key, and two keys.
@@ -153,7 +161,7 @@ void SameRowsAsOneByOne() {
       // Without a key, a small table is tested faster than it is sorted.
       for (const std::string build : condition.find("p.k = b.k") == condition.npos ? std::vector<std::string>{"one"} : std::vector<std::string>{"b", "f"}) {
         if (build == "f" && kind != "SEMI JOIN" && kind != "FULL JOIN") continue;
-        if (build == "f" && (condition.find("b.n") != condition.npos || condition.find("b.d") != condition.npos)) continue;
+        if (build == "f" && std::ranges::any_of(std::array{"b.n", "b.d", "b.r"}, [&](const char* column) { return condition.find(column) != condition.npos; })) continue;
         const auto sql = Statement("p", kind, build, condition);
         const bool semi = kind == "SEMI JOIN" || kind == "ANTI JOIN";
         const bool searches = finds && !(can_fail && semi);
@@ -191,6 +199,8 @@ void TheSameErrorsAsOneByOne(std::size_t threads, bool disk = false) {
            "b.x BETWEEN p.t AND p.y + 9223372036854775804", "b.x >= p.t AND b.x <= 100 // (b.y - p.y)", "b.x >= p.t AND 100 // (b.y - p.y) > 3", "b.x >= p.t + 9223372036854774000",
            // The difference is too large for some pairs.
            "(p.t + 9223372036854771800) - (b.x - 90) > 5", "(p.t + 9223372036854771800) - (b.x - 90) < 5", "abs((b.x - 90) - (p.t + 9223372036854771800)) < 5",
+           // Distances of floating-point numbers. Only the upper half is a bound, and the other one fails for the last rows.
+           "p.t / 1 - b.x / 1 BETWEEN 100 // (b.y + p.i - 3005) AND 5", "p.t / 1 - b.x / 1 BETWEEN b.y AND 920",
            // The same with the least whole number. It has no positive counterpart, so abs() fails as well, here for the last row.
            "p.t - (b.x - 9223372036854775807 - 1) > 5", "abs((b.x - 9223372036854775807 - 1) - (p.i - 2999)) < 5",
            // Some pairs are in the range. The semi joins find a match in one pair and fail on another one.
@@ -262,7 +272,7 @@ void TheMemoryCanGoAtAnyMoment(std::size_t threads, bool disk = false) {
   const auto filters = WideRanges();
   for (const auto type : types)
     for (size_t i = 0; i < filters.size(); ++i)
-      if (!disk || !filters[i].keys.empty()) check(session.Sql(filters[i].keys.empty() ? "SELECT * FROM few WHERE k = 1" : "SELECT * FROM few")
+      check(session.Sql(filters[i].keys.empty() ? "SELECT * FROM few WHERE k = 1" : "SELECT * FROM few")
                 .Join(session.Sql("SELECT * FROM one"), filters[i].keys, filters[i].keys, type, filters[i].expr)
                 .Select({Col(type == JoinType::RightSemi || type == JoinType::RightAnti ? "j" : "i"), Col(type == JoinType::LeftSemi || type == JoinType::LeftAnti ? "i" : "j").Alias("other")}),
             "type " + std::to_string(static_cast<int>(type)) + ", range " + std::to_string(i),
@@ -441,7 +451,6 @@ void OnDisk(std::size_t threads) {
   };
   for (const auto& [condition, finds, can_fail] : shapes)
     for (const std::string kind : {"FULL JOIN", "SEMI JOIN", "ANTI JOIN"}) {
-      if (condition.find("p.k = b.k") == condition.npos) continue;  // Without a key, no join goes to disk.
       const bool semi = kind == "SEMI JOIN" || kind == "ANTI JOIN";
       check(session.Sql(Statement("p", kind, "b", condition)), condition + " with " + kind, 3 << 20, finds && !(can_fail && semi));
     }
@@ -464,9 +473,9 @@ void OnDisk(std::size_t threads) {
     const auto one = session.FromTable(session.Sql("SELECT j, " + key + " AS k, t, e, x, s || repeat('x', CASE WHEN j % 50 < 5 THEN 3000 ELSE 60 END) AS s FROM one").Collect());
     for (const auto type : key == "1" ? types : std::vector<JoinType>{JoinType::Full, JoinType::LeftSemi})
       for (const auto& filter : WideRanges()) {
-        if (filter.keys.empty()) continue;
+        if (filter.keys.empty() && key != "1") continue;
         const bool right_only = type == JoinType::RightSemi || type == JoinType::RightAnti, left_only = type == JoinType::LeftSemi || type == JoinType::LeftAnti;
-        check(session.Sql("SELECT * FROM few").Join(one, filter.keys, filter.keys, type, filter.expr)
+        check(session.Sql(filter.keys.empty() ? "SELECT * FROM few WHERE i < 60" : "SELECT * FROM few").Join(one, filter.keys, filter.keys, type, filter.expr)
                   .Select({Col(right_only ? "j" : "i"), left_only ? Col("i").Alias("n") : Col("s").Length().Alias("n")}),
               key + ", type " + std::to_string(static_cast<int>(type)), threads > 1 ? 9 << 20 : 700 << 10, true);
       }
@@ -530,33 +539,37 @@ void NoLimitFailsForTheOrderOnDisk() {
 }
 
 // Between the limit for which the order fits into memory and the one for which the rows do not, the join goes to disk for the order.
-void EachLimitHasAnOrder() {
+// It knows how many rows have the same key from so many of them.
+void EachLimitHasAnOrder(uint32_t counted) {
+  const auto before = RangeLimits().counted.exchange(counted);
   const Directory directory;
   const auto runtime = MakeTestRuntime({1, 1, 2 * kMuch, directory.path});
   Session session(runtime, kMuch);
-  session.Execute("CREATE TABLE b AS SELECT j, 1 AS k, 'a key of text' AS s, j * 7919 % 9973 AS t FROM range(12000) AS r(j)");
+  session.Execute("CREATE TABLE b AS SELECT j, 1 AS k, 'a key of text' AS s, j * 7919 % 9973 AS t, j * 7919 % 9973 + 3 AS e FROM range(12000) AS r(j)");
   session.Execute("CREATE TABLE p AS SELECT i, 1 AS k, 'a key of text' AS s, i * 104729 % 9973 AS t FROM range(3000) AS r(i)");
-  const auto query = [&](const std::string& probe, const std::string& build, const std::string& key = "k") {
+  const auto query = [&](const std::string& probe, const std::string& build, const std::string& key = "k", bool has_end = false) {
     const auto t = Col("t"), other = Col("t_right");
-    return session.Sql(probe).Join(session.Sql(build), {key}, {key}, JoinType::Inner, other.LessEqual(t).And(other.Greater(t.Subtract(Lit(int64_t{3}))))).Select({Col("i"), Col("j")});
+    const auto range = has_end ? t.GreaterEqual(other).And(t.Less(Col("e"))) : other.LessEqual(t).And(other.Greater(t.Subtract(Lit(int64_t{3}))));
+    return session.Sql(probe).Join(session.Sql(build), key.empty() ? std::vector<std::string>{} : std::vector{key}, key.empty() ? std::vector<std::string>{} : std::vector{key}, JoinType::Inner, range).Select({Col("i"), Col("j")});
   };
-  for (const std::string key : {"k", "s"}) {
-    const auto searched = query("SELECT * FROM p", "SELECT * FROM b", key);
+  for (const auto& [key, has_end] : std::vector<std::pair<std::string, bool>>{{"k", false}, {"k", true}, {"s", false}, {"", false}, {"", true}}) {
+    const auto searched = query("SELECT * FROM p", "SELECT * FROM b", key, has_end);
     const auto expected = PairsOf(searched.Stream());
     bool in_memory = false, on_disk = false;
     for (double limit = 1 << 19; limit < 8 << 20; limit *= 1.15) {
       const auto orders = RangeLimits().orders.load(), spilled = runtime->stats().total_spilled_bytes;
       CHECK(PairsOf(searched.Stream({.memory_limit = static_cast<uint64_t>(limit)})) == expected);
-      if (RangeLimits().orders == orders) throw std::runtime_error("no order for " + key + " with " + std::to_string(static_cast<uint64_t>(limit)) + " bytes");
+      if (RangeLimits().orders == orders) throw std::runtime_error("no order for " + key + (has_end ? " and an end" : "") + " with " + std::to_string(static_cast<uint64_t>(limit)) + " bytes");
       (runtime->stats().total_spilled_bytes > spilled ? on_disk : in_memory) = true;
     }
     CHECK(in_memory && on_disk);
   }
   // Few rows that ask, or few rows for a key, are not worth the way over the disk. So these go there only if they do without the search.
   session.Execute("CREATE TABLE five AS SELECT * FROM p WHERE i < 5");
-  session.Execute("CREATE TABLE single AS SELECT j, j // 4 AS k, t FROM b");
-  const auto unknown = query("SELECT * FROM p UNION ALL SELECT * FROM five", "SELECT * FROM single");
-  for (const auto& few : {query("SELECT * FROM five", "SELECT * FROM b"), query("SELECT * FROM p", "SELECT * FROM single"), unknown})
+  session.Execute("CREATE TABLE single AS SELECT j, j // 4 AS k, t, e FROM b");
+  session.Execute("CREATE TABLE each AS SELECT i, i AS k, t FROM p");  // one row for each of these keys
+  const auto unknown = query("SELECT * FROM each UNION ALL SELECT * FROM each WHERE i < 5", "SELECT * FROM single", "k", true);
+  for (const auto& few : {query("SELECT * FROM five", "SELECT * FROM b"), query("SELECT * FROM each", "SELECT * FROM single", "k", true), unknown})
     for (double limit = 1 << 19; limit < 8 << 20; limit *= 1.15) {
       const auto goes_to_disk = [&] {
         const auto spilled = runtime->stats().total_spilled_bytes;
@@ -574,6 +587,7 @@ void EachLimitHasAnOrder() {
     const auto with = RowsWithin(alone, static_cast<uint64_t>(limit));
     CHECK(with ? with == rows : !OneByOne([&] { return RowsWithin(alone, static_cast<uint64_t>(limit)); }));
   }
+  RangeLimits().counted = before;
 }
 
 // One thread stands still with an order that is ready, but that it has not published. The others see nothing of the order, and do
@@ -647,7 +661,8 @@ int main() {
   RUN(OnDisk(1));
   RUN(OnDisk(4));
   RUN(NoLimitFailsForTheOrderOnDisk());
-  RUN(EachLimitHasAnOrder());
+  RUN(EachLimitHasAnOrder(1 << 14));
+  RUN(EachLimitHasAnOrder(50));
   std::size_t steps = 0;
   RUN(steps = StepsWhileOneSorts(false));
   RUN(CHECK(StepsWhileOneSorts(true) < steps / 2));

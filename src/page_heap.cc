@@ -170,6 +170,10 @@ std::unique_ptr<PageHeap> PageHeap::Make(const Options& options) {
   void* space = ::mmap(nullptr, shards * shard_bytes, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (space == MAP_FAILED) return nullptr;
+  // If the program crashes, the kernel writes a whole mapping into the dump as soon as one page of it is in use, and zeros for
+  // the others. Here that can be TiB. To a program that takes the dumps, as most systems have one, it goes at a few seconds for
+  // each GiB, and the crashed process stays until then.
+  (void)::madvise(space, shards * shard_bytes, MADV_DONTDUMP);
   RaiseTrimLimit();
   try {
     return std::unique_ptr<PageHeap>(new PageHeap(options, reinterpret_cast<uintptr_t>(space), shards, shard_bytes));

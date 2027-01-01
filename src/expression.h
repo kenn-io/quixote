@@ -94,6 +94,7 @@ enum class Op {
   Coalesce,
   Greatest,
   Least,
+  LookUpKey,  // the key of an equality, which is NULL if + - * or a minus gives an integer that does not fit. See ExprAccess::LookUpKey
   Abs,
   Floor,
   Ceil,
@@ -420,6 +421,11 @@ struct ExprAccess {
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
   static Expr NullIfEqual(Expr a, Expr b);
+  // What a join looks up for an ordinary equality. An integer outside of the type that both sides have is equal to none of the other side,
+  // so the row has no partner, and that is no error. Only the last step that gives the key may do so: what comes after one that does not
+  // fit could fit again. That is decided when the key is computed, because passes over the plan put expressions in the place of columns. Not for a key that takes NULL for equal to NULL, and not for NOT IN. And not if the other side can leave the type
+  // as well, because two such numbers can be equal. See sql::LookUpKeys.
+  static Expr LookUpKey(Expr key);
   // The same for a list, struct or map `a` of the type `type`. `b` has the type to compare in. With `only_nulls`, a part
   // of `a` that has no cast to that one is NULL in every row: see kCastOnlyNulls.
   static Expr NullIfNested(Expr a, Type type, Expr b, bool only_nulls);
@@ -729,9 +735,10 @@ struct ScanProjection {
   bool scalar_reduction = false;
   bool grouped_reduction = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
-  // Physical columns whose output slots receive Int64 byte lengths. Filter
-  // slots continue to see the original column.
+  // Physical columns whose output slots receive Int64 byte lengths or UTF-8 character lengths.
+  // Filter slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  std::vector<size_t> char_lengths;
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
@@ -742,6 +749,9 @@ struct ScanProjection {
   // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
   // scan may deliver any other values for them.
   std::vector<size_t> counted;
+  // Physical columns whose output or filter slots only read validity (COUNT(col), col IS NULL, col IS NOT NULL).
+  std::vector<size_t> validity_only;
+  std::vector<size_t> validity_filters;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
@@ -753,6 +763,13 @@ struct ScanProjection {
   uint64_t part_bytes = 0;
   // That consumer keeps all rows. So a context never waits because it is too far ahead.
   bool keeps_rows = false;
+  // Each context can keep a batch beside the one that it works on, until the rows before it are out.
+  bool batch_waits = false;
+  // What the consumer makes for each row, beside the columns that it passes on.
+  uint64_t made_row_bytes = 0;
+  // So many of the rows are in memory at once in the next stage, and it cannot do with fewer. To work on them it takes as much
+  // again, and so many bytes.
+  uint64_t consumer_rows = 0, consumer_bytes = 0;
   // The consumer takes the rows before this one, in the order of the file.
   uint64_t end_row = UINT64_MAX;
   // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The
@@ -762,9 +779,10 @@ struct ScanProjection {
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = {});
-// Turn each ByteLength of a string column that nothing else reads into an Int64
-// column, and list the columns whose output slots must then receive lengths.
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types = false);
+// Turn each ByteLength (and optionally Length on dictionary text columns) of a string/binary column that
+// nothing else reads into an Int64 column, and list the columns whose output slots must then receive lengths.
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types = false,
+                        std::span<const uint8_t> char_length_columns = {});
 // List the text columns that a grouping uses as keys and for nothing else in `coded_text`. With `distinct` also those whose
 // different values an aggregate counts, with or without keys.
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection, bool distinct = false);

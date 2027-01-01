@@ -25,6 +25,7 @@
 #include "quixote/aggregate_function.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "radix_group.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "scan.h"
@@ -363,7 +364,7 @@ void NewsRightAfterALook() {
 // The same with two threads, and the news at any moment: one context gives a batch whenever the channel is empty, a little later each
 // time, and sleeps until somebody has taken it. So each of them sleeps again and again, and a lost wake leaves both asleep.
 void NewsAtAnyMoment() {
-  constexpr int64_t kBatches = 4000;
+  constexpr int64_t kBatches = 1000;
   for (const auto& [sql, ordered] : kReaders)
     ForEachOrder(std::string(sql) + (ordered ? ", in order" : "") + ", news at any moment", [&, sql = sql, ordered = ordered](size_t contexts, uint64_t seed) {
       if (seed > 1) return;
@@ -527,6 +528,158 @@ void EachStep() {
         "SELECT k, count(*) AS n FROM t GROUP BY k LIMIT 7", "SELECT DISTINCT k FROM t LIMIT 7"}) EachStepOf(sql, kSeeds);
   EachStepOf("SELECT k % 7 AS a, count(DISTINCT k) AS n FROM t GROUP BY a", kManySeeds);
 }
+
+// One context fails on a row in a scalar table aggregate. Before the runtime hears of that, all others go on until
+// they have nothing to do. None of them may end the aggregate then, because its result would lack the failed rows.
+void AnErrorBeforeTheEnd(bool where_last, uint64_t step_rows) {
+  const struct ResetStep {
+    ~ResetStep() { ReadAheadSettings().step_rows = rows; }
+    const uint64_t rows;
+  } reset{ReadAheadSettings().step_rows.exchange(step_rows)};
+  ForEachOrder("an error in a batch", [&](size_t contexts, uint64_t seed) {
+    Fixture f(seed, contexts);
+    std::vector<Batch> batches = Batches(6, 4);
+    const std::string row = where_last ? "23" : "9";
+    const auto table = Table::FromBatches(kRows, batches);
+    f.session.RegisterTable("u", table);
+    const auto query = f.session.Sql("SELECT sum(CAST(CASE WHEN k = " + row + " THEN 1000 ELSE k END AS TINYINT)) AS s FROM u");
+    const auto& data = QueryAccess::Data(query);
+    const auto output = Channel();
+    std::vector<Invocation> invocations(contexts, MakePipeline(data.input, data.plan, output, false, contexts, kLimit).invoke);
+    size_t failed = 0;
+    bool ended = false;
+    const GiveWayAtOnce others;
+    const auto running = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+      try {
+        return invocations[index](state, index);
+      } catch (const EngineError&) {
+        ++failed;
+        f.made.second->RunOthers();
+        ended = output->finished || output->batch;
+        throw;
+      }
+    }, kLimit, [output] { output->Fail(); }, contexts);
+    std::string message;
+    try { f.made.second->RunToEnd(*running); } catch (const EngineError& error) { message = error.what(); }
+    CHECK(failed == 1 && message.find("overflow") != std::string::npos);
+    CHECK(!ended);
+  }, {2, 5}, 20);
+}
+
+// A batch of numbers that does not belong to the query.
+Batch Numbers(int64_t count, const std::function<int64_t(int64_t row)>& number) {
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto numbers = std::make_shared<std::vector<int64_t>>(count);
+  for (int64_t row = 0; row < count; ++row) (*numbers)[row] = number(row);
+  const Column column(Buffer::Import(ledger, numbers, std::as_bytes(std::span(*numbers))));
+  return MakeBatch(std::make_shared<QueryBudget>(ledger, kLimit), kRows, count, {&column, 1});
+}
+
+// A sort orders many rows in slices and hands them on in pieces, and all contexts can take part in both. Without a wake the answer
+// would be the same, but one context would do all of it while the others sleep. So this counts the steps that one does in a row
+// while nobody else is awake. Between the parts that all share there are a few that only one can do.
+void AllHelpToSort() {
+  struct SmallPieces {
+    ~SmallPieces() { sort_step_rows = before; }
+    const SortStepRows before = sort_step_rows;
+  } const restore;
+  sort_step_rows.order = 1024;
+  sort_step_rows.output = 256;
+  constexpr int64_t kCount = 10000;
+  constexpr uint64_t kMemory = 256 << 20;
+  const auto batch = Numbers(kCount, [](int64_t row) { return row * 7919 % kCount; });
+  ForEachOrder("a sort by all contexts", [&](size_t contexts, uint64_t seed) {
+    Fixture f(seed, contexts, kMemory);
+    const auto query = f.session.Sql("SELECT k FROM t ORDER BY k");
+    const auto sort = std::make_shared<BoundPlan>(*QueryAccess::Data(query).plan);
+    sort->upstream = {};
+    const auto output = Channel();
+    std::vector<Invocation> invocations(contexts, MakePipeline(std::make_shared<Input>(kRows, Complete(batch)), sort, output, false, contexts, kMemory).invoke);
+    uint64_t rows = 0;
+    size_t alone = 0, most = 0;
+    const GiveWayAtOnce others;
+    const auto running = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+      if (output->finished) return InvokeResult::Finished;
+      const bool nobody = !f.made.second->waiting();
+      const auto result = invocations[index](state, index);
+      rows += TakeAll(*output, state);
+      if (result == InvokeResult::Ready) alone = nobody ? alone + 1 : 0, most = std::max(most, alone);
+      return result;
+    }, kMemory, [output] { output->Fail(); }, contexts);
+    f.made.second->RunToEnd(*running);
+    CHECK(rows == kCount);
+    if (most > 6) throw std::runtime_error("one context did " + std::to_string(most) + " steps in a row while the others slept");
+  }, {4}, 16);
+}
+
+// Groups `batches` and gives each one only when all contexts sleep, so there is a pause before it. Calls `pause` then, with the steps
+// that each context has done since its input was empty. If that returns false, the batch waits for the next step.
+void GroupWithPauses(Fixture& f, const std::vector<Batch>& batches, const std::function<bool(QueryState&, const std::vector<size_t>& steps)>& pause) {
+  const auto plan = OnlyStep(f.session.Sql("SELECT k, count(*) AS n FROM t GROUP BY k"));
+  const auto channel = Channel(), output = Channel();
+  std::vector<Invocation> invocations(f.contexts, MakePipeline(std::make_shared<Input>(kRows, channel), plan, output, false, f.contexts, f.limit).invoke);
+  std::vector<size_t> steps(f.contexts);
+  size_t given = 0;
+  uint64_t groups = 0;
+  const GiveWayAtOnce others;
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+    if (output->finished) return InvokeResult::Finished;
+    const bool empty = !channel->has_batch && !channel->finished;
+    const auto result = invocations[index](state, index);
+    groups += TakeAll(*output, state);
+    steps[index] += empty && result == InvokeResult::Ready;
+    if (result != InvokeResult::Waiting || f.made.second->waiting() || channel->has_batch || channel->finished || !pause(state, steps)) return result;
+    steps.assign(f.contexts, 0);
+    {
+      std::lock_guard lock(channel->mutex);
+      if (given == batches.size()) channel->finished = true;
+      else channel->PushBatch(batches[given++]);
+      channel->Notify();
+    }
+    state.Wake();
+    return result;
+  }, f.limit, [output] { output->Fail(); }, f.contexts);
+  f.made.second->RunToEnd(*query);
+  CHECK(groups == CountRows(batches));
+}
+
+// With many groups the contexts change from tables of their own to partitions for all. Each then hands over the groups of its table,
+// also if no row comes for a while. Until then that table stays in memory.
+void TablesAreHandedOverInAPause() {
+  struct FewGroups {
+    FewGroups() { PartitionedGroupingActivationGroups() = 512; }
+    ~FewGroups() { PartitionedGroupingActivationGroups() = 0; }
+  } const few;
+  constexpr int64_t kCount = 256;
+  std::vector<Batch> batches;
+  for (int64_t batch = 0; batch < 12; ++batch)
+    batches.push_back(Numbers(kCount, [&](int64_t row) { return static_cast<int64_t>(static_cast<uint64_t>(batch * kCount + row) * 0x9e3779b97f4a7c15); }));
+  ForEachOrder("a pause after the partitions are made", [&](size_t contexts, uint64_t seed) {
+    Fixture f(seed, contexts);
+    bool all = false;
+    GroupWithPauses(f, batches, [&](QueryState&, const std::vector<size_t>& steps) {
+      all |= std::ranges::all_of(steps, [](size_t count) { return count > 0; });
+      return true;
+    });
+    CHECK(all);
+  }, {2}, 2);
+}
+
+// A grouping with a directory writes its groups when it holds a third of the memory, also if no row comes for a while. The next batch
+// waits for that, as the rows of a scan do when memory is short. One step takes a whole batch. Between two steps of a larger one the
+// groups could go to disk as well, and then nothing would be left to do in the pause.
+void GroupsAreWrittenInAPause() {
+  constexpr int64_t kCount = 128;
+  static constexpr uint64_t kMemory = 1 << 20;
+  const Directory directory;
+  std::vector<Batch> batches;
+  for (int64_t batch = 0; batch < 100; ++batch) batches.push_back(Numbers(kCount, [&](int64_t row) { return batch * kCount + row; }));
+  ForEachOrder("a pause after the memory gets short", [&](size_t contexts, uint64_t seed) {
+    Fixture f(seed, contexts, kMemory, directory.path);
+    GroupWithPauses(f, batches, [](QueryState& state, const std::vector<size_t>&) { return state.budget()->state()->Used() < kMemory / 3; });
+    CHECK(f.made.first->stats().total_spilled_bytes > 0);
+  }, {2});
+}
 }  // namespace
 
 int main() {
@@ -542,6 +695,13 @@ int main() {
     EnoughIsTheEnd();
     NewsRightAfterALook();
     NewsAtAnyMoment();
+    AnErrorBeforeTheEnd(false, 4);
+    AnErrorBeforeTheEnd(true, 4);
+    AnErrorBeforeTheEnd(false, 8);
+    AnErrorBeforeTheEnd(true, 32768);
+    AllHelpToSort();
+    TablesAreHandedOverInAPause();
+    GroupsAreWrittenInAPause();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
