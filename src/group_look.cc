@@ -46,11 +46,15 @@ void ChoosePieces(GroupLook& look, const Input& input, std::span<const uint64_t>
     // such as one row for each of many devices. At a few places, or at regular ones, they would all look different.
     constexpr uint64_t kTogether = 32;
     look.piece_rows = std::min(kTogether, std::max<uint64_t>(1, all / kPieces));
-    const auto count = std::min(kPieces * rows, all) / look.piece_rows & ~uint64_t{1};
-    for (uint64_t i = 0; i < count; ++i) {
-      const auto first = all * i / count, end = all * (i + 1) / count;
-      look.begins.push_back(first + Scatter(i) % (end - first - look.piece_rows + 1));
-    }
+    const auto count = kPieces * rows / look.piece_rows;
+    const bool whole = count * look.piece_rows >= all;
+    for (uint64_t i = 0; i < (whole ? all / look.piece_rows : count); ++i)
+      look.begins.push_back(whole ? i * look.piece_rows : Scatter(i) % (all - look.piece_rows + 1));
+    std::ranges::sort(look.begins);
+    // No row twice.
+    uint64_t end = 0;
+    std::erase_if(look.begins, [&](uint64_t begin) { return begin < end || (end = begin + look.piece_rows, false); });
+    if (look.begins.size() % 2) look.begins.pop_back();
     return;
   }
   if (begins.size() < kFewestPieces) return;
@@ -462,7 +466,7 @@ class Looks {
   // texts the rest does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows
   // are left, the look may have seen others.
   bool OneStepNeedsMore(const LookAt& at, const GroupGuess& guess) const {
-    constexpr double kMostStart = 0.8, kShortTexts = 170;
+    constexpr double kMostStart = 2.0 / 3, kShortTexts = 170;
     const auto of_thread = guess.rows / static_cast<double>(invocations_.size());
     return !at.look->filtered && std::isfinite(guess.key_bytes) && guess.NewGroups(of_thread) >= kMostStart * of_thread && *at.texts <= kShortTexts * guess.rows;
   }
