@@ -2098,7 +2098,7 @@ class SortState {
     const auto little = uint64_t(little_ * double(SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed())));
     const auto index = IndexBytes() + (ranks_ ? ranks_->bytes() : 0) + BytesToOrder();
     // With so little memory that this is only a few blocks of a run, a query can fail for it.
-    if (index > little || little < 4 * piece_bytes_) return false;
+    if (index > little || little < 8 * piece_bytes_) return false;
     // While a heap is in the middle of a batch, that stays in memory anyway.
     if (index + kept_most_ <= little || (heap_ && pending_)) return true;
     // Two batches can share a page, and the heap can have let go of others. To count takes a while, so there has to be room for more

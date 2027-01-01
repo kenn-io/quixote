@@ -343,7 +343,7 @@ void FewRowsStayInMemory(const std::filesystem::path& disk) {
       for (const uint64_t page : {0, 20 << 10, 64 << 10, 200 << 10}) {
         const Free free(4 << 10);
         sort_step_rows.spill_heap = sort_step_rows.heap = heap;
-        sort_step_rows.piece = 64 << 10;
+        sort_step_rows.piece = 32 << 10;
         Driver sort{.disk = disk, .ordered = false, .limit = kLimit, .page = page, .keys = keys, .wanted = 100};
         auto least = std::make_shared<uint64_t>(kFree);
         sort.before_step = [least, taken = std::make_shared<MutableBuffer>()](QueryBudget& budget) {

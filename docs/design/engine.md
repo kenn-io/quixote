@@ -499,7 +499,7 @@ Once any stage of the query has written to disk, a third of Q is the limit again
 A sort with a limit has few rows, but the pages of the scan below it can take more than
 that third all the time. So it goes to disk only if that frees more than an eighth of what
 is free already. For this it counts whole allocations, because a few rows can keep a large
-page in memory. If that eighth is less than 1 MiB, the third decides alone. With k up to
+page in memory. If that eighth is less than 2 MiB, the third decides alone. With k up to
 16384, such a sort first looks for a bound and drops the rows after it. If that does not
 help, it goes on with a heap.
 
