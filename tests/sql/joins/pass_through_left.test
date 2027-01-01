@@ -1,0 +1,152 @@
+# Whole-batch left pass-through for single-row keyless joins (scalar subqueries) and
+# unique-key INNER/LEFT/RIGHT/FULL joins across fixed, text and nested column types.
+
+statement ok
+CREATE TABLE items AS
+SELECT i AS id,
+       (i % 20)::INTEGER AS k,
+       'item_' || i || '_' || repeat('a', (i % 7)::INTEGER) AS label,
+       [i, i + 1] AS nums,
+       {'a': i, 'b': 's' || (i % 5)} AS info
+FROM range(5000) AS r(i)
+
+statement ok
+CREATE TABLE empty_items AS SELECT * FROM items WHERE 1 = 0
+
+statement ok
+CREATE TABLE dim AS
+SELECT i::INTEGER AS k,
+       'dim_' || i AS dname,
+       (i * 10)::BIGINT AS score,
+       (i % 2 = 0) AS flag,
+       (i * 1.25)::DECIMAL(10, 2) AS rate,
+       DATE '2026-01-01' + i::INTEGER AS day,
+       [i::BIGINT, (i * 2)::BIGINT] AS tags
+FROM range(20) AS r(i)
+
+# 1. Single-row scalar subquery across types: normal value, NULL value, 0 rows, >1 rows, and empty left side.
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS sid, min(label) AS first_label, max(nums[1]) AS max_el,
+       max(info.b) AS max_b, min(sv) AS sv, min(st) AS st, count(*) FILTER (WHERE sb) AS sb,
+       min(sd) AS sd, min(sday) AS sday, max(sl[2]) AS sl2
+FROM items,
+     (SELECT 100::BIGINT AS sv, 'one'::VARCHAR AS st, true AS sb, 2.50::DECIMAL(10, 2) AS sd,
+             DATE '2026-05-01' AS sday, [7::BIGINT, 14::BIGINT] AS sl) s
+----
+n int64  sid int64   first_label utf8  max_el int64  max_b utf8  sv int64  st utf8  sb int64  sd decimal128(10, 2)  sday date32  sl2 int64
+5000     12497500    item_0_           4999          s4          100       one      5000      2.50                  2026-05-01   14
+
+query
+SELECT count(*) AS n, count(sv) AS cv, count(st) AS ct, count(sb) AS cb, count(sd) AS cd, count(sl) AS cl, sum(id)::BIGINT AS sid
+FROM items,
+     (SELECT NULL::BIGINT AS sv, NULL::VARCHAR AS st, NULL::BOOLEAN AS sb,
+             NULL::DECIMAL(10, 2) AS sd, NULL::BIGINT[] AS sl) s
+----
+n int64  cv int64  ct int64  cb int64  cd int64  cl int64  sid int64
+5000     0         0         0         0         0         12497500
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS sid
+FROM items
+WHERE id > (SELECT min(id) + 999 FROM items WHERE id < 500)
+----
+n int64  sid int64
+4000     11998000
+
+# Scalar subquery returning zero rows: INNER produces 0 rows, LEFT produces all left rows with NULL right.
+query
+SELECT count(*) AS n FROM items CROSS JOIN (SELECT 1::BIGINT AS v WHERE 1 = 0) s
+----
+n int64
+0
+
+query
+SELECT count(*) AS n, count(s.v) AS cv, sum(items.id)::BIGINT AS sid
+FROM items LEFT JOIN (SELECT 1::BIGINT AS v WHERE 1 = 0) s ON true
+----
+n int64  cv int64  sid int64
+5000     0         12497500
+
+# Scalar subquery returning NULL in a WHERE predicate filters all rows cleanly.
+query
+SELECT count(*) AS n FROM items WHERE id > (SELECT min(id) FROM empty_items)
+----
+n int64
+0
+
+# Scalar subquery returning more than one row must still error.
+statement error Invalid
+SELECT count(*) FROM items WHERE id > (SELECT id FROM items WHERE id < 2)
+----
+more than one row
+
+# Empty left table with 1-row scalar subquery and keyed joins.
+query
+SELECT count(*) AS n FROM empty_items, (SELECT 42::BIGINT AS v) s
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM empty_items LEFT JOIN dim ON empty_items.k = dim.k
+----
+n int64
+0
+
+# 2. Unique-key INNER JOIN: all rows match (whole-batch pass-through with text + nested left columns).
+query
+SELECT count(*) AS n, sum(items.id)::BIGINT AS sid, sum(dim.score)::BIGINT AS sscore,
+       min(items.label) AS lmin, max(dim.dname) AS dmax, count(*) FILTER (WHERE dim.flag) AS flags,
+       sum(dim.rate) AS srate, max(items.nums[2]) AS max_n2, max(dim.tags[2]) AS max_t2
+FROM items JOIN dim ON items.k = dim.k
+----
+n int64  sid int64   sscore int64  lmin utf8  dmax utf8  flags int64  srate decimal128(38, 2)  max_n2 int64  max_t2 int64
+5000     12497500    475000        item_0_    dim_9      2500         59375.00                 5000          38
+
+# Unique-key INNER JOIN where a single row misses near the start, middle, or end (exercises fallback).
+query
+SELECT count(*) AS n, sum(items.id)::BIGINT AS sid, sum(d.score)::BIGINT AS sscore
+FROM items JOIN (SELECT * FROM dim WHERE k <> 19) d ON items.k = d.k
+----
+n int64  sid int64   sscore int64
+4750     11870250    427500
+
+query
+SELECT count(*) AS n, sum(items.id)::BIGINT AS sid
+FROM items JOIN (SELECT i::BIGINT AS id, i * 3 AS w FROM range(5000) AS r(i) WHERE i <> 3500) d ON items.id = d.id
+----
+n int64  sid int64
+4999     12494000
+
+# 3. Unique-key LEFT JOIN and FULL JOIN (including unmatched build tail in FULL/RIGHT).
+query
+SELECT count(*) AS n, count(d.dname) AS matched, sum(items.id)::BIGINT AS sid,
+       sum(d.score)::BIGINT AS sscore, max(items.label) AS lmax, max(items.info.a) AS max_a
+FROM items LEFT JOIN (SELECT * FROM dim WHERE k < 10) d ON items.k = d.k
+----
+n int64  matched int64  sid int64   sscore int64  lmax utf8  max_a int64
+5000     2500           12497500    112500        item_9_aa  4999
+
+query
+SELECT count(*) AS n, count(items.id) AS left_n, count(d.k) AS right_n, sum(d.score)::BIGINT AS sscore
+FROM items FULL JOIN (
+  SELECT k, score FROM dim WHERE k < 10
+  UNION ALL
+  SELECT 100::INTEGER, 999::BIGINT
+  UNION ALL
+  SELECT 101::INTEGER, 1001::BIGINT
+) d ON items.k = d.k
+----
+n int64  left_n int64  right_n int64  sscore int64
+5002     5000          2502           114500
+
+query
+SELECT count(*) AS n, count(items.id) AS left_n, count(d.k) AS right_n, sum(d.score)::BIGINT AS sscore
+FROM items RIGHT JOIN (
+  SELECT k, score FROM dim
+  UNION ALL
+  SELECT 100::INTEGER, 999::BIGINT
+) d ON items.k = d.k
+----
+n int64  left_n int64  right_n int64  sscore int64
+5001     5000          5001           475999
