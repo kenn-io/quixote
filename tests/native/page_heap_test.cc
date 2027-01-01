@@ -137,6 +137,31 @@ void TouchedMemoryIsSeen() {
 }
 #endif
 
+#if defined(__linux__)
+// How much the kernel would write if this process crashed now: each mapping of its own with a page in use, in full, unless it
+// has the flag "dd".
+uint64_t BytesOfADump() {
+  std::ifstream maps("/proc/self/smaps");
+  uint64_t all = 0, size = 0, used = 0;
+  for (std::string line; std::getline(maps, line);) {
+    if (line.starts_with("Size:")) size = std::stoull(line.substr(5)) << 10;
+    if (line.starts_with("Anonymous:")) used = std::stoull(line.substr(10));
+    if (line.starts_with("VmFlags:") && used && (line + ' ').find(" dd ") == std::string::npos) all += size;
+  }
+  CHECK(all);
+  return all;
+}
+
+// The heap has 4 GiB of addresses here, and uses a block. A crash must not write all of them.
+void ACrashLeavesTheAddressesOut() {
+  const auto before = BytesOfADump();
+  auto heap = PageHeap::Make(Manual(64 * MiB));
+  auto* const block = Take(*heap, kBlock, true);
+  CHECK(BytesOfADump() < before + (uint64_t{1} << 30));
+  heap->Free(block, kBlock);
+}
+#endif
+
 // Three neighbours that are freed in any order serve one request of their joined size.
 void FreedNeighboursServeALargerRequest() {
   auto heap = PageHeap::Make(Manual(64 * MiB));
@@ -855,6 +880,9 @@ int main() {
     RUN(ClosedHeapKeepsNothingThatIsFreedMeanwhile());
     RUN(MakingRoomWaitsForOtherThreads());
     RUN(ReleasedPagesLeaveTheProcess());
+#if defined(__linux__)
+    RUN(ACrashLeavesTheAddressesOut());
+#endif
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
     RUN(AddressesForgetThatTheyAskedForLargePages());
     RUN(TouchedMemoryIsSeen());

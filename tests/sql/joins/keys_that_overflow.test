@@ -129,7 +129,23 @@ WITH s AS (SELECT id, k * 1 AS k FROM (SELECT id, id + 1 AS k FROM a)) SELECT a.
 ----
 integer overflow
 
-# An equality beside an OR looks nothing up. It is a condition like any other.
+# All parts of an OR have this equality, so it is one of the whole condition.
+# DuckDB fails.
+skipif duckdb
+query
+SELECT a.id, b.id AS other FROM a, b WHERE (a.id + 1 = b.id AND a.i < 2) OR (a.id + 1 = b.id AND b.i = 3) ORDER BY ALL
+----
+id int64  other int64
+1         2
+2         3
+
+# One that only some of them have looks nothing up. It is a condition like any other.
+statement error Invalid
+SELECT a.id, b.id AS other FROM a, b WHERE (a.id + 1 = b.id AND b.i < 9) OR (a.i = b.i AND b.i = 2) ORDER BY ALL
+----
+integer overflow
+
+# Nor does an equality beside an OR.
 statement error Invalid
 SELECT a.id, b.id AS other FROM a FULL JOIN b ON a.id + 1 = b.id OR a.i = b.i
 ----
