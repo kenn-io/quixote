@@ -37,6 +37,8 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
+const uint64_t kUsualRows = RowsPerContext();  // Before a ChosenOrder changes it.
+
 // The memory of a query that says no to `times` requests from number `first` on, and to number `again`.
 struct Refused { size_t first = SIZE_MAX, times = 0, again = SIZE_MAX; };
 struct Refusing final : BudgetState {
@@ -404,6 +406,41 @@ void Cancelled() {
     CHECK(cancelled > 8);
   }
 }
+
+// Each column of a row group is work for one thread. A write takes no more than that, since to wake 100 threads takes longer than to
+// write a small file.
+void ThreadsForSmallFiles() {
+  struct Usual {
+    ~Usual() { RowsPerContext() = 1; }  // As ChosenOrder leaves it.
+  } const restore;
+  const auto contexts = [&](const std::string& sql, uint32_t group_rows) {
+    const auto [runtime, order] = ChosenOrder::Make({64, 1, uint64_t{4} << 30});
+    RowsPerContext() = kUsualRows;
+    Session session(runtime, uint64_t{2} << 30);
+    session.RegisterTable("t", Rows());
+    ParquetWriteOptions options;
+    options.row_group_rows = group_rows;
+    options.page_rows = 128;
+    auto write = parquet_write::StartWrite(session.Sql(sql), std::make_shared<File>(), options, {}, nullptr, {});
+    const auto waiting = order->waiting();
+    order->RunAll();
+    write.Finish();
+    return waiting;
+  };
+  // One context reads the table and one writes to the file. So three columns make five.
+  CHECK(contexts("SELECT a, b, f FROM t", 12'000) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t", 6000) == 8);
+  CHECK(contexts("SELECT a, b, f FROM t", 5999) == 11);  // The third row group has two rows.
+  CHECK(contexts("SELECT a, b, f FROM t WHERE b > 1", 12'000) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t LIMIT 10", 128) == 5);
+  CHECK(contexts("SELECT a, b, f FROM t UNION ALL SELECT a, b, f FROM t", 12'000) == 9);  // Here two contexts read.
+  CHECK(contexts("SELECT a, count(*) OVER () AS b, f FROM t", 12'000) == 5);
+  // A struct has a column of the file for each field.
+  CHECK(contexts("SELECT a, {'x': b, 'y': [f], 'z': {'u': a, 'v': c}} AS s FROM t", 12'000) == 7);
+  // Here all of them have something to do, or nobody knows.
+  CHECK(contexts("SELECT a, b, f FROM t", 128) == 64);
+  CHECK(contexts("SELECT a, unnest(e) AS e FROM t", 12'000) == 64);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -423,4 +460,5 @@ int main(int argc, char** argv) {
   if (mine()) RUN(SortOnDisk());
   if (mine()) RUN(BrokenFiles());
   if (mine()) RUN(Cancelled());
+  if (mine()) RUN(ThreadsForSmallFiles());
 }

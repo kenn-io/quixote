@@ -988,6 +988,10 @@ of any full group, the oldest first, and leaves the result with the group. All
 columns that are ready go to the file together, in its order. So the order of the
 rows, the size of the groups and the bytes do not depend on the threads.
 
+If the plan says how many rows come at most, the writer takes no more threads than
+there are columns in all of its groups. To wake 128 threads for a file with a few
+rows takes several times as long as to write it.
+
 Rows cannot be given back once the writer has them. So a further group begins only
 if there is room for what all of them can need, and the stages below can still take
 twice what they once had. If an encoder is refused memory, it drops its column,

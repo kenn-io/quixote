@@ -179,6 +179,25 @@ class RowLimits {
     out.rows = std::min(one ? 1 : out.rows, above);
     return out;
   }
+  // Of a join whose sides have these.
+  static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
+    const auto pairs = Times(left.rows, right.rows);
+    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
+    switch (join.type) {
+      case JoinType::Inner: case JoinType::Cross: if (join.one_partner) out.rows = left.rows; break;
+      case JoinType::Left: out.rows = join.asof || join.one_partner ? left.rows : std::max(pairs, left.rows); break;
+      case JoinType::Right: out.rows = std::max(pairs, right.rows); break;
+      case JoinType::Full: out.rows = std::max(pairs, Plus(left.rows, right.rows)); break;
+      case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
+      case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right.rows; break;
+    }
+    if (join.filter) {
+      // Testing pairs takes longer, so the pieces are smaller. Without keys each row meets all others.
+      out.most = std::max(out.most, pairs);
+      out.pieces = Plus(out.pieces, join.left_keys.empty() ? pairs : Pieces(left.rows, 1024));
+    }
+    return out;
+  }
 
  private:
   static uint64_t Pieces(uint64_t rows, uint64_t size) { return rows / size + (rows % size != 0); }
@@ -208,24 +227,6 @@ class RowLimits {
     for (const auto* list : {&stage->predicates, &stage->keys, &stage->values})
       for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { text = text || input.schema.fields[c].type.has_byte_offsets(); });
     return text;
-  }
-  static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
-    const auto pairs = Times(left.rows, right.rows);
-    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
-    switch (join.type) {
-      case JoinType::Inner: case JoinType::Cross: if (join.one_partner) out.rows = left.rows; break;
-      case JoinType::Left: out.rows = join.asof || join.one_partner ? left.rows : std::max(pairs, left.rows); break;
-      case JoinType::Right: out.rows = std::max(pairs, right.rows); break;
-      case JoinType::Full: out.rows = std::max(pairs, Plus(left.rows, right.rows)); break;
-      case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
-      case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right.rows; break;
-    }
-    if (join.filter) {
-      // Testing pairs takes longer, so the pieces are smaller. Without keys each row meets all others.
-      out.most = std::max(out.most, pairs);
-      out.pieces = Plus(out.pieces, join.left_keys.empty() ? pairs : Pieces(left.rows, 1024));
-    }
-    return out;
   }
   size_t contexts_, parts_left_ = 4096, batches_left_ = 1024;
 };
@@ -393,6 +394,32 @@ std::atomic<uint64_t>& HeapsBytes() {
   return bytes;
 }
 
+// How many rows a query gives at most, or nothing if that is not certain. A plan can read one part many times, so this looks at no more
+// than `parts` parts.
+std::optional<uint64_t> MostResultRows(const Input& input, const BoundPlan& plan, size_t& parts) {
+  CheckStack();
+  if (!parts) return {};
+  --parts;
+  std::optional<uint64_t> rows;
+  const auto sides = [&](const auto& both) -> std::optional<std::pair<uint64_t, uint64_t>> {
+    const auto left = MostResultRows(*both.left.input, *both.left.plan, parts);
+    const auto right = left ? MostResultRows(*both.right.input, *both.right.plan, parts) : std::nullopt;
+    return right ? std::optional(std::pair(*left, *right)) : std::nullopt;
+  };
+  if (input.table) rows = input.table->num_rows();
+  else if (input.scan) rows = input.scan->EstimatedRows();
+  else if (input.set_op) { if (const auto both = sides(*input.set_op)) rows = Plus(both->first, both->second); }
+  else if (input.join) { if (const auto both = sides(*input.join)) rows = RowLimits::Join(*input.join, {.rows = both->first}, {.rows = both->second}).rows; }
+  std::vector<const BoundPlan*> steps;
+  for (auto step = &plan; step; step = step->upstream.get()) steps.push_back(step);
+  for (const auto* step : std::views::reverse(steps)) {
+    if (step->unnest) rows.reset();
+    if (step->single_row || (step->aggregate && step->keys.empty())) rows = 1;
+    if (step->row_limit) rows = std::min(rows.value_or(UINT64_MAX), *step->row_limit);
+  }
+  return rows;
+}
+
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
 // whether the others get anything to do.
 // `seconds` is the estimated work, if that is why there are no more.
@@ -400,11 +427,11 @@ struct Contexts {
   std::size_t usual, all;
   std::optional<double> seconds = {};
 };
-// What a sink does with the rows is not in the estimate, and to encode a file can be most of the work.
-Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect, bool to_sink = false) {
+// What a sink does with the rows is not in the estimate. It has contexts of its own for that.
+Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
-  const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && !to_sink && RowsPerContext() == kRowsPerContext;
+  const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
   // To count them takes up to some milliseconds on a large machine, once in a process.
   if (const auto cores = can_take_fewer ? PhysicalCores() : 0; cores > kFewestThreads) {
     const auto work = EstimateWork(data);
@@ -1206,11 +1233,18 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto counts = QueryContexts(data, options, false, /*to_sink=*/true);
+  const auto counts = QueryContexts(data, options, false);
   const auto producers = counts.all;
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
   const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
-  if (overlap.preparation_bytes) preparations = std::max<uint64_t>(preparations, limit / 3 / overlap.preparation_bytes);
+  if (overlap.preparation_bytes) {
+    auto most = limit / 3 / overlap.preparation_bytes;
+    // To wake 128 threads for a file with a few rows takes longer than to write it.
+    size_t parts = 4096;
+    if (const auto rows = MostResultRows(*data.input, *data.plan, parts); rows && RowsPerContext() == kRowsPerContext)
+      most = std::min(most, Times(overlap.parts, std::max<uint64_t>(1, *rows / overlap.part_rows + (*rows % overlap.part_rows != 0))));
+    preparations = std::max<uint64_t>(preparations, most);
+  }
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
   if (!factory || !preparations || preparations == std::numeric_limits<std::size_t>::max() ||
       producers > std::numeric_limits<std::size_t>::max() - preparations - 1)

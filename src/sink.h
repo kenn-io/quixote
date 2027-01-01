@@ -23,6 +23,10 @@ struct SinkOverlap {
   const char* profile_detail = "";
   bool calls_application = false;  // Then it can wait for another query, see CallsApplication().
   uint64_t preparation_bytes = 0;  // If not zero, there can be more preparations, as long as they take a third of the memory at most.
+  // Of each `part_rows` rows, `parts` preparations can work at once, such as one on each column of a row group. If it is known how many
+  // rows come at most, there are no more of them than that.
+  uint64_t part_rows = UINT64_MAX;
+  size_t parts = 1;
   std::function<void(QueryBudget&)> before_step;  // Only for tests, which can replace the budget before anything takes memory.
 };
 using SinkFactory = std::function<std::shared_ptr<QuerySink>(const Schema&, std::shared_ptr<QueryBudget>, std::size_t preparations)>;
