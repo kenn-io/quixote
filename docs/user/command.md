@@ -21,7 +21,16 @@ not need Python.
 
     ```sh
     name=quixote-linux-x86_64
-    curl -fL https://github.com/kenn-io/quixote/releases/latest/download/$name.tar.gz | tar -xz
+    release=https://github.com/kenn-io/quixote/releases/latest/download
+    curl -fLO "$release/$name.tar.gz"
+    curl -fLO "$release/SHA256SUMS"
+    sha256sum --check --ignore-missing SHA256SUMS
+    ```
+
+    The last line says `OK` if the file is complete and the right one. Then unpack it:
+
+    ```sh
+    tar -xzf $name.tar.gz
     ./$name/quixote --version
     ```
 
@@ -30,8 +39,14 @@ not need Python.
 === "Windows"
 
     Take `quixote-windows-x86_64.zip` from the
-    [latest release](https://github.com/kenn-io/quixote/releases/latest), and unpack it.
-    `quixote.exe` is inside.
+    [latest release](https://github.com/kenn-io/quixote/releases/latest). In PowerShell, this
+    shows its checksum. It has to be the one in `SHA256SUMS` of the same release:
+
+    ```powershell
+    (Get-FileHash quixote-windows-x86_64.zip).Hash.ToLower()
+    ```
+
+    Then unpack it. `quixote.exe` is inside.
 
 === "With uv"
 
@@ -59,9 +74,8 @@ program that a browser has downloaded. On macOS, this removes the mark of the do
 xattr -d com.apple.quarantine quixote
 ```
 
-`SHA256SUMS` in the release has the checksums of the files. With the
-[GitHub CLI](https://cli.github.com/) you can also check that a file you downloaded was built
-from this repository:
+With the [GitHub CLI](https://cli.github.com/) you can also check that a file you downloaded
+was built from this repository:
 
 ```sh
 gh attestation verify quixote-linux-x86_64.tar.gz --repo kenn-io/quixote
