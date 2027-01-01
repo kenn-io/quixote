@@ -824,7 +824,8 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
     if (field.type != fields[i].type)
-      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name + ": " + field.type.ToString() +
+          " in the first query, and " + fields[i].type.ToString() + " in the second. Cast one of them");
     field.nullable |= fields[i].nullable;
     nested = nested || field.type.is_nested();
   }

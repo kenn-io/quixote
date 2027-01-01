@@ -33,6 +33,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #if defined(QUIXOTE_OPTIONAL_PYTHON) && !defined(_WIN32)
 #include <dlfcn.h>
@@ -211,6 +213,50 @@ Expr Expression(nb::handle input) {
 // A string names a column here, as it does in group_by and select.
 Expr Named(nb::handle input) {
   return PyUnicode_Check(input.ptr()) ? Col(nb::cast<std::string>(input)) : Expression(input);
+}
+// Output columns: names and expressions, and then those that a keyword names.
+std::vector<Expr> Outputs(nb::args values, nb::kwargs named, Expr (*expression)(nb::handle)) {
+  std::vector<Expr> outputs;
+  outputs.reserve(values.size() + named.size());
+  for (nb::handle value : values) outputs.push_back(expression(value));
+  for (auto [name, value] : named) outputs.push_back(Named(value).Alias(nb::cast<std::string>(name)));
+  return outputs;
+}
+std::unique_ptr<PyQuery> WithColumns(const PyQuery& self, nb::args values, nb::kwargs named) {
+  auto added = Outputs(values, named, Named);
+  for (const auto& expression : added)
+    if (detail::ContainsReduction(detail::ExprAccess::Get(expression)))
+      throw nb::value_error("with_columns() keeps all rows, and an aggregate has one value for many: pass it to window() for a value in each row, or to select()");
+  const auto& fields = self.value->schema().fields;
+  std::vector<Expr> columns;
+  columns.reserve(fields.size() + added.size());
+  std::unordered_map<std::string_view, size_t> places;
+  for (const auto& field : fields) {
+    places.emplace(field.name, columns.size());
+    columns.push_back(Col(field.name));
+  }
+  // This gives the names of the new columns, and an error if two have the same.
+  const auto outputs = self.value->Select(added);
+  for (size_t i = 0; i < added.size(); ++i) {
+    const auto old = places.find(outputs.schema().fields[i].name);
+    if (old == places.end()) columns.push_back(std::move(added[i]));
+    else columns[old->second] = std::move(added[i]);
+  }
+  return std::make_unique<PyQuery>(self.value->Select(std::move(columns)), self.session);
+}
+std::unique_ptr<PyQuery> DropColumns(const PyQuery& self, nb::args names) {
+  const auto& fields = self.value->schema().fields;
+  std::unordered_set<std::string> dropped;
+  for (nb::handle value : names) {
+    auto name = As<std::string>(value, "drop() takes each column name as an argument of its own");
+    if (std::ranges::find(fields, name, &Field::name) == fields.end()) detail::ThrowUnknown("unknown field: ", fields, name);
+    dropped.insert(std::move(name));
+  }
+  std::vector<Expr> kept;
+  for (const auto& field : fields)
+    if (!dropped.contains(field.name)) kept.push_back(Col(field.name));
+  if (kept.empty()) throw nb::value_error("drop() must leave at least one column");
+  return std::make_unique<PyQuery>(self.value->Select(std::move(kept)), self.session);
 }
 // An end of a slice.
 Expr Position(nb::handle input) {
@@ -1296,6 +1342,9 @@ void Bind(nb::module_& module) {
     .def("substr", [](const Expr& self, nb::handle start, nb::handle length) {
       return self.Substr(Expression(start), OptionalExpression(length));
     }, "start_1based"_a, "length"_a = nb::none())
+    .def("between", [](const Expr& self, nb::handle low, nb::handle high) {
+      return detail::ExprAccess::Between(self, Expression(low), Expression(high));
+    }, "low"_a, "high"_a, "Whether the value is at least low and at most high. Both ends are included, as in SQL.")
     .def("is_in", [](const Expr& self, nb::sequence items) {
       std::vector<InValue> values;
       values.reserve(nb::len(items));
@@ -1542,13 +1591,14 @@ void Bind(nb::module_& module) {
     .def("filter", [](const PyQuery& self, Expr predicate) {
       return std::make_unique<PyQuery>(self.value->Filter(std::move(predicate)), self.session);
     }, "predicate"_a, "Keep valid true rows. False and null predicate values are discarded.")
-    .def("select", [](const PyQuery& self, nb::args expressions) {
-      std::vector<Expr> selected; selected.reserve(expressions.size());
-      for (nb::handle expression : expressions)
-        selected.push_back(PyUnicode_Check(expression.ptr()) ? Col(nb::cast<std::string>(expression))
-                                                             : Expression(expression));
-      return std::make_unique<PyQuery>(self.value->Select(std::move(selected)), self.session);
-    }, "Project column names, expressions or scalar literals. Alias computed columns for stable names.\nReductions can stand together in one expression, but cannot be mixed with row expressions.")
+    .def("select", [](const PyQuery& self, nb::args expressions, nb::kwargs named) {
+      return std::make_unique<PyQuery>(self.value->Select(Outputs(expressions, named, Named)), self.session);
+    }, "Project column names, expressions or scalar literals. Name a computed column with a keyword, as in\n"
+       "select(\"city\", total=col(\"fare\") + col(\"tip\")), or with alias().\nReductions can stand together in one expression, but cannot be mixed with row expressions.")
+    .def("with_columns", &WithColumns,
+         "Add computed columns to all columns of the query. A keyword names one, as in with_columns(double=col(\"x\") * 2),\n"
+         "and so does alias(). One with the name of a column takes its place. All expressions read the columns as they were.")
+    .def("drop", &DropColumns, "Leave out columns by name.")
     .def("distinct", [](const PyQuery& self) {
       return std::make_unique<PyQuery>(self.value->Distinct(), self.session);
     }, "Keep one copy of each row. Nulls compare equal.")
@@ -1650,6 +1700,8 @@ void Bind(nb::module_& module) {
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
+    .def("head", [](const PyQuery& self, nb::handle n) { return Limit(self, n, nb::int_(0)); }, "n"_a = 5,
+         "Keep the first rows, the same as limit(n).")
     .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by,
                       const WindowFrame* frame) {
       auto functions = Functions(expressions, "window() takes each window function as an argument of its own, not as a list or a name");
@@ -1660,9 +1712,19 @@ void Bind(nb::module_& module) {
        "Append named window functions over a partition, optional ordering and frame.")
     .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
       std::vector<SortKey> keys;
+      bool own_order = false;
       for (nb::handle name : names) {
-        if (!PyUnicode_Check(name.ptr())) throw nb::type_error("sort keys must be column names");
-        keys.push_back({nb::cast<std::string>(name), false, nulls_first});
+        if (nb::isinstance<SortKey>(name)) {
+          keys.push_back(nb::cast<SortKey>(name));
+          own_order = true;
+        } else if (PyUnicode_Check(name.ptr())) {
+          keys.push_back({nb::cast<std::string>(name), false, nulls_first});
+        } else throw nb::type_error("sort keys must be column names or SortKey objects");
+      }
+      if (own_order) {
+        if (nulls_first || descending.ptr() != Py_False)
+          throw nb::value_error("sort() takes descending and nulls_first either for all keys or in each SortKey, not both");
+        return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
       }
       if (PyBool_Check(descending.ptr())) {
         for (auto& key : keys) key.descending = descending.ptr() == Py_True;
@@ -1679,7 +1741,7 @@ void Bind(nb::module_& module) {
       }
       return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
     }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
-       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
+       "Stable sort by column names. A sequence of directions must match the keys. A SortKey has its own direction.\nConsumes all input before output. A sort that does not fit the query budget needs a spill directory.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
@@ -1789,11 +1851,10 @@ void Bind(nb::module_& module) {
   // Without this, Python would take __getitem__ for a sequence without an end.
   module.attr("Expr").attr("__iter__") = nb::none();
   nb::class_<PyGroupedQuery>(module, "GroupedQuery", "Grouped query builder; agg binds its reductions and returns a Query.")
-    .def("agg", [](const PyGroupedQuery& self, nb::args expressions) {
-      std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
-      for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
-      return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
+    .def("agg", [](const PyGroupedQuery& self, nb::args expressions, nb::kwargs named) {
+      return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, Outputs(expressions, named, Expression)), self.query.session);
     }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.\n"
+       "Name a result with a keyword, as in agg(total=col(\"fare\").sum()), or with alias().\n"
        "An expression can hold several aggregates, constants and the names of the keys.\n"
        "Without keys, all rows are one group, also when there are none.");
   nb::class_<QueryProfile>(module, "QueryProfile")
