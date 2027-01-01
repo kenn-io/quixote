@@ -27,7 +27,7 @@ Quixote keeps its static PIC library split. Core execution stays free of
 | Arrow interchange | `Quixote::interchange` | `Quixote::core`, private nanoarrow 0.9.0 | Arrow C Data and C Stream import/export |
 | ADBC 1.1 static | `Quixote::adbc` | `Quixote::interchange`, optional `Quixote::parquet` | ADBC 1.1 C driver implementation (`QuixoteAdbcDriverInit`) |
 | ADBC 1.1 shared | `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`) | `Quixote::adbc`, optional `Quixote::parquet` | Dynamically loadable ADBC driver exporting only `AdbcDriverInit` and `QuixoteAdbcDriverInit`, with zero `libarrow` or `libpython` dependency |
-| Python package | `quixote._native`, `quixote.adbc` | `Quixote::interchange`, `Quixote::parquet`, bundled `libquixote_adbc` | `session.sql`, `session.execute`, `session.register`, `quixote.adbc.driver_path()`, `quixote.adbc.connect()` |
+| Python package | `quixote._native`, `quixote.adbc` | `Quixote::interchange`, `Quixote::parquet`, `Quixote::adbc` | `session.sql`, `session.execute`, `session.register`, `quixote.adbc.driver_path()`, `quixote.adbc.connect()` |
 
 Core SQL does not link `Quixote::parquet`. Instead, `Session` holds an optional
 `ParquetSqlHooks` callback struct (scan single/multiple paths and write Parquet).
@@ -606,8 +606,11 @@ correlated subquery is not checked for the rows they remove.
   - `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`): exports ONLY
     `AdbcDriverInit` and `QuixoteAdbcDriverInit` (all internal dispatch
     functions stay hidden so loading beside a driver manager or a second ADBC
-    driver cannot interpose `Adbc*` symbols!). Installed under both the
-    `Development` and `Python` CMake components.
+    driver cannot interpose `Adbc*` symbols!). Installed under the `Development`
+    CMake component, and on Windows under `Python` too. On Linux and macOS the
+    Python module `_native` is the driver as well: it exports the same two entry
+    points and refers to Python only weakly, so a program without Python can
+    load it, and the package holds the engine once.
 
 ### 4.2 ABI version negotiation, error handling, and cancellation
 
@@ -691,18 +694,18 @@ correlated subquery is not checked for the rows they remove.
 - Keep `pyproject.toml` `dependencies = []`; add `adbc-driver-manager` to the
   `interop` dependency group (and lock in `uv.lock`).
 - `python/quixote/adbc.py`:
-  - `driver_path() -> pathlib.Path` returning the bundled `libquixote_adbc.{so,dylib}`,
-    installed beside the compiled `_native` extension (also for editable installs).
+  - `driver_path() -> pathlib.Path` returning the compiled `_native` extension, or on Windows
+    `quixote_adbc.dll` beside it (also for editable installs).
   - `connect(*, db_kwargs=None, conn_kwargs=None)` wrapping
     `adbc_driver_manager.dbapi.connect(..., autocommit=True)`; autocommit is the
     only mode. Low-level access uses `adbc_driver_manager.AdbcDatabase` with
     `driver_path()` directly.
 - Qualification updates (`tests/wheel/run.py`, `scripts/wheel_manifest.py`,
   `tests/consumer/CMakeLists.txt`):
-  - Bare wheel check audits `libquixote_adbc` exported symbols and loaded
+  - Bare wheel check audits the driver's exported symbols and loaded
     libraries (no `libarrow`, `libparquet`, `libzstd`, `libthrift`, `libpython`)
     and verifies a standalone C11 process can `dlopen` the repaired wheel's
-    `libquixote_adbc` directly.
+    driver directly.
   - Relocated C++ SDK consumers verify core-only SQL, Parquet SQL, static ADBC
     with Parquet off/on, and dynamic ADBC loading.
 

@@ -2080,11 +2080,11 @@ std::optional<std::string> GivenText(const quixote::Value& value, const Type& ty
     }
     case Kind::Float: {
       if (!have.is_floating() && !whole) return {};
-      const auto near = [&](auto number) -> std::optional<double> {  // The same number, if there is one.
+      const auto exactly = [&](auto number) -> std::optional<double> {  // The same number, if there is one.
         const auto out = static_cast<double>(number);
         return out < std::ldexp(1.0, std::numeric_limits<decltype(number)>::digits) && static_cast<decltype(number)>(out) == number ? std::optional(out) : std::nullopt;
       };
-      const auto same = have.is_floating() ? std::optional(value.as_double()) : have == quixote::Type::UInt64 ? near(value.as_uint64()) : near(value.as_int64());
+      const auto same = have.is_floating() ? std::optional(value.as_double()) : have == quixote::Type::UInt64 ? exactly(value.as_uint64()) : exactly(value.as_int64());
       if (!same) return {};
       const double number = *same;
       std::array<char, 32> text;

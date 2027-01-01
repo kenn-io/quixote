@@ -5,7 +5,9 @@
 #include <filesystem>
 #include <iostream>
 #include <numeric>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "array_fixture.h"
@@ -155,6 +157,37 @@ void APageNeedsNoOtherRows() {
       CHECK(!fits && std::ranges::equal(page, std::span(all).subspan(2100, 20)));
     }
 }
+
+// A page far down in a table of very many small batches. What the sort notes about the batches takes more memory than what it needs for
+// the rows. But a heap for all rows up to the end of the page is slow, and can need more than that. So the sort may only go on with one if
+// the whole table does not fit.
+void PagesOfTinyBatches() {
+  constexpr uint64_t kAll = 9'000;
+  struct Case { std::string value; uint64_t rows; Page page; uint64_t kib; };
+  Session session(MakeTestRuntime({4, 1, 256 << 20}), 128 << 20);
+  for (const auto& [value, rows, page, kib] : {Case{"range / 3.0", 100, {450, 3000}, 500}, {"range / 3.0", 15, {450, 3000}, 1000}, {"[range]", 15, {3000, 1125}, 1000}}) {
+    session.RegisterTable("t", InBatchesOf(rows, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s, " + value + " AS d FROM range(" + std::to_string(kAll) + ")").Collect()));
+    // Behind a filter there are no more rows than before it.
+    for (const std::string filter : {"", "WHERE i % 10 < 9 "}) {
+      if (!filter.empty() && value == "[range]") continue;
+      const std::string sorted = "SELECT i, d FROM t " + filter + "ORDER BY s, i";
+      const auto all = Values(session.Sql(sorted).Collect());
+      const auto looks = BatchesAddedUp().load();
+      const auto got = session.Sql(sorted + Sql(page)).Collect({.memory_limit = kib << 10, .profile = true});
+      CHECK(std::ranges::equal(Values(got), std::span(all).subspan(page.offset, page.limit)));
+      CHECK(BatchesAddedUp() - looks < 5 * kAll / rows);  // Not all of them again for each new one.
+      const auto profile = got.profile();
+      const auto steps = [&](std::string_view name) { return std::ranges::count(profile->spans, name, &TraceSpan::name); };
+      CHECK(steps("Sort.Order") > 0 && steps("TopK.Order") == 0);
+    }
+  }
+  // If not all of them fit, or nobody knows how many come, a heap for a few rows lets go of most batches.
+  session.RegisterTable("t", InBatchesOf(15, session.Sql("SELECT range AS i, (range * 7919) % 199 AS s, range / 3.0 AS d FROM range(45000)").Collect()));
+  const std::string first = " ORDER BY s, i LIMIT 2100";
+  const auto expected = Values(session.Sql("SELECT i, d FROM t" + first).Collect());
+  for (const std::string from : {"t WHERE i >= 0", "(SELECT * FROM t UNION ALL SELECT * FROM t WHERE i < 0) AS u"})
+    CHECK(Values(session.Sql("SELECT i, d FROM " + from + first).Collect({.memory_limit = 950 << 10})) == expected);
+}
 }  // namespace
 
 int main() {
@@ -162,4 +195,5 @@ int main() {
   RUN(EveryPageHasItsRows(disk.path));
   RUN(PagesOnDisk(disk.path));
   RUN(APageNeedsNoOtherRows());
+  RUN(PagesOfTinyBatches());
 }
