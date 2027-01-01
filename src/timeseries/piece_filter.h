@@ -27,19 +27,22 @@ class PieceFilter {
   // Nothing if no left row has a range, or if most right rows would pass. To say that, it has to know that the right rows lie in the time
   // from the first range to the last one: `inside`.
   static std::shared_ptr<const PieceFilter> Make(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys,
-                                                 const Ends& ends, std::span<const Batch> batches, bool inside);
+                                                 const Ends& ends, std::span<const Batch> batches, uint64_t right_rows, bool inside);
 
   // The rows of a batch of the right side that can count. Nothing if it is not worth it to leave out the others.
   std::optional<Batch> Select(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<BudgetResource>& resource, const Schema& schema,
                               std::span<const size_t> keys, size_t time, const Batch& batch) const;
 
  private:
-  PieceFilter(const std::shared_ptr<BudgetResource>& resource, int shift, uint64_t pieces);
+  PieceFilter(const std::shared_ptr<BudgetResource>& resource, int shift, uint64_t pieces, uint64_t right_rows);
+  // Whether there is memory for a copy of `some` rows of the batch in its place.
+  bool MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, uint64_t some) const;
 
   const std::shared_ptr<BudgetResource> resource_;
   const int shift_;  // of a time, for the number of its piece
   std::pmr::vector<uint64_t> words_;
   int word_shift_;
+  const uint64_t right_rows_;
   // To see whether the test is worth its time.
   mutable std::atomic<uint64_t> batches_{0}, tested_{0}, passed_{0};
 };

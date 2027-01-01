@@ -210,7 +210,7 @@ void LeftFirst::MakePieces(QueryState& query) {
   for (const auto end : {ends_->first, ends_->last}) if (left[end].type != right[join_.asof->right_time].type) return;
   for (size_t k = 0; k < join_.left_keys.size(); ++k) if (left[join_.left_keys[k]].type != right[join_.right_keys[k]].type) return;
   try {
-    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, scan_waits_);
+    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, scan_waits_);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
   }

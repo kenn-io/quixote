@@ -177,6 +177,18 @@ void ALeftSideThatNeedsMemoryWaits() {
   }
 }
 
+// The join reads the columns of a table in memory where they are. To leave out half of the rows makes a copy of the others. That only happens if it takes
+// less than the rows that go would have taken, or if there is room for all.
+void ACopyNeedsRoom() {
+  for (const auto& [mib, fewer] : {std::pair{4, false}, {64, true}}) {
+    Session session(Runtime::Make({1, 1, 256 << 20}), static_cast<uint64_t>(mib) << 20);
+    session.Execute("CREATE TABLE numbers AS SELECT range AS at, range AS a, range AS b, range AS c, range AS d FROM range(20000)");
+    const auto left = session.Sql("SELECT at FROM numbers WHERE at % 1000 = 500"), right = session.Sql("SELECT * FROM numbers");
+    const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").Sum().Alias("a"), Col("b").Sum().Alias("b"), Col("c").Sum().Alias("c"), Col("d").Sum().Alias("d")}, {-200, 0}));
+    if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
+  }
+}
+
 // Nobody knows how many rows a stream of the application has. So a grouping of them counts as large, and the right side comes first.
 void AStreamCountsAsLarge(Session& session) {
   const auto trades = session.Sql("SELECT k, at FROM trades").Collect();
@@ -223,6 +235,7 @@ int main() {
   RUN(TradesFarApart(tables.session));
   RUN(SmallBatchesCount(tables.session));
   RUN(ALeftSideThatNeedsMemoryWaits());
+  RUN(ACopyNeedsRoom());
   RUN(AStreamCountsAsLarge(tables.session));
   RUN(ALimitFreesTheLeftRows());
 }

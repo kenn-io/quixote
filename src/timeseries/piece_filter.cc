@@ -104,8 +104,8 @@ std::optional<size_t> CountSeries(const Schema& schema, std::span<const size_t> 
 }
 }  // namespace
 
-PieceFilter::PieceFilter(const std::shared_ptr<BudgetResource>& resource, int shift, uint64_t pieces)
-    : resource_(resource), shift_(shift), words_(resource_.get()) {
+PieceFilter::PieceFilter(const std::shared_ptr<BudgetResource>& resource, int shift, uint64_t pieces, uint64_t right_rows)
+    : resource_(resource), shift_(shift), words_(resource_.get()), right_rows_(right_rows) {
   // Sixteen bits or more for each piece, of which it sets two. So one in a hundred rows passes by chance.
   const auto words = std::bit_ceil(std::max<uint64_t>(pieces / 4, 16));
   words_.resize(words);
@@ -113,7 +113,7 @@ PieceFilter::PieceFilter(const std::shared_ptr<BudgetResource>& resource, int sh
 }
 
 std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys,
-                                                     const Ends& ends, std::span<const Batch> batches, bool inside) {
+                                                     const Ends& ends, std::span<const Batch> batches, uint64_t right_rows, bool inside) {
   uint64_t ranges = 0;
   Int128 length = 0;
   int64_t earliest = INT64_MAX, latest = INT64_MIN;
@@ -132,7 +132,7 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
     const auto pieces = static_cast<double>(ranges) * (static_cast<double>(average) + std::ldexp(1.0, shift));
     if (series && pieces > 0.7 * static_cast<double>(*series) * static_cast<double>(Int128{latest} - earliest)) return nullptr;
   }
-  std::shared_ptr<PieceFilter> out(new PieceFilter(resource, shift, 2 * ranges));
+  std::shared_ptr<PieceFilter> out(new PieceFilter(resource, shift, 2 * ranges, right_rows));
   std::array<uint64_t, kStep> series;
   std::array<uint8_t, kStep> named;
   for (const auto& batch : batches) {
@@ -150,6 +150,19 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
     });
   }
   return out;
+}
+
+// The join takes the columns of a table in memory as they are, and a copy of them comes on top. Each row that goes saves its place in the index
+// of the join, about 20 bytes, and its values in the columns that belong to the query. If that is less, there has to be room for all rows.
+bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, uint64_t some) const {
+  constexpr double kIndexBytes = 20;
+  const auto columns = Columns(batch);
+  const auto rows = batch.num_rows();
+  double borrowed = 0, own = kIndexBytes;  // of a row
+  for (size_t c = 0; c < columns.size(); ++c)
+    (columns[c].ChargedTo(budget) ? own : borrowed) += static_cast<double>(ColumnRangeBytes(schema.fields[c].type, columns[c], 0, rows)) / static_cast<double>(rows);
+  return borrowed * static_cast<double>(some) <= own * static_cast<double>(rows - some) ||
+         (borrowed + kIndexBytes) * static_cast<double>(right_rows_) <= static_cast<double>(budget.state()->limit) / 4;
 }
 
 std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<BudgetResource>& resource, const Schema& schema,
@@ -178,7 +191,7 @@ std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& bud
   }
   tested_.fetch_add(rows, std::memory_order_relaxed);
   passed_.fetch_add(some, std::memory_order_relaxed);
-  if (some > rows / 2) return {};
+  if (some > rows / 2 || !MayCopy(*budget, schema, batch, some)) return {};
   chosen.resize(some);
   std::pmr::vector<Column> out(resource.get());
   for (size_t c = 0; c < columns.size(); ++c) out.push_back(GatherColumn(budget, schema.fields[c], columns[c], chosen));
