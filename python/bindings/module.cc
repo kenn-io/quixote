@@ -34,7 +34,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-#if !defined(_WIN32)
+#if defined(QUIXOTE_OPTIONAL_PYTHON) && !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 #include <nanobind/stl/string.h>
@@ -1899,21 +1899,22 @@ NB_MODULE(_native, module) {
 
 #if defined(QUIXOTE_OPTIONAL_PYTHON)
 #undef PyInit__native
-#if !defined(_WIN32)
+#if !defined(_WIN32)  // Windows has these in python_names.cc.
 namespace quixote::python {
-const char* MissingPythonName() noexcept { return PyModuleDef_Init ? nullptr : "PyModuleDef_Init"; }
+const char* MissingPythonName() noexcept { return PyModuleDef_Init ? nullptr : ""; }
 void* FindInPython(const char* name) noexcept { return dlsym(RTLD_DEFAULT, name); }
 }  // namespace quixote::python
 #endif
-
+// A program can load this file as the ADBC driver before it has Python. Its references to Python are filled only then, so they
+// stay empty when Python comes later. The module cannot work in such a process, and none of these references can be used to say so.
 extern "C" NB_EXPORT PyObject* PyInit__native() {
   const auto missing = quixote::python::MissingPythonName();
   if (!missing) return quixote_start_module();
-  // No reference to Python can be used here. Without these two, Python says itself that the module has not started.
   const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(quixote::python::FindInPython("PyErr_SetString"));
   const auto type = static_cast<PyObject**>(quixote::python::FindInPython("PyExc_ImportError"));
-  if (set_error && type) set_error(*type, (std::string("Quixote cannot start, because it was loaded without ") + missing + " of Python. Either this "
-    "version of Python does not have it, or the program loaded this file as an ADBC driver before it started Python. Then start Python first").c_str());
+  // Without these two, Python says itself that the module has not started.
+  if (set_error && type) set_error(*type, *missing ? (std::string("Quixote cannot start: this Python has no ") + missing).c_str()
+    : "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
   return nullptr;
 }
 #endif

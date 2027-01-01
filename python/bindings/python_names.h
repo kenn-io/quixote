@@ -2,8 +2,8 @@
 #pragma once
 
 namespace quixote::python {
-// A program can load the module as the ADBC driver before it has Python. All references to Python are empty then, and stay so.
-// This is one of them, or null if there is none.
+// Null if the module has found all of Python that it uses. Otherwise a name that this Python does not have, or an empty one if there
+// was no Python yet when a program loaded this file.
 const char* MissingPythonName() noexcept;
 // Something of the Python that runs in this process now, or null.
 void* FindInPython(const char* name) noexcept;

@@ -990,10 +990,10 @@ RuntimeOptions::DefaultQueryMemoryLimit(runtime->memory_limit()))`.
   the caller. Keeping earlier batches does not block the next pull.
 - A stream keeps the rows of a file in order, and its threads read ahead for
   that. If you take batches faster than one thread reads them, this uses up to
-  16 MiB for each thread. If you take them slowly, little is read ahead. Nothing
-  is read ahead if the budget has less than 64 MiB for each thread. Then a
-  stream or `collect()` of a file with large row groups hardly gets faster with
-  more threads.
+  16 MiB for each thread, and together at most a quarter of the budget. If you
+  take them slowly, little is read ahead. With less than 64 MiB for each thread,
+  a file with large row groups gets faster with more threads only up to a point.
+  The same is true of a `collect()` whose result takes most of the budget.
 - `to_arrow()` hands over the buffers without copying, so an Arrow table still counts
   toward `held_bytes` until you release it. `to_polars()` does the same where Polars
   can use the buffers, as for integers. Polars copies the types that it stores in

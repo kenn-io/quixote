@@ -63,7 +63,7 @@ jobs:
           restore-keys: ccache-windows-tests-v2-
       - uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.16
+          version: 2026.12.23
           add_shims_to_path: false
           cache: false
       - name: Prepare workspace-local tools
@@ -102,48 +102,6 @@ jobs:
             uv run --no-sync pytest tests/python -q -rfEs --junitxml=build/windows/python-checks.xml
           uv run --no-sync python scripts/wheel_manifest.py \
             --validate-checks build/windows/python-checks.xml --platform windows
-      - name: Temporary - sizes, start-up and calls beside the package of 0.9.0
-        run: |
-          ls -l build/windows/_native*.pyd build/windows/quixote_adbc.dll
-          llvm-objdump -p build/windows/_native*.pyd | grep "DLL Name"
-          uv venv -q "$RUNNER_TEMP/before" --python "$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
-          uv pip install -q --python "$RUNNER_TEMP/before" quixote-engine==0.9.0
-          cat > "$RUNNER_TEMP/compare.py" <<'PY'
-          import os, statistics as st, subprocess, sys, time
-          before, now = sys.argv[1:]
-          START = "import time; t = time.perf_counter(); import quixote; print((time.perf_counter() - t) * 1e3)"
-          CALLS = """
-          import time, quixote as qe
-          r = qe.sql("SELECT i, i * 0.5 AS d, 'text ' || i AS s, DATE '2026-01-01' + i AS t FROM range(200000) x(i)").collect()
-          best = 1e9
-          for _ in range(7):
-              t = time.perf_counter(); r.rows(); best = min(best, time.perf_counter() - t)
-          small = 1e9
-          for _ in range(3000):
-              t = time.perf_counter(); qe.sql("SELECT 1").collect(); small = min(small, time.perf_counter() - t)
-          print(best * 1e3, small * 1e6)
-          """
-          run = lambda python, code: [float(x) for x in subprocess.run([python, "-c", code], capture_output=True, text=True, check=True).stdout.split()]
-          got = {name: {"start": [], "calls": []} for name in ("before", "now")}
-          for i in range(30):
-              for name, python in (("before", before), ("now", now))[:: 1 if i % 2 else -1]: got[name]["start"] += run(python, START)
-          for i in range(4):
-              for name, python in (("before", before), ("now", now))[:: 1 if i % 2 else -1]: got[name]["calls"].append(run(python, CALLS))
-          for name, x in got.items():
-              print(f"{name}: import median {st.median(x['start']):.1f} ms, least {min(x['start']):.1f}; rows() of 200,000 rows {min(c[0] for c in x['calls']):.1f} ms; SELECT 1 {min(c[1] for c in x['calls']):.1f} us")
-          PY
-          uv run --no-sync python "$RUNNER_TEMP/compare.py" "$(cygpath -w "$RUNNER_TEMP/before/Scripts/python.exe")" "$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
-      - name: Temporary - free-threaded Python
-        run: |
-          uv python install --no-bin 3.14t
-          uv venv -q "$RUNNER_TEMP/free" --python 3.14t
-          uv pip install -q --python "$RUNNER_TEMP/free" nanobind==3.1.0
-          cmake --preset windows -B build/free -DQUIXOTE_BUILD_PYTHON=ON -DQUIXOTE_BUILD_PARQUET=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT= "-DPython_EXECUTABLE=$(cygpath -m "$RUNNER_TEMP/free/Scripts/python.exe")"
-          cmake --build build/free --target _native adbc_dlopen_test
-          ctest --test-dir build/free --no-tests=error -R "adbc_dlopen_module|adbc_before_python" --output-on-failure
-          mkdir -p "$RUNNER_TEMP/free/Lib/site-packages/quixote"
-          cp python/quixote/*.py build/free/_native*.pyd "$RUNNER_TEMP/free/Lib/site-packages/quixote/"
-          "$RUNNER_TEMP/free/Scripts/python.exe" -c "import sys, quixote as qe; print(sys.version, qe._native.__file__, qe.sql('SELECT sum(i) AS n FROM range(10) t(i)').collect().rows())"
       - name: Run the ADBC validation suite
         env:
           # The suite reads its query files with the locale encoding otherwise.

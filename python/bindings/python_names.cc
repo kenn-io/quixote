@@ -32,11 +32,13 @@ void* FindInPython(const char* name) noexcept {
 
 namespace {
 const char* FindAll() noexcept {
+  const auto python = GetModuleHandleW(QUIXOTE_PYTHON_DLL);
+  if (!python) return "";
   const char* missing = nullptr;
   const auto end = reinterpret_cast<std::uintptr_t>(&quixote_python_names_end);
   for (auto at = reinterpret_cast<std::uintptr_t>(&quixote_python_names_begin) + sizeof(QuixotePythonName); at < end; at += sizeof(QuixotePythonName)) {
     const auto entry = reinterpret_cast<const QuixotePythonName*>(at);
-    if (entry->name && !(*entry->pointer = FindInPython(entry->name))) missing = entry->name;
+    if (entry->name && !(*entry->pointer = reinterpret_cast<void*>(GetProcAddress(python, entry->name)))) missing = entry->name;
   }
   return missing;
 }
