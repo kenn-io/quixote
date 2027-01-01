@@ -4334,26 +4334,43 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
   return projection;
 }
 
-void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types) {
+void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection, bool all_byte_types,
+                        bool include_char_lengths) {
   // Direct projections and aggregate operands can use the same length slot.
-  // Leave a slot alone if any key or other output needs the actual strings.
+  // Leave a slot alone if any key or other output needs the actual strings or mixes byte/char lengths.
   auto length = [&](const auto& expr) -> const BoundExpr* {
     const auto* arg = plan.aggregate ? expr->left.get() : expr.get();
-    if (!arg || arg->op != Op::ByteLength || arg->left->op != Op::Column) return nullptr;
-    const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
-    return ok ? arg : nullptr;
+    if (!arg || !arg->left || arg->left->op != Op::Column) return nullptr;
+    if (arg->op == Op::ByteLength) {
+      const bool ok = all_byte_types ? arg->left->type.has_byte_offsets() : arg->left->type == Type::Utf8;
+      return ok ? arg : nullptr;
+    }
+    if (include_char_lengths && arg->op == Op::Length && arg->left->type.is_text()) return arg;
+    return nullptr;
   };
   if (std::ranges::none_of(plan.values, length)) return;
-  std::vector<bool> needs_bytes(projection.outputs.size());
-  auto keep = [&](size_t slot) { needs_bytes[slot] = true; };
-  for (const auto& key : plan.keys) VisitColumnRefs(*key, keep);
-  for (const auto& value : plan.values)
-    if (!length(value)) VisitColumnRefs(*value, keep);
+  enum Kind : uint8_t { kNone = 0, kByte = 1, kChar = 2, kBlocked = 3 };
+  std::vector<uint8_t> kinds(projection.outputs.size(), kNone);
+  auto block = [&](size_t slot) { kinds[slot] = kBlocked; };
+  for (const auto& key : plan.keys) VisitColumnRefs(*key, block);
+  for (const auto& value : plan.values) {
+    if (const auto* arg = length(value)) {
+      const size_t slot = arg->left->column;
+      const uint8_t want = arg->op == Op::ByteLength ? kByte : kChar;
+      if (kinds[slot] == kNone) kinds[slot] = want;
+      else if (kinds[slot] != want) kinds[slot] = kBlocked;
+    } else {
+      VisitColumnRefs(*value, block);
+    }
+  }
   for (auto& value : plan.values) {
     const auto* arg = length(value);
-    if (!arg || needs_bytes[arg->left->column]) continue;
-    const auto slot = arg->left->column;
-    projection.byte_lengths.push_back(projection.outputs[slot]);
+    if (!arg) continue;
+    const size_t slot = arg->left->column;
+    if (kinds[slot] != kByte && kinds[slot] != kChar) continue;
+    auto& target = kinds[slot] == kByte ? projection.byte_lengths : projection.char_lengths;
+    const size_t phys = projection.outputs[slot];
+    if (std::ranges::find(target, phys) == target.end()) target.push_back(phys);
     auto column = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, arg->nullable, slot});
     if (plan.aggregate) {
       auto aggregate = std::make_shared<BoundExpr>(*value);

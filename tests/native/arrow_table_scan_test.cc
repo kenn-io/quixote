@@ -801,6 +801,119 @@ void DictionaryPredicatesAndHydration(const std::shared_ptr<Runtime>& runtime) {
     }
   }
 
+  // 6b. Unfiltered dictionary decode splits by decoded bytes (no 32-bit offset overflow), charges budget_,
+  // and evaluates UTF-8 length(k) per dictionary entry without decoding.
+  {
+    const std::string big(65536, 'a');
+    constexpr int64_t kRows = 40000;
+    std::vector<int32_t> codes(kRows, 0);
+    std::vector<int32_t> off{0, static_cast<int32_t>(big.size())};
+    const void* dbufs[3] = {nullptr, off.data(), big.data()};
+    const void* kbufs[2] = {nullptr, codes.data()};
+    const void* rbufs[1] = {nullptr};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    ArrowSchema ds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+    ArrowSchema* fps[1] = {&ks};
+    ArrowSchema rs{"+s", "", nullptr, 0, 1, fps, nullptr, drop_s, nullptr};
+    ArrowArray da{1, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray ka{kRows, 0, 0, 2, 0, kbufs, nullptr, &da, drop_a, nullptr};
+    ArrowArray* ch[1] = {&ka};
+    ArrowArray ra{kRows, 0, 0, 1, 1, rbufs, ch, nullptr, drop_a, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"k", Type::Utf8, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> cols) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {cols.begin(), cols.end()};
+      out->schema.value = rs;
+      out->arrays.push_back(ra);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+    Session tight(runtime, 8 << 20);
+    tight.RegisterQuery("big", interop::ScanTable(tight, table));
+    // Stream all 40,000 rows (2.56 GiB expanded) within 8 MiB working memory.
+    auto stream = tight.Sql("SELECT k FROM big").Stream();
+    uint64_t streamed_rows = 0, batches = 0;
+    while (auto batch = stream.Next()) {
+      CHECK(batch->num_rows() > 0 && batch->num_rows() <= 4);
+      streamed_rows += batch->num_rows();
+      ++batches;
+    }
+    CHECK(streamed_rows == static_cast<uint64_t>(kRows));
+    CHECK(batches >= static_cast<uint64_t>(kRows) / 4);
+    // Collect exceeds 8 MiB and must raise ResourceLimit (not Invalid / byte offsets overflow).
+    bool hit_limit = false;
+    try {
+      (void)tight.Sql("SELECT k FROM big").Collect();
+    } catch (const EngineError& e) {
+      hit_limit = e.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(hit_limit);
+    // length(k) evaluates per dictionary entry without decoding.
+    CHECK(Number(tight.Sql("SELECT sum(length(k))::BIGINT AS s FROM big").Collect()) == kRows * 65536);
+    CHECK(Number(tight.Sql("SELECT count(*) AS n FROM big WHERE k = k").Collect()) == kRows);
+  }
+
+  // 6c. Low-reuse dictionary (entries > rows, WorthADictionary == false) still splits by decoded bytes and charges budget_.
+  {
+    constexpr int64_t kEntries = 300;
+    constexpr int64_t kRows = 200;
+    const std::string payload(32768, 'z');
+    std::string dict_bytes;
+    dict_bytes.reserve(kEntries * payload.size());
+    std::vector<int32_t> dict_off;
+    dict_off.reserve(kEntries + 1);
+    dict_off.push_back(0);
+    for (int64_t i = 0; i < kEntries; ++i) {
+      dict_bytes.append(payload);
+      dict_off.push_back(static_cast<int32_t>(dict_bytes.size()));
+    }
+    std::vector<int32_t> codes(kRows);
+    std::iota(codes.begin(), codes.end(), 0);
+    const void* dbufs[3] = {nullptr, dict_off.data(), dict_bytes.data()};
+    const void* kbufs[2] = {nullptr, codes.data()};
+    const void* rbufs[1] = {nullptr};
+    auto drop_a = [](ArrowArray* a) { a->release = nullptr; };
+    auto drop_s = [](ArrowSchema* s) { s->release = nullptr; };
+    ArrowSchema ds{"u", "", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, drop_s, nullptr};
+    ArrowSchema ks{"i", "k", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, &ds, drop_s, nullptr};
+    ArrowSchema* fps[1] = {&ks};
+    ArrowSchema rs{"+s", "", nullptr, 0, 1, fps, nullptr, drop_s, nullptr};
+    ArrowArray da{kEntries, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
+    ArrowArray ka{kRows, 0, 0, 2, 0, kbufs, nullptr, &da, drop_a, nullptr};
+    ArrowArray* ch[1] = {&ka};
+    ArrowArray ra{kRows, 0, 0, 1, 1, rbufs, ch, nullptr, drop_a, nullptr};
+    auto table = std::make_shared<interop::TableInMemory>();
+    table->schema = {{Field{"k", Type::Utf8, true, {}}}, {}};
+    table->rows = kRows;
+    table->open = [&](std::span<const size_t> cols) {
+      auto out = std::make_shared<interop::ForeignBatches>();
+      out->places = {cols.begin(), cols.end()};
+      out->schema.value = rs;
+      out->arrays.push_back(ra);
+      return out;
+    };
+    table->look = [open = table->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
+    Session tight(runtime, 2 << 20);
+    tight.RegisterQuery("sparse", interop::ScanTable(tight, table));
+    // 200 * 32 KiB = 6.4 MiB decoded: Collect must hit 2 MiB limit while Stream succeeds.
+    bool hit_limit = false;
+    try {
+      (void)tight.Sql("SELECT k FROM sparse").Collect();
+    } catch (const EngineError& e) {
+      hit_limit = e.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(hit_limit);
+    auto stream = tight.Sql("SELECT k FROM sparse").Stream();
+    uint64_t streamed = 0;
+    while (auto batch = stream.Next()) streamed += batch->num_rows();
+    CHECK(streamed == static_cast<uint64_t>(kRows));
+    CHECK(Number(tight.Sql("SELECT sum(length(k))::BIGINT AS s FROM sparse").Collect()) == kRows * 32768);
+  }
+
   // 7. Deferred error recovery with repeated 32-KiB dictionary strings under a 64 MiB limit must not spike memory.
   {
     const std::string big_miss(32768, 'm');
