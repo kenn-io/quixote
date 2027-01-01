@@ -852,6 +852,54 @@ void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory
   }
 }
 
+// Two contexts group texts that need more than the memory limit. With 32 MiB for each context both write their groups to
+// disk. With less, or if a text is too long for a frame, one of them writes all groups.
+void CheckTextGroupsOfAllContexts(const std::filesystem::path& directory) {
+  const Schema schema{{{"s", Type::Utf8}, {"v", Type::Int64}}};
+  constexpr size_t kRows = 480'000, kBatch = 8'000, kGroups = kRows / 2;
+  // The number of the group with a long text decides when it comes: in the first batch, or after groups are on disk.
+  struct Case { uint64_t limit; size_t long_text, long_group; bool parallel; };
+  for (const auto& [limit, long_text, long_group, parallel] :
+       {Case{64 << 20, 0, 0, true}, Case{63 << 20, 0, 0, false}, Case{64 << 20, 300 << 10, 7, false},
+        Case{64 << 20, 300 << 10, kGroups - 1, true}}) {
+    auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 512 << 20);
+    std::vector<Batch> batches;
+    for (size_t first = 0; first < kRows; first += kBatch) {
+      std::vector<std::string> texts;
+      std::vector<Cell> values;
+      for (size_t i = first; i < first + kBatch; ++i) {
+        const auto id = std::to_string(i % kGroups);
+        texts.push_back(std::string(i % kGroups == long_group && long_text ? long_text : 90, 'x') + id);
+        values.push_back(int64_t(i % kGroups));
+      }
+      const std::array columns{MakeStrings(storage, kBatch, 4, [&](size_t i) -> StringValue { return texts[i]; }),
+                               Columns(FixtureBatch(Schema{{schema.fields[1]}}, {values}))[0]};
+      batches.push_back(MakeBatch(storage, schema, kBatch, columns));
+    }
+    auto runtime = Runtime::Make({2, 2, 128 << 20, directory, 64 << 20});
+    Session session(runtime, limit);
+    const auto before = ParallelSpillFrames().load();
+    {
+      const auto result = session.FromTable(Table::FromBatches(schema, std::move(batches)))
+          .GroupBy({Col("s")}, {CountRows().Alias("n"), Col("v").Sum().Alias("sum")})
+          .Select({Col("sum"), Col("n"), Col("s").ByteLength().Alias("bytes")}).Collect({.max_contexts = 2});
+      const auto sums = Values(result, 0), counts = Values(result, 1), bytes = Values(result, 2);
+      CHECK(sums.size() == kGroups);
+      std::vector<bool> seen(kGroups);
+      for (size_t row = 0; row < kGroups; ++row) {
+        const auto id = static_cast<size_t>(*sums[row] / 2);
+        CHECK(id < kGroups && !seen[id] && *sums[row] % 2 == 0 && counts[row] == 2);
+        CHECK(bytes[row] == static_cast<int64_t>((id == long_group && long_text ? long_text : 90) + std::to_string(id).size()));
+        seen[id] = true;
+      }
+    }
+    CHECK(runtime->stats().total_spilled_bytes > 0);
+    CHECK((ParallelSpillFrames().load() > before) == parallel);
+    CHECK(runtime->stats().spilled_bytes == 0 && runtime->stats().working_live_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
+}
+
 void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
   struct RadixThresholdGuard {
     size_t previous;
@@ -1452,6 +1500,7 @@ int main(int argc, char** argv) {
     RUN(CheckNumericPartitionDiskTransitions(name));
     RUN(CheckRowsThatWait(name));
     RUN(CheckGroupsThatStay(name));
+    RUN(CheckTextGroupsOfAllContexts(name));
     RUN(CheckPrepareMergeHeadroomSpill(name));
     RUN(CheckGroupReplay(ledger));
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);

@@ -313,6 +313,8 @@ void FewRowsKeepAllThreads() {
   };
   CHECK(contexts("sum(x)") == 1);
   CHECK(contexts("acme_sum(x)") == 4);
+  // Its result can have more columns than any step before.
+  CHECK(contexts("acme_sum(x) AS a, acme_sum(x + 1) AS b, acme_sum(x + 2) AS c, acme_sum(x + 3) AS d") == 4);
   detail::RowsPerContext() = in_tests;
 }
 
