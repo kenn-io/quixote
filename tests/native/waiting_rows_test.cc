@@ -116,12 +116,12 @@ void KeysThatComeOftenStopWaiting() {
   CHECK(Group([](size_t row) { return Padded(row % 2000, 1); }, 16 * kRows, 64 << 20, [](size_t) { return 0; }, 64 << 10, true).waiting < 0.1);
 }
 
-// Few bytes wait however often a key comes, if they have no text. Here each key comes twenty times. The minimum keeps rows with
-// the same key apart until they are grouped.
+// Few bytes wait however often a key comes, if they have no text. Here each key comes in 20 places. Neighbors with the same key
+// become one row, so if a key comes in two rows each time, half of the bytes wait.
 void FewBytesWithoutTextsWait() {
   const Schema numbers{{{"n", Type::Int64, false, {}}}, {}};
-  const auto plan = BindGroupBy(BindInput(numbers), {Col("n")}, {Col("n").Min(), CountRows()});
-  const auto waiting = [&](uint64_t cheap_bytes, bool groups_stay) {
+  const auto plan = BindGroupBy(BindInput(numbers), {Col("n")}, {CountRows()});
+  const auto waits = [&](uint64_t cheap_bytes, bool groups_stay, size_t neighbors) {
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     BudgetResource resource(budget);
     KernelScratch scratch(&resource);
@@ -129,13 +129,17 @@ void FewBytesWithoutTextsWait() {
     radix.Defer(kRows, cheap_bytes, groups_stay);
     for (size_t first = 0; first < kRows; first += kBatchRows) {
       std::vector<Cell> batch;
-      for (size_t row = first; row < first + kBatchRows; ++row) batch.push_back(int64_t(row * 7919 % (kRows / 20)));
+      for (size_t row = first; row < first + kBatchRows; ++row) batch.push_back(int64_t(row / neighbors * 7919 % (kRows / neighbors / 20)));
       const auto input = FixtureBatch(numbers, {batch});
       CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, kBatchRows, {}, 4 * kBatchRows).empty());
     }
-    return double(radix.PendingRows()) / kRows;
+    return radix.Deferring();
   };
-  for (const bool groups_stay : {false, true}) CHECK(waiting(4 << 20, groups_stay) > 0.5 && waiting(64 << 10, groups_stay) < 0.2);
+  const size_t bytes = kRows * RadixGroupLayout::Build(plan).row_stride;
+  for (const bool groups_stay : {false, true}) {
+    CHECK(waits(bytes, groups_stay, 1) && !waits(bytes / 2, groups_stay, 1));
+    CHECK(waits(bytes / 2, groups_stay, 2) && !waits(bytes / 4, groups_stay, 2));
+  }
   // The same with a text.
   CHECK(Group([](size_t row) { return Padded(row % (kRows / 20), 100); }, kRows, 64 << 20, [](size_t) { return 0; }, 64 << 20, true).waiting < 0.2);
 }

@@ -704,8 +704,10 @@ void RadixGroupState::Defer(std::optional<uint64_t> input_rows, uint64_t cheap_b
   groups_stay_ = groups_stay;
   const size_t chunk_bytes = chunk_rows_ * layout_.row_stride;
   const uint64_t blocks = workers_.size() * num_partitions_;
-  // With many contexts a block of the usual size could be larger than all rows that a context has for a partition.
-  const uint64_t rows_bytes = input_rows && *input_rows < UINT64_MAX / layout_.row_stride ? *input_rows * layout_.row_stride : UINT64_MAX;
+  // With many contexts a block of the usual size could be larger than all rows that a context has for a partition. Not with texts,
+  // because nobody knows yet how long they are.
+  const bool known = input_rows && layout_.text_offsets.empty() && *input_rows < UINT64_MAX / layout_.row_stride;
+  const uint64_t rows_bytes = known ? *input_rows * layout_.row_stride : UINT64_MAX;
   const size_t block_bytes = std::min({uint64_t{kBlockBytes + chunk_bytes - 1}, FreeBytes() / 8 / blocks, rows_bytes / blocks});
   block_bytes_ = chunk_bytes * std::max<size_t>(1, block_bytes / chunk_bytes);
   for (auto& w : workers_) {
@@ -2270,15 +2272,18 @@ void RadixGroupState::SampleGroups(size_t rows) {
 }
 
 bool RadixGroupState::RowsTakeTooMuch(uint64_t group_bytes, uint64_t rows_so_far) const {
-  // Not with texts: to copy a long one takes longer than to find it in the table.
-  if (layout_.text_offsets.empty() && *expected_rows_ <= cheap_bytes_ / layout_.row_stride) return false;
   const uint64_t row_bytes = partitions_[kSampledPartition].grouped_bytes;
+  const double all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far));
+  // Neighbors with the same key have become one row, so the sample can show that fewer bytes wait than so many rows have. Not with
+  // texts: to copy a long one takes longer than to find it in the table.
+  const double most = double(*expected_rows_) * double(layout_.row_stride), likely = double(row_bytes) * double(num_partitions_) * all;
+  if (layout_.text_offsets.empty() && std::min(most, likely) <= double(cheap_bytes_)) return false;
   if (TableBytes(group_bytes) < row_bytes) return true;
   // If all groups stay, this looks ahead to the end of the input, because later rows start fewer groups than the first ones. The
   // first eighth of it shows too little for that.
   if (!groups_stay_ || rows_so_far < *expected_rows_ / 8) return false;
   const auto& groups = *targets_[kSampledPartition].state;
-  const double rows = double(sampled_rows_), all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far));
+  const double rows = double(sampled_rows_);
   const double to_come = ExpectedGroups(double(groups.size()), rows, rows * all) / double(std::max<size_t>(1, groups.size())) - 1;
   return double(TableBytes(group_bytes)) + double(TableBytes(groups.FilledBytes())) * to_come < double(row_bytes) * all;
 }
