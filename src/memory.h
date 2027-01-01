@@ -321,6 +321,17 @@ struct ResourceAllocator {
   std::shared_ptr<BudgetResource> resource;
 };
 
+// Gives back what `data` has reserved beyond its size. That takes a copy, and without memory for one `data` stays as it is.
+// With vector::shrink_to_fit a query on Windows would fail then: only there it lets the exception out.
+template <class T>
+void ShrinkIfPossible(std::pmr::vector<T>& data) {
+  try {
+    std::pmr::vector<T>(data, data.get_allocator()).swap(data);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
 // While a thread has one of these, memory of the application that it lets go of stays in `kept`. The runtime has one around
 // each step of a query, and frees `kept` afterwards. When the last reference to such memory goes, a release function runs,
 // which is code of the application: it can wait for what other steps do, or cancel the query. In the middle of a step
