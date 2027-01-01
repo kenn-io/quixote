@@ -116,6 +116,8 @@ wrote there:
 
 Pass `--dir` to pick another directory in `ADBC_DRIVER_PATH`. Re-run after
 moving or recreating that Python environment, because the manifest points to it.
+On Linux and macOS, also re-run after an upgrade from 0.8.0 or older, whose
+driver was a file of its own.
 Run `python -m quixote.adbc path` to print the library path for direct loading.
 
 Query files, directories, or globs directly with `FROM 'data/*.parquet'` or
