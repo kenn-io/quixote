@@ -865,7 +865,7 @@ void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
     for (auto& value : some) Widen(value, kSecondsToCompare);
 }
 
-bool CanOverflow(const BoundExpr& e);
+bool CanOverflow(const BoundExpr& e, const ColumnBounds* columns = nullptr);
 
 // See ExprAccess::LookUpKey. If the key is converted to a wider type, it is computed there, where it can have a partner.
 std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key);
@@ -1305,7 +1305,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   return bound;
 }
 
-std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0);
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0, const ColumnBounds* columns = nullptr);
 // The number of nodes a non-memoizing pass visits in a bound expression, counting a shared subexpression
 // once per use, saturating. A BETWEEN of nested types binds its probe once but puts it in several
 // comparisons, so this can be far above the physical node count; see the Op::Between case in Bind.
@@ -2752,13 +2752,17 @@ std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
 }
 // The least and the greatest value that an integer expression can have, by its types and literals. Every operator below it
 // fails if it leaves its type. So this looks only a few operators deep, as the binding asks for each of them.
-std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
+std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth, const ColumnBounds* columns) {
   const auto type = IntegerRange(e.type);
   if (const auto value = LiteralInteger(e)) return {*value, *value};
   if (depth == 4) return type;
-  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1); };
+  const auto of = [&](const BoundExpr& part) { return IntegerBounds(part, depth + 1, columns); };
   const auto within = [&](Int128 least, Int128 most) { return std::pair{std::max(least, type.first), std::min(most, type.second)}; };
   switch (e.op) {
+    case Op::Column: {
+      const auto known = columns && !e.type.is_unsigned_integer() ? (*columns)(e.column) : std::nullopt;
+      return known ? within(known->first, known->second) : type;
+    }
     case Op::Modulo: return PossibleRange(e);
     case Op::Cast: {
       if (!e.left->type.integer_bits()) return type;
@@ -2777,10 +2781,10 @@ std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth) {
     default: return type;
   }
 }
-bool CanOverflow(const BoundExpr& e) {
+bool CanOverflow(const BoundExpr& e, const ColumnBounds* columns) {
   if (e.op != Op::Add && e.op != Op::Subtract && e.op != Op::Multiply && e.op != Op::Negate) return false;
   if (!e.type.integer_bits()) return false;
-  const auto [least, most] = ResultBounds(e, [](const BoundExpr& part) { return IntegerBounds(part); });
+  const auto [least, most] = ResultBounds(e, [&](const BoundExpr& part) { return IntegerBounds(part, 0, columns); });
   const auto type = IntegerRange(e.type);
   return least < type.first || most > type.second;
 }
@@ -2961,12 +2965,21 @@ bool IsShort(const BoundExpr& e, int& room) {
          std::ranges::all_of(e.part_casts, [&](const auto& cast) { return !cast || IsShort(*cast, room); });
 }
 
-bool MayOverflow(const BoundExpr& e) {
+static bool MayOverflow(const BoundExpr& e, const ColumnBounds* columns) {
   CheckStack();
   if (e.op == Op::OrNull || e.op == Op::Fails) return false;
-  const auto may = [](const auto& part) { return part && MayOverflow(*part); };
+  const auto may = [&](const auto& part) { return part && MayOverflow(*part, columns); };
   if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
-  return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+  // That of a time has no integer type.
+  return (e.can_overflow && (!columns || !e.type.integer_bits() || CanOverflow(e, columns))) || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+}
+
+bool MayOverflow(const BoundExpr& e) { return MayOverflow(e, nullptr); }
+bool MayOverflow(const BoundExpr& e, const ColumnBounds& columns) { return MayOverflow(e, &columns); }
+std::optional<std::pair<int64_t, int64_t>> BoundsOf(const BoundExpr& e, const ColumnBounds& columns) {
+  if (!e.type.integer_bits() || e.type.is_unsigned_integer()) return {};
+  const auto [least, most] = IntegerBounds(e, 0, &columns);
+  return std::pair(static_cast<int64_t>(least), static_cast<int64_t>(most));
 }
 
 bool MakesSeries(const BoundExpr& e) {
