@@ -71,8 +71,6 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
-  // Set during planning. The rows go on to the caller, and all steps on the way hand them on as they come.
-  bool for_caller = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
@@ -203,6 +201,8 @@ struct OutputState {
   std::atomic<bool> complete{false};
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
+  // Set during planning. The rows go on to the caller, and all steps on the way hand them on as they come.
+  bool for_caller = false;
   // The next stage keeps all batches, in the memory of the query `kept_for`. `uncounted` is set for good once a batch
   // comes that does not count against its limit. Then the batches cannot wait here until memory is short, since nothing
   // would show that. OwnIfRoom copies them where that is possible. It counts in `copying` the bytes that contexts copy now.
