@@ -1253,6 +1253,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // True while mutex_ is held (or at construction) if this stage has no internal pending work and can only
   // progress from new batches/EOF on input_->channel (or cancellation/stop on output_).
   bool CanSkipEmptyChannel() const noexcept {
+    if (spill_ && spill_->coordinating) return false;
     return input_->channel && input_->channel->internal_sink && !scan_ && !replay_ && !texts_ && !eof_ &&
            !finished_ && !current_ && ordered_.empty() &&
            !radix_active_.load(std::memory_order_relaxed) &&
