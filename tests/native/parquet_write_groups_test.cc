@@ -4,7 +4,8 @@
 // rows are the same. Or the write ends in the memory error.
 //
 //   parquet_write_groups_test      a sample of the orders, limits and requests, in a few seconds
-//   parquet_write_groups_test all  many more orders and limits, and every request
+//   parquet_write_groups_test all  many more orders and limits, and every request, in more than an hour
+//   parquet_write_groups_test all 7 56  the part with the number 7 of 56, which are from 0 to 55
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -182,6 +183,7 @@ std::vector<std::string> Read(const std::string& bytes) {
 
 size_t simpler = 0;  // How many files had other bytes and the same rows.
 bool all = false;    // Whether to try more than a sample.
+size_t part = 0, parts = 1;  // Which part of `all`.
 
 // Whether the file is complete. If not, the error is one of these.
 bool Same(const std::string& sql, const Setting& setting, const std::string& expected, std::initializer_list<ErrorCode> errors, Outcome* outcome = nullptr) try {
@@ -225,13 +227,14 @@ void SameBytes() {
 }
 
 void RefusedRequests() {
-  size_t runs = 0, failed = 0, single = 0, alone = 0;
+  size_t request = 0, runs = 0, failed = 0, single = 0, alone = 0;
   for (const auto& sql : kSources) {
     const auto expected = Alone(sql);
     for (const size_t threads : {1, 6}) {
       const auto asked = Write(sql, {threads, 3}).asked;
       for (const size_t times : all ? std::vector<size_t>{1, 5, 40, SIZE_MAX} : std::vector<size_t>{1, SIZE_MAX})
         for (size_t first = 1; first <= asked; first += all ? 1 : 1 + asked / 5) {
+          if (request++ % parts != part) continue;
           const bool complete = Same(sql, {threads, 3, 64 << 20, {first, times}}, expected, {ErrorCode::ResourceLimit});
           ++runs, failed += !complete, single += times == 1, alone += !complete && times == 1;
         }
@@ -373,16 +376,20 @@ void Cancelled() {
 }
 }  // namespace
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
   all = argc > 1;
-  RUN(SameBytes());
-  RUN(RefusedRequests());
-  RUN(LastColumns());
-  RUN(BackToManyGroups());
-  RUN(RoomForTheRows());
-  RUN(RoomForTheFooter());
-  RUN(WideTable());
-  RUN(SortOnDisk());
-  RUN(BrokenFiles());
-  RUN(Cancelled());
+  if (argc > 3) part = std::stoul(argv[2]), parts = std::stoul(argv[3]);
+  CHECK(part < parts);
+  RUN(RefusedRequests());  // Nearly all of the time.
+  size_t others = 0;
+  const auto mine = [&] { return others++ % parts == part; };
+  if (mine()) RUN(SameBytes());
+  if (mine()) RUN(LastColumns());
+  if (mine()) RUN(BackToManyGroups());
+  if (mine()) RUN(RoomForTheRows());
+  if (mine()) RUN(RoomForTheFooter());
+  if (mine()) RUN(WideTable());
+  if (mine()) RUN(SortOnDisk());
+  if (mine()) RUN(BrokenFiles());
+  if (mine()) RUN(Cancelled());
 }

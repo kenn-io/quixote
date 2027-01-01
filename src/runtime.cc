@@ -1778,8 +1778,9 @@ void Session::RegisterQuery(std::string name, Query query) {
 
 void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Table table,
                                             const std::vector<std::string>& primary_key,
-                                            std::shared_ptr<const UnreadColumns> unread) {
-  Get(session)->Register(false, std::move(name), TableCatalogEntry{std::move(table), std::move(unread)}, primary_key);
+                                            std::shared_ptr<const UnreadColumns> unread,
+                                            std::shared_ptr<const RegisteredScan> scan) {
+  Get(session)->Register(false, std::move(name), TableCatalogEntry{std::move(table), std::move(unread), std::move(scan)}, primary_key);
 }
 
 void detail::CatalogAccess::RegisterWithKey(Session& session, std::string name, Query query,

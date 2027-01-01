@@ -53,7 +53,7 @@ jobs:
         run: |
           uv run --no-sync python scripts/workspace.py check
           cmake --preset parquet -DQUIXOTE_BUILD_PYTHON=OFF
-          cmake --build --preset parquet --target sqltest join_order_test
+          cmake --build --preset parquet --target sqltest join_order_test parquet_write_groups_test
       - name: Run generated files with a new seed
         run: |
           echo "The seed is $GITHUB_RUN_ID."
@@ -101,6 +101,16 @@ jobs:
       - name: Try the order of joins on disk with every limit
         if: always() && steps.build.outcome == 'success'
         run: build/parquet/join_order_test all
+      - name: Refuse memory to the Parquet writer
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          # Each request of eight writes is refused once. That takes more than an hour, so a night has a fourteenth of them.
+          night=$(($(date +%s) / 86400 % 14)) failed=0 pids=()
+          for part in 0 1 2 3; do
+            timeout --kill-after=5 900 build/parquet/parquet_write_groups_test all $((4 * night + part)) 56 & pids+=($!)
+          done
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          exit $failed
       - name: Build with ThreadSanitizer
         id: tsan
         if: always() && steps.build.outcome == 'success'
