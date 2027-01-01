@@ -501,7 +501,13 @@ std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& sche
                                        const std::shared_ptr<QueryBudget>& budget) {
   if (offset_ == file.size()) return {};
   Staging staging(file, offset_, budget, false);
-  return Read(file, schema, budget, staging);
+  const auto begin = offset_;
+  try {
+    return Read(file, schema, budget, staging);
+  } catch (...) {
+    offset_ = begin;  // The caller can try again once there is memory.
+    throw;
+  }
 }
 
 void SpillReader::Next(const SpillFile& file, const Schema& schema, const std::shared_ptr<QueryBudget>& budget,

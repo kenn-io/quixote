@@ -18,6 +18,7 @@
 
 #include "expression.h"
 #include "query.h"
+#include "scan.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "sql/cardinality.h"
@@ -103,12 +104,60 @@ namespace {
 bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
   return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
 }
+// The steps over a scan, with the numbers that it says its columns have. A series knows them, and so does a file with statistics. Nothing is
+// known behind a step that does more than filter and compute columns.
+class StepsOverScan {
+ public:
+  StepsOverScan(const detail::BoundPlan& last, const detail::ScanPlan& scan) : scan_(scan) {
+    for (const auto* step = &last; step; step = step->upstream.get()) steps_.push_back({step, {}});
+    std::ranges::reverse(steps_);
+  }
+  bool MayOverflow() {
+    for (size_t i = 0; i < steps_.size(); ++i) {
+      const auto& plan = *steps_[i].plan;
+      const auto may = [&](const auto& e) { return Computes(plan) ? detail::MayOverflow(*e, Before(i)) : detail::MayOverflow(*e); };
+      if (std::ranges::any_of(plan.predicates, may) || std::ranges::any_of(plan.values, may)) return true;
+    }
+    return false;
+  }
+
+ private:
+  using Bounds = std::optional<std::pair<int64_t, int64_t>>;
+  struct Step {
+    const detail::BoundPlan* plan;
+    std::unordered_map<size_t, Bounds> read;  // of the columns that it reads
+  };
+  static bool Computes(const detail::BoundPlan& plan) { return !plan.aggregate && !plan.ExtendsRows(); }
+  detail::ColumnBounds Before(size_t step) {
+    return [this, step](size_t column) { return Read(step, column); };
+  }
+  Bounds Read(size_t step, size_t column) {
+    detail::CheckStack();
+    if (const auto known = steps_[step].read.find(column); known != steps_[step].read.end()) return known->second;
+    Bounds bounds;
+    if (!step) {
+      std::vector<bool> wanted(scan_.schema().fields.size());
+      wanted[column] = true;
+      const auto known = scan_.EstimateScan({}, wanted);
+      if (known && known->columns.at(column).has_total_bounds) bounds.emplace(known->columns[column].total_min_int, known->columns[column].total_max_int);
+    } else if (Computes(*steps_[step - 1].plan)) {
+      bounds = detail::BoundsOf(*steps_[step - 1].plan->values[column], Before(step - 1));
+    }
+    return steps_[step].read.emplace(column, bounds).first->second;
+  }
+
+  const detail::ScanPlan& scan_;
+  std::vector<Step> steps_;
+};
 // Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could.
 bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
   detail::CheckStack();
   detail::ChargePlanWork();
-  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get())
-    if (MayOverflow(plan->predicates) || MayOverflow(plan->values)) return true;
+  for (const auto* plan = part.plan.get(); plan; plan = plan->upstream.get()) {
+    if (!MayOverflow(plan->predicates) && !MayOverflow(plan->values)) continue;
+    if (!part.input || !part.input->scan || StepsOverScan(*part.plan, *part.input->scan).MayOverflow()) return true;
+    break;
+  }
   if (!part.input || !seen.insert(part.input.get()).second) return false;
   if (part.input->iterate || part.input->shared) return true;
   if (const auto& join = part.input->join)

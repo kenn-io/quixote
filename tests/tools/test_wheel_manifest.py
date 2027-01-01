@@ -567,6 +567,7 @@ def test_the_engine_of_two_builds_is_the_same_if_only_the_binding_differs(manife
     first = build("cp313", quixote_core="engine", quixote_parquet="files", _native="binding of 3.13")
     assert first == build("cp314", quixote_core="engine", quixote_parquet="files", _native="binding of 3.14")
     assert first != build("changed", quixote_core="another", quixote_parquet="files", _native="binding of 3.13")
+    assert first == build("with_the_program", quixote_core="engine", quixote_parquet="files", quixote_command="main", _native="binding of 3.11")
     assert build("nothing", _native="binding") is None
 
 
