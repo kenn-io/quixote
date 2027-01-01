@@ -12,7 +12,8 @@ its place is another. If that does not work, the build fails: a wheel without th
 
 The benchmarks of pull requests build without this, because they compare two sources. But the addresses alone can change the time of a
 query by 3 %. So compare the wheel with their build of the same commit once for each release, with everything in memory and on a quiet
-machine.
+machine. Two wheels of one commit can have another order if the processors that built them have other instructions, because then
+other versions of some functions run.
 """
 import concurrent.futures
 import ctypes
@@ -115,6 +116,8 @@ class Tracer:
                 if not os.WIFSTOPPED(status):
                     if thread != process:
                         continue
+                    if memory is None:
+                        raise Unable("a process may not trace another one here")
                     if status:
                         raise Unable(f"the traced program has ended with status {status}")
                     return reached
