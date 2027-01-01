@@ -136,7 +136,7 @@ jobs:
       # Only these tools: the SDKs for Linux and macOS are built with the CMake of the runner.
       - uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.16
+          version: 2026.12.23
           install_args: ${{ matrix.tools }}
           add_shims_to_path: false
           cache: false
