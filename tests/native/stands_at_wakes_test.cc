@@ -6,6 +6,7 @@
 //   stands_at_wakes_test            a few seeds for each query
 //   stands_at_wakes_test FROM TO    those with these seeds
 //   stands_at_wakes_test FROM TO N  only the query with this number
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -89,6 +90,8 @@ Query InOrderOfTheLeft(const Session& session, const std::string& right, JoinTyp
 }
 const Case kCases[] = {
     // Sorts.
+    // This one just misses its memory. So it writes only the last rows to disk, and puts out the others from memory.
+    {"SELECT i, a FROM (SELECT i + 0 AS i, a + 0 AS a FROM t) AS s ORDER BY a", 540, 960, Case::To::Table, true},
     {"SELECT i, a FROM (SELECT i + 0 AS i, a + 0 AS a FROM t) AS s ORDER BY a", 333, 2000, Case::To::Table, true},
     {"SELECT i, a FROM (SELECT i + 0 AS i, a + 0 AS a FROM t) AS s ORDER BY a", 333, 2000, kStream, true},
     {"SELECT i, a FROM t ORDER BY a % 100, i LIMIT 7000", 100, 1000, Case::To::Table, true},
@@ -219,11 +222,11 @@ void Run(const Case& test, const RowSums& want, uint64_t seed, const std::filesy
   std::mt19937_64 random(seed * 1000003);
   const auto pick = [&](std::initializer_list<uint64_t> of) { return of.begin()[random() % of.size()]; };
   const auto limit = (test.least + random() % (test.most - test.least)) << 10;
-  const SmallSteps small(random() % 2);
+  const SmallSteps small(seed / 2 % 2);
   auto [runtime, order] = ChosenOrder::Make({pick({2, 3, 4}), 1, 256 << 20, directory}, ChosenOrder::Calls::AreSteps);
   order->Seed(seed);
   if (random() % 3 == 0) order->LetSomeWait(8);
-  order->StandAtWakes(pick({1, 2, 5, 30}));
+  order->StandAtWakes(std::array{1, 2, 5, 30}[seed % 4]);
   if (test.to != kStream) order->RunByItself(*runtime);
   const auto stood = StandsAtWakes::Times();
   const auto file = (directory / "rows.parquet").generic_string();
