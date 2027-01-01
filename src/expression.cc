@@ -13,13 +13,13 @@
 #include "kernels_ext.h"
 #include "nested_key.h"
 #include "query.h"
-#include "sort.h"
 #include "string_search_block.h"
 #include "temporal.h"
 
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include "quixote/error.h"
@@ -3762,9 +3762,8 @@ static bool SortsByNestedKeys(const BoundPlan& sort) {
 
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
   // A sort by the keys of lists ends with a projection that drops them. The limit goes below it, next to the sort,
-  // which then keeps only the first rows. That pays as long as they are few: beyond that a sort of all rows is faster.
-  if (input.upstream && SortsByNestedKeys(*input.upstream) && rows <= RowOrder::run_rows && offset <= RowOrder::run_rows - rows &&
-      !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
+  // which then keeps only the rows up to the end of the page.
+  if (input.upstream && SortsByNestedKeys(*input.upstream) && !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
       input.distinct == BoundPlan::Distinct::None && std::ranges::all_of(input.values, [](const auto& v) { return v->op == Op::Column; })) {
     auto plan = input;
     plan.upstream = std::make_shared<BoundPlan>(BindLimit(*input.upstream, rows, offset));

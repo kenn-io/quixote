@@ -134,6 +134,7 @@ class MergeParts {
   struct Sort {
     std::shared_ptr<QueryBudget> budget;
     const BoundPlan& plan;
+    uint64_t offset;      // How many rows to leave out at the start.
     const Schema& spill_schema;
     const KeyWords& words;
     const RowSizes& sizes;

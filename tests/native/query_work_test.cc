@@ -108,8 +108,9 @@ void OnlyKnownWorkIsEstimated() {
   CHECK(*both > 1.9 * *total && *both < 2.5 * *total);
   // The statistics leave one row group of ten. The first rows need no sort of all of them.
   CHECK(*part < *groups / 5 && *first < *all / 2);
-  // Many first rows are sorted like all of them, and so are some after a long way.
-  for (const std::string rows : {"50000", "10 OFFSET 5000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 1.1);
+  // What counts is the end of the page. Many first rows are sorted like all of them.
+  CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT 10 OFFSET 5000") < *all / 2);
+  for (const std::string rows : {"50000", "10 OFFSET 50000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 1.1);
   // The length of a text is known behind a step, a join and a union, and counts there.
   for (const std::string from : {"(SELECT s, id FROM t LIMIT 90000)", "(SELECT DISTINCT s, id FROM t)", "(SELECT b.s, a.id FROM t AS a JOIN t AS b ON a.id = b.id)", "(SELECT s, id FROM t UNION ALL SELECT s, id FROM t)"})
     CHECK(*seconds("SELECT s, count(*) FROM " + from + " AS u GROUP BY s") > 1.1 * *seconds("SELECT id, count(*) FROM " + from + " AS u GROUP BY id"));

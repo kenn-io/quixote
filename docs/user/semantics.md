@@ -583,8 +583,7 @@ of its own first. `window()` and `window_join()` need an `alias()` for each resu
 Equal keys keep incoming order. Nulls come last by default in either direction;
 use `nulls_first=True` to put them first. With a positive limit immediately
 after the sort, Quixote scans all rows but keeps only the best candidates and
-the batches they reference. With an offset, Quixote uses this bounded sort when
-the offset plus the requested rows is at most 2048. Larger offset pages use the full sort.
+the batches they reference. With an offset, these are the rows up to the end of the page.
 Set a spill directory to sort inputs larger than the working budget.
 
 ## Window functions
