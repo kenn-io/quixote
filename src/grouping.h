@@ -82,6 +82,12 @@ struct GroupScratch {
   // After AccumulateGroups, the group of each row that it grouped, in the order of the selection.
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
+  // That of a key if it is for the dictionary of `column`. See EntriesOf.
+  EntryStrings* KnownEntries(size_t key, const Column& column) {
+    if (key >= entries.size()) return nullptr;
+    auto& known = entries[key];
+    return !known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary) ? &known : nullptr;
+  }
   SmallKeys small_keys;
   RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
   // Whether two keys are single bytes or take few values, which both have a faster way than runs. The first batch finds
@@ -371,6 +377,15 @@ class GroupState {
   // and what aggregates of a list or a struct store. Nothing if the groups are
   // not held one entry each.
   std::optional<size_t> GrowthBytes(size_t rows) const;
+  // The values that Op::Collect keeps, in one string for each group. A string doubles when it is full, and its old bytes are there
+  // until the new ones are. Those of a small string stay in the GroupKeyStorage.
+  struct CollectedRoom {
+    uint64_t more = 0;     // The most by which the state grows with so many bytes of values in so many rows, beside NextBlock().
+    uint64_t largest = 0;  // What the largest string takes.
+    uint64_t merged = 0;   // The most that strings take to which the values of these are appended.
+  };
+  // Nothing if there are so many strings that it takes long to look at each.
+  std::optional<CollectedRoom> RoomForCollected(uint64_t next_bytes, size_t rows) const;
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
@@ -429,6 +444,9 @@ class GroupState {
   // behind the first `kept` ones. Returns how many are there now. KeepFirst() ends this.
   size_t MoveGroups(std::span<const uint8_t> marked, size_t begin, size_t end, size_t kept);
   void KeepFirst(size_t groups);
+  // Removes the groups for which `dropped` returns true, in steps of at most so many groups. Begin with zero for `next` and `kept`,
+  // and call it until it returns true. The state must not get more rows after that.
+  bool DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped);
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);
@@ -572,24 +590,51 @@ struct SumFilter {
 };
 static_assert(sizeof(GroupTopK) <= sizeof(SumFilter));
 
-// Pool small interned strings and map nodes. An oversized key must not set
-// the arena's next chunk size when the map then allocates a small node.
+// Small strings and lookups share larger blocks, which go back together at the end. An oversized key must not set the size of
+// the next block when a small string comes after it.
 class GroupKeyStorage final : public std::pmr::memory_resource {
  public:
-  explicit GroupKeyStorage(std::pmr::memory_resource* upstream) : arena_(upstream) {}
+  // What takes so much has memory of its own, and gives it back.
+  static constexpr size_t kLarge = 4096;
+  explicit GroupKeyStorage(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
+  GroupKeyStorage(const GroupKeyStorage&) = delete;
+  ~GroupKeyStorage() {
+    while (last_) {
+      auto* const block = last_;
+      last_ = block->before;
+      upstream_->deallocate(block, block->bytes, alignof(std::max_align_t));
+    }
+  }
+  // The size of the next block. Growth in small steps, so that a state never needs half of its memory once more at once.
+  size_t NextBlock() const { return std::max<size_t>(1024, bytes_ / 16); }
 
  private:
-  std::pmr::memory_resource* ResourceFor(size_t bytes) {
-    return bytes >= 4096 ? arena_.upstream_resource() : &arena_;
-  }
+  struct alignas(std::max_align_t) Block {
+    Block* before;
+    size_t bytes;
+  };
   void* do_allocate(size_t bytes, size_t alignment) override {
-    return ResourceFor(bytes)->allocate(bytes, alignment);
+    if (bytes >= kLarge || alignment > alignof(std::max_align_t)) return upstream_->allocate(bytes, alignment);
+    void* at = next_;
+    if (!std::align(alignment, bytes, at, left_)) {
+      const size_t size = std::max(NextBlock(), sizeof(Block) + bytes);
+      last_ = new (upstream_->allocate(size, alignof(std::max_align_t))) Block{last_, size};
+      bytes_ += size;
+      at = last_ + 1;
+      left_ = size - sizeof(Block);
+    }
+    next_ = static_cast<std::byte*>(at) + bytes;
+    left_ -= bytes;
+    return at;
   }
   void do_deallocate(void* p, size_t bytes, size_t alignment) override {
-    ResourceFor(bytes)->deallocate(p, bytes, alignment);
+    if (bytes >= kLarge || alignment > alignof(std::max_align_t)) upstream_->deallocate(p, bytes, alignment);
   }
   bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
-  std::pmr::monotonic_buffer_resource arena_;
+  std::pmr::memory_resource* upstream_;
+  Block* last_ = nullptr;
+  std::byte* next_ = nullptr;
+  size_t left_ = 0, bytes_ = 0;
 };
 
 struct GroupSlice {

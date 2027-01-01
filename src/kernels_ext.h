@@ -234,6 +234,21 @@ inline bool FitsResult(const Accumulator& a, const Type& type) {
   const auto high = static_cast<int64_t>(a.count) >> 1;
   return high == (type == Type::UInt64 ? 0 : static_cast<int64_t>(a.sum) >> 63);
 }
+// What can still go wrong when a group has all its rows and nobody has looked at its result yet. A query then has to fail, also if
+// the group is not in the answer. So whoever leaves out groups goes by this: GroupState::KeepTopK, which looks at their totals, and
+// RadixGroupState::GroupTheBest, which never makes them. This is all of it:
+// - A sum of integers whose result has 64 bits. What is added up can have 128 bits, as in the second step of a count of distinct
+//   values. If the result has 128 bits, the total fits always.
+// - A sum of decimals, whose result has 38 digits. If the values have 18 digits at most, it fits always.
+// Averages are a DOUBLE, or a whole number between the smallest and the largest value. Variances are a DOUBLE. Counts have 64 bits.
+// Extremes, kept values and distinct ones are values of the input. Texts and lists that are added up do not wait for the end.
+enum class TotalLimit : uint8_t { None, Bits64, Digits38 };
+inline TotalLimit LimitOfTotal(const BoundExpr& e) {
+  if (e.op != Op::Sum) return TotalLimit::None;
+  const bool decimal = e.type.id() == TypeId::Decimal128;
+  if (e.exact_sum) return decimal ? TotalLimit::None : TotalLimit::Bits64;
+  return decimal ? TotalLimit::Digits38 : TotalLimit::None;
+}
 inline constexpr const char* kIntegerSumOverflow = "a sum of integers does not fit into 64 bits; cast the values to a decimal type to get it. "
                                                    "For lengths of time, add up their seconds, as in sum(epoch(x))";
 [[noreturn]] void ThrowSumOverflow(const Place& sum);

@@ -1139,9 +1139,9 @@ void TestSparseCountStaysInMemoryAndTightBudget() {
     ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
   } cleanup{spill_dir};
 
-  // 1. Sparse low-code COUNT(*) over a 200K-entry dictionary with a 12 MiB query budget
-  // must stay in memory (no needless spill from over-estimating untouched partitions).
-  {
+  // 1. Sparse low-code COUNT(*) over a 200K-entry dictionary with a small query budget must stay in
+  // memory (no needless spill from over-estimating untouched partitions, or from what each of them takes).
+  for (const uint64_t limit : {10ULL << 20, 12ULL << 20}) {
     auto dict = std::make_shared<DictStrings>();
     for (int i = 0; i < 200'000; ++i) dict->Add("s_" + std::to_string(i));
     std::vector<ChunkSpec> chunks(4);
@@ -1157,7 +1157,7 @@ void TestSparseCountStaysInMemoryAndTightBudget() {
     }
     const auto runtime = MakeTestRuntime(RuntimeOptions{
         .cpu_threads = 4, .io_threads = 1, .memory_limit = 64ULL << 20, .spill_directory = spill_dir});
-    Session session(runtime, 12ULL << 20);
+    Session session(runtime, limit);
     session.RegisterQuery("t", MakeTableQuery(session, chunks));
     const auto res = session.Sql("SELECT k, COUNT(*) AS n FROM t GROUP BY k").Collect();
     CHECK(runtime->stats().total_spilled_bytes == 0);

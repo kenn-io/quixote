@@ -141,11 +141,37 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
       const auto* bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
       const IntegerKeyLanes lanes{column.values.data(), bitmap, begin + column.offset,
                                   type == Type::Int64 ? 8u : 4u};
+      const auto row = [&](size_t i) { return selection ? (*selection)[first + i] : first + i; };
+      const auto add = [&](size_t i, bool present, int64_t value) {
+        keys[i][c] = value;
+        valid[i][c] = present;
+        if constexpr (DeferDistinct) {
+          fits &= !present || uint64_t(value) < layout.masks[c];
+          packed[i] = (packed[i] << layout.bits[c]) | (present ? uint64_t(value) : layout.masks[c]);
+        } else hashes[i] = HashGroupKey(hashes[i], value, present);
+      };
+      const auto* const dictionary = Dictionary(column);
+      if (auto* const known = dictionary ? group.scratch.KnownEntries(c, column) : nullptr) {
+        const StringColumnView texts(*dictionary);
+        for (size_t i = 0; i < n; ++i) {
+          const auto at = lanes.offset + row(i);
+          if (column.validity.size() && !bits::GetBit(bitmap, at)) {
+            add(i, false, 0);
+            continue;
+          }
+          uint32_t entry;
+          std::memcpy(&entry, lanes.data + at * sizeof(entry), sizeof(entry));
+          auto& id = known->ids[entry];
+          if (!id) id = static_cast<uint32_t>(group.InternKey(*texts.Get(entry)) + 1);
+          add(i, true, int64_t{id} - 1);
+        }
+        continue;
+      }
       const StringColumnView strings(column);
       StringValue previous;
       int64_t previous_id = 0;
       for (size_t i = 0; i < n; ++i) {
-        const auto r = selection ? (*selection)[first + i] : first + i;
+        const auto r = row(i);
         bool present;
         int64_t value = 0;
         if (type.has_byte_offsets()) {
@@ -162,12 +188,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
           present = !column.validity.size() || bits::GetBit(bitmap, lanes.offset + r);
           if (present) value = lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r);
         }
-        keys[i][c] = value;
-        valid[i][c] = present;
-        if constexpr (DeferDistinct) {
-          fits &= !present || uint64_t(value) < layout.masks[c];
-          packed[i] = (packed[i] << layout.bits[c]) | (present ? uint64_t(value) : layout.masks[c]);
-        } else hashes[i] = HashGroupKey(hashes[i], value, present);
+        add(i, present, value);
       }
     }
     size_t i = 0;
@@ -1239,6 +1260,36 @@ size_t GroupState::StoredNumbers() const {
 
 size_t GroupState::StoredTexts() const {
   return std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); });
+}
+
+std::optional<GroupState::CollectedRoom> GroupState::RoomForCollected(uint64_t next_bytes, size_t rows) const {
+  const auto& values = aggregate_storage.strings;
+  if (values.size() > (size_t{1} << 18)) return {};
+  // A batch can fill most strings if it goes to those that have the least room left for what they hold.
+  constexpr uint64_t kShares = 64;
+  std::array<uint64_t, kShares + 1> held{}, left{};
+  CollectedRoom room;
+  for (const auto& string : values) {
+    const uint64_t capacity = string.capacity(), free = capacity - string.size();
+    const auto share = free * kShares / capacity;
+    const bool small = capacity < GroupKeyStorage::kLarge;
+    held[share] += small ? 2 * capacity : capacity;
+    left[share] += free;
+    room.largest = std::max(room.largest, capacity);
+    room.merged += string.size() * (small ? 4 : 2);
+  }
+  // A string can double several times in one batch. In the end it takes less than twice what it holds, so it grows by what it took
+  // and twice its part of the batch. A small one leaves as much again behind.
+  room.more = 4 * next_bytes + GrowthBytes(rows).value_or(0);
+  for (uint64_t share = 0; share <= kShares; ++share) {
+    if (left[share] > next_bytes) {
+      room.more += share ? std::min(held[share], 2 * next_bytes * kShares / share) : held[share];
+      break;
+    }
+    room.more += held[share];
+    next_bytes -= left[share];
+  }
+  return room;
 }
 
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
@@ -2561,6 +2612,28 @@ size_t GroupState::MoveGroups(std::span<const uint8_t> marked, size_t begin, siz
   return kept;
 }
 
+bool GroupState::DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped) {
+  const auto move = [&](auto& data, size_t width, size_t from) {
+    if (width && from != kept) std::copy_n(data.data() + from * width, width, data.data() + kept * width);
+  };
+  for (const size_t end = next + std::min(size() - next, most); next < end; ++next) {
+    if (dropped(next)) continue;
+    move(keys_, key_count_, next);
+    move(valid_, key_count_, next);
+    move(accumulators_, aggregate_count_, next);
+    move(decimal_sums_, decimal_count_, next);
+    if (!hashes_.empty()) move(hashes_, 1, next);
+    ++kept;
+  }
+  if (next < size()) return false;
+  keys_.resize(kept * key_count_);
+  valid_.resize(kept * key_count_);
+  accumulators_.resize(kept * aggregate_count_);
+  decimal_sums_.resize(kept * decimal_count_);
+  if (!hashes_.empty()) hashes_.resize(kept);
+  return true;
+}
+
 void GroupState::KeepFirst(size_t groups) {
   keys_.resize(groups * key_count_);
   valid_.resize(groups * key_count_);
@@ -3005,10 +3078,11 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     // Validate before discarding a row, even if HAVING would also reject it.
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& e = *plan.values[c];
-      if (e.exact_sum)
+      const auto limit = LimitOfTotal(e);
+      if (limit == TotalLimit::Bits64)
         for (size_t i = begin; i < end; ++i)
           if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow(e.place);
-      if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128 || e.exact_sum) continue;
+      if (limit != TotalLimit::Digits38) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
         if (!Decimal(i, c).Get(e.type, checked)) ThrowAt(e.place, ErrorCode::Invalid, "decimal sum overflow");

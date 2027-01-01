@@ -88,4 +88,66 @@ class NumberCounts {
   size_t numbers_ = 0;
 };
 
+// How many rows of a partition have each hash of 32 bits. Keys can share a hash, so this is the most rows that one of them can
+// have. It takes eight bytes for each hash, where a group takes many times that. A hash can also have a mark.
+class HashCounts {
+ public:
+  static size_t Bytes(size_t hashes) { return SlotsFor(hashes) * sizeof(Slot); }
+  // Too small a guess of how many hashes come costs time only.
+  HashCounts(std::pmr::memory_resource* resource, size_t hashes) : slots_(SlotsFor(hashes), resource) {}
+
+  // Makes room for so many more hashes. Call it before they come, and before any has a mark.
+  void Expect(size_t hashes) {
+    const size_t size = SlotsFor(hashes_ + hashes);
+    if (size <= slots_.size()) return;
+    std::pmr::vector<Slot> last(size, slots_.get_allocator());
+    last.swap(slots_);
+    hashes_ = 0;
+    for (const auto& slot : last) if (slot.count) Add(slot.hash, slot.count);
+  }
+  void Prefetch(uint32_t hash) const { __builtin_prefetch(slots_.data() + Place(hash), 1); }
+  // `count` is not zero. kMany stands for that and all larger counts.
+  static constexpr uint32_t kMany = UINT32_MAX >> 1;
+  void Add(uint32_t hash, uint64_t count) {
+    auto& slot = slots_[Find(hash)];
+    hashes_ += !slot.count;
+    slot.hash = hash;
+    slot.count = static_cast<uint32_t>(std::min(slot.count + count, uint64_t{kMany}));
+  }
+  bool Marked(uint32_t hash) const { return slots_[Find(hash)].marked; }
+
+  // The two calls below go through so many slots at most, from `at` on, and move it. Both return whether there are more.
+
+  // Adds up how many hashes have each count. The first place is not for hashes, and the last one is for all counts from there on.
+  using ByCount = std::array<uint32_t, 1024>;
+  bool CountHashes(size_t& at, size_t slots, ByCount& hashes) const {
+    const size_t end = slots_.size() - at > slots ? at + slots : slots_.size();
+    for (; at < end; ++at) ++hashes[std::min<size_t>(slots_[at].count, hashes.size() - 1)];
+    return at < slots_.size();
+  }
+  // Marks each hash for which `mark` returns true for it and its count.
+  bool Mark(size_t& at, size_t slots, auto mark) {
+    const size_t end = slots_.size() - at > slots ? at + slots : slots_.size();
+    for (; at < end; ++at) if (slots_[at].count) slots_[at].marked = mark(slots_[at].hash, slots_[at].count);
+    return at < slots_.size();
+  }
+
+ private:
+  struct Slot {
+    uint32_t hash = 0;
+    uint32_t count : 31 = 0, marked : 1 = 0;  // It is free if the count is zero.
+  };
+  // At most three quarters of the slots are taken.
+  static size_t SlotsFor(size_t hashes) { return std::bit_ceil(std::max<size_t>(1024, hashes + hashes / 3 + 1)); }
+  size_t Place(uint32_t hash) const { return hash >> (32 - std::countr_zero(slots_.size())); }
+  // The slot of a hash, or the free one where it belongs.
+  size_t Find(uint32_t hash) const {
+    size_t at = Place(hash);
+    while (slots_[at].count && slots_[at].hash != hash) at = (at + 1) & (slots_.size() - 1);
+    return at;
+  }
+  std::pmr::vector<Slot> slots_;
+  size_t hashes_ = 0;
+};
+
 }  // namespace quixote::detail

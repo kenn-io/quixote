@@ -293,7 +293,7 @@ struct GroupSpill {
         runs(resource), numeric(resource), next_growth(contexts, resource), distinct_files(resource), distinct_runs(resource),
         replays(resource), max_replay_width(contexts), tails(contexts, resource), flush_offsets(contexts, resource),
         grouped_rows(contexts, resource), deferred_bitmaps(contexts, resource), expanding(contexts, resource),
-        nested_values(resource),
+        nested_values(resource), collected(contexts, resource),
         input_bytes(limit / contexts / 16),
         read_bytes(std::min<uint64_t>(64 * 1024, input_bytes / 4)), frames(resource) {
     for (size_t i = 0; i < contexts; ++i) context_memory.emplace_back(&memory);
@@ -523,6 +523,8 @@ struct GroupSpill {
   // What each context can add with its next batch, to these frames or to its groups beside the sets of distinct aggregates.
   std::pmr::vector<uint64_t> next_growth;
   uint64_t GrowthToCome() const { return std::accumulate(next_growth.begin(), next_growth.end(), uint64_t{0}); }
+  // What the values that each context has collected can add with its next batch. See CollectedMemoryPressure.
+  std::pmr::vector<std::optional<GroupState::CollectedRoom>> collected;
   std::pmr::vector<Files> distinct_files;
   std::pmr::vector<std::pmr::vector<Run>> distinct_runs;
   size_t distinct_flush_op = 0;
@@ -850,6 +852,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }) || (distinct_plan_ && std::ranges::any_of(distinct_plan_->operands, [](const auto& operand) {
         return InternedGroupKey(operand.expr->type);
       }));
+      // Without texts, only the values that a quantile or a list of numbers keeps have a size of their own, and that is known.
+      collects_numbers_ = !has_distinct_ &&
+          std::ranges::none_of(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }) &&
+          std::ranges::any_of(plan_->values, [](const auto& e) { return e->op == Op::Collect; }) &&
+          std::ranges::all_of(plan_->values, [](const auto& e) {
+            return e->op == Op::Collect ? MostCollected(e->left->type).has_value() : !e->type.has_byte_offsets() && !e->type.is_nested();
+          });
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
       const auto per_context = budget_->state()->limit / contexts;
@@ -1960,6 +1969,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                   group.MoveBitmapTo(*bitmap);
                 }
               }
+              if (prefix_) PrepareEntries(local.scratch, group.plan, columns, group);
               if (has_distinct_ ||
                   (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
                        budget_->state()->limit / groups_.size() / 32)) &&
@@ -2022,9 +2032,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                  : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
+    std::optional<GroupState::CollectedRoom> collected;
+    // Long before GroupMemoryPressure asks for it, so that all contexts have done it then.
+    if (spillable && collects_numbers_ && groups_[index].state && spill_->memory.size() >= GroupHeadroom() / 6)
+      if ((collected = groups_[index].state->RoomForCollected(CollectedWidth() * spill_->input_rows, spill_->input_rows)))
+        collected->more += groups_[index].key_storage->NextBlock();
     bool wake_all = false;
     {
       StateLock lock(*this);
+      if (spillable && collects_numbers_) spill_->collected[index] = collected;
       // A context may append groups only once the parallel merge is certain:
       // it then costs no merge that would not run anyway. That merge runs
       // when the contexts other than the largest hold 32,768 groups, and
@@ -4508,7 +4524,19 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       WorkingBound source_fixed(used_groups);
       source_fixed.Add(total_rows, fixed_row - 8);
       const uint64_t var_bytes = used_groups > source_fixed.bytes() ? used_groups - source_fixed.bytes() : 0;
-      peak.Add(var_bytes, 2);
+      uint64_t merged = collects_numbers_ ? 0 : UINT64_MAX;
+      if (collects_numbers_)
+        for (const auto& group : groups_) {
+          const auto room = group.state->RoomForCollected(0, 0);
+          if (!room) {
+            merged = UINT64_MAX;
+            break;
+          }
+          // Each context can have a string of the result twice for a moment.
+          merged += room->merged + 2 * room->largest;
+        }
+      if (merged / 2 < var_bytes) peak.Add(merged);
+      else peak.Add(var_bytes, 2);
     }
     return peak.bytes() >= ceiling;
   }
@@ -4575,9 +4603,30 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return used >= free / 2;
     }
     // Variable-width arenas may need to serialize an oversized key before release.
-    if (has_variable_groups_) return used >= free / 3;
+    if (has_variable_groups_) return used >= free / 3 && (!collects_numbers_ || spill_->phase != GroupSpill::Phase::Input || CollectedMemoryPressure());
     // Growing tables can hold an old vector and its double-sized replacement at once.
     return used >= free / 2;
+  }
+
+  // What a row adds to the values that quantiles and lists of numbers collect.
+  uint64_t CollectedWidth() const {
+    uint64_t width = 0;
+    for (const auto& e : plan_->values) if (e->op == Op::Collect) width += *MostCollected(e->left->type);
+    return width;
+  }
+
+  // Whether the values that the contexts collect can be too much after their next batches. Each context can copy a string into one
+  // twice as large. And to write the largest string takes two copies of it: the frame, and the part of that for one file.
+  bool CollectedMemoryPressure() const {
+    uint64_t more = 0, largest = 0, together = 0;
+    for (size_t i = 0; i < spill_->collected.size(); ++i) {
+      const uint64_t all = spill_->context_memory[i].size();
+      const auto room = spill_->collected[i].value_or(GroupState::CollectedRoom{.more = all, .largest = all});
+      more += room.more;
+      together += room.largest;
+      largest = std::max(largest, room.largest);
+    }
+    return GroupHeadroom() < more + std::max(together, 2 * largest) + KeptFree();
   }
 
   // The share that GroupMemoryPressure allows leaves room to copy the whole
@@ -5957,7 +6006,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // What must stay free beside a table that takes more than its share, or zero.
   uint64_t large_table_reserve_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
-  bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
+  bool collects_numbers_ = false, has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_, rows_stay_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   // The guess for arrays over the range of the keys. If it is too low, a grouping of a large stream loses much more time

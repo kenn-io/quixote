@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <filesystem>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "query.h"
@@ -354,6 +356,30 @@ void SameRowsWithLessMemory(size_t threads) {
     }
 }
 
+// If some memory is enough for a query, more of it is, too. With many columns, the lists of the columns take more than the rows.
+void NoLargerLimitFails() {
+  const Directory directory;
+  const auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 32 << 20);
+  std::string columns;
+  for (int c = 0; c < 40; ++c) columns += ", (i * " + std::to_string(c) + " * 0.01)::DECIMAL(9, 2) AS d" + std::to_string(c);
+  const auto right = session.Sql("SELECT i AS t" + columns + " FROM range(450) AS r(i)").Collect();
+  const auto one = session.Sql("SELECT CAST(449 AS BIGINT) AS t").AsofJoin(session.FromTable(right), {}, {}, "t", "t");
+  // Here the stage above the join makes lists of its own.
+  auto some = session.Sql("SELECT i * 44 AS t, i AS n FROM range(10) AS r(i)").AsofJoin(session.FromTable(right), {}, {}, "t", "t");
+  std::vector<Expr> doubled;
+  for (const auto& field : some.schema().fields) doubled.push_back(field.name[0] == 'd' ? Col(field.name).Add(Col(field.name)).Alias(field.name) : Col(field.name));
+  for (const auto& query : {one, some.Select(doubled)}) {
+    size_t fail = 0, work = 0;
+    for (uint64_t limit = 102 << 10; limit <= 180 << 10; limit += 6 << 10) {
+      const auto got = Run(query, limit, *runtime);
+      if (work && !got) throw std::runtime_error(std::to_string(limit) + " bytes are not enough, although less is");
+      ++(got ? work : fail);
+    }
+    CHECK(fail && work);
+  }
+}
+
 // A limit, a reader that has enough and a cancelled query leave nothing behind.
 void StopsEarlyOnDisk() {
   const Directory directory;
@@ -510,6 +536,7 @@ int main() {
   RUN(ErrorWhileCollecting());
   RUN(MemoryLimit());
   for (const size_t threads : {1, 3, 8}) RUN(SameRowsWithLessMemory(threads));
+  RUN(NoLargerLimitFails());
   RUN(StopsEarlyOnDisk());
   RUN(MemoryForAllThreads());
   RUN(NoMemoryForTheIndex());
