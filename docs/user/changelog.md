@@ -24,7 +24,7 @@ one in time. With little memory, queries use all their threads in most cases whe
 - **A query with far too little memory ends with its error.** Since 0.6.0, some could go on for ever instead, with one thread at 100 % and also after a
   cancel. That needed a part that several readers share, such as `WITH … AS MATERIALIZED`, and a limit that ran out at one certain moment (#1703).
 - **Fewer errors.** A query that failed because a number or a time did not fit can have an answer now, if a join does not need that row and no longer reads
-  it (#1605, #1617). No answer changes by that.
+  it (#1605, #1617, #1709). No answer changes by that.
 - **Some queries hold more memory than before,** because all threads work: a copy of a Parquet file, and sorts of tables in very many tiny pieces. A
   session also keeps up to 64 MiB for the files that it has read. [The last section](#disappoint-0100) has the numbers.
 
@@ -87,9 +87,10 @@ Each change was measured against the code right before it, mostly on workstation
   rows, a `GROUP BY` of two long texts takes 3.3 and not 26 ms, and `count(DISTINCT)` of one 1.5 and not 11 (#1633).
 - **A few rows against a long time series.** `window_join`, `asof_join` and `ASOF JOIN` read only the times and keys that the few rows need: 3,600 rows of
   one hour against 20 million of eight months take 19 and not 112 ms in memory, and 10 and not 157 ms from a Parquet file with statistics. From the file,
-  that takes 6 and not 968 MB of memory (#1617). A distance such as `abs(q.ts - t.ts) <= 5000000000` between times from `generate_series()` and those of a
-  long table is as fast as `BETWEEN`: 35 ms and not 1.4 seconds for 1,000 times and 4 million rows (#1731). With left rows in no order against a long
-  history, a window join takes 0.8 and not 1.5 seconds in our example, and medians gain most (#1604).
+  that takes 6 and not 968 MB of memory (#1617). SQL joins with a range of times do so as well: 6 and not 166 ms from such a file, and 7 and not 87 in
+  memory (#1709). A distance such as `abs(q.ts - t.ts) <= 5000000000` between times from `generate_series()` and those of a long table is as fast as
+  `BETWEEN`: 35 ms and not 1.4 seconds for 1,000 times and 4 million rows (#1731). With left rows in no order against a long history, a window join takes
+  0.8 and not 1.5 seconds in our example, and medians gain most (#1604).
 - **The next query over the same Parquet files** in a session starts sooner, also if a view or `read_parquet(…)` names them: planning takes 2.0 and not 7.5
   ms over 58 files of taxi trips, and 2.5 and not 6.2 over the 100 files of ClickBench. The session still checks each file for changes.
   [@chicagobuss](https://github.com/chicagobuss) found and measured this, thank you (#1673). If the files of a folder have different columns, the first
