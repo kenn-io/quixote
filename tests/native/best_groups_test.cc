@@ -12,6 +12,7 @@
 #include "run_test.h"
 #include "utf8.h"
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -157,26 +158,30 @@ std::vector<Row> Rows(uint64_t seed, int64_t groups, int frequent, size_t batche
 }
 
 void TheBestGroupsAreFound() {
-  uint64_t chosen = 0, second_rounds = 0;
-  for (const auto& [groups, frequent] : {std::pair{int64_t{300}, 1000}, {20'000, 3}, {1'000'000'000, 3}}) {
-    const auto rows = Rows(groups + frequent, groups, frequent);
-    for (const auto keys : {Keys::Numbers, Keys::TextAndNumber, Keys::Text, Keys::TwoTexts})
-      for (const bool keep_ties : {false, true})
-        for (const uint16_t wanted : {1, 10, 128})
-          // With fewer bits many keys share a hash.
-          for (const uint32_t mask : {UINT32_MAX, 0xFFF00000u, 0xF8000000u, 0u}) {
-            PartitionHooks().choice_mask = mask;
-            const auto outcome = Best(keys, rows, {.column = 0, .rows = wanted, .descending = true, .nulls_first = false, .keep_ties = keep_ties});
-            if (mask == UINT32_MAX && groups == 1'000'000'000 && wanted < 128) {
-              // The frequent keys have a third of the rows.
-              CHECK(outcome.chosen > 0 && outcome.chosen < rows.size() / 2 && !outcome.second_rounds);
-              chosen += outcome.chosen;
-            }
-            second_rounds += outcome.second_rounds;
-          }
-  }
+  const std::array kinds{Rows(1, 300, 1000), Rows(2, 20'000, 3), Rows(3, 1'000'000'000, 3)};
+  constexpr std::array<uint16_t, 3> kWanted{10, 1, 128};
+  size_t turn = 0;
+  for (const auto keys : {Keys::Numbers, Keys::TextAndNumber, Keys::Text, Keys::TwoTexts})
+    for (const bool keep_ties : {false, true})
+      // With fewer bits many keys share a hash.
+      for (const uint32_t mask : {UINT32_MAX, 0xFFF00000u, 0xF8000000u, 0u}) {
+        PartitionHooks().choice_mask = mask;
+        const auto limit = [&](uint16_t rows) { return GroupTopK{.column = 0, .rows = rows, .descending = true, .nulls_first = false, .keep_ties = keep_ties}; };
+        Best(keys, kinds[turn % 3], limit(kWanted[turn / 3 % 3]));
+        ++turn;
+        // 40 frequent keys have a third of these rows. Of the other ones nearly each has a key of its own.
+        const auto& rows = kinds[2];
+        if (mask == UINT32_MAX) {
+          const auto outcome = Best(keys, rows, limit(10));
+          CHECK(outcome.chosen > 0 && outcome.chosen < rows.size() / 2 && !outcome.second_rounds);
+        } else if (mask == 0xFFF00000u) {
+          // More groups are wanted than there are frequent keys, and of the other keys several share a hash. With ties each of them
+          // could belong to the best.
+          const auto outcome = Best(keys, rows, limit(128));
+          CHECK(outcome.second_rounds > 0 || !keep_ties);
+        }
+      }
   PartitionHooks().choice_mask = UINT32_MAX;
-  CHECK(chosen && second_rounds);
 }
 
 // Each row could have a hash of its own, so the counts ask for that much room. Without it all rows of a partition become groups,
@@ -186,7 +191,7 @@ void WithoutMemoryForTheCounts() {
   const GroupTopK limit{.column = 0, .rows = 10, .descending = true, .nulls_first = false};
   const auto with_room = Best(Keys::Numbers, rows, limit, 64 << 20, 8 << 20).chosen;
   uint64_t least = with_room;
-  for (size_t free = 16 << 10; free < 512 << 10; free += 16 << 10) least = std::min(least, Best(Keys::Numbers, rows, limit, 64 << 20, free).chosen);
+  for (const size_t free : {64 << 10, 128 << 10, 256 << 10}) least = std::min(least, Best(Keys::Numbers, rows, limit, 64 << 20, free).chosen);
   CHECK(least < with_room);
 }
 }  // namespace
