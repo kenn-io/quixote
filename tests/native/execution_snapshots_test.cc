@@ -11,6 +11,7 @@
 
 #include "check.h"
 #include "end_if_stuck.h"
+#include "nobody_asks.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/runtime.h"
@@ -214,6 +215,20 @@ void AdmittedQueuedStoppingAndSessionFiltering() {
     std::this_thread::yield();
   }
 
+  // Record a positive queued wait while query 2 is still blocked behind query 1 so we
+  // can verify admission preserves it instead of resetting to zero.
+  uint64_t queued_wait_ns = 0;
+  for (;;) {
+    const auto only2 = s2.Executions();
+    CHECK(only2.size() == 1);
+    CHECK(only2[0].state == ExecutionState::Queued);
+    if (only2[0].admission_wait_ns > 0) {
+      queued_wait_ns = only2[0].admission_wait_ns;
+      break;
+    }
+    std::this_thread::yield();
+  }
+
   // Unblock query 1; once it drains, query 2 admits and completes.
   release1.count_down();
   reader1.join();
@@ -229,6 +244,7 @@ void AdmittedQueuedStoppingAndSessionFiltering() {
     CHECK(only2[0].execution_id == id2);
     CHECK(only2[0].state == ExecutionState::Admitted);
     CHECK(only2[0].reserved_bytes == kQueryLimit);
+    CHECK(only2[0].admission_wait_ns >= queued_wait_ns);
     CHECK(only2[0].admission_wait_ns <= only2[0].elapsed_ns);
   }
   release2.count_down();
@@ -332,6 +348,7 @@ void QueuedExecutionCancelledBeforeAdmission() {
 }
 
 void ConcurrentBudgetGrowthReportsConsistentPair() {
+  const NobodyAsksTheSystem quiet;
   constexpr uint64_t kRuntimeLimit = 64 << 20;
   constexpr uint64_t kInitialLimit = 16 << 20;
   constexpr uint64_t kMaxLimit = 32 << 20;
@@ -341,7 +358,9 @@ void ConcurrentBudgetGrowthReportsConsistentPair() {
 
   std::atomic<bool> stop{false};
   std::atomic<bool> mismatch{false};
+  std::atomic<bool> signaled_grown{false};
   std::atomic<uint64_t> max_limit_seen{0};
+  std::latch grown_seen{1};
   std::thread observer([&] {
     while (!stop.load(std::memory_order_acquire)) {
       for (const auto& info : runtime->Executions()) {
@@ -352,21 +371,31 @@ void ConcurrentBudgetGrowthReportsConsistentPair() {
           uint64_t prev = max_limit_seen.load(std::memory_order_relaxed);
           while (info.memory_limit > prev &&
                  !max_limit_seen.compare_exchange_weak(prev, info.memory_limit, std::memory_order_relaxed)) {}
+          if (info.memory_limit > kInitialLimit &&
+              !signaled_grown.exchange(true, std::memory_order_acq_rel)) {
+            grown_seen.count_down();
+          }
         }
       }
     }
   });
 
   // Grow a query's working-memory budget repeatedly via AskForMore while snapshots are polled.
+  // Hold the first grown query until the observer sees the higher limit, then keep growing
+  // across additional runs concurrently.
   for (int run = 0; run < 20; ++run) {
+    const bool hold_until_seen = (run == 0);
     auto query = detail::RuntimeAccess::Start(
         binding,
-        [](detail::QueryState& state, std::size_t) -> detail::InvokeResult {
+        [hold_until_seen, &grown_seen](detail::QueryState& state, std::size_t) -> detail::InvokeResult {
           auto budget = state.budget();
           auto& bstate = *budget->state();
           while (true) {
             const uint64_t seen = bstate.limit.load(std::memory_order_acquire);
             if (!bstate.AskForMore(seen, /*or_fail=*/true)) break;
+          }
+          if (hold_until_seen && bstate.limit.load(std::memory_order_acquire) > kInitialLimit) {
+            grown_seen.wait();
           }
           return detail::InvokeResult::Finished;
         },
