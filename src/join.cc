@@ -2380,8 +2380,8 @@ class BuildStore {
     return columns ? std::optional(MakeSinkBatch(budget, schema, pairs.size(), *columns)) : std::nullopt;
   }
 
-  // Hands all left output columns of `left` through unchanged and gathers right columns for `right_rows`.
-  // Returns nullopt if right-side texts exceed `room`.
+  // Hands all left output columns of `left` through unchanged, see HandOnLeft, and gathers right columns for `right_rows`.
+  // Returns nullopt if the texts exceed `room`.
   std::optional<Batch> GatherLeftPassThrough(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
                                              const Schema& schema, const Batch& left, std::span<const uint32_t> right_rows,
                                              const QueryState& query, uint64_t room = UINT64_MAX,
@@ -2392,9 +2392,8 @@ class BuildStore {
     const bool use_map = !plan_.output_columns.empty();
     auto source = [&](size_t out) { return use_map ? plan_.output_columns[out] : out; };
     size_t out = 0;
-    const auto left_cols = Columns(left);
     for (; out < schema.fields.size() && source(out) < nleft; ++out)
-      columns.push_back(left_cols[source(out)]);
+      if (!HandOnLeft(budget, schema.fields[out], out, Columns(left)[source(out)], left.num_rows(), room, coded_mask, columns)) return {};
     if (out < schema.fields.size()) {
       std::pmr::vector<uint32_t> offsets(&resource);
       offsets.resize(right_rows.size());
@@ -2436,9 +2435,8 @@ class BuildStore {
     const bool use_map = !plan_.output_columns.empty();
     auto source = [&](size_t out) { return use_map ? plan_.output_columns[out] : out; };
     size_t out = 0;
-    const auto left_cols = Columns(left);
     for (; out < schema.fields.size() && source(out) < nleft; ++out)
-      columns.push_back(left_cols[source(out)]);
+      if (!HandOnLeft(budget, schema.fields[out], out, Columns(left)[source(out)], count, room, coded_mask, columns)) return {};
     for (; out < schema.fields.size(); ++out) {
       const auto& field = schema.fields[out];
       if (rows_.size() == 0) {
@@ -2535,6 +2533,19 @@ class BuildStore {
       return true;
     }
     columns.push_back(GatherRows(budget, field, col, rows, consecutive, &query, room));
+    return TakeRoom(field.type, columns.back(), room);
+  }
+
+  // Hands on all `count` rows of the left column that is output column `out`, without a copy. But if they are texts as codes and the next
+  // step does not read codes, it writes the texts out. False if these have more bytes than `room`.
+  static bool HandOnLeft(const std::shared_ptr<QueryBudget>& budget, const Field& field, size_t out, const Column& col, uint64_t count,
+                         uint64_t& room, uint64_t coded_mask, std::pmr::vector<Column>& columns) {
+    if (!Dictionary(col) || (out < 64 && (coded_mask & (uint64_t{1} << out)))) {
+      columns.push_back(col);
+      return true;
+    }
+    const StringColumnView view(col);
+    columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t i) { return view.Get(i); }, room));
     return TakeRoom(field.type, columns.back(), room);
   }
 
@@ -5790,8 +5801,7 @@ class JoinState {
           const uint64_t right_row = copied_.right_fixed + copied_.right_text_nulls + copied_.build_bytes +
                                      (one_row ? 0 : sizeof(uint32_t));
           const uint64_t right_bytes = uint64_t{all} * right_row;
-          if (all <= kMaxHandOnRows && !HasDictLeftOutput(*current_) &&
-              CanHandOnJoin(*current_, left_bytes, right_bytes, output.keeps_rows)) {
+          if (all <= kMaxHandOnRows && CanHandOnJoin(*current_, left_bytes, right_bytes + WrittenTextBytes(*current_), output.keeps_rows)) {
             local.count = all;
             local.whole_batch = true;
             local.pieces = KeepUnmatchedLeft(plan_.type) || !plenty_ || copied_.nested || (output.may_stop & OutputState::kLimit);
@@ -5981,7 +5991,8 @@ class JoinState {
   }
 
   // Called with mutex_ held. Whether a non-membership join can hand on the left columns of `batch` without copying.
-  // Foreign batches from in-memory tables cost no working memory, so only the new right columns must fit in `share_`.
+  // Foreign batches from in-memory tables cost no working memory, so only the new columns must fit in `share_`: the right ones, and the
+  // texts that have to be written out.
   // Charged batches must fit together with the new right columns within `share_`. When the next stage keeps all rows,
   // foreign batches are copied into the budget instead of handed on uncounted.
   bool CanHandOnJoin(const Batch& batch, uint64_t left_bytes, uint64_t right_bytes, bool keeps_rows) const {
@@ -5994,15 +6005,27 @@ class JoinState {
   // Whether the next step reads output column `out` as codes, if it comes like that.
   bool TakesCodes(size_t out) const { return out < 64 && (active_coded_ & (uint64_t{1} << out)); }
 
-  // Whether the batch has a text as codes that the next step needs as text.
-  bool HasDictLeftOutput(const Batch& batch) const {
-    const auto nleft = plan_.left.plan->schema.fields.size();
+  // Whether no output column of this batch takes memory of the query. Texts that have to be written out do not count.
+  bool AllForeignLeftOutput(const Batch& batch) const {
     const auto cols = Columns(batch);
     for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
-      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
-      if (source < nleft && Dictionary(cols[source]) && !TakesCodes(out)) return true;
+      const auto& col = cols[plan_.output_columns.empty() ? out : plan_.output_columns[out]];
+      if (col.ChargedTo(*budget_) && (!Dictionary(col) || TakesCodes(out))) return false;
     }
-    return false;
+    return true;
+  }
+
+  // About how many bytes the texts of the batch have that come as codes, and that the next step needs as texts.
+  uint64_t WrittenTextBytes(const Batch& batch) const {
+    const auto nleft = plan_.left.plan->schema.fields.size();
+    const auto cols = Columns(batch);
+    uint64_t bytes = 0;
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      if (source < nleft && Dictionary(cols[source]) && !TakesCodes(out))
+        bytes += ColumnRangeBytes(plan_.schema.fields[out].type, cols[source], 0, batch.num_rows());
+    }
+    return bytes;
   }
 
   // Copies the columns of the first pairs that fit into one batch, and reduces `pairs` to those. Nearly always all of
@@ -6129,15 +6152,17 @@ class JoinState {
       }
     }
     const bool has_dict_out = !dict_outs.empty();
-    const bool whole = !has_dict_out && !(keeps_rows && HasForeignLeftOutput(*p.left)) &&
-                       selected.size() == p.left->num_rows();
+    // If all rows stay, they go on without a copy, in several pieces perhaps if texts have to be written out. But a part of a batch would
+    // keep all of its memory.
+    const bool whole = p.staying == p.count && !(keeps_rows && HasForeignLeftOutput(*p.left)) &&
+                       (p.count == p.left->num_rows() || AllForeignLeftOutput(*p.left));
     if (has_dict_out) {
       size_t count = 0;
       uint64_t used = 0;
       std::pmr::vector<uint64_t> row_dict_sz(dict_outs.size(), 0, resource_.get());
       for (size_t i = 0; i < selected.size(); ++i) {
         const uint32_t row = selected[i];
-        uint64_t row_bytes = copied_.fixed;
+        uint64_t row_bytes = whole ? 0 : copied_.fixed;
         bool overflow = false;
         for (size_t d = 0; d < dict_outs.size(); ++d) {
           const auto s = dict_outs[d].view.Get(row);
@@ -6147,7 +6172,7 @@ class JoinState {
           if (dict_outs[d].width == 4 && dict_outs[d].text_bytes + sz > uint64_t{INT32_MAX}) overflow = true;
         }
         for (const auto [out, source] : var_outs)
-          row_bytes += ColumnRangeBytes(plan_.schema.fields[out].type, input[source], row, 1);
+          if (!whole) row_bytes += ColumnRangeBytes(plan_.schema.fields[out].type, input[source], row, 1);
         if (count && (overflow || used + row_bytes > p.share)) break;
         used += row_bytes;
         for (size_t d = 0; d < dict_outs.size(); ++d) dict_outs[d].text_bytes += row_dict_sz[d];
@@ -6171,6 +6196,7 @@ class JoinState {
                                       [&, view = StringColumnView(col)](size_t i) { return view.Get(selected[i]); }));
       } else if (whole) {
         columns.push_back(col);
+        columns.back().offset += selected.front();
       } else if (Dictionary(col)) {
         columns.push_back(GatherCodes(budget_, col, selected, false));
       } else {

@@ -406,6 +406,32 @@ inline HeapStep NextHeapStep(uint64_t rows, uint64_t done, bool from_end) {
   return row;
 }
 
+// How many bytes the text in a row has, which can come as the number of a dictionary entry.
+uint64_t TextBytes(const Column& column, uint64_t row) {
+  const auto index = column.offset + row;
+  const auto* const entries = Dictionary(column);
+  if (!entries) return static_cast<uint64_t>(StringOffset(column, index + 1) - StringOffset(column, index));
+  if (!Valid(column, row)) return 0;  // Any number can be there.
+  const uint64_t entry = Load<uint32_t>(column, row);
+  return static_cast<uint64_t>(StringOffset(*entries, entry + 1) - StringOffset(*entries, entry));
+}
+// Those of the first `rows` rows, or about so many if they come as numbers.
+uint64_t AboutTextBytes(const Column& column, uint64_t rows) {
+  if (!Dictionary(column)) return static_cast<uint64_t>(StringOffset(column, column.offset + rows) - StringOffset(column, column.offset));
+  const auto step = rows / 256 + 1;
+  uint64_t bytes = 0, looked = 0;
+  for (uint64_t row = 0; row < rows; row += step, ++looked) bytes += TextBytes(column, row);
+  return looked ? static_cast<uint64_t>(double(bytes) / double(looked) * double(rows)) : 0;
+}
+// Moves the columns of a batch to one of its rows, which is written to disk without a copy of its values. A file has no dictionaries.
+void GoToRow(const std::shared_ptr<QueryBudget>& budget, std::span<Column> columns, uint64_t row) {
+  for (auto& column : columns) {
+    const auto* const entries = Dictionary(column);
+    if (!entries) column.offset += row;
+    else if (!Valid(column, row)) column = MakeStrings(budget, 1, entries->offset_width, [](size_t) { return StringValue(); });
+    else column = Column(entries->values, {}, Load<uint32_t>(column, row), 0, entries->offsets, entries->offset_width);
+  }
+}
 }  // namespace
 
 RowSizes::RowSizes(const Schema& schema) : fixed_(sizeof(SortRow)), fields_(schema.fields.size()) {
@@ -429,8 +455,7 @@ uint64_t RowSizes::Varying(std::span<const Column> columns, uint64_t row) const 
   for (const auto& [c, type] : varying_) {
     const auto& column = columns[c];
     if (type.has_byte_offsets()) {
-      const auto index = column.offset + row;
-      bytes += 1u + column.offset_width + (StringOffset(column, index + 1) - StringOffset(column, index));
+      bytes += 1u + column.offset_width + TextBytes(column, row);
     } else {
       bytes += ColumnRangeBytes(type, column, row, 1);
     }
@@ -626,9 +651,12 @@ struct StringGatherSource {
 
 // Where the values of one column are in each batch. Only for columns that TryGatherFixedColumn and TryGatherStrings can gather.
 struct ColumnSources {
-  explicit ColumnSources(std::pmr::memory_resource* resource) : fixed(resource), texts(resource) {}
+  explicit ColumnSources(std::pmr::memory_resource* resource) : fixed(resource), texts(resource), numbers(resource) {}
   std::pmr::vector<GatherSource> fixed;
   std::pmr::vector<StringGatherSource> texts;
+  // Of the batches whose texts come as the numbers of dictionary entries, and null for others. Empty if none do. The offsets and bytes
+  // in `texts` are those of the entries then, and the rest is of the rows.
+  std::pmr::vector<const std::byte*> numbers;
   bool any_nulls = false, any_narrow = false, all_narrow = true;
   bool other_offsets = false;  // Whether a batch has offsets of another width than the type.
   uint8_t min_narrow = UINT8_MAX, max_narrow = 0;
@@ -1205,8 +1233,7 @@ class SortState {
         const auto& field = plan_->schema.fields[c];
         const auto& col = cols[c];
         if (field.type.has_byte_offsets()) {
-          sampled_bytes += static_cast<uint64_t>(
-              StringOffset(col, col.offset + rows) - StringOffset(col, col.offset));
+          sampled_bytes += AboutTextBytes(col, rows);
           sampled_bytes += rows * col.offset_width;
         } else if (field.type.is_nested()) {
           sampled_bytes += ColumnRangeBytes(field.type, col, 0, rows);
@@ -1375,6 +1402,7 @@ class SortState {
       const auto& column = columns[c];
       if (!column.ChargedTo(*budget_)) continue;
       if (type.is_nested()) bytes += ColumnRangeBytes(type, column, 0, rows);
+      else if (Dictionary(column)) bytes += rows * sizeof(uint32_t);  // The entries are not its own.
       else if (type.has_byte_offsets())
         bytes += StringOffset(column, column.offset + rows) - StringOffset(column, column.offset) + rows * column.offset_width;
       else bytes += rows * (column.value_width ? column.value_width : (ValueBitWidth(type) + 7) / 8);
@@ -2565,6 +2593,11 @@ class SortState {
         return double(StringOffset(column, column.offset + start + count) - StringOffset(column, column.offset + start) +
                       count * column.offset_width);
       };
+      if (Dictionary(column)) {
+        for (const auto [_, row] : rows) copied += double(TextBytes(column, row) + column.offset_width);
+        if (column.ChargedTo(*budget_)) freed += double(batch.num_rows() * sizeof(uint32_t));
+        continue;
+      }
       if (type.is_nested() || type.has_byte_offsets()) for (const auto [_, row] : rows) copied += bytes(row, 1);
       else copied += bytes(0, rows.size());
       if (column.ChargedTo(*budget_)) freed += bytes(0, batch.num_rows());
@@ -2817,7 +2850,7 @@ class SortState {
   Batch SliceForFrame(uint64_t batch, uint64_t row) const {
     const auto source = Columns(batches_[batch]);
     std::pmr::vector<Column> columns(source.begin(), source.end(), resource_.get());
-    for (auto& column : columns) column.offset += row;
+    GoToRow(budget_, columns, row);
     if (spill_ordinals_) {
       auto ordinal = MutableBuffer::Allocate(budget_, sizeof(uint64_t));
       const uint64_t place = batch_numbers_[batch] + row;
@@ -4015,7 +4048,7 @@ class ParallelTopKState {
       const auto& e = local.heap[idx];
       const auto src_cols = Columns(local.batches[e.batch]);
       std::pmr::vector<Column> columns(src_cols.begin(), src_cols.end(), resource_.get());
-      for (auto& col : columns) col.offset += e.row;
+      GoToRow(budget_, columns, e.row);
       auto ordinals = MutableBuffer::Allocate(budget_, sizeof(uint64_t));
       std::memcpy(ordinals.data(), &e.ordinal, sizeof(uint64_t));
       columns.push_back({std::move(ordinals).Freeze(), {}});
@@ -5306,8 +5339,12 @@ ColumnSources SourcesOf(const Type& type, std::span<const Batch> batches, std::s
     const auto* validity = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
     all.any_nulls |= validity != nullptr;
     if (type.has_byte_offsets()) {
-      all.other_offsets |= batch.num_rows() && column.offset_width != type.offset_width();
-      all.texts.push_back({column.offsets.data(), reinterpret_cast<const char*>(column.values.data()), validity, column.offset});
+      const auto* const entries = Dictionary(column);
+      const auto& from = entries ? *entries : column;
+      all.other_offsets |= batch.num_rows() && from.offset_width != type.offset_width();
+      all.texts.push_back({from.offsets.data(), reinterpret_cast<const char*>(from.values.data()), validity, column.offset});
+      if (entries && all.numbers.empty()) all.numbers.resize(all.texts.size() - 1);
+      if (entries || !all.numbers.empty()) all.numbers.push_back(entries ? column.values.data() : nullptr);
       continue;
     }
     all.any_narrow |= column.value_width != 0;
@@ -5399,7 +5436,26 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
     std::array<const std::byte*, kGatherPrefetchTile> off_ptrs;
     for (std::size_t base = 0; base < count; base += kGatherPrefetchTile) {
       const auto n = std::min(kGatherPrefetchTile, count - base);
-      if (n >= 8) {
+      if (!all.numbers.empty()) {
+        // First the number of each row, and then where its entry is.
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto& r = rows[base + j];
+          if (const auto* const numbers = all.numbers[r.batch]) __builtin_prefetch(numbers + (sources[r.batch].offset + r.row) * sizeof(uint32_t), 0, 1);
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+          const auto& r = rows[base + j];
+          const auto& s = sources[r.batch];
+          auto at = s.offset + r.row;
+          if (const auto* const numbers = all.numbers[r.batch]) {
+            uint32_t entry;
+            std::memcpy(&entry, numbers + at * sizeof(entry), sizeof(entry));
+            // Under a NULL is any number, and nothing reads the offsets of that.
+            at = entry;
+          }
+          off_ptrs[j] = s.offsets + at * sizeof(Offset);
+          __builtin_prefetch(off_ptrs[j], 0, 1);
+        }
+      } else if (n >= 8) {
         for (std::size_t j = 0; j < n; ++j) {
           const auto& r = rows[base + j];
           const auto& s = sources[r.batch];
@@ -5541,7 +5597,7 @@ Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_re
       }
       columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t i) {
         const auto& row = rows[i];
-        return StringAt(Columns(batches[row.batch])[c], row.row);
+        return StringColumnView(Columns(batches[row.batch])[c]).Get(row.row);
       }));
       continue;
     }
