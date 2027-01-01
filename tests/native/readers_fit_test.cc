@@ -379,6 +379,19 @@ void RowsInUseCountAfterTheirReader(const std::filesystem::path& dir) {
   }
   ReadAheadSettings().query_bytes = query_bytes;
 }
+// The scan has only as many contexts as the file has parts, and the stage asks for all of its own whether their rows can wait.
+void MoreContextsThanParts(const std::filesystem::path& dir) {
+  const auto path = (dir / "one.parquet").string();
+  WriteParquet(Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20).Sql("SELECT i FROM range(50000) t(i)"), path, {.row_group_rows = 50'000});
+  const auto [runtime, order] = ChosenOrder::Make({8, 1, 64 << 20});
+  Session session(runtime, 8 << 20);
+  for (uint64_t seed = 0; seed < 4; ++seed) {
+    order->Seed(seed);
+    auto stream = ScanParquet(session, path).Filter(Col("i").Greater(Lit(int64_t{9}))).Stream();
+    CHECK(order->TakeAll(stream) == 49'990);
+  }
+}
+
 // A context keeps batches until the rows before them are out, and a file needs all rows of a row group at once. That counts when a
 // reader begins, and when a context goes on while rows wait. So if a limit is enough, each larger one is too, in every order of the
 // steps. Nearly all rows pass the condition. A row group has 1.5 MiB, and one thread can write it with a little more than 3 MiB.
@@ -442,5 +455,6 @@ int main() {
   RUN(NoReadersWithoutAPart(path));
   RUN(FilesOfAUnionFitTogether(dir));
   RUN(RowsInUseCountAfterTheirReader(dir));
+  RUN(MoreContextsThanParts(dir));
   RUN(LargerLimitsAreEnoughToo(dir));
 }

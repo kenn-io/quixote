@@ -2478,6 +2478,7 @@ bool State::HasRoom(uint64_t needed, uint64_t starting, const ReaderNeeds& needs
 }
 
 bool State::OneMoreCanWait(size_t index, uint64_t rows) const {
+  if (index >= contexts_.size()) return true;  // It gets no rows.
   const uint64_t limit = budget_->state()->limit;
   const auto& needs = contexts_[index].needs;
   return limit - limit / 8 >= counts_->needed.load(std::memory_order_relaxed) + RowBytes(needs, rows + needs.rows) + ConsumerNeeds(needs);
