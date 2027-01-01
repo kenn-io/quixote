@@ -8193,14 +8193,13 @@ ConsumerTextMasks ConsumerTextUsage(const Schema& input_schema, const BoundPlan&
   return {mask & keys & ~unsafe, mask & ~keys & ~unsafe};
 }
 
-// For OutputState::gathers_text: the texts that a sort does not read itself. All of its rows leave it through one function, which takes
-// both forms.
+// For OutputState::gathers_text: a sort compares its keys in both forms, and all of its rows leave it through one function, which takes
+// both, too.
 std::vector<bool> TextsToGather(const Schema& input_schema, const BoundPlan& consumer) {
   if (consumer.order.empty() || consumer.aggregate || consumer.ExtendsRows() || consumer.single_row || !consumer.predicates.empty() ||
       consumer.distinct != BoundPlan::Distinct::None || !IsPassThroughValues(consumer, input_schema)) return {};
   std::vector<bool> texts;
   for (const auto& field : input_schema.fields) texts.push_back(field.type.has_byte_offsets());
-  for (const auto& key : consumer.order) texts[key.column] = false;
   if (std::ranges::find(texts, true) == texts.end()) texts.clear();
   return texts;
 }
