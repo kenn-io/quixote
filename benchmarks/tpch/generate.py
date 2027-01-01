@@ -8,8 +8,7 @@
 """Generate DuckDB TPC-H Parquet tables and golden Q01-Q22 reference outputs.
 
 Usage:
-  uv run --no-project --with duckdb==2.0.1 --with pyarrow==26.0.0 \\
-    python benchmarks/tpch/generate.py build/tpch-data/sf0.01 --scale 0.01
+  uv run --no-project benchmarks/tpch/generate.py build/tpch-data/sf0.01 --scale 0.01
 
 This script only writes data and reference answers. To time DuckDB, run suite.py.
 For a larger dataset, use e.g. --scale 10 --memory-limit 16GB. Allow disk space

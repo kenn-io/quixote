@@ -5,12 +5,14 @@
 #include <cmath>
 #include <cstring>
 #include <memory_resource>
+#include <random>
 #include <string>
 #include <tuple>
 #include <utility>
 
 #include "batch.h"
 #include "column_pruning.h"
+#include "nested_copy.h"
 #include "query.h"
 #include "round_gate.h"
 #include "scan.h"
@@ -52,6 +54,14 @@ void ChoosePieces(GroupLook& look, const Input& input, std::span<const uint64_t>
   for (size_t i = 0; i < count; ++i) look.begins.push_back(begins[(2 * i + 1) * begins.size() / (2 * count)]);
 }
 
+// Where the text before this row ends.
+uint64_t TextEnd(const Column& column, uint64_t row) {
+  uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
+  std::memcpy(&value, column.offsets.data() + (column.offset + row) * column.offset_width, column.offset_width);
+  return value;
+}
+uint64_t TextLength(const Column& column, uint64_t row) { return TextEnd(column, row + 1) - TextEnd(column, row); }
+
 // So many rows of each piece, or of each second one, from the first or the second one on.
 std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<bool>& wanted, uint64_t rows, size_t first = 0, size_t step = 1) {
   const auto& input = *look.rows->input;
@@ -69,11 +79,15 @@ std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<boo
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
   const auto resource = std::make_shared<BudgetResource>(budget);
   std::pmr::vector<Batch> batches(resource.get());
+  uint64_t all = 0;
   VisitSomeRows(input, wanted, begins, rows, [&](size_t, std::span<const Column> columns, uint64_t row, uint64_t count) {
     std::vector<Column> part(columns.begin(), columns.end());
     for (auto& column : part) column.offset += row;
     batches.push_back(MakeUncheckedBatch(budget, input.schema, count, part));
+    all += count;
   });
+  if (all < batches.size() * 1024)
+    if (auto one = InOneBatch(budget, input.schema, wanted, batches)) batches.assign(1, std::move(*one));
   return std::make_shared<Input>(MakeTable(input.schema, resource, std::move(batches)));
 }
 
@@ -85,6 +99,33 @@ bool HasFewValues(const QueryData& rows, std::span<const Expr> keys) {
 }
 
 }  // namespace
+
+std::optional<Batch> InOneBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, const std::vector<bool>& wanted, std::span<const Batch> batches) {
+  uint64_t rows = 0, bytes = 0;
+  for (const auto& batch : batches) rows += batch.num_rows();
+  for (size_t c = 0; c < wanted.size(); ++c) {
+    if (!wanted[c]) continue;
+    const auto& type = schema.fields[c].type;
+    if (type.is_nested()) return {};
+    bytes += rows / 8 + 1 + (type.has_byte_offsets() ? (rows + 1) * type.offset_width() : (rows * ValueBitWidth(type) + 7) / 8);
+    for (const auto& batch : batches) {
+      const auto& column = Columns(batch)[c];
+      if (column.children || column.value_width) return {};
+      if (type.has_byte_offsets()) bytes += TextEnd(column, batch.num_rows()) - TextEnd(column, 0);
+    }
+  }
+  if (bytes > kMostBytesInOneBatch) return {};
+  BudgetResource resource(budget);
+  std::pmr::vector<ColumnRun> runs(&resource);
+  std::vector<Column> all(wanted.size());
+  for (size_t c = 0; c < wanted.size(); ++c) {
+    if (!wanted[c]) continue;
+    runs.clear();
+    for (const auto& batch : batches) AddRun(runs, {&Columns(batch)[c], Columns(batch)[c].offset, batch.num_rows()});
+    all[c] = CopyRuns(budget, schema.fields[c].type, runs, rows);
+  }
+  return MakeUncheckedBatch(budget, schema, rows, all);
+}
 
 std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool filters) {
   JoinChild part{std::make_shared<Input>(input), std::make_shared<const BoundPlan>(keys)};
@@ -115,13 +156,6 @@ int64_t Int64At(const Column& column, uint64_t row) {
   std::memcpy(&value, column.values.data() + (column.offset + row) * sizeof(value), sizeof(value));
   return value;
 }
-// Where the text before this row ends.
-uint64_t TextEnd(const Column& column, uint64_t row) {
-  uint64_t value = 0;  // Offsets are never negative, and the first bytes of a number are its lowest.
-  std::memcpy(&value, column.offsets.data() + (column.offset + row) * column.offset_width, column.offset_width);
-  return value;
-}
-uint64_t TextLength(const Column& column, uint64_t row) { return TextEnd(column, row + 1) - TextEnd(column, row); }
 }  // namespace
 
 std::atomic<uint64_t>& RowsForGroupLook() {
@@ -228,10 +262,37 @@ GroupGuess Guess(const GroupLook& look, const Table& result) {
   // With twice the rows there are so many times the groups, and for the rest of the rows it goes on like that.
   const double growth = std::clamp(std::log2(2.0 * different / static_cast<double>(first + second)), 0.0, 1.0);
   guess.groups = std::min(guess.rows, different * std::pow(guess.rows / part, growth));
+  guess.density = different / part;
+  // If each half meets a group with a chance of its own, both meet first * second / groups of them. That number varies, and by whole
+  // pieces, because rows that lie together often meet others that do. So it counts two standard errors more, and one and a half pieces
+  // that could be missing by chance.
+  const double both = static_cast<double>(first + second - groups), piece = static_cast<double>(look.piece_rows);
+  guess.least = static_cast<double>(first) * static_cast<double>(second) / (both + 2 * std::sqrt(both * piece) + 1.5 * piece);
   const auto fields = std::span(result.schema().fields).first(keys);
   const bool nested = std::ranges::any_of(fields, [](const Field& field) { return field.type.is_nested(); });
   guess.key_bytes = nested ? HUGE_VAL : static_cast<double>(text) / part;
   return guess;
+}
+
+std::shared_ptr<const GroupLook> LookAround(const GroupLook& look) {
+  constexpr uint64_t kTogether = 32;
+  const auto seen = look.begins.size() * look.piece_rows;
+  if (!IsInMemory(*look.rows->input) || seen < 2 * kTogether || look.all_rows < kTogether) return {};
+  auto around = std::make_shared<GroupLook>(look);
+  around->piece_rows = kTogether;
+  around->begins.clear();
+  std::mt19937_64 random(seen);  // The same places each time, so that a query does not change its mind.
+  while (around->begins.size() < seen / kTogether) around->begins.push_back(random() % (look.all_rows - kTogether + 1));
+  std::ranges::sort(around->begins);
+  uint64_t end = 0;
+  std::erase_if(around->begins, [&](uint64_t begin) { return begin < end || (end = begin + kTogether, false); });  // No row twice.
+  if (around->begins.size() % 2) around->begins.pop_back();
+  return around;
+}
+
+double NewInEachTable(const GroupGuess& first, const GroupGuess& around, size_t contexts) {
+  const double rows = first.rows / static_cast<double>(contexts), least = around.least;
+  return rows > 0 && least > 0 ? -std::expm1(-std::min(first.density, around.density) * rows / least) * least / rows : 0;
 }
 
 namespace {
@@ -346,22 +407,18 @@ class Looks {
   // No look runs, and the caller owns everything here.
   InvokeResult Between(QueryState& query) {
     if (look_output_) {
-      const auto& at = looks_[next_];
-      bool steps = at.many;
+      std::optional<bool> steps = looks_[next_].many;
       try {
-        if (!failed_.exchange(false)) {
-          if (counts_) counted_ = !IsSmall(CountedRows(*at.look, *look_output_->table));
-          else steps = TwoSteps(at, Guess(*at.look, *look_output_->table));
-        }
+        if (!failed_.exchange(false)) steps = Learn(looks_[next_], *look_output_->table);
       } catch (...) {
         if (query.IsTerminal()) throw;
       }
       EndLook();
-      if (!counted_) Decide(steps);
+      if (steps) Decide(*steps);
     }
     while (next_ < looks_.size()) {
       try {
-        PrepareLook(*looks_[next_].look);
+        PrepareLook(around_ ? *around_ : *looks_[next_].look);
       } catch (...) {
         if (query.IsTerminal()) throw;
         EndLook();
@@ -388,7 +445,22 @@ class Looks {
     counts_ = !std::exchange(counted_, false) && look.filtered;
     SetPipeline(look_, PrepareQuery(counts_ ? *CountQuery(look) : *LookQuery(look), look_output_, true, looking_.size(), limit_));
   }
-  void Decide(bool two_steps) { two_steps_.emplace(looks_[next_++].look.get(), two_steps); }
+  // Whether two steps are better, by the look that has just ended. Nothing if another one has to follow.
+  std::optional<bool> Learn(const LookAt& at, const Table& result) {
+    if (counts_) {
+      counted_ = !IsSmall(CountedRows(*at.look, result));
+      return counted_ ? std::nullopt : std::optional(at.many);
+    }
+    if (around_) return NewInEachTable(guess_, Guess(*around_, result), invocations_.size()) >= EnoughStart(at);
+    guess_ = Guess(*at.look, result);
+    if (const auto steps = TwoSteps(at, guess_)) return steps;
+    around_ = LookAround(*at.look);
+    return around_ ? std::nullopt : std::optional(false);
+  }
+  void Decide(bool two_steps) {
+    two_steps_.emplace(looks_[next_++].look.get(), two_steps);
+    around_.reset();
+  }
   void EndLook() {
     std::ranges::fill(looking_, Invocation());
     SetPipeline(look_, {});
@@ -416,7 +488,15 @@ class Looks {
   // around, and two steps take up to three times the memory. That can go to disk. If it cannot, half of the limit has to be
   // enough even if no two rows are alike, for all groupings of the query together. That goes by all rows that the statistics
   // leave, and by the length of all texts: the filter can keep, and the keys can have, much more where the look has not been.
-  bool TwoSteps(const LookAt& at, const GroupGuess& guess) {
+  //
+  // Nothing if they may need more than that, but one step could need even more. There each thread has a table of its own. If many of its
+  // rows start a group in it, a group with several rows is in the tables of several threads, each time with its key, its aggregates
+  // and a set. A second look can only find that fewer rows start a group. But beside long texts the rest does not count, and two steps
+  // have the text of a min() for each pair. And where a filter decides which rows are left, the looks may have seen others.
+  static constexpr double kShortTexts = 170;
+  // From this part of the rows on, two steps take less. That is by measurement with 2 to 128 threads. With a third they can take more.
+  static double EnoughStart(const LookAt& at) { return *at.texts > 0 ? 0.5 : 0.4; }
+  std::optional<bool> TwoSteps(const LookAt& at, const GroupGuess& guess) {
     if (IsSmall(guess.rows)) return at.many;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
     const bool alone = invocations_.size() == 1;
@@ -430,7 +510,10 @@ class Looks {
       if (!texts) return false;
       const auto uses = static_cast<double>(at.uses);
       const auto bytes = uses * (kTables + kTextRoom * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
-      if (bytes > static_cast<double>(room_)) return false;
+      if (bytes > static_cast<double>(room_)) {
+        if (guess.density < EnoughStart(at) || at.look->filtered || !std::isfinite(guess.key_bytes) || *at.texts > kShortTexts * guess.rows) return false;
+        return {};
+      }
       room_ -= static_cast<uint64_t>(bytes);
     }
     return true;
@@ -444,6 +527,8 @@ class Looks {
   std::function<PreparedPipeline(const StageChoices&)> prepare_;
   std::unordered_map<const GroupLook*, bool> two_steps_;
   size_t next_ = 0;
+  GroupGuess guess_;
+  std::shared_ptr<const GroupLook> around_;  // the second look at the same grouping, if there is one
   bool counts_ = false, counted_ = false;  // Whether the look that runs only counts, and whether that has come before this one.
   std::atomic<bool> failed_{false};        // The look that runs.
   std::atomic<bool> begun_{false};

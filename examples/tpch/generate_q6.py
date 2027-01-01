@@ -1,6 +1,6 @@
 """Generate ordinary lineitem Parquet and an independent Q6 reference.
 
-uv run --no-project --with duckdb==2.0.1 python examples/tpch/generate_q6.py data --scale 0.01
+uv run --locked --only-group interop python examples/tpch/generate_q6.py data --scale 0.01
 DuckDB is a data/reference tool, not a Quixote execution dependency.
 """
 import argparse

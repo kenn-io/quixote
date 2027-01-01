@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Compares joins with a key and a range, as in "the quotes of the same symbol in the 5 minutes before each trade", with numpy, which looks at every pair.
 
-    uv run --no-sync --with numpy python tests/random/joins_with_a_range.py --seed 7 --seconds 60
+    uv run --no-sync python tests/random/joins_with_a_range.py --seed 7 --seconds 60
 
 The range is one of whole numbers, with and without a sign, timestamps, dates, DOUBLE with NaN and -0.0, or DECIMAL. Both of its bounds are columns of one table and what lies between
 them is one of the other, on either side, or it is open at one end. There can be NULLs in all of them, in the key, too, and the smallest and the largest
