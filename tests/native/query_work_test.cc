@@ -155,7 +155,7 @@ void WorkThatIsSavedIsNotCounted() {
   Files files;
   Session session(MakeTestRuntime({2, 1, 1 << 30}));
   const auto path = (files.path / "t.parquet").string();
-  WriteParquet(session.Sql("SELECT range AS id, (range * 7919 % 100000)::INTEGER AS far, range * 7919 % 100000 AS wide, 'a text with few values ' || range % 10 AS few, 'a text with many values ' || range AS many FROM range(100000)"), path, {.row_group_rows = 50000, .page_rows = 100});
+  WriteParquet(session.Sql("SELECT range AS id, (range * 7919 % 100000)::INTEGER AS far, range * 7919 % 100000 AS wide, 'a text with few values ' || range % 10 AS few, 'a text with many values ' || range AS many, range * 0.5e0 AS d FROM range(100000)"), path, {.row_group_rows = 50000, .page_rows = 100});
   session.RegisterQuery("t", ScanParquet(session, path));
   session.Execute("CREATE TABLE m AS SELECT * FROM t");
   const auto seconds = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql))).value().seconds; };
@@ -169,16 +169,33 @@ void WorkThatIsSavedIsNotCounted() {
   CHECK(seconds("SELECT " + sums("far + ") + " FROM t") < 1.5 * one && seconds("SELECT " + sums("far - ") + " FROM t") < 1.5 * one);
   CHECK(seconds("SELECT " + sums("far * ") + " FROM t") > 5 * one && seconds("SELECT few, " + sums("far + ") + " FROM t GROUP BY few") > 5 * one);
   CHECK(seconds("SELECT " + sums("wide + ") + " FROM t") > 5 * one);
+  // Nor if they are no whole numbers, and only for the first eight columns.
+  CHECK(seconds("SELECT " + sums("0.5e0 + far + ") + " FROM t") > 5 * one && seconds("SELECT " + sums("far::DOUBLE + ") + " FROM t") > 5 * one);
+  std::string eight = "SELECT sum(far)", columns = "far";
+  for (int i = 1; i < 9; ++i) eight += ", sum(c" + std::to_string(i) + ")", columns += ", (far + " + std::to_string(i) + ")::INTEGER AS c" + std::to_string(i);
+  WriteParquet(session.Sql("SELECT " + columns + " FROM t"), (files.path / "nine.parquet").string(), {.row_group_rows = 50000});
+  session.RegisterQuery("nine", ScanParquet(session, (files.path / "nine.parquet").string()));
+  const auto more = [&](const std::string& column) { auto sql = eight; for (int i = 1; i < 50; ++i) sql += ", sum(" + column + " + " + std::to_string(i) + ")"; return seconds(sql + " FROM nine"); };
+  CHECK(more("c7") < 1.01 * seconds(eight + " FROM nine") && more("c8") > 1.5 * more("c7"));
   // A file says with its dictionaries that a text has few values. A table in memory does not.
   CHECK(2 * seconds("SELECT few, count(*) FROM t GROUP BY few") < seconds("SELECT many, count(*) FROM t GROUP BY many"));
   CHECK(2 * seconds("SELECT few, count(*) FROM t GROUP BY few") < seconds("SELECT few, count(*) FROM m GROUP BY few"));
-  CHECK(2 * seconds("SELECT count(DISTINCT few) FROM t") < seconds("SELECT count(DISTINCT many) FROM t"));
+  CHECK(2 * seconds("SELECT few, count(few) FROM t GROUP BY few") < seconds("SELECT many, count(many) FROM t GROUP BY many"));
+  // But if the step makes the key, or reads the texts for something else, each row is hashed.
+  for (const std::string sql : {"SELECT lower(few) AS l, count(*) FROM t GROUP BY l", "SELECT few, max(length(few)) FROM t GROUP BY few"}) CHECK(seconds(sql) > 2 * seconds("SELECT few, count(*) FROM t GROUP BY few"));
+  const auto two_keys = [&](const std::string& total) { return seconds("SELECT few, " + total + " FROM t GROUP BY few") - seconds("SELECT far, " + total + " FROM t GROUP BY far"); };
+  // So it is in a step with a DISTINCT. If there is only that, the planner makes two groupings of it, and the first one has them.
+  CHECK(two_keys("count(DISTINCT id), sum(d)") - two_keys("count(*)") > 0.008);  // 80 ns for each of 100,000 rows.
+  CHECK(two_keys("count(DISTINCT id)") - two_keys("count(*)") < 0.001);
   // The groups of the first step are few rows for the next one.
   CHECK(seconds("SELECT a, count(*) FROM (SELECT few, max(many) AS a FROM t GROUP BY few) AS u GROUP BY a") < 1.2 * seconds("SELECT few, max(many) AS a FROM t GROUP BY few"));
   // Other columns are read for the best rows, which are in few pages or in nearly all. Those of a condition or of the order are read for all rows.
   const auto ten = seconds("SELECT id, many FROM t ORDER BY id LIMIT 10"), thousand = seconds("SELECT id, many FROM t ORDER BY id LIMIT 1000");
   CHECK(1.05 * ten < thousand);
   CHECK(seconds("SELECT id, many FROM t WHERE many <> '' ORDER BY id LIMIT 10") > thousand && seconds("SELECT id, many FROM t ORDER BY many LIMIT 10") > thousand);
+  // The scan cannot compare each key with the worst of the best rows. Then it reads all texts, as if a condition needed them.
+  const auto not_read = [&](const std::string& key) { return seconds("SELECT id, many FROM t WHERE many <> '' ORDER BY " + key + " LIMIT 10") - seconds("SELECT id, many FROM t ORDER BY " + key + " LIMIT 10"); };
+  for (const std::string key : {"d", "-id"}) CHECK(not_read(key) < 0.75 * not_read("id"));  // What is left is the condition.
   // A text is empty if its length is zero.
   CHECK(seconds("SELECT count(*) FROM m WHERE many <> ''") < seconds("SELECT count(*) FROM m WHERE many <> 'x'") / 3);
 }

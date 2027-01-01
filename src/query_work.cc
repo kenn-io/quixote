@@ -13,6 +13,7 @@
 #include "some_rows.h"
 #include "sort.h"
 #include "stack_guard.h"
+#include "topk_cutoff.h"
 #include "utf8.h"
 
 namespace quixote::detail {
@@ -59,6 +60,7 @@ constexpr double kManyGroups = 1 << 20;
 constexpr double kText = 80;          // more for a text in a key, to hash it and to compare it, and for each of its bytes:
 constexpr double kTextByte = 3;
 constexpr double kBuiltRow = 50, kProbedRow = 20, kPair = 10, kSortedRow = 60, kSortedColumn = 10, kBestRow = 1;
+constexpr size_t kSumsKept = 8;  // so many columns whose sum is used again
 constexpr double kRowsOfFewValues = 256;  // for each value. See ScanPlan::HasFewValues().
 
 struct Part {
@@ -148,12 +150,16 @@ class Work {
     const auto* limit = stage.row_limit ? &stage : next && next->row_limit && next->order.empty() && !next->aggregate && next->predicates.empty() ? next : nullptr;
     return limit && FusesTopK(stage, *limit) && *limit->row_limit + limit->row_offset <= kLateTopKMaxRows;
   }
-  // The step that only finds the first rows of what the lowest step gives, or null, and how many.
+  // The step that only finds the first rows of what the lowest step gives, or null, and how many. Only if the scan can compare the
+  // first key with the worst of the best rows so far. Otherwise it can have to read all rows.
   static std::pair<const BoundPlan*, double> FirstRowsOf(const BoundPlan& plan) {
     const BoundPlan *next = nullptr, *order = nullptr, *stage = &plan;
     for (; stage->upstream; stage = stage->upstream.get()) next = order, order = stage;
     const bool plain = !stage->aggregate && !stage->single_row && !stage->row_limit && stage->order.empty() && stage->distinct == BoundPlan::Distinct::None;
     if (!order || !plain || order->order.empty() || order->aggregate || !OnlyFirstRows(*order, next)) return {};
+    const auto column = order->order.front().column;
+    if (column >= stage->values.size() || stage->values[column]->op != Op::Column) return {};
+    if (const auto& type = stage->values[column]->type; type.has_byte_offsets() || !TopKCutoff::Supports(type)) return {};
     const auto& limit = order->row_limit ? *order : *next;
     return {order, static_cast<double>(*limit.row_limit + limit.row_offset)};
   }
@@ -348,14 +354,15 @@ class Work {
     return most;
   }
 
-  // The column x in sum(x), and in sum(x + 1) or sum(x - 1) with any constant, if such sums are made from one.
+  // The column x in sum(x), avg(x), and in sum(x + 1) or sum(x - 1) with any whole number, if such sums are made from one. See Accumulate().
   static std::optional<size_t> SummedColumn(const BoundExpr& e) {
-    if (e.op != Op::Sum || !e.left) return {};
+    const auto narrow = [](const BoundExpr& x) { return x.op == Op::Column && x.type.integer_bits() && x.type.integer_bits() <= 32; };
+    if (e.op == Op::Avg && e.left && narrow(*e.left)) return e.left->column;
+    if (e.op != Op::Sum || !e.left || e.type != Type::Int64) return {};
     const auto* x = e.left.get();
-    if ((x->op == Op::Add || x->op == Op::Subtract) && x->right->op == Op::Literal) x = x->left.get();
-    while (x->op == Op::Cast) x = x->left.get();
-    const auto bits = x->type.integer_bits();
-    return x->op == Op::Column && bits && bits <= 32 ? std::optional(x->column) : std::nullopt;
+    if ((x->op == Op::Add || x->op == Op::Subtract) && x->type == Type::Int64 && x->right->op == Op::Literal) x = x->left.get();
+    if (x->op == Op::Cast && x->type == Type::Int64) x = x->left.get();
+    return narrow(*x) ? std::optional(x->column) : std::nullopt;
   }
 
   bool Step(const Input& input, const BoundPlan& stage, bool only_first, Part& part) {
@@ -373,8 +380,17 @@ class Work {
     };
     // At most how many values.
     const auto values_of = [&](const BoundExpr& e) { return std::min(part.rows, Values(input, stage.upstream.get(), e, false).value_or(part.rows)); };
-    // If a text has few values, they come from files with their places in a dictionary, and each is hashed once in a batch.
-    const auto hash = [&](const BoundExpr& e, std::optional<double> bytes, double values) { return (bytes && values <= part.rows / kRowsOfFewValues) || compare(e.type, bytes); };
+    // A text key with few values can come from files with its places in a dictionary, and each value is hashed once in a batch. Not if
+    // the step reads the texts for something else. See ConsumerTextUsage().
+    const auto comes_coded = [&](const BoundExpr& key) {
+      bool coded = key.op == Op::Column;
+      for (const auto& e : stage.values) {
+        coded = coded && !IsDistinctAggregate(e->op);
+        if (e->op == Op::Count && e->left && e->left->op == Op::Column) continue;
+        Each(*e, [&](const BoundExpr& op) { coded = coded && !(op.op == Op::Column && op.column == key.column); });
+      }
+      return coded;
+    };
     // Nobody knows how many rows a condition keeps, beyond what the scan has counted already. So the next steps get all of them.
     for (const auto& e : stage.predicates) if (!count(*e)) return false;
     bool distinct = false;
@@ -383,7 +399,8 @@ class Work {
     for (const auto& e : stage.keys) {
       text.push_back(TextOf(*e, part));
       const auto values = values_of(*e);
-      if (!count(*e) || !hash(*e, text.back(), values)) return false;
+      const bool hashed_once = text.back() && values <= part.rows / kRowsOfFewValues && comes_coded(*e);
+      if (!count(*e) || (!hashed_once && !compare(e->type, text.back()))) return false;
       groups = std::min(part.rows, groups * values);
     }
     if (!stage.keys.empty()) each += kGroupedRow * (0.5 + 0.5 * static_cast<double>(stage.keys.size())) + (groups > kManyGroups ? kFarGroup : 0);
@@ -393,14 +410,13 @@ class Work {
       // Without groups, sum(x), sum(x + 1), sum(x + 2) and so on come from one sum.
       if (const auto x = stage.keys.empty() ? SummedColumn(*e) : std::nullopt) {
         if (std::ranges::find(summed, *x) != summed.end()) continue;
-        summed.push_back(*x);
+        if (summed.size() < kSumsKept) summed.push_back(*x);
       }
       if (!count(*e)) return false;
       if (!IsDistinctAggregate(e->op)) continue;
-      const auto values = values_of(*e->left);
-      if (!hash(*e->left, TextOf(*e->left, part), values)) return false;
+      if (!compare(e->left->type, TextOf(*e->left, part))) return false;
       distinct = true;
-      different = std::max(different, std::min(part.rows, groups * values));
+      different = std::max(different, std::min(part.rows, groups * values_of(*e->left)));
     }
     if (distinct) each += kGroupedRow + (different > kManyGroups ? kFarGroup : 0);
     if (!stage.order.empty()) {
