@@ -458,8 +458,28 @@ void AddPairs(const BoundExpr& aggregate, const Vector& values, uint64_t rows, S
   }
 }
 
+void GrowCollected(std::pmr::string& values, size_t more) {
+  const size_t needed = values.size() + more;
+  // Not reserve(), which doubles with some libraries.
+  const auto grow = [&](size_t capacity) {
+    std::pmr::string next(values.get_allocator());
+    next.reserve(capacity);
+    next.append(values);
+    values.swap(next);
+  };
+  for (const size_t capacity : {2 * values.capacity(), values.capacity() / 2 * 3, needed + needed / 8, needed}) {
+    if (capacity < needed) continue;
+    try {
+      return grow(capacity);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit || capacity == needed) throw;
+    }
+  }
+}
+
 void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::string& state) {
   if (aggregate.op == Op::Collect) {
+    MakeRoom(state, other.size());
     state.append(other);
   } else if (state.empty()) {
     state.assign(other);

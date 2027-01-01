@@ -1241,6 +1241,34 @@ size_t GroupState::StoredTexts() const {
   return std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); });
 }
 
+std::optional<GroupState::CollectedRoom> GroupState::RoomForCollected(uint64_t next_bytes, size_t rows) const {
+  const auto& values = aggregate_storage.strings;
+  if (values.size() > (size_t{1} << 18)) return {};
+  // A batch can fill most strings if it goes to those that have the least room left for what they hold.
+  constexpr uint64_t kShares = 64;
+  std::array<uint64_t, kShares + 1> held{}, left{};
+  CollectedRoom room;
+  for (const auto& string : values) {
+    const uint64_t capacity = string.capacity(), free = capacity - string.size();
+    const auto share = free * kShares / capacity;
+    const bool small = capacity < GroupKeyStorage::kLarge;
+    held[share] += small ? 2 * capacity : capacity;
+    left[share] += free;
+    room.largest = std::max(room.largest, capacity);
+    room.merged += string.size() * (small ? 4 : 2);
+  }
+  room.more = next_bytes + GrowthBytes(rows).value_or(0);
+  for (uint64_t share = 0; share <= kShares; ++share) {
+    if (left[share] > next_bytes) {
+      room.more += share ? std::min(held[share], 2 * next_bytes * kShares / share) : held[share];
+      break;
+    }
+    room.more += held[share];
+    next_bytes -= left[share];
+  }
+  return room;
+}
+
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
   size_t bytes = 0;
