@@ -931,14 +931,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
     }
-    if (direct_unordered_ && output_->accepts_gathered &&
-        (projection.filtering || !plan_->predicates.empty() || !payload_filters_.empty()) &&
-        budget_->state()->limit / contexts >= (64u << 20) &&
-        std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
-      gathered_ = std::make_unique<std::pmr::vector<Gathered>>(resource_.get());
-      gathered_->reserve(contexts);
-      for (std::size_t i = 0; i < contexts; ++i) gathered_->emplace_back(resource_.get());
-    }
+    if (direct_unordered_ && (projection.filtering || !plan_->predicates.empty() || !payload_filters_.empty()) && GathersRows())
+      MakeGathered(contexts);
     if (const auto bytes = MaxReadAhead(contexts, budget_->state()->limit);
         bytes && scan_ahead_ && !input_->scan->IsPositionFetch()) {
       ahead_ = std::make_unique<ReadAhead>();
@@ -1021,67 +1015,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                         !spill_ && !texts_ && !has_distinct_ && !distinct_ && !replay_ && !scan_ &&
                         !plan_->row_limit && !Page() && !choice_ &&
                         !PassesGroups() && !KeepsRowByPlace(*plan_) && collections_.empty() && !eof_;
-    if (direct_table_agg_) {
-      const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
-      const auto batches = input_->table->batches();
-      bool needs_slices = false;
-      size_t slice_count = 0;
-      for (size_t b = 0; b < batches.size();) {
-        const uint64_t n = batches[b].num_rows();
-        if (n > step) {
-          needs_slices = true;
-          slice_count += static_cast<size_t>((n + step - 1) / step);
-          ++b;
-        } else if (!n) {
-          ++slice_count;
-          ++b;
-        } else {
-          const size_t first = b;
-          uint64_t left = step - n;
-          ++b;
-          while (b < batches.size() && (b - first) <= 32) {
-            const uint64_t next_n = batches[b].num_rows();
-            if (!next_n || next_n > left) break;
-            left -= next_n;
-            ++b;
-          }
-          if (b - first > 1) needs_slices = true;
-          ++slice_count;
-        }
-      }
-      if (needs_slices) {
-        const uint64_t slice_bytes = static_cast<uint64_t>(slice_count) * sizeof(TableSlice);
-        if (slice_bytes > budget_->state()->Available() / 8) {
-          direct_table_agg_ = false;
-        } else {
-          table_slices_.reserve(slice_count);
-          for (size_t b = 0; b < batches.size();) {
-            const uint64_t n = batches[b].num_rows();
-            if (n > step) {
-              for (uint64_t off = 0; off < n; off += step) {
-                table_slices_.push_back({b, 1, off, std::min(step, n - off)});
-              }
-              ++b;
-            } else if (!n) {
-              table_slices_.push_back({b, 1, 0, 0});
-              ++b;
-            } else {
-              const size_t first = b;
-              uint64_t left = step - n;
-              ++b;
-              // Group adjacent whole small batches up to `step` rows (at most 32 following, matching Acquire).
-              while (b < batches.size() && (b - first) <= 32) {
-                const uint64_t next_n = batches[b].num_rows();
-                if (!next_n || next_n > left) break;
-                left -= next_n;
-                ++b;
-              }
-              table_slices_.push_back({first, static_cast<uint32_t>(b - first), 0, n});
-            }
-          }
-        }
-      }
-    }
+    // A filter can leave a few rows of each batch of a table, as of each page of a file. See Gathered.
+    direct_table_rows_ = input_->table && !plan_->aggregate && !collect_ && contexts > 1 && !plan_->predicates.empty() && !plan_->row_limit &&
+                         !plan_->ExtendsRows() && !plan_->emit_row_position && !output_->ordered_output && output_->internal_sink && !output_->cutoff &&
+                         !texts_ && !replay_ && !spill_ && !eof_ && GathersRows();
+    if ((direct_table_agg_ || direct_table_rows_) && !SliceTable()) direct_table_agg_ = direct_table_rows_ = false;
+    if (direct_table_rows_) MakeGathered(contexts);
   }
 
 #if defined(__APPLE__)
@@ -1335,6 +1274,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     if (direct_unordered_) return InvokeDirectUnordered(query, index, remaining, scan_work);
+    if (direct_table_rows_) return InvokeDirectTableRows(query, index, remaining);
     if (direct_table_agg_ && !table_eof_.load(std::memory_order_acquire))
       return InvokeDirectTableAgg(query, index, remaining);
     std::optional<Work> work;
@@ -2190,6 +2130,46 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  // `count` rows of a batch from `begin` on, and all rows of those behind it.
+  struct TableSlice {
+    size_t batch;
+    uint32_t batch_count;
+    uint64_t begin, count;
+  };
+  // Divides the table among the steps: parts of a large batch, or small ones together, up to `step_rows` rows (at most 32 following,
+  // matching Acquire). Whole batches need no list. False if there is no room for it.
+  bool SliceTable() {
+    const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
+    const auto batches = input_->table->batches();
+    const auto each = [&](const auto& visit) {
+      for (size_t b = 0; b < batches.size();) {
+        const uint64_t n = batches[b].num_rows();
+        if (n > step) {
+          for (uint64_t begin = 0; begin < n; begin += step) visit(TableSlice{b, 1, begin, std::min(step, n - begin)});
+          ++b;
+          continue;
+        }
+        const size_t first = b++;
+        for (auto left = step - n; n && b < batches.size() && b - first <= 32 && batches[b].num_rows() && batches[b].num_rows() <= left; ++b)
+          left -= batches[b].num_rows();
+        visit(TableSlice{first, static_cast<uint32_t>(b - first), 0, n});
+      }
+    };
+    size_t slices = 0;
+    bool whole = true;
+    each([&](const TableSlice& slice) {
+      ++slices;
+      whole = whole && slice.batch_count == 1 && slice.count == batches[slice.batch].num_rows();
+    });
+    if (whole) return true;
+    if (slices * sizeof(TableSlice) > budget_->state()->Available() / 8) return false;
+    table_slices_.reserve(slices);
+    each([&](const TableSlice& slice) { table_slices_.push_back(slice); });
+    return true;
+  }
+  size_t TableSlices() const { return table_slices_.empty() ? input_->table->batches().size() : table_slices_.size(); }
+  TableSlice SliceAt(size_t i) const { return table_slices_.empty() ? TableSlice{i, 1, 0, input_->table->batches()[i].num_rows()} : table_slices_[i]; }
+
   InvokeResult EnterTableEof(QueryState& query) {
     {
       StateLock lock(*this);
@@ -2220,7 +2200,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (output_->stopped.load(std::memory_order_acquire)) return InvokeResult::Finished;
     if (broken_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
     if (output_->failed.load(std::memory_order_acquire)) return InvokeResult::Cancelled;
-    const uint64_t total = table_slices_.empty() ? input_->table->batches().size() : table_slices_.size();
+    const uint64_t total = TableSlices();
     const uint64_t claimed = table_state_.fetch_add(kTableActiveOne + 1, std::memory_order_acq_rel);
     struct ActiveGuard {
       Pipeline& self;
@@ -2300,8 +2280,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return drained ? InvokeResult::Waiting : InvokeResult::Ready;
   }
 
-  InvokeResult InvokeDirectUnordered(QueryState& query, std::size_t index,
-                                     uint64_t& remaining, ScanWork& scan_work) {
+  // What a context of the direct path has to do before it takes more rows, if anything.
+  std::optional<InvokeResult> BeforeMoreRows(QueryState& query, size_t index) {
     auto& local = locals_[index];
     auto* const gathered = gathered_ ? &(*gathered_)[index] : nullptr;
     if (output_->stopped.load(std::memory_order_acquire)) {
@@ -2314,7 +2294,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (gathered) gathered->Clear();
       return InvokeResult::Cancelled;
     }
-    if (!scan_) {
+    if (!scan_ && !direct_table_rows_) {
       std::lock_guard output_lock(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
       if (!output_->finished) {
@@ -2357,6 +2337,67 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       output_->Notify();
       return InvokeResult::Finished;
     }
+    return {};
+  }
+
+  // The same for a filter over a table in memory. Each step takes the next slice of it, and no lock for that.
+  InvokeResult InvokeDirectTableRows(QueryState& query, size_t index, uint64_t& remaining) {
+    if (const auto result = BeforeMoreRows(query, index)) return *result;
+    auto& local = locals_[index];
+    auto& gathered = (*gathered_)[index];
+    const auto place = next_slice_.fetch_add(1, std::memory_order_relaxed);
+    if (place >= TableSlices()) {
+      if (!gathered.batches.empty()) {
+        gathered.ended = true;
+        if (const auto result = PublishGathered(gathered); result != InvokeResult::Ready) return result;
+      }
+      return FinishDirectInput(local);
+    }
+    const auto slice = SliceAt(place);
+    const auto batches = input_->table->batches();
+    bool large = false;
+    for (uint32_t i = 0; i < slice.batch_count; ++i) {
+      Work work{batches[slice.batch + i], i ? 0 : slice.begin, i ? batches[slice.batch + i].num_rows() : slice.count};
+      Bind(work);
+      std::optional<ProfileScope> work_phase;
+      if (output_->op) work_phase.emplace(output_->op);
+      const auto columns = Columns(work.input);
+      if (output_->scan_op) {
+        output_->scan_op->Input(work.count);
+        output_->scan_op->Output(work.count);
+      }
+      remaining -= std::min(remaining, work.count);
+      const auto selected = SelectRows(local.scratch, *plan_, columns, work.begin, work.count, local.selection, output_->filter_op);
+      if (output_->filter_op && work.count) {
+        output_->filter_op->Input(work.count);
+        if (!selected.empty()) output_->filter_op->Output(selected.size());
+      }
+      if (selected.empty()) continue;
+      if (output_->op) output_->op->Input(selected.size());
+      const auto selection = selected.size() == work.count ? Selection() : Selection(selected);
+      auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns, work.begin, work.count, selection, true, {}, true);
+      uint64_t bytes = 0;
+      for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
+      large = large || result.num_rows() >= Gathered::small_batch || bytes >= Gathered::max_bytes;
+      gathered.rows += result.num_rows();
+      gathered.bytes += bytes;
+      gathered.batches.push_back(std::move(result));
+    }
+    if (gathered.batches.empty()) return InvokeResult::Ready;
+    // Large ones go on as they are.
+    if (large) gathered.publishing = true;
+    else if (gathered.batches.size() < gathered.wanted && gathered.rows < Gathered::max_rows && gathered.bytes < Gathered::max_bytes)
+      return InvokeResult::Ready;
+    else gathered.wanted = std::min(2 * gathered.wanted, Gathered::max_batches);
+    return PublishGathered(gathered);
+  }
+
+  InvokeResult InvokeDirectUnordered(QueryState& query, std::size_t index,
+                                     uint64_t& remaining, ScanWork& scan_work) {
+    if (const auto result = BeforeMoreRows(query, index)) return *result;
+    auto& local = locals_[index];
+    auto* const gathered = gathered_ ? &(*gathered_)[index] : nullptr;
+    auto& pending = ordered_.DirectSlot(index);
     if (scan_->HasToRest(query, index)) return InvokeResult::Waiting;
     std::optional<ProfileScope> work_phase;
     if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
@@ -2509,6 +2550,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // The context is handing its batches on, and its input has ended.
     bool publishing = false, ended = false;
   };
+
+  // Whether the next step takes small batches as one, and there is memory for it.
+  bool GathersRows() const {
+    return output_->accepts_gathered && budget_->state()->limit / locals_.size() >= (64u << 20) &&
+           std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); });
+  }
+  void MakeGathered(size_t contexts) {
+    gathered_ = std::make_unique<std::pmr::vector<Gathered>>(resource_.get());
+    gathered_->reserve(contexts);
+    for (size_t i = 0; i < contexts; ++i) gathered_->emplace_back(resource_.get());
+  }
 
   // The rows of all these batches in one, or nothing if the budget has no room for a copy.
   std::optional<Batch> Combine(std::span<const Batch> batches, uint64_t count) {
@@ -6068,12 +6120,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool reading_ = false, came_in_vain_ = false, has_received_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
-  struct TableSlice {
-    size_t batch;
-    uint32_t batch_count;
-    uint64_t begin, count;
-  };
-  bool direct_table_agg_ = false;
+  bool direct_table_agg_ = false, direct_table_rows_ = false;
+  alignas(64) std::atomic<uint64_t> next_slice_{0};
   std::pmr::vector<TableSlice> table_slices_{resource_.get()};
   alignas(64) std::atomic<uint64_t> table_state_{0};
   std::atomic<bool> table_eof_{false};
