@@ -56,28 +56,32 @@ struct Input {
   Kind kind;
   size_t rows;
   Made row;
-  size_t block_rows = 64, partitions = 8, contexts = 3, batch = 1000;
+  size_t block_rows = 32, partitions = 8, contexts = 3, batch = 100;
 };
 
-std::string LongText(size_t i) { return std::string(i % 3 ? 20 : 3'000, 'x') + std::to_string(i); }
-
-// Most have more rows than start the passes, which are 4096 in a partition.
+// So many rows that wait in a partition are worth a pass here. Most inputs have more than that.
+constexpr size_t kPassRows = 256;
 std::vector<Input> Inputs() {
   const auto text = [](std::string bytes) { return Row{{}, 0, bytes, HashText(bytes)}; };
   return {
-      {"all different", Kind::Number, 80'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i) - 1000}; }},
-      {"repeats from the start", Kind::Number, 80'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i * 7919 % 9973)}; }},
+      {"all different", Kind::Number, 8'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i) - 1000}; }},
+      {"repeats from the start", Kind::Number, 8'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i * 7919 % 997)}; }},
       // No pass is worth it before all rows begin to repeat.
-      {"late repeats", Kind::Number, 120'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i % 40'000) << 40}; }},
-      {"few numbers", Kind::Number, 40'000, [](size_t i) { return Row{{}, std::array<int64_t, 4>{0, -1, INT64_MIN, INT64_MAX}[i % 4]}; }},
-      {"pairs", Kind::Pair, 100'000, [](size_t i) { return Row{static_cast<int64_t>(i % 7), static_cast<int64_t>(i * 31 % 20'021)}; }},
-      {"pairs of zeros", Kind::Pair, 50'000, [](size_t i) { return Row{static_cast<int64_t>(i % 3 == 0 ? i : 0), static_cast<int64_t>(i % 3 == 1 ? i : 0)}; }},
-      {"most without a key", Kind::Pair, 80'000, [](size_t i) { return i % 4 ? Row{{}, static_cast<int64_t>(i % 20'001)} : Row{0, static_cast<int64_t>(i % 5'003)}; }},
-      {"texts", Kind::Text, 80'000, [=](size_t i) { return text(i % 20'011 ? std::to_string(i % 20'011) : std::string()); }},
-      {"long texts", Kind::Text, 6'000, [=](size_t i) { return text(LongText(i % 4'001)); }, 16},
+      {"late repeats", Kind::Number, 12'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i % 4'000) << 40}; }},
+      // First few different rows, and then only new ones, more than a lookup has room for at first. And the other way round.
+      {"few and then many", Kind::Number, 40'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i < 6'000 ? i % 100 : i)}; }},
+      {"many and then few", Kind::Number, 12'000, [](size_t i) { return Row{{}, static_cast<int64_t>(i < 6'000 ? i : i % 100)}; }},
+      {"few texts and then many", Kind::Text, 30'000, [=](size_t i) { return text("text " + std::to_string(i < 5'000 ? i % 100 : i)); }},
+      {"few numbers", Kind::Number, 4'000, [](size_t i) { return Row{{}, std::array<int64_t, 4>{0, -1, INT64_MIN, INT64_MAX}[i % 4]}; }},
+      {"pairs", Kind::Pair, 10'000, [](size_t i) { return Row{static_cast<int64_t>(i % 7), static_cast<int64_t>(i * 31 % 2'003)}; }},
+      {"pairs of zeros", Kind::Pair, 5'000, [](size_t i) { return Row{static_cast<int64_t>(i % 3 == 0 ? i : 0), static_cast<int64_t>(i % 3 == 1 ? i : 0)}; }},
+      {"most without a key", Kind::Pair, 8'000, [](size_t i) { return i % 4 ? Row{{}, static_cast<int64_t>(i % 2'003)} : Row{0, static_cast<int64_t>(i % 503)}; }},
+      {"texts", Kind::Text, 8'000, [=](size_t i) { return text(i % 2'003 ? std::to_string(i % 2'003) : std::string()); }},
+      // So many that a context needs several blocks for them, and each partition makes several passes.
+      {"long texts", Kind::Text, 12'000, [=](size_t i) { return text(std::string(i % 3 ? 200 : 2'000, 'x') + std::to_string(i % 5 ? i : i % 999)); }, 16},
       {"one very long text", Kind::Text, 2'000, [=](size_t i) { return text(i == 1'000 ? std::string(3 << 20, 'y') : std::to_string(i)); }},
       // Many texts have the same hash, so that only their bytes tell them apart.
-      {"texts with equal hashes", Kind::Text, 40'000, [](size_t i) { return Row{{}, 0, std::to_string(i % 15'013), (i % 15'013) % 5'003 * 0x9e3779b97f4a7c15}; }},
+      {"texts with equal hashes", Kind::Text, 6'000, [](size_t i) { return Row{{}, 0, std::to_string(i % 2'503), (i % 2'503) % 503 * 0x9e3779b97f4a7c15}; }},
   };
 }
 
@@ -114,7 +118,7 @@ std::set<Row> Expected(const Input& input) {
 }
 
 DistinctParts Make(const Input& input, std::pmr::memory_resource& memory, std::shared_ptr<QueryBudget> budget) {
-  return DistinctParts(&memory, std::move(budget), input.kind, input.kind == Kind::Pair, input.contexts, input.partitions, input.block_rows);
+  return DistinctParts(&memory, std::move(budget), input.kind, input.kind == Kind::Pair, input.contexts, input.partitions, input.block_rows, kPassRows);
 }
 
 // Every row must come once. Neighbors of `together` partitions share a task, as far as they have no rows from a pass.
@@ -170,7 +174,7 @@ void RepeatsDoNotPileUp() {
       Add(parts, input.kind, begin / input.batch % input.contexts, rows);
       different.insert(rows.begin(), rows.end());
       if (input.name == std::string("all different")) CHECK(parts.RowCount() == different.size());
-      CHECK(parts.RowCount() <= different.size() * 9 / 4 + parts.partitions() * 4 * 4096 + input.batch);
+      CHECK(parts.RowCount() <= different.size() * 9 / 4 + parts.partitions() * 4 * kPassRows + input.batch);
       size_t kept = 0;
       for (size_t p = input.partitions / 2; p < parts.partitions(); ++p) kept += parts.KeptRows(p);
       passes += kept != std::exchange(kept_before, kept);
@@ -179,6 +183,24 @@ void RepeatsDoNotPileUp() {
     if (input.name == std::string("all different")) CHECK(!passes);
     if (input.name == std::string("late repeats")) CHECK(passes);
   }
+}
+
+// 40 MB of texts, of which 2 MB differ. A block of them is free once no row that waits has its text there.
+void TextsThatRepeatAreFreed() {
+  const Input input{"texts of 2 MB", Kind::Text, 20'000, [](size_t i) {
+                      const auto bytes = std::string(2'000, 'x') + std::to_string(i * 7919 % 997);
+                      return Row{{}, 0, bytes, HashText(bytes)};
+                    }};
+  Counted memory;
+  auto parts = Make(input, memory, Budget());
+  size_t most = 0;
+  for (size_t begin = 0; begin < input.rows; begin += input.batch) {
+    Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
+    most = std::max<size_t>(most, memory.live);
+  }
+  CHECK(most < 14 << 20);
+  for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+  Finish(input, parts);
 }
 
 // All rows go to disk, also those that no lookup has seen because there is no memory for one. Then some can come twice.
@@ -208,7 +230,7 @@ void SpillsAllRows() {
 // A partition that gets no room for its lookup keeps its rows, and they are all there in the end.
 void WithoutRoomRowsWait() {
   for (const auto& input : Inputs()) {
-    if (input.rows < 40'000) continue;  // There is no pass.
+    if (input.rows < 4'000) continue;  // There is no pass.
     Counted memory;
     const auto budget = Budget(64 << 20);
     auto parts = Make(input, memory, budget);
@@ -227,7 +249,6 @@ void WithoutRoomRowsWait() {
 // Wherever the memory ends, all of it is free afterwards. Other contexts go on until they hear of the error.
 void FreesAllAfterAnError() {
   for (const auto& input : Inputs()) {
-    if (input.rows > 80'000) continue;
     size_t failures = 0;
     for (size_t fail_at = 1;; fail_at = 2 * fail_at + 1) {
       Counted memory;
@@ -236,7 +257,7 @@ void FreesAllAfterAnError() {
       {
         std::optional<DistinctParts> parts;
         try {
-          parts.emplace(&memory, Budget(), input.kind, input.kind == Kind::Pair, input.contexts, input.partitions, input.block_rows);
+          parts.emplace(&memory, Budget(), input.kind, input.kind == Kind::Pair, input.contexts, input.partitions, input.block_rows, kPassRows);
           for (size_t begin = 0; begin < input.rows; begin += input.batch) {
             try {
               Add(*parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
@@ -269,6 +290,7 @@ void SaysWhatItTakes() {
     input.block_rows = 256;
     Counted memory;
     auto parts = Make(input, memory, Budget());
+    input.batch = 50;
     for (size_t begin = 0; begin < 12 * input.batch; begin += input.batch) {
       const size_t context = begin / input.batch % input.contexts;
       const auto rows = Batch(input, begin);
@@ -287,7 +309,7 @@ int main() {
       const char* name;
       void (*run)();
     };
-    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"to disk", SpillsAllRows},
+    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
                                     Test{"without room", WithoutRoomRowsWait}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}}) {
       std::cerr << name << "\n";
       run();

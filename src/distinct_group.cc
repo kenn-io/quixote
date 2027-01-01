@@ -106,8 +106,10 @@ void DistinctTable::AddNumbers(std::span<const int64_t> numbers) {
   for (size_t begin = 0; begin < numbers.size(); begin += block.size()) {
     const auto some = numbers.subspan(begin, std::min(block.size(), numbers.size() - begin));
     if (const size_t need = keys_.size() + some.size(); numbers_->room() < need) {
-      numbers_->Reset(NextRoom(need));
-      keys_.reserve(numbers_->room());
+      const size_t room = NextRoom(need);
+      numbers_->Release();  // The list needs memory for its old and its new place, and that is not there beside two lookups.
+      keys_.reserve(room);
+      numbers_->Reset(room);
       for (size_t i = 0; i < keys_.size(); i += block.size()) numbers_->AddDifferent(keys_.data() + i, std::min(block.size(), keys_.size() - i));
     }
     std::ranges::copy(some, block.begin());
@@ -797,11 +799,13 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   }
   const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
   // The more partitions, the more likely the rows of each fit into a cache.
-  const size_t max_p = op.layout.kind ? std::max(usual_p, PartitionsThatFit(expected_rows, DistinctParts::BytesPerRow(*op.layout.kind), cache_bytes_)) : usual_p;
+  const size_t max_p = op.layout.kind ? std::max(usual_p, PartitionsThatFit(expected_rows, *op.layout.kind, cache_bytes_)) : usual_p;
   size_t chosen_p = 0;
   size_t chosen_chunk = 0;
   for (size_t p = max_p; p >= 16; p >>= 1) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
+      // A block that is not full yet keeps its texts too, and every context has one for each partition.
+      if (chunk == 256 && op.layout.kind == DistinctParts::Kind::Text) continue;
       const uint64_t staging = static_cast<uint64_t>(contexts_) * p * chunk * row_bytes;
       const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
       // Each operand makes its own, often at the same time. More than usual are only for speed, so these and the rows that

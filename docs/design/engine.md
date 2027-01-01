@@ -346,10 +346,15 @@ memory, and to let it grow took longer than all the rest.
 A pass is worth it only if it finds repeats, about as many as there are different rows.
 Nobody knows that before, but the hash divides the rows evenly. So one partition in 32 is a
 scout that makes its passes early, and the others go by what it finds. If nearly all rows
-differ, they wait until the input ends, and then each of them goes into a lookup once. Texts
-stay where a context has put them, one after the other in large blocks, and a pass moves only
-those that are new. At the end their number is enough, so nothing moves. From a file or a
-table with a dictionary, a context takes the text of an entry only the first time.
+differ, they wait until the input ends, and then each of them goes into a lookup once. From a
+file or a table with a dictionary, a context takes the text of an entry only the first time.
+
+A context puts texts one after the other into large blocks, whatever their partition, and a
+pass moves only those that are new. At the end their number is enough, so nothing moves. A
+block has texts of many partitions and is free only when all of them have made a pass. So the
+first partition that is due begins a round for all. Long texts take far more memory than
+their lookup. So a partition of texts that has made a pass keeps its lookup, and the next
+passes come early, as they look only at the rows that wait.
 
 For a count beside other keys or aggregates there are two ways. A grouping with
 `count(DISTINCT x)` and other aggregates runs in one step, with a set of

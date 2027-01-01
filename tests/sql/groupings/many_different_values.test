@@ -136,3 +136,27 @@ SELECT count(DISTINCT s) AS n FROM texts WHERE i % 1000 = 5
 ----
 n int64
 20
+
+# First 50 different values, and then only new ones.
+statement ok
+CREATE TABLE turns AS SELECT i, i % 3 AS k, CASE WHEN i < 60000 THEN i % 50 ELSE i END AS v, 'text ' || CASE WHEN i < 60000 THEN i % 50 ELSE i END AS s FROM many
+
+query
+SELECT count(DISTINCT v) AS numbers, count(DISTINCT s) AS texts FROM turns
+----
+numbers int64  texts int64
+60050          60050
+
+query
+SELECT count(DISTINCT s) AS texts FROM turns
+----
+texts int64
+60050
+
+query
+SELECT k, count(DISTINCT v) AS n FROM turns GROUP BY k ORDER BY k
+----
+k int64  n int64
+0        20050
+1        20050
+2        20050

@@ -189,9 +189,9 @@ void PartitionsFitTheCache() {
   CHECK(partitions({20'000'000}) == 256 && partitions({UINT64_MAX}) == 512 && partitions({UINT64_MAX, 4 << 20}) == 64);
   CHECK(partitions({0}) == 16 && partitions({.input_rows = 0, .contexts = 20}) == 128);  // As many as the contexts need.
   CHECK(partitions({.input_rows = 15'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
-  // The rows of pairs and texts are larger.
+  // Pairs and texts take more memory on their way.
   CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 256);
-  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 256);
+  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 128);
   // With a small limit, additional ones have to be small beside it.
   CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 64);
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
