@@ -1247,23 +1247,20 @@ def write_errors(sqltest, file, count, counts):
     for table in inputs:
         file.statement(f"CREATE {table.create}")
         file.insert(table.name, zip(*table.values.values(), strict=True))
-    texts = [text for text, _ in programs]
-    wrong = faults(sqltest, file.path, texts, file.parts)
+    wrong = faults(sqltest, file.path, programs, file.parts)
     for program, difference in wrong.items():
         print(f"{file.path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
-    file.path.write_text(as_tests(file.parts, [text if text not in wrong else "It is at fault." for text in texts]), encoding="utf-8")
+    file.path.write_text(as_tests(file.parts, [program if program not in wrong else "It is at fault." for program in programs]), encoding="utf-8")
     data = {table.name: file.duckdb.table(table.name).to_arrow_table() for table in inputs}
-    for (text, settled), core in zip(programs, cores(sqltest, file.path), strict=True):
+    for program, core in zip(programs, cores(sqltest, file.path), strict=True):
         if not core:
             continue
         try:
-            write_answers(file, [text], [answer(core, data)])
+            write_answers(file, [program], [answer(core, data)])
             counts["with an error that nobody asks for, or none"] += 1
         except ProgramFails:
-            # Where it is open, the interpreter goes on, so this is an error that counts.
-            if settled:
-                file.parts.append(f"program error Invalid\n{text}\n----\nSancho error at line\n")
-                counts["with an error that somebody asks for"] += 1
+            file.parts.append(f"program error Invalid\n{program}\n----\nSancho error at line\n")  # Where it is open, the interpreter goes on.
+            counts["with an error that somebody asks for"] += 1
         except Unsettled:
             counts["of which it is open"] += 1
     file.path.write_text("\n".join(file.parts), encoding="utf-8")

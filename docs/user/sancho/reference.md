@@ -359,8 +359,12 @@ another order.
 | a float and a `decimal` column | refused: write `float(x)` for the decimal | refused as well |
 
 - **A whole number or a decimal that does not fit is an error,** and never a wrong number. A float
-  that is too large is infinite, as in IEEE 754. The error comes only if somebody asks for the row: in
-  `sum(near.size * near.size)` a size of another symbol, or outside of the times of `near`, can be as large as it likes.
+  that is too large is infinite, as in IEEE 754.
+- **One odd row of other data does not stop a program.** In `sum(near.size * near.size)`, the size of another
+  symbol, or outside of the times of `near`, can be as large as it likes: a sum, difference or product of ints that does not fit is an
+  error only in a row that is picked. But `trades of sym as t where t.size * t.size > 100` has to compute the product for every trade to
+  know which ones it picks. So what decides that, and every other calculation with such a row, can be computed for all rows of the
+  table, and an error there ends the program.
 - **`/` divides exactly:** `7 / 2` is 3.5. Dividing by 0 is missing. So the result has a `?`, unless
   the divisor is a number that is written out, as in `price / 2`.
 - **A calculation of decimals beside a float needs `float(…)`:** `price * 0.75` is fine, but

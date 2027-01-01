@@ -397,9 +397,9 @@ A number that does not fit, a second row for a key, a value that the type of an 
 allow: such an error ends the program, **if the result needs the value**. So these cause no error:
 
 - a row that a `where` has dropped;
-- a row of another table that no row of this one asks for: it is of another series, outside of the
-  cut, or an earlier part of the condition behind `as o where` is not true for it. So one odd row
-  does not stop a program that has nothing to do with it;
+- in what an aggregate reads of another table, such as `o.size * o.size`: **an int that does not fit**
+  in a sum, a difference, a product or a minus, in a row of that table that no row of this one asks
+  for. SQL has the same rule for a row that a query does not need;
 - a line that nothing uses, and a column that neither the result nor a table on the way to it
   reads;
 - the branch of an `if` that is not taken, the right side of an `and` that is settled, and the
@@ -411,8 +411,6 @@ other rows, too:
 - the condition of a `having`, and the values of `sort by`;
 - **all that a window goes along**, also if the window is still too short. So `prior(x * y, 7)` is
   an error if `x * y` does not fit in one row of the table, even in one of the last 7;
-- **all that an aggregate goes over**, such as each row of another table that the cut and the
-  condition let through, also one that holds for no time in a `time_mean`;
 - **an aggregate**, for every group or row, also in the branch of an `if` that is not taken. So
   `sum(x) if count() > 1 else 0` is an error if the sum of any group does not fit. In a `where`
   that is every row that reaches the aggregate: the parts of an `and` are gone through one after
@@ -422,21 +420,20 @@ other rows, too:
 
 But if nobody reads the column at all, none of this counts.
 
-**In some cases it is open whether the program ends.** An implementation can compute a value that
+**In two cases it is open whether the program ends.** An implementation can compute a value that
 is not needed, and then the error counts. Or it can leave it out, as the engine often does. So a
 program must not rely on either.
 
 - *A row has an error and only a later step leaves it out.* That step can be a second `where`,
   `having`, `first n rows`, a condition of a table further down, or a lookup that asks for other
-  rows. A `where` above the calculation is the way to keep such a row out. For an aggregate over rows
-  of another table it is only open
-  - if a part of the condition fails, and a later part is not true for this row;
-  - if the condition wants two values to be equal, one of each table, as in `o.size * 2 == size`. Both
-    can be computed for all rows, to look for the same ones;
-  - for a row of the same series before the beginning of a `valid from`, and for a `time_mean`: one of
-    them is the row that is valid there, and somebody has to look for it;
-  - for the sum of a group, if no row asks for this group.
-- *The first part of an `or` or of an `and` fails, and the second one settles it.*
+  rows. A `where` above the calculation is the way to keep such a row out.
+  An aggregate over rows of another table is such a lookup. What depends on one of these rows alone
+  can be computed for all rows of that table, before anybody chooses some. That is `abs(o.size)` in
+  `sum(abs(o.size))`, a part of the condition behind `as o where`, or the `where` of the aggregate.
+  What also reads the current row, or stands behind a `where` or an `if` that is not true for the row,
+  is computed only for the rows that are asked for. An int that does not fit counts only for them, too,
+  but not in a condition behind `as o where`. With `valid from` and in a `time_mean` it can count for
+  an earlier row of the same series as well, because somebody has to look for the one that is valid.
 - *A `where` reads a line of the table, but only in the branch of an `if` that is not taken.* The
   line can have been computed before the condition is.
 

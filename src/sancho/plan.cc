@@ -374,7 +374,7 @@ class Planner {
     std::vector<Waits> waits = {};      // Of each step.
     bool only_found = false;            // Whether nobody needs the rows for which the next lookup by a key finds nothing.
     std::map<const Value*, std::string> aggregates = {};  // Of a group, or along rows of this table.
-    std::set<std::pair<const Value*, std::size_t>> can_fail = {};  // Arguments that are missing where they fail, because JoinOther() looks for the error.
+    std::set<std::pair<const Value*, std::size_t>> can_fail = {};  // Arguments that are missing where they do not fit, as JoinOther() looks for these rows.
     std::set<const Value*> asked = {};  // Those of the passes.
     std::string number = {};            // Of a row in its series, if something asked for it.
     Names keys = {};                    // Of a group.
@@ -1084,25 +1084,10 @@ class Planner {
     detail::ChargePlanWork(4 * work.query.schema().fields.size());
     work.steps[step] = other.found;
     auto rows = done_[lookup.table]->query.Select(OrOne(std::move(other.columns), Fresh()));
-    // What reads only such a row is computed for all of them, before anybody knows which ones the rows of this table ask for. So a value is missing where it
-    // fails, and the rows for which one does are in `failed`. There are seldom any, and the values in the join stay as they are.
-    std::vector<Expr> inner, not_dropped, can_fail;
-    const auto input = detail::BindInput(rows.schema());
-    const auto fails = [&](const Expr& value) {
-      if (detail::ExprAccess::Get(value).op == detail::Op::Column) return false;
-      detail::ChargePlanWork(input.schema.fields.size());
-      if (!detail::CanFailOnAnyRow(*detail::BindSelect(input, {value.Alias("")}).values[0])) return false;
-      can_fail.push_back(value);
-      return true;
-    };
-    for (const auto* condition : other.inner) {
-      auto holds = Compile(work, *condition);
-      const bool can = fails(holds);
-      not_dropped.push_back(can ? detail::ExprAccess::OrNull(holds).Or(detail::ExprAccess::Fails(holds)) : holds);
-      inner.push_back(can ? detail::ExprAccess::OrNull(holds) : holds);
-    }
+    std::vector<Expr> inner;
+    for (const auto* condition : other.inner) inner.push_back(Compile(work, *condition));
     const auto all_rows = rows;
-    if (!inner.empty()) rows = rows.Filter(sql::FoldBalanced(std::move(inner), &Expr::And));
+    if (!inner.empty()) rows = rows.Filter(sql::FoldBalanced(inner, &Expr::And));
     // They come by their time alone, and those of one time in the order of the table.
     auto order = OrderOfRows(table, other.found, other.place);
     if (const auto* time = table.time ? &other.found[*table.time] : nullptr; time && !time->empty()) order.insert(order.begin(), {*time});
@@ -1125,11 +1110,21 @@ class Planner {
     const bool alone = other.both.empty() && std::ranges::all_of(other.values, [&](const Value* value) { return std::ranges::none_of(value->parts, [&](const auto& part) { return Reads(*part, step).second; }); });
     const auto around = cut && alone && !other.needs_join ? AroundOne(work, lookup) : std::nullopt;
     const auto between = cut && alone && !other.needs_join && !around ? Between(lookup, other) : std::nullopt;
-    const bool grouped = around || between || (!cut && alone);  // Else the arguments are computed behind a join, for the rows that somebody asks for.
-    for (const auto* value : other.values)
-      for (std::size_t i = 0; grouped && i < std::max<std::size_t>(Arguments(*value), value->filtered); ++i)
-        if (fails(Argument(work, *value, i))) work.can_fail.insert({value, i});
-    const auto keys = std::pair(other.left, other.right);
+    // An argument is computed for all rows, before anybody knows which ones the rows of this table ask for. So an int that does not fit is missing at first,
+    // and the rows with one are looked at below. There are seldom any. Behind a join there are only rows that somebody asks for.
+    std::vector<Expr> fails, errors;
+    if (around || between || (!cut && alone)) {
+      const auto input = detail::BindInput(rows.schema());
+      for (const auto* value : other.values)
+        for (std::size_t i = 0; i < std::max<std::size_t>(Arguments(*value), value->filtered); ++i) {
+          const auto of = Argument(work, *value, i);
+          detail::ChargePlanWork(input.schema.fields.size());
+          if (!detail::OnlyOverflows(*detail::BindSelect(input, {of.Alias("")}).values[0])) continue;
+          work.can_fail.insert({value, i});
+          fails.push_back(detail::ExprAccess::Fails(of));
+          errors.push_back(of.IsNull().And(of.IsNotNull()));  // That is false, or it fails.
+        }
+    }
     const auto join = [&](const Query& with, const Names& left, const Names& right, JoinType type = JoinType::Left, std::optional<Expr> condition = {}) {
       const auto out = work.query.Join(with, left, right, type, std::move(condition));
       work.query = work.needs.order || work.needs.ordered ? detail::QueryAccess::KeepOrder(out) : out;
@@ -1195,20 +1190,14 @@ class Planner {
       }
       if (std::ranges::any_of(other.values, [](const Value* value) { return value->op == Op::TimeMean; })) JoinOverTime(work, lookup, other, both, order);
     }
-    if (!can_fail.empty()) {
-      // A row of this table that asks for one of these ends the query with the error. Each of the others stays. For the row that is valid at the start, those
-      // before it count as well.
-      std::vector<Expr> any, errors;
-      for (const auto& value : can_fail) {
-        any.push_back(detail::ExprAccess::Fails(value));
-        errors.push_back(value.IsNull().And(value.IsNotNull()));  // That is false, unless the value fails.
-      }
-      auto failed = all_rows.Filter(sql::FoldBalanced(std::move(any), &Expr::Or));
-      if (!not_dropped.empty()) failed = failed.Filter(sql::FoldBalanced(std::move(not_dropped), &Expr::And));
+    if (!fails.empty()) {
+      // A row of this table that asks for one of these ends the query with the error. All others stay. Before a `valid from` one row counts, and an error in
+      // any of them.
+      auto failed = all_rows.Filter(sql::FoldBalanced(std::move(fails), &Expr::Or));
+      if (!inner.empty()) failed = failed.Filter(sql::FoldBalanced(std::move(inner), &Expr::And));
       auto conditions = in_cut(!lookup.valid);
-      for (const auto* condition : other.both) conditions.push_back(Compile(work, *condition));
       conditions.push_back(sql::FoldBalanced(std::move(errors), &Expr::Or));
-      join(failed, keys.first, keys.second, JoinType::LeftAnti, sql::FoldBalanced(std::move(conditions), &Expr::And));
+      join(failed, other.left, other.right, JoinType::LeftAnti, sql::FoldBalanced(std::move(conditions), &Expr::And));
     }
     work.steps[step].clear();
   }

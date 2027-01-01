@@ -19,18 +19,17 @@ class Sizes(Input):
         self.values["size"][random.randrange(count)] = None
 
 
-def error_programs(random, count: int) -> tuple[list[Input], list[tuple[str, bool]]]:
-    """The tables, and each program with whether it is settled that it ends if the interpreter does. It is open where a condition behind the one that fails drops the row."""
+def error_programs(random, count: int) -> tuple[list[Input], list[str]]:
     pick, chance = random.choice, random.random
     inputs = [Sizes(random, "trades", 12, 0), Sizes(random, "quotes", 20, pick([1, 1, 2]))]
     head = "\n\n".join(f"input {table.name}\n  key id : int\n  series sym : text\n  time ts : instant\n  size : int?\n  flag : bool" for table in inputs)
-    fails = ["{r}size * {r}size > 5", "{r}size * {r}size != 4", "abs({r}size) < 3", "not ({r}size * 3_000_000_000 > {r}id)", "{r}flag or {r}size * {r}size * 2 < 10"]
-    values = ["{r}size * {r}size", "abs({r}size)", "{r}size * 3_000_000_000", "-{r}size", "({r}size * {r}size if {r}flag else {r}size)", "({r}size * {r}size if {r}size < 1_000_000_000 else 0)"]
+    fails = ["{r}size * {r}size > 5", "{r}size * {r}size != 4", "not ({r}size * 3_000_000_000 > {r}id)", "{r}flag or {r}size * {r}size * 2 < 10"]
+    values = ["{r}size * {r}size", "{r}size * 3_000_000_000", "-{r}size", "({r}size * {r}size if {r}flag else {r}size)", "({r}size * {r}size if {r}size < 1_000_000_000 else 0)"]
 
-    def a_program() -> tuple[str, bool]:
+    def a_program() -> str:
         groups = chance() < 0.2
         now = "start" if groups else "ts"
-        lines, settled, later = [], True, False
+        lines, later = [], False
         for number in range(pick([1, 1, 2])):
             many = f"many_{number}"
             cut = pick([f" from {now} - {pick(SPANS)} through {now}", f" before {now}", f" through {now} - 1 s", f" known by {now}", f" after {now} - {pick(SPANS)} before {now} + 1 s", f" from {now}", ""])
@@ -39,12 +38,6 @@ def error_programs(random, count: int) -> tuple[list[Input], list[tuple[str, boo
             before = random.sample(["q.flag", "q.id > 7", "q.size is present", f"q.size < {pick(['3', '5_000_000_000'])}", *([] if groups else ["q.flag == flag", "q.size != size", "q.id > id"])], pick([0, 0, 1, 2]))
             by_series = chance() < 0.7
             conditions = [*([] if by_series else ["q.sym == sym"] if chance() < 0.7 else []), *before]
-            if chance() < 0.5:
-                conditions.append(f"({pick(fails).format(r='q.')})")
-                settled = settled and not valid
-                if chance() < 0.2:
-                    random.shuffle(conditions)
-                    settled = settled and conditions[-1].startswith("(")
             if not by_series and not conditions:
                 conditions = ["q.id > 0"]
             alias = " as q" * bool(conditions)
@@ -54,14 +47,13 @@ def error_programs(random, count: int) -> tuple[list[Input], list[tuple[str, boo
                 value = pick(values).format(r=r)
                 where = f" where {pick([f'{r}flag', f'{r}id > 4', pick(fails).format(r=r), *([] if groups else [f'{r}flag == flag'])])}" if chance() < 0.3 else ""
                 forms = [f"sum({value}{where})", f"max({value}{where})", f"first({value}{where})", f"last({value}{where})", f"median({value}{where})", f"count({value}{where})", f"arg_max({r}id, {value}{where})",
-                         f"arg_min({value}, {r}id{where})", f"count({many}{where})", f"count({many})", f"exists({many})", f"sum({r}id{where})"]
+                         f"arg_min({value}, {r}id{where})", f"count({many}{where})", f"count({many})", f"exists({many})", f"sum({r}id{where})", f"count(distinct {value}{where})",
+                         f"{pick(['any', 'every'])}({pick(fails).format(r=r)}{where})"]
                 if any(word in cut for word in (" through ", " before ")) and by_series:
                     forms += [f"time_mean({value}{where})"] * 2
                 lines.append(f"  c{number}{place} = {pick(forms)}")
-                # It looks for the row that is valid at the start. The interpreter asks the condition of more rows for that than it needs.
-                settled = settled and not ("time_mean" in lines[-1] and conditions[-1:] and conditions[-1].startswith("("))
         header = "each group of trades by sym, start = floor(ts, 2 s)" if groups else f"each row of trades{pick(['', '', ' where size != 2'])}"
         mark = "hindsight " if later or groups or chance() < 0.3 else ""
-        return "\n".join([head, "", f"{mark}table result: {header}", *lines]), settled
+        return "\n".join([head, "", f"{mark}table result: {header}", *lines])
 
     return inputs, [a_program() for _ in range(count)]
