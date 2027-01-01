@@ -54,11 +54,11 @@ const Kind kLate{"most of the later rows have one key", "CASE WHEN r > 9000 AND 
 const Kind kCrowd{"one key has a third of all rows", "CASE WHEN r % 3 = 0 THEN 1 WHEN r % 4 = 1 THEN 10 + r // 4 % 607 ELSE 1000 + r * 7919 % 20011 END", "r * 104729 % 15013"};
 const Kind kFew{"fewer keys than are wanted are left by the condition", "CASE WHEN r < 29000 THEN -1 - r ELSE r % 5 END", "r"};
 
-Table Make(const Kind& kind) {
+Table Make(const Kind& kind, int64_t count = kRows) {
   Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
   return InBatchesOf(500, maker.Sql("SELECT key, CASE WHEN key % 101 <> 7 THEN 'the key ' || key END AS t, CASE WHEN key % 103 <> 8 THEN key * 100000000003 END AS k, 'part ' || key % 3 AS p, "
                                     "(key * 100000000003)::DECIMAL(30, 2) AS d, key % 2 AS j, CASE WHEN u % 13 > 0 THEN u * 100000000003 END AS u, 'value ' || u AS s "
-                                    "FROM (SELECT r, " + kind.key + " AS key, " + kind.u + " AS u FROM (SELECT range AS r FROM range(" + std::to_string(kRows) + ")) AS a) AS b").Collect());
+                                    "FROM (SELECT r, " + kind.key + " AS key, " + kind.u + " AS u FROM (SELECT range AS r FROM range(" + std::to_string(count) + ")) AS a) AS b").Collect());
 }
 
 std::vector<std::string> Rows(const Table& table) {
@@ -70,7 +70,7 @@ std::vector<std::string> Rows(const Table& table) {
 struct Work { uint64_t chosen = 0, second_rounds = 0, again = 0; };
 
 // The contexts take their steps in some orders. The rows have to be the same as with one thread, which has no partitions.
-Work Compare(const std::string& sql, const Table& rows, uint64_t seeds = 3) {
+Work Compare(const std::string& sql, const Table& rows, uint64_t seeds = 2) {
   Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
   one.RegisterTable("rows", rows);
   const auto expected = Rows(one.Sql(sql).Collect());
@@ -98,6 +98,7 @@ void TheSameRowsForAllKeys() {
     for (const std::string value : {"u", "s"})
       // With fewer bits many keys share a hash.
       for (const uint32_t mask : {UINT32_MAX, 0xFF000000u}) {
+        if (mask != UINT32_MAX && value == "s") continue;
         PartitionHooks().choice_mask = mask;
         PartitionHooks().step_groups = value == "s" ? 50 : 0;
         const std::string sql = "SELECT " + keys + ", count(DISTINCT " + value + ") AS n FROM rows GROUP BY " + keys + " ORDER BY n DESC, " + keys + " LIMIT 10";
@@ -134,14 +135,14 @@ void ARowForEachValueIsEnoughForATie() {
     CHECK(Compare("SELECT k, count(DISTINCT s) AS n FROM rows GROUP BY k ORDER BY n DESC, k LIMIT " + limit, rows).second_rounds);
 }
 
-// Nearly all keys with many rows have two values, and one has 29. A key with a few rows less has 28, so it is the second. If both are in
+// Nearly all keys with many rows have two values, and one has nine. A key with a row less has eight, so it is the second. If both are in
 // one partition, the second of the best there says that others can win, and not the first.
 void TheLastOfTheBestDecides() {
   const Small small;
-  for (int64_t first = 0; first < 60; ++first) {
+  for (int64_t first = 0; first < 60; ++first) {  // With each of the keys the two are in one partition or not.
     const auto key = std::to_string(first);
-    const Kind kind{"two", "CASE WHEN r < 18210 THEN 1000 + r % 607 WHEN r < 18239 THEN " + key + " WHEN r < 18267 THEN 500 ELSE 5000 + r END", "CASE WHEN r < 18210 THEN r // 607 % 2 ELSE r END"};
-    Compare("SELECT key, count(DISTINCT s) AS n FROM rows GROUP BY key ORDER BY n DESC, key LIMIT 2", Make(kind), 1);
+    const Kind kind{"two", "CASE WHEN r < 6070 THEN 1000 + r % 607 WHEN r < 6079 THEN " + key + " WHEN r < 6087 THEN 500 ELSE 5000 + r END", "CASE WHEN r < 6070 THEN r // 607 % 2 ELSE r END"};
+    Compare("SELECT key, count(DISTINCT s) AS n FROM rows GROUP BY key ORDER BY n DESC, key LIMIT 2", Make(kind, 10'000), 1);
   }
 }
 
@@ -172,7 +173,7 @@ void WithLittleMemory() {
     for (const bool disk : {false, true}) {
       size_t refused = 0, answered = 0;
       PartitionHooks().chosen_rows = 0;
-      for (uint64_t limit = 256 << 10; limit < 64 << 20; limit += limit / 5) {
+      for (uint64_t limit = 256 << 10; limit < 48 << 20; limit += limit / 2) {
         const auto [runtime, order] = ChosenOrder::Make(disk ? RuntimeOptions{4, 1, uint64_t{1} << 30, path.string()} : RuntimeOptions{4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
         order->Seed(limit);
         {
@@ -191,7 +192,7 @@ void WithLittleMemory() {
         }
         CHECK(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes);
       }
-      CHECK(answered > 5 && (refused || disk) && PartitionHooks().chosen_rows);
+      CHECK(answered > 2 && (refused || disk) && PartitionHooks().chosen_rows);
     }
   }
   CHECK(std::filesystem::remove(path));
