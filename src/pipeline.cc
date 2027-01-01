@@ -1018,9 +1018,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // A filter can leave a few rows of each batch of a table, as of each page of a file. See Gathered.
     direct_table_rows_ = input_->table && !plan_->aggregate && !collect_ && contexts > 1 && !plan_->predicates.empty() && !plan_->row_limit &&
                          !plan_->ExtendsRows() && !plan_->emit_row_position && !output_->ordered_output && output_->internal_sink && !output_->cutoff &&
-                         !texts_ && !replay_ && !spill_ && !eof_ && GathersRows();
+                         (!texts_ || !texts_->made) && !replay_ && !spill_ && !eof_ && GathersRows();
     if ((direct_table_agg_ || direct_table_rows_) && !SliceTable()) direct_table_agg_ = direct_table_rows_ = false;
-    if (direct_table_rows_) MakeGathered(contexts);
+    if (direct_table_rows_) {
+      MakeGathered(contexts);
+      texts_.reset();  // They fit, see SliceTable.
+    }
   }
 
 #if defined(__APPLE__)
@@ -2137,7 +2140,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     uint64_t begin, count;
   };
   // Divides the table among the steps: parts of a large batch, or small ones together, up to `step_rows` rows (at most 32 following,
-  // matching Acquire). Whole batches need no list. False if there is no room for it.
+  // matching Acquire). Whole batches need no list. False if there is no room for it, or if the texts of a step could be too long.
   bool SliceTable() {
     const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
     const auto batches = input_->table->batches();
@@ -2157,10 +2160,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     };
     size_t slices = 0;
     bool whole = true;
+    uint64_t longest = 0;
     each([&](const TableSlice& slice) {
       ++slices;
       whole = whole && slice.batch_count == 1 && slice.count == batches[slice.batch].num_rows();
+      if (!texts_) return;
+      auto bytes = InputBytes(batches[slice.batch], slice.begin, slice.count);
+      for (uint32_t i = 1; i < slice.batch_count; ++i) bytes += InputBytes(batches[slice.batch + i], 0, batches[slice.batch + i].num_rows());
+      longest = std::max(longest, bytes);
     });
+    if (texts_ && longest > MakingShare()) return false;
     if (whole) return true;
     if (slices * sizeof(TableSlice) > budget_->state()->Available() / 8) return false;
     table_slices_.reserve(slices);
@@ -3102,6 +3111,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // its share.
   struct LongTexts {
     std::vector<uint32_t> columns;  // The texts and nested values of the input that the stage reads.
+    bool made = false;              // Whether the stage makes any itself. Otherwise it only reads them and hands them on.
     // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
     // many times the texts of its rows, and so many bytes for each row.
     double times = 4, row_bytes = 0;
@@ -3225,6 +3235,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // An aggregate that makes none reads them where the scan has decoded them.
     texts.times = plan_->aggregate && !makes ? 1 : std::clamp(3 * size.times, texts.times, 1e9);
     texts.row_bytes = std::min(3 * size.bytes, 1e9);
+    texts.made = makes;
     texts.taken.resize(locals_.size());
     if (!scan && !plan_->aggregate) texts.own.resize(locals_.size());
     texts_ = std::move(found_texts);

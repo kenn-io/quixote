@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: MIT
+// A filter over a table in memory takes its rows without a lock. It puts the few rows that it leaves of each batch together before it
+// hands them on. Here the steps run in many orders, and the batches have all sizes.
+#include <algorithm>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "batch.h"
+#include "check.h"
+#include "chosen_order.h"
+#include "give_way.h"
+#include "memory.h"
+#include "pipeline.h"
+#include "query.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime.h"
+#include "runtime_factory.h"
+#include "scan.h"
+#include "show_row.h"
+#include "utf8.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+// Less than 64 MiB for each context, and a stage hands its batches on as they are.
+constexpr uint64_t kMemory = uint64_t{1} << 30;
+
+// The rows that a step takes.
+struct StepRows {
+  explicit StepRows(uint64_t rows) : before(ReadAheadSettings().step_rows.exchange(rows)) {}
+  ~StepRows() { ReadAheadSettings().step_rows = before; }
+  const uint64_t before;
+};
+
+// Batches of these sizes, with `k` from zero on and a text that is missing in some rows.
+Table Numbered(const std::vector<int64_t>& sizes) {
+  const Session session(Runtime::Make({.cpu_threads = 1}));  // One thread makes one batch.
+  const auto rows = [&](int64_t begin, int64_t end) {
+    return session.Sql("SELECT range AS k, CASE WHEN range % 7 <> 2 THEN 'text ' || range % 5 END AS s FROM range(" + std::to_string(begin) + ", " + std::to_string(end) + ")").Collect();
+  };
+  const auto one = rows(0, 1);
+  const auto empty = MakeBatch(std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20), one.schema(), 0, Columns(one.batches().front()));
+  std::vector<Batch> batches;
+  int64_t first = 0;
+  for (const auto size : sizes) {
+    const auto some = rows(first, first + size);
+    CHECK(some.batches().size() <= 1);
+    if (size) batches.insert(batches.end(), some.batches().begin(), some.batches().end());
+    else batches.push_back(empty);
+    first += size;
+  }
+  return Table::FromBatches(one.schema(), std::move(batches));
+}
+
+struct Fixture {
+  Fixture(size_t contexts, uint64_t seed, const Table& table, uint64_t memory = kMemory)
+      : made(ChosenOrder::Make({contexts, 1, 4 * memory})), order(*made.second), session(made.first, memory) {
+    order.Seed(seed);
+    session.RegisterTable("t", table);
+    session.RegisterTable("z", Session(MakeTestRuntime()).Sql("SELECT range AS id, range * 10 AS n FROM range(5)").Collect());
+  }
+  // The rows in the order of their text, and how many batches came to the join. Only a query that does not care for the order of its
+  // rows puts batches together, so the queries here end with a grouping.
+  std::pair<std::vector<std::string>, uint64_t> Run(const std::string& sql) {
+    auto stream = session.Sql(sql).Stream({.profile = true});
+    std::vector<std::string> rows;
+    for (;;) {
+      order.RunAll();
+      if (!stream.WaitFor(std::chrono::milliseconds(0))) throw std::runtime_error("the query stands still");
+      const auto batch = stream.Next();
+      if (!batch) break;
+      for (uint64_t row = 0; row < batch->num_rows(); ++row) rows.push_back(ShowRow(*batch, row));
+    }
+    order.RunAll();
+    std::ranges::sort(rows);
+    uint64_t batches = 0;
+    const auto& profile = stream.profile();
+    for (const auto& op : profile->operators) if (op.name == "HashJoin") batches = op.batches_in;
+    return {std::move(rows), batches};
+  }
+  const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made;
+  ChosenOrder& order;
+  Session session;
+};
+
+void ForEachOrder(const std::string& what, const std::function<void(size_t contexts, uint64_t seed)>& test, uint64_t seeds = 4) {
+  for (const size_t contexts : {2, 5})
+    for (uint64_t seed = 0; seed < seeds; ++seed) try {
+      test(contexts, seed);
+    } catch (const std::exception& error) {
+      throw std::runtime_error(what + ", " + std::to_string(contexts) + " contexts, seed " + std::to_string(seed) + ": " + error.what());
+    }
+}
+
+void EachRowOnce() {
+  const auto table = Numbered({0, 1, 3, 250, 0, 0, 5000, 40, 40, 40, 1, 0});
+  struct Filter { std::string sql; std::function<bool(int64_t)> keeps; };
+  for (const uint64_t step : {100, 4000})
+    for (const auto& [sql, keeps] : std::vector<Filter>{{"k % 50 = 3", [](int64_t k) { return k % 50 == 3; }}, {"k < 0", [](int64_t) { return false; }},
+             {"k >= 0", [](int64_t) { return true; }}, {"k BETWEEN 200 AND 4700", [](int64_t k) { return k >= 200 && k <= 4700; }},
+             {"k >= (SELECT max(id) FROM z)", [](int64_t k) { return k >= 4; }}}) {
+      std::vector<std::string> wanted;
+      for (int64_t k = 0; k < 5375; ++k)
+        if (keeps(k)) wanted.push_back(std::to_string(k) + " | " + (k % 7 == 2 ? "NULL" : "'text " + std::to_string(k % 5) + "'") + " | " + std::to_string(k % 5 * 10) + " | 1");
+      std::ranges::sort(wanted);
+      ForEachOrder(sql, [&](size_t contexts, uint64_t seed) {
+        const StepRows rows(step);
+        Fixture f(contexts, seed, table);
+        const auto got = f.Run("SELECT k, s, n, count(*) FROM t JOIN z ON k % 5 = id WHERE " + sql + " GROUP BY ALL").first;
+        if (got != wanted) std::cerr << got.size() << " rows, and not " << wanted.size() << ": " << (got.empty() ? "" : got.front()) << "\n";
+        CHECK(got == wanted);
+      }, 2);
+    }
+}
+
+void FewRowsGoOnTogether() {
+  const auto table = Numbered(std::vector<int64_t>(60, 100));
+  for (const std::string columns : {"k, n", "k, s, n"})
+    ForEachOrder(columns, [&](size_t contexts, uint64_t seed) {
+      const StepRows rows(100);
+      Fixture f(contexts, seed, table);
+      const auto [got, batches] = f.Run("SELECT " + columns + ", count(*) FROM t JOIN z ON k % 5 = id WHERE k % 50 < 1 GROUP BY ALL");
+      CHECK(got.size() == 120);
+      // Each context hands on one batch first, then two together, then four.
+      CHECK(batches < 30);
+    });
+}
+
+// One context fails. Until the runtime hears of that, all others go on, as far as they can. The filter must not end then, or the
+// grouping would give a result without the rows of that context.
+void AnErrorIsNotTheEnd() {
+  const auto table = Numbered(std::vector<int64_t>(8, 4));
+  for (const std::string row : {"1", "17", "31"})
+    ForEachOrder("an error in row " + row, [&](size_t contexts, uint64_t seed) {
+      const StepRows rows(4);
+      Fixture f(contexts, seed, table);
+      // A condition that can fail stays where it is written, so here it is below the join.
+      const auto query = f.session.Sql("SELECT n, count(*) FROM (SELECT k FROM t WHERE CAST(CASE WHEN k = " + row + " THEN 1000 ELSE k END AS TINYINT) % 2 = 1) AS t JOIN z ON k % 5 = id GROUP BY n");
+      const auto output = std::make_shared<OutputState>();
+      const auto plan = PrepareQuery(QueryAccess::Data(query), output, false, contexts, kMemory);
+      size_t failed = 0;
+      bool ended = false;
+      const GiveWayAtOnce others;
+      const auto running = RuntimeAccess::Start(f.session, [&, invoke = plan.invoke](QueryState& state, size_t index) mutable {
+        try {
+          return invoke(state, index);
+        } catch (const EngineError&) {
+          ++failed;
+          f.order.RunOthers();
+          std::lock_guard lock(output->mutex);
+          ended = output->finished || output->batch;
+          throw;
+        }
+      }, kMemory, [output] { output->Fail(); }, contexts);
+      std::string message;
+      try { f.order.RunToEnd(*running); } catch (const EngineError& error) { message = error.what(); }
+      CHECK(failed == 1 && message.find("overflow") != std::string::npos && !ended);
+    }, 10);
+}
+
+// The caller takes rows only when all threads sleep. Nobody may sleep beside work then, and no row may be lost on the way.
+void ASlowCaller() {
+  const auto table = Numbered(std::vector<int64_t>(40, 100));
+  for (const auto& [filter, count] : std::vector<std::pair<std::string, uint64_t>>{{"k % 50 < 2", 160}, {"k % 2 = 0", 2000}, {"k >= 0", 4000}})
+    ForEachOrder(filter, [&](size_t contexts, uint64_t seed) {
+      const StepRows rows(100);
+      Fixture f(contexts, seed, table);
+      CHECK(f.order.RunForASlowCaller(f.session, f.session.Sql("SELECT k, n, count(*) FROM t JOIN z ON k % 5 = id WHERE " + filter + " GROUP BY ALL"), kMemory) == count);
+    });
+}
+
+void AnEarlyEnd() {
+  const auto table = Numbered(std::vector<int64_t>(40, 100));
+  const std::string sql = "SELECT k, n, count(*) FROM t JOIN z ON k % 5 = id WHERE k % 50 < 2 GROUP BY ALL";
+  ForEachOrder("an early end", [&](size_t contexts, uint64_t seed) {
+    const StepRows rows(100);
+    Fixture f(contexts, seed, table);
+    CHECK(f.Run(sql + " LIMIT 3").first.size() == 3);
+    {
+      const auto stream = f.session.Sql(sql).Stream();
+      f.order.RunSteps(3 + 2 * seed);
+      QueryAccess::CancelHandle(stream)();
+      f.order.RunAll();
+    }
+    CHECK(f.Run(sql).first.size() == 160);
+  });
+}
+
+// The texts that pass in one step would take more than the memory of the query. So the stage takes one batch after the other here.
+void LongTexts() {
+  const auto two = Numbered({2});
+  const std::string text(6'000'000, 'x');
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  const std::vector<Column> columns = {Columns(two.batches().front())[0], MakeStrings(budget, 2, 4, [&](size_t row) { return row ? StringValue(text) : StringValue(); })};
+  const auto table = Table::FromBatches(two.schema(), std::vector<Batch>(30, MakeBatch(budget, two.schema(), 2, columns)));
+  Fixture f(2, 1, table, uint64_t{128} << 20);
+  CHECK(f.Run("SELECT n, count(*), sum(length(s)) FROM t JOIN z ON k = id WHERE k = 1 GROUP BY n").first == std::vector<std::string>{"10 | 30 | 180000000"});
+}
+}  // namespace
+
+int main() {
+  RUN(EachRowOnce());
+  RUN(FewRowsGoOnTogether());
+  RUN(AnErrorIsNotTheEnd());
+  RUN(ASlowCaller());
+  RUN(AnEarlyEnd());
+  RUN(LongTexts());
+}
