@@ -8770,9 +8770,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->ordered_output = false;
       }
       if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
-      if (next != plans.rend() && !(*next)->order.empty() && (input->scan || input->table) && !filters && stage->predicates.empty() && !stage->aggregate &&
-          !stage->ExtendsRows() && !stage->single_row && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None)
-        destination->all_rows = input->table ? input->table->num_rows() : input->scan->EstimatedRows().value_or(0);
+      if (next != plans.rend() && !(*next)->order.empty() && (input->scan || input->table) && !stage->aggregate &&
+          !stage->ExtendsRows() && !stage->single_row && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None) {
+        destination->most_rows = input->table ? input->table->num_rows() : input->scan->EstimatedRows().value_or(0);
+        if (!filters && stage->predicates.empty()) destination->all_rows = destination->most_rows;
+      }
       if (next != plans.rend() && (*next)->window && !stage->order.empty() && !stage->row_limit)
         destination->totals = WindowTotals::For(stage->schema, *next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
