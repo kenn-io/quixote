@@ -403,10 +403,13 @@ void LockFreeTableAggregateEndsCleanly() {
           std::optional<Batch> streamed;
           const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
             if (collect) {
-              if (output->table) return InvokeResult::Finished;
+              if (output->complete.load(std::memory_order_acquire)) return InvokeResult::Finished;
               const auto result = invoke(state, index);
-              if (output->table) state.Wake();
-              return output->table ? InvokeResult::Finished : result;
+              if (output->complete.load(std::memory_order_acquire)) {
+                state.Wake();
+                return InvokeResult::Finished;
+              }
+              return result;
             }
             {
               std::lock_guard lock(output->mutex);
@@ -450,11 +453,14 @@ void LockFreeTableAggregateEndsCleanly() {
       const auto output = std::make_shared<OutputState>();
       auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
       const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-        if (output->table) return InvokeResult::Finished;
+        if (output->complete.load(std::memory_order_acquire)) return InvokeResult::Finished;
         if (skip_first && index == 0) return InvokeResult::Waiting;
         const auto result = invoke(state, index);
-        if (output->table) state.Wake();
-        return output->table ? InvokeResult::Finished : result;
+        if (output->complete.load(std::memory_order_acquire)) {
+          state.Wake();
+          return InvokeResult::Finished;
+        }
+        return result;
       }, {}, [output] { output->Fail(); }, kContexts);
       f.order->RunToEnd(*query, 3);
       CHECK(output->table && Values(*output->table, 0) == Cells{int64_t{120}} &&
@@ -479,10 +485,13 @@ void LockFreeTableAggregateEndsCleanly() {
           const auto output = std::make_shared<OutputState>();
           auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
           const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-            if (output->table) return InvokeResult::Finished;
+            if (output->complete.load(std::memory_order_acquire)) return InvokeResult::Finished;
             const auto result = invoke(state, index);
-            if (output->table) state.Wake();
-            return output->table ? InvokeResult::Finished : result;
+            if (output->complete.load(std::memory_order_acquire)) {
+              state.Wake();
+              return InvokeResult::Finished;
+            }
+            return result;
           }, {}, [output] { output->Fail(); }, kContexts);
           f.order->RunToEnd(*query, threads);
           CHECK(output->table && Values(*output->table, 0) == Cells{total_rows * 7} &&
@@ -508,10 +517,13 @@ void LockFreeTableAggregateEndsCleanly() {
         const auto output = std::make_shared<OutputState>();
         auto invoke = MakePipeline(std::make_shared<Input>(table), plan, output, true, kContexts, kLimit).invoke;
         const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
-          if (output->table) return InvokeResult::Finished;
+          if (output->complete.load(std::memory_order_acquire)) return InvokeResult::Finished;
           const auto result = invoke(state, index);
-          if (output->table) state.Wake();
-          return output->table ? InvokeResult::Finished : result;
+          if (output->complete.load(std::memory_order_acquire)) {
+            state.Wake();
+            return InvokeResult::Finished;
+          }
+          return result;
         }, {}, [output] { output->Fail(); }, kContexts);
         bool overflowed = false;
         try {
