@@ -1445,6 +1445,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         ProfileScope phase(output_->op);
         PrepareMerge<spillable>();
         if (spillable && spill_->phase == GroupSpill::Phase::Flush) {
+          // Each context writes its own groups, so all have to come. They do: the end of the input has woken everybody, and this
+          // context was the first one after that.
           query.Wake();
           return InvokeResult::Ready;
         }
@@ -3917,7 +3919,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!contexts) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
-        query.Wake();
+        query.Wake();  // The others come anyway, as after PrepareMerge.
         return InvokeResult::Ready;
       }
     }
