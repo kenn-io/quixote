@@ -2136,6 +2136,8 @@ class SortState {
   // help, it goes on with a heap, which is slow for a large limit.
   struct Bound {
     explicit Bound(std::pmr::memory_resource* resource) : keys(resource) {}
+    Bound(Bound&&) = default;  // No copies: their keys would not count as memory of the query.
+    Bound& operator=(Bound&&) = default;
     std::pmr::vector<Column> keys;  // One row. Only the columns of the sort keys have it, the others are empty.
     uint64_t number = 0, row = 0;   // Its place in the input, which decides among rows with equal keys.
   };
@@ -2975,7 +2977,15 @@ class SortState {
       marks_.pop_back();
     }
     if (marks_.empty() || marked_rows_ < limit || (cut_.bound && !BeforeBound(marks_.front().row, *cut_.bound))) return;
-    if (!GetsMemory([&] { cut_.bound.emplace(marks_.front().row); })) return;
+    std::optional<Bound> found;
+    if (!GetsMemory([&] {
+          const auto& mark = marks_.front().row;
+          found.emplace(resource_.get());
+          found->keys = mark.keys;
+          found->number = mark.number;
+          found->row = mark.row;
+        })) return;
+    cut_.bound.swap(found);
     cut_.drops = true;
     if (auto* cutoff = input_->channel->cutoff.get()) PublishCutoff(*cutoff, *plan_, cut_.bound->keys, 0, cut_.bound->number + cut_.bound->row);
   }
@@ -5655,6 +5665,11 @@ Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memo
   return GatherRows(budget, resource, schema, batches, rows, preserve_narrow_decimals);
 }
 
+std::atomic<uint64_t>& MostBytesOfMarks() {
+  static constinit std::atomic<uint64_t> most{0};
+  return most;
+}
+
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts) {
   struct Lazy {
@@ -5738,10 +5753,6 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
 std::atomic<uint64_t>& SortsSplit() {
   static constinit std::atomic<uint64_t> count{0};
   return count;
-}
-std::atomic<uint64_t>& MostBytesOfMarks() {
-  static constinit std::atomic<uint64_t> most{0};
-  return most;
 }
 bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
   const auto k = limit.row_limit.value_or(0);
