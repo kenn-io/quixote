@@ -63,7 +63,20 @@ struct Input {
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
+// A step that can take rows in the thread that has made them. Then nobody hands them over, for which each batch would need the locks of
+// both steps and of the channel between them. It can take some batches like this and others from the channel.
+class TakesRows {
+ public:
+  // Once it is, it stays so for as long as there are rows.
+  virtual bool Ready() const = 0;
+  // Only if it is ready. `index` is the context that runs.
+  virtual void Take(QueryState& query, std::size_t index, const Batch& batch) = 0;
+
+ protected:
+  ~TakesRows() = default;
+};
 struct OutputState {
+  std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning.
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
