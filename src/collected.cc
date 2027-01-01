@@ -467,7 +467,7 @@ std::optional<size_t> MostCollected(const Type& type) {
   const auto number = [](const Type& t) { return !t.has_byte_offsets() && !t.is_nested(); };
   const auto width = [](const Type& t) { return VisitCollectedType(t, [](auto value) { return sizeof(value); }); };
   if (number(type)) return width(type);
-  if (type.fields().empty() || !std::ranges::all_of(type.fields(), number, &Field::type)) return {};
+  if (type.id() != TypeId::kStruct || type.fields().empty() || !std::ranges::all_of(type.fields(), number, &Field::type)) return {};
   size_t bytes = sizeof(uint32_t);
   for (const auto& field : type.fields()) bytes += 1 + width(field.type);
   return bytes;

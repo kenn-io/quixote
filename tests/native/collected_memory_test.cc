@@ -110,6 +110,13 @@ struct Limited : std::pmr::memory_resource {
   bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
 };
 
+// A list or a map of numbers can have any length, so there is no such bound for it.
+void OnlyRecordsOfNumbersHaveABound() {
+  const Field number{"x", Type::Int64, true, {}}, other{"y", Type::Int64, true, {}};
+  CHECK(MostCollected(Type::Struct({number, other})) == sizeof(uint32_t) + 2 * (1 + sizeof(int64_t)));
+  CHECK(!MostCollected(Type::List(number)) && !MostCollected(Type::Struct({number, {"l", Type::List(number), true, {}}})));
+}
+
 // A large string that cannot double grows by less, and keeps what is in it. If there is no room at all, it stays as it was.
 void ALargeStringGrowsByWhatThereIs() {
   // A library can take a few bytes more than asked for.
@@ -186,6 +193,7 @@ void SmallBlocksGrowInSmallSteps() {
 int main() try {
   RUN(ValuesStayWhileTheyFit());
   RUN(ListsOfNumbersStayToo());
+  RUN(OnlyRecordsOfNumbersHaveABound());
   RUN(ALargeStringGrowsByWhatThereIs());
   RUN(SmallBlocksGrowInSmallSteps());
 } catch (const std::exception& e) {
