@@ -1736,7 +1736,7 @@ class Plan final : public ScanPlan {
       if (!group.rows) continue;
       sampled += rows;
       if (const auto* made_up = group.MadeUp(c)) {
-        if (!made_up->constant()) return {};
+        if (!made_up->constant()) return all_rows;
         sum += 1;
         most = std::max(most, 1.0);
         alike = false;
@@ -1749,7 +1749,7 @@ class Plan final : public ScanPlan {
       if (!chunk.full_dictionary) {
         // Some pages may not use the dictionary, and nobody says so. Each value that is only there takes four bytes in them, or for a text
         // four for its length and one more. They can have no more values than that leaves room for.
-        if (!chunk.plain_or_dictionary || chunk.uncompressed_bytes < 0) return {};
+        if (!chunk.plain_or_dictionary || chunk.uncompressed_bytes < 0) return all_rows;
         values += static_cast<double>(std::max<int64_t>(chunk.uncompressed_bytes - chunk.dictionary_bytes, 0)) / (text ? 5 : 4);
       }
       most = std::max(most, values);
@@ -1767,8 +1767,7 @@ class Plan final : public ScanPlan {
     if (!sampled) return {};
     alike = alike && !(numbers && numbers->first > numbers->second) && !(texts && texts->first > texts->second);
     const double values = std::max(1.0, alike ? most : sum * all_rows / sampled);
-    if (values * kRows > all_rows) return {};
-    return values;
+    return values * kRows > all_rows ? all_rows : values;
   }
   std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
     // A few row groups stand for all. A wide table has too many chunks to look at each.

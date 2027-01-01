@@ -13,7 +13,8 @@ import pathlib, zipfile
 driver, = (pathlib.Path.home() / ".config/adbc/drivers").glob("quixote_*/*.so")
 wheel, = pathlib.Path("/wheels").glob("*-cp314-*.whl")
 with zipfile.ZipFile(wheel) as files:
-    driver.write_bytes(files.read("quixote/libquixote_adbc.so"))
+    module, = (name for name in files.namelist() if name.startswith("quixote/_native."))
+    driver.write_bytes(files.read(module))  # The Python module is the driver as well.
 from adbc_driver_manager import dbapi
 with dbapi.connect(driver="quixote", autocommit=True) as connection:
     version = connection.adbc_get_info()["driver_version"]

@@ -1,0 +1,121 @@
+# A join keeps the smaller table in memory, also if its condition can fail. Whichever side that is, and however the join is written, the condition is
+# tested on the same pairs, those with equal keys. `few` has a row at each end of all times, and the first table of the
+# others has no partner for their keys.
+statement ok
+CREATE TABLE few AS SELECT * FROM (VALUES (1, 1, TIMESTAMP '2026-01-05 10:00:00'), (2, 2, TIMESTAMP '2026-01-05 10:00:20'), (3, 8, TIMESTAMP '294247-01-10 04:00:54'), (4, 9, TIMESTAMP '290308-12-22 (BC) 00:00:00'),
+  (5, NULL, TIMESTAMP '294247-01-10 04:00:54'), (6, 1, NULL)) AS t(id, k, ts)
+
+statement ok
+CREATE TABLE many AS SELECT i AS id, i % 4 AS k, TIMESTAMP '2026-01-05 10:00:00' + i * INTERVAL 1 SECOND AS ts FROM range(60) AS r(i)
+
+statement ok
+CREATE TABLE many_with_partners AS SELECT i AS id, i % 10 AS k, TIMESTAMP '2026-01-05 10:00:00' + i * INTERVAL 1 SECOND AS ts FROM range(60) AS r(i)
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM few f JOIN many m ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+9        9          9           15       135
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM many m JOIN few f ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+9        9          9           15       135
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM few f LEFT JOIN many m ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+13       13         9           33       135
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM many m RIGHT JOIN few f ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+13       13         9           33       135
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM few f RIGHT JOIN many m ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+60       9          60          15       1770
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM many m LEFT JOIN few f ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+60       9          60          15       1770
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM few f FULL JOIN many m ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+64       13         60          33       1770
+
+# DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, count(f.id) AS few, count(m.id) AS many, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m FROM many m FULL JOIN few f ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+n int64  few int64  many int64  f int64  m int64
+64       13         60          33       1770
+
+# The same with a third table. DuckDB fails for a row without a partner.
+skipif duckdb
+query
+SELECT count(*) AS n, sum(f.id)::BIGINT AS f, sum(m.id)::BIGINT AS m, sum(g.id)::BIGINT AS g FROM few f JOIN many m ON f.k = m.k AND m.ts > f.ts - INTERVAL 10 SECOND JOIN few g ON g.k = m.k AND m.ts < g.ts + INTERVAL 10 SECOND
+----
+n int64  f int64  m int64  g int64
+7        11       95       11
+
+query
+SELECT f.id, EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND m.ts < f.ts - INTERVAL 5 SECOND) AS found, (SELECT count(*) FROM many m WHERE m.k = f.k AND m.ts < f.ts - INTERVAL 5 SECOND) AS n FROM few f ORDER BY id
+----
+id int64  found boolean  n int64
+1         false          0
+2         true           4
+3         false          0
+4         false          0
+5         false          0
+6         false          0
+
+# With a partner it is an error, in every form.
+statement error Invalid
+SELECT count(*) AS n FROM few f JOIN many_with_partners m ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+expression overflow
+
+statement error Invalid
+SELECT count(*) AS n FROM many_with_partners m JOIN few f ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+expression overflow
+
+statement error Invalid
+SELECT count(*) AS n FROM few f LEFT JOIN many_with_partners m ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+expression overflow
+
+statement error Invalid
+SELECT count(*) AS n FROM many_with_partners m LEFT JOIN few f ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+expression overflow
+
+statement error Invalid
+SELECT count(*) AS n FROM few f FULL JOIN many_with_partners m ON f.k = m.k AND m.ts BETWEEN f.ts - INTERVAL 10 SECOND AND f.ts + INTERVAL 10 SECOND
+----
+expression overflow
