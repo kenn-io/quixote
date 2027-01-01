@@ -2349,58 +2349,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return {};
   }
 
-  // The same for a filter over a table in memory. Each step takes the next slice of it, and no lock for that.
-  InvokeResult InvokeDirectTableRows(QueryState& query, size_t index, uint64_t& remaining) {
-    if (const auto result = BeforeMoreRows(query, index)) return *result;
-    auto& local = locals_[index];
-    auto& gathered = (*gathered_)[index];
-    const auto place = next_slice_.fetch_add(1, std::memory_order_relaxed);
-    if (place >= TableSlices()) {
-      if (!gathered.batches.empty()) {
-        gathered.ended = true;
-        if (const auto result = PublishGathered(gathered); result != InvokeResult::Ready) return result;
-      }
-      return FinishDirectInput(local);
-    }
-    const auto slice = SliceAt(place);
-    const auto batches = input_->table->batches();
-    bool large = false;
-    for (uint32_t i = 0; i < slice.batch_count; ++i) {
-      Work work{batches[slice.batch + i], i ? 0 : slice.begin, i ? batches[slice.batch + i].num_rows() : slice.count};
-      Bind(work);
-      std::optional<ProfileScope> work_phase;
-      if (output_->op) work_phase.emplace(output_->op);
-      const auto columns = Columns(work.input);
-      if (output_->scan_op) {
-        output_->scan_op->Input(work.count);
-        output_->scan_op->Output(work.count);
-      }
-      remaining -= std::min(remaining, work.count);
-      const auto selected = SelectRows(local.scratch, *plan_, columns, work.begin, work.count, local.selection, output_->filter_op);
-      if (output_->filter_op && work.count) {
-        output_->filter_op->Input(work.count);
-        if (!selected.empty()) output_->filter_op->Output(selected.size());
-      }
-      if (selected.empty()) continue;
-      if (output_->op) output_->op->Input(selected.size());
-      const auto selection = selected.size() == work.count ? Selection() : Selection(selected);
-      auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns, work.begin, work.count, selection, true, {}, true);
-      uint64_t bytes = 0;
-      for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
-      large = large || result.num_rows() >= Gathered::small_batch || bytes >= Gathered::max_bytes;
-      gathered.rows += result.num_rows();
-      gathered.bytes += bytes;
-      gathered.batches.push_back(std::move(result));
-    }
-    if (gathered.batches.empty()) return InvokeResult::Ready;
-    // Large ones go on as they are.
-    if (large) gathered.publishing = true;
-    else if (gathered.batches.size() < gathered.wanted && gathered.rows < Gathered::max_rows && gathered.bytes < Gathered::max_bytes)
-      return InvokeResult::Ready;
-    else gathered.wanted = std::min(2 * gathered.wanted, Gathered::max_batches);
-    return PublishGathered(gathered);
-  }
-
   InvokeResult InvokeDirectUnordered(QueryState& query, std::size_t index,
                                      uint64_t& remaining, ScanWork& scan_work) {
     if (const auto result = BeforeMoreRows(query, index)) return *result;
@@ -2523,6 +2471,58 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     output_->PushBatch(std::move(result), next.ordinal);
     output_->Notify();
     return InvokeResult::Ready;
+  }
+
+  // The same for a filter over a table in memory instead of a scan. Each step takes the next slice of it, and no lock for that.
+  InvokeResult InvokeDirectTableRows(QueryState& query, size_t index, uint64_t& remaining) {
+    if (const auto result = BeforeMoreRows(query, index)) return *result;
+    auto& local = locals_[index];
+    auto& gathered = (*gathered_)[index];
+    const auto place = next_slice_.fetch_add(1, std::memory_order_relaxed);
+    if (place >= TableSlices()) {
+      if (!gathered.batches.empty()) {
+        gathered.ended = true;
+        if (const auto result = PublishGathered(gathered); result != InvokeResult::Ready) return result;
+      }
+      return FinishDirectInput(local);
+    }
+    const auto slice = SliceAt(place);
+    const auto batches = input_->table->batches();
+    bool large = false;
+    for (uint32_t i = 0; i < slice.batch_count; ++i) {
+      Work work{batches[slice.batch + i], i ? 0 : slice.begin, i ? batches[slice.batch + i].num_rows() : slice.count};
+      Bind(work);
+      std::optional<ProfileScope> work_phase;
+      if (output_->op) work_phase.emplace(output_->op);
+      const auto columns = Columns(work.input);
+      if (output_->scan_op) {
+        output_->scan_op->Input(work.count);
+        output_->scan_op->Output(work.count);
+      }
+      remaining -= std::min(remaining, work.count);
+      const auto selected = SelectRows(local.scratch, *plan_, columns, work.begin, work.count, local.selection, output_->filter_op);
+      if (output_->filter_op && work.count) {
+        output_->filter_op->Input(work.count);
+        if (!selected.empty()) output_->filter_op->Output(selected.size());
+      }
+      if (selected.empty()) continue;
+      if (output_->op) output_->op->Input(selected.size());
+      const auto selection = selected.size() == work.count ? Selection() : Selection(selected);
+      auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns, work.begin, work.count, selection, true, {}, true);
+      uint64_t bytes = 0;
+      for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
+      large = large || result.num_rows() >= Gathered::small_batch || bytes >= Gathered::max_bytes;
+      gathered.rows += result.num_rows();
+      gathered.bytes += bytes;
+      gathered.batches.push_back(std::move(result));
+    }
+    if (gathered.batches.empty()) return InvokeResult::Ready;
+    // Large ones go on as they are.
+    if (large) gathered.publishing = true;
+    else if (gathered.batches.size() < gathered.wanted && gathered.rows < Gathered::max_rows && gathered.bytes < Gathered::max_bytes)
+      return InvokeResult::Ready;
+    else gathered.wanted = std::min(2 * gathered.wanted, Gathered::max_batches);
+    return PublishGathered(gathered);
   }
 
   struct Local {

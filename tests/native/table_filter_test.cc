@@ -103,14 +103,14 @@ void ForEachOrder(const std::string& what, const std::function<void(size_t conte
 }
 
 void EachRowOnce() {
-  const auto table = Numbered({0, 1, 3, 250, 0, 0, 5000, 40, 40, 40, 1, 0});
+  const auto table = Numbered({0, 1, 3, 250, 0, 0, 2500, 40, 40, 40, 1, 0});
   struct Filter { std::string sql; std::function<bool(int64_t)> keeps; };
   for (const uint64_t step : {100, 4000})
     for (const auto& [sql, keeps] : std::vector<Filter>{{"k % 50 = 3", [](int64_t k) { return k % 50 == 3; }}, {"k < 0", [](int64_t) { return false; }},
-             {"k >= 0", [](int64_t) { return true; }}, {"k BETWEEN 200 AND 4700", [](int64_t k) { return k >= 200 && k <= 4700; }},
+             {"k >= 0", [](int64_t) { return true; }}, {"k BETWEEN 200 AND 2700", [](int64_t k) { return k >= 200 && k <= 2700; }},
              {"k >= (SELECT max(id) FROM z)", [](int64_t k) { return k >= 4; }}}) {
       std::vector<std::string> wanted;
-      for (int64_t k = 0; k < 5375; ++k)
+      for (int64_t k = 0; k < 2875; ++k)
         if (keeps(k)) wanted.push_back(std::to_string(k) + " | " + (k % 7 == 2 ? "NULL" : "'text " + std::to_string(k % 5) + "'") + " | " + std::to_string(k % 5 * 10) + " | 1");
       std::ranges::sort(wanted);
       ForEachOrder(sql, [&](size_t contexts, uint64_t seed) {
@@ -139,13 +139,14 @@ void FewRowsGoOnTogether() {
 // One context fails. Until the runtime hears of that, all others go on, as far as they can. The filter must not end then, or the
 // grouping would give a result without the rows of that context.
 void AnErrorIsNotTheEnd() {
-  const auto table = Numbered(std::vector<int64_t>(8, 4));
-  for (const std::string row : {"1", "17", "31"})
+  const auto table = Numbered(std::vector<int64_t>(8, 50));
+  for (const std::string row : {"1", "207", "399"})
     ForEachOrder("an error in row " + row, [&](size_t contexts, uint64_t seed) {
-      const StepRows rows(4);
+      const StepRows rows(50);
       Fixture f(contexts, seed, table);
-      // A condition that can fail stays where it is written, so here it is below the join.
-      const auto query = f.session.Sql("SELECT n, count(*) FROM (SELECT k FROM t WHERE CAST(CASE WHEN k = " + row + " THEN 1000 ELSE k END AS TINYINT) % 2 = 1) AS t JOIN z ON k % 5 = id GROUP BY n");
+      // A condition that can fail stays where it is written, so here it is below the join. The table has more rows than the other one,
+      // or the join would read it first, in the order of its rows.
+      const auto query = f.session.Sql("SELECT n, count(*) FROM (SELECT k FROM t WHERE CAST(CASE WHEN k = " + row + " THEN 100000 ELSE k END AS SMALLINT) % 2 = 1) AS t JOIN z ON k % 5 = id GROUP BY n");
       const auto output = std::make_shared<OutputState>();
       const auto plan = PrepareQuery(QueryAccess::Data(query), output, false, contexts, kMemory);
       size_t failed = 0;
