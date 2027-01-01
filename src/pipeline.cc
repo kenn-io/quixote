@@ -8025,15 +8025,22 @@ void TopKBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, cons
       !plain(*select) || !select->order.empty() || select->row_limit) return;
   const bool first = at + 3 == plans.size();
   const auto& input = (first ? source.schema : plans[at + 3]->schema).fields;
-  std::vector<bool> moves(select->values.size());
+  const bool few = *limit->row_limit + limit->row_offset <= kLateTopKMaxRows;
+  const bool in_memory = first && (source.table || (source.scan && source.scan->IsInMemory()));
+  // What the sort carries in any case, and what costs it little: it only refers to the rows of a table in memory. A filter copies them, but
+  // not the texts of a dictionary.
+  std::vector<bool> carried(input.size()), moves(select->values.size());
+  for (size_t c = 0; in_memory && few && c < input.size(); ++c)
+    carried[c] = select->predicates.empty() || (source.scan && source.scan->ComesAsNumbers(c));
+  for (const auto& value : select->values) if (value->op == Op::Column) carried[value->column] = true;
   for (size_t v = 0; v < moves.size(); ++v) {
     const auto& value = *select->values[v];
     if (value.op == Op::Column || value.op == Op::Literal || value.op == Op::TypedNull ||
         std::ranges::any_of(sort->order, [&](const auto& key) { return key.column == v; })) continue;
     // A text or a list can be far larger than what is computed from it. And a scan gets the columns of many winners later,
     // from many places of the file.
-    bool wide = first && source.scan && *limit->row_limit + limit->row_offset > kLateTopKMaxRows;
-    VisitColumnRefs(value, [&](size_t c) { wide = wide || input[c].type.has_byte_offsets() || input[c].type.is_nested(); });
+    bool wide = first && source.scan && !in_memory && !few;
+    VisitColumnRefs(value, [&](size_t c) { wide = wide || (!carried[c] && (input[c].type.has_byte_offsets() || input[c].type.is_nested())); });
     moves[v] = !wide || CanFailOnAnyRow(value);
   }
   if (std::ranges::none_of(moves, std::identity{})) return;

@@ -18,10 +18,16 @@ struct TextComparison {
   }
 };
 
-// Whether a condition only compares a text column with a text, or looks for NULL. SelectRows can do that with the numbers of
-// dictionary entries too: see Dictionary in utf8.h.
+// Whether a condition compares two text columns. It reads each text through ReadString.
+inline bool ComparesTexts(const BoundExpr& e) {
+  return (e.op == Op::Equal || e.op == Op::NotEqual || e.op == Op::Less || e.op == Op::LessEqual) && e.left->op == Op::Column &&
+         e.right->op == Op::Column && e.left->type.has_byte_offsets() && e.right->type.has_byte_offsets();
+}
+
+// Whether a condition only compares a text column with a text or with another one, or looks for NULL. SelectRows can do that with the
+// numbers of dictionary entries too: see Dictionary in utf8.h.
 inline bool WorksOnDictionary(const BoundExpr& e) {
-  return TextComparison::Bind(e) || ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left->op == Op::Column);
+  return TextComparison::Bind(e) || ComparesTexts(e) || ((e.op == Op::IsNull || e.op == Op::IsNotNull) && e.left->op == Op::Column);
 }
 
 struct StringPredicate {

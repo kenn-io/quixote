@@ -223,7 +223,7 @@ const std::vector<std::string> kJoins{
     "SELECT t.d, t.i, q.most FROM t CROSS JOIN (SELECT max(i) AS most FROM u) q",
 };
 
-// Here the sort or the join reads a text, or the step before it does.
+// Here the sort or the join reads a text, or the step before it does, or a condition looks at the entries.
 const std::vector<std::string> kReads{
     "SELECT d, e, i FROM t ORDER BY d, i LIMIT 50",
     "SELECT e, d, i FROM t ORDER BY v, e DESC, i",
@@ -232,6 +232,17 @@ const std::vector<std::string> kReads{
     "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i AND t.e > u.name",
     "SELECT q.d, q.x, q.y, q.z, u.v FROM (SELECT d, d || e AS x, length(d) AS y, d LIKE '%1%' AS z, i FROM t) q JOIN u ON q.i = u.i",
     "SELECT t.d, count(*) AS n FROM t JOIN u ON t.i = u.i GROUP BY t.d",
+    "SELECT i, d, octet_length(d) AS o FROM t WHERE octet_length(d) > 3 ORDER BY i LIMIT 40",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d <> e AND d LIKE '%2%' AND e >= d",
+};
+
+// What is computed from a text with a LIMIT above is computed for the rows that stay. And a condition can compare two texts as they are.
+const std::vector<std::string> kComputed{
+    "SELECT i, d, octet_length(d) AS o FROM t ORDER BY i LIMIT 40",
+    "SELECT i, e, upper(e) AS x, d LIKE '%1%' AS y FROM t ORDER BY v, i LIMIT 40",
+    "SELECT i, upper(d) || e AS x FROM t WHERE v % 3 = 1 ORDER BY i DESC LIMIT 40 OFFSET 5",
+    "SELECT i, d, e FROM t WHERE d < e ORDER BY i DESC LIMIT 15",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d = e",
 };
 
 void TheSameRowsAsPlainTexts(size_t threads) {
@@ -241,7 +252,7 @@ void TheSameRowsAsPlainTexts(size_t threads) {
                              Shape{.entry_nulls = false, .registered = true}, Shape{.entry_nulls = false, .empty = 0, .small_numbers = true, .registered = true}}) {
     const Coded coded(shape, ++seed);
     const Both both(coded, runtime);
-    for (const auto* list : {&kSorts, &kJoins})
+    for (const auto* list : {&kSorts, &kJoins, &kComputed})
       for (const auto& sql : *list) both.Check(sql);
     for (const auto& sql : kReads) both.Check(sql, true);
   }
