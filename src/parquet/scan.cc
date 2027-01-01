@@ -4284,11 +4284,29 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     };
     // Most batches fit even if all their texts are as long as they can be.
     auto bytes = texts(&ColumnReader::MostTextBytes);
-    if (!work.Fits(count, bytes)) bytes = texts(&ColumnReader::NextTextBytes);
-    while (count > 1 && !work.Fits(count, bytes)) {
-      count = (count + 1) / 2;
-      work.cut = true;
+    if (!work.Fits(count, bytes)) {
+      // The batch is halved until it fits. With little memory it has far fewer rows then, and it would take longer to add up all the
+      // texts that do not fit than to read those that do. So this begins with rows that fit for sure, and goes back to twice as many
+      // as long as they fit too.
+      const auto all = count;
+      uint32_t halves = 0;
+      const auto halved = [&](uint32_t times) {
+        auto rows = all;
+        while (times--) rows = (rows + 1) / 2;
+        return rows;
+      };
+      for (; count > 1 && !work.Fits(count, bytes); bytes = texts(&ColumnReader::MostTextBytes)) count = halved(++halves);
       bytes = texts(&ColumnReader::NextTextBytes);
+      for (; halves; --halves) {
+        const auto fits = std::exchange(count, halved(halves - 1));
+        const auto more = texts(&ColumnReader::NextTextBytes);
+        if (!work.Fits(count, more)) {
+          count = fits;
+          work.cut = true;
+          break;
+        }
+        bytes = more;
+      }
     }
     if (count) work.text_bytes += bytes / count;
     return count;
