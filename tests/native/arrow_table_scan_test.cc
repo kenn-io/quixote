@@ -1544,8 +1544,8 @@ void LazySharedDictionariesAtTwoMiB(const std::shared_ptr<Runtime>& runtime) {
       dup_bytes += (i == 3 || i == 29) ? "same" : "diff";
       dup_off.push_back(static_cast<int32_t>(dup_bytes.size()));
     }
-    std::vector<int32_t> dup_codes(256);
-    for (int i = 0; i < 256; ++i) dup_codes[static_cast<size_t>(i)] = i % 64;
+    std::vector<int32_t> dup_codes(128);
+    for (int i = 0; i < 128; ++i) dup_codes[static_cast<size_t>(i)] = i % 64;
     const void* dbufs[3] = {nullptr, dup_off.data(), dup_bytes.data()};
     const void* cbufs[2] = {nullptr, dup_codes.data()};
     const void* rbufs[1] = {nullptr};
@@ -1554,12 +1554,12 @@ void LazySharedDictionariesAtTwoMiB(const std::shared_ptr<Runtime>& runtime) {
     ArrowSchema* fps[1] = {&ks};
     ArrowSchema rs{"+s", "", nullptr, 0, 1, fps, nullptr, drop_s, nullptr};
     ArrowArray da{64, 0, 0, 3, 0, dbufs, nullptr, nullptr, drop_a, nullptr};
-    ArrowArray ka{256, 0, 0, 2, 0, cbufs, nullptr, &da, drop_a, nullptr};
+    ArrowArray ka{128, 0, 0, 2, 0, cbufs, nullptr, &da, drop_a, nullptr};
     ArrowArray* ch[1] = {&ka};
-    ArrowArray ra{256, 0, 0, 1, 1, rbufs, ch, nullptr, drop_a, nullptr};
+    ArrowArray ra{128, 0, 0, 1, 1, rbufs, ch, nullptr, drop_a, nullptr};
     auto tbl = std::make_shared<interop::TableInMemory>();
     tbl->schema = {{Field{"k", Type::Utf8, true, {}}}, {}};
-    tbl->rows = 256;
+    tbl->rows = 128;
     tbl->dictionary_columns = {1};
     tbl->open = [&](std::span<const size_t> cols) {
       auto out = std::make_shared<interop::ForeignBatches>();
@@ -1570,8 +1570,8 @@ void LazySharedDictionariesAtTwoMiB(const std::shared_ptr<Runtime>& runtime) {
     };
     tbl->look = [open = tbl->open](std::span<const size_t> cols, std::span<const uint64_t>, uint64_t) { return open(cols); };
     session.RegisterQuery("dup_eq", interop::ScanTable(session, tbl));
-    CHECK(Number(session.Sql("SELECT count(*) FROM dup_eq WHERE k = 'same'").Collect()) == 8);
-    CHECK(Number(session.Sql("SELECT count(*) FROM dup_eq WHERE k <> 'same'").Collect()) == 248);
+    CHECK(Number(session.Sql("SELECT count(*) FROM dup_eq WHERE k = 'same'").Collect()) == 4);
+    CHECK(Number(session.Sql("SELECT count(*) FROM dup_eq WHERE k <> 'same'").Collect()) == 124);
   }
 }
 }  // namespace

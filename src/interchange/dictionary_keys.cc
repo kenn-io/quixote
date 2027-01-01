@@ -83,11 +83,7 @@ std::shared_ptr<const NestedColumns> DescribeDictionary(const ArrowSchema& field
   const auto end = StringOffset(offsets, entries.length, width);
   Column texts;
   texts.offset_width = width;
-  const size_t offset_bytes = CheckedSize(entries.length + 1, width);
-  const bool offsets_aligned = (reinterpret_cast<uintptr_t>(offsets) % width) == 0;
-  texts.offsets = (!lend.copies_small && !offsets_aligned)
-                      ? Buffer::Copy(lend.budget, {offsets, offset_bytes})
-                      : lend(offsets, offset_bytes);
+  texts.offsets = lend(offsets, CheckedSize(entries.length + 1, width));
   if (end && entries.buffers[2]) texts.values = lend(entries.buffers[2], end);
   return NestedColumns::MakeDictionary(lend.budget, type, entries.length, std::move(texts));
 }
