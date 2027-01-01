@@ -6,6 +6,7 @@
 // SQL keeps the smaller table in memory, which has the order then: b if the other one is p, and p if it is f. A test that needs one
 // side joins with Query::Join, which keeps the right one.
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -40,10 +41,10 @@ constexpr uint64_t kMuch = 512 << 20;
 void MakeTables(Session& session) {
   for (const std::string sql : {
            "p AS SELECT i, CASE WHEN i % 41 = 0 THEN NULL WHEN i % 50 = 7 THEN 3 WHEN i % 50 = 8 THEN 9 ELSE i % 3 END AS k,"
-           " CASE WHEN i % 29 <> 5 THEN i * 7919 % 200 END AS t, i % 5 AS w, CAST(i * 7919 % 200 AS INTEGER) AS n, i * 7919 % 200 / 4.0 AS d FROM range(600) AS r(i)",
+           " CASE WHEN i % 29 <> 5 THEN i * 7919 % 200 END AS t, i % 5 AS w, CAST(i * 7919 % 200 AS INTEGER) AS n, i * 7919 % 200 / 4.0 AS d, CAST(i * 7919 % 200 / 12.0 AS REAL) AS r FROM range(600) AS r(i)",
            "b AS SELECT j, CASE WHEN j % 37 = 0 THEN NULL WHEN j < 4 THEN 3 ELSE j % 3 END AS k, CASE WHEN j % 31 <> 5 THEN j * 104729 % 200 END AS t,"
            " CASE WHEN j % 43 <> 5 THEN j * 104729 % 200 + j % 9 - 1 END AS e, j % 4 AS x, CAST(j * 104729 % 200 AS INTEGER) AS n,"
-           " j * 104729 % 200 / 4.0 AS d, 'text ' || j AS s FROM range(400) AS r(j)",
+           " j * 104729 % 200 / 4.0 AS d, CAST(j * 104729 % 200 / 12.0 AS REAL) AS r, 'text ' || j AS s FROM range(400) AS r(j)",
            // Already in order, and the ends as well.
            "f AS SELECT j, j % 2 AS k, j // 4 AS t, j // 4 + 5 AS e, j % 7 AS x FROM range(800) AS r(j)",
            // One key. Each row of p finds thousands of rows, more than fit into one batch of the result.
@@ -130,10 +131,17 @@ const std::vector<Shape> shapes{
     {"p.k = b.k AND p.t - b.t BETWEEN 1 AND 4"},
     {"p.k = b.k AND p.t - b.t <= 5 AND p.t > b.t"}, {"p.k = b.k AND b.t - p.t < 4 AND p.t - b.t < 9"}, {"p.k = b.k AND 3 > p.t - b.t AND -2 <= p.t - b.t"},
     {"p.k = b.k AND p.n - b.n BETWEEN p.w - 3 AND p.w"}, {"p.k = b.k AND p.w BETWEEN b.n - p.n AND p.i"}, {"p.k = b.k AND abs(p.t - b.t) <= 3"}, {"p.k = b.k AND abs(b.n - p.n) < p.w - 1"},
-    {"p.k = b.k AND abs(p.n - b.n) <= 2 AND p.t >= b.t"}, {"p.k = b.k AND p.t - b.t >= 0 AND p.t - b.e < 0"}, {"p.k = b.k AND p.n - b.n <= 5 AND b.n <= p.n"}, {"p.k = b.k AND p.n - b.n <= p.t - 150 AND b.n <= p.n"},
+    {"p.k = b.k AND abs(p.n - b.n) <= 2 AND p.t >= b.t"}, {"p.k = b.k AND abs(CAST(p.n - b.n AS BIGINT)) <= 2"}, {"p.k = b.k AND p.t - b.t >= 0 AND p.t - b.e < 0"}, {"p.k = b.k AND p.n - b.n <= 5 AND b.n <= p.n"}, {"p.k = b.k AND p.n - b.n <= p.t - 150 AND b.n <= p.n"},
     {"p.k = b.k AND (DATE '2026-01-01' + p.n) - (DATE '2026-01-03' + b.n) BETWEEN 0 AND 4"},
     {"p.k = b.k AND (TIMESTAMP '2026-01-01' + p.t * INTERVAL 1 SECOND) - (TIMESTAMP '2026-01-01' + b.t * INTERVAL 1 SECOND) < INTERVAL 5 SECOND AND b.t <= p.t"},
-    {"p.k = b.k AND p.n - b.n <= b.x", false}, {"p.k = b.k AND abs(p.d - b.d) < 1", false}, {"p.k = b.k AND abs(p.t - b.t) > 90", false}, {"p.k = b.k AND p.t - b.t <> 3", false},
+    {"p.k = b.k AND p.n - b.n <= b.x", false}, {"p.k = b.k AND p.d - b.d > 3", false},
+    // Floating-point numbers. The distance is rounded, so the pairs near the end need a look.
+    {"p.k = b.k AND abs(p.d - b.d) < 1"}, {"p.k = b.k AND p.d / 3 - b.d / 3 <= 0.25 AND b.d <= p.d"}, {"p.k = b.k AND abs(p.r - b.r) <= 0.25"},
+    {"p.k = b.k AND b.r - p.r <= CAST(0.25 AS REAL) AND b.d >= p.d"}, {"p.k = b.k AND abs(p.r - b.d) < 0.5"},
+    // Between 16 and the number of 32 bits before it, there is room for many of the numbers that are subtracted here.
+    {"p.k = b.k AND p.r - p.r + CAST(16 AS REAL) - b.r * CAST(1e-7 AS REAL) <= 16 - p.w * 4e-7"}, {"p.k = b.k AND b.d - p.d < p.w / 2.0 AND p.d - b.d <= 0.5"},
+    {"p.k = b.k AND abs(p.d - b.d) <= CASE p.w WHEN 0 THEN CAST('inf' AS DOUBLE) WHEN 1 THEN CAST('nan' AS DOUBLE) ELSE 0.5 END"},
+    {"p.k = b.k AND abs(p.t - b.t) > 90", false}, {"p.k = b.k AND p.t - b.t <> 3", false},
     // One side is cast to the type of the other. Numbers without a sign have an order of their own.
     {"p.k = b.k AND CAST(b.n AS UINTEGER) BETWEEN CAST(p.n AS UBIGINT) AND greatest(CAST(p.n AS UBIGINT), CAST(7 AS UBIGINT))"}, {"p.k = b.k AND CAST(b.n AS BIGINT) <= p.t AND b.n > p.n - 4"},
     // No key, and two keys.
@@ -153,7 +161,7 @@ void SameRowsAsOneByOne() {
       // Without a key, a small table is tested faster than it is sorted.
       for (const std::string build : condition.find("p.k = b.k") == condition.npos ? std::vector<std::string>{"one"} : std::vector<std::string>{"b", "f"}) {
         if (build == "f" && kind != "SEMI JOIN" && kind != "FULL JOIN") continue;
-        if (build == "f" && (condition.find("b.n") != condition.npos || condition.find("b.d") != condition.npos)) continue;
+        if (build == "f" && std::ranges::any_of(std::array{"b.n", "b.d", "b.r"}, [&](const char* column) { return condition.find(column) != condition.npos; })) continue;
         const auto sql = Statement("p", kind, build, condition);
         const bool semi = kind == "SEMI JOIN" || kind == "ANTI JOIN";
         const bool searches = finds && !(can_fail && semi);
@@ -191,6 +199,8 @@ void TheSameErrorsAsOneByOne(std::size_t threads, bool disk = false) {
            "b.x BETWEEN p.t AND p.y + 9223372036854775804", "b.x >= p.t AND b.x <= 100 // (b.y - p.y)", "b.x >= p.t AND 100 // (b.y - p.y) > 3", "b.x >= p.t + 9223372036854774000",
            // The difference is too large for some pairs.
            "(p.t + 9223372036854771800) - (b.x - 90) > 5", "(p.t + 9223372036854771800) - (b.x - 90) < 5", "abs((b.x - 90) - (p.t + 9223372036854771800)) < 5",
+           // Distances of floating-point numbers. Only the upper half is a bound, and the other one fails for the last rows.
+           "p.t / 1 - b.x / 1 BETWEEN 100 // (b.y + p.i - 3005) AND 5", "p.t / 1 - b.x / 1 BETWEEN b.y AND 920",
            // The same with the least whole number. It has no positive counterpart, so abs() fails as well, here for the last row.
            "p.t - (b.x - 9223372036854775807 - 1) > 5", "abs((b.x - 9223372036854775807 - 1) - (p.i - 2999)) < 5",
            // Some pairs are in the range. The semi joins find a match in one pair and fail on another one.
