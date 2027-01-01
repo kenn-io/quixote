@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Scans tables that Lance's own writer made (tests/fixtures/lance). Needs libquixote_lance, see QUIXOTE_LANCE_LIBRARY.
+#include <unistd.h>
+
 #include <filesystem>
 #include <fstream>
 #include <iostream>
