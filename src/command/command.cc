@@ -28,6 +28,7 @@
 #include "quixote/query.h"
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
+#include "sancho/syntax.h"
 #include "sql/ast.h"
 #ifdef QUIXOTE_COMMAND_PARQUET
 #include "quixote/parquet.h"
@@ -82,6 +83,8 @@ struct Input {
   std::string name;  // Of the file, for errors. Empty for an argument.
   std::string text;
   bool sancho = false;
+  // Of a program in Sancho: the texts of the files that it uses. Another program can mean other files by the same names.
+  std::map<std::string, std::string> used{};
 };
 
 struct Options {
@@ -223,9 +226,9 @@ class Runner {
     }
   }
 
-  void Sancho(const std::string& text, const std::map<std::string, std::string>& files) {
+  void Sancho(const Input& program) {
     Check();
-    Print(session_.Sancho(text, {}, {}, files).Stream(Most(true)), false);
+    Print(session_.Sancho(program.text, {}, {}, program.used).Stream(Most(true)), false);
   }
 
   void Check() {
@@ -237,6 +240,15 @@ class Runner {
   ExecutionOptions Most(bool alone) const {
     const auto held = runtime_.stats().held_bytes, limit = runtime_.memory_limit(), left = limit - std::min(held, limit);
     return {.memory_limit = std::max<uint64_t>(alone ? left - left / 8 : left / 2, 1)};
+  }
+
+  void Send(std::string_view text) const {
+    while (!text.empty()) {
+      const auto size = interrupt_.Writable(text.size());
+      if (!size) throw Interrupted{};
+      Write(text.substr(0, size));
+      text.remove_prefix(size);
+    }
   }
 
   void Print(ResultStream rows, bool plan) {
@@ -265,11 +277,11 @@ class Runner {
       else
         for (int64_t i = 0; i < batch.length; ++i)
           out += CellText(*schema.children[0], *batch.children[0], i + batch.offset, [](std::string_view text, bool) { return Visible(text, true); }) + "\n";
-      Write(out);
+      Send(out);
       out.clear();
     }
     if (printer) printer->End(out);
-    Write(out);
+    Send(out);
   }
 
   const Runtime& runtime_;
@@ -279,26 +291,27 @@ class Runner {
   bool printed_ = false;
 };
 
-// The texts of all files that a program in Sancho can use, by the names that it has for them. They are relative to its folder, also in a
-// file that uses another one. Something that only looks like such a name does no harm.
-void FindUsed(const std::string& text, const std::filesystem::path& folder, std::map<std::string, std::string>& files) {
-  for (std::size_t at = 0; (at = text.find("from", at)) != text.npos;) {
-    at += 4;
-    const auto quote = text.find_first_not_of(" \t", at);
-    if (quote == text.npos || text[quote] != '"') continue;
-    const auto end = text.find_first_of("\"\n", quote + 1);
-    if (end == text.npos || text[end] != '"') continue;
-    const auto name = text.substr(quote + 1, end - quote - 1);
+// The files that a program in Sancho uses, and those that they use. All names are relative to the folder of the program.
+std::map<std::string, std::string> UsedBy(const Input& program, const std::filesystem::path& folder) {
+  std::map<std::string, std::string> files;
+  std::vector<std::string> names = sancho::UsedFiles(program.text);
+  while (!names.empty()) {
+    const auto name = std::move(names.back());
+    names.pop_back();
     const auto path = folder / detail::PathFromText(name);
     std::error_code error;
-    if (files.contains(name) || !std::filesystem::is_regular_file(path, error)) continue;
-    FindUsed(files[name] = ReadFile(path, name), folder, files);
+    // Of one that is missing the engine says where the program names it.
+    if (name.empty() || files.contains(name) || !std::filesystem::is_regular_file(path, error)) continue;
+    for (auto& next : sancho::UsedFiles(files[name] = ReadFile(path, name))) names.push_back(std::move(next));
   }
+  return files;
 }
 
 // What the engine says is for somebody who writes a program with it. Here there are options for that.
 std::string Advice(const EngineError& error, bool has_folder) {
   std::string text = error.what();
+  if (const auto at = text.find("the caller "); at != text.npos && text.find("there is no file '") < at)
+    return text.erase(at) + "the names of files are relative to the folder of the program";
   if (error.code() != ErrorCode::ResourceLimit) return text;
   constexpr std::string_view other = "; pass a larger memory_limit or use stream()";
   if (const auto at = text.find(other); at != text.npos) text.erase(at, other.size());
@@ -313,20 +326,22 @@ int Run(int count, const char* const* arguments) {
 
   // All inputs are read before the first one runs, so that a wrong name changes nothing.
   std::vector<Input> inputs;
-  const auto standard = [&] { inputs.push_back({"", ReadAll(stdin, "the standard input"), options.sancho}); };
+  const auto add = [&](Input input, const std::filesystem::path& folder) {
+    if (input.sancho) input.used = UsedBy(input, folder);
+    inputs.push_back(std::move(input));
+  };
+  const auto standard = [&] { add({"", ReadAll(stdin, "the standard input"), options.sancho}, {}); };
   if (options.inputs.empty()) {
     if (IsTerminal(stdin)) return Write(kHelp), 0;
     standard();
   }
-  std::map<std::string, std::string> files;
   for (const auto& input : options.inputs) {
     const bool sancho = input.ends_with(".sancho");
     if (input == "-") standard();
     else if (sancho || input.ends_with(".sql")) {
       const auto path = detail::PathFromText(input);
-      inputs.push_back({input, ReadFile(path, input), sancho});
-      if (sancho) FindUsed(inputs.back().text, path.parent_path(), files);
-    } else inputs.push_back({"", input, options.sancho});
+      add({input, ReadFile(path, input), sancho}, path.parent_path());
+    } else add({"", input, options.sancho}, {});
   }
 
   auto settings = RuntimeOptions::HostDefaults();
@@ -347,7 +362,7 @@ int Run(int count, const char* const* arguments) {
   Runner runner(*runtime, session, options.format);
   for (const auto& input : inputs) {
     try {
-      if (input.sancho) runner.Sancho(input.text, files);
+      if (input.sancho) runner.Sancho(input);
       else runner.Sql(input.text);
     } catch (const std::exception& error) {
       // Whatever it says, it was the Ctrl-C.

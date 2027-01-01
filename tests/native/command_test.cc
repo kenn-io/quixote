@@ -13,7 +13,10 @@
 #include "run_test.h"
 #ifndef _WIN32
 #include <cerrno>
+#include <climits>
 #include <csignal>
+#include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -34,14 +37,17 @@ struct Result {
   std::string out, error;
 };
 
-// No argument here may have a double quote, a dollar or a percent sign, so that all shells take it as it is.
+// All texts here are UTF-8, also on Windows, where a narrow text would have the character set of the system.
+fs::path Utf8(const std::string& text) { return fs::path(std::u8string(text.begin(), text.end())); }
+
+// No argument here may have a double quote, a dollar or a percent sign or an end of line, so that all shells take it as it is.
 Result Call(const std::vector<std::string>& arguments, const std::string& input = "") {
   Store("in.txt", input);
   std::string line = "\"" + program + "\"";
   for (const auto& argument : arguments) line += " \"" + argument + "\"";
   line += " < in.txt > out.txt 2> error.txt";
 #ifdef _WIN32
-  const int code = std::system(("\"" + line + "\"").c_str());
+  const int code = _wsystem(Utf8("\"" + line + "\"").c_str());
 #else
   const int status = std::system(line.c_str()), code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
@@ -88,6 +94,9 @@ void WidthsComeFromTheFirstRows() {
   CHECK(lines.starts_with("t     n\n--  ---\nab    0\nab    1\nab    2\n" + std::string(61, 'x') + "    3\nab    4\n"));
   CHECK(lines.ends_with("\nab  1499\nlonger  1500\n"));
   SAME(Call({"SELECT 'üñ' AS name, 1 AS n"}).out, "name  n\n----  -\nüñ    1\n");
+  Store(Utf8("größe.sql"), "SELECT 'ß' AS name");
+  SAME(Call({"größe.sql"}).out, "name\n----\nß\n");
+  CHECK(Has(Call({"größer.sql"}).error, "cannot open größer.sql: "));
 }
 
 void StatementsRunInOneSession() {
@@ -131,8 +140,8 @@ void WrongCallsRunNothing() {
   CHECK(Call({"--version"}).out.starts_with("quixote ") && Call({"--version"}).code == 0);
   const auto help = Call({"-h"});
   CHECK(help.code == 0 && help.out == Call({"--help"}).out && Has(help.out, "--format jsonl"));
-  // What follows -- is no option.
-  SAME(Call({"--", "--a comment\nSELECT 1 AS a"}).out, "a\n-\n1\n");
+  // What follows -- is no option but SQL.
+  CHECK(Call({"--", "-f"}).code == 1);
 }
 
 void NothingReachesTheTerminalAsACommand() {
@@ -165,9 +174,26 @@ void SanchoFindsItsFiles() {
   auto result = Call({view, "programs/main.sancho"});
   SAME(result.error, "");
   SAME(result.out, "twice\n-----\n   42\n");
+  // Another program means another file by the same name. Files use files, and a line can go on below.
+  const std::string uses = "use double from\n    \"library/double.sancho\"\n\ninput trades\n  size : int\n\ntable result: each row of trades\n  twice = double(size)\n";
+  fs::create_directories("other/library");
+  Store("other/library/double.sancho", "use add from \"more/add.sancho\"\nfunction double(x) = add(x, x) + 1000\n");
+  fs::create_directories("other/more");
+  Store("other/more/add.sancho", "function add(x, y) = x + y\n");
+  Store("other/main.sancho", uses);
+  result = Call({"--format", "csv", view, "programs/main.sancho", "other/main.sancho", "programs/main.sancho"});
+  SAME(result.error, "");
+  SAME(result.out, "twice\n42\n\ntwice\n1042\n\ntwice\n42\n");
+  // A program without a file finds its files from the working directory.
+  Store("trades.sql", view);
+  fs::create_directories("library");
+  Store("library/double.sancho", "function double(x) = x * 3\n");
+  SAME(Call({"--sancho", "--format", "csv", "trades.sql", "-"}, uses).out, "twice\n63\n");
+  fs::remove_all("library");
+  result = Call({"--sancho", "trades.sql", "-"}, uses);
+  CHECK(result.code == 1 && Has(result.error, "there is no file 'library/double.sancho'") && !Has(result.error, "caller"));
   const std::string plain = "input trades\n  size : int\n\ntable result: each row of trades\n  more = size + 1\n";
   // With --sancho, the standard input is a program, and the file before it is still SQL.
-  Store("trades.sql", view);
   SAME(Call({"--sancho", "trades.sql", "-"}, plain).out, "more\n----\n  22\n");
   CHECK(Call({"trades.sql", "-"}, plain).code == 1);
   Store("plain.sancho", plain);
@@ -230,6 +256,17 @@ void CtrlCCancels() {
   }
 }
 
+void CtrlCEndsItBesideAReaderThatStandsStill() {
+  const auto child = Start({"SELECT range AS a FROM range(1000000000000)"});
+  // Until the pipe takes no more, which is when the program waits.
+  const int room = 64 << 10;
+  for (int waiting = 0; waiting <= room - 2 * PIPE_BUF; ::sched_yield()) CHECK(!::ioctl(child.out, FIONREAD, &waiting) && !::kill(child.id, 0));
+  CHECK(!::kill(child.id, SIGINT));
+  const int status = Ended(child);
+  ::close(child.out);
+  CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);
+}
+
 void AClosedPipeEndsIt() {
   const auto child = Start({"SELECT range AS a FROM range(1000000000000)"});
   char byte;
@@ -250,7 +287,8 @@ void AFullDiskIsAnError() {
 
 int main(int count, char** arguments) {
   if (count != 2) return 2;
-  program = fs::absolute(arguments[1]).make_preferred().string();
+  const auto path = fs::absolute(arguments[1]).make_preferred().u8string();
+  program.assign(path.begin(), path.end());
   folder = fs::absolute("command-test-" + std::to_string(
 #ifdef _WIN32
       1
@@ -272,6 +310,7 @@ int main(int count, char** arguments) {
 #endif
 #ifndef _WIN32
   RUN(CtrlCCancels());
+  RUN(CtrlCEndsItBesideAReaderThatStandsStill());
   RUN(AClosedPipeEndsIt());
   RUN(AFullDiskIsAnError());
 #endif
