@@ -2280,6 +2280,9 @@ ColumnRange MakeRange(const Chunk& chunk) {
       ReadCodec(static_cast<format::CompressionCodec::type>(chunk.codec)),
       chunk.external, chunk.encrypted, chunk.supported_encodings};
   range.wire_codec = chunk.codec;
+  range.uncompressed_bytes = chunk.uncompressed_bytes;
+  if (chunk.string_bytes) range.logical_string_bytes = *chunk.string_bytes;
+  else if (chunk.literal_strings) range.logical_string_bytes = chunk.uncompressed_bytes;
   range.data_pages = chunk.data_pages;
   if (chunk.offset_index_offset && chunk.offset_index_length) range.offset_index = {*chunk.offset_index_offset, *chunk.offset_index_length};
   // Nobody has checked these numbers yet.
@@ -2304,9 +2307,6 @@ ColumnIndexes MakeIndexes(const Chunk& chunk, bool type_order) {
 
 // `no_sign` says that the file has unsigned integers, also for a column of another type.
 void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool no_sign, bool type_order, ColumnRange& range) {
-  range.uncompressed_bytes = chunk.uncompressed_bytes;
-  if (chunk.string_bytes) range.logical_string_bytes = *chunk.string_bytes;
-  else if (chunk.literal_strings) range.logical_string_bytes = chunk.uncompressed_bytes;
   if (chunk.encrypted || !chunk.statistics || chunk.num_values != rows) return;
   const auto& stats = *chunk.statistics;
   if (stats.null_count && *stats.null_count >= 0 && *stats.null_count <= rows)

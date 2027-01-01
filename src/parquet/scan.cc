@@ -1358,25 +1358,50 @@ class Plan final : public ScanPlan {
     if (column.data_pages) return column.data_pages;
     return group.indexed && column.offset_index.valid(Layout(group).footer_start) ? column.offset_index.length / 18 : 0;
   }
+  // About what the values of a leaf take for a whole row group once they are decoded.
+  static double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column) {
+    const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
+    const auto& type = leaf.path.type;
+    const auto values = positive(column.values);
+    if (!type.has_byte_offsets()) return values * ValueBitWidth(type) / 8;
+    // A text in a dictionary is in the file only once. If the file does not tell how long they are together, this is a guess.
+    constexpr double kUsualText = 32;
+    const auto texts = column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes)
+        : leaf.encoding.fixed ? values * static_cast<double>(leaf.encoding.fixed_length())
+        : std::max(positive(column.uncompressed_bytes), values * kUsualText);
+    return values * type.offset_width() + texts;
+  }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A batch ends with the first page that does. That page is gone before the next
   // column needs one, and those of the columns with larger pages stay. The first `early` columns are read for the conditions,
   // and only their own pages limit such a batch. The others then get it in parts if their pages are smaller.
+  // A nested column is put together for the whole row group, one leaf after the other. A leaf comes in pieces, which are there
+  // until all of them have been copied to one place.
   ReaderNeeds ReaderBytes(const RowGroup& group, std::span<const size_t> columns, size_t early, uint64_t rows) const {
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1));
     // A page takes `growth` times as much once its values are converted. Each column is read from the footer once: to decode its entry
     // takes longer than all of this.
-    struct Seen { ColumnRange column; double pages, width; bool text; double growth; };
+    struct Seen { ColumnRange column; double pages, width; bool text; double growth, nested; };
+    double bytes = 0, largest = 0, passing = 0, texts = 0, pieces = 0, places = 0;
     std::vector<Seen> seen;
-    const auto visit = [&](const ColumnRange& column, double pages, size_t width, bool text, double growth) { seen.push_back({column, pages, static_cast<double>(width), text, growth}); };
+    const auto visit = [&](const ColumnRange& column, double pages, size_t width, bool text, double growth, double nested = 0) { seen.push_back({column, pages, static_cast<double>(width), text, growth, nested}); };
     const auto look = [&](std::span<const size_t> of) {
       seen.clear();
       for (const auto c : of) {
         if (SharesValue(group, c)) continue;
         const auto& type = metadata.schema.fields[c].type;
         if (type.is_nested()) {
-          for (const auto& leaf : group.Nested(c)) visit(leaf, std::max(positive(leaf.data_pages), 1.0), 2 * sizeof(int64_t), false, 1.0);
+          const auto& leaves = Layout(group).leaves[c];
+          const auto ranges = group.Nested(c);
+          double lists = 0;
+          for (size_t i = 0; i < ranges.size(); ++i) {
+            visit(ranges[i], std::max(positive(ranges[i].data_pages), 1.0), 0, false, 1.0, LeafBytes(leaves[i], ranges[i]));
+            const auto depth = leaves[i].path.repetition;
+            lists = std::max(lists, depth ? all + (depth > 1 ? positive(ranges[i].values) : 0) : 0);
+          }
+          // Where each list begins, and whether it is NULL. Those of the leaf that is read exist beside those of the column.
+          places += 2 * (sizeof(int64_t) + 1) * lists;
         } else {
           const auto& encoding = Layout(group).encodings[c];
           const auto growth = encoding.fixed ? (sizeof(uint32_t) + double(encoding.fixed_length())) / encoding.fixed : 1;
@@ -1386,14 +1411,13 @@ class Plan final : public ScanPlan {
         }
       }
     };
-    double bytes = 0, largest = 0, passing = 0, texts = 0;
     double zstd = 0, brotli = 0, gzip = 0;  // The working memory of these. All columns share the first one.
     auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     early = std::min(early, columns.size());
     for (const auto of : {columns.first(early), columns.subspan(early)}) {
       look(of);
-      for (const auto& [column, pages, width, text, growth] : seen) batch = std::min(batch, all / pages);
-      for (const auto& [column, pages, width, text, growth] : seen) {
+      for (const auto& [column, pages, width, text, growth, nested] : seen) batch = std::min(batch, all / pages);
+      for (const auto& [column, pages, width, text, growth, nested] : seen) {
         const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
         const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
         const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
@@ -1402,15 +1426,16 @@ class Plan final : public ScanPlan {
         if (column.codec == Codec::Brotli) brotli += sizeof(parquet_brotli::Decoder) + std::min(3 * size / pages, 24.0 * (1 << 20));
         if (all / pages > batch) bytes += page;
         else largest = std::max(largest, page);
-        // A list has several values in a row. Two batches exist while the stage after this one works on the first.
-        const auto values = batch * std::max(positive(column.values) / all, 1.0) * width;
-        bytes += dictionary + 2 * values;
+        // Two batches exist while the stage after this one works on the first. Those of a nested column are parts of it.
+        const auto values = nested ? nested / all * batch : batch * width;
+        bytes += dictionary + values + (nested ? nested : values);
+        if (pages > 1 || positive(column.values) > 32768) pieces = std::max(pieces, nested);
         passing += values;
         if (text) texts += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
       }
     }
     // A damaged footer can say anything.
-    bytes += texts + largest + zstd + gzip + brotli;
+    bytes += texts + largest + pieces + places + zstd + gzip + brotli;
     const auto whole = [](double n) { return static_cast<uint64_t>(std::min(n, 1e15)); };
     return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1)};
   }
