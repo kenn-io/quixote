@@ -6812,6 +6812,7 @@ class RankGatherState {
       }
       phase_ = Phase::CollectPayload;
       fetch_gate_->store(true, std::memory_order_release);
+      // All have to come to this scan, because it ends only when each has seen its end.
       query.Wake();
       return InvokeResult::Waiting;
     }
