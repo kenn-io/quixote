@@ -91,12 +91,14 @@ void AYearOfTheCalendar(const std::shared_ptr<Runtime>& runtime) {
   const auto estimate = [&](const std::string& from) { return sql::EstimateQueryStats(session.Sql("SELECT * FROM five_years AS s JOIN " + from), {}, true); };
   const auto year = estimate("days ON s.day = days.day WHERE year = 101"), all = estimate("days ON s.day = days.day");
   CHECK(near_to(year.rows, 4015) && near_to(year.base_rows, 20000) && near_to(all.rows, 20000) && near_to(all.base_rows, 20000));
-  // Two keys can grow together. Then the same twentieth of the rows is in the range of both, and not a twentieth of a twentieth.
-  Run(session, {"CREATE TABLE lines AS SELECT range AS receipt, range * 3 AS line FROM range(20000)", "CREATE TABLE first_lines AS SELECT * FROM lines WHERE receipt < 1000"});
-  for (const std::string from : {"lines AS a JOIN first_lines AS b", "first_lines AS a JOIN lines AS b"}) {
-    const auto lines = session.Sql("SELECT * FROM " + from + " ON a.receipt = b.receipt AND a.line = b.line");
-    CHECK(near_to(sql::EstimateQueryStats(lines, {}, true).rows, 1000));
-  }
+  // Two keys can grow together. Then their ranges say nothing about how many rows have both, and it goes by the number of rows alone.
+  Run(session, {"CREATE TABLE lines AS SELECT range AS receipt, range * 3 AS line FROM range(20000)", "CREATE TABLE first_lines AS SELECT * FROM lines WHERE receipt < 1000",
+                "CREATE TABLE early_again AS SELECT range % 1000 AS receipt, range % 1000 * 3 AS line FROM range(20000)"});
+  for (const auto& [early, rows] : std::vector<std::pair<std::string, double>>{{"first_lines", 1000}, {"early_again", 20000}})
+    for (const auto& from : {"lines AS a JOIN " + early + " AS b", early + " AS a JOIN lines AS b"}) {
+      const auto lines = session.Sql("SELECT * FROM " + from + " ON a.receipt = b.receipt AND a.line = b.line");
+      CHECK(near_to(sql::EstimateQueryStats(lines, {}, true).rows, rows));
+    }
   // 25 of the holidays are in these years, with 274 sales. If all 1,000 counted, it would be a hundred times as many.
   const auto some = estimate("holidays ON s.day = holidays.day").rows;
   CHECK(some > 100.0 && some < 1000.0);
