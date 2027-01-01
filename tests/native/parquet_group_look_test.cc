@@ -381,6 +381,38 @@ void LittleMemoryTakesTheWayThatNeedsLess(const Folder& folder) {
   }
 }
 
+// What a look copies is not counted for the query. So it has to be little, whatever it is made of, and it is known before.
+void LooksCopyLittle() {
+  Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  // 1,024 batches with 32 rows each, as from a look at random places.
+  const auto copied = [&](const std::string& columns) {
+    const auto table = session.Sql("SELECT " + columns + " FROM range(32768) AS r(r)").Collect();
+    std::vector<Batch> pieces;
+    const auto owner = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
+    for (const auto& batch : table.batches())
+      for (uint64_t row = 0; row < batch.num_rows(); row += 32) {
+        std::vector<Column> part(Columns(batch).begin(), Columns(batch).end());
+        for (auto& column : part) column.offset += row;
+        pieces.push_back(MakeUncheckedBatch(owner, table.schema(), std::min<uint64_t>(32, batch.num_rows() - row), part));
+      }
+    const std::vector<bool> wanted(table.schema().fields.size(), true);
+    // It fails if it takes more.
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), kMostBytesInOneBatch + (1 << 20));
+    const auto one = InOneBatch(budget, table.schema(), wanted, pieces);
+    if (one) CHECK(Sums(MakeTable(table.schema(), std::make_shared<BudgetResource>(owner), {*one})).SameRows(Sums(table)));
+    return one.has_value();
+  };
+  const auto many = [](const std::string& column, int count) {
+    std::string all;
+    for (int i = 0; i < count; ++i) all += (i ? ", " : "") + column + " AS c" + std::to_string(i);
+    return all;
+  };
+  CHECK(copied("r, r // 7 AS k, 'word ' || r AS t, CASE WHEN r % 3 > 0 THEN r::SMALLINT END AS s, r % 2 = 0 AS b, r::DECIMAL(30, 2) AS d, CASE WHEN r % 5 > 0 THEN 'x' || r % 9 END AS u"));
+  CHECK(copied(many("r + 1", 15)) && !copied(many("r + 1", 17)) && !copied(many("r::DECIMAL(30, 2)", 9)));
+  CHECK(copied(many("'x'", 20)) && !copied(many("'x'", 32)) && !copied("rpad(r::VARCHAR, 200, '.') AS t"));
+  CHECK(!copied("[r] AS l") && !copied("struct_pack(a := r) AS st"));
+}
+
 // Two parts of a query can share the rows that a filter leaves of a table. Then a grouping reads rows that no file and no table has,
 // and without a directory nobody knows how long its texts are. Each part reads a file by itself.
 void SharedRowsHaveNoLengths(const Folder& folder, const Tables& tables) {
@@ -779,6 +811,7 @@ int main() {
     RUN(GroupingsShareTheLimit(folder, tables));
     RUN(WhatNobodySawNeedsMemory(folder));
     RUN(LittleMemoryTakesTheWayThatNeedsLess(folder));
+    RUN(LooksCopyLittle());
     RUN(SharedRowsHaveNoLengths(folder, tables));
     RUN(RepeatedTextsNeedMemory());
     RUN(FixedBytesInAStructNeedMemory());

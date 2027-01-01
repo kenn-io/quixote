@@ -17,6 +17,7 @@ namespace quixote::detail {
 struct QueryData;
 struct PreparedPipeline;
 struct OutputState;
+class QueryBudget;
 
 // Of a grouping with count(DISTINCT x) and other aggregates. Whether one step or two are faster (DistinctInTwoSteps) depends on how
 // many groups there are, and no metadata tell that for a text, for several keys or for an expression. So the query looks at a few
@@ -31,6 +32,11 @@ struct GroupLook {
   uint64_t piece_rows = 0, all_rows = 0, end = 0;  // No position reaches `end`. A file can have rows that are hidden, and these count only there.
   bool filtered = false;  // Then the query first counts the rows that the filter leaves.
 };
+// A query takes nearly as long for a batch with a few rows as for one with thousands. So this copies the wanted columns of these batches
+// into one. Nothing, before it copies any, if they take more than so many bytes in all, because nobody counts them as memory of the query.
+// And nothing if one is nested or a dictionary.
+constexpr uint64_t kMostBytesInOneBatch = 4 << 20;
+std::optional<Batch> InOneBatch(const std::shared_ptr<QueryBudget>&, const Schema&, const std::vector<bool>& wanted, std::span<const Batch>);
 // The columns of the input that these values need, and those that the filters need.
 std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& values, bool filters = true);
 // Null if there are too few rows to matter, or if it takes too long to read some that are spread over all of them.

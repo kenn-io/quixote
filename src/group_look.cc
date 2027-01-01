@@ -62,30 +62,6 @@ uint64_t TextEnd(const Column& column, uint64_t row) {
 }
 uint64_t TextLength(const Column& column, uint64_t row) { return TextEnd(column, row + 1) - TextEnd(column, row); }
 
-// A query takes nearly as long for a batch with a few rows as for one with thousands. So this copies the wanted columns into one batch.
-// Nothing if that is much to copy, or if a column is nested or a dictionary.
-std::optional<Batch> InOneBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, const std::vector<bool>& wanted, std::span<const Batch> batches, uint64_t rows) {
-  constexpr uint64_t kMostBytes = 4 << 20;  // Nobody counts them as memory of the query.
-  uint64_t bytes = 0;
-  BudgetResource resource(budget);
-  std::pmr::vector<ColumnRun> runs(&resource);
-  std::vector<Column> all(schema.fields.size());
-  for (size_t c = 0; c < all.size(); ++c) {
-    if (!wanted[c]) continue;
-    const auto& type = schema.fields[c].type;
-    runs.clear();
-    for (const auto& batch : batches) {
-      const auto& column = Columns(batch)[c];
-      if (column.children || column.value_width) return {};
-      if (type.has_byte_offsets()) bytes += TextEnd(column, batch.num_rows()) - TextEnd(column, 0);
-      AddRun(runs, {&column, column.offset, batch.num_rows()});
-    }
-    if (bytes > kMostBytes) return {};
-    all[c] = CopyRuns(budget, type, runs, rows);
-  }
-  return MakeUncheckedBatch(budget, schema, rows, all);
-}
-
 // So many rows of each piece, or of each second one, from the first or the second one on.
 std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<bool>& wanted, uint64_t rows, size_t first = 0, size_t step = 1) {
   const auto& input = *look.rows->input;
@@ -111,7 +87,7 @@ std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<boo
     all += count;
   });
   if (all < batches.size() * 1024)
-    if (auto one = InOneBatch(budget, input.schema, wanted, batches, all)) batches.assign(1, std::move(*one));
+    if (auto one = InOneBatch(budget, input.schema, wanted, batches)) batches.assign(1, std::move(*one));
   return std::make_shared<Input>(MakeTable(input.schema, resource, std::move(batches)));
 }
 
@@ -123,6 +99,33 @@ bool HasFewValues(const QueryData& rows, std::span<const Expr> keys) {
 }
 
 }  // namespace
+
+std::optional<Batch> InOneBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, const std::vector<bool>& wanted, std::span<const Batch> batches) {
+  uint64_t rows = 0, bytes = 0;
+  for (const auto& batch : batches) rows += batch.num_rows();
+  for (size_t c = 0; c < wanted.size(); ++c) {
+    if (!wanted[c]) continue;
+    const auto& type = schema.fields[c].type;
+    if (type.is_nested()) return {};
+    bytes += rows / 8 + 1 + (type.has_byte_offsets() ? (rows + 1) * type.offset_width() : (rows * ValueBitWidth(type) + 7) / 8);
+    for (const auto& batch : batches) {
+      const auto& column = Columns(batch)[c];
+      if (column.children || column.value_width) return {};
+      if (type.has_byte_offsets()) bytes += TextEnd(column, batch.num_rows()) - TextEnd(column, 0);
+    }
+  }
+  if (bytes > kMostBytesInOneBatch) return {};
+  BudgetResource resource(budget);
+  std::pmr::vector<ColumnRun> runs(&resource);
+  std::vector<Column> all(wanted.size());
+  for (size_t c = 0; c < wanted.size(); ++c) {
+    if (!wanted[c]) continue;
+    runs.clear();
+    for (const auto& batch : batches) AddRun(runs, {&Columns(batch)[c], Columns(batch)[c].offset, batch.num_rows()});
+    all[c] = CopyRuns(budget, schema.fields[c].type, runs, rows);
+  }
+  return MakeUncheckedBatch(budget, schema, rows, all);
+}
 
 std::vector<bool> ColumnsFor(const Input& input, const BoundPlan& keys, bool filters) {
   JoinChild part{std::make_shared<Input>(input), std::make_shared<const BoundPlan>(keys)};
