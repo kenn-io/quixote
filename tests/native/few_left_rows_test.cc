@@ -151,6 +151,15 @@ void TradesFarApart(Session& session) {
     check("a window whose ends are columns", ends.WindowJoin(quotes, number, number, "", "ts", sums, {Col("a"), Col("b")}));
     check("rows without a time or a key", gaps.WindowJoin(quotes, text, text, "at", "ts", sums, {Seconds(-30), Seconds(30)}));
   }
+  // A batch of which a condition leaves only one to four rows.
+  for (const int rows : {1, 2, 3, 4}) {
+    const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM file WHERE (epoch(ts)::BIGINT * 7919) % 50 < " + std::to_string(rows));
+    for (const bool forward : {false, true}) {
+      const auto query = trades.AsofJoin(quotes, {"sym"}, {"sym"}, "at", "ts", {.forward = forward});
+      const auto all = [&] { const Few none(0); return Run(query); }();
+      if (Run(query).rows != all.rows) throw std::runtime_error("batches of " + std::to_string(rows) + " rows: another answer");
+    }
+  }
 }
 }  // namespace
 

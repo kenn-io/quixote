@@ -207,7 +207,7 @@ class OneOfEach {
 };
 }  // namespace
 
-size_t PieceFilter::Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time,
+std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time,
                            const Batch& batch, std::span<uint32_t> chosen) const {
   constexpr uint64_t kOutside = uint64_t{1} << 63;  // No piece has this number, as they are longer than one unit of time if this is needed.
   const auto columns = Columns(batch);
@@ -253,7 +253,7 @@ size_t PieceFilter::Choose(const std::shared_ptr<BudgetResource>& resource, cons
     if (newest ? times[i] < earliest_ : times[i] > latest_) piece = kOutside;
     return each.Add({series[i], piece, times[i], row}, newest, same);
   });
-  if (!fits) return rows;
+  if (!fits) return {};
   const auto middle = some;
   for (const auto& kept : each.kept()) chosen[some++] = kept.row;
   std::ranges::sort(chosen.subspan(middle, some - middle));
@@ -270,13 +270,13 @@ std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& bud
   const auto rows = batch.num_rows();
   std::pmr::vector<uint32_t> chosen(rows + 1, resource.get());
   const auto some = Choose(resource, schema, keys, time, batch, chosen);
-  const bool drops = some <= rows - rows / 4;
+  const bool drops = some && 4 * (rows - *some) >= rows;
   patience_.store(drops ? std::min(patience + 3, kPatience) : std::max(patience - 1, 0), std::memory_order_relaxed);
   if (!drops) return {};
-  chosen.resize(some);
+  chosen.resize(*some);
   const auto columns = Columns(batch);
   std::pmr::vector<Column> out(resource.get());
   for (size_t c = 0; c < columns.size(); ++c) out.push_back(GatherColumn(budget, schema.fields[c], columns[c], chosen));
-  return MakeSinkBatch(budget, schema, some, out);
+  return MakeSinkBatch(budget, schema, *some, out);
 }
 }  // namespace quixote::detail

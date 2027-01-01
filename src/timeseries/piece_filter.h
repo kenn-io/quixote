@@ -38,8 +38,8 @@ class PieceFilter {
  private:
   PieceFilter(const std::shared_ptr<BudgetResource>& resource, Ends::Beyond beyond, int64_t earliest, int64_t latest)
       : resource_(resource), beyond_(beyond), earliest_(earliest), latest_(latest), words_(resource_.get()) {}
-  // Chooses the rows that pass, in their order. Returns how many.
-  size_t Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time, const Batch& batch,
+  // Chooses the rows that pass, in their order. Returns how many, or nothing if they are too many to be worth it.
+  std::optional<size_t> Choose(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys, size_t time, const Batch& batch,
                 std::span<uint32_t> chosen) const;
 
   static constexpr int kPatience = 8;
