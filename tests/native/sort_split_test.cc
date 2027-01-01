@@ -116,8 +116,7 @@ void RandomSorts(const std::filesystem::path& disk, unsigned from, unsigned to) 
     const auto from = "(SELECT i + 0 AS i, " + keys[below(keys.size())] + " AS a, " + keys[below(keys.size())] + " AS b, i * 3 AS c FROM numbers" +
                       (below(3) ? " WHERE i < " : " LIMIT ") + std::to_string(rows) + ") AS t";
     const auto order = " ORDER BY a" + std::string(below(2) ? " DESC" : "") + (below(2) ? " NULLS FIRST" : " NULLS LAST") + (below(2) ? ", b" + std::string(below(2) ? " DESC" : "") : "");
-    // The window keeps all rows. So the sort also writes the rest of the rows that it has kept.
-    const auto sql = below(4) ? "SELECT i, a, b, c FROM " + from + order : "SELECT i, a, max(c) OVER () AS m FROM (SELECT i, a, b, c FROM " + from + order + " LIMIT 1000000) AS s";
+    const auto sql = "SELECT i, a, b, c FROM " + from + order;
     const auto got = OnDisk(sql, 2 + below(5), (rows * (40 + below(80))), seed, below(3) == 0, disk);
     split += got.splits > 0, failed += got.failed, part += got.written && got.written < rows * 32;
     if (got.failed) continue;
@@ -129,6 +128,24 @@ void RandomSorts(const std::filesystem::path& disk, unsigned from, unsigned to) 
     }
   }
   std::cout << "  " << split << " of " << to - from << " have split their rows, " << part << " wrote a part, " << failed << " without enough memory" << std::endl;
+}
+
+// The window keeps all rows that the sort gives out, and its last one decides the values of all. So the sort has to write the rows
+// that it has kept as well. They are the first of all, also among equal ones.
+void TheRestGoesToDiskToo(const std::filesystem::path& disk) {
+  for (const std::string key : {"i * 7919 % 100003", "i % 3"}) {
+    const auto sorted = "SELECT i, a, c FROM (SELECT i + 0 AS i, " + key + " AS a, i * 3 AS c FROM numbers) AS t ORDER BY a";
+    const auto sql = "SELECT i, a, last_value(c) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS m FROM (SELECT i + 0 AS i, " + key +
+                     " AS a, i * 3 AS c FROM numbers) AS t";
+    const auto want = InMemory(sql);
+    for (const size_t contexts : {2, 4}) {
+      const auto alone = OnDisk(sorted, contexts, 3200 << 10, 1, false, disk), below = OnDisk(sql, contexts, 3200 << 10, 1, false, disk);
+      CHECK(alone.splits == 1 && below.splits == 1 && below.written > alone.written * 3 / 2);
+      CHECK(below.rows == want);
+      // With more memory the sort does not split, but it can still write rows while it gives them out.
+      for (const uint64_t kib : {2700, 2900, 3000, 3700, 4500}) CHECK(OnDisk(sql, contexts, kib << 10, unsigned(kib), false, disk).rows == want);
+    }
+  }
 }
 
 // How many rows come decides what the sort writes. It knows that number for a table without a condition.
@@ -144,9 +161,10 @@ void ItWritesFewerRows(const std::filesystem::path& disk) {
   CHECK(some.written < all.written / 2 && some.written < unsure.written && unsure.written < all.written / 3 * 2);
   CHECK(all.rows.size() == 60'000 && some.rows == all.rows && unsure.rows == all.rows);
   // Here it also writes some of the rows that come later, and more than once.
-  CHECK(run("", 2100).written < all.written / 3 * 2 && run(unknown, 2600).written < all.written / 3 * 2);
+  for (const auto& got : {run("", 2100), run(unknown, 2600)}) CHECK(got.written < all.written / 3 * 2 && got.rows == all.rows);
   // With much less memory it begins a split if it does not know that it is no use.
-  CHECK(run(unknown, 1200).splits == 1);
+  const auto useless = run(unknown, 1200);
+  CHECK(useless.splits == 1 && useless.rows == all.rows);
 }
 }  // namespace
 
@@ -155,5 +173,6 @@ int main(int argc, char** argv) {
   const Directory disk;
   if (argc == 3) return RandomSorts(disk.path, unsigned(std::stoul(argv[1])), unsigned(std::stoul(argv[2]))), 0;
   RUN(RandomSorts(disk.path, 0, 60));
+  RUN(TheRestGoesToDiskToo(disk.path));
   RUN(ItWritesFewerRows(disk.path));
 }
