@@ -229,11 +229,23 @@ class RadixGroupState {
   // smaller blocks it piled up, and one context gave back all of it at the end.
   static constexpr size_t kBlockBytes = 64 << 10;
 
+  // Rows say where their text begins in `text`.
+  struct StagedRows {
+    const std::byte* rows;
+    std::string_view text;
+    uint32_t count;
+  };
   struct StagedChunk {
     RawArray<std::byte> rows;  // A vector with a memory resource would copy them byte by byte.
     std::pmr::string text;
     uint32_t count = 0;
     size_t queued_bytes = 0;
+    // A block of deferred rows with texts has several chunks in `rows`, one behind the other, and `text` is empty. See PackChunk.
+    bool packed = false;
+    size_t packed_text = 0;  // So many bytes of it are text.
+
+    size_t text_bytes() const { return packed_text + text.size(); }
+    StagedRows view() const { return {rows.data(), text, count}; }
 
     explicit StagedChunk(std::pmr::memory_resource* r) : rows(r), text(r) {}
   };
@@ -589,7 +601,7 @@ class RadixGroupState {
   uint64_t FreeBytes() const;
   bool EnoughForAPass(size_t rows, size_t bytes) const;
   // The rows of a chunk with their text, without the room that is left in it.
-  size_t DataBytes(const StagedChunk& chunk) const { return chunk.count * layout_.row_stride + chunk.text.size(); }
+  size_t DataBytes(const StagedChunk& chunk) const { return chunk.count * layout_.row_stride + chunk.text_bytes(); }
   void FlushChunkToPartition(WorkerState& w, size_t p);
   // Adds the tile row `src` to row `place` of a chunk if that has the same key
   // and the same columns are null.
@@ -600,7 +612,7 @@ class RadixGroupState {
   // Adds the row's sums, or returns false and changes none if one overflows.
   bool AddStagedSums(std::byte* row, const std::byte* src) const;
   // The bytes of the first text key of a staged row, as begin and end.
-  std::pair<size_t, size_t> HashedTextRange(const StagedChunk& chunk, size_t place) const;
+  std::pair<size_t, size_t> HashedTextRange(const StagedRows& chunk, size_t place) const;
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
   // After the sampled partition has grouped so many rows. Those that came as groups, which a context had made before, have no
@@ -617,6 +629,8 @@ class RadixGroupState {
   static bool MostlyNew(size_t groups, size_t rows);
   void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
+  // Adds the rows of a chunk to the block where they wait, and empties the chunk. Returns whether the block is full.
+  bool PackChunk(StagedChunk& block, StagedChunk& chunk, size_t p);
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
@@ -628,6 +642,11 @@ class RadixGroupState {
   bool GrowsTight(const GroupState& state, uint64_t free) const { return state.ReservedBytes() * num_partitions_ > free; }
   void MergePartitionPartials(size_t p, const Batch& batch);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
+                         std::pmr::vector<int64_t>& kbuf,
+                         std::pmr::vector<uint8_t>& vbuf,
+                         std::pmr::vector<uint32_t>& hbuf,
+                         std::pmr::vector<uint32_t>& gids);
+  void IngestStagedRows(size_t p, const StagedRows& chunk,
                          std::pmr::vector<int64_t>& kbuf,
                          std::pmr::vector<uint8_t>& vbuf,
                          std::pmr::vector<uint32_t>& hbuf,
