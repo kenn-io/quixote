@@ -36,7 +36,7 @@ Four kinds of work help the most:
   program that shows the time is half of the work. Look at data of your own, too, and
   not only at benchmarks.
 - **Tests that could find a wrong answer.** Random queries against a second way to the
-  same result have found most of our faults.
+  same result find faults that nobody looks for.
 
 Comment on an issue before you start so two agents do not spend tokens on the
 same work.
