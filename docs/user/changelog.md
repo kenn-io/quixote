@@ -36,8 +36,8 @@ it has ended. **Two kinds of programs in Sancho have to change: look at the list
 - **A registered table keeps the short form of repeated texts,** such as the categories of pandas and Polars. So a query that returns all of them, such as
   `SELECT * FROM t`, now writes them out itself and needs the memory for that. With a small `query_memory_limit` it can be refused where it worked. Use
   `stream()` or a higher limit (#1484).
-- **On Linux, the dump of a crashed program no longer has the rows of its queries.** In return it ends at once. Until now that took minutes on some systems
-  (#1536).
+- **On Linux, the dump of a crashed program leaves out most of the memory of its queries.** So the program ends at once, which took minutes on some systems.
+  The dump can still have rows: small pieces of query data, the tables of your program, and with `kept_memory_limit=0` all of it (#1536).
 
 ### New in Python { #python-090 }
 
