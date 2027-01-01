@@ -2157,8 +2157,8 @@ void OffsetsOfLongLimits() {
 }
 
 // The projection makes a text of its own, which counts towards the memory limit, and hands on its rows in order. So the memory
-// runs short in the middle of a batch, and equal rows end up in different files. A value made from numbers alone would be
-// computed only after the sort.
+// runs short in the middle of a batch, and equal rows end up in different files. Without the filter, or from numbers alone, the
+// value would be computed only after the sort.
 void EqualRowsKeepTheirOrderInDifferentFiles() {
   constexpr int64_t kRows = 40'000;
   const auto folder = MakeTestDirectory("quixote-sort-equal-rows");
@@ -2168,7 +2168,7 @@ void EqualRowsKeepTheirOrderInDifferentFiles() {
     std::vector<Cell> keys;
     for (int64_t row = 0; row < kRows; ++row) keys.push_back(row / 3000);
     session.RegisterTable("t", session.Sql("SELECT i // 3000 AS k, i AS id, 'a text of 16 byt' AS s FROM range(" + std::to_string(kRows) + ") r(i)").Collect());
-    const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t");
+    const auto rows = session.Sql("SELECT k, id, upper(s) AS s FROM t WHERE id >= 0");
     for (const uint64_t limit : {600, 2000, 5000}) {
       const auto expected = StableOrder(keys, true, true, limit);
       const auto spilled = runtime->stats().total_spilled_bytes;
@@ -3328,9 +3328,10 @@ void ParallelTopKWideRowBudgetTests() {
 
   // 2d. Something else of the query takes half of its memory until the end. If a stage below says that it holds this, as a
   //     grouping does, a few small rows have no reason to go to disk, with a small limit or without one. If none does, as
-  //     with a scan, they still do. So do rows that take more than a third of the other half.
+  //     with a scan, they only stay with a limit, because more rows may come without one. Rows that take more than a third of the
+  //     other half go to disk.
   struct Beside { bool small_limit, says_so; size_t text_bytes; bool spills; };
-  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, true},
+  for (const auto [small_limit, says_so, text_bytes, spills] : {Beside{true, true, 16, false}, {true, false, 16, false}, {true, false, 200 << 10, true},
            {false, true, 16, false}, {false, false, 16, true}, {false, true, 200 << 10, true}})
   for (const bool collect : {true, false}) {
     constexpr int64_t kBatches = 40;

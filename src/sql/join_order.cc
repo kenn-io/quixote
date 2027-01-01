@@ -230,11 +230,15 @@ struct JoinTreeNode {
 
 constexpr double kBuildCost = 4.0;
 constexpr double kProbeCost = 1.0;
+// A lookup takes longer the more rows are kept: the table no longer fits into the caches. Measured, that grows about with the square
+// root of the rows, and by more than this. But a steeper cost outweighs how many rows each join leaves, which the planner only
+// guesses. With twice of it, one of 99 queries took four times as long.
+constexpr double kLookupGrowth = 0.001;
+constexpr double kMostLookup = 3.0;
 constexpr double kOutputCost = 0.5;
 // Of a table in memory whose keys are close together, such as numbers from 1 on. The join then has an array with a place for
-// each key, and no hash table. With 200,000 rows, that takes a seventh of the cycles. But the cost of a lookup grows with the
-// rows that are kept, which this formula leaves out. So this is no lower: with 1, twelve queries of TPC-H got another order,
-// and took 13 % more cycles together.
+// each key, and no hash table. With 200,000 rows, that takes a seventh of the cycles. This is no lower all the same: with 1,
+// twelve queries of TPC-H got another order, and took 13 % more cycles together.
 constexpr double kArrayBuildCost = 2.0;
 constexpr double kMaxArrayBytes = 4 << 20;
 constexpr double kResidualSel = 0.5;
@@ -260,9 +264,10 @@ double SafeAdd(double a, double b) {
 
 double ComputeJoinStepCost(double probe_rows, bool probe_is_parquet,
                            double build_rows, double out_rows, double build_cost = kBuildCost) {
-  double probe_factor = 1.0;
+  double probe_factor = std::min(kMostLookup, 1.0 + kLookupGrowth * std::sqrt(build_rows));
   if (probe_is_parquet && probe_rows > 0.0 && std::isfinite(probe_rows)) {
     const double sel = std::isfinite(out_rows) ? std::clamp(out_rows / probe_rows, 0.0, 1.0) : 1.0;
+    // The scan drops most rows without a partner by itself, and few are looked up. So it hardly matters how many are kept.
     probe_factor = (0.5 + 0.5 * sel) * 0.99;
   }
   const double build_part = SafeMul(build_cost, build_rows);
@@ -664,8 +669,24 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     largest = std::max(largest, leaf.base_rows);
   }
   const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
-  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered))
+  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
+    auto without = leaf_stats;
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
+    // How many values the rows show helps only if that is known of both sides of every equality. With it, a join looks larger. Beside that, one
+    // over a column of which nobody knows anything looks small, because each value of it counts as unique. And that can be the join that
+    // makes billions of pairs, as over a name behind an outer join. So without the one, the other does not count either.
+    const auto is_known = [&](const ExprAst& side) {
+      const auto c = ResolveUniqueLeafColumn(side, leaves);
+      // The number of values alone does not tell. For the key of a grouping it is a guess.
+      return c && (LookupLeafColRange(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx) || LookupLeafColMost(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx));
+    };
+    const bool all_known = std::ranges::all_of(multi, [&](const MultiLeafPred& p) {
+      return p.ast.kind != ExprKind::Binary || p.ast.text != "=" || p.ast.args.size() != 2 || (is_known(p.ast.args[0]) && is_known(p.ast.args[1]));
+    });
+    // Large tables are worth a look for their conditions, too.
+    if (!all_known && !many_rows) leaf_stats = std::move(without);
+    else if (!all_known) for (size_t i = 0; i < n; ++i) leaf_stats[i].col_most = std::move(without[i].col_most);
+  }
 
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();

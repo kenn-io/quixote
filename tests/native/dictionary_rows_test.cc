@@ -63,7 +63,7 @@ struct Coded {
     rows = uint64_t(row);
     table.schema = schema;
     table.rows = rows;
-    table.dictionary_columns = {1, 1, 0, 0};
+    table.dictionary_columns = {2, 2, 0, 0};
     const char* format = shape.small_numbers ? "C" : "i";
     table.open = [this, format](std::span<const size_t> wanted) {
       static const auto keep = [](auto* value) { value->release = nullptr; };
@@ -229,15 +229,36 @@ const std::vector<std::string> kJoins{
     "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i)",
     "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.i = t.i + 100000)",
     "SELECT t.d, t.i, q.most FROM t CROSS JOIN (SELECT max(i) AS most FROM u) q",
+    // The join hands the numbers on to a sort, also through a filter or another join. And a key goes out beside the texts for the sort.
+    "SELECT t.d, t.e, u.v, t.i FROM t JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+    "SELECT d, e, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+    "SELECT d, e, i FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.name = t.d AND u.v = t.v) ORDER BY i DESC",
+    "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i WHERE u.v IS NULL OR u.v > t.v ORDER BY t.i DESC",
+    "SELECT t.d, t.e, u.v, t.i FROM t FULL JOIN u ON t.i = u.i AND t.d = u.name ORDER BY t.i, u.i LIMIT 300",
+    "SELECT t.d, t.e, a.v, b.name, t.i + 1 AS j FROM t JOIN u a ON t.i = a.i LEFT JOIN u b ON t.v = b.i ORDER BY j",
 };
 
-// Here the join reads a text, or the step before it does.
+// Here the join reads a text, or the step before it does, or a condition looks at the entries.
 const std::vector<std::string> kReads{
     "SELECT t.d, t.e, t.i FROM t JOIN u ON t.i = u.i AND t.d = u.name",
     "SELECT t.d, t.e, u.v FROM t JOIN u ON t.d = u.name AND t.i % 50 = 3",
+    "SELECT t.d, octet_length(t.d) AS l, t.e, t.e || t.d AS x, t.i FROM t JOIN u ON t.i = u.i ORDER BY l, x, t.i",
     "SELECT t.d, t.e, u.name, t.i FROM t LEFT JOIN u ON t.i = u.i AND t.e > u.name",
     "SELECT q.d, q.x, q.y, q.z, u.v FROM (SELECT d, d || e AS x, length(d) AS y, d LIKE '%1%' AS z, i FROM t) q JOIN u ON q.i = u.i",
     "SELECT t.d, count(*) AS n FROM t JOIN u ON t.i = u.i GROUP BY t.d",
+    "SELECT i, d, octet_length(d) AS o FROM t WHERE octet_length(d) > 3 ORDER BY i LIMIT 40",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d <> e AND d LIKE '%2%' AND e >= d",
+    "SELECT i, d, e FROM t WHERE octet_length(d) < octet_length(e) ORDER BY i LIMIT 40",
+    "SELECT d, count(*) AS n FROM t WHERE d <> e AND d || e > 'x2' GROUP BY d",
+};
+
+// What is computed from a text with a LIMIT above is computed for the rows that stay. And a condition can compare two texts as they are.
+const std::vector<std::string> kComputed{
+    "SELECT i, d, octet_length(d) AS o FROM t ORDER BY i LIMIT 40",
+    "SELECT i, e, upper(e) AS x, d LIKE '%1%' AS y FROM t ORDER BY v, i LIMIT 40",
+    "SELECT i, upper(d) || e AS x FROM t WHERE v % 3 = 1 ORDER BY i DESC LIMIT 40 OFFSET 5",
+    "SELECT i, d, e FROM t WHERE d < e ORDER BY i DESC LIMIT 15",
+    "SELECT count(*) AS n, sum(i) AS s FROM t WHERE d = e",
 };
 
 void TheSameRowsAsPlainTexts(size_t threads) {
@@ -249,9 +270,36 @@ void TheSameRowsAsPlainTexts(size_t threads) {
     if (++seed % 2 != threads % 2) continue;
     const Coded coded(shape, seed);
     const Both both(coded, runtime);
-    for (const auto* list : {&kSorts, &kJoins})
+    for (const auto* list : {&kSorts, &kJoins, &kComputed})
       for (const auto& sql : *list) both.Check(sql);
     for (const auto& sql : kReads) both.Check(sql, true);
+  }
+}
+
+// The scan writes texts out and tells how long they were. From that the query finds how many rows fit into the next step. If a scan does
+// not tell it, a step soon has only a row or two, and these queries take thousands of steps.
+void StepsByTheLengthOfTheTexts() {
+  auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 20000, .batches = 1, .words = 30, .longest = 900, .nulls = false, .entry_nulls = false, .empty = 9}, 61);
+  const Both both(coded, runtime);
+  for (const std::string sql : {
+           "SELECT d, i FROM t ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT d, i FROM t WHERE i % 2 = 0 ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT i FROM t WHERE starts_with(d, e) OR i > 5 ORDER BY v, i LIMIT 50",
+           "SELECT d, i FROM t WHERE starts_with(d, e) OR i > 5 ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT d, e, i FROM t WHERE starts_with(d, e) OR i % 7 > 5 ORDER BY octet_length(d || e), i LIMIT 50",
+           "SELECT d, i FROM t WHERE upper(d) <> 'X' AND i % 3 = 0 ORDER BY octet_length(d), i LIMIT 50",
+           "SELECT i, CASE WHEN i < 100 THEN repeat(d, 30) ELSE d END AS a FROM t ORDER BY octet_length(a), i LIMIT 50",
+           "SELECT v % 5 AS k, max(upper(d)) AS m FROM t GROUP BY k ORDER BY k",
+           "SELECT v % 5 AS k, max(upper(d)) AS m FROM t WHERE d <> e GROUP BY k ORDER BY k",
+           "SELECT t.i, t.d, u.v FROM t LEFT JOIN u ON upper(t.d) = u.name AND t.i = u.i ORDER BY t.v, t.i LIMIT 50",
+       }) {
+    const auto profile = both.numbers.Sql(sql).Collect({.memory_limit = uint64_t{6} << 20, .profile = true}).profile();
+    uint64_t steps = 0;
+    for (const auto& op : profile->operators)
+      if (op.name == "ArrowScan") steps += op.batches_out;
+    if (!steps || steps > 300) throw std::runtime_error(std::to_string(steps) + " steps: " + sql);
+    both.Check(sql, true);
   }
 }
 
@@ -315,17 +363,34 @@ void JoinsHandOnTheOtherColumns() {
     CHECK(sums.rows == coded.rows && sums.SameRows(Both::Sums(both.texts, sql)));
   }
 }
+
+// The texts of all rows have about 20 MB. The sort has to keep all rows, but the result does not.
+void SortsTakeNumbersFromJoins() {
+  auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 100000, .batches = 1, .words = 50, .longest = 400, .nulls = false, .entry_nulls = false}, 41);
+  const Both both(coded, runtime);
+  for (const std::string sql : {"SELECT t.d, t.i, u.v FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i",
+                                "SELECT d, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i",
+                                "SELECT t.d, t.i, a.v FROM t LEFT JOIN u a ON t.i = a.i AND t.d = a.name LEFT JOIN u b ON t.i = b.i ORDER BY t.v, t.i"}) {
+    detail::RowSums sums;
+    auto stream = both.numbers.Sql(sql).Stream({.memory_limit = uint64_t{12} << 20});
+    while (const auto batch = stream.Next()) sums.Add(*batch);
+    CHECK(sums.SameRows(Both::Sums(both.texts, sql)));
+  }
+}
 }  // namespace
 
 int main() {
   try {
     RUN(TheSameRowsAsPlainTexts(1));
     RUN(TheSameRowsAsPlainTexts(4));
+    RUN(StepsByTheLengthOfTheTexts());
     RUN(SortsThatWriteToDisk(1, false));
     RUN(SortsThatWriteToDisk(4, false));
     RUN(SortsThatWriteToDisk(4, true));
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
+    RUN(SortsTakeNumbersFromJoins());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -51,7 +51,7 @@ Item Edge(std::mt19937& random, const Type& type) {
     Int128 most = 1;
     for (int i = 0; i < digits; ++i) most *= 10;
     std::vector<Int128> values{0, 1, -1, most - 1, 1 - most, most / 10};
-    if (digits > 18) for (const Int128 near : {-1, 0, 1, 2}) values.push_back(INT64_MAX + near), values.push_back(INT64_MIN - near), values.push_back((Int128{1} << 64) + near);
+    if (digits > 18) for (const Int128 step : {-1, 0, 1, 2}) values.push_back(INT64_MAX + step), values.push_back(INT64_MIN - step), values.push_back((Int128{1} << 64) + step);
     item.number = pick(values);
   } else {
     const auto bits = ValueBitWidth(type);

@@ -115,7 +115,8 @@ jobs:
             -DBUILD_TESTING=ON -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_BUILD_PYTHON=OFF
           # The programs of all tests that the next step runs, so that a new test needs no second entry here.
           names='^(query|sort.*|window_frame.*|window_join|topk_cutoff|grouping.*|group_model_.*|grouped_runs|distinct_group|join_rows|join_order|join_range|join_in_one_thread|arrow_dictionary_keys)$'
-          programs=$(sed -nE 's|^add_test\(\[=\[(.*)\]=\] "[^"]*/([^"/]+)".*|\1 \2|p' build/tsan/CTestTestfile.cmake | awk -v names="$names" '$1 ~ names {print $2}' | sort -u)
+          programs=$(sed -nE 's@^add_test\((\[=\[([^]]*)\]=\]|"([^"]*)") ("[^"]*/([^"/]+)"|\[=\[[^]]*/([^]/]+)\]=\]).*@\2\3 \5\6@p' build/tsan/CTestTestfile.cmake | awk -v names="$names" '$1 ~ names {print $2}' | sort -u)
+          test -n "$programs"
           echo "$programs"
           cmake --build build/tsan --target sqltest $programs
           echo "names=$names" >> "$GITHUB_OUTPUT"
