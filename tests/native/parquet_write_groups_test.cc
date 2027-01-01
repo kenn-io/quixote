@@ -254,7 +254,7 @@ void SameBytes() {
 }
 
 void RefusedRequests() {
-  size_t request = 0, runs = 0, failed = 0, single = 0, alone = 0;
+  size_t request = 0, runs = 0, failed = 0;
   for (const auto& sql : kSources) {
     const auto expected = Alone(sql);
     for (const size_t threads : {1, 6}) {
@@ -263,13 +263,18 @@ void RefusedRequests() {
         for (size_t first = 1; first <= asked; first += all ? 1 : 1 + asked / 5) {
           if (request++ % parts != part) continue;
           const bool complete = Same(sql, {threads, 3, 64 << 20, {first, times}}, expected, {ErrorCode::ResourceLimit});
-          ++runs, failed += !complete, single += times == 1, alone += !complete && times == 1;
+          ++runs, failed += !complete;
         }
     }
   }
-  std::cout << "  " << runs << " runs, " << failed << " with the memory error, " << alone << " of them after one of " << single << " single requests" << std::endl;
-  // An encoder begins its column again. Only the stages before it and the small requests of a finished column need theirs.
-  CHECK(alone < single / 3);
+  // An encoder begins its column again. Only the stages before it and the small requests of a finished column need theirs. In a write with
+  // many requests, that is about one in thirty.
+  const auto expected = Alone(kSources[0]);
+  const auto asked = Write(kSources[0], {6, 3}).asked;
+  size_t ended = 0;
+  for (size_t i = 0; i < 24; ++i) ended += !Same(kSources[0], {6, 3, 64 << 20, {1 + asked * i / 24, 1}}, expected, {ErrorCode::ResourceLimit});
+  std::cout << "  " << runs << " runs, " << failed << " with the memory error. Of 24 single requests, " << ended << " end the write" << std::endl;
+  CHECK(ended < 6);
 }
 
 // At the end there is one group, and there are more threads than it has columns. If one of them is refused memory, it may be one
