@@ -1106,7 +1106,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   void CountInput(std::size_t index, uint64_t rows, bool skipped = false) {
     if (distinct_) distinct_->CountInput(index, rows);
     if (census_) groups_[index].read_rows += rows;
-    if (groups_.empty()) return;
+    if (plan_->keys.empty()) return;
     if (skipped) skipped_input_.fetch_add(rows, std::memory_order_relaxed);
     else groups_[index].new_read += rows;
   }
@@ -1243,8 +1243,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     ScanWork scan_work;
     scan_work.filter_profile = output_->filter_op;
     scan_work.scan_profile = output_->scan_op;
-    // Not `distinct_`: another context can let go of that at the end, and this one does not hold the lock yet.
-    scan_work.count_hidden = output_->scan_op || has_distinct_ || !groups_.empty();
+    // Not `distinct_` or `groups_`: another context can change these at the end, and this one does not hold the lock yet.
+    scan_work.count_hidden = output_->scan_op || has_distinct_ || !plan_->keys.empty();
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
