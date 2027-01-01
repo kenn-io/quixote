@@ -41,12 +41,14 @@ class RleDecoder {
   bool ConsumeRepeated(uint32_t value, uint32_t count);
  private:
   void NextRun();
+  void LastOfShortRun();
   template<class T> void Decode(std::span<T> out);
   std::span<const uint8_t> input_;
   const uint8_t* packed_ = nullptr;
   std::array<uint32_t, 8> tail_{};
   uint32_t remaining_ = 0, repeated_ = 0;
   unsigned width_ = 0, tail_begin_ = 0, tail_end_ = 0;
+  bool short_ = false;  // What is left of the input belongs to the packed run before it, and is less than a group.
 };
 
 // The definition levels of a page of a column with one value in each row. The value is there at the highest level. At a lower
