@@ -1040,7 +1040,12 @@ void LeavesRoomBehindAJoinOnDisk() {
     }
     const auto stats = runtime->stats();
     CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
-    return !enough ? Where::TooLittle : stats.total_spilled_bytes ? Where::Disk : Where::Memory;
+    const auto where = !enough ? Where::TooLittle : stats.total_spilled_bytes ? Where::Disk : Where::Memory;
+    // If a check fails, these lines say what each join did.
+    std::fprintf(stderr, "  %zu columns, %llu rows, %zu batches kept, %llu KiB: %s\n", probe.schema().fields.size(),
+                 static_cast<unsigned long long>(probe.num_rows()), kept, static_cast<unsigned long long>(kib),
+                 where == Where::Memory ? "in memory" : where == Where::Disk ? "on disk" : "too little memory");
+    return where;
   };
   const auto build = rows_of(8, 1, 20000), probe = rows_of(8, 7, 4000), one_row = rows_of(8, 7, 1);
   CHECK(run(probe, build, 127, 2400) == Where::Disk);
@@ -1054,8 +1059,15 @@ void LeavesRoomBehindAJoinOnDisk() {
   CHECK(kib < 4096);
   CHECK(run(probe, build, 127, 8192) == Where::Memory);
   // Without any row, a batch of 24 columns takes 3 KiB. The next step keeps so many that this is more than an eighth
-  // of the limit.
-  CHECK(run(rows_of(12, 7, 2000), rows_of(12, 1, 20000), 260, 2400) == Where::Disk);
+  // of the limit. The join has room for two for each thread: one that waits for its turn, and one in the next step. With TBB all
+  // threads have one that waits, so the next step gets no more than one for each. With the plain pool fewer wait, and it takes
+  // more in the next step to need that room.
+#ifdef QUIXOTE_TEST_TBB
+  constexpr std::size_t many = 127;
+#else
+  constexpr std::size_t many = 175;
+#endif
+  CHECK(run(rows_of(12, 7, 4000), rows_of(12, 1, 20000), many, 2400) == Where::Disk);
   std::filesystem::remove(directory);
 }
 
