@@ -812,7 +812,7 @@ class State final : public ScanState {
   const TopKCutoff* cutoff_ = nullptr;
   bool passes_places_ = false;  // Whether the next stage makes a column with the place of each row.
   bool batch_waits_ = false;  // See ScanProjection, also for the next ones.
-  uint64_t consumer_rows_ = 0, consumer_bytes_ = 0;
+  uint64_t made_row_bytes_ = 0, consumer_rows_ = 0, consumer_bytes_ = 0;
   bool key_filter_ = false;
   // The bound of a text key, which selects row groups but no rows.
   const TopKCutoff* text_cutoff_ = nullptr;
@@ -2014,6 +2014,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   (projection.cutoff && projection.cutoff->is_text() ? text_cutoff_ : cutoff_) = projection.cutoff;
   passes_places_ = projection.require_positions;
   batch_waits_ = projection.batch_waits;
+  made_row_bytes_ = projection.made_row_bytes;
   consumer_rows_ = projection.consumer_rows;
   consumer_bytes_ = projection.consumer_bytes;
   if (text_cutoff_) OrderByText();
@@ -2459,6 +2460,9 @@ ReaderNeeds State::Needs(const Range& range) const {
     needs.all += places - needs.passing;
     needs.passing = places;
   }
+  const auto made = needs.rows * made_row_bytes_;
+  needs.all += made;
+  needs.batch += made;
   if (batch_waits_) needs.all += needs.batch;
   return needs;
 }

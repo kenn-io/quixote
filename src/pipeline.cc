@@ -786,7 +786,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                   (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
                    input_->scan->HidesRows())),
         scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
-                    (MaxReadAhead(contexts, budget_->state()->limit) || filtered_)),
+                    (MaxReadAhead(contexts, budget_->state()->limit) ||
+                     (filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))))),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
@@ -981,6 +982,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = rows_stay_;
       parts.batch_waits = !rows_stay_ && !plan_->aggregate && ordered_.ordered();
+      if (!plan_->aggregate)
+        for (const auto& value : plan_->values)
+          if (value->op != Op::Column) parts.made_row_bytes += value->type.has_byte_offsets() ? value->type.offset_width() : (ValueBitWidth(value->type) + 7) / 8;
       parts.consumer_rows = output_->retained_rows / 2;
       parts.consumer_bytes = output_->sink_bytes;
       parts.end_row = RowsEnd();

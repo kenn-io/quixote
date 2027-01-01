@@ -755,6 +755,8 @@ struct ScanProjection {
   bool keeps_rows = false;
   // Each context can keep a batch beside the one that it works on, until the rows before it are out.
   bool batch_waits = false;
+  // What the consumer makes for each row, beside the columns that it passes on.
+  uint64_t made_row_bytes = 0;
   // So many of the rows are in memory at once in the next stage, and it cannot do with fewer. To work on them it takes as much
   // again, and so many bytes.
   uint64_t consumer_rows = 0, consumer_bytes = 0;
