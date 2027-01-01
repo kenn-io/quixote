@@ -3349,6 +3349,19 @@ class SortState {
     });
   }
 
+  // The same for a merge while rows still come. The stages below take memory up and down, and a scan lets a thread read if there is room for
+  // what it needs in all at that moment. A merge that takes this room later would let that thread fail. They can get back to the most that
+  // they have had.
+  bool LeavesNothingBelow() const {
+    if (input_finished_) return false;
+    uint64_t heads = 0;
+    for (const auto& run : external_->runs) if (run.head) heads += OwnBytes(*run.head) + NoteBytes();
+    return budget_->state()->StaysShort([&] {
+      const auto below = Below(), now = below - std::min(below, heads);
+      return budget_->state()->Available() < std::max(most_below_ - std::min(most_below_, now), budget_->state()->limit / 8);
+    });
+  }
+
   // Whether the index of a merge can take one more row. If there is no memory for that, a smaller frame goes out first.
   bool RoomForRow() {
     return order_.rows.size() < order_.rows.capacity() || GetsMemory([&] { order_.rows.reserve(2 * order_.rows.capacity()); });
@@ -3379,7 +3392,7 @@ class SortState {
             external_->refused = 0;
             run.eof = !run.head;
             run.row = 0;
-            if (external_->final_merge && !external_->emitted && LeavesNothingAbove()) MergeFewer(have + 1);
+            if (!external_->emitted && (external_->final_merge ? LeavesNothingAbove() : LeavesNothingBelow())) MergeFewer(have + 1);
           });
           return InvokeResult::Ready;
         }
