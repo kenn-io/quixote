@@ -329,7 +329,8 @@ struct RuntimeState : MemoryObserver {
     if (query.waits_.exchange(false, std::memory_order_acq_rel)) ledger->waiting.fetch_sub(1, std::memory_order_relaxed);
   }
   void WaitsLocked(QueryState& query, int64_t now) noexcept {
-    if (query.waits_.exchange(true, std::memory_order_acq_rel)) return;
+    if (query.waits_.load(std::memory_order_relaxed)) return;
+    query.waits_.store(true, std::memory_order_release);
     query.waits_since_ = now;
     ledger->waiting.fetch_add(1, std::memory_order_relaxed);
   }
@@ -414,22 +415,39 @@ struct RuntimeState : MemoryObserver {
       if (!work(*query)) return;
   }
 
-  void GiveBackLocked(QueryState& query, OpenLook& look) noexcept {
-    query.budget_->GiveBack(query.profiler ? query.profiler->Reservation(0, query.limit_) : 0);
-    query.gave_back_ = true;
+  // What a stream that rests can give back. A profile still needs some. It can have given before: each batch that its reader takes frees
+  // more, and the contexts need not wake for that.
+  static uint64_t Unused(const QueryState& query) noexcept {
+    const auto free = query.budget_->state()->Available();
+    return free - std::min(free, KeptForProfile(query));
+  }
+  static uint64_t KeptForProfile(const QueryState& query) noexcept { return query.profiler ? query.profiler->Reservation(0, query.limit_) : 0; }
+  // Returns false if its reader has come in this moment. The reader says that it reads, and then looks whether memory was given back.
+  // This does both the other way round, so one of the two sees the other.
+  bool GiveBackLocked(QueryState& query, OpenLook& look) noexcept {
+    if (!query.gave_back_.exchange(true, std::memory_order_seq_cst) && query.reading_.load(std::memory_order_seq_cst)) {
+      query.gave_back_ = false;
+      return false;
+    }
+    query.budget_->GiveBack(KeptForProfile(query));
     if (!std::exchange(query.counts_as_giver_, true)) ++givers;
     look.unused.reset();
+    return true;
   }
   // Whether `bytes` fit beside the `taken` ones, or do so once streams that nobody reads have given back what they do not use. Then
   // these give it back, no more of them than it takes. If even all of them are not enough, none does. With `leaves_room`, there
   // has to be enough left for any one of the streams to go on.
   bool FindMemoryLocked(const QueryState& query, uint64_t bytes, uint64_t taken, bool leaves_room, OpenLook& look) noexcept {
     const auto all = options.memory_limit;
-    // Two that can never have memory at the same time take turns.
-    const auto counts = [&](uint64_t missing) { return leaves_room && missing <= all - std::min(all, bytes) ? missing : 0; };
+    // What a stream would have to get back. Two that could never have all of their memory at the same time take turns.
+    const auto missing_to = [&](const QueryState& other, uint64_t unused) -> uint64_t {
+      const auto& state = *other.budget_->state();
+      const auto given = state.given_back.load(std::memory_order_relaxed), whole = state.reservation.load(std::memory_order_relaxed) + given;
+      return leaves_room && whole <= all - std::min(all, bytes) ? given + unused : 0;
+    };
     uint64_t missing = 0;
     if (leaves_room && givers) EachOpen([&](const QueryState& other) {
-      if (other.counts_as_giver_) missing = std::max(missing, counts(other.budget_->state()->given_back.load(std::memory_order_relaxed)));
+      if (other.counts_as_giver_) missing = std::max(missing, missing_to(other, 0));
       return true;
     });
     const auto fits = [&](uint64_t taken, uint64_t missing) {
@@ -441,29 +459,28 @@ struct RuntimeState : MemoryObserver {
     if (!look.unused) {
       look.unused = 0;
       EachOpen([&](const QueryState& other) {
-        if (!other.gave_back_ && Rests(other)) *look.unused += other.budget_->state()->Available();
+        if (Rests(other)) *look.unused += Unused(other);
         return true;
       });
     }
     if (!fits(taken - std::min(taken, *look.unused), 0)) return false;
-    const auto gives = [&](const QueryState& other) { return &other != &query && !other.gave_back_ && IsIdle(other, query, look.Time()); };
-    std::size_t needed = 0;
+    // First it only adds up what there would be, and then they give. A reader can come in between, so this adds up again.
     bool enough = false;
-    EachOpen([&](const QueryState& other) {
-      if (!gives(other)) return true;
-      auto& state = *other.budget_->state();
-      const auto unused = state.Available();
-      taken -= std::min(taken, unused);
-      missing = std::max(missing, counts(unused + state.given_back.load(std::memory_order_relaxed)));
-      ++needed;
-      enough = fits(taken, missing);
-      return !enough;
-    });
-    if (enough) EachOpen([&](QueryState& giver) {
-      if (gives(giver)) GiveBackLocked(giver, look), --needed;
-      return needed > 0;
-    });
-    return enough;
+    for (const bool give : {false, true}) {
+      auto left = taken, room = missing;
+      enough = false;
+      EachOpen([&](QueryState& other) {
+        if (&other == &query || !IsIdle(other, query, look.Time())) return true;
+        const auto unused = Unused(other), needs = missing_to(other, unused);
+        if (!unused || (give && !GiveBackLocked(other, look))) return true;
+        left -= std::min(left, unused);
+        room = std::max(room, needs);
+        enough = fits(left, room);
+        return !enough;
+      });
+      if (!enough) return false;
+    }
+    return true;
   }
   // Whether nobody but the reader of an open result can free memory for this query: no other one runs or is about to end, and all
   // open results that could still give something back are too small.
@@ -503,7 +520,7 @@ struct RuntimeState : MemoryObserver {
           return true;
         }
         EachOpen([&](QueryState& other) {
-          if (&other != &query && !other.gave_back_ && IsIdle(other, query, look.Time())) GiveBackLocked(other, look);
+          if (&other != &query && IsIdle(other, query, look.Time()) && Unused(other)) (void)GiveBackLocked(other, look);
           return true;
         });
         (void)budget.TakeBack(true);
@@ -559,10 +576,13 @@ struct RuntimeState : MemoryObserver {
   void AdmitLocked() noexcept {
     OpenLook look;
     const uint64_t missing = givers ? ReturnMemoryLocked(look) : 0;
+    if (!queued) return;
+    // Once for all that wait, and again after each change. If a query that runs has got more meanwhile, its budget says so.
+    auto promised = ledger->commitments();
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission) continue;
       try {
-        const auto [held, reserved] = ledger->commitments();
+        const auto [held, reserved] = promised;
         const auto held_free = held >= options.memory_limit ? 0 : options.memory_limit - held;
         if (query->limit_ > options.memory_limit) {
           throw EngineError(ErrorCode::ResourceLimit, "query budget exceeds runtime admission limit");
@@ -582,6 +602,7 @@ struct RuntimeState : MemoryObserver {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
         }
         query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get(), query->most_, true);
+        promised = ledger->commitments();
         if (!query->budget_->state()->active) {  // Meanwhile a query that runs has got more.
           query->budget_.reset();
           WaitsLocked(*query, look.Time());

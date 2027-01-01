@@ -192,7 +192,7 @@ class QueryState {
   // Whether the query has not begun, for want of memory, or has given some back and does not have it again. Then the thread that waits
   // for it calls LookForMemory() and comes back after LookTime(). What has given memory back may only be waiting for news from
   // outside, and nobody tells the reader if there is no memory when they come. While it reads, nothing more is given back.
-  bool WaitsForMemory() const noexcept { return waits_.load(std::memory_order_acquire) || gave_back_.load(std::memory_order_acquire); }
+  bool WaitsForMemory() const noexcept { return gave_back_.load(std::memory_order_seq_cst) || waits_.load(std::memory_order_acquire); }
   void LookForMemory() const noexcept;
   std::chrono::nanoseconds LookTime() const noexcept;
   void Export(const Buffer& buffer);

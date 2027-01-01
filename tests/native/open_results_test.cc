@@ -7,6 +7,7 @@
 #include <random>
 #include <thread>
 
+#include "array_fixture.h"
 #include "check.h"
 #include "controlled_source.h"
 #include "query.h"
@@ -15,6 +16,7 @@
 #include "run_test.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "scan.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -74,7 +76,7 @@ void OneThreadReadsManyResults(uint32_t seed) {
   std::mt19937 random(seed);
   std::vector<Open> open;
   for (int i = 0; i < 12; ++i) {
-    open.push_back({(i % 3 ? engine.Numbers() : engine.Sorted(kRows / 2)).Stream()});
+    open.push_back({(i % 3 ? engine.Numbers() : engine.Sorted(kRows / 2)).Stream({.profile = random() % 2 == 0})});
     if (random() % 4) CHECK(open.back().Read());
     CHECK(Works(engine));
   }
@@ -208,6 +210,12 @@ void TwoThatNeverFitTogetherTakeTurns() {
   Open a{engine.Numbers().Stream({.memory_limit = 50 * M})}, b{engine.Numbers().Stream({.memory_limit = 50 * M})};
   for (bool any = true; any;) any = a.Read() | b.Read();
   CHECK(a.rows == kRows && b.rows == kRows);
+  // Also if one of them holds much. What it does not hold alone would fit beside the other, but not all that it may use.
+  Open sorted{engine.Sorted(500'000).Stream({.memory_limit = 40 * M})};
+  CHECK(sorted.Read() && engine.used() > 4 * M);
+  Open c{engine.Numbers().Stream({.memory_limit = 40 * M})};
+  for (bool any = true; any;) any = c.Read() | sorted.Read();
+  CHECK(c.rows == kRows && sorted.rows == 500'000);
 }
 
 // It had to give memory back, and the others that have it hold on to it. What is left is enough to go on. And while it rests with less
@@ -224,6 +232,69 @@ void AReaderGoesOnWithLess(bool in_turns) {
   CHECK(large.ReadAll() == 1'400'000);
 }
 
+// A source with two batches of one row. The second comes at some time, and then somebody from outside wakes the query. No source of the
+// engine does that now: each of them keeps a task of the query busy until there is news.
+struct LateScan : ScanPlan {
+  Schema fields{{{"x", Type::Int64, false, {}}}, {}};
+  mutable std::atomic<bool> ready{false};
+  mutable std::atomic<QueryState*> query{nullptr};
+  const Schema& schema() const override { return fields; }
+  struct State : ScanState {
+    const LateScan& plan;
+    std::optional<Batch> batch;
+    uint64_t rows = 0;
+    explicit State(const LateScan& plan) : plan(plan) {}
+    std::optional<uint64_t> NextOrdinal(size_t) const override { return rows; }
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { return {}; }
+    ScanResult Next(QueryState& query, size_t, uint64_t, ScanWork&) override {
+      plan.query = &query;
+      if (rows == 2) return {ScanStatus::Finished, {}, 0, 0};
+      if (rows == 1 && !plan.ready) return {ScanStatus::Waiting, {}, 0, 0};
+      batch = FixtureBatch(plan.fields, {{static_cast<int64_t>(rows)}});
+      return {ScanStatus::Ready, Columns(*batch), 1, rows++};
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t, std::span<const ScanKeyFilter>) const override {
+    return std::make_unique<State>(*this);
+  }
+};
+
+// The reader sleeps already when the news come, and then there is no memory to go on. Nobody tells the reader, so it has to look by itself.
+void NewsFromOutsideComeWhileSomebodyReads() {
+  Engine engine;
+  const auto source = std::make_shared<LateScan>();
+  Open late{QueryAccess::Make(engine.session, std::make_shared<Input>(source)).Stream({.max_contexts = 1})};
+  CHECK(late.Read());
+  Open other{engine.Numbers().Stream({.memory_limit = 60 * M})};
+  // The first one gives its memory to the second, which another thread reads then. So that one keeps it for a while.
+  OnAnotherThread([&] { CHECK(other.Read()); });
+  CHECK(engine.reserved() > 60 * M && engine.reserved() < engine.limit);
+  std::atomic<bool> reading{false};
+  std::thread reader([&] {
+    reading = true;
+    CHECK(late.Read() && late.rows == 2);
+  });
+  while (!reading) std::this_thread::yield();
+  source->ready = true;
+  source->query.load()->Wake();
+  Forward(kUntilIdle);
+  reader.join();
+  CHECK(!late.Read() && other.ReadAll() == kRows);
+}
+
+// Each of them asks for a quarter of the memory, and looks at no more than it has to while it waits.
+void ManyQueriesWait() {
+  Engine engine;
+  Open open{engine.Numbers().Stream()};
+  CHECK(open.Read());
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 200; ++t)
+    threads.emplace_back([&] { for (int i = 0; i < 5; ++i) CHECK(Works(engine)); });
+  for (auto& thread : threads) thread.join();
+  CHECK(open.ReadAll() == kRows);
+}
+
 // The budget itself.
 void GivingBackAndTakingBack() {
   auto ledger = std::make_shared<MemoryLedger>();
@@ -237,9 +308,14 @@ void GivingBackAndTakingBack() {
   };
   {
     QueryBudget a(ledger, 60);
-    CHECK(claim(a, 10) == "ok");
+    CHECK(claim(a, 30) == "ok");
     a.GiveBack(0);
-    CHECK(ledger->counters.active_reserved_bytes == 10 && ledger->idle_results == 1 && ledger->idle_bytes == 10);
+    CHECK(ledger->counters.active_reserved_bytes == 30 && ledger->idle_results == 1 && ledger->idle_bytes == 30);
+    // The reader has taken a batch.
+    a.state()->ReleaseWorking(20);
+    CHECK(a.state()->Available() == 20 && ledger->counters.active_reserved_bytes == 30);
+    a.GiveBack(0);
+    CHECK(ledger->counters.active_reserved_bytes == 10 && ledger->idle_results == 1 && ledger->idle_bytes == 10 && a.state()->given_back == 50);
     {
       QueryBudget b(ledger, 80, std::nullopt, nullptr, 0, true);
       CHECK(b.state()->active && !a.TakeBack(false) && a.state()->Available() == 0);
@@ -289,7 +365,11 @@ void ManyThreads(uint32_t seed, bool large_limits) {
         open.push_back(std::move(one));
       };
       const auto go_on = [&](Open& one) {
-        try { return !one.failed && one.Read(); } catch (const EngineError& error) {
+        try {
+          if (one.failed || one.Read()) return !one.failed;
+          CHECK(one.rows == 100'000);
+          return false;
+        } catch (const EngineError& error) {
           CHECK(large_limits && std::string(error.what()).find("gave memory back while nobody read its rows") != std::string::npos);
           one.failed = true;
           return false;
@@ -326,6 +406,8 @@ int main() {
   RUN(AReaderWaitsForQueriesThatRun());
   RUN(TwoThatNeverFitTogetherTakeTurns());
   for (const bool in_turns : {false, true}) RUN(AReaderGoesOnWithLess(in_turns));
+  RUN(NewsFromOutsideComeWhileSomebodyReads());
+  RUN(ManyQueriesWait());
   RUN(GivingBackAndTakingBack());
   // Nobody else is there to move it: each look takes two milliseconds.
   settings.now = [] { return clock_now.fetch_add(2'000'000); };
