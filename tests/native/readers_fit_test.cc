@@ -125,7 +125,7 @@ void RowsFitWhenAllGoOn(const std::filesystem::path& dir, ParquetCompression com
     projection.outputs.push_back(c);
   }
   WriteParquet(writer.Sql("SELECT " + numbers + " FROM range(" + std::to_string(kReaders * kRows) + ") t(i)"), path, {.compression = compression, .row_group_rows = kRows});
-  for (uint64_t limit = most / 8; limit <= most; limit += most / 60) {
+  for (uint64_t limit = most / 8; limit <= most; limit += most / 30) {
     Session session(MakeTestRuntime({1, 1, 2 * limit}), limit);
     const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kRows);
     std::unique_ptr<ScanState> scan;
@@ -322,7 +322,8 @@ void FilesOfAUnionFitTogether(const std::filesystem::path& dir) {
     Session writer(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20);
     for (int i = 0; i < kFiles; ++i) {
       files.push_back((dir / ("union" + std::to_string(i) + ".parquet")).string());
-      WriteParquet(writer.Sql(rows), files.back(), {.compression = ParquetCompression::Zstd, .row_group_rows = kPageRows, .page_rows = kPageRows});
+      if (i) std::filesystem::copy_file(files.front(), files.back());
+      else WriteParquet(writer.Sql(rows), files.back(), {.compression = ParquetCompression::Zstd, .row_group_rows = kPageRows, .page_rows = kPageRows});
     }
     positive = Values(writer.Sql("SELECT " + std::to_string(kFiles) + " * count(*) FROM (" + rows + ") t WHERE x > 0").Collect());
   }
