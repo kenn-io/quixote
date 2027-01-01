@@ -32,6 +32,7 @@
 #include "sort.h"
 #include "test_platform.h"
 #include "timeseries/asof_join.h"
+#include "timeseries/series_probe.h"
 #include "window.h"
 
 using namespace quixote;
@@ -221,15 +222,24 @@ void LeftSideAfterTheRightOne() {
   }, {2});
 }
 
+// The same for as-of joins, with an index and as if there were no memory for one. Without an index, two wakes stand in for each other:
+// one for whoever waits for room, and one after each step. If both are gone, the query stands still.
 void AsofJoins() {
-  for (const bool left : {false, true})
-    ForEachOrder(std::string("the ") + (left ? "left" : "right") + " side of an as-of join", [&](size_t contexts, uint64_t seed) {
-      Fixture f(seed, contexts);
-      const auto plan = QueryAccess::Data(f.session.Sql("SELECT k FROM t").AsofJoin(f.session.Sql("SELECT k AS m FROM t"), {}, {}, "k", "m")).input->join;
-      const auto one = Complete(Batches(1, 50).front()), many = Channel(), output = Channel();
-      auto join = MakeAsofPipeline(plan, left ? many : one, left ? one : many, output, std::make_shared<std::atomic<bool>>(false), contexts);
-      CHECK(CountRows(f.Run(std::move(join), output, {many, Batches(20, 10)})) == (left ? 200 : 50));
-    });
+  struct WithoutIndex {
+    explicit WithoutIndex(bool always) { series_step_rows.spill = always; }
+    ~WithoutIndex() { series_step_rows.spill = false; }
+  };
+  const Directory directory;
+  for (const bool index : {true, false})
+    for (const bool left : {false, true})
+      ForEachOrder(std::string("the ") + (left ? "left" : "right") + " side of an as-of join" + (index ? "" : " without an index"), [&](size_t contexts, uint64_t seed) {
+        Fixture f(seed, contexts, kLimit, index ? std::filesystem::path() : directory.path);
+        const auto plan = QueryAccess::Data(f.session.Sql("SELECT k FROM t").AsofJoin(f.session.Sql("SELECT k AS m FROM t"), {}, {}, "k", "m")).input->join;
+        const auto one = Complete(Batches(1, 50).front()), many = Channel(), output = Channel();
+        const WithoutIndex without(!index);
+        auto join = MakeAsofPipeline(plan, left ? many : one, left ? one : many, output, std::make_shared<std::atomic<bool>>(false), contexts);
+        CHECK(CountRows(f.Run(std::move(join), output, {many, Batches(20, 10)})) == (left ? 200 : 50));
+      });
 }
 
 // Without the wake, a subquery with two rows would stand still and not give its error.
