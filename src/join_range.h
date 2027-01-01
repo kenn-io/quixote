@@ -85,14 +85,17 @@ class RangeSearch {
   // an error. Then the join tests the rows of the block one by one. Not while the caller has a Reading.
   bool Bind(size_t context, const Batch& probe, uint64_t begin, uint32_t count) noexcept;
 
-  // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, since the thread that needs the
-  // memory waits for it.
+  // Keeps the memory of the order while a thread reads it. Whoever has one must not allocate, see `spare_readings`.
   class Reading {
    public:
     Reading() = default;
     Reading(Reading&& other) noexcept : reader_(std::exchange(other.reader_, nullptr)) {}
     Reading& operator=(Reading&&) = delete;
-    ~Reading() { if (reader_) reader_->reads.store(false, std::memory_order_release); }
+    ~Reading() {
+      if (!reader_) return;
+      --spare_readings;
+      reader_->reads.store(false, std::memory_order_release);
+    }
     explicit operator bool() const noexcept { return reader_; }
 
    private:

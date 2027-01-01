@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "batch.h"
@@ -18,6 +19,7 @@
 #include "chosen_order.h"
 #include "join.h"
 #include "join_range.h"
+#include "memory.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -569,7 +571,10 @@ std::size_t StepsWhileOneSorts(bool long_sort) {
         order->Seed(seed);
         RangeLimits().before_publish = [] {
           RangeLimits().before_publish = nullptr;
+          // Here this thread does what other threads would do, and those do not read the order that this one reads.
+          const auto readings = std::exchange(detail::spare_readings, 0);
           steps += order->RunOthers();
+          detail::spare_readings = readings;
         };
         const auto rows = run(sql);
         RangeLimits().before_publish = nullptr;
@@ -598,4 +603,6 @@ int main() {
   std::size_t steps = 0;
   RUN(steps = StepsWhileOneSorts(false));
   RUN(CHECK(StepsWhileOneSorts(true) < steps / 2));
+  // Such a query would wait for itself if its memory ran out just then.
+  RUN(CHECK(detail::BudgetState::asked_while_reading == 0));
 }

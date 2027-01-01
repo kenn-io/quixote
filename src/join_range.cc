@@ -314,6 +314,7 @@ RangeSearch::Reading RangeSearch::Read(size_t context) noexcept {
   auto& reader = readers_[context];
   reader.reads.store(true, std::memory_order_seq_cst);
   Reading reading(&reader);
+  ++spare_readings;
   if (gone_.load(std::memory_order_seq_cst)) return {};
   return reading;
 }
@@ -377,11 +378,12 @@ void RangeSearch::Prepare(size_t context, std::span<const Batch> build, uint32_t
       // Without a begin or an end, a row fits nobody. No number can stand for that, since each can be a value.
       if (has_differences_) {
         for (size_t c = 0; c < columns.size(); ++c) {
-          std::pmr::vector<uint8_t> missing(count, resource_.get());
-          VisitNulls(columns[c], count, [&](size_t i) { missing[i] = 1; });
+          const auto& column = columns[c];
+          const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
           auto& [least, most] = extremes_[c];
           const auto* numbers = (c ? ends_ : keys_) + begin;
-          for (size_t i = 0; i < count; ++i) if (!missing[i]) least = std::min(least, numbers[i]), most = std::max(most, numbers[i]);
+          for (size_t i = 0; i < count; ++i)
+            if (!valid || bits::GetBit(valid, column.offset + i)) least = std::min(least, numbers[i]), most = std::max(most, numbers[i]);
         }
       }
       for (const auto& column : columns)
