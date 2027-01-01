@@ -143,6 +143,12 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
+Expr detail::ExprAccess::LookUpKey(Expr key) {
+  const auto* e = key.node_.get();
+  while (e->op == Op::Cast && e->left) e = e->left.get();
+  const bool computes = e->op == Op::Add || e->op == Op::Subtract || e->op == Op::Multiply || e->op == Op::Negate;
+  return computes ? Make({.op = Op::LookUpKey, .left = key.node_}) : key;
+}
 Expr detail::ExprAccess::NullIfNested(Expr a, Type type, Expr b, bool only_nulls) {
   return Make({Op::NullIf, {}, only_nulls ? kCastOfSql | kCastOnlyNulls : kCastOfSql, std::move(type), a.node_, b.node_});
 }
@@ -860,6 +866,9 @@ void PromoteLengths(std::initializer_list<std::span<Binding>> values) {
 }
 
 bool CanOverflow(const BoundExpr& e);
+
+// See ExprAccess::LookUpKey. If the key is converted to a wider type, it is computed there, where it can have a partner.
+std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key);
 
 // For two values that no operator `op` takes, or no comparison.
 [[noreturn]] void ThrowOperands(Op op, const Type& a, const Type& b) {
@@ -1731,6 +1740,11 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     result->nullable = left.field.nullable || op != Op::Count;
     result->type = op == Op::StringAgg ? item : AggregateType(op, item);
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }();
+  if (node.op == Op::LookUpKey) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    auto key = KeyThatFits(left.expr);
+    const bool nullable = key->nullable;
+    return {std::move(key), {left.field.name, left.field.type, nullable}};
   }();
   if (node.op == Op::NullIf) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto right = Bind(*node.right, input, false, extract);
@@ -2762,6 +2776,31 @@ bool CanOverflow(const BoundExpr& e) {
   const auto type = IntegerRange(e.type);
   return least < type.first || most > type.second;
 }
+std::shared_ptr<const BoundExpr> KeyThatFits(const std::shared_ptr<const BoundExpr>& key) {
+  auto e = key;
+  const auto holds = [](const Type& type, const Type& other) {
+    return type.integer_bits() && other.integer_bits() && IntegerRange(type).first <= IntegerRange(other).first && IntegerRange(type).second >= IntegerRange(other).second;
+  };
+  while (e->op == Op::Cast && holds(e->type, e->left->type)) e = e->left;
+  if (!e->can_overflow || CanFailOnAnyRow(*e->left, Overflow::Fails) || (e->right && CanFailOnAnyRow(*e->right, Overflow::Fails))) return key;
+  auto wide = std::make_shared<BoundExpr>(*e);
+  const auto widen = [&](std::shared_ptr<const BoundExpr>& operand) {
+    if (!operand || operand->type == key->type) return;
+    auto cast = std::make_shared<BoundExpr>(BoundExpr{Op::Cast, key->type, operand->nullable});
+    cast->left = operand;
+    operand = std::move(cast);
+  };
+  if (e->type != key->type) {
+    wide->type = key->type;
+    widen(wide->left);
+    widen(wide->right);
+    wide->can_overflow = CanOverflow(*wide);
+  }
+  if (!wide->can_overflow) return wide;
+  auto out = std::make_shared<BoundExpr>(BoundExpr{Op::LookUpKey, key->type, true});
+  out->left = std::move(wide);
+  return out;
+}
 bool NeverZero(const BoundExpr& expr) {
   const auto& e = WithoutIntegerCasts(expr);
   if (e.op == Op::Literal && e.type.id() == TypeId::Decimal128) return e.decimal != 0;
@@ -2873,6 +2912,8 @@ int Direction(const BoundExpr& e) {
 
 bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
+  // Its last step gives NULL where it fails. What is in its operands now can be more than when it was made.
+  if (e.op == Op::LookUpKey) return CanFailOnAnyRow(*e.left->left, overflow) || (e.left->right && CanFailOnAnyRow(*e.left->right, overflow));
   // The operand of another operator, unlike a result, is not stored as text.
   const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
@@ -2906,6 +2947,7 @@ Int128 LargestInteger(const BoundExpr& e) {
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
   const auto may = [](const auto& part) { return part && MayOverflow(*part); };
+  if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
   return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
 }
 

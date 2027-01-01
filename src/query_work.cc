@@ -24,7 +24,7 @@ std::optional<double> CountedOperation(Op op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: case Op::Alias: return 0;
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: case Op::Cast:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::Between: case Op::IsIn:
-    case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull: case Op::IfElse: case Op::NullIf: case Op::Coalesce:
+    case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull: case Op::IfElse: case Op::NullIf: case Op::Coalesce: case Op::LookUpKey:
     case Op::CountRows: case Op::Count: case Op::Sum: case Op::Avg: case Op::Min: case Op::Max:
     case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct: return 2;
     case Op::Divide: case Op::IntDivide: case Op::Modulo: case Op::Round: case Op::DateAddDays: case Op::DateAddInterval:
