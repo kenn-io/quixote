@@ -364,6 +364,29 @@ void JoinsHandOnTheOtherColumns() {
   }
 }
 
+// With little memory the scan takes few rows at a time if their texts are long. But here only the numbers of the texts go through the join to
+// the sort or the grouping, and a row of those is short.
+void LongTextsDoNotMakeShortSteps() {
+  auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 40000, .batches = 1, .words = 30, .longest = 900, .nulls = false, .entry_nulls = false, .empty = 9}, 61);
+  const Both both(coded, runtime);
+  const auto check = [&](const std::string& sql, bool few) {
+    const auto profile = both.numbers.Sql(sql).Collect({.memory_limit = uint64_t{6} << 20, .profile = true}).profile();
+    uint64_t steps = 0;
+    for (const auto& op : profile->operators)
+      if (op.name == "ArrowScan") steps += op.batches_out;
+    if (!steps || (steps <= 30) != few) throw std::runtime_error(std::to_string(steps) + " steps: " + sql);
+    both.Check(sql, true);
+  };
+  check("SELECT i FROM (SELECT d, i FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i LIMIT 50) q WHERE d > ''", true);
+  check("SELECT t.i, t.d FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i LIMIT 50", true);
+  check("SELECT t.d, count(*) AS n FROM t LEFT JOIN u ON t.i = u.i GROUP BY t.d ORDER BY n, t.d LIMIT 5", true);
+  check("SELECT d, i FROM t WHERE d <> 'x' AND EXISTS (SELECT 1 FROM u WHERE u.name = t.d) ORDER BY v, i LIMIT 50", true);
+  // These joins write out the text of each row. So they get only a few rows at a time.
+  check("SELECT t.v % 5 AS k, max(t.d || coalesce(u.v, 0)) AS m FROM t LEFT JOIN u ON t.i = u.i GROUP BY k ORDER BY k", false);
+  check("SELECT t.i, t.d || 'x' AS e FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i LIMIT 50", false);
+}
+
 // The texts of all rows have about 20 MB. The sort has to keep all rows, but the result does not.
 void SortsTakeNumbersFromJoins() {
   auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
@@ -391,6 +414,7 @@ int main() {
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
     RUN(SortsTakeNumbersFromJoins());
+    RUN(LongTextsDoNotMakeShortSteps());
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

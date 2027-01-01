@@ -187,8 +187,9 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
-  // Set during planning. The next stage is a sort. It writes such texts out only for the rows that it returns.
-  bool before_sort = false;
+  // Set during planning. The consumer never writes out the texts of a whole batch that come as numbers: a sort or a grouping, or a join that
+  // hands them on to such a step. Then such a text counts as the number that it is.
+  bool keeps_numbers = false;
   // Bitmask of output columns with texts that the consumer does not read,
   // except for whether they are NULL.
   uint64_t counted_text = 0;
