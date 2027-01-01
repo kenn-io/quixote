@@ -2166,6 +2166,413 @@ void IdleMergeContextSleeps() {
   CHECK(std::ranges::all_of(counts, [](Cell count) { return count == 2; }));
 }
 
+// Exercises the lock-free grouped scan path across Skipped/Yield statuses,
+// predicate filtering, mid-scan radix activation (with an already-finished
+// context and an in-flight context), COUNT(DISTINCT), mid-scan I/O error,
+// cancellation, and re-invocation of an already-finished context.
+void DirectScanGroupHandlesTransitions() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+
+  // Subcase 1: Filtered grouped scan with Skipped and Yield steps across 4 contexts.
+  {
+    constexpr size_t contexts = 4;
+    constexpr int64_t kGroups = 32;
+    std::vector<Batch> batches;
+    for (size_t c = 0; c < contexts; ++c) {
+      std::vector<Cell> keys, vals;
+      for (int64_t i = 0; i < 640; ++i) {
+        keys.push_back((i + static_cast<int64_t>(c)) % kGroups);
+        // Half positive, half non-positive (filtered out by v > 0).
+        vals.push_back((i % 2 == 0) ? (i % 7 + 1) : -1);
+      }
+      batches.push_back(FixtureBatch(schema, {keys, vals}));
+    }
+    struct SkippingScan : BatchPerContext {
+      explicit SkippingScan(std::vector<Batch> b) : BatchPerContext(std::move(b), 64) {}
+      struct State : BatchPerContext::State {
+        std::vector<size_t> filters;
+        std::vector<std::vector<Column>> filter_cols, hydrated_cols;
+        std::vector<size_t> steps;
+        std::vector<uint64_t> last_begin;
+        State(const SkippingScan& in, ScanProjection proj)
+            : BatchPerContext::State(in, std::move(proj.outputs)),
+              filters(proj.filtering ? std::move(proj.filters) : outputs),
+              filter_cols(in.batches.size()),
+              hydrated_cols(in.batches.size()),
+              steps(in.batches.size()),
+              last_begin(in.batches.size()) {}
+        ScanResult Next(QueryState&, std::size_t index, uint64_t max_rows, ScanWork&) override {
+          const auto step = steps[index]++;
+          if (step == 1) return {ScanStatus::Skipped, {}, 16, 0};
+          if (step == 3) return {ScanStatus::Yield, {}, 0, 0};
+          const auto& batch = input.batches[index];
+          if (positions[index] == batch.num_rows()) {
+            ++input.finished;
+            return {ScanStatus::Finished, {}, 0, 0};
+          }
+          const auto rows = std::min<uint64_t>(max_rows, std::min<uint64_t>(64, batch.num_rows() - positions[index]));
+          last_begin[index] = positions[index];
+          filter_cols[index].clear();
+          for (const size_t c : filters) {
+            filter_cols[index].push_back(Columns(batch)[c]);
+            filter_cols[index].back().offset += positions[index];
+          }
+          const auto first = std::exchange(positions[index], positions[index] + rows);
+          return {ScanStatus::Ready, filter_cols[index], rows, (index << 32) + first};
+        }
+        ScanOutput Hydrate(std::size_t index, uint32_t, std::span<const uint32_t>) override {
+          const auto& batch = input.batches[index];
+          hydrated_cols[index].clear();
+          for (const size_t c : outputs) {
+            hydrated_cols[index].push_back(Columns(batch)[c]);
+            hydrated_cols[index].back().offset += last_begin[index];
+          }
+          return {hydrated_cols[index], false};
+        }
+      };
+      std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection& projection,
+                                      std::size_t contexts, std::span<const ScanKeyFilter>) const override {
+        CHECK(contexts == batches.size());
+        return std::make_unique<State>(*this, projection);
+      }
+    };
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto filtered = BindFilter(BindInput(schema), Lit(int64_t{0}).Less(Col("v")));
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(filtered, {Col("k")}, {CountRows(), Col("v").Sum()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(std::make_shared<SkippingScan>(batches)),
+                               plan, output, true, contexts, 32 << 20).invoke;
+    auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      return output->complete.load(std::memory_order_acquire) ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, contexts);
+    query->Wait();
+    CHECK(output->table && output->table->num_rows() == kGroups);
+    const auto counts = Values(*output->table, 1);
+    const auto sums = Values(*output->table, 2);
+    int64_t total_count = 0, total_sum = 0;
+    for (const auto& c : counts) total_count += *c;
+    for (const auto& s : sums) total_sum += *s;
+    // Each context has 320 positive rows: i = 0, 2, ..., 638; sum of (i % 7 + 1).
+    int64_t expected_sum = 0;
+    for (int64_t i = 0; i < 640; i += 2) expected_sum += (i % 7 + 1);
+    CHECK(total_count == static_cast<int64_t>(contexts) * 320);
+    CHECK(total_sum == static_cast<int64_t>(contexts) * expected_sum);
+    output->table.reset();
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Subcase 2: Mid-scan radix activation handoff with an already-finished context
+  // (context 0), an activating context (context 1), an in-flight context (context 2),
+  // and a context delivering batches before and after activation (context 3).
+  {
+    constexpr size_t contexts = 4;
+    struct ThresholdGuard {
+      size_t saved;
+      explicit ThresholdGuard(size_t value) : saved(PartitionedGroupingActivationGroups().exchange(value)) {}
+      ~ThresholdGuard() { PartitionedGroupingActivationGroups().store(saved); }
+    } threshold_guard(32);
+
+    std::vector<Batch> batches;
+    std::unordered_map<int64_t, int64_t> expected_counts, expected_sums;
+    for (size_t c = 0; c < contexts; ++c) {
+      std::vector<Cell> keys, vals;
+      // Context 0 has only 1 batch (30 rows) and finishes early before radix activates.
+      // Contexts 1-3 have sparse keys spanning 128 distinct groups across 4 batches each
+      // so radix activates after batch 2.
+      const int64_t n = (c == 0) ? 30 : 256;
+      for (int64_t i = 0; i < n; ++i) {
+        const int64_t k = (static_cast<int64_t>(c) * 1000 + (i % 128)) << 16;
+        const int64_t v = static_cast<int64_t>(c) + 1;
+        keys.push_back(k);
+        vals.push_back(v);
+        expected_counts[k] += 1;
+        expected_sums[k] += v;
+      }
+      batches.push_back(FixtureBatch(schema, {keys, vals}));
+    }
+    struct RadixHandoffScan : BatchPerContext {
+      mutable std::latch c0_done{1}, c2_inflight{1}, c1_activated{1};
+      explicit RadixHandoffScan(std::vector<Batch> b) : BatchPerContext(std::move(b), 64) {}
+      struct State : BatchPerContext::State {
+        const RadixHandoffScan& scan;
+        std::vector<size_t> calls;
+        State(const RadixHandoffScan& in, std::vector<size_t> out)
+            : BatchPerContext::State(in, std::move(out)), scan(in), calls(in.batches.size()) {}
+        ScanResult Next(QueryState&, std::size_t index, uint64_t max_rows, ScanWork&) override {
+          const auto& batch = input.batches[index];
+          auto& pos = positions[index];
+          const auto call = calls[index]++;
+          if (index == 0) {
+            if (pos == batch.num_rows()) {
+              ++input.finished;
+              scan.c0_done.count_down();
+              return {ScanStatus::Finished, {}, 0, 0};
+            }
+            return Take(index, std::min<uint64_t>(max_rows, batch.num_rows() - pos));
+          }
+          if (index == 1) {
+            // Wait until context 0 has finished and context 2 is parked mid-Next,
+            // then deliver batches 0 and 1 (activating radix on batch 1), then release context 2.
+            if (call == 0) {
+              scan.c0_done.wait();
+              scan.c2_inflight.wait();
+            }
+            if (call == 2) scan.c1_activated.count_down();
+          } else if (index == 2 && call == 1) {
+            // Context 2 sits inside Next() while context 1 activates radix_.
+            scan.c2_inflight.count_down();
+            scan.c1_activated.wait();
+          }
+          if (pos == batch.num_rows()) {
+            ++input.finished;
+            return {ScanStatus::Finished, {}, 0, 0};
+          }
+          return Take(index, std::min<uint64_t>(max_rows, std::min<uint64_t>(64, batch.num_rows() - pos)));
+        }
+      };
+      std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection& projection,
+                                      std::size_t contexts, std::span<const ScanKeyFilter>) const override {
+        CHECK(contexts == batches.size());
+        return std::make_unique<State>(*this, projection.outputs);
+      }
+    };
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows(), Col("v").Sum()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(std::make_shared<RadixHandoffScan>(batches)),
+                               plan, output, true, contexts, 32 << 20).invoke;
+    auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      return output->complete.load(std::memory_order_acquire) ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, contexts);
+    query->Wait();
+    CHECK(output->table && output->table->num_rows() == expected_counts.size());
+    const auto ks = Values(*output->table, 0);
+    const auto cs = Values(*output->table, 1);
+    const auto ss = Values(*output->table, 2);
+    for (size_t i = 0; i < ks.size(); ++i) {
+      CHECK(expected_counts.at(*ks[i]) == *cs[i]);
+      CHECK(expected_sums.at(*ks[i]) == *ss[i]);
+    }
+    output->table.reset();
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Subcase 3: Grouped COUNT(DISTINCT v) + SUM(v) through direct scan group path.
+  {
+    constexpr size_t contexts = 4;
+    std::vector<Batch> batches;
+    for (size_t c = 0; c < contexts; ++c) {
+      std::vector<Cell> keys, vals;
+      for (int64_t i = 0; i < 200; ++i) {
+        keys.push_back(i % 10);
+        // Each key sees all 20 values 0..19 in every context (repeated across contexts).
+        vals.push_back(((i / 10) + static_cast<int64_t>(c) * 5) % 20);
+      }
+      batches.push_back(FixtureBatch(schema, {keys, vals}));
+    }
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto plan = std::make_shared<BoundPlan>(
+        BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").CountDistinct(), Col("v").Sum()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(std::make_shared<BatchPerContext>(batches, 50)),
+                               plan, output, true, contexts, 32 << 20).invoke;
+    auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      return output->complete.load(std::memory_order_acquire) ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, contexts);
+    query->Wait();
+    CHECK(output->table && output->table->num_rows() == 10);
+    const auto dcounts = Values(*output->table, 1);
+    const auto dsums = Values(*output->table, 2);
+    for (const auto& dc : dcounts) CHECK(*dc == 20);
+    for (const auto& ds : dsums) CHECK(*ds == static_cast<int64_t>(contexts) * 190);
+    output->table.reset();
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Subcase 4: Mid-scan I/O error while sibling contexts are active drains cleanly.
+  {
+    constexpr size_t contexts = 4;
+    std::vector<Batch> batches;
+    for (size_t c = 0; c < contexts; ++c) {
+      std::vector<Cell> keys(128, Cell(static_cast<int64_t>(c)));
+      std::vector<Cell> vals(128, Cell(int64_t{1}));
+      batches.push_back(FixtureBatch(schema, {keys, vals}));
+    }
+    struct FailingScan : BatchPerContext {
+      mutable std::latch started{static_cast<ptrdiff_t>(contexts)};
+      explicit FailingScan(std::vector<Batch> b) : BatchPerContext(std::move(b), 32) {}
+      struct State : BatchPerContext::State {
+        const FailingScan& scan;
+        std::vector<size_t> calls;
+        State(const FailingScan& in, std::vector<size_t> out)
+            : BatchPerContext::State(in, std::move(out)), scan(in), calls(in.batches.size()) {}
+        ScanResult Next(QueryState&, std::size_t index, uint64_t max_rows, ScanWork&) override {
+          const auto call = calls[index]++;
+          if (call == 0) scan.started.arrive_and_wait();
+          if (index == 1 && call == 1) throw EngineError(ErrorCode::IO, "injected grouped scan error");
+          const auto& batch = input.batches[index];
+          if (positions[index] == batch.num_rows()) {
+            ++input.finished;
+            return {ScanStatus::Finished, {}, 0, 0};
+          }
+          return Take(index, std::min<uint64_t>(max_rows, std::min<uint64_t>(32, batch.num_rows() - positions[index])));
+        }
+      };
+      std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection& projection,
+                                      std::size_t contexts, std::span<const ScanKeyFilter>) const override {
+        CHECK(contexts == batches.size());
+        return std::make_unique<State>(*this, projection.outputs);
+      }
+    };
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(std::make_shared<FailingScan>(batches)),
+                               plan, output, true, contexts, 32 << 20).invoke;
+    auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      return output->complete.load(std::memory_order_acquire) ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, contexts);
+    bool got_io = false;
+    try { query->Wait(); } catch (const EngineError& e) { got_io = e.code() == ErrorCode::IO; }
+    CHECK(got_io);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Subcase 5: Mid-scan cancellation drains cleanly with zero leaked memory.
+  {
+    constexpr size_t contexts = 4;
+    std::vector<Batch> batches;
+    for (size_t c = 0; c < contexts; ++c) {
+      std::vector<Cell> keys(256, Cell(static_cast<int64_t>(c)));
+      std::vector<Cell> vals(256, Cell(int64_t{1}));
+      batches.push_back(FixtureBatch(schema, {keys, vals}));
+    }
+    struct PausingScan : BatchPerContext {
+      mutable std::latch entered{1}, resume{1};
+      explicit PausingScan(std::vector<Batch> b) : BatchPerContext(std::move(b), 32) {}
+      struct State : BatchPerContext::State {
+        const PausingScan& scan;
+        std::vector<size_t> calls;
+        State(const PausingScan& in, std::vector<size_t> out)
+            : BatchPerContext::State(in, std::move(out)), scan(in), calls(in.batches.size()) {}
+        ScanResult Next(QueryState&, std::size_t index, uint64_t max_rows, ScanWork&) override {
+          const auto call = calls[index]++;
+          if (index == 0 && call == 1) {
+            scan.entered.count_down();
+            scan.resume.wait();
+          }
+          const auto& batch = input.batches[index];
+          if (positions[index] == batch.num_rows()) {
+            ++input.finished;
+            return {ScanStatus::Finished, {}, 0, 0};
+          }
+          return Take(index, std::min<uint64_t>(max_rows, std::min<uint64_t>(32, batch.num_rows() - positions[index])));
+        }
+      };
+      std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection& projection,
+                                      std::size_t contexts, std::span<const ScanKeyFilter>) const override {
+        CHECK(contexts == batches.size());
+        return std::make_unique<State>(*this, projection.outputs);
+      }
+    };
+    auto scan = std::make_shared<PausingScan>(batches);
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(scan), plan, output, true, contexts, 32 << 20).invoke;
+    auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      return output->complete.load(std::memory_order_acquire) ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, contexts);
+    scan->entered.wait();
+    query->Cancel();
+    scan->resume.count_down();
+    bool got_cancel = false;
+    try { query->Wait(); } catch (const EngineError& e) { got_cancel = e.code() == ErrorCode::Cancelled; }
+    CHECK(got_cancel);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+
+  // Subcase 6: Re-invoking an already-finished context before EOF returns Waiting
+  // without re-calling scan_->Next(), and re-invoking after EOF transitions to merge.
+  {
+    constexpr size_t contexts = 3;
+    std::vector<Batch> batches;
+    for (size_t c = 0; c < contexts; ++c) {
+      std::vector<Cell> keys, vals;
+      const int64_t n = (c == 0) ? 16 : 64;
+      for (int64_t i = 0; i < n; ++i) {
+        keys.push_back(i % 8);
+        vals.push_back(1);
+      }
+      batches.push_back(FixtureBatch(schema, {keys, vals}));
+    }
+    struct CountedScan : BatchPerContext {
+      mutable std::atomic<size_t> c0_calls_after_finish{0};
+      explicit CountedScan(std::vector<Batch> b) : BatchPerContext(std::move(b), 32) {}
+      struct State : BatchPerContext::State {
+        const CountedScan& scan;
+        bool c0_finished = false;
+        State(const CountedScan& in, std::vector<size_t> out)
+            : BatchPerContext::State(in, std::move(out)), scan(in) {}
+        ScanResult Next(QueryState&, std::size_t index, uint64_t max_rows, ScanWork&) override {
+          if (index == 0 && c0_finished) {
+            scan.c0_calls_after_finish.fetch_add(1, std::memory_order_relaxed);
+            return {ScanStatus::Finished, {}, 0, 0};
+          }
+          const auto& batch = input.batches[index];
+          if (positions[index] == batch.num_rows()) {
+            if (index == 0) c0_finished = true;
+            ++input.finished;
+            return {ScanStatus::Finished, {}, 0, 0};
+          }
+          return Take(index, std::min<uint64_t>(max_rows, std::min<uint64_t>(32, batch.num_rows() - positions[index])));
+        }
+      };
+      std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection& projection,
+                                      std::size_t contexts, std::span<const ScanKeyFilter>) const override {
+        CHECK(contexts == batches.size());
+        return std::make_unique<State>(*this, projection.outputs);
+      }
+    };
+    auto scan = std::make_shared<CountedScan>(batches);
+    auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(scan), plan, output, true, contexts, 32 << 20).invoke;
+    bool rechecked = false;
+    auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      // After context 0 finishes while contexts 1-2 still have work, invoke context 0 again directly.
+      if (index == 0 && result == InvokeResult::Waiting && !rechecked && scan->finished < contexts) {
+        rechecked = true;
+        CHECK(invoke(state, 0) == InvokeResult::Waiting);
+      }
+      return output->complete.load(std::memory_order_acquire) ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, contexts);
+    query->Wait();
+    CHECK(rechecked && scan->c0_calls_after_finish.load() == 0);
+    CHECK(output->table && output->table->num_rows() == 8);
+    const auto counts = Values(*output->table, 1);
+    int64_t total = 0;
+    for (const auto& c : counts) total += *c;
+    CHECK(total == 16 + 64 + 64);
+    output->table.reset();
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
 void FinalGroupWakeCanFailTheQuery() {
   using namespace quixote::detail;
   static thread_local OutputState* publishing;
@@ -5561,6 +5968,7 @@ int main(int argc, char** argv) {
     RUN(MergeYieldsAndCancels(false)); RUN(MergeYieldsAndCancels(true));
     for (const size_t contexts : {1, 4}) RUN(SaysWhatItsGroupsHold(contexts));
     RUN(IdleMergeContextSleeps());
+    RUN(DirectScanGroupHandlesTransitions());
     RUN(FinalGroupWakeCanFailTheQuery());
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

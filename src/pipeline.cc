@@ -782,7 +782,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       std::optional<Table> replay)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(DistinctState::HasDistinct(*plan) ? DistinctStoragePlan(plan) : plan),
-        output_(std::move(output)), collect_(collect), rows_stay_(collect || output_->rows_stay), pruning_(group_output.pruning),
+        output_(std::move(output)), contexts_(contexts), collect_(collect), rows_stay_(collect || output_->rows_stay), pruning_(group_output.pruning),
         prefix_(group_output.prefix),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         join_filters_(filters), runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
@@ -1022,6 +1022,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     FindLongTexts(projection);
     if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
         [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
+    radix_eligible_ = !groups_.empty() && !has_distinct_ &&
+                      RadixGroupState::Eligible(*plan_, groups_.size(), false, SumPredicate() != nullptr);
+    direct_scan_group_ = scan_ && plan_->aggregate && !groups_.empty() && contexts > 1 &&
+                         !output_->joined && !plan_->row_limit && !Page() && !near_ && !ahead_ &&
+                         runtime_filters_.empty() && payload_filters_.empty() &&
+                         !spill_ && !replay_ && !choice_ && !held_ && !PassesGroups() &&
+                         !KeepsRowByPlace(*plan_) && !dict_radix_ && !prefix_ && !prune_ranges_ &&
+                         !decimal_product_ && !masked_reduction_ && !eof_;
+    if (direct_scan_group_) {
+      direct_group_ = std::make_unique<DirectGroupSlot[]>(contexts_);
+      direct_group_finished_ = std::make_unique<bool[]>(contexts_);
+    }
     direct_table_agg_ = input_->table && plan_->aggregate && groups_.empty() && contexts > 1 &&
                         !spill_ && !texts_ && !has_distinct_ && !distinct_ && !replay_ && !scan_ &&
                         !plan_->row_limit && !Page() && !choice_ &&
@@ -1156,12 +1168,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // `expected` is how many groups the table will have if the rest of the input is like the rows so far. Keys in random order
   // give fewer. The tables may take a quarter of the free memory for them. If more rows came than were expected, nobody
   // knows how many will. Call it with the lock.
+  uint64_t GroupInputRows(size_t i) const noexcept {
+    return direct_group_ ? direct_group_[i].input_rows.load(std::memory_order_relaxed) : groups_[i].input_rows;
+  }
+  bool AnyGroupBitmap() const noexcept {
+    if (!direct_group_) return std::ranges::any_of(groups_, [](const GroupContext& c) { return c.bitmap; });
+    for (size_t i = 0; i < groups_.size(); ++i)
+      if (direct_group_[i].bitmap.load(std::memory_order_acquire)) return true;
+    return false;
+  }
+
   bool TablePays(size_t index) const {
     if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups) return false;
     uint64_t read = 0;  // By all contexts, since the last ones that read can take more than their share.
-    for (const auto& context : groups_) read += context.input_rows;
+    for (size_t i = 0; i < groups_.size(); ++i) read += GroupInputRows(i);
     if (read > input_rows_) return false;
-    const auto groups = static_cast<double>(groups_[index].state->size()), rows = static_cast<double>(groups_[index].input_rows);
+    const auto groups = static_cast<double>(groups_[index].state->size()), rows = static_cast<double>(GroupInputRows(index));
     const double expected = groups * static_cast<double>(input_rows_) / static_cast<double>(read);
     if (expected > 2 * groups && (rows < 2.5 * groups || expected > static_cast<double>(RadixGroupState::kActivateGroups))) return false;
     return (expected - groups) * static_cast<double>(groups_.size() * GroupRowBytes()) <= static_cast<double>(GroupHeadroom()) / 4;
@@ -1258,7 +1280,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // contexts, so many texts waited that a grouping by them took 3 to 12% longer.
   bool FewStillRead() const {
     constexpr size_t kMostReaders = 16;
-    return locals_.size() - finished_inputs_ <= std::min(kMostReaders, locals_.size() / 4);
+    return contexts_ - finished_inputs_ <= std::min(kMostReaders, contexts_ / 4);
   }
 
   // Select once per invocation so the in-memory loop has no per-batch spill
@@ -1288,6 +1310,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     if (direct_unordered_) return InvokeDirectUnordered(query, index, remaining, scan_work);
+    if (direct_scan_group_ && !scan_group_off_.load(std::memory_order_acquire)) {
+      if (!direct_group_finished_[index])
+        return InvokeDirectScanGroup(query, index, remaining, scan_work);
+      if (!scan_group_off_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
+    }
     if (direct_table_rows_) return InvokeDirectTableRows(query, index, remaining);
     if (direct_table_agg_ && !table_eof_.load(std::memory_order_acquire))
       return InvokeDirectTableAgg(query, index, remaining);
@@ -2040,8 +2067,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           spill_->phase = GroupSpill::Phase::Flush;
         }
       }
-      if (!groups_.empty() && !radix_ && groups_[index].state)
+      if (!groups_.empty() && !radix_ && groups_[index].state) {
         groups_[index].bitmap = groups_[index].state->DistinctWords() != 0;
+        if (direct_group_) direct_group_[index].bitmap.store(groups_[index].bitmap, std::memory_order_release);
+      }
       // Partitions start only while no context holds its groups as a bitmap.
       // Each context writes its groups to the partitions at its next batch,
       // which takes a full entry for every group: millions of them for a
@@ -2062,6 +2091,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           groups_[index].state && groups_[index].state->PackedRows() <= groups_[index].state->size() / 2 &&
           RadixGroupState::Eligible(*plan_, groups_.size(), false, SumPredicate() != nullptr)) {
         groups_[index].input_rows += rows_added;
+        if (direct_group_) direct_group_[index].input_rows.store(groups_[index].input_rows, std::memory_order_relaxed);
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
         size_t threshold = partition_limit_;
@@ -2069,7 +2099,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           threshold = set;
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
             (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) && !TablePays(index) &&
-            std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
+            !AnyGroupBitmap()) {
           const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
           // little reduction before a spill. Partition single contributions
@@ -2318,6 +2348,195 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const bool drained = (prev & kTableNextMask) >= total;
     if (drained && (prev >> kTableActiveShift) == 1) return EnterTableEof(query);
     return drained ? InvokeResult::Waiting : InvokeResult::Ready;
+  }
+
+  // Lock-free scan and local group accumulation for non-spilling pre-partition grouped scans.
+  // Each context scans from `scan_` and accumulates into its own `groups_[index]` (and optional
+  // `distinct_`) without taking `mutex_`. `StateLock` is taken only when a context finishes its
+  // scan (once per context), when `MayAppend()` sees a new group count before `group_merge_certain_`,
+  // or when a context crosses the radix partition threshold; activating `radix_` or reaching EOF
+  // sets `scan_group_off_` so all contexts transition cleanly to `InvokeBatch`.
+  InvokeResult InvokeDirectScanGroup(QueryState& query, std::size_t index,
+                                     uint64_t& remaining, ScanWork& scan_work) {
+    if (output_->stopped.load(std::memory_order_acquire)) return InvokeResult::Finished;
+    if (broken_.load(std::memory_order_acquire)) return InvokeResult::Waiting;
+    if (output_->failed.load(std::memory_order_acquire)) return InvokeResult::Cancelled;
+    if (scan_->IsReading(index) || scan_->HasToRest(query, index)) return InvokeResult::Waiting;
+    auto& local = locals_[index];
+    struct FailGuard {
+      Pipeline& self;
+      bool armed = true;
+      ~FailGuard() {
+        if (armed) self.broken_.store(true, std::memory_order_release);
+      }
+    } guard{*this};
+    PrepareScratch(local.scratch, query);
+    std::optional<ProfileScope> work_phase;
+    if (!plan_->predicates.empty()) {
+      scan_work.runtime_filters = {};
+      scan_work.fused_reduction = false;
+      scan_work.filter_plan = plan_.get();
+      scan_work.scratch = &local.scratch;
+      scan_work.selection = &local.selection;
+    }
+    if (output_->scan_op) work_phase.emplace(output_->scan_op);
+    auto next = NextScanned(query, index, remaining, scan_work);
+    if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) CountInput(index, next.rows - next.hidden);
+    if (work_phase) {
+      if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
+      else work_phase.reset();
+    }
+    if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
+      scan->Input(next.rows - next.hidden);
+      if (output_->filter_op) scan->Output(next.rows - next.hidden);
+    }
+    if (next.status == ScanStatus::Skipped) {
+      if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
+      guard.armed = false;
+      remaining -= std::min(remaining, next.rows);
+      return InvokeResult::Ready;
+    }
+    if (next.status != ScanStatus::Ready) {
+      guard.armed = false;
+      if (next.status == ScanStatus::Finished) {
+        bool wake_all = false;
+        {
+          StateLock lock(*this);
+          if (broken_) return InvokeResult::Waiting;
+          if (output_->failed) return InvokeResult::Cancelled;
+          if (output_->stopped) return InvokeResult::Finished;
+          direct_group_finished_[index] = true;
+          local.finished = true;
+          if (++finished_inputs_ == contexts_) {
+            eof_ = true;
+            scan_group_off_.store(true, std::memory_order_release);
+          }
+          if (radix_) radix_->KeepRoomForOwn(index, 0);
+          if (radix_ && FewStillRead()) radix_->InputEnds();
+          if (eof_ && !active_) wake_all = true;
+        }
+        if (wake_all) query.Wake();
+        return InvokeResult::Waiting;
+      }
+      if (next.status == ScanStatus::Yield) {
+        scan_work.read_bytes = 0;
+        return InvokeResult::Ready;
+      }
+      return InvokeResult::Waiting;
+    }
+    if (!next.rows || next.rows > remaining)
+      throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
+    uint64_t count = next.rows;
+    const uint64_t filter_input = next.rows - next.hidden;
+    std::span<const Column> columns = next.columns;
+    Selection selection;
+    local.scratch.place = next.ordinal;
+    remaining -= count;
+    if (next.selection || !plan_->predicates.empty()) {
+      const auto selected = next.selection ? *next.selection :
+          SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
+      const auto hydrated = [&] {
+        ProfileScope scan(output_->scan_op);
+        return scan_->Hydrate(index, count, selected);
+      }();
+      columns = hydrated.columns;
+      if (hydrated.compacted) count = selected.size();
+      else selection = selected;
+    }
+    const uint64_t rows_added = selection ? selection->size() : count;
+    if (filter_input && output_->scan_op) {
+      if (output_->filter_op) {
+        output_->filter_op->Input(filter_input);
+        if (rows_added) output_->filter_op->Output(rows_added);
+      } else if (rows_added) output_->scan_op->Output(rows_added);
+    }
+    if (output_->op && rows_added) output_->op->Input(rows_added);
+    auto& group_ctx = groups_[index];
+    auto& group = *group_ctx.state;
+    {
+      const char* phase = "GroupBy.Build";
+      if (group_merge_certain_.load(std::memory_order_relaxed)) group.MergeIsCertain();
+      if (group.Appending()) phase = "GroupBy.Append";
+      ProfileScope build(output_->op, phase, ProfilePhase::Build);
+      const auto wider = std::min(budget_->state()->limit / 2, GroupHeadroom()) / contexts_;
+      if (has_distinct_ ||
+          !group.AccumulateDense(columns, 0, count, selection,
+                                 std::min(budget_->state()->limit / contexts_ / 3, GroupHeadroom() / 2),
+                                 contexts_, (input_rows_known_ ? input_rows_ : kUnknownRows) / contexts_, wider)) {
+        if (has_distinct_ || selection || !group.AccumulateNarrowSum(columns, 0, count, SumPredicate() != nullptr))
+          AccumulateGroups(local.scratch, InputPlan(), columns, 0, count, selection, group);
+      }
+      if (distinct_) {
+        ProfileScope dbuild(output_->op, "Distinct.Build", ProfilePhase::Build);
+        distinct_->IngestBatch(index, local.scratch, columns, 0, count, selection);
+      }
+    }
+    if (texts_) NoteScanned(scan_work, filter_input, index, local, nullptr);
+    const bool many_groups = census_ && CountGroups(index, rows_added);
+    const bool is_bitmap = group.DistinctWords() != 0;
+    if (direct_group_[index].bitmap.load(std::memory_order_relaxed) != is_bitmap)
+      direct_group_[index].bitmap.store(is_bitmap, std::memory_order_release);
+    if (radix_eligible_) {
+      group_ctx.input_rows += rows_added;
+      ++group_ctx.batches;
+      direct_group_[index].input_rows.store(group_ctx.input_rows, std::memory_order_relaxed);
+    }
+    size_t threshold = partition_limit_;
+    if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
+      threshold = set;
+    const bool check_append = !radix_active_.load(std::memory_order_relaxed) &&
+        !group_merge_certain_.load(std::memory_order_relaxed) &&
+        group.MayAppend() && static_cast<uint32_t>(group.size()) != group_ctx.settled;
+    const bool check_radix = radix_eligible_ && !radix_active_.load(std::memory_order_relaxed) &&
+        group.PackedRows() <= group.size() / 2 && !group.compact_sums() &&
+        group.KeyRanges().empty() && group.OrderedKeys().empty() &&
+        (many_groups || (group_ctx.batches >= 2 && group.size() > threshold) || group.size() > threshold * 2);
+    if (check_append || check_radix) {
+      StateLock lock(*this);
+      if (broken_) { guard.armed = false; return InvokeResult::Waiting; }
+      if (output_->failed) { guard.armed = false; return InvokeResult::Cancelled; }
+      if (output_->stopped) { guard.armed = false; return InvokeResult::Finished; }
+      if (check_append && !radix_active_.load(std::memory_order_relaxed) &&
+          !group_merge_certain_.load(std::memory_order_relaxed)) {
+        group_ctx.settled = static_cast<uint32_t>(group.size());
+        uint64_t total = 0, largest = 0;
+        for (const auto& context : groups_) {
+          total += context.settled;
+          largest = std::max<uint64_t>(largest, context.settled);
+        }
+        if (total - largest >= 32768) group_merge_certain_.store(true, std::memory_order_relaxed);
+      }
+      if (check_radix && !radix_ && !TablePays(index) && !AnyGroupBitmap()) {
+        const auto headroom = GroupHeadroom();
+        const auto seen = group_ctx.input_rows;
+        const bool mostly_new = group.size() >= seen - seen / 16;
+        auto cfg = RadixGroupState::ChooseConfig(*plan_, contexts_, headroom);
+        const auto est_groups = static_cast<double>(input_rows_) * static_cast<double>(group.size()) /
+                                static_cast<double>(std::max<uint64_t>(seen, group.size()));
+        if (cfg && input_rows_known_ &&
+            RadixGroupState::TablesNeedLess(*plan_, group, contexts_, *cfg,
+                                            static_cast<uint64_t>(est_groups), GroupRowBytes(), headroom))
+          cfg.reset();
+        if (cfg) {
+          const bool may_wait = std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op); });
+          const bool all_fit = may_wait && RowsCanWait(cfg->first, group);
+          const bool rows_wait = all_fit || (may_wait && mostly_new);
+          const size_t max_q = std::clamp<size_t>(headroom / 8, 256ULL << 10, 64ULL << 20);
+          const size_t test_q = PartitionHooks().queue_bytes, test_rows = PartitionHooks().chunk_rows;
+          radix_ = std::allocate_shared<RadixGroupState>(
+              ResourceAllocator<RadixGroupState>(resource_), resource_.get(), resource_.get(), budget_, *plan_,
+              contexts_, cfg->first, test_rows ? test_rows : cfg->second, test_q ? test_q : max_q,
+              2 * GroupRowBytes());
+          constexpr uint64_t kCheapBytes = uint64_t{1} << 30;
+          if (rows_wait) radix_->Defer(all_fit ? std::optional(input_rows_) : std::nullopt, kCheapBytes, GroupsStay());
+          if (FewStillRead()) radix_->InputEnds();
+          radix_active_.store(true, std::memory_order_release);
+          scan_group_off_.store(true, std::memory_order_release);
+        }
+      }
+    }
+    guard.armed = false;
+    return InvokeResult::Ready;
   }
 
   // What a context of the direct path has to do before it takes more rows, if anything.
@@ -6095,6 +6314,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
+  const std::size_t contexts_;
   std::pmr::vector<CollectedColumn> collections_{resource_.get()};
   std::optional<TableInputLease> collection_input_;
   size_t copy_rows_ = 0;
@@ -6243,6 +6463,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool reading_ = false, came_in_vain_ = false, has_received_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
+  struct alignas(64) DirectGroupSlot {
+    std::atomic<uint64_t> input_rows{0};
+    std::atomic<bool> bitmap{false};
+  };
+  bool direct_scan_group_ = false;
+  bool radix_eligible_ = false;
+  std::atomic<bool> scan_group_off_{false};
+  std::unique_ptr<DirectGroupSlot[]> direct_group_;
+  std::unique_ptr<bool[]> direct_group_finished_;
   bool direct_table_agg_ = false, direct_table_rows_ = false;
   alignas(64) std::atomic<uint64_t> next_slice_{0};
   std::pmr::vector<TableSlice> table_slices_{resource_.get()};
