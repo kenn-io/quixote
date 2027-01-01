@@ -2086,7 +2086,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     std::optional<GroupState::CollectedRoom> collected;
-    if (const auto& hold = AfterCollecting(); hold && spillable && collects_numbers_) hold();
+    if (const auto& hold = AfterCollecting(); hold && spillable && (collects_numbers_ || bounded_input_groups_)) hold();
     // Before GroupMemoryPressure asks for it, so that most contexts have done it then.
     if (spillable && collects_numbers_ && groups_[index].state && spill_->memory.size() >= GroupHeadroom() / 6)
       if ((collected = groups_[index].state->RoomForCollected(CollectedWidth() * spill_->input_rows, spill_->input_rows)))
