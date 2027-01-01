@@ -318,6 +318,22 @@ int main(int argc, char** argv) {
       CHECK(MergeParts::Divided() - divided > 20 && RunWriter::Shared() - shared > 20);
     }
   }
+  // A few rows too many. The sort writes those that come last and keeps the others. If a context gets no memory to divide a batch,
+  // all rows go to disk, each once. The codes are few, so the bound lies among equal keys.
+  const Shape shorter{"a few rows too many", std::vector<int64_t>(24, 500)}, more{"some rows too many", std::vector<int64_t>(24, 1600)};
+  const struct { const Shape& shape; By by; bool collect; uint64_t kib; } splits[]{
+      {shorter, By::Codes, false, 760}, {shorter, By::Codes, false, 400}, {more, By::Numbers, false, 570}, {shorter, By::Codes, true, 760}, {more, By::TextKeys, false, 860}};
+  for (const auto& [shape, by, collect, kib] : splits) {
+    for (const bool ordered : {true, false}) {
+      if (all && number++ % parts != part) continue;
+      if (collect && !ordered) continue;  // The places of the rows leave too little for a table.
+      const Sort sort{shape, by, {}, collect, 4, ordered};
+      const auto before = SortsSplit().load();
+      const auto got = sort.Run(kib << 10, disk.path);
+      CHECK(!got.failed && SortsSplit() == before + 1);
+      RefuseEach(sort, kib << 10, disk.path, all ? 0 : 20, tally, all ? std::vector<size_t>{1, 3, 12, SIZE_MAX} : std::vector<size_t>{1, 12}), CancelEach(sort, kib << 10, disk.path, !all);
+    }
+  }
   // Rows with equal keys stay in the order of the input, which comes in another order here, also where a border between two parts
   // lies among them.
   const Shape few{"few keys", std::vector<int64_t>(20, 2000)};

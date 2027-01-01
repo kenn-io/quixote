@@ -205,6 +205,7 @@ struct OutputState {
   // The same. What a sink needs to work on a half of them, beside a copy.
   uint64_t sink_bytes = 0;
   // Set during planning. The consumer stops after this many rows, and takes them in order.
+  uint64_t all_rows = 0;  // How many rows there will be in all, or zero if nobody knows. Set for a sort.
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
   uint64_t ahead_bytes = UINT64_MAX;

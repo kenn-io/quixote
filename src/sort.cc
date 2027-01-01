@@ -2155,23 +2155,22 @@ class SortState {
 
   // A sort that just misses its memory. It writes the rows to disk that come last in the order, and keeps the others. These go
   // out as if nothing was on disk, and the files follow after them. All rows of a file come after those in memory, and equal
-  // ones too, because the bound between them also has a place. If memory gets short once more, the bound moves, and if that
-  // happens too often, the input is so large that all rows go to disk.
+  // ones too, because the bound between them also has a place. If memory gets short once more and few rows after the bound
+  // are there, the input is so large that all rows go to disk.
   struct Split {
-    bool active = false, refused = false;
-    unsigned times = 0;
+    bool active = false, tried = false;
     std::pmr::vector<std::optional<Batch>> parts;  // Of a pass: the rows after the bound, for each batch.
     std::pmr::vector<Batch> batches;               // The lists after a pass. They have their memory before it begins.
     std::pmr::vector<uint64_t> numbers;
     std::pmr::vector<Batch> last;                  // Rows after the bound that are not on disk yet.
     std::pmr::vector<uint64_t> last_numbers;
     std::size_t writes = 0;  // How many of the first batches go to disk now, as runs of their own.
-    // Whether these rows come before equal ones of the older runs. Then `front_runs` of their runs are there already.
-    bool front = false;
+    // Once the sort does not keep rows any more, those that it has kept become runs too. They come before the others.
     std::size_t front_runs = 0;
     explicit Split(std::pmr::memory_resource* resource) : parts(resource), batches(resource), numbers(resource), last(resource), last_numbers(resource) {}
   };
-  static constexpr unsigned kMostSplits = 2;
+  // At most how many times as many rows as fit may come, if the sort knows that, for a split to pay. It copies each row once.
+  static constexpr double kMostToSplit = 2;
   // The number of a batch of which no row comes before the bound.
   static constexpr uint64_t kDropped = UINT64_MAX;
 
@@ -2577,7 +2576,7 @@ class SortState {
     if (!external_ || (!Collected() && split_.last.empty())) return;
     if (!(heap_ ? SortMemory{*budget_, input_->channel.get()}.StaysShort(order_.rows.size())
                 : budget_->state()->StaysShort([&] { return GoesToDisk(); }))) return;
-    if (!split_.last.empty() && 4 * RowsOf(split_.last) >= cut_.rows) WriteLast();
+    if (!split_.last.empty() && 16 * RowsOf(split_.last) >= cut_.rows) WriteLast();
     else if (!StartSplit(query)) WriteAll();
   }
 
@@ -2585,8 +2584,13 @@ class SortState {
   bool StartSplit(QueryState& query) {
     // A file with all rows, or with those of a limit, does not get shorter by that. And the rows of a table take no memory
     // that would be free without them.
-    if (split_.times == kMostSplits || (!split_.times && !external_->runs.empty()) || !HasRoomForParts() || heap_ || plan_->row_limit ||
-        batches_.size() < contexts_ || !KeyOrder::Supports(order_keys_)) return false;
+    if (std::exchange(split_.tried, true) || !external_->runs.empty() || !HasRoomForParts() || heap_ || plan_->row_limit || batches_.size() < contexts_ ||
+        !KeyOrder::Supports(order_keys_)) return false;
+    // So many of the rows stay that those of the whole input fit, beside the ones that wait to be written. If nobody knows how many
+    // will come, it is half of them.
+    const auto all = double(input_->channel->all_rows), have = double(cut_.rows);
+    if (all > kMostToSplit * have) return false;
+    const auto stays = uint64_t(have * (all ? std::min(0.75, 0.75 * have / all) : 0.5));
     uint64_t largest = 0;
     for (const auto& batch : batches_) {
       if (!std::ranges::all_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(*budget_); })) return false;
@@ -2596,15 +2600,13 @@ class SortState {
     std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
     if (2 * contexts_ * largest > SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed())) return false;
     if (!GetsMemory([&] {
-          // First a quarter goes, and the second time as much as half of all rows need.
-          cut_.candidate = FindCandidate(cut_.rows - cut_.rows / (split_.times ? 3 : 4));
+          cut_.candidate = FindCandidate(stays);
           split_.parts.resize(std::max(contexts_, batches_.size()));
           split_.batches.reserve(2 * batches_.size());
           split_.numbers.reserve(2 * batches_.size());
         }) || !cut_.candidate) return false;
     cut_.bound.swap(cut_.candidate);
     cut_.candidate.reset();
-    ++split_.times;
     split_refused_.store(false, std::memory_order_relaxed);
     StartCutPass(query, Cut::Phase::Split, batches_.size());
     return true;
@@ -2694,13 +2696,11 @@ class SortState {
     claims_.Has(OwnBytes(batches_) + OwnBytes(split_.last));
     if (refused) {
       // A batch in one piece can have rows of both kinds. So none of the new ones may stay among those that the sort keeps.
-      split_.times = kMostSplits;
       WriteAll(takes ? cut_.first : batches_.size());
       return InvokeResult::Ready;
     }
-    split_.active = split_.front = true;
+    split_.active = true;
     SortsSplit().fetch_add(1, std::memory_order_relaxed);
-    split_.front_runs = 0;
     BeginRun(split_.writes);
     return InvokeResult::Ready;
   }
@@ -2708,7 +2708,6 @@ class SortState {
   // Writes the rows after the bound that have come since the last time.
   void WriteLast() {
     split_.writes = split_.last.size();
-    split_.front = false;
     batches_.insert(batches_.begin(), split_.last.begin(), split_.last.end());
     batch_numbers_.insert(batch_numbers_.begin(), split_.last_numbers.begin(), split_.last_numbers.end());
     cut_.rows += RowsOf(split_.last);
@@ -2723,8 +2722,6 @@ class SortState {
   void EndKeeping(std::size_t kept) {
     split_.active = false;
     split_.writes = kept;
-    split_.front = true;
-    split_.front_runs = 0;
     batches_.insert(batches_.begin() + std::ptrdiff_t(kept), split_.last.begin(), split_.last.end());
     batch_numbers_.insert(batch_numbers_.begin() + std::ptrdiff_t(kept), split_.last_numbers.begin(), split_.last_numbers.end());
     cut_.rows += RowsOf(split_.last);
@@ -2907,7 +2904,7 @@ class SortState {
       }
       AddRun(0, front);
     };
-    const bool front = split_.writes && split_.front;
+    const bool front = split_.writes && !split_.active;  // See EndKeeping().
     if (run_batches_ && run_batches_ < batches_.size()) {
       cut_.rows -= RowsOf(std::span(batches_).first(run_batches_));
       batches_.erase(batches_.begin(), batches_.begin() + run_batches_);
