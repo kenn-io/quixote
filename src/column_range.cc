@@ -9,7 +9,8 @@
 //
 // There are two exceptions, kCalendar, for times that no calendar has: the days of a time in seconds or milliseconds that a DATE cannot
 // have, and the first year, day or other step of date_trunc() in a type, which begins before the first value. For such a time the
-// function is an error, and here it is compared like every other. TRY_CAST is no exception, because it gives NULL there.
+// function is an error, and here it is compared like every other. TRY_CAST is no exception, because it gives NULL there. ORDER BY makes no
+// exception at all, as it is no condition that the user wrote on these times: see can_fail().
 #include "column_range.h"
 
 #include <algorithm>
@@ -103,7 +104,7 @@ std::optional<Values> AllOf(const Type& type) {
   }
   if (type.id() == TypeId::Decimal128 && type.scale() == 0) return Values{1 - DecimalPower(type.precision()), DecimalPower(type.precision()) - 1};
   if (type == Type::Date32) return Values{std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()};
-  if (IsTime(type)) return Values{std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
+  if (type.id() == TypeId::Timestamp) return Values{std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
   return {};
 }
 
@@ -116,6 +117,13 @@ class Conversion {
   // The same as a range of the column, or nothing if the values are too far away to tell.
   std::optional<ExprPtr> Between(std::optional<Wide> least, std::optional<Wide> most) const;
   bool converts() const { return !steps_.empty(); }
+  // See WayBack.
+  const BoundExpr& column() const { return *column_; }
+  bool turned() const { return std::ranges::count_if(steps_, [](const Step& step) { return step.kind == Kind::Times && step.number < 0; }) % 2; }
+  bool one_to_one() const { return std::ranges::all_of(steps_, [](const Step& step) { return step.kind == Kind::Add || step.kind == Kind::Times; }); }
+  std::optional<Wide> Last(Wide result, bool descending) const;
+  // Whether it needed one of the exceptions of the calendar.
+  bool can_fail() const { return can_fail_; }
 
  private:
   enum class Kind { Add, Times, Floor, Truncate, Year };
@@ -127,6 +135,8 @@ class Conversion {
   };
   // The first and the last value that is wanted. Without one, every value on that side is.
   struct Wanted { std::optional<Wide> least, most; };
+  // Which values of the column give the wanted results. Nothing if the values are too far away to tell, or if `none` do.
+  std::optional<Wanted> OfColumn(Wanted wanted, bool& none) const;
 
   // What a step does with results that its type does not have. All steps but those of the calendar count only without any.
   enum class Beyond { kNone, kCalendar };
@@ -142,6 +152,7 @@ class Conversion {
   std::shared_ptr<const BoundExpr> column_;
   std::vector<Step> steps_;
   std::optional<Wide> first_;  // The first value of the type, if a start of date_trunc() can be before it.
+  bool can_fail_ = false;
   // All that comes out of the last step, or a little more. After one of the calendar also what its type does not have: there is a day
   // behind the last DATE, and a condition on that DATE does not mean it.
   Values results_;
@@ -167,7 +178,9 @@ bool Conversion::Do(Kind kind, Wide number, const std::optional<Type>& type, Bey
   steps_.push_back({kind, number, unit, results_});
   results_ = results;
   first_ = kind == Kind::Truncate && IsTime(*type) && !Holds(*type) ? std::optional(AllOf(*type)->least) : std::nullopt;
-  return !type || beyond == Beyond::kCalendar || Holds(*type);
+  if (!type || Holds(*type)) return true;
+  can_fail_ = true;
+  return beyond == Beyond::kCalendar;
 }
 
 std::optional<Conversion> Conversion::Of(const BoundExpr& e, const ColumnBounds* bounds) {
@@ -217,8 +230,10 @@ std::optional<Conversion> Conversion::Of(const BoundExpr& e, const ColumnBounds*
       return found && found->Do(Kind::Add, LiteralNumber(turned ? *e.left : *e.right), e.type) ? found : std::nullopt;
     }
     case Op::DateAddInterval: {
+      // An hour is as long in each time zone, but a day is not.
       const auto width = NanosOf(static_cast<IntervalUnit>(e.value));
-      if (!width || !IsDateOrTime(e.type) || e.left->type != e.type || width % NanosPerTick(e.type)) return {};
+      const bool instant = e.type.id() == TypeId::Timestamp && width < kDay;
+      if (!width || (!IsDateOrTime(e.type) && !instant) || e.left->type != e.type || width % NanosPerTick(e.type)) return {};
       const auto ticks = width / NanosPerTick(e.type);
       auto found = turned ? of(e.right, e.left) : of(e.left, e.right);
       if (!found) return {};
@@ -284,20 +299,35 @@ std::optional<Conversion::Wanted> Conversion::Undo(const Step& step, const Value
   return operands;
 }
 
-std::optional<ExprPtr> Conversion::Between(std::optional<Wide> least, std::optional<Wide> most) const {
-  // The planner writes this for every constant before that value, and it does not say on which side of the constant such a start is.
-  if (first_ && (least == first_ || (most && *most == *first_ - 1))) return {};
-  Wanted wanted{least, most};
+std::optional<Conversion::Wanted> Conversion::OfColumn(Wanted wanted, bool& none) const {
   Values results = results_;
-  bool none = false;
   for (size_t i = steps_.size(); i-- > 0;) {
     none = (wanted.least && *wanted.least > results.most) || (wanted.most && *wanted.most < results.least) || (wanted.least && wanted.most && *wanted.least > *wanted.most);
-    if (none) break;
+    if (none) return {};
     const auto operands = Undo(steps_[i], results, wanted);
     if (!operands) return {};
     wanted = *operands;
     results = steps_[i].operand;
   }
+  return wanted;
+}
+
+std::optional<Wide> Conversion::Last(Wide result, bool descending) const {
+  bool none = false;
+  const auto wanted = OfColumn(descending ? Wanted{result, {}} : Wanted{{}, result}, none);
+  if (!wanted) return {};
+  const auto last = descending != turned() ? wanted->least : wanted->most;
+  const auto all = *AllOf(column_->type);
+  return last && *last >= all.least && *last <= all.most ? last : std::nullopt;
+}
+
+std::optional<ExprPtr> Conversion::Between(std::optional<Wide> least, std::optional<Wide> most) const {
+  // The planner writes this for every constant before that value, and it does not say on which side of the constant such a start is.
+  if (first_ && (least == first_ || (most && *most == *first_ - 1))) return {};
+  bool none = false;
+  const auto found = OfColumn({least, most}, none);
+  if (!found && !none) return {};
+  const auto wanted = found.value_or(Wanted{});
   const auto compare = [&](Op op, ExprPtr a, ExprPtr b) {
     auto out = std::make_shared<BoundExpr>(BoundExpr{op, Type::Boolean, column_->nullable});
     out->left = std::move(a);
@@ -378,6 +408,15 @@ bool ConvertsColumn(const BoundExpr& value) {
   if (value.op == Op::Column || value.op == Op::Literal) return false;
   const auto found = Conversion::Of(value);
   return found && found->converts();
+}
+
+std::shared_ptr<const WayBack> WayBack::Of(const BoundExpr& value, const ColumnBounds& bounds) {
+  if (value.op == Op::Column || value.op == Op::Literal) return {};
+  auto found = Conversion::Of(value, &bounds);
+  if (!found || found->can_fail()) return {};
+  const auto conversion = std::make_shared<const Conversion>(std::move(*found));
+  return std::make_shared<const WayBack>(WayBack{conversion->column().column, conversion->column().type, conversion->turned(), conversion->one_to_one(),
+                                                 [conversion](Int128 result, bool descending) { return conversion->Last(result, descending); }});
 }
 
 ExprPtr OnColumn(ExprPtr condition) { return OnColumn(std::move(condition), nullptr); }

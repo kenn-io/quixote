@@ -971,13 +971,16 @@ class State final : public ScanState {
         (!entry_filters_.empty() || (has_decode_selected_ && !work.filter_plan->predicates.empty()));
     if (filter_in_scan) {
       if (c.begin < c.pending_end) {
-        return DrainPendingSlice(c, max_rows, byte_budget, *work.selection);
+        return DrainPendingSlice(c, work, max_rows, byte_budget);
       }
       uint64_t sel_rows = std::min(max_rows, c.rows - c.begin);
       const uint64_t max_sel_rows = std::max<uint64_t>(16, share / sizeof(uint32_t));
       sel_rows = std::min(sel_rows, max_sel_rows);
+      uint64_t bytes = 0;
       if (has_decode_filter_) {
-        sel_rows = FitDecodedRange(c.begin, sel_rows, MakeFilterDecodeSizer(c.first), byte_budget);
+        const auto wanted = sel_rows;
+        sel_rows = FitDecodedRange(c.begin, sel_rows, MakeFilterDecodeSizer(c.first), byte_budget, bytes);
+        NoteDecoded(work, bytes, sel_rows, wanted);
       }
       DecodeFilterSlice(c.first, c.begin, sel_rows, c.slice);
       work.tested_rows += sel_rows;
@@ -1007,7 +1010,7 @@ class State final : public ScanState {
         const auto uncompact_sizer = MakeOutputSizer(c, false);
         if (PreferUncompacted(c.begin, c.begin + cut_rows, compact_bytes, uncompact_sizer)) {
           use_compact = false;
-          cut_rows = FitDecodedRange(c.begin, sel_rows, uncompact_sizer, byte_budget);
+          cut_rows = FitDecodedRange(c.begin, sel_rows, uncompact_sizer, byte_budget, compact_bytes);
           take = static_cast<size_t>(std::lower_bound(selected.begin(), selected.end(), static_cast<uint32_t>(cut_rows)) -
                                      selected.begin());
           if (take == 0) cut_rows = selected[0];
@@ -1015,6 +1018,7 @@ class State final : public ScanState {
       }
       DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
       c.compact = use_compact;
+      NoteDecoded(work, compact_bytes, cut_rows, sel_rows);
       if (take == selected.size() && cut_rows == sel_rows) {
         c.row = c.begin;
         c.count = sel_rows;
@@ -1044,15 +1048,20 @@ class State final : public ScanState {
       c.count = std::min(c.count, end_row_ - pos);
     }
     c.compact = false;
+    uint64_t bytes = 0;
     if (has_decode_selected_) {
       if (ReadsLater() && c.later.empty()) Read(*later_columns_, c.current, c.later, c.later_dicts, true);
       const auto sizer = MakeOutputSizer(c, filtering_);
-      c.count = FitDecodedRange(c.begin, c.count, sizer, byte_budget);
+      const auto wanted = c.count;
+      c.count = FitDecodedRange(c.begin, c.count, sizer, byte_budget, bytes);
+      NoteDecoded(work, bytes, c.count, wanted);
       c.compact = filtering_;
       DictFilterHooks().decode_slices.fetch_add(1, std::memory_order_relaxed);
     }
     if (filtering_ && has_decode_filter_) {
-      c.count = FitDecodedRange(c.begin, c.count, MakeFilterDecodeSizer(c.first), byte_budget);
+      const auto wanted = c.count;
+      c.count = FitDecodedRange(c.begin, c.count, MakeFilterDecodeSizer(c.first), byte_budget, bytes);
+      NoteDecoded(work, bytes, c.count, wanted);
     }
     c.row = c.begin;
     c.begin += c.count;
@@ -1368,20 +1377,25 @@ class State final : public ScanState {
     return selected.size();
   }
 
-  // Exact per-row decoded length bound for a contiguous range [base, base + count).
-  static uint64_t FitDecodedRange(uint64_t base, uint64_t count, const OutputSizer& sizer, uint64_t byte_budget) {
-    if (count <= 1) return count;
-    uint64_t bytes = 0;
+  // Exact per-row decoded length bound for a contiguous range [base, base + count). `used_bytes` is what these rows take.
+  static uint64_t FitDecodedRange(uint64_t base, uint64_t count, const OutputSizer& sizer, uint64_t byte_budget, uint64_t& used_bytes) {
+    used_bytes = 0;
     for (uint64_t k = 0; k < count; ++k) {
       const uint64_t row_bytes = sizer.RowBytes(static_cast<size_t>(base + k));
-      if (k && bytes + row_bytes > byte_budget) return k;
-      bytes += row_bytes;
+      if (k && used_bytes + row_bytes > byte_budget) return k;
+      used_bytes += row_bytes;
     }
     return count;
   }
 
-  ScanResult DrainPendingSlice(Context& c, uint64_t max_rows, uint64_t byte_budget,
-                               std::pmr::vector<uint32_t>& selection) {
+  // Tells the stage what it takes to write these texts out, of `count` of `wanted` rows. It finds from that how many fit next time.
+  static void NoteDecoded(ScanWork& work, uint64_t bytes, uint64_t count, uint64_t wanted) {
+    if (count) work.text_bytes += static_cast<double>(bytes) / static_cast<double>(count);
+    work.cut |= count < wanted;
+  }
+
+  ScanResult DrainPendingSlice(Context& c, ScanWork& work, uint64_t max_rows, uint64_t byte_budget) {
+    auto& selection = *work.selection;
     const uint64_t span_rows = std::min(max_rows, c.pending_end - c.begin);
     uint64_t slice_end = c.begin + span_rows;
     selection.clear();
@@ -1408,7 +1422,7 @@ class State final : public ScanState {
       const auto uncompact_sizer = MakeOutputSizer(c, false);
       if (PreferUncompacted(c.begin, slice_end, bytes, uncompact_sizer)) {
         use_compact = false;
-        const uint64_t uncompact_rows = FitDecodedRange(c.begin, span_rows, uncompact_sizer, byte_budget);
+        const uint64_t uncompact_rows = FitDecodedRange(c.begin, span_rows, uncompact_sizer, byte_budget, bytes);
         slice_end = c.begin + uncompact_rows;
         selection.clear();
         c.pending_pos = start_pos;
@@ -1425,6 +1439,7 @@ class State final : public ScanState {
     c.compact = use_compact;
     c.row = c.begin;
     c.count = slice_end - c.begin;
+    NoteDecoded(work, bytes, c.count, span_rows);
     c.begin = slice_end;
     return {ScanStatus::Ready, {}, c.count, c.current.ordinal + c.row,
             std::span<const uint32_t>(selection.data(), selection.size())};
@@ -1442,7 +1457,7 @@ class State final : public ScanState {
     };
     std::vector<bool> needs_text(wanted_filters_.size());
     for (const auto& expr : predicates_) {
-      if (!only_column(*expr)) VisitColumnRefs(*expr, [&](size_t c) { if (c < needs_text.size()) needs_text[c] = true; });
+      if (!only_column(*expr) && !WorksOnDictionary(*expr)) VisitColumnRefs(*expr, [&](size_t c) { if (c < needs_text.size()) needs_text[c] = true; });
     }
     for (size_t i = 0; i < predicates_.size(); ++i) {
       const auto col = only_column(*predicates_[i]);
@@ -1544,7 +1559,7 @@ class State final : public ScanState {
       }
     }
 
-    // Lazy fallback: for WorksOnDictionary (= / <>), SelectRows evaluates directly on coded columns zero-copy.
+    // Lazy fallback: for WorksOnDictionary, SelectRows evaluates directly on coded columns zero-copy.
     if (entry.works_on_dict) {
       return SelectRows(scratch, entry.plan, {&col, 1}, 0, count, selection, nullptr,
                         all ? std::nullopt : std::optional(SelectedPrefix{0, active}))
@@ -1980,6 +1995,7 @@ class Plan final : public ScanPlan {
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
+  bool ComesAsNumbers(size_t column) const override { return column < table_->dictionary_columns.size() && table_->dictionary_columns[column]; }
   NoValues HasNoValues(size_t column) const override {
     const auto batches = table_->open(std::span(&column, 1));
     CheckBatches(*batches, table_->schema, std::span(&column, 1));
@@ -2004,16 +2020,13 @@ class Plan final : public ScanPlan {
       return only;
     };
     std::vector<bool> needs_text(projection.filters.size());
-    std::vector<bool> has_single_text(projection.filters.size());
+    std::vector<bool> takes_numbers(projection.filters.size());
     for (const auto& predicate : plan.predicates) {
-      if (const auto col = only_column(*predicate)) {
-        has_single_text[*col] = true;
-      } else {
-        VisitColumnRefs(*predicate, [&](size_t slot) { if (slot < needs_text.size()) needs_text[slot] = true; });
-      }
+      auto& slots = only_column(*predicate) || WorksOnDictionary(*predicate) ? takes_numbers : needs_text;
+      VisitColumnRefs(*predicate, [&](size_t slot) { if (slot < slots.size()) slots[slot] = true; });
     }
     for (size_t slot = 0; slot < needs_text.size(); ++slot) {
-      if (needs_text[slot] || !has_single_text[slot]) continue;
+      if (needs_text[slot] || !takes_numbers[slot]) continue;
       const auto column = projection.filters[slot];
       if (std::ranges::find(projection.coded_filters, column) == projection.coded_filters.end())
         projection.coded_filters.push_back(column);

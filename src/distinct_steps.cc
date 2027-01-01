@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "distinct_steps.h"
+#include "collected.h"
 #include "pipeline.h"
 #include "scan.h"
 #include <algorithm>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <utility>
 
@@ -43,7 +45,95 @@ std::optional<Type> TypeOfParts(const BoundExpr& operand, uint64_t rows) {
   if (LargestInteger(operand) * rows > Int128{1} << 62) return Type::Decimal128(38, 0);
   return type.is_unsigned_integer() ? Type::UInt64 : Type::Int64;
 }
+
+// The same with `column` in the place of x. Nothing if it reads anything else.
+ExprPtr WithColumn(const ExprPtr& expr, const ExprPtr& x, const ExprPtr& column) {
+  CheckStack();
+  if (BoundExprEqual(expr, x)) return column;
+  if (expr->op == Op::Column || !expr->part_casts.empty()) return {};
+  auto copy = std::make_shared<BoundExpr>(*expr);
+  for (auto* part : {&copy->left, &copy->right, &copy->otherwise})
+    if (*part && !(*part = WithColumn(*part, x, column))) return {};
+  for (auto& field : copy->fields) if (!(field = WithColumn(field, x, column))) return {};
+  return copy;
+}
+
+// The x of the two steps: that of count(DISTINCT x), or else the value of the first list. With a filter that is a CASE, which is NULL
+// where the filter is not met. If the filter reads the same value, x is what the CASE takes, unless that fails where it must not.
+ExprPtr DistinctArgument(const BoundPlan& stage) {
+  for (const auto& value : stage.values) if (value->op == Op::CountDistinct) return value->left;
+  for (const auto& list : stage.values) {
+    if (!CollectsEachOnce(*list)) continue;
+    const auto& value = list->left->fields[1];
+    return value->op == Op::IfElse && !CanFailOnAnyRow(*value->right) && !WithColumn(list->left, value, value) ? ExprPtr(value->right) : ExprPtr(value);
+  }
+  return {};
+}
+
+// Whether the values of a list differ if each x has one row: it takes x itself and not something made of x. A row that the filter leaves
+// out has a NULL instead and is not collected.
+bool TakesArgument(const BoundExpr& list, const ExprPtr& x) {
+  const auto& condition = list.left->fields[0];
+  const auto& value = list.left->fields[1];
+  if (BoundExprEqual(value, x)) return true;
+  return value->op == Op::IfElse && BoundExprEqual(value->right, x) && value->otherwise->op == Op::TypedNull &&
+         (BoundExprEqual(condition, value->left) || (condition->op == Op::And && BoundExprEqual(condition->left, value->left)));
+}
+
+// The first step keeps one of the values that are equal as keys, as 0.0 and -0.0 are. Whether `expr` is the same for all of them, or
+// with `compared`, at least equal. That is enough for what is only compared, and for the values of the list itself.
+bool SameForEqual(const ExprPtr& expr, const ExprPtr& x, bool compared = false) {
+  CheckStack();
+  if (!x->type.is_floating() && !x->type.is_nested()) return true;
+  if (!expr) return true;
+  if (BoundExprEqual(expr, x)) return compared;
+  const auto op = expr->op;
+  const bool compares = op == Op::IsNull || op == Op::IsNotNull || op == Op::Less || op == Op::LessEqual || op == Op::Equal || op == Op::NotEqual;
+  const bool chosen = compares || (compared && op == Op::IfElse);
+  return SameForEqual(expr->left, x, compares) && SameForEqual(expr->right, x, chosen) && SameForEqual(expr->otherwise, x, chosen) &&
+         std::ranges::all_of(expr->fields, [&](const auto& field) { return SameForEqual(field, x); });
+}
+
+// Whether the second step can make this list of one row for each x.
+bool CanCollectLater(const BoundExpr& list, const ExprPtr& x) {
+  if (!WithColumn(list.left, x, x)) return false;
+  const auto& fields = list.left->fields;
+  return SameForEqual(fields[0], x) && std::ranges::all_of(fields | std::views::drop(1), [&](const auto& field) { return SameForEqual(field, x, true); });
+}
 }  // namespace
+
+bool AlwaysInTwoSteps(const BoundPlan& stage) {
+  return stage.aggregate && std::ranges::any_of(stage.values, [](const auto& value) { return CollectsEachOnce(*value); });
+}
+
+std::shared_ptr<const BoundPlan> ReadingEachOnce(const std::shared_ptr<const BoundPlan>& above, const BoundPlan& stage) {
+  const auto x = DistinctArgument(stage);
+  const auto once = [&](const BoundExpr& list) { return CollectsEachOnce(list) && TakesArgument(list, x); };
+  const auto reads = [&](const auto& self, const ExprPtr& expr) -> ExprPtr {
+    CheckStack();
+    if (!expr) return expr;
+    auto copy = std::make_shared<BoundExpr>(*expr);
+    bool changed = false;
+    if (expr->value && (expr->op == Op::ListAgg || expr->op == Op::StringAgg) && expr->left->op == Op::Column &&
+        expr->left->column >= stage.keys.size() && once(*stage.values[expr->left->column - stage.keys.size()])) {
+      copy->value = 0;
+      changed = true;
+    }
+    const auto visit = [&](auto& part) {
+      const auto next = self(self, part);
+      changed |= next != part;
+      part = next;
+    };
+    visit(copy->left), visit(copy->right), visit(copy->otherwise);
+    for (auto& field : copy->fields) visit(field);
+    for (auto& cast : copy->part_casts) visit(cast);
+    return changed ? ExprPtr(std::move(copy)) : expr;
+  };
+  auto out = std::make_shared<BoundPlan>(*above);
+  for (auto& value : out->values) value = reads(reads, value);
+  for (auto& predicate : out->predicates) predicate = reads(reads, predicate);
+  return out;
+}
 
 TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
   uint64_t bytes = 0, parts = 0;
@@ -70,14 +160,14 @@ TwoStepCosts CostsOfTwoSteps(const BoundPlan& stage) {
 }
 
 std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan& stage, const Input& input) {
-  if (!stage.aggregate || stage.keys.empty()) return {};
-  ExprPtr x;
+  if (!stage.aggregate || (stage.keys.empty() && !AlwaysInTwoSteps(stage))) return {};
+  const auto x = DistinctArgument(stage);
+  if (!x) return {};
   const auto rows = MostRows(stage, input);
   for (const auto& value : stage.values) {
     switch (value->op) {
       case Op::CountDistinct:
-        if (x && !BoundExprEqual(x, value->left)) return {};
-        x = value->left;
+        if (!BoundExprEqual(x, value->left)) return {};
         break;
       case Op::CountRows: case Op::Count: break;
       case Op::Sum: case Op::Avg:
@@ -87,10 +177,9 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         // 0.0 and -0.0 are equal, and so are some lists, structs and maps that differ. The operand of those is a key in bytes.
         if (value->type.is_floating() || value->type.is_nested()) return {};
         break;
-      default: return {};
+      default: if (!CollectsEachOnce(*value) || !CanCollectLater(*value, x)) return {};
     }
   }
-  if (!x) return {};
 
   const size_t keys = stage.keys.size();
   BoundPlan parts{{{}, stage.schema.metadata}, {}, stage.predicates, true}, totals{{{}, stage.schema.metadata}, {}, {}, true};
@@ -109,14 +198,18 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
   };
   // The total of a part. An average reads a sum and a count that other aggregates can have as well. A sum fails if its total does
   // not fit its type, and an average does not, so the same part can have two totals.
-  struct Total { size_t part; Type type; ExprPtr column; };
-  std::vector<Total> made;
-  const auto total = [&](Op op, const ExprPtr& part, const Type& type, bool nullable, bool exact, Place place = {}) {
+  const auto add_part = [&](const ExprPtr& part) {
     const size_t at = std::ranges::find_if(parts.values, [&](const auto& other) { return SameReduction(*other, *part); }) - parts.values.begin();
     if (at == parts.values.size()) {
       parts.schema.fields.push_back({"part" + std::to_string(at), part->type, part->nullable, {}});
       parts.values.push_back(part);
     }
+    return at;
+  };
+  struct Total { size_t part; Type type; ExprPtr column; };
+  std::vector<Total> made;
+  const auto total = [&](Op op, const ExprPtr& part, const Type& type, bool nullable, bool exact, Place place = {}) {
+    const auto at = add_part(part);
     for (const auto& known : made) if (known.part == at && known.type == type) return known.column;
     const auto column = keys + 1 + at;
     return made.emplace_back(at, type, add_total(Reduction(op, type, nullable, ColumnAt(parts.schema.fields[column], column), exact, place))).column;
@@ -145,6 +238,15 @@ std::vector<std::shared_ptr<const BoundPlan>> DistinctInTwoSteps(const BoundPlan
         average.left = total(Op::Sum, part, type, true, exact);
         average.right = total(Op::Sum, Reduction(Op::Count, Type::Int64, false, value->left), Type::Int64, false, true);
         output.push_back(std::make_shared<const BoundExpr>(std::move(average)));
+        break;
+      }
+      case Op::Collect: {
+        // A key of -0.0 becomes 0.0. So a list of floating-point numbers takes a value that is really there.
+        const auto column = x->type.is_floating() ? keys + 1 + add_part(Reduction(Op::AnyValue, x->type, true, x)) : keys;
+        auto list = std::make_shared<BoundExpr>(*value);
+        list->value = 0;
+        list->left = WithColumn(value->left, x, ColumnAt(parts.schema.fields[column], column));
+        output.push_back(add_total(std::move(list)));
         break;
       }
       default: output.push_back(total(value->op, value, value->type, value->nullable, false));

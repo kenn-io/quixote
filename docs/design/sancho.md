@@ -397,6 +397,9 @@ A number that does not fit, a second row for a key, a value that the type of an 
 allow: such an error ends the program, **if the result needs the value**. So these cause no error:
 
 - a row that a `where` has dropped;
+- in what an aggregate reads of another table, such as `o.size * o.size`: **an int that does not fit**
+  in a sum, a difference, a product or a minus, in a row of that table that no row of this one asks
+  for. SQL has the same rule for a row that a query does not need;
 - a line that nothing uses, and a column that neither the result nor a table on the way to it
   reads;
 - the branch of an `if` that is not taken, the right side of an `and` that is settled, and the
@@ -428,7 +431,9 @@ program must not rely on either.
   can be computed for all rows of that table, before anybody chooses some. That is `abs(o.size)` in
   `sum(abs(o.size))`, a part of the condition behind `as o where`, or the `where` of the aggregate.
   What also reads the current row, or stands behind a `where` or an `if` that is not true for the row,
-  is computed only for the rows that are asked for.
+  is computed only for the rows that are asked for. An int that does not fit counts only for them, too,
+  but not in a condition behind `as o where`. With `valid from` and in a `time_mean` it can count for
+  an earlier row of the same series as well, because somebody has to look for the one that is valid.
 - *A `where` reads a line of the table, but only in the branch of an `if` that is not taken.* The
   line can have been computed before the condition is.
 

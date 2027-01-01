@@ -461,6 +461,11 @@ files are unsupported.
 - If no entry of a dictionary passes the filter, the scan skips the pages that
   use it and the same rows in the other columns. This makes a search for a rare
   value fast, for example `WHERE user_id = 42`, also when statistics cannot help.
+- For `=` and `IN` on whole numbers, texts and bytes, the scan also uses the
+  Bloom filters of a file, if it has any, and skips row groups that cannot have
+  the value. DuckDB writes them by itself for columns with a dictionary, PyArrow
+  with `bloom_filter_options`. A filter written with wrong bits loses rows just
+  as wrong statistics do.
 - Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
   filter from the right input to the left scan. The scan can skip groups
   outside the key range and discard rows before reading other columns.

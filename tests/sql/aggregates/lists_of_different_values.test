@@ -1,0 +1,298 @@
+# list(DISTINCT x) and string_agg(DISTINCT x). Without an ORDER BY the values can come in any order, so these sort them or count them.
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES
+  (1, 'a', 3, 'x', 1.5, 10), (2, 'a', 3, 'x', 1.5, 20), (3, 'a', NULL, NULL, NULL, 30), (4, 'a', 1, 'y', 0.0, 40), (5, 'a', NULL, 'x', -0.0, 50),
+  (6, 'b', NULL, NULL, NULL, 60), (7, 'b', NULL, NULL, NULL, 70), (8, NULL, 7, '', 2.0, 80), (9, NULL, 7, 'z', 2.0, 90), (10, 'c', 5, 'w', 3.0, NULL)) AS v(id, k, x, s, d, y)
+
+# A NULL is a value of a list, and no value of a text. Zero and minus zero are equal.
+query
+SELECT k, list_sort(list(DISTINCT x)) AS xs, list_sort(list(DISTINCT s)) AS texts, list_sort(string_split(string_agg(DISTINCT s, ','), ',')) AS joined, len(list(DISTINCT d)) AS ds FROM t GROUP BY k ORDER BY k
+----
+k utf8  xs list<item: int64>  texts list<item: utf8>  joined list<item: utf8>  ds int64
+a       [1, 3, NULL]          ["x", "y", NULL]        ["x", "y"]               3
+b       [NULL]                [NULL]                  NULL                     1
+c       [5]                   ["w"]                   ["w"]                    1
+NULL    [7]                   ["", "z"]               ["", "z"]                1
+
+# Beside other aggregates, also of other columns, and beside a count of the same values.
+query
+SELECT k, list_sort(list(DISTINCT x)) AS xs, count(DISTINCT x) AS n, count(*) AS n_all, sum(y)::BIGINT AS total, avg(y) AS mean, min(s) AS least, max(id) AS last FROM t GROUP BY k ORDER BY k
+----
+k utf8  xs list<item: int64>  n int64  n_all int64  total int64  mean float64  least utf8  last int64
+a       [1, 3, NULL]          2        5            150          30.0          x           5
+b       [NULL]                0        2            130          65.0          NULL        7
+c       [5]                   1        1            NULL         NULL          w           10
+NULL    [7]                   1        2            170          85.0          ""          9
+
+query
+SELECT k, list(DISTINCT x ORDER BY x) AS up, list(DISTINCT x ORDER BY x DESC) AS down, string_agg(DISTINCT s, '|' ORDER BY s) AS joined, string_agg(DISTINCT s, '+' ORDER BY s DESC) AS back FROM t GROUP BY k ORDER BY k
+----
+k utf8  up list<item: int64>  down list<item: int64>  joined utf8  back utf8
+a       [1, 3, NULL]          [3, 1, NULL]            x|y          y+x
+b       [NULL]                [NULL]                  NULL         NULL
+c       [5]                   [5]                     w            w
+NULL    [7]                   [7]                     |z           z+
+
+# By another column: the first of equal values stays. DuckDB orders only by the value.
+skipif duckdb
+query
+SELECT k, list(DISTINCT x ORDER BY y DESC) AS late, list(DISTINCT x ORDER BY y) AS early FROM t GROUP BY k ORDER BY k
+----
+k utf8  late list<item: int64>  early list<item: int64>
+a       [NULL, 1, 3]            [3, NULL, 1]
+b       [NULL]                  [NULL]
+c       [5]                     [5]
+NULL    [7]                     [7]
+
+# A condition on the value, and one on another column. A group without any value has no list.
+query
+SELECT k, list(DISTINCT x ORDER BY x) FILTER (WHERE x IS NOT NULL) AS known, list(DISTINCT x ORDER BY x) FILTER (WHERE x > 2) AS large, list(DISTINCT x ORDER BY x) FILTER (WHERE y > 20) AS later, string_agg(DISTINCT s, '|' ORDER BY s) FILTER (WHERE s <> 'x') AS others FROM t GROUP BY k ORDER BY k
+----
+k utf8  known list<item: int64>  large list<item: int64>  later list<item: int64>  others utf8
+a       [1, 3]                   [3]                      [1, NULL]                y
+b       NULL                     NULL                     [NULL]                   NULL
+c       [5]                      [5]                      NULL                     w
+NULL    [7]                      [7]                      [7]                      |z
+
+# Two different columns, and a list of all values beside one of the different ones.
+query
+SELECT k, list(DISTINCT x ORDER BY x) AS xs, list(DISTINCT s ORDER BY s) AS texts, list(x ORDER BY x) AS all_xs, len(list(x)) AS n, len(list(DISTINCT x)) AS different FROM t GROUP BY k ORDER BY k
+----
+k utf8  xs list<item: int64>  texts list<item: utf8>  all_xs list<item: int64>  n int64  different int64
+a       [1, 3, NULL]          ["x", "y", NULL]        [1, 3, 3, NULL, NULL]     5        3
+b       [NULL]                [NULL]                  [NULL, NULL]              2        1
+c       [5]                   ["w"]                   [5]                       1        1
+NULL    [7]                   ["", "z"]               [7, 7]                    2        1
+
+query
+SELECT k, len(list(x)) AS n, len(list(DISTINCT x)) AS different FROM t GROUP BY k ORDER BY k
+----
+k utf8  n int64  different int64
+a       5        3
+b       2        1
+c       1        1
+NULL    2        1
+
+query
+SELECT k, count(DISTINCT x) AS n, count(DISTINCT s) AS n_texts, list(DISTINCT x ORDER BY x) AS xs FROM t GROUP BY k ORDER BY k
+----
+k utf8  n int64  n_texts int64  xs list<item: int64>
+a       2        2              [1, 3, NULL]
+b       0        0              [NULL]
+c       1        1              [5]
+NULL    1        2              [7]
+
+# Without keys there is one row, also if there are no rows at all.
+query
+SELECT list(DISTINCT x ORDER BY x) AS xs, string_agg(DISTINCT s, '|' ORDER BY s) AS texts FROM t
+----
+xs list<item: int64>  texts utf8
+[1, 3, 5, 7, NULL]    |w|x|y|z
+
+query
+SELECT list(DISTINCT x ORDER BY x) AS xs, count(*) AS n, count(y) AS known, count(DISTINCT x) AS different, sum(y)::BIGINT AS total, avg(y) AS mean, max(s) AS last FROM t
+----
+xs list<item: int64>  n int64  known int64  different int64  total int64  mean float64  last utf8
+[1, 3, 5, 7, NULL]    10       9            4                450          50.0          z
+
+query
+SELECT list(DISTINCT x ORDER BY x) AS xs, count(*) AS n, count(y) AS known, count(DISTINCT x) AS different, sum(y)::BIGINT AS total, avg(y) AS mean, max(s) AS last FROM t
+----
+xs list<item: int64>  n int64  known int64  different int64  total int64  mean float64  last utf8
+[1, 3, 5, 7, NULL]    10       9            4                450          50.0          z
+
+query
+SELECT list(DISTINCT x) AS xs, count(*) AS n, count(y) AS known, count(DISTINCT x) AS different, sum(y)::BIGINT AS total, avg(y) AS mean, max(s) AS last FROM t WHERE id > 10
+----
+xs list<item: int64>  n int64  known int64  different int64  total int64  mean float64  last utf8
+NULL                  0        0            0                NULL         NULL          NULL
+
+query
+SELECT list(DISTINCT x) AS xs, string_agg(DISTINCT s, '|') AS texts FROM t WHERE id > 10
+----
+xs list<item: int64>  texts utf8
+NULL                  NULL
+
+query
+SELECT k, list(DISTINCT x) AS xs FROM t WHERE id > 10 GROUP BY k
+----
+k utf8  xs list<item: int64>
+
+# What is made of x can be the same for two different x, also beside a count or a list of x itself.
+foreach keys "" "GROUP BY one"
+
+query
+SELECT count(DISTINCT x) AS n, list(DISTINCT x % 2 ORDER BY x % 2) AS odd, string_agg(DISTINCT (x % 2)::VARCHAR, ',' ORDER BY (x % 2)::VARCHAR) AS joined, list(DISTINCT CASE WHEN x > 2 THEN x END ORDER BY CASE WHEN x > 2 THEN x END) AS large FROM (VALUES (1, 1), (1, 3), (1, 1), (1, 2), (1, 5)) AS v(one, x) ${keys}
+----
+n int64  odd list<item: int64>  joined utf8  large list<item: int64>
+4        [0, 1]                 0,1          [3, 5, NULL]
+
+query
+SELECT list(DISTINCT x ORDER BY x) AS xs, list(DISTINCT x % 2 ORDER BY x % 2) AS odd, list(DISTINCT x % 2 ORDER BY x % 2) FILTER (WHERE x > 1) AS odd_above, len(list(DISTINCT x // 3)) AS thirds FROM (VALUES (1, 1), (1, 3), (1, 1), (1, 2), (1, 5)) AS v(one, x) ${keys}
+----
+xs list<item: int64>  odd list<item: int64>  odd_above list<item: int64>  thirds int64
+[1, 2, 3, 5]          [0, 1]                 [0, 1]                       2
+
+endloop
+
+# A value made of a key of the grouping.
+query
+SELECT k, list(DISTINCT k) AS l, count(DISTINCT k) AS n, list(DISTINCT length(k)) AS lengths FROM t GROUP BY k ORDER BY k
+----
+k utf8  l list<item: utf8>  n int64  lengths list<item: int64>
+a       ["a"]               1        [1]
+b       ["b"]               1        [1]
+c       ["c"]               1        [1]
+NULL    [NULL]              0        [NULL]
+
+# A list has values that are there, and no 0.0 for a -0.0, as a key of a grouping would be.
+# Each query has one argument, and a filter of the same type. With two, or with `f < 2`, it would take one step.
+foreach keys "" "GROUP BY one"
+
+query
+SELECT list(DISTINCT d ORDER BY d)[1]::VARCHAR AS zero, len(list(DISTINCT d)) AS n, count(DISTINCT d) AS known, list(DISTINCT d ORDER BY d DESC) FILTER (WHERE d < 2)[2]::VARCHAR AS last FROM (VALUES (1, '-0.0'::DOUBLE), (1, '-0.0'::DOUBLE), (1, 1.5::DOUBLE), (1, NULL)) AS v(one, d) ${keys}
+----
+zero utf8  n int64  known int64  last utf8
+-0.0       3        2            -0.0
+
+query
+SELECT list(DISTINCT f ORDER BY f)[1]::VARCHAR AS zero, len(list(DISTINCT f)) AS n, count(DISTINCT f) AS known, list(DISTINCT f ORDER BY f DESC) FILTER (WHERE f < 2::REAL)[2]::VARCHAR AS last FROM (VALUES (1, '-0.0'::REAL), (1, '-0.0'::REAL), (1, 1.5::REAL), (1, NULL)) AS v(one, f) ${keys}
+----
+zero utf8  n int64  known int64  last utf8
+-0.0       3        2            -0.0
+
+endloop
+
+# Zero and minus zero are equal, but a text of them is not, nor is a condition or an order that tells them apart.
+foreach keys "" "GROUP BY one"
+
+query
+SELECT list(DISTINCT d ORDER BY d::VARCHAR)[1]::VARCHAR AS first FROM (VALUES (1, 0.0::DOUBLE), (1, '-0.0'::DOUBLE), (1, 0.0::DOUBLE), (1, 1.5::DOUBLE)) AS v(one, d) ${keys}
+----
+first utf8
+-0.0
+
+query
+SELECT (list(DISTINCT d) FILTER (WHERE d::VARCHAR = '-0.0'))[1]::VARCHAR AS minus, (list(DISTINCT d) FILTER (WHERE d::VARCHAR = '0.0'))[1]::VARCHAR AS plus FROM (VALUES (1, 0.0::DOUBLE), (1, '-0.0'::DOUBLE), (1, 0.0::DOUBLE), (1, 1.5::DOUBLE)) AS v(one, d) ${keys}
+----
+minus utf8  plus utf8
+-0.0        0.0
+
+query
+SELECT count(DISTINCT d) AS n, list_sort(list(DISTINCT d::VARCHAR)) AS texts, len(list(DISTINCT d)) AS different, list(DISTINCT d ORDER BY d) FILTER (WHERE d > 0) AS above, len(list(DISTINCT d) FILTER (WHERE d IS NOT NULL AND d <= 0)) AS zeros FROM (VALUES (1, 0.0::DOUBLE), (1, '-0.0'::DOUBLE), (1, 0.0::DOUBLE), (1, 1.5::DOUBLE), (1, NULL)) AS v(one, d) ${keys}
+----
+n int64  texts list<item: utf8>        different int64  above list<item: float64>  zeros int64
+2        ["-0.0", "0.0", "1.5", NULL]  3                [1.5]                      1
+
+query
+SELECT count(DISTINCT d) AS n, len(list(DISTINCT d)) AS different FROM (VALUES (1, 'nan'::DOUBLE), (1, 'nan'::DOUBLE), (1, '-nan'::DOUBLE)) AS v(one, d) ${keys}
+----
+n int64  different int64
+1        1
+
+endloop
+
+# A text that is no number fails only if its row counts. DuckDB computes the argument for every row first.
+skipif duckdb
+query
+SELECT list(DISTINCT s::INTEGER ORDER BY s::INTEGER) FILTER (WHERE s <> 'bad') AS l FROM (VALUES ('1'), ('bad'), ('2'), ('1')) AS v(s)
+----
+l list<item: int32>
+[1, 2]
+
+# The filter reads the same value, but nobody needs it. DuckDB computes the argument for every row first.
+skipif duckdb
+query
+SELECT list(DISTINCT s::INTEGER) FILTER (WHERE 1 = 0 AND s::INTEGER > 0) AS l FROM (VALUES ('1'), ('bad'), ('2'), ('1')) AS v(s)
+----
+l list<item: int32>
+NULL
+
+# A sum can leave 64 bits on the way, but not at the end.
+foreach keys "" "GROUP BY one"
+
+query
+SELECT len(list(DISTINCT x)) AS n, sum(y)::BIGINT AS total, avg(y) AS mean FROM (VALUES (1, 1, 4611686018427387904), (1, 2, 4611686018427387904), (1, 1, -4611686018427387904), (1, 2, -4611686018427387904), (1, 3, 5)) AS v(one, x, y) ${keys}
+----
+n int64  total int64  mean float64
+3        5            1.0
+
+query
+SELECT len(list(DISTINCT x)) AS n, avg(y) AS mean FROM (VALUES (1, 1, 9223372036854775807), (1, 2, 9223372036854775807), (1, 1, 9223372036854775807)) AS v(one, x, y) ${keys}
+----
+n int64  mean float64
+2        9.223372036854776e+18
+
+# DuckDB adds up in 128 bits.
+skipif duckdb
+statement error Invalid
+SELECT len(list(DISTINCT x)) AS n, sum(y) AS total FROM (VALUES (1, 1, 4611686018427387904), (1, 2, 4611686018427387904), (1, 1, 4611686018427387904)) AS v(one, x, y) ${keys}
+----
+a sum of integers does not fit into 64 bits
+
+endloop
+
+# The list in a condition on the groups, in an expression, and read twice.
+query
+SELECT k, len(list(DISTINCT x)) + 100 AS n, list_contains(list(DISTINCT x), 3) AS has_three FROM t GROUP BY k HAVING len(list(DISTINCT x)) > 1 OR k = 'c' ORDER BY k
+----
+k utf8  n int64  has_three boolean
+a       103      true
+c       101      false
+
+query
+WITH g AS (SELECT k, list(DISTINCT x ORDER BY x) AS xs, count(*) AS n FROM t GROUP BY k) SELECT a.k, a.xs, b.n FROM g AS a JOIN g AS b ON a.k = b.k ORDER BY a.k
+----
+k utf8  xs list<item: int64>  n int64
+a       [1, 3, NULL]          5
+b       [NULL]                2
+c       [5]                   1
+
+# By two keys, by an expression, and the values of an expression.
+query
+SELECT k, id > 3 AS late, list(DISTINCT abs(x - 4) ORDER BY abs(x - 4)) AS far FROM t GROUP BY k, id > 3 ORDER BY k, late
+----
+k utf8  late boolean  far list<item: int64>
+a       false         [1, NULL]
+a       true          [3, NULL]
+b       true          [NULL]
+c       true          [1]
+NULL    true          [3]
+
+query
+SELECT k, grouping(k) AS all_keys, list(DISTINCT x ORDER BY x) AS xs, count(*) AS n FROM t GROUP BY ROLLUP (k) ORDER BY all_keys, k
+----
+k utf8  all_keys int64  xs list<item: int64>  n int64
+a       0               [1, 3, NULL]          5
+b       0               [NULL]                2
+c       0               [5]                   1
+NULL    0               [7]                   2
+NULL    1               [1, 3, 5, 7, NULL]    10
+
+# Many rows, in few and in many groups: what a list of all values gives without the repeated ones. list_distinct() leaves out NULL.
+foreach groups 3 900
+
+foreach value "i * i % 101" "CASE WHEN i % 7 > 0 THEN 'text ' || (i * i % 101) END"
+
+query
+WITH r AS (SELECT i % ${groups} AS k, ${value} AS v FROM range(2000) AS r(i)),
+     a AS (SELECT k, list_sort(list(DISTINCT v) FILTER (WHERE v IS NOT NULL)) AS l, count(*) AS n FROM r GROUP BY k),
+     b AS (SELECT k, list_sort(list_distinct(list(v))) AS l, count(*) AS n FROM r GROUP BY k)
+SELECT count(*) = ${groups} AS all_groups, count(*) FILTER (WHERE a.l IS DISTINCT FROM b.l OR a.n <> b.n) AS wrong FROM a JOIN b ON a.k = b.k
+----
+all_groups boolean  wrong int64
+true                0
+
+endloop
+
+endloop
+
+# A group keeps each value once, and not its 10,000 rows.
+answers with 96 KiB
+query
+SELECT k, list(DISTINCT v ORDER BY v) AS l, count(*) AS n FROM (SELECT i % 2 AS k, i // 2 % 4 AS v FROM range(20000) AS r(i)) s GROUP BY k ORDER BY k
+----
+k int64  l list<item: int64>  n int64
+0        [0, 1, 2, 3]         10000
+1        [0, 1, 2, 3]         10000

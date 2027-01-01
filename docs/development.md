@@ -283,6 +283,19 @@ On macOS, install Xcode and select it with `xcode-select`. The runner takes a
 separate whole-process Time Profiler recording, including Python startup, and
 writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
 
+## See what makes the library large
+
+On Linux, `scripts/code_size.py` adds up the machine code of a build by part of the engine, by source file and by
+function with all its instances. With a second build it shows the largest changes first:
+
+```sh
+cmake --build --preset dev --target quixote_adbc_shared
+uv run --no-sync python scripts/code_size.py build/dev
+```
+
+Files that only some queries need are compiled for size. Their list, `quixote_compiled_for_size` in `CMakeLists.txt`, says
+what belongs there.
+
 ## Optional Arrow adapter and full installation check
 
 Point the Arrow preset at the application SDK; the preset keeps Python disabled:
@@ -518,7 +531,7 @@ The release group pins cibuildwheel 4.4.0. Build candidates from an sdist:
 uv sync --inexact --group release --no-install-project
 uv build --sdist --out-dir build/release/sdist
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.8.0.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.9.0.tar.gz \
   --only cp311-manylinux_x86_64 --output-dir build/release/wheels
 ```
 
@@ -547,7 +560,7 @@ Python installation is needed. For one runtime:
 ```sh
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python install --no-bin 3.11
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.8.0.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.9.0.tar.gz \
   --only cp311-macosx_arm64 --output-dir build/release/wheels \
   --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
 ```

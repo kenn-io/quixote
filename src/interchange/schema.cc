@@ -253,7 +253,7 @@ Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread) {
                         .no_values = !std::strcmp((column->dictionary ? column->dictionary : column)->format, "n")});
     }
   }
-  if (!others.empty() && (!unread || result.fields.empty())) throw EngineError(ErrorCode::NotImplemented, others.front().why);
+  if (!others.empty() && !unread) throw EngineError(ErrorCode::NotImplemented, others.front().why);
   if (unread) *unread = std::move(others);
   return result;
 }
