@@ -448,7 +448,7 @@ class Looks {
       counted_ = !IsSmall(CountedRows(*at.look, result));
       return counted_ ? std::nullopt : std::optional(at.many);
     }
-    if (around_) return NewInEachTable(guess_, Guess(*around_, result), invocations_.size()) >= kMostStart;
+    if (around_) return NewInEachTable(guess_, Guess(*around_, result), invocations_.size()) >= EnoughStart(at);
     guess_ = Guess(*at.look, result);
     if (const auto steps = TwoSteps(at, guess_)) return steps;
     around_ = LookAround(*at.look);
@@ -486,12 +486,13 @@ class Looks {
   // enough even if no two rows are alike, for all groupings of the query together. That goes by all rows that the statistics
   // leave, and by the length of all texts: the filter can keep, and the keys can have, much more where the look has not been.
   //
-  // Nothing if they may need more than that, but one step could need even more. There each thread has a table of its own. If most of its
+  // Nothing if they may need more than that, but one step could need even more. There each thread has a table of its own. If many of its
   // rows start a group in it, a group with several rows is in the tables of several threads, each time with its key, its aggregates
-  // and a set. By measurement with 2 to 128 threads, two steps then take a fifth to all of that, and below 0.4 up to four times as much. But beside long texts the rest
-  // does not count, and two steps have the text of a min() for each pair. And where a filter decides which rows are left, the
-  // looks may have seen others. A second look can only find that fewer rows start a group.
-  static constexpr double kMostStart = 0.5, kShortTexts = 170;
+  // and a set. A second look can only find that fewer rows start a group. But beside long texts the rest does not count, and two steps
+  // have the text of a min() for each pair. And where a filter decides which rows are left, the looks may have seen others.
+  static constexpr double kShortTexts = 170;
+  // From this part of the rows on, two steps take less. That is by measurement with 2 to 128 threads. With a third they can take more.
+  static double EnoughStart(const LookAt& at) { return *at.texts > 0 ? 0.5 : 0.4; }
   std::optional<bool> TwoSteps(const LookAt& at, const GroupGuess& guess) {
     if (IsSmall(guess.rows)) return at.many;
     // A single thread has nothing to put together. Two steps still find a pair faster than a set with a text for each group.
@@ -507,7 +508,7 @@ class Looks {
       const auto uses = static_cast<double>(at.uses);
       const auto bytes = uses * (kTables + kTextRoom * std::max(texts->certain ? seen : 2 * seen, texts->bytes)) + *at.texts + rows * static_cast<double>(*at.costs.row_bytes);
       if (bytes > static_cast<double>(room_)) {
-        if (guess.density < kMostStart || at.look->filtered || !std::isfinite(guess.key_bytes) || *at.texts > kShortTexts * guess.rows) return false;
+        if (guess.density < EnoughStart(at) || at.look->filtered || !std::isfinite(guess.key_bytes) || *at.texts > kShortTexts * guess.rows) return false;
         return {};
       }
       room_ -= static_cast<uint64_t>(bytes);

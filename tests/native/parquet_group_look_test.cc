@@ -350,8 +350,11 @@ void LittleMemoryTakesTheWayThatNeedsLess(const Folder& folder) {
     // With six rows for each group, nearly each group is in the tables of both threads, but only in a few of sixteen.
     takes(contexts == 16, "chance // 6");
     // The same keys come again and again in the same order. At places with equal distances they would all differ.
-    takes(contexts == 16, "r % 50000");
-    for (const std::string key : {"r // 4", "r % 10000", "r % 100", "CASE WHEN r % 2 = 0 THEN -1 ELSE r END"}) takes(false, key);
+    takes(contexts == 16, "r % 50000", "min(word) AS a");
+    for (const std::string key : {"r // 4", "r % 10000", "r % 100"}) takes(false, key);
+    // The rest of the rows have one key. Two steps have the texts of a min() for each pair, so they pay a little later.
+    takes(true, "CASE WHEN r % 2 = 0 THEN -1 ELSE r END");
+    takes(false, "CASE WHEN r % 2 = 0 THEN -1 ELSE r END", "min(word) AS a");
     // All rows differ at the eight places of the first look, and only there.
     takes(false, "CASE WHEN r % 27986 < 4200 THEN r ELSE -1 END");
     // Nobody knows enough here. In a file it would take too long to look all around.
