@@ -259,6 +259,19 @@ year int64  day int64
 2010        1
 2011        14
 
+# Another constant of a branch cannot be computed. That is an error only if a row of the branch needs it, and the second one has no rows.
+query
+SELECT c, d, count(*) AS n FROM (SELECT 5 AS c, 6 AS d, day FROM y1 UNION ALL SELECT 1, CAST('x' AS INTEGER), day FROM y2 WHERE day < 5)
+WHERE c = 5 OR d > 7 GROUP BY c, d
+----
+c int64  d int64  n int64
+5        6        6
+
+statement error Invalid
+SELECT c, d FROM (SELECT 5 AS c, 6 AS d, day FROM y1 UNION ALL SELECT 1, CAST('x' AS INTEGER), day FROM y2) WHERE c = 5 OR d > 7
+----
+a string cannot be converted to int32
+
 # The constant is computed, of another type in each branch, or beside a LIMIT, a grouping and a condition of the branch.
 query
 SELECT k, day FROM (SELECT 1 + 1 AS k, day FROM y1 UNION ALL SELECT 2.5, day FROM y2 UNION ALL SELECT day, day FROM y3) t WHERE k > 2 AND k < 23 ORDER BY day

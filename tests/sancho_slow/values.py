@@ -32,6 +32,10 @@ class ProgramFails(Exception):
     """An error of section 6.6: the program ends without a result."""
 
 
+class TooLarge(ProgramFails):
+    """An int that does not fit in a sum, a difference, a product or a minus."""
+
+
 @dataclass(frozen=True)
 class Type:
     name: str  # bool, int, decimal, float, text, date, instant, time_of_day, duration, period or missing
@@ -126,6 +130,14 @@ def fits(value, kind: Type):
     return value
 
 
+def whole(value, kind: Type):
+    """The result of a sum, a difference, a product or a minus that is no float."""
+    try:
+        return fits(value, kind)
+    except ProgramFails as error:
+        raise TooLarge(*error.args) if kind.name == "int" else error
+
+
 def converted(value, have: Type, want: Type):
     """A value in the common type of several (5.4): a number as a decimal or a float, a day with or without its zone."""
     if value is None or have.name == want.name != "decimal":
@@ -178,7 +190,7 @@ def arithmetic(sign: str, a, left: Type, b, right: Type, result: Type):
     if "float" in names:
         a, b = to_float(a), to_float(b)
         return ieee({"+": float.__add__, "-": float.__sub__, "*": float.__mul__}[sign], a, b)
-    return fits(a + b if sign == "+" else a - b if sign == "-" else a * b, result)
+    return whole(a + b if sign == "+" else a - b if sign == "-" else a * b, result)
 
 
 def divided(a, b) -> float | None:
@@ -202,7 +214,7 @@ def power(a: float, b: float) -> float | None:
 
 
 def negated(a, kind: Type):
-    return None if a is None else -a + 0.0 if kind.name == "float" else fits(-a, kind)
+    return None if a is None else -a + 0.0 if kind.name == "float" else whole(-a, kind)
 
 
 # Missing values (2.3)

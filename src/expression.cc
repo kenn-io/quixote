@@ -1858,6 +1858,13 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     result->nullable = nullable;
     return {result, {"in(" + left.field.name + ")", Type::Boolean, nullable}};
   }();
+  if (node.op == Op::OrNull || node.op == Op::Fails) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const bool value = node.op == Op::OrNull;
+    result->left = left.expr;
+    result->type = value ? left.field.type : Type::Boolean;
+    result->nullable = value;
+    return {result, {(value ? "or_null(" : "fails(") + left.field.name + ")", result->type, value}};
+  }();
   if (node.op == Op::Assert) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "assert requires a boolean operand");
@@ -2913,6 +2920,7 @@ int Direction(const BoundExpr& e) {
 
 bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   CheckStack();
+  if (e.op == Op::OrNull || e.op == Op::Fails) return false;
   // Its last step gives NULL where it fails. What is in its operands now can be more than when it was made.
   if (e.op == Op::LookUpKey) return CanFailOnAnyRow(*e.left->left, overflow) || (e.left->right && CanFailOnAnyRow(*e.left->right, overflow));
   // The operand of another operator, unlike a result, is not stored as text.
@@ -2945,8 +2953,17 @@ Int128 LargestInteger(const BoundExpr& e) {
   const auto [least, most] = IntegerBounds(e);
   return std::max(-least, most);
 }
+
+bool IsShort(const BoundExpr& e, int& room) {
+  CheckStack();
+  return --room >= 0 && (!e.left || IsShort(*e.left, room)) && (!e.right || IsShort(*e.right, room)) &&
+         (!e.otherwise || IsShort(*e.otherwise, room)) && std::ranges::all_of(e.fields, [&](const auto& field) { return IsShort(*field, room); }) &&
+         std::ranges::all_of(e.part_casts, [&](const auto& cast) { return !cast || IsShort(*cast, room); });
+}
+
 bool MayOverflow(const BoundExpr& e) {
   CheckStack();
+  if (e.op == Op::OrNull || e.op == Op::Fails) return false;
   const auto may = [](const auto& part) { return part && MayOverflow(*part); };
   if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
   return e.can_overflow || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);

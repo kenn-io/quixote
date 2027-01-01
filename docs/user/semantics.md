@@ -98,11 +98,20 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-A value that fails is an error only if a row needs it. Within one `SELECT` you can rely on this:
+A value that fails is an error only if a row needs it. You can rely on this:
 
 - The select list, `GROUP BY` and `ORDER BY` compute nothing for a row that a join or `WHERE` drops.
   There is one exception: with a declared primary key, a number that does not fit in an
   aggregate can be an error also for a row that the join drops.
+- A filter outside of a subquery drops its rows before the subquery computes a value for them,
+  also above a `UNION`, `GROUP BY`, `DISTINCT` or `ORDER BY`. This needs a condition that cannot
+  fail itself and has no subquery. Above a `GROUP BY`, only what it says about the keys counts. There
+  and above a `DISTINCT`, it can compare a floating-point number with constants and do nothing else
+  with it, and it must not read a list or a struct. If it reads values that the subquery computes, it
+  must be short: with these written out, at most 100 columns, constants and operators. It does not
+  reach through a `LIMIT`, `EXCEPT` or `INTERSECT`, into a recursive query, to the values that a
+  window function or a function of your application reads, or into the side of an outer join that
+  gives NULLs to a row without a partner.
 - The conditions in `WHERE` on the same table can stand in any order.
 - A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
@@ -111,16 +120,16 @@ A value that fails is an error only if a row needs it. Within one `SELECT` you c
 Do not rely on it for anything else, even where it works:
 
 - a condition beside one that reads another table or has a subquery
-- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row
+- what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
 - a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
   `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
-type. If `s` is a number only where `g = 0`, then
-`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
-`SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works. In Python and C++, call `filter`
-before the step that computes the value.
+type. If `s` is a number only for the groups in `u`, then
+`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t) q WHERE g IN (SELECT g FROM u)` fails,
+and `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g IN (SELECT g FROM u)` works. In Python and
+C++, call `filter` before the step that computes the value.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
