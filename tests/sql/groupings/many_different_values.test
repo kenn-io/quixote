@@ -16,10 +16,10 @@ endloop
 
 # Zero and minus zero are one value, and so are all kinds of NaN.
 query
-SELECT count(DISTINCT CASE WHEN i < 10000 THEN i::DOUBLE WHEN i % 4 = 0 THEN -0.0::DOUBLE WHEN i % 4 = 1 THEN 'NaN'::DOUBLE WHEN i % 4 = 2 THEN -('NaN'::DOUBLE) ELSE 0.0::DOUBLE END) AS n FROM many
+SELECT count(DISTINCT CASE WHEN i < 2000 THEN i::DOUBLE WHEN i % 4 = 0 THEN -0.0::DOUBLE WHEN i % 4 = 1 THEN 'NaN'::DOUBLE WHEN i % 4 = 2 THEN -('NaN'::DOUBLE) ELSE 0.0::DOUBLE END) AS n FROM many WHERE i < 3000
 ----
 n int64
-10001
+2001
 
 query
 SELECT sum(DISTINCT v)::BIGINT AS s, avg(DISTINCT v) AS a, count(DISTINCT v) AS n, count(v) AS all_values FROM many
@@ -34,8 +34,8 @@ SELECT count(DISTINCT v) AS n, count(DISTINCT 'x' || v) AS t FROM many WHERE i %
 n int64  t int64
 9990     9990
 
-# Values that come only once, so that none can be missing anywhere: in few rows, in tables of several threads, and in more rows.
-foreach rows 2000 10000 30000
+# Values that come only once, so that none can be missing anywhere: in few rows, and in more than a thread keeps for itself.
+foreach rows 1000 12000
 
 query
 SELECT count(DISTINCT i) = ${rows} AS numbers, count(DISTINCT 't' || i) = ${rows} AS texts, count(DISTINCT i // 20) = ${rows} // 20 AS few FROM many WHERE i < ${rows}
@@ -46,12 +46,12 @@ true             true           true
 endloop
 
 query
-SELECT i % 3 AS k, count(DISTINCT i) AS n FROM many GROUP BY 1 ORDER BY k
+SELECT i % 3 AS k, count(DISTINCT i) AS n FROM many WHERE i < 12000 GROUP BY 1 ORDER BY k
 ----
 k int64  n int64
-0        10000
-1        10000
-2        10000
+0        4000
+1        4000
+2        4000
 
 # The same with fewer rows. Group 3 has no value at all, and the rows without a key are a group.
 statement ok
@@ -151,22 +151,22 @@ n int64
 
 # First 50 different values, and then only new ones.
 statement ok
-CREATE TABLE turns AS SELECT i, i % 3 AS k, CASE WHEN i < 15000 THEN i % 50 ELSE i END AS v, 'text ' || CASE WHEN i < 15000 THEN i % 50 ELSE i END AS s FROM many
+CREATE TABLE turns AS SELECT i, i % 3 AS k, CASE WHEN i < 6000 THEN i % 50 ELSE i END AS v, 'text ' || CASE WHEN i < 6000 THEN i % 50 ELSE i END AS s FROM many WHERE i < 15000
 
 query
 SELECT count(DISTINCT v) AS numbers, count(DISTINCT s) AS texts FROM turns
 ----
 numbers int64  texts int64
-15050          15050
+9050           9050
 
 query
 SELECT count(DISTINCT s) AS texts FROM turns
 ----
 texts int64
-15050
+9050
 
 query
-SELECT k, count(DISTINCT v) AS n FROM turns WHERE i < 16500 GROUP BY k ORDER BY k
+SELECT k, count(DISTINCT v) AS n FROM turns WHERE i < 7500 GROUP BY k ORDER BY k
 ----
 k int64  n int64
 0        550

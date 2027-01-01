@@ -363,6 +363,17 @@ void SetsWithoutRoomGoToDiskAndStartAgain() {
   CHECK(!state.KeepRoomForNextBatches(limit) && state.Full());
 }
 
+// A set from disk that takes more than a part of the memory is divided and written again. With a limit of 64 KiB, a first table
+// of 16 KiB went on with that until each file had one number.
+void AFewNumbersTakeLittle() {
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  DistinctTable table(&resource, std::array{Type::Int64}, 0);
+  const auto before = budget->state()->Used();
+  table.InsertBatch(std::array<int64_t, 3>{5, 0, 5}, std::array<uint8_t, 3>{1, 1, 1}, std::array<uint32_t, 3>{});
+  CHECK(table.size() == 2 && budget->state()->Used() - before <= 2048);
+}
+
 // The pairs say how many groups there are. Keys are often all numbers up to some limit, or far apart by the same step.
 void PairsTellTheNumberOfGroups() {
   const Schema schema{{{"k", Type::Int64, true}, {"v", Type::Int64, false}}, {}};
@@ -399,6 +410,7 @@ void PairsTellTheNumberOfGroups() {
 
 int main() {
   PairsTellTheNumberOfGroups();
+  AFewNumbersTakeLittle();
   PackedRowsCountAsAllThatWereRead();
   SetsWithoutRoomGoToDiskAndStartAgain();
   LateNullKeys();

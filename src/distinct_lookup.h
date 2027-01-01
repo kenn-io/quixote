@@ -58,7 +58,7 @@ class DistinctSlots {
   RawArray<Slot> slots_;
 
  private:
-  static constexpr size_t kFewest = 1024, kPrefetchFrom = 256 << 10;
+  static constexpr size_t kFewest = 64, kPrefetchFrom = 256 << 10;
 };
 
 // A slot has the number itself, so a look reads one place in memory. Zero is an empty slot.
