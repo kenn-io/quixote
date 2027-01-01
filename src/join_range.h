@@ -118,6 +118,16 @@ class RangeSearch {
     Prepare(context, build, build_rows, free, query);
   }
 
+  // The same at once, for build rows that came back from disk. The join has read only as many of them as leave room for the order.
+  // Returns whether it is ready. Nobody else has the search yet.
+  bool PrepareNow(std::span<const Batch> build, uint32_t build_rows, uint64_t free, const QueryState& query) {
+    from_disk_ = making_ = true;
+    Prepare(0, build, build_rows, free, query);
+    return ready();
+  }
+  // What the order takes for a build row then, and a sort of its key for a while.
+  static constexpr uint64_t kRowBytes = 40;
+
   // After that: counts the rows of one key, and makes its order if that is worth it now. `next(row)` is the next build row with
   // the same key, or `none`. Not while the caller has a Reading. Returns whether others can wait for this. Then the caller has to
   // wake the query.
@@ -213,6 +223,6 @@ class RangeSearch {
     Bounds* bounds = nullptr;  // The context uses it only while it reads.
   };
   std::vector<Reader> readers_;
-  bool registered_ = false;
+  bool registered_ = false, from_disk_ = false;
 };
 }  // namespace quixote::detail

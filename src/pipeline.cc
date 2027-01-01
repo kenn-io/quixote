@@ -1443,6 +1443,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         ProfileScope phase(output_->op);
         PrepareMerge<spillable>();
         if (spillable && spill_->phase == GroupSpill::Phase::Flush) {
+          // Each context writes its own groups, so all have to come. They do: the end of the input has woken everybody, and this
+          // context was the first one after that.
           query.Wake();
           return InvokeResult::Ready;
         }
@@ -3923,7 +3925,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!contexts) {
         spill_->spilled = true;
         spill_->phase = GroupSpill::Phase::Flush;
-        query.Wake();
+        query.Wake();  // The others come anyway, as after PrepareMerge.
         return InvokeResult::Ready;
       }
     }
@@ -6985,7 +6987,6 @@ Invocation MakeRankGatherPipeline(std::shared_ptr<OutputState> key_channel,
   };
 }
 
-constexpr uint64_t kLateTopKMaxRows = 16384;
 constexpr uint64_t kLateTopKMaxRatio = 64;
 
 bool IsPassThroughValues(const BoundPlan& plan, const Schema& input_schema) {
@@ -6993,13 +6994,6 @@ bool IsPassThroughValues(const BoundPlan& plan, const Schema& input_schema) {
   for (size_t i = 0; i < plan.values.size(); ++i)
     if (plan.values[i]->op != Op::Column || plan.values[i]->column != i) return false;
   return true;
-}
-
-// Whether a sort and the limit after it run as one top-K stage. Larger offset
-// pages use a full sort followed by the streaming limit.
-bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
-  const auto k = limit.row_limit.value_or(0), offset = limit.row_offset;
-  return !sort.order.empty() && k && (!offset || (k <= RowOrder::run_rows && offset <= RowOrder::run_rows - k));
 }
 
 // Let a scan drop rows that a top-K directly after it would reject. The first

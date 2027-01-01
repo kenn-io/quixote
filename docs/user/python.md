@@ -142,7 +142,8 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 (and container cgroup limits on Linux):
 
 - `cpu_threads`: the hardware threads that the process may use, which are two for each core on
-  many machines. With two CPU sockets, fewer are often faster, so try one for each core or less
+  many machines. It is the most that queries can use, and [a query can take
+  fewer](#how-many-threads-a-query-takes)
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
@@ -173,6 +174,24 @@ reports = qe.Session(query_memory_limit=limit)
 
 Four large queries then reserve only a quarter of the memory. A query that needs more than
 its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill_directory`.
+
+### How many threads a query takes
+
+All queries of a runtime share its `cpu_threads`. With 32 cores or fewer, a query takes all of
+them. On a larger machine, one query leaves some idle, and is faster for it:
+
+- **It takes at most one thread for each core.** The memory cannot keep up with more, so the second
+  thread of a core makes most queries slower there. Several queries at once still use all threads.
+- **A small query takes fewer, but at least 32.** Each thread has to be woken and its groups have to
+  be merged at the end, so a query of a tenth of a second is slower with 192 threads than with 32.
+  Quixote estimates the work of a query over Parquet files or tables before it runs. If it cannot
+  know the work, for a stream for example, it takes one thread for each core.
+
+Only the cores that the process may use count, for example after `taskset` or in a container. A
+query that writes a file takes all threads, as it takes much work to encode the rows.
+
+The [profile](profiling.md) and `EXPLAIN ANALYZE` say how many threads a query took. To set the number
+yourself, pass `max_contexts` to `collect()`: it counts exactly.
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.

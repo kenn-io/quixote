@@ -628,7 +628,11 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
     return rel;
   };
-  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(detail::QueryAccess::WithUnread(st.session.FromTable(t->table), t->unread));
+  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload))
+    return read(detail::QueryAccess::WithUnread(
+        t->scan ? detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(t->scan->plan))
+                : st.session.FromTable(t->table),
+        t->unread));
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
     ReadAs(r->query, obj.name);
     return read(r->query);
@@ -5266,7 +5270,7 @@ StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const detail::
   if (!stored) Fail(pos, "cannot " + std::string(verb) + " " + name + ": it is not a stored table");
   // The new rows would be without the column.
   if (stored->unread) Fail(pos, "cannot " + std::string(verb) + " " + name + ": " + stored->unread->front().why, ErrorCode::NotImplemented);
-  return {std::move(target), stored->table, object->version};
+  return {std::move(target), stored->table, object->version, stored->scan};
 }
 
 void PublishRewrite(detail::SessionCatalog& cat, const StoredTable& stored, const std::string& name, Table rows,
@@ -5545,8 +5549,8 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
   });
 }
 
-Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile) {
-  return MakeUtf8Table({"plan"}, {{planned.Explain() + FormatProfileSummary(profile)}});
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile, const ExecutionOptions& options) {
+  return MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit) + FormatProfileSummary(profile)}});
 }
 
 // The columns that CREATE TABLE lists.
@@ -5717,12 +5721,12 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver);
     if (!ex->analyze) {
       check_cancelled();
-      return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+      return {MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit)}}), -1};
     }
     ExecutionOptions prof_opts = options;
     prof_opts.profile = true;
     Table res = collect(planned, prof_opts);
-    return {ExplainAnalyzeResult(planned, res.profile()), -1};
+    return {ExplainAnalyzeResult(planned, res.profile(), options), -1};
   }
 
   const auto cached = CachedResolver(resolver);
@@ -5816,11 +5820,14 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     auto statement = std::make_optional<StatementState>(active, &stmt, statement_time_us);
     const PreparedChanges prepared = PrepareChanges(*cat, statement->catalog, stmt);
-    const Table& read = prepared.stored.table;
     if (const auto* del = std::get_if<DeleteAst>(&stmt.body); del && !del->where) {
-      PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(read.schema(), {}), cancelled, del->pos);
-      return {std::nullopt, static_cast<int64_t>(read.num_rows())};
+      const uint64_t rows = prepared.stored.scan ? prepared.stored.scan->rows : prepared.stored.table.num_rows();
+      PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(prepared.stored.table.schema(), {}), cancelled, del->pos);
+      return {std::nullopt, static_cast<int64_t>(rows)};
     }
+    const Table read = prepared.stored.scan
+                           ? run.collect(detail::QueryAccess::Make(session, std::make_shared<detail::Input>(prepared.stored.scan->plan)))
+                           : prepared.stored.table;
     auto planned = [&] {
       PlannerState st{session, *statement, tables, params};
       st.table_resolver = active_resolver;
@@ -5857,15 +5864,23 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return {std::nullopt, write->Write(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
-      rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
+      rows = detail::WithSchema(run.collect(prepared.query), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
     }
     const auto inserted = static_cast<int64_t>(rows->num_rows());
+    auto materialize_scan = [&](const detail::RegisteredScan& scan) {
+      try {
+        return run.collect(detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan.plan)));
+      } catch (const EngineError& e) {
+        if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;
+        throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
+      }
+    };
     using Status = detail::DatabaseCatalog::IngestStatus;
     switch (cat->Ingest(*prepared.target.db, prepared.target.schema, ins->name, std::move(*rows),
-                        detail::DatabaseCatalog::IngestMode::Append, cancelled)) {
+                        detail::DatabaseCatalog::IngestMode::Append, cancelled, materialize_scan)) {
       case Status::Ok: break;
       case Status::Cancelled: detail::ThrowCancelled();
       case Status::NotFound: Fail(ins->pos, "table does not exist: " + ins->name);

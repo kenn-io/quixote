@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: MIT
+// How many threads a query takes, by an estimate of its work.
+#include "query_work.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+#include "array_fixture.h"
+#include "check.h"
+#include "chosen_order.h"
+#include "host_defaults.h"
+#include "query.h"
+#include "quixote/parquet.h"
+#include "quixote/profile.h"
+#include "quixote/sql.h"
+#include "parquet_files.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "shared_subplan.h"
+#include "test_platform.h"
+
+using namespace quixote;
+using namespace quixote::test;
+using detail::WorthThreads;
+
+namespace {
+void ThreadsGrowWithTheRootOfTheWork() {
+  const auto threads = [](double seconds, size_t all, size_t cores, bool merges = true) { return WorthThreads(detail::QueryWork{seconds, merges}, all, cores); };
+  // On 192 cores: a query of a tenth of a second, one of 2, one of 8, and one of a minute.
+  CHECK(threads(0.1, 192, 192) == 32 && threads(2, 192, 192) == 50 && threads(8, 192, 192) == 100 && threads(60, 192, 192) == 192);
+  // If there is nothing to put together at the end, a further thread costs less.
+  CHECK(threads(0.1, 192, 192, false) == 32 && threads(1, 192, 192, false) == 100 && threads(4, 192, 192, false) == 192);
+  // No more than one for each core, also if nobody knows the work. A runtime can have fewer.
+  CHECK(threads(1000, 256, 128) == 128 && WorthThreads({}, 256, 128) == 128 && WorthThreads({}, 40, 128) == 40 && threads(1000, 40, 128) == 40);
+  CHECK(threads(0, 20, 128) == 20 && WorthThreads({}, 20, 128) == 20);
+  // All threads on a smaller machine, and if nobody knows the cores.
+  for (const size_t cores : {0, 1, 16, 32}) CHECK(threads(0, 64, cores) == 64 && WorthThreads({}, 64, cores) == 64);
+  CHECK(threads(0, 64, 33) == 32 && WorthThreads({}, 66, 33) == 33);
+}
+
+// A test machine with so many cores.
+struct Cores {
+  explicit Cores(size_t count) { detail::CoresForTests() = count; }
+  ~Cores() { detail::CoresForTests() = 0; }
+};
+
+void CountsTheCoresOfTheProcess() {
+  // Four cores with two threads each, as on most servers, and two with one.
+  const auto lists = [](size_t cpu) { return cpu < 8 ? std::to_string(cpu % 4) + "," + std::to_string(cpu % 4 + 4) : std::to_string(cpu); };
+  const auto count = [&](std::vector<size_t> cpus) { return detail::CountCores(cpus, lists); };
+  CHECK(count({0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) == 6 && count({0, 4}) == 1 && count({1, 2, 6}) == 2 && count({8, 9}) == 2 && count({}) == 0);
+  // The system does not say, or what it says makes no sense.
+  for (const std::string list : {"", "x", "7"}) CHECK(detail::CountCores(std::vector<size_t>{0, 1}, [&](size_t) { return list; }) == 0);
+  const auto here = detail::PhysicalCores();
+  CHECK(here <= RuntimeOptions::HostDefaults().cpu_threads);
+}
+
+struct Files {
+  const std::filesystem::path path = MakeTestDirectory("quixote-query-work");
+  ~Files() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path, ignored);
+  }
+};
+
+void AQueryOverAFileTakesWhatItIsWorth() {
+  Files files;
+  const Cores cores(40);
+  auto runtime = MakeTestRuntime({48, 1, 1 << 30});
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  Session session(runtime);
+  const auto path = (files.path / "t.parquet").string();
+  WriteParquet(session.Sql("SELECT range AS id, range % 1000 AS k, 'text ' || range AS s FROM range(200000)"), path, {.row_group_rows = 2000, .page_rows = 1000});
+  session.RegisterQuery("t", ScanParquet(session, path));
+  const auto threads = [&](const std::string& sql, ExecutionOptions options = {}) {
+    options.profile = true;
+    const auto result = session.Sql(sql).Collect(options);
+    const auto profile = *result.profile();
+    CHECK(profile.cpu_threads == 48);
+    return std::pair(profile.query_threads, profile.estimated_cpu_ns);
+  };
+  const auto [few, estimate] = threads("SELECT k, count(*) FROM t GROUP BY k");
+  CHECK(few == detail::kFewestThreads && estimate > 1'000'000 && estimate < 200'000'000);
+  // Without an estimate, here for a list, one for each core.
+  CHECK(threads("SELECT k, count(*) FROM (SELECT k, [id] AS l FROM t) AS u WHERE list_contains(l, 7) GROUP BY k") == std::pair(uint32_t{40}, uint64_t{0}));
+  // What the caller asks for counts, and nothing was estimated.
+  CHECK(threads("SELECT k, count(*) FROM t GROUP BY k", {.max_contexts = 48}) == std::pair(uint32_t{48}, uint64_t{0}));
+  detail::RowsPerContext() = in_tests;
+}
+
+void OnlyKnownWorkIsEstimated() {
+  Files files;
+  Session session(MakeTestRuntime({2, 1, 1 << 30}));
+  const auto path = (files.path / "t.parquet").string();
+  WriteParquet(session.Sql("SELECT range AS id, range % 1000 AS k, 'a longer text ' || range AS s FROM range(100000)"), path, {.row_group_rows = 10000, .page_rows = 1000});
+  session.RegisterQuery("t", ScanParquet(session, path));
+  const auto work = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql))); };
+  const auto seconds = [&](const std::string& sql) { const auto found = work(sql); return found ? std::optional(found->seconds) : std::nullopt; };
+  const auto total = seconds("SELECT sum(id) FROM t"), groups = seconds("SELECT id, count(*) FROM t GROUP BY id"), texts = seconds("SELECT s, count(*) FROM t GROUP BY s"),
+             join = seconds("SELECT count(*) FROM t AS a JOIN t AS b ON a.id = b.id WHERE a.s < b.s"), part = seconds("SELECT id, count(*) FROM t WHERE id < 10000 GROUP BY id"),
+             first = seconds("SELECT * FROM t ORDER BY id LIMIT 10"), all = seconds("SELECT * FROM t ORDER BY id");
+  CHECK(total && groups && texts && join && part && first && all);
+  CHECK(*total > 0 && *total < *groups && *groups < *texts && *groups < *join);
+  // The branches of a union share the threads.
+  const auto both = seconds("SELECT sum(id) FROM (SELECT id FROM t UNION ALL SELECT id FROM t)");
+  CHECK(*both > 1.9 * *total && *both < 2.5 * *total);
+  // The statistics leave one row group of ten. The first rows need no sort of all of them.
+  CHECK(*part < *groups / 5 && *first < *all / 2);
+  // Many first rows are sorted like all of them, and so are some after a long way.
+  for (const std::string rows : {"50000", "10 OFFSET 5000"}) CHECK(*seconds("SELECT * FROM t ORDER BY id LIMIT " + rows) > *all / 1.1);
+  // The length of a text is known behind a step, a join and a union, and counts there.
+  for (const std::string from : {"(SELECT s, id FROM t LIMIT 90000)", "(SELECT DISTINCT s, id FROM t)", "(SELECT b.s, a.id FROM t AS a JOIN t AS b ON a.id = b.id)", "(SELECT s, id FROM t UNION ALL SELECT s, id FROM t)"})
+    CHECK(*seconds("SELECT s, count(*) FROM " + from + " AS u GROUP BY s") > 1.1 * *seconds("SELECT id, count(*) FROM " + from + " AS u GROUP BY id"));
+  for (const std::string sql : {"SELECT sum(id), count(*) FROM t WHERE k > 5", "SELECT * FROM t ORDER BY id LIMIT 10", "SELECT id FROM t WHERE s LIKE '%9%'"}) CHECK(!work(sql)->merges);
+  for (const std::string sql : {"SELECT k, count(*) FROM t GROUP BY k", "SELECT DISTINCT k FROM t", "SELECT count(DISTINCT id) FROM t", "SELECT * FROM t ORDER BY id",
+                                "SELECT count(*) FROM t AS a JOIN t AS b ON a.id = b.id"}) CHECK(work(sql)->merges);
+  // Ten keys that all rows share give a thousand times as many pairs. It does not matter whether a file knows that, a few rows
+  // of a table show it, or nobody can tell, because the keys are texts, lie far apart, or are computed. A subquery passes the
+  // keys on, and one row for each of them gives no more pairs.
+  session.Execute("CREATE TABLE few AS SELECT range AS id, range % 10 AS k, 9 - range % 10 AS j, CAST(range % 10 AS VARCHAR) AS s, range % 10 * 1000000007 AS far FROM range(100000)");
+  WriteParquet(session.Sql("SELECT * FROM few"), (files.path / "few.parquet").string());
+  session.RegisterQuery("few_file", ScanParquet(session, (files.path / "few.parquet").string()));
+  for (const std::string few : {"few", "few_file"}) {
+    const auto by_id = seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + few + " AS b ON a.id = b.id");
+    for (const std::string right : {few + " AS b ON a.k = b.k", few + " AS b ON a.s = b.s", few + " AS b ON a.far = b.far", few + " AS b ON a.id % 10 = b.id % 10", "(SELECT k AS j FROM " + few + ") AS b ON a.k = b.j",
+                                    "(SELECT k + 1 AS k FROM " + few + " WHERE id >= 0) AS b ON a.k = b.k"})
+      CHECK(*seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + right) > 100 * *by_id);
+    for (const std::string right : {"(SELECT k, count(*) AS n FROM " + few + " GROUP BY k) AS b ON a.k = b.k", few + " AS b ON a.k = b.k AND a.id = b.id"})
+      CHECK(*seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + right) < 10 * *by_id);
+    CHECK(*seconds("SELECT sum(id) FROM " + few + " WHERE k IN (SELECT k FROM " + few + ")") < 10 * *by_id);
+    // A condition is tested for each pair, also if the join only keeps rows or drops them. And two keys can repeat together.
+    for (const std::string test : {"EXISTS", "NOT EXISTS"})
+      CHECK(*seconds("SELECT sum(id) FROM " + few + " AS a WHERE " + test + " (SELECT 1 FROM " + few + " AS b WHERE a.k = b.k AND a.s < b.s)") > 100 * *by_id);
+    CHECK(*seconds("SELECT sum(a.id) FROM " + few + " AS a JOIN " + few + " AS b ON a.k = b.k AND a.j = b.j") > 100 * *by_id);
+  }
+  // The texts of a table in memory are not in its rows.
+  session.Execute("CREATE TABLE m AS SELECT id, k, repeat(s, 20) AS s FROM t");
+  CHECK(*seconds("SELECT count(*) FROM m WHERE s LIKE '%99%'") > 10 * *seconds("SELECT count(*) FROM m WHERE k = 99"));
+  // Each subquery has the column of the one below twice, so there are 2^40 paths to it. To take each would never end.
+  std::string twice = "SELECT id * 0.5e0 AS x FROM t";
+  for (int i = 0; i < 40; ++i) twice = "SELECT x + x AS x FROM (" + twice + ")";
+  for (const std::string sql : {"SELECT count(*) FROM (" + twice + ") WHERE x > 1", "SELECT x, count(*) FROM (" + twice + ") GROUP BY x"})
+    CHECK(seconds(sql).value_or(1) > 0);
+  // Nobody has counted these rows, or what these steps do.
+  CHECK(!seconds("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT count(*) FROM r"));
+}
+// A new operation, type or step is unknown until somebody puts it on the list. So this looks at all of them.
+void WhatIsNotOnTheListIsUnknown() {
+  Files files;
+  Session session(MakeTestRuntime({2, 1, 1 << 30}));
+  session.Execute("CREATE TABLE t AS SELECT range AS id, range % 7 AS k FROM range(1000)");
+  const auto known = [&](const std::string& sql) { return detail::EstimateWork(detail::QueryAccess::Data(session.Sql(sql))).has_value(); };
+  const auto rows = session.Sql("SELECT id, k FROM t");
+  const auto& data = detail::QueryAccess::Data(rows);
+  const auto column = std::make_shared<const detail::BoundExpr>(detail::BoundExpr{detail::Op::Column, Type::Int64, false});
+  int counted = 0;
+  for (int op = 0; op < 1000; ++op) {  // The numbers behind the last operation are unknown as well.
+    detail::BoundExpr value{static_cast<detail::Op>(op), Type::Int64, false};
+    if (!detail::IsLeaf(value.op)) value.left = value.right = column;
+    auto plan = detail::BindInput(data.input->schema);
+    plan.values[0] = std::make_shared<const detail::BoundExpr>(std::move(value));
+    auto query = data;
+    query.plan = std::make_shared<const detail::BoundPlan>(std::move(plan));
+    const bool on_list = detail::CountedOperation(static_cast<detail::Op>(op)).has_value();
+    CHECK(detail::EstimateWork(query).has_value() == on_list);
+    counted += on_list;
+  }
+  CHECK(counted > 40 && counted < 80);
+  // Each type as a key, over a table and a file. Nested ones are in none.
+  counted = 0;
+  const std::vector<std::string> types = {"BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "DECIMAL(9, 2)",
+                                          "DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL", "VARCHAR", "BLOB", "BIGINT[]", "STRUCT(a BIGINT)", "MAP(BIGINT, BIGINT)"};
+  for (const auto& type : types) {
+    session.Execute("CREATE OR REPLACE TABLE one AS SELECT CAST(NULL AS " + type + ") AS v, range AS id FROM range(10)");
+    const auto one = session.Sql("SELECT v FROM one");
+    const bool on_list = detail::CountedType(one.schema().fields[0].type);
+    CHECK(known("SELECT v, id FROM one") == on_list && known("SELECT v, count(*) FROM one GROUP BY v") == on_list && known("SELECT sum(id) FROM one"));
+    counted += on_list;
+  }
+  CHECK(counted == 16);
+  session.Execute("CREATE TABLE lists AS SELECT id, [id, id + 1] AS l FROM t");
+  for (const std::string sql : {"SELECT sum(id) OVER (ORDER BY k) FROM t", "SELECT unnest(l) FROM lists", "SELECT count(*) FROM lists WHERE list_contains(l, 7)", "SELECT id, l = l AS e FROM lists ORDER BY id LIMIT 10",
+                                "SELECT CAST(id AS VARCHAR) AS s, count(*) FROM t GROUP BY s", "SELECT stddev_samp(id) FROM t",
+                                "SELECT count(*) FROM (SELECT id || 'x' AS s FROM t) AS u WHERE s <> ''"})
+    CHECK(!known(sql));
+  const auto times = session.Sql("SELECT id, k FROM t");
+  CHECK(!detail::EstimateWork(detail::QueryAccess::Data(times.AsofJoinUsing(times, {"k"}, "id", "id"))));
+  for (const std::string sql : {"SELECT sum(id) FROM lists", "SELECT upper(s) AS u, count(*) FROM (SELECT CASE WHEN k > 3 THEN 'a' ELSE 'bcd' END AS s FROM t) AS v GROUP BY u ORDER BY u"}) CHECK(known(sql));
+}
+// The runtime has more threads than the query takes. Those that it does take come in any order, and wake each other.
+void SomeOfTheThreadsFinishAQuery() {
+  Files files;
+  const Cores cores(40);
+  auto [runtime, order] = ChosenOrder::Make({48, 1, 1 << 30});
+  const uint64_t in_tests = detail::RowsPerContext();
+  Session session(runtime);
+  const auto path = (files.path / "t.parquet").string();
+  WriteParquet(Session(MakeTestRuntime()).Sql("SELECT range AS id, range % 1000 AS k FROM range(100000)"), path, {.row_group_rows = 1000, .page_rows = 1000});
+  detail::RowsPerContext() = detail::kRowsPerContext;
+  session.RegisterQuery("t", ScanParquet(session, path));
+  struct Case { std::string sql; uint64_t rows; };
+  for (const auto& [sql, rows] : {Case{"SELECT k, count(*) AS n FROM t GROUP BY k", 1000}, Case{"SELECT * FROM t WHERE k < 500", 50000}, Case{"SELECT * FROM t ORDER BY k, id", 100000},
+                                  Case{"SELECT a.id, b.k FROM t AS a JOIN t AS b ON a.id = b.id WHERE b.k < 100", 10000}, Case{"SELECT id FROM t WHERE k = 7 UNION ALL SELECT k FROM t", 100100}})
+    for (uint64_t seed = 0; seed < 5; ++seed) {
+      order->Seed(seed);
+      order->LetSomeWait(seed % 2 ? 8 : 1);
+      auto stream = session.Sql(sql).Stream();
+      CHECK(order->waiting() == detail::kFewestThreads);
+      CHECK(order->TakeAll(stream, seed % 3 ? 1 : 3) == rows);  // Throws if the query stands still.
+    }
+  detail::RowsPerContext() = in_tests;
+}
+}  // namespace
+
+int main() {
+  RUN(ThreadsGrowWithTheRootOfTheWork());
+  RUN(CountsTheCoresOfTheProcess());
+  RUN(AQueryOverAFileTakesWhatItIsWorth());
+  RUN(SomeOfTheThreadsFinishAQuery());
+  RUN(OnlyKnownWorkIsEstimated());
+  RUN(WhatIsNotOnTheListIsUnknown());
+}

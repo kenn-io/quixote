@@ -352,7 +352,8 @@ void RowsOfTheApplicationDoNotPileUp() {
         s.RegisterQuery("texts", q);
         return s.Sql("SELECT x, t, unnest([x, x + 1]) AS e FROM texts");
       },
-      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); }};
+      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}); },
+      [](Session& s, const Query& q) { return q.Join(Numbers(s, kTexts, 100), {"x"}, {"x"}, JoinType::LeftSemi); }};
   for (const auto& step : steps)
     for (const size_t workers : {1, 4}) {
       auto runtime = MakeTestRuntime({workers, 2, 64 << 20, directory.path});

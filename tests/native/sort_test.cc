@@ -4574,7 +4574,7 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
     for (size_t b = 0; b < batches.size(); ++b) channel->PushBatch(batches[b], b * kSkewPerBatch);
     channel->finished = true;
 
-    QueryProfiler profiler(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 4, 1);
+    QueryProfiler profiler(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 4, 1, 4, {});
     auto output = std::make_shared<OutputState>();
     output->profiler = &profiler;
     output->op = profiler.Operator("Sort");
@@ -4693,7 +4693,7 @@ void ParallelSortMaterializeSkewedTightBudgetFallback() {
       for (size_t b = 0; b < batches.size(); ++b) channel->PushBatch(batches[b], b * kPerBatch);
       channel->finished = true;
 
-      QueryProfiler profiler(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 4, 1);
+      QueryProfiler profiler(RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), 4, 1, 4, {});
       auto output = std::make_shared<OutputState>();
       output->profiler = &profiler;
       output->op = profiler.Operator("Sort");

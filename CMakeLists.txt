@@ -85,7 +85,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/distinct_join.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/composed_reductions.cc src/profile.cc src/profile_export.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/distinct_steps.cc src/distinct_join.cc src/group_look.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/needed_parts.cc src/sql/interval.cc src/sql/date_functions.cc
   src/known_totals.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
@@ -450,6 +450,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_topk_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_topk COMMAND parquet_topk_test)
     set_tests_properties(parquet_topk PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(query_work_test tests/native/query_work_test.cc)
+    target_include_directories(query_work_test PRIVATE src tests/support)
+    target_link_libraries(query_work_test PRIVATE Quixote::parquet)
+    add_test(NAME query_work COMMAND query_work_test)
+    set_tests_properties(query_work PROPERTIES LABELS parquet TIMEOUT 20)
     add_executable(parquet_first_statement_test tests/native/parquet_first_statement_test.cc tests/support/failing_new.cc)
     target_include_directories(parquet_first_statement_test PRIVATE src tests/support)
     target_link_libraries(parquet_first_statement_test PRIVATE Quixote::parquet)
@@ -1179,6 +1184,10 @@ if(BUILD_TESTING)
   target_link_libraries(filter_pushdown_test PRIVATE Quixote::core)
   add_test(NAME filter_pushdown COMMAND filter_pushdown_test)
   set_tests_properties(filter_pushdown PROPERTIES LABELS core TIMEOUT 10)
+  add_executable(blocked_producers_test tests/native/blocked_producers_test.cc)
+  target_include_directories(blocked_producers_test PRIVATE src tests/support)
+  target_link_libraries(blocked_producers_test PRIVATE Quixote::core)
+  add_test(NAME blocked_producers COMMAND blocked_producers_test)
   add_executable(stage_wakes_test tests/native/stage_wakes_test.cc)
   target_include_directories(stage_wakes_test PRIVATE src tests/support)
   target_link_libraries(stage_wakes_test PRIVATE Quixote::core)
