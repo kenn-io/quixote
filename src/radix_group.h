@@ -119,6 +119,9 @@ struct PartitionTestHooks {
   std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
   // How many partitions were crowded at the end, see DivideByPrefix. And from how many groups on one is, if not zero.
   std::atomic<size_t> crowded_partitions{0}, crowd_groups{0};
+  // How many groups a step after the end of the input takes, if not zero. And how many steps have looked up tuples of crowded
+  // partitions, have left some of them out, and have added up counts.
+  std::atomic<size_t> step_groups{0}, lookup_steps{0}, move_steps{0}, join_steps{0};
 };
 PartitionTestHooks& PartitionHooks();
 

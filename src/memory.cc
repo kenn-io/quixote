@@ -354,6 +354,8 @@ uint64_t BudgetState::Available() noexcept {
 std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
   if (!active.load(std::memory_order_acquire))
     throw EngineError(ErrorCode::Invalid, "query budget is closed");
+  const bool is_awaited = !optional && spare_readings;
+  if (is_awaited) asked_while_reading.fetch_add(1, std::memory_order_relaxed);
   // With many threads a compare-and-swap loop on `remaining` retries without
   // bound, because every other claim and release invalidates it. Subtract
   // once instead. A subtraction that overdraws wraps far above any real
@@ -386,6 +388,8 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
       exact.reset();
       lock.unlock();
       if (AskForMore(seen, true)) continue;
+      // Another thread can hold the mutex of the spare memory, and wait until this one has read.
+      if (is_awaited) throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded while it read spare memory");
       if (!last) {
         last = true;
         std::lock_guard spare_lock(spare_mutex_);
