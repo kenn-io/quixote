@@ -250,7 +250,7 @@ bool PartitionsFrom(size_t limit, int64_t repeats, uint64_t claimed_rows = Repea
 // The groups that the contexts have would have to move to the partitions. Near the end of the input that does not pay.
 void ContextsKeepTheirTablesNearTheEnd() {
   CHECK(PartitionsFrom(64, 1) && PartitionsFrom(64, 4));
-  // The context that comes first reads all rows, so it has 2,048 groups after half of them.
+  // The context that comes first reads all rows, and each starts a group. So it has 3,200 groups after 78 percent of them.
   CHECK(PartitionsFrom(3200, 1) && !PartitionsFrom(3700, 1));
   // More rows come than the scan has said, so the end can be far away.
   CHECK(PartitionsFrom(3700, 1, 1024));
@@ -264,7 +264,7 @@ struct TwoFrequentKeys : ScanPlan {
     size_t (*reader)(uint64_t slice);          // Which of two contexts gets a slice.
     uint64_t first_new = 0;                    // No slice before this one starts groups.
     uint64_t skipped = 0;                      // So many rows before the first slice are ruled out at once.
-    std::optional<uint64_t> claimed = kRows;  // What the scan says before it begins.
+    std::optional<uint64_t> claimed = kRows;   // What the scan says before it begins.
   };
   const Options options;
   Schema fields{{{"k", Type::Int64, false, {}}}, {}};
