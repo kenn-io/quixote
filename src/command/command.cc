@@ -404,6 +404,7 @@ int Main(int count, const char* const* arguments) noexcept {
   SetConsoleOutputCP(CP_UTF8);
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
 #endif
   const auto fail = [](const char* message, int code) {
     std::fprintf(stderr, "%s\n", Visible(message, true).c_str());

@@ -12,6 +12,7 @@
 #include "check.h"
 #include "run_test.h"
 #ifndef _WIN32
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <poll.h>
@@ -244,8 +245,8 @@ struct Child {
   pid_t id;
   int out;
 };
-// With `write_end`, the caller keeps the other end of the pipe, too.
-Child Start(const std::vector<std::string>& arguments, int* write_end = nullptr) {
+// With `write_end`, the caller keeps the other end of the pipe, too. A program in the background starts with SIG_IGN for Ctrl-C.
+Child Start(const std::vector<std::string>& arguments, int* write_end = nullptr, void (*on_interrupt)(int) = SIG_DFL) {
   int out[2];
   CHECK(!::pipe(out));
   std::vector<char*> texts{program.data()};
@@ -255,7 +256,7 @@ Child Start(const std::vector<std::string>& arguments, int* write_end = nullptr)
   const pid_t id = ::fork();
   CHECK(id >= 0);
   if (!id) {
-    ::signal(SIGINT, SIG_DFL), ::signal(SIGPIPE, SIG_DFL);
+    ::signal(SIGINT, on_interrupt), ::signal(SIGPIPE, SIG_DFL);
     ::dup2(out[1], STDOUT_FILENO), ::close(out[0]), ::close(out[1]);
     ::execv(texts[0], texts.data());
     ::_exit(99);
@@ -296,6 +297,20 @@ void CtrlCEndsItBesideAReaderThatStandsStill() {
   const int status = Ended(child);
   ::close(child.out), ::close(write_end);
   CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);
+}
+
+void InTheBackgroundItIgnoresCtrlC() {
+  // The rows do not fit into the pipe, so it is at work when the signal comes.
+  const auto child = Start({"SELECT range AS a FROM range(100000)"}, nullptr, SIG_IGN);
+  char buffer[4096];
+  auto size = ::read(child.out, buffer, sizeof(buffer));
+  CHECK(size > 0);
+  CHECK(!::kill(child.id, SIGINT));
+  std::ptrdiff_t lines = 0;
+  for (; size > 0; size = ::read(child.out, buffer, sizeof(buffer))) lines += std::count(buffer, buffer + size, '\n');
+  ::close(child.out);
+  const int status = Ended(child);
+  CHECK(WIFEXITED(status) && !WEXITSTATUS(status) && lines == 100002);
 }
 
 void AClosedPipeEndsIt() {
@@ -350,6 +365,7 @@ int main(int count, char** arguments) {
 #ifndef _WIN32
   RUN(CtrlCCancels());
   RUN(CtrlCEndsItBesideAReaderThatStandsStill());
+  RUN(InTheBackgroundItIgnoresCtrlC());
   RUN(AClosedPipeEndsIt());
   RUN(AFullDiskIsAnError());
 #endif

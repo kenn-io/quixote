@@ -183,7 +183,8 @@ quixote --time views.sql "SELECT count(*) AS n FROM orders" > /dev/null
 ```
 
 This writes two lines, one for the view and one for the query. A statement that fails has an
-error and no time.
+error and no time. `quixote` reads all statements of a file or argument before it runs the
+first one, whose time includes that.
 
 ## Limit threads and memory
 

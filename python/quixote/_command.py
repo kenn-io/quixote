@@ -10,8 +10,10 @@ from . import _native
 
 
 def main() -> int:
-    # Python has its own ways with these signals. A program in a shell ends by them.
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    # Python has its own ways with these signals. A program in a shell ends by them. But a shell lets one in the background ignore
+    # Ctrl-C, and then Python has not put its own way in place.
+    if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     if hasattr(signal, "SIGPIPE"):
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     code = _native._run_command([os.fsencode(argument) for argument in ["quixote", *sys.argv[1:]]])

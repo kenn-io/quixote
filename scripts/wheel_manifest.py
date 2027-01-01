@@ -44,9 +44,10 @@ def artifact_directory(root, wheel):
 
 
 def engine_digest(build):
-    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them."""
-    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") for path in directory.rglob("*.o*")
-                     if path.suffix in {".o", ".obj"})
+    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them, and
+    neither is the program quixote, which is built for one Python only."""
+    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") if directory.name != "quixote_command.dir"
+                     for path in directory.rglob("*.o*") if path.suffix in {".o", ".obj"})
     lines = [f"{path.relative_to(build).as_posix()} {digest(path)}\n" for path in objects]
     return hashlib.sha256("".join(lines).encode()).hexdigest() if lines else None
 
