@@ -3685,7 +3685,7 @@ class GraceJoin {
       SizePairs(matches_);
       if (std::exchange(wants_order_, false)) {
         search_.emplace(plan_, *terms_, resource_, budget_, contexts_);
-        if (!search_->Hold(chunk_->batches(), static_cast<uint32_t>(chunk_->row_count()), budget_->state()->Room(), q)) search_.reset();
+        if (!search_->PrepareNow(chunk_->batches(), static_cast<uint32_t>(chunk_->row_count()), budget_->state()->Room(), q)) search_.reset();
       }
       probing_ = true;
       q.Wake();
@@ -4241,7 +4241,7 @@ class GraceJoin {
       chunk_rows_ += frame_->num_rows();
       frame_.reset();
     }
-    const auto row_bytes = BuildStore::kIndexRow + (wants_order_ ? RangeSearch::kHeldBytes : 0);
+    const auto row_bytes = BuildStore::kIndexRow + (wants_order_ ? RangeSearch::kRowBytes : 0);
     if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * row_bytes, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
         frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
@@ -4306,10 +4306,10 @@ class GraceJoin {
     const bool one_is_enough = LeftOnly(plan_.type) && search_->rest(true).predicates.empty();
     auto& r = *p.range;
     if (p.candidates.empty()) r.all_ordered = r.all_exact = true;
-    // Nobody takes this order back, so all of the steps here may allocate meanwhile.
-    const auto reading = search_->Read(context);
+    p.candidates.reserve(matches_.pairs);  // Nothing may allocate while there is a Reading.
     size_t visited = 0;
-    while (p.lane < p.count && p.candidates.size() < matches_.pairs && visited < kPairs * 4) {
+    const auto goes_on = [&] { return p.candidates.size() < matches_.pairs && visited < kPairs * 4; };
+    while (p.lane < p.count && goes_on()) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
         chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
@@ -4317,36 +4317,56 @@ class GraceJoin {
         r.bound = search_->Bind(context, *p.left, p.begin + p.lane, n);
         r.enters = true;
       }
-      const auto row = p.begin + p.lane, lane = p.lane % kLookup, head = p.lookup.groups[lane];
-      if (std::exchange(r.enters, false)) {
-        r.place = r.stop = r.tested = 0;
-        p.next = head;
-        if (const auto found = head != missing && *r.bound ? search_->Find(reading, head, lane) : std::nullopt) {
-          r.place = found->begin, r.stop = found->end, r.exact = found->exact;
-          if (r.place < r.stop && one_is_enough && r.exact) r.stop = r.place + 1;
-          p.next = r.place < r.stop ? search_->RowAt(reading, r.place) : missing;
+      uint32_t key = missing, tested = 0;  // that ended with so many rows tested one by one
+      {
+        const auto reading = search_->Read(context);
+        if (!reading && !r.enters && r.stop) {
+          // The query took the memory of the order back in the middle of this row. Go through all rows of the key, without those before.
+          r.after = {KeyOf(r.last), r.last};
+          r.place = r.stop = 0;
+          p.next = p.lookup.groups[p.lane % kLookup];
+        }
+        while (p.lane < p.probed && !tested && goes_on()) {
+          const auto row = p.begin + p.lane, lane = p.lane % kLookup, head = p.lookup.groups[lane];
+          if (std::exchange(r.enters, false)) {
+            r.place = r.stop = r.tested = 0;
+            r.after.reset();
+            p.next = head;
+            if (const auto found = reading && head != missing && *r.bound ? search_->Find(reading, head, lane) : std::nullopt) {
+              r.place = found->begin, r.stop = found->end, r.exact = found->exact;
+              if (r.place < r.stop && one_is_enough && r.exact) r.stop = r.place + 1;
+              p.next = r.place < r.stop ? search_->RowAt(reading, r.place) : missing;
+            }
+          }
+          if (LeftOnly(plan_.type) && left_hits_[row] != std::byte{}) p.next = missing;
+          if (p.next != missing) {
+            ++visited;
+            const bool known = r.after && std::pair(KeyOf(p.next), p.next) <= *r.after;
+            if (!known && (!skip_matched || !right_hits_.Test(p.next))) p.candidates.push_back({row, p.next});
+            if (r.stop) {
+              r.all_exact &= r.exact;
+              r.last = p.next;
+              p.next = ++r.place < r.stop ? search_->RowAt(reading, r.place) : missing;
+            } else {
+              r.all_ordered = false;
+              ++r.tested;
+              p.next = chunk_->Next(p.next);
+            }
+          }
+          if (p.next == missing) {
+            if (r.tested >= RangeSearch::kFewest) key = head, tested = r.tested;
+            r.enters = true;
+            ++p.lane;
+          }
         }
       }
-      if (LeftOnly(plan_.type) && left_hits_[row] != std::byte{}) p.next = missing;
-      if (p.next != missing) {
-        ++visited;
-        if (!skip_matched || !right_hits_.Test(p.next)) p.candidates.push_back({row, p.next});
-        if (r.stop) {
-          r.all_exact &= r.exact;
-          p.next = ++r.place < r.stop ? search_->RowAt(reading, r.place) : missing;
-        } else {
-          r.all_ordered = false;
-          ++r.tested;
-          p.next = chunk_->Next(p.next);
-        }
-      }
-      if (p.next == missing) {
-        if (r.tested >= RangeSearch::kFewest)
-          search_->TestedKey(context, head, r.tested, q, [&](uint32_t build_row) { return chunk_->Next(build_row); });
-        r.enters = true;
-        ++p.lane;
-      }
+      if (tested) search_->TestedKey(context, key, tested, q, [&](uint32_t build_row) { return chunk_->Next(build_row); });
     }
+  }
+  // By what the order goes, for a row of the chunk.
+  int64_t KeyOf(uint32_t build_row) const {
+    const auto [batch, row] = chunk_->RowOf(build_row);
+    return search_->KeyOf(chunk_->BatchAt(batch), row);
   }
 
   InvokeResult ProbeRange(QueryState& q, size_t context, ProbeContext& p, OutputState& out,
@@ -4384,7 +4404,7 @@ class GraceJoin {
       p.next = missing;
       p.candidates.clear();
       p.range.reset();
-      if (search_) p.range.emplace();
+      if (search_ && search_->ready()) p.range.emplace();
     }
     // Each range owns its lookup scratch and left-hit bytes through publication.
     // With one scratch context, any executor context may drive it under the lock.
@@ -4430,14 +4450,27 @@ class GraceJoin {
     if (filter && filter->predicates.empty()) filter = nullptr;
     std::span<const Pair> pairs = p.candidates;
     if (emits || filter) pairs = pairs.first(FitPairs(matches_, *chunk_, *p.left, pairs, PairShare(), matches_.largest));
-    const auto taken = pairs.size();
     if (filter) {
-      const auto columns = *chunk_->GatherTested(budget_, *r_, *p.left, pairs, q);
-      auto selected = SelectRows(p.scratch, *filter, columns, 0, pairs.size(), p.selection, nullptr);
+      std::span<const uint32_t> selected;
+      for (bool tested = false; !tested;) {
+        try {
+          const auto columns = *chunk_->GatherTested(budget_, *r_, *p.left, pairs, q);
+          selected = SelectRows(p.scratch, *filter, columns, 0, pairs.size(), p.selection, nullptr);
+          tested = true;
+        } catch (const EngineError& error) {
+          // All pairs in a range reach the other conditions at once, and of those tested one by one only a few do. What these conditions
+          // compute can be long texts. So test fewer pairs at a time if there is no memory for that.
+          if (error.code() != ErrorCode::ResourceLimit || pairs.size() == 1) throw;
+          pairs = pairs.first(pairs.size() / 2);
+        }
+        // The next step needs the memory of these texts, too, such as for the rows that it reads.
+        for (auto& slot : p.scratch.slots) slot.ResetBuilt();
+      }
       p.result.clear();
       for (auto i : selected) p.result.push_back(pairs[i]);
-      pairs = p.result;
     }
+    const auto taken = pairs.size();
+    if (filter) pairs = p.result;
     if (!left_hits_.empty())
       for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
     if (!pairs.empty() && emits)

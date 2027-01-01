@@ -225,13 +225,15 @@ std::vector<Filter> WideRanges() {
 const std::vector<JoinType> types{JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full, JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti};
 
 // The query can take the memory of the order back at any time, also in the middle of a probe row whose rows fill several batches.
-void TheMemoryCanGoAtAnyMoment(std::size_t threads) {
-  Session session(MakeTestRuntime({.cpu_threads = threads, .memory_limit = 2 * kMuch}), kMuch);
+void TheMemoryCanGoAtAnyMoment(std::size_t threads, bool disk = false) {
+  const Directory directory;
+  Session session(MakeTestRuntime({threads, 2, 2 * kMuch, disk ? directory.path : std::filesystem::path()}), kMuch);
   MakeTables(session);
   uint64_t moments = 0;
   const auto check = [&](const Query& query, const std::string& name, uint64_t step) {
-    const auto run = [&] { return PairsOf(query.Stream()); };
-    const auto expected = OneByOne(run);
+    const auto expected = OneByOne([&] { return PairsOf(query.Stream()); });
+    const detail::JoinsGoToDisk always(disk);
+    const auto run = [&] { return PairsOf(query.Stream({.memory_limit = !disk ? kMuch : threads > 1 ? 9 << 20 : 2 << 20})); };
     for (uint64_t moment = 1;; moment += step) {
       RangeLimits().readings = moment;
       const auto rows = run();
@@ -244,7 +246,7 @@ void TheMemoryCanGoAtAnyMoment(std::size_t threads) {
   const auto filters = WideRanges();
   for (const auto type : types)
     for (size_t i = 0; i < filters.size(); ++i)
-      check(session.Sql(filters[i].keys.empty() ? "SELECT * FROM few WHERE k = 1" : "SELECT * FROM few")
+      if (!disk || !filters[i].keys.empty()) check(session.Sql(filters[i].keys.empty() ? "SELECT * FROM few WHERE k = 1" : "SELECT * FROM few")
                 .Join(session.Sql("SELECT * FROM one"), filters[i].keys, filters[i].keys, type, filters[i].expr)
                 .Select({Col(type == JoinType::RightSemi || type == JoinType::RightAnti ? "j" : "i"), Col(type == JoinType::LeftSemi || type == JoinType::LeftAnti ? "i" : "j").Alias("other")}),
             "type " + std::to_string(static_cast<int>(type)) + ", range " + std::to_string(i),
@@ -304,9 +306,9 @@ void FewPairsFitIntoABatch() {
   on_disk.RegisterTable("asks", session.Sql("SELECT * FROM asks").Collect());
   moments = 0;
   // Pairs that were tested one by one and wait for the next batch are not taken for some of the order.
-  const auto near = other.Greater(t.Subtract(Lit(int64_t{60})));
+  const auto close_by = other.Greater(t.Subtract(Lit(int64_t{60})));
   for (const auto type : {JoinType::Left, JoinType::LeftSemi})
-    for (const auto& filter : {lowest, inside, near}) {
+    for (const auto& filter : {lowest, inside, close_by}) {
       const auto join = [&](const std::string& asks, const Session& tables) {
         return tables.Sql(asks).Join(tables.Sql("SELECT * FROM keys"), {"k"}, {"k"}, type, other.LessEqual(t).And(filter))
             .Select({Col("i"), type == JoinType::Left ? Col("s").Length().Add(Col("j")).Alias("other") : Col("w").Alias("other")});
@@ -365,14 +367,14 @@ void NoLimitFailsForTheOrder() {
   session.Execute("CREATE TABLE many AS SELECT j, j % 20 AS k, j * 104729 % 5000 AS t, j % 7 AS x, 'some text ' || j AS s FROM range(6000) AS r(j)");
   session.Execute("CREATE TABLE ask AS SELECT i, i % 20 AS k, i * 7919 % 5000 AS t, i % 5 AS w FROM range(600) AS r(i)");
   const auto before = RangeLimits().orders.load();
-  int limits = 0, small = 0;
+  int limits = 0, too_small = 0;
   const auto t = Col("t"), other = Col("t_right");
-  const auto near = other.GreaterEqual(t.Subtract(Lit(int64_t{50}))).And(other.LessEqual(t));
+  const auto close_by = other.GreaterEqual(t.Subtract(Lit(int64_t{50}))).And(other.LessEqual(t));
   const auto ask = session.Sql("SELECT * FROM ask"), many = session.Sql("SELECT * FROM many");
-  const auto pairs = ask.Join(many, {"k"}, {"k"}, JoinType::Inner, near).Select({Col("i"), Col("j"), Col("s")});
+  const auto pairs = ask.Join(many, {"k"}, {"k"}, JoinType::Inner, close_by).Select({Col("i"), Col("j"), Col("s")});
   for (const auto& query : std::vector<Query>{
            pairs, ask.Join(many, {"k"}, {"k"}, JoinType::Left, t.GreaterEqual(other).And(t.Less(other.Add(Lit(int64_t{50})))).And(Col("x").NotEqual(Col("w")))),
-           ask.Join(many, {"k"}, {"k"}, JoinType::LeftSemi, near),
+           ask.Join(many, {"k"}, {"k"}, JoinType::LeftSemi, close_by),
            // The next step needs memory, too: for groups, for a sort, or for the build side of another join.
            pairs.GroupBy({Col("i"), Col("j")}, {CountRows().Alias("n")}), pairs.Sort({{"s"}, {"i"}}), many.Join(pairs, {"j"}, {"j"})}) {
     const auto rows = RowsWithin(query, kMuch);
@@ -380,10 +382,10 @@ void NoLimitFailsForTheOrder() {
       const auto run = [&] { return RowsWithin(query, static_cast<uint64_t>(limit)); };
       const auto with = run();
       if (with ? with != rows : OneByOne(run).has_value()) throw std::runtime_error("query " + std::to_string(limits) + " with " + std::to_string(static_cast<uint64_t>(limit)) + " bytes");
-      small += !with;
+      too_small += !with;
     }
   }
-  CHECK(small > 8 && small < limits / 2 && RangeLimits().orders > before);
+  CHECK(too_small > 8 && too_small < limits / 2 && RangeLimits().orders > before);
 
   // Next to a small table, what a block of asking rows needs for its bounds is more than the order gives back. Each step of a long
   // calculation takes some memory, too.
@@ -474,21 +476,39 @@ void NoLimitFailsForTheOrderOnDisk() {
   session.Execute("CREATE TABLE many AS SELECT j, j % 3 AS k, j * 104729 % 5000 AS t, 'some text ' || j AS s FROM range(2500) AS r(j)");
   session.Execute("CREATE TABLE ask AS SELECT i, i % 3 AS k, i * 7919 % 5000 AS t, i % 5 AS w FROM range(250) AS r(i)");
   const auto t = Col("t"), other = Col("t_right");
-  const auto near = other.GreaterEqual(t.Subtract(Lit(int64_t{50}))).And(other.LessEqual(t));
+  const auto close_by = other.GreaterEqual(t.Subtract(Lit(int64_t{50}))).And(other.LessEqual(t));
   const auto ask = session.Sql("SELECT * FROM ask"), many = session.Sql("SELECT * FROM many");
-  const auto pairs = ask.Join(many, {"k"}, {"k"}, JoinType::Inner, near).Select({Col("i"), Col("j"), Col("s")});
+  const auto pairs = ask.Join(many, {"k"}, {"k"}, JoinType::Inner, close_by).Select({Col("i"), Col("j"), Col("s")});
   const auto before = RangeLimits().orders.load();
-  int limits = 0, small = 0;
-  for (const auto& query : std::vector<Query>{pairs, ask.Join(many, {"k"}, {"k"}, JoinType::Full, near), pairs.Sort({{"s"}, {"i"}}), many.Join(pairs, {"j"}, {"j"})}) {
+  int limits = 0, too_small = 0;
+  for (const auto& query : std::vector<Query>{pairs, ask.Join(many, {"k"}, {"k"}, JoinType::Full, close_by), pairs.Sort({{"s"}, {"i"}}), many.Join(pairs, {"j"}, {"j"})}) {
     const auto rows = RowsWithin(query, kMuch);
     for (double limit = 48 << 10; limit < (1 << 20); limit *= 1.3, ++limits) {
       const auto run = [&] { return RowsWithin(query, static_cast<uint64_t>(limit)); };
       const auto with = run();
       if (with ? with != rows : OneByOne(run).has_value()) throw std::runtime_error("query " + std::to_string(limits) + " with " + std::to_string(static_cast<uint64_t>(limit)) + " bytes");
-      small += !with;
+      too_small += !with;
     }
   }
-  CHECK(small > 4 && small < limits / 2 && RangeLimits().orders > before);
+  CHECK(too_small > 4 && too_small < limits / 2 && RangeLimits().orders > before);
+
+  // The other condition makes a long text for each pair. Where that and the order do not fit together, the order has to go.
+  session.Execute("CREATE TABLE words AS SELECT j, j % 40 AS k, j * 104729 % 5000 AS t, 'some text ' || j AS s FROM range(8000) AS r(j)");
+  session.Execute("CREATE TABLE asks AS SELECT i, i % 40 AS k, i * 7919 % 5000 AS t, i % 5 AS w FROM range(8000) AS r(i)");
+  struct Texts { std::string values; int times; double from, to; };
+  int enough = 0;
+  for (const auto& [values, times, from, to] : {Texts{"length(string_agg(m.s, '')) AS n", 10, 250000, 6000000}, {"sum(a.i), count(*)", 10, 313600, 600000}, {"sum(a.i), count(*)", 20, 493455, 500000}}) {
+    const auto query = session.Sql("SELECT " + values + " FROM asks a JOIN (SELECT j, k, t, upper(s) AS s FROM words) m ON a.k = m.k AND m.t BETWEEN a.t - 300 AND a.t"
+                                   " AND length(repeat(m.s, " + std::to_string(times) + " + a.w)) > 100");
+    const auto rows = RowsWithin(query, kMuch);
+    for (double limit = from; limit < to; limit *= 1.12) {
+      const auto run = [&] { return RowsWithin(query, static_cast<uint64_t>(limit)); };
+      const auto with = run();
+      if (with ? with != rows : OneByOne(run).has_value()) throw std::runtime_error("long texts with " + std::to_string(static_cast<uint64_t>(limit)) + " bytes");
+      enough += with.has_value();
+    }
+  }
+  CHECK(enough > 4);
 }
 
 // One thread stands still with an order that is ready, but that it has not published. The others see nothing of the order, and do
@@ -552,6 +572,8 @@ int main() {
   RUN(NoOrderForLittle());
   RUN(TheMemoryCanGoAtAnyMoment(1));
   RUN(TheMemoryCanGoAtAnyMoment(4));
+  RUN(TheMemoryCanGoAtAnyMoment(1, true));
+  RUN(TheMemoryCanGoAtAnyMoment(4, true));
   RUN(FewPairsFitIntoABatch());
   RUN(NoLimitFailsForTheOrder());
   RUN(OnDisk(1));
