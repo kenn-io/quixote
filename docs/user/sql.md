@@ -1019,6 +1019,12 @@ order of the list says nothing about the order in which they happen:
   Parquet pruning and SIMD range selection. A condition on the first table of a
   `LEFT JOIN` filters that table before the join. If `WHERE` drops every row that
   found no match, a `LEFT JOIN` is planned as a `JOIN`.
+- **Conditions of `ON` on one table.** In `ON a.k = b.k AND a.x > 5`, the second
+  condition is tested once for each row of `a`, and not for each pair of rows with equal
+  keys. If rows that fail it still come out, as in a `LEFT JOIN`, `EXPLAIN` says
+  `partners only for left rows that pass a filter`. A condition that can stop the
+  query with an error, such as `a.x + 1 > 5` if the sum is too large, is still tested
+  for the pairs.
 - **Correlated subquery scoping and self-group rewrites.** Scopes correlated
   aggregate subqueries to matching outer keys when the outer side is smaller,
   and answers a subquery about a row's own group from the outer rows.

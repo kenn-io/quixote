@@ -3968,12 +3968,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  static size_t StepAfterInput() {
+    const size_t set = PartitionHooks().step_groups.load(std::memory_order_relaxed);
+    return set ? set : 32768;
+  }
+
   // One bounded step at end of input, so that a context returns to the
   // scheduler between steps and a cancelled query stops. A context keeps the
   // worker or partition it took until that is finished. The step is the
   // merge's quantum of 32,768 groups.
   InvokeResult RadixFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
-    constexpr size_t step_rows = 32768;
+    const size_t step_rows = StepAfterInput();
     auto radix = radix_;
     if (spill_ && !radix->finalize_started) {
       radix->finalize_started = true;
@@ -4042,7 +4047,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     auto& target = radix->targets()[p].state;
     if (target && ((GroupLimit() && !target->KeepTopK(*GroupLimit())) ||
-                   (prefix_ && !radix->CountPrefixes(p, *prefix_)))) {
+                   (prefix_ && !radix->CountPrefixes(p, *prefix_, step_rows)))) {
       pruning = true;
       return InvokeResult::Ready;
     }
@@ -4060,7 +4065,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     auto* const radix = radix_.get();
     if (prefix_) {
       lock.unlock();
-      const bool joined = radix->JoinCounts(*prefix_, 32768);
+      const bool joined = radix->JoinCounts(*prefix_, StepAfterInput());
       lock.lock();
       radix->FinalClaim(index) = joined ? SIZE_MAX : RadixGroupState::kJoinCounts;
       if (!joined) return;
