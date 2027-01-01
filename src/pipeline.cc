@@ -8528,7 +8528,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // A shared part does not wait for the join.
     const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
     const auto only_row = pairs ? std::make_shared<OnlyRow>(built) : nullptr;
-    auto left_first = join->asof && !join->left.input->shared ? LeftFirst::Make(*join, limit) : nullptr;
+    auto left_first = join->asof && !join->left.input->shared ? LeftFirst::Make(*join, limit, contexts) : nullptr;
     auto right_waiting = left_first ? left_first->conditions() : OnRightRows(*join, *plans.back(), waiting);
     if (join->asof) AddRightKeys(*join, right_waiting);
     if (only_row || !waiting.empty()) waiting = BesideRow(*join, *plans.back(), waiting, only_row);

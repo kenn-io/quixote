@@ -3,7 +3,6 @@
 // timeseries/left_first.h. That changes what is read, and no answer. So every join here also runs without it, and that answer is right.
 // The random joins in window_join_test and asof_join_test, which know their answers, run with few rows and with more, too.
 #include <algorithm>
-#include <array>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -162,18 +161,18 @@ void SmallBatchesCount(Session& session) {
   }
 }
 
-// A grouping takes the memory that is free when it starts. So with little memory the right side comes first, as it cannot make do with less.
+// A grouping takes the memory that is free when it starts. So with little memory the right side comes first, as it cannot make do with less. And
+// each thread needs some for the left rows at hand.
 void ALeftSideThatNeedsMemoryWaits() {
-  for (const auto& [limit, plain, grouped] : {std::array<uint64_t, 3>{3, 2, 60'000}, {64, 2, 2}}) {
-    Session session(Runtime::Make({2, 1, 256 << 20}), limit << 20);
-    session.Execute("CREATE TABLE numbers AS SELECT range AS at, range % 7 AS v FROM range(60000)");
-    const auto taken = [&](const std::string& left) {
+  struct Limit { uint64_t kib, rows, plain, grouped; };  // and how many right rows the join gets for a left side without and with a grouping
+  for (const auto& [kib, rows, plain, grouped] : {Limit{64 << 10, 60'000, 2, 2}, {3 << 10, 60'000, 2, 60'000}, {400, 3'000, 3'000, 3'000}}) {
+    Session session(Runtime::Make({2, 1, 256 << 20}), kib << 10);
+    session.Execute("CREATE TABLE numbers AS SELECT range AS at FROM range(" + std::to_string(rows) + ")");
+    for (const auto& [left, want] : {std::pair{"SELECT at FROM numbers WHERE at = 1000", plain}, {"SELECT at, count(*) AS c FROM numbers WHERE at = 1000 GROUP BY at", grouped}}) {
       const auto got = Run(session.Sql(left).WindowJoin(session.Sql("SELECT * FROM numbers"), {}, {}, "at", "at", {CountRows().Alias("n")}, {-1, 0}));
-      if (got.rows.size() != 1) throw std::runtime_error(left + ": " + std::to_string(got.rows.size()) + " rows");
-      return got.taken;
-    };
-    for (const auto& [left, want] : {std::pair{"SELECT at FROM numbers WHERE at = 30000", plain}, {"SELECT at, count(*) AS c FROM numbers WHERE at = 30000 GROUP BY at", grouped}})
-      if (const auto got = taken(left); got != want) throw std::runtime_error(std::string(left) + " with " + std::to_string(limit) + " MiB: the join got " + std::to_string(got) + " rows");
+      if (got.rows.size() != 1 || got.taken != want)
+        throw std::runtime_error(std::string(left) + " with " + std::to_string(kib) + " KiB: the join got " + std::to_string(got.taken) + " rows");
+    }
   }
 }
 }  // namespace
