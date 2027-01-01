@@ -67,8 +67,9 @@ void BuildRange::AddTo(WaitingConditions& conditions) const {
   conditions.exprs.insert(conditions.exprs.begin(), own.begin(), own.end());
 }
 
-void BuildRange::Set(std::span<const Batch> rows, uint64_t count, const std::shared_ptr<QueryBudget>& budget) {
-  if (count > FewRows().rows) return;
+bool BuildRange::Wants(uint64_t rows) const { return rows <= FewRows().rows; }
+
+void BuildRange::Set(std::span<const Batch> rows, const QueryState& query, const std::shared_ptr<QueryBudget>& budget) {
   struct Ends { int64_t first = INT64_MAX, last = INT64_MIN; };
   std::vector<Ends> ends(right_.values.size());
   try {
@@ -76,6 +77,7 @@ void BuildRange::Set(std::span<const Batch> rows, uint64_t count, const std::sha
     KernelScratch scratch(&resource);
     std::array<int64_t, 1024> numbers;
     for (const auto& batch : rows) {
+      if (query.IsTerminal()) return;
       if (!batch.num_rows()) continue;
       const auto values = Project(budget, &resource, scratch, right_, Columns(batch), 0, batch.num_rows(), {});
       for (size_t e = 0; e < ends.size(); ++e) {

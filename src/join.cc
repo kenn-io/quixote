@@ -5317,6 +5317,10 @@ class JoinState {
     if (!built) {
       // Probe batches may queue behind a covering filter. Only a finished
       // index may consume them.
+      auto open = [&] {
+        built = true;
+        if (filters && filters->probe_gate) *filters->probe_gate = true;
+      };
       auto complete_publish = [&] {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
@@ -5330,9 +5334,9 @@ class JoinState {
             if (auto terms = RangeTerms::Find(plan_)) range_.emplace(plan_, std::move(*terms), resource_, budget_, locals_.size());
           output.Hold(resource_, store_->OwnedBytes(*budget_));
           if (only_row_ && store_->row_count() == 1) only_row_->Set(plan_.right.plan->schema, store_->FirstRow());
-          if (build_range_) build_range_->Set(store_->batches(), store_->row_count(), budget_);
-          built = true;
-          if (filters && filters->probe_gate) *filters->probe_gate = true;
+          // This reads each row, and the caller may have the lock. So it is a phase of its own, and the left side waits for that.
+          if (build_range_ && build_range_->Wants(store_->row_count())) build_phase_.store(BuildPhase::Range, std::memory_order_release);
+          else open();
         }
       };
       auto publish = [&] {
@@ -5600,6 +5604,13 @@ class JoinState {
           }
           wake = true;
         }
+      } else if (phase_state == BuildPhase::Range) {
+        if (range_taken_.exchange(true, std::memory_order_relaxed)) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        build_range_->Set(store_->batches(), query, budget_);
+        if (query.IsTerminal()) return InvokeResult::Cancelled;
+        open();
+        wake = true;
       } else {
         const auto total = filter_insert_tasks_.load(std::memory_order_acquire);
         const auto task = next_filter_insert_.fetch_add(1, std::memory_order_relaxed);
@@ -6875,7 +6886,7 @@ class JoinState {
   bool left_in_memory_ = false;
   bool tests_runs_ = false;  // whether the filter allows ExpandRuns in place of Expand
   enum class BuildPhase : uint8_t {
-    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
+    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert, Range
   };
   std::atomic<bool> received_build_batch_{false};
   std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
@@ -6893,6 +6904,7 @@ class JoinState {
   JoinBounds bounds_;
   std::shared_ptr<OnlyRow> only_row_;  // Who waits for the right side wants to know it.
   std::shared_ptr<BuildRange> build_range_;  // The same.
+  std::atomic<bool> range_taken_{false};  // by the context that computes it
   // Each range changes these under the lock. They are next to it, so that few
   // cache lines move to the next context.
   alignas(64) std::mutex mutex_;
