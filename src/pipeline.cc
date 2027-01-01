@@ -6393,7 +6393,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Whether current_ is still the batch of a table as the table has it. Binding it to this query takes a few allocations
   // for each column. A step that takes all of its rows, as most do, does that itself and without mutex_, so that the
   // others need not wait: see Bind. Only a batch that several steps share is bound under mutex_, once for all of them.
-  // A shared batch keeps all columns: BoundRows looks at the texts in every one again before each step.
+  // In a stage that makes texts, a shared batch keeps all columns as texts, because their length counts before each step.
   bool unbound_ = false;
   std::pmr::vector<Needed> needed_columns_{resource_.get()};
   bool reads_numbers_ = false;  // whether the table has any for the columns that need no more

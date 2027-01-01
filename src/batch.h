@@ -140,7 +140,7 @@ struct TextEntries : NestedColumns {
   static constexpr uint64_t kMostOfTable = 10, kSmall = 16384;
   // For at least one row.
   static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, std::span<const uint32_t> numbers,
-                                                 uint64_t dictionary_rows, std::shared_ptr<const NestedColumns> dictionary);
+                                                 std::shared_ptr<const NestedColumns> dictionary);
   TextEntries(const std::shared_ptr<MemoryLedger>& ledger, Buffer numbers, uint8_t width, uint64_t dictionary_rows,
               std::shared_ptr<const NestedColumns> dictionary)
       : NestedColumns(width == 1 ? Type::UInt8 : Type::UInt16), numbers(std::move(numbers)), width(width),
@@ -178,7 +178,7 @@ class StoredNumbers {
   std::shared_ptr<const NestedColumns> Common(size_t column, const std::shared_ptr<const NestedColumns>& given);
   void GiveBack() noexcept;
   struct Known {
-    std::weak_ptr<const NestedColumns> given;
+    std::weak_ptr<const NestedColumns> given;  // one copy, as long as a batch or a scan has it
     std::shared_ptr<const NestedColumns> kept;
   };
   std::mutex mutex_;  // Taken once for each column of a batch. Nobody asks for memory of the query under it: see BudgetState::AddSpare.
@@ -258,8 +258,7 @@ uint64_t ExportTableBuffers(const Table& table);
 // are, go without. So do those that a query hands on as they are, because it checks its output.
 // With `needed`, one for each column, those that nothing reads stay empty. A column of which the numbers of dictionary entries are enough
 // comes as these if it has them and that is the shorter way when so many `threads` divide the table: see Dictionary in utf8.h. No other
-// column of the new batch has TextEntries.
-// For a stored table the text keeps those that it has.
+// column of the new batch has TextEntries, except for the rows of another stored table, which keep theirs (AsStored).
 enum class Needed : uint8_t { No, AsText, AsNumbers, AsStored };
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
                   const Batch& input, bool check = true, std::span<const Needed> needed = {}, size_t threads = 1);

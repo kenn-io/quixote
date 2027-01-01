@@ -593,13 +593,13 @@ void CopyNumbers(const From* __restrict from, size_t count, To* __restrict to) {
 }  // namespace
 
 std::shared_ptr<const TextEntries> TextEntries::Make(const std::shared_ptr<QueryBudget>& budget, std::span<const uint32_t> numbers,
-                                                     uint64_t dictionary_rows, std::shared_ptr<const NestedColumns> dictionary) {
+                                                     std::shared_ptr<const NestedColumns> dictionary) {
   const auto width = WidthFor(dictionary->length);
   auto narrow = MutableBuffer::Allocate(budget, CheckedSize(numbers.size(), width));
   if (width == 1) CopyNumbers(numbers.data(), numbers.size(), reinterpret_cast<uint8_t*>(narrow.data()));
   else CopyNumbers(numbers.data(), numbers.size(), reinterpret_cast<uint16_t*>(narrow.data()));
   // Not allocated through the resource of the dictionary, which can be that of a query that has ended.
-  return std::make_shared<const TextEntries>(budget->state()->ledger, std::move(narrow).Freeze(), width, dictionary_rows, std::move(dictionary));
+  return std::make_shared<const TextEntries>(budget->state()->ledger, std::move(narrow).Freeze(), width, numbers.size(), std::move(dictionary));
 }
 
 struct BatchData {
@@ -937,7 +937,7 @@ std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<Que
   }
   std::shared_ptr<const TextEntries> entries;
   try {
-    entries = TextEntries::Make(budget, numbers, numbers.size(), Common(column, given));
+    entries = TextEntries::Make(budget, numbers, Common(column, given));
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
     return {};  // The texts alone have to do.
@@ -957,26 +957,41 @@ std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<Que
 std::shared_ptr<const NestedColumns> StoredNumbers::Common(size_t column, const std::shared_ptr<const NestedColumns>& given) {
   const auto bytes = [](const NestedColumns& dictionary) {
     const auto& texts = dictionary.columns.front();
-    const auto begin = StringOffset(texts, texts.offset);
-    return std::span(texts.values.data() + begin, static_cast<size_t>(StringOffset(texts, texts.offset + dictionary.length) - begin));
+    return static_cast<uint64_t>(StringOffset(texts, texts.offset + dictionary.length) - StringOffset(texts, texts.offset));
   };
-  const auto same = [&](const NestedColumns& other) {
-    if (other.length != given->length || bytes(other).size() != bytes(*given).size()) return false;
+  const auto same_texts = [&](const NestedColumns& other) {
     for (uint64_t i = 0; i < other.length; ++i)
       if (StringAt(other.columns.front(), i) != StringAt(given->columns.front(), i)) return false;
     return true;
   };
   const auto is_given = [&](const Known& known) { return !known.given.owner_before(given) && !given.owner_before(known.given); };
-  std::lock_guard lock(mutex_);
-  if (columns_.size() <= column) columns_.resize(column + 1);
-  auto& all = columns_[column];
-  // Most batches have the one of the batch before, or of another thread.
-  for (auto known = all.rbegin(); known != all.rend(); ++known) if (is_given(*known)) return known->kept;
-  for (auto& known : all) if (same(*known.kept)) {
-    known.given = given;
-    return known.kept;
+  std::shared_ptr<const NestedColumns> found;
+  for (size_t seen = 0;;) {
+    std::vector<std::shared_ptr<const NestedColumns>> alike;
+    {
+      std::lock_guard lock(mutex_);
+      if (columns_.size() <= column) columns_.resize(column + 1);
+      auto& all = columns_[column];
+      // Most batches have the one of the batch before, or of another thread.
+      for (auto known = all.rbegin(); known != all.rend(); ++known) if (is_given(*known)) return known->kept;
+      if (!found)
+        for (; seen < all.size(); ++seen)
+          if (const auto& kept = all[seen].kept; kept->length == given->length && bytes(*kept) == bytes(*given)) alike.push_back(kept);
+      if (found || alike.empty()) {
+        if (!found) found = given;
+        // A part of a row group that is done leaves its place to the next one.
+        const auto free = std::ranges::find_if(all, [&](const Known& known) { return known.kept == found && known.given.expired(); });
+        if (free != all.end()) free->given = given;
+        else all.push_back({given, found});
+        return found;
+      }
+    }
+    // Not under the lock, because a dictionary can have many entries. Meanwhile another thread can add the same one.
+    for (const auto& kept : alike) if (same_texts(*kept)) {
+      found = kept;
+      break;
+    }
   }
-  return all.emplace_back(given, given).kept;
 }
 
 namespace {
@@ -1008,9 +1023,10 @@ Column TextsOfEntries(const std::shared_ptr<QueryBudget>& budget, const Column& 
   const uint64_t from_size = entries.values.size();
   for (uint64_t row = 0; row < rows; ++row) {
     const auto at = static_cast<uint64_t>(ends[row]), size = static_cast<uint64_t>(ends[row + 1]) - at;
-    const auto start = static_cast<uint64_t>(starts[size ? numbers[row] : 0]);
+    if (!size) continue;  // There can be anything under a null, and no entry at all.
+    const auto start = static_cast<uint64_t>(starts[numbers[row]]);
     if (size <= kBlock && start + kBlock <= from_size && at + kBlock <= total) std::memcpy(to + at, from + start, kBlock);
-    else if (size) std::memcpy(to + at, from + start, size);
+    else std::memcpy(to + at, from + start, size);
   }
   Column texts(std::move(bytes).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), sizeof(Offset));
   if (valid && !column.offset) {
