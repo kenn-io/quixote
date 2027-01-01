@@ -114,6 +114,7 @@ Each change was measured against the code right before it, mostly on workstation
 | `GROUP BY` of 1,000 plain texts, 3 million rows, 16 threads, 24 MiB | 56 ms | 558 ms | 43 ms | #1664 |
 | The same with short texts and 8 MiB | 73 ms | 1,275 ms | 61 ms | #1664 |
 | `LIMIT 45000 OFFSET 300000` over pieces of 100 rows, 60 MiB | 0.10 s | 3.80 s | 0.12 s | #1665 |
+| To write three rows into a Parquet file, 128 threads | 0.7 ms | 2.6 ms | 0.6 ms | #1713 |
 | Memory of ClickBench query 8 over a tenth of the files | 77 MiB | 176 MiB | 54 MiB | #1678 |
 
 Each row is from one pull request. "Before" is the code right before it, which had some of the other repairs already.
@@ -152,7 +153,6 @@ Each row is from one pull request. "Before" is the code right before it, which h
   gets 13 to 26 % faster for that. With 4, one of two examples takes 5.7 and not 5.2 ms (#1675).
 - **`count(DISTINCT x)` by a key with one group for 64 rows** takes longer with 64 threads if all pairs are different: 182 and not 111 ms for 20 million
   rows (#1678).
-- **Writing a small Parquet file** still wakes all threads on a large machine, as in 0.9.0.
 - **A join of orders with their lines in memory** can keep the lines and not the few orders. TPC-H query 3 with 10 GB then holds 1.9 GiB and not 98 MiB
   (#1601).
 - **A sort that also computes a text from a category,** as in `SELECT upper(d), i FROM t ORDER BY i` over a registered table, takes about 1.5 times as long
