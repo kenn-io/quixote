@@ -4102,7 +4102,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (star_column || (ast.kind == ExprKind::Column && ast.physical.empty())) {
         if (ast.qualifier.empty() && !ast.flag) {
           const auto folded = detail::FoldAscii(ast.text);
-          if ((folded == "current_date" || folded == "current_timestamp") &&
+          if ((folded == "current_date" || folded == "current_timestamp" || folded == "localtimestamp") &&
               !ResolveColumn(pre_cols, "", ast.text, ast.pos, true)) {
             return;
           }

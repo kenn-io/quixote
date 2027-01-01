@@ -109,6 +109,12 @@ def now(file):
     """The current time, which is the same one in a whole statement. The answers do not depend on it."""
     file.query("SELECT typeof(current_date) AS a, typeof(today()) AS b, typeof(current_date()) AS c, typeof(current_timestamp) AS d, typeof(now()) AS e, current_date = today() AS f, current_date = current_date() AS g, "
                "current_timestamp = now() AS h, current_date = CAST(now() AS DATE) AS i, now() > TIMESTAMPTZ '2026-01-01 00:00:00+00' AS j")
+    # Other names, and the time without a zone. A session is always in UTC here, while DuckDB takes the zone of the computer.
+    file.query("SELECT typeof(localtimestamp) AS a, typeof(current_localtimestamp()) AS b, typeof(get_current_timestamp()) AS c, typeof(transaction_timestamp()) AS d, localtimestamp = current_localtimestamp() AS e, "
+               "now() = get_current_timestamp() AND now() = transaction_timestamp() AS f")
+    file.query("SELECT localtimestamp = now() AT TIME ZONE 'UTC' AS a, localtimestamp::DATE = current_date AS b, count(DISTINCT localtimestamp) AS n, localtimestamp - INTERVAL 1 DAY < LOCALTIMESTAMP AS c FROM range(3)", ["a boolean", "b boolean", "n int64", "c boolean"], [("true", "true", 1, "true")])
+    file.query("SELECT r.range AS n FROM range(3) r WHERE localtimestamp > TIMESTAMP '2026-01-01' AND EXISTS (SELECT 1 FROM range(2) s WHERE s.range = r.range AND localtimestamp IS NOT NULL) GROUP BY r.range, localtimestamp HAVING localtimestamp IS NOT NULL ORDER BY n")
+    file.query("SELECT localtimestamp FROM (SELECT 5::BIGINT AS localtimestamp) s")
     file.statement("CREATE TABLE nums AS SELECT k FROM range(1, 7) t(k)")
     file.statement("CREATE VIEW v_now AS SELECT now() AS ts, current_date AS d")
     file.query("WITH c AS (SELECT now() AS ts, current_date AS d) SELECT count(DISTINCT now()) AS a, count(DISTINCT current_date) AS b, count(*) FILTER (WHERE now() = current_timestamp) AS c, count(*) FILTER (WHERE now() = c.ts) AS d, "
@@ -136,10 +142,11 @@ def now(file):
     file.statement("CREATE TABLE snap AS SELECT current_date AS d, now() AS ts FROM nums")
     file.query("SELECT count(DISTINCT ts) AS n, count(*) AS c FROM snap")
     refuse(file, {("Invalid", "unknown column: current_date"): ['"current_date" FROM o'], ("Invalid", "now takes no arguments"): ["now(1)"], ("Invalid", "today takes no arguments"): ["today(1)"],
-                  ("Invalid", "current_date takes no arguments"): ["current_date(1)"], ("NotImplemented", "unknown SQL function: current_timestamp"): ["current_timestamp()"]})
+                  ("Invalid", "current_date takes no arguments"): ["current_date(1)"], ("NotImplemented", "unknown SQL function: current_timestamp"): ["current_timestamp()"],
+                  ("Invalid", "transaction_timestamp takes no arguments"): ["transaction_timestamp(1)"], ("Invalid", "current_localtimestamp takes no arguments"): ["current_localtimestamp(1)"], ("Invalid", "unknown column: localtimestamp"): ['"localtimestamp" FROM o']})
 
 
-PARTS = ["dow", "isodow", "doy", "week", "quarter", "epoch"]
+PARTS = ["dow", "isodow", "doy", "week", "quarter", "isoyear", "yearweek", "epoch"]
 
 
 def parts(file):
@@ -153,7 +160,10 @@ def parts(file):
         ts_tz=(UTC, [zoned(text) for text in ("2024-01-07 12:30:45.5", "2024-12-31 06:00:00", "1969-12-31 23:59:59.5", *[None] * 6)]),
         ts_ns=(pa.timestamp("ns"), [0, 1709251199_999_999_000, -1000, 951782400000000000, *[None] * 5]), tm=(pa.time64("us"), [0, 3723500000, 86399999999, *[None] * 6])))
     of_columns = [f"{call.format(part, column)}" for column in ("d", "ts", "ts_ms", "ts_tz", "ts_ns") for part in PARTS for call in ("extract({} FROM {})", "date_part('{}', {})")]
-    of_columns += [f"{function}({column})" for column in ("d", "ts") for function in ("dayofweek", "isodow", "dayofyear", "week", "quarter", "epoch", "weekday", "weekofyear")]
+    of_columns += [f"{function}({column})" for column in ("d", "ts") for function in ("dayofweek", "isodow", "dayofyear", "week", "quarter", "isoyear", "yearweek", "epoch", "weekday", "weekofyear")]
+    of_columns += [f"{function}({column})" for function in ("epoch_us", "epoch_ns") for column in ("d", "ts", "ts_ms", "ts_tz", "ts_ns", "tm", "ts - TIMESTAMP '2000-01-01'")]
+    # A date at a time of the day, in both orders.
+    of_columns += ["d + tm", "tm + d", "d + TIME '23:59:59.999999'", "TIME '00:00:01' + d", "DATE '1969-12-31' + tm", "d + NULL::TIME", "NULL::DATE + tm", "(d + tm)::DATE = d"]
     of_columns += [call.format(part) for part in ("weeks", "quarters", "weekday", "weekofyear") for call in ("extract({} FROM d)", "date_part('{}', d)")] + ["extract(epoch FROM tm)", "epoch(tm)"]
     of_columns += [f"date_trunc('{unit}', {column})" for unit in ("week", "quarter") for column in ("ts", "ts_tz")]
     file.compare("t", of_columns)
@@ -163,6 +173,10 @@ def parts(file):
     file.query("SELECT typeof(date_trunc('week', d)) AS a, typeof(date_trunc('quarter', d)) AS b, typeof(date_trunc('week', ts_ms)) AS c, typeof(date_trunc('quarter', ts_ns)) AS d FROM t LIMIT 1",
                [f"{name} utf8" for name in "abcd"], [("DATE", "DATE", "TIMESTAMP_MS", "TIMESTAMP_NS")])
     file.compare("one", ["extract(week FROM DATE '0001-01-01')", "extract(dow FROM DATE '0001-01-01')", "dayofweek(CAST(NULL AS DATE))", "extract(epoch FROM CAST(NULL AS TIMESTAMP))"], rows="")
+    # Before the year 1 the weeks count backwards, as years do.
+    file.compare("one", [f"{function}(DATE '0001-01-01' {shift})" for function in ("isoyear", "yearweek") for shift in ("", "- 1", "+ 6", "- 200", "- 367", "- 800", "- 1100000", "+ 3652058", "+ 3652500")] + ["epoch_us(DATE '0001-01-01')", "epoch_us(DATE '9999-12-31')"], rows="")
+    file.query("SELECT isoyear(NULL) AS a, yearweek(NULL) AS b, epoch_us(NULL) AS c, epoch_ns(NULL) AS d", [f"{name} int64" for name in "abcd"], [(None, None, None, None)])
+    file.query("SELECT isoyear('2021-01-01') AS a, yearweek('2021-01-01') AS b, epoch_us('1970-01-02') AS c", ["a int64", "b int64", "c int64"], [(2020, 202053, 86400000000)])
     file.query("SELECT extract(dow FROM NULL) AS a, extract(epoch FROM NULL) AS b, date_trunc('hour', NULL) AS c", ["a int64", "b float64", "c timestamp(us)"], [(None, None, None)])
     file.query("SELECT nr FROM t WHERE epoch(DATE '1970-01-02') = 86400.0 AND nr = 1")
     # Two ways to write one key. DuckDB wants the same one twice.
@@ -174,7 +188,11 @@ def parts(file):
   (2, '2024-01-01', NULL, NULL, '01:02:03.5', '2024-02-29 23:59:59.999999999'), (3, NULL, NULL, NULL, NULL, NULL)) v(nr, d, t0, t3, t9, ns)""", duckdb=False)
     answers(file, "own", ("dayofweek(d64)", "int64", 4, 3, 1, None), ("week(d64)", "int64", 1, 1, 1, None), ("quarter(d64)", "int64", 1, 4, 1, None), ("epoch(d64)", "float64", 0.0, -86400.0, 1704067200.0, None),
             ("date_trunc('week', d64)", "date64", "1969-12-29", "1969-12-29", "2024-01-01", None), ("date_trunc('quarter', d64)", "date64", "1970-01-01", "1969-10-01", "2024-01-01", None),
-            ("epoch(t0)", "float64", 0.0, 3723.0, None, None), ("epoch(t3)", "float64", 0.0, 3723.5, None, None), ("epoch(t9)", "float64", 0.0, 1e-9, 3723.5, None), ("dayofweek(ns)", "int64", 4, 4, 4, None))
+            ("epoch(t0)", "float64", 0.0, 3723.0, None, None), ("epoch(t3)", "float64", 0.0, 3723.5, None, None), ("epoch(t9)", "float64", 0.0, 1e-9, 3723.5, None), ("dayofweek(ns)", "int64", 4, 4, 4, None),
+            ("isoyear(d64)", "int64", 1970, 1970, 2024, None), ("yearweek(d64)", "int64", 197001, 197001, 202401, None), ("epoch_us(d64)", "int64", 0, -86400000000, 1704067200000000, None), ("epoch_ns(t0)", "int64", 0, 3723000000000, None, None),
+            ("epoch_us(t3)", "int64", 0, 3723500000, None, None), ("epoch_us(t9)", "int64", 0, 0, 3723500000, None), ("epoch_ns(t9)", "int64", 0, 1, 3723500000000, None), ("epoch_us(ns)", "int64", 0, 0, 1709251199999999, None),
+            ("epoch_ns(ns)", "int64", 0, 1, 1709251199999999999, None), ("d64::DATE + t3", "timestamp(us)", "1970-01-01 00:00:00", "1969-12-31 01:02:03.5", None, None),
+            ("d64 + t9", "timestamp(ns)", "1970-01-01 00:00:00", "1969-12-31 00:00:00.000000001", "2024-01-01 01:02:03.5", None))
     # The first week and quarter begin before the first value of the type.
     file.statement("CREATE TABLE first AS SELECT nr, DATE '1970-01-01' + n AS d, ns::TIMESTAMP(9) AS ns FROM (VALUES (0, -2147483648, '1677-09-21 00:12:43.145224192'), (1, 0, '1970-01-01'), (2, 18630, '2021-01-03')) v(nr, n, ns)", duckdb=False)
     # A row beside such a value takes another way. 3 January 2021 is a Sunday, in the last week of 2020.
@@ -183,6 +201,8 @@ def parts(file):
                                                                                          ("week", "ns", (38, 1, 53)), ("isodow", "ns", (2, 4, 7)), ("dayofyear", "ns", (264, 1, 3)))))
     refuse(file, {("Invalid", "expression overflow"): [f"date_trunc('{unit}', {column}) FROM first" for unit in ("week", "quarter") for column in ("d", "ns")],
                   **{("Invalid", f"unsupported DATE_PART/EXTRACT unit: {unit}"): [call] for unit, call in (("upper", "extract(upper FROM 'abc')"), ("length", "date_part('length', 'abcd')"), ("bogus", "extract(bogus FROM DATE '2024-01-01')"))},
+                  ("Type", "isoyear requires a DATE or TIMESTAMP"): ["isoyear(nr) FROM t", "isoyear(tm) FROM t"], ("Type", "yearweek requires a DATE or TIMESTAMP"): ["yearweek(nr) FROM t"], ("Type", "epoch_us requires a DATE or TIMESTAMP"): ["epoch_us(nr) FROM t"],
+                  ("Invalid", "a value does not fit timestamp(ns)"): ["epoch_ns(d + 365000) FROM t", "epoch_ns(TIMESTAMP '1600-01-01')"], ("Type", "cannot be subtracted from one of type date32"): ["d - tm FROM t"], ("Type", "incompatible SQL types: timestamp(us) and time64(us)"): ["ts + tm FROM t"],
                   ("Type", "day_of_week requires Date32, Date64 or Timestamp"): ["dayofweek(nr) FROM t"], ("Type", "epoch requires Date32, Date64, Timestamp or Time"): ["epoch(nr) FROM t"]})
 
 

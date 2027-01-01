@@ -480,7 +480,7 @@ is special about some of them.
 | --- | --- |
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
 | Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `round_even` (`roundbankers`), `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
-| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
+| Dates and times | `current_date` (`today`), `current_timestamp` (`now`, `get_current_timestamp`, `transaction_timestamp`), `localtimestamp` (`current_localtimestamp`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `isoyear`, `yearweek`, `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `epoch_us`, `epoch_ns`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
 | Lists | `list_value` (`list_pack`), `list_transform` (`list_apply`, `array_transform`, `array_apply`, `apply`), `list_filter` (`array_filter`, `filter`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_max`, `list_min`, `list_sum`, `list_avg`, `list_count`, `list_first`, `list_last`, `list_any_value`, `list_bool_and`, `list_bool_or`, `list_string_agg`, `list_aggregate` (`list_aggr`, `array_aggregate`, `array_aggr`, `aggregate`), `array_to_string`, `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `list_sort` (`array_sort`), `list_reverse_sort` (`array_reverse_sort`), `list_reverse` (`array_reverse`), `list_distinct` (`array_distinct`), `list_unique` (`array_unique`), `list_has_any` (`array_has_any`, `&&`), `list_has_all` (`array_has_all`, `@>`, `<@`), `list_intersect` (`array_intersect`), `list_zip` (`array_zip`), `flatten`, `range`, `generate_series`, `unnest` (`unlist`) |
 | Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_contains`, `map_keys`, `map_values`, `map_entries`, `map_from_entries`, `cardinality` |
 | Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
@@ -607,11 +607,15 @@ is special about some of them.
   The instant is captured once when a statement is planned, so every call in
   one statement returns the same value and collecting the same `Query` object
   again repeats it (querying a `VIEW` or calling `sql()` again captures a fresh
-  instant). Unquoted `current_date` and `current_timestamp` resolve to a column
+  instant). `localtimestamp` (`current_localtimestamp()`) is the same time as a `TIMESTAMP`
+  without a zone. The time zone of a session is always UTC, also if the computer has
+  another one; write `now() AT TIME ZONE 'Europe/Berlin'` for the time of a place.
+  Unquoted `current_date`, `current_timestamp` and `localtimestamp` resolve to a column
   or alias of that name when one is in scope, matching DuckDB.
 - `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
   (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
-  `quarter`, and `epoch` work on dates and timestamps. `hour`, `minute`, `second`
+  `quarter`, and `epoch` work on dates and timestamps. So do `isoyear`, the year that the
+  week belongs to, and `yearweek`, which has both: 1 January 2021 is in week 202053. `hour`, `minute`, `second`
   and `epoch` also work on `TIME`. `date_trunc` supports `'week'` (Monday) and
   `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
   and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
@@ -643,7 +647,11 @@ is special about some of them.
 - `to_timestamp(seconds)` returns a UTC `TIMESTAMPTZ`. `epoch_ms(n)` turns
   milliseconds into a `TIMESTAMP`, and `epoch_ms(ts)` turns a timestamp into
   milliseconds. It rounds down, as other conversions do; DuckDB rounds a
-  timestamp to the nearest millisecond.
+  timestamp to the nearest millisecond. `epoch_us(ts)` and `epoch_ns(ts)` give
+  microseconds and nanoseconds, and all three also take a `TIME` or an `INTERVAL`.
+  `make_timestamp_ms(n)` is another name for `epoch_ms(n)`, and `make_timestamp_ns(n)`
+  gives a `TIMESTAMP_NS`.
+- A `DATE` plus a `TIME`, in either order, is a `TIMESTAMP`.
 - `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
   DuckDB, buckets of months count from January 2000 and all others from Monday,
   3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the

@@ -41,6 +41,24 @@ class DateFunctionBinder {
     }
     if (fn_ == "to_timestamp") return ToTimestamp();
     if (fn_ == "epoch_ms") return EpochMs();
+    if (fn_ == "epoch_us" || fn_ == "epoch_ns") return TicksSince1970(fn_ == "epoch_us" ? TimeUnit::Micro : TimeUnit::Nano);
+    if (fn_ == "make_timestamp_ms" || fn_ == "make_timestamp_ns") {
+      Arguments(1, "a whole number");
+      auto count = Integer(0);
+      if (fn_ == "make_timestamp_ms") return Value(LitTicks(0, Type::TimestampUs()).DateAddInterval("millisecond", std::move(count)), Type::TimestampUs());
+      const auto type = Type::Timestamp(TimeUnit::Nano);
+      return Value(LitTicks(0, type).Add(count.Cast(Type::Duration(TimeUnit::Nano))), type);
+    }
+    if (fn_ == "isoyear") {  // The year that the Thursday of the week is in.
+      Arguments(1, "a date");
+      return Value(AsDate(Temporal(0, Type::Date32)).DateTrunc("week").DateAddDays(Lit(int64_t{3})).Year(), Type::Int64);
+    }
+    if (fn_ == "yearweek") {
+      Arguments(1, "a date");
+      // By way of a text, which has both numbers and needs the date only once. As in DuckDB, the week counts backwards before the
+      // year 1, and the year 0 has no sign for it.
+      return Value(AsDate(Temporal(0, Type::Date32)).Strftime("%G%V").RegexpReplace("^0000", "-").Cast(Type::Int64), Type::Int64);
+    }
     if (fn_ == "millisecond" || fn_ == "microsecond") return PartsOfMinute(fn_ == "millisecond" ? 1000 : 1'000'000);
     if (fn_ == "time_bucket") return TimeBucket();
     if (fn_ == "timezone") return AtTimeZone();
@@ -181,9 +199,32 @@ class DateFunctionBinder {
     auto v = Argument(0, Type::Int64);
     if (v.type.integer_bits())
       return Value(LitTicks(0, Type::TimestampUs()).DateAddInterval("millisecond", Integer(0, std::move(v))), Type::TimestampUs());
+    if (v.type.is_duration()) return InUnit(std::move(v), 1000);
     if (!v.type.is_time()) v = Temporal(0, std::move(v));
     auto epoch = v.type.is_date() ? Lit(std::chrono::sys_days{}) : LitTicks(0, v.type);
     return Value(v.expr.DateDiff("millisecond", std::move(epoch)), Type::Int64);
+  }
+
+  // A length of time as a number of units, of which a second has `parts`.
+  static BoundVal InUnit(BoundVal length, int64_t parts) {
+    const auto second = detail::TicksPerSecond(length.type.unit());
+    auto ticks = length.expr.Cast(Type::Int64);
+    return Value(second >= parts ? ticks.IntDivide(Lit(second / parts)) : ticks.Multiply(Lit(parts / second)), Type::Int64);
+  }
+
+  // Since midnight for a time of the day, and all of an interval.
+  BoundVal TicksSince1970(TimeUnit unit) {
+    Arguments(1, "a timestamp");
+    auto v = Argument(0, Type::TimestampUs());
+    if (v.type.is_duration()) return InUnit(std::move(v), detail::TicksPerSecond(unit));
+    if (!v.type.is_time()) v = Temporal(0, std::move(v));
+    if (unit == TimeUnit::Micro) {
+      auto epoch = v.type.is_date() ? Lit(std::chrono::sys_days{}) : LitTicks(0, v.type);
+      return Value(v.expr.DateDiff("microsecond", std::move(epoch)), Type::Int64);
+    }
+    const auto type = v.type.is_time() ? v.type : Type::Timestamp(unit, v.type.is_date() ? "" : v.type.timezone());
+    if (v.type != type) v.expr = SqlCast(std::move(v.expr), v.type, type, ast_.pos);
+    return InUnit(Value(v.expr.Subtract(LitTicks(0, type)), Type::Duration(type.unit())), detail::TicksPerSecond(unit));
   }
 
   // Like second(), but in milliseconds or microseconds, so they count the seconds too, as in DuckDB.
