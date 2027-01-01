@@ -6,7 +6,6 @@
 //   sort_split_test FROM TO    those with these seeds
 #include <algorithm>
 #include <filesystem>
-#include <functional>
 #include <iostream>
 #include <random>
 #include <string>
@@ -17,13 +16,13 @@
 #include "chosen_order.h"
 #include "nobody_asks.h"
 #include "query.h"
-#include "shared_subplan.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
 #include "sort.h"
+#include "stands_at_wakes.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -66,8 +65,8 @@ std::vector<std::string> InMemory(const std::string& sql) {
 
 struct Outcome { std::vector<std::string> rows; uint64_t written = 0, splits = 0, added_up = 0; bool failed = false; };
 
-// Runs a query. `seed` decides in which order the steps come, and also whether all others go on as far as they can while the context
-// that shares out the sorted rows stands still. Half of the tables are made by threads.
+// Runs a query. `seed` decides in which order the steps come, and also after which wakes a context stands still while all others go on
+// as far as they can. Half of the tables are made by threads.
 Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigned seed, bool collect, const std::filesystem::path& disk,
                const Table& numbers = Numbers(), size_t divided = 0) {
   const SmallSteps small(divided);
@@ -76,8 +75,8 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
   if (by_threads) runtime = MakeTestRuntime({contexts, 2, 256 << 20, disk});
   else order->Seed(seed);
   if (!by_threads && seed % 3 == 0) order->LetSomeWait(8);
-  const std::function<void()> others = [order = order] { order->RunOthers(); };
-  if (!by_threads && seed % 2) sort_step_rows.shared_out = &others;
+  if (!by_threads && seed % 2) order->StandAtWakes(1 + seed / 2 % 3);
+  if (!by_threads && collect) order->RunByItself(*runtime);
   Outcome out;
   const auto splits = SortsSplit().load(), added_up = BatchesAddedUp().load();
   const auto add = [&](const Batch& batch) { for (uint64_t i = 0; i < batch.num_rows(); ++i) out.rows.push_back(ShowRow(batch, i)); };
@@ -85,26 +84,9 @@ Outcome OnDisk(const std::string& sql, size_t contexts, uint64_t memory, unsigne
     Session session(runtime, memory);
     session.RegisterTable("numbers", numbers);
     try {
-      if (by_threads) {
+      if (collect) {
         const auto table = session.Sql(sql).Collect();
         for (const auto& batch : table.batches()) add(batch);
-      } else if (collect) {
-        const auto query = session.Sql(sql);
-        const auto output = std::make_shared<OutputState>();
-        const auto invoke = PrepareQuery(QueryAccess::Data(query), output, true, contexts, memory).invoke;
-        const auto state = RuntimeAccess::Start(session, [output, invoke](QueryState& query, size_t index) {
-          const auto ended = [&] {
-            std::lock_guard lock(output->mutex);
-            return output->table.has_value();
-          };
-          if (ended()) return InvokeResult::Finished;
-          const auto result = invoke(query, index);
-          if (!ended()) return result;
-          query.Wake();  // Usually whoever takes the table ends the query.
-          return InvokeResult::Finished;
-        }, memory, [output] { output->Fail(); }, contexts);
-        order->RunToEnd(*state);
-        for (const auto& batch : output->table->batches()) add(batch);
       } else {
         auto stream = session.Sql(sql).Stream();
         for (;;) {
