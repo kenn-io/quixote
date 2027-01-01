@@ -88,7 +88,7 @@ jobs:
             ccache-linux-sanitizers-
       - uses: jdx/mise-action@v5.6.2
         with:
-          version: 2026.12.16
+          version: 2026.12.23
           add_shims_to_path: false
           cache: false
       - name: Prepare workspace-local tools

@@ -176,15 +176,55 @@ void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
   Check(session, {{sql + "1", {}, {{1, 1, 2, 2}}, {}, 4}, {sql + "7", {}, {{0, 0, 0, 0}}, {}, 4}});
 }
 
-// A join keeps the smaller table in memory, whichever comes first, unless its condition can fail: then the order stays as written.
+// A join keeps the smaller table in memory, whichever comes first, also if its condition can fail: it is tested on the same pairs in either order.
 void TheOrderOfTheTablesDoesNotMatter(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
   Run(session, {"CREATE TABLE small AS SELECT * FROM (VALUES (1), (2), (30)) AS v(k)", "CREATE TABLE large AS SELECT (range % 50)::INTEGER AS k, (range % 50)::DECIMAL(9, 2) AS d, 's' || range % 50 AS s FROM range(2000)"});
   for (const auto& [key, rows] : std::map<std::string, uint64_t>{
            {"l.k", 3}, {"coalesce(l.k, 0)", 3}, {"greatest(l.k, 2)", 3}, {"least(l.k, 30)", 3}, {"nullif(l.k, 7)", 3}, {"coalesce(nullif(l.k, 7), greatest(l.k, 1))", 3},
-           {"abs(l.k)", 2000}, {"coalesce(abs(l.k), 0)", 2000}, {"nullif(l.k, 7 // (l.k + 1))", 2000}}) {
+           {"abs(l.k)", 3}, {"coalesce(abs(l.k), 0)", 3}, {"nullif(l.k, 7 // (l.k + 1))", 3}}) {
     Check(session, {{"SELECT count(*) AS n FROM small s JOIN large l ON s.k = " + key, {}, {{rows}}}, {"SELECT count(*) AS n FROM large l JOIN small s ON s.k = " + key, {}, {{3}}}});
   }
+}
+
+// The same for a range of times. An end of it, such as ts - INTERVAL 1 HOUR, can lie outside of all times.
+void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::string& folder) {
+  Session session(runtime, 128 << 20);
+  EnableParquetSql(session);
+  Run(session, {"CREATE TABLE few AS SELECT range AS id, range % 5 AS k, TIMESTAMP '2026-01-05 10:00:00' + range * INTERVAL 7 MINUTE AS ts FROM range(20)",
+                "CREATE TABLE many AS SELECT range AS id, range % 5 AS k, TIMESTAMP '2026-01-05 10:00:00' + range * INTERVAL 1 SECOND AS ts FROM range(5000)"});
+  const std::string around = " m.ts BETWEEN f.ts - INTERVAL 1 MINUTE AND f.ts + INTERVAL 1 MINUTE", both = "ON f.k = m.k AND" + around;
+  const auto counts = [](const std::string& from) { return "SELECT count(*) AS n, count(m.id) AS found, count(f.id) AS few FROM " + from; };
+  Check(session, {
+      {counts("few f JOIN many m " + both), {}, {{20}}, {{"inner"}}}, {counts("many m JOIN few f " + both), {}, {{20}}, {{"inner"}}},
+      {counts("few f, many m WHERE f.k = m.k AND" + around), {}, {{20}}, {{"inner"}}},
+      {counts("few f LEFT JOIN many m " + both), {}, {{20}}, {{"right"}}}, {counts("many m LEFT JOIN few f " + both), {}, {{20}}, {{"left"}}},
+      {counts("few f RIGHT JOIN many m " + both), {}, {{20}}, {{"left"}}}, {counts("few f FULL JOIN many m " + both), {}, {{20}}, {{"full"}}},
+      // The tables come in the order of FROM, and each join can keep either side.
+      {counts("many m JOIN few f " + both + " JOIN few g ON g.id = f.id"), {}, {{20, 20}}}, {counts("few f JOIN many m " + both + " JOIN many o ON o.id = m.id"), {}, {{20, 283}}},
+      {"SELECT f.id, EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND" + around + ") AS found FROM few f", {}, {{20}}},
+      {"SELECT f.id, m.id FROM few f LEFT JOIN LATERAL (SELECT * FROM many m WHERE m.k = f.k AND" + around + ") m ON true", {}, {{20, 20}}},
+      // A semi join stops at the first match, and another one could come first.
+      {"SELECT f.id FROM few f WHERE EXISTS (SELECT 1 FROM many m WHERE m.k = f.k AND" + around + ")", {}, {{5000}}}});
+
+  // Without a key nothing drops a row early, so the order is free even if an integer could overflow.
+  Check(session, {{counts("(SELECT *, id * 2 AS twice FROM few WHERE id * 3 >= 0) f RIGHT JOIN many m ON" + around), {}, {{20}}, {{"left"}}}});
+
+  // One row of a file has no partner, and its product does not fit. The keys of the other side drop the row before the product, so it is no error,
+  // and it must not become one. So here the larger side stays in memory.
+  for (const auto& [name, columns] : std::map<std::string, std::string>{{"few", "ts, id, if(id = 7, 77, k) AS k, if(id = 7, 9223372036854775807, id) AS n"}, {"many", "*"}}) {
+    session.Execute("COPY (SELECT " + columns + " FROM " + name + ") TO '" + folder + "/" + name + ".parquet' (FORMAT PARQUET)");
+    session.Execute("CREATE VIEW " + name + "_file AS SELECT * FROM read_parquet('" + folder + "/" + name + ".parquet')");
+  }
+  // The keys also get to the file through a join in the subquery, and to one that another key computes.
+  const std::string file = "(SELECT * FROM few_file WHERE n * 2 >= 0) f";
+  for (const auto& [from, built] : std::map<std::string, std::vector<uint64_t>>{
+           {file, {5000}}, {"(SELECT f.* FROM " + file + " JOIN (SELECT * FROM few WHERE id < 15) g ON g.id = f.id) f", {15, 5000}},
+           {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
+    Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
+  Check(session, {{"SELECT count(*) AS n FROM few_file f JOIN many_file m " + both + " AND f.n * 2 - f.n * 2 = m.id - m.id", {}, {{5000}}, {}, {}, {{"259"}}}});
+  session.RegisterQuery("joined", session.Sql("SELECT * FROM " + file).Join(session.Sql("SELECT id AS g FROM few WHERE id < 15"), {"id"}, {"g"}, JoinType::Inner, Lit(true)));
+  Check(session, {{"SELECT count(*) AS n FROM joined f JOIN many_file m " + both, {}, {{15, 5000}}, {}, {}, {{"259"}}}});
 }
 
 // A join keeps the side in memory that it expects to be smaller.
@@ -291,6 +331,7 @@ int main() {
   RUN(LateralThatReadsNothingOutside(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
   RUN(TheOrderOfTheTablesDoesNotMatter(runtime));
+  RUN(EventsNearAFewTimes(runtime, dir.generic_string()));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));
   RUN(RangesOfKeys(runtime, dir.generic_string()));
   RUN(OneRowOfManyIsKept(runtime));
