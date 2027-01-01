@@ -2335,19 +2335,47 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // The rows of all these batches in one, or nothing if the budget has no room for a copy.
   std::optional<Batch> Combine(std::span<const Batch> batches, uint64_t count) {
-    for (const auto& batch : batches)
-      for (const auto& col : Columns(batch))
-        if (Dictionary(col)) return {};
     try {
       std::pmr::vector<SortRow> rows(resource_.get());
       rows.reserve(count);
       for (size_t b = 0; b < batches.size(); ++b)
         for (uint64_t row = 0; row < batches[b].num_rows(); ++row) rows.push_back({b, row});
-      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches, rows, true);
+      const auto is_coded = [&](size_t c) { return std::ranges::any_of(batches, [&](const auto& batch) { return Dictionary(Columns(batch)[c]) != nullptr; }); };
+      const auto& fields = plan_->schema.fields;
+      std::pmr::vector<size_t> coded(resource_.get());
+      for (size_t c = 0; c < fields.size(); ++c) if (is_coded(c)) coded.push_back(c);
+      if (coded.empty()) return MaterializeRows(budget_, resource_.get(), plan_->schema, batches, rows, true);
+      return CombineCoded(batches, rows, coded);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       return {};
     }
+  }
+
+  // The same if some texts come as codes. Those of one dictionary stay codes, and are copied as the numbers that they are. Codes of
+  // several dictionaries, as at the end of a row group, become texts.
+  Batch CombineCoded(std::span<const Batch> batches, std::span<const SortRow> rows, std::span<const size_t> coded) {
+    auto schema = plan_->schema;
+    std::pmr::vector<bool> stays(schema.fields.size(), resource_.get());
+    for (const auto c : coded) {
+      const auto& first = Columns(batches.front())[c];
+      stays[c] = std::ranges::all_of(batches, [&](const auto& batch) { return Dictionary(Columns(batch)[c]) && Columns(batch)[c].children == first.children; });
+      if (stays[c]) schema.fields[c].type = Type::Int32;
+    }
+    std::pmr::vector<Batch> plain(resource_.get());
+    plain.reserve(batches.size());
+    for (const auto& batch : batches) {
+      std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), resource_.get());
+      for (const auto c : coded) {
+        if (stays[c]) columns[c].children.reset();
+        else columns[c] = MakeStrings(budget_, batch.num_rows(), schema.fields[c].type.offset_width(), [view = StringColumnView(columns[c])](size_t row) { return view.Get(row); });
+      }
+      plain.push_back(MakeSinkBatch(budget_, schema, batch.num_rows(), columns));
+    }
+    const auto combined = MaterializeRows(budget_, resource_.get(), schema, plain, rows, true);
+    std::pmr::vector<Column> columns(Columns(combined).begin(), Columns(combined).end(), resource_.get());
+    for (const auto c : coded) if (stays[c]) columns[c].children = Columns(batches.front())[c].children;
+    return MakeSinkBatch(budget_, plan_->schema, rows.size(), columns);
   }
 
   // Rows of an ordered scan that a context has read one after the other and holds back, to hand

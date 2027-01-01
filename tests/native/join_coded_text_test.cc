@@ -294,9 +294,10 @@ void MultiBatchBuildAndNonAggregateConsumers() {
   CHECK(filtered.size() == 22u);
 }
 
-// A table `f` whose texts come as numbers of dictionary entries wherever the query lets them. Two entries have the same text.
+// A table `f` whose texts come as numbers of dictionary entries wherever the query lets them. Two entries have the same text. After
+// some rows comes another dictionary, as in the next part of a file.
 struct TextScan final : ScanPlan {
-  static constexpr uint64_t kStep = 500;
+  static constexpr uint64_t kStep = 500, kDictionaryRows = 10 * kStep;
   static constexpr std::array<std::string_view, 5> kTexts = {"one", "two", "a text of more than twelve bytes", "one", ""};
   const uint64_t rows;
   const Schema fields{{{"k", Type::Int64, false, {}}, {"j", Type::Int64, false, {}}, {"v", Type::Int64, false, {}},
@@ -309,15 +310,20 @@ struct TextScan final : ScanPlan {
   struct State : ScanState {
     const TextScan& plan;
     const std::shared_ptr<QueryBudget> budget;
-    const std::vector<size_t> outputs, coded;
-    const std::shared_ptr<const NestedColumns> dictionary;
+    const std::vector<size_t> filters, outputs, coded;
+    const bool filtering;
+    std::vector<std::shared_ptr<const NestedColumns>> dictionaries;
     std::atomic<uint64_t> next = 0;
-    std::vector<std::vector<Column>> made;
+    struct Reader { std::vector<Column> made; uint64_t begin = 0; };
+    std::vector<Reader> readers;
     State(const TextScan& plan, const std::shared_ptr<QueryBudget>& budget, const ScanProjection& projection, size_t contexts)
-        : plan(plan), budget(budget), outputs(projection.outputs), coded(projection.coded_text),
-          dictionary(NestedColumns::MakeDictionary(budget, Type::Utf8, kTexts.size(),
-                                                   MakeStrings(budget, kTexts.size(), 4, [](size_t i) { return StringValue(kTexts[i]); }))),
-          made(contexts) {}
+        : plan(plan), budget(budget), filters(projection.filters), outputs(projection.outputs), coded(projection.coded_text),
+          filtering(projection.filtering), readers(contexts) {
+      for (uint64_t row = 0; row < plan.rows; row += kDictionaryRows)
+        dictionaries.push_back(NestedColumns::MakeDictionary(budget, Type::Utf8, kTexts.size(), MakeStrings(budget, kTexts.size(), 4, [&](size_t i) {
+          return StringValue(kTexts[(i + dictionaries.size()) % kTexts.size()]);
+        })));
+    }
     Column Make(size_t column, uint64_t begin, uint64_t count) const {
       if (column < 3) {
         auto values = MutableBuffer::Allocate(budget, count * sizeof(int64_t));
@@ -326,29 +332,35 @@ struct TextScan final : ScanPlan {
         return Column(std::move(values).Freeze(), {});
       }
       const auto is_null = [&](uint64_t i) { return (begin + i) % (column + 4) == 1; };
-      const auto code = [&](uint64_t i) { return static_cast<uint32_t>((begin + i) / column % kTexts.size()); };
+      const auto text = [&](uint64_t i) { return (begin + i) / column % kTexts.size(); };
       if (std::ranges::find(coded, column) == coded.end())
-        return MakeStrings(budget, count, 4, [&](size_t i) { return is_null(i) ? StringValue() : StringValue(kTexts[code(i)]); });
+        return MakeStrings(budget, count, 4, [&](size_t i) { return is_null(i) ? StringValue() : StringValue(kTexts[text(i)]); });
+      const auto place = begin / kDictionaryRows;  // where its texts are in this dictionary: that many places earlier
       auto codes = MutableBuffer::Allocate(budget, count * sizeof(uint32_t)), valid = MutableBuffer::Allocate(budget, (count + 7) / 8);
       std::memset(valid.data(), 0, (count + 7) / 8);
       for (uint64_t i = 0; i < count; ++i) {
-        reinterpret_cast<uint32_t*>(codes.data())[i] = code(i);
+        reinterpret_cast<uint32_t*>(codes.data())[i] = static_cast<uint32_t>((text(i) + kTexts.size() - place % kTexts.size()) % kTexts.size());
         if (!is_null(i)) valid.data()[i / 8] |= std::byte(1 << (i % 8));
       }
       Column result(std::move(codes).Freeze(), std::move(valid).Freeze());
-      result.children = dictionary;
+      result.children = dictionaries[place];
       return result;
     }
+    std::span<const Column> Fill(Reader& reader, const std::vector<size_t>& columns, uint64_t count) const {
+      reader.made.clear();
+      for (const auto column : columns) reader.made.push_back(Make(column, reader.begin, count));
+      return reader.made;
+    }
     ScanResult Next(QueryState&, size_t context, uint64_t max_rows, ScanWork&) override {
-      const auto step = std::min(kStep, max_rows), begin = next.fetch_add(step);
-      if (begin >= plan.rows) return {ScanStatus::Finished, {}, 0, 0};
-      const auto count = std::min(step, plan.rows - begin);
-      made[context].clear();
-      for (const auto column : outputs) made[context].push_back(Make(column, begin, count));
-      return {ScanStatus::Ready, made[context], count, begin};
+      const auto step = std::min(kStep, max_rows);
+      auto& reader = readers[context];
+      reader.begin = next.fetch_add(step);
+      if (reader.begin >= plan.rows) return {ScanStatus::Finished, {}, 0, 0};
+      const auto count = std::min(step, plan.rows - reader.begin);
+      return {ScanStatus::Ready, Fill(reader, filtering ? filters : outputs, count), count, reader.begin};
     }
     std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
-    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { throw std::logic_error("no filter"); }
+    ScanOutput Hydrate(size_t context, uint32_t rows, std::span<const uint32_t>) override { return {Fill(readers[context], outputs, rows), false}; }
   };
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts,
                                   std::span<const ScanKeyFilter>) const override {
@@ -447,6 +459,25 @@ void LongTextsTakeNoRoom() {
   CHECK(most_batches("name || ''", some) > 12);
 }
 
+// A filter can leave a few rows of each batch. The scan puts them together before it hands them on, also if their texts are codes, of
+// one dictionary or of several.
+void FewRowsOfEachBatch() {
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .memory_limit = 1 << 30});
+  Session session(runtime);
+  const auto scan = std::make_shared<TextScan>(60 * TextScan::kStep);
+  session.RegisterQuery("f", QueryAccess::Make(session, std::make_shared<Input>(scan)));
+  session.Execute("CREATE TABLE a AS SELECT i AS aid, 'name ' || i % 8 AS name FROM range(100) AS t(i)");
+  const std::string from = "f LEFT JOIN a ON k = aid WHERE v % 100 BETWEEN 7 AND 9";
+  session.RegisterTable("joined", session.Sql("SELECT * FROM " + from).Collect());
+  for (const std::string columns : {"s, sum(v)", "s, u, name, count(*), sum(v)"}) {
+    const auto groups = session.Sql("SELECT " + columns + " FROM " + from + " GROUP BY ALL").Collect({.profile = true});
+    CHECK(scan->coded.contains("s"));
+    CHECK(SortedRows(groups) == SortedRows(session.Sql("SELECT " + columns + " FROM joined GROUP BY ALL").Collect()));
+    const auto profile = groups.profile();
+    for (const auto& op : profile->operators) if (op.name == "HashJoin") CHECK(op.batches_in < 20);
+  }
+}
+
 // The left rows of a join that does not fit into memory wait on disk, as texts. What comes out of it can go on through another join.
 void LeftTextsOnDisk() {
   const Directory directory;
@@ -504,6 +535,7 @@ int main() {
   RUN(MultiBatchBuildAndNonAggregateConsumers());
   RUN(TextsThroughJoins());
   RUN(LongTextsTakeNoRoom());
+  RUN(FewRowsOfEachBatch());
   RUN(LeftTextsOnDisk());
   RUN(CountedOnlySkipsLongTextCopies());
   return 0;
