@@ -55,9 +55,9 @@ struct Numbers {
 };
 
 void AFinishedTableGetsRoomOnce() {
-  constexpr uint32_t slots = 1 << 17;
-  for (const auto& [keys, doubles] : std::vector<std::pair<uint32_t, bool>>{{slots / 2, false}, {slots / 8 * 5, false}, {slots / 8 * 5 + 1, true}, {slots / 8 * 7 - 1, true}})
-    for (const uint64_t most : {uint64_t{0}, uint64_t{1} << 19, uint64_t{1} << 30}) {  // The next size takes 1 MiB.
+  constexpr uint32_t slots = 1 << 14;  // So small a table doubles when three quarters are used.
+  for (const auto& [keys, doubles] : std::vector<std::pair<uint32_t, bool>>{{slots / 2, false}, {slots / 8 * 5, false}, {slots / 8 * 5 + 1, true}, {slots / 4 * 3 - 1, true}})
+    for (const uint64_t most : {uint64_t{0}, uint64_t{1} << 16, uint64_t{1} << 30}) {  // The next size takes 96 KiB.
       Counted memory, other;
       SwissTable table(&memory);
       swiss_util::TempVectorStack stack(&other, 64 * 1024);
@@ -69,7 +69,7 @@ void AFinishedTableGetsRoomOnce() {
       table.loosen(most);
       const auto added = memory.live - before;
       const bool expected = doubles && most == 1 << 30;
-      if (added != (expected ? slots * 4 : 0)) throw std::runtime_error(std::to_string(keys) + " keys, at most " + std::to_string(most) + " bytes: " + std::to_string(added) + " more");
+      if (added != (expected ? slots * 3 : 0)) throw std::runtime_error(std::to_string(keys) + " keys, at most " + std::to_string(most) + " bytes: " + std::to_string(added) + " more");
       table.loosen(most);
       CHECK(memory.live - before == added);
       // It still knows its keys, and no others.
@@ -97,8 +97,9 @@ void AMergedTableHasRoomFromTheStart() {
     CHECK(bytes(keys, 1 << 30) - bytes(keys, 1 << 19) == (keys > slots / 8 * 5 ? slots * 4 : 0) && bytes(keys, 1 << 19) == bytes(keys, 0));
 }
 
-// 227,000 keys fill 87 % of a table, and 150,000 only 57 %. The next size takes 1 MiB more, and without other threads it stands beside the old
-// one for a moment. It pays if many rows look something up. What the rows on the way take is far less.
+// 113,500 keys fill 87 % of a table, and 75,000 only 57 %. The next size takes 512 KiB more, and without other threads it stands beside the old
+// one for a moment. It pays if many rows look something up. With several threads, the rows on the way take up to 160 KiB more or less. So
+// there are twice as many keys then, and what shows the larger table is far more than that.
 void JoinsGiveTheirTablesRoom() {
   const auto peak = [](Session& session, const std::string& keys, const std::string& rows) {
     const auto result = session.Sql("SELECT count(*) AS n FROM " + rows + " f JOIN " + keys + " d ON f.k = d.k").Collect({.profile = true});
@@ -108,14 +109,16 @@ void JoinsGiveTheirTablesRoom() {
   };
   // One thread fills the table of a text one key after the other, and four put it together. Of numbers, each thread has its own part.
   for (const auto& [key, threads] : std::vector<std::pair<std::string, size_t>>{{"i * 1000003", 1}, {"'key ' || i", 1}, {"'key ' || i", 4}})
-    for (const uint64_t limit : {uint64_t{512} << 20, uint64_t{24} << 20}) {
+    for (const bool has_room : {true, false}) {
+      const int times = threads > 1 ? 2 : 1;
+      const uint64_t limit = (has_room ? uint64_t{512} : uint64_t{12} * times) << 20;
       Session session(MakeTestRuntime({threads, 1, 1 << 30}), limit);
-      for (const auto& [name, rows] : std::map<std::string, int>{{"some", 150'000}, {"many", 227'000}, {"few_rows", 400'000}, {"many_rows", 800'000}})
-        session.Execute("CREATE TABLE " + name + " AS SELECT " + key + " AS k FROM range(" + std::to_string(rows) + ") AS r(i)");
+      for (const auto& [name, rows] : std::map<std::string, int>{{"some", 75'000}, {"many", 113'500}, {"few_rows", 200'000}, {"many_rows", 300'000}})
+        session.Execute("CREATE TABLE " + name + " AS SELECT " + key + " AS k FROM range(" + std::to_string(times * rows) + ") AS r(i)");
       const auto more = [&](const std::string& keys) { return peak(session, keys, "many_rows") - peak(session, keys, "few_rows"); };
       const auto crowded = more("many"), loose = more("some");
-      const bool has_room = limit > uint64_t{100} << 20;
-      if ((crowded > 600'000) != has_room || crowded < -600'000 || std::abs(loose) > 600'000)
+      const int64_t clear = times * 300'000;
+      if ((crowded > clear) != has_room || crowded < -clear || std::abs(loose) > clear)
         throw std::runtime_error(key + ", " + std::to_string(threads) + " threads, limit " + std::to_string(limit) + ": " + std::to_string(crowded) + " and " + std::to_string(loose) + " bytes more");
     }
 }
