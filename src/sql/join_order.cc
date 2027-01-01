@@ -104,7 +104,8 @@ namespace {
 bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
   return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
 }
-// The steps over a scan, with the numbers that it says its columns have. A series knows them, and so does a file with statistics.
+// The steps over a scan, with the numbers that it says its columns have. A series knows them, and so does a file with statistics. Nothing is
+// known behind a step that does more than filter and compute columns.
 class StepsOverScan {
  public:
   StepsOverScan(const detail::BoundPlan& last, const detail::ScanPlan& scan) : scan_(scan) {
@@ -113,8 +114,9 @@ class StepsOverScan {
   }
   bool MayOverflow() {
     for (size_t i = 0; i < steps_.size(); ++i) {
-      const auto may = [&](const auto& e) { return detail::MayOverflow(*e, Before(i)); };
-      if (std::ranges::any_of(steps_[i].plan->predicates, may) || std::ranges::any_of(steps_[i].plan->values, may)) return true;
+      const auto& plan = *steps_[i].plan;
+      const auto may = [&](const auto& e) { return Computes(plan) ? detail::MayOverflow(*e, Before(i)) : detail::MayOverflow(*e); };
+      if (std::ranges::any_of(plan.predicates, may) || std::ranges::any_of(plan.values, may)) return true;
     }
     return false;
   }
@@ -125,6 +127,7 @@ class StepsOverScan {
     const detail::BoundPlan* plan;
     std::unordered_map<size_t, Bounds> read;  // of the columns that it reads
   };
+  static bool Computes(const detail::BoundPlan& plan) { return !plan.aggregate && !plan.ExtendsRows(); }
   detail::ColumnBounds Before(size_t step) {
     return [this, step](size_t column) { return Read(step, column); };
   }
@@ -137,8 +140,8 @@ class StepsOverScan {
       wanted[column] = true;
       const auto known = scan_.EstimateScan({}, wanted);
       if (known && known->columns.at(column).has_total_bounds) bounds.emplace(known->columns[column].total_min_int, known->columns[column].total_max_int);
-    } else if (const auto& before = *steps_[step - 1].plan; !before.aggregate && !before.ExtendsRows()) {
-      bounds = detail::BoundsOf(*before.values[column], Before(step - 1));
+    } else if (Computes(*steps_[step - 1].plan)) {
+      bounds = detail::BoundsOf(*steps_[step - 1].plan->values[column], Before(step - 1));
     }
     return steps_[step].read.emplace(column, bounds).first->second;
   }

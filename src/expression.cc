@@ -2970,8 +2970,8 @@ static bool MayOverflow(const BoundExpr& e, const ColumnBounds* columns) {
   if (e.op == Op::OrNull || e.op == Op::Fails) return false;
   const auto may = [&](const auto& part) { return part && MayOverflow(*part, columns); };
   if (e.op == Op::LookUpKey) return may(e.left->left) || may(e.left->right);
-  // That of a time has no integer type.
-  return (e.can_overflow && (!columns || !e.type.integer_bits() || CanOverflow(e, columns))) || may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
+  if (e.can_overflow && (!columns || !e.type.integer_bits() || CanOverflow(e, columns))) return true;
+  return may(e.left) || may(e.right) || may(e.otherwise) || std::ranges::any_of(e.fields, may) || std::ranges::any_of(e.part_casts, may);
 }
 
 bool MayOverflow(const BoundExpr& e) { return MayOverflow(e, nullptr); }
