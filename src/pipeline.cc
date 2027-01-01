@@ -982,9 +982,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (ahead_ && !stops_early && !host) parts.part_bytes = ahead_->max_bytes / contexts;
       parts.keeps_rows = rows_stay_;
       parts.batch_waits = !rows_stay_ && !plan_->aggregate && ordered_.ordered();
+      // Nobody knows how long texts and lists will be.
       if (!plan_->aggregate)
         for (const auto& value : plan_->values)
-          if (value->op != Op::Column) parts.made_row_bytes += value->type.has_byte_offsets() ? value->type.offset_width() : (ValueBitWidth(value->type) + 7) / 8;
+          if (const auto& type = value->type; value->op != Op::Column)
+            parts.made_row_bytes += type.is_nested() ? 2 * sizeof(int64_t) : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8;
       parts.consumer_rows = output_->retained_rows / 2;
       parts.consumer_bytes = output_->sink_bytes;
       parts.end_row = RowsEnd();
