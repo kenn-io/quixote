@@ -275,10 +275,12 @@ Column GatherColumn(const std::shared_ptr<QueryBudget>&, const Field&, const Col
                     std::span<const uint32_t> selection, bool preserve_storage = false);
 // `checked` if the input is a part of a table or comes from a stage of the query, so that nobody has to check its
 // offsets again.
+// With `takes_numbers`, texts can stay the numbers of dictionary entries although the batch leaves the engine: see StoreTexts.
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage = false,
-    std::optional<Column> row_positions = {}, bool checked = false);
+    std::optional<Column> row_positions = {}, bool checked = false,
+    bool takes_numbers = false);
 // A scalar collection can use a contiguous input range directly. Otherwise
 // the workers fill a buffer, or the merge does if the size is not known yet.
 struct CollectedColumn {

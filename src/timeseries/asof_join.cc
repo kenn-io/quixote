@@ -213,11 +213,11 @@ std::shared_ptr<const JoinPlan> BindAsofJoin(JoinChild left, JoinChild right,
 
 Invocation MakeAsofPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
-    std::shared_ptr<std::atomic<bool>> built, size_t contexts) {
+    std::shared_ptr<std::atomic<bool>> built, size_t contexts, std::shared_ptr<LeftFirst> left_first) {
   auto make = [plan = std::move(plan), contexts, steps = series_step_rows, sorts = sort_step_rows](std::shared_ptr<BudgetResource> resource,
                                                                          std::shared_ptr<QueryBudget> budget) {
     return std::allocate_shared<AsofJoin>(ResourceAllocator<AsofJoin>(resource), resource, budget, *plan, contexts, steps, sorts);
   };
-  return RunSeriesProbe(std::move(make), std::move(left), std::move(right), std::move(output), std::move(built));
+  return RunSeriesProbe(std::move(make), std::move(left), std::move(right), std::move(output), std::move(built), std::move(left_first));
 }
 }  // namespace quixote::detail

@@ -120,9 +120,11 @@ std::vector<Cell> Expected(const PagedScan& source) {
 }
 
 // Runs the scan, or the query that `over` puts on top of it. The consumer takes each batch at once, but
-// none before `takes` holds.
+// none before `takes` holds. It is another stage, or the caller, who may also keep all rows.
+enum class Consumer { Stage, Caller, Keeps };
 std::vector<Cell> Run(const std::shared_ptr<PagedScan>& source, uint64_t limit = kLimit,
-                      const std::function<bool()>& takes = {}, const std::function<Query(Query)>& over = {}) {
+                      const std::function<bool()>& takes = {}, const std::function<Query(Query)>& over = {},
+                      Consumer consumer = Consumer::Stage) {
   const auto contexts = source->scripts.size();
   auto runtime = MakeTestRuntime({contexts, 1, 2 * kLimit});
   Session session(runtime, kLimit);
@@ -130,7 +132,8 @@ std::vector<Cell> Run(const std::shared_ptr<PagedScan>& source, uint64_t limit =
   if (over) scan = over(std::move(scan));
   const auto& data = QueryAccess::Data(scan);
   auto output = std::make_shared<OutputState>();
-  output->internal_sink = true;
+  output->internal_sink = consumer == Consumer::Stage;
+  output->rows_stay = consumer == Consumer::Keeps;
   auto body = MakePipeline(data.input, data.plan, output, false, contexts, limit).invoke;
   std::vector<Cell> received;
   auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, size_t index) {
@@ -183,7 +186,7 @@ std::function<bool()> LooksAgain(const std::shared_ptr<PagedScan>& source, size_
 const auto always = [] { return true; };
 
 // How many pages the second context has read when it finds that it has to wait. The first one has none yet.
-size_t PagesBeforeWaiting(uint64_t ordinal, uint64_t limit, uint64_t hoard = 0) {
+size_t PagesBeforeWaiting(uint64_t ordinal, uint64_t limit, uint64_t hoard = 0, Consumer consumer = Consumer::Stage) {
   auto source = std::make_shared<PagedScan>(std::vector{Pages(0, 1), Pages(ordinal, 4)});
   if (ordinal > kPage) source->scripts[0].push_back({kPage, ordinal - kPage, true});
   source->scripts[1][0].hoard = hoard;
@@ -193,7 +196,7 @@ size_t PagesBeforeWaiting(uint64_t ordinal, uint64_t limit, uint64_t hoard = 0) 
     read = s->read[1];
     return true;
   };
-  CHECK(Run(source, limit) == Expected(*source));
+  CHECK(Run(source, limit, {}, {}, consumer) == Expected(*source));
   return read;
 }
 
@@ -204,6 +207,48 @@ void AContextWaitsAfterOnePage() {
   CHECK(PagesBeforeWaiting(kPage, 2 * kContextMemory - 2) == 1);
   CHECK(PagesBeforeWaiting(kPage, 2 * kContextMemory, kContextMemory + (100 << 10)) == 1);
   CHECK(PagesBeforeWaiting(kPage, 2 * kContextMemory, kContextMemory / 2) == 3);
+}
+
+// For the caller, contexts also read ahead with less memory, but only while half of it is free.
+void LittleMemoryIsEnoughForTheCaller() {
+  constexpr uint64_t little = 2 * kContextMemory - 2;
+  CHECK(PagesBeforeWaiting(kPage, little, 0, Consumer::Caller) == 3);
+  CHECK(PagesBeforeWaiting(kPage, little, little / 2, Consumer::Caller) == 1);
+  CHECK(PagesBeforeWaiting(kFirstLead + kPage, little, 0, Consumer::Caller) == 1);
+}
+
+// How many pages of 40 kB the second context has read when it finds that it has to wait, with a memory of 1 MiB. All other contexts
+// stay in their first page until then.
+size_t LargePagesBeforeWaiting(size_t contexts, Consumer consumer) {
+  auto& rows = ReadAheadSettings().first_rows;
+  const uint64_t usual = rows.exchange(1'000'000), page = 5000, count = 30;
+  std::vector<std::vector<Page>> scripts;
+  for (size_t c = 0; c < contexts; ++c) scripts.push_back(Pages((c < 2 ? c : c + count - 1) * page, c == 1 ? count : 1, page));
+  auto source = std::make_shared<PagedScan>(std::move(scripts));
+  std::atomic<size_t> read = 0;
+  for (size_t c = 0; c < contexts; ++c)
+    if (c != 1)
+      source->scripts[c][0].until = [&, s = source.get()] {
+        if (!read && (s->waits[1] || s->read[1] == count)) read = s->read[1].load();
+        return read > 0;
+      };
+  CHECK(Run(source, 1 << 20, {}, {}, consumer) == Expected(*source));
+  rows = usual;
+  return read;
+}
+
+// What waits for the caller takes at most a quarter of the memory. The pages that other contexts are about to finish count too,
+// because nothing holds those up.
+void PagesInTheMakingCount() {
+  CHECK(LargePagesBeforeWaiting(2, Consumer::Caller) == 3);
+  CHECK(LargePagesBeforeWaiting(5, Consumer::Caller) == 1);
+}
+
+// A caller who keeps all rows needs their memory anyway. But contexts only go on side by side while half of it is free, because each of
+// them also has pages of its own until its row group ends.
+void KeptRowsLeaveHalfOfTheMemoryFree() {
+  const auto pages = LargePagesBeforeWaiting(2, Consumer::Keeps);
+  CHECK(pages > 6 && pages < 13);
 }
 
 // The consumer takes every page and waits for the next one. So contexts may read further ahead, and the
@@ -371,6 +416,9 @@ int main() {
   ReadAheadSettings().query_bytes = kContextMemory;
   RUN(ANearRowGroupIsReadCompletely());
   RUN(AContextWaitsAfterOnePage());
+  RUN(LittleMemoryIsEnoughForTheCaller());
+  RUN(PagesInTheMakingCount());
+  RUN(KeptRowsLeaveHalfOfTheMemoryFree());
   RUN(TheLeadGrowsForAConsumerThatWaits());
   RUN(TheLeadHasALimit());
   RUN(TheLeadStaysForASlowConsumer());
