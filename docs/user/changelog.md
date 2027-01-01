@@ -8,6 +8,119 @@ description: Release history for Quixote
 All notable changes to Quixote, grouped by release. 0.2.0 is the first release
 published to PyPI.
 
+## 0.9.0
+
+<small>2027-01-01</small>
+
+Python reads the rows of a result without another package. Joins over times, joins on columns with few different values, and lists of different values take
+a small part of the time. Sorts, joins and groupings need less memory, and a sort that does not quite fit goes to disk only in part. Arrow tables with
+repeated texts, such as the categories of pandas and Polars, are registered at once and keep their short form. Programs in Sancho know a month as soon as
+it has ended. **Two kinds of programs in Sancho have to change: look at the list below first.**
+
+**When you upgrade**
+
+- **In Sancho, a table by week, month, quarter or year is known when its period has ended** in its time zone, and not some hours or days later. So the same
+  program can find a newer month than before. In return, a program that looks further than the shortest length of its period, such as
+  `through month + 30 days`, is refused, and the message says what to write (#1554).
+- **In Sancho, comparing a value with itself is an error,** as in `count(last 30 s of size where size > size)`. Until now that gave 0 or all rows without a
+  word. The message says how to ask the question. To ask whether a value is there, write `x is present` and not `x == x` (#1413).
+- **On a machine with more than 32 cores,** a query takes at most one thread for each core, and a small one fewer. In sum that is faster: ClickBench takes
+  10 % less time on 128 cores, and TPC-H with 100 GB 21 % less. Four of 97 queries there take more than 3 % longer, TPC-H 19 the most with 13 %. The first
+  query of a process can take 1 to 3 ms longer on such a machine, because Quixote counts the cores (#1589). `max_contexts` still sets an exact number
+  (#1371).
+- **Fewer errors.** A filter outside of a subquery drops its rows before the subquery computes a value for them, also above a `UNION`, a `GROUP BY` or a
+  `DISTINCT`. So a cast that fails only in rows that you do not want no longer ends the query. [What you can rely on](semantics.md) has the details
+  (#1574). And `a JOIN b ON a.id + 1 = b.id` gave an error if one `a.id` was the largest `BIGINT`. Now such a row has no partner (#1524).
+@@1590: - **A single text that is larger than the memory limit of a query** is an error now also where only something computed from it is wanted, as in
+  `SELECT i, octet_length(d) FROM t ORDER BY i LIMIT 1`. To return or to change such a text has always needed the memory (#1590).@@
+- **A registered table keeps the short form of repeated texts,** such as the categories of pandas and Polars. So a query that returns all of them, such as
+  `SELECT * FROM t`, now writes them out itself and needs the memory for that. With a small `query_memory_limit` it can be refused where it worked. Use
+  `stream()` or a higher limit (#1484).
+- **On Linux, the dump of a crashed program no longer has the rows of its queries.** In return it ends at once. Until now that took minutes on some systems
+  (#1536).
+
+### New in Python { #python-090 }
+
+- **`result.rows()`** gives the rows as a list of tuples of Python values, and `stream.rows()` gives them one after the other. Neither needs PyArrow,
+  Polars or another package. A short script that prints ten rows ends about 30 ms sooner than with PyArrow (#1572).
+- **Tables without any value can be read,** such as `pandas.DataFrame(columns=["a", "b"])` on a day without rows. `SELECT count(*)` and joins work. A query
+  that asks for such a column gets an error that names it (#1580).
+
+### New in Sancho { #sancho-090 }
+
+- **`any(…)`, `every(…)` and `count(distinct …)`** work wherever `count` does (#1568).
+- **An optional column may be empty.** A column without any value fits every input type with a `?`, whatever pandas, Polars or PyArrow made of it (#1560).
+- **One odd row of other data does not stop a program.** In `sum(near.size * near.size)` a product of whole numbers that does not fit is an error only in a
+  row that is picked, as in SQL (#1585).
+- **`==` between floating-point numbers** of two tables, as in "how many quotes had exactly this price", takes milliseconds and not seconds (#1446).
+- **Moments at the very beginning of the calendar,** in the year 1677, no longer end a program with an error (#1549).
+
+### Faster { #faster-090 }
+
+Each change was measured against the code right before it, mostly on workstations that others used too.
+
+- **Joins with a range of times, numbers or dates.** They use the order of the values in more forms, such as `a.i - b.i BETWEEN 0 AND 5` and
+  `abs(a.price - b.price) < 0.5` (#1501, #1520). A condition that needs only one of the two tables is tested once for each row and not for each pair
+  (#1504).
+- **Joins on columns with few different values,** such as a country or a flag, could take a hundred times as long because of one more condition (#1548,
+  #1566). Correlated subqueries such as `(SELECT price FROM ref WHERE ref.id = t.id)` take a third to two thirds of the time (#1468). Joins with small
+  tables are faster where some rows have no partner (#1443, #1451, #1466, #1532), and groupings by a name from a small table are 1.4 to 5.7 times as fast
+  (#1509, #1528). The smaller table goes into memory also if the key has a `coalesce`, `greatest` or `nullif`: 12 rows joined with 100 million take 13 MB
+  and not 2.8 GB (#1512).
+- **Groupings.** `list(DISTINCT x)` and `string_agg(DISTINCT x, ',')` take milliseconds and not seconds with few different values in large groups (#1571).
+  Top lists of very many groups, groupings by three and four keys, and groupings by short texts take less time, some of them two thirds less (#1474, #1493,
+  #1508, #1544, #1559). Grouped `min` and `max` of numbers are up to 5 times as fast if most rows have the same key (#1438).
+- **Arrow tables with a dictionary,** such as categorical columns, keep it in `session.register()`. To register 5 million rows takes 3 ms and not 291
+  (#1484). Filters, lengths, joins, groupings and sorts read the numbers of the dictionary, and write the texts out only for the rows that stay (#1419,
+  #1444, #1523, #1576, #1587). @@1590: (#1590)@@
+- **Totals without a `GROUP BY`** take up to half the time with many threads (#1550). A filter below a join is 1.7 to 3.9 times as fast over a table of
+  many small pieces, such as `CREATE TABLE … AS SELECT` makes (#1534). `WHERE t.ts >= (SELECT max(ts) - INTERVAL 7 DAY FROM trips)` skips what it can also
+  in the smaller table of a join (#1476).
+- **Parquet files.** They are written with all threads, which takes a third of the time with 16 threads (#1420). On Linux, a scan asks the disk only for
+  the bytes that it needs: the first runs of ClickBench read 28.6 and not 34.2 GB (#1439, #1471). It stops as soon as a `LIMIT` has enough rows (#1447,
+  #1496). All threads work also on a file with a few large row groups (#1429, #1459, #1479), and below a `UNION ALL` (#1455). `min` and `max` of a `DOUBLE`
+  come from the metadata if the file says that there is no NaN (#1442, #1456, #1481). Conditions on converted columns in a view, such as seconds as a
+  `BIGINT`, skip what they can (#1432, #1452). So does `ORDER BY` such a column with a `LIMIT` (#1592). A search with `=` or `IN` uses the Bloom filters of
+  a file, if it has any, and skips what cannot have the value (#1586).
+- **What the `WHERE` has computed is not computed again for the result,** as in `SELECT lower(name) … WHERE lower(name) LIKE 'a%'` over tables in memory
+  (#1588).
+- **Filters such as `name >= 'M'` or `BETWEEN 'A' AND 'Z'`** on texts in memory need an eighth to a quarter of the work (#1583).
+  `ORDER BY … LIMIT 10 OFFSET 10000` costs what `LIMIT 10010` does (#1526). Recursive queries with many small rounds mostly take about a third of the time
+  with 16 threads (#1425, #1437). With a directory for temporary files, `SELECT * … ORDER BY … LIMIT 10` reads the other columns only for the ten rows, as
+  it does without one (#1542).
+
+### Less memory and smaller packages { #memory-090 }
+
+- **A sort that just misses its memory writes only the rows that come last** to the directory for temporary files, and not all of them (#1533). A large
+  `LIMIT` with a little too little memory and no directory for temporary files took up to a minute. Now it takes as long as with enough memory, and works
+  with half as much (#1519). `ORDER BY … LIMIT` over a Parquet file whose pages fill most of the memory takes less than a second and not 23 (#1564). Runs
+  on disk are sorted by all threads (#1464).
+- **Joins with a range go to disk** like other joins, and mostly take two to four times as long there and not a thousand times (#1482, #1499, #1517).
+- **Medians, quantiles and lists of numbers by group** stay in memory as long as there is room (#1538, #1557). Counts of different values of many small
+  groups need a quarter to two thirds of the memory if there is no directory for temporary files (#1547). Without one, a `WITH` whose rows do not fit is
+  computed once for each reader, and no longer refused (#1473).
+- **Quixote keeps no more freed memory than the system has left,** so that several programs on one machine do not push each other out (#1433).
+- **Smaller packages.** The download is 8 % smaller on Linux, 4 % on a Mac and 2 % on Windows (#1584).
+
+### Repaired { #repaired-090 }
+
+- **Queries that failed at random with little memory,** although the limit was enough: reading and writing Parquet files (#1478, #1491, #1507), a join of
+  two `count(DISTINCT)` over one stream (#1522), sums of decimals with `HAVING` and a directory for temporary files (#1552), as-of joins on disk (#1531).
+- **A recursive query could stand still** until the caller took the next rows, although threads were free. No rows were lost (#1530).
+- **A long text that very many rows of an Arrow table repeat** ended with "byte offsets overflow" (#1495).
+
+### What can disappoint { #disappoint-090 }
+
+- **Registered tables with categories are slower in two cases.** `SELECT *` of everything takes some milliseconds each time, 5 for 2 million rows, because
+  it writes the texts out. And if a query computes a text for every row and has very little memory, it can take ten times as long: `GROUP BY upper(d)` over
+  a million rows 110 and not 9 ms, with 16 threads and 40 MiB. With enough memory it takes as long as before (#1484).
+- **A filter on the key of a grouping whose values can fail** is tested for each row and not for each group. Mostly that is faster. In the worst case that
+  we found it costs 2.3 times the work (#1574).
+- **Counts of different values beside the `min` or `max` of a text** take 1.2 to 1.4 times as long in a few cases, mostly with 64 threads and more (#1547).
+- **The matches of a row can come in another order** after a join with a range that goes to disk, if the query does not ask for one (#1482).
+- **A few things need a little more:** some medians 10 % more memory (#1538). With 512 MiB, writing a Parquet file with 50 columns takes about 0.5 and not
+  0.42 seconds (#1507).
+
 ## 0.8.0
 
 <small>2026-12-31</small>

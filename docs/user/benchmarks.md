@@ -22,7 +22,7 @@ The other engines are in their newest releases of 29 December 2026, or of the 27
 
 **Later releases changed little here.** On the laptop, 0.7.2 takes less time than 0.6.0 for TPC-H on V1 files, because
 [0.7.0 unpacks Zstd faster on a Mac](changelog.md#faster-070). Most other totals changed by a few percent, and so did those of engines whose version is the same
-as before, so we do not call that a gain. What [0.7.1](changelog.md#faster-071), [0.7.2](changelog.md#faster-072) and [0.8.0](changelog.md#faster-080) make faster
+as before, so we do not call that a gain. What [0.7.1](changelog.md#faster-071), [0.7.2](changelog.md#faster-072), [0.8.0](changelog.md#faster-080) and [0.9.0](changelog.md#faster-090) make faster
 are mostly tables in memory, the first queries of a program, joins with a range, distinct counts, views over many files and queries with a spill directory.
 
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-light.svg#only-light)
