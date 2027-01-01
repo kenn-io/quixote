@@ -664,11 +664,13 @@ struct EstimateMemo {
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo);
 
 constexpr uint64_t kPieces = 64, kPieceRows = 16;  // At so many rows the planner looks.
+constexpr uint64_t kMostText = 1 << 20;            // Bytes. Reading more takes too long for a plan.
 
 // Counts the different values of a column in pieces of a table.
 class ValueCount {
  public:
   explicit ValueCount(std::pmr::memory_resource* memory) : seen_(kSlots, memory) {}
+  // Ends as soon as `text` is more than kMostText. Then the count is good for nothing.
   void Add(const Type& type, const detail::Column& column, size_t piece, uint64_t row, uint64_t rows, uint64_t& text) {
     if (type.has_byte_offsets()) {
       const detail::StringColumnView texts(column);
@@ -676,6 +678,7 @@ class ValueCount {
         const auto value = texts.Get(row);
         if (!value) continue;
         text += value->size();
+        if (text > kMostText) return;
         Add(*value, piece);
       }
       return;
@@ -746,7 +749,6 @@ uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
 // Looks at pieces of a table that are spread evenly over it. Neighbours are often alike, so rows of one piece count as one
 // where it matters how sure this is.
 std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const Columns& bounds, const Columns& wanted) {
-  constexpr uint64_t kMostText = 1 << 20;  // Bytes. Reading more takes too long for a plan.
   const auto& fields = input.schema.fields;
   const uint64_t all = detail::RowsInMemory(input);
   FewRows out;
