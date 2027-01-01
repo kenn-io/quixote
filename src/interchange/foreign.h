@@ -59,9 +59,11 @@ class Source {
     const int64_t fixed = view ? 2 : offsets ? 3 : 2;
     if (array->n_buffers < fixed || (view && array->n_buffers < 3)) Malformed("too few buffers");
     if (!array->buffers) Malformed("missing buffers");
+    (void)CheckedSize(static_cast<uint64_t>(array->n_buffers), sizeof(void*));
     if (view) {
       // Data buffers sit between the views and the trailing buffer of their sizes.
       variadic_ = array->n_buffers - 3;
+      if (variadic_ > 0) (void)CheckedSize(static_cast<uint64_t>(variadic_), sizeof(int64_t));
       sizes_ = array->buffers[array->n_buffers - 1];
       if (variadic_ > 0 && !sizes_) Malformed("missing view buffer sizes");
     } else if (array->n_buffers != fixed) {
@@ -75,7 +77,6 @@ class Source {
       (void)CheckedSize(uend + 1, LargeOffsets() ? 8 : 4);
     } else if (view) {
       (void)CheckedSize(uend, 16);
-      if (variadic_ > 0) (void)CheckedSize(static_cast<uint64_t>(variadic_), sizeof(int64_t));
     } else if (Type() == NANOARROW_TYPE_FIXED_SIZE_BINARY) {
       if (schema_.fixed_size < 0) Malformed("negative fixed-size binary width");
       (void)CheckedSize(uend, static_cast<uint64_t>(schema_.fixed_size));

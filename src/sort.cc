@@ -1193,9 +1193,10 @@ class SortState {
   void KeepIndex(uint64_t rows) {
     try {
       if (keys_) {
-        keys_->Keep(rows);
+        if (rows < keys_->size()) keys_->Keep(static_cast<std::size_t>(rows));
       } else if (order_.rows.size() > rows) {
-        std::pmr::vector<SortRow>(order_.rows.begin(), order_.rows.begin() + rows, resource_.get()).swap(order_.rows);
+        const auto keep = static_cast<std::size_t>(rows);
+        std::pmr::vector<SortRow>(order_.rows.begin(), order_.rows.begin() + keep, resource_.get()).swap(order_.rows);
       }
     } catch (const EngineError& error) {
       // The output may not fit either. The sort starts again if a heap of 64 bytes for each row takes less than this index
@@ -5146,10 +5147,11 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         if (batches_.size() > UINT32_MAX) return Status::TooLarge;
         for (; budget && position_ < batches_.size(); ++position_) {
           const auto& batch = batches_[position_];
-          if (batch.num_rows() > UINT32_MAX) return Status::TooLarge;
+          if (batch.num_rows() > UINT32_MAX || batch.num_rows() > std::numeric_limits<std::size_t>::max() - count_)
+            return Status::TooLarge;
           if (batch.num_rows()) row_bits_ = std::max(row_bits_, uint8_t(std::bit_width(batch.num_rows() - 1)));
           in_order_ &= !position_ || batch_numbers_[position_ - 1] <= batch_numbers_[position_];
-          count_ += batch.num_rows();
+          count_ += static_cast<std::size_t>(batch.num_rows());
           for (auto& state : keys_) {
             const auto& column = Columns(batch)[state.key.column];
             state.has_nulls |= column.validity.size() != 0;

@@ -2,24 +2,24 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 #include "batch.h"
 #include "check.h"
 #include "memory.h"
+#include "parquet/file.h"
+#include "parquet/page.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/arrow.h"
 #include "quixote/error.h"
 #include "quixote/file.h"
@@ -31,7 +31,6 @@
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
-#include "test_platform.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
@@ -42,14 +41,6 @@ namespace format = quixote::detail::parquet_format;
 namespace thrift = quixote_thrift::thrift;
 
 namespace {
-struct Directory {
-  std::filesystem::path dir = MakeTestDirectory("quixote-addr-safety");
-  ~Directory() {
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-  }
-};
-
 struct MemoryOutput final : OutputFile {
   std::vector<std::byte> bytes;
   void Write(std::span<const std::byte> data, const CancelToken&) override {
@@ -175,8 +166,9 @@ void ArrowAndBatchBoundsPreserveOwnership() {
     a->release = nullptr;
   };
 
-  // 2a. Fixed-size binary whose end * fixed_size overflows size_t (triggers on 64-bit too because
-  // nanoarrow leaves element_size_bits[1] == 0 for fixed-size binary). Caller retains ownership.
+  // 2a. Fixed-size binary whose end * fixed_size overflows size_t (nanoarrow sets element_size_bits[1]
+  // = 8192 for w:1024, so 64-bit hits the signed bit-extent check with Invalid and 32-bit hits CheckedSize
+  // with ResourceLimit). Caller retains ownership on failure.
   {
     OwnerFlag flag;
     uint8_t dummy_buf = 0;
@@ -378,22 +370,84 @@ void ArrowAndBatchBoundsPreserveOwnership() {
     child_array.release(&child_array);
   }
 
-  // 2d. MakeProjectedBatch (check_offsets = false) rejects negative StringOffset with Invalid instead
-  // of narrowing to a huge size_t, and MakeBatch rejects overflowing offset + rows with ResourceLimit.
+  // 2c-bis. Ownership is preserved when normalization succeeds on one column (half-float -> float)
+  // and a later column fails in ImportArray.
+  {
+    OwnerFlag flag;
+    uint16_t half_vals[2] = {0x3c00u, 0x4000u};  // 1.0, 2.0 in IEEE 754 binary16
+    int64_t bad_offs[3] = {0, 2, -5};
+    const char data[4] = {'a', 'b', 'c', 'd'};
+    const void* half_bufs[2] = {nullptr, half_vals};
+    const void* bad_bufs[3] = {nullptr, bad_offs, data};
+    const void* root_bufs[1] = {nullptr};
+
+    ArrowSchema c0_schema{};
+    c0_schema.format = "e";
+    c0_schema.name = "h";
+    c0_schema.release = noop_schema_release;
+    ArrowSchema c1_schema{};
+    c1_schema.format = "U";
+    c1_schema.name = "s";
+    c1_schema.release = noop_schema_release;
+    ArrowSchema* schema_children[2] = {&c0_schema, &c1_schema};
+
+    ArrowSchema root_schema{};
+    root_schema.format = "+s";
+    root_schema.n_children = 2;
+    root_schema.children = schema_children;
+    root_schema.release = noop_schema_release;
+
+    ArrowArray c0_array{};
+    c0_array.length = 2;
+    c0_array.n_buffers = 2;
+    c0_array.buffers = half_bufs;
+    c0_array.private_data = &flag;
+    c0_array.release = track_array_release;
+
+    ArrowArray c1_array{};
+    c1_array.length = 2;
+    c1_array.n_buffers = 3;
+    c1_array.buffers = bad_bufs;
+    c1_array.private_data = &flag;
+    c1_array.release = track_array_release;
+    ArrowArray* array_children[2] = {&c0_array, &c1_array};
+
+    ArrowArray root_array{};
+    root_array.length = 2;
+    root_array.n_buffers = 1;
+    root_array.buffers = root_bufs;
+    root_array.n_children = 2;
+    root_array.children = array_children;
+    root_array.private_data = &flag;
+    root_array.release = track_array_release;
+
+    Fails(ErrorCode::Invalid, [&] { (void)ImportArray(&root_schema, &root_array); });
+    CHECK(flag.released == 0 && root_array.release != nullptr && c0_array.release != nullptr &&
+          c1_array.release != nullptr);
+    root_array.release(&root_array);
+    c0_array.release(&c0_array);
+    c1_array.release(&c1_array);
+  }
+
+  // 2d. MakeProjectedBatch (check_offsets = false) rejects negative/overflowing StringOffset with Invalid
+  // (including -4294967296 and +4294967296 that would wrap to 0 on 32-bit), and MakeBatch rejects
+  // overflowing offset + rows with ResourceLimit.
   {
     auto ledger = std::make_shared<MemoryLedger>();
     auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
-    auto offs = MutableBuffer::Allocate(budget, 2 * sizeof(int64_t));
-    int64_t raw[2] = {0, -1};
-    std::memcpy(offs.data(), raw, sizeof(raw));
-    Column col;
-    col.offsets = std::move(offs).Freeze();
-    col.offset_width = 8;
     const Schema schema{{{"s", Type::LargeUtf8(), false, {}}}, {}};
     const uint8_t checked[1] = {1};
-    Fails(ErrorCode::Invalid, [&] {
-      (void)MakeProjectedBatch(budget, schema, 1, std::span(&col, 1), std::span(checked, 1), false);
-    });
+    for (int64_t bad_end : {int64_t{-1}, -(int64_t{1} << 32), int64_t{1} << 32}) {
+      auto offs = MutableBuffer::Allocate(budget, 2 * sizeof(int64_t));
+      int64_t raw[2] = {0, bad_end};
+      std::memcpy(offs.data(), raw, sizeof(raw));
+      Column col;
+      col.offsets = std::move(offs).Freeze();
+      col.offset_width = 8;
+      Fails(ErrorCode::Invalid, [&] {
+        (void)MakeProjectedBatch(budget, schema, 1, std::span(&col, 1), std::span(checked, 1), false);
+      });
+    }
     Column huge;
     huge.offset = std::numeric_limits<size_t>::max();
     huge.offset_width = 8;
@@ -455,69 +509,127 @@ void SparseOver4GiBParquetRead() {
   }
   CHECK(read_data_above_4gib);
 
-  // 3b. Sparse local file with a 4 GiB + 16 byte gap between column 0 and column 1 (exercises TryReadPair).
-#ifndef _WIN32
-  Directory tmp;
-  auto out1 = std::make_shared<MemoryOutput>();
-  (void)WriteParquet(
-      session.Sql("SELECT range AS id, 'lbl-' || CAST(range AS VARCHAR) AS label FROM range(0, 64)"), out1,
-      {.compression = ParquetCompression::Uncompressed, .row_group_rows = 64, .page_rows = 64});
-  auto gap_meta = ReadFooter(out1->bytes);
-  CHECK(gap_meta.row_groups.size() == 1 && gap_meta.row_groups[0].columns.size() == 2);
-  auto& c0 = gap_meta.row_groups[0].columns[0];
-  auto& c1 = gap_meta.row_groups[0].columns[1];
-  const int64_t c0_start = c0.meta_data.__isset.dictionary_page_offset ? c0.meta_data.dictionary_page_offset
-                                                                       : c0.meta_data.data_page_offset;
-  const int64_t c1_start = c1.meta_data.__isset.dictionary_page_offset ? c1.meta_data.dictionary_page_offset
-                                                                       : c1.meta_data.data_page_offset;
-  const int64_t c0_len = c0.meta_data.total_compressed_size;
-  const int64_t c1_len = c1.meta_data.total_compressed_size;
-  // Place column 1 exactly 4 GiB + 16 bytes after the end of column 0 (wraps to 16 B if narrowed to 32-bit).
-  constexpr uint64_t kGap = (uint64_t{4} << 30) + 16;
-  const int64_t new_c0 = 4;
-  const int64_t new_c1 = static_cast<int64_t>(uint64_t(new_c0 + c0_len) + kGap);
-  const int64_t c0_delta = new_c0 - c0_start;
-  const int64_t c1_delta = new_c1 - c1_start;
-  auto shift_col = [](format::ColumnChunk& col, int64_t delta) {
-    col.file_offset += delta;
-    if (col.meta_data.__isset.dictionary_page_offset) col.meta_data.dictionary_page_offset += delta;
-    col.meta_data.data_page_offset += delta;
-    col.__isset.offset_index_offset = false;
-    col.__isset.offset_index_length = false;
-    col.__isset.column_index_offset = false;
-    col.__isset.column_index_length = false;
-  };
-  shift_col(c0, c0_delta);
-  shift_col(c1, c1_delta);
-  if (gap_meta.row_groups[0].__isset.file_offset) gap_meta.row_groups[0].file_offset = new_c0;
-  const auto gap_footer = WriteFooter(gap_meta);
+  // 3b. In-memory VectoredFile exercising TryReadPair deterministically on all platforms:
+  // positive control with a 16-byte gap pairs column reads, while a 4 GiB + 16 byte gap does not wrap or pair.
+  {
+    struct SparseVectoredFile final : parquet_scan::VectoredFile {
+      int64_t total_size;
+      std::vector<SparseSegment> segs;
+      mutable std::mutex mu;
+      mutable std::vector<std::pair<int64_t, size_t>> reads;
+      mutable size_t pairs = 0;
 
-  const auto gap_path = (tmp.dir / "gap_4gib.parquet").string();
-  const int fd = ::open(gap_path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
-  CHECK(fd >= 0);
-  auto write_at = [&](uint64_t off, const void* p, size_t n) {
-    const auto written = ::pwrite(fd, p, n, static_cast<off_t>(off));
-    CHECK(written == static_cast<ssize_t>(n));
-  };
-  write_at(0, "PAR1", 4);
-  write_at(static_cast<uint64_t>(new_c0), out1->bytes.data() + c0_start, static_cast<size_t>(c0_len));
-  write_at(static_cast<uint64_t>(new_c1), out1->bytes.data() + c1_start, static_cast<size_t>(c1_len));
-  write_at(static_cast<uint64_t>(new_c1 + c1_len), gap_footer.data(), gap_footer.size());
-  ::close(fd);
+      SparseVectoredFile(int64_t total, std::vector<SparseSegment> segments)
+          : total_size(total), segs(std::move(segments)) {}
+      int64_t size() const override { return total_size; }
+      bool CanReadAvailable() const noexcept override { return false; }
+      std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+      void Fill(int64_t offset, std::span<std::byte> to) const {
+        CHECK(offset >= 0 && static_cast<uint64_t>(offset) <= static_cast<uint64_t>(total_size) &&
+              to.size() <= static_cast<uint64_t>(total_size) - static_cast<uint64_t>(offset));
+        std::fill(to.begin(), to.end(), std::byte{0});
+        const uint64_t beg = static_cast<uint64_t>(offset), end = beg + to.size();
+        for (const auto& seg : segs) {
+          const uint64_t seg_end = seg.offset + seg.data.size();
+          const uint64_t lo = std::max(beg, seg.offset);
+          const uint64_t hi = std::min(end, seg_end);
+          if (lo < hi)
+            std::memcpy(to.data() + (lo - beg), seg.data.data() + (lo - seg.offset), static_cast<size_t>(hi - lo));
+        }
+      }
+      void Read(int64_t offset, std::span<std::byte> to) const override {
+        // Trigger ReadAheadPolicy::Observe (>= 64 us) without sleeping.
+        for (const auto t0 = std::chrono::steady_clock::now();
+             std::chrono::steady_clock::now() - t0 < std::chrono::microseconds(100);) {}
+        Fill(offset, to);
+        std::lock_guard lock(mu);
+        reads.emplace_back(offset, to.size());
+      }
+      void ReadPair(int64_t offset, std::span<std::byte> first, size_t gap,
+                    std::span<std::byte> second) const override {
+        Fill(offset, first);
+        Fill(offset + static_cast<int64_t>(first.size() + gap), second);
+        std::lock_guard lock(mu);
+        ++pairs;
+        reads.emplace_back(offset, first.size() + gap + second.size());
+      }
+    };
 
-  session.RegisterQuery("t_gap", ScanParquet(session, gap_path));
-  const auto gap_res = session.Sql("SELECT count(*), sum(id), sum(length(label)) FROM t_gap").Collect();
-  CHECK(RowsOf(gap_res) == std::vector<std::string>{"64 | 2016 | 374"});
-#endif
+    auto out2 = std::make_shared<MemoryOutput>();
+    (void)WriteParquet(
+        session.Sql("SELECT range AS a, range * 3 AS b FROM range(0, 8192)"), out2,
+        {.compression = ParquetCompression::Uncompressed, .row_group_rows = 4096, .page_rows = 4096});
+    const auto base_meta = ReadFooter(out2->bytes);
+    CHECK(base_meta.row_groups.size() == 2 && base_meta.row_groups[0].columns.size() == 2);
+
+    auto run_gap = [&](uint64_t rg1_gap, bool expect_pair) {
+      auto meta = base_meta;
+      std::vector<SparseSegment> v_segs;
+      v_segs.push_back({0, {std::byte{'P'}, std::byte{'A'}, std::byte{'R'}, std::byte{'1'}}});
+      int64_t cursor = 4;
+      auto place_col = [&](format::ColumnChunk& col, uint64_t extra_gap) {
+        cursor = static_cast<int64_t>(static_cast<uint64_t>(cursor) + extra_gap);
+        const int64_t old_start = col.meta_data.__isset.dictionary_page_offset ? col.meta_data.dictionary_page_offset
+                                                                               : col.meta_data.data_page_offset;
+        const int64_t len = col.meta_data.total_compressed_size;
+        const int64_t delta = cursor - old_start;
+        v_segs.push_back({static_cast<uint64_t>(cursor),
+                          std::vector<std::byte>(out2->bytes.begin() + old_start,
+                                                 out2->bytes.begin() + old_start + len)});
+        col.file_offset += delta;
+        if (col.meta_data.__isset.dictionary_page_offset) col.meta_data.dictionary_page_offset += delta;
+        col.meta_data.data_page_offset += delta;
+        col.__isset.offset_index_offset = false;
+        col.__isset.offset_index_length = false;
+        col.__isset.column_index_offset = false;
+        col.__isset.column_index_length = false;
+        cursor += len;
+      };
+      // RG 0: two separate reads warm ReadAheadPolicy::preferred() on the single context.
+      if (meta.row_groups[0].__isset.file_offset) meta.row_groups[0].file_offset = cursor;
+      place_col(meta.row_groups[0].columns[0], 0);
+      place_col(meta.row_groups[0].columns[1], 0);
+      // RG 1: gap between column a and column b tests TryReadPair.
+      if (meta.row_groups[1].__isset.file_offset) meta.row_groups[1].file_offset = cursor;
+      place_col(meta.row_groups[1].columns[0], 0);
+      const int64_t rg1_c1_offset = static_cast<int64_t>(static_cast<uint64_t>(cursor) + rg1_gap);
+      place_col(meta.row_groups[1].columns[1], rg1_gap);
+      const auto fbytes = WriteFooter(meta);
+      const int64_t total = cursor + static_cast<int64_t>(fbytes.size());
+      v_segs.push_back({static_cast<uint64_t>(cursor), fbytes});
+
+      auto vfile = std::make_shared<SparseVectoredFile>(total, std::move(v_segs));
+      auto rt1 = MakeTestRuntime({1, 1, 64 << 20});
+      Session s1(rt1, 32 << 20);
+      auto plan = parquet_scan::MakeScan(vfile, RuntimeAccess::Ledger(RuntimeAccess::Bind(s1)));
+      s1.RegisterQuery("t_gap", QueryAccess::Make(s1, std::make_shared<Input>(plan)));
+      const auto res_gap = s1.Sql("SELECT count(*), sum(a), sum(b) FROM t_gap").Collect({{}, 1});
+      CHECK(RowsOf(res_gap) == std::vector<std::string>{"8192 | 33550336 | 100651008"});
+      if (expect_pair) {
+        CHECK(vfile->pairs >= 1);
+      } else {
+        CHECK(vfile->pairs == 0);
+        bool saw_high = false;
+        for (const auto& [off, len] : vfile->reads) {
+          if (off >= rg1_c1_offset && off > static_cast<int64_t>(UINT32_MAX)) saw_high = true;
+        }
+        CHECK(saw_high);
+      }
+    };
+    run_gap(16, true);
+    run_gap((uint64_t{4} << 30) + 16, false);
+  }
 }
 
-// 4. SQL ORDER BY/GROUP BY/DISTINCT ON ordinals > 2^32 and sort OFFSET >= 2^32 stay 64-bit.
+// 4. SQL ORDER BY/GROUP BY/DISTINCT ON ordinals > 2^32 and sort LIMIT/OFFSET >= 2^32 stay 64-bit.
 void LargeSqlSortOffsetAndOrdinalPositions() {
   auto rt = MakeTestRuntime({2, 1, 128 << 20});
   Session session(rt, 64 << 20);
   session.RegisterQuery("t", session.Sql("SELECT range AS x FROM range(0, 16)"));
 
-  // Both TopKState (small LIMIT) and SortState (large LIMIT) must return 0 rows for OFFSET = 2^32.
+  // SortState with LIMIT = 2^32 + 1 must keep all 16 rows (not truncate KeepIndex to 1).
+  CHECK(session.Sql("SELECT x FROM t ORDER BY x LIMIT 4294967297").Collect().num_rows() == 16);
+  // Large OFFSET >= 2^32 must return 0 rows.
   CHECK(session.Sql("SELECT x FROM t ORDER BY x LIMIT 1 OFFSET 4294967296").Collect().num_rows() == 0);
   CHECK(session.Sql("SELECT x FROM t ORDER BY x LIMIT 100000 OFFSET 4294967296").Collect().num_rows() == 0);
 
@@ -526,6 +638,7 @@ void LargeSqlSortOffsetAndOrdinalPositions() {
   Fails(ErrorCode::Invalid, [&] { (void)session.Sql("SELECT x FROM t GROUP BY 4294967297").Collect(); });
   Fails(ErrorCode::Invalid, [&] { (void)session.Sql("SELECT DISTINCT ON (4294967297) x FROM t ORDER BY x").Collect(); });
   Fails(ErrorCode::Invalid, [&] { (void)session.Sql("SELECT x FROM t UNION ALL SELECT x FROM t ORDER BY 4294967297").Collect(); });
+  Fails(ErrorCode::Invalid, [&] { (void)session.Sql("VALUES (1) ORDER BY 4294967297").Collect(); });
   Fails(ErrorCode::Invalid, [&] { (void)session.Sql("SELECT * FROM (SELECT x FROM t) s ORDER BY 4294967297").Collect(); });
 }
 }  // namespace

@@ -68,7 +68,7 @@ bool HasNulls(const ColumnRun& run, StopCheck& stop) {
 // A bit of `buffer` for each row, and zero for a run without a column.
 Buffer CopyBitmap(const std::shared_ptr<QueryBudget>& budget, std::span<const ColumnRun> runs, uint64_t count,
                   Buffer Column::* buffer, StopCheck stop) {
-  auto out = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  auto out = MutableBuffer::Allocate(budget, CheckedSize(count / 8 + (count % 8 != 0)));
   if (!count) return std::move(out).Freeze();
   auto* to = reinterpret_cast<uint8_t*>(out.data());
   for (size_t at = 0, block; at < out.size(); at += block) {

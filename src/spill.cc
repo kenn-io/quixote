@@ -353,7 +353,7 @@ void EachField(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, P
   word(Columns(batch).size());
   auto buffer = [&](std::span<const std::byte> bytes) { word(bytes.size()); put(bytes); };
   auto bitmap = [&](const Buffer& source, uint64_t offset, uint64_t rows) {
-    const auto n = rows / 8 + (rows % 8 != 0);
+    const std::size_t n = CheckedSize(rows / 8 + (rows % 8 != 0));
     if (!source.size() || !n) { word(0); return; }
     auto bytes = std::span(source.data(), source.size()).subspan(offset / 8);
     const auto shift = offset % 8;
@@ -565,8 +565,9 @@ std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& sche
     const auto size = word();
     if (size > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill buffer");
     if (!size) return Buffer{};
-    auto data = MutableBuffer::Allocate(budget, size);
-    take({data.data(), size});
+    const std::size_t bytes = CheckedSize(size);
+    auto data = MutableBuffer::Allocate(budget, bytes);
+    take({data.data(), bytes});
     return std::move(data).Freeze();
   };
   BudgetResource resource(budget);

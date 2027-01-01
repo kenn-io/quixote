@@ -30,7 +30,7 @@ template <class Visit>
 Column PackValues(const std::shared_ptr<QueryBudget>& budget, const Type& type, uint64_t count, bool nullable, bool gaps,
                   const Visit& visit) {
   Column result;
-  const uint64_t bitmap = count / 8 + (count % 8 != 0);
+  const std::size_t bitmap = CheckedSize(count / 8 + (count % 8 != 0));
   const auto width = ValueBitWidth(type) / 8;
   const auto zeros = [&] {
     auto bits = MutableBuffer::Allocate(budget, bitmap);
