@@ -962,7 +962,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (const auto bytes = MaxReadAhead(contexts, budget_->state()->limit);
         bytes && scan_ahead_ && !input_->scan->IsPositionFetch()) {
       ahead_ = std::make_unique<ReadAhead>();
-      ahead_->max_bytes = std::min(bytes, output_->ahead_bytes);
+      ahead_->max_bytes = bytes;
       ahead_->end = RowsEnd();
       ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
       // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
@@ -6644,53 +6644,6 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     auto bound = std::make_shared<BoundPlan>(*plan);
     lazy->projection = ProjectScan(*input->scan, *bound, *output, filters != nullptr);
     plan = std::move(bound);
-  }
-  // Only this single-stage path owns the entire producer budget. A channel,
-  // filter or computed expression can allocate data invisible in its output.
-  if (restrict_memory && output->retained_rows && !collect && (input->table || input->scan) &&
-      !plan->aggregate && plan->keys.empty() && plan->distinct == BoundPlan::Distinct::None &&
-      !plan->row_limit && !plan->emit_row_position && plan->predicates.empty() && std::ranges::all_of(plan->values, [](const auto& value) { return value->op == Op::Column; })) {
-    WorkingBound per_context(limit);
-    // Project borrows canonical column buffers. Allow both its temporary column
-    // array and its published array, plus the queued batch of another context.
-    per_context.Add(plan->values.size(), 4 * sizeof(Column));
-    if (input->table) {
-      // ImportBatch borrows even foreign payloads. Its only working allocations
-      // are column handles and a temporary map for up to three owners per column.
-      per_context.Add(input->schema.fields.size(), 4 * sizeof(Column) + 12 * sizeof(Buffer));
-      per_context.Add(256); // initial hash buckets
-    }
-    std::optional<SinkProducerBound> bound;
-    if (input->table) {
-      WorkingBound variable(limit);
-      for (const auto& value : plan->values) {
-        if (!value->type.has_byte_offsets()) continue;
-        for (const auto& batch : input->table->batches()) {
-          if (!batch.num_rows()) continue;
-          const auto& col = Columns(batch)[value->column];
-          variable.Add(StringOffset(col, col.offset + batch.num_rows()) - StringOffset(col, col.offset));
-        }
-      }
-      bound = SinkProducerBound{0, input->table->num_rows(), variable.bytes()};
-    } else {
-      bound = input->scan->SinkBound(lazy->projection, contexts, output->retained_rows, limit);
-      if (bound && bound->variable_bytes) {
-        // PruneInput can read one physical string column for several aliases.
-        WorkingBound repeated(limit);
-        repeated.Add(std::ranges::count_if(plan->values, [](const auto& v) { return v->type.has_byte_offsets(); }),
-                     bound->variable_bytes);
-        bound->variable_bytes = repeated.bytes();
-      }
-    }
-    if (bound) {
-      WorkingBound total(limit);
-      total.Add(contexts + 1, per_context.bytes());
-      total.Add(bound->working_bytes);
-      if (total.bytes() < limit && bound->variable_bytes < limit) {
-        bound->working_bytes = total.bytes();
-        output->producer_bound = bound;
-      }
-    }
   }
   const auto reservation = restrict_memory ?
       Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;

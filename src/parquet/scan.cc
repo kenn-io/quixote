@@ -1484,61 +1484,6 @@ class Plan final : public ScanPlan {
     const bool by_bytes = !positions && !reads_host_files && limit / contexts >= ReadAheadSettings().query_bytes;
     return by_bytes ? ReadAheadSettings().part_bytes.load() : UINT64_MAX;
   }
-  std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
-                                            uint64_t retained_rows, uint64_t cap) const override {
-    if (positions || hidden || projection.filtering || !projection.byte_lengths.empty() || coverage || reuse || std::ranges::any_of(projection.outputs,
-        [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
-    uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX, brotli = 0;
-    // The same choice as in State::PlanRanges.
-    const bool few = metadata.groups.size() <= contexts / 2;
-    const bool may_split = std::ranges::any_of(metadata.groups, [&](const auto& g) {
-      return g.rows && (few ? PartsShared(g, projection.outputs, SharedPartBytes(cap, contexts))
-                            : PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts)) > 1;
-    });
-    WorkingBound variable(cap);
-    for (const auto& group : metadata.groups) {
-      if (!group.rows) continue;
-      rows += group.rows;
-      smallest_group = std::min<uint64_t>(smallest_group, group.rows);
-      WorkingBound bytes(cap), pages(cap);
-      for (size_t i : projection.outputs) {
-        const auto& column = group.Column(i);
-        if (!AddReader(bytes, pages, brotli, group, i)) return {};
-        if (may_split && group.indexed) {
-          const auto& offsets = group.Indexes(i).offsets;
-          if (offsets.valid(Layout(group).footer_start)) pages.Add(offsets.length, 40);
-        }
-        if (metadata.schema.fields[i].type.has_byte_offsets()) {
-          if (column.logical_string_bytes < 0) return {};
-          variable.Add(column.logical_string_bytes);
-          bytes.Add(column.logical_string_bytes, 3);
-        }
-      }
-      bytes.Add(pages.bytes());
-      largest = std::max(largest, bytes.bytes());
-      largest_pages = std::max(largest_pages, pages.bytes());
-      if (largest == cap || variable.bytes() == cap) return {};
-    }
-    WorkingBound total(cap);
-    total.Add(contexts, ReaderScratchBytes());
-    // A context holds one Brotli window at a time and frees it with the page.
-    total.Add(contexts, brotli);
-    // A worker may have published an older group before opening its next one.
-    total.Add(contexts, largest);
-    total.Add(contexts + 1, largest);
-    // An ordered projection can straddle a partial group at either end.
-    // Count complete page backings even when the sink retains just one row.
-    if (may_split) {
-      // Adjacent ranges can lease separate copies of a shared boundary page.
-      total.Add(contexts, largest_pages);
-      total.Add(contexts + rows / range_rows, sizeof(RangeBoundary));
-    } else {
-      total.Add(std::min<uint64_t>(metadata.groups.size(), retained_rows / smallest_group + 2), largest_pages);
-    }
-    if (reads_host_files) total.Add(contexts, HostReadAhead().window);
-    if (total.bytes() == cap || variable.bytes() == cap) return {};
-    return SinkProducerBound{total.bytes(), rows, variable.bytes()};
-  }
   uint64_t ReductionWorkingBytes(const ScanProjection& projection, std::size_t contexts,
                                  uint64_t cap) const override {
     if (positions) return cap;

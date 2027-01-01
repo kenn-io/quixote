@@ -25,6 +25,7 @@
 #include "parquet/write.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime.h"
@@ -95,6 +96,7 @@ struct Outcome {
   // be there when the next one begins.
   size_t alone = 0;
   uint64_t spilled = 0;
+  size_t ahead = 0;  // How many row groups of a file had been read before the one in front of them.
 };
 
 struct Setting {
@@ -119,6 +121,7 @@ Outcome Write(const std::string& sql, const Setting& setting) {
   {
     Session session(runtime, 128 << 20);
     session.RegisterTable("t", setting.table ? *setting.table : Rows());
+    EnableParquetSql(session);
     ParquetWriteOptions options;
     options.row_group_rows = setting.group_rows;
     options.page_rows = std::min(setting.group_rows, setting.page_rows);
@@ -139,17 +142,23 @@ Outcome Write(const std::string& sql, const Setting& setting) {
       }
       const auto profile = write.Finish();
       for (const auto& step : profile->operators) out.spilled += step.spill_bytes_written;
-      std::vector<std::pair<uint64_t, uint64_t>> spans;
-      for (const auto& span : profile->spans)
-        if (std::string_view(span.name) == "ParquetWrite.RowGroup") spans.emplace_back(span.start_ns, span.end_ns);
-      std::ranges::sort(spans);
+      // When each row group began and ended.
+      const auto groups = [&](std::string_view name) {
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        for (const auto& span : profile->spans)
+          if (span.name == name) spans.emplace_back(span.start_ns, span.end_ns);
+        std::ranges::sort(spans);
+        return spans;
+      };
       std::vector<uint64_t> open;
-      for (const auto& [start, end] : spans) {
+      for (const auto& [start, end] : groups("ParquetWrite.RowGroup")) {
         std::erase_if(open, [&](uint64_t other) { return other <= start; });
         open.push_back(end);
         out.groups = std::max(out.groups, open.size());
         out.alone += open.size() < 3;
       }
+      uint64_t before = 0;
+      for (const auto& [start, end] : groups("ParquetScan.RowGroup")) out.ahead += end < std::exchange(before, end);
       CHECK(file->finished);
       out.bytes = std::move(file->bytes);
     } catch (const EngineError& error) {
@@ -404,6 +413,35 @@ void Cancelled() {
     CHECK(cancelled > 8);
   }
 }
+
+// A copy of a file reads the next row groups while an earlier one is not complete, also with not much more memory than a scan needs to
+// read ahead at all. The writer finds out by itself how many of its own fit beside them.
+void CopiesReadAhead() {
+  static const struct Folder {
+    ~Folder() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    const std::filesystem::path path = MakeTestDirectory("quixote-write-copies");
+  } folder;
+  const auto path = (folder.path / "rows.parquet").string(), sql = "SELECT * FROM '" + path + "'";
+  {
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    session.RegisterTable("t", Rows());
+    WriteParquet(session.Sql("SELECT a, b, c, d, f FROM t"), path, {.row_group_rows = 500, .page_rows = 100});
+  }
+  struct Smaller {
+    ~Smaller() { ReadAheadSettings().query_bytes = usual; }
+    const uint64_t usual = ReadAheadSettings().query_bytes.exchange(2 << 20);
+  } const smaller;
+  const auto expected = Write(sql, {}).bytes;
+  for (const uint64_t limit : {9 << 20, 24 << 20}) {
+    size_t ahead = 0;
+    for (uint64_t seed = 0; seed < 6; ++seed) {
+      const auto got = Write(sql, {.threads = 4, .seed = seed, .limit = limit, .odds = 6});
+      CHECK(!got.error && got.bytes == expected);
+      ahead += got.ahead;
+    }
+    CHECK(ahead >= 12);  // Of 24 row groups in each run. Without reading ahead it is at most one in a run.
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -423,4 +461,5 @@ int main(int argc, char** argv) {
   if (mine()) RUN(SortOnDisk());
   if (mine()) RUN(BrokenFiles());
   if (mine()) RUN(Cancelled());
+  if (mine()) RUN(CopiesReadAhead());
 }

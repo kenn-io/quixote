@@ -219,15 +219,12 @@ struct OutputState {
   uint64_t wanted_rows = UINT64_MAX;
   // Set before execution. What the consumer needs for a batch beside what a sort leaves for every one.
   uint64_t reader_bytes = 0;
-  // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
-  uint64_t ahead_bytes = UINT64_MAX;
   // Set during planning. All rows from here stay in memory, because they are the result. So reading ahead takes none for longer.
   bool rows_stay = false;
   // Set during planning. Who can end the query before all of these rows are read, if anybody: a limit further up, or a
   // caller that takes the rows as they come.
   enum Stops : uint8_t { kLimit = 1, kCaller = 2 };
   uint8_t may_stop = 0;
-  std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;
   // Set during planning on a channel from a sort to a window that wants the totals of all rows.
