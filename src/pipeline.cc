@@ -1007,6 +1007,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     FindLongTexts(projection);
     if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
         [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
+    RefreshEmptyChannelSkip();
   }
 
 #if defined(__APPLE__)
@@ -1249,15 +1250,54 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return result;
   }
 
+  // True while mutex_ is held (or at construction) if this stage has no internal pending work and can only
+  // progress from new batches/EOF on input_->channel (or cancellation/stop on output_).
+  bool CanSkipEmptyChannel() const noexcept {
+    return input_->channel && input_->channel->internal_sink && !scan_ && !replay_ && !texts_ && !eof_ &&
+           !finished_ && (!current_ || position_ == current_->num_rows()) && ordered_.empty() &&
+           !radix_active_.load(std::memory_order_relaxed) &&
+           (!spill_ || spill_->phase == GroupSpill::Phase::Input);
+  }
+  void RefreshEmptyChannelSkip() noexcept {
+    const bool next = CanSkipEmptyChannel();
+    if (skip_empty_channel_.load(std::memory_order_relaxed) != next)
+      skip_empty_channel_.store(next, std::memory_order_release);
+  }
+
   // Holds mutex_. After an error, some group tables can be ready for the merge and others not.
   struct StateLock : detail::StateLock {
-    explicit StateLock(Pipeline& pipeline) : detail::StateLock(pipeline.mutex_, pipeline.broken_) {}
+    explicit StateLock(Pipeline& pipeline)
+        : detail::StateLock(pipeline.mutex_, pipeline.broken_), pipeline_(&pipeline) {}
+    ~StateLock() {
+      if (owns_lock()) pipeline_->RefreshEmptyChannelSkip();
+    }
+    void unlock() {
+      if (owns_lock()) pipeline_->RefreshEmptyChannelSkip();
+      detail::StateLock::unlock();
+    }
+    Pipeline* pipeline_;
   };
 
   template<bool spillable>
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     if (direct_unordered_) return InvokeDirectUnordered(query, index, remaining, scan_work);
+    // Avoid contending on mutex_ when top-down stage dispatch probes a channel-fed stage whose input
+    // channel is currently empty. Before Invoke begins, the runtime records wake_state_ (acquire) and
+    // context.news (seq_cst); producers publish has_batch (release) or finished (seq_cst) before calling
+    // QueryState::Wake() (seq_cst RMW on wake_state_ or context.news) or hopping directly into this stage
+    // with a deferred_wake check on has_batch. Thus no wake can be lost between observing empty here and
+    // parking in RuntimeState::Complete.
+    if (skip_empty_channel_.load(std::memory_order_acquire)) {
+      const auto& channel = *input_->channel;
+      if (!channel.has_batch.load(std::memory_order_acquire) &&
+          !channel.finished.load(std::memory_order_acquire) &&
+          !output_->stopped.load(std::memory_order_acquire) &&
+          !output_->failed.load(std::memory_order_acquire) &&
+          !broken_.load(std::memory_order_acquire)) {
+        return InvokeResult::Waiting;
+      }
+    }
     std::optional<Work> work;
     std::optional<Table> replay;
     size_t slot = index;
@@ -1550,6 +1590,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           }
           return texts_ && std::exchange(texts_->output_blocked, false) ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
         }
+        if (current_ && position_ < current_->num_rows() &&
+            skip_empty_channel_.load(std::memory_order_relaxed))
+          wake_after_lock = true;
         if (keeps_rows) {
           if (!resumes) KeepOwnRows(index, std::move(*work));
         } else if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
@@ -5779,6 +5822,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::atomic<bool> group_merge_certain_{false};
   std::atomic<bool> radix_active_{false};
   std::atomic<bool> enough_{false};  // See enough().
+  std::atomic<bool> skip_empty_channel_{false};
   uint32_t dense_merging_ = 0;
   uint32_t merger_ = UINT32_MAX;  // The context that merges the groups of all others, if one does it alone.
   std::unique_ptr<ScanState> scan_;

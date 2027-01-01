@@ -366,6 +366,134 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
 }
+
+// A channel-fed stage skips its mutex while its upstream channel is empty and no internal work is pending.
+// Verify under ChosenOrder that batches arriving after all contexts park, zero-batch EOF, sliced batches that
+// empty the channel while rows remain in current_, LIMIT 0 on an open channel, and cancellation never lose a wake.
+void EmptyChannelSkipsWithoutLosingWakes() {
+  constexpr uint64_t kLimit = 64 << 20;
+  // 1. Batches arriving after all contexts park, and 2. zero-batch EOF on both aggregate and projection stages.
+  for (const bool empty_input : {false, true}) {
+    for (const auto& bound : {BindGroupBy(BindInput(kPairs), {Col("a")}, {Col("b").Sum()}),
+                              BindSelect(BindInput(kPairs), {Col("a"), Col("b").Add(Lit(int64_t{1}))})}) {
+      for (const size_t threads : {size_t{1}, size_t{3}}) {
+        for (uint64_t seed = 0; seed < 3; ++seed) {
+          Fixture f(kContexts, {}, kLimit);
+          f.order->Seed(seed);
+          const auto channel = std::make_shared<OutputState>();
+          channel->internal_sink = true;
+          channel->max_buffered = 4;
+          const auto plan = std::make_shared<BoundPlan>(bound);
+          const auto output = std::make_shared<OutputState>();
+          auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
+          const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+            if (output->table) return InvokeResult::Finished;
+            const auto result = invoke(state, index);
+            if (output->table) state.Wake();
+            return output->table ? InvokeResult::Finished : result;
+          }, {}, [output] { output->Fail(); }, kContexts);
+          CHECK(f.order->waiting() == kContexts);
+          f.order->RunAll(threads);
+          CHECK(f.order->waiting() == 0);
+          if (!empty_input) {
+            {
+              std::lock_guard lock(channel->mutex);
+              channel->PushBatch(FixtureBatch(kPairs, {{int64_t{1}, int64_t{2}, int64_t{1}}, {int64_t{10}, int64_t{20}, int64_t{30}}}));
+              channel->Notify();
+            }
+            query->Wake();
+            f.order->RunAll(threads);
+            CHECK(f.order->waiting() == 0);
+          }
+          channel->finished = true;
+          query->Wake();
+          f.order->RunToEnd(*query, threads);
+          CHECK(output->table);
+          CHECK(output->table->num_rows() == (empty_input ? 0u : (bound.aggregate ? 2u : 3u)));
+        }
+      }
+    }
+  }
+  // 3. Sliced batch: channel empties on TakeBatch while rows remain in current_, so skip_empty_channel_ must flip false.
+  {
+    const struct ResetStep {
+      ~ResetStep() { ReadAheadSettings().step_rows = rows; }
+      const uint64_t rows = ReadAheadSettings().step_rows.exchange(2);
+    } reset;
+    for (const size_t threads : {size_t{1}, size_t{3}}) {
+      for (uint64_t seed = 0; seed < 4; ++seed) {
+        Fixture f(kContexts, {}, kLimit);
+        f.order->Seed(seed);
+        const auto channel = std::make_shared<OutputState>();
+        channel->internal_sink = true;
+        const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(kPairs), {Col("a")}, {Col("b").Sum()}));
+        const auto output = std::make_shared<OutputState>();
+        auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
+        const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+          if (output->table) return InvokeResult::Finished;
+          const auto result = invoke(state, index);
+          if (output->table) state.Wake();
+          return output->table ? InvokeResult::Finished : result;
+        }, {}, [output] { output->Fail(); }, kContexts);
+        CHECK(f.order->waiting() == kContexts);
+        f.order->RunAll(threads);
+        CHECK(f.order->waiting() == 0);
+        {
+          std::lock_guard lock(channel->mutex);
+          channel->PushBatch(FixtureBatch(kPairs, {Cells(12, Cell(int64_t{7})), Cells(12, Cell(int64_t{3}))}));
+          channel->Notify();
+        }
+        query->Wake();
+        f.order->RunAll(threads);
+        channel->finished = true;
+        query->Wake();
+        f.order->RunToEnd(*query, threads);
+        CHECK(output->table && Values(*output->table, 1) == Cells{int64_t{36}});
+      }
+    }
+  }
+  // 4. LIMIT 0 on an open empty channel finishes immediately without waiting for channel->finished.
+  {
+    Fixture f(kContexts, {}, kLimit);
+    const auto channel = std::make_shared<OutputState>();
+    channel->internal_sink = true;
+    auto limited = BindSelect(BindInput(kPairs), {Col("a"), Col("b")});
+    limited.row_limit = 0;
+    const auto plan = std::make_shared<BoundPlan>(std::move(limited));
+    const auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
+    const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+      if (output->table) return InvokeResult::Finished;
+      const auto result = invoke(state, index);
+      if (output->table) state.Wake();
+      return output->table ? InvokeResult::Finished : result;
+    }, {}, [output] { output->Fail(); }, kContexts);
+    f.order->RunToEnd(*query, 3);
+    CHECK(output->table && output->table->num_rows() == 0);
+  }
+  // 5. Cancellation while all contexts are parked on an empty channel ends cleanly.
+  {
+    Fixture f(kContexts, {}, kLimit);
+    const auto channel = std::make_shared<OutputState>();
+    channel->internal_sink = true;
+    const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(kPairs), {Col("a")}, {Col("b").Sum()}));
+    const auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(kPairs, channel), plan, output, true, kContexts, kLimit).invoke;
+    const auto query = RuntimeAccess::Start(f.session, [&, invoke](QueryState& state, size_t index) mutable {
+      return invoke(state, index);
+    }, {}, [output] { output->Fail(); }, kContexts);
+    CHECK(f.order->waiting() == kContexts);
+    f.order->RunAll(3);
+    CHECK(f.order->waiting() == 0);
+    query->Cancel();
+    try {
+      f.order->RunToEnd(*query, 3);
+      CHECK(!"expected cancellation");
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Cancelled);
+    }
+  }
+}
 // A step takes two rows of a table or a stage, and all threads take part in each round of a recursion.
 struct SmallSteps {
   ~SmallSteps() { ReadAheadSettings().step_rows = rows, RoundRowsPerContext() = round_rows; }
@@ -626,6 +754,7 @@ int main() {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
       {"TheOthersDoNotWaitForTheFirst", TheOthersDoNotWaitForTheFirst}, {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch},
+      {"EmptyChannelSkipsWithoutLosingWakes", EmptyChannelSkipsWithoutLosingWakes},
       {"NobodyWakesForASingleRow", NobodyWakesForASingleRow}, {"NobodySleepsBesideWork", NobodySleepsBesideWork}, {"AWriteTellsTheOthers", AWriteTellsTheOthers}, {"LongTextsWaitForRoom", LongTextsWaitForRoom}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
