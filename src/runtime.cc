@@ -198,6 +198,7 @@ struct RuntimeState : MemoryObserver {
 
   void RegisterLocked(const std::shared_ptr<QueryState>& query) {
     query->registry_position_ = queries.insert(queries.end(), query);
+    if (ledger->pages) ledger->pages->QueryBegins();
   }
 
   static bool CpuReady(const ExecutionContext& context) noexcept {
@@ -983,6 +984,7 @@ struct RuntimeState : MemoryObserver {
       cleanup->profiler.reset();
       cleanup->session_.reset();
       cleanup->metadata_.Release();
+      if (ledger->pages) ledger->pages->QueryEnds();
       {
         std::lock_guard lock(mutex);
         cleanup->phase_ = QueryState::Phase::Done;

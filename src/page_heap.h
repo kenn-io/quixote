@@ -51,6 +51,9 @@ class PageHeap {
   // have freed half of what was free beyond the kept memory at the last answer, and at least so many bytes. A question can
   // take milliseconds: for a group with a limit the kernel first adds up the counts of all processors.
   static constexpr int64_t kAskAfter = 64 << 20;
+  // For each thread, if nothing may stay between queries. With nothing at all, a short join took three times as long, because the
+  // system cleared the pages of each block again. With this it takes little more time than with the default, and little more memory.
+  static constexpr uint64_t kWhileQueriesRun = 4 << 20;
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
   static constexpr bool kSanitized = true;
 #else
@@ -59,7 +62,8 @@ class PageHeap {
 
   struct Options {
     uint64_t cap = 0;           // The most to keep.
-    // Also if that is too little for one block. Then each block goes back to the system when it is freed. glibc would keep it.
+    // Also if that is too little for one block. Then the heap keeps nothing between queries, and only kWhileQueriesRun during them.
+    // Without the heap the C++ allocator would keep what queries free, and nobody counts that.
     bool always = false;
     uint64_t memory_limit = 0;  // For used, held and kept memory together.
     std::size_t threads = 1;
@@ -103,6 +107,11 @@ class PageHeap {
   // before the call: a thread that frees a block adds it here before it takes it off there.
   void MakeRoom(uint64_t others) noexcept {
     if (kept() > Room(others)) MakeRoomSlow(others);
+  }
+  // Before each query, and after its end, when it has freed everything.
+  void QueryBegins() noexcept { queries_.fetch_add(1, std::memory_order_seq_cst); }
+  void QueryEnds() noexcept {
+    if (queries_.fetch_sub(1, std::memory_order_seq_cst) == 1 && !cap_) MakeRoomSlow(memory_limit_);
   }
   // Gives everything back, and from now on each block when it is freed. The heap's thread has ended.
   void Close() noexcept;
@@ -160,6 +169,8 @@ class PageHeap {
   // Gives back pages that leaving_ counts.
   void Return(uintptr_t at, std::size_t bytes) noexcept;
   void MakeRoomSlow(uint64_t others) noexcept;
+  // What it may keep now. Whoever frees a block reads this after it has added the block.
+  uint64_t Most() const noexcept { return cap_ ? cap_ : queries_.load(std::memory_order_seq_cst) ? while_queries_run_ : 0; }
   uint64_t Room(uint64_t others) const noexcept { return memory_limit_ - std::min(memory_limit_, others); }
   std::size_t Home() const noexcept;
   Shard& ShardOf(uintptr_t at) noexcept { return shards_[(at - begin_) / shard_bytes_]; }
@@ -174,7 +185,7 @@ class PageHeap {
   void StopWatching() noexcept;
   void Run() noexcept;
 
-  const uint64_t cap_, memory_limit_;
+  const uint64_t cap_, memory_limit_, while_queries_run_;
   const uintptr_t begin_, end_;
   const std::size_t shard_count_, shard_bytes_;
   const uint64_t fork_epoch_;
@@ -186,6 +197,7 @@ class PageHeap {
   alignas(64) std::atomic<uint64_t> leaving_{0};
   std::atomic<uint64_t> returned_{0};
   alignas(64) std::atomic<bool> closed_{false};
+  std::atomic<std::size_t> queries_{0};  // That have begun and not ended.
   uint64_t seen_uses_ = 0;  // Only Tick reads and writes these three.
   unsigned quiet_ = 0, ticks_ = 0;
   std::unique_ptr<Watcher> watch_;
