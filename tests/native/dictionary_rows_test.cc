@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -257,11 +258,20 @@ void SortsThatWriteToDisk(size_t threads, bool heaps) {
     const Both both(coded, runtime, uint64_t{6} << 20);
     // The result is short, but the sort in the middle has to keep the whole rows. Of these, only the computed text takes memory. It is a
     // key, or else it would be computed for the rows that stay only.
-    for (const std::string order : {"v, i, wide", "v DESC, i, wide LIMIT 110"}) {
+    for (const std::string order : {"v, i, wide", "v DESC, i, wide LIMIT 40"}) {
       const auto sql = "SELECT i, substr(d, 1, 9) AS x, octet_length(e) AS y, octet_length(wide) AS z FROM (SELECT * FROM (SELECT d, e, v, i, "
-                       "repeat('x', 60000) || i AS wide FROM t) w ORDER BY " + order + ") q ORDER BY i";
+                       "repeat('x', 80000) || i AS wide FROM t) w ORDER BY " + order + ") q ORDER BY i";
       both.Check(sql);
-      CHECK(both.numbers.Sql(sql).Collect({.profile = true}).profile()->total_spilled_bytes > 0);
+      const auto profile = both.numbers.Sql(sql).Collect({.profile = true}).profile();
+      CHECK(profile->total_spilled_bytes > 0);
+      if (order.find("LIMIT") == order.npos) continue;
+      // One heap puts its rows in order before it writes them. Those of several threads write first, and one sort goes on from there.
+      const auto first = [&](std::string_view step) {
+        uint64_t start = UINT64_MAX;
+        for (const auto& span : profile->spans) if (span.name == step) start = std::min(start, span.start_ns);
+        return start;
+      };
+      CHECK((first("Sort.SpillRun") < first("TopK.Order")) == heaps);
     }
   }
   detail::HeapsBytes() = least;
