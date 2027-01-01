@@ -198,3 +198,53 @@ table result: each row of late
   y = max(all_.size * 3_000_000_000)
 ----
 line 12, column 21: integer overflow: a result of * does not fit into an int
+
+# A range without a start, and one that ends before it starts, have no row, also none from before. The fill of B is from 09:02.
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES (1, 'B', NULL, TIMESTAMPTZ '2026-01-05 09:05:00+00'), (2, 'B', TIMESTAMPTZ '2026-01-05 09:30:00+00', TIMESTAMPTZ '2026-01-05 09:05:00+00'),
+  (3, 'A', TIMESTAMPTZ '2026-01-05 09:02:00+00', TIMESTAMPTZ '2026-01-05 09:05:00+00')) AS t(id, sym, opened, closed)
+
+program
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+
+input orders
+  key id : int
+  sym : text
+  opened : instant?
+  closed : instant
+
+table result: each row of orders
+  let held = fills of sym valid from opened through closed
+  squares = sum(held.size * held.size)
+  mean    = time_mean(held.size * held.size)
+  keep only id, squares, mean
+----
+id int64  squares int64  mean float64?
+1         0              NULL
+2         0              NULL
+3         40000          40000.0
+
+# With a start at the end that fill still holds.
+statement ok
+CREATE TABLE at_once AS SELECT 4 AS id, 'B' AS sym, TIMESTAMPTZ '2026-01-05 09:05:00+00' AS opened, TIMESTAMPTZ '2026-01-05 09:05:00+00' AS closed
+
+program error Invalid
+input fills
+  series sym : text
+  time ts : instant
+  size : int?
+
+input at_once
+  key id : int
+  sym : text
+  opened : instant?
+  closed : instant
+
+table result: each row of at_once
+  let held = fills of sym valid from opened through closed
+  squares = sum(held.size * held.size)
+----
+integer overflow
