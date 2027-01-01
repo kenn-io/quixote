@@ -1967,10 +1967,7 @@ class Plan final : public ScanPlan {
     CheckBatches(*batches, table_->schema, std::span(&column, 1));
     return std::ranges::all_of(batches->arrays, [&](const auto& batch) {
       const auto& values = *batch.children[batches->places[0]];
-      if (values.null_count >= 0 || values.n_buffers < 1 || !values.buffers[0]) return values.null_count == values.length;
-      for (int64_t row = 0; row < values.length; ++row)  // Nobody has counted them.
-        if (bits::GetBit(static_cast<const uint8_t*>(values.buffers[0]), values.offset + row)) return false;
-      return true;
+      return values.null_count == values.length;  // PyArrow and Polars always count them.
     });
   }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {

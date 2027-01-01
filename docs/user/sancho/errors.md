@@ -2,7 +2,7 @@
 type: Reference
 title: "Errors and diagnostics"
 description: "Sancho error messages, check_sancho diagnostic fields, and how to fix each mistake."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-31T08:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-31T08:45:00Z" }
 ---
 
 # Errors and diagnostics
@@ -48,6 +48,7 @@ A condition in `if` cannot be missing; ask `is present` / `is missing` first or 
 | `nothing equals missing` | Ask `x is missing` or use `same as`. |
 | `after `is` stands `missing` or `present`` | Write `is missing` or `is present` (there is no `is null` or `is not`). |
 | `a value of numbers.y is missing, and its type allows none` | Add `?` after the type in the `input` declaration (`float?`). |
+| `numbers.y has no value in the data, and its type allows none to be missing` | The same. With `float?` the column can also be empty as a whole, whatever type the file or the table gives it then. |
 
 ## Types, numbers, and times
 

@@ -84,6 +84,57 @@ def test_the_metadata_of_a_file_can_tell_that_nothing_is_missing(session, tmp_pa
         session.sancho(program, tables={"t": session.scan_parquet(tmp_path / "gap.parquet")}).collect()
 
 
+NOTES = "input days\n  i : int\n  note : {}\n\ntable result: each row of days\n  keep i\n  keep note\n"
+
+
+def sources(session, table, tmp_path):
+    """The same rows in all ways in which a program gets them, as what it is called with."""
+    yield {"tables": {"days": table}}
+    session.register("days", table)
+    yield {}
+    session.unregister("days")
+    if os.environ.get("QUIXOTE_TEST_PARQUET"):
+        import pyarrow.parquet as pq
+        pq.write_table(table, tmp_path / "days.parquet", row_group_size=1)
+        yield {"tables": {"days": session.scan_parquet(tmp_path / "days.parquet")}}
+
+
+# What the writers make of a column with no value. PyArrow and Polars have a type for it, and pandas reads one from a CSV file as
+# numbers, or has times without a zone. A text beside it is there because tables with dictionaries are read in another way.
+@pytest.mark.parametrize("note", [pa.nulls(3), pa.array([None] * 3, pa.float64()), pa.array([None] * 3, pa.timestamp("s")), pa.array([None] * 3, pa.string()).dictionary_encode(),
+                                  pa.array([1.5, None, None, None, 2.5]).slice(1, 3)],
+                         ids=["null", "numbers", "times", "dictionary", "part"])
+@pytest.mark.parametrize("other", [[1, 2, 3], pa.array(["a", "b", "a"]).dictionary_encode()], ids=["plain", "coded"])
+def test_a_column_without_any_value_fits_each_optional_input(session, tmp_path, note, other):
+    table = pa.table({"i": [1, 2, 3], "note": note, "other": other})
+    types = {"text?": pa.string(), "int?": pa.int64(), "instant?": pa.timestamp("ns", "UTC"), "decimal(9, 2)?": pa.decimal128(9, 2)}
+    for source in sources(session, table, tmp_path):
+        for kind, expected in types.items():
+            result = pa.table(session.sancho(NOTES.format(kind), **source).collect())
+            assert result.column("note").type == expected and result.to_pydict() == {"i": [1, 2, 3], "note": [None] * 3}
+        with pytest.raises(ValueError, match=r"line 3, column 3: days.note has no value in the data, and its type allows none to be missing\n    write `date\?`"):
+            session.sancho(NOTES.format("date"), **source).collect()
+        # Nobody asks for the column here, as with a single value that is missing.
+        assert pa.table(session.sancho(NOTES.format("date").rpartition("  keep note")[0], **source).collect()).num_rows == 3
+
+
+def test_a_day_without_rows_has_no_types_either(session, tmp_path):
+    empty = pa.table({"i": pa.array([], pa.int64()), "note": pa.nulls(0)})
+    for source in sources(session, empty, tmp_path):
+        for kind in ("text", "text?"):
+            assert pa.table(session.sancho(NOTES.format(kind), **source).collect()).num_rows == 0
+    # But if there is a type, it says what rows would be.
+    for source in sources(session, empty.set_column(1, "note", pa.array([], pa.float64())), tmp_path):
+        with pytest.raises(TypeError, match="days.note is a float64 in the data, which is no text"):
+            session.sancho(NOTES.format("text?"), **source)
+
+
+def test_one_value_is_enough_for_a_type(session, tmp_path):
+    for source in sources(session, pa.table({"i": [1, 2, 3], "note": [None, None, 1.5]}), tmp_path):
+        with pytest.raises(TypeError, match="days.note is a float64 in the data, which is no text"):
+            session.sancho(NOTES.format("text?"), **source)
+
+
 def test_the_result_is_a_query_like_any_other(session):
     session.register("trades", TRADES)
     session.register("quotes", QUOTES)
