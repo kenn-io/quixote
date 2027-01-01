@@ -32,8 +32,7 @@ void CheckSchemaTree(const ArrowSchema* schema);
 [[noreturn]] void RefuseType(const ArrowSchema* schema);
 // A column by itself. Errors do not name it.
 Field ReadColumn(const ArrowSchema* schema);
-// With `unread`, columns of such a type are not in the schema, but there. Without it, or if there is no other column, they
-// are an error.
+// With `unread`, columns of such a type are not in the schema, but there. It can be all of them. Without it they are an error.
 Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread = nullptr);
 void WriteSchema(const Schema& schema, ArrowSchema* out);
 // Takes over the array, unless it fails. A batch keeps the array only as long as one of its buffers is from there, so

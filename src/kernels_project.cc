@@ -254,7 +254,7 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
   }
   const bool pair = predicate.left && predicate.right &&
       predicate.left->op == Op::Column && predicate.right->op == Op::Column;
-  const bool text = (predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets();
+  const bool text = ((predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets()) || IsTextRange(predicate);
   if (pair || text || predicate.op == Op::And || predicate.op == Op::Or ||
       predicate.op == Op::Not || predicate.op == Op::IsIn) {
     if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))

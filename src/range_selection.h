@@ -29,6 +29,7 @@ class PredicateMask {
     IntegerRange range;
     const Column* other;
     std::span<const Int128> members;
+    // With Equal, those that a row may have. With Less or LessEqual one that a row is before, or the same.
     std::span<const std::string> texts;
     Op op;
     bool invert;

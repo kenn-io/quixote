@@ -154,6 +154,18 @@ def test_rows_that_can_be_read_only_once_have_the_type_that_they_say(session):
         session.sancho(NOTES.format("text?"), tables={"days": table.set_column(1, "note", pa.array([None, None], pa.float64())).to_reader()})
 
 
+@pytest.mark.parametrize("rows", [0, 2])
+def test_no_column_has_a_type(session, tmp_path, rows):
+    """An empty table of pandas or Polars of which only the names are known is one."""
+    table = pa.table({"i": pa.nulls(rows), "note": pa.nulls(rows)})
+    program = NOTES.format("text?").replace("i : int", "i : int?")
+    for source in sources(session, table, tmp_path):
+        assert pa.table(session.sancho(program, **source).collect()).to_pydict() == table.to_pydict()
+        if rows == 0:
+            assert pa.table(session.sancho(NOTES.format("text"), **source).collect()).num_rows == 0
+    assert pa.table(session.sancho(program, tables={"days": table.to_reader()}).collect()).to_pydict() == table.to_pydict()
+
+
 @pytest.mark.parametrize("value", [1.5, math.nan])
 def test_one_value_is_enough_for_a_type(session, tmp_path, value):
     for source in sources(session, pa.table({"i": [1, 2, 3], "note": [None, None, value]}), tmp_path):
