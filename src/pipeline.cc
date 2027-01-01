@@ -7301,6 +7301,23 @@ bool ShortOfMemory(const ScanCosts& costs, uint64_t page, uint64_t best, size_t 
   return std::max(fetch, one_pass) > static_cast<double>(limit) / 4;
 }
 
+// Whether the fetched rows take little beside the limit. They stay in memory until they go out, and so do the keys and the places of
+// the best rows in each context. A query that may use the disk otherwise sorts whole rows, which can go there.
+bool FewToFetch(const Schema& schema, const std::optional<ScanCosts>& costs, uint64_t page, uint64_t best, size_t contexts, uint64_t limit) {
+  const auto rows = static_cast<double>(page), memory = static_cast<double>(limit);
+  if (std::ranges::none_of(schema.fields, [](const Field& field) { return field.type.has_byte_offsets() || field.type.is_nested(); })) {
+    double row = 32;
+    for (const auto& field : schema.fields) row += 2. * ((ValueBitWidth(field.type) + 7) / 8 + (field.nullable ? 1 : 0));
+    return rows * row <= memory / 4;
+  }
+  // The best rows can have by far the longest texts, which nobody knows before. So this is only for what is next to nothing by the
+  // usual length. A fetched value has buffers of its own, see ShortOfMemory().
+  constexpr double kLeast = 64 << 20, kLeastForThread = 4 << 20, kPlace = 64;
+  const auto threads = static_cast<double>(contexts);
+  return costs && memory >= std::max(kLeast, threads * kLeastForThread) && threads * static_cast<double>(best) * kPlace <= memory / 16 &&
+         rows * 2 * (costs->row_bytes + 160. * static_cast<double>(costs->columns.size())) <= memory / 256;
+}
+
 bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
     const std::shared_ptr<Input>& input, const std::shared_ptr<const BoundPlan>& scan_stage,
     const std::shared_ptr<const BoundPlan>& sort_stage,
@@ -7325,25 +7342,6 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (offset > UINT64_MAX - k) return false;
   const uint64_t total_k = k + offset;
   if (k > kLateTopKMaxRows) return false;
-  // RankGather retains fetched rows in memory until emission. When streaming (or
-  // feeding a downstream stage) with disk spilling enabled, keep the spill-capable
-  // Sort/TopK plan unless the fetched fixed-width payload and gather state fit
-  // comfortably inside the query working budget.
-  if (!last_collect && spill_enabled) {
-    WorkingBound gather_bound(limit);
-    bool fixed_only = true;
-    for (const auto& field : scan_stage->schema.fields) {
-      if (field.type.has_byte_offsets() || field.type.is_nested()) {
-        fixed_only = false;
-        break;
-      }
-      const uint64_t width = (ValueBitWidth(field.type) + 7) / 8 + (field.nullable ? 1 : 0);
-      gather_bound.Add(k, width * 2);
-    }
-    gather_bound.Add(k, 32);
-    if (!fixed_only || gather_bound.bytes() > limit / 4) return false;
-  }
-
   const size_t num_outputs = scan_stage->values.size();
   std::vector<bool> needed_output(num_outputs, false);
   for (const auto& key : sort_stage->order) needed_output[key.column] = true;
@@ -7369,6 +7367,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (known == columns.size()) return false;
   auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
   const auto costs = input->scan->CostsOf(columns);
+  if (!last_collect && spill_enabled && !FewToFetch(scan_stage->schema, costs, k, total_k, contexts, limit)) return false;
   if (costs && !ShortOfMemory(*costs, k, total_k, contexts, limit)) {
     if (!FetchPays(*costs, known, k, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
   } else if (const auto rows = input->scan->EstimatedRows(); rows && k > *rows / kLateTopKMaxRatio) {
