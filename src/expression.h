@@ -702,6 +702,9 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
 // The largest value, without its sign, that an integer expression can have by its types and literals.
 Int128 LargestInteger(const BoundExpr&);
+// Whether the expression has no more than `room` nodes, where a shared one counts each time. A pass that puts expressions
+// in place of columns needs a limit: each of some nested selects can use a column twice.
+bool IsShort(const BoundExpr&, int& room);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }

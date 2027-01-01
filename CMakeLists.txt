@@ -254,7 +254,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/output_file.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/common_columns.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/bloom_filter.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/common_columns.cc src/parquet/table_columns.cc src/parquet/made_up_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_dictionary.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -393,6 +393,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_host_file_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_host_file COMMAND parquet_host_file_test)
     set_tests_properties(parquet_host_file PROPERTIES LABELS parquet TIMEOUT 120)
+    add_executable(parquet_bloom_filter_test tests/native/parquet_bloom_filter_test.cc)
+    target_include_directories(parquet_bloom_filter_test PRIVATE src tests/support)
+    target_link_libraries(parquet_bloom_filter_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_bloom_filter COMMAND parquet_bloom_filter_test)
+    set_tests_properties(parquet_bloom_filter PROPERTIES LABELS parquet TIMEOUT 120)
     add_executable(parquet_table_columns_test tests/native/parquet_table_columns_test.cc)
     target_include_directories(parquet_table_columns_test PRIVATE src tests/support)
     target_link_libraries(parquet_table_columns_test PRIVATE Quixote::parquet Quixote::interchange)
@@ -465,6 +470,11 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_hidden_rows COMMAND parquet_hidden_rows_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
     set_tests_properties(parquet_hidden_rows PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(converted_key_test tests/native/converted_key_test.cc)
+    target_include_directories(converted_key_test PRIVATE src tests/support)
+    target_link_libraries(converted_key_test PRIVATE Quixote::parquet)
+    add_test(NAME converted_key COMMAND converted_key_test)
+    set_tests_properties(converted_key PROPERTIES LABELS parquet TIMEOUT 60)
     add_executable(parquet_topk_test tests/native/parquet_topk_test.cc)
     target_include_directories(parquet_topk_test PRIVATE src tests/support)
     target_link_libraries(parquet_topk_test PRIVATE Quixote::parquet)

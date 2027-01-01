@@ -145,8 +145,16 @@ std::string Outcome(const std::function<Batch()>& run) {
   catch (const EngineError& e) { return std::string("error: ") + e.what(); }
 }
 
+// The filter of a plan and its outputs, as a stage evaluates them for a batch. Without `same`, the outputs take nothing from the filter.
+Batch RunStage(Fixture& f, KernelScratch& scratch, const BoundPlan& plan, const Batch& input, uint64_t begin, uint64_t count, bool same = true) {
+  const KeptResults::SameColumns columns(scratch, same);
+  std::pmr::vector<uint32_t> chosen(&f.resource);
+  const auto rows = SelectRows(scratch, plan, Columns(input), begin, count, chosen, nullptr);
+  return Project(f.budget, &f.resource, scratch, plan, Columns(input), begin, count, plan.predicates.empty() || rows.size() == count ? Selection{} : Selection{rows});
+}
+
 void SameRowsAndErrors() {
-  size_t plans = 0, with_parts = 0, failed = 0, fewer = 0, filtered = 0;
+  size_t plans = 0, with_parts = 0, failed = 0, fewer = 0, filtered = 0, handed_on = 0, stages_failed = 0;
   for (uint32_t seed = 0; seed < 1500; ++seed) {
     Random random(seed);
     auto plan = BindInput(kSchema);
@@ -160,7 +168,8 @@ void SameRowsAndErrors() {
     ++with_parts;
     Fixture f;
     KernelScratch plain(&f.resource), keeping(&f.resource);
-    keeping.reuse.reset(new KeptResults(*parts, &f.resource, f.budget->state(), random.Pick(0, 3) ? uint64_t{1} << 30 : 4096));
+    const bool has_room = random.Pick(0, 3);
+    keeping.reuse.reset(new KeptResults(*parts, &f.resource, f.budget->state(), has_room ? uint64_t{1} << 30 : 4096));
     // The same scratch for one batch after the other, as a thread uses it, also after an error.
     for (int batch = 0; batch < 4; ++batch) {
       const auto input = Input(f.budget, random.random);
@@ -188,12 +197,25 @@ void SameRowsAndErrors() {
       const auto kept = filter(plain, chosen);
       CHECK(filter(keeping, chosen_keeping) == kept);
       filtered += !kept.empty();
+
+      const auto stage = [&](KernelScratch& scratch, bool same) {
+        scratch.evaluated = 0;
+        return Outcome([&] { return RunStage(f, scratch, plan, input, begin, count, same); });
+      };
+      const auto rows_of_stage = stage(plain, false);
+      CHECK(stage(keeping, false) == rows_of_stage);
+      const auto apart = keeping.evaluated;
+      CHECK(stage(keeping, true) == rows_of_stage);
+      CHECK(keeping.evaluated <= apart || !has_room);  // Without, one result can take the place of another.
+      handed_on += keeping.evaluated < apart;
+      stages_failed += rows_of_stage.starts_with("error");
     }
   }
   std::cout << plans << " plans, " << with_parts << " with repeated parts; of 4 batches each, " << failed << " failed, "
-            << fewer << " took less work, " << filtered << " filters\n";
+            << fewer << " took less work, " << filtered << " filters, " << handed_on << " of which handed values on, "
+            << stages_failed << " stages failed\n";
   // The comparison means something only if all of this happens often.
-  CHECK(with_parts > 500 && failed > 200 && fewer > 1000 && filtered > 1000);
+  CHECK(with_parts > 500 && failed > 200 && fewer > 1000 && filtered > 1000 && handed_on > 300 && stages_failed > 200);
 }
 
 // A result must never serve other rows than those that it was computed for. Values outside of a
@@ -235,6 +257,71 @@ void OtherRowsAreComputedAnew() {
   const auto next = Input(f.budget, random);
   columns = &next;
   CHECK(read(scratch, 0, kRows, even) == read(plain, 0, kRows, even));
+}
+
+// What the filter computes for a batch serves the outputs for the same batch, whichever rows are left, and nobody else.
+void OutputsReadWhatTheFilterComputed() {
+  Fixture f;
+  std::mt19937 random(6);
+  const auto dear = Col("a").Abs(), text = Col("s").Upper();
+  const auto filter = [&](const Expr& condition, std::vector<Expr> outputs) { return BindSelect(BindFilter(BindInput(kSchema), condition), outputs); };
+  const auto none = dear.Less(Lit(int64_t{0})), some = dear.Less(Lit(int64_t{5}));
+  const auto few = Col("b").Less(Lit(int64_t{7}));
+  const auto two = [&](const Expr& one, const Expr& other) { return BindSelect(BindFilter(BindFilter(BindInput(kSchema), one), other), {dear.Alias("x")}); };
+  auto again = filter(few.Or(some), {dear.Alias("x")});
+  again.predicates.insert(again.predicates.begin(), again.predicates.front()->right);
+  struct Case {
+    BoundPlan plan;
+    uint32_t saved;  // Evaluations in each batch.
+  };
+  for (const auto& [plan, saved] : std::initializer_list<Case>{
+           {filter(dear.GreaterEqual(Lit(int64_t{0})), {dear.Alias("x")}), 1},
+           // One of these is saved within the filter, or within the outputs.
+           {filter(dear.GreaterEqual(Lit(int64_t{0})).Or(dear.IsNull()), {dear.Alias("x")}), 2},
+           {filter(some, {dear.Alias("x"), dear.Add(Col("b")).Alias("y")}), 2},
+           {filter(some, {dear.Alias("x"), Col("b").Alias("y")}), 1},
+           // The outputs need nothing of a value that they get whole.
+           {filter(dear.Modulo(Lit(int64_t{3})).Equal(Lit(int64_t{1})), {dear.Modulo(Lit(int64_t{3})).Alias("x")}), 2},
+           // A text can lie in the column or in what was computed.
+           {filter(text.Trim().NotEqual(LitUtf8("A")), {text.Trim().Alias("x"), Col("s").Trim().Alias("y")}), 2},
+           // The second condition sees only the rows that the first one leaves. So do the outputs.
+           {two(few, some), 1},
+           {two(some, few), 1},
+           // The second arm of an OR does not see the rows that pass by the first one.
+           {again, 1},
+           // They have nothing in common.
+           {filter(some, {Col("s").Lower().Alias("x")}), 0}}) {
+    const auto parts = RepeatedParts::Find(plan);
+    CHECK(!parts == !saved);
+    if (!parts) continue;
+    KernelScratch plain(&f.resource), keeping(&f.resource);
+    keeping.reuse.reset(new KeptResults(*parts, &f.resource, f.budget->state(), uint64_t{1} << 30));
+    for (int batch = 0; batch < 10; ++batch) {
+      const auto input = Input(f.budget, random);
+      CHECK(Show(RunStage(f, keeping, plan, input, 2, kRows - 3)) == Show(RunStage(f, plain, plan, input, 2, kRows - 3)));
+      CHECK(plain.evaluated - keeping.evaluated == saved * (batch + 1));
+    }
+  }
+
+  // No row is left of the one batch. The next rows with the same numbers are others, and come without a filter.
+  const auto plan = filter(none, {dear.Alias("x"), dear.Alias("y")});
+  const auto parts = RepeatedParts::Find(plan);
+  KernelScratch plain(&f.resource), keeping(&f.resource);
+  keeping.reuse.reset(new KeptResults(*parts, &f.resource, f.budget->state(), uint64_t{1} << 30));
+  const auto first = Input(f.budget, random), second = Input(f.budget, random);
+  CHECK(!RunStage(f, keeping, plan, first, 0, kRows).num_rows());
+  CHECK(Show(Project(f.budget, &f.resource, keeping, plan, Columns(second), 0, kRows, {})) ==
+        Show(Project(f.budget, &f.resource, plain, plan, Columns(second), 0, kRows, {})));
+  // Nor do other rows of the same batch read them. A grouping comes back to the first ones after it has looked for runs.
+  const KeptResults::SameColumns same(keeping);
+  std::pmr::vector<uint32_t> chosen(&f.resource);
+  CHECK(SelectRows(keeping, plan, Columns(first), 0, kRows - 9, chosen, nullptr).empty());
+  const auto before = keeping.evaluated;
+  for (const auto& [begin, count, evaluations] : {std::array<uint32_t, 3>{9, kRows - 9, 1}, {0, kRows, 2}, {0, kRows - 9, 2}, {3, 5, 3}, {0, kRows - 9, 3}}) {
+    CHECK(Show(Project(f.budget, &f.resource, keeping, plan, Columns(first), begin, count, {})) ==
+          Show(Project(f.budget, &f.resource, plain, plan, Columns(first), begin, count, {})));
+    CHECK(keeping.evaluated - before == evaluations);
+  }
 }
 
 // Trimmed text points into the bytes that UPPER has built. They must stay as long as the trimmed
@@ -328,9 +415,12 @@ void CheapPartsAreNotKept() {
   // As price * (1 - discount), which has a loop of its own.
   CHECK(!twice(Col("d").Multiply(LitDecimal("1.00").Subtract(Col("d")))));
   CHECK(twice(Col("a").Modulo(Lit(int64_t{7}))) && twice(Col("s").Upper()));
-  // Once in each of a filter and an output is not twice.
-  const auto dear = Col("a").Modulo(Lit(int64_t{7}));
-  CHECK(!RepeatedParts::Find(BindSelect(BindFilter(input, dear.Less(Lit(int64_t{3}))), {dear.Alias("x")})));
+  // Once in each of a filter and an output is twice too.
+  const auto dear = Col("a").Modulo(Lit(int64_t{7})), cheap = Col("a").Add(Lit(int64_t{1}));
+  const auto in_both = [&](const Expr& e) { return RepeatedParts::Find(BindSelect(BindFilter(input, e.Less(Lit(int64_t{3}))), {e.Alias("x")})); };
+  CHECK(in_both(dear) && !in_both(cheap));
+  // The outputs take the whole value, so its parts need not stay as well.
+  CHECK(in_both(dear.Abs())->size() == 1);
   CHECK(RepeatedParts::Find(BindFilter(input, dear.Less(dear.Add(Lit(int64_t{3}))))));
 }
 
@@ -418,8 +508,8 @@ void TheListOfPartsIsCounted() {
 
 // Projects batches with kept results in little more memory than that takes without them. That is measured with new
 // buffers for each batch, because text takes less if it grows on in a block of the batch before.
-void FitsLikeWithout(const std::vector<Expr>& outputs, const std::vector<Batch>& inputs) {
-  const auto plan = BindSelect(BindInput(kSchema), outputs);
+void FitsLikeWithout(const std::vector<Expr>& outputs, const std::vector<Batch>& inputs, const std::optional<Expr>& filter = {}) {
+  const auto plan = BindSelect(filter ? BindFilter(BindInput(kSchema), *filter) : BindInput(kSchema), outputs);
   const auto parts = RepeatedParts::Find(plan);
   CHECK(parts);
   const auto run = [&](uint64_t limit, bool keep) {
@@ -428,7 +518,7 @@ void FitsLikeWithout(const std::vector<Expr>& outputs, const std::vector<Batch>&
     if (keep) scratch.reuse.reset(new KeptResults(*parts, &f.resource, f.budget->state(), KeptResultBytes(limit, 1)));
     uint32_t evaluated = 0;
     for (const auto& input : inputs) {
-      Project(f.budget, &f.resource, scratch, plan, Columns(input), 0, input.num_rows(), {});
+      RunStage(f, scratch, plan, input, 0, input.num_rows());
       evaluated += std::exchange(scratch.evaluated, 0);
       if (!keep) scratch = KernelScratch(&f.resource);
     }
@@ -444,9 +534,13 @@ void KeptResultsGiveWayToOutputs() {
   Fixture source;
   std::mt19937 random(5);
   std::vector<Expr> outputs{Col("a").Modulo(Lit(int64_t{7})).Alias("first")};
-  for (int64_t i = 0; i < 60; ++i) outputs.push_back(Col("a").Modulo(Lit(i + 8)).Alias("x" + std::to_string(i)));
+  for (int64_t i = 0; i < 80; ++i) outputs.push_back(Col("a").Modulo(Lit(i + 8)).Alias("x" + std::to_string(i)));
   outputs.push_back(Col("a").Modulo(Lit(int64_t{7})).Alias("last"));
-  FitsLikeWithout(outputs, {Input(source.budget, random, 4096)});
+  const std::vector<Batch> inputs{Input(source.budget, random, 4096)};
+  FitsLikeWithout(outputs, inputs);
+  // The same for what the filter has computed.
+  outputs.erase(outputs.begin());
+  FitsLikeWithout(outputs, inputs, Col("a").Modulo(Lit(int64_t{7})).Less(Lit(int64_t{100})));
 }
 
 // The buffers of a batch can be of no use for the next one, which needs the memory for longer texts.
@@ -474,6 +568,7 @@ int main() {
   try {
     RUN(SameRowsAndErrors());
     RUN(OtherRowsAreComputedAnew());
+    RUN(OutputsReadWhatTheFilterComputed());
     RUN(BorrowedTextStays());
     RUN(ArmsForAnyNumberOfRows());
     RUN(EqualPartsAreFound());
