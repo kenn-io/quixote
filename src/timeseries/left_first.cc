@@ -2,6 +2,8 @@
 #include "left_first.h"
 #include "../nested.h"
 #include "../pipeline.h"
+#include "../scan.h"
+#include "../set_ops.h"
 #include "../utf8.h"
 #include "../vendor/arrow/bit_util.h"
 #include "series_index.h"
@@ -26,6 +28,28 @@ ExprPtr LessEqual(ExprPtr a, ExprPtr b) {
   out->right = std::move(b);
   return out;
 }
+
+// About how many rows a part of the query gives at most, as far as that is known.
+uint64_t RowsOf(const Input& input) {
+  CheckStack();
+  if (input.join) return std::max(RowsOf(*input.join->left.input), RowsOf(*input.join->right.input));
+  if (input.set_op) return RowsOf(*input.set_op->left.input) + RowsOf(*input.set_op->right.input);
+  return input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
+}
+// How many rows a part may keep in memory until it has given its last one: the right side of a join, and what a step groups or puts in order.
+uint64_t RowsKept(const JoinChild& part) {
+  CheckStack();
+  uint64_t rows = 0;
+  if (const auto& join = part.input->join) rows = RowsKept(join->left) + RowsKept(join->right) + RowsOf(*join->right.input);
+  if (const auto& both = part.input->set_op) rows = RowsKept(both->left) + RowsKept(both->right);
+  bool limited = false;
+  for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
+    limited = limited || (stage->row_limit && *stage->row_limit <= FewRows().rows);
+    const bool groups = (stage->aggregate && !stage->keys.empty()) || stage->distinct != BoundPlan::Distinct::None || stage->host_groups || stage->window;
+    if (groups || (!stage->order.empty() && !limited)) return rows + RowsOf(*part.input);
+  }
+  return rows;
+}
 }  // namespace
 
 FewRowsLimits& FewRows() {
@@ -49,8 +73,13 @@ void LeftFirst::AddNumbers(size_t left, size_t right, std::optional<Int128> add_
   places_ += 2;
 }
 
-std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join) {
+std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit) {
   if (!FewRows().rows) return nullptr;
+  // A grouping, a sort or a join goes by the memory that is left when it starts. If the left side has one, and both sides could fill half of the
+  // memory, the right side has to come first, as its rows can have no other place. A row takes about 32 bytes, with what belongs to it.
+  constexpr uint64_t kRowBytes = 32;
+  const auto kept = RowsKept(join.left);
+  if (kept && kept + RowsKept(join.right) + RowsOf(*join.right.input) > limit / 2 / kRowBytes) return nullptr;
   const auto& match = *join.asof;
   std::shared_ptr<LeftFirst> out(new LeftFirst(join));
   if (const auto& all = match.aggregates) {
