@@ -178,8 +178,8 @@ class StoredNumbers {
   void Close() noexcept;
  private:
   // The parts of a row group each have a copy of the same dictionary. The table keeps one of them, and so a grouping meets its entries
-  // only once.
-  std::shared_ptr<const NestedColumns> Common(size_t column, const std::shared_ptr<const NestedColumns>& given);
+  // only once. Null if an entry does not fit the texts.
+  std::shared_ptr<const NestedColumns> Common(const std::shared_ptr<QueryBudget>&, size_t column, const std::shared_ptr<const NestedColumns>& given);
   void GiveBack() noexcept;
   struct Known {
     std::weak_ptr<const NestedColumns> given;  // one copy, as long as a batch or a scan has it

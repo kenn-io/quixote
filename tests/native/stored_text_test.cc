@@ -182,6 +182,51 @@ void PiecesOfABatch(const std::string& file) {
   sql::rewrite_piece_rows = 65536;
 }
 
+// A dictionary of the application. Each of its buffers has just the bytes that it needs, and can begin at any address. So the address sanitizer
+// sees a read behind them, and the one for undefined behavior a read that needs another address.
+struct Lent {
+  Lent(const std::shared_ptr<QueryBudget>& budget, const std::vector<int32_t>& offsets, const std::string& texts, const std::vector<uint32_t>& numbers, size_t shift) {
+    const auto lend = [&](const auto& values) {
+      const auto bytes = std::as_bytes(std::span(values));
+      auto owner = std::make_shared<std::vector<std::byte>>(shift);
+      owner->insert(owner->end(), bytes.begin(), bytes.end());
+      owners.push_back(owner);
+      return Buffer::Import(budget->state()->ledger, owner, std::span(*owner).subspan(shift));
+    };
+    const Schema schema{{Field{"t", Type::Utf8, true, {}}}, {}};
+    Column column(lend(numbers));
+    column.children = NestedColumns::MakeDictionary(budget, Type::Utf8, offsets.size() - 1, Column(lend(texts), {}, 0, 0, lend(offsets), sizeof(int32_t)));
+    batch.emplace(MakeUncheckedBatch(budget, schema, numbers.size(), std::span(&column, 1)));
+  }
+  std::vector<std::weak_ptr<void>> owners;
+  std::optional<Batch> batch;
+};
+void DictionariesOfTheApplication() {
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 20);
+  const std::vector<uint32_t> numbers{3, 0, 0, 3, 0};
+  for (const bool damaged : {false, true}) for (const size_t shift : {size_t{0}, size_t{1}}) {
+    StoredNumbers stored;
+    std::vector<Batch> made;
+    std::vector<std::weak_ptr<void>> owners;
+    for (int k = 0; k < 3; ++k) {
+      // No row has the entries 1 and 2, and so nobody has seen that they lead out of the texts.
+      const Lent lent(budget, {0, 2, damaged ? 1 << 30 : 4, 6, 8}, "aabbccdd", numbers, shift);
+      made.push_back(StoreTexts(budget, *lent.batch, stored));
+      owners.insert(owners.end(), lent.owners.begin(), lent.owners.end());
+    }
+    stored.Close();
+    // All numbers and texts are copies. So the table does not keep what else belongs to the application.
+    REQUIRE(std::ranges::all_of(owners, [](const auto& owner) { return owner.expired(); }));
+    for (const auto& batch : made) {
+      const auto& column = Columns(batch)[0];
+      for (size_t row = 0; row < numbers.size(); ++row) REQUIRE(StringAt(column, row) == (numbers[row] ? "dd" : "aa"));
+      const auto* entries = TextEntriesOf(column);
+      REQUIRE(damaged ? !entries : entries && entries->dictionary == TextEntriesOf(Columns(made.front())[0])->dictionary);
+      for (size_t row = 0; entries && row < numbers.size(); ++row) REQUIRE(entries->Number(row) == numbers[row]);
+    }
+  }
+}
+
 // A grouping gets the numbers of a batch with a common dictionary, if it needs the column as a key alone and the entries
 // are few enough.
 void NumbersForAGrouping(const std::string& file) {
@@ -329,6 +374,10 @@ void ATenthPartOfTheTable(const std::string& file) {
   (void)session.Execute("UPDATE t SET own = ''");
   REQUIRE(!Numbered(stored("t"), 0) != !Numbered(stored("t"), 1));
   REQUIRE(Numbered(before, 0) == before.batches().size() && Numbered(before, 1) == before.batches().size());
+  // And where a DELETE leaves only the rows with short texts.
+  REQUIRE(numbered("short, digit, CASE WHEN i % 2 = 0 THEN 'a text that no other row has, and that is quite long ' || i ELSE '' END AS own") == "short digit ");
+  (void)session.Execute("DELETE FROM t WHERE own <> ''");
+  REQUIRE(!Numbered(stored("t"), 0) != !Numbered(stored("t"), 1));
 }
 
 // A change needs as little memory for a table with numbers as for one without. What it has made of them goes when there is no more.
@@ -422,6 +471,7 @@ int main() {
       WriteParquet(session.Sql(kRows), file, {.row_group_rows = 4000, .page_rows = 500});
     }
     RowsPerContext() = 1000;  // Or one thread would run each query over so few rows.
+    DictionariesOfTheApplication();
     NumbersForAGrouping(file);
     Memory(file);
     PartsOfARowGroup(file);

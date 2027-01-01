@@ -943,7 +943,9 @@ void StoredNumbers::GiveBack() noexcept {
 std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<QueryBudget>& budget, size_t column, const std::byte* numbers, uint64_t rows,
                                                        const std::shared_ptr<const NestedColumns>& given) {
   if (!rows || given->length > TextEntries::kMost) return {};
-  return Keep(budget, [&] { return TextEntries::Make(budget, numbers, rows, Common(column, given)); });
+  return Keep(budget, [&] { auto common = Common(budget, column, given);
+    return common ? TextEntries::Make(budget, numbers, rows, std::move(common)) : nullptr;
+  });
 }
 
 std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<QueryBudget>& budget,
@@ -972,18 +974,55 @@ std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<Que
   return entries;
 }
 
-std::shared_ptr<const NestedColumns> StoredNumbers::Common(size_t column, const std::shared_ptr<const NestedColumns>& given) {
+namespace {
+// A copy of a dictionary that the application owns, or the same one if it is not the application's. The table must not keep more of an
+// Arrow table alive than it shows, and that can be all other columns. A query reads only those entries that a row has, and so nobody has
+// looked at the others yet. Null if one of them does not fit the texts.
+std::shared_ptr<const NestedColumns> OwnDictionary(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<const NestedColumns>& given) {
+  const auto& from = given->columns.front();
+  if (!from.values.FromApplication() && !from.offsets.FromApplication() && !from.validity.FromApplication()) return given;
+  const auto copy = [&]<class Offset>() -> std::shared_ptr<const NestedColumns> {
+    const auto start_of = [starts = from.offsets.data() + from.offset * sizeof(Offset)](uint64_t entry) {
+      return static_cast<uint64_t>(LoadOffset<Offset>(starts, entry));
+    };
+    const auto begin = start_of(0);
+    for (uint64_t i = 0; i < given->length; ++i) if (start_of(i) > start_of(i + 1)) return {};
+    const auto bytes = start_of(given->length) - begin;
+    if (begin > from.values.size() || bytes > from.values.size() - begin) return {};
+    // So many bytes would pay only for more rows than that, and nobody knows yet whether they come: see WorthKeeping.
+    if (constexpr uint64_t kMostBytes = 64 << 20; bytes > kMostBytes) return {};
+    auto offsets = MutableBuffer::Allocate(budget, CheckedSize(given->length + 1, sizeof(Offset)));
+    for (uint64_t i = 0; i <= given->length; ++i) reinterpret_cast<Offset*>(offsets.data())[i] = static_cast<Offset>(start_of(i) - begin);
+    auto values = MutableBuffer::Allocate(budget, bytes);
+    if (bytes) std::memcpy(values.data(), from.values.data() + begin, bytes);
+    Column texts(std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), sizeof(Offset));
+    if (from.validity.size()) {
+      const auto* const valid = reinterpret_cast<const uint8_t*>(from.validity.data());
+      auto validity = MutableBuffer::Allocate(budget, (given->length + 7) / 8);
+      std::memset(validity.data(), 0, validity.size());
+      for (uint64_t i = 0; i < given->length; ++i)
+        if (bits::GetBit(valid, from.offset + i)) validity.data()[i / 8] |= std::byte(1U << (i % 8));
+      texts.validity = std::move(validity).Freeze();
+    }
+    return NestedColumns::MakeDictionary(budget, given->type, given->length, std::move(texts));
+  };
+  return from.offset_width == 8 ? copy.template operator()<int64_t>() : copy.template operator()<int32_t>();
+}
+}  // namespace
+
+std::shared_ptr<const NestedColumns> StoredNumbers::Common(const std::shared_ptr<QueryBudget>& budget, size_t column,
+                                                           const std::shared_ptr<const NestedColumns>& given) {
   const auto bytes = [](const NestedColumns& dictionary) {
     const auto& texts = dictionary.columns.front();
     return static_cast<uint64_t>(StringOffset(texts, texts.offset + dictionary.length) - StringOffset(texts, texts.offset));
   };
-  const auto same_texts = [&](const NestedColumns& other) {
-    for (uint64_t i = 0; i < other.length; ++i)
-      if (StringAt(other.columns.front(), i) != StringAt(given->columns.front(), i)) return false;
+  const auto same_texts = [](const NestedColumns& a, const NestedColumns& b) {
+    for (uint64_t i = 0; i < a.length; ++i)
+      if (StringAt(a.columns.front(), i) != StringAt(b.columns.front(), i)) return false;
     return true;
   };
   const auto is_given = [&](const Known& known) { return !known.given.owner_before(given) && !given.owner_before(known.given); };
-  std::shared_ptr<const NestedColumns> found;
+  std::shared_ptr<const NestedColumns> found, own;
   for (size_t seen = 0;;) {
     std::vector<std::shared_ptr<const NestedColumns>> alike;
     {
@@ -992,11 +1031,11 @@ std::shared_ptr<const NestedColumns> StoredNumbers::Common(size_t column, const 
       auto& all = columns_[column];
       // Most batches have the one of the batch before, or of another thread.
       for (auto known = all.rbegin(); known != all.rend(); ++known) if (is_given(*known)) return known->kept;
-      if (!found)
+      if (own && !found)
         for (; seen < all.size(); ++seen)
-          if (const auto& kept = all[seen].kept; kept->length == given->length && bytes(*kept) == bytes(*given)) alike.push_back(kept);
-      if (found || alike.empty()) {
-        if (!found) found = given;
+          if (const auto& kept = all[seen].kept; kept->length == own->length && bytes(*kept) == bytes(*own)) alike.push_back(kept);
+      if (own && (found || alike.empty())) {
+        if (!found) found = own;
         // A part of a row group that is done leaves its place to the next one.
         const auto free = std::ranges::find_if(all, [&](const Known& known) { return known.kept == found && known.given.expired(); });
         if (free != all.end()) free->given = given;
@@ -1005,7 +1044,8 @@ std::shared_ptr<const NestedColumns> StoredNumbers::Common(size_t column, const 
       }
     }
     // Not under the lock, because a dictionary can have many entries. Meanwhile another thread can add the same one.
-    for (const auto& kept : alike) if (same_texts(*kept)) {
+    if (!own && !(own = OwnDictionary(budget, given))) return {};
+    for (const auto& kept : alike) if (same_texts(*kept, *own)) {
       found = kept;
       break;
     }

@@ -923,6 +923,8 @@ Buffer::Storage Buffer::storage() const noexcept {
   return {owner_->origin, owner_->data, owner_->size};
 }
 
+bool Buffer::FromApplication() const noexcept { return owner_ && owner_->from_application; }
+
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
   if (!owner_ || owner_->ledger_ == target) return {nullptr, 0};
   return {owner_.get(), owner_->size};
