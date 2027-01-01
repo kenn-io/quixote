@@ -119,3 +119,16 @@ def test_type_mismatches_name_the_column_and_both_types():
             narrow.join(wide, on="id")
         with pytest.raises(ValueError, match="mismatch at v: int64 in the first query, and float64 in the second"):
             narrow.select("v").union_all(wide.select("v"))
+
+
+def test_text_that_is_not_unicode_says_so():
+    """Python has such a str for a file name that is not UTF-8. UnicodeEncodeError is a ValueError."""
+    broken = "a\udcff"
+    with qe.Session() as session:
+        one = session.sql("SELECT 1 AS a")
+        for call in (lambda: qe.lit(broken), lambda: col(broken), lambda: col("a").is_in([broken]), lambda: one.select(broken),
+                     lambda: one.group_by(broken), lambda: one.sort(broken), lambda: one.select(**{broken: 1}),
+                     lambda: session.sql(f"SELECT '{broken}'"), lambda: session.execute(f"SELECT '{broken}'"),
+                     lambda: session.sql("SELECT ?", params=[broken]), lambda: session.sql("SELECT 1", tables={broken: one})):
+            with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+                call()
