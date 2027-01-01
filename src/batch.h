@@ -28,9 +28,15 @@ struct Column {
   bool ChargedTo(const QueryBudget&) const;
 };
 
-// Lazy per-dictionary metadata shared by filter and grouping paths.
+// Lazy per-dictionary metadata shared by filter, grouping, and join paths.
 struct DictionaryIdentity {
-  explicit DictionaryIdentity(std::pmr::memory_resource* resource) : canonical(resource) {}
+  explicit DictionaryIdentity(std::pmr::memory_resource* resource)
+      : id(NextId().fetch_add(1, std::memory_order_relaxed)), canonical(resource) {}
+  static std::atomic<uint64_t>& NextId() {
+    static std::atomic<uint64_t> next{1};
+    return next;
+  }
+  const uint64_t id;
   std::mutex mutex;
   std::atomic<bool> offsets_valid{false};
   // Packed lock-free empty-string summary: bit 34 = checked, bits 32..33 = count (0, 1, or 2 for >=2),

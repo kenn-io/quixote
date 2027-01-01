@@ -1300,11 +1300,11 @@ uint64_t GroupState::KeyTextHash(size_t c, int64_t lane) const {
   return strings.HashOf(lane);
 }
 
-void GroupState::AppendDirectDictGroup(uint32_t code, bool valid, uint64_t count) {
+void GroupState::AppendCountedGroup(int64_t key, bool valid, uint64_t count) {
   partition_indexed_ = true;
-  keys_.push_back(valid ? static_cast<int64_t>(code) : 0);
+  keys_.push_back(valid ? key : 0);
   valid_.push_back(valid ? 1 : 0);
-  if (aggregate_count_) accumulators_.push_back({.count = count});
+  accumulators_.resize(accumulators_.size() + aggregate_count_, {.count = count});
 }
 
 uint64_t GroupState::KeyHash(size_t id) const {
@@ -2405,7 +2405,7 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
 }
 
-uint64_t GroupState::RadixKeyHash(size_t id) const {
+uint64_t GroupState::RadixKeyHash(size_t id, size_t first_keys) const {
   std::array<int64_t, 4> decoded;
   std::array<uint8_t, 4> presence;
   std::span<const int64_t> key;
@@ -2422,7 +2422,7 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
     valid = Valid(id);
   }
   uint64_t h = 0;
-  for (size_t c = 0; c < key_count_; ++c) {
+  for (size_t c = 0; c < std::min<size_t>(key_count_, first_keys); ++c) {
     const bool present = valid.empty() || valid[c] != 0;
     uint64_t lane = 0x9e3779b97f4a7c15ULL;
     if (present) {
@@ -2505,6 +2505,65 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
     table.map(static_cast<int>(count), hashes.data() + begin, ids.data() + begin, &temp, equal, append, &input,
               key_count_ == 1 ? &one : nullptr);
   }
+}
+
+void GroupState::FindGroups(const SwissTable& table, swiss_util::TempVectorStack& temp, const GroupState& source,
+                            std::span<const uint32_t> ids, std::span<const uint32_t> hashes, std::span<uint8_t> found) const {
+  constexpr size_t kBatch = 256;
+  struct Input {
+    const GroupState& groups;
+    KeyRows rows;
+  };
+  static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected, const uint32_t* gids, uint32_t* mismatches,
+                                                uint16_t* output, void* context) {
+    const auto& [groups, rows] = *static_cast<const Input*>(context);
+    *mismatches = DifferentKeys(groups.key_count_, count, selected, gids, rows, {groups.keys_.data(), groups.valid_.data()}, output);
+  };
+  std::pmr::vector<int64_t> keys(kBatch * key_count_, resource_);
+  std::pmr::vector<uint8_t> valid(kBatch * key_count_, resource_);
+  // The number of the latest text of each key there and here. Many groups in a row share a text.
+  std::pmr::vector<int64_t> theirs(key_count_, -1, resource_), ours(key_count_, -1, resource_);
+  for (size_t first = 0; first < ids.size(); first += kBatch) {
+    const auto count = static_cast<int>(std::min(kBatch, ids.size() - first));
+    for (int i = 0; i < count; ++i) {
+      const auto key = source.Key(ids[first + i]);
+      std::ranges::copy(source.Valid(ids[first + i]), valid.begin() + i * static_cast<std::ptrdiff_t>(key_count_));
+      for (size_t c = 0; c < key_count_; ++c) {
+        auto lane = key[c];
+        if (InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c) && source.Valid(ids[first + i])[c]) {
+          if (theirs[c] != lane) ours[c] = strings.Find(source.strings.Get(lane), source.strings.HashOf(lane)), theirs[c] = lane;
+          lane = ours[c];  // No key here has -1.
+        }
+        keys[i * key_count_ + c] = lane;
+      }
+    }
+    std::array<uint8_t, kBatch / 8> matches;
+    std::array<uint8_t, kBatch> slots;
+    std::array<uint32_t, kBatch> groups;
+    Input input{*this, {keys.data(), valid.data()}};
+    table.prefetch_blocks(count, hashes.data() + first);
+    table.early_filter(count, hashes.data() + first, matches.data(), slots.data());
+    table.find(count, hashes.data() + first, matches.data(), slots.data(), groups.data(), &temp, equal, &input);
+    for (int i = 0; i < count; ++i) found[ids[first + i]] = matches[i / 8] >> (i % 8) & 1;
+  }
+}
+
+size_t GroupState::MoveGroups(std::span<const uint8_t> marked, size_t begin, size_t end, size_t kept) {
+  assert(partition_indexed_ && !aggregate_count_ && marked.size() == size());
+  for (size_t id = begin; id < end; ++id) {
+    if (marked[id]) continue;
+    if (kept != id) {
+      std::ranges::copy(Key(id), keys_.begin() + static_cast<std::ptrdiff_t>(kept * key_count_));
+      std::ranges::copy(Valid(id), valid_.begin() + static_cast<std::ptrdiff_t>(kept * key_count_));
+    }
+    ++kept;
+  }
+  return kept;
+}
+
+void GroupState::KeepFirst(size_t groups) {
+  keys_.resize(groups * key_count_);
+  valid_.resize(groups * key_count_);
 }
 
 void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t width,

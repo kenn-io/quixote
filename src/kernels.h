@@ -57,6 +57,19 @@ class StringPool {
     }
     return Insert(text, hash, slot);
   }
+  // The ID of this text, or -1 if it is not here. Several threads can ask at once.
+  int64_t Find(std::string_view text, size_t hash) const {
+    if (slots_.empty()) return -1;
+    const auto mask = slots_.size() - 1;
+    for (auto slot = hash & mask; slots_[slot]; slot = (slot + 1) & mask) {
+      const auto packed = slots_[slot];
+      if ((packed ^ hash) & tag_mask_) continue;
+      const auto id = (packed & ~tag_mask_) - 1;
+      const auto& entry = At(id);
+      if (entry.hash == hash && View(entry) == text) return id;
+    }
+    return -1;
+  }
   int64_t Append(std::string_view text, size_t hash);
   int64_t Intern(const StringPool& other, size_t id) { return Intern(other.Get(id), other.HashOf(id)); }
   // Interning a string of another pool misses the cache three times: on the

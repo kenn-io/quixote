@@ -73,6 +73,20 @@ void PageInput::WidenProbe(uint32_t chunk_limit) {
   Request(static_cast<size_t>(remaining_));
 }
 
+std::pair<int64_t, int64_t> PageInput::Expected(int64_t most, bool all, int64_t end_row) {
+  const auto end = offset_ + read_bytes_;
+  if (!all || put_off_ || (skips_ && !expects_all_)) most = std::min(most, in_a_row_);
+  auto last = part_end();
+  if (!locations_.empty()) {
+    const auto next = std::ranges::lower_bound(locations_, end_row, {}, &PageLocation::first_row);
+    last = next == locations_.begin() ? end : std::prev(next)->offset + std::prev(next)->size;
+  }
+  most = std::clamp<int64_t>(last - end, 0, most);
+  const auto begin = std::max(read_offset(), expected_);
+  expected_ = std::max(expected_, end + most);
+  return {begin, std::max<int64_t>(end + most - begin, 0)};
+}
+
 void PageInput::CompleteRead() {
   if (pending()) {
     backing_bytes_ = pending_.size();
@@ -97,6 +111,7 @@ int64_t PageInput::UseRange(std::span<const PageLocation> pages, int64_t begin, 
 }
 
 bool PageInput::Prepare(uint64_t skip_rows, bool skip_indices) {
+  skips_ = skip_rows || skip_indices;
   if (locations_.empty()) return PreparePage(skip_rows, skip_indices);
   const auto& loc = locations_.front();
   if (first_data_ && offset_ == first_data_) offset_ = loc.offset;
@@ -255,6 +270,13 @@ Page PageInput::Take() {
   }
   window_ = window_.size() > page_bytes_ ? window_.Slice(page_bytes_, window_.size() - page_bytes_) : Buffer{};
   if (!locations_.empty() && locations_.front().offset == offset_) locations_ = locations_.subspan(1);
+  if (page_.skipped) {
+    in_a_row_ = 0;
+    skipped_ = true;
+    expects_all_ = false;
+  } else if (page_.type != parquet_format::PageType::DICTIONARY_PAGE) {
+    in_a_row_ += page_bytes_;
+  }
   offset_ += page_bytes_;
   remaining_ -= page_bytes_;
   header_bytes_ = page_bytes_ = 0;

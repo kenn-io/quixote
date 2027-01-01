@@ -395,7 +395,7 @@ class Pusher {
           });
         };
         if (auto expr = left_free ? in(false) : std::nullopt) left.push_back({std::move(*expr), condition.saves});
-        else if (auto expr = right_free && !join.asof ? in(true) : std::nullopt)
+        else if (auto expr = right_free && !join.asof && !join.one_partner ? in(true) : std::nullopt)
           right.push_back({std::move(*expr), condition.saves});
       }
       // Rows whose keys no row of the other side can have never meet one, and they can come from a grouping as well.
@@ -846,6 +846,49 @@ WaitingConditions BesideRow(const JoinPlan& join, const BoundPlan& above, const 
   if (Computes(above)) add_all(above.predicates, true);
   else pass(above.predicates);
   for (const auto& condition : Pusher(false).Through(above, later).exprs) add(condition, true);
+  return out;
+}
+
+WaitingConditions OnRightRows(const JoinPlan& join, const BoundPlan& above, const WaitingConditions& later) {
+  WaitingConditions out{{}, later.values};
+  // In place of a right row that is missing, an as-of join would take another one. And a join that allows a left row one partner
+  // would not see that there are two.
+  if (later.empty() || join.asof || join.one_partner) return out;
+  // Rows of one side come out of these with NULLs in place of the other one.
+  const bool pads_right = join.type == JoinType::Left || join.type == JoinType::Full;
+  const bool pads_left = join.type == JoinType::Right || join.type == JoinType::Full;
+  if (!pads_left && !pads_right && join.type != JoinType::Inner && join.type != JoinType::Cross) return out;
+  if (join.filter) for (const auto& condition : join.filter->predicates) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
+  for (const auto& condition : above.predicates) out.Add(*condition, nullptr, WaitingConditions::Copy::Weaker);
+  const auto &left = join.left.plan->schema.fields, &right = join.right.plan->schema.fields;
+  // A key can be a copy of a column beside it.
+  const auto same = [&](size_t a, size_t b) {
+    const auto& values = join.left.plan->values;
+    return a == b || (!join.left.plan->aggregate && std::max(a, b) < values.size() && values[a]->op == Op::Column && values[b]->op == Op::Column &&
+                      values[a]->column == values[b]->column);
+  };
+  for (const auto& condition : Pusher(false).Through(above, later).exprs) {
+    // A key of the left row is that of each right row that it meets. Zeros are equal and differ.
+    bool reads_left = false, reads_right = false, all = true;
+    const auto place = [&](size_t c) -> std::optional<size_t> {
+      if (c >= WaitingConditions::kFirstValue) return c;
+      if (!join.output_columns.empty()) c = join.output_columns.at(c);
+      if (c >= left.size()) {
+        reads_right = true;
+        return c - left.size();
+      }
+      reads_left = true;
+      for (size_t k = 0; k < join.left_keys.size(); ++k)
+        if (const auto r = join.right_keys[k]; same(join.left_keys[k], c) && left[c].type == right[r].type && !left[c].type.is_floating()) return r;
+      return {};
+    };
+    VisitColumnRefs(*condition, [&](size_t c) { all = place(c) && all; });
+    // A row that is dropped here fails the condition with each left row. But the left row stays and may get NULLs, and it must
+    // not pass with these. With both sides in one condition that is hard to say.
+    const bool sure = !(reads_left && reads_right) && (!(reads_left ? pads_left : pads_right) || RefusesNulls(condition));
+    auto moved = all && sure ? RemapColumns(condition, [&](size_t c) { return *place(c); }) : nullptr;
+    out.Add(*condition, std::move(moved), WaitingConditions::Copy::Complete);
+  }
   return out;
 }
 
