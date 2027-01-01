@@ -232,6 +232,9 @@ void SeesFilesThatComeAndGo() {
 // footers or with new ones.
 void ChangesDuringAQuery(size_t count) {
   for (const bool replaced : {true, false}) {
+#if defined(_WIN32)
+    if (replaced) continue;  // There nobody can replace a file that is open, and the query keeps a single file open.
+#endif
     std::vector<std::optional<int64_t>> answers;
     for (const bool kept : {false, true}) {
       Fixture f;
