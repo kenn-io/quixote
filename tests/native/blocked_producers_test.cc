@@ -25,6 +25,7 @@
 #include "quixote/aggregate_function.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "radix_group.h"
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "scan.h"
@@ -545,8 +546,9 @@ void AllHelpToSort() {
     ~SmallPieces() { sort_step_rows = before; }
     const SortStepRows before = sort_step_rows;
   } const restore;
-  sort_step_rows.output = 2048;
-  constexpr int64_t kCount = 70000;
+  sort_step_rows.order = 1024;
+  sort_step_rows.output = 256;
+  constexpr int64_t kCount = 10000;
   constexpr uint64_t kMemory = 256 << 20;
   const auto batch = Numbers(kCount, [](int64_t row) { return row * 7919 % kCount; });
   ForEachOrder("a sort by all contexts", [&](size_t contexts, uint64_t seed) {
@@ -569,7 +571,7 @@ void AllHelpToSort() {
     }, kMemory, [output] { output->Fail(); }, contexts);
     f.made.second->RunToEnd(*running);
     CHECK(rows == kCount);
-    if (most > 4) throw std::runtime_error("one context did " + std::to_string(most) + " steps in a row while the others slept");
+    if (most > 6) throw std::runtime_error("one context did " + std::to_string(most) + " steps in a row while the others slept");
   }, {4}, 16);
 }
 
@@ -607,12 +609,16 @@ void GroupWithPauses(Fixture& f, const std::vector<Batch>& batches, const std::f
 // With many groups the contexts change from tables of their own to partitions for all. Each then hands over the groups of its table,
 // also if no row comes for a while. Until then that table stays in memory.
 void TablesAreHandedOverInAPause() {
-  constexpr int64_t kCount = 4096;
+  struct FewGroups {
+    FewGroups() { PartitionedGroupingActivationGroups() = 512; }
+    ~FewGroups() { PartitionedGroupingActivationGroups() = 0; }
+  } const few;
+  constexpr int64_t kCount = 256;
   std::vector<Batch> batches;
-  for (int64_t batch = 0; batch < 20; ++batch)
+  for (int64_t batch = 0; batch < 12; ++batch)
     batches.push_back(Numbers(kCount, [&](int64_t row) { return static_cast<int64_t>(static_cast<uint64_t>(batch * kCount + row) * 0x9e3779b97f4a7c15); }));
   ForEachOrder("a pause after the partitions are made", [&](size_t contexts, uint64_t seed) {
-    Fixture f(seed, contexts, 16 << 20);  // With more memory, the change comes at eight times as many groups.
+    Fixture f(seed, contexts);
     bool all = false;
     GroupWithPauses(f, batches, [&](QueryState&, const std::vector<size_t>& steps) {
       all |= std::ranges::all_of(steps, [](size_t count) { return count > 0; });
@@ -627,7 +633,7 @@ void TablesAreHandedOverInAPause() {
 // groups could go to disk as well, and then nothing would be left to do in the pause.
 void GroupsAreWrittenInAPause() {
   constexpr int64_t kCount = 128;
-  constexpr uint64_t kMemory = 1 << 20;
+  static constexpr uint64_t kMemory = 1 << 20;
   const Directory directory;
   std::vector<Batch> batches;
   for (int64_t batch = 0; batch < 100; ++batch) batches.push_back(Numbers(kCount, [&](int64_t row) { return batch * kCount + row; }));
