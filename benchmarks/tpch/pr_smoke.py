@@ -1989,7 +1989,10 @@ def prepare_worktree_and_build(
         if not source.is_file():
             raise BuildPhaseError("infra", f"there is no {SHIFTED_SOURCE} to shift the code with")
         with source.open("a", encoding="utf-8") as text:
-            text.write(f'\nasm(".text\\n.skip {shift}, 0x90\\n");\n')
+            # Each function has a section of its own, and the linker drops those that nobody uses. "R" keeps this one. On a Mac
+            # the bytes belong to the function before them.
+            section = ".text" if sys.platform == "darwin" else '.section .text.shift,\\"axR\\",@progbits'
+            text.write(f'\nasm("{section}\\n.skip {shift}, 0x90\\n.text");\n')
 
     # Clear previous build directory so stale CMake cache entries and orphaned
     # object files cannot affect builds or simd_audit.py.
@@ -2236,10 +2239,10 @@ def _run_clickbench_once(
                                                                allow_spill=True))
 
 
-def _library_bytes(worktree_dir: Path) -> int:
-    """How large the compiled libraries of the package installed in `worktree_dir` are, without symbols."""
+def _libraries(worktree_dir: Path) -> list[Path]:
+    """The compiled libraries of the package installed in `worktree_dir`, without symbols."""
     files = worktree_dir.glob(".venv/lib/python*/site-packages/quixote/*")
-    return sum(path.stat().st_size for path in files if path.suffix in {".so", ".dylib"})
+    return sorted(path for path in files if path.suffix in {".so", ".dylib"})
 
 
 def _run_small_queries(worktree_dir: Path, *, cpus: list[int], numa_node: int) -> dict[str, Any]:
@@ -2583,7 +2586,8 @@ def run_paired_comparison(
             )
         except Exception as exc:
             return failure(side_name, exc, "infra")
-    sizes = _library_bytes(wt_base), _library_bytes(wt_head)
+    first_code = {side_name: [path.read_bytes() for path in _libraries(wt)] for side_name, wt in (("base", wt_base), ("head", wt_head))}
+    sizes = sum(map(len, first_code["base"])), sum(map(len, first_code["head"]))
     library_bytes = sizes if all(sizes) else None
 
     small_reports: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
@@ -2739,6 +2743,9 @@ def run_paired_comparison(
             prepare_worktree_and_build(
                 repo_dir, wt, bld, sha, shift=shift, build_jobs=build_jobs, prune_worktrees=prune_worktrees
             )
+            code = [path.read_bytes() for path in _libraries(wt)]
+            if code and code == first_code[side_name]:
+                raise BuildPhaseError("infra", f"a build with {shift} more bytes is the same as the first one, so it would say nothing new")
 
         if confirm_rounds <= 0:
             return [suite.result for suite in suites]

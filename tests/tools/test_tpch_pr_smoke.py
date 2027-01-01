@@ -1596,6 +1596,26 @@ def test_a_further_build_that_fails(
     assert str(next(iter(shifted.values()))) in (result.failure_detail or "")
 
 
+@pytest.mark.parametrize("moves", [True, False])
+def test_a_further_build_with_the_same_code_is_no_further_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moves: bool) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0 if side == "base" else 1200.0})
+    first = pr_smoke.prepare_worktree_and_build
+
+    def build(repo: Path, wt: Path, *args: Any, shift: int = 0, **kwargs: Any) -> None:
+        first(repo, wt, *args, shift=shift, **kwargs)
+        package = wt / ".venv" / "lib" / "python3.14" / "site-packages" / "quixote"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "_native.so").write_bytes(b"\x90" * (shift if moves else 0) + b"code of " + wt.name.encode())
+
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", build)
+    result = bench.compare()
+    if moves:
+        assert (result.status, result.builds) == ("slower", 4)
+    else:
+        assert result.status == "failed" and "is the same as the first one" in (result.failure_detail or "")
+        assert not pr_smoke._is_pr_attributable_failure(result)
+
+
 def test_noise_beside_a_further_build_leaves_no_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0 if side == "base" else 1200.0})
     quiet = pr_smoke._run_eval_once
@@ -2013,7 +2033,8 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     source = wt / pr_smoke.SHIFTED_SOURCE
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=21040)
     assert len(uv_calls) == 4 and not stale.exists()
-    assert source.read_text(encoding="utf-8") == 'int f();\n\nasm(".text\\n.skip 21040, 0x90\\n");\n'
+    shifted = source.read_text(encoding="utf-8")
+    assert shifted.startswith("int f();\n") and "\\n.skip 21040, 0x90\\n" in shifted and ('\\"axR\\"' in shifted or sys.platform == "darwin")
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=9008)
     assert source.read_text(encoding="utf-8").count("asm") == 1 and ".skip 9008," in source.read_text(encoding="utf-8")
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)
