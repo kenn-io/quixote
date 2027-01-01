@@ -116,8 +116,9 @@ void TheRightSideGivesWhatCounts(Session& session) {
 // A condition on a key of the left rows also holds for the right rows that they can take, however many left rows there are.
 void AConditionOnAKeyHoldsOnBothSides(Session& session) {
   const Few none(0);
-  // That one can overflow, so it stays where it is.
-  const auto all = session.Sql("SELECT * FROM trades WHERE k + 0 = 1");
+  // That one can overflow, so it stays where it is: a quote must not make a query fail.
+  const auto all = session.Sql("SELECT * FROM trades WHERE k + 1 = 2");
+  session.Execute("CREATE TABLE gaps AS SELECT CASE k WHEN 0 THEN 7 ELSE NULLIF(k, if(at = TIMESTAMP '2026-01-05 10:10:10', 1, 0)) END AS k, at FROM trades");
   for (const std::string source : {"memory", "file"}) {
     const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM " + source);
     const auto asof = [&](const Query& left) { return left.AsofJoin(quotes, {"k"}, {"k"}, "at", "ts"); };
@@ -126,13 +127,20 @@ void AConditionOnAKeyHoldsOnBothSides(Session& session) {
     const auto check = [&](const std::string& name, const Query& query, const Query& same, uint64_t taken) {
       const auto got = Run(query), want = Run(same);
       if (got.rows != want.rows || got.rows.size() != 6) throw std::runtime_error(name + " over " + source + ": another answer");
-      if (got.taken != taken) throw std::runtime_error(name + " over " + source + ": the join got " + std::to_string(got.taken) + " rows");
+      if (got.taken != taken || want.taken % 3000) throw std::runtime_error(name + " over " + source + ": the join got " + std::to_string(got.taken) + " rows");
     };
     const auto one = session.Sql("SELECT * FROM trades WHERE k = 1");
     check("the last quote", asof(one), asof(all), 1000);
     check("a window", window(one), window(all), 1000);
     check("two joins", twice(one), twice(all), 2000);
     check("a condition on another column", asof(session.Sql("SELECT * FROM trades WHERE sym = 's1'")), asof(all), 3000);
+    // A trade without a key and one whose key no quote has stay, and find nothing.
+    const auto gaps = [&](const std::string& condition) { return session.Sql("SELECT * FROM gaps WHERE " + condition); };
+    for (const auto& [condition, same, taken] : {std::tuple{"k = 1 OR k IS NULL", "k + 1 = 2 OR k IS NULL", 1000}, {"k = 7", "k + 1 = 8", 0}, {"k IS NULL", "(k + 1) IS NULL", 0}}) {
+      const auto got = Run(asof(gaps(condition))), want = Run(asof(gaps(same)));
+      if (got.rows != want.rows || got.rows.empty() || want.taken != 3000 || got.taken != static_cast<uint64_t>(taken))
+        throw std::runtime_error(std::string(condition) + " over " + source + ": " + std::to_string(got.rows.size()) + " rows, and the join got " + std::to_string(got.taken));
+    }
   }
 }
 
