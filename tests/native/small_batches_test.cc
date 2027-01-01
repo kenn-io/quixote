@@ -412,7 +412,8 @@ class Waiting {
       auto invoke = detail::PrepareQuery(detail::QueryAccess::Data(session.Sql(sql)), output, true, kContexts, 64 << 20).invoke;
       std::array<uint64_t, kContexts> left{};
       size_t runs = 0;
-      const auto query = detail::RuntimeAccess::Start(session, [&, invoke = std::move(invoke), state = std::shared_ptr<Refusing>()](detail::QueryState& query, size_t index) mutable {
+      std::shared_ptr<Refusing> state;  // One for all contexts. Each has a copy of this function.
+      const auto query = detail::RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](detail::QueryState& query, size_t index) mutable {
         if (output->table) return detail::InvokeResult::Finished;
         if (!state) {
           state = Refuse(query, 64 << 20);
