@@ -2378,6 +2378,26 @@ class BuildStore {
     return MakeSinkBatch(budget, schema, right_rows.size(), columns);
   }
 
+  // Copies these rows of `left` and the build rows beside them, column by column. Returns nullopt if the texts have more bytes than `room`.
+  std::optional<Batch> GatherMatches(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource, const Schema& schema, const Batch& left,
+                                     std::span<const uint32_t> left_rows, std::span<const uint32_t> right_rows, const QueryState& query, uint64_t room,
+                                     uint64_t coded_mask, uint64_t counted_mask) const {
+    std::pmr::vector<Column> columns(&resource);
+    const auto nleft = plan_.left.plan->schema.fields.size();
+    columns.reserve(schema.fields.size());
+    const auto source = [&](size_t out) { return plan_.output_columns.empty() ? out : plan_.output_columns[out]; };
+    size_t out = 0;
+    for (; out < schema.fields.size() && source(out) < nleft; ++out) {
+      columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], left_rows, false, &query, room));
+      if (!TakeRoom(schema.fields[out].type, columns.back(), room)) return {};
+    }
+    std::pmr::vector<uint32_t> offsets(&resource);
+    offsets.resize(right_rows.size());
+    if (!GatherBuildColumns(budget, schema, right_rows, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query, room, false, coded_mask, counted_mask))
+      return {};
+    return MakeSinkBatch(budget, schema, right_rows.size(), columns);
+  }
+
   // Hands all left output columns of `left` through unchanged and fills right columns from the single
   // keyless build row (or NULLs when the keyless build side is empty). Returns nullopt if right bytes exceed `room`.
   std::optional<Batch> GatherSingleRowPassThrough(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
@@ -3818,10 +3838,11 @@ struct RangeProbe {
 
 struct ProbeContext {
   explicit ProbeContext(BudgetResource* r)
-      : lookup(r), candidates(r), result(r), selection(r), scratch(r), places(r) {}
+      : lookup(r), candidates(r), result(r), selection(r), left_rows(r), scratch(r), places(r) {}
   Lookup lookup;
   std::pmr::vector<Pair> candidates, result;
   std::pmr::vector<uint32_t> selection;
+  std::pmr::vector<uint32_t> left_rows;  // of a whole left batch, the rows with a partner. That is in `selection`.
   KernelScratch scratch;
   std::optional<Batch> left, pending;
   uint64_t ordinal = 0;
@@ -5703,7 +5724,7 @@ class JoinState {
           const bool one_row = store_->IsSingleKeylessRow() || store_->IsEmptyKeyless();
           const uint64_t left_bytes = uint64_t{all} * copied_.left_fixed + BatchBytes(*current_, copied_.left, 0, all);
           const uint64_t right_row = copied_.right_fixed + copied_.right_text_nulls + copied_.build_bytes +
-                                     (one_row ? 0 : sizeof(uint32_t));
+                                     (one_row ? 0 : KeepUnmatchedLeft(plan_.type) ? sizeof(uint32_t) : 2 * sizeof(uint32_t));
           const uint64_t right_bytes = uint64_t{all} * right_row;
           if (all <= kMaxHandOnRows && !HasDictLeftOutput(*current_) &&
               CanHandOnJoin(*current_, left_bytes, right_bytes, output.keeps_rows)) {
@@ -6113,9 +6134,34 @@ class JoinState {
     Emit(p, query);
   }
 
+  // Of up to 64 rows from `first` on, writes those with a bit in `word` to `rows` and their partners to `kept`. Returns how many. There is room
+  // for all of them.
+  static uint32_t KeepPartners(const uint32_t* partners, uint64_t word, uint32_t first, uint32_t count, uint32_t* kept, uint32_t* rows) {
+    const auto found = static_cast<uint32_t>(std::popcount(word));
+    if (found == count) {
+      std::memcpy(kept, partners, count * sizeof(uint32_t));
+      std::iota(rows, rows + count, first);
+    } else if (found > 16) {
+      // Whether a single row has a partner is hard to foresee, so this does not depend on it.
+      for (uint32_t lane = 0, n = 0; lane < count; ++lane) {
+        kept[n] = partners[lane];
+        rows[n] = first + lane;
+        n += (word >> lane) & 1;
+      }
+    } else {
+      for (uint32_t n = 0; word; word &= word - 1, ++n) {
+        const auto lane = static_cast<uint32_t>(std::countr_zero(word));
+        kept[n] = partners[lane];
+        rows[n] = first + lane;
+      }
+    }
+    return found;
+  }
+
   // Whole-batch pass-through when each probe row has at most one partner: hands left columns through
   // unchanged for single-row keyless joins, unique-key LEFT/FULL joins, and unique-key INNER/RIGHT
-  // joins where every row of the batch matches. Returns false if it falls back to normal pair emission.
+  // joins where every row of the batch matches. If some do not, those joins copy the others at once: many small
+  // batches cost the next step more than the copy. Returns false if it falls back to normal pair emission.
   bool ExpandWholeBatch(ProbeContext& p, const QueryState& query) {
     const uint32_t all = p.count;
     const uint64_t right_beside = uint64_t{all} * (copied_.right_fixed + copied_.right_text_nulls);
@@ -6147,33 +6193,27 @@ class JoinState {
       return true;
     }
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
+    // With `keep_left` the partner of each row, or `missing`. Else only the partners that there are, and their rows in `left_rows`.
     p.selection.resize(all);
-    uint32_t pos = 0;
-    bool all_matched = true;
-    for (; pos < all; pos += kLookup) {
+    if (!keep_left) p.left_rows.resize(all);
+    uint32_t found = 0;
+    for (uint32_t pos = 0; pos < all; pos += kLookup) {
       const uint32_t n = std::min(kLookup, all - pos);
       if (!store_->ProbePartners(*p.left, pos, n, p.lookup)) {
-        all_matched = false;
-        std::fill_n(p.selection.data() + pos, n, missing);
-        if (!keep_left) {
-          pos += n;
-          break;
-        }
+        if (keep_left) std::fill_n(p.selection.data() + pos, n, missing);
         continue;
       }
-      uint64_t mask = ~uint64_t{0};
       for (uint32_t off = 0; off < n; off += 64) {
         const uint32_t wlen = std::min(64u, n - off);
-        const uint64_t word = p.lookup.partners[off / 64];
         const uint64_t full = wlen == 64 ? ~uint64_t{0} : ((uint64_t{1} << wlen) - 1);
-        mask &= (word | ~full);
-        if (!word) std::fill_n(p.selection.data() + pos + off, wlen, missing);
-        else std::memcpy(p.selection.data() + pos + off, p.lookup.groups.data() + off, wlen * sizeof(uint32_t));
-      }
-      if (!keep_left && mask != ~uint64_t{0}) {
-        all_matched = false;
-        pos += n;
-        break;
+        const uint64_t word = p.lookup.partners[off / 64] & full;
+        const auto* const partners = p.lookup.groups.data() + off;
+        if (keep_left) {
+          if (!word) std::fill_n(p.selection.data() + pos + off, wlen, missing);
+          else std::memcpy(p.selection.data() + pos + off, partners, wlen * sizeof(uint32_t));
+        } else if (word) {
+          found += KeepPartners(partners, word, pos + off, wlen, p.selection.data() + found, p.left_rows.data() + found);
+        }
       }
     }
     auto fallback = [&](uint32_t probed_rows) {
@@ -6183,7 +6223,25 @@ class JoinState {
       p.lane = p.probed = probed_rows;
       return false;
     };
-    if (!keep_left && !all_matched) return fallback(pos);
+    if (!keep_left && found < all) {
+      const auto left_rows = std::span<const uint32_t>(p.left_rows).first(found), matches = std::span<const uint32_t>(p.selection).first(found);
+      const uint64_t beside = uint64_t{found} * (copied_.fixed + copied_.text_nulls);
+      std::optional<Batch> batch;
+      if (found && !copied_.nested && beside <= p.share)
+        batch = try_gather([&] {
+          return store_->GatherMatches(budget_, *resource_, plan_.schema, *p.left, left_rows, matches, query, p.share - beside, active_coded_, counted_mask_);
+        });
+      if (found && !batch) {
+        // The pairs want the partner of each row again. No partner has to move to a place before its own.
+        for (uint32_t row = all; row-- > 0;) p.selection[row] = found && p.left_rows[found - 1] == row ? p.selection[--found] : missing;
+        return fallback(all);
+      }
+      if (!matched_build_.empty())
+        for (const auto right : matches) matched_build_.Set(right);
+      if (batch) p.pending = std::move(*batch);
+      p.lane = p.probed = all;
+      return true;
+    }
     const auto right_rows = std::span<const uint32_t>(p.selection).first(all);
     if (copied_.right_nested && store_->PairBytes(right_rows, copied_.right) > right_room) return fallback(all);
     auto batch = try_gather([&] {
