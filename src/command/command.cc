@@ -43,6 +43,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -406,6 +407,11 @@ int Main(int count, const char* const* arguments) noexcept {
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
   _setmode(_fileno(stderr), _O_BINARY);
+#else
+  // The caller can have closed one of these. Then the next pipe of ours would get its number, and we would wait for ourselves. So each gets a
+  // file that is open in the wrong direction: to read from it or to write into it is still an error.
+  for (const int stream : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO})
+    if (::fcntl(stream, F_GETFD) < 0) (void)::open("/dev/null", stream == STDIN_FILENO ? O_WRONLY : O_RDONLY);
 #endif
   const auto fail = [](const char* message, int code) {
     std::fprintf(stderr, "%s\n", Visible(message, true).c_str());

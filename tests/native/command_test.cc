@@ -359,6 +359,28 @@ void AFullDiskIsAnError() {
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1);
   SAME(Contents("out.txt"), "a\n-\n1\n");
 }
+
+// The program once waited for ever for a pipe of its own that had got the number of the closed stream.
+void AClosedStreamIsAnError() {
+  const auto code = [](const std::string& rest) {
+    const int status = std::system(("\"" + program + "\" " + rest).c_str());
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  };
+  CHECK(code("\"SELECT 1\" >&- 2> error.txt") == 1);
+  CHECK(Contents("error.txt").starts_with("cannot write the output: "));
+  CHECK(code("--time \"SELECT 1 AS a\" > out.txt 2>&-") == 1);
+  SAME(Contents("out.txt"), "a\n-\n1\n");
+  CHECK(code("\"CREATE TABLE t AS SELECT 1 AS a\" >&- 2>&-") == 0);  // It has nothing to write.
+#ifdef QUIXOTE_TEST_PARQUET
+  // The file does not get the number of the error stream either, so the error of the second statement does not go into it.
+  CHECK(code("\"COPY (SELECT 7 AS a) TO 'seven.parquet'\" \"SELECT b\" >&- 2>&-") == 1);
+  SAME(Call({"SELECT a FROM 'seven.parquet'"}).out, "a\n-\n7\n");
+#endif
+  CHECK(code("- <&- > out.txt 2> error.txt") == 2);
+  CHECK(Contents("error.txt").starts_with("cannot read the standard input: "));
+  CHECK(code("\"SELECT 1 AS a\" <&- > out.txt 2>&-") == 0);
+  SAME(Contents("out.txt"), "a\n-\n1\n");
+}
 #endif
 }  // namespace
 
@@ -393,6 +415,7 @@ int main(int count, char** arguments) {
   RUN(InTheBackgroundItIgnoresCtrlC());
   RUN(AClosedPipeEndsIt());
   RUN(AFullDiskIsAnError());
+  RUN(AClosedStreamIsAnError());
 #endif
   fs::current_path(folder.parent_path());
   fs::remove_all(folder);
