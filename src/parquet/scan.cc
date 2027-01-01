@@ -4131,7 +4131,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         ColumnReader reader(budget_, context.decoder, type, field.nullable, group.rows, Codec::Uncompressed, {});
         reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
             budget_, context.decoder, field, type, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start,
-            plan_.schema().fields[c].name, path, plan_.hidden.get(), group.ordinal));
+            plan_.schema().fields[c].name, path, plan_.hidden.get(), group.ordinal, CancelOf(query)));
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
@@ -4263,7 +4263,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
                         context.begin, context.end, hidden_, !context.host ? std::function<void()>{} : [&] {
                           FetchIndexes(query, context, group, std::span(selected_).subspan(eager_columns_), 0);
                         },
-                        &mask_error);
+                        &mask_error, CancelOf(query));
           if (use_bounds) {
             uint64_t left = selection.locations.empty() ? context.end - context.begin : 0;  // Without any, all pages are left.
             for (const auto& [begin, end] : selection.ranges) left += end - begin;

@@ -186,8 +186,9 @@ struct NestedReader::Assembly {
   // Turns the levels of each page into rows of the fields above the leaf.
   struct Levels final : PageLevels {
     Levels(std::pmr::memory_resource* r, const ParquetLeaf& leaf, const HiddenRows* hidden, uint64_t first_row,
-           uint64_t end_row)
-        : PageLevels(r, leaf), steps(r), hidden(hidden), next_row(first_row), end_row(end_row), hidden_cursor(r) {
+           uint64_t end_row, HiddenRows::CancelCheck cancelled = {})
+        : PageLevels(r, leaf), steps(r), hidden(hidden), cancelled(cancelled),
+          next_row(first_row), end_row(end_row), hidden_cursor(r) {
       if (hidden) hidden_cursor.Reset(hidden->From(first_row));
     }
     std::pmr::vector<LevelStep> steps;
@@ -197,6 +198,7 @@ struct NestedReader::Assembly {
     // Only for text of which some rows are hidden. Then `repetitions` says after Take() which of the events with a
     // leaf value on this page are of a row to see.
     const HiddenRows* hidden;
+    HiddenRows::CancelCheck cancelled;
     uint64_t next_row, end_row;
     HiddenRows::Cursor hidden_cursor;
     bool row_hidden = false;
@@ -207,7 +209,7 @@ struct NestedReader::Assembly {
       for (auto& repetition : repetitions) {
         if (!repetition) {
           if (next_row >= end_row) Invalid("Parquet nested page has more rows than the row group");
-          row_hidden = hidden->IsHidden(hidden_cursor, next_row, end_row);
+          row_hidden = hidden->IsHidden(hidden_cursor, next_row, end_row, cancelled);
           ++next_row;
         }
         repetition = !row_hidden;
@@ -281,9 +283,11 @@ struct NestedReader::Assembly {
 
   Assembly(BudgetResource& resource, std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field, const Type& type, int64_t rows,
            std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer,
-           std::string_view column, std::string_view file, const HiddenRows* hidden, uint64_t first_row)
+           std::string_view column, std::string_view file, const HiddenRows* hidden, uint64_t first_row,
+           HiddenRows::CancelCheck cancelled)
       : budget(std::move(budget)), resource(resource), decoder(decoder), rows(rows), footer(footer), column(column), file(file),
-        hidden(hidden && hidden->Count(first_row, first_row + rows) ? hidden : nullptr), first_row(first_row),
+        hidden(hidden && hidden->Count(first_row, first_row + rows, cancelled) ? hidden : nullptr),
+        cancelled(cancelled), first_row(first_row),
         leaves(leaves), ranges(std::move(ranges)), root(field, type, &resource), scratch(&resource), indices(&resource), visible(&resource), parts(&resource) {}
   std::shared_ptr<QueryBudget> budget;
   BudgetResource& resource;
@@ -291,6 +295,7 @@ struct NestedReader::Assembly {
   int64_t rows, footer;
   std::string_view column, file;
   const HiddenRows* hidden;
+  HiddenRows::CancelCheck cancelled;
   uint64_t first_row;
   std::span<const NestedLeaf> leaves;
   std::vector<ColumnRange> ranges;
@@ -312,7 +317,7 @@ struct NestedReader::Assembly {
     range.Validate(range.values, footer);
     input = PageInput(budget, range.offset, range.length);
     levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row,
-                   first_row + static_cast<uint64_t>(rows));
+                   first_row + static_cast<uint64_t>(rows), cancelled);
     values = &root;
     int16_t definition = 0, repetition = 0;
     for (const auto child : path.children) {
@@ -354,10 +359,11 @@ struct NestedReader::Assembly {
 NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field,
                            const Type& type, int64_t rows, std::span<const NestedLeaf> leaves,
                            std::vector<ColumnRange> ranges, int64_t footer, std::string_view column, std::string_view file,
-                           const HiddenRows* hidden, uint64_t first_row)
+                           const HiddenRows* hidden, uint64_t first_row, HiddenRows::CancelCheck cancelled)
     : resource_(budget),
       assembly_(std::allocate_shared<Assembly>(std::pmr::polymorphic_allocator<Assembly>(&resource_),
-          resource_, std::move(budget), decoder, field, type, rows, leaves, std::move(ranges), footer, column, file, hidden, first_row)) {}
+          resource_, std::move(budget), decoder, field, type, rows, leaves, std::move(ranges), footer, column, file,
+          hidden, first_row, cancelled)) {}
 NestedReader::~NestedReader() = default;
 bool NestedReader::owns_decoder() const {
   return assembly_ && assembly_->reader && assembly_->reader->owns_decoder();

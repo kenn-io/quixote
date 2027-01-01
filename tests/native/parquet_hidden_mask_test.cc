@@ -23,11 +23,15 @@
 #include <vector>
 
 #include "check.h"
+#include "parquet/file.h"
 #include "parquet_files.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -132,6 +136,48 @@ std::vector<std::byte> MakeEmptyFixture(Session& session) {
 }
 
 std::vector<std::string> RowsOf(const Table& table) { return Rows(table); }
+
+// In-memory parquet_scan::File so ScanInParts can pass a smaller range_rows threshold
+// without disk I/O and with IsSlow() == false (matching MemoryFile).
+class InMemoryScanFile final : public detail::parquet_scan::File {
+ public:
+  InMemoryScanFile(std::shared_ptr<const std::vector<std::byte>> bytes, std::string name)
+      : bytes_(std::move(bytes)), name_(std::move(name)) {}
+  int64_t size() const override { return static_cast<int64_t>(bytes_->size()); }
+  std::string_view path() const override { return name_; }
+  bool CanReadAvailable() const noexcept override { return true; }
+  std::size_t ReadAvailable(int64_t offset, std::span<std::byte> out) const override {
+    Read(offset, out);
+    return out.size();
+  }
+  void Read(int64_t offset, std::span<std::byte> out) const override {
+    if (offset < 0 || static_cast<uint64_t>(offset) + out.size() > bytes_->size())
+      throw EngineError(ErrorCode::IO, "read past end");
+    std::memcpy(out.data(), bytes_->data() + offset, out.size());
+  }
+
+ private:
+  std::shared_ptr<const std::vector<std::byte>> bytes_;
+  std::string name_;
+};
+
+// ScanParquet over one in-memory buffer with a smaller row-range split threshold so split
+// row-group execution (ParquetScan.RowRange) is exercised on small test fixtures.
+Query ScanInParts(const Session& session, std::shared_ptr<const std::vector<std::byte>> bytes, std::string name,
+                  std::vector<RowRange> hidden, std::shared_ptr<const RowMask> mask, uint32_t range_rows) {
+  using namespace detail;
+  auto file = std::make_shared<InMemoryScanFile>(std::move(bytes), std::move(name));
+  return QueryAccess::Make(
+      session,
+      std::make_shared<Input>(parquet_scan::MakeScan(
+          {{.file = std::move(file), .hidden = std::move(hidden), .hidden_mask = std::move(mask)}},
+          RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), std::nullopt, range_rows)));
+}
+
+size_t SplitSpanCount(const QueryProfile& profile) {
+  return static_cast<size_t>(std::ranges::count_if(
+      profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; }));
+}
 
 template <class F>
 void ExpectError(ErrorCode code, std::string_view needle, F&& fn) {
@@ -500,16 +546,51 @@ void CancelAndConcurrentStress() {
       ExpectError(ErrorCode::Cancelled, "", [&] { (void)s.Sql("SELECT sum(id) FROM big").Collect({.max_contexts = 1}); });
       CHECK(m->calls.load() == 2);
     }
+    // NestedReader constructor Count walk on a nested column (would take 25 windows unless interrupted at call 2).
+    {
+      auto nested_out = std::make_shared<MemoryOutput>();
+      (void)WriteParquet(
+          session.Sql("SELECT range AS id, ['v_' || CAST(range AS VARCHAR)] AS tags FROM range(0, " +
+                      std::to_string(kBig) + ")"),
+          nested_out, {.compression = ParquetCompression::Uncompressed, .row_group_rows = static_cast<uint32_t>(kBig)});
+      auto f_nested = MemoryFile(nested_out->bytes, std::make_shared<std::vector<std::byte>>(nested_out->bytes),
+                                 "big_nested.parquet");
+      Session s(rt, 64 * MiB);
+      auto m = std::make_shared<CancelOnSecondMark>(&s);
+      s.RegisterQuery("nested_big", ScanParquet(s, {{.file = f_nested, .hidden_mask = m}}));
+      ExpectError(ErrorCode::Cancelled, "",
+                  [&] { (void)s.Sql("SELECT count(list_length(tags)) FROM nested_big").Collect({.max_contexts = 1}); });
+      CHECK(m->calls.load() == 2);
+    }
+    // SelectPages Count walk when runtime key filter prunes a 20,000-row page under profiling
+    // (would take 5+ windows across pruned pages unless interrupted at call 2).
+    {
+      auto paged_out = std::make_shared<MemoryOutput>();
+      (void)WriteParquet(
+          session.Sql("SELECT range AS id, range * 2 AS v FROM range(0, " + std::to_string(kBig) + ")"), paged_out,
+          {.compression = ParquetCompression::Uncompressed,
+           .row_group_rows = static_cast<uint32_t>(kBig),
+           .page_rows = 20'000});
+      auto f_paged = MemoryFile(paged_out->bytes, std::make_shared<std::vector<std::byte>>(paged_out->bytes),
+                                "big_paged.parquet");
+      Session s(rt, 64 * MiB);
+      auto m = std::make_shared<CancelOnSecondMark>(&s);
+      s.RegisterQuery("paged_big", ScanParquet(s, {{.file = f_paged, .hidden_mask = m}}));
+      ExpectError(ErrorCode::Cancelled, "", [&] {
+        (void)s.Sql("SELECT sum(b.v) FROM paged_big b JOIN (SELECT 0 AS id) p ON b.id = p.id")
+            .Collect({.max_contexts = 1, .profile = true});
+      });
+      CHECK(m->calls.load() == 2);
+    }
   }
 
   // 5c. Large single row group (> 4096 rows): multi-window cache refills, 10,000-row hidden run, and split execution.
   {
     constexpr int64_t kLarge = 20'000;
-    auto large_bytes = MakeFixture(session, 0, kLarge, kLarge);
-    auto f_large = MemoryFile(large_bytes, std::make_shared<std::vector<std::byte>>(large_bytes), "large.parquet");
+    auto large_bytes = std::make_shared<std::vector<std::byte>>(MakeFixture(session, 0, kLarge, kLarge));
     auto large_mask = std::make_shared<FnMask>(
         kLarge, [](uint64_t r) { return (r >= 2000 && r < 12000) || (r % 11 == 0); }, true);
-    session.RegisterQuery("large", ScanParquet(session, {{.file = f_large, .hidden_mask = large_mask}}));
+    session.RegisterQuery("large", ScanInParts(session, large_bytes, "large.parquet", {}, large_mask, 2000));
     int64_t want_c = 0, want_s = 0, want_t = 0;
     for (int64_t r = 0; r < kLarge; ++r) {
       const uint64_t u = static_cast<uint64_t>(r);
@@ -518,8 +599,15 @@ void CancelAndConcurrentStress() {
       want_s += r;
       if (u % 5 != 0) ++want_t;
     }
-    CHECK(RowsOf(session.Sql("SELECT count(*), sum(id) FROM large").Collect({.max_contexts = 4})) ==
-          std::vector<std::string>{std::to_string(want_c) + "|" + std::to_string(want_s)});
+    const auto split_tbl = session.Sql("SELECT count(*), sum(id) FROM large").Collect({.max_contexts = 4, .profile = true});
+    CHECK(RowsOf(split_tbl) == std::vector<std::string>{std::to_string(want_c) + "|" + std::to_string(want_s)});
+    const auto split_profile = split_tbl.profile();
+    CHECK(split_profile.has_value());
+    CHECK(SplitSpanCount(*split_profile) >= 2);
+    uint64_t split_rows = 0;
+    for (const auto& span : split_profile->spans)
+      if (span.name == "ParquetScan.RowRange") split_rows += span.rows;
+    CHECK(split_rows == static_cast<uint64_t>(want_c));
     CHECK(RowsOf(session.Sql("SELECT count(*), sum(list_length(tags)) FROM large WHERE tags IS NOT NULL")
                      .Collect({.max_contexts = 4})) ==
           std::vector<std::string>{std::to_string(want_t) + "|" + std::to_string(want_t * 2)});
@@ -573,8 +661,7 @@ void RandomRangeMaskEquivalence() {
   auto rt = MakeTestRuntime({4, 2, 128 * MiB});
   Session session(rt, 64 * MiB);
   constexpr int64_t kRows = 12'000;  // 10,000-row split RG + 2,000-row RG (> 4096 cache window).
-  auto bytes = MakeFixture(session, 0, kRows, 10'000);
-  auto f = MemoryFile(bytes, std::make_shared<std::vector<std::byte>>(bytes), "rand_equiv.parquet");
+  auto bytes = std::make_shared<std::vector<std::byte>>(MakeFixture(session, 0, kRows, 10'000));
 
   auto to_ranges = [](const std::vector<uint8_t>& bits) {
     std::vector<RowRange> out;
@@ -621,10 +708,9 @@ void RandomRangeMaskEquivalence() {
     auto part_mask = std::make_shared<FnMask>(
         kRows, [split_mask_bits](uint64_t r) { return split_mask_bits[r] != 0; }, !provide_count);
 
-    session.RegisterQuery("as_ranges", ScanParquet(session, {{.file = f, .hidden = full_ranges}}));
-    session.RegisterQuery("as_mask", ScanParquet(session, {{.file = f, .hidden_mask = full_mask}}));
-    session.RegisterQuery("as_both",
-                          ScanParquet(session, {{.file = f, .hidden = part_ranges, .hidden_mask = part_mask}}));
+    session.RegisterQuery("as_ranges", ScanInParts(session, bytes, "rand_equiv.parquet", full_ranges, {}, 2000));
+    session.RegisterQuery("as_mask", ScanInParts(session, bytes, "rand_equiv.parquet", {}, full_mask, 2000));
+    session.RegisterQuery("as_both", ScanInParts(session, bytes, "rand_equiv.parquet", part_ranges, part_mask, 2000));
 
     const char* templates[]{
         "SELECT count(*), count(id) FROM %s",
@@ -634,7 +720,8 @@ void RandomRangeMaskEquivalence() {
         "SELECT id %% 17 AS g, count(*), sum(id), count(opt_v), sum(list_length(tags)) FROM %s GROUP BY g ORDER BY g",
         "SELECT id, txt FROM %s WHERE id >= 2500 AND id < 8500 ORDER BY id LIMIT 10",
     };
-    const ExecutionOptions opts{.max_contexts = 4};
+    const ExecutionOptions opts{.max_contexts = 4, .profile = true};
+    size_t mask_splits = 0, both_splits = 0;
     for (const char* tmpl : templates) {
       auto format = [&](const char* tbl) {
         std::string s = tmpl;
@@ -643,12 +730,18 @@ void RandomRangeMaskEquivalence() {
         for (size_t pp; (pp = s.find("%%")) != std::string::npos;) s.replace(pp, 2, "%");
         return s;
       };
-      const auto r_ranges = RowsOf(session.Sql(format("as_ranges")).Collect(opts));
-      const auto r_mask = RowsOf(session.Sql(format("as_mask")).Collect(opts));
-      const auto r_both = RowsOf(session.Sql(format("as_both")).Collect(opts));
-      CHECK(r_mask == r_ranges);
-      CHECK(r_both == r_ranges);
+      const auto t_ranges = session.Sql(format("as_ranges")).Collect(opts);
+      const auto t_mask = session.Sql(format("as_mask")).Collect(opts);
+      const auto t_both = session.Sql(format("as_both")).Collect(opts);
+      CHECK(RowsOf(t_mask) == RowsOf(t_ranges));
+      CHECK(RowsOf(t_both) == RowsOf(t_ranges));
+      const auto p_mask = t_mask.profile();
+      const auto p_both = t_both.profile();
+      if (p_mask) mask_splits += SplitSpanCount(*p_mask);
+      if (p_both) both_splits += SplitSpanCount(*p_both);
     }
+    CHECK(mask_splits > 0);
+    CHECK(both_splits > 0);
   }
 }
 }  // namespace

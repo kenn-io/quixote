@@ -920,7 +920,8 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
                  std::span<const size_t> selected, size_t eager,
                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
-                 const HiddenRows* hidden, const std::function<void()>& before_rest, bool* mask_error) {
+                 const HiddenRows* hidden, const std::function<void()>& before_rest, bool* mask_error,
+                 HiddenRows::CancelCheck cancelled) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
   filters.reserve(eager);
@@ -986,7 +987,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       uint64_t dropped = 0;
       if (hidden) {
         if (mask_error) *mask_error = true;
-        dropped = hidden->Count(group.ordinal + start, group.ordinal + end);
+        dropped = hidden->Count(group.ordinal + start, group.ordinal + end, cancelled);
         if (mask_error) *mask_error = false;
       }
       runtime_pruned += rows - dropped;

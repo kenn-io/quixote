@@ -153,10 +153,13 @@ class HiddenRows {
   }
 
   // Single-row visibility check for NestedReader, amortized over 4096-row cached windows.
-  bool IsHidden(Cursor& cursor, uint64_t row, uint64_t limit) const {
+  bool IsHidden(Cursor& cursor, uint64_t row, uint64_t limit, CancelCheck cancelled = {}) const {
     if (masks_.empty()) return NextVisible(cursor.at, row) != row;
     if (row >= limit) return false;
-    if (row < cursor.cache_begin || row >= cursor.cache_end) FillCache(cursor, row, limit);
+    if (row < cursor.cache_begin || row >= cursor.cache_end) {
+      if (cancelled()) throw EngineError(ErrorCode::Cancelled, "query cancelled");
+      FillCache(cursor, row, limit);
+    }
     const uint32_t bit = static_cast<uint32_t>(row - cursor.cache_begin);
     return ((cursor.cache[bit / 64] >> (bit % 64)) & 1) != 0;
   }
