@@ -214,6 +214,8 @@ struct OutputState {
   // Set during planning, if the rows come straight from a table in memory: how many such tables the query has whose rows can stay in the
   // next stages. Copies of them share the memory, see CopiesFit.
   uint32_t kept_tables = 0;
+  // The rows become a stored table, which later queries group by its columns: see TextEntries. Null for other results.
+  std::shared_ptr<StoredNumbers> stored;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.

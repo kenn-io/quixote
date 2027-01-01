@@ -551,7 +551,7 @@ void ColumnReader::FinishPage(Page page) {
     dictionary_ = page_.Slice(0, dictionary_bytes);
     dictionary_size_ = page.num_values;
     if (physical_.stored && dictionary_size_) {
-      auto wide = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * encoding_.bytes);
+      auto wide = MutableBuffer::Allocate(budget_, CheckedSize(dictionary_size_, encoding_.bytes));
       Convert({dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
       dictionary_ = std::move(wide).Freeze();
     }
@@ -569,7 +569,7 @@ void ColumnReader::FinishPage(Page page) {
         const bool narrow = i == dictionary_size_;
         if (!narrow && !physical_.big_endian) return;
         try {
-          auto packed = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * (narrow ? 4 : 8));
+          auto packed = MutableBuffer::Allocate(budget_, CheckedSize(dictionary_size_, narrow ? 4 : 8));
           const auto pack = [&]<class T>(T* out) {
             for (uint32_t j = 0; j < dictionary_size_; ++j) out[j] = static_cast<T>(value(j));
           };
@@ -1352,7 +1352,7 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
       suffix_bytes += suffix;
     }
     if (uint64_t(suffix_bytes) != data.size()) Invalid("delta string payload size mismatch");
-    auto values = MutableBuffer::Allocate(budget_, ends[suffixes.size()]);
+    auto values = MutableBuffer::Allocate(budget_, CheckedSize(static_cast<uint64_t>(ends[suffixes.size()])));
     for (size_t i = 0; i < suffixes.size(); ++i) {
       const auto prefix = prefixes[i];
       if (prefix) std::memcpy(values.data() + ends[i], values.data() + ends[i - 1], prefix);

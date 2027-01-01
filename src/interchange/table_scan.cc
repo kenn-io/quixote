@@ -2156,12 +2156,14 @@ std::shared_ptr<const RegisteredScan> CaptureRegisteredScan(std::shared_ptr<cons
   uint64_t total_rows = 0;
   for (const auto& array : batches->arrays) {
     if (array.null_count < -1 || array.null_count > array.length || array.n_buffers != 1 || !array.buffers ||
-        array.offset + array.length > (INT64_MAX - 7))
+        array.offset < 0 || array.length < 0 || array.length > (INT64_MAX - 7) - array.offset)
       throw EngineError(ErrorCode::Invalid, "invalid or released Arrow array");
     if (array.dictionary) throw EngineError(ErrorCode::NotImplemented, "dictionary arrays are unsupported");
     if (array.null_count > 0 && !array.buffers[0])
       throw EngineError(ErrorCode::Invalid, "nulls require a validity buffer");
     if (array.buffers[0]) {
+      const uint64_t uend = static_cast<uint64_t>(array.offset) + static_cast<uint64_t>(array.length);
+      (void)CheckedSize(uend / 8 + (uend % 8 != 0));
       const auto* bits = static_cast<const uint8_t*>(array.buffers[0]);
       for (int64_t i = 0; i < array.length; ++i) {
         if (!bits::GetBit(bits, array.offset + i))

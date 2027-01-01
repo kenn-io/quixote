@@ -3580,7 +3580,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   auto resolve_gb_expr = [&](const ExprAst& g) -> ExprAst {
     if (g.kind == ExprKind::Number && !g.flag) {
       const int64_t idx = ParseSqlInt64(g.text, g.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > items.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > items.size()) {
         Fail(g.pos, "GROUP BY position " + std::to_string(idx) + " is out of range");
       }
       const auto& target = items[static_cast<size_t>(idx - 1)].expr;
@@ -4360,7 +4360,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   for (const auto& o : eff_order_by) {
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
         Fail(o.expr.pos, "ORDER BY position " + std::to_string(idx) + " is out of range");
       }
       sort_keys.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
@@ -4407,7 +4407,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   for (const auto& d : eff_distinct_on) {
     if (d.kind == ExprKind::Number && !d.flag) {
       const int64_t idx = ParseSqlInt64(d.text, d.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
         Fail(d.pos, "DISTINCT ON position " + std::to_string(idx) + " is out of range");
       }
       push_distinct_on(out_cols[static_cast<size_t>(idx - 1)].physical);
@@ -4746,7 +4746,7 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
       RequireOneOutput(o.expr, false, written, std::vector<bool>(written.size()));
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-        if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+        if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
           Fail(o.expr.pos, "ORDER BY position out of range");
         }
         order.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
@@ -5102,7 +5102,7 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggreg
     for (const auto& o : ExpandOrderByAll(ast.order_by, rel.columns.size())) {
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-        if (idx < 1 || static_cast<size_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
+        if (idx < 1 || static_cast<uint64_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
         keys.push_back({rel.columns[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
       } else {
         RefuseOuterRead(st, o.expr, rel.columns);
@@ -5834,9 +5834,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     out.profile = false;  // A statement that returns no rows has no place for one, and it would take memory beside the limit.
     return out;
   };
-  auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
+  auto collect = [&](const Query& q, ExecutionOptions opts, bool stored = false) -> Table {
     check_cancelled();
-    auto running = detail::QueryAccess::StartCollect(q, opts);
+    auto running = detail::QueryAccess::StartCollect(q, opts, stored);
     error_stands = true;
     // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
     const auto on_cancel = active.token().OnCancel(running.Canceller());
@@ -5846,6 +5846,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       detail::ThrowCancelled();
     }
     Table table = running.Finish();
+    if (stored) SettleEntries(table);
     error_stands = false;
     run.held += running.HandedOver();
     return table;
@@ -5979,7 +5980,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *ct->query).query; });
       // The rows can come from columns that hold no null. The columns of the new table can, as after
       // CREATE TABLE with their types.
-      table = collect(detail::QueryAccess::Nullable(planned), options);
+      table = collect(detail::QueryAccess::Nullable(planned), options, true);
     } else {
       table = Table::FromBatches(ColumnsOf(*ct), {});
     }
@@ -6052,7 +6053,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return {std::nullopt, write->Write(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
-      rows = detail::WithSchema(run.collect(prepared.query), prepared.schema);
+      rows = detail::WithSchema(collect(prepared.query, rest(), true), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
