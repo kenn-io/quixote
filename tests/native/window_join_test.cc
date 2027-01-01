@@ -26,11 +26,15 @@ struct SmallSteps {
   SmallSteps(size_t probe, size_t build, unsigned block_bits) {
     detail::series_step_rows = {probe, build, probe % 2 ? 0U : 65536U};
     detail::window_frame_block_bits = block_bits;
+    // So some of the left sides are few rows, and others are more than that.
+    if (probe % 3) detail::FewRows().rows = 2 * probe;
   }
   ~SmallSteps() {
     detail::series_step_rows = {};
     detail::window_frame_block_bits = 12;
+    detail::FewRows().rows = few;
   }
+  const uint64_t few = detail::FewRows().rows;
 };
 
 const Schema kSchema{{{"sym", Type::Int64, true, {}}, {"ts", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};

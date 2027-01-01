@@ -845,6 +845,12 @@ into memory. The last digits of a
 floating-point sum or average can depend on the order of the left rows and on how they
 are divided into batches.
 
+**With few left rows, a long table on the right costs little.** Up to about a million of them, the join reads the left side
+first. Of the right one it then takes only the times and keys that these rows need. Of a file that says which times each of
+its row groups has, it reads only those row groups. The same holds for `asof_join()`, and most of all with `within`: without
+that, the match can be as old as you like, so only the later rows are left out. `valid_at_start=True` and `time_mean()` also
+need an older row.
+
 **`valid_at_start=True` also takes the row that was still valid when the range begins:** the last one before the
 start, unless one lies exactly there. A quote holds until the next one comes, so a range in which
 nothing arrives still has a price:

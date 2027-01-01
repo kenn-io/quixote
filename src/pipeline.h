@@ -114,6 +114,12 @@ struct OutputState {
   }
   std::optional<Batch> TakeBatch(bool* wake_producer = nullptr, uint64_t* ordinal = nullptr) {
     std::optional<Batch> first;
+    if (next_returned < returned.size()) {
+      first.emplace(std::move(returned[next_returned++]));
+      if (next_returned == returned.size()) returned.clear(), next_returned = 0;
+      has_batch.store(batch.has_value() || !returned.empty(), std::memory_order_release);
+      return first;
+    }
     first.swap(batch);
     if (ordinal) *ordinal = batch_ordinal;
     if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
@@ -128,6 +134,11 @@ struct OutputState {
     if (wake_producer && first && 2 * Count() <= max_buffered && (!max_buffered_rows || 2 * buffered_rows <= max_buffered_rows))
       *wake_producer |= std::exchange(producer_blocked, false);
     return first;
+  }
+  // For a consumer that has looked at some batches first. It gets them again, before all others. They take none of the producer's room.
+  void GiveBack(std::pmr::vector<Batch> batches) {
+    returned = std::move(batches);
+    if (!returned.empty()) has_batch.store(true, std::memory_order_release);
   }
   // A grouping that gives out its groups, and a join with a complete build side, hold their memory whether or not the
   // next stage takes rows. The stage before this one calls Hold() once it has got that far. `batches` is what it holds
@@ -161,6 +172,8 @@ struct OutputState {
   std::vector<std::optional<Batch>> extra;
   std::vector<uint64_t> extra_ordinals;
   size_t extra_head = 0, extra_count = 0;
+  std::pmr::vector<Batch> returned;
+  size_t next_returned = 0;
   std::atomic<bool> has_batch{false};
   std::atomic<bool> caller_waits{false};  // The caller of a stream has asked for rows, and there are none yet.
   size_t max_buffered = 1;

@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+// A window join or an as-of join with few left rows tells the scan on its right side which times and keys it needs, see
+// timeseries/left_first.h. That changes what is read, and no answer. So every join here also runs without it, and that answer is right.
+// The random joins in window_join_test and asof_join_test, which know their answers, run with few rows and with more, too.
+#include <algorithm>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "quixote/parquet.h"
+#include "quixote/profile.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "show_row.h"
+#include "test_platform.h"
+#include "timeseries/left_first.h"
+#include "timeseries/series_probe.h"
+
+using namespace quixote;
+
+namespace {
+struct Few {
+  explicit Few(uint64_t rows) { detail::FewRows().rows = rows; }
+  ~Few() { detail::FewRows().rows = usual; }
+  const uint64_t usual = detail::FewRows().rows;
+};
+struct Answer {
+  std::vector<std::string> rows;
+  uint64_t taken = 0, skipped = 0;  // the right rows that the join gets, and the row groups that the last scan does not read
+};
+Answer Run(const Query& query) {
+  const auto table = query.Collect({.profile = true});
+  Answer out;
+  for (const auto& batch : table.batches())
+    for (uint64_t row = 0; row < batch.num_rows(); ++row) out.rows.push_back(detail::ShowRow(batch, row));
+  for (const auto& op : table.profile()->operators) {
+    if (op.name == "WindowJoin" || op.name == "AsofJoin") out.taken = op.build_rows;
+    if (op.name == "ParquetScan") out.skipped = op.row_groups_pruned;
+  }
+  return out;
+}
+FrameBound Seconds(int64_t n) { return {n, "second"}; }
+
+// A quote each second from 10:00 to 10:50, for three symbols in turn, in a table and in files with and without the smallest and the largest times.
+// A file has 30 row groups. There is a trade every ten seconds from 10:10:00 to 10:11:50, for two of the symbols.
+struct Tables {
+  explicit Tables(const std::string& folder) {
+    EnableParquetSql(session);
+    session.Execute("CREATE TABLE memory AS SELECT range % 3 AS k, 's' || range % 3 AS sym, TIMESTAMP '2026-01-05 10:00:00' + range * INTERVAL 1 SECOND AS ts, range % 7 AS bid FROM range(3000)");
+    session.Execute("CREATE TABLE trades AS SELECT range % 2 AS k, 's' || range % 2 AS sym, TIMESTAMP '2026-01-05 10:10:00' + range * INTERVAL 10 SECOND AS at FROM range(12)");
+    const auto path = folder + "/quotes.parquet";
+    WriteParquet(session.Sql("SELECT * FROM memory"), path, {.row_group_rows = 100, .page_rows = 50});
+    session.Execute("CREATE VIEW file AS SELECT * FROM read_parquet('" + path + "')");
+  }
+  Session session{Runtime::Make({2, 1, 256 << 20}), 128 << 20};
+};
+
+struct Case {
+  std::string name;
+  Query query;
+  uint64_t taken, skipped;
+};
+void Check(const std::vector<Case>& cases, bool file) {
+  for (const auto& test : cases) {
+    const auto all = [&] { const Few none(0); return Run(test.query); }();
+    const auto some = Run(test.query);
+    const auto need = [&](bool good, const std::string& what) { if (!good) throw std::runtime_error(test.name + (file ? " over a file: " : " over a table: ") + what); };
+    need(!all.rows.empty() || test.name == "no left rows", "no rows");
+    need(some.rows == all.rows, "another answer");
+    need(all.taken == 3000, "without it the join got " + std::to_string(all.taken) + " rows");
+    need(some.taken == test.taken, "the join got " + std::to_string(some.taken) + " rows");
+    need(!file || some.skipped == test.skipped, "the scan left out " + std::to_string(some.skipped) + " row groups");
+  }
+}
+
+void TheRightSideGivesWhatCounts(Session& session) {
+  const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids")}, mean{Col("bid").TimeMean().Alias("mean")};
+  const auto trades = session.Sql("SELECT * FROM trades"), one = session.Sql("SELECT * FROM trades WHERE k = 1"), none = session.Sql("SELECT * FROM trades WHERE k > 1"),
+             missing = session.Sql("SELECT k, sym, if(k = 9, at, NULL) AS at FROM trades"), ends = session.Sql("SELECT *, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM trades");
+  for (const bool file : {false, true}) {
+    const auto quotes = session.Sql(std::string("SELECT k, sym, ts, bid FROM ") + (file ? "file" : "memory"));
+    const auto window = [&](const Query& left, TimeRange range, const std::string& by = "k", const std::vector<Expr>& what = {}) {
+      return left.WindowJoin(quotes, {by}, {by}, "at", "ts", what.empty() ? sums : what, std::move(range));
+    };
+    const auto asof = [&](const Query& left, AsofOptions options, const std::string& by = "k") { return left.AsofJoin(quotes, {by}, {by}, "at", "ts", std::move(options)); };
+    const auto held = [](FrameBound age) { return TimeRange{.start = Seconds(-30), .end = Seconds(0), .valid_at_start = true, .valid_for = std::move(age)}; };
+    // The trades need the symbols 0 and 1, and only a number has a range. So two of three quotes are left: 94 of the 141 from 10:09:30 to 10:11:50.
+    Check({{"a window", window(trades, {Seconds(-30), Seconds(0)}), 94, 27},
+           {"a window by a text", window(trades, {Seconds(-30), Seconds(0)}, "sym"), 141, 27},
+           {"a window by one text", window(one, {Seconds(-30), Seconds(0)}, "sym"), 44, 27},
+           {"a window without a start", window(trades, {{}, Seconds(0)}), 474, 22},
+           {"a window without an end", window(trades, {Seconds(0), {}}), 1600, 6},
+           {"a window whose ends are columns", ends.WindowJoin(quotes, {"k"}, {"k"}, "", "ts", sums, {Col("a"), Col("b")}), 91, 27},
+           {"the row that is valid at the start", window(trades, held({})), 474, 22},
+           {"that row if it is not too old", window(trades, held(Seconds(15))), 104, 27},
+           {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 474, 22},
+           {"the last quote", asof(trades, {}), 474, 22},
+           {"the last quote of ten seconds", asof(trades, {.within = Seconds(10)}), 80, 27},
+           {"the next quote", asof(trades, {.forward = true}), 1600, 6},
+           {"the next quote of ten seconds", asof(trades, {.forward = true, .within = Seconds(10)}), 81, 28},
+           {"the last quote of one text", asof(one, {.within = Seconds(10)}, "sym"), 37, 28},
+           {"no left rows", window(none, {Seconds(-30), Seconds(0)}), 0, 0},
+           {"no times", window(missing, {Seconds(-30), Seconds(0)}), 0, 0}},
+          file);
+    // As many rows as the limit are few, and one more is not.
+    for (const uint64_t limit : {12, 11}) {
+      const Few few(limit);
+      Check({{"twelve rows with a limit of " + std::to_string(limit), window(trades, {Seconds(-30), Seconds(0)}), limit == 12 ? 94U : 3000U, limit == 12 ? 27U : 0U}}, file);
+    }
+  }
+}
+}  // namespace
+
+int main() {
+  const auto dir = MakeTestDirectory("quixote-few-left-rows");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  Tables tables(dir.generic_string());
+  RUN(TheRightSideGivesWhatCounts(tables.session));
+}

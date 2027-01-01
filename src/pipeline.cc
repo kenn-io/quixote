@@ -7,6 +7,7 @@
 #include "sort.h"
 #include "stored_rows.h"
 #include "timeseries/asof_join.h"
+#include "timeseries/left_first.h"
 #include "timeseries/window_join.h"
 #include "column_range.h"
 #include "topk_cutoff.h"
@@ -8520,7 +8521,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // A shared part does not wait for the join.
     const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
     const auto only_row = pairs ? std::make_shared<OnlyRow>(built) : nullptr;
-    auto right_waiting = OnRightRows(*join, *plans.back(), waiting);
+    auto left_first = join->asof && !join->left.input->shared ? LeftFirst::Make(*join) : nullptr;
+    auto right_waiting = left_first ? left_first->conditions() : OnRightRows(*join, *plans.back(), waiting);
     if (only_row || !waiting.empty()) waiting = BesideRow(*join, *plans.back(), waiting, only_row);
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
                  probe_filters ? probe_filters : filters, choices, std::move(waiting));
@@ -8549,9 +8551,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         build_input = std::make_shared<Input>(std::move(observed));
       }
     }
-    if (!join->left.input->shared)
-      stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
+    const auto right_begin = stages.size();
     AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices, std::move(right_waiting));
+    // It is no use to begin with the left rows if no scan on the right wants to know anything of them.
+    if (left_first && std::ranges::none_of(stages.begin() + static_cast<std::ptrdiff_t>(right_begin), stages.end(), [&](const Stage& stage) {
+          return std::ranges::find(stage.build_gates, left_first->gate()) != stage.build_gates.end();
+        })) left_first = nullptr;
+    if (!left_first && !join->left.input->shared)
+      stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
     if (output->profiler) {
       constexpr const char* kinds[] = {
           "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
@@ -8563,8 +8570,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     left->consumer = right->consumer = stages.size();
     joined->below = {left, right};
-    stages.push_back({join->asof && join->asof->aggregates ? MakeWindowJoinPipeline(join, left, right, joined, built, contexts)
-                      : join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts)
+    stages.push_back({join->asof && join->asof->aggregates ? MakeWindowJoinPipeline(join, left, right, joined, built, contexts, std::move(left_first))
+                      : join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts, std::move(left_first))
                                    : MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters),
                                                       BindSourceBounds(*join), only_row),
                       joined, begin});

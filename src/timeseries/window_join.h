@@ -4,6 +4,7 @@
 #include "../window.h"
 
 namespace quixote::detail {
+class LeftFirst;
 // Aggregates over the right rows of a series whose time lies in a range around that of a left row. The
 // right input of the join has one column for each function, which that function reads. After these come
 // the columns that some functions read besides, such as what an arg_max compares, and then its keys and its
@@ -52,5 +53,5 @@ std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right, 
 
 Invocation MakeWindowJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
-    std::shared_ptr<std::atomic<bool>> built, size_t contexts);
+    std::shared_ptr<std::atomic<bool>> built, size_t contexts, std::shared_ptr<LeftFirst> left_first);
 }  // namespace quixote::detail
