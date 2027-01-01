@@ -529,6 +529,43 @@ void EachStep() {
   EachStepOf("SELECT k % 7 AS a, count(DISTINCT k) AS n FROM t GROUP BY a", kManySeeds);
 }
 
+// One context fails on a row in a scalar table aggregate. Before the runtime hears of that, all others go on until
+// they have nothing to do. None of them may end the aggregate then, because its result would lack the failed rows.
+void AnErrorBeforeTheEnd(bool where_last, uint64_t step_rows) {
+  const struct ResetStep {
+    ~ResetStep() { ReadAheadSettings().step_rows = rows; }
+    const uint64_t rows;
+  } reset{ReadAheadSettings().step_rows.exchange(step_rows)};
+  ForEachOrder("an error in a batch", [&](size_t contexts, uint64_t seed) {
+    Fixture f(seed, contexts);
+    std::vector<Batch> batches = Batches(6, 4);
+    const std::string row = where_last ? "23" : "9";
+    const auto table = Table::FromBatches(kRows, batches);
+    f.session.RegisterTable("u", table);
+    const auto query = f.session.Sql("SELECT sum(CAST(CASE WHEN k = " + row + " THEN 1000 ELSE k END AS TINYINT)) AS s FROM u");
+    const auto& data = QueryAccess::Data(query);
+    const auto output = Channel();
+    std::vector<Invocation> invocations(contexts, MakePipeline(data.input, data.plan, output, false, contexts, kLimit).invoke);
+    size_t failed = 0;
+    bool ended = false;
+    const GiveWayAtOnce others;
+    const auto running = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+      try {
+        return invocations[index](state, index);
+      } catch (const EngineError&) {
+        ++failed;
+        f.made.second->RunOthers();
+        ended = output->finished || output->batch;
+        throw;
+      }
+    }, kLimit, [output] { output->Fail(); }, contexts);
+    std::string message;
+    try { f.made.second->RunToEnd(*running); } catch (const EngineError& error) { message = error.what(); }
+    CHECK(failed == 1 && message.find("overflow") != std::string::npos);
+    CHECK(!ended);
+  }, {2, 5}, 20);
+}
+
 // A batch of numbers that does not belong to the query.
 Batch Numbers(int64_t count, const std::function<int64_t(int64_t row)>& number) {
   const auto ledger = std::make_shared<MemoryLedger>();
@@ -658,6 +695,10 @@ int main() {
     EnoughIsTheEnd();
     NewsRightAfterALook();
     NewsAtAnyMoment();
+    AnErrorBeforeTheEnd(false, 4);
+    AnErrorBeforeTheEnd(true, 4);
+    AnErrorBeforeTheEnd(false, 8);
+    AnErrorBeforeTheEnd(true, 32768);
     AllHelpToSort();
     TablesAreHandedOverInAPause();
     GroupsAreWrittenInAPause();
