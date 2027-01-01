@@ -115,10 +115,13 @@ Each change was measured against the code right before it, mostly on workstation
   it writes the texts out. And with many threads and only a few megabytes of memory for each of them, the threads can wait for each other most of the time.
   `GROUP BY upper(d)` over a million rows takes 110 and not 9 ms, with 16 threads and 40 MiB. The worst that we found is a sort above `EXISTS` on such a
   text: 300,000 rows take 3 seconds and not 0.03 with 32 threads and 6 MiB, and about as long as before with 8 threads. A higher `query_memory_limit` or
-  fewer threads help, and with enough memory all of this takes as long as before (#1484, to be repaired with #1256).
+  fewer threads help, and with enough memory the sort takes as long as before, and the grouping up to a third longer (#1484, to be repaired with #1256).
 - **A filter on the key of a grouping whose values can fail** is tested for each row and not for each group. Mostly that is faster. In the worst case that
   we found it costs 2.3 times the work (#1574).
 - **Counts of different values beside the `min` or `max` of a text** take 1.2 to 1.4 times as long in a few cases, mostly with 64 threads and more (#1547).
+- **`ORDER BY … LIMIT n OFFSET m` with large numbers** over a table in very many tiny pieces is slower if there is little memory and no directory for
+  temporary files, and can be refused where it worked. With 900,000 rows in pieces of 100 and a limit of 60 MiB, `LIMIT 45000 OFFSET 300000` takes about 3
+  seconds and not 0.1 to 0.2. Pieces of 1,000 rows, more memory or a directory for temporary files avoid it (#1526).
 - **The matches of a row can come in another order** after a join with a range that goes to disk, if the query does not ask for one (#1482).
 - **Writing a small Parquet file** wakes all threads. With 128 threads, three rows take 1.8 and not 0.6 ms, and 10,000 rows 3.5 and not 1.4. With 32
   threads, three rows take up to 0.2 ms longer, and with 16 as long as before. From about a million rows on, writing is 2 to 5 times as fast (#1420).
