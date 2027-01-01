@@ -71,6 +71,8 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  // Set during planning. The rows go on to the caller, and all steps on the way hand them on as they come.
+  bool for_caller = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;

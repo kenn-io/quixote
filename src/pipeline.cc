@@ -3884,8 +3884,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // each context that has none, which it can begin at any time.
     bool counts_steps = false;
   };
-  // The result goes to the caller, and not to another stage or to a file.
-  bool ForTheCaller() const { return collect_ || !output_->internal_sink; }
+  // The rows go to the caller, and not to a file or to a step that has to keep them.
+  bool ForTheCaller() const { return collect_ || !output_->internal_sink || output_->for_caller; }
 
   // How many of the rows that this stage takes from a scan the consumer needs, if each of them stays one row and it wants the
   // first ones.
@@ -8475,14 +8475,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   bool takes_first = false;  // Of rows that tie, the one that comes first from the input counts.
   // A limit stops its input early, unless a step in between needs all rows first.
   auto stops = output->may_stop;
-  std::vector<bool> stage_order;
+  std::vector<bool> stage_order, stage_for_caller;
   std::vector<uint8_t> stage_stops;
+  bool for_caller = collect || !output->internal_sink || output->for_caller;
   // Only the rows of a scan, a table or a stream have places that mean something, and those of a join that keeps an order.
   // Others come in any order. What several parts of the query share is kept in the order of its own input.
   const bool has_places = input->scan || input->table || input->source || input->shared || (input->join && input->join->KeepsLeftOrder());
   for (size_t p = 0; p < plans.size(); ++p) {
     const auto& stage = plans[p];
     stage_order.push_back(ordered);
+    stage_for_caller.push_back(for_caller);
+    for_caller = for_caller && KeepsRows(*stage) && !stage->window && !stage->call && !stage->row_limit;
     stage_stops.push_back(stops);
     // So does a window, for example with the number of all rows. If it has keys, the sort below it needs them anyway.
     const auto& below = p + 1 < plans.size() ? plans[p + 1]->schema : input->schema;
@@ -8531,6 +8534,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // for each context needs all of it to get by.
     const bool at_once = contexts > 1 && leaves.size() > 1 && !ordered && !takes_first && !(stops & OutputState::kLimit) &&
         !projection && !quota && HasPlenty(contexts, limit);
+    // One after the other, but each in any order.
+    const bool any_order = contexts > 1 && !at_once && !ordered && !takes_first && !(stops & OutputState::kLimit) && !projection && !quota;
     // Nothing between the union and the result leaves out rows or makes others of them.
     const bool rows_stay = (collect || output->rows_stay) && plans.size() == 1 && !projection && !quota && IsColumnProjection(*plans.back());
     std::vector<UnionBranch> branches;
@@ -8544,6 +8549,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       auto child = projection ? Channel(output->profiler) : branch.channel;
       child->may_stop = stops | (quota ? OutputState::kLimit : 0);
       child->rows_stay = rows_stay;
+      child->for_caller = for_caller;
+      if (any_order) child->ordered_output = false;
       if (at_once) {
         child->ordered_output = false;
         child->accepts_gathered = plans.back()->aggregate || plans.back()->host_groups;
@@ -8595,6 +8602,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       stages.push_back({Timed(channel->op, [open](QueryState& query, size_t) { return open->Invoke(query); }), channel, begin});
       stages.back().parts = std::move(open);
     } else {
+      if (any_order) channel->ordered_output = false;
       stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     }
     input = std::make_shared<Input>(schema, channel);
@@ -8634,6 +8642,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
+    joined->for_caller = left->for_caller = for_caller;
     // Of a limit right above the join, which can have the choice of columns between them.
     const bool chooses = plans.size() > 1 && IsProjection(*plans.back()) && plans.back()->distinct == BoundPlan::Distinct::None;
     joined->wanted_rows = FirstRowsRead(**(plans.end() - (chooses ? 2 : 1)));
@@ -8774,6 +8783,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel(output->profiler);
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+      destination->for_caller = stage_for_caller[std::distance(it, plans.rend()) - 1];
       destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
       const bool by_place = destination->ordered_output && next != plans.rend() && KeepsRowByPlace(**next);
       destination->accepts_gathered = !by_place && next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
