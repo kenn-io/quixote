@@ -1126,7 +1126,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // tables may take a quarter of the free memory for more groups, if the rest of the input is like the rows so far. If nobody
   // knows how many rows come, or more came than were expected, the end can be far away. Call it with the lock.
   bool TablesPay() const {
-    constexpr double kNearTheEnd = 0.75;
+    constexpr double kNearTheEnd = 0.85;
     if (!input_rows_known_ || partition_limit_ <= RadixGroupState::kTightActivateGroups) return false;
     const auto read = static_cast<double>(read_input_.load(std::memory_order_relaxed)) / static_cast<double>(input_rows_);
     if (read < kNearTheEnd || read > 1) return false;

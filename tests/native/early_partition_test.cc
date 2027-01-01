@@ -251,9 +251,9 @@ bool PartitionsFrom(size_t limit, int64_t repeats, uint64_t claimed_rows = Repea
 void ContextsKeepTheirTablesNearTheEnd() {
   CHECK(PartitionsFrom(64, 1) && PartitionsFrom(64, 4));
   // The context that comes first reads all rows, so it has 2,048 groups after half of them.
-  CHECK(PartitionsFrom(2560, 1) && !PartitionsFrom(3200, 1));
+  CHECK(PartitionsFrom(3200, 1) && !PartitionsFrom(3700, 1));
   // More rows come than the scan has said, so the end can be far away.
-  CHECK(PartitionsFrom(3200, 1, 1024));
+  CHECK(PartitionsFrom(3700, 1, 1024));
 }
 
 // 4,096 rows in slices of 64, one after the other. Three of four slices have the same two keys, mostly a 1, and each row of the
@@ -314,7 +314,7 @@ void AnyContextDecidesAlike() {
   for (const auto reader : readers) {
     CHECK(partitions({reader}) && partitions({reader}, " WHERE k <> 1"));
     // The new keys come near the end. That does not depend on how many rows before them a filter has left, or the scan has read.
-    CHECK(!partitions({reader, 50}) && !partitions({reader, 50}, " WHERE k <> 1"));
+    CHECK(!partitions({reader, 56}) && !partitions({reader, 56}, " WHERE k <> 1"));
     CHECK(!partitions({reader, 0, 9 * kRows, 10 * kRows}));
     // Nobody knows how near the end is.
     CHECK(partitions({reader, 0, 1'000'000, {}}));
