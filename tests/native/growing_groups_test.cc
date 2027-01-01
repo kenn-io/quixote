@@ -684,8 +684,8 @@ int main() {
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
     RUN(SetsAreAddedUpAtAnyLimit());
-    RUN(FewContextsAddUpWithLittleMemory(8, 20 << 20, 6));
-    RUN(FewContextsAddUpWithLittleMemory(32, 108 << 20, 18));
+    RUN(FewContextsAddUpWithLittleMemory(8, 16 << 20, 7));
+    RUN(FewContextsAddUpWithLittleMemory(32, 60 << 20, 12));
     RUN(ThreadsWithTablesOfTheirOwn());
     RUN(LaterRowsTakeMore(2, true));
     RUN(LaterRowsTakeMore(4, false));

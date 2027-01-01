@@ -1,0 +1,138 @@
+# count(DISTINCT) of more values than one thread keeps in a table of its own. Every value comes three times.
+
+statement ok
+CREATE TABLE many AS SELECT range AS i, range % 1500 AS g, CASE WHEN range % 1000 < 999 THEN range % 40000 END AS v FROM range(120000)
+
+# Without a key. NULL does not count, and it stands for one of 1000 values.
+foreach value v v::INTEGER v::DECIMAL(12,2) v::DECIMAL(30,2) v::DOUBLE v::REAL v::VARCHAR v*1000003 'a-longer-text-'||v DATE'1970-01-01'+v::INTEGER TIMESTAMP'2020-01-01'+v*INTERVAL'1'MINUTE
+
+query
+SELECT count(DISTINCT ${value}) AS n FROM many
+----
+n int64
+39960
+
+endloop
+
+# Zero and minus zero are one value, and so are all kinds of NaN.
+query
+SELECT count(DISTINCT CASE WHEN i < 30000 THEN i::DOUBLE WHEN i % 4 = 0 THEN -0.0::DOUBLE WHEN i % 4 = 1 THEN 'NaN'::DOUBLE WHEN i % 4 = 2 THEN -('NaN'::DOUBLE) ELSE 0.0::DOUBLE END) AS n FROM many
+----
+n int64
+30001
+
+query
+SELECT sum(DISTINCT v)::BIGINT AS s, avg(DISTINCT v) AS a, count(DISTINCT v) AS n, count(v) AS all_values FROM many
+----
+s int64    a float64  n int64  all_values int64
+799160040  19999.0    39960    119880
+
+# Group 3 has no value at all, and the rows without a key are a group.
+statement ok
+CREATE TABLE keyed AS SELECT CASE WHEN i % 5 < 4 THEN i % 5 END AS k, CASE WHEN i % 5 <> 3 THEN v END AS v, i, i * 3 AS j FROM many
+
+query
+SELECT k, count(DISTINCT v) AS n FROM keyed GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  n int64
+0        8000
+1        8000
+2        8000
+3        0
+NULL     7960
+
+query
+SELECT k, count(DISTINCT v) AS n, sum(DISTINCT v)::BIGINT AS s, count(*) AS r FROM keyed GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  n int64  s int64    r int64
+0        8000     159980000  24000
+1        8000     159988000  24000
+2        8000     159996000  24000
+3        0        NULL       24000
+NULL     7960     159192040  24000
+
+# Each thread has a part of every group.
+query
+SELECT count(*) AS groups, sum(n)::BIGINT AS pairs, min(n) AS least, max(n) AS most FROM (SELECT g, count(DISTINCT i % 37500) AS n FROM many GROUP BY g) q
+----
+groups int64  pairs int64  least int64  most int64
+1500          37500        25           25
+
+# Of each batch a few rows are left.
+query
+SELECT count(DISTINCT v) AS n, count(DISTINCT 'x' || v) AS t FROM many WHERE i % 3 = 1
+----
+n int64  t int64
+39960    39960
+
+# Values that come only once, so that none can be missing anywhere: in few rows, in tables of several threads, and in more rows.
+foreach rows 2000 30000 120000
+
+query
+SELECT count(DISTINCT i) = ${rows} AS numbers, count(DISTINCT 't' || i) = ${rows} AS texts, count(DISTINCT i // 20) = ${rows} // 20 AS few FROM many WHERE i < ${rows}
+----
+numbers boolean  texts boolean  few boolean
+true             true           true
+
+query
+SELECT k, count(DISTINCT i) = ${rows} // 5 AS a FROM keyed WHERE i < ${rows} GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  a boolean
+0        true
+1        true
+2        true
+3        true
+NULL     true
+
+# Several sets for the same groups.
+query
+SELECT k, count(DISTINCT i) = ${rows} // 5 AS a, count(DISTINCT j) = ${rows} // 5 AS b, count(DISTINCT i % 10) AS c, min(i) AS first FROM keyed WHERE i < ${rows} GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  a boolean  b boolean  c int64  first int64
+0        true       true       2        0
+1        true       true       2        1
+2        true       true       2        2
+3        true       true       2        3
+NULL     true       true       2        4
+
+endloop
+
+# The first rows, and neighbors with the same value.
+statement ok
+CREATE TABLE small AS SELECT * FROM (VALUES (0, 0, ''), (1, 0, ''), (0, 1, 'a'), (NULL, 0, 'a'), (NULL, 0, NULL), (1, NULL, 'a')) AS v(k, x, s)
+
+query
+SELECT count(DISTINCT x) AS x, count(DISTINCT s) AS s FROM small
+----
+x int64  s int64
+2        2
+
+query
+SELECT count(DISTINCT s) AS s FROM small
+----
+s int64
+2
+
+query
+SELECT k, count(DISTINCT x) AS x, count(DISTINCT x + 1) AS y FROM small GROUP BY k ORDER BY k NULLS LAST
+----
+k int64  x int64  y int64
+0        2        2
+1        1        1
+NULL     1        1
+
+# Texts of a table, of which a filter leaves some. Each comes in rows that it leaves and in rows that it does not.
+statement ok
+CREATE TABLE texts AS SELECT i, CASE WHEN i % 7 > 0 THEN 'text ' || (i % 20000) END AS s FROM many
+
+query
+SELECT count(DISTINCT s) AS n, count(s) AS rows FROM texts WHERE i >= 50000 AND i < 60000
+----
+n int64  rows int64
+8571     8571
+
+query
+SELECT count(DISTINCT s) AS n FROM texts WHERE i % 1000 = 5
+----
+n int64
+20

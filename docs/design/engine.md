@@ -334,7 +334,25 @@ small part of the memory. A grouping looks at the order too if it takes the firs
 last of rows that tie. SQL does not ask for this: there a join promises no order.
 A downstream limit stops the stages in its own input subtree.
 
-A grouping with `count(DISTINCT x)` and other aggregates runs in one step, with a set of
+`count(DISTINCT x)` without a key has one set of values, and with a key of 64 bits one set of
+pairs of key and `x`. A small set is a table in each context. Once one of these has more than
+8,192 rows, all move to `DistinctParts`, where a hash divides them into partitions. A context
+sends each partition its rows in blocks, and the blocks wait there. From time to time a context makes a pass: it
+adds the rows that the partition keeps to a lookup, adds those that wait, and keeps the new
+ones. The lookup stays with the context and serves one partition after the other, so it
+fits into the cache. A table of its own for each partition took two to three times the
+memory, and to let it grow took longer than all the rest.
+
+A pass is worth it only if it finds repeats, about as many as there are different rows.
+Nobody knows that before, but the hash divides the rows evenly. So one partition in 32 is a
+scout that makes its passes early, and the others go by what it finds. If nearly all rows
+differ, they wait until the input ends, and then each of them goes into a lookup once. Texts
+stay where a context has put them, one after the other in large blocks, and a pass moves only
+those that are new. At the end their number is enough, so nothing moves. From a file or a
+table with a dictionary, a context takes the text of an entry only the first time.
+
+For a count beside other keys or aggregates there are two ways. A grouping with
+`count(DISTINCT x)` and other aggregates runs in one step, with a set of
 values for each group, or in two: by the keys and `x` first, and then by the keys
 (`distinct_steps.h`). With many groups two steps take a fraction of the time, and with few
 they take longer. Only for whole numbers can the statistics of a file tell that there are
@@ -390,7 +408,11 @@ longer. A look at some rows, as for `count(DISTINCT x)`, could find such a query
 wrong, above all if the same rows come again further on, and then one step takes up to hundreds
 of times as long. That is too much to lose for a third.
 
-If `count(DISTINCT x)` is the only aggregate, the first step makes the pairs of keys and `x`
+If `count(DISTINCT x)` is the only aggregate, one step is also faster with one key that is a
+number, as long as the statistics promise no more than a group for 64 rows. Each context
+adds up the pairs of all partitions that it finishes in one table. With more groups, the
+tables of all contexts have most of them, and to put these together takes longer than two
+steps. Then the first step makes the pairs of keys and `x`
 distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
 a tenth of its pairs have a key that no other pair has, there are many keys. Then the keys
 alone choose the partition of a pair (`RadixGroupState::DivideByPrefix`), each partition counts

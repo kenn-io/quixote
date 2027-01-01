@@ -516,7 +516,7 @@ void DistinctCounts(const std::shared_ptr<Runtime>& runtime, const std::string& 
   EnableParquetSql(session);
   Run(session, {"CREATE TABLE t AS SELECT k::INTEGER AS k, x, s FROM (VALUES (1, -9223372036854775807 - 1, 'a'), (1, -1, 'a'), (1, -1, 'b'), (2, NULL, 'b'), (2, NULL, NULL), (NULL, 9223372036854775807, NULL), (NULL, NULL, NULL)) AS v(k, x, s)",
                 "COPY (SELECT * FROM (VALUES (1), (2), (3), (2), (1)) AS v(x)) TO '" + folder + "/dense.parquet' (FORMAT PARQUET)",
-                "COPY (SELECT i % 2 AS few, i // 100 AS many, i * 1000 AS x FROM range(1000) AS r(i)) TO '" + folder + "/keys.parquet' (FORMAT PARQUET)"});
+                "COPY (SELECT i % 2 AS few, i // 10 AS many, i * 1000 AS x FROM range(1000) AS r(i)) TO '" + folder + "/keys.parquet' (FORMAT PARQUET)"});
   WriteParquet(session.Sql("SELECT x::SMALLINT AS x FROM (VALUES (0), (0), (NULL), (6), (6), (NULL)) AS v(x)"), folder + "/filtered.parquet", {.row_group_rows = 3, .page_rows = 3});
   const std::string distinct = " -> distinct [";
   Check(session, {
@@ -528,10 +528,11 @@ void DistinctCounts(const std::shared_ptr<Runtime>& runtime, const std::string& 
       {.sql = "SELECT count(DISTINCT k) AS keys, count(DISTINCT x) AS vals FROM t", .shown = {{distinct, 0}}, .rows = Strings{"2 | 3"}},
       // A file says that there are few keys, or only that there could be many.
       {.sql = "SELECT few, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY few ORDER BY few", .shown = {{distinct, 0}, {" -> group [", 1}}, .rows = Strings{"0 | 500", "1 | 500"}},
-      {.sql = "SELECT many, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY many ORDER BY many LIMIT 2", .shown = {{distinct, 1}, {" -> group [", 1}}, .rows = Strings{"0 | 100", "1 | 100"}},
-      // The numbers of the file lie close together, so a bit for each is enough. Texts are looked up once.
+      {.sql = "SELECT many, count(DISTINCT x) AS n FROM read_parquet('" + folder + "/keys.parquet') GROUP BY many ORDER BY many LIMIT 2", .shown = {{distinct, 1}, {" -> group [", 1}}, .rows = Strings{"0 | 10", "1 | 10"}},
+      // The numbers of the file lie close together, so a bit for each is enough.
       {.sql = "SELECT count(DISTINCT x) AS n FROM read_parquet('" + folder + "/dense.parquet')", .shown = {{distinct, 1}}, .rows = Strings{"3"}},
-      {.sql = "SELECT count(DISTINCT s) AS n FROM t", .shown = {{distinct, 1}}, .rows = Strings{"2"}},
+      {.sql = "SELECT count(DISTINCT s) AS n FROM t", .shown = {{distinct, 0}, {" -> reduce [", 1}}, .rows = Strings{"2"}},
+      {.sql = "SELECT count(DISTINCT x % 7) AS n FROM t", .shown = {{distinct, 0}, {" -> reduce [", 1}}, .rows = Strings{"2"}},
       {.sql = "SELECT s, count(DISTINCT x) AS n FROM t GROUP BY s ORDER BY s NULLS LAST", .shown = {{distinct, 1}}, .rows = Strings{"'a' | 2", "'b' | 1", "NULL | 1"}}});
   // The scan of a file tests a condition itself, and leaves out what its statistics rule out.
   for (const std::string condition : {"x <> 0", "0 <> x", "x IN (-1, 6)", "x BETWEEN 1 AND 6"}) {

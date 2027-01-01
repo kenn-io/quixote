@@ -135,7 +135,7 @@ void PartitionLeftHalfFilledIsNotUsedAgain() {
   CHECK(failures > 0);
 }
 
-// Numbers without groups get as many partitions as it takes until the table of each fits into the cache of a thread.
+// There are as many partitions as it takes until the rows of each fit into the cache of a thread.
 void PartitionsFitTheCache() {
   const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, false}}, {}};
   constexpr int64_t rows = 10'000;
@@ -182,18 +182,18 @@ void PartitionsFitTheCache() {
     CHECK(state.TotalFinalTasks() <= 3 && state.TotalFinalTasks() <= state.NumPartitions(0));
     return state.NumPartitions(0);
   };
-  // 24 bytes for a value: 120 MB take 114 parts of 1 MiB, or 29 of 4 MiB.
+  // 24 bytes for a number and its slots, and half as much again: 5 million take 171 parts of 1 MiB, or 42 of 4 MiB.
   CHECK(partitions({5'000'000, 1 << 20}) == 128 && partitions({5'000'000, 4 << 20}) == 32);
-  // A million take 46 parts of 512 KiB. That is closer to 64 than to 32, but none is for less than 20,000 values.
+  // A million take 68 parts of 512 KiB, but none is for less than 20,000 values.
   CHECK(partitions({1'500'000}) == 64 && partitions({1'000'000}) == 32 && partitions({600'000}) == 16);
-  CHECK(partitions({UINT64_MAX}) == 256 && partitions({UINT64_MAX, 4 << 20}) == 32);
+  CHECK(partitions({20'000'000}) == 256 && partitions({UINT64_MAX}) == 512 && partitions({UINT64_MAX, 4 << 20}) == 64);
   CHECK(partitions({0}) == 16 && partitions({.input_rows = 0, .contexts = 20}) == 128);  // As many as the contexts need.
   CHECK(partitions({.input_rows = 15'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
-  // Groups and texts keep theirs.
-  CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 16);
-  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 16);
+  // The rows of pairs and texts are larger.
+  CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 256);
+  CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 256);
   // With a small limit, additional ones have to be small beside it.
-  CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 32);
+  CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 64);
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
 }
 
@@ -370,8 +370,8 @@ int main() {
     SpillAcrossContexts(type, 3, 1024, {3, 2});
     SpillAcrossContexts(type, 8, 1, {1, 1, 1, 1, 1});
     // A byte remains after the first context. Retry the next key in a fresh frame.
-    SpillAcrossContexts(type, 8, 2 * type.offset_width() + 21, {2, 2, 1});
-    // Two small integer pairs and one null-key pair fit exactly.
-    SpillAcrossContexts(type, 8, 3 * type.offset_width() + 26, {3, 2});
+    SpillAcrossContexts(type, 8, 2 * type.offset_width() + 21, {2, 1, 2});
+    // Three pairs of small integers fit exactly.
+    SpillAcrossContexts(type, 8, 3 * type.offset_width() + 30, {3, 2});
   }
 }
