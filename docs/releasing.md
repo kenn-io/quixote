@@ -201,6 +201,12 @@ After that commit, only documents, examples, tests and the version may change, a
 - **The program `quixote`:** the job of the wheels builds it once for each system, and runs its tests. The bundle has the four archives in
   `command/`, and `publish.yml` lets GitHub attest from which commit they come. The guide gives their addresses without a version, so
   their names stay the same in each release. Nobody signs them for macOS or Windows.
+- **Counts of different values:** `distinct_counts.py OLD NEW` compares `count(DISTINCT)` with the last release over a grid of sizes, threads
+  and limits. 0.10.0 had a faster way that was slower in kinds that nobody had measured. Run it before the freeze if groupings have
+  changed, and name in the notes what it finds.
+- **A release that only repairs the last one** comes from a branch of its tag, such as `release/0.10.1`, so that nothing else has to be
+  tested. No workflow starts there by itself: start all five with `gh workflow run NAME --ref BRANCH`, and call `github_release.sh` with
+  `QUIXOTE_RELEASE_BRANCH=<branch>`. Afterwards, bring its notes and its version to `main`.
 - **Measured before the tag?** The tag builds all packages anew. `publish_check.sh RUN COMMIT VERSION EARLIER_RUN` says whether they hold the
   same code as those of a run of `wheels.yml` at the same commit. The files themselves always differ, because they have times inside.
 - **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last

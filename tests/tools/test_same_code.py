@@ -51,6 +51,17 @@ def test_packages_are_compared_by_their_code(tmp_path, later, wheel, program):
     assert answers == {WHEEL: wheel, PROGRAM: program} and result.stderr == "" and result.returncode == (OTHER in answers.values())
 
 
+def test_the_time_of_a_build_for_windows_is_no_difference_and_any_other_byte_is(tmp_path):
+    def library(time: bytes, code: bytes) -> bytes:
+        return b"MZ".ljust(0x3C, b"\0") + (0x40).to_bytes(4, "little") + b"PE\0\0" + b"\x64\x86\x01\0" + time + code
+
+    earlier = run(tmp_path / "earlier", library=library(b"1111", b"code"))
+    for name, code, says in (("same", b"code", SAME), ("other", b"kode", OTHER)):
+        later = run(tmp_path / name, library=library(b"2222", code), engine="another", when=2)
+        result = subprocess.run([sys.executable, "-I", SCRIPT, earlier, later], capture_output=True, text=True)
+        assert says in next(line for line in result.stdout.splitlines() if WHEEL in line), name
+
+
 def test_a_package_of_one_run_only_and_no_package_at_all_are_faults(tmp_path):
     earlier, later = run(tmp_path / "earlier", library=b"library"), run(tmp_path / "later", library=b"library")
     next(earlier.glob("*/*/*.whl")).unlink()
