@@ -1035,17 +1035,16 @@ class Parser {
   QueryAst ParseSummarize() {
     const Position p = Peek().pos;
     Advance();
-    const auto of = [&] {
-      if (AtQueryStart() || AtSym("(")) return ParseQuery();
-      auto table = ParseTablePrimary();
-      const auto depth = table->ast_depth;
-      return SelectAll(std::move(table), depth, p);
-    };
     auto summary = std::make_shared<TableRefAst>();
     summary->kind = TableRefKind::Summary;
     summary->pos = p;
-    summary->subquery = std::make_shared<QueryAst>(of());
-    summary->ast_depth = summary->subquery->ast_depth;
+    if (AtQueryStart() || AtSym("(")) {
+      summary->subquery = std::make_shared<QueryAst>(ParseQuery());
+      summary->ast_depth = summary->subquery->ast_depth;
+    } else {
+      summary->left = ParseTablePrimary();
+      summary->ast_depth = summary->left->ast_depth;
+    }
     SetNesting(*summary);
     const auto depth = summary->ast_depth;
     return SelectAll(std::move(summary), depth, p);
@@ -1703,6 +1702,7 @@ class Parser {
   // SUMMARIZE and a table, a file or a query, where a column or table could also have this name.
   bool AtSummarize(size_t k) const {
     if (!AtKw("summarize", k) || AtContinuation(k + 1)) return false;
+    if ((AtKw("at", k + 1) && AtKw("time", k + 2)) || (AtKw("asof", k + 1) && AtKw("join", k + 2))) return false;
     const auto kind = Peek(k + 1).kind;
     return kind == TokKind::Ident || kind == TokKind::QuotedIdent || kind == TokKind::String || AtSym("(", k + 1);
   }

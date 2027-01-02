@@ -235,7 +235,7 @@ struct SelectItemAst {
 
 enum class TableRefKind : uint8_t {
   Table, Subquery,
-  Summary,  // SUMMARIZE: a row for each column of `subquery`
+  Summary,  // SUMMARIZE: a row for each column of `subquery`, or of the table in `left`, which can have columns that cannot be read
   TableFunc, Join
 };
 

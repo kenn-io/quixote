@@ -93,6 +93,9 @@ def test_the_table_keeps_the_column(session):
     session.register("t", table(UNREAD["interval"][0]), primary_key=["i"])
     described = {row["column_name"]: row["column_type"] for row in rows(session, "DESCRIBE t")}
     assert list(described) == ["i", "s", "x", "t", "n"] and described["x"] == "interval_month_day_nano (cannot be read)"
+    # A first look at the table says so, too, and has the others.
+    summary = {row[0]: row[1:] for row in session.sql("SELECT column_name, column_type, count, min, null_percentage FROM (SUMMARIZE t)").collect().rows()}
+    assert list(summary) == list(described) and summary["x"][0] == described["x"] and summary["x"][2:] == (None, None) and summary["i"][2] is not None
     session.execute("CREATE VIEW v AS SELECT i, n FROM t")
     assert rows(session, "SELECT * FROM v WHERE i = 3") == [{"i": 3, "n": 2.5}]
     # With new rows, the table would lose the column.

@@ -8,16 +8,39 @@ INSERT INTO trips VALUES (1, 'b', 10.50, 0.5, DATE '2026-01-02', true, ['x']), (
 # DuckDB has other names for the types, quantiles, and a text for lists.
 skipif duckdb
 query nosort
-SUMMARIZE trips
+SELECT * EXCLUDE (column_type, std) FROM (SUMMARIZE trips)
 ----
-column_name utf8  column_type utf8   min utf8    max utf8    approx_unique int64  avg utf8            std utf8            count int64  null_percentage decimal128(9, 2)
-id                int32              1           4           4                    2.5                 1.2909944487358056  4            0.00
-zone              utf8               a           b           2                    NULL                NULL                4            25.00
-fare              decimal128(6, 2)   7.25        20.00       3                    12.583333333333334  6.625393070100319   4            25.00
-share             float64            0.5         1.5         3                    1.0                 0.5                 4            25.00
-day               date32             2026-01-01  2026-01-02  2                    NULL                NULL                4            25.00
-paid              boolean            false       true        2                    NULL                NULL                4            25.00
-tags              list<item: utf8>   NULL        NULL        2                    NULL                NULL                4            25.00
+column_name utf8  min utf8    max utf8    approx_unique int64  avg utf8            count int64  null_percentage decimal128(9, 2)
+id                1           4           4                    2.5                 4            0.00
+zone              a           b           2                    NULL                4            25.00
+fare              7.25        20.00       3                    12.583333333333334  4            25.00
+share             0.5         1.5         3                    1.0                 4            25.00
+day               2026-01-01  2026-01-02  2                    NULL                4            25.00
+paid              false       true        2                    NULL                4            25.00
+tags              NULL        NULL        2                    NULL                4            25.00
+
+# The types have the names that DESCRIBE gives them here, and not those of SQL.
+skipif duckdb
+query nosort
+SELECT column_name, column_type FROM (SUMMARIZE SELECT 1::INTEGER AS a, 1.5::DECIMAL(3, 1) AS d, [DATE '2026-01-01'] AS l)
+----
+column_name utf8  column_type utf8
+a                 int32
+d                 decimal128(3, 1)
+l                 list<item: date32>
+
+# The last digit of a deviation depends on the order of the rows.
+query
+SELECT column_name, round(std::DOUBLE, 6) AS std FROM (SUMMARIZE trips) ORDER BY column_name
+----
+column_name utf8  std float64
+day               NULL
+fare              6.625393
+id                1.290994
+paid              NULL
+share             0.5
+tags              NULL
+zone              NULL
 
 # It is a query like any other.
 query
@@ -71,6 +94,14 @@ SELECT summarize + 1 AS n FROM (SELECT 1 AS summarize) AS s
 ----
 n int64
 2
+
+# In DuckDB it is reserved here, too.
+skipif duckdb
+query
+SELECT (summarize AT TIME ZONE 'UTC') AS t FROM (SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' AS summarize) AS s
+----
+t timestamp(us)
+2026-01-01 00:00:00
 
 statement error Invalid
 SUMMARIZE nobody

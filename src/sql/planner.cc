@@ -2197,7 +2197,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
     case TableRefKind::Summary: {
       Relation sub = [&] {
         const WithoutTablesBeside scopes(st);
-        auto rows = PlanQuery(st, *ref.subquery);
+        auto rows = ref.subquery ? PlanQuery(st, *ref.subquery) : PlanFromClause(st, ref.left.get());
         return ref.kind == TableRefKind::Summary ? PlanSummary(st, std::move(rows), ref.pos) : rows;
       }();
       std::vector<ColumnRef> cols;
@@ -6289,6 +6289,7 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
     }
     case TableRefKind::Subquery:
     case TableRefKind::Summary:
+      if (ref.left) CollectUnboundTableConstraints(st, *ref.left);
       if (ref.subquery) CollectUnboundQueryConstraints(st, *ref.subquery);
       break;
     case TableRefKind::Join:
