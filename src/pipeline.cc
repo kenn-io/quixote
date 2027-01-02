@@ -1048,6 +1048,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       parts.kept_tables = output_->kept_tables;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
+      parts.stops_early = output_->may_stop & OutputState::kLimit;
       for (const JoinTextKeys* join = output_->text_keys.get(); join; join = join->above.get())
         for (const auto& key : join->keys) if (key.condition) parts.hints.push_back(key.condition);
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
