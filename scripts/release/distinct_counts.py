@@ -38,7 +38,7 @@ REFUSED = "refused"
 def cases(group: str) -> list[tuple]:
     """Which values, how many different ones, in which order, threads, limit in MiB or None, whether there is a directory, and the query."""
     if group == "memory":
-        return list(itertools.product(TEXTS, (1_000, 5_000, 20_000, 100_000, 1_000_000), ORDERS, (1, 2, 4, 8, 16), (None,), (False,), ("alone",)))
+        return list(itertools.product(TEXTS, (1_000, 5_000, 10_000, 20_000, 40_000, 100_000, 1_000_000), ORDERS, (1, 2, 4, 8, 16), (None,), (False,), ("alone",)))
     if group == "beside":
         return list(itertools.product(("number", "12", "60"), (1_000, 20_000, 1_000_000), ("random",), (1, 4, 16), (None,), (False,), list(QUERIES)[1:]))
     return list(itertools.product(("number", "12", "60"), (200_000, 2_000_000), ORDERS, (2, 4, 16), (16, 64, 256, 512), (group == "disk",), ("alone",)))
@@ -130,8 +130,8 @@ def main(old: str, new: str, *groups: str) -> int:
                 print(f"{says:7} {kind if kind == 'number' else kind + ' letters':10} {different:9,} different, {order:7} {query}, {threads:2} threads, "
                       f"{f'{limit} MiB' if limit else 'default'}: {times}, to disk {to_disk[0]} and {to_disk[1]} MiB, {found}", flush=True)
         ratios.sort()
-        print(f"{group}: {len(ratios)} cases that both answer, the middle one takes {ratios[len(ratios) // 2]:.2f} times as long, the best {ratios[0]:.2f}, "
-              f"the worst {ratios[-1]:.2f}", flush=True)
+        print(f"{group}: {len(ratios)} cases that both answer", end="")
+        print(f", the middle one takes {ratios[len(ratios) // 2]:.2f} times as long, the best {ratios[0]:.2f}, the worst {ratios[-1]:.2f}" if ratios else "", flush=True)
     for side in sides:
         side.stdin.close()
         side.wait()
