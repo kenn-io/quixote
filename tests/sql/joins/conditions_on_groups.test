@@ -81,9 +81,22 @@ SELECT g.shop FROM (SELECT NULL AS shop) s JOIN (SELECT DISTINCT shop::INTEGER A
 shop int32
 
 query
-SELECT g.shop FROM areas a JOIN (SELECT DISTINCT NULL AS shop FROM sales) g ON a.shop::INTEGER = g.shop WHERE g.shop LIKE 'n%'
+SELECT a.shop FROM areas a JOIN (SELECT DISTINCT NULL AS shop FROM sales) g ON a.shop::INTEGER = g.shop WHERE g.shop LIKE 'n%'
 ----
-shop int32
+shop int64
+
+# Both columns are a DECIMAL(20, 0), but only one is declared so. The other is a whole number too large for a BIGINT, and stays one with `//`.
+query
+SELECT s.x FROM (SELECT 10000000000000000000::DECIMAL(20, 0) AS x) s JOIN (SELECT DISTINCT 10000000000000000000 AS x FROM sales) g ON s.x = g.x WHERE typeof(s.x // 2) = 'DOUBLE'
+----
+x decimal128(20, 0)
+10000000000000000000
+
+query
+SELECT g.x FROM (SELECT 10000000000000000000 AS x) s JOIN (SELECT DISTINCT 10000000000000000000::DECIMAL(20, 0) AS x FROM sales) g ON s.x = g.x WHERE typeof(s.x // 2) <> 'DOUBLE'
+----
+x decimal128(20, 0)
+10000000000000000000
 
 # This condition fails for shop 4. There is one among the groups, but none among the shops, which it is for.
 query
