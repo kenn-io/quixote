@@ -1619,7 +1619,8 @@ AdbcStatusCode QxConnectionGetObjects(AdbcConnection* connection, int depth, con
       filter.table_types.emplace();
       for (auto** t = table_type; *t; ++t) filter.table_types->emplace_back(*t);
     }
-    GetObjects(*conn->session, filter, out);
+    const Busy busy(*conn);
+    GetObjects(*conn->session, filter, out, [&] { return busy.Cancelled(); });
   });
 }
 

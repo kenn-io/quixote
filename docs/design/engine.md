@@ -355,6 +355,15 @@ block has texts of many partitions and is free only when all of them have made a
 first partition that is due begins a round for all. Texts take far more memory than numbers,
 so the longer they are, the fewer repeats it takes for a pass.
 
+Sets that can go to disk ask for memory before they grow (`GrowthRoom`), and an eighth of the
+limit stays free to write them. So a count that fits stays in memory. For texts this works
+because a slice of rows for a context never has more of them than a sixteenth of its share.
+When those that wait take a quarter of what is free, a few rows are enough for a pass. Some
+sets of texts do not ask and go to disk once they have a quarter of the limit: if the texts
+are computed or have a key beside them, and with less than 16 MiB for each context. The same
+holds once a single text is longer than a slice may be, because then there has to be room for
+the next one.
+
 For a count beside other keys or aggregates there are two ways. A grouping with
 `count(DISTINCT x)` and other aggregates runs in one step, with a set of
 values for each group, or in two: by the keys and `x` first, and then by the keys
@@ -705,6 +714,14 @@ one or two narrow columns had no numbers, and a grouping was four times faster o
 one more column. That is decided when the rows of a statement are all there.
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
+
+A sort in memory compares such texts as numbers (`TextRanks`). It puts the entries of all
+dictionaries in one order first and gives each its rank among the different texts there.
+So ranks of two dictionaries can be compared, and the order of the rows is that of the
+texts. It does so if all rows of a key come with a dictionary, if there are 16 rows or
+more for each entry, and if there is memory for it. Ranks never leave the sort: runs on
+disk have texts. No row may have asked for an entry before, and one of the application can
+lead out of its texts. So `EntriesAreValid` looks at all entries of a dictionary first.
 
 A scan can compute a function of a text once for each entry of its dictionary
 (`ReadEntryValues`). A query that groups by `upper(t)` then asks the scan for one more

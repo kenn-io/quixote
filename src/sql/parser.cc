@@ -855,10 +855,17 @@ class Parser {
   }
 
   ShowTablesAst ParseShow() {
-    const Position p = Peek().pos;
+    ShowTablesAst s;
+    s.pos = Peek().pos;
     ExpectKw("show");
     ExpectKw("tables");
-    return ShowTablesAst{p};
+    if (MatchKw("from") || MatchKw("in")) {
+      s.scope_first = ParseIdent();
+      if (MatchSym(".")) {
+        s.scope_second = ParseIdent();
+      }
+    }
+    return s;
   }
 
   DescribeAst ParseDescribe() {
