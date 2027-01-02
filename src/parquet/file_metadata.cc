@@ -476,8 +476,21 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (expr.op == Op::IsNotNull) return stats.null_count != rows;
   const bool comparison = expr.op == Op::Less || expr.op == Op::LessEqual ||
                           expr.op == Op::Equal || expr.op == Op::NotEqual;
-  const bool starts_with = expr.op == Op::StartsWith && column->type.has_byte_offsets();
-  if (expr.op == Op::EndsWith || expr.op == Op::Contains || expr.op == Op::Like)
+  // What every text that matches begins with. ILIKE has no such text here, since bounds do not ignore case.
+  std::string_view prefix;
+  bool whole = false;  // Without a wildcard, it is all of the text.
+  if (expr.op == Op::StartsWith && column->type.has_byte_offsets()) prefix = expr.text;
+  if (expr.op == Op::Like && !expr.value) {
+    prefix = std::string_view(expr.text).substr(0, expr.text.find_first_of("%_"));
+    whole = prefix.size() == expr.text.size();
+  }
+  if (expr.op == Op::RegexpLike) {  // Also LIKE with ESCAPE.
+    const auto& beginning = BeginningOf(*expr.regex);
+    prefix = beginning.text;
+    whole = beginning.whole;
+  }
+  const bool starts_with = expr.op == Op::StartsWith ? column->type.has_byte_offsets() : !prefix.empty();
+  if (expr.op == Op::EndsWith || expr.op == Op::Contains || ((expr.op == Op::Like || expr.op == Op::RegexpLike) && !starts_with))
     return stats.null_count != rows;
   if (!comparison && expr.op != Op::IsIn && !starts_with) return {};
   const auto* operand = reversed ? expr.left.get() : expr.right.get();
@@ -535,9 +548,8 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
       numeric_bound(*stats.lower) > numeric_bound(*stats.upper)))
     return true;
   if (starts_with) {
-    const std::string_view prefix = expr.text;
     return (!stats.upper || *stats.upper >= prefix) &&
-        (!stats.lower || std::string_view(*stats.lower).substr(0, prefix.size()) <= prefix);
+        (!stats.lower || std::string_view(*stats.lower).substr(0, whole ? std::string_view::npos : prefix.size()) <= prefix);
   }
   auto allows = [&](Int128 value, int scale, std::string_view text) {
     int lo = stats.lower ? compare(*stats.lower, value, scale, text) : -1;
@@ -2352,6 +2364,16 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool no_sign, b
   }
 }
 
+// A column that no file has. Assemble() gives it a value.
+void AddMadeUp(FooterSchema& schema, Field field) {
+  auto sources = std::make_shared<FooterColumns::Sources>(*schema.sources);
+  sources->emplace_back(field.type);
+  schema.sources = std::move(sources);
+  schema.layout.schema.fields.push_back(std::move(field));
+  schema.layout.encodings.emplace_back();
+  schema.layout.leaves.emplace_back();
+}
+
 FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& schema, int64_t file_rows,
                       const std::shared_ptr<MemoryLedger>& ledger, const TableColumns* table, const TableFile* file) {
   FileMetadata result{schema.layout, {}, footer.length};
@@ -2382,6 +2404,11 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
       result.schema.fields[c].nullable = made_up[c]->null();
       result.encodings[c] = made_up[c]->encoding();
     }
+  }
+  if (file && file->path) {
+    made_up.resize(result.schema.fields.size());
+    made_up.back() = std::make_shared<const ConstantColumn>(Value::Utf8(*file->path), ledger);
+    result.encodings.back() = made_up.back()->encoding();
   }
   result.columns = std::make_shared<const FooterColumns>(std::move(footer.bytes), footer.length, schema.sources,
       std::move(decoded.rows), std::move(decoded.positions), std::move(made_up), ledger, decoded.has_bloom);
@@ -2460,7 +2487,7 @@ Footer FooterReader::Read(const File& file) {
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
                                         const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string,
-                                        bool each_whole) {
+                                        bool each_whole, const std::string& filename_column) {
   const bool require_all = !columns && !table;
   // Of the file that comes next.
   const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
@@ -2542,6 +2569,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
       const auto* unread = files.empty() || each_whole ? nullptr : files.front().unread.get();
       auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, fresh->schema, share, table,
                                   ids_of(files.size()), unread, binary_as_string, names_of(files.size()));
+      if (!filename_column.empty()) AddMadeUp(fresh->schema, {filename_column, Type::Utf8, false});
       return Assemble(std::move(footer), std::move(decoded), fresh->schema, fresh->schema.rows, ledger, table, file_of(files.size()));
     }));
     if (known.size() == kMostKnown) known.pop_back();
@@ -2549,6 +2577,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     if (!columns && !table && !each_whole) {
       columns.emplace();
       for (const auto& field : files.front().schema.fields) columns->push_back(field.name);
+      if (!filename_column.empty()) columns->pop_back();
     }
   }
   return files;

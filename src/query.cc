@@ -8,6 +8,7 @@
 #include "kernels_ext.h"
 #include "distinct_join.h"
 #include "distinct_steps.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "list_unnest.h"
 #include "plan_work.h"
@@ -96,6 +97,38 @@ struct StreamData {
     }
     query->CallerAsks(output->caller_waits);
   }
+  // While it lives, the caller takes rows or waits for some. In between, an open result can give memory back.
+  class Reading {
+   public:
+    explicit Reading(QueryState& query) noexcept : query_(query) { query_.BeginRead(); }
+    ~Reading() { query_.EndRead(took); }
+    Reading(const Reading&) = delete;
+    Reading& operator=(const Reading&) = delete;
+    bool took = false;
+
+   private:
+    QueryState& query_;
+  };
+  using Time = std::chrono::steady_clock::time_point;
+  // Waits until `done` holds, with the lock of the output, or until `end`. If the query has no memory to run with, nobody tells this
+  // thread when that may be different. So it looks now and then.
+  template <class Done>
+  bool WaitForOutput(std::unique_lock<std::mutex>& lock, std::optional<Time> end, Done done) const {
+    for (;;) {
+      if (!query->WaitsForMemory()) {
+        if (end) return output->changed.wait_until(lock, *end, done);
+        output->changed.wait(lock, done);
+        return true;
+      }
+      // Before it waits, since a caller can come for a few milliseconds at a time.
+      lock.unlock();
+      query->LookForMemory();
+      lock.lock();
+      const auto look = std::chrono::steady_clock::now() + query->LookTime();
+      if (output->changed.wait_until(lock, end ? std::min(look, *end) : look, done)) return true;
+      if (end && std::chrono::steady_clock::now() >= *end) return false;
+    }
+  }
   std::function<void()> Canceller() const {
     return [query = std::weak_ptr(query)] {
       if (const auto live = query.lock()) live->Cancel();
@@ -182,6 +215,25 @@ class RowLimits {
     out.rows = std::min(one ? 1 : out.rows, above);
     return out;
   }
+  // Of a join whose sides have these.
+  static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
+    const auto pairs = Times(left.rows, right.rows);
+    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
+    switch (join.type) {
+      case JoinType::Inner: case JoinType::Cross: if (join.one_partner) out.rows = left.rows; break;
+      case JoinType::Left: out.rows = join.asof || join.one_partner ? left.rows : std::max(pairs, left.rows); break;
+      case JoinType::Right: out.rows = std::max(pairs, right.rows); break;
+      case JoinType::Full: out.rows = std::max(pairs, Plus(left.rows, right.rows)); break;
+      case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
+      case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right.rows; break;
+    }
+    if (join.filter) {
+      // Testing pairs takes longer, so the pieces are smaller. Without keys each row meets all others.
+      out.most = std::max(out.most, pairs);
+      out.pieces = Plus(out.pieces, join.left_keys.empty() ? pairs : Pieces(left.rows, 1024));
+    }
+    return out;
+  }
 
  private:
   static uint64_t Pieces(uint64_t rows, uint64_t size) { return rows / size + (rows % size != 0); }
@@ -246,24 +298,6 @@ class RowLimits {
           !std::ranges::all_of(stage->predicates, tests_entries)) return false;
     }
     return few;
-  }
-  static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
-    const auto pairs = Times(left.rows, right.rows);
-    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
-    switch (join.type) {
-      case JoinType::Inner: case JoinType::Cross: if (join.one_partner) out.rows = left.rows; break;
-      case JoinType::Left: out.rows = join.asof || join.one_partner ? left.rows : std::max(pairs, left.rows); break;
-      case JoinType::Right: out.rows = std::max(pairs, right.rows); break;
-      case JoinType::Full: out.rows = std::max(pairs, Plus(left.rows, right.rows)); break;
-      case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
-      case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right.rows; break;
-    }
-    if (join.filter) {
-      // Testing pairs takes longer, so the pieces are smaller. Without keys each row meets all others.
-      out.most = std::max(out.most, pairs);
-      out.pieces = Plus(out.pieces, join.left_keys.empty() ? pairs : Pieces(left.rows, 1024));
-    }
-    return out;
   }
   size_t contexts_, parts_left_ = 4096, batches_left_ = 1024;
 };
@@ -431,6 +465,36 @@ std::atomic<uint64_t>& HeapsBytes() {
   return bytes;
 }
 
+// How many rows a query gives at most, or nothing if that is not certain. A plan can read one part many times, so this looks at no more
+// than `parts` parts.
+std::optional<uint64_t> MostResultRows(const Input& input, const BoundPlan& plan, size_t& parts) {
+  CheckStack();
+  if (!parts) return {};
+  --parts;
+  std::optional<uint64_t> rows;
+  // Of a side, or as many as there can be if nobody knows. One side alone can be enough to say how many come.
+  const auto side = [&](const auto& child) { return MostResultRows(*child.input, *child.plan, parts).value_or(UINT64_MAX); };
+  if (input.table) rows = input.table->num_rows();
+  else if (input.scan) rows = input.scan->EstimatedRows();
+  else if (input.set_op) {
+    const auto kind = input.set_op->kind;
+    const auto left = side(input.set_op->left), right = side(input.set_op->right);
+    rows = kind == SetKind::UnionAll ? Plus(left, right) : kind == SetKind::Except || kind == SetKind::ExceptAll ? left : std::min(left, right);
+  }
+  else if (input.join) rows = RowLimits::Join(*input.join, {.rows = side(input.join->left)}, {.rows = side(input.join->right)}).rows;
+  if (rows == UINT64_MAX) rows.reset();
+  std::vector<const BoundPlan*> steps;
+  for (auto step = &plan; step; step = step->upstream.get()) steps.push_back(step);
+  for (const auto* step : std::views::reverse(steps)) {
+    if (step->unnest) rows.reset();
+    // Without keys it is one row, also over none.
+    if (step->single_row || (step->aggregate && step->keys.empty()) || (step->host_groups && !step->host_groups->has_keys)) rows = 1;
+    if (rows) *rows -= std::min(*rows, step->row_offset);
+    if (step->row_limit) rows = std::min(rows.value_or(UINT64_MAX), *step->row_limit);
+  }
+  return rows;
+}
+
 // `usual` is what the input asks for, and `all` is more if the application reads files of the query. The scan decides
 // whether the others get anything to do.
 // `seconds` is the estimated work, if that is why there are no more.
@@ -438,11 +502,11 @@ struct Contexts {
   std::size_t usual, all;
   std::optional<double> seconds = {};
 };
-// What a sink does with the rows is not in the estimate, and to encode a file can be most of the work.
-Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect, bool to_sink = false) {
+// What a sink does with the rows is not in the estimate. It has contexts of its own for that.
+Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
-  const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && !to_sink && RowsPerContext() == kRowsPerContext;
+  const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
   // To count them takes up to some milliseconds on a large machine, once in a process.
   if (const auto cores = can_take_fewer ? PhysicalCores() : 0; cores > kFewestThreads) {
     const auto work = EstimateWork(data);
@@ -496,7 +560,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -823,8 +887,13 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
+    if (field.type != fields[i].type && field.name != fields[i].name)
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at column " + std::to_string(i + 1) + ": '" + field.name + "' is " +
+          field.type.ToString() + " in the first query, and '" + fields[i].name + "' is " + fields[i].type.ToString() +
+          " in the second. Columns go together by their place, not by their name. Select them in the same order, or cast one of them");
     if (field.type != fields[i].type)
-      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name + ": " + field.type.ToString() +
+          " in the first query, and " + fields[i].type.ToString() + " in the second. Cast one of them");
     field.nullable |= fields[i].nullable;
     nested = nested || field.type.is_nested();
   }
@@ -1162,9 +1231,10 @@ bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   const auto deadline = std::chrono::steady_clock::now() + duration;
   auto& output = *data_->output;
+  const detail::StreamData::Reading reading(*data_->query);
   data_->AskForRows();
   std::unique_lock lock(output.mutex);
-  if (!output.changed.wait_until(lock, deadline, [&] { return data_->HasAnswer(); })) return false;
+  if (!data_->WaitForOutput(lock, deadline, [&] { return data_->HasAnswer(); })) return false;
   if (!output.failed && output.batch) return true;
   // Terminal pulls drain accepted work. Keep that wait inside the deadline so
   // callers can continue checking signals while a cancelled producer settles.
@@ -1179,10 +1249,11 @@ std::optional<Batch> ResultStream::Next() {
   try {
     auto& output = *data_->output;
     bool wake = true;
+    detail::StreamData::Reading reading(*data_->query);
     data_->AskForRows();
     {
       std::unique_lock lock(output.mutex);
-      output.changed.wait(lock, [&] { return data_->HasAnswer(); });
+      data_->WaitForOutput(lock, {}, [&] { return data_->HasAnswer(); });
       if (!output.failed && output.batch) {
         data_->query->TransferOutput(*output.batch);
         result = output.TakeBatch();
@@ -1191,6 +1262,7 @@ std::optional<Batch> ResultStream::Next() {
           wake = output.Count() <= output.max_buffered / 2 && std::exchange(output.producer_blocked, false);
       }
     }
+    reading.took = result.has_value();
     if (result) {
       data_->query->CallerGotRows();
       if (wake) data_->query->WakeBusy(true);
@@ -1245,11 +1317,18 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto counts = QueryContexts(data, options, false, /*to_sink=*/true);
+  const auto counts = QueryContexts(data, options, false);
   const auto producers = counts.all;
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
   const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
-  if (overlap.preparation_bytes) preparations = std::max<uint64_t>(preparations, limit / 3 / overlap.preparation_bytes);
+  if (overlap.preparation_bytes) {
+    auto most = limit / 3 / overlap.preparation_bytes;
+    // To wake 128 threads for a file with a few rows takes longer than to write it.
+    size_t parts = 4096;
+    if (const auto rows = MostResultRows(*data.input, *data.plan, parts); rows && RowsPerContext() == kRowsPerContext)
+      most = std::min(most, Times(overlap.parts, std::max<uint64_t>(1, *rows / overlap.part_rows + (*rows % overlap.part_rows != 0))));
+    preparations = std::max<uint64_t>(preparations, most);
+  }
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
   if (!factory || !preparations || preparations == std::numeric_limits<std::size_t>::max() ||
       producers > std::numeric_limits<std::size_t>::max() - preparations - 1)
@@ -1346,7 +1425,7 @@ bool Collection::WaitFor(std::chrono::milliseconds duration) {
   const auto deadline = std::chrono::steady_clock::now() + duration;
   auto& output = *data_->output;
   std::unique_lock lock(output.mutex);
-  if (!output.changed.wait_until(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
+  if (!data_->WaitForOutput(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
   if (!output.failed) return true;
   lock.unlock();
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -1362,7 +1441,7 @@ Table Collection::Finish() {
     QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_begin, data_->query.get());)
     {
       std::unique_lock lock(output.mutex);
-      output.changed.wait(lock, [&] { return output.failed || output.table.has_value(); });
+      data_->WaitForOutput(lock, {}, [&] { return output.failed || output.table.has_value(); });
       QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_ready, data_->query.get());)
       if (!output.failed) {
         data_->handed_over = data_->query->TransferOutput(*output.table);

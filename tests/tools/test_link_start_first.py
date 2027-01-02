@@ -1,4 +1,4 @@
-"""scripts/link_start_first.py with a small library in place of the package: of its 60 functions, a start runs three."""
+"""scripts/link_start_first.py with a small library or program in place of Quixote's: of its 60 functions, a start runs three."""
 import ctypes
 import importlib.util
 import os
@@ -80,6 +80,43 @@ def test_a_library_without_names_works_and_has_the_same_order(link, tmp_path):
     assert places(library) == with_names
     check_all_functions(library)
     assert {path.name for path in tmp_path.iterdir() if path.is_dir()} == {"package"}  # Nothing else is left.
+
+
+def test_a_program_is_recorded_as_it_runs(link, script, monkeypatch, tmp_path):
+    answer = 3 + sum(int(name[1:]) for name in NEEDED)
+    # As the program quixote, it gets options first. It runs f40 only if it has to write CSV.
+    (tmp_path / "main.c").write_text(f"""#include <string.h>
+int start(int); int f40(int);
+int main(int count, char** words) {{
+  if (count < 5 || strcmp(words[1], "--threads") || strcmp(words[3], "--temp-directory")) return 2;
+  for (int i = 5; i < count; ++i) if (!strcmp(words[i], "csv") && f40(1) != 41) return 3;
+  return start(1) != {answer};
+}}
+""")
+    subprocess.run(["gcc", "-O1", "-ffunction-sections", "-c", tmp_path / "main.c", "-o", tmp_path / "main.o"], check=True)
+    program = tmp_path / "small"
+
+    def link_program(*options):
+        monkeypatch.setattr(sys, "argv", [str(SCRIPT), "objcopy", "objdump", "-", "gcc", *options, "-o", str(program), str(tmp_path / "main.o"),
+                                          str(tmp_path / "start.o"), "-Wl,--whole-archive", str(tmp_path / "libparts.a"), "-Wl,--no-whole-archive"])
+        script.main()
+        subprocess.run([program, "--threads", "1", "--temp-directory", "."], check=True)
+    link_program()
+    table = subprocess.run(["nm", "--defined-only", program], capture_output=True, text=True, check=True).stdout
+    at = {words[2]: int(words[0], 16) for words in map(str.split, table.splitlines())}
+    together = [at[name] for name in (*NEEDED, "f40", "start")]
+    assert max(together) - min(together) < 5 * 5100 < at["f59"] - at["f0"]
+    link_program("-s")
+    assert not subprocess.run(["nm", program], capture_output=True, text=True).stdout
+    # Its own code can change alone, and the list of the package in the same folder is another one.
+    link()
+    monkeypatch.setattr(script, "record", lambda *_: pytest.fail("recorded again"))
+    link_program()
+    with (tmp_path / "main.c").open("a") as source:
+        source.write("int another(void) { return 1; }\n")
+    subprocess.run(["gcc", "-O1", "-ffunction-sections", "-c", tmp_path / "main.c", "-o", tmp_path / "main.o"], check=True)
+    with pytest.raises(pytest.fail.Exception, match="recorded again"):
+        link_program()
 
 
 def test_the_list_is_made_again_only_for_another_library(link, script, monkeypatch, tmp_path):

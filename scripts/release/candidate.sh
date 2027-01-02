@@ -52,6 +52,23 @@ distribution() {
     -v "$packages/quixote-sdk-linux/sdk-qualified/relocated-parquet:/sdk:ro" "$image" timeout 300 "$@"
 }
 
+# program FOLDER IMAGE [options of docker]: the program quixote in an image as it is, without a network.
+program() {
+  local folder=$packages/$1 image=$2
+  shift 2
+  docker run --rm --init --network none --cpus 4 --memory 6g -v "$folder:/packages:ro" -v "$here/inside:/inside:ro" "$@" "$image" \
+    timeout 300 sh -c 'sh /inside/program.sh /packages/quixote-*.tar.gz "$(ls /packages/*-cp311-*.whl | cut -d - -f 2)"'
+}
+
+# The program starts quickly because it opens nothing but the libraries of the system and the limits of its container.
+opens_little() {
+  local folder=$work/program-start
+  rm -rf "$folder" && mkdir "$folder" && tar -xzf "$packages"/quixote-wheels-linux/linux/quixote-*.tar.gz -C "$folder" &&
+    strace -f -qq -e trace=open,openat,openat2 -o "$folder/opened" "$folder"/quixote-*/quixote "SELECT 1 AS a" || return 1
+  grep -o '"[^"]*"' "$folder/opened" | tr -d '"' | sort | uniq -c
+  ! grep -o '"[^"]*"' "$folder/opened" | grep -Ev '^"(/etc/ld\.so\.cache|/(usr/)?lib[^ ]*/lib(c|m|dl|rt|pthread)\.so\.[0-9]|/proc/|/sys/)'
+}
+
 on_arm() {
   local python=$1 libraries=$work/arm/lib-$1
   local -x UV_PYTHON_INSTALL_DIR=$work/arm/pythons UV_PYTHON_PREFERENCE=only-managed
@@ -67,7 +84,7 @@ on_mac() {
   local folder
   folder=$(ssh "$mac" 'mktemp -d') && [ -n "$folder" ] || return 1
   ssh "$mac" "mkdir '$folder/wheels' '$folder/inside' '$folder/source'" &&
-    scp -q "$packages"/quixote-wheels-macos/macos/*.whl "$mac:$folder/wheels/" &&
+    scp -q "$packages"/quixote-wheels-macos/macos/*.whl "$packages"/quixote-wheels-macos/macos/quixote-*.tar.gz "$mac:$folder/wheels/" &&
     scp -q "$here"/inside/* "$mac:$folder/inside/" &&
     tar -C "$work/source" -cz README.md docs examples | ssh "$mac" "tar -xz -C '$folder/source'" &&
     ssh "$mac" "UV='${QUIXOTE_RELEASE_MAC_UV:-uv}' bash '$folder/inside/mac.sh'"
@@ -121,8 +138,13 @@ check sdk-ubuntu-24.04 distribution "$ubuntu" /inside/sdk.sh
 check sdk-debian distribution "$debian" /inside/sdk.sh
 check sdk-arch distribution "$arch" /inside/sdk.sh
 check driver-by-dbc container "$almalinux" /inside/dbc.sh
+# The program quixote where nothing was installed, on the oldest and on small systems.
+for name in almalinux ubuntu debian; do check "program-$name" program quixote-wheels-linux/linux "${!name}"; done
+check program-start opens_little
 # There may be no ARM machine here. The job of the packages has tested them on one. The emulator tries the oldest and the newest Python.
 check arm-files python3 -I "$here/arm_files.py" "$packages/quixote-wheels-linux-aarch64/linux-aarch64" "$packages/quixote-sdk-linux-aarch64"
+check program-arm program quixote-wheels-linux-aarch64/linux-aarch64 quixote-release-arm \
+  -e EMULATOR=qemu-aarch64 -e QEMU_LD_PREFIX=/usr/aarch64-linux-gnu
 check arm-3.11 on_arm 3.11
 check arm-3.15 on_arm 3.15
 [ -z "$mac" ] || check mac on_mac

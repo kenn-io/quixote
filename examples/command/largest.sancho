@@ -1,0 +1,8 @@
+input orders
+  region : text
+  amount : int
+
+table result: each row of orders
+  keep all
+  sort by amount down
+  first 1 rows

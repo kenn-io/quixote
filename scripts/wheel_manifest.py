@@ -44,9 +44,10 @@ def artifact_directory(root, wheel):
 
 
 def engine_digest(build):
-    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them."""
-    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") for path in directory.rglob("*.o*")
-                     if path.suffix in {".o", ".obj"})
+    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them, and
+    neither is the program quixote, which is built for one Python only."""
+    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") if directory.name != "quixote_command.dir"
+                     for path in directory.rglob("*.o*") if path.suffix in {".o", ".obj"})
     lines = [f"{path.relative_to(build).as_posix()} {digest(path)}\n" for path in objects]
     return hashlib.sha256("".join(lines).encode()).hexdigest() if lines else None
 
@@ -130,6 +131,7 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
     ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
+    ("test_command", "test_ctrl_c_and_a_closed_pipe_end_it_as_a_program_and_not_as_python", "Windows has no such signals"),
     ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
      "On Windows the start of the module looks for them"),
 }
@@ -185,6 +187,7 @@ BINDING_TESTS = (
     "test_profiling",
     "test_quantiles",
     "test_query",
+    "test_query_shortcuts",
     "test_radix_swiss_regex_perf",
     "test_regex",
     "test_retention",

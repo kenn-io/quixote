@@ -154,12 +154,16 @@ ExprPtr OnlyRow::Value(size_t column) const {
   return found == values_.end() ? nullptr : found->second;
 }
 
+std::vector<WaitingConditions::Value> WaitingConditions::Read() const {
+  std::vector<Value> read;
+  for (const auto& expr : exprs)
+    VisitColumnRefs(*expr, [&](size_t c) { if (c >= kFirstValue) read.push_back(values[c - kFirstValue]); });
+  return read;
+}
+
 std::vector<std::shared_ptr<std::atomic<bool>>> WaitingConditions::Gates() const {
   std::vector<std::shared_ptr<std::atomic<bool>>> gates;
-  for (const auto& expr : exprs)
-    VisitColumnRefs(*expr, [&](size_t c) {
-      if (c >= kFirstValue && std::ranges::find(gates, values[c - kFirstValue].row->gate()) == gates.end()) gates.push_back(values[c - kFirstValue].row->gate());
-    });
+  for (const auto& value : Read()) if (std::ranges::find(gates, value.row->gate()) == gates.end()) gates.push_back(value.row->gate());
   return gates;
 }
 

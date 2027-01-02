@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -658,6 +659,8 @@ struct BoundPlan {
 BoundPlan BindInput(const Schema& schema);
 // Says that `fields` has no `name`. For the second copy of a key, which a join by a shared key does not give, it says what to write.
 [[noreturn]] void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name);
+// Whether an expression has an aggregate, such as a sum, in it.
+bool ContainsReduction(const ExprNode& node);
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates);
 inline BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) { return BindFilter(input, std::span(&predicate, 1)); }
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
@@ -709,6 +712,11 @@ Int128 LargestInteger(const BoundExpr&);
 bool IsShort(const BoundExpr&, int& room);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
+// The least and the greatest value that a column has, or nothing if that is not known for sure.
+using ColumnBounds = std::function<std::optional<std::pair<int64_t, int64_t>>(size_t column)>;
+// The same if the columns have such bounds, and those of an integer that the expression gives. Not for unsigned ones.
+bool MayOverflow(const BoundExpr&, const ColumnBounds&);
+std::optional<std::pair<int64_t, int64_t>> BoundsOf(const BoundExpr&, const ColumnBounds&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }
 // Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
 // computed only for the rows that take it.

@@ -135,6 +135,19 @@ void ConsecutiveKeys(const std::shared_ptr<Runtime>& runtime) {
                   {.sql = "SELECT sum(till) AS n FROM sales, far_receipts AS r WHERE sales.receipt * 100003 = r.receipt AND price < 38", .built = std::vector<uint64_t>{7600}}});
 }
 
+// As in TPC-H, each order has four lines, and three of four order numbers are left out. So there are as many lines as numbers from the first to
+// the last order. That looks like a key with a row for each number, which the join could look up in an array that is quick to fill. But it is
+// not, and the lines would only fill the memory. So the join keeps the small side, whatever the order of the tables. Of a table with such a key
+// it keeps the large one.
+void ManyLinesOfAnOrder(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE lines AS SELECT range // 32 * 32 + range % 32 // 4 AS id, range % 7 AS amount FROM range(40000)", "CREATE TABLE tickets AS SELECT range AS id, range % 7 AS amount FROM range(40000)",
+                "CREATE TABLE orders AS SELECT range * 7919 % 40000 AS id, range % 2 AS year FROM range(30000)"});
+  for (const auto& [large, kept] : std::vector<std::pair<std::string, uint64_t>>{{"lines", 15000}, {"tickets", 40000}})
+    for (const auto& from : {large + " AS l JOIN orders AS o", "orders AS o JOIN " + large + " AS l"})
+      Check(session, {{.sql = "SELECT sum(amount) AS n FROM " + from + " ON l.id = o.id WHERE year = 1", .built = std::vector<uint64_t>{kept}}});
+}
+
 // Planning reads values that the query may never compute, and rows that it may never need.
 void NothingFailsWhilePlanning(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -181,6 +194,7 @@ int main() {
   RUN(AYearOfTheCalendar(runtime));
   RUN(ColumnsWithAConstantAdded(runtime));
   RUN(ConsecutiveKeys(runtime));
+  RUN(ManyLinesOfAnOrder(runtime));
   RUN(NothingFailsWhilePlanning(runtime));
   RUN(FilesAsBefore(runtime, dir.generic_string()));
   CHECK(wrong == 0);
