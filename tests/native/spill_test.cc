@@ -9,6 +9,7 @@
 #include "sort.h"
 #include "utf8.h"
 #include "check.h"
+#include "one_spill_file.h"
 
 #include <algorithm>
 #include <array>
@@ -1562,8 +1563,8 @@ int main(int argc, char** argv) {
     CHECK(ledger->stats().peak_spilled_bytes > 0);
     CHECK(ledger->stats().peak_spilled_bytes < ledger->stats().total_spilled_bytes);
     CHECK(std::filesystem::remove(name));
-    // The runtime still owns the open directory, but it can no longer create a file.
-    try {
+    // The runtime still owns the open directory, but it can no longer create a file. The single one for all is there from the start.
+    if (!all_in_one_spill_file) try {
       SpillFile missing(ledger);
       CHECK(false);
     } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::IO); }

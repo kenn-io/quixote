@@ -108,6 +108,8 @@ bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uin
                   Vector& result);
 // With `most` it copies nothing if there are more bytes, and the column has no offsets then.
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>, uint64_t most = UINT64_MAX);
+// The result of +, - or * for decimals in `values` of the slot, if all numbers fit in 64 bits. If an operand has a bitmap
+// for NULLs, that of the result is `validity` of the slot, and what stands in the place of a NULL does not matter.
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
 // BETWEEN in blocks, for numbers, dates and times of up to 64 bits. Returns false, and leaves the rows to a slower loop, for
