@@ -66,31 +66,6 @@ bool IsWindowOnlyName(std::string_view fn) {
          fn == "first_value" || fn == "last_value" || fn == "nth_value";
 }
 
-// Convert LIKE pattern with custom ESCAPE character into an anchored RE2 regex.
-std::string LikeToRegex(std::string_view pattern, char esc, bool case_insensitive) {
-  std::string out = case_insensitive ? "(?si)^" : "(?s)^";
-  for (size_t i = 0; i < pattern.size(); ++i) {
-    const char c = pattern[i];
-    if (esc != '\0' && c == esc) {
-      if (i + 1 >= pattern.size()) {
-        throw EngineError(ErrorCode::Invalid, "LIKE pattern ends with incomplete ESCAPE sequence");
-      }
-      const char next = pattern[++i];
-      if (std::string_view(".^$|()[]{}*+?\\").find(next) != std::string_view::npos) out.push_back('\\');
-      out.push_back(next);
-    } else if (c == '%') {
-      out += ".*";
-    } else if (c == '_') {
-      out.push_back('.');
-    } else {
-      if (std::string_view(".^$|()[]{}*+?\\").find(c) != std::string_view::npos) out.push_back('\\');
-      out.push_back(c);
-    }
-  }
-  out.push_back('$');
-  return out;
-}
-
 void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default) {
   if (!st.inferred_params || idx >= st.inferred_params->size()) return;
   if (is_default) {
@@ -189,6 +164,15 @@ bool IsNiladicCurrentTimestamp(const ExprAst& ast) {
   return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty() && !ast.flag &&
          detail::FoldAscii(ast.text) == "current_timestamp";
 }
+
+// The same time without a zone. That of a session is always UTC.
+bool IsNiladicLocalTimestamp(const ExprAst& ast) {
+  return ast.kind == ExprKind::Column && ast.qualifier.empty() && ast.physical.empty() && !ast.flag &&
+         detail::FoldAscii(ast.text) == "localtimestamp";
+}
+
+// Other names of now().
+bool IsNow(std::string_view fn) { return fn == "now" || fn == "get_current_timestamp" || fn == "transaction_timestamp"; }
 
 std::string NormalizeIntervalUnit(std::string_view raw, Position pos, std::string_view what) {
   if (auto u = TryNormalizeIntervalUnit(raw)) return *u;
@@ -297,7 +281,7 @@ bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& c
     out = ParseIsoDate(ast.text, ast.pos);
     return true;
   }
-  if (IsNiladicCurrentDate(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+  if (IsNiladicCurrentDate(ast) && !ScopeHas(cols, ast)) {
     out = st.StatementDate();
     return true;
   }
@@ -361,13 +345,21 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     literal(ast.text, ast.pos, ast.flag, ast.flag2);
     return true;
   }
-  if (IsNiladicCurrentTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+  if (IsNiladicCurrentTimestamp(ast) && !ScopeHas(cols, ast)) {
     out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
-  if (ast.kind == ExprKind::Call && ast.args.empty() && detail::FoldAscii(ast.text) == "now") {
-    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
+  if (IsNiladicLocalTimestamp(ast) && !ScopeHas(cols, ast)) {
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, false}};
     return true;
+  }
+  if (ast.kind == ExprKind::Call && ast.args.empty()) {
+    const auto fn = detail::FoldAscii(ast.text);
+    const bool local = fn == "current_localtimestamp";
+    if (local || IsNow(fn)) {
+      out = ConstTimestamp{TimestampValue{st.statement.time_us, !local}};
+      return true;
+    }
   }
   if (ast.kind == ExprKind::Cast && !ast.flag && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
     const auto tn = detail::FoldAscii(ast.text);
@@ -561,7 +553,7 @@ bool IsStrictNullRejectingConjunct(const ExprAst& conjunct, const ExprAst* sq_pt
 
 }  // namespace
 
-bool IsCurrentDateOrTimestamp(const ExprAst& ast) { return IsNiladicCurrentDate(ast) || IsNiladicCurrentTimestamp(ast); }
+bool IsCurrentDateOrTimestamp(const ExprAst& ast) { return IsNiladicCurrentDate(ast) || IsNiladicCurrentTimestamp(ast) || IsNiladicLocalTimestamp(ast); }
 
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   const auto fq = detail::FoldAscii(ast.qualifier);
@@ -952,7 +944,7 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
       if (!columns.empty()) return BindOuterRefsToPhysical(e, {}, columns);
       // Without parentheses these look like a column, and a later step could take them for one.
       if (IsCurrentDateOrTimestamp(e)) {
-        e.text = IsNiladicCurrentDate(e) ? "current_date" : "now";
+        e.text = IsNiladicCurrentDate(e) ? "current_date" : IsNiladicCurrentTimestamp(e) ? "now" : "current_localtimestamp";
         e.kind = ExprKind::Call;
         return;
       }
@@ -3341,6 +3333,25 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   return value;
 }
 
+// A date at a time of the day.
+BoundVal AtTime(BoundVal date, BoundVal time, Position pos) {
+  // A DATE64 from outside can have a time of the day itself. Only its day counts here.
+  if (date.type != Type::Date32) date = {date.expr.Cast(Type::Date32), Type::Date32, false, nullptr};
+  const Type type = Type::Timestamp(time.type.unit() == TimeUnit::Nano ? TimeUnit::Nano : TimeUnit::Micro);
+  auto since_midnight = time.expr.Subtract(LitTicks(0, time.type));
+  return {SqlCast(std::move(date.expr), date.type, type, pos).Add(since_midnight.Cast(Type::Duration(type.unit()))), type, false, nullptr};
+}
+
+// current_date, current_timestamp and localtimestamp, which have no parentheses.
+// Not if there are columns of that name, also if it is not clear which one is meant.
+std::optional<BoundVal> StatementTime(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  if (ScopeHas(cols, ast)) return {};
+  if (IsNiladicCurrentDate(ast)) return BoundVal{Lit(st.StatementDate()), Type::Date32, false, nullptr};
+  if (!IsCurrentDateOrTimestamp(ast)) return {};
+  const Type type = IsNiladicLocalTimestamp(ast) ? Type::TimestampUs() : Type::TimestampUtc();
+  return BoundVal{LitTicks(st.statement.time_us, type), type, false, nullptr};
+}
+
 // One end of a frame as a signed literal offset, or unbounded.
 FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFrame::Unit unit,
                           const std::vector<ColumnRef>& cols, std::optional<Type> order_type) {
@@ -3737,9 +3748,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             }
           }
         } else {
-          if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
-          if (IsNiladicCurrentTimestamp(ast))
-            return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+          if (auto time = StatementTime(st, ast, cols)) return std::move(*time);
         }
         FailUngrouped(st, ast, cols);
       }
@@ -3761,9 +3770,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
       }
       if (!c) {
-        if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
-        if (IsNiladicCurrentTimestamp(ast))
-          return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+        if (auto time = StatementTime(st, ast, cols)) return std::move(*time);
         RefuseOuterRead(st, ast, cols);
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);
@@ -4092,6 +4099,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           if (op == "-" && l.type.is_date() && r.type.is_date())
             return {l.expr.DateDiffDays(r.expr), Type::Int64, false, nullptr};
           const bool date_left = l.type.is_date();
+          if (op == "+" && (date_left ? r : l).type.is_time()) return AtTime(date_left ? std::move(l) : std::move(r), date_left ? std::move(r) : std::move(l), ast.pos);
           auto& date = date_left ? l : r;
           auto& days = date_left ? r : l;
           if (days.type.integer_bits() && (date_left || op == "+")) {
@@ -4293,8 +4301,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (pat_node.op == detail::Op::Literal) {
         // Ignoring the case of other characters takes the folding table of the regex.
         const bool ascii = std::ranges::all_of(pat_node.name, [](char c) { return static_cast<unsigned char>(c) < 0x80; });
-        if (!ast.extra.empty() || (ast.flag2 && !ascii)) {
-          res = lhs.expr.RegexpLike(LikeToRegex(pat_node.name, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
+        const bool escapes = !ast.extra.empty() && pat_node.name.find(ast.extra[0]) != std::string::npos;
+        // One with ESCAPE has always been a regex, which can skip row groups by how the text begins if that is no letter.
+        if (escapes || (ast.flag2 && (!ascii || !ast.extra.empty()))) {
+          res = lhs.expr.RegexpLike(detail::LikeToRegex(pat_node.name, escapes ? ast.extra[0] : '\0', ast.flag2));
         } else {
           res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr)) : lhs.expr.Like(pat_node.name);
         }
@@ -4829,9 +4839,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
         return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
       }
-      if (fn == "now") {
+      if (const bool local = fn == "current_localtimestamp"; local || IsNow(fn)) {
         if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
-        return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+        const Type type = local ? Type::TimestampUs() : Type::TimestampUtc();
+        return {LitTicks(st.statement.time_us, type), type, false, nullptr};
       }
       if (fn == "year" || fn == "month" || fn == "day" || fn == "hour" || fn == "minute" || fn == "second")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -4878,7 +4889,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             unit != "weekofyear" && unit != "day" && unit != "hour" && unit != "minute" &&
             unit != "second" && unit != "millisecond" && unit != "microsecond" && unit != "dow" &&
             unit != "dayofweek" && unit != "weekday" && unit != "isodow" && unit != "doy" &&
-            unit != "dayofyear" && unit != "epoch") {
+            unit != "dayofyear" && unit != "isoyear" && unit != "yearweek" && unit != "epoch") {
           Fail(ast.args[0].pos, "unsupported DATE_PART/EXTRACT unit: " + raw_unit);
         }
         ExprAst synthetic = ast;

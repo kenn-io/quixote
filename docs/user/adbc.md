@@ -142,6 +142,8 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
 You can keep many cursors open and read them in any order, also in a program with one thread:
 
 ```python
+import quixote.adbc
+
 connection = quixote.adbc.connect()
 cursors = []
 for number in range(12):
@@ -153,10 +155,15 @@ for number in range(12):
 
 Each query may use a quarter of the database's memory by default. While you do not read a
 cursor, it keeps only the memory that it uses. Other queries can have the rest, and the
-cursor gets it back before it makes more rows. This has three effects:
+cursor gets it back before it makes more rows. This has four effects:
 
 - **Reading on can wait** for queries that run at the moment. It comes before all queries that
   have not begun.
+- **Reading on can fail, but only rarely.** A cursor can get back less memory than it had at
+  first, if the other open cursors keep theirs. That happens if one thread reads several
+  cursors that begin with few rows and keep many later, such as a `UNION ALL` with a large sort
+  in its second part. The message says so. Read the other cursors to their end or close them
+  first, or give each query less memory.
 - **A new query can wait, and then fail.** A large sort or `GROUP BY` can hold much memory until
   you have read its rows. If the open cursors leave no room for a new query, it waits. If
   nobody reads any of them for 30 seconds, it fails with a message that says how much they hold.
