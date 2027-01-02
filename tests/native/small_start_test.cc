@@ -155,6 +155,7 @@ void WhoNeedsMoreBeginsAgain() {
     CHECK(World::Sums(world.session.Sql(kLookup).Collect()).SameRows(world.expected[0]));
     CHECK(StillWaits(groups) && !stream.WaitFor(0ms));
     CHECK(std::ranges::count(world.runtime->Executions(), ExecutionState::Queued, &ExecutionInfo::state) == 2);
+    CHECK(world.session.Sql("SELECT * FROM quixote_queries() WHERE state = 'queued'").Collect().num_rows() == 2);
     large.pop_back();
     large.pop_back();
     CHECK(World::Sums(groups.Finish()).SameRows(world.expected[1]));

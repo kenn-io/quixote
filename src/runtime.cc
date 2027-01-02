@@ -1815,7 +1815,8 @@ struct RuntimeState : MemoryObserver {
           ExecutionSnapshotRow row;
           row.execution_id = query->execution_id_;
           row.session_id = query->session_id_;
-          switch (query->phase_) {
+          // As in Executions(): one that waits to begin again waits like one that has not begun.
+          switch (query->begins_again_ ? QueryState::Phase::Admission : query->phase_) {
             case QueryState::Phase::Admission: row.state = ExecutionState::Queued; break;
             case QueryState::Phase::Active: row.state = ExecutionState::Admitted; break;
             case QueryState::Phase::Stopping:
