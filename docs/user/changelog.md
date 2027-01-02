@@ -32,8 +32,8 @@ one in time. With little memory, queries use all their threads in most cases whe
 
 - **`quixote "SELECT count(*) FROM 'trips/*.parquet'"`** runs a query in a terminal or a script. The program is one file for Linux, macOS or Windows, and
   needs no Python. [Each release](https://github.com/kenn-io/quixote/releases/latest) has it from now on. It runs statements and files with SQL or Sancho,
-  one after the other in one session, and writes the rows as a table, as CSV or as one JSON object for each row. `SELECT 1` takes 8 ms with up to 8
-  threads, and 45 ms through Python (#1693, #1723).
+  one after the other in one session, and writes the rows as a table, as CSV or as one JSON object for each row. On a machine with 128 threads, `SELECT 1`
+  takes 19 ms from start to end, and 45 ms through Python (#1693, #1723).
 - **The Python package has the same program as a command.** Try it without an installation: `uvx quixote-engine "SELECT 42 AS answer"` (#1723).
 - **`--time`** tells how many seconds each statement took (#1723).
 
@@ -133,8 +133,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
 
 ### Less memory and smaller packages { #memory-0100 }
 
-- **The Python package is half as large,** to download and on the disk: 8.9 and not 17.3 MB on Linux with x86-64, 8.1 and not 15.7 on Linux with ARM, 6.4
-  and not 12.3 on macOS, and 7.5 and not 14.3 on Windows (#1597, #1685).
+- **The Python package is half as large,** to download and on the disk: 9.2 and not 17.5 MB on Linux with x86-64, 8.3 and not 15.8 on Linux with ARM, 6.6
+  and not 12.5 on macOS, and 7.6 and not 14.3 on Windows (#1597, #1685).
 - **`count(DISTINCT x)`** needs about half the memory for numbers. 100 million user numbers of ClickBench take 200 and not 532 MiB with 16 threads (#1678).
 - **`ORDER BY … LIMIT` with something computed from a category** keeps only its rows, and not the texts of all rows around them. The first 1,000 of 2
   million rows take 13 MiB with one thread and 161 with 16, and took more than 600. Such a query needed a limit of 1 GiB, and now works from 2 MiB on
