@@ -866,6 +866,33 @@ void FewRowsOfANestedColumnNeedFewBytes() {
   CHECK(bytes_of("SELECT l[1] - s.x, s.y[1] FROM (SELECT l, s FROM t WHERE i = 2) q", {"0|209458"}) < file->size() / 4);
 }
 
+// Every piece of a struct needs a page of each of its fields. A store gets few requests for them all the same, and none for a byte that it has sent
+// already: also if the fields differ in length, if there is little memory, and if only one row is needed.
+void StructsNeedFewRequests() {
+  constexpr int kFields = 7;
+  const auto file = std::make_shared<Recorded>(Pages(
+      "SELECT range AS i, struct_pack(a := range * 7919 % 1000003, b := range * 104729 % 1000003, c := range * 533 % 1000003, d := CAST(range AS DOUBLE), e := range % 97 * range,"
+      " t := repeat(CAST(range * 7919 AS VARCHAR), 9), l := [range, range * 3]) AS s FROM range(40000)", 40'000, 1000));
+  const Reads reads_by(Way::Groups);
+  auto& ahead = detail::parquet_scan::HostReadAhead();
+  ahead.request = 400'000, ahead.window = 800'000, ahead.cheap = 50'000;
+  const auto ask = [&](const char* sql, const Strings& expected, uint64_t limit) {
+    Session session(MakeTestRuntime({2, 1, 512 * MiB}), limit);
+    session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+    file->Take();
+    CHECK(Rows(session.Sql(sql).Collect()) == expected);
+    auto reads = file->Take();
+    std::ranges::sort(reads);
+    for (size_t i = 1; i < reads.size(); ++i) CHECK(reads[i].first >= reads[i - 1].second);
+    return reads.size();
+  };
+  const auto whole = static_cast<size_t>(file->size()) / 400'000 + 1;
+  const char* const all = "SELECT count(*), max(length(s.t)), max(s.l[2]) FROM (SELECT s FROM t WHERE s IS NOT NULL) q";
+  CHECK(ask(all, {"40000|81|119997"}, 256 * MiB) <= whole + kFields);
+  CHECK(ask(all, {"40000|81|119997"}, 2 * MiB) <= 4 * whole);
+  CHECK(ask("SELECT s.a, s.l[2] FROM (SELECT s FROM t WHERE i = 30000) q", {"569289|90000"}, 256 * MiB) <= whole + 2 * kFields + 1);
+}
+
 // Without a NULL in it, a column that is only counted costs no request. It lies between two that are read.
 void CountedColumnsAreNotRead() {
   const auto file = std::make_shared<Recorded>(Pages(
@@ -1495,6 +1522,7 @@ int main(int count, char** names) {
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
       {"few rows of nested columns", FewRowsOfANestedColumnNeedFewBytes},
+      {"requests for structs", StructsNeedFewRequests},
       {"counted", CountedColumnsAreNotRead},
       {"known", KnownColumnsAreNotRead},
       {"no rows", NoRowsNeedNoOtherIndex},
