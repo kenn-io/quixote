@@ -12,12 +12,18 @@ namespace quixote {
 class Type;
 }
 namespace quixote::detail {
-// How a column stores the keys that a filter tests. Only types whose values all fit into the 64 bits and the sign of a filter have
-// lanes: integers but for UBIGINT, dates and times. So a small key never looks like a larger one of the other side.
+struct Column;
+// How a column stores the keys that a filter tests or that the integer tables of a join look up. Only types whose values all fit into
+// 64 bits have lanes: integers, dates, times and DECIMAL with up to 18 digits. So a small key never looks like a larger one of the
+// other side. A UBIGINT from 2^63 on is a negative number there, on both sides, and so are the bounds of a file.
 struct KeyLanes {
   uint8_t width;  // in bytes: 1, 2, 4 or 8
   bool has_sign;
+  uint8_t gap = 0;  // Bytes between two keys. A DECIMAL has 16 bytes, and the first half is the key.
   static std::optional<KeyLanes> Of(const Type& type);
+  // The same for one column of the type. A scan can hand over a DECIMAL with fewer bytes.
+  KeyLanes In(const Column& column) const;
+  size_t step() const { return width + gap; }
   int64_t Load(const std::byte* value) const;
 };
 

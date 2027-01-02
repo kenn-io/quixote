@@ -655,7 +655,8 @@ class State final : public ScanState {
             const auto& key = keys_[k];
             const auto& column = c.slice[c.pushed ? key.pushed_position : key.position];
             const auto offset = column.offset + row;
-            mask &= key.filter->Mask(column.values.data() + offset * key.lanes.width, key.lanes, lanes);
+            const auto key_lanes = key.lanes.In(column);
+            mask &= key.filter->Mask(column.values.data() + offset * key_lanes.step(), key_lanes, lanes);
             if (column.validity.size())
               mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
             const auto after = static_cast<unsigned>(std::popcount(mask));

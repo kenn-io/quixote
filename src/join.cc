@@ -555,47 +555,40 @@ struct KeyRange {
   void Include(int64_t value) { low = std::min(low, value); high = std::max(high, value); }
 };
 
-// Whether 64 bits hold each value of the type, so that two keys are equal if these are. Both sides of a join have the same
-// type. A UBIGINT from 2^63 on is a negative number then, on both sides.
-bool IntegerKey(const Type& type) {
-  return KeyLanes::Of(type) || type == Type::UInt64 || (type.id() == TypeId::Decimal128 && type.precision() <= 18);
-}
+// Whether 64 bits hold each value of the type, so that two keys are equal if these are. Both sides of a join have the same type.
+bool IntegerKey(const Type& type) { return KeyLanes::Of(type).has_value(); }
 
-// The bytes of each key, 4 or 8, if the column has them as signed numbers of that size. Otherwise zero.
+// The bytes of each key, 4 or 8, if the column has nothing but such keys, as signed numbers. Otherwise zero.
 unsigned SignedLanes(const Column& col, const Type& type) {
-  if (type.id() == TypeId::Decimal128) return col.value_width;
-  if (type == Type::UInt64) return 8;
-  const auto lanes = *KeyLanes::Of(type);
-  return lanes.has_sign && lanes.width >= 4 ? lanes.width : 0;
+  const auto lanes = KeyLanes::Of(type)->In(col);
+  return lanes.has_sign && !lanes.gap && lanes.width >= 4 ? lanes.width : 0;
 }
 
 void LoadKey(const Column& col, const Type& type, uint32_t start, uint32_t n, int64_t* dest) {
-  const auto load = [&]<class T>(T, size_t stride) {
-    const auto* values = col.values.data() + (col.offset + start) * stride;
-    for (uint32_t i = 0; i < n; ++i) dest[i] = swiss_util::SafeLoadAs<T>(values + i * stride);
+  const auto lanes = KeyLanes::Of(type)->In(col);
+  const auto* values = col.values.data() + (col.offset + start) * lanes.step();
+  const auto load = [&]<class T>(T, size_t step) {
+    for (uint32_t i = 0; i < n; ++i) dest[i] = swiss_util::SafeLoadAs<T>(values + i * step);
   };
-  switch (SignedLanes(col, type)) {
-    case 8: std::memcpy(dest, col.values.data() + (col.offset + start) * 8, n * 8); return;
-    case 4: return load(int32_t{}, 4);
+  switch (lanes.width) {
+    case 1: return lanes.has_sign ? load(int8_t{}, 1) : load(uint8_t{}, 1);
+    case 2: return lanes.has_sign ? load(int16_t{}, 2) : load(uint16_t{}, 2);
+    case 4: return lanes.has_sign ? load(int32_t{}, 4) : load(uint32_t{}, 4);
     default: break;
   }
-  if (type.id() == TypeId::Decimal128) {
-    // The lower half is the whole number, unless one from Arrow has more digits than its type. What is below a NULL does not count.
-    const auto* values = col.values.data() + (col.offset + start) * sizeof(Int128);
-    int64_t beyond = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-      dest[i] = swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128));
-      beyond |= swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128) + sizeof(int64_t)) ^ (dest[i] >> 63);
-    }
-    if (beyond) [[unlikely]]
-      for (uint32_t i = 0; i < n; ++i)
-        if (Valid(col, start + i)) Lane64(swiss_util::SafeLoadAs<Int128>(values + i * sizeof(Int128)), type);
+  if (!lanes.gap) {
+    std::memcpy(dest, values, n * sizeof(int64_t));
     return;
   }
-  const auto lanes = *KeyLanes::Of(type);
-  if (lanes.width == 4) return load(uint32_t{}, 4);
-  if (lanes.width == 2) return lanes.has_sign ? load(int16_t{}, 2) : load(uint16_t{}, 2);
-  return lanes.has_sign ? load(int8_t{}, 1) : load(uint8_t{}, 1);
+  // The lower half is the whole number, unless one from Arrow has more digits than its type. What is below a NULL does not count.
+  int64_t beyond = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    dest[i] = swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128));
+    beyond |= swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128) + sizeof(int64_t)) ^ (dest[i] >> 63);
+  }
+  if (beyond) [[unlikely]]
+    for (uint32_t i = 0; i < n; ++i)
+      if (Valid(col, start + i)) Lane64(swiss_util::SafeLoadAs<Int128>(values + i * sizeof(Int128)), type);
 }
 
 // Validate the interior as well as the endpoints. The immutable batch can
