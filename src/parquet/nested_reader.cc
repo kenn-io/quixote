@@ -13,15 +13,6 @@ namespace quixote::detail::parquet_scan {
 namespace {
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
 
-// The rows of a nested column: whether each one is there, and where its
-// elements start. The end of the last list follows once the leaf is read.
-struct Shape {
-  explicit Shape(std::pmr::memory_resource* r) : valid(r), offsets(r) {}
-  std::pmr::vector<uint8_t> valid;
-  std::pmr::vector<int64_t> offsets;
-  bool operator==(const Shape&) const = default;
-};
-
 void CopyBits(const uint8_t* in, size_t from, uint8_t* out, size_t to, size_t count) {
   while (count) {
     const auto n = std::min<size_t>(count, 8 - to % 8);
@@ -129,59 +120,101 @@ Column JoinParts(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
   return result;
 }
 
+struct LevelStep;
+
 struct Node {
-  Node(const Field& field, const Type& type, std::pmr::memory_resource* r) : field(field), type(type), shape(r), children(r) {
+  Node(const Field& field, const Type& type, std::pmr::memory_resource* r) : field(field), type(type), children(r) {
     for (size_t c = 0; c < type.fields().size(); ++c) children.emplace_back(field.type.fields()[c], type.fields()[c].type, r);
   }
   const Field& field;  // In the file.
   const Type& type;    // Of the values.
-  Shape shape;
-  bool initialized = false;
+  // What the first leaf of the piece says about its rows. The others must say the same.
+  const LevelStep* step = nullptr;
   std::pmr::vector<Node> children;
   Column values;
   uint64_t rows = 0;  // of values
 
-  Column Finish(const std::shared_ptr<QueryBudget>& budget, uint64_t rows) {
-    if (!type.is_nested()) {
-      if (this->rows != rows) Invalid("Parquet nested child length disagrees");
-      return std::move(values);
-    }
-    if (shape.valid.size() != rows) Invalid("Parquet nested child length disagrees");
-    if (std::ranges::find(shape.valid, 0) != shape.valid.end())
-      values.validity = PackBits(budget, shape.valid);
-    auto child_rows = rows;
-    if (type.has_list_offsets()) {
-      values.offset_width = type.offset_width();
-      auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, values.offset_width));
-      child_rows = shape.offsets.back();
-      if (values.offset_width == 8) std::memcpy(offsets.data(), shape.offsets.data(), offsets.size());
-      else {
-        if (child_rows > INT32_MAX) Invalid("Parquet list exceeds 32-bit offsets");
-        std::ranges::copy(shape.offsets, reinterpret_cast<int32_t*>(offsets.data()));
-      }
-      values.offsets = std::move(offsets).Freeze();
-    }
-    values.children = NestedColumns::Make(budget, type, child_rows, [&](size_t c) {
-      return StoredField(type.fields()[c], children[c].Finish(budget, child_rows));
-    });
-    return std::move(values);
-  }
+  Column Finish(const std::shared_ptr<QueryBudget>& budget, uint64_t rows);
 };
 
 // A nested field on the way to a leaf. An event starts a row of it if it
 // repeats nothing inside the field, and reaches it if its definition is at
 // least `parent`: that of an element of the list around the field.
+//
+// Its rows have numbers that go on from page to page. Here are those from `first` on: whether each is there, and the number of its first
+// element. A piece has those between `from` and `to`.
 struct LevelStep {
+  LevelStep(Node& node, std::pmr::memory_resource* r, int16_t definition, int16_t repetition, int16_t parent)
+      : node(node), valid(r), offsets(r), definition(definition), repetition(repetition), parent(parent) {}
   Node& node;
-  Shape shape;
+  std::pmr::vector<uint8_t> valid;
+  std::pmr::vector<int64_t> offsets;
   int16_t definition, repetition, parent;
-  int64_t elements = 0;
+  int64_t elements = 0, first = 0, from = 0, to = 0;
+
+  bool is_list() const { return node.field.type.has_list_offsets(); }
+  int64_t end() const { return first + static_cast<int64_t>(valid.size()); }
+  // The number of the first element of a row, or of the next one to come.
+  int64_t Start(int64_t row) const { return row < end() ? offsets[static_cast<size_t>(row - first)] : elements; }
+  std::span<const uint8_t> flags() const { return std::span(valid).subspan(static_cast<size_t>(from - first), static_cast<size_t>(to - from)); }
+  // Forgets the rows before this one.
+  void Drop(int64_t row) {
+    const auto count = std::min(row, end()) - first;
+    if (count <= 0) return;
+    valid.erase(valid.begin(), valid.begin() + count);
+    if (is_list()) offsets.erase(offsets.begin(), offsets.begin() + count);
+    first += count;
+  }
+  bool operator==(const LevelStep& other) const {
+    if (!std::ranges::equal(flags(), other.flags())) return false;
+    if (!is_list()) return true;
+    const auto shift = Start(from) - other.Start(other.from);
+    const auto* const starts = offsets.data() + (from - first);
+    const auto* const others = other.offsets.data() + (other.from - other.first);
+    int64_t differ = Start(to) - other.Start(other.to) - shift;
+    for (int64_t row = 0; row < to - from; ++row) differ |= starts[row] - others[row] - shift;
+    return !differ;
+  }
 };
+
+Column Node::Finish(const std::shared_ptr<QueryBudget>& budget, uint64_t rows) {
+  if (!type.is_nested()) {
+    if (this->rows != rows) Invalid("Parquet nested child length disagrees");
+    return std::exchange(values, {});
+  }
+  const auto flags = step->flags();
+  if (flags.size() != rows) Invalid("Parquet nested child length disagrees");
+  if (std::ranges::find(flags, 0) != flags.end()) values.validity = PackBits(budget, flags);
+  auto child_rows = rows;
+  if (type.has_list_offsets()) {
+    values.offset_width = type.offset_width();
+    auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, values.offset_width));
+    const auto base = step->Start(step->from);
+    child_rows = static_cast<uint64_t>(step->Start(step->to) - base);
+    if (values.offset_width == 4 && child_rows > INT32_MAX) Invalid("Parquet list exceeds 32-bit offsets");
+    const auto write = [&]<class Offset>(Offset* out) {
+      const auto* const starts = step->offsets.data() + (step->from - step->first);
+      for (size_t row = 0; row < rows; ++row) out[row] = static_cast<Offset>(starts[row] - base);
+      out[rows] = static_cast<Offset>(child_rows);
+    };
+    if (values.offset_width == 8) write(reinterpret_cast<int64_t*>(offsets.data()));
+    else write(reinterpret_cast<int32_t*>(offsets.data()));
+    values.offsets = std::move(offsets).Freeze();
+  }
+  values.children = NestedColumns::Make(budget, type, child_rows, [&](size_t c) {
+    return StoredField(type.fields()[c], children[c].Finish(budget, child_rows));
+  });
+  return std::exchange(values, {});
+}
 }
 
 // A repeated element adds one definition and one repetition level. Each
 // leaf independently describes its ancestors. Siblings must agree on the
 // validity and element counts of every shared ancestor, even across pages.
+//
+// The rows come in pieces, and a piece ends where a row does. The leaf with the most bytes says how many rows the next one has: those
+// that its page has, or some of them, or those of several pages if they have few. The other leaves follow. Between two pieces each leaf keeps
+// its page and its dictionary. A page is unpacked before another leaf goes on, so they can share the decoder.
 struct NestedReader::Assembly {
   // Turns the levels of each page into rows of the fields above the leaf.
   struct Levels final : PageLevels {
@@ -191,7 +224,7 @@ struct NestedReader::Assembly {
     std::pmr::vector<LevelStep> steps;
     int16_t element = 0;    // The definition that an event with a leaf value has at least.
     int16_t previous = -1;  // The definition of the last event, on any page.
-    bool started = false;
+    bool closed = true;     // The last row cannot go on in the next page.
     // Only for text of which some rows are hidden. Then `repetitions` says after Take() which of the events with a
     // leaf value on this page are of a row to see.
     const HiddenRows* hidden;
@@ -199,6 +232,31 @@ struct NestedReader::Assembly {
     size_t hidden_at;
     bool row_hidden = false;
     size_t events_read = 0;
+
+    // How many rows of the column have begun, and how many of these are all there.
+    int64_t begun() const { return steps.front().end(); }
+    int64_t whole() const { return begun() - !closed; }
+    // Ends or begins the piece before this row, which has to begin after a whole one. Returns the number of its first value.
+    int64_t SetEnd(int64_t row) {
+      for (auto& step : steps) {
+        step.to = row;
+        if (step.is_list()) row = step.Start(row);
+      }
+      return row;
+    }
+    void Begin() { for (auto& step : steps) step.from = step.to; }
+    // The number of the first value of a row.
+    int64_t ValueOf(int64_t row) const {
+      for (const auto& step : steps) if (step.is_list()) row = step.Start(row);
+      return row;
+    }
+    void Drop(bool all) { for (auto& step : steps) step.Drop(all ? step.end() : step.from); }
+    void Pass(int64_t rows) override {
+      if (!closed) Invalid("a Parquet page was passed inside of a row");
+      steps.front().first += rows;  // None of its rows is here.
+      next_row += static_cast<uint64_t>(rows);
+      taken = true;
+    }
 
     void MarkVisible() {
       events_read = 0;
@@ -219,11 +277,12 @@ struct NestedReader::Assembly {
     }
 
     void Take() override {
+      taken = true;
       if (definitions.empty()) return;
-      if (!std::exchange(started, true) && repetitions.front())
-        Invalid("first Parquet leaf event continues a previous row");
+      if (closed && repetitions.front()) Invalid("a Parquet page continues a row that has ended");
+      closed = whole_rows;
       for (auto& step : steps) {
-        if (step.node.field.type.has_list_offsets()) AddRows<true>(step);
+        if (step.is_list()) AddRows<true>(step);
         else AddRows<false>(step);
       }
       previous = definitions.back();
@@ -244,7 +303,8 @@ struct NestedReader::Assembly {
 
     template <bool List>
     void AddRows(LevelStep& step) {
-      auto& [valid, offsets] = step.shape;
+      auto& valid = step.valid;
+      auto& offsets = step.offsets;
       const auto events = definitions.size();
       auto row = valid.size();
       // Every event writes the next row, but only the start of one keeps it.
@@ -276,12 +336,38 @@ struct NestedReader::Assembly {
     }
   };
 
+  struct Leaf {
+    Leaf(const ColumnRange& range, const std::shared_ptr<QueryBudget>& budget) : range(range), input(budget, range.offset, range.length) {}
+    ColumnRange range;
+    PageInput input;  // While another leaf is read. That of the one that is being read is with the caller.
+    std::optional<Levels> levels;
+    std::optional<ColumnReader> reader;
+    Node* values = nullptr;
+    int64_t position = 0;  // The number of its next value.
+
+    // Whether all its pages were loaded.
+    bool ended() const { return reader->RowsLeft() == reader->PageRowsLeft(); }
+    bool HasWhole(int64_t row) const { return levels->whole() >= row || (ended() && levels->begun() >= row); }
+  };
+
   Assembly(BudgetResource& resource, std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field, const Type& type, int64_t rows,
-           std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer,
+           std::span<const NestedLeaf> paths, std::vector<ColumnRange> ranges, int64_t footer,
            std::string_view column, std::string_view file, const HiddenRows* hidden, uint64_t first_row)
       : budget(std::move(budget)), resource(resource), decoder(decoder), rows(rows), footer(footer), column(column), file(file),
         hidden(hidden && hidden->Count(first_row, first_row + rows) ? hidden : nullptr), first_row(first_row),
-        leaves(leaves), ranges(std::move(ranges)), root(field, type, &resource), scratch(&resource), indices(&resource), visible(&resource), parts(&resource) {}
+        paths(paths), root(field, type, &resource), leaves(&resource), order(&resource), scratch(&resource), indices(&resource), visible(&resource), parts(&resource) {
+    double all = 0, most = -1;
+    leaves.reserve(ranges.size());
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      leaves.emplace_back(ranges[i], this->budget);
+      const auto bytes = LeafBytes(paths[i], ranges[i]);
+      all += bytes;
+      if (bytes > most) most = bytes, leader = i;
+    }
+    value_bytes = all / static_cast<double>(std::max<int64_t>(ranges[leader].values, 1));
+    order.push_back(leader);
+    for (size_t i = 0; i < ranges.size(); ++i) if (i != leader) order.push_back(i);
+  }
   std::shared_ptr<QueryBudget> budget;
   BudgetResource& resource;
   ZstdDecoder& decoder;
@@ -289,61 +375,151 @@ struct NestedReader::Assembly {
   std::string_view column, file;
   const HiddenRows* hidden;
   uint64_t first_row;
-  std::span<const NestedLeaf> leaves;
-  std::vector<ColumnRange> ranges;
+  std::span<const NestedLeaf> paths;
   Node root;
+  std::pmr::vector<Leaf> leaves;
+  std::pmr::vector<size_t> order;  // In which the leaves are read.
+  size_t leader = 0;
+  double value_bytes = 0;  // What one value of the leader takes, with those of the others that belong to it.
   std::pmr::vector<int16_t> scratch;
   std::pmr::vector<uint32_t> indices, visible;
   std::pmr::vector<Part> parts;
-  std::optional<ColumnReader> reader;
-  std::optional<Levels> levels;
-  Node* values = nullptr;  // of the leaf that is being read
-  size_t leaf = 0;
   bool computing = true;
+  // The piece that is being made.
+  int64_t begin = 0;       // Its first row.
+  int64_t end = -1;        // The row after it, once that is known.
+  int64_t at_least = 0;    // The values of the rows before this one have been read already.
+  size_t at = 0;           // In `order`.
+  bool open = false, passes = false;
+  uint64_t piece_bytes = kFirstPiece;
 
-  void Begin(PageInput& input) {
-    const auto& path = leaves[leaf].path;
-    const auto& range = ranges[leaf];
+  void Open(size_t index) {
+    auto& leaf = leaves[index];
+    const auto& path = paths[index].path;
+    const auto& range = leaf.range;
     if (range.values < rows || (!path.repetition && range.values != rows))
       Invalid("Parquet leaf count disagrees with row group");
     range.Validate(range.values, footer);
-    input = PageInput(budget, range.offset, range.length);
-    levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row);
-    values = &root;
+    leaf.input.SetRepeated(path.repetition != 0);
+    leaf.levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row);
+    auto& levels = *leaf.levels;
+    auto* values = &root;
     int16_t definition = 0, repetition = 0;
     for (const auto child : path.children) {
       definition += values->field.nullable;
-      levels->steps.push_back({*values, Shape(&resource), definition, repetition, levels->element});
+      levels.steps.emplace_back(*values, &resource, definition, repetition, levels.element);
       if (values->field.type.has_list_offsets()) {
-        levels->element = ++definition;
+        levels.element = ++definition;
         ++repetition;
       }
       values = &values->children[child];
     }
-    reader.emplace(budget, decoder, values->type, path.definition, range.values,
-                   range.codec, leaves[leaf].encoding);
-    reader->SetPageLevels(*levels);
-    reader->SetSource(column, file);
+    leaf.values = values;
+    leaf.reader.emplace(budget, decoder, values->type, path.definition, range.values,
+                        range.codec, paths[index].encoding);
+    leaf.reader->SetPageLevels(levels);
+    leaf.reader->SetSource(column, file);
   }
 
-  void FinishLeaf() {
-    for (auto& step : levels->steps) {
-      auto& node = step.node;
-      if (node.field.type.has_list_offsets()) step.shape.offsets.push_back(step.elements);
-      if (!node.initialized) {
-        node.shape = std::move(step.shape);
-        node.initialized = true;
-      } else if (node.shape != step.shape) Invalid("Parquet sibling levels disagree");
+  // Where the piece ends, if the leader has enough rows for it.
+  void ChooseEnd(const Leaf& leaf) {
+    const auto& levels = *leaf.levels;
+    const auto whole = leaf.ended() ? levels.begun() : levels.whole();
+    const auto most = std::min(whole, begin + kMostRows);
+    if (most <= begin || whole < at_least) return;
+    const auto first = levels.ValueOf(begin);
+    const auto fits = [&](int64_t row) { return static_cast<double>(levels.ValueOf(row) - first) * value_bytes <= static_cast<double>(piece_bytes); };
+    auto last = most;
+    if (!fits(most)) {
+      // The last row with which it fits, or the first one.
+      auto low = begin;
+      for (auto high = most; high - low > 1;) {
+        const auto middle = low + (high - low) / 2;
+        (fits(middle) ? low : high) = middle;
+      }
+      last = std::max(low, begin + 1);
+    } else if (most == whole && !leaf.ended() && whole - begin < kFewRows) {
+      return;  // A few rows more do not cost much, and many small batches do.
     }
-    size_t count = 0;
-    for (const auto& part : parts) count += part.rows;
-    if (parts.size() == 1 && !parts.front().column.value_width) values->values = std::move(parts.front().column);
-    else values->values = JoinParts(budget, values->type, parts);
-    values->rows = count;
-    parts.clear();
-    reader.reset();
-    levels.reset();
-    ++leaf;
+    end = std::max(last, std::max(at_least, begin + 1));
+  }
+
+  // Reads up to `count` values of the page.
+  void Read(Leaf& leaf, int64_t count) {
+    auto& reader = *leaf.reader;
+    const auto n = static_cast<uint32_t>(std::min<int64_t>(count, reader.BatchSize()));
+    if (leaf.levels->hidden) {
+      leaf.levels->NextVisible(n, visible);
+      parts.push_back({reader.ReadSpread(n, visible, scratch, indices), n});
+    } else {
+      parts.push_back({reader.Read(n, scratch), n});
+    }
+    leaf.position += n;
+  }
+
+  void Skip(Leaf& leaf, int64_t count) {
+    const auto n = static_cast<uint32_t>(std::min<int64_t>(count, leaf.reader->BatchSize()));
+    leaf.reader->Skip(n, scratch, indices);
+    leaf.levels->events_read += n;
+    leaf.position += n;
+  }
+
+  // One step of a leaf. True once it has all that the piece needs.
+  bool Advance(Leaf& leaf, PageInput& input, size_t& quantum) {
+    auto& levels = *leaf.levels;
+    auto& reader = *leaf.reader;
+    computing = true;
+    if (end < 0) ChooseEnd(leaf);
+    if (end >= 0 && leaf.HasWhole(end)) {
+      const auto left = levels.ValueOf(end) - leaf.position;
+      if (left > 0) {
+        passes ? Skip(leaf, left) : Read(leaf, left);
+        if (leaf.position < levels.ValueOf(end)) return false;
+      }
+      if (end < rows) return true;
+      if (!leaf.ended() || levels.begun() != rows) Invalid("Parquet leaf count disagrees with row group");
+      computing = false;
+      return input.FinishChunk();
+    }
+    // It needs another page. The values that are left in this one come first.
+    if (const auto left = reader.PageRowsLeft()) {
+      if (!passes) {
+        Read(leaf, left);
+        return false;
+      }
+      leaf.position += left;
+      reader.DropPage();
+    }
+    if (leaf.ended()) Invalid("Parquet leaf count disagrees with row group");
+    at_least = std::max(at_least, levels.begun());
+    levels.Drop(passes);
+    levels.taken = false;
+    if (!reader.Prepare(input, quantum, passes && levels.closed ? static_cast<uint64_t>(end - levels.begun()) : 0)) {
+      computing = reader.decoding();
+      return false;
+    }
+    return false;
+  }
+
+  void FinishLeaf(Leaf& leaf) {
+    leaf.levels->SetEnd(end);
+    if (!passes) {
+      for (auto& step : leaf.levels->steps) {
+        if (!step.node.step) step.node.step = &step;
+        else if (!(*step.node.step == step)) Invalid("Parquet sibling levels disagree");
+      }
+      size_t count = 0;
+      for (const auto& part : parts) count += part.rows;
+      if (parts.size() == 1 && !parts.front().column.value_width) leaf.values->values = std::move(parts.front().column);
+      else leaf.values->values = JoinParts(budget, leaf.values->type, parts);
+      leaf.values->rows = count;
+      parts.clear();
+    }
+  }
+
+  static void Forget(Node& node) {
+    node.step = nullptr;
+    for (auto& child : node.children) Forget(child);
   }
 };
 
@@ -356,39 +532,50 @@ NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
           resource_, std::move(budget), decoder, field, type, rows, leaves, std::move(ranges), footer, column, file, hidden, first_row)) {}
 NestedReader::~NestedReader() = default;
 bool NestedReader::owns_decoder() const {
-  return assembly_ && assembly_->reader && assembly_->reader->owns_decoder();
+  const auto& a = *assembly_;
+  if (!a.open) return false;
+  const auto& reader = a.leaves[a.order[a.at]].reader;
+  return reader && reader->owns_decoder();
 }
 
-bool NestedReader::computing() const { return assembly_ && assembly_->computing; }
+bool NestedReader::computing() const { return assembly_->computing; }
 
-bool NestedReader::Prepare(PageInput& input, size_t& quantum) {
-  if (!assembly_) return true;
+bool NestedReader::Prepare(PageInput& input, size_t& quantum, uint64_t skip_rows) {
   auto& a = *assembly_;
-  if (!a.reader) a.Begin(input);
-  if (a.reader->RowsLeft()) {
-    if (!a.reader->Prepare(input, quantum)) {
-      a.computing = a.reader->decoding();
+  if (!a.open) {
+    result_ = {};
+    a.open = true;
+    a.passes = skip_rows != 0;
+    a.end = a.passes ? a.begin + static_cast<int64_t>(std::min<uint64_t>({skip_rows, static_cast<uint64_t>(a.rows - a.begin), INT32_MAX})) : -1;
+    a.at_least = a.begin;
+    a.at = 0;
+    // Nobody needs the rest of the column.
+    if (a.passes && a.end == a.rows) a.at = a.order.size();
+    else input = std::move(a.leaves[a.leader].input);
+  }
+  while (a.at < a.order.size()) {
+    const auto index = a.order[a.at];
+    auto& leaf = a.leaves[index];
+    if (!leaf.reader) a.Open(index), input.SetRepeated(a.paths[index].path.repetition != 0);
+    if (!a.Advance(leaf, input, quantum)) return false;
+    a.FinishLeaf(leaf);
+    leaf.input = std::exchange(input, PageInput(a.budget, 0, 0));
+    if (++a.at < a.order.size()) {
+      input = std::move(a.leaves[a.order[a.at]].input);
+      a.computing = true;
       return false;
     }
-    if (const auto n = a.reader->BatchSize()) {
-      if (a.levels->hidden) {
-        a.levels->NextVisible(n, a.visible);
-        a.parts.push_back({a.reader->ReadSpread(n, a.visible, a.scratch, a.indices), n});
-      } else {
-        a.parts.push_back({a.reader->Read(n, a.scratch), n});
-      }
-    }
   }
-  if (!a.reader->RowsLeft()) {
-    if (!input.FinishChunk()) {
-      a.computing = false;
-      return false;
-    }
-    a.FinishLeaf();
+  rows_ = static_cast<uint32_t>(a.end - a.begin);
+  skipped_ = a.passes;
+  if (!a.passes) {
+    result_ = a.root.Finish(a.budget, rows_);
+    Assembly::Forget(a.root);
+    a.piece_bytes = std::min(a.piece_bytes * 2, kLargestPiece);
   }
-  if (a.leaf < a.leaves.size()) { a.computing = true; return false; }
-  result_ = a.root.Finish(a.budget, a.rows);
-  assembly_.reset();
+  for (auto& leaf : a.leaves) if (leaf.levels) leaf.levels->Begin();
+  a.begin = a.end;
+  a.open = false;
   return true;
 }
 }
