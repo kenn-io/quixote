@@ -66,31 +66,6 @@ bool IsWindowOnlyName(std::string_view fn) {
          fn == "first_value" || fn == "last_value" || fn == "nth_value";
 }
 
-// Convert LIKE pattern with custom ESCAPE character into an anchored RE2 regex.
-std::string LikeToRegex(std::string_view pattern, char esc, bool case_insensitive) {
-  std::string out = case_insensitive ? "(?si)^" : "(?s)^";
-  for (size_t i = 0; i < pattern.size(); ++i) {
-    const char c = pattern[i];
-    if (esc != '\0' && c == esc) {
-      if (i + 1 >= pattern.size()) {
-        throw EngineError(ErrorCode::Invalid, "LIKE pattern ends with incomplete ESCAPE sequence");
-      }
-      const char next = pattern[++i];
-      if (std::string_view(".^$|()[]{}*+?\\").find(next) != std::string_view::npos) out.push_back('\\');
-      out.push_back(next);
-    } else if (c == '%') {
-      out += ".*";
-    } else if (c == '_') {
-      out.push_back('.');
-    } else {
-      if (std::string_view(".^$|()[]{}*+?\\").find(c) != std::string_view::npos) out.push_back('\\');
-      out.push_back(c);
-    }
-  }
-  out.push_back('$');
-  return out;
-}
-
 void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default) {
   if (!st.inferred_params || idx >= st.inferred_params->size()) return;
   if (is_default) {
@@ -4326,8 +4301,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (pat_node.op == detail::Op::Literal) {
         // Ignoring the case of other characters takes the folding table of the regex.
         const bool ascii = std::ranges::all_of(pat_node.name, [](char c) { return static_cast<unsigned char>(c) < 0x80; });
-        if (!ast.extra.empty() || (ast.flag2 && !ascii)) {
-          res = lhs.expr.RegexpLike(LikeToRegex(pat_node.name, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
+        const bool escapes = !ast.extra.empty() && pat_node.name.find(ast.extra[0]) != std::string::npos;
+        // One with ESCAPE has always been a regex, which can skip row groups by how the text begins if that is no letter.
+        if (escapes || (ast.flag2 && (!ascii || !ast.extra.empty()))) {
+          res = lhs.expr.RegexpLike(detail::LikeToRegex(pat_node.name, escapes ? ast.extra[0] : '\0', ast.flag2));
         } else {
           res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr)) : lhs.expr.Like(pat_node.name);
         }
