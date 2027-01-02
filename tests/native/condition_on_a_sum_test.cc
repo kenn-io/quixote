@@ -149,7 +149,7 @@ void OnlyKeysInOrderGoWithoutPartitions() {
 }
 
 #ifdef QUIXOTE_TEST_PARQUET
-void Write(Session& session, std::span<const Row> rows, Type type, const std::filesystem::path& file, int64_t group_rows) {
+void Write(Session& session, std::span<const Row> rows, Type type, const std::filesystem::path& file, uint32_t group_rows) {
   WriteParquet(session.FromTable(MakeTable(rows, type, kBatchRows)), file.string(), {.row_group_rows = group_rows, .page_rows = group_rows});
 }
 
@@ -228,7 +228,8 @@ void RandomRowsHaveTheirSums() {
 #endif
   for (uint64_t seed = 0; seed < 120; ++seed) try {
     std::mt19937_64 random(seed);
-    const size_t files = random() % 4, group_rows = 200 + random() % 1'500;
+    const size_t files = random() % 4;
+    const auto group_rows = static_cast<uint32_t>(200 + random() % 1'500);
     const auto rows = RandomRows(random, group_rows);
     const FewGroups few(random() % 3 ? 1 + random() % 200 : 0);
     const size_t contexts = 1 + random() % 6;
@@ -241,7 +242,7 @@ void RandomRowsHaveTheirSums() {
       EnableParquetSql(session);
       for (size_t f = 0; f < files; ++f) {
         const auto begin = f * rows.size() / files, end = (f + 1) * rows.size() / files;
-        Write(session, std::span(rows).subspan(begin, end - begin), type, directory / (std::to_string(f) + ".parquet"), static_cast<int64_t>(group_rows));
+        Write(session, std::span(rows).subspan(begin, end - begin), type, directory / (std::to_string(f) + ".parquet"), group_rows);
       }
       from = "'" + (directory / "*.parquet").string() + "'";
     }
