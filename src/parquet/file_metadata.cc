@@ -622,6 +622,23 @@ bool ToDoubles(std::span<const std::byte> from, std::byte* to) {
   return exact;
 }
 
+// False if a number has more digits than the type of the column. Then it has more than its own type allows, too.
+template <class Number>
+bool ToDecimals(const Type& type, const ValueEncoding& encoding, std::span<const std::byte> from, std::byte* to) {
+  const auto factor = DecimalPower(encoding.zeros), limit = DecimalPower(type.precision() - encoding.zeros);
+  const auto mask = encoding.no_sign ? (Int128{1} << (8 * encoding.stored)) - 1 : Int128{-1};
+  bool fit = true;
+  for (size_t i = 0; i < from.size() / encoding.stored; ++i) {
+    const std::string_view bytes(reinterpret_cast<const char*>(from.data()) + i * encoding.stored, encoding.stored);
+    const auto value = DecodeBound(bytes, encoding.stored_big_endian) & mask;
+    const bool fits = value < limit && value > -limit;
+    fit &= fits;
+    const auto number = static_cast<Number>(fits ? value * factor : 0);
+    std::memcpy(to + i * sizeof(number), &number, sizeof(number));
+  }
+  return fit;
+}
+
 template <class Whole>
 bool ToFinerTicks(int64_t factor, std::span<const std::byte> from, std::byte* to) {
   bool fit = true;
@@ -652,6 +669,7 @@ void WriteUuid(const std::byte* from, std::byte* to) {
 
 bool ConvertNumbers(Type to_type, const ValueEncoding& encoding, std::span<const std::byte> from, std::byte* to) {
   const auto stored = encoding.stored;
+  if (encoding.decimals) return encoding.bytes == sizeof(int64_t) ? ToDecimals<int64_t>(to_type, encoding, from, to) : ToDecimals<Int128>(to_type, encoding, from, to);
   if (stored == kInt96Bytes) return ConvertInt96(to_type.unit(), from, to);
   if (const auto factor = encoding.factor(); factor != 1) return stored == sizeof(int32_t) ? ToFinerTicks<int32_t>(factor, from, to) : ToFinerTicks<int64_t>(factor, from, to);
   if (encoding.integers) {
@@ -857,7 +875,7 @@ struct BoundSizes { size_t stored, converted; };
 BoundSizes SizesOfBound(Type type, const ValueEncoding& encoding) {
   if (encoding.uuid) return {kUuidBytes, encoding.fixed_length()};
   if (!encoding.stored) return {0, 0};
-  return {encoding.stored, type == Type::Float32 ? sizeof(float) : sizeof(int64_t)};
+  return {encoding.stored, encoding.decimals ? encoding.bytes : type == Type::Float32 ? sizeof(float) : sizeof(int64_t)};
 }
 
 // Nothing for a bound that the column cannot hold. Then the file has a value that is an error, or a bound that is none of its values.
@@ -2028,6 +2046,15 @@ void ReadAs(const Type& want, const Type& type, ValueEncoding& encoding) {
   const auto same = [](const Type& a, const Type& b) { return a.integer_bits() == b.integer_bits() || std::max(a.integer_bits(), b.integer_bits()) <= 32; };
   // Texts and bytes with wider offsets and a time in another zone are the same in the file.
   if (TypeForBoth(want, type) == want || (type.integer_bits() && want.integer_bits() && same(type, want))) return;
+  if (want.id() == TypeId::Decimal128 && (type.integer_bits() || type.id() == TypeId::Decimal128)) {
+    const bool no_sign = type == Type::UInt32 || type == Type::UInt64;
+    const auto zeros = want.scale() - (type.integer_bits() ? 0 : type.scale());
+    // An integer with a sign has the same bytes as a decimal without digits behind the point.
+    if (zeros || no_sign)
+      encoding = {.bytes = uint8_t(want.precision() <= 18 ? sizeof(int64_t) : sizeof(Int128)), .big_endian = false, .stored = encoding.bytes, .no_sign = no_sign,
+                  .decimals = true, .stored_big_endian = encoding.big_endian, .zeros = static_cast<uint8_t>(zeros)};
+    return;
+  }
   const auto time = [](const Type& t) { return t == Type::Date32 || t.id() == TypeId::Timestamp; };
   const bool known = type.integer_bits() ? want == Type::Float64 || (want == Type::Int64 && type.integer_bits() < 64) : (time(type) && want.id() == TypeId::Timestamp) || (type.is_time() && want.is_time()) || (type.is_duration() && want.is_duration());
   if (!known) throw EngineError(ErrorCode::Internal, "a Parquet column of type " + type.ToString() + " cannot be read as " + want.ToString());
@@ -2272,7 +2299,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
       if (leaf >= leaves.size() || plan->slots[leaf] == SIZE_MAX)
         throw EngineError(ErrorCode::Internal, "Parquet field does not match its schema");
       // The bounds of INT96 are not used, because writers did not agree on their order.
-      const bool type_order = parsed.column_orders.size() == leaves.size() && encodings[l].stored != kInt96Bytes &&
+      const bool type_order = parsed.column_orders.size() == leaves.size() && (encodings[l].decimals || encodings[l].stored != kInt96Bytes) &&
           parsed.column_orders[leaf].__isset.TYPE_ORDER &&
           !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;

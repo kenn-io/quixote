@@ -35,6 +35,10 @@ struct ValueEncoding {
   // whether they are days and those of the column ticks, and how often the unit of the column is a thousandth of theirs.
   bool integers : 1 = false, no_sign : 1 = false, days : 1 = false;
   uint8_t thousandths = 0;
+  // Whether the column is a DECIMAL and they are integers, or decimals with fewer digits behind the point: how many fewer, and whether
+  // their bytes begin with the highest one.
+  bool decimals : 1 = false, stored_big_endian : 1 = false;
+  uint8_t zeros = 0;
   // How many ticks of the column one of them is.
   int64_t factor() const {
     int64_t ticks = days ? 86400 : 1;
@@ -51,8 +55,8 @@ void WriteUuid(const std::byte* from, std::byte* to);
 // The width of an INT96, which only holds timestamps, of files from before there was a type for them.
 constexpr uint8_t kInt96Bytes = 12;
 // Turns the numbers of a file into those of a column of type `to_type`: integers into wider ones or DOUBLE, FLOAT into DOUBLE,
-// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, and days or ticks into those of a finer unit. False if a time does
-// not fit, or if a DOUBLE is not exactly the integer.
+// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, days or ticks into those of a finer unit, and integers or decimals
+// into decimals with more digits. False if a time or decimal does not fit, or if a DOUBLE is not exactly the integer.
 bool ConvertNumbers(Type to_type, const ValueEncoding&, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
