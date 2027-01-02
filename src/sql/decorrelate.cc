@@ -2128,10 +2128,11 @@ bool WritesNested(const Type& from, const Type& to) {
   detail::CheckStack();
   if (!from.is_nested()) return false;
   if (!to.is_nested()) return to.is_text();
-  for (size_t i = 0; i < std::min(from.fields().size(), to.fields().size()); ++i) {
-    const auto& part = from.fields()[i];
-    const Field* same = from.id() == TypeId::kStruct && to.id() == TypeId::kStruct ? FieldNamed(to, part.name) : &to.fields()[i];
-    if (same && WritesNested(part.type, same->type)) return true;
+  const bool by_name = from.id() == TypeId::kStruct && to.id() == TypeId::kStruct;
+  for (size_t i = 0; i < to.fields().size(); ++i) {
+    const auto& wanted = to.fields()[i];
+    const Field* part = by_name ? FieldNamed(from, wanted.name) : i < from.fields().size() ? &from.fields()[i] : nullptr;
+    if (part && WritesNested(part->type, wanted.type)) return true;
   }
   return false;
 }

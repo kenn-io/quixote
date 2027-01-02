@@ -88,6 +88,11 @@ SELECT map_extract(MAP {['[1]']: 7}, [[1]])
 ----
 use CAST
 
+statement error Type
+SELECT map_extract(MAP {{'a': '[1]'}: 7}, {'more': 1, 'a': [1]})
+----
+use CAST
+
 # Lists of bare NULLs are put together first and then written.
 query
 SELECT [list_concat([NULL], [NULL])]::VARCHAR[] AS a, list_concat([NULL], [NULL])::VARCHAR AS b, {'a': list_concat([NULL], [2])}::STRUCT(a VARCHAR) AS c, [coalesce([NULL], [NULL])]::VARCHAR[] AS d
