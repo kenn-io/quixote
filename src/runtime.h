@@ -335,7 +335,7 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   // Of a stream. What it gives back, and when: see RuntimeState::IsIdle.
   bool has_reader_ = false;
   bool is_open_ = false;  // In RuntimeState::open_results.
-  QueryQueueLink open_link_;
+  QueryQueueLink open_link_, stop_link_;
   std::atomic<bool> gave_back_{false};  // Its contexts do not run until it has its memory again. Changes under the lock.
   bool counts_as_giver_ = false;        // In RuntimeState::givers.
   std::atomic<bool> reading_{false};
@@ -399,6 +399,8 @@ struct RuntimeAccess {
   static std::size_t CpuCapacity(const SessionBinding& binding);
   // How many queries the runtime has now, those that wait for memory included.
   static std::size_t Queries(const SessionBinding& binding);
+  // How often the runtime has looked at a query that waits for memory. For tests.
+  static uint64_t LooksAtWaiting(const SessionBinding& binding);
   // Whether a thread from outside is handing steps to the CPU executor now, and has not finished. For a test that runs them.
   static bool HandsOverSteps(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
