@@ -3450,6 +3450,7 @@ BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, st
   key.physical = gk.physical;
   key.type = gk.type;
   key.untyped_null = gk.untyped_null;
+  key.whole = gk.whole;
   return BindColumnRef(st, key, expected_type);
 }
 
