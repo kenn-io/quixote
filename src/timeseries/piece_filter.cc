@@ -62,6 +62,8 @@ int64_t Add(int64_t a, int64_t b) {
   int64_t sum;
   return __builtin_add_overflow(a, b, &sum) ? (b < 0 ? INT64_MIN : INT64_MAX) : sum;
 }
+// From `first` to `last`. Doubles are far apart for times that are far from zero, so the times themselves cannot become doubles before.
+double Length(int64_t first, int64_t last) { return static_cast<double>(static_cast<uint64_t>(last) - static_cast<uint64_t>(first)); }
 
 // Calls visit(begin, count, first, last, valid) for some left rows at a time, with the ends of their ranges. A range can lie between two times that
 // a column can have, such as from 1.5 to 1.2 seconds before a whole one. No row lies in it, but the newest one before it still counts. So it stands for
@@ -122,7 +124,7 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
     ForEachRange(schema, ends, Columns(batch), batch.num_rows(), [&](uint64_t, size_t count, const int64_t* first, const int64_t* last, const uint8_t* valid) {
       for (size_t i = 0; i < count; ++i) {
         if (!valid[i]) continue;
-        ++ranges, length += static_cast<double>(last[i]) - static_cast<double>(first[i]);
+        ++ranges, length += Length(first[i], last[i]);
         earliest = std::min(earliest, first[i]), latest = std::max(latest, last[i]);
       }
     });
@@ -133,7 +135,7 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
   // range or up to twice that, so a range touches two pieces at most in the average. If one row is enough of all others, longer pieces are
   // better, as long as the ranges touch few of them.
   const auto count = static_cast<double>(ranges), average = length / count;
-  const auto span = (static_cast<double>(latest) - static_cast<double>(earliest)) * static_cast<double>(CountSeries(schema, keys, batches).value_or(ranges));
+  const auto span = Length(earliest, latest) * static_cast<double>(CountSeries(schema, keys, batches).value_or(ranges));
   const auto pieces = takes_one ? std::min<uint64_t>(right_rows / ranges / 8, 64) : 0;
   const auto shortest = std::max(average, pieces ? span / count / static_cast<double>(pieces) : 0.0);
   out->shift_ = std::clamp(std::ilogb(std::max(shortest, 0.5)) + 1, int(takes_one), 62);
@@ -209,11 +211,15 @@ class OneOfEach {
   std::pmr::vector<Kept> kept_;
 };
 
-// Where the values of a column begin. Those of a struct or a list lie below it.
-const void* FirstBytes(const Column& column) {
-  const auto* at = &column;
-  while (!at->values.size() && at->children && !at->children->columns.empty()) at = &at->children->columns.front();
-  return at->values.size() ? at->values.data() : nullptr;
+// Whether test(bytes) holds for the values of a column or of one below it. Those of a struct or a list lie below it. Many columns can have the same
+// dictionary, so that does not count.
+template <class Test>
+bool AnyValues(const Column& column, const Test& test) {
+  if (column.values.size() && test(column.values.data())) return true;
+  return column.children && !Dictionary(column) && std::ranges::any_of(column.children->columns, [&](const Column& below) { return AnyValues(below, test); });
+}
+bool ShareValues(const Column& a, const Column& b) {
+  return AnyValues(a, [&](const void* some) { return AnyValues(b, [&](const void* other) { return some == other; }); });
 }
 }  // namespace
 
@@ -291,8 +297,8 @@ bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const
     if (type.has_byte_offsets() || type.is_nested()) for (const auto row : chosen) some += ColumnRangeBytes(type, column, row, 1);
     else some = all / rows * chosen.size();
     // A column can be there twice, and its bytes only once. Then its second copy comes on top, too.
-    const bool again = FirstBytes(column) && std::ranges::any_of(columns.first(c), [&](const Column& other) { return FirstBytes(other) == FirstBytes(column); });
-    if (column.ChargedTo(budget) && !again) saved += all - std::min(all, some);
+    const auto again = [&] { return std::ranges::any_of(columns.first(c), [&](const Column& other) { return ShareValues(column, other); }); };
+    if (column.ChargedTo(budget) && !again()) saved += all - std::min(all, some);
     else borrowed += all, copied += some;
   }
   return copied <= saved || static_cast<double>(borrowed + kIndexBytes * rows) / static_cast<double>(rows) * static_cast<double>(right_rows_) <=

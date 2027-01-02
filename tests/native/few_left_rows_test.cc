@@ -334,6 +334,17 @@ void UnsignedTimes(Session& session) {
     }
 }
 
+// Small unsigned times stand for numbers near -2^63, where doubles are 1,024 apart. The ranges still have to keep their lengths, or each of them gets
+// a hundred pieces of time, and nothing is left out.
+void RangesOfSmallUnsignedTimes() {
+  Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
+  session.Execute("CREATE TABLE counted AS SELECT range::UBIGINT AS ts FROM range(20000)");
+  const auto right = session.Sql("SELECT * FROM counted"), left = session.Sql("SELECT ts AS at FROM counted WHERE ts % 1024 = 300");
+  const auto query = left.WindowJoin(right, {}, {}, "at", "ts", {CountRows().Alias("n")}, {-100, 0});
+  const auto all = [&] { const Few none(0); return Run(query); }(), some = Run(query);
+  if (some.rows != all.rows || some.rows.size() != 20 || some.taken > 6000) throw std::runtime_error("the join got " + std::to_string(some.taken) + " rows");
+}
+
 // The join reads the columns of a table in memory where they are. To leave out half of the rows makes a copy of the others. That only happens if it takes
 // less than the rows that go would have taken, or if there is room for all.
 void ACopyNeedsRoom() {
@@ -363,8 +374,8 @@ void ACopyOfLongTextsNeedsRoom(const std::string& folder) {
       const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").FirstValue().Alias("a"), Col("b").LastValue().Alias("b")}, {-20, 0}));
       if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(source + ", " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
     }
-    // The same for a struct. It has no buffer of its own, as the texts lie below it.
-    if (!std::filesystem::exists(path + ".structs")) WriteParquet(session.Sql("SELECT at, {'a': a} AS s FROM texts"), path + ".structs", {.row_group_rows = 2000, .page_rows = 2000});
+    // The same for a struct. It has no buffer of its own, as the texts lie below it, and its first field has none either.
+    if (!std::filesystem::exists(path + ".structs")) WriteParquet(session.Sql("SELECT at, {'none': '', 'a': a} AS s FROM texts"), path + ".structs", {.row_group_rows = 2000, .page_rows = 2000});
     const auto structs = session.Sql("SELECT at, s AS a, s AS b FROM read_parquet('" + path + ".structs')");
     const auto got = Run(left.AsofJoin(structs, {}, {}, "at", "at", {.within = FrameBound{20}}));
     if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error("structs, " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
@@ -422,6 +433,7 @@ int main() {
   RUN(TheRestGoesToDisk(dir.generic_string()));
   RUN(AViewOfTheTime(tables.session));
   RUN(UnsignedTimes(tables.session));
+  RUN(RangesOfSmallUnsignedTimes());
   RUN(ACopyNeedsRoom());
   RUN(ACopyOfLongTextsNeedsRoom(dir.generic_string()));
   RUN(AStreamCountsAsLarge(tables.session));
