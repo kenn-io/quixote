@@ -35,8 +35,8 @@ class PieceFilter {
 
  private:
   PieceFilter(const std::shared_ptr<BudgetResource>& resource, int shift, uint64_t pieces, uint64_t right_rows);
-  // Whether there is memory for a copy of `some` rows of the batch in its place.
-  bool MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, uint64_t some) const;
+  // Whether there is memory for a copy of these rows of the batch in its place.
+  bool MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, std::span<const uint32_t> chosen) const;
 
   const std::shared_ptr<BudgetResource> resource_;
   const int shift_;  // of a time, for the number of its piece

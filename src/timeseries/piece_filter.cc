@@ -154,23 +154,33 @@ std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<Budge
 
 // The join takes the columns of a table in memory as they are, and a copy of them comes on top. Each row that goes saves its place in the index
 // of the join, about 20 bytes, and its values in the columns that belong to the query. If that is less, there has to be room for all rows.
-bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, uint64_t some) const {
-  constexpr double kIndexBytes = 20;
+bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, std::span<const uint32_t> chosen) const {
+  constexpr uint64_t kIndexBytes = 20;
   const auto columns = Columns(batch);
-  const auto rows = batch.num_rows();
-  double borrowed = 0, own = kIndexBytes;  // of a row
-  for (size_t c = 0; c < columns.size(); ++c)
-    (columns[c].ChargedTo(budget) ? own : borrowed) += static_cast<double>(ColumnRangeBytes(schema.fields[c].type, columns[c], 0, rows)) / static_cast<double>(rows);
-  return borrowed * static_cast<double>(some) <= own * static_cast<double>(rows - some) ||
-         (borrowed + kIndexBytes) * static_cast<double>(right_rows_) <= static_cast<double>(budget.state()->limit) / 4;
+  const auto rows = batch.num_rows(), gone = rows - chosen.size();
+  uint64_t borrowed = 0, copied = 0, saved = kIndexBytes * gone;
+  for (size_t c = 0; c < columns.size(); ++c) {
+    const auto& column = columns[c];
+    const auto type = schema.fields[c].type;
+    const auto all = ColumnRangeBytes(type, column, 0, rows);
+    // The rows that stay can have the long texts.
+    uint64_t some = 0;
+    if (type.has_byte_offsets() || type.is_nested()) for (const auto row : chosen) some += ColumnRangeBytes(type, column, row, 1);
+    else some = all / rows * chosen.size();
+    if (column.ChargedTo(budget)) saved += all - std::min(all, some);
+    else borrowed += all, copied += some;
+  }
+  return copied <= saved || static_cast<double>(borrowed + kIndexBytes * rows) / static_cast<double>(rows) * static_cast<double>(right_rows_) <=
+                                static_cast<double>(budget.state()->limit) / 4;
 }
 
 std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<BudgetResource>& resource, const Schema& schema,
                                          std::span<const size_t> keys, size_t time, const Batch& batch) const {
-  // If most rows pass, it only looks at one batch of sixteen, to see whether that changes.
+  // If most rows pass, it only looks at one batch of sixteen, to see whether that changes. A few batches say little, as they can be short.
+  constexpr uint64_t kFirstRows = 1 << 16;
   const auto number = batches_.fetch_add(1, std::memory_order_relaxed);
   const auto tested = tested_.load(std::memory_order_relaxed), passed = passed_.load(std::memory_order_relaxed);
-  if (number % 16 && passed > tested / 2) return {};
+  if (number % 16 && tested >= kFirstRows && passed > tested / 2) return {};
   const auto columns = Columns(batch);
   const auto rows = batch.num_rows();
   std::pmr::vector<uint32_t> chosen(rows, resource.get());
@@ -191,8 +201,8 @@ std::optional<Batch> PieceFilter::Select(const std::shared_ptr<QueryBudget>& bud
   }
   tested_.fetch_add(rows, std::memory_order_relaxed);
   passed_.fetch_add(some, std::memory_order_relaxed);
-  if (some > rows / 2 || !MayCopy(*budget, schema, batch, some)) return {};
   chosen.resize(some);
+  if (some > rows / 2 || !MayCopy(*budget, schema, batch, chosen)) return {};
   std::pmr::vector<Column> out(resource.get());
   for (size_t c = 0; c < columns.size(); ++c) out.push_back(GatherColumn(budget, schema.fields[c], columns[c], chosen));
   return MakeSinkBatch(budget, schema, some, out);
