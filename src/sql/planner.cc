@@ -624,7 +624,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     std::vector<BoundVal> lists;  // and other nested values, which are folded only if all others are literals
     bool literal = bound_rows.size() > 1 || !any_nested;
     for (size_t c = 0; c < ncols; ++c) {
-      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
+      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos, out_cols[c].untyped_parts)
                               : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
       if (any_nested && literal && nested(c)) lists.push_back(value);
       row.push_back(FoldConstantVal(st, std::move(value)).expr);
@@ -4951,8 +4951,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     const std::array<std::pair<const BoundVal*, Position>, 2> both{{{&sides[0], op.pos}, {&sides[1], op.pos}}};
     const Type target = with_parts ? *CommonResultType(both, &open)
                         : lc.untyped_null ? rc.type : rc.untyped_null ? lc.type : CommonSqlType(lc.type, rc.type, op.pos);
-    if (lc.untyped_null && !rc.untyped_null) RecordParamTypeIndices(st, lc.untyped_params, target);
-    if (rc.untyped_null && !lc.untyped_null) RecordParamTypeIndices(st, rc.untyped_params, target);
+    if (lc.untyped_null && !rc.untyped_null && !open) RecordParamTypeIndices(st, lc.untyped_params, target);
+    if (rc.untyped_null && !lc.untyped_null && !open) RecordParamTypeIndices(st, rc.untyped_params, target);
     std::vector<size_t> out_untyped_params;
     if (lc.untyped_null && rc.untyped_null) {
       for (size_t idx : lc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
@@ -4964,7 +4964,7 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     const auto as_target = [&](const ColumnRef& c, BoundVal& side) {
       // Also if it has the right type by chance: that of a parameter is a guess until something decides it.
       if (c.untyped_parts) RecordUntypedParams(st, c.untyped_parts, target, open);
-      if (with_parts && (c.untyped_null || c.type != target)) return CastTo(st, std::move(side), target, op.pos, false).expr;
+      if (with_parts && (c.untyped_null || c.type != target)) return CastTo(st, std::move(side), target, op.pos, false, open).expr;
       return c.untyped_null ? RewriteUntypedNullExpr(BareNullOf(c), target) : SqlCast(Col(c.physical), c.type, target, op.pos);
     };
     lproj.push_back(as_target(lc, sides[0]).Alias(name));

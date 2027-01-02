@@ -634,6 +634,13 @@ def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_
         for sql, kinds in (("SELECT [?] AS l, CAST(? AS INTEGER) AS i UNION ALL SELECT ['x'], 1", [pa.string(), pa.int32()]),
                            ("SELECT {'a': ?, 'b': ?} AS r, CAST(? AS INTEGER) AS i UNION ALL SELECT {'a': 'x', 'b': NULL}, 1", [pa.string(), pa.int32(), pa.int32()])):
             assert cur.adbc_prepare(sql).types == kinds, sql
+        # A parameter that is a list itself. What is in it turns out only later.
+        texts, points = pa.list_(pa.field("item", pa.string())), pa.list_(pa.field("item", pa.struct([("a", pa.date32())])))
+        for first in ("SELECT [?] AS l UNION ALL SELECT [[]]", "SELECT CASE WHEN true THEN [?] ELSE [[]] END AS l", "SELECT coalesce([?], [[]]) AS l", "VALUES ([?]), ([[]])"):
+            assert cur.adbc_prepare(f"({first}) UNION ALL SELECT [['x']]").types == [texts], first
+            cur.execute(f"({first}) UNION ALL SELECT [['x']]", (None,))
+            assert cur.fetchall()[0] == ([None],), first
+        assert cur.adbc_prepare("SELECT [[{'a': NULL}], ?, [{'a': DATE '2024-01-01'}]] AS l").types == [points]
 
 
 def test_parameter_inference_with_folded_constants_and_case_unions(conn):
