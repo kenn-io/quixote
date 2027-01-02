@@ -345,6 +345,65 @@ void RangesOfSmallUnsignedTimes() {
   if (some.rows != all.rows || some.rows.size() != 20 || some.taken > 6000) throw std::runtime_error("the join got " + std::to_string(some.taken) + " rows");
 }
 
+// Two trades of two of a hundred symbols, over all of the time. Their ranges say nothing then, but the other symbols can go. A scan finds the numbers among
+// them by itself, and if its file is in the order of the symbols, it does not read the others.
+void FewOfManyKeys(const std::string& folder) {
+  Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
+  EnableParquetSql(session);
+  session.Execute("CREATE TABLE memory AS SELECT (range % 100)::INTEGER AS k, 's' || range % 100 AS sym, range // 100 AS ts, range % 7 AS bid FROM range(20000)");
+  session.Execute("CREATE TABLE trades AS SELECT k::INTEGER AS k, sym, at::BIGINT AS at FROM (VALUES (3, 's3', 190), (90, 's90', 199), (NULL, NULL, 50), (3, NULL, 199), (NULL, 's90', 199)) AS v(k, sym, at)");
+  const auto view = [&](const std::string& name, const std::string& order) {
+    const auto path = folder + "/" + name + ".parquet";
+    WriteParquet(session.Sql("SELECT * FROM memory ORDER BY " + order), path, {.row_group_rows = 1000, .page_rows = 1000});
+    session.Execute("CREATE VIEW " + name + " AS SELECT * FROM read_parquet('" + path + "')");
+  };
+  view("by_time", "ts, k"), view("by_key", "k, ts");
+  const auto trades = session.Sql("SELECT * FROM trades");
+  const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("bid").FirstValue().Alias("first")};
+  for (const std::string source : {"memory", "by_time", "by_key"})
+    for (const auto& by : {std::vector<std::string>{"k"}, {"sym"}, {"k", "sym"}}) {
+      const auto quotes = session.Sql("SELECT * FROM " + source);
+      const auto check = [&](const std::string& name, const Query& query, uint64_t most) {
+        const auto all = [&] { const Few none(0); return Run(query); }(), some = Run(query);
+        const auto about = name + " over " + source + ", " + std::to_string(by.size()) + " keys from " + by.front() + ": ";
+        if (some.rows != all.rows || some.rows.size() != 5) throw std::runtime_error(about + "another answer");
+        if (all.taken != 20'000 || some.taken > most) throw std::runtime_error(about + "the join got " + std::to_string(some.taken) + " rows");
+        // Each group has ten symbols there. Two have those of the trades.
+        if (source == "by_key" && by.front() == "k" && some.skipped != 18) throw std::runtime_error(about + "the scan left out " + std::to_string(some.skipped) + " row groups");
+      };
+      // By chance a filter lets other symbols through, here none.
+      check("a window", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {-199, 0}), 400);
+      check("a window with the row before", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {.start = -100, .end = 0, .valid_at_start = true}), 400);
+      check("the last quote", trades.AsofJoin(quotes, by, by, "at", "ts"), 400);
+      check("the next quote", trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true}), 400);
+    }
+}
+
+// If all keys are there, the scan stops to test them after a while. The rows that it gives then are the same.
+void TheScanStopsToTestKeys(const std::string& folder) {
+  struct Trial {
+    explicit Trial(uint64_t rows) { detail::FewRows().trial = rows; }
+    ~Trial() { detail::FewRows().trial = usual; }
+    const uint64_t usual = detail::FewRows().trial;
+  };
+  Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
+  EnableParquetSql(session);
+  // The keys are far apart, so their smallest and their largest one do not say that no other is there. From row 6000 on there are others.
+  session.Execute("CREATE TABLE memory AS SELECT (range % 5) * 1000 + CASE WHEN range < 6000 THEN 0 ELSE range % 3 END AS k, range // 5 AS ts, range % 7 AS bid, 't' || range AS note FROM range(9000)");
+  const auto path = folder + "/stops.parquet";
+  WriteParquet(session.Sql("SELECT * FROM memory"), path, {.row_group_rows = 1000, .page_rows = 500});
+  const auto left = session.Sql("SELECT range * 1000 AS k, 300 * range + 590 AS at FROM range(5)"), right = session.Sql("SELECT * FROM read_parquet('" + path + "')"),
+             odd = session.Sql("SELECT * FROM read_parquet('" + path + "') WHERE bid <> 3");
+  for (const auto& quotes : {right, odd}) {
+    const auto query = left.WindowJoin(quotes, {"k"}, {"k"}, "at", "ts", {CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("note").LastValue().Alias("note")}, {-1700, 300});
+    const auto all = [&] { const Few none(0); return Run(query); }();
+    for (const uint64_t rows : {0, 700, 1'000'000}) {
+      const Trial trial(rows);
+      if (Run(query).rows != all.rows || all.rows.size() != 5) throw std::runtime_error("another answer after " + std::to_string(rows) + " rows");
+    }
+  }
+}
+
 // The join reads the columns of a table in memory where they are. To leave out half of the rows makes a copy of the others. That only happens if it takes
 // less than the rows that go would have taken, or if there is room for all.
 void ACopyNeedsRoom() {
@@ -434,6 +493,8 @@ int main() {
   RUN(AViewOfTheTime(tables.session));
   RUN(UnsignedTimes(tables.session));
   RUN(RangesOfSmallUnsignedTimes());
+  RUN(FewOfManyKeys(dir.generic_string()));
+  RUN(TheScanStopsToTestKeys(dir.generic_string()));
   RUN(ACopyNeedsRoom());
   RUN(ACopyOfLongTextsNeedsRoom(dir.generic_string()));
   RUN(AStreamCountsAsLarge(tables.session));

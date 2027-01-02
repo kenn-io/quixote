@@ -17,6 +17,7 @@ namespace quixote::detail {
 struct FewRowsLimits {
   std::atomic<uint64_t> rows{1 << 20};
   std::atomic<uint64_t> bytes{64 << 20};  // and no more than a sixteenth of the query's memory
+  std::atomic<uint64_t> trial{1 << 16};   // of right rows, until a thread knows if it is worth it to test their keys
 };
 FewRowsLimits& FewRows();
 
