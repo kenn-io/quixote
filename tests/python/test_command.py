@@ -1,7 +1,7 @@
 """The command `quixote` of the package. tests/native/command_test.cc runs the same program in all its ways."""
 import json
-import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -26,19 +26,20 @@ def test_it_runs_statements_and_says_how_they_ended(tmp_path):
     assert missing.returncode == 2 and "größe.sql" in missing.stderr
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the examples are lines for a shell")
 def test_the_examples_of_the_guide(tmp_path):
     examples = next(path for folder in Path(__file__).resolve().parents if (path := folder / "examples/command").is_dir())
     shutil.copytree(examples, tmp_path, dirs_exist_ok=True)
-    command = tmp_path / "bin/quixote"
-    command.parent.mkdir()
-    command.write_text(f"#!/bin/sh\nexec '{sys.executable}' -m quixote._command \"$@\"\n")
-    command.chmod(0o755)
-    path = f"{command.parent}{os.pathsep}{os.environ['PATH']}"
     for name in ("write", "read", "session", "jsonl", "csv"):
-        result = subprocess.run(["sh", f"{name}.sh"], cwd=tmp_path, env=os.environ | {"PATH": path}, capture_output=True, text=True)
-        expected = examples / f"{name}.txt"
-        assert (result.returncode, result.stderr, result.stdout) == (0, "", expected.read_text() if expected.exists() else ""), name
+        # Without a shell: Windows has none, and that of macOS drops the variables that say where a library is.
+        program, *arguments = shlex.split((examples / f"{name}.sh").read_text())
+        output = arguments[-1] if ">" in arguments else None
+        result = subprocess.run([sys.executable, "-m", "quixote._command", *(arguments[:-2] if output else arguments)], cwd=tmp_path, capture_output=True,
+                                encoding="utf-8")
+        assert (program, result.returncode, result.stderr) == ("quixote", 0, ""), name
+        if output:
+            (tmp_path / output).write_text(result.stdout)
+        else:
+            assert result.stdout == ((examples / f"{name}.txt").read_text() if name != "write" else ""), name
     assert (tmp_path / "orders.csv").read_text() == "region,amount\nwest,75\nnorth,80\nnorth,120\n"
 
 
