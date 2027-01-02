@@ -4,7 +4,7 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
-#include <map>
+#include <latch>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -142,6 +142,30 @@ void ThreadsWriteTogether() {
   Need(!wrong, std::to_string(wrong) + " parts have other bytes");
 }
 
+// Threads that want a file at the same moment get no more files of their own together than the process may have.
+void ThreadsShareTheLimit() {
+  constexpr uint64_t kOwn = 3;
+  const Limits limits(kOwn);
+  const Disk disk;
+  // Those without a name, as the engine takes it away at once.
+  const auto count = [] {
+    int files = 0;
+    struct stat stat;
+    for (int fd = 0; fd < 1024; ++fd) files += ::fstat(fd, &stat) == 0 && S_ISREG(stat.st_mode) && !stat.st_nlink;
+    return files;
+  };
+  const int before = count();
+  for (int round = 0; round < 50; ++round) {
+    std::array<std::optional<SpillFile>, 8> files;
+    std::latch together(files.size());
+    {
+      std::vector<std::jthread> threads;
+      for (auto& file : files) threads.emplace_back([&] { together.arrive_and_wait(), file.emplace(disk.ledger); });
+    }
+    Need(count() - before == kOwn, std::to_string(count() - before) + " files of their own");
+  }
+}
+
 // A forked child lets go of what it has got from its parent. Both have the same file open, and the parent still reads its regions.
 void AChildTakesNothingAway() {
   const Limits limits(0);
@@ -222,6 +246,7 @@ int main() {
   if (::getrlimit(RLIMIT_FSIZE, &longest) != 0 || longest.rlim_cur != RLIM_INFINITY) return std::puts("skipped: this process may not write long files"), 0;
   RUN(EachHasItsOwnBytes());
   RUN(ThreadsWriteTogether());
+  RUN(ThreadsShareTheLimit());
   RUN(AChildTakesNothingAway());
   RUN(NoFileIsLeft());
   RUN(OneQueryWithManyCounts());
