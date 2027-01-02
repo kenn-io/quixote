@@ -357,7 +357,7 @@ void MoreMemoryNeverFails(const std::filesystem::path& disk) {
 struct Refusing final : BudgetState {
   using BudgetState::BudgetState;
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
-    const bool now = bytes >= least && ++asked == refused;
+    const bool now = bytes >= least && bytes <= most && ++asked == refused;
     if (now && !once) too_much = bytes;
     if (now || bytes >= too_much) {
       if (++times > 100) throw std::logic_error("the step asks for as much again and again");
@@ -367,7 +367,7 @@ struct Refusing final : BudgetState {
     return BudgetState::Reserve(bytes, optional);
   }
   size_t asked = 0, refused = 0, times = 0;
-  uint64_t least = 20'000, too_much = UINT64_MAX;
+  uint64_t least = 20'000, most = UINT64_MAX, too_much = UINT64_MAX;
   bool once = false;
 };
 
@@ -375,9 +375,11 @@ struct Refusing final : BudgetState {
 using MakeQuery = std::function<Query(Session&)>;
 struct Refusals {
   Table a, b;
-  uint64_t limit = 64 << 20, least = 20'000;  // From how many bytes on a request is large.
+  uint64_t limit = 64 << 20, least = 20'000, most = UINT64_MAX;  // From how many bytes on a request is large, and up to how many.
   bool once = false;
   std::filesystem::path disk = {};
+  size_t contexts = 3;
+  uint64_t seed = 0;
   struct Result {
     std::vector<std::string> rows = {};
     size_t asked = 0;
@@ -386,20 +388,21 @@ struct Refusals {
   Result Run(const std::string& sql, size_t refused = 0) const { return Run([&](Session& session) { return session.Sql(sql); }, refused); }
   Result Run(const MakeQuery& make, size_t refused = 0) const {
     Result out;
-    const auto [runtime, order] = ChosenOrder::Make({3, 1, 256 << 20, disk});
+    const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 256 << 20, disk});
+    order->Seed(seed);
     {
       Session session(runtime, 64 << 20);
       session.RegisterTable("a", a);
       session.RegisterTable("b", b);
       const auto output = std::make_shared<OutputState>();
-      auto invoke = PrepareQuery(QueryAccess::Data(make(session)), output, true, 3, limit).invoke;
+      auto invoke = PrepareQuery(QueryAccess::Data(make(session)), output, true, contexts, limit).invoke;
       std::shared_ptr<Refusing> state;
       const auto query = RuntimeAccess::Start(session, [&, invoke = std::move(invoke)](QueryState& query, size_t index) mutable {
         if (output->table) return InvokeResult::Finished;
         if (!state) {
           auto& own = const_cast<std::shared_ptr<BudgetState>&>(query.budget()->state());
           state = std::make_shared<Refusing>(own->ledger, limit, own->reservation.load());
-          state->refused = refused, state->least = least, state->once = once;
+          state->refused = refused, state->least = least, state->most = most, state->once = once;
           own = state;
         }
         const auto result = invoke(query, index);
@@ -407,7 +410,7 @@ struct Refusals {
         if (!output->table) return result;
         query.Wake();
         return InvokeResult::Finished;
-      }, limit, [output] { output->Fail(); }, 3);
+      }, limit, [output] { output->Fail(); }, contexts);
       order->RunAll();
       try { query->Wait(); } catch (const EngineError& error) { out.failed = error.code() == ErrorCode::ResourceLimit; CHECK(out.failed); }
       out.asked = state->asked;
@@ -528,6 +531,35 @@ void JoinedPiecesNeedNoMoreMemory(const std::filesystem::path& disk) {
     CHECK(many < one + one / 10);
   }
 }
+// Each context that helps with a join takes 64 KiB for itself, and many of them can want more than the query may have. Those that get
+// nothing leave the work to the others. What one of them does not use is for the next.
+void FewerContextsIfMemoryIsShort(const std::filesystem::path& disk) {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  const auto a = tables.Sql("SELECT range AS i, range * 7919 % 1000000 AS v FROM range(300)").Collect();
+  const auto b = tables.Sql("SELECT range AS i, range * 104729 % 1000000 AS v FROM range(300)").Collect();
+  const std::string sql = "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.v >= a.v)";
+  const auto expected = Refusals{.a = a, .b = b}.Run(sql).rows;
+  for (const auto& [contexts, limit] : {std::pair{4, 400}, {16, 420}})
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+      const auto got = Refusals{.a = a, .b = b, .limit = uint64_t(limit) << 10, .disk = disk, .contexts = size_t(contexts), .seed = seed}.Run(sql);
+      CHECK(!got.failed && got.rows == expected);
+    }
+}
+// The same if there is enough, but one of these requests is refused. Only the first context cannot do without.
+void OthersGoOnAfterARefusal() {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  Refusals join{.a = tables.Sql("SELECT (range * 7919 % 50000)::VARCHAR AS k FROM range(50000)").Collect(),
+                .b = tables.Sql("SELECT (range * 104729 % 50000)::VARCHAR AS k FROM range(25000)").Collect(), .least = 65'537, .most = 66'500, .once = true};
+  const std::string sql = "SELECT count(*) FROM a JOIN b ON a.k = b.k";
+  for (; join.seed < 10; ++join.seed) {
+    const auto usual = join.Run(sql);
+    CHECK(usual.asked > 1);
+    for (size_t refused = 2; refused <= usual.asked; ++refused) {
+      const auto got = join.Run(sql, refused);
+      CHECK(!got.failed && got.rows == usual.rows);
+    }
+  }
+}
 }  // namespace
 
 int main() {
@@ -546,9 +578,11 @@ int main() {
     RUN(ReadsManySmallPieces(disk));
     RUN(StopsInAnotherPlace(disk));
     RUN(JoinedPiecesNeedNoMoreMemory(disk));
+    RUN(FewerContextsIfMemoryIsShort(disk));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
   }
   RUN(FewerRowsIfMemoryIsRefused());
+  RUN(OthersGoOnAfterARefusal());
 }

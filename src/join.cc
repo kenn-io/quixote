@@ -5340,7 +5340,8 @@ class JoinState {
             const JoinPlan& plan, std::size_t contexts, const OutputState& output, const JoinFilters* filters = nullptr)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
         coded_mask_(output.accepts_coded_text), counted_mask_(output.counted_text),
-        store_(std::in_place, plan, resource_.get(), budget_->state()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
+        store_(std::in_place, plan, resource_.get(), budget_->state()), matched_build_(resource_.get()),
+        locals_(contexts, resource_.get()), has_scratch_(contexts, std::pmr::polymorphic_allocator<std::atomic<bool>>(resource_.get())),
         filter_non_throwing_(FilterNeverThrows(plan)),
         left_in_memory_(plan.left.input->table || (plan.left.input->scan && plan.left.input->scan->IsInMemory())),
         tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
@@ -5395,7 +5396,7 @@ class JoinState {
         if (filters && (!filters->probe_gate || !*filters->probe_gate)) {
           if (store_->CanParallelMakeFilters(locals_.size())) {
             const auto [zero_n, ins_n] = store_->PrepareParallelFilters(
-                *filters, resource_, locals_.size(), query, Local(index).lookup);
+                *filters, resource_, locals_.size(), query, Alone(index).lookup);
             if (query.IsTerminal()) return;
             if (zero_n) {
               filter_zero_tasks_.store(zero_n, std::memory_order_release);
@@ -5412,7 +5413,7 @@ class JoinState {
             complete_publish();
             return;
           }
-          store_->MakeFilters(*filters, resource_, query, Local(index).lookup);
+          store_->MakeFilters(*filters, resource_, query, Alone(index).lookup);
         }
         complete_publish();
       };
@@ -5422,7 +5423,7 @@ class JoinState {
         if (filter_only_) {
           SettleInScan(built);
         } else {
-          store_->InsertStaged(Local(index).lookup, query);
+          store_->InsertStaged(Alone(index).lookup, query);
           const auto count = store_->Prepare(locals_.size(), filters, KnownRows(*plan_.left.input), query);
           if (count) {
             partitions_.store(count, std::memory_order_release);
@@ -5480,7 +5481,7 @@ class JoinState {
         if (!defer_keys && sequence_ && !sequence_->matches) {
           if (sequence_->active) return InvokeResult::Waiting;
           ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
-          if (store_->ReplayKeys(sequence_->cursor, sequence_->base, Local(index).lookup, query))
+          if (store_->ReplayKeys(sequence_->cursor, sequence_->base, Alone(index).lookup, query))
             return InvokeResult::Ready;
           sequence_.reset();
         }
@@ -5516,7 +5517,7 @@ class JoinState {
                     KeyValue(type, col, rows - 1) == high) {
                   if (!base) sequence_->range.low = low;
                   sequence_->range.high = static_cast<int64_t>(high);
-                  store_->Append(*batch, Local(0).lookup, query, true);
+                  store_->Append(*batch, Alone(index).lookup, query, true);
                   ++sequence_->active;
                   append.unlock();
                   const bool matches = ConsecutiveKeys(*batch, key, low, query);
@@ -5533,7 +5534,7 @@ class JoinState {
             }
             // Rows of the application go after the lock, because their release function can do anything.
             const bool foreign = IsForeign(*batch, *budget_);
-            store_->Append(foreign ? *batch : std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
+            store_->Append(foreign ? *batch : std::move(*batch), Alone(index).lookup, query, defer_keys || sequence_.has_value());
             wake |= foreign;
             if (defer_keys && rows) deferred_keys_ = true;
             appended_rows += rows;
@@ -5572,10 +5573,10 @@ class JoinState {
         return InvokeResult::Ready;
       } else if (phase_state == BuildPhase::Extract) {
         const auto total = extract_tasks_.load(std::memory_order_acquire);
-        const auto task = next_extract_.fetch_add(1, std::memory_order_relaxed);
-        if (task >= total) return InvokeResult::Waiting;
+        const auto task = TaskWithScratch(next_extract_, total, index, query);
+        if (!task) return InvokeResult::Waiting;
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
-        store_->Extract(task, Local(index).lookup, query);
+        store_->Extract(*task, locals_[index]->lookup, query);
         if (completed_extract_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
           if (query.IsTerminal()) return InvokeResult::Cancelled;
           store_->FinishExtract();
@@ -5585,17 +5586,17 @@ class JoinState {
         }
       } else if (phase_state == BuildPhase::Build) {
         const auto partitions = partitions_.load(std::memory_order_acquire);
-        const auto task = next_partition_.fetch_add(1, std::memory_order_relaxed);
-        if (task >= partitions) return InvokeResult::Waiting;
+        const auto task = TaskWithScratch(next_partition_, partitions, index, query);
+        if (!task) return InvokeResult::Waiting;
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
-        store_->Build(task, Local(index).lookup, query);
+        store_->Build(*task, locals_[index]->lookup, query);
         if (completed_.fetch_add(1, std::memory_order_acq_rel) + 1 == partitions) {
           if (query.IsTerminal()) return InvokeResult::Cancelled;
           if (const auto merges = store_->PrepareMerge()) {
             merge_tasks_.store(merges, std::memory_order_release);
             build_phase_.store(BuildPhase::Merge, std::memory_order_release);
           } else {
-            store_->InsertStaged(Local(index).lookup, query);
+            store_->InsertStaged(Alone(index).lookup, query);
             publish();
           }
           wake = true;
@@ -5609,7 +5610,7 @@ class JoinState {
         if (completed_merge_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
           if (query.IsTerminal()) return InvokeResult::Cancelled;
           store_->FinishMerge();
-          store_->InsertStaged(Local(index).lookup, query);
+          store_->InsertStaged(Alone(index).lookup, query);
           publish();
           wake = true;
         }
@@ -5778,7 +5779,7 @@ class JoinState {
           // Other contexts can take the next ranges. Do not let each of them keep
           // its scratch space if that leaves too little for the batches.
           if (!plenty_ && !HasRoom(index)) {
-            locals_[index].reset();
+            DropLocal(index);
             taken = nullptr;
           }
           assigned = false;
@@ -5827,11 +5828,15 @@ class JoinState {
       // The contexts that have a range go on with the next one. So this one can
       // leave the join to them if a further range has no room.
       if (!plenty_ && !publisher_.Idle() && !HasRoom(index)) {
-        locals_[index].reset();
+        DropLocal(index);
         wake |= consumed;
         return leave(InvokeResult::Waiting);
       }
-      auto& local = Local(index);
+      if (!locals_[index] && !TakeUnused(index) && !MakeLocal(index)) {
+        wake |= consumed;
+        return leave(InvokeResult::Waiting);  // All that have scratch space have a range too.
+      }
+      auto& local = *locals_[index];
       taken = &local;
       local.ordinal = publisher_.Assign(ordered);
       local.most = most_;
@@ -6181,9 +6186,64 @@ class JoinState {
   }
 
   ProbeContext& Local(std::size_t i) {
-    if (!locals_[i]) locals_[i] = std::allocate_shared<ProbeContext>(
-        ResourceAllocator<ProbeContext>(resource_), resource_.get());
+    if (!locals_[i] && !MakeLocal(i)) throw EngineError(ErrorCode::ResourceLimit, "no memory for the scratch space of a join");
     return *locals_[i];
+  }
+  // The same for a context of the build side that goes on alone. It can have done without until now, and there may be no memory for it.
+  // So it takes over what another one has.
+  ProbeContext& Alone(std::size_t i) {
+    return locals_[i] || TakeUnused(i) ? *locals_[i] : Local(i);
+  }
+  void DropLocal(std::size_t i) {
+    if (!locals_[i]) return;
+    Place(i, nullptr);
+    with_scratch_.fetch_sub(1, std::memory_order_acq_rel);
+  }
+  // Whether the context has scratch space now.
+  bool MakeLocal(std::size_t i) {
+    Place(i, MakeScratch());
+    return locals_[i] != nullptr;
+  }
+  // Gives nothing if there is no memory for it, but another context has scratch space or is about to. If none has, the query ends.
+  std::shared_ptr<ProbeContext> MakeScratch() {
+    with_scratch_.fetch_add(1, std::memory_order_acq_rel);
+    try {
+      return std::allocate_shared<ProbeContext>(ResourceAllocator<ProbeContext>(resource_), resource_.get());
+    } catch (const EngineError& error) {
+      if (with_scratch_.fetch_sub(1, std::memory_order_acq_rel) == 1 || error.code() != ErrorCode::ResourceLimit) throw;
+      return nullptr;
+    }
+  }
+  void Place(std::size_t i, std::shared_ptr<ProbeContext> scratch) {
+    locals_[i] = std::move(scratch);
+    has_scratch_[i].store(locals_[i] != nullptr, std::memory_order_release);
+  }
+  // Takes over the scratch space of a context that has no range. Called with mutex_ held, or while no other context has a task.
+  bool TakeUnused(std::size_t i) {
+    const auto unused = std::ranges::find_if(locals_, [](const auto& local) { return local && !local->left && !local->tail && !local->pending; });
+    if (unused == locals_.end()) return false;
+    Place(i, *unused);
+    Place(static_cast<std::size_t>(unused - locals_.begin()), nullptr);
+    return true;
+  }
+  // Takes the next task of the build side for a context that has scratch space or gets it now. All of them together can want more than the
+  // query may have. Then those that have it do the rest: each of them comes back for the next task until there is none.
+  std::optional<std::size_t> TaskWithScratch(std::atomic<std::size_t>& next, std::size_t total, std::size_t i, QueryState& query) {
+    if (next.load(std::memory_order_relaxed) >= total) return {};
+    std::shared_ptr<ProbeContext> made;
+    if (!has_scratch_[i].load(std::memory_order_acquire) && !(made = MakeScratch())) return {};
+    const auto task = next.fetch_add(1, std::memory_order_relaxed);
+    if (task < total) {
+      // Only now. Without a task, another context could have ended the build side by this time, and use the list, or have freed it.
+      if (made) Place(i, std::move(made));
+      return task;
+    }
+    if (made) {
+      made.reset();
+      with_scratch_.fetch_sub(1, std::memory_order_acq_rel);
+      query.Wake();  // Somebody may have had no memory meanwhile, and counts on this one.
+    }
+    return {};
   }
 
   // A membership join produces at most one output per probe row. Keep the
@@ -6930,6 +6990,8 @@ class JoinState {
   bool tail_ = false;
   size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
+  std::pmr::vector<std::atomic<bool>> has_scratch_;  // Whether a context has an entry there. It can ask this at any time.
+  std::atomic<std::size_t> with_scratch_{0};         // How many of them have one, or are about to.
   // Set under mutex_ when the join has published its last rows.
   bool ended_ = false;
   std::optional<bool> ends_without_build_rows_;  // Set under mutex_ when it is first asked.
