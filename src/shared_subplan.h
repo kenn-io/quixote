@@ -16,8 +16,8 @@ struct SourceReplay {
   size_t AddReader(std::shared_ptr<OutputState> output);
   void Claim(Input& input, const std::shared_ptr<QueryBudget>& budget);
   bool Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch,
-            std::shared_ptr<PollLease>& poll_to_run);
-  InvokeResult RunPoll(QueryState& query, const std::shared_ptr<Input>& input, std::shared_ptr<PollLease> lease);
+            bool& run_poll);
+  InvokeResult RunPoll(QueryState& query, const std::shared_ptr<Input>& input);
   void Cancel(Input& input);
   void StopReader(Input& input);
 

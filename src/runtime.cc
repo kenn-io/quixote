@@ -197,7 +197,6 @@ struct RuntimeState : MemoryObserver {
   }
 
   void RegisterLocked(const std::shared_ptr<QueryState>& query) {
-    query->self_ = query;
     query->registry_position_ = queries.insert(queries.end(), query);
     if (ledger->pages) ledger->pages->QueryBegins();
   }

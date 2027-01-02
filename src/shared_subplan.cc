@@ -222,7 +222,7 @@ void SourceReplay::DropConsumed() {
 }
 
 bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch,
-                        std::shared_ptr<PollLease>& poll_to_run) {
+                        bool& run_poll) {
   std::unique_lock lock(mutex_);
   auto& reader = readers_[input->replay_reader];
   if (reader.output->stopped) return false;
@@ -268,7 +268,7 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
     if (poll_lease_ && poll_lease_->state.load(std::memory_order_acquire) != PollLease::kWoken) return false;
     reading_ = true;
     poll_lease_ = std::make_shared<PollLease>(query.WeakSelf());
-    poll_to_run = poll_lease_;
+    run_poll = true;
     return false;
   }
   if (std::exchange(reading_, true)) return false;
@@ -298,8 +298,13 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
   return false;
 }
 
-InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Input>& input,
-                                   std::shared_ptr<PollLease> lease) {
+InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Input>& input) {
+  std::shared_ptr<PollLease> lease;
+  {
+    std::lock_guard guard(mutex_);
+    lease = poll_lease_;
+  }
+  if (!lease) return InvokeResult::Ready;
   BatchPoll polled = BatchEnd{};
   try {
     polled = input->poll_source->PollNext(PollLease::MakeWake(lease));

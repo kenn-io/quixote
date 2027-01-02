@@ -1373,7 +1373,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (direct_table_agg_ && !table_eof_.load(std::memory_order_acquire))
       return InvokeDirectTableAgg(query, index, remaining);
     std::optional<Work> work;
-    std::shared_ptr<PollLease> poll_to_run;
+    bool run_poll = false;
     std::optional<Table> replay;
     size_t slot = index;
     std::span<const Column> columns;
@@ -1674,10 +1674,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else {
         ProfileScope acquire(output_->scan_op);
         resumes = keeps_rows ? texts_->own[index].count > 0 : !locals_[index].apart.empty();
-        if (!resumes) work = Acquire<spillable>(query, index, remaining, wake_after_lock, poll_to_run);
+        if (!resumes) work = Acquire<spillable>(query, index, remaining, wake_after_lock, run_poll);
         else if (!keeps_rows) work = NextApart(locals_[index]);
         if (resumes && keeps_rows ? !TakeOwnRows(index) : !work) {
-          if (!poll_to_run) {
+          if (!run_poll) {
             if (eof_ && active_ == 0) {
               if (ordered_.empty()) return InvokeResult::Ready;
               std::lock_guard output_lock(output_->mutex);
@@ -1703,13 +1703,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           return InvokeResult::Ready;
         }
       }
-      if (!resumes && !poll_to_run) ++active_;
+      if (!resumes && !run_poll) ++active_;
     }
-    if (poll_to_run) {
+    if (run_poll) [[unlikely]] {
       ProfileScope acquire(output_->scan_op);
       return input_->source_replay
-          ? input_->source_replay->RunPoll(query, input_, std::move(poll_to_run))
-          : RunPoll(query, std::move(poll_to_run));
+          ? input_->source_replay->RunPoll(query, input_)
+          : RunPoll(query);
     }
     if (keeps_rows) return MakeTexts(query, index);
     if (work && work->joined && !Join(*work)) LeaveApart(*work, index, slot);
@@ -3406,7 +3406,33 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
            budget_->state()->limit / locals_.size() >= ReadAheadSettings().query_bytes.load(std::memory_order_relaxed);
   }
 
-  InvokeResult RunPoll(QueryState& query, std::shared_ptr<PollLease> lease) {
+  [[gnu::noinline]] bool AcquirePoll(QueryState& query, bool& bound, bool& run_poll) {
+    if (!poll_) poll_ = std::allocate_shared<PollState>(ResourceAllocator<PollState>(resource_));
+    auto& poll = *poll_;
+    if (poll.batch) {
+      current_.swap(poll.batch);
+      bound = true;
+      return true;
+    }
+    if (poll.ended) {
+      eof_ = true;
+      return true;
+    }
+    if (poll.active) return false;
+    if (poll.lease && poll.lease->state.load(std::memory_order_acquire) != PollLease::kWoken) return false;
+    poll.active = true;
+    poll.lease = std::make_shared<PollLease>(query.WeakSelf());
+    run_poll = true;
+    return false;
+  }
+
+  [[gnu::noinline]] InvokeResult RunPoll(QueryState& query) {
+    std::shared_ptr<PollLease> lease;
+    {
+      StateLock lock(*this);
+      if (poll_) lease = poll_->lease;
+    }
+    if (!lease) return InvokeResult::Ready;
     BatchPoll polled = BatchEnd{};
     try {
       polled = input_->poll_source->PollNext(PollLease::MakeWake(lease));
@@ -3517,7 +3543,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   template<bool spillable>
   std::optional<Work> Acquire(QueryState& query, size_t index, size_t remaining, bool& wake_producer,
-                              std::shared_ptr<PollLease>& poll_to_run) {
+                              bool& run_poll) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
@@ -3532,7 +3558,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           eof_ = true;
         }
       } else if (input_->source_replay) {
-        if (!input_->source_replay->Pull(query, input_, current_, poll_to_run)) return {};
+        if (!input_->source_replay->Pull(query, input_, current_, run_poll)) return {};
         eof_ = !current_;
       } else if (input_->channel) {
         auto& channel = *input_->channel;
@@ -3551,24 +3577,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (current_->schema() != input_->schema)
             throw EngineError(ErrorCode::Internal, "stage output schema changed");
         } else if (!eof_) return {};
-      } else if (input_->poll_source) {
-        if (!poll_) poll_ = std::allocate_shared<PollState>(ResourceAllocator<PollState>(resource_));
-        auto& poll = *poll_;
-        if (poll.batch) {
-          current_.swap(poll.batch);
-          bound = true;
-        } else if (poll.ended) {
-          eof_ = true;
-        } else if (poll.active) {
-          return {};
-        } else if (poll.lease && poll.lease->state.load(std::memory_order_acquire) != PollLease::kWoken) {
-          return {};
-        } else {
-          poll.active = true;
-          poll.lease = std::make_shared<PollLease>(query.WeakSelf());
-          poll_to_run = poll.lease;
-          return {};
-        }
+      } else if (input_->poll_source) [[unlikely]] {
+        if (!AcquirePoll(query, bound, run_poll)) return {};
       } else {
         if (reading_ && !has_received_) {
           came_in_vain_ = true;

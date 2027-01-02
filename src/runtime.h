@@ -93,7 +93,7 @@ void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept;
 // Each QueryState::Wake() calls this as the last thing, if a test sets it.
 inline constinit void (*after_wake)() noexcept = nullptr;
 
-class QueryState {
+class QueryState : public std::enable_shared_from_this<QueryState> {
  public:
   QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
              uint64_t limit, uint64_t reservation, Invocation invoke,
@@ -153,7 +153,7 @@ class QueryState {
   // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
   // itself, without StartPublish.
   bool IsLastTask() const noexcept;
-  std::weak_ptr<QueryState> WeakSelf() const noexcept { return self_; }
+  std::weak_ptr<QueryState> WeakSelf() noexcept { return weak_from_this(); }
   // Registers an external non-blocking wait (PollBatchSource). Returns false if the query is no longer active.
   bool BeginExternalWait() noexcept;
   // Releases one external wait registered by BeginExternalWait().
@@ -241,7 +241,6 @@ class QueryState {
   std::exception_ptr error_;
   std::size_t pending_ = 0;
   std::size_t external_waiting_ = 0;
-  std::weak_ptr<QueryState> self_;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
