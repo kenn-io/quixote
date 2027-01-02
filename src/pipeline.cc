@@ -7355,6 +7355,7 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   projection.filtering |= selects_rows;
   projection.accepts_coded_text = output.accepts_coded_text;
   projection.gathers_text = output.gathers_text;
+  projection.sorts_all = output.sorts_all && !plan.aggregate && plan.keys.empty();  // Otherwise the sort has the groups, not the rows.
   scan.ProjectByteLengths(plan, projection);
   scan.ProjectCodedText(plan, projection);
   ProjectCounts(plan, projection);
@@ -9471,6 +9472,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->accepts_coded_text = text_masks.coded;
         destination->counted_text = text_masks.counted;
         destination->gathers_text = TextsToGather(stage->schema, **next);
+        // A limit can be a step of its own behind the sort.
+        const auto limit = std::next(next);
+        destination->sorts_all = !destination->gathers_text.empty() && !(*next)->row_limit && (limit == plans.rend() || !FusesTopK(**next, **limit));
         destination->keeps_numbers = !(*next)->order.empty() || (*next)->aggregate;
       }
       // The batches of a scan carry their places, and need not wait for each other.

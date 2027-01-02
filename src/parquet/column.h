@@ -15,6 +15,8 @@
 namespace quixote::detail::parquet_scan {
 // How many bytes a page may have once its values are converted: as many as one in a file. A test can set less.
 std::atomic<uint64_t>& LargestConvertedPage();
+// How many dictionaries went to a consumer that keeps all rows (see ColumnReader::AllowCoded), for tests.
+std::atomic<uint64_t>& DictionariesThatStay();
 // For tests: if it is set, it counts the texts of which NextTextBytes looks up the length. A step of a few rows must not do that for all
 // rows that are left in the page.
 std::atomic<std::atomic<uint64_t>*>& TextLengthsRead();
@@ -179,10 +181,11 @@ class ColumnReader {
   Column ReadLengths(uint32_t count, std::optional<std::span<const uint32_t>> selection,
                      std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare if the output can have the numbers of dictionary entries: see Dictionary in utf8.h. The
-  // reader is asked for the rows of a part of the row group, `part_rows` in all.
-  void AllowCoded(int64_t part_rows) { coded_rows_ = part_rows; }
+  // reader is asked for the rows of a part of the row group, `part_rows` in all. If the rows `stay` until the input has ended, as in
+  // a sort, so does the dictionary. Then it must not take more memory with its numbers than the texts would.
+  void AllowCoded(int64_t part_rows, bool stay = false) { coded_rows_ = part_rows, coded_stay_ = stay; }
   // Whether the output has numbers if it takes `rows` of the next `count` ones.
-  bool PaysCoded(uint32_t count, size_t rows) const;
+  bool PaysCoded(uint32_t count, size_t rows);
   // As Read, ReadSelected or GatherStrings for the numbers. Returns nothing, and has read nothing, if the page has
   // no dictionary or too few of the rows share an entry: then the text of each row is the shorter way.
   std::optional<Column> ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
@@ -251,8 +254,14 @@ class ColumnReader {
   bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;
   Buffer dictionary_lengths_;  // One int32 per dictionary entry.
   int64_t filter_rows_ = 0;
-  Column Coded(MutableBuffer numbers, MutableBuffer validity);
+  Column Coded(MutableBuffer numbers, size_t rows, bool has_nulls);
   int64_t coded_rows_ = 0;
+  bool coded_stay_ = false;
+  static constexpr uint32_t kSampledRows = 8192;  // With fewer, one long text among the first rows makes all others look long.
+  bool EntriesRepeat(uint32_t count, size_t rows) const;
+  bool NumbersTakeLess(uint32_t count, size_t rows, double text_of_row) const;
+  bool NumbersTakeLess(uint32_t count, std::span<const uint32_t> numbers) const;
+  std::optional<double> text_of_row_;  // How many bytes the text of a row has, about, once somebody has asked.
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
   std::optional<uint32_t> longest_entry_;  // Of string_dictionary_, once somebody has asked.
   Column strings_, string_dictionary_;
