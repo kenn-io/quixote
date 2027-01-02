@@ -215,8 +215,11 @@ void OthersComeAtAnyTime() {
       for (const auto& sql : {kGroups, small, small}) queries.push_back(QueryAccess::StartCollect(session.Sql(sql)));
       const auto all = runtime->stats().active_reserved_bytes;
       if (!ended) {
-        // Nobody has less than a quarter, and together they have no more than there is.
-        if (first < quarter || first > Most(limit) || all != first + std::min<uint64_t>(3, (limit - first) / quarter) * quarter || all < first + quarter)
+        // Each has a quarter if there is one for it, and together they have no more than there is. One that waits for its quarter can
+        // begin with a small part.
+        const auto others = std::min<uint64_t>(3, (limit - first) / quarter), with = first + others * quarter;
+        const auto small = others < 3 && with < limit ? RuntimeAccess::SmallPart(RuntimeAccess::Bind(session)) : 0;
+        if (first < quarter || first > Most(limit) || !others || all != with + small)
           throw std::runtime_error("after " + std::to_string(steps) + " steps one query has " + std::to_string(first / kMiB) + " MiB, and with the others it is " + std::to_string(all / kMiB));
         ++(first > quarter ? grown : not_yet);
       }

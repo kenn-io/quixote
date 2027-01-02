@@ -13,6 +13,7 @@
 #include "list_unnest.h"
 #include "plan_work.h"
 #include "shared_subplan.h"
+#include "small_start.h"
 #include "some_rows.h"
 #include "sort.h"
 #include "task_trace.h"
@@ -553,14 +554,24 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
                                RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
-  auto cancel = [output, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {
+  // A profile shows one run, so a query with one waits for all of its memory. And rows for a stored table have a second output.
+  std::shared_ptr<SmallStart> small;
+  std::function<Invocation(Invocation)> small_start;
+  if (!stored && !options.profile && !CallsApplication(data)) {
+    const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
+    small = std::make_shared<SmallStart>(output, collect, contexts, RuntimeAccess::SmallPart(data.binding),
+        [source, limit](std::shared_ptr<OutputState> to, size_t few) { return PrepareQuery(*source, std::move(to), true, few, limit); });
+    small_start = [small](Invocation whole) { return small->Wrap(std::move(whole)); };
+  }
+  auto cancel = [output, small, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {
     output->Fail();
     if (on_stop) on_stop();
+    if (small) small->RequestCancel();
     if (sources) sources();
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, std::move(small_start));
   execution->cancel->query = execution->query;
   return execution;
 }

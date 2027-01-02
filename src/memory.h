@@ -115,9 +115,13 @@ class MetadataCharge {
 };
 
 // How much of the runtime's memory a query gets at most that is alone and of which nobody has set the limit, in sixteenths. It
-// begins with four. With eight, a second and a third one still find a quarter beside it. More would bring a query that is alone
+// begins with a little less than four. With eight, a second and a third one still find a quarter beside it. More would bring a query that is alone
 // little, and several processes on one machine come too near to what it has.
 constexpr uint64_t kMostSixteenths = 8;
+
+// If a test sets this, every query that may begin with a small part of its memory does so, and with so many bytes, also if the whole is
+// free. And none gets the rest without beginning again. See SmallStart.
+inline constinit std::atomic<uint64_t> begin_small_with{0};
 
 // How much spare memory this thread is reading, see BudgetState::AddSpare, if whoever takes that back has to wait for it. Until it
 // is zero again, the thread must not ask for memory, except with TryAllocate. It would wait for itself if nothing is left.
@@ -162,7 +166,7 @@ struct BudgetState {
   std::shared_ptr<MemoryLedger> ledger;
   // It can rise while the query runs, but never falls, so whoever has found that something fits can rely on that.
   std::atomic<uint64_t> limit;
-  // How far. A query of which nobody has set the limit begins with a quarter of the runtime's memory, and can get more once it
+  // How far. A query of which nobody has set the limit begins with nearly a quarter of the runtime's memory, and can get more once it
   // would have to go to disk or to fail. See AskForMore.
   const uint64_t most;
   // Raises the limit by a step if nobody else needs the memory, and says whether it is higher than `seen` now. The steps are
@@ -195,6 +199,10 @@ struct BudgetState {
   std::atomic<uint64_t> reservation;
   // What it has given back of that and does not have again, see QueryBudget::GiveBack. Changes like the grant.
   std::atomic<uint64_t> given_back{0};
+  // The query has begun with a small part of its grant, and `given_back` is the rest. Once that is not enough it is `too_small`: see
+  // QueryState::BeginAgain. Whoever asks how much is free hears of the whole, so that its steps go about their work as they would with
+  // it. Both change under the mutex of the ledger.
+  std::atomic<bool> begins_small{false}, too_small{false};
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
   std::atomic<uint32_t> announcements{0};
   // What the rows take that sorts have. See SortClaims.
@@ -274,8 +282,17 @@ class QueryBudget {
   // fails with an error that names the open results.
   void GiveBack(uint64_t additional_bytes) noexcept;
   bool TakeBack(bool what_is_there) noexcept;
+  // For a query that begins with a small part of its memory: `rest` is what it lacks. TakeRest() gives it that, if it is free, and
+  // what the callers hold counts for that as for a query that has not begun. BeginAgain() leaves it only what it still uses, so that
+  // TakeBack() can give it the whole. EndSmall() leaves it a little beside that for good. See BudgetState::begins_small.
+  void BeginSmall(uint64_t rest) noexcept;
+  bool TakeRest() noexcept;
+  void BeginAgain() noexcept;
+  void EndSmall(uint64_t additional_bytes) noexcept;
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
  private:
+  // With the mutex of the ledger and Exact. Returns how much less the query has now.
+  uint64_t RestrictLocked(uint64_t additional_bytes) noexcept;
   std::shared_ptr<BudgetState> state_;
 };
 

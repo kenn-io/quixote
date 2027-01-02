@@ -178,13 +178,15 @@ void AQueryFailsIfOnlyReadersCouldHelp() {
   Full full(Large);
   // What the sorts do not use is not quite enough for this one. It is once one of them is over.
   const auto used = full.engine.used(), limit = full.engine.limit - used + used / 16;
-  auto query = QueryAccess::StartCollect(full.engine.Numbers(1), {.memory_limit = limit});
+  auto query = QueryAccess::StartCollect(Large(full.engine), {.memory_limit = limit});
   Forward(kPatience - 1s);
   CHECK(!query.WaitFor(5ms));
   // Somebody reads, so there is hope again.
   OnAnotherThread([&] { CHECK(full.open[2].Read()); });
   Forward(kPatience - 1s);
   CHECK(!query.WaitFor(5ms));
+  // The other three have waited long enough to give memory back. A small query needs no more than that, and this one only tries it.
+  CHECK(Works(full.engine));
   Forward(1s);
   std::string message;
   try { (void)query.Finish(); } catch (const EngineError& error) {
@@ -192,10 +194,9 @@ void AQueryFailsIfOnlyReadersCouldHelp() {
     message = error.what();
   }
   CHECK(message.starts_with("4 open results hold ") && message.find("MiB of memory, and nobody has read any of them for 30 seconds") != std::string::npos);
-  // None of them has lost anything, and when one is over, there is room.
-  CHECK(full.engine.reserved() == full.engine.limit);
+  // When one of them is over, there is room.
   CHECK(full.open[0].ReadAll() == kRows);
-  CHECK(full.engine.Numbers(1).Collect({.memory_limit = limit}).num_rows() == 1);
+  CHECK(Large(full.engine).Collect({.memory_limit = limit}).num_rows() == kRows);
   for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
 }
 

@@ -141,6 +141,14 @@ class QueryState {
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
   void SetMostMemory(uint64_t bytes) noexcept { most_ = std::max(limit_, bytes); }  // See BudgetState::most. Before it starts.
+  // Of a query that has begun with a small part of its memory, see SmallStart: whether that is not enough, or whether it has the whole
+  // now. Then it stops, lets go of all that it has, and calls BeginAgain(). After that none of its contexts runs until it has the whole.
+  // It waits for that at its old place in the queue, like a query that has not begun. If it comes to its end before, it calls
+  // EndSmallStart(), and others can have all but what its rows take.
+  bool MustBeginAgain() const noexcept;
+  void BeginAgain() noexcept;
+  void EndSmallStart() noexcept;
+  bool WaitsToBeginAgain() const noexcept { return gave_back_.load(std::memory_order_acquire); }
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
   // `complete` becomes true when the caller can take the whole result. If the query has one context, that does not look
   // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
@@ -215,6 +223,13 @@ class QueryState {
   std::shared_ptr<SessionState> session_;
   uint64_t session_id_;
   uint64_t limit_, reservation_, most_ = 0;  // See BudgetState::most.
+  // With how much it may begin if its reservation is not free, and what its contexts run then. Zero if it may not.
+  uint64_t small_bytes_ = 0;
+  std::function<Invocation(Invocation)> small_start_;
+  std::shared_ptr<BudgetState> small_state_;  // Once it has begun so. Set before its contexts run.
+  bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
+  bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
+  uint64_t again_bytes_ = 0;   // And has so much.
   MetadataCharge metadata_;
   Invocation prepared_;
   std::function<void()> cancel_hook_;
@@ -315,7 +330,10 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
-      const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false);
+      const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false,
+      std::function<Invocation(Invocation)> small_start = {});
+  // With how much of the runtime's memory a query may begin if it does not find the whole.
+  static uint64_t SmallPart(const SessionBinding& binding) noexcept;
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

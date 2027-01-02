@@ -66,6 +66,7 @@ struct RuntimeOptions {
   // cgroup, it leaves at least 96 MiB, or half of it if that is less.
   QUIXOTE_EXPORT static RuntimeOptions HostDefaults();
   QUIXOTE_EXPORT static std::size_t DefaultIoThreads(std::size_t cpu_threads) noexcept;
+  // 15/64 of the runtime's memory. So four large queries run side by side, and small ones still find room to begin.
   QUIXOTE_EXPORT static uint64_t DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept;
   QUIXOTE_EXPORT static uint64_t DefaultKeptMemoryLimit(uint64_t runtime_memory_limit) noexcept;
 };

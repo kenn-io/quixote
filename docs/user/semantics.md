@@ -998,7 +998,7 @@ RuntimeOptions::DefaultQueryMemoryLimit(runtime->memory_limit()))`.
 - A stream keeps the rows of a file in order, and its threads read ahead for
   that. If you take batches faster than one thread reads them, this uses up to
   16 MiB for each thread, and together at most a quarter of the budget. If you
-  take them slowly, little is read ahead. With less than 64 MiB for each thread,
+  take them slowly, little is read ahead. With less than 60 MiB for each thread,
   a file with large row groups gets faster with more threads only up to a point.
   The same is true of a `collect()` whose result takes most of the budget.
 - `to_arrow()` hands over the buffers without copying, so an Arrow table still counts

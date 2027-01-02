@@ -20,6 +20,8 @@ struct Settings {
   // For each query, in KiB, or 0 for no small limit. It gives the right answer or says that it needs more memory. Statements
   // that change tables have no limit.
   std::size_t memory = 0;
+  // If not 0, each query begins with so many KiB, and begins again if it needs more. See src/small_start.h.
+  std::size_t small_start = 0;
 };
 
 struct Failure {
