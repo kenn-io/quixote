@@ -970,11 +970,12 @@ endif()
 
 if(BUILD_TESTING)
   # A test that ends by itself if its threads are stuck (tests/support/end_if_stuck.h) needs no limit in seconds, which would
-  # also end it where other programs have the processors. On Windows it prints where they are, for which the linker has to
-  # keep the names of the functions.
+  # also end it where other programs have the processors. On Windows it prints where they are, which takes a file more, and
+  # the linker has to keep the names of the functions.
   function(quixote_ends_if_stuck test)
     set_property(TEST ${test} PROPERTY TIMEOUT)
     if(WIN32)
+      target_sources(${test}_test PRIVATE tests/support/windows_threads.cc)
       target_link_options(${test}_test PRIVATE -debug -opt:ref -opt:icf)
     endif()
   endfunction()
@@ -1474,7 +1475,7 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME query_cancel COMMAND query_cancel_test)
   set_tests_properties(query_cancel PROPERTIES LABELS core)
-  quixote_ends_if_stuck(query_cancel 20)
+  quixote_ends_if_stuck(query_cancel)
   add_executable(table_function_test tests/native/table_function_test.cc tests/support/failing_new.cc)
   target_include_directories(table_function_test PRIVATE src tests/support)
   target_link_libraries(table_function_test PRIVATE Quixote::core)

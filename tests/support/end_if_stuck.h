@@ -89,10 +89,7 @@ inline std::optional<std::vector<ThreadState>> OtherThreads() {
 // What all threads of this process together have used of the processors.
 inline std::chrono::nanoseconds ProcessorTime() {
 #if defined(_WIN32)
-  FILETIME made{}, over{}, kernel{}, user{};
-  GetProcessTimes(GetCurrentProcess(), &made, &over, &kernel, &user);
-  const auto time = [](FILETIME part) { return std::chrono::nanoseconds(((uint64_t{part.dwHighDateTime} << 32) | part.dwLowDateTime) * 100); };
-  return time(kernel) + time(user);
+  return WindowsProcessorTime();
 #else
   timespec used{};
   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used);
