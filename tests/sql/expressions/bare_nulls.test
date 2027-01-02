@@ -170,3 +170,20 @@ FROM (SELECT CASE WHEN a > 1 THEN NULL END AS n, NULL::INTEGER AS i FROM t) s
 ----
 s boolean  a boolean  m boolean  d boolean
 true       true       true       true
+
+# As the key of a join, also where only the rows without a partner are left.
+query
+SELECT k, a FROM (SELECT CASE WHEN a > 0 THEN NULL END AS k, a FROM t) l LEFT JOIN (SELECT 'x' AS k, 1 AS other) r USING (k) WHERE other IS NULL ORDER BY a
+----
+k utf8  a int32
+NULL    1
+NULL    2
+NULL    2
+
+query
+SELECT k, a FROM (SELECT 'x' AS k, a FROM t) l LEFT JOIN (SELECT CASE WHEN b > 0 THEN NULL END AS k, b AS other FROM t) r USING (k) WHERE other IS NULL ORDER BY a
+----
+k utf8  a int32
+x       1
+x       2
+x       2
