@@ -1,0 +1,134 @@
+# SUMMARIZE has one row for each column of a table, a file or a query.
+statement ok
+CREATE TABLE trips (id INTEGER, zone VARCHAR, fare DECIMAL(6, 2), share DOUBLE, day DATE, paid BOOLEAN, tags VARCHAR[])
+
+statement count 4
+INSERT INTO trips VALUES (1, 'b', 10.50, 0.5, DATE '2026-01-02', true, ['x']), (2, 'a', 20, 1.5, DATE '2026-01-01', false, ['x']), (3, 'b', NULL, NULL, NULL, true, []), (4, NULL, 7.25, 1.0, DATE '2026-01-02', NULL, NULL)
+
+# DuckDB has other names for the types, quantiles, and a text for lists.
+skipif duckdb
+query nosort
+SELECT * EXCLUDE (column_type, std) FROM (SUMMARIZE trips)
+----
+column_name utf8  min utf8    max utf8    approx_unique int64  avg utf8            count int64  null_percentage decimal128(9, 2)
+id                1           4           4                    2.5                 4            0.00
+zone              a           b           2                    NULL                4            25.00
+fare              7.25        20.00       3                    12.583333333333334  4            25.00
+share             0.5         1.5         3                    1.0                 4            25.00
+day               2026-01-01  2026-01-02  2                    NULL                4            25.00
+paid              false       true        2                    NULL                4            25.00
+tags              NULL        NULL        2                    NULL                4            25.00
+
+# The types have the names that DESCRIBE gives them here, and not those of SQL.
+skipif duckdb
+query nosort
+SELECT column_name, column_type FROM (SUMMARIZE SELECT 1::INTEGER AS a, 1.5::DECIMAL(3, 1) AS d, [DATE '2026-01-01'] AS l)
+----
+column_name utf8  column_type utf8
+a                 int32
+d                 decimal128(3, 1)
+l                 list<item: date32>
+
+# The last digit of a deviation depends on the order of the rows.
+query
+SELECT column_name, round(std::DOUBLE, 6) AS std FROM (SUMMARIZE trips) ORDER BY column_name
+----
+column_name utf8  std float64
+day               NULL
+fare              6.625393
+id                1.290994
+paid              NULL
+share             0.5
+tags              NULL
+zone              NULL
+
+# It is a query like any other.
+query
+SELECT column_name, "min", "max", count FROM (SUMMARIZE SELECT id, zone FROM trips WHERE id > 1) WHERE null_percentage > 0 ORDER BY column_name
+----
+column_name utf8  min utf8  max utf8  count int64
+zone              a         b         3
+
+query
+WITH s AS (SUMMARIZE trips) SELECT count(*) AS n FROM s
+----
+n int64
+7
+
+query rowsort
+SELECT column_name, std FROM (SUMMARIZE (SELECT 1::INTEGER AS one)) UNION ALL SELECT column_name, std FROM (SUMMARIZE (SELECT * FROM (VALUES (2::INTEGER), (4::INTEGER)) v(two)))
+----
+column_name utf8  std utf8
+one               NULL
+two               1.4142135623730951
+
+statement ok
+CREATE VIEW overview AS SUMMARIZE trips
+
+query
+SELECT column_name, approx_unique FROM overview WHERE column_name = 'zone'
+----
+column_name utf8  approx_unique int64
+zone              2
+
+# Without rows nothing has a share of NULLs.
+query
+SELECT column_name, "min", approx_unique, count, null_percentage FROM (SUMMARIZE SELECT id FROM trips WHERE false)
+----
+column_name utf8  min utf8  approx_unique int64  count int64  null_percentage decimal128(9, 2)
+id                NULL      0                    0            NULL
+
+# The ends of the largest types, and values that are no number.
+query nosort
+SELECT column_name, "min", "max", "avg", replace(std, '-nan', 'nan') AS std FROM (SUMMARIZE SELECT * FROM (VALUES (9223372036854775807, 18446744073709551615::UBIGINT, 'inf'::DOUBLE), (-9223372036854775808, 0::UBIGINT, 1.0::DOUBLE), (NULL, NULL, NULL)) v(i, u, f))
+----
+column_name utf8  min utf8              max utf8              avg utf8              std utf8
+i                 -9223372036854775808  9223372036854775807   -0.5                  1.3043817825332783e+19
+u                 0                     18446744073709551615  9.223372036854776e+18  1.3043817825332783e+19
+f                 1.0                   inf                   inf                   nan
+
+# The word is still a name where no table can follow it. DuckDB reserves it.
+skipif duckdb
+query
+SELECT summarize + 1 AS n FROM (SELECT 1 AS summarize) AS s
+----
+n int64
+2
+
+# In DuckDB it is reserved here, too.
+skipif duckdb
+query
+SELECT (summarize AT TIME ZONE 'UTC') AS t FROM (SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' AS summarize) AS s
+----
+t timestamp(us)
+2026-01-01 00:00:00
+
+# A column that has a second name, as the one of a table function does, is still one column. DuckDB takes only tables, files and queries here.
+skipif duckdb
+query rowsort
+SELECT column_name, "min", "max" FROM (SUMMARIZE range(3) AS r) UNION ALL SELECT column_name, "min", "max" FROM (SUMMARIZE unnest([1, 2]) AS u)
+----
+column_name utf8  min utf8  max utf8
+r                 0         2
+u                 1         2
+
+statement ok
+CREATE TABLE "summarize" AS SELECT 1 AS k, 2 AS t
+
+# In parentheses a table of this name can stand before every kind of join. DuckDB reserves the word.
+skipif duckdb
+query
+SELECT (SELECT count(*) FROM (summarize ASOF LEFT JOIN trips AS r ON summarize.k = r.id AND summarize.t >= r.id)) AS a, (SELECT count(*) FROM (summarize LEFT JOIN trips AS r ON summarize.k = r.id)) AS b
+----
+a int64  b int64
+1        1
+
+statement error Invalid
+SUMMARIZE nobody
+----
+unknown table or view: nobody
+
+statement error Invalid
+SUMMARIZE trips WHERE id > 1
+----
+unexpected token after statement: 'WHERE'

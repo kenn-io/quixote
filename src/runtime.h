@@ -17,7 +17,8 @@ namespace quixote {
 class Batch;
 namespace detail {
 class ActiveStatements;
-// A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy.
+// A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy. One that
+// has rows, or a part of a file, that nobody else can take on must not return it.
 enum class InvokeResult { Ready, Waiting, Resting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
@@ -101,6 +102,8 @@ class QueryState {
   // Leaves those alone that rest. For what happens with each batch: there can be many that rest, and they would find nothing. With
   // `one`, it starts one of them if nobody else waits, because rows can be ready that somebody has to hand on.
   void WakeBusy(bool one = false) noexcept { WakeWaiting(one ? Whom::BusyOrOne : Whom::Busy); }
+  // And up to `more` of those that rest, if there is work for so many.
+  void WakeBusyAnd(std::size_t more) noexcept { WakeWaiting(Whom::Busy, more); }
   // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
   // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
   // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
@@ -196,7 +199,7 @@ class QueryState {
   // For a stream, whose reader comes when it likes, or never. Comes before the query starts.
   void SetReader() noexcept;
   // The reader takes rows or waits for some. Only one thread at a time reads. Who only asks whether there are any can do that for
-  // ever, so the time of the last read changes only if it `took` rows.
+  // ever, and another thread can take them. So this is the last read only if it `took` rows.
   void BeginRead() noexcept;
   void EndRead(bool took) noexcept;
   // Whether the query has not begun, for want of memory, or has given some back and does not have it again. Then the thread that waits
@@ -215,8 +218,8 @@ class QueryState {
   friend struct RuntimeAccess;
   void WakeTeam(std::size_t size) noexcept;
   enum class Whom { All, Busy, BusyOrOne };
-  void WakeWaiting(Whom whom) noexcept;
-  void WakeAll(Whom whom) noexcept;
+  void WakeWaiting(Whom whom, std::size_t more = 0) noexcept;
+  void WakeAll(Whom whom, std::size_t more) noexcept;
   bool WaitUntil(std::unique_lock<std::mutex>& lock, std::optional<std::chrono::steady_clock::time_point> end) const;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
@@ -284,8 +287,9 @@ class QueryState {
   bool counts_as_giver_ = false;        // In RuntimeState::givers.
   std::atomic<bool> reading_{false};
   std::atomic<int64_t> last_read_{0};
-  // The thread that waits for this query, or reads its rows, or did so last. At first the one that has started it.
-  mutable std::atomic<uintptr_t> reader_{0};
+  // The thread that took rows last, and the one that waited for this query last. At first both are the one that has started it.
+  std::atomic<uintptr_t> reader_{0};
+  mutable std::atomic<uintptr_t> waiter_{0};
 };
 
 struct SessionBinding {

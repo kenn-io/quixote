@@ -1765,9 +1765,9 @@ class BuildStore {
 
   // Whether an exact bitmap of the build keys can settle the join in the probe
   // scan, with no index and nothing of the build side in the output.
-  bool MaySettleInScan(const JoinFilters* filters) const { return filters && !filters->probe_gate && ScanMaySettle(); }
-  bool ScanMaySettle() const {
-    if (!plan_.left.input->scan || plan_.filter || !integer_.enabled || plan_.right_keys.size() != 1) return false;
+  bool MaySettleInScan(const JoinFilters* filters) const {
+    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
+        !integer_.enabled || plan_.right_keys.size() != 1) return false;
     if (plan_.type == JoinType::LeftSemi) return true;
     return plan_.type == JoinType::Inner && (plan_.schema.fields.empty() || (!plan_.output_columns.empty() &&
         plan_.output_columns.back() < plan_.left.plan->schema.fields.size()));
@@ -4178,7 +4178,7 @@ class GraceJoin {
                       Local local, std::unique_lock<std::mutex>& lock) {
     ProfileScope replay(out.op);
     if (building_) {
-      if (next_build_ == building_) return InvokeResult::Waiting;
+      if (next_build_ == building_) return Idle();
       const auto task = next_build_++;
       auto& lookup = local(index).lookup;
       lock.unlock();
@@ -4190,14 +4190,14 @@ class GraceJoin {
       if (q.IsTerminal()) return InvokeResult::Cancelled;
       if (++built_ == building_) {
         next_build_ = built_ = building_ = 0;
-        q.Wake();
+        q.WakeBusy();
       }
       return InvokeResult::Ready;
     }
     if (probing_) return ProbeRange(q, contexts_ == 1 ? 0 : index, local(contexts_ == 1 ? 0 : index), out, lock);
     if (emitting_) return EmitRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
     if (JoinFlush(q, index)) return InvokeResult::Ready;
-    if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
+    if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return Idle();
     if (flush_due_) return Flush(q, index);
     auto& p = local(0);
     if (p.pending) {
@@ -4209,7 +4209,7 @@ class GraceJoin {
         out.CountOutput(out.batch->num_rows());
         out.Notify();
       }
-      q.Wake();
+      q.WakeBusy();
       return InvokeResult::Ready;
     }
     if (!probe_eof_) {
@@ -4224,7 +4224,9 @@ class GraceJoin {
       }
       if (!batch) probe_eof_ = true;
       else if (batch->num_rows()) staged_.push_back(std::move(*batch));
-      q.Wake();
+      // Only one more context has work here. The stages before this one can have news for others at the same moment, such as the turn of their
+      // rows. This reaches them because whoever has rows or a part of a file does not rest: see the end of a turn in MakePipeline.
+      q.WakeBusyAnd(1);
       return InvokeResult::Ready;
     }
     if (split_) {
@@ -4286,14 +4288,16 @@ class GraceJoin {
         if (!search_->PrepareNow(chunk_->batches(), static_cast<uint32_t>(chunk_->row_count()), budget_->state()->Room(), q)) search_.reset();
       }
       probing_ = true;
-      q.Wake();
-      if (contexts_ > 1 && !Pressure(0)) return ReadProbe(q, index, part);
+      const bool reads_on = contexts_ > 1 && !Pressure(0);
+      // One context for each range. This one takes the first of them, unless it reads on.
+      q.WakeBusyAnd((probe_frame_->num_rows() - 1) / ProbeRows() + reads_on);
+      if (reads_on) return ReadProbe(q, index, part);
       return InvokeResult::Ready;
     }
     if (!probe_done_ && part.probe) return ReadProbe(q, index, part);
     if (tail_ < right_hits_.size()) {
       emitting_ = true;
-      q.Wake();
+      q.WakeBusyAnd((right_hits_.size() - tail_ - 1) / kEmitRows);
       return InvokeResult::Ready;
     }
     search_.reset();
@@ -4316,6 +4320,10 @@ class GraceJoin {
   }
 
  private:
+  // What a context returns if there is nothing to do for it. With many of them, most parts have work for only a few. The others rest, and
+  // each wake says how many of them it needs. With little memory one context does it all, and whoever is awake goes on for it the soonest.
+  InvokeResult Idle() const { return contexts_ > 1 ? InvokeResult::Resting : InvokeResult::Waiting; }
+
   // A bitmap in the probe scan can settle some joins without an index. The last
   // row shows whether it does. Until then keep a build that is small beside the
   // limit, because other operators need memory too. Rows borrowed from Arrow
@@ -4504,7 +4512,7 @@ class GraceJoin {
     return IO(q, index, [this] {
       auto& file = splitting_build_ ? split_->build : split_->probe;
       const auto& schema = splitting_build_ ? plan_.right.plan->schema : left_schema_;
-      if (auto batch = split_reader_.Next(*file, schema, budget_)) staged_.push_back(*batch);
+      if (auto batch = NextRows(split_reader_, *file, schema)) staged_.push_back(std::move(*batch));
       else {
         file.reset();
         split_reader_ = {};
@@ -4530,12 +4538,35 @@ class GraceJoin {
     return held + estimate >= free / 4;
   }
 
+  // The next rows of a file. With little memory they lie in pieces of a few hundred bytes, and each task for a read takes longer than to
+  // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one.
+  // Not for the build side: there, the size of a piece says how closely a chunk can fill the memory. And not for rows that need much more
+  // memory than their bytes on disk once they are here, which are those without a key and those with nothing but Booleans.
+  std::optional<Batch> NextRows(SpillReader& reader, const SpillFile& file, const Schema& schema) const {
+    const auto nested = [](const Field& field) { return field.type.is_nested(); };
+    const auto one_bit = [](const Field& field) { return field.type == Type::Boolean; };
+    if (std::ranges::any_of(schema.fields, nested) || std::ranges::all_of(schema.fields, one_bit)) return reader.Next(file, schema, budget_);
+    const auto begin = reader.offset();
+    try {
+      std::pmr::vector<Batch> pieces(r_);
+      reader.Next(file, schema, budget_, std::min<uint64_t>(64 << 10, budget_->state()->limit / 32), pieces);
+      if (pieces.empty()) return {};
+      if (pieces.size() == 1) return pieces.front();
+      if (steps_.refuses && steps_.refuses()) throw EngineError(ErrorCode::ResourceLimit, "refused by a test");
+      return JoinBatches(budget_, pieces);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+    reader = SpillReader(begin);
+    return reader.Next(file, schema, budget_);
+  }
+
   template<class Work> InvokeResult IO(QueryState& q, size_t index, Work work) {
     io_ = true;
     q.StartIO(index, [this, &q, work = std::move(work)]() mutable {
       work();
       io_ = false;
-      q.Wake();
+      q.WakeBusy();
     });
     return InvokeResult::Ready;
   }
@@ -4629,7 +4660,7 @@ class GraceJoin {
     const bool counts_keys = build && HasRange();
     ++assigning_;
     if (contexts_ > 1) {
-      if (!flush_due_ && (!staged_.empty() || !(build ? build_eof_ : probe_eof_))) q.Wake();
+      if (!flush_due_ && (!staged_.empty() || !(build ? build_eof_ : probe_eof_))) q.WakeBusyAnd(1);
       lock.unlock();
     }
 
@@ -4809,7 +4840,7 @@ class GraceJoin {
     unwritten_ = kPartitions + 1;
     next_bucket_ = 0;
     q.StartIO(index, [this, &q] { WriteBuckets(q); });
-    if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.Wake();
+    if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.WakeBusyAnd(flush_helpers_ + 1);
     return InvokeResult::Ready;
   }
 
@@ -4856,7 +4887,7 @@ class GraceJoin {
         flush_.frames.clear();
         flush_.rows.clear();
         writing_ = false;
-        q.Wake();
+        q.WakeBusy();
       }
     }
   }
@@ -4916,7 +4947,7 @@ class GraceJoin {
     if (count == 1) chunk_->Build(0, p.lookup, q);
     else building_ = count;
     if (q.IsTerminal()) return InvokeResult::Cancelled;
-    if (building_) q.Wake();
+    if (building_) q.WakeBusyAnd(building_ - 1);
     if (TrackMatchedRight(plan_.type)) right_hits_.Resize(chunk_->row_count());
     if (part.build_rows && TrackMatchedLeft(plan_))
       next_hits_.emplace(r_->ledger());
@@ -4939,13 +4970,16 @@ class GraceJoin {
 
   InvokeResult ReadProbe(QueryState& q, size_t index, Partition& part) {
     return IO(q, index, [this, &part] {
-      read_frame_ = probe_reader_.Next(*part.probe, left_schema_, budget_);
+      read_frame_ = NextRows(probe_reader_, *part.probe, left_schema_);
       // The numbers in a file grow, so a limit can have enough by now.
       if (read_frame_ && order_ && Read<int64_t>(Columns(*read_frame_).back(), 0) > order_->last_number()) read_frame_.reset();
       if (!read_frame_) { probe_done_ = true; return; }
       if (!TrackMatchedLeft(plan_)) return;
       read_hits_.assign(read_frame_->num_rows(), std::byte{});
-      if (previous_hits_) previous_hits_->Read(hit_offset_, read_hits_);
+      // The pass before this one stopped behind the last row that a limit wants. Where exactly depends on how many pieces were read at once.
+      // Nobody wants the rows that it has not seen.
+      if (previous_hits_ && hit_offset_ < previous_hits_->size())
+        previous_hits_->Read(hit_offset_, std::span(read_hits_).first(std::min<uint64_t>(read_hits_.size(), previous_hits_->size() - hit_offset_)));
       hit_offset_ += read_hits_.size();
     });
   }
@@ -5055,12 +5089,12 @@ class GraceJoin {
         p.left.reset();
         if (published_ == probe_frame_->num_rows()) probing_ = false;
       }
-      q.Wake();
+      q.WakeBusy();
       return InvokeResult::Ready;
     }
     const bool fresh = !p.left;
     if (fresh) {
-      if (position_ == probe_frame_->num_rows()) return InvokeResult::Waiting;
+      if (position_ == probe_frame_->num_rows()) return Idle();
       p.left = probe_frame_;
       p.begin = position_;
       if (steps_.together && position_ != published_) ++*steps_.together;
@@ -5166,10 +5200,10 @@ class GraceJoin {
       tail_bytes_ -= p.tail_bytes;
       tail_published_ = p.tail_end;
       if (tail_published_ == right_hits_.size()) emitting_ = false;
-      q.Wake();
+      q.WakeBusy();
       return InvokeResult::Ready;
     }
-    if (tail_ == right_hits_.size()) return InvokeResult::Waiting;
+    if (tail_ == right_hits_.size()) return Idle();
     // Gathering a few thousand narrow rows costs less than handing them over.
     // Every context can hold a range, so bound them by the limit. A row takes
     // its build columns, a null for each left column, and gathering scratch.
@@ -5303,7 +5337,7 @@ bool CannotFail(const JoinChild& child) {
 class JoinState {
  public:
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
-            const JoinPlan& plan, std::size_t contexts, const OutputState& output)
+            const JoinPlan& plan, std::size_t contexts, const OutputState& output, const JoinFilters* filters = nullptr)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
         coded_mask_(output.accepts_coded_text), counted_mask_(output.counted_text),
         store_(std::in_place, plan, resource_.get(), budget_->state()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
@@ -5321,7 +5355,7 @@ class JoinState {
     RebuildOutputSizing();
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
-        (plan.schema.fields.empty() || !store_->ScanMaySettle()))
+        (plan.schema.fields.empty() || !store_->MaySettleInScan(filters)))
       sequence_.emplace();
   }
 
@@ -7092,7 +7126,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
         return;
       }
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
-          r, query.budget(), *plan, contexts, *output);
+          r, query.budget(), *plan, contexts, *output, filters.get());
       lazy->state->SetBounds(bounds);
       lazy->state->SetOnlyRow(only_row);
       lazy->state->SetBuildRange(build_range);

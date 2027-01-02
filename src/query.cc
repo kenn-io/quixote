@@ -898,6 +898,10 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
+    if (field.type != fields[i].type && field.name != fields[i].name)
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at column " + std::to_string(i + 1) + ": '" + field.name + "' is " +
+          field.type.ToString() + " in the first query, and '" + fields[i].name + "' is " + fields[i].type.ToString() +
+          " in the second. Columns go together by their place, not by their name. Select them in the same order, or cast one of them");
     if (field.type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name + ": " + field.type.ToString() +
           " in the first query, and " + fields[i].type.ToString() + " in the second. Cast one of them");

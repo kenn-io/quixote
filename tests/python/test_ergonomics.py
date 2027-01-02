@@ -158,7 +158,7 @@ def test_result_batch_query_interop_and_empty_truthiness():
         assert "Query(schema=[a: int64, b: utf8])" == repr(q)
 
         res = q.collect()
-        assert repr(res) == "Result(num_rows=2, schema=[a: int64, b: utf8])"
+        assert repr(res) == "    a  b\nint64  utf8\n-----  ----\n    1  x\n    2  y\n2 rows"
         arrow_tbl = res.to_arrow()
         assert isinstance(arrow_tbl, pa.Table)
         assert arrow_tbl.to_pydict() == {"a": [1, 2], "b": ["x", "y"]}
@@ -377,7 +377,7 @@ def test_adbc_uses_host_defaults_and_exposes_options():
         assert db.get_option_int("quixote.cpu_threads") == expected_cpu
         assert db.get_option_int("quixote.io_threads") == expected_io
         assert db.get_option_int("quixote.memory_limit") == expected_mem
-        assert db.get_option_int("quixote.query_memory_limit") == expected_mem // 4
+        assert db.get_option_int("quixote.query_memory_limit") == expected_mem // 64 * 15
         assert db.get_option("quixote.cpu_threads") == str(expected_cpu)
 
     with adbc_driver_manager.AdbcDatabase(

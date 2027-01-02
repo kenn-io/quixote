@@ -213,6 +213,7 @@ struct OutputState {
   // reads it. Only behind a scan or a table.
   bool has_places = false;
   size_t consumer = SIZE_MAX;
+  size_t union_above = SIZE_MAX;  // The stage that takes the rows if it is a union whose branches run one after the other. They have no `consumer`.
   std::optional<Table> table;
   // All rows are in `table`, or were until somebody took it.
   std::atomic<bool> complete{false};

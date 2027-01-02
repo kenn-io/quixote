@@ -19,8 +19,8 @@ ARITHMETIC = ["a + b", "a - b", "a * b", "a // nullif(b, 0)", "a % nullif(b, 0)"
 OF_ALL = ["a IS NULL", "a::VARCHAR", "a BETWEEN a AND a", "list(a ORDER BY a)", "min(a)", "max(a)", "count(DISTINCT a)", "first(a ORDER BY a DESC)"]
 OF_NUMBERS = ["abs(a)", "sign(a)", "sqrt(abs(a))", "isnan(a)", "NOT a", "a IS TRUE", "round(avg(a), 6)", "stddev(a)::REAL"]
 OF_FRACTIONS = ["-a", "floor(a)", "ceil(a)", "round(a)", "sum(a)", "median(a)"]
-OF_TIMES = [f"{part}(a)::BIGINT" for part in ("hour", "minute", "second", "millisecond", "microsecond")] + ["date_part('hour', a)::BIGINT", "epoch(a)"]
-OF_DAYS = [f"{part}(a)::BIGINT" for part in ("year", "quarter", "month", "week", "day", "dayofweek", "isodow", "dayofyear")] + ["last_day(a)"] + [
+OF_TIMES = [f"{part}(a)::BIGINT" for part in ("hour", "minute", "second", "millisecond", "microsecond")] + ["date_part('hour', a)::BIGINT", "epoch(a)", "epoch_us(a)", "epoch_ns(a)"]
+OF_DAYS = [f"{part}(a)::BIGINT" for part in ("year", "quarter", "month", "week", "day", "dayofweek", "isodow", "dayofyear", "isoyear", "yearweek")] + ["last_day(a)"] + [
     f"date_trunc('{part}', a)::TIMESTAMP" for part in ("hour", "day", "month")]
 
 

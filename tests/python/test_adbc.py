@@ -638,6 +638,17 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
             cur.execute(sql, pa.record_batch([pa.array(["hi"])], names=["p"]))
             assert cur.fetchall() == [("hi",), ("ok",)]
 
+        # Two bare NULLs beside || have no type, also if the statement has a parameter elsewhere. A parameter there is a text.
+        for sql, types, value in (("SELECT coalesce(NULL || NULL, 3) AS a, CAST($1 AS INTEGER) AS b", [pa.int64(), pa.int32()], 7),
+                                  ("SELECT $1 || NULL AS a, coalesce($1 || NULL, 'x') AS b", [pa.string(), pa.string()], None)):
+            stmt = cur.adbc_statement
+            stmt.set_sql_query(sql)
+            schema_handle = stmt.execute_schema()
+            assert [f.type for f in pa.Schema._import_from_c(schema_handle.address)] == types
+            assert cur.adbc_prepare(sql).field(0).type == (pa.string() if value is None else pa.int32())
+            cur.execute(sql, pa.record_batch([pa.array([value], pa.string() if value is None else pa.int32())], names=["p"]))
+            assert [f.type for f in cur.fetch_arrow_table().schema] == types
+
         # Parameter-free constants still fold during inference so unbound schemas
         # match bound execution, while parameter-dependent expressions stay unfolded.
         folded_sql = "SELECT CAST(LOWER('TRUE') AS BOOLEAN) AS flag, CAST($1 AS INT) AS n"

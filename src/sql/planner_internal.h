@@ -27,6 +27,7 @@
 namespace quixote::detail {
 class ScanPlan;
 struct UnreadColumn;
+using UnreadColumns = std::vector<UnreadColumn>;
 }
 
 namespace quixote::sql {
@@ -64,6 +65,9 @@ struct ColumnRef {
   // A second name for the column before it. Queries can use it like any other, but no star
   // shows it and no NATURAL JOIN joins on it.
   bool second_name = false;
+  // For one with `untyped_null`: nobody has to compute it. Otherwise it is a CASE or the like, whose condition can fail, and what
+  // gives it a type still has to read it. See BareNullOf.
+  bool plain_null = false;
   // For a column whose type Quixote does not have: that type, and the error for a query that needs it. A name stands for it
   // like for any other column. In the query it is an Op::Unreadable, which fails when the query runs, if a check is missing.
   std::shared_ptr<const detail::UnreadColumn> unreadable;
@@ -186,6 +190,7 @@ struct BoundVal {
   // bits is a DECIMAL(p, 0) too, and `//` has to tell them apart: that of a declared DECIMAL is a DOUBLE, as in DuckDB.
   // For a list, a map or a struct it says the same of what is in it.
   bool whole = false;
+  bool null_column = false;  // An untyped NULL that is a column. See KeepColumnType.
 };
 
 // Whether `//` takes a value of the type for a whole number, if it takes one, and so what is in a list, a map or a struct.
@@ -197,6 +202,7 @@ struct CteEntry {
   Query query;
   std::vector<std::string> output_names;  // display column names
   std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+  std::vector<bool> plain_nulls;          // see ColumnRef::plain_null
   std::vector<bool> whole;                // see ColumnRef::whole
   std::vector<std::vector<size_t>> untyped_param_lists;
 };
@@ -257,6 +263,20 @@ struct OuterContext {
 
 struct PlannedSelect;
 
+// The files that each path or pattern of a statement stands for, the scans it has opened,
+// and metadata-only schemas inspected for catalog views without retaining open file handles.
+struct StatementFileCache {
+  struct Inspected {
+    enum class Status : uint8_t { Ok, FailedNoFallback, FailedFallback, FailedConflict };
+    Schema schema;
+    std::shared_ptr<const detail::UnreadColumns> unread;
+    Status status = Status::Ok;
+  };
+  std::map<std::pair<std::string, std::string>, std::vector<std::string>> lists;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> scans;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, Inspected> schemas;
+};
+
 // What a statement reads once, however often it or a part of it is planned: INSERT plans its source twice, and
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
@@ -265,8 +285,12 @@ struct StatementState {
   StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
   // For a text in another language that is planned as a whole.
   StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text);
-  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog)
-      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {}
+  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog,
+                 StatementFileCache* shared_files = nullptr, bool metadata_only_scan = false)
+      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {
+    if (shared_files) files = shared_files;
+    metadata_only = metadata_only_scan;
+  }
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
@@ -292,11 +316,10 @@ struct StatementState {
   // For a statement that writes to a catalog of the host. It ends the transaction, so it cannot share the one of a
   // statement around it. Comes before it reads anything.
   void ReadAlone() noexcept;
-  // The files that each path or pattern of the statement stands for, and the scans it has opened, by format. A statement
-  // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
-  // also parses its footer, so all references share the immutable scan.
-  std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
-  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  // Shared with nested metadata-only view resolution so table and view inspection see one file cache.
+  StatementFileCache* files = &own_files_;
+  // When true, file scans extract schema/unread metadata into `files->schemas` and release file handles immediately.
+  bool metadata_only = false;
 
  private:
   StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text, size_t text_size,
@@ -305,6 +328,7 @@ struct StatementState {
   const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;
+  StatementFileCache own_files_;
 };
 
 struct PlannerState {
@@ -670,6 +694,8 @@ BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 // Retypes untyped-null result leaves inside compound conditionals while preserving
 // any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
 Expr RewriteUntypedNullExpr(Expr expr, Type target);
+// A column with `untyped_null` as an expression without a type. It reads the column, unless nobody has to compute that.
+Expr BareNullOf(const ColumnRef& column);
 bool IsPureUntypedNullExpr(const Expr& expr);
 // Joins the terms of a long AND, OR or concatenation into a tree of little depth.
 Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const);
@@ -1078,6 +1104,8 @@ Relation PlanUnnestJoin(PlannerState& st, const TableRefAst& join, const TableRe
                         std::vector<ExprAst>& above);
 // A table that is planned already, and `ref` with its first table replaced by another one.
 std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
+// The result of SUMMARIZE over these rows.
+Relation PlanSummary(PlannerState& st, Relation rows, Position pos);
 std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_ptr<TableRefAst> table);
 
 // range and generate_series in FROM, or nullopt for another table function (series.cc).

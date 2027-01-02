@@ -126,6 +126,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   or `stream()` to read results, or `collect().rows()` for
   [Python values](#read-rows-as-python-values). Use `sink_parquet(path)` or
   `write_parquet(path)` to write them to a file.
+- Print a collected `Result` to look at it. `print(result)` shows its first ten rows under
+  the names and types of the columns, and how many rows there are. Long values are cut, and so
+  are the columns that do not fit on a line of 120 characters. `repr(result)` is the same text,
+  so a log that has the result in it has data of these rows, too.
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.

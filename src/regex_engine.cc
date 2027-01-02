@@ -834,6 +834,30 @@ std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
 
 const MatchBeginning& BeginningOf(const RegexProgram& program) { return program.beginning; }
 
+std::string LikeToRegex(std::string_view pattern, char esc, bool case_insensitive) {
+  std::string out = case_insensitive ? "(?si)^" : "(?s)^";
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const char c = pattern[i];
+    if (esc != '\0' && c == esc) {
+      if (i + 1 >= pattern.size()) {
+        throw EngineError(ErrorCode::Invalid, "LIKE pattern ends with incomplete ESCAPE sequence");
+      }
+      const char next = pattern[++i];
+      if (std::string_view(".^$|()[]{}*+?\\").find(next) != std::string_view::npos) out.push_back('\\');
+      out.push_back(next);
+    } else if (c == '%') {
+      out += ".*";
+    } else if (c == '_') {
+      out.push_back('.');
+    } else {
+      if (std::string_view(".^$|()[]{}*+?\\").find(c) != std::string_view::npos) out.push_back('\\');
+      out.push_back(c);
+    }
+  }
+  out.push_back('$');
+  return out;
+}
+
 std::optional<PlainPattern> AsPlainText(const RegexProgram& program) {
   PlainPattern result;
   for (int pc = program.start;; pc = program.code[pc].out) {
