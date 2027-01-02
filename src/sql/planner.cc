@@ -6676,6 +6676,19 @@ void CollectUnboundStatementConstraints(PlannerState& st, const StatementAst& st
   }
 }
 
+// Whether a type has the lists, structs and maps of `shape`, where Int32 stands for what nobody knows.
+bool HasShape(const Type& type, const Type& shape) {
+  detail::CheckStack();
+  if (shape.is_list() && type.is_list()) return HasShape(type.value_field().type, shape.value_field().type);
+  if (shape.id() == TypeId::kMap && type.id() == TypeId::kMap)
+    return HasShape(type.key_field().type, shape.key_field().type) && HasShape(type.item_field().type, shape.item_field().type);
+  if (shape.id() == TypeId::kStruct && type.id() == TypeId::kStruct)
+    return std::ranges::all_of(shape.fields(), [&](const Field& part) {
+      return std::ranges::any_of(type.fields(), [&](const Field& field) { return detail::FoldAscii(field.name) == detail::FoldAscii(part.name) && HasShape(field.type, part.type); });
+    });
+  return shape == Type::Int32 || type == shape;
+}
+
 struct InferencePassResult {
   std::vector<std::vector<Type>> candidates;
   std::vector<std::optional<Type>> insert_types;
@@ -6780,28 +6793,20 @@ std::vector<std::optional<Type>> PlanForTypesAs(
 
   std::vector<std::optional<Type>> inferred(stmt.param_count);
   for (size_t i = 0; i < stmt.param_count; ++i) {
-    // Tier 1: real type constraints (invariant under changing the placeholder type).
-    if (pass2) {
-      const auto& p2 = pass2->candidates[i];
-      for (const Type& t : pass1.candidates[i]) {
-        if (std::find(p2.begin(), p2.end(), t) != p2.end()) {
-          inferred[i] = t;
-          break;
-        }
-      }
-    } else if (!pass1.candidates[i].empty()) {
-      inferred[i] = pass1.candidates[i].front();
-    }
-    // Tier 2: INSERT destination column type.
-    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i]) {
-      inferred[i] = pass1.insert_types[i];
-    }
     // A default that is a list, a struct or a map comes from a place that takes nothing else, and only what is in it is open. len($1) and
     // $1::VARCHAR would take a text, and $1::VARCHAR[] a list, but it also has a place beside {'a': NULL}.
-    if (i < pass1.defaults.size() && pass1.defaults[i] && pass1.defaults[i]->is_nested()) {
-      const auto& shape = *pass1.defaults[i];
-      const bool fits = inferred[i] && (shape.is_list() ? inferred[i]->is_list() : inferred[i]->id() == shape.id());
-      if (!fits) inferred[i] = shape;
+    const Type* shape = i < pass1.defaults.size() && pass1.defaults[i] && pass1.defaults[i]->is_nested() ? &*pass1.defaults[i] : nullptr;
+    const auto fits = [&](const Type& type) { return !shape || HasShape(type, *shape); };
+    // Tier 1: real type constraints (invariant under changing the placeholder type).
+    for (const Type& t : pass1.candidates[i]) {
+      if (pass2 && std::ranges::find(pass2->candidates[i], t) == pass2->candidates[i].end()) continue;
+      if (!fits(t)) continue;
+      inferred[i] = t;
+      break;
+    }
+    // Tier 2: INSERT destination column type.
+    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i] && fits(*pass1.insert_types[i])) {
+      inferred[i] = pass1.insert_types[i];
     }
     // Tier 3: generic fallback default (e.g. IS NULL, bare SELECT item).
     if (!inferred[i] && i < pass1.defaults.size() && pass1.defaults[i]) {

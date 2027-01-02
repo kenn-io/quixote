@@ -654,6 +654,8 @@ def test_a_parameter_inside_of_a_value_takes_its_type_from_the_other_query_of_a_
                            ("SELECT coalesce($1, [NULL]) AS l, len($1) AS n, $1[1] AS e, $1::TEXT AS t", [pa.list_(pa.field("item", pa.int32()))]),
                            ("SELECT $1::TEXT[] AS l, coalesce($1, {'a': NULL}) AS r", [pa.struct([("a", pa.int32())])]),
                            ("SELECT coalesce($1, [NULL]) AS l, $1 = ['x'] AS e", [texts]),
+                           ("SELECT len($1) AS n, coalesce($1, [NULL]) AS l, $1 = ['x'] AS e", [texts]),
+                           ("SELECT coalesce($1, [[NULL]]) AS l, $1::TEXT[] AS t, array_length($1) AS n", [pa.list_(pa.field("item", pa.list_(pa.field("item", pa.int32()))))]),
                            # Nor what b is, but what a is.
                            ("(SELECT ? AS r UNION ALL SELECT {'a': NULL, 'b': NULL}) UNION ALL SELECT {'a': 'x', 'b': NULL}", [pa.struct([("a", pa.string()), ("b", pa.int32())])])):
             assert cur.adbc_prepare(sql).types == kinds, sql
