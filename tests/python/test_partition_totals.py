@@ -29,12 +29,13 @@ KEYS = {
 VALUES = {
     "i": (pa.int64(), lambda i: i * 31 % 101 - 50),
     "u": (pa.uint64(), lambda i: 2**64 - 1 - i % 7),
+    "large": (pa.uint64(), lambda i: 2**53 + i % 7),
     "tiny": (pa.int8(), lambda i: i % 200 - 100),
     "d": (pa.decimal128(15, 2), lambda i: D(i * 37 % 1001) / 100),
     "s": (pa.string(), lambda i: f"v{i * 17 % 50}"),
     "t": (pa.date32(), lambda i: DAY + datetime.timedelta(days=i * 13 % 70)),
 }
-FUNCTIONS = ["sum(i)", "sum(u)", "sum(tiny)", "sum(d)", "avg(i)", "avg(d)", "min(i)", "max(u)", "min(s)", "max(s)", "min(d)", "max(t)", "count(i)", "count(s)", "count(*)"]
+FUNCTIONS = ["sum(i)", "sum(large)", "sum(tiny)", "sum(d)", "avg(i)", "avg(d)", "min(i)", "max(u)", "min(s)", "max(s)", "min(d)", "max(t)", "count(i)", "count(s)", "count(*)"]
 
 
 def table(nulls=True):
@@ -90,6 +91,34 @@ def test_each_type_of_key(key, threads):
     assert not sorted_
     for function in FUNCTIONS:
         assert same(columns[function], expected(function, [f"k {key}"])), function
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_rows_of_a_parquet_file(tmp_path, threads):
+    """A scan gives texts as numbers of dictionary entries, and decimals in 4 or 8 bytes. The caller gets neither."""
+    path = (tmp_path / "rows.parquet").as_posix()
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        session.register("t", TABLE)
+        session.sql('SELECT row, "k text" AS key, "k price" AS price, d::DECIMAL(9, 2) AS d, s, i FROM t').write_parquet(path, row_group_rows=200, page_rows=200)
+    functions = ["min(s)", "max(s)", "count(s)", "sum(d)", "max(d)"]
+    for keys in (["key"], ["price"], ["key", "price"]):
+        windows = ", ".join(f'{f} OVER (PARTITION BY {", ".join(keys)}) AS "{f}"' for f in functions)
+        columns, sorted_ = ask(f"SELECT *, {windows} FROM '{path}'", threads)
+        assert not sorted_
+        names = [{"key": "k text", "price": "k price"}[key] for key in keys]
+        for function in functions:
+            assert same(columns[function], expected(function, names)), (function, keys)
+        assert columns["key"] == [row["k text"] for row in ROWS] and columns["d"] == [row["d"] for row in ROWS] and columns["s"] == [row["s"] for row in ROWS]
+
+
+def test_sums_that_do_not_fit():
+    """Some rows of a partition can add up to more than 64 bits hold. Only if the total does too, the query fails, and says where."""
+    large = 9 * 10**18
+    rows = pa.table({"row": range(6), "k": [1, 1, 1, 2, 2, 2], "i": [large, large, -large, 1, 2, 3]})
+    columns, _ = ask("SELECT row, sum(i) OVER (PARTITION BY k) AS s FROM t", rows=rows)
+    assert columns["s"] == [large] * 3 + [6] * 3
+    with pytest.raises(ValueError, match="line 1, column 13: a sum of integers does not fit into 64 bits"):
+        ask("SELECT row, sum(i) OVER (PARTITION BY k) AS s FROM t WHERE row <> 2", rows=rows)
 
 
 def test_several_keys_and_all_columns():

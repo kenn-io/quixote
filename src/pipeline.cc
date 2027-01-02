@@ -8925,6 +8925,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (input->channel && next != plans.rend() && (totals = PartitionTotals::For(input->schema, *stage, *next, contexts))) {
       auto rows = Channel(output->profiler);
       rows->ordered_output = false;
+      rows->most_rows = input->channel->most_rows;
+      rows->all_rows = input->channel->all_rows;
       rows->below[0] = input->channel;
       if (output->profiler) {
         rows->op = output->profiler->Operator("PartitionTotals");
@@ -8952,9 +8954,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
       }
       if (totals) {
-        // All rows are in memory already, so they may as well wait here. Otherwise each batch that it takes would wake
-        // all contexts that have one for it.
-        input->channel->max_buffered = 1024;
+        input->channel->max_buffered = 1024;  // At most, see Totals::MostForSort().
         input->channel->max_buffered_rows = 0;
       }
     }

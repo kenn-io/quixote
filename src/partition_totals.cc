@@ -29,7 +29,7 @@ class Totals final : public PartitionTotals {
  public:
   Totals(std::shared_ptr<const BoundPlan> window, BoundPlan groups, std::vector<size_t> pass_through, std::vector<size_t> compared_texts, size_t contexts)
       : window_(std::move(window)), groups_(std::move(groups)), pass_through_(std::move(pass_through)), compared_texts_(std::move(compared_texts)),
-        has_texts_(std::ranges::any_of(groups_.keys, [](const auto& key) { return key->type.has_byte_offsets(); })), contexts_(contexts) {}
+        contexts_(contexts) {}
 
   void Connect(std::shared_ptr<OutputState> input, std::shared_ptr<OutputState> sort) override {
     input_ = std::move(input);
@@ -154,8 +154,8 @@ class Totals final : public PartitionTotals {
         if (TooMany(own, count)) return false;
       }
     } catch (const EngineError&) {
-      // Not only without memory. A sum of some rows can be too large for its type, and that of all rows is not. The window adds them up
-      // exactly, and its errors know their place in the SQL text.
+      // Without memory the sort goes on. Whatever else can fail, such as a sum that is too large, fails in the window too, and its
+      // errors know their place in the SQL text.
       if (query.IsTerminal()) throw;
       return false;
     }
@@ -171,17 +171,15 @@ class Totals final : public PartitionTotals {
 
   // Two things grow with the partitions and not for a sort. At the end one thread puts the groups of all contexts together,
   // while a sort would have all threads. And with more of them than fit into the cache, each row waits for its group. For
-  // four million rows in random order on a Threadripper PRO 5995WX, both ways took the same time
-  // - with one thread for about 200,000 numbers, and for no number of texts up to a million, which take longer to sort,
-  // - with 8 threads for 100,000 numbers or 170,000 texts.
+  // 4.5 million rows in random order on a Threadripper PRO 5995WX, both ways took the same time for about 250,000 numbers with one
+  // thread, 62,000 with 8, 31,000 with 16 and 18,000 with 32, and for about as many texts.
   bool TooMany(const Grouping& own, uint64_t added) const {
     const auto& limits = TotalsLimits();
     const auto found = own.groups.size();
     const uint64_t contexts = contexts_.size();
     uint64_t most = limits.partitions.load(std::memory_order_relaxed);
     if (!most) {
-      most = has_texts_ ? std::min<uint64_t>(1 << 20, 12'000'000 / (contexts * contexts))
-                        : std::min<uint64_t>(1 << 17, 6'000'000 / (contexts * contexts));
+      most = std::min<uint64_t>(250'000, 500'000 / contexts);
       // With more rows the sort takes longer, and the groups do not.
       most = std::max(most, own.rows / contexts);
     }
@@ -272,6 +270,8 @@ class Totals final : public PartitionTotals {
       std::lock_guard lock(mutex_);
       ready_[at].emplace(std::move(batch));
     }
+    // The loop over the stages does this for each output, but these batches go past that of this stage.
+    if (output_->keeps_rows && !output_->kept_for.load(std::memory_order_relaxed)) output_->kept_for = query.budget().get();
     const auto given = HandOn(at < order_.size() ? InvokeResult::Ready : InvokeResult::Waiting);
     // The pipeline wakes those who read the output of a stage, but that is the channel of the sort, and these batches go
     // past it. Without this, the last context at work could fill the output and wait for a reader that sleeps.
@@ -333,6 +333,14 @@ class Totals final : public PartitionTotals {
     query.Wake();
   }
 
+  // How many batches can wait for the sort. If it keeps them all in memory, they may as well wait there, and not each batch that it takes
+  // wakes all contexts that have one for it. But a sort on disk writes more slowly than the scans read.
+  size_t MostForSort(QueryState& query) const {
+    const auto& state = *query.budget()->state();
+    if (!state.ledger->spill) return sort_->max_buffered;
+    return state.limit / contexts_.size() >= (64 << 20) ? std::min<size_t>(contexts_.size(), 32) : 1;
+  }
+
   // Each context hands over what it has kept, and then passes on what is still to come. It goes on until the sort has enough
   // or there is nothing, because all contexts that sleep are woken after each call.
   InvokeResult LeaveToSort(QueryState& query, Context& context) {
@@ -357,7 +365,7 @@ class Totals final : public PartitionTotals {
         std::lock_guard lock(sort_->mutex);
         if (sort_->failed) return InvokeResult::Cancelled;
         if (sort_->stopped) return InvokeResult::Finished;
-        if (sort_->max_buffered > 1 ? sort_->Full() : sort_->batch.has_value()) return sort_->BlockProducer();
+        if (sort_->Count() >= MostForSort(query)) return sort_->BlockProducer();
         sort_->CountOutput(next.batch->num_rows());
         sort_->PushBatch(std::move(*next.batch), next.place);
         sort_->Notify();
@@ -373,7 +381,6 @@ class Totals final : public PartitionTotals {
   const BoundPlan groups_;  // Groups by the partition. Its results are those of the functions.
   const std::vector<size_t> pass_through_;
   const std::vector<size_t> compared_texts_;  // The columns of a min() or max() of texts.
-  const bool has_texts_;  // Among the keys.
   std::shared_ptr<OutputState> input_, sort_, output_;
   std::vector<Context> contexts_;
   std::atomic<Phase> phase_{Phase::Group};

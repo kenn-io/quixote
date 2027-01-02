@@ -10,7 +10,7 @@ namespace quixote::detail {
 // When PartitionTotals leaves its rows to the sort. Tests set less.
 struct PartitionTotalsLimits {
   // The most partitions that a context may expect after its first rows. Later it may find up to twice as many. Zero for a
-  // number that depends on the contexts and the keys.
+  // number that depends on the contexts.
   std::atomic<size_t> partitions{0};
   // How many rows these first ones are. With fewer in the first batch, there is no such look ahead.
   std::atomic<uint64_t> sample{4096};
