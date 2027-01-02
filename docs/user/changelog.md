@@ -173,6 +173,13 @@ Each row is from one pull request. "Before" is the code right before it, which h
   texts of 60 bytes, 2 threads and a limit of 512 MiB: 4.6 and not 1.5 seconds. On a machine with 2 threads and 4 GB, the default limit is small enough for
   that. A higher `query_memory_limit` avoids it: with 1 GiB, the same count takes 0.9 seconds. Without such a directory, as by default, it does not happen.
   If the values really do not fit, a count of values that repeat often takes two to three times as long. The next release will repair both (#1772, #1798).
+- **With more than 32 cores, a query over files with thousands of row groups can start 10 to 50 ms later than with 0.8.0.** That began with 0.9.0: Quixote
+  goes through the statistics of all row groups to decide how many threads the query is worth. TPC-H's query 12 at 100 GB, written with Python's methods,
+  takes 283 and not 251 ms with 64 threads on a quiet dual 64-core EPYC 7763 host. `collect(max_contexts=64)`, with the number of your cores, skips that.
+  The next release will repair it.
+- **With a small memory limit, less than about 12 MiB for each thread, a sort, join or grouping over Parquet files can be refused although it works with
+  less.** An example with 16 threads works with 96 MiB in 0.8.0, and since 0.9.0 it needs 192. The default limit is far above that. Fewer threads help
+  (`max_contexts`), and the next release will repair it.
 - **A copy of a Parquet file holds more memory** where it is faster now: with 32 threads and a limit of 2 to 4 GiB, 234 and not 27 MiB for three short
   columns, and up to about 1 GiB for 1 GiB of texts (#1667).
 - **A sort or join of a table in very many small pieces** copies them into larger ones, and can hold up to twice the memory for it. It does so only if the
