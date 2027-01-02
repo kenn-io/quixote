@@ -57,12 +57,12 @@ Column Whole(const Memory& memory, const std::vector<int64_t>& rows) {
   return Column(std::move(values).Freeze());
 }
 
-const Schema kSchema{{{"s", Type::Utf8, true, {}}, {"t", Type::Utf8, true, {}}, {"i", Type::Int64, false, {}}}, {}};
+const Schema kSchema{{{"s", Type::Utf8, true, {}}, {"t", Type::Utf8, true, {}}, {"i", Type::Int64, false, {}}, {"u", Type::Int64, false, {}}}, {}};
 // Texts in no order. Some are there twice, some begin alike for more than one word of the sort, and no row has the last two.
 const Texts kFirst{"pear", "", "a text of the same beginning, B", "apple", "pear", "a text of the same beginning, A", "a", "not there", "zz"};
 const Texts kSecond{"b", "apple", "a text of the same beginning", "pear", std::string("a\0", 2), "0 not there", "a text that no row has"};
 
-// Batches in which `s` has one of two dictionaries, and `t` a third one. Row by row the same in `rows`.
+// Batches in which `s` has one of two dictionaries, and `t` a third one. `i` has few values, and `u` hardly one twice.
 struct Input {
   explicit Input(const Memory& memory) {
     const auto first = Entries(memory, kFirst), second = Entries(memory, kSecond), third = Entries(memory, {"y", "x", "pear"});
@@ -72,19 +72,20 @@ struct Input {
       const bool is_second = batches.size() % 2;
       const auto& texts = is_second ? kSecond : kFirst;
       std::vector<std::optional<uint32_t>> s, t;
-      std::vector<int64_t> i;
+      std::vector<int64_t> i, u;
       for (size_t row = 0; row < count; ++row) {
         // The first two batches have no nulls.
         s.push_back(next() % 9 == 0 && batches.size() > 2 ? std::nullopt : std::optional(uint32_t(next() % (texts.size() - 2))));
         t.push_back(next() % 5 == 0 ? std::nullopt : std::optional(uint32_t(next() % 3)));
         i.push_back(int64_t(next() % 5) - 2);
+        u.push_back(int64_t(next() % 1000));
       }
-      const Column columns[]{Coded(memory, is_second ? second : first, s), Coded(memory, third, t), Whole(memory, i)};
+      const Column columns[]{Coded(memory, is_second ? second : first, s), Coded(memory, third, t), Whole(memory, i), Whole(memory, u)};
       batches.push_back(MakeUncheckedBatch(memory.budget, kSchema, count, columns));
       numbers.push_back(numbers.size());
     }
     const TextRows none(20);
-    const Column columns[]{Plain(memory, none), Plain(memory, none), Whole(memory, std::vector<int64_t>(20, 1))};
+    const Column columns[]{Plain(memory, none), Plain(memory, none), Whole(memory, std::vector<int64_t>(20, 1)), Whole(memory, std::vector<int64_t>(20, 7))};
     batches.push_back(MakeUncheckedBatch(memory.budget, kSchema, 20, columns));
     numbers.push_back(numbers.size());
   }
@@ -112,7 +113,7 @@ void TheOrderIsThatOfTheTexts() {
   const Memory memory;
   const Input input(memory);
   const auto has_room = [](uint64_t) { return true; };
-  for (const auto& columns : std::vector<std::vector<size_t>>{{0}, {0, 2}, {2, 0}, {0, 1}, {1, 2, 0}})
+  for (const auto& columns : std::vector<std::vector<size_t>>{{0}, {0, 2}, {2, 0}, {0, 1}, {1, 2, 0}, {3, 0}, {3, 0, 1}})
     for (unsigned flags = 0; flags < 1U << 2 * columns.size(); ++flags) {
       std::vector<KeyOrder::Key> keys;
       for (size_t k = 0; k < columns.size(); ++k)
@@ -175,11 +176,11 @@ void OnlyWhereItPays() {
   CHECK(ranks(input.batches, input.rows(), 100) == std::pair(false, false));
   // One batch has its texts.
   auto batches = input.batches;
-  const Column mixed[]{Plain(memory, {"pear", std::nullopt}), Columns(batches[2])[1], Whole(memory, {1, 2})};
+  const Column mixed[]{Plain(memory, {"pear", std::nullopt}), Columns(batches[2])[1], Whole(memory, {1, 2}), Whole(memory, {1, 2})};
   batches.push_back(MakeUncheckedBatch(memory.budget, kSchema, 2, mixed));
   CHECK(ranks(batches, 1000).first == false);
   // Without any text it does not matter that there is no dictionary.
-  const Column empty[]{Plain(memory, {std::nullopt, std::nullopt}), Columns(batches[2])[1], Whole(memory, {1, 2})};
+  const Column empty[]{Plain(memory, {std::nullopt, std::nullopt}), Columns(batches[2])[1], Whole(memory, {1, 2}), Whole(memory, {1, 2})};
   batches.back() = MakeUncheckedBatch(memory.budget, kSchema, 2, empty);
   CHECK(ranks(batches, 1000) == std::pair(true, true));
 }
