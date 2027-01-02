@@ -26,11 +26,31 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
 Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t rows,
                   const std::function<StringValue(size_t)>& get, const QueryState* query = nullptr);
 
-// Compares lists, structs or maps of two columns in the order of their keys, without making any. It stops within
-// long values when the query, if there is one, is cancelled.
+// A single-row stored nested value allocated in scratch memory, with the same buffer layout as a Column
+// so NestedOrder can compare column rows against it directly.
+struct StoredNestedLevel {
+  explicit StoredNestedLevel(std::pmr::memory_resource* resource)
+      : values(resource), offsets(resource), valid(resource), children(resource) {}
+  std::pmr::vector<std::byte> values;
+  std::pmr::vector<std::byte> offsets;
+  std::pmr::vector<uint8_t> valid;
+  std::pmr::vector<StoredNestedLevel> children;
+  uint64_t rows = 0;
+  uint8_t offset_width = 4;
+};
+
+struct NestedSource {
+  const Column* column = nullptr;
+  const StoredNestedLevel* constant = nullptr;
+};
+
+// Compares lists, structs or maps of two columns (or a cached 1-row constant) in the order of their keys,
+// without making any. It stops within long values when the query, if there is one, is cancelled.
 class NestedOrder {
  public:
   NestedOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource,
+              const QueryState* query = nullptr);
+  NestedOrder(const Type& type, NestedSource a, NestedSource b, std::pmr::memory_resource* resource,
               const QueryState* query = nullptr);
   NestedOrder(NestedOrder&&) noexcept;
   ~NestedOrder();

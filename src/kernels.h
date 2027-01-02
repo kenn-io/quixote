@@ -216,6 +216,8 @@ class BuiltText {
 struct NestedScratch;
 class KeptResults;
 struct DeleteKeptResults { void operator()(KeptResults* results) const noexcept; };
+class ConstantNestedCache;
+struct DeleteConstantNestedCache { void operator()(ConstantNestedCache* cache) const noexcept; };
 struct KernelScratch {
   explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), aggregate_storage(resource) {}
   struct Slot {
@@ -254,6 +256,8 @@ struct KernelScratch {
   uint32_t evaluated = 0;
   // Only if the stage computes something more than once.
   std::unique_ptr<KeptResults, DeleteKeptResults> reuse;
+  // Cached 1-row stored values for constant nested expressions, keyed by expression identity.
+  std::unique_ptr<ConstantNestedCache, DeleteConstantNestedCache> constant_nested;
   // What CastPart reads while a nested value is cast.
   const Vector* parts = nullptr;
   // The place of the first row of the batch at hand among all rows of the input. The places of later rows follow, and

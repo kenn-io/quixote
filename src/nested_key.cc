@@ -154,6 +154,18 @@ struct Level {
     for (size_t i = 0; type.is_nested() && i < type.fields().size(); ++i)
       children.emplace_back(type.fields()[i].type, column.children->columns[i], resource);
   }
+  Level(const Type& type, const StoredNestedLevel& level, std::pmr::memory_resource* resource)
+      : kind(type.has_list_offsets() ? Kind::List : type.is_nested() ? Kind::Struct : type.has_byte_offsets() ? Kind::Text :
+             type.id() == TypeId::Boolean ? Kind::Bit : Kind::Fixed),
+        width(static_cast<uint8_t>(kind == Kind::Fixed ? ValueBitWidth(type) / 8 : 1)), order(OrderOf(type)),
+        offset_width(level.offset_width), origin(0), values(level.values.data()), offsets(level.offsets.data()),
+        valid(level.valid.empty() ? nullptr : level.valid.data()), children(resource) {
+    children.reserve(type.fields().size());
+    for (size_t i = 0; type.is_nested() && i < type.fields().size(); ++i)
+      children.emplace_back(type.fields()[i].type, level.children[i], resource);
+  }
+  Level(const Type& type, NestedSource source, std::pmr::memory_resource* resource)
+      : Level(source.column ? Level(type, *source.column, resource) : Level(type, *source.constant, resource)) {}
 
   // The value of a row that is not null. Rows count from the start of the buffers.
   void Value(Writer& out, uint64_t row) const {
@@ -527,12 +539,14 @@ Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
 }
 
 struct NestedOrder::Levels {
-  Levels(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource, const QueryState* query)
+  Levels(const Type& type, NestedSource a, NestedSource b, std::pmr::memory_resource* resource, const QueryState* query)
       : a(type, a, resource), b(type, b, resource), stop(query, "comparison of nested values cancelled") {}
   Level a, b;
   StopCheck stop;
 };
 NestedOrder::NestedOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource, const QueryState* query)
+    : NestedOrder(type, NestedSource{&a, nullptr}, NestedSource{&b, nullptr}, resource, query) {}
+NestedOrder::NestedOrder(const Type& type, NestedSource a, NestedSource b, std::pmr::memory_resource* resource, const QueryState* query)
     : levels_(std::make_unique<Levels>(type, a, b, resource, query)) {}
 NestedOrder::NestedOrder(NestedOrder&&) noexcept = default;
 NestedOrder::~NestedOrder() = default;

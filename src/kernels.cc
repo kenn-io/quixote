@@ -385,6 +385,11 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return result;
   }
   if (expr.op == Op::InExprs) {
+    if (expr.left->type.is_nested()) {
+      auto result = EvaluateNestedIn(scratch, slot, expr, batch, begin, count, selection);
+      scratch.next = slot + 1;
+      return result;
+    }
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     std::pmr::vector<Vector> candidates(scratch.slots.get_allocator().resource());
     candidates.reserve(expr.fields.size());
@@ -523,6 +528,11 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return result;
   }
   if (expr.op == Op::IsDistinctFrom) {
+    if (expr.left->type.is_nested()) {
+      auto result = EvaluateNestedDistinct(scratch, slot, expr, batch, begin, count, selection);
+      scratch.next = slot + 1;
+      return result;
+    }
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     const auto right = Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals);
     auto& out = scratch.slots[slot];
@@ -551,6 +561,11 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
     return result;
   }
   if (expr.op == Op::SimpleCase && !expr.type.is_nested()) {
+    if (expr.left->type.is_nested()) {
+      auto result = EvaluateNestedSimpleCase(scratch, slot, expr, batch, begin, count, selection, narrow_decimals);
+      if (!expr.type.has_byte_offsets()) scratch.next = slot + 1;
+      return result;
+    }
     const auto op_vec = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
     const auto else_vec = Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals);
     std::pmr::vector<Vector> vecs(scratch.slots.get_allocator().resource());
