@@ -13,6 +13,8 @@ struct JoinKeyFilter {
 struct JoinFilters {
   std::shared_ptr<const ScanPlan> scan;
   std::vector<JoinKeyFilter> keys;
+  // If the join tests the keys of all rows itself, a thread stops to use them after this many rows of which nearly all passed.
+  std::optional<uint64_t> trial_rows = {};
   TreePtr<const JoinFilters> downstream;
   // Only a build scan that can prove full coverage has a separate probe gate.
   std::shared_ptr<std::atomic<bool>> probe_gate;

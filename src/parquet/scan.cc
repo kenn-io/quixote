@@ -4923,7 +4923,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
     // A top-K without a filter keeps every row until the key is read first.
-    if (context.encoded_filter || !work.runtime_filters.empty() || (cutoff_ && predicates_.empty()) ||
+    // Somebody has to list the rows, also if they all pass: without a condition of the query that is this step.
+    const bool tests_keys = !work.runtime_filters.empty() && !(work.any_key && !work.filter_plan->predicates.empty());
+    if (context.encoded_filter || tests_keys || (cutoff_ && predicates_.empty()) ||
         (deferred && integer_membership_ && string_filters_.empty())) {
       ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
@@ -5302,7 +5304,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
     }
   }
   size_t matches = 0;
-  auto select = [&]<bool measure>(ProfileSlot* op) {
+  auto select = [&]<bool measure>() {
     uint64_t tested = 0, retained = 0;
     for (uint32_t start = 0; start < count; start += 64) {
       const auto lanes = std::min(64u, count - start);
@@ -5331,7 +5333,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       if (word && membership) intersect(membership_column_, *integer_membership_);
       if constexpr (measure) tested += std::popcount(word);
       for (const auto& binding : work.runtime_filters) {
-        if (!word) break;
+        if (!word || work.any_key) break;
         intersect(binding.column, *binding.filter);
       }
       if constexpr (measure) retained += std::popcount(word);
@@ -5344,12 +5346,15 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
     if constexpr (measure) {
-      ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
-      ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
+      work.keys_tested += tested, work.keys_left_out += tested - retained;
+      if (auto* op = work.scan_profile) {
+        ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
+        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
+      }
     }
   };
-  if (auto* op = work.scan_profile; op && !work.runtime_filters.empty()) select.template operator()<true>(op);
-  else select.template operator()<false>(nullptr);
+  if (!work.runtime_filters.empty() && !work.any_key) select.template operator()<true>();
+  else select.template operator()<false>();
   return {prefix, matches};
 }
 
