@@ -2843,7 +2843,12 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
         continue;
       }
       const auto& binding = *function.binding;
-      const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
+      // A wide table can have a function for each column. So each is bound with the columns that it reads, and not with all.
+      auto few = ColumnsFor(rel.columns, binding.win_expr);
+      for (const auto& key : order_keys)
+        if (std::ranges::find(few.fields, key.name, &Field::name) == few.fields.end())
+          few.fields.push_back(*std::ranges::find(rel.query.schema().fields, key.name, &Field::name));
+      const auto plan = detail::BindWindow(detail::BindInput(few), part_names, order_keys,
                                            {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
       const auto runs = [&](bool totals) { return detail::RunsOnRanges(plan->upstream->schema, *plan->window, totals); };
       kinds.push_back(runs(false) ? Ranges : runs(true) ? Totals : Serial);

@@ -1,0 +1,26 @@
+# The planner decides for each function whether several threads can compute it, and looks only at the columns that the function and the order read. That is
+# for more than 16 columns. Here a sum of DOUBLE needs one thread, and the order is an expression that is no column of the table.
+
+statement ok
+CREATE TABLE wide AS SELECT r AS c1, r * 2 % 7 AS c2, r * 3 % 7 AS c3, r * 4 % 7 AS c4, r * 5 % 7 AS c5, r * 6 % 7 AS c6, r * 7 % 7 AS c7, r * 8 % 7 AS c8, r * 9 % 7 AS c9, r * 10 % 7 AS c10, r * 11 % 7 AS c11, r * 12 % 7 AS c12, r * 13 % 7 AS c13, r * 14 % 7 AS c14, r * 15 % 7 AS c15, r * 16 % 7 AS c16, r * 17 % 7 AS c17, r * 18 % 7 AS c18, r * 19 % 7 AS c19, r * 20 % 7 AS c20 FROM range(5) AS t(r)
+
+query
+SELECT c1, c1 + c19 AS place, sum(c2) OVER w AS whole, sum(c3::DOUBLE) OVER w AS real, rank() OVER w AS n, last_value(c4) OVER w AS last, lag(c20) OVER w AS before FROM wide WINDOW w AS (ORDER BY c1 + c19) ORDER BY c1
+----
+c1 int64  place int64  whole int64  real float64  n int64  last int64  before int64
+0         0            0            0.0           1        0           NULL
+1         6            12           11.0          4        4           5
+2         5            10           8.0           3        1           4
+3         4            6            2.0           2        5           0
+4         10           13           16.0          5        2           6
+
+# Without an order, each function reads another column.
+query
+SELECT c1, min(c2) OVER () AS a, max(c20) OVER () AS b, avg(c5) OVER () AS c, sum(c6::DOUBLE) OVER () AS d, count(*) OVER () AS n FROM wide ORDER BY c1
+----
+c1 int64  a int64  b int64  c float64  d float64  n int64
+0         0        6        3.0        18.0       5
+1         0        6        3.0        18.0       5
+2         0        6        3.0        18.0       5
+3         0        6        3.0        18.0       5
+4         0        6        3.0        18.0       5
