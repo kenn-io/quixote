@@ -138,6 +138,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
 - **Queries that failed by chance with little memory** although the limit was enough: a join above a sort that goes to disk (#1694).
 - **Parquet files of Impala 1.2** with columns of few different values could not be read ("truncated Parquet packed run"). Thanks to
   [@andrewwowens](https://github.com/andrewwowens) for the report and the bytes in it (#1733).
+- **Four errors name their real reason.** `write_parquet(path, row_group_rows=1000)`, for example, now says that `page_rows` has to be smaller, too
+  (#1744).
 - **In Sancho, a row whose range is empty** no longer ends the program with the error of a row from before that range (#1689).
 - **In ADBC, a `DROP TABLE` that was cancelled** could drop the table all the same (#1718).
 
