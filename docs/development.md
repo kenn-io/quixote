@@ -311,7 +311,8 @@ uv run --no-sync python scripts/code_size.py build/dev
 ```
 
 Files that only some queries need are compiled for size. Their list, `quixote_compiled_for_size` in `CMakeLists.txt`, says
-what belongs there.
+what belongs there. A new file in `src/sql` needs no entry and is compiled for size. Name it in `quixote_sql_for_speed` if each
+simple query is planned with it, or if it has a loop over rows.
 
 ## Optional Arrow adapter and full installation check
 

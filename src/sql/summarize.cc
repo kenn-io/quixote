@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // SUMMARIZE: one row for each column of a query, with what its values have in common.
+#include <functional>
+
 #include "scan.h"
 #include "sql/planner_internal.h"
 #include "sql/rewrite.h"
@@ -34,8 +36,8 @@ class Summary {
   ExprAst Null(const Type& type) const { return Cast(Node(ExprKind::Null, pos_), type); }
 
   // Adds a column with one value for each column of the query.
-  template <class Value>
-  void Add(const std::string& name, const Type& type, const std::vector<const ColumnRef*>& columns, Value value) {
+  void Add(const std::string& name, const Type& type, const std::vector<const ColumnRef*>& columns,
+           const std::function<ExprAst(const ColumnRef&)>& value) {
     std::vector<ExprAst> values;
     values.reserve(columns.size());
     for (const auto* column : columns) values.push_back(value(*column));

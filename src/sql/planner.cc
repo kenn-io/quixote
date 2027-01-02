@@ -747,8 +747,8 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   if (!parsed) {
     auto view = ParseStatement(std::make_shared<const SqlText>(v.sql, obj.name), NamesOf(st.catalog.aggregates));
     st.statement.texts->Add(view.text);
-    if (auto limited = WithLimits(st.statement, st.session, view, {})) view = std::move(*limited);
-    parsed = std::make_shared<const StatementAst>(std::move(view));
+    auto limited = WithLimits(st.statement, st.session, view, {});
+    parsed = std::make_shared<const StatementAst>(std::move(limited ? *limited : view));
   }
   if (!std::holds_alternative<QueryAst>(parsed->body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
