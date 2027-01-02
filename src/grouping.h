@@ -479,8 +479,11 @@ class GroupState {
   // and call it until it returns true. The state must not get more rows after that.
   bool DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped);
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
-             std::span<const uint32_t> selected = {});
+             std::span<const uint32_t> selected = {},
+             std::size_t* merged_rows = nullptr, bool* partial_row = nullptr);
   void MergeRow(size_t destination, const GroupState& source, size_t row);
+  // Discards newly appended zero-count groups after a ResourceLimit before spilling.
+  void RollbackInserted(std::size_t old_size);
   // Finds or adds the keys of these groups of `source`, and writes which group each of them is here. Unlike
   // Merge, this leaves the aggregates to the caller. Neither state may hold its groups in a packed form.
   void MapGroups(const GroupState& source, std::span<const uint32_t> rows, std::span<uint32_t> ids);

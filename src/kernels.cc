@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "cast_text.h"
+#include "growth_room.h"
 #include "kernels_visit.h"
 #include "expression_reuse.h"
 #include "list_apply.h"
@@ -68,10 +69,20 @@ StringPool::Entry StringPool::Copy(std::string_view text, size_t hash) {
 int64_t StringPool::Append(std::string_view text, size_t hash) {
   if (pages_.empty() || pages_.back().size() == kPageSize) {
     auto& page = pages_.emplace_back();
-    // Let the first page grow on demand for small pools.
-    if (size_) page.reserve(kPageSize);
+    try {
+      // Let the first page grow on demand for small pools.
+      if (size_) page.reserve(kPageSize);
+    } catch (...) {
+      pages_.pop_back();
+      throw;
+    }
   }
-  pages_.back().push_back(Copy(text, hash));
+  try {
+    pages_.back().push_back(Copy(text, hash));
+  } catch (...) {
+    if (!pages_.empty() && pages_.back().empty()) pages_.pop_back();
+    throw;
+  }
   if (text.size() > longest_) longest_ = text.size();
   bytes_ += text.size();
   return static_cast<int64_t>(size_++);
@@ -100,12 +111,28 @@ int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
 }
 
 size_t StringPool::GrowthBytes(size_t count) const {
+  if (!count) return 0;
   // Pages and blocks never move, but the lists of them and the slots do. What
   // doubles more than once ends beside the last one it replaced.
-  const auto pages = count / kPageSize + 2;
-  size_t bytes = pages * kPageSize * sizeof(Entry);
-  bytes += 3 * (pages_.size() + pages) * sizeof(pages_[0]) + 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
+  const auto need_pages = (size_ + count + kPageSize - 1) / kPageSize;
+  size_t bytes = 0;
+  if (pages_.size() <= 1) {
+    const size_t cap = pages_.empty() ? 0 : pages_[0].capacity();
+    const size_t first_need = std::min<size_t>(size_ + count, kPageSize);
+    if (first_need > cap) {
+      const auto [last, before] = GrowVector(cap, first_need);
+      bytes += (last + before - cap) * sizeof(Entry);
+    }
+  }
+  const auto extra_pages = need_pages > std::max<size_t>(1, pages_.size())
+      ? need_pages - std::max<size_t>(1, pages_.size())
+      : 0;
+  bytes += extra_pages * kPageSize * sizeof(Entry);
+  if (need_pages > pages_.capacity()) bytes += 3 * need_pages * sizeof(pages_[0]);
+  if (blocks_.size() + count > blocks_.capacity()) bytes += 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
   if (indexed_ + count >= slots_.size() / 8 * 5) bytes += 6 * (indexed_ + count) * sizeof(slots_[0]);
+  // Copy() rounds a new shared block up to double the last block (capped at kLastBlock).
+  bytes += blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().size());
   return bytes;
 }
 

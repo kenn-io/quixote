@@ -1512,12 +1512,34 @@ uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_
 uint32_t GroupState::Append(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash) {
   if (hashes_.size() == UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many groups");
   const auto id = static_cast<uint32_t>(hashes_.size());
-  keys_.insert(keys_.end(), key.begin(), key.end());
-  valid_.insert(valid_.end(), valid.begin(), valid.end());
-  if (aggregate_count_) accumulators_.resize(CheckedSize(std::size_t(id) + 1, aggregate_count_));
-  if (decimal_count_) decimal_sums_.resize(CheckedSize(std::size_t(id) + 1, decimal_count_));
-  hashes_.push_back(hash);
+  const auto old_keys = keys_.size(), old_valid = valid_.size(),
+             old_acc = accumulators_.size(), old_dec = decimal_sums_.size();
+  try {
+    keys_.insert(keys_.end(), key.begin(), key.end());
+    valid_.insert(valid_.end(), valid.begin(), valid.end());
+    if (aggregate_count_) accumulators_.resize(CheckedSize(std::size_t(id) + 1, aggregate_count_));
+    if (decimal_count_) decimal_sums_.resize(CheckedSize(std::size_t(id) + 1, decimal_count_));
+    hashes_.push_back(hash);
+  } catch (...) {
+    keys_.resize(old_keys);
+    valid_.resize(old_valid);
+    accumulators_.resize(old_acc);
+    decimal_sums_.resize(old_dec);
+    throw;
+  }
   return id;
+}
+
+void GroupState::RollbackInserted(std::size_t old_size) {
+  if (!distinct_bits_.empty() || compact_sums_ || !packed_rows_.empty() || partition_indexed_) return;
+  if (hashes_.size() <= old_size) return;
+  slots_.clear();
+  unindexed_ = 0;
+  hashes_.resize(old_size);
+  keys_.resize(old_size * key_count_);
+  valid_.resize(old_size * key_count_);
+  if (aggregate_count_) accumulators_.resize(old_size * aggregate_count_);
+  if (decimal_count_) decimal_sums_.resize(old_size * decimal_count_);
 }
 
 // Decimal SUM and AVG keep exactly the same wide sum and non-null count.
@@ -1740,11 +1762,22 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
 }
 
 void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t count,
-                       std::span<const uint32_t> selected) {
+                       std::span<const uint32_t> selected,
+                       std::size_t* merged_rows, bool* partial_row) {
   if (!count) return;
   MaterializeDistinct();
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
                                  [](const auto& key) { return InternedGroupKey(key->type); });
+  auto merge_one = [&](size_t id, size_t size_before, size_t i) {
+    try {
+      MergeRow(id, other, i);
+    } catch (...) {
+      if (id == size_before) RollbackInserted(size_before);
+      else if (partial_row) *partial_row = true;
+      throw;
+    }
+    if (merged_rows) ++*merged_rows;
+  };
   // Probe several incoming numeric groups together. A payload ID remains
   // valid if an insertion grows the slot array before the tile is consumed.
   if (key_count_ == 1 && !remap && count >= 64 && other.hashes_.size() == other.size()) {
@@ -1761,9 +1794,10 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
       for (size_t j = 0; j < n; ++j) {
         const auto i = source(j);
         const auto id = candidates[j] - 1;
+        const auto size_before = size();
         const auto group = candidates[j] && keys_[id] == other.keys_[i] && valid_[id] == other.valid_[i]
             ? id : FindOrInsert(other.Key(i), other.Valid(i), other.hashes_[i]);
-        MergeRow(group, other, i);
+        merge_one(group, size_before, i);
       }
     }
     return;
@@ -1840,8 +1874,9 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
         key = scratch.keys;
       }
     }
+    const auto size_before = size();
     const auto id = FindOrInsert(key, valid, hash);
-    MergeRow(id, other, i);
+    merge_one(id, size_before, i);
   }
 }
 
