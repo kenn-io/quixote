@@ -44,17 +44,18 @@ struct Small {
 };
 
 // The keys take few values, and some are missing. Those that start with `v` are values. Each pair comes about twice.
+Table MakeRows(int64_t count) {
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  return InBatchesOf(kBatchRows, maker.Sql(
+      "SELECT r, 'phone ' || r % 37 AS text, CASE WHEN r % 41 > 2 THEN repeat('a long name ', 9) || r % 41 END AS long_text, CASE WHEN r % 29 > 0 THEN r % 29 END AS number, "
+      "(r % 23 * 100000000000003)::DECIMAL(30, 2) AS wide, CASE r % 7 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE r % 7 / 4.0 END AS point, "
+      "DATE '2026-01-01' + (r % 31)::INTEGER AS day, r % 2 = 0 AS flag, "
+      "CASE WHEN x % 11 > 0 THEN x * 1000000007 END AS v_large, (x - 2500)::INTEGER AS v_small, CASE x % 9 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE x / 8.0 END AS v_point, "
+      "DATE '2000-01-01' + x::INTEGER AS v_day, TIMESTAMP '2026-01-01' + INTERVAL 1 SECOND * x AS v_time, (x / 100.0)::DECIMAL(12, 2) AS v_decimal, NULL::BIGINT AS v_none, r // 4 * 1000003 AS v_runs, 'value ' || x AS v_text "
+      "FROM (SELECT range AS r, range * 7919 % 5003 AS x FROM range(" + std::to_string(count) + ")) AS q").Collect());
+}
 const Table& Rows() {
-  static const Table rows = [] {
-    Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-    return InBatchesOf(kBatchRows, maker.Sql(
-        "SELECT r, 'phone ' || r % 37 AS text, CASE WHEN r % 41 > 2 THEN repeat('a long name ', 9) || r % 41 END AS long_text, CASE WHEN r % 29 > 0 THEN r % 29 END AS number, "
-        "(r % 23 * 100000000000003)::DECIMAL(30, 2) AS wide, CASE r % 7 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE r % 7 / 4.0 END AS point, "
-        "DATE '2026-01-01' + (r % 31)::INTEGER AS day, r % 2 = 0 AS flag, "
-        "CASE WHEN x % 11 > 0 THEN x * 1000000007 END AS v_large, (x - 2500)::INTEGER AS v_small, CASE x % 9 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE x / 8.0 END AS v_point, "
-        "DATE '2000-01-01' + x::INTEGER AS v_day, TIMESTAMP '2026-01-01' + INTERVAL 1 SECOND * x AS v_time, (x / 100.0)::DECIMAL(12, 2) AS v_decimal, NULL::BIGINT AS v_none, r // 4 * 1000003 AS v_runs, 'value ' || x AS v_text "
-        "FROM (SELECT range AS r, range * 7919 % 5003 AS x FROM range(" + std::to_string(kRows) + ")) AS q").Collect());
-  }();
+  static const Table rows = MakeRows(kRows);
   return rows;
 }
 
@@ -456,7 +457,9 @@ int main() try {
   file = (folder / "rows.parquet").string();
   {
     Session session(Runtime::Make({.cpu_threads = 1}));
-    WriteParquet(session.FromTable(Rows()), file, {.row_group_rows = 1200, .page_rows = kBatchRows});
+    // If a file is in the memory of the system, a context reads on without waiting, up to 32,768 rows at a time. So a smaller one would leave
+    // nothing for the others, and then nobody compares the keys. Whether it is there depends on the system and its drive.
+    WriteParquet(session.FromTable(MakeRows(10 * kRows)), file, {.row_group_rows = 12'000, .page_rows = 3'000});
   }
 #endif
   RUN(EveryKindOfKeyAndValue());
