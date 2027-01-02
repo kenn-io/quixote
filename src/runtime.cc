@@ -1784,6 +1784,73 @@ struct RuntimeState : MemoryObserver {
     return result;
   }
 
+  void SnapshotExecutions(std::optional<uint64_t> session_id,
+                          std::pmr::vector<ExecutionSnapshotRow>& out,
+                          bool include_tag) const {
+    out.clear();
+    if (IsForkedChild()) return;
+    const auto matches = [&](const std::shared_ptr<QueryState>& query) {
+      return query->visible_ && query->execution_id_ != 0 &&
+             query->phase_ != QueryState::Phase::Done &&
+             (!session_id || query->session_id_ == *session_id);
+    };
+    // Grow budgeted snapshot storage strictly outside scheduler and ledger locks.
+    std::size_t capacity = 16;
+    for (;;) {
+      out.reserve(capacity);
+      {
+        std::lock_guard lock(mutex);
+        std::lock_guard ledger_lock(ledger->mutex);
+        std::size_t needed = 0;
+        for (const auto& query : queries) {
+          if (matches(query)) ++needed;
+        }
+        if (needed > out.capacity()) {
+          capacity = std::max(needed, capacity * 2);
+          continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& query : queries) {
+          if (!matches(query)) continue;
+          ExecutionSnapshotRow row;
+          row.execution_id = query->execution_id_;
+          row.session_id = query->session_id_;
+          switch (query->phase_) {
+            case QueryState::Phase::Admission: row.state = ExecutionState::Queued; break;
+            case QueryState::Phase::Active: row.state = ExecutionState::Admitted; break;
+            case QueryState::Phase::Stopping:
+            case QueryState::Phase::Finalizing: row.state = ExecutionState::Stopping; break;
+            case QueryState::Phase::Done: continue;
+          }
+          const auto reg = query->registered_at_;
+          row.elapsed_ns = now > reg
+              ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - reg).count())
+              : 0;
+          if (query->admission_ended_) {
+            const auto wait = query->admission_ended_at_ > reg
+                ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      query->admission_ended_at_ - reg).count())
+                : 0;
+            row.admission_wait_ns = std::min(wait, row.elapsed_ns);
+          } else {
+            row.admission_wait_ns = row.elapsed_ns;
+          }
+          row.memory_limit = query->limit_;
+          if (query->budget_) {
+            const auto& budget_state = *query->budget_->state();
+            row.memory_limit = budget_state.limit.load(std::memory_order_acquire);
+            if (budget_state.active.load(std::memory_order_acquire)) {
+              row.reserved_bytes = budget_state.reservation.load(std::memory_order_acquire);
+            }
+          }
+          if (include_tag) row.tag = query->tag_;
+          out.push_back(std::move(row));
+        }
+      }
+      return;
+    }
+  }
+
   std::size_t stopping_queries = 0;
   // Streams that have begun, and how many there are. Changes under the mutex.
   ReadyQueue open_results;
@@ -2755,6 +2822,14 @@ DiagnosticsSnapshot RuntimeAccess::SnapshotDiagnostics(const SessionBinding& bin
     out.memory = rt.ledger->stats();
   }
   return out;
+}
+
+void RuntimeAccess::SnapshotExecutions(const SessionBinding& binding,
+                                       std::pmr::vector<ExecutionSnapshotRow>& out,
+                                       bool include_tag) {
+  const bool allow_runtime = binding.session->runtime_diagnostics.load(std::memory_order_acquire);
+  binding.runtime->state_->SnapshotExecutions(
+      allow_runtime ? std::nullopt : std::optional<uint64_t>{binding.session->id}, out, include_tag);
 }
 
 ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }
