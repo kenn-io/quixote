@@ -1850,6 +1850,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
       const bool merged_untyped = lc.untyped_null && rc.untyped_null;
       std::vector<size_t> merged_params;
       if (merged_untyped) {
+        st.types_depend = true;
         for (size_t idx : lc.untyped_params) AppendUniqueParam(merged_params, idx);
         for (size_t idx : rc.untyped_params) AppendUniqueParam(merged_params, idx);
       }
@@ -4981,6 +4982,7 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     if (rc.untyped_null && !lc.untyped_null && !open) RecordParamTypeIndices(st, rc.untyped_params, target);
     std::vector<size_t> out_untyped_params;
     if (lc.untyped_null && rc.untyped_null) {
+      st.types_depend = true;
       for (size_t idx : lc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
       for (size_t idx : rc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
     }
@@ -5336,8 +5338,10 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
       if (to.untyped_null && !from.untyped_null) RecordParamTypeIndices(st, to.untyped_params, from.type);
       if (from.untyped_null && !to.untyped_null) RecordParamTypeIndices(st, from.untyped_params, to.type);
       const bool null = from.untyped_null || to.untyped_null;
-      if (from.untyped_null && to.untyped_null)
+      if (from.untyped_null && to.untyped_null) {
+        st.types_depend = true;
         for (const auto param : from.untyped_params) AppendUniqueParam(to.untyped_params, param);
+      }
       // An untyped column takes the type that is recorded here when the statement is planned to run.
       auto value = from.untyped_null ? RewriteUntypedNullExpr(BareNullOf(from), to.type) : null ? LitNull(to.type) : Col(from.physical);
       if (!null && !detail::SameValues(from.type, to.type)) {
@@ -6723,6 +6727,7 @@ struct InferencePassResult {
   std::vector<std::vector<Type>> candidates;
   std::vector<std::optional<Type>> insert_types;
   std::vector<std::optional<Type>> defaults;
+  bool types_depend = false;
 };
 
 InferencePassResult RunInferencePass(StatementState& statement, const Session& session, const StatementAst& stmt,
@@ -6781,21 +6786,20 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
   }
   out.insert_types = std::move(st.inferred_insert_types);
   out.defaults = std::move(st.inferred_param_defaults);
+  out.types_depend = st.types_depend;
   return out;
 }
 
-std::vector<std::optional<Type>> PlanForTypesAs(
-    StatementState& statement, const Session& session, const StatementAst& stmt,
-    const std::map<std::string, Query>& tables,
-    const std::vector<BoundParam>& params,
-    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
-  // With bound values, validate with them; otherwise infer parameter types from their uses.
-  if (!params.empty()) {
-    const auto limited = WithLimits(session, stmt, params);
-    (void)RunInferencePass(statement, session, limited ? *limited : stmt, tables, params, Type::Int32, known_params, resolver);
-    return std::vector<std::optional<Type>>(stmt.param_count);
-  }
+struct FoundTypes {
+  std::vector<std::optional<Type>> types;
+  std::vector<bool> certain;  // A place takes only this type. The others are guesses.
+  std::vector<std::vector<Type>> others;  // What other places take. It does not have the shape of the type that was found.
+  bool depend = false;  // Whether the type of one can follow from that of another.
+};
 
+FoundTypes FindTypes(StatementState& statement, const Session& session, const StatementAst& stmt, const std::map<std::string, Query>& tables,
+                     const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
+  const std::vector<BoundParam> params;
   auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver, stopped);
 
   // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
@@ -6821,7 +6825,9 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     }
   }
 
-  std::vector<std::optional<Type>> inferred(stmt.param_count);
+  FoundTypes found{std::vector<std::optional<Type>>(stmt.param_count), std::vector<bool>(stmt.param_count), std::vector<std::vector<Type>>(stmt.param_count)};
+  auto& inferred = found.types;
+  found.depend = pass1.types_depend || std::ranges::any_of(pass1.defaults, [](const auto& type) { return type && type->is_nested(); });
   for (size_t i = 0; i < stmt.param_count; ++i) {
     // A default that is a list, a struct or a map comes from a place that takes nothing else, and only what is in it is open. len($1) and
     // $1::VARCHAR would take a text, and $1::VARCHAR[] a list, but it also has a place beside {'a': NULL}.
@@ -6830,22 +6836,107 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     // Tier 1: real type constraints (invariant under changing the placeholder type).
     for (const Type& t : pass1.candidates[i]) {
       if (pass2 && std::ranges::find(pass2->candidates[i], t) == pass2->candidates[i].end()) continue;
-      if (!fits(t)) continue;
+      if (!fits(t)) {
+        found.others[i].push_back(t);
+        continue;
+      }
       inferred[i] = t;
       break;
     }
     // Tier 2: INSERT destination column type.
-    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i] && fits(*pass1.insert_types[i])) {
-      inferred[i] = pass1.insert_types[i];
+    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i]) {
+      if (fits(*pass1.insert_types[i])) inferred[i] = pass1.insert_types[i];
+      else found.others[i].push_back(*pass1.insert_types[i]);
     }
+    found.certain[i] = inferred[i].has_value();
     // Tier 3: generic fallback default (e.g. IS NULL, bare SELECT item).
     if (!inferred[i] && i < pass1.defaults.size() && pass1.defaults[i]) {
       inferred[i] = pass1.defaults[i];
     }
   }
   for (const auto& limit : stmt.limit_params)
-    if (auto& type = inferred[static_cast<size_t>(limit.index) - 1]; !type) type = Type::Int64;
-  return inferred;
+    if (const size_t i = static_cast<size_t>(limit.index) - 1; !inferred[i]) {
+      inferred[i] = Type::Int64;
+      found.certain[i] = true;
+    }
+  return found;
+}
+
+std::vector<std::optional<Type>> PlanForTypesAs(
+    StatementState& statement, const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables,
+    const std::vector<BoundParam>& params,
+    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
+  // With bound values, validate with them; otherwise infer parameter types from their uses.
+  if (!params.empty()) {
+    const auto limited = WithLimits(session, stmt, params);
+    (void)RunInferencePass(statement, session, limited ? *limited : stmt, tables, params, Type::Int32, known_params, resolver);
+    return std::vector<std::optional<Type>>(stmt.param_count);
+  }
+
+  const auto found = FindTypes(statement, session, stmt, tables, known_params, resolver, stopped);
+  if (stopped && *stopped) return found.types;
+  const auto typed_null = [](const std::optional<Type>& type) {
+    BoundParam param;
+    param.type = type.value_or(Type::Int32);
+    param.is_null = param.unknown = true;
+    return param;
+  };
+
+  // A parameter can have to fit another one, as in coalesce($1, $2), and only the other is beside something with a type. So those
+  // that are certain are given, and the rest take their types from them.
+  auto given = known_params ? *known_params : std::vector<std::optional<BoundParam>>{};
+  given.resize(stmt.param_count);
+  auto last = found;
+  for (int round = 0; found.depend && round < 4; ++round) {  // $1 can depend on $2, and that on $3.
+    bool more = false, open = false;
+    for (size_t i = 0; i < given.size(); ++i) {
+      if (given[i]) continue;
+      if (last.certain[i]) {
+        given[i] = typed_null(last.types[i]);
+        more = true;
+      } else {
+        open = true;
+      }
+    }
+    if (!more || !open) break;
+    try {
+      auto next = FindTypes(statement, session, stmt, tables, &given, resolver, nullptr);
+      for (size_t i = 0; i < given.size(); ++i) if (given[i]) next.types[i] = last.types[i];
+      last = std::move(next);
+    } catch (const EngineError&) {
+      statement.Check();
+      break;
+    }
+  }
+
+  // What is open can also be a part of a type, and that part says too little about what its place takes: beside {'a': 1, 'b': NULL},
+  // coalesce($1) also takes a DOUBLE for a, or a struct without b. So where types disagree, the statement is planned with them.
+  const bool changed = last.types != found.types;
+  if (!changed && std::ranges::all_of(found.others, [](const auto& types) { return types.empty(); })) return found.types;
+  const auto plans = [&](const std::vector<std::optional<Type>>& types) {
+    std::vector<BoundParam> with;
+    for (size_t i = 0; i < types.size(); ++i)
+      with.push_back(known_params && i < known_params->size() && (*known_params)[i] ? *(*known_params)[i] : typed_null(types[i]));
+    try {
+      (void)PlanForTypesAs(statement, session, stmt, tables, with, known_params, resolver);
+      return true;
+    } catch (const EngineError&) {
+      statement.Check();
+      return false;
+    }
+  };
+  if (plans(last.types)) return last.types;
+  if (changed && plans(found.types)) return found.types;
+  int tries = 8;  // Each one plans the whole statement.
+  for (size_t i = 0; i < found.others.size(); ++i)
+    for (const Type& other : found.others[i]) {
+      if (tries-- == 0) return found.types;
+      auto types = found.types;
+      types[i] = other;
+      if (plans(types)) return types;
+    }
+  return found.types;
 }
 }  // namespace
 
