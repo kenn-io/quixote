@@ -1461,6 +1461,7 @@ void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
 
 // Without arguments, all checks but those of large tables: `large-table 0` and `large-table 1`.
 int main(int argc, char** argv) {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     auto ledger = std::make_shared<MemoryLedger>();
     auto path = std::filesystem::canonical(std::filesystem::temp_directory_path()) / "quixote-spill-test-XXXXXX";

@@ -711,6 +711,7 @@ void LaterRowsTakeMore(size_t threads, bool source) {
 }  // namespace
 
 int main() {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     RUN(TablesThatAskTogetherDoNotGetTheSameBytes());
     RUN(ChangedRoomIsNeverFree());
