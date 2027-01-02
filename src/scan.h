@@ -166,8 +166,8 @@ class ScanState {
   // are proven disjoint from all other groups, including other files.
   virtual bool EnableKeyOrderCheck(size_t /*column*/) { return false; }
   // Whether the values of this column of the files are surely not in order over all rows that Next returns, also if each part is
-  // sorted. False if nobody knows. On any thread.
-  virtual bool IsOutOfOrder(size_t /*column*/) const { return false; }
+  // sorted. False if nobody knows. With `but_for_a_few` they also have to be out of order if some rows are left out. On any thread.
+  virtual bool IsOutOfOrder(size_t /*column*/, bool /*but_for_a_few*/ = false) const { return false; }
   virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
                           ScanWork&) = 0;
   // The first source row that Next would return on this context, which is not reading at the moment. For

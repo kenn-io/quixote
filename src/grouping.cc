@@ -545,14 +545,14 @@ template <class Read>
 // when the context can start with just the membership bitmap.
 bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, uint64_t count,
                                  Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows,
-                                 std::optional<uint64_t> wider_limit) {
+                                 std::optional<uint64_t> wider_limit, bool takes_late) {
   if (key_count_ != 1 || aggregate_count_ > 1) return false;
   auto rows = selection ? selection->size() : count;
   // The arrays were refused, for the few groups in the range of their keys or for want of memory. So the first batches
   // started a hash table. Enough groups or a batch twice as large decide again. To move a group takes less time than it
   // took to find it.
   if (size() && distinct_bits_.empty() && !HasOnlyNull() &&
-      (!refused_rows_ || (size() <= refused_groups_ && rows / 2 <= refused_rows_)))
+      (takes_late || !refused_rows_ || (size() <= refused_groups_ && rows / 2 <= refused_rows_)))
     return false;
   const auto& expr = *plan.keys[0];
   if (expr.op != Op::Column || (expr.type != Type::Int32 && expr.type != Type::Date32 &&
@@ -615,6 +615,12 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       const auto key_at = [&](size_t i) { return lanes.Read<T>(row(i)); };
       if (started && low >= distinct_base_ && std::ranges::is_sorted(std::views::iota(size_t{0}, size_t(rows)), {}, key_at))
         return false;
+      // The same if a few of them are at another place, and most lie behind the arrays.
+      if (started && takes_late && (uint64_t(key_at(rows / 2)) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size() && key_at(rows / 2) > distinct_base_) {
+        size_t late = 0;
+        for (size_t i = 0; i < rows; ++i) late += key_at(i) < (i ? key_at(i - 1) : distinct_base_);
+        if (late <= rows / 32) return false;
+      }
       if (started) byte_limit = wider_limit.value_or(byte_limit);
       if (!ChooseDense(low, high, rows, input_rows / count * rows, byte_limit, contexts, [&](std::span<int64_t> to) {
             for (size_t i = 0; i < to.size(); ++i) to[i] = lanes.Read<T>(row(i));
@@ -2059,6 +2065,20 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
     int64_t sum;
     if (!__builtin_add_overflow(OrderedSum(id), other.OrderedSum(i), &sum)) {
       target.sum = static_cast<uint64_t>(sum);
+      target.count += other.accumulators_[i].count;
+      return;
+    }
+  }
+  // Few rows that came late need not make a table of the others.
+  if (compact_sums_ && !other.compact_sums_) {
+    auto& target = accumulators_[id];
+    auto sum = other.Decimal(i, 0);
+    sum.Add(OrderedSum(id));
+    const auto narrow = static_cast<int64_t>(static_cast<uint64_t>(sum.low));
+    DecimalSum same;
+    same.Add(narrow);
+    if (same.low == sum.low && same.high == sum.high && other.accumulators_[i].count <= UINT64_MAX - target.count) {
+      target.sum = static_cast<uint64_t>(narrow);
       target.count += other.accumulators_[i].count;
       return;
     }

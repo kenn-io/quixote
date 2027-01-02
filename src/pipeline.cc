@@ -26,6 +26,7 @@
 #include "entry_values.h"
 #include "distinct_steps.h"
 #include "filter_pushdown.h"
+#include "late_rows.h"
 #include "radix_group.h"
 #include "spill.h"
 #include "state_lock.h"
@@ -967,6 +968,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // stops its input once a state holds enough groups.
     if (!spill_ && !prefix_ && !SumPredicate() && !has_distinct_ && !(Page() && Page()->complete))
       for (auto& group : groups_) group.state->AllowAppending();
+    if (!spill_ && !prefix_ && !has_distinct_ && !Page() && groups_.size() > 1 && LateRows::Takes(*plan_))
+      late_ = std::allocate_shared<LateRows>(ResourceAllocator<LateRows>(resource_), resource_.get(), *plan_, groups_.size());
     for (const JoinFilters* group = filters.get(); group && !eof_; group = group->downstream.get()) {
       for (const auto& binding : group->keys) {
         if (!binding.filter) continue;  // The other side has too many rows for one.
@@ -1263,16 +1266,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Whether keys that each context meets in order are not in order over the whole input, as with several sorted files. Then the groups
   // of all contexts have to be merged after all, and until then nearly every row is a group of its own. The row groups of a file tell
   // it, and a few keys of a table in memory. Of other inputs nobody knows it. Call it without the lock: whoever asks first looks at
-  // all of that. Until it has, the others hear that nobody knows. If any groups will do, there is no need to divide them.
+  // all of that. Until it has, the others hear that nobody knows. If any groups will do, there is no need to divide them. If only a few
+  // rows are not in order, the others can still be, see LateRows.
   bool OutOfOrder() {
     auto known = Known::Nothing;
     if (Page() || !out_of_order_.compare_exchange_strong(known, Known::Asked, std::memory_order_relaxed)) return known == Known::Yes;
     const bool out = plan_->keys.size() == 1 && plan_->keys.front()->op == Op::Column &&
-        (scan_key_ ? scan_->IsOutOfOrder(*scan_key_) : input_->table && OutOfOrder(*input_->table, *plan_, resource_.get()));
+        (scan_key_ ? scan_->IsOutOfOrder(*scan_key_, late_ != nullptr) : input_->table && OutOfOrder(*input_->table, *plan_, resource_.get(), late_ != nullptr));
     out_of_order_.store(out ? Known::Yes : Known::No, std::memory_order_relaxed);
     return out;
   }
-  static bool OutOfOrder(const Table& table, const BoundPlan& plan, std::pmr::memory_resource* memory) try {
+  static bool OutOfOrder(const Table& table, const BoundPlan& plan, std::pmr::memory_resource* memory, bool but_for_a_few) try {
     const auto& key = *plan.keys.front();
     if (key.type.is_unsigned_integer() ||
         !std::ranges::all_of(plan.predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::Fails); })) return false;
@@ -1280,6 +1284,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::pmr::vector<uint32_t> kept(memory);
     const uint64_t step = std::max<uint64_t>(1, table.num_rows() / 512);
     std::optional<int64_t> previous;
+    std::pmr::vector<std::pair<int64_t, int64_t>> seen(memory);
     uint64_t begin = 0, next = 0;
     for (const auto& batch : table.batches()) {
       if (const auto end = begin + batch.num_rows(); next < end) {
@@ -1291,13 +1296,17 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // Of several sorted parts a condition can leave one.
           if (!IsValid(keys, row) || (!plan.predicates.empty() && SelectRows(scratch, plan, columns, row, 1, kept, nullptr).empty())) continue;
           const auto value = static_cast<int64_t>(ReadLane(keys, row));
+          if (but_for_a_few) {
+            seen.push_back({value, value});
+            continue;
+          }
           if (previous && value < *previous) return true;
           previous = value;
         }
       }
       begin += batch.num_rows();
     }
-    return false;
+    return LateRows::FarFromOrder(seen, memory);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
     return false;  // Without memory for a row, nobody knows it.
@@ -1811,9 +1820,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         remaining = 0;
         return InvokeResult::Ready;
       }
+      if (late_ && late_->Works()) {
+        const auto result = LateStep(query, lock);
+        if (result == InvokeResult::Ready) remaining = 0;
+        return result;
+      }
       if (!finished_ && eof_ && !active_ && !groups_.empty() && !merge_target_) {
         ProfileScope phase(output_->op);
         PrepareMerge<spillable>();
+        if (late_ && late_->Works()) {
+          query.Wake();
+          return InvokeResult::Ready;
+        }
         if (spillable && spill_->phase == GroupSpill::Phase::Flush) {
           // Each context writes its own groups, so all have to come. They do: the end of the input has woken everybody, and this
           // context was the first one after that.
@@ -2119,7 +2137,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
       if (prune_ranges_) {
         // Without one if the partitions have its groups: the row groups can be in order, but not the rows in them.
-        if (next.first_in_group && groups_[index].state) groups_[index].range_begin = groups_[index].state->size();
+        if (next.first_in_group && groups_[index].state) {
+          groups_[index].range_begin = groups_[index].state->size();
+          if (late_) late_->BeginRange(index);
+        }
         end_of_range = next.last_in_group;
       }
       count = next.rows;
@@ -2274,7 +2295,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             } else if (has_distinct_ ||
                 !group.AccumulateDense(columns, begin, count, selection,
                                        std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                       groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider)) {
+                                       groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider, late_ && !selection && !late_->GaveUp(index))) {
               // An out-of-domain key can expand one membership bit into a full
               // hash entry, and a key out of order the sums of all before it. Keep
               // these for the disk writer before that jump.
@@ -2308,15 +2329,25 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               } asks{group};
               if (spillable && SumPredicate()) group.before_expanding = &ask;
               if (prefix_ && !has_distinct_) PrepareTexts(local.scratch, group.plan, columns, selection ? selection->size() : count, group);
-              if (has_distinct_ ||
-                  (!(prefix_ && group.BufferDistinct(columns, begin, count, selection,
-                       budget_->state()->limit / groups_.size() / 32)) &&
-                   (selection || !group.AccumulateNarrowSum(columns, begin, count, SumPredicate() != nullptr))))
-                AccumulateGroups(local.scratch, InputPlan(), columns, begin, count, selection, group);
+              const auto add = [&](uint64_t from, uint64_t rows) {
+                if (has_distinct_ ||
+                    (!(prefix_ && group.BufferDistinct(columns, from, rows, selection,
+                         budget_->state()->limit / groups_.size() / 32)) &&
+                     (selection || !group.AccumulateNarrowSum(columns, from, rows, SumPredicate() != nullptr))))
+                  AccumulateGroups(local.scratch, InputPlan(), columns, from, rows, selection, group);
+              };
+              if (const auto parts = late_ && !selection && out_of_order_.load(std::memory_order_relaxed) != Known::Yes
+                                         ? late_->Divide(index, group, columns, begin, count) : std::nullopt) {
+                for (const auto& [first, rows] : parts->in_order) add(begin + first, rows);
+                if (!parts->late.empty()) AccumulateGroups(local.scratch, *plan_, columns, begin, count, parts->late, late_->Late(index));
+              } else {
+                add(begin, count);
+                if (late_ && late_->GaveUp(index) && late_->HasLate(index)) late_->TakeIn(index, group);
+              }
               if (together) spill_->expanding[index] = 0;
             }
             if (end_of_range && groups_[index].range_begin) {
-              group.PruneOrderedRange(*groups_[index].range_begin, *SumPredicate());
+              if (!late_ || !late_->LateInRange(index)) group.PruneOrderedRange(*groups_[index].range_begin, *SumPredicate());
               groups_[index].range_begin.reset();
             }
           }
@@ -2444,6 +2475,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // lock. It has had the bitmap since an earlier batch, so `bitmap` says so
       // until it has the lock again. Then it sets `spilled`, which is for good.
       if (may_group_ != UINT16_MAX) ExpectTable(index, rows_added);
+      if (late_ && !radix_) {
+        late_->Tell(index);
+        if (late_->Overlap()) out_of_order_.store(Known::Yes, std::memory_order_relaxed);
+      }
       if (!groups_.empty() && !radix_ &&
           (!spillable || (!spill_->spilled && spill_->numeric.empty() && spill_->phase == GroupSpill::Phase::Input)) &&
           // The partitions group rows by the stored plan, which shows a distinct aggregate
@@ -4850,12 +4885,34 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // At most one quantum of 64-bit values while other contexts wait. Leave room for growth and output.
     const auto max_bytes = std::min<uint64_t>(32768 * sizeof(int64_t), GroupHeadroom() / 8);
     if (!MergeOrderedGroups(groups_, max_slices, max_bytes, slices)) return false;
+    PublishSlices(slices);
+    return true;
+  }
+  void PublishSlices(std::pmr::vector<GroupSlice>& slices) {
     std::reverse(slices.begin(), slices.end());
     group_slices_.swap(slices);
     CountUnpublished();
-    parallel_output_ = true;
-    merged_ = true;
-    return true;
+    parallel_output_ = merged_ = true;
+  }
+  // One bounded step after the input: see LateRows::Begin. Called with the lock.
+  InvokeResult LateStep(QueryState& query, std::unique_lock<std::mutex>& lock) {
+    const auto part = late_->Claim();
+    if (!part) return InvokeResult::Waiting;
+    ProfileScope phase(output_->op, "GroupBy.LateRows", ProfilePhase::Build);
+    const bool adds = late_->Adds();
+    lock.unlock();
+    late_->Work(*part, groups_);
+    lock.lock();
+    if (!late_->PartEnds()) return InvokeResult::Ready;
+    if (adds) {
+      auto& slices = late_->slices();
+      for (size_t i = 0; i < groups_.size(); ++i)
+        if (const auto& left = late_->Left(i).state) slices.push_back({groups_.size() + 1 + i, 0, left->size()});
+      PublishSlices(slices);
+    }
+    lock.unlock();
+    query.Wake();
+    return InvokeResult::Ready;
   }
 
   // Whether the input rows are the groups of this stage, one for each key. Every
@@ -4931,6 +4988,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     for (size_t i = 0; i < groups_.size(); ++i)
       if (i != largest) to_merge += groups_[i].state->size();
     PrepareMergeHooks().tables.store(std::ranges::count_if(groups_, [](const auto& group) { return group.state->size() > 0; }), std::memory_order_relaxed);
+    // Groups in order need no merge, only what is late among them. If they have to be merged, the late ones belong to them first.
+    if (late_ && (late_->Any() || MergesTogether(to_merge, groups_[largest].state->size()))) {
+      if (late_->Begin(groups_)) return;
+      if (late_->Any()) {
+        merge_target_.reset();
+        return late_->BeginTakingIn();
+      }
+    }
     // Appended groups can repeat a key within one state, the largest included.
     // Only the parallel merge of every state into new ones leaves one group
     // per key. A state appends only when that merge is certain, so this adds
@@ -5428,6 +5493,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   GroupContext& SliceSource(const GroupSlice& slice) {
+    if (slice.source > groups_.size()) return late_->Left(slice.source - groups_.size() - 1);
     return slice.source == groups_.size() ? *boundary_groups_ : groups_[slice.source];
   }
 
@@ -5579,10 +5645,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // than it adds, and at half of it no context adds any.
   bool HandOverGroups(RadixGroupState& radix, size_t context) {
     const auto step = std::clamp<uint64_t>(GroupHeadroom() / (8 * groups_.size()), 1, 8 << 20);
+    const bool late = late_ && late_->HasLate(context);
     const bool done = radix.PartialBytes() <= GroupHeadroom() / 2 &&
-        radix.FlushLocalGroupState(context, groups_[context], 32768, step);
+        radix.FlushLocalGroupState(context, late ? late_->LateGroups(context) : groups_[context], 32768, step, !late);
     if (radix.PartialBytes() > GroupHeadroom() / 4) radix.DrainPartials(context, 2 * step);
-    return done;
+    return done && !late;
   }
 
   // Whether the contexts that turn their arrays into hash tables now can do so at the same time.
@@ -7109,6 +7176,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::pmr::vector<GroupContext> groups_;
   std::shared_ptr<GroupNumberMerge> number_merge_;
   std::shared_ptr<GroupContext> boundary_groups_;
+  std::shared_ptr<LateRows> late_;  // If a few keys may be out of order.
   std::pmr::vector<GroupSlice> group_slices_{resource_.get()};
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;

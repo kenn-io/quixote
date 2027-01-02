@@ -342,8 +342,9 @@ class GroupState {
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   // Arrays that start take `byte_limit` at most, and `wider_limit` when they become wider, if it is given.
+  // With `takes_late`, rows that come late go elsewhere if this returns false, see LateRows.
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts, uint64_t input_rows = 0, std::optional<uint64_t> wider_limit = {});
+                       size_t contexts, uint64_t input_rows = 0, std::optional<uint64_t> wider_limit = {}, bool takes_late = false);
   // Moves the bitmap, or the sums of keys in order, to an empty state. The groups of this one begin anew.
   void PutAside(GroupState& empty);
   void MaterializeDistinct();

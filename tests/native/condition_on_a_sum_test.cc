@@ -130,7 +130,7 @@ const std::vector<Order> kOrders{{"in order", [](int64_t r) { return r / 4; }, f
                                  {"two times in order", [](int64_t r) { return r / 2 % (kRows / 4); }, true},
                                  {"four times in order", [](int64_t r) { return r % kBatchRows - 700; }, true},
                                  {"row groups in order, but not their rows", [](int64_t r) { return (r / 1'000 * 1'000 + r % 1'000 * 301 % 1'000) / 4; }, true},
-                                 {"two rows swapped", [](int64_t r) { return (r == 1'100 ? 7'000 : r == 7'000 ? 1'100 : r) / 4; }, true}};
+                                 {"two rows swapped", [](int64_t r) { return (r == 1'100 ? 7'000 : r == 7'000 ? 1'100 : r) / 4; }, false}};
 
 Rows InOrder(const Order& order) {
   Rows rows;
@@ -143,13 +143,11 @@ void OnlyKeysInOrderGoWithoutPartitions() {
   const ShortSteps rows_of_a_batch;
   Steps steps;
   for (const auto& order : kOrders) {
-    // A look at some rows of a table misses it if only two are at another place, and then it is no matter which way it goes.
-    const bool seen = std::string_view(order.name) != "two rows swapped";
     for (const auto& type : {Type::Int64, Type::Int32}) {
       const auto rows = InOrder(order);
       steps.session.RegisterTable("t", MakeTable(rows, type, kBatchRows));
       for (const auto* condition : {&kConditions.front(), &kConditions.back()})
-        if (Partitions(steps, "t", rows, *condition) != order.partitions && seen) throw std::runtime_error(std::string("a table, ") + order.name);
+        if (Partitions(steps, "t", rows, *condition) != order.partitions) throw std::runtime_error(std::string("a table, ") + order.name);
     }
   }
 }
