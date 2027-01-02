@@ -114,7 +114,6 @@ class StringPool {
     return static_cast<uint64_t>(static_cast<double>(text_bytes) * static_cast<double>(taken) / static_cast<double>(bytes_));
   }
   static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;  // A string of more than half of that has a block of its own.
-
  private:
   struct Entry {
     size_t hash;
@@ -311,7 +310,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
     const QueryState* query = nullptr, std::span<CollectedColumn> collected = {});
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
-    uint64_t begin, uint64_t count, Selection, GroupState&);
+    uint64_t begin, uint64_t count, Selection, GroupState&, bool* mutated = nullptr);
 // For the functions of GroupState that map three or four keys, or tuples to count: makes a table from the dictionary entries of each text
 // key that comes as their numbers to the strings of the groups, and offers what is known of short texts to the others.
 void PrepareTexts(const KernelScratch&, const BoundPlan&, std::span<const Column>, size_t rows, GroupState&);

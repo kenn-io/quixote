@@ -693,7 +693,7 @@ void PrepareTexts(const KernelScratch& scratch, const BoundPlan& plan, std::span
 }
 
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
-    uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
+    uint64_t begin, uint64_t count, Selection selection, GroupState& groups, bool* mutated) {
   const std::size_t rows = CheckedSize(selection ? selection->size() : count);
   if (!rows) return;
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
@@ -703,13 +703,19 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   MapGroups(scratch, plan, input, begin, count, selection, groups, reuse);
   auto* state = groups.accumulators().data();
   const auto* ids = work.ids.data();
+  auto mark_mutated = [&] {
+    if (mutated) *mutated = true;
+  };
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& expr = *plan.values[c];
     // The values of a distinct aggregate are reduced once its operand's set is complete.
     if (IsDistinctAggregate(expr.op)) continue;
     if (!selection && groups.size() <= GroupState::small_groups &&
         (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128 && !expr.exact_sum) {
-      if (groups.ReuseDecimalColumn(plan, c)) continue;
+      if (groups.ReuseDecimalColumn(plan, c)) {
+        mark_mutated();
+        continue;
+      }
       // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics. Kept results are
       // for whole batches, so what repeats in these values is computed again.
       for (uint64_t first = 0; first < count; first += 512) {
@@ -718,6 +724,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         const auto v = Evaluate(scratch, *expr.left, input, begin + first, n, {}, true);
         if (const auto row = FirstError(v, {}, n, {}, false))
           ThrowFailure(scratch, *expr.left, input, begin + first, n, *row);
+        mark_mutated();
         groups.AddDecimals(c, v, std::span(ids + first, n));
       }
       continue;
@@ -727,6 +734,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       auto v = Evaluate(scratch,*expr.left,input,begin,count,selection);
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+      mark_mutated();
       if (expr.op == Op::KeepNumber) {
         KeepNumbers(expr, v, rows, selection, {ids, rows}, state + c, aggregates, groups.DecimalSlots(c));
         continue;
@@ -746,11 +754,13 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       continue;
     }
     if (expr.op == Op::CountRows) {
+      mark_mutated();
       CountEachRow({ids, rows}, state + c, aggregates);
       continue;
     }
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
       VisitExpression(scratch, *expr.left, input, begin, count, selection, [&](auto get, auto valid) {
+        mark_mutated();
         if (expr.op == Op::Count) {
           for (std::size_t r = 0; r < rows; ++r)
             state[std::size_t(ids[r]) * aggregates + c].count += valid(index(r));
