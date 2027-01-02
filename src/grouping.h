@@ -145,6 +145,7 @@ struct NumericPartitionTestHooks {
   std::atomic<size_t> numeric_activations{0};
   std::atomic<size_t> input_flushes{0};
   std::atomic<size_t> buffered_disk_fallbacks{0};
+  std::atomic<size_t> set_files{0};  // what the last set of a distinct aggregate was divided into when it first went to disk
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 

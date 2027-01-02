@@ -580,6 +580,20 @@ void SetsAreAddedUpAtAnyLimit() {
     rows.WrittenBy("SELECT sum(a), count(*), sum(b) FROM (SELECT v // 20 AS k, sum(DISTINCT u) AS a, sum(DISTINCT v) AS b FROM t GROUP BY k)", limit);
 }
 
+// Once values repeat, most of them are known, and new ones do not go on to come as often as at first. More files than they need make each piece
+// that is written small. Here are 20,000 texts of 200 bytes, in no order and about 20 times each, and numbers that are all different.
+void SetsThatRepeatNeedFewFiles() {
+  Rows rows(4, false, 400'000);
+  auto& files = NumericPartitionHooks().set_files;
+  const auto files_of = [&](const std::string& value, uint64_t limit) {
+    files = 0;
+    CHECK(rows.WrittenBy("SELECT count(DISTINCT " + value + "), count(*), max(v) FROM t", limit));
+    return files.load();
+  };
+  const auto few = files_of("repeat('x', 200) || u * u % 1000003 % 20000", 8 << 20), many = files_of("u", 2 << 20);
+  if (few != 16 || many <= 16) throw std::runtime_error(std::to_string(few) + " files for texts that repeat, and " + std::to_string(many) + " for numbers that do not");
+}
+
 // The same where nobody reads the number of rows. Then the set is all that knows the groups until the input ends.
 void GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit() {
   Rows rows(16, false);
@@ -707,6 +721,7 @@ int main() {
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
     RUN(SetsAreWrittenOnce());
+    RUN(SetsThatRepeatNeedFewFiles());
     RUN(SetsAreAddedUpAtAnyLimit());
     RUN(GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit());
     RUN(FewContextsAddUpWithLittleMemory(8, 16 << 20, 7));

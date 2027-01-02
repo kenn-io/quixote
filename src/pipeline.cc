@@ -1247,13 +1247,30 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return 2 * static_cast<double>(spill_->context_memory[context].size()) / static_cast<double>(std::bit_ceil(state->size()));
   }
 
+  // How many different values `all` rows have, if `read` of them had so many `different` ones, and each row takes one of the values at random. The
+  // repeats so far tell how many values there are. Without any, each row has one of its own. If some values are more frequent than others, there
+  // can be more, but then most of the rows are of the frequent ones.
+  static double ExpectedDifferent(double different, double read, double all) {
+    all = std::max(all, read);
+    const auto share = different / read;
+    if (share >= 1) return all * share;
+    // Solves (1 - exp(-x)) / x = share, where x is `read` divided by the number of values. The left side falls from one to zero.
+    double low = 0, high = 1 / share;
+    for (int step = 0; step < 50; ++step) {
+      const auto x = (low + high) / 2;
+      (x > 0 && -std::expm1(-x) / x > share ? low : high) = x;
+    }
+    const auto values = read / high;
+    return -values * std::expm1(-all / values);
+  }
+
   // The same for the sets of distinct aggregates. One of them comes back as a table with nothing else beside it.
   void ChooseSetFiles() {
     auto& spill = *spill_;
     const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
     const auto read = static_cast<double>(std::accumulate(spill.grouped_rows.begin(), spill.grouped_rows.end(), uint64_t{0}));
     if (tuples < 1 || read < 1 || !input_rows_known_) return;
-    const auto expected = tuples * std::max(1.0, static_cast<double>(input_rows_) / read) / static_cast<double>(distinct_->num_operands());
+    const auto expected = ExpectedDifferent(tuples / static_cast<double>(distinct_->num_operands()), read, static_cast<double>(input_rows_));
     // A number has 24 bytes there with its slots, and a pair about as much, or twice that in a table that has just doubled. With texts
     // it is what they take now.
     const auto bytes = has_variable_groups_ ? static_cast<double>(spill.memory.size()) / tuples : 48.0;
@@ -1262,6 +1279,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                           std::min<uint64_t>(GroupSpill::most_files, SerialFlushFrameBytes() / 1024));
     try {
       for (auto& set : spill.distinct_files) if (files > set.size()) set.resize(files);
+      if (!spill.distinct_files.empty()) NumericPartitionHooks().set_files.store(spill.distinct_files.front().size(), std::memory_order_relaxed);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;  // As below.
     }
