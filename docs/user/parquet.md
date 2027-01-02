@@ -353,11 +353,14 @@ GROUP BY year;
 ```
 
 In Python, write `qe.scan_parquet("trips/**/*.parquet", hive_partitioning=True)`, and in C++ set
-`ParquetScanOptions::hive_partitioning`. The columns come behind those of the files. A condition on
-them skips the data of the other files. It still opens each file to read its description.
+`ParquetScanOptions::hive_partitioning`. The columns come behind those of the files, and in Python
+`columns=["year", "distance"]` can name them too. A condition on them skips the data of the other
+files, which the [profile](profiling.md) counts as skipped row groups. It still opens each file to
+read its description.
 
 - **Types.** The values of all files decide. If all are whole numbers, the column is a `BIGINT`. If all
-  are dates such as `2024-05-31`, it is a `DATE`. Anything else is text.
+  are dates such as `2024-05-31`, it is a `DATE`. Anything else is text. So one folder
+  `year=unknown` beside `year=2024` makes all of them texts.
 - **Zeros in front.** `month=05` is the text `'05'`, because a postcode `01234` looks the same.
   Write `month = '05'` or `CAST(month AS BIGINT) = 5`. If a month without such a zero is all there is,
   as in `month=12`, it is a number.

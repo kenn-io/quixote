@@ -156,6 +156,8 @@ def test_scan_parquet(session, put):
     assert scan(columns=["year"]).to_pydict() == {"year": [1, 2]}
     assert scan(columns=["y"]).to_pydict() == {"y": [3, 4]}
     assert scan(columns=[]).num_columns == 0
+    with pytest.raises(TypeError):
+        session.scan_parquet(files, hive_partitioning=None)  # Left free, so that it can get a meaning.
     for columns, message in ((["year", "year"], "duplicate Parquet column: year"), (["x", "x"], "duplicate Parquet column: x"), (["z"], "unknown Parquet column: z")):
         with pytest.raises(ValueError, match=message):
             scan(columns=columns)
