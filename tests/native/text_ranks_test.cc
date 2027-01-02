@@ -113,7 +113,7 @@ void TheOrderIsThatOfTheTexts() {
   const Memory memory;
   const Input input(memory);
   const auto has_room = [](uint64_t) { return true; };
-  for (const auto& columns : std::vector<std::vector<size_t>>{{0}, {0, 2}, {2, 0}, {0, 1}, {1, 2, 0}, {3, 0}, {3, 0, 1}})
+  for (const auto& columns : std::vector<std::vector<size_t>>{{0}, {1}, {0, 2}, {1, 2}, {2, 0}, {0, 1}, {1, 2, 0}, {3, 0}, {3, 0, 1}})
     for (unsigned flags = 0; flags < 1U << 2 * columns.size(); ++flags) {
       std::vector<KeyOrder::Key> keys;
       for (size_t k = 0; k < columns.size(); ++k)
