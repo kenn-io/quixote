@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:28:31Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-23T21:28:31Z" }
 ---
 
 # C++
@@ -128,6 +128,11 @@ now for its next queries. Set `RuntimeOptions::kept_memory_limit` to change how
 much it may keep, or to zero to keep none. See
 [memory between queries](python.md#memory-between-queries) for the default and
 for when the memory goes back.
+
+To let SQL on a session read runtime-wide diagnostics (`quixote_memory()`,
+`quixote_spill()`, and runtime rows of `quixote_settings()`), call
+`session.SetRuntimeDiagnostics(true)`. By default (`false`), a session can inspect
+only its own settings in `quixote_settings()`, and SQL cannot change this setting.
 
 ## Share an in-memory database
 

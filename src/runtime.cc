@@ -39,6 +39,7 @@ struct SessionState {
   uint64_t limit;
   bool default_limit = false;  // Nobody has set it. See BudgetState::most.
   bool closed = false;
+  std::atomic<bool> runtime_diagnostics{false};
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
 };
@@ -1805,6 +1806,17 @@ void Session::Close() {
 }
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
+void Session::SetRuntimeDiagnostics(bool allow) {
+  (void)detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement&) {
+    state_->runtime_diagnostics.store(allow, std::memory_order_release);
+    return true;
+  });
+}
+
+bool Session::runtime_diagnostics() const noexcept {
+  return state_->runtime_diagnostics.load(std::memory_order_acquire);
+}
+
 void Session::RegisterTable(std::string name, Table table) {
   detail::CatalogAccess::RegisterWithKey(*this, std::move(name), std::move(table), {});
 }
@@ -1951,6 +1963,24 @@ Schema Session::GetTableSchema(std::string_view name) const {
 }
 
 namespace detail {
+DiagnosticsSnapshot RuntimeAccess::SnapshotDiagnostics(const SessionBinding& binding) {
+  const auto& rt = *binding.runtime->state_;
+  const auto& sess = *binding.session;
+  DiagnosticsSnapshot out;
+  out.runtime_diagnostics = sess.runtime_diagnostics.load(std::memory_order_acquire);
+  out.query_memory_limit = sess.limit;
+  if (out.runtime_diagnostics) {
+    out.cpu_threads = rt.options.cpu_threads;
+    out.io_threads = rt.options.io_threads;
+    out.memory_limit = rt.options.memory_limit;
+    out.kept_memory_limit = binding.runtime->kept_memory_limit();
+    out.spill_enabled = rt.ledger->spill != nullptr;
+    out.max_spill_bytes = rt.ledger->max_spill_bytes;
+    out.memory = rt.ledger->stats();
+  }
+  return out;
+}
+
 ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }
 const SessionState* RuntimeAccess::State(const Session& session) noexcept { return session.state_.get(); }
 bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return session.runtime_->state_->IsForkedChild(); }

@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-25T17:01:05Z" }
 ---
 
 # SQL
@@ -179,6 +179,23 @@ fills their columns, exists only in Python and C++.
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
 `FROM main.sales AS s(day, amount)`.
+
+## Inspect settings, memory and spill
+
+Read-only diagnostic table functions take a fresh snapshot on each execution (not
+during planning), so prepared queries and views observe current counters:
+
+- `quixote_settings()` returns `(name, value, scope, unit)` for the session's
+  effective settings (`query_memory_limit`, `runtime_diagnostics`). When the host
+  enables runtime diagnostics with `Session::SetRuntimeDiagnostics(true)`, it also
+  lists runtime settings (`cpu_threads`, `io_threads`, `memory_limit`,
+  `kept_memory_limit`, `spill_enabled`, `max_spill_bytes`), omitting the spill
+  folder path.
+- `quixote_memory()` returns one row with the twelve `BIGINT` counters of
+  `MemoryStats` (requires `Session::SetRuntimeDiagnostics(true)`).
+- `quixote_spill()` returns one row with `spilled_bytes`, `peak_spilled_bytes`,
+  `total_spilled_bytes`, and `max_spill_bytes` (requires
+  `Session::SetRuntimeDiagnostics(true)`).
 
 ## Scripts, views and tables
 
