@@ -149,7 +149,8 @@ class StepsOverScan {
   const detail::ScanPlan& scan_;
   std::vector<Step> steps_;
 };
-// Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could.
+// Whether an integer can overflow anywhere in a query. A recursion, and a part that several readers share, count as if it could. A time to which an
+// interval is added does not count: many views have one, and it only leaves its type far outside of the times that data has.
 bool MayOverflow(const detail::JoinChild& part, std::unordered_set<const detail::Input*>& seen) {
   detail::CheckStack();
   detail::ChargePlanWork();

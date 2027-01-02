@@ -3,6 +3,7 @@
 #include "distinct_parts.h"
 #include "grouping.h"
 #include "host_defaults.h"
+#include "short_texts.h"
 #include "swiss_table.h"
 #include <algorithm>
 #include <array>
@@ -82,6 +83,7 @@ class DistinctTable {
 
   int64_t InternKey(std::string_view text) { return strings_.Intern(text); }
   int64_t InternKey(std::string_view text, size_t hash) { return strings_.Intern(text, hash); }
+  void InternKeys(std::span<const std::string_view> texts, std::span<const uint64_t> hashes) { strings_.InternAll(texts, hashes); }
   std::string_view GetText(int64_t id) const noexcept { return strings_.Get(id); }
   const StringPool& strings() const noexcept { return strings_; }
   StringPool TakeStrings() { return std::move(strings_); }
@@ -229,11 +231,21 @@ struct DistinctReducer {
 // for both global (K == 0) and grouped (K >= 1) plans, with adaptive per-operand
 // transition from local SwissTable to hash-partitioned SwissTable, optional L1
 // duplicate dropping, and single-run disk spill handoff.
+// How many different values `all` rows have, if `read` of them had so many `different` ones, and each row takes one of the values at random. The
+// repeats so far tell how many values there are. Without any, each row has one of its own. It can be too few: if most rows have one of a few
+// values and the others one of their own, or if the input is in order.
+double ExpectedDifferent(double different, double read, double all);
+
 class DistinctState {
  public:
   // A context keeps so many different rows in a table of its own, before there are partitions. In DistinctParts, half as many that
   // wait are worth a pass. A test can set it, so that a few rows do the same as many.
   static std::atomic<size_t>& SmallSetRows();
+  // A context keeps more texts than that as long as most come again, and all that it expects take at most so many bytes. To find a text in a
+  // table costs less than to send a copy of it to a partition, also if the table no longer fits into the cache. A test can set it.
+  static std::atomic<uint64_t>& OwnTextBytes();
+  // How many rows needed no hash, because their short text had come before: of all counts that have ended. For tests.
+  static std::atomic<uint64_t>& RowsLeftOut();
   // A context adds the rows of a partition to its table once so many wait there.
   static constexpr size_t kPassRows = 4096;
   static constexpr size_t kSharedTaskRows = 8192;
@@ -279,7 +291,7 @@ class DistinctState {
                 std::span<const DistinctOperand> operands,
                 size_t contexts, uint64_t input_rows = 0, size_t cache_bytes = ThreadCacheBytes(),
                 uint32_t max_row_text = kMaxRowText, size_t partition_threshold = SmallSetRows().load(std::memory_order_relaxed));
-  ~DistinctState() = default;
+  ~DistinctState();
 
   DistinctState(const DistinctState&) = delete;
   DistinctState& operator=(const DistinctState&) = delete;
@@ -315,6 +327,9 @@ class DistinctState {
   bool MarkWorkerFlushedEof() {
     return eof_workers_flushed_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers_.size();
   }
+  // After the input, while no context runs: many texts that several contexts have for themselves go to partitions, so that not one
+  // context alone has to put them together.
+  void DivideTexts();
   bool AllEofWorkersFlushed() const {
     return eof_workers_flushed_.load(std::memory_order_acquire) == workers_.size();
   }
@@ -494,6 +509,10 @@ class DistinctState {
     std::optional<DistinctTable> local;
     std::pmr::vector<StagedChunk> staging;
     uint64_t local_rows = 0;  // That went into `local`.
+    size_t next_look = 0;     // See NextLook.
+    ShortTexts short_texts;   // Some that this context has passed on already, to its own set or to a partition.
+    uint32_t looks = 0;       // So many tiles were looked up in the small table.
+    uint64_t left_out = 0;    // So many rows were found in it or in the large one.
     uint64_t tiles = 0, counted_rows = 0, counted_values = 0;  // Of some tiles: how many of the rows had a value. See SeenBy.
     bool local_flushed = false;
     // Of texts without keys: which entries of the last dictionary went into the set already.
@@ -501,7 +520,7 @@ class DistinctState {
     std::pmr::vector<uint8_t> seen_entries;
 
     explicit WorkerOperandState(std::pmr::memory_resource* r)
-        : staging(r), seen_entries(r) {}
+        : staging(r), short_texts(r), seen_entries(r) {}
   };
 
   struct FinalCursor {
@@ -533,6 +552,7 @@ class DistinctState {
     // For IngestPlain: the numbers of the keys and values of a tile, those without a key, and texts.
     std::pmr::vector<int64_t> keys, values, without_key;
     std::pmr::vector<std::string_view> texts;
+    std::pmr::vector<uint32_t> unknown;  // See WithoutKnownTexts.
     std::pmr::vector<uint32_t> without_value;  // See RowsWithoutValue.
     std::pmr::vector<int64_t> local_kbuf;
     std::pmr::vector<uint8_t> local_vbuf;
@@ -547,7 +567,7 @@ class DistinctState {
         : ops(r), tile_keys(r), tile_key_valid(r), tile_key_hash(r), tile_wide_keys(r),
           tile_key_strs(r), tile_key_text_copy(r), tile_val64(r), tile_val128(r),
           tile_val_valid(r), tile_val_strs(r), tile_val_text_copy(r), tile_h64(r),
-          tile_h32(r), keys(r), values(r), without_key(r), texts(r), without_value(r), local_kbuf(r), local_vbuf(r), local_hbuf(r), row_scratch(r) {}
+          tile_h32(r), keys(r), values(r), without_key(r), texts(r), unknown(r), without_value(r), local_kbuf(r), local_vbuf(r), local_hbuf(r), row_scratch(r) {}
   };
 
   struct FinalTask {
@@ -562,11 +582,17 @@ class DistinctState {
                    Selection selection);
   static size_t TakeEntries(WorkerState& w, WorkerOperandState& wo, const Column& column, const Column& texts, uint64_t begin,
                             size_t count, Selection selection);
+  // The rows of a tile with a text that the context has not passed on yet, as far as it knows. In `present` are how many have a text. Nothing if
+  // it is not worth a look: see ShortTexts.
+  Selection WithoutKnownTexts(WorkerState& w, WorkerOperandState& own, const Column& column, uint64_t from, size_t rows, Selection selection, size_t& present) const;
   template <class Get>
   static size_t TakeTexts(WorkerState& w, size_t count, Selection selection, Get get);
   void AddPlain(size_t worker, size_t d, bool parts, size_t taken, double seen);
   // Makes partitions if the table of the context has become too large. `seen` is the part of its last rows that are in there.
   void TryActivate(size_t worker, size_t d, double seen);
+  // For a set of texts that `rows` have gone into, if the contexts expect so many rows together: at how many texts to decide again. Zero if
+  // the texts go to partitions now.
+  size_t NextLook(const DistinctTable& set, double rows, double expected_rows) const;
   bool SameTextTuple(const WorkerState& w, LaneKind value_kind, size_t a, size_t b) const;
   bool FlushWorkerLocalToPartitions(size_t worker, size_t d, bool at_eof = false);
   void FlushChunkToPartition(size_t d, WorkerOperandState& wo, size_t p, bool allow_drain);

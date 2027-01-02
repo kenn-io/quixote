@@ -273,7 +273,7 @@ void TestRoundsSpill(const Files& files, std::size_t workers) {
   auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20,
                                   .spill_directory = std::filesystem::canonical(files.dir / "spill"),
                                   .max_spill_bytes = 1 << 30});
-  Session session(runtime, 6 << 20);
+  Session session(runtime, 3 << 20);
   const auto edges = ScanParquet(session, files.edges);
   const auto query = Recursive(session, "SELECT 0::BIGINT AS n",
       "SELECT n + count(*) FROM (SELECT a, b, n FROM edges CROSS JOIN w WHERE n < 120000 GROUP BY a, b, n) g GROUP BY n",
