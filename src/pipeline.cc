@@ -8945,6 +8945,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const auto only_row = pairs ? std::make_shared<OnlyRow>(built) : nullptr;
     auto left_first = join->asof && !join->left.input->shared ? LeftFirst::Make(*join, limit, contexts) : nullptr;
     auto right_waiting = left_first ? left_first->conditions() : OnRightRows(*join, *plans.back(), waiting);
+    if (join->asof) AddRightKeys(*join, right_waiting);
     if (only_row || !waiting.empty()) waiting = BesideRow(*join, *plans.back(), waiting, only_row);
     const auto build_range = !join->asof && !join->left.input->shared ? BuildRange::Make(*join, built) : nullptr;
     if (build_range) build_range->AddTo(waiting);
