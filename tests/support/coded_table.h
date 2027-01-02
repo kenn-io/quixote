@@ -43,6 +43,7 @@ struct Shape {
   bool entry_nulls = true;     // There are entries without one.
   size_t empty = 1;            // This batch has no entries, and no texts.
   bool twice = false;          // Each text is in the dictionary twice.
+  size_t last = 0;             // So long is the text of the last entry, if not as long as the others.
   bool small_numbers = false;  // The numbers have 8 bits, and the query makes wider ones from them.
   bool registered = false;     // All numbers are checked before the queries.
   bool unaligned = false;      // Numbers and offsets begin at an odd address, as they may.
@@ -116,6 +117,8 @@ struct Coded {
         if (const int first = skipped + words / 2; shape.twice && w >= first && w - words / 2 >= skipped) {
           const int other = w - words / 2;
           bytes += bytes.substr(size_t(offsets[size_t(other)]), size_t(offsets[size_t(other) + 1] - offsets[size_t(other)]));
+        } else if (shape.last && w + 1 == skipped + words) {
+          bytes.append(shape.last, 'z');
         } else if (present) {
           bytes += std::string(size_t(Pick(0, shape.longest)), char('a' + w % 26)) + (Pick(0, 9) ? std::to_string(w) : "");
         }

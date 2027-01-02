@@ -174,12 +174,17 @@ void LongEntriesInLittleMemory() {
 // A text can be longer than the memory of the query, as long as its values are short. It stays with the application, and nobody copies it.
 void TextsLargerThanTheMemory() {
   const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
-  const Coded coded({.rows = 3000, .batches = 1, .words = 6, .longest = 8 << 20, .empty = 9}, 14);
-  Session much(runtime, uint64_t{1} << 29), little(runtime, 2 << 20);
-  for (auto* session : {&much, &little}) coded.AddTo(*session, "t");
-  CHECK(much.Sql("SELECT m FROM (SELECT max(octet_length(d)) AS m FROM t) q WHERE m > 3000000").Collect().num_rows() == 1);
-  for (const std::string sql : {"SELECT sum(CASE WHEN d = 'x' THEN 1 ELSE 0 END) AS n FROM t", "SELECT starts_with(d, 'a') AS a, count(*) AS n FROM t WHERE i < 4 GROUP BY a", "SELECT i, d LIKE '%1' AS a FROM t WHERE i % 700 = 3"})
-    CHECK(Both::Lines(little, sql) == Both::Lines(much, sql));
+  // In the second table one is long, and it comes right after short ones. In the third one most take a step of their own.
+  for (const Shape& shape : {Shape{.rows = 3000, .batches = 1, .words = 6, .longest = 8 << 20, .empty = 9}, Shape{.rows = 3000, .batches = 1, .words = 20, .entry_nulls = false, .empty = 9, .last = 8 << 20},
+                             Shape{.rows = 30000, .batches = 1, .words = 4000, .longest = 9000, .empty = 9}}) {
+    const Coded coded(shape, 14);
+    Session much(runtime, uint64_t{1} << 29), little(runtime, 2 << 20);
+    for (auto* session : {&much, &little}) coded.AddTo(*session, "t");
+    CHECK(much.Sql("SELECT m FROM (SELECT max(octet_length(d)) AS m FROM t) q WHERE m > 7000").Collect().num_rows() == 1);
+    for (const std::string sql : {"SELECT sum(CASE WHEN d = 'x' THEN 1 ELSE 0 END) AS n FROM t", "SELECT starts_with(d, 'a') AS a, count(*) AS n FROM t WHERE i < 4 GROUP BY a", "SELECT i, d LIKE '%1' AS a FROM t WHERE i % 700 = 3",
+                                  "SELECT sum(octet_length(replace(d, 'b', 'bcde'))) AS n FROM t"})
+      CHECK(Both::Lines(little, sql) == Both::Lines(much, sql));
+  }
 }
 
 // Who wants no rows gets none, and nobody asks the application for its table.
@@ -190,10 +195,23 @@ void NoRowsWithoutTheTable() {
   coded.table.look = nullptr;
   Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
   coded.AddTo(session, "t");
-  opened = 0;
-  for (const std::string sql : {"SELECT max(upper(d)) AS m FROM t LIMIT 0", "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k LIMIT 0"}) CHECK(!session.Sql(sql).Collect().num_rows());
-  CHECK(!opened);
-  CHECK(session.Sql("SELECT max(upper(d)) AS m FROM t").Collect().num_rows() == 1 && opened);
+  const std::string groups = "(SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k)";
+  for (const std::string& sql : std::vector<std::string>{"SELECT max(upper(d)) AS m FROM t", "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k", "SELECT upper(d) AS k FROM t UNION ALL SELECT lower(e) FROM t",
+                                "SELECT a.k, b.n FROM " + groups + " a JOIN (SELECT lower(e) AS k, count(*) AS n FROM t GROUP BY k) b ON a.k = upper(b.k)",
+                                "WITH c AS MATERIALIZED " + groups + " SELECT a.k, b.n FROM c a JOIN c b ON a.k = b.k AND a.n >= b.n",
+                                // Only two other parts read the first one.
+                                "WITH c AS MATERIALIZED " + groups + ", f AS MATERIALIZED (SELECT k, n + 1 AS n FROM c), g AS MATERIALIZED (SELECT k, n + 2 AS n FROM c) "
+                                "SELECT a.k, b.n FROM f a JOIN f b ON a.k = b.k JOIN g x ON x.k = a.k JOIN g y ON y.k = a.k",
+                                // Only the two recursions read the part that they share.
+                                "WITH RECURSIVE c AS MATERIALIZED " + groups + ", r AS (SELECT 1::BIGINT AS n UNION ALL SELECT r.n + 1 FROM r JOIN c ON c.n > r.n WHERE r.n < 2), "
+                                "s AS (SELECT 1::BIGINT AS n UNION ALL SELECT s.n + 1 FROM s JOIN c ON c.n > s.n WHERE s.n < 2) SELECT r.n FROM r JOIN s ON r.n = s.n"}) {
+    opened = 0;
+    CHECK(!session.Sql("SELECT * FROM (" + sql + ") q LIMIT 0").Collect().num_rows());
+    CHECK(!opened);
+    auto& values = detail::CountsOfEntryValues().values;
+    values = 0;
+    CHECK(session.Sql(sql).Collect().num_rows() && opened && values > 0);
+  }
 }
 
 // Here the values are many times as long as the texts, and the steps have to be as small as that.

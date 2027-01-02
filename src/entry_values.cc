@@ -6,6 +6,7 @@
 #include <cstring>
 #include <map>
 #include <ranges>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -105,10 +106,16 @@ class Rewriter {
     if (!known) known = Done{child, Rewrite(child)};
     return known->part;
   }
+  // Whether something that was visited reads this part. Nobody looks into a recursion, so that may read any.
+  bool Reads(const SharedResult* part) const { return recursion_ || reads_.contains(part); }
 
  private:
   JoinChild Rewrite(const JoinChild& child) {
     const auto& input = child.input;
+    for (const auto* stage = child.plan.get(); stage; stage = stage->upstream.get())
+      if (stage->row_limit == 0u) return child;  // Nobody even opens the tables below.
+    if (input->shared) reads_.insert(input->shared.get());
+    recursion_ |= input->iterate != nullptr;
     if (input->scan) return OfScan(child);
     if (const auto& join = input->join) {
       auto left = Visit(join->left), right = Visit(join->right);
@@ -133,7 +140,6 @@ class Rewriter {
     const auto& first = *stages.back();
     const auto& scan = *child.input->scan;
     if (const auto kind = Classify(first); kind != StageKind::Project && kind != StageKind::Aggregate) return child;
-    if (std::ranges::any_of(stages, [](const auto* stage) { return stage->row_limit == 0u; })) return child;  // Nobody even opens the table.
     // Right below a limit, the list is computed later too: see LimitBeforeSelect.
     if (!first.aggregate && (first.row_limit || (stages.size() > 1 && stages[stages.size() - 2]->row_limit && stages[stages.size() - 2]->order.empty()))) return child;
     const auto width = scan.schema().fields.size();
@@ -216,6 +222,8 @@ class Rewriter {
   struct Done { JoinChild old, part; };  // The old one keeps the addresses in use.
   std::map<std::pair<const Input*, const BoundPlan*>, std::optional<Done>> done_;
   std::map<std::pair<const ScanPlan*, size_t>, bool> few_;
+  std::set<const SharedResult*> reads_;
+  bool recursion_ = false;
 };
 
 constexpr uint64_t kStep = 4096;  // entries between two looks at whether the query goes on
@@ -257,14 +265,15 @@ class FixedValues {
   uint64_t next_ = 0;
 };
 
-// How many of the next texts make a step. Long ones would take too much memory at once.
+// How many of the next texts make a step. Long ones would take too much memory at once, so a text that is too long is a step by itself.
 template <class Get>
 uint64_t StepOf(uint64_t left, uint64_t limit, const EntryValue& value, const Get& get) {
   const auto most = std::clamp(double(limit) / 256, 16384.0, 1048576.0);
   uint64_t step = 0;
-  for (double bytes = 0; step < std::min(kStep, left) && (!step || bytes < most); ++step) {
+  for (double bytes = 0; step < std::min(kStep, left); ++step) {
     const StringValue text = get(step);
     bytes += (text ? double(text->size()) * value.times : 0) + value.bytes;
+    if (step && bytes > most) break;
   }
   return step;
 }
@@ -277,30 +286,39 @@ EntryResults ComputeEntries(const QueryState* query, const std::shared_ptr<Query
   const uint64_t rows = used ? used->size() : count;
   KernelScratch scratch(resource);
   scratch.query = query;
-  std::vector<Batch> parts;
-  std::vector<uint64_t> ends;  // of the parts
-  for (uint64_t done = 0; done < rows; ends.push_back(done)) {
+  // The values from `done` on, and how many these are.
+  const auto next = [&](uint64_t done) -> std::pair<Batch, uint64_t> {
     if (query && query->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "query cancelled");
-    if (!used) {
-      const auto step = std::min(kStep, rows - done);
-      parts.push_back(Project(budget, resource, scratch, plan, {&entries, 1}, done, step, {}, true));
-      done += step;
-      continue;
-    }
+    const auto of = [&](const Column& texts, uint64_t first, uint64_t step) { return std::pair(Project(budget, resource, scratch, plan, {&texts, 1}, first, step, {}, true), step); };
+    if (!used) return of(entries, done, std::min(kStep, rows - done));
     // A selection would take memory for all entries.
     const StringColumnView texts(entries);
     const auto get = [&](size_t i) { return texts.Get((*used)[done + i]); };
     const auto step = StepOf(rows - done, budget->state()->limit, value, get);
-    if (step == 1) {
-      // A long text is read where it is. It can be longer than the query's memory.
-      parts.push_back(Project(budget, resource, scratch, plan, {&entries, 1}, (*used)[done], 1, {}, true));
-    } else {
-      const auto taken = MakeStrings(budget, step, entries.offset_width, get);
-      parts.push_back(Project(budget, resource, scratch, plan, {&taken, 1}, 0, step, {}, true));
+    // A long text is read where it is. It can be longer than the query's memory.
+    return step == 1 ? of(entries, (*used)[done], 1) : of(MakeStrings(budget, step, entries.offset_width, get), 0, step);
+  };
+  CountsOfEntryValues().values.fetch_add(rows, std::memory_order_relaxed);
+  EntryResults out;
+  out.entries = rows;
+  if (!type.has_byte_offsets()) {
+    FixedValues values(budget, type, rows + 1);
+    for (uint64_t done = 0; done < rows;) {
+      const auto [some, step] = next(done);
+      values.Add(Columns(some)[0], step);
+      done += step;
     }
+    values.Add(of_null, 1);
+    out.values = std::move(values).Finish();
+    return out;
+  }
+  std::vector<Batch> parts;
+  std::vector<uint64_t> ends;  // of the parts
+  for (uint64_t done = 0; done < rows; ends.push_back(done)) {
+    auto [some, step] = next(done);
+    parts.push_back(std::move(some));
     done += step;
   }
-  CountsOfEntryValues().values.fetch_add(rows, std::memory_order_relaxed);
 
   // The values are asked for one after the other.
   size_t part = 0;
@@ -314,25 +332,16 @@ EntryResults ComputeEntries(const QueryState* query, const std::shared_ptr<Query
     const auto [column, row] = part_of(i);
     return !column.validity.size() || bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + row);
   };
-  EntryResults out;
-  out.entries = rows;
   out.only_null_gives_null = !is_valid(rows);
   for (uint64_t i = 0; i < rows && out.only_null_gives_null; ++i) out.only_null_gives_null = is_valid(i);
-  if (type.has_byte_offsets()) {
-    auto texts = MakeStrings(budget, rows + 1, type.offset_width(), [&](size_t i) -> StringValue {
-      const auto [column, row] = part_of(i);
-      return StringColumnView(column).Get(row);
-    });
-    out.values.validity = texts.validity;
-    texts.validity = {};  // A row whose value is NULL has no number.
-    out.texts = NestedColumns::MakeDictionary(budget, type, rows + 1, std::move(texts));
-    if (out.texts->dictionary_identity) out.texts->dictionary_identity->offsets_valid.store(true, std::memory_order_release);
-    return out;
-  }
-  FixedValues values(budget, type, rows + 1);
-  for (size_t p = 0; p < parts.size(); ++p) values.Add(Columns(parts[p])[0], ends[p] - (p ? ends[p - 1] : 0));
-  values.Add(of_null, 1);
-  out.values = std::move(values).Finish();
+  auto texts = MakeStrings(budget, rows + 1, type.offset_width(), [&](size_t i) -> StringValue {
+    const auto [column, row] = part_of(i);
+    return StringColumnView(column).Get(row);
+  });
+  out.values.validity = texts.validity;
+  texts.validity = {};  // A row whose value is NULL has no number.
+  out.texts = NestedColumns::MakeDictionary(budget, type, rows + 1, std::move(texts));
+  if (out.texts->dictionary_identity) out.texts->dictionary_identity->offsets_valid.store(true, std::memory_order_release);
   return out;
 }
 
@@ -396,7 +405,9 @@ EntryValueCounts& CountsOfEntryValues() {
 void ReadEntryValues(JoinChild& root, std::vector<SharedProducer>& producers) {
   Rewriter rewriter;
   root = rewriter.Visit(root);
-  for (auto& producer : producers) {
+  // A part reads only those before it.
+  for (auto& producer : producers | std::views::reverse) {
+    if (!rewriter.Reads(producer.result.get())) continue;
     auto part = rewriter.Visit({producer.input, producer.plan});
     producer.input = std::move(part.input);
     producer.plan = std::move(part.plan);
