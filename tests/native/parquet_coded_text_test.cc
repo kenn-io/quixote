@@ -138,7 +138,7 @@ void SameTextInBothForms() {
       auto found = coded.reader.ReadCoded(count, selection, coded.levels, coded.indices);
       if (found) {
         // All batches of a chunk refer to one dictionary. For rows that stay, the reader can also have found that their texts take less.
-        CHECK(Dictionary(*found) ? !dictionary || dictionary == found->children.get() : seed % 2 && !all);
+        CHECK(Dictionary(*found) ? !dictionary || dictionary == found->children.get() : seed % 2);
         if (Dictionary(*found)) dictionary = found->children.get();
         ++(Dictionary(*found) ? coded_batches : text_batches);
       } else {
@@ -198,7 +198,8 @@ void TextWhereNumbersTakeMore() {
     Reading reading(chunk, 200, part_rows);
     reading.reader.AllowCoded(part_rows, stay);
     reading.Prepare();
-    return reading.reader.ReadCoded(200, {}, reading.levels, reading.indices).has_value();
+    const auto found = reading.reader.ReadCoded(200, {}, reading.levels, reading.indices);
+    return found && Dictionary(*found);
   };
   // 200 rows with texts of one byte take 1,000 bytes, and the numbers 800 beside a dictionary of 24.
   const std::vector<std::string> letters{"a", "b", "c", "d"};

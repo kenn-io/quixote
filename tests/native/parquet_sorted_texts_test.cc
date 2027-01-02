@@ -123,6 +123,11 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   WriteParquet(session.Sql("SELECT CASE WHEN i BETWEEN 9000 AND 17999 THEN 'a' || i % 3 ELSE i % 200 || repeat('word ', 60) END AS few, i FROM range(20000) AS q(i)"), late_path, {.row_group_rows = 20000, .page_rows = 20000});
   session.RegisterQuery("late", ScanParquet(session, late_path));
   CHECK(dictionaries("SELECT few, i FROM late WHERE i + 0 >= 9000 ORDER BY i") == 1);
+  // Without a condition, too, the first rows can have other texts than the rest.
+  const auto first_path = (directory.path / "short_at_first.parquet").string();
+  WriteParquet(session.Sql("SELECT CASE WHEN i < 9000 THEN 'a' || i % 3 ELSE i % 200 || repeat('word ', 60) END AS few, i FROM range(20000) AS q(i)"), first_path, {.row_group_rows = 20000, .page_rows = 20000});
+  session.RegisterQuery("first", ScanParquet(session, first_path));
+  CHECK(dictionaries("SELECT few, i FROM first ORDER BY i") == 1);
   // Nothing keeps these.
   CHECK(dictionaries("SELECT few, count(*) AS n FROM t GROUP BY few") == 0);
 }

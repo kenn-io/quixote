@@ -1864,9 +1864,9 @@ Column ColumnReader::Coded(MutableBuffer numbers, size_t rows, bool has_nulls) {
 std::optional<Column> ColumnReader::ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
                                               std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
   const size_t rows = selection ? selection->size() : count;
-  // A condition on another column can leave only short or only long texts. Which ones these are is known once the numbers have been read.
-  const bool decides_later = selection && coded_stay_;
-  if (decides_later ? !coded_rows_ || !dictionary_indices_ || !count || !NumbersTakeLess(count, rows, static_cast<double>(MostTextBytes(1))) : !PaysCoded(count, rows)) return {};
+  // If the rows stay, it counts how long their texts are. The first rows of the part can have other ones, and so can those that a condition
+  // on another column drops. It is known once the numbers have been read. If even the longest texts would take less, there is no need to.
+  if (coded_stay_ ? !coded_rows_ || !dictionary_indices_ || !count || !NumbersTakeLess(count, rows, static_cast<double>(MostTextBytes(1))) : !PaysCoded(count, rows)) return {};
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet string row count");
   const uint32_t present = ReadLevels(count, levels);
   const bool has_nulls = present != count;
@@ -1889,7 +1889,7 @@ std::optional<Column> ColumnReader::ReadCoded(uint32_t count, std::optional<std:
   }
   rows_left_ -= count;
   page_left_ -= count;
-  if (decides_later && !NumbersTakeLess(count, {out, rows}))
+  if (coded_stay_ && !NumbersTakeLess(count, {out, rows}))
     return MakeStrings(budget_, rows, type_.offset_width(), [&](size_t i) { return out[i] == UINT32_MAX ? StringValue() : StringAt(string_dictionary_, out[i]); });
   return Coded(std::move(numbers), rows, has_nulls);
 }
