@@ -231,6 +231,9 @@ struct DistinctReducer {
 // for both global (K == 0) and grouped (K >= 1) plans, with adaptive per-operand
 // transition from local SwissTable to hash-partitioned SwissTable, optional L1
 // duplicate dropping, and single-run disk spill handoff.
+// The values of some rows as 64-bit lanes, equal ones with the same bits. Under a NULL there can be anything.
+void ReadLanes(const Type& type, const Vector& values, size_t count, Selection selection, int64_t* out);
+
 // How many different values `all` rows have, if `read` of them had so many `different` ones, and each row takes one of the values at random. The
 // repeats so far tell how many values there are. Without any, each row has one of its own. It can be too few: if most rows have one of a few
 // values and the others one of their own, or if the input is in order.
@@ -260,6 +263,10 @@ class DistinctState {
     const uint64_t most = values < kManyValues ? 128 : values < 4 * kManyValues || kind != DistinctParts::Kind::Number ? 256 : 512;
     return std::bit_floor(static_cast<size_t>(std::min({fit, values / kFewestValues, most})));
   }
+  // How many partitions to make and how many rows a block for each of them has, with so much free memory. Zero if that is too little.
+  // Each operand makes its own, often at the same time, so it gets its share of it.
+  static std::pair<size_t, size_t> ChooseParts(size_t contexts, std::optional<DistinctParts::Kind> kind, size_t row_bytes, uint64_t expected_rows,
+                                               size_t cache_bytes, uint64_t headroom);
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
   // Maximum total text bytes per distinct row in a staged chunk (StrRef uses uint32_t offsets).

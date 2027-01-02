@@ -173,6 +173,7 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> tables{0};  // How many contexts had groups, in the last merge.
   std::atomic<size_t> empty_sources{0};  // How many without groups have come to a merge of all contexts.
   std::atomic<size_t> places{0};  // How many contexts could group at the same time, in the end, if that began with one.
+  std::atomic<size_t> joined{0};  // How many contexts have given rows to PairCounts.
   // All contexts begin a table, however little memory there is. For tests that say which of them gets which rows.
   std::atomic<bool> all_begin{false};
 };
@@ -460,6 +461,8 @@ class GroupState {
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);
   void MergePartials(const Batch&);
+  // The hash that the rows with these keys have in the lookup of this table. Of a text it is the number that the table has given it.
+  uint64_t HashKeys(std::span<const int64_t> keys, std::span<const uint8_t> valid) const;
   // Adds one operand's reductions of its distinct values, by group, to the
   // aggregates of their slots: the summary's groups from `begin` to `end`.
   void AddDistinct(const GroupDistinctSummary&, size_t begin = 0, size_t end = SIZE_MAX);
@@ -469,6 +472,8 @@ class GroupState {
                         std::span<const uint8_t> valid, std::span<const uint32_t> hashes,
                         std::span<uint32_t> ids);
   uint64_t RadixKeyHash(size_t id, size_t first_keys = SIZE_MAX) const;  // Of all keys, or of so many.
+  // The keys of a group, also if it is a packed row. There can be several of these with the same keys.
+  void ReadKeys(size_t id, std::span<int64_t> keys, std::span<uint8_t> valid) const;
   // Looks up groups of `source` in this partition, whose lookup is `table`: sets `found` of each one whose key is here too.
   // Its hash is the lower half of its RadixKeyHash. Several threads can ask at once.
   void FindGroups(const SwissTable& table, swiss_util::TempVectorStack&, const GroupState& source, std::span<const uint32_t> ids,
@@ -480,6 +485,10 @@ class GroupState {
   // Removes the groups for which `dropped` returns true, in steps of at most so many groups. Begin with zero for `next` and `kept`,
   // and call it until it returns true. The state must not get more rows after that.
   bool DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped);
+  // Which group here has the same keys as this one of the other state. Makes it if there is none.
+  int64_t FindOrAdd(const GroupState& other, size_t id);
+  // Takes the texts that the keys of the other state have, for groups with its first keys.
+  void TakeTexts(GroupState& other);
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);
@@ -721,6 +730,7 @@ struct GroupContext {
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
   bool bitmap = false;
+  size_t pairs_seen = 0;  // See Pipeline::LookAtKeys.
   bool takes_part = false;  // Whether this context has one of the places for those that group. See Pipeline::MayGroup.
   // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, how many keys there seem to be in all, which is
   // infinite if nobody can say it, and which share of the rows of its last step started a group.

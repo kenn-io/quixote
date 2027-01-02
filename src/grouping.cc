@@ -1062,6 +1062,25 @@ void GroupState::CountPackedPrefixes(std::span<uint64_t> tuples, size_t tuple_wi
   }
 }
 
+int64_t GroupState::FindOrAdd(const GroupState& other, size_t id) {
+  const auto valid = other.Valid(id);
+  scratch.keys.assign(other.Key(id).begin(), other.Key(id).end());
+  uint64_t hash = 0;
+  for (size_t c = 0; c < key_count_; ++c) {
+    auto& key = scratch.keys[c];
+    if (valid[c] && InternedGroupKey(plan.keys[c]->type)) key = other.KeyDictionary(c) ? strings.Intern(other.KeyText(c, key)) : strings.Intern(other.strings, static_cast<size_t>(key));
+    hash = HashGroupKey(hash, key, valid[c]);
+  }
+  return FindOrInsert(scratch.keys, valid, hash);
+}
+
+void GroupState::TakeTexts(GroupState& other) {
+  strings = std::move(other.strings);
+  if (!other.HasKeyDictionaries()) return;
+  key_dictionaries_ = other.key_dictionaries_;
+  key_dictionaries_.resize(std::min(key_dictionaries_.size(), key_count_));
+}
+
 void GroupState::CountPrefixes(const GroupState& distinct, size_t begin, size_t end) {
   const auto counted = CountedKey(plan);
   for (size_t id = begin; id < end; ++id) {
@@ -2606,6 +2625,12 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
 }
 
+void GroupState::ReadKeys(size_t id, std::span<int64_t> keys, std::span<uint8_t> valid) const {
+  if (id >= hashes_.size()) return PackedLayout(key_count_).Decode(packed_rows_[id - hashes_.size()], keys, valid);
+  std::ranges::copy(Key(id), keys.begin());
+  std::ranges::copy(Valid(id), valid.begin());
+}
+
 uint64_t GroupState::RadixKeyHash(size_t id, size_t first_keys) const {
   std::array<int64_t, 4> decoded;
   std::array<uint8_t, 4> presence;
@@ -3084,6 +3109,19 @@ void GroupState::MergePartials(const Batch& batch) {
   }
 }
 
+uint64_t GroupState::HashKeys(std::span<const int64_t> keys, std::span<const uint8_t> valid) const {
+  // As in MapFixedKeys, if that is where the rows of this table go.
+  if (key_count_ <= 2 && std::ranges::all_of(plan.keys, [](const auto& key) {
+        return key->op == Op::Column && (key->type == Type::Int32 || key->type == Type::Int64 || key->type == Type::Date32);
+      })) {
+    const auto first = HashNumericGroupKey(keys[0], valid[0] != 0);
+    return key_count_ == 1 ? first : first ^ (HashNumericGroupKey(keys[1], valid[1] != 0) + 0x9e3779b9u + (first << 6) + (first >> 2));
+  }
+  uint64_t hash = 0;
+  for (size_t c = 0; c < key_count_; ++c) hash = HashGroupKey(hash, keys[c], valid[c] != 0);
+  return hash;
+}
+
 void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, size_t end) {
   const auto& keys = summary.keys;
   const auto& valid = summary.valid;
@@ -3092,15 +3130,9 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
   if (counts.empty()) return;
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
-  // Match MapFixedKeys's 32-bit hash function whenever MapFixedKeys owns this table's hashes_.
-  const bool fixed_int_hash = key_count_ <= 2 && std::ranges::all_of(plan.keys, [](const auto& key) {
-    return key->op == Op::Column &&
-           (key->type == Type::Int32 || key->type == Type::Int64 || key->type == Type::Date32);
-  });
   end = std::min(end, counts.size());
   for (size_t r = begin; r < end; ++r) {
     const size_t base = r * key_count_;
-    GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
       const bool present = valid[base + c] != 0;
       int64_t value = 0;
@@ -3114,18 +3146,8 @@ void GroupState::AddDistinct(const GroupDistinctSummary& summary, size_t begin, 
       }
       scratch.keys[c] = value;
       scratch.valid[c] = present;
-      if (!fixed_int_hash) hash = HashGroupKey(hash, value, present);
     }
-    if (fixed_int_hash) {
-      const uint32_t h0 = HashNumericGroupKey(scratch.keys[0], scratch.valid[0] != 0);
-      if (key_count_ == 2) {
-        const uint32_t h1 = HashNumericGroupKey(scratch.keys[1], scratch.valid[1] != 0);
-        hash = static_cast<uint32_t>(h0 ^ (h1 + 0x9e3779b9u + (h0 << 6) + (h0 >> 2)));
-      } else {
-        hash = h0;
-      }
-    }
-    const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
+    const auto id = FindOrInsert(scratch.keys, scratch.valid, HashKeys(scratch.keys, scratch.valid));
     for (size_t j = 0; j < reductions.size(); ++j) {
       const auto& reduction = *reductions[j].reduction;
       const size_t slot = reductions[j].slot;
