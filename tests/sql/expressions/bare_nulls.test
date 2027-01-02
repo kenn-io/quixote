@@ -173,7 +173,7 @@ true       true       true       true
 
 # As the key of a join, also where only the rows without a partner are left.
 query
-SELECT k, a FROM (SELECT CASE WHEN a > 0 THEN NULL END AS k, a FROM t) l LEFT JOIN (SELECT 'x' AS k, 1 AS other) r USING (k) WHERE other IS NULL ORDER BY a
+SELECT k::VARCHAR AS k, a FROM (SELECT CASE WHEN a > 0 THEN NULL END AS k, a FROM t) l LEFT JOIN (SELECT 'x' AS k, 1 AS other) r USING (k) WHERE other IS NULL ORDER BY a
 ----
 k utf8  a int32
 NULL    1
