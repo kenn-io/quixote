@@ -137,8 +137,9 @@ void ValuesThatGrow() {
   auto& values = detail::CountsOfEntryValues().values;
   for (const size_t threads : {1, 4}) {
     const Both both(coded, MakeTestRuntime({threads, 1, uint64_t{1} << 30}));
-    // How long the second one gets is not known from its constants, so it is computed for each row.
-    for (const auto& [sql, computed] : {std::pair("SELECT i, replace('" + std::string(30, 'a') + "' || d, 'a', '" + std::string(40, 'x') + "') AS x FROM t", true),
+    // The second one grows too much, and how long the third one gets is not known from its constants. So they are computed for each row.
+    for (const auto& [sql, computed] : {std::pair("SELECT i, replace('" + std::string(60, 'a') + "' || d, 'a', '" + std::string(15, 'x') + "') AS x FROM t", true),
+                                        std::pair("SELECT i, replace('" + std::string(30, 'a') + "' || d, 'a', '" + std::string(40, 'x') + "') AS x FROM t", false),
                                         std::pair("SELECT i, replace('" + std::string(30, 'a') + "' || d, 'a', d || d) AS x FROM t", false)}) {
       for (const uint64_t limit : computed ? std::vector<uint64_t>{1, 3} : std::vector<uint64_t>{128}) {
         values = 0;
@@ -150,6 +151,66 @@ void ValuesThatGrow() {
       }
     }
   }
+}
+
+// A constant that stands for NULL can be longer than all texts. No query may need more memory for it than its own rows take.
+void LongConstants() {
+  const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const auto text = [](size_t length, char of) { return "'" + std::string(length, of) + "'"; };
+  const Coded all({.rows = 30000, .batches = 1, .nulls = false, .entry_nulls = false, .empty = 9}, 41), some({.rows = 60000, .batches = 2}, 42),
+      many({.rows = 60000, .batches = 1, .words = 7000, .null_tenths = 9, .empty = 9}, 43);
+  struct Case {
+    const Coded& table;
+    std::string sql;
+    uint64_t limit;
+    bool computed;  // by the scan
+  };
+  for (const auto& [table, sql, limit, computed] : std::vector<Case>{
+           // No row is NULL, so nobody needs the 2 MiB.
+           {all, "SELECT i, coalesce(d, " + text(2 << 20, 'x') + ") AS x FROM t", 1 << 20, false},
+           // The rows of the second batch are all NULL.
+           {some, "SELECT i, coalesce(d, " + text(1000, 'x') + ") AS x FROM t", 3 << 20, true},
+           {some, "SELECT i, coalesce(d, " + text(1000, 'x') + ") AS x FROM t WHERE i % 20000 = 7", 3 << 20, true},
+           {some, "SELECT i, length(coalesce(d, " + text(1000, 'x') + ") || '!') AS x FROM t", 3 << 20, true},
+           // Most rows are NULL, and there are more entries than rows that pass.
+           {many, "SELECT i, length(coalesce(d, " + text(1000, 'x') + ") || '!') AS x FROM t WHERE i % 8 = 1", 3 << 20, true},
+           // These replacements multiply.
+           {all, "SELECT i, length(replace(replace(replace(d, 'a', " + text(8, 'b') + "), 'b', " + text(8, 'c') + "), 'c', " + text(8, 'd') + ")) AS x FROM t", 64 << 20, false}}) {
+    Session numbers(runtime, 256 << 20), texts(runtime, 256 << 20);
+    table.AddTo(numbers, "t");
+    texts.RegisterTable("t", numbers.Sql("SELECT * FROM t").Collect());
+    const auto answer = [&](const Session& session) {
+      detail::RowSums sums;
+      auto stream = session.Sql(sql).Stream({.memory_limit = limit});
+      while (const auto batch = stream.Next()) sums.Add(*batch);
+      return sums;
+    };
+    auto& values = detail::CountsOfEntryValues().values;
+    values = 0;
+    try {
+      const auto got = answer(numbers);
+      if ((values > 0) != computed) throw std::runtime_error(computed ? "the scan computes nothing" : "the scan computes it");
+      if (!got.SameRows(answer(texts))) throw std::runtime_error("another answer than with plain texts");
+    } catch (const std::exception& error) {
+      throw std::runtime_error(std::string(error.what()) + ": " + sql.substr(0, 60) + " … " + sql.substr(sql.size() - 40));
+    }
+  }
+}
+
+// All lists of a scan together take a part of the memory, and not each of them.
+void ListsShareTheirMemory() {
+  const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  const Coded coded({.rows = 100000, .batches = 1, .words = 2000, .nulls = false, .entry_nulls = false, .empty = 9}, 51);
+  auto& lists = detail::CountsOfEntryValues().lists;
+  const auto lists_with = [&](uint64_t limit) {
+    Session session(runtime, limit);
+    coded.AddTo(session, "t");
+    lists = 0;
+    (void)session.Sql("SELECT max(upper(d)) AS a, max(lower(d)) AS b, max(reverse(d)) AS c FROM t").Collect();
+    return lists.load();
+  };
+  // One takes about 50 kB.
+  CHECK(lists_with(uint64_t{1} << 28) == 3 && lists_with(2 << 20) == 2 && lists_with(1 << 20) == 1);
 }
 
 // The value of one entry does not fit into the memory. That must not matter if no row has the entry.
@@ -167,7 +228,7 @@ void AnEntryThatNoRowHas() {
   const auto text = [&](size_t entry) { return detail::StringValue(entry == 5 ? std::string_view(large) : std::string_view("cadaver").substr(entry % 7)); };
   const auto dictionary = detail::NestedColumns::MakeDictionary(budget, Type::Utf8, 100, detail::MakeStrings(budget, 100, 4, text));
   const auto of_null = detail::ValueOfNull(budget, &resource, value);
-  detail::SharedEntryResults shared;
+  detail::SharedEntryResults shared(std::make_shared<std::atomic<uint64_t>>(0));
   for (int again = 0; again < 2; ++again) CHECK(!shared.Get(nullptr, budget, value, of_null, *dictionary, 1000, 1000, 100000));
   const std::vector<uint32_t> numbers{1, 99, 1, 0, 2};
   auto copy = detail::MutableBuffer::Allocate(budget, numbers.size() * sizeof(uint32_t));
@@ -194,6 +255,8 @@ int main() {
     RUN(LongEntriesInLittleMemory());
     RUN(ValuesThatGrow());
     RUN(AnEntryThatNoRowHas());
+    RUN(LongConstants());
+    RUN(ListsShareTheirMemory());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

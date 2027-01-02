@@ -30,8 +30,9 @@ struct EntryResults {
 // `of_null` is the value of NULL.
 Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& of_null, const Column& rows,
                            uint64_t count, std::optional<std::span<const uint32_t>> selection, bool compact);
-// The same for texts that do not come as numbers.
-Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint64_t count);
+// The same for each row by itself, also of a column without numbers. With a selection, the column has only the rows inside.
+Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint8_t offset_width,
+                     uint64_t count, std::optional<std::span<const uint32_t>> selection);
 // In the first row.
 Column ValueOfNull(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value);
 
@@ -39,6 +40,12 @@ Column ValueOfNull(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
 // there, the others go on without.
 class SharedEntryResults {
  public:
+  // All of them in a scan count what they take together, which is a sixteenth of the memory limit at most.
+  using Bytes = std::shared_ptr<std::atomic<uint64_t>>;
+  explicit SharedEntryResults(Bytes bytes_of_lists) : bytes_of_lists_(std::move(bytes_of_lists)) {}
+  ~SharedEntryResults() { bytes_of_lists_->fetch_sub(taken_, std::memory_order_relaxed); }
+  SharedEntryResults(const SharedEntryResults&) = delete;
+  SharedEntryResults& operator=(const SharedEntryResults&) = delete;
   // Some of the `count` rows that a thread works on want the value, `asked` of them. Of all rows, `all_rows` have this dictionary, `entries`. Null if
   // the values are not there, because too few rows wanted them so far, or too few will, or because there is no memory for them. Then nobody
   // asks again.
@@ -50,6 +57,8 @@ class SharedEntryResults {
   enum class State : uint8_t { None, Busy, Ready, Never };
   std::atomic<State> state_{State::None};
   std::atomic<uint64_t> asked_{0}, seen_{0};
+  const Bytes bytes_of_lists_;
+  uint64_t taken_ = 0;
   EntryResults results_;
 };
 Column ValuesOfRows(const std::shared_ptr<QueryBudget>& budget, const EntryValue& value, const EntryResults& results, const Column& rows, uint64_t count);

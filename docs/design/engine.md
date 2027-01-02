@@ -697,8 +697,10 @@ A scan can compute a function of a text once for each entry of its dictionary
 column. It has the numbers of `t` and a dictionary of its own, or plain values for a
 function such as `length(t)`, so no step behind the scan knows of it. So far only Arrow
 tables do this. The allowed functions are in a list, because a value has to be the same
-for the same text at any time. The values for all entries are made when enough rows
-want them. Until then the scan computes only what the rows of a step need, and an entry
+for the same text at any time. An expression that can make a text more than 16 times as
+long, or 1 KiB longer, is left to the query. The values for all entries are made when
+enough rows want them, and if all that a scan has made take at most a sixteenth of the
+memory limit. Until then the scan computes only what the rows of a step need, and an entry
 that no row has never fails a query. Two entries can get the same value, as `A` and `a`
 do from `lower`. So different numbers can stand for equal texts. Every step that reads
 numbers has to look at the texts of the entries, or to check the dictionary for equal

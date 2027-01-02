@@ -54,7 +54,8 @@ bool ReadsText(const BoundExpr& e) {
   const auto reads = [](const auto& part) { return part && ReadsText(*part); };
   return reads(e.left) || reads(e.right) || reads(e.otherwise) || std::ranges::any_of(e.fields, reads);
 }
-// How much longer than the text in a column the texts are that the expression makes: so many times, and so many bytes more.
+// How much longer than the text in a column the texts are that the expression makes: so many times, and so many bytes more. Hardly any text
+// grows like that, above all not with several replacements one inside the other, which multiply.
 std::pair<double, double> Growth(const BoundExpr& e) {
   CheckStack();
   if (IsColumn(e)) return {1, 0};
@@ -71,14 +72,15 @@ std::pair<double, double> Growth(const BoundExpr& e) {
     // `text` is what the first one looks for. A regular expression can find each character, and one that is not there at the end.
     const auto length = double(e.right->text.size());
     const auto factor = e.op == Op::Replace ? std::max(1.0, length / double(std::max<size_t>(1, e.text.size()))) : 1 + length;
-    // Several of them one inside the other multiply, although hardly any text grows like that.
-    return {std::min(times * factor, 1e3), std::min(bytes * factor + length, 1e6)};
+    return {times * factor, bytes * factor + length};
   }
   add(e.right);
   add(e.otherwise);
   for (const auto& field : e.fields) add(field);
   return {times, bytes};
 }
+// With longer values the steps of a scan would be too small, and one value for NULL could be too much for the memory.
+constexpr double kMostTimes = 16, kMostBytes = 1024;
 bool IsLengthOfColumn(const BoundExpr& e) { return (e.op == Op::Length || e.op == Op::ByteLength) && IsColumn(*e.left); }
 
 // The column with texts that is all that the expression reads, if a scan can compute it once for each entry of a dictionary.
@@ -143,9 +145,10 @@ class Rewriter {
     const auto column = [&](const ExprPtr& e) -> ExprPtr {
       const auto text = OnlyText(*e, scan);
       if (!text || (IsLengthOfColumn(*e) && !read[*text]) || !HasFewEntries(scan, *text)) return e;
+      const auto [times, bytes] = Growth(*e);
+      if (times > kMostTimes || bytes > kMostBytes) return e;
       auto at = std::ranges::find_if(found, [&](const EntryValue& known) { return known.column == *text && BoundExprEqual(known.original, e); });
       if (at == found.end()) {
-        const auto [times, bytes] = Growth(*e);
         at = found.insert(at, {*text, RemapColumns(e, [](size_t) { return size_t{0}; }), e, times, bytes});
       }
       return std::make_shared<BoundExpr>(BoundExpr{Op::Column, e->type, e->nullable, width + static_cast<size_t>(at - found.begin())});
@@ -242,8 +245,10 @@ template <class Get>
 uint64_t StepOf(uint64_t left, uint64_t limit, const EntryValue& value, const Get& get) {
   const auto most = std::clamp(double(limit) / 256, 16384.0, 1048576.0);
   uint64_t step = 0;
-  for (double bytes = 0; step < std::min(kStep, left) && (!step || bytes < most); ++step)
-    if (const StringValue text = get(step)) bytes += double(text->size()) * value.times + value.bytes;
+  for (double bytes = 0; step < std::min(kStep, left) && (!step || bytes < most); ++step) {
+    const StringValue text = get(step);
+    bytes += (text ? double(text->size()) * value.times : 0) + value.bytes;
+  }
   return step;
 }
 
@@ -414,21 +419,7 @@ Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetRes
     // Most of these rows have an entry of their own.
     if (!selection || compact) {
       CountsOfEntryValues().values.fetch_add(asked, std::memory_order_relaxed);
-      const StringColumnView texts(rows);
-      const auto row_of = [&](size_t i) { return selection ? size_t{(*selection)[i]} : i; };
-      if (value.value->type.has_byte_offsets())
-        return ValuesOfTexts(budget, resource, value, MakeStrings(budget, asked, entries.offset_width, [&](size_t i) { return texts.Get(row_of(i)); }), asked);
-      const auto plan = PlanOf(value);
-      KernelScratch scratch(resource);
-      FixedValues values(budget, value.value->type, asked);
-      for (uint64_t done = 0; done < asked;) {
-        const auto get = [&](size_t i) { return texts.Get(row_of(done + i)); };
-        const auto step = StepOf(asked - done, budget->state()->limit, value, get);
-        const auto taken = MakeStrings(budget, step, entries.offset_width, get);
-        values.Add(Columns(Project(budget, resource, scratch, plan, {&taken, 1}, 0, step, {}, true))[0], step);
-        done += step;
-      }
-      return std::move(values).Finish();
+      return ValuesOfTexts(budget, resource, value, rows, entries.offset_width, count, selection);
     }
     used.reserve(asked);
     each([&](uint32_t number) { used.push_back(number); });
@@ -448,13 +439,31 @@ Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetRes
   });
 }
 
-Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint64_t count) {
+Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint8_t offset_width,
+                     uint64_t count, std::optional<std::span<const uint32_t>> selection) {
+  const auto plan = PlanOf(value);
   KernelScratch scratch(resource);
-  return Columns(Project(budget, resource, scratch, PlanOf(value), {&texts, 1}, 0, count, {}, true))[0];
+  const StringColumnView view(texts);
+  const auto text_of = [&](uint64_t i) { return view.Get(selection ? size_t{(*selection)[i]} : i); };
+  const uint64_t asked = selection ? selection->size() : count;
+  const auto values_of = [&](uint64_t begin, uint64_t rows) {
+    if (!selection && !Dictionary(texts)) return Columns(Project(budget, resource, scratch, plan, {&texts, 1}, begin, rows, {}, true))[0];
+    const auto taken = MakeStrings(budget, rows, offset_width, [&](size_t i) { return text_of(begin + i); });
+    return Columns(Project(budget, resource, scratch, plan, {&taken, 1}, 0, rows, {}, true))[0];
+  };
+  if (value.value->type.has_byte_offsets()) return values_of(0, asked);
+  // The texts on the way to a value of a fixed size can be long.
+  FixedValues values(budget, value.value->type, asked);
+  for (uint64_t done = 0; done < asked;) {
+    const auto step = StepOf(asked - done, budget->state()->limit, value, [&](uint64_t i) { return text_of(done + i); });
+    values.Add(values_of(done, step), step);
+    done += step;
+  }
+  return std::move(values).Finish();
 }
 
 Column ValueOfNull(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value) {
-  return ValuesOfTexts(budget, resource, value, MakeStrings(budget, 1, 4, [](size_t) -> StringValue { return {}; }), 1);
+  return ValuesOfTexts(budget, resource, value, MakeStrings(budget, 1, 4, [](size_t) -> StringValue { return {}; }), 4, 1, {});
 }
 
 Column ValuesOfRows(const std::shared_ptr<QueryBudget>& budget, const EntryValue& value, const EntryResults& results, const Column& rows, uint64_t count) {
@@ -475,7 +484,8 @@ const EntryResults* SharedEntryResults::Get(const QueryState* query, const std::
   const auto bytes = static_cast<double>(StringOffset(texts, texts.offset + entries.length) - StringOffset(texts, texts.offset));
   try {
     const auto takes = bytes * std::max(1.0, value.times) + (16 + value.bytes) * double(entries.length);
-    if (takes <= double(budget->state()->Available()) / 4 && takes <= double(budget->state()->limit) / 16) {
+    taken_ = static_cast<uint64_t>(takes);
+    if (bytes_of_lists_->fetch_add(taken_, std::memory_order_relaxed) + taken_ <= budget->state()->limit / 16 && takes <= double(budget->state()->Available()) / 4) {
       auto resource = std::make_shared<BudgetResource>(budget);
       results_ = ComputeEntries(query, budget, resource.get(), value, of_null, texts, entries.length, {});
       CountsOfEntryValues().lists.fetch_add(1, std::memory_order_relaxed);
@@ -487,6 +497,7 @@ const EntryResults* SharedEntryResults::Get(const QueryState* query, const std::
     if (error.code() == ErrorCode::Cancelled) throw;
     results_ = {};
   }
+  bytes_of_lists_->fetch_sub(std::exchange(taken_, 0), std::memory_order_relaxed);
   state_.store(State::Never, std::memory_order_release);
   return nullptr;
 }

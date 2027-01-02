@@ -38,7 +38,8 @@ struct Part {
 struct Shape {
   size_t rows = 1000, batches = 5;
   int words = 40, longest = 12;
-  bool nulls = true;           // There are rows without a text.
+  bool nulls = true;           // There are rows without a text, so many of ten.
+  int null_tenths = 1;
   bool entry_nulls = true;     // There are entries without one.
   size_t empty = 1;            // This batch has no entries, and no texts.
   bool twice = false;          // Each text is in the dictionary twice.
@@ -124,7 +125,7 @@ struct Coded {
       std::vector<int32_t> numbers;
       std::vector<uint8_t> small, row_valid(size_t(before + count + 7) / 8);
       for (int64_t r = 0; r < before + count; ++r) {
-        const bool present = r >= before && !empty && (!shape.nulls || Pick(0, 9));
+        const bool present = r >= before && !empty && (!shape.nulls || Pick(0, 9) >= shape.null_tenths);
         // There can be anything under a NULL.
         numbers.push_back(present ? Pick(0, words - 1) : 1 << 30);
         small.push_back(uint8_t(present ? numbers.back() : 255));

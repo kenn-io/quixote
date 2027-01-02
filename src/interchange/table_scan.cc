@@ -710,7 +710,7 @@ struct KeyColumn {
   std::shared_ptr<const Dictionary> MakeSharedDict(uint32_t id, std::shared_ptr<const NestedColumns> entries) const {
     auto made = std::make_shared<Dictionary>();
     made->entries = std::move(entries);
-    for (size_t i = 0; i < entry_values; ++i) made->values.push_back(std::make_unique<SharedEntryResults>());
+    for (size_t i = 0; i < entry_values; ++i) made->values.push_back(std::make_unique<SharedEntryResults>(bytes_of_lists));
     if (!filter_cache_min_ratio.empty()) {
       const uint64_t rows = slots[id].rows;
       const uint64_t n_entries = slots[id].entries;
@@ -831,6 +831,7 @@ struct KeyColumn {
   mutable std::atomic<uint64_t> retained_dicts_{0};
   std::vector<uint64_t> filter_cache_min_ratio;
   size_t entry_values = 0;         // How many the scan has.
+  SharedEntryResults::Bytes bytes_of_lists;
   std::vector<uint32_t> of_batch;  // Or kTexts, if the texts of the batch are read.
   bool has_any_dict = false;
   bool has_dicts = false;
@@ -1341,7 +1342,7 @@ class State final : public ScanState {
     for (size_t i = 0; i < outputs_.size(); ++i) {
       const auto& out = outputs_[i];
       const Column& col = (out.early ? c.first : c.later)[out.at];
-      if (out.value && IsText(out) && detail::Dictionary(col)) {
+      if (out.value && IsText(out)) {
         // How long the values are is known once they are there for all entries. Then they take memory only if they are written out.
         const auto& value = entry_values_[*out.value];
         if (const auto* const ready = ReadyValue(c, out); !ready) {
@@ -1846,7 +1847,7 @@ class State final : public ScanState {
     for (const auto column : wanted_outputs_) {
       if (const auto source = SourceOf(column); source != column) {
         auto* const key = wanted_key(source, false);
-        if (key) key->entry_values = entry_values_.size();
+        if (key) key->entry_values = entry_values_.size(), key->bytes_of_lists = bytes_of_lists_;
         const Wanted texts{source, key};
         const bool text = schema_.fields[column].type.has_byte_offsets();
         const bool early = !filtering_ || find(first, texts) != first.cend();
@@ -2036,7 +2037,11 @@ class State final : public ScanState {
   Column ValueOf(Context& c, const Output& output, std::optional<std::span<const uint32_t>> selection, bool* gathered = nullptr) {
     const auto& value = entry_values_[*output.value];
     const Column texts = At(output.early ? c.first : c.later, output.at, c.row);
-    if (!detail::Dictionary(texts)) return ValuesOfTexts(budget_, &resource_, value, texts, c.count);
+    const bool compact = selection && gathered;
+    if (!detail::Dictionary(texts)) {
+      if (compact) *gathered = true;
+      return ValuesOfTexts(budget_, &resource_, value, texts, texts.offset_width, c.count, compact ? selection : std::nullopt);
+    }
     const auto& dictionaries = output.early ? c.first_dicts : c.later_dicts;
     const auto* const dictionary = output.at < dictionaries.size() ? dictionaries[output.at].get() : nullptr;
     if (dictionary && *output.value < dictionary->values.size() && dictionary->Ascends()) {
@@ -2045,7 +2050,6 @@ class State final : public ScanState {
                                                                       c.count, key.DictRowsOfBatch(c.current.batch)))
         return ValuesOfRows(budget_, value, *results, texts, c.count);
     }
-    const bool compact = selection && gathered;
     if (compact) *gathered = true;
     return ValuesOfUsedEntries(budget_, &resource_, value, of_null_[*output.value], texts, c.count, selection, compact);
   }
@@ -2079,6 +2083,7 @@ class State final : public ScanState {
   const std::shared_ptr<const TableInMemory> table_;
   const Schema schema_;  // With the values of `entry_values_` behind the columns of the table.
   const std::vector<EntryValue> entry_values_;
+  const SharedEntryResults::Bytes bytes_of_lists_ = std::make_shared<std::atomic<uint64_t>>(0);
   const std::shared_ptr<QueryBudget> budget_;
   BudgetResource resource_;
   const bool filtering_;
@@ -2228,7 +2233,10 @@ class Plan final : public ScanPlan {
         for (size_t c = 0; c < columns.size(); ++c) all[columns[c]] = Columns(batch)[c];
         BudgetResource resource(budget);
         for (size_t v = 0; v < entry_values_.size(); ++v)
-          if (const auto c = table_->schema.fields.size() + v; c < wanted.size() && wanted[c]) all[c] = ValuesOfTexts(budget, &resource, entry_values_[v], all[entry_values_[v].column], count);
+          if (const auto c = table_->schema.fields.size() + v; c < wanted.size() && wanted[c]) {
+            const auto& texts = all[entry_values_[v].column];
+            all[c] = ValuesOfTexts(budget, &resource, entry_values_[v], texts, texts.offset_width, count, {});
+          }
         out.push_back({piece, MakeUncheckedBatch(budget, schema_, count, all)});
         missing -= count;
       });
