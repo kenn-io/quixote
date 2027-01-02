@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: MIT
 // A process may only have so many files open at the same time. Queries that run together have to get along with that, as none of them knows how many
 // the others need.
+#include <atomic>
+#include <cerrno>
 #include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include "batch.h"
+#include "open_files.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -36,7 +46,7 @@ class Room {
   rlimit before_;
 };
 
-constexpr int kQueries = 16;
+constexpr int kQueries = 24;  // More than files can be open.
 constexpr uint64_t kRows = 2000;
 // Two files with the numbers from `first` on. Each row has a long text, so a query cannot prepare all of them before somebody takes the first ones.
 std::string WriteFolder(Session& session, const std::filesystem::path& folder, uint64_t first) {
@@ -68,20 +78,70 @@ struct Reader {
   }
 };
 
-// Sixteen queries stand in the same two files.
+// Threads read twenty files of which most are closed, and others put new ones in their place meanwhile. Each read has to come from its own file.
+void AReadFindsItsFile(const std::filesystem::path& folder) {
+  constexpr int kFiles = 20, kThreads = 4, kSteps = 2000;
+  std::vector<std::string> paths;
+  for (int i = 0; i < kFiles; ++i) {
+    paths.push_back((folder / ("number" + std::to_string(i))).string());
+    std::ofstream(paths.back(), std::ios::binary).write(reinterpret_cast<const char*>(&i), sizeof i);
+  }
+  const auto open = [&](int i) {
+    const auto once = [&] { return ::open(paths[i].c_str(), O_RDONLY | O_CLOEXEC); };
+    int fd = once();
+    if (fd < 0 && detail::SharedDescriptor::MakeRoomAfter(errno)) fd = once();
+    if (fd < 0) throw std::runtime_error("cannot open a file");
+    return fd;
+  };
+  struct Place {
+    std::mutex mutex;
+    std::shared_ptr<detail::SharedDescriptor> file;
+  };
+  std::vector<Place> places(kFiles);
+  std::atomic<int> opened{0}, wrong{0}, failed{0};
+  const Room room(40);  // The files take a quarter, and while the threads open and close some, there can be twice as many for a moment.
+  std::vector<std::jthread> threads;
+  for (int t = 0; t < kThreads; ++t)
+    threads.emplace_back([&, t] {
+      std::mt19937 random(t);
+      for (int step = 0; step < kSteps; ++step) try {
+        const int i = static_cast<int>(random() % kFiles);
+        std::shared_ptr<detail::SharedDescriptor> file;
+        {
+          std::lock_guard lock(places[i].mutex);
+          if (!places[i].file || random() % 50 == 0) {
+            detail::SharedDescriptor::MakeRoom();
+            places[i].file = std::make_shared<detail::SharedDescriptor>(open(i), [&, i] { return ++opened, open(i); });
+          }
+          file = places[i].file;
+        }
+        // It holds the file for a while, so that a file that is closed too early is gone when it reads.
+        const detail::SharedDescriptor::Use use(*file);
+        for (int again = 0; again < 3; ++again) {
+          int got = -1;
+          if (::pread(use, &got, sizeof got, 0) != sizeof got || got != i) ++wrong;
+          std::this_thread::yield();
+        }
+      } catch (const std::exception&) { ++failed; }
+    });
+  threads.clear();
+  if (wrong || failed || !opened) throw std::runtime_error(std::to_string(wrong) + " wrong and " + std::to_string(failed) + " failed reads, and " + std::to_string(opened) + " files opened again");
+}
+
+// Many queries stand in the same two files.
 void QueriesShareTheirFiles(Session& session, const std::filesystem::path& folder) {
   const auto query = session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / "same", 7) + "')");
-  const Room room(10);
+  const Room room(20);
   std::vector<Reader> readers;
   for (int i = 0; i < kQueries; ++i) readers.emplace_back(query), readers.back().Next();
   for (auto& reader : readers) reader.Finish(7);
 }
 
-// Sixteen queries stand in two files each. No one may wait until another is done with its own, as the application could read them in any order.
+// Many queries stand in two files each. No one may wait until another is done with its own, as the application could read them in any order.
 void EachQueryHasItsOwnFiles(Session& session, const std::filesystem::path& folder) {
   std::vector<Query> queries;
   for (int i = 0; i < kQueries; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / std::to_string(i), uint64_t(i) * 1000) + "')"));
-  const Room room(10);
+  const Room room(20);
   std::vector<Reader> readers;
   for (const auto& query : queries) readers.emplace_back(query), readers.back().Next();
   for (int round = 0; round < 3; ++round) for (auto& reader : readers) reader.Next();
@@ -93,7 +153,7 @@ void AnotherFileInItsPlaceIsNoticed(Session& session, const std::filesystem::pat
   std::vector<Query> queries;
   for (int i = 0; i < kQueries; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / ("old" + std::to_string(i)), 0) + "')"));
   WriteFolder(session, folder / "new", 1000);
-  const Room room(10);
+  const Room room(20);
   std::vector<Reader> readers;
   for (const auto& query : queries) readers.emplace_back(query), readers.back().Next();
   for (int i = 0; i < kQueries; ++i) {
@@ -116,10 +176,13 @@ void AnotherFileInItsPlaceIsNoticed(Session& session, const std::filesystem::pat
 }  // namespace
 
 int main() {
+  // Whoever has started this program can have left files open. The limits here would be larger with them.
+  for (int fd = STDERR_FILENO + 1; fd < 1024; ++fd) ::close(fd);
   const auto folder = MakeTestDirectory("quixote-open-files");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{folder};
   Session session(Runtime::Make({2, 1, 1 << 30}), 8 << 20);
   EnableParquetSql(session);
+  RUN(AReadFindsItsFile(folder));
   RUN(QueriesShareTheirFiles(session, folder));
   RUN(EachQueryHasItsOwnFiles(session, folder));
   RUN(AnotherFileInItsPlaceIsNoticed(session, folder));
