@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// The first query that is faster with numbers for the texts of a table makes them, and later ones use them. The answers have to be those for the
+// The second query that is faster with numbers for the texts of a table makes them, and later ones use them. The answers have to be those for the
 // same texts without numbers, and nobody may need more memory, or wait longer, because the numbers are there.
 #include <algorithm>
 #include <array>
@@ -52,6 +52,10 @@ Table Shifted(const Session& session, const Table& table) {
     batches.push_back(detail::MakeBatch(budget, table.schema(), batch.num_rows() - 3, columns));
   }
   return Table::FromBatches(table.schema(), std::move(batches));
+}
+// The second time it makes the numbers.
+void Twice(const Session& session, const std::string& sql) {
+  for (int turn = 0; turn < 2; ++turn) (void)session.Sql(sql).Collect();
 }
 std::vector<std::string> Lines(const Table& table) {
   std::vector<std::string> lines;
@@ -114,7 +118,7 @@ void SameRows(size_t threads) {
     for (const auto* name : {"few", "empty", "many", "long", "alone", "short", "code", "nothing", "late"}) columns += std::string(", ") + name + " || '' AS " + name;
     (void)without.Execute("CREATE VIEW t AS SELECT i" + columns + ", v FROM rows");
     const auto want = Lines(without.Sql(query).Collect());
-    for (int turn = 0; turn < 3; ++turn)
+    for (int turn = 0; turn < 4; ++turn)
       if (Lines(with.Sql(query).Collect()) != want) throw std::runtime_error("other rows in turn " + std::to_string(turn) + ": " + query);
   }
 }
@@ -127,16 +131,21 @@ void MadeOnce() {
   session.RegisterTable("t", table);
   const auto all = table.batches().size();
   const auto run = [&](const std::string& sql) { (void)session.Sql(sql).Collect(); };
+  const auto twice = [&](const std::string& sql) { Twice(session, sql); };
   // Not for texts that are only read within a group, sorted, returned or stored, and not for a filter.
-  run("SELECT v, max(few) AS m FROM t GROUP BY v");
-  run("SELECT few, count(*) AS n FROM t WHERE i < 50 GROUP BY few");
-  run("SELECT few, i FROM t");
+  twice("SELECT v, max(few) AS m FROM t GROUP BY v");
+  twice("SELECT few, count(*) AS n FROM t WHERE i < 50 GROUP BY few");
+  twice("SELECT few, i FROM t");
   (void)session.Execute("CREATE TABLE stored AS SELECT * FROM t; CREATE TABLE changed AS SELECT i + 1 AS i, few FROM t");
   for (size_t c = kFew; c <= kNothing; ++c) CHECK(!Numbered(table, c));
+  // A single query leaves nothing behind.
+  const auto ledger = LedgerOf(session);
   run("SELECT few, count(*) AS n FROM t GROUP BY few");
+  CHECK(!Numbered(table, kFew) && !ledger->leftovers.bytes());
+  run("SELECT few, many, count(*) AS n FROM t GROUP BY few, many");
   CHECK(Numbered(table, kFew) == all && !Numbered(table, kMany));
-  run("SELECT many, long, count(*) AS n FROM t GROUP BY many, long");
-  run("SELECT empty, count(*) AS n FROM t GROUP BY empty");
+  twice("SELECT many, long, count(*) AS n FROM t GROUP BY many, long");
+  twice("SELECT empty, count(*) AS n FROM t GROUP BY empty");
   CHECK(Numbered(table, kMany) == all && Numbered(table, kLong) == all && Numbered(table, kEmpty) == all);
   const auto reading = [&](size_t column) { return detail::NumberedPiece::Reading(detail::PieceOf(table.batches().front(), column)); };
   CHECK(reading(kFew).width() == 1 && reading(kEmpty).width() == 1 && reading(kMany).width() == 2 && reading(kLong).width() == 2);
@@ -148,28 +157,79 @@ void MadeOnce() {
     CHECK(!counts.made && counts.read == all);
   }
   // Two bytes are at most 2/7 of a text with three letters and its offset, but more of one with two. And no text comes twice in the other one.
-  run("SELECT code, count(*) AS n FROM t GROUP BY code");
+  twice("SELECT code, count(*) AS n FROM t GROUP BY code");
   CHECK(Numbered(table, kCode) == all);
-  run("SELECT short, count(*) AS n FROM t GROUP BY short");
-  run("SELECT alone, count(*) AS n FROM t GROUP BY alone");
+  twice("SELECT short, count(*) AS n FROM t GROUP BY short");
+  twice("SELECT alone, count(*) AS n FROM t GROUP BY alone");
   CHECK(!Numbered(table, kShort) && !Numbered(table, kAlone));
   for (const auto column : {kShort, kAlone}) CHECK(detail::FindPieceOf(table.batches().front(), column)->IsHopeless());
-  // What they take, and that it goes with the table.
+  // What they take.
   uint64_t bytes = 0;
   for (const auto column : {kFew, kEmpty, kMany, kLong, kCode}) bytes += 100000 * reading(column).width();
-  const auto ledger = LedgerOf(session);
   CHECK(ledger->leftovers.bytes() > bytes && ledger->leftovers.bytes() < bytes + 400000 && runtime->stats().kept_bytes >= bytes);
 }
 
-void GoneWithTheTable() {
+// Numbers go with their batch, whatever ends it: the table, or a statement that changes its rows. A batch that stays as it is keeps them. And as long as
+// somebody reads the old rows, these keep theirs.
+void GoneWithTheBatch() {
   const auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
-  Session session(runtime, uint64_t{1} << 28);
-  session.RegisterTable("t", Rows(session, 50000));
-  (void)session.Sql("SELECT many, count(*) AS n FROM t GROUP BY many").Collect();
-  const auto ledger = LedgerOf(session);
-  CHECK(ledger->leftovers.bytes() >= 100000);
-  session.Unregister("t");
-  CHECK(!ledger->leftovers.bytes());
+  const std::string query = "SELECT many, count(*) AS n, sum(i) AS s FROM t GROUP BY many";
+  for (const std::string change : {"DROP TABLE t", "CREATE OR REPLACE TABLE t AS SELECT 1 AS i, 'one' AS many", "UPDATE t SET many = upper(many)", "DELETE FROM t WHERE i % 2 = 1", "DELETE FROM t",
+                                   "INSERT INTO t SELECT i + 50000, many FROM t WHERE i < 20000"})
+    for (const bool reads : {false, true}) {
+      Session session(runtime, uint64_t{1} << 28), plain(runtime, uint64_t{1} << 28);
+      const auto ledger = LedgerOf(session);
+      for (auto* some : {&session, &plain}) {
+        some->RegisterTable("rows", Rows(*some, 50000));
+        (void)some->Execute("CREATE TABLE t AS SELECT i, many FROM rows");
+        some->Unregister("rows");
+      }
+      const auto old = Lines(plain.Sql(query).Collect());
+      Twice(session, query);
+      const auto before = ledger->leftovers.bytes();
+      CHECK(before >= 100000);
+      // The stream holds the rows that the table had.
+      auto stream = session.Sql("SELECT i, many FROM t").Stream();
+      uint64_t seen = reads ? stream.Next()->num_rows() : 0;
+      if (!reads) stream.Close();
+      for (auto* some : {&session, &plain}) (void)some->Execute(change);
+      if (reads) {
+        CHECK(ledger->leftovers.bytes() >= 100000);
+        while (const auto batch = stream.Next()) seen += batch->num_rows();
+        CHECK(seen == 50000);
+        stream.Close();
+      }
+      const bool some_stay = change.starts_with("INSERT");
+      const auto after = ledger->leftovers.bytes();
+      if (some_stay ? !after || after > before : after != 0) throw std::runtime_error(std::to_string(after) + " of " + std::to_string(before) + " bytes are left after " + change);
+      if (change.starts_with("DROP")) continue;
+      for (int turn = 0; turn < 3; ++turn) CHECK(Lines(session.Sql(query).Collect()) == Lines(plain.Sql(query).Collect()));
+    }
+  CHECK(!LedgerOf(Session(runtime, 1 << 20))->leftovers.bytes());
+}
+
+// Queries that begin at the same time make one dictionary together. Where one of them makes the numbers of a batch, the others read its texts.
+void TogetherFromTheStart() {
+  const auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
+  Session session(runtime, uint64_t{1} << 27);
+  const std::string query = "SELECT many, count(*) AS n FROM t GROUP BY many";
+  const auto all = Rows(session, 40000);
+  for (int turn = 0; turn < 10; ++turn) {
+    const auto table = Shifted(session, all);
+    session.RegisterTable("t", table);
+    const auto want = Lines(session.Sql(query).Collect());
+    std::atomic<bool> wrong{false};
+    std::vector<std::thread> threads;
+    for (int thread = 0; thread < 4; ++thread) threads.emplace_back([&] { wrong = wrong || Lines(session.Sql(query).Collect()) != want; });
+    for (auto& thread : threads) thread.join();
+    if (wrong || Numbered(table, kMany) != table.batches().size()) throw std::runtime_error(std::to_string(wrong) + " wrong, " + std::to_string(Numbered(table, kMany)) + " of " + std::to_string(table.batches().size()) + " batches have numbers in turn " + std::to_string(turn) + (detail::FindPieceOf(table.batches().front(), kMany)->IsHopeless() ? ", hopeless" : ""));
+    const detail::NumberedTexts* texts = nullptr;
+    for (const auto& batch : table.batches()) {
+      const detail::NumberedPiece::Reading reading(detail::PieceOf(batch, kMany));
+      CHECK(!texts || texts == reading.texts().get());
+      texts = reading.texts().get();
+    }
+  }
 }
 
 // The numbers go when a query needs the memory, and come again.
@@ -180,6 +240,7 @@ void GivenBack() {
   session.RegisterTable("t", table);
   const std::string query = "SELECT many, count(*) AS n FROM t GROUP BY many";
   const auto want = Lines(session.Sql(query).Collect());
+  (void)session.Sql(query).Collect();
   const auto ledger = LedgerOf(session);
   const auto all = table.batches().size();
   CHECK(Numbered(table, kMany) == all);
@@ -203,7 +264,7 @@ void NeverTooMany() {
   const auto ledger = LedgerOf(session);
   // Those of each column take 800 kB, and all may have 2 MiB.
   for (const auto* column : {"a", "b", "c"}) {
-    (void)session.Sql(std::string("SELECT ") + column + ", count(*) AS n FROM t GROUP BY " + column).Collect();
+    Twice(session, std::string("SELECT ") + column + ", count(*) AS n FROM t GROUP BY " + column);
     CHECK(ledger->leftovers.bytes() <= (32 << 20) / 16);
   }
   CHECK(ledger->leftovers.bytes() > 1600000);
@@ -217,7 +278,7 @@ void LittleMemory() {
   const auto run = [&](const Table& table, const std::string& query, uint64_t limit) {
     Session session(runtime, limit);
     session.RegisterTable("t", table);
-    try { (void)session.Sql(query).Collect(); }
+    try { Twice(session, query); }
     catch (const EngineError& error) { if (error.code() != ErrorCode::ResourceLimit) throw; return false; }
     return true;
   };
@@ -242,7 +303,7 @@ void NoneIsKept() {
   Session session(MakeTestRuntime(options), uint64_t{1} << 28);
   const auto table = Rows(session, 50000);
   session.RegisterTable("t", table);
-  (void)session.Sql("SELECT few, count(*) AS n FROM t GROUP BY few").Collect();
+  Twice(session, "SELECT few, count(*) AS n FROM t GROUP BY few");
   CHECK(!Numbered(table, kFew) && !LedgerOf(session)->leftovers.bytes());
 }
 
@@ -256,6 +317,7 @@ void TwoRuntimes() {
   {
     Session first(MakeTestRuntime({2, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
     first.RegisterTable("t", table);
+    Twice(first, query);
     want = Lines(first.Sql(query).Collect());
     CHECK(Numbered(table, kMany) == table.batches().size());
     CHECK(Lines(second.Sql(query).Collect()) == want && !LedgerOf(second)->leftovers.bytes());
@@ -364,7 +426,7 @@ void AtTheSameTime() {
   CHECK(!wrong);
   ledger->leftovers.GiveBack();
   CHECK(!ledger->leftovers.bytes());
-  (void)session.Sql(queries[0]).Collect();
+  Twice(session, queries[0]);
   CHECK(Numbered(table, kFew) == table.batches().size());
 }
 }  // namespace
@@ -374,7 +436,8 @@ int main() {
     RUN(SameRows(1));
     RUN(SameRows(4));
     RUN(MadeOnce());
-    RUN(GoneWithTheTable());
+    RUN(GoneWithTheBatch());
+    RUN(TogetherFromTheStart());
     RUN(GivenBack());
     RUN(NeverTooMany());
     RUN(LittleMemory());

@@ -262,8 +262,8 @@ much as is still free there, so that other programs get their share. It
 only keeps what still fits within `memory_limit` beside the memory that queries
 use and results hold, and no query fails or spills to disk because of it.
 
-The runtime also keeps something for tables in memory. If a query groups by a text
-column, joins on it or counts its different values, it numbers the texts, unless most of
+The runtime also keeps something for tables in memory. The second query that groups by a
+text column, joins on it or counts its different values numbers the texts, unless most of
 them are different. Later queries on the column then often take less than half the time.
 The numbers take at most two sevenths of the texts, and a sixteenth of `memory_limit` for
 all tables. They go back when a query needs the room, and with the table.
