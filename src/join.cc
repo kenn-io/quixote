@@ -4468,7 +4468,7 @@ class GraceJoin {
       auto& file = build ? part.build : part.probe;
       auto& reader = build ? build_reader_ : probe_reader_;
       const auto& input = build ? plan_.right.plan->schema : left_schema_;
-      auto batch = NextRows(reader, *file, input);
+      auto batch = reader.Next(*file, input, budget_);
       if (!batch) {
         file.reset();
         reader = {};
@@ -4529,17 +4529,21 @@ class GraceJoin {
   }
 
   // The next rows of a file. With little memory they lie in pieces of a few hundred bytes, and each task for a read takes longer than to
-  // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one. The build side does not
-  // use this: there, the size of a piece says how closely a chunk can fill the memory.
+  // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one.
+  // Not for the build side: there, the size of a piece says how closely a chunk can fill the memory. And not for rows that need much more
+  // memory than their bytes on disk once they are here, which are those without a key and those with nothing but Booleans.
   std::optional<Batch> NextRows(SpillReader& reader, const SpillFile& file, const Schema& schema) const {
-    if (std::ranges::any_of(schema.fields, [](const Field& field) { return field.type.is_nested(); }) || (steps_.one_piece && steps_.one_piece()))
-      return reader.Next(file, schema, budget_);
+    const auto nested = [](const Field& field) { return field.type.is_nested(); };
+    const auto one_bit = [](const Field& field) { return field.type == Type::Boolean; };
+    if (std::ranges::any_of(schema.fields, nested) || std::ranges::all_of(schema.fields, one_bit)) return reader.Next(file, schema, budget_);
     const auto begin = reader.offset();
     try {
       std::pmr::vector<Batch> pieces(r_);
       reader.Next(file, schema, budget_, std::min<uint64_t>(64 << 10, budget_->state()->limit / 32), pieces);
       if (pieces.empty()) return {};
-      return pieces.size() == 1 ? pieces.front() : JoinBatches(budget_, pieces);
+      if (pieces.size() == 1) return pieces.front();
+      if (steps_.refuses && steps_.refuses()) throw EngineError(ErrorCode::ResourceLimit, "refused by a test");
+      return JoinBatches(budget_, pieces);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
     }

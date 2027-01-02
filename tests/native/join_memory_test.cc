@@ -441,7 +441,7 @@ void FewerRowsIfMemoryIsRefused() {
 }
 
 // With little memory, a join writes its rows to disk in many small pieces. It reads as many of them at once as make a batch of a useful
-// size, and not each one with a read that is much larger than the piece. If there is no memory for that, it takes one alone.
+// size, and not each one with a read that is much larger than the piece.
 void ReadsManySmallPieces(const std::filesystem::path& disk) {
   Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
   const std::string text = " CASE WHEN range % 11 > 0 THEN 'text ' || range % 977 END AS ";
@@ -466,19 +466,10 @@ void ReadsManySmallPieces(const std::filesystem::path& disk) {
     // One by one, it would be 15 times as much as it has written. The pieces of the build side still are read like that.
     CHECK(written > 300'000 && read < 5 * written);
   }
-  const auto usual = join.Run(sums("FULL JOIN"));
-  CHECK(!usual.failed);
-  size_t failures = 0;
-  for (size_t i = 0; i < 40; ++i) {
-    const auto got = join.Run(sums("FULL JOIN"), 1 + usual.asked * i / 40);
-    CHECK(got.failed || got.rows == usual.rows);
-    failures += got.failed;
-  }
-  std::cout << "  " << failures << " of 40 refusals among " << usual.asked << " requests end the query" << std::endl;
-  CHECK(failures < 30);  // It was 14 here. But which requests these are depends on the sizes of a system.
 }
 // If the build side does not fit, a join reads its left rows several times, and keeps notes of those that have a partner. With a limit it
-// stops behind the last row that anybody wants. How many pieces a read takes depends on the memory, so it can stop in another place each time.
+// stops behind the last row that anybody wants. If there is no memory to join the pieces that a read has found, it goes back and takes only
+// one. So it can stop in another place each time.
 void StopsInAnotherPlace(const std::filesystem::path& disk) {
   Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
   // With so few keys, the build side cannot be divided.
@@ -486,8 +477,8 @@ void StopsInAnotherPlace(const std::filesystem::path& disk) {
   const auto right = tables.Sql("SELECT range % 3 AS k, CASE WHEN range % 50 = 0 THEN range * 7919 % 1511 ELSE 100000 END AS n, 'text ' || range AS u FROM range(18000)").Collect();
   static std::minstd_rand random;
   struct Steps {
-    Steps() { join_replay_steps.one_piece = [] { return random() % 3 == 0; }; }
-    ~Steps() { join_replay_steps.one_piece = nullptr; }
+    Steps() { join_replay_steps.refuses = [] { return random() % 3 == 0; }; }
+    ~Steps() { join_replay_steps.refuses = nullptr; }
   } const steps;
   for (const auto type : {JoinType::Left, JoinType::LeftSemi, JoinType::LeftAnti}) {
     const MakeQuery make = [&](Session& session) {
@@ -501,6 +492,36 @@ void StopsInAnotherPlace(const std::filesystem::path& disk) {
       const auto got = Refusals{.a = left, .b = right, .limit = 420 << 10, .disk = disk}.Run(make);
       CHECK(!got.failed && got.rows == expected);
     }
+  }
+}
+// To read many pieces at once may not take memory that the join needs. So it works with about as little as if each were read alone.
+void JoinedPiecesNeedNoMoreMemory(const std::filesystem::path& disk) {
+  Session tables(MakeTestRuntime({1, 1, 256 << 20}), 64 << 20);
+  std::string wide;
+  for (int c = 0; c < 24; ++c) wide += ", range AS w" + std::to_string(c);
+  const struct { const char* name; std::string left, right; } cases[]{
+      // Most rows have no key, and each of them gets an empty value for each of the wide columns.
+      {"no key", "SELECT CASE WHEN range % 50 = 0 THEN range % 7 END::INTEGER AS k FROM range(60000)", "SELECT (range + 7)::INTEGER AS k" + wide + " FROM range(3000)"},
+      // Eight rows have a byte on disk, and each row two bytes for the notes of whether it has a partner.
+      {"Booleans", "SELECT range % 5000 > 0 AS k FROM range(200000)", "SELECT range < 0 AS k, repeat('text ', 20) || range AS u FROM range(6000)"}};
+  for (const auto& [name, left, right] : cases) {
+    const auto a = tables.Sql(left).Collect(), b = tables.Sql(right).Collect();
+    const auto least = [&, &left = a, &right = b](bool alone) {
+      const MakeQuery make = [&](Session& session) {
+        return session.FromTable(left).Join(session.FromTable(right), {"k"}, {"k"}, JoinType::Left).GroupBy({Lit(int64_t{1}).Alias("one")}, {CountRows()});
+      };
+      join_replay_steps.always = true, join_replay_steps.refuses = alone ? +[] { return true; } : nullptr;
+      uint64_t less = 64 << 10, enough = 16 << 20;
+      while (enough - less > enough / 50) {
+        const auto middle = (less + enough) / 2;
+        (Refusals{.a = left, .b = right, .limit = middle, .disk = disk}.Run(make).failed ? less : enough) = middle;
+      }
+      join_replay_steps.always = false, join_replay_steps.refuses = nullptr;
+      return enough;
+    };
+    const auto one = least(true), many = least(false);
+    std::cout << "  " << name << ": " << one << " bytes with one piece at a time, " << many << " with many" << std::endl;
+    CHECK(many < one + one / 10);
   }
 }
 }  // namespace
@@ -520,6 +541,7 @@ int main() {
     RUN(MoreMemoryNeverFails(disk));
     RUN(ReadsManySmallPieces(disk));
     RUN(StopsInAnotherPlace(disk));
+    RUN(JoinedPiecesNeedNoMoreMemory(disk));
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
