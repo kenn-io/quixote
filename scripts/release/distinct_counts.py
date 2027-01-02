@@ -76,7 +76,7 @@ def work() -> None:
                         if runs[-1][0] > 1000:
                             break
                 written = runtime.stats()["total_spilled_bytes"] >> 20
-            print(json.dumps((runs, written)), flush=True)
+            print(json.dumps((runs, written // len(runs))), flush=True)
 
 
 def best(runs: list[tuple]) -> tuple[float, float] | None:
@@ -128,7 +128,7 @@ def main(old: str, new: str, *groups: str) -> int:
                 times = f"{before[0]:6.0f} {now[0]:6.0f}  x{now[0] / before[0]:.2f}" if before and now else "no times"
                 found = " and ".join("/".join(sorted({str(run[2]) for run in side})) for side in runs)
                 print(f"{says:7} {kind if kind == 'number' else kind + ' letters':10} {different:9,} different, {order:7} {query}, {threads:2} threads, "
-                      f"{f'{limit} MiB' if limit else 'default'}: {times}, to disk {to_disk[0]} and {to_disk[1]} MiB, {found}", flush=True)
+                      f"{f'{limit} MiB' if limit else 'default'}: {times}, to disk per run {to_disk[0]} and {to_disk[1]} MiB, {found}", flush=True)
         ratios.sort()
         print(f"{group}: {len(ratios)} cases that both answer", end="")
         print(f", the middle one takes {ratios[len(ratios) // 2]:.2f} times as long, the best {ratios[0]:.2f}, the worst {ratios[-1]:.2f}" if ratios else "", flush=True)
