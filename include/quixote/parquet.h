@@ -102,6 +102,12 @@ struct ParquetScanOptions {
   // the files do not all have it, with one type. Names that differ in upper and lower case only are one column,
   // unless one of the files has two of them. Then each is a column of its own.
   bool union_by_name = false;
+  // Without `columns`: behind the columns of the files, one for each folder name=value in their paths, such as year=2024, in the
+  // order of the folders. For a file that the application opens, RandomAccessFile::name() is the path. Over all files, a column is
+  // an Int64 if all values are whole numbers without a zero in front, a Date32 if all are dates such as 2024-05-31, and else a
+  // Utf8. The value __HIVE_DEFAULT_PARTITION__ is NULL, and %2F is a slash. A column of the files with the same name is not read.
+  // The scan fails if the files do not all have the same names of folders. With `union_by_name`, the column is NULL there.
+  bool hive_partitioning = false;
 };
 // Scan the files of a table. If `columns` are given, `files` can be empty: a table without rows.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options);

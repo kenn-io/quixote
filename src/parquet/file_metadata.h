@@ -297,13 +297,13 @@ struct TableFile {
   size_t number = 0;  // its place in the list
   // What it calls each column of the scan, if not all files do that alike, see CommonColumns. Otherwise a column has the same name.
   const std::vector<std::optional<std::string>>* names = nullptr;
-  const std::string* path = nullptr;  // As the query has it, for `filename_column`.
+  const std::vector<Value>* behind = nullptr;  // Its values for the columns `behind` the others.
 };
-// With a `filename_column`, a last column of this name holds the path of each file.
+// The columns `behind` the others are in no file. Each file has one value for each of them in its TableFile.
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false, bool each_whole = false, const std::string& filename_column = {});
+                                        bool binary_as_string = false, bool each_whole = false, std::span<const Field> behind = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.

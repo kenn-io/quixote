@@ -161,6 +161,8 @@ S|list_reverse_sort,array_reverse_sort|value:l,nulls:t?|l
 S|list_unique,array_unique,list_count|value:l|I
 S|list_has_any,array_has_any,list_has_all,array_has_all|a:l,b:l|B
 S|list_intersect,array_intersect|a:l,b:l|l
+S|list_inner_product,list_dot_product,array_inner_product,array_dot_product,list_negative_inner_product,list_negative_dot_product,array_negative_inner_product,array_negative_dot_product,list_cosine_similarity,array_cosine_similarity,list_cosine_distance,array_cosine_distance,list_distance,array_distance|a:l,b:l|f
+S|list_norm,array_norm|value:l|f
 S|list_transform,list_apply,array_transform,array_apply,apply|value:l,fn:g|l
 S|list_filter,array_filter,filter|value:l,predicate:g|l
 S|array_to_string|value:l,separator:t|t
@@ -221,8 +223,8 @@ T|range,generate_series|start:i,stop:i,step:i?|
 T|range,generate_series|start:d,stop:d,step:v|
 T|range,generate_series|start:d,stop:d,step:t|
 T|unnest|value:l|
-T|read_parquet|path:t,binary_as_string:B?,filename:a?,union_by_name:B?|
-T|read_parquet|paths:l,binary_as_string:B?,filename:a?,union_by_name:B?|
+T|read_parquet|path:t,binary_as_string:B?,filename:a?,hive_partitioning:B?,union_by_name:B?|
+T|read_parquet|paths:l,binary_as_string:B?,filename:a?,hive_partitioning:B?,union_by_name:B?|
 T|read_vortex|path:t|
 T|read_vortex|paths:l|
 )";
