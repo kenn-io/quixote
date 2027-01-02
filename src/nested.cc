@@ -1503,12 +1503,15 @@ std::optional<Vector> TryEvaluateNestedIn(KernelScratch& scratch, size_t slot, c
                                           std::span<const Column> batch, uint64_t begin, uint64_t count,
                                           Selection selection, std::optional<Vector>& eval_left,
                                           std::pmr::vector<std::optional<Vector>>& eval_cands) {
-  if (count == 0 || (selection && selection->empty())) {
+  const uint64_t active = selection ? selection->size() : count;
+  if (active == 0) {
     auto& out = scratch.slots[slot];
     out.values.assign(count, 0);
     out.validity.assign((count + 7) / 8, 0);
     return Vector{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data()), out.validity.data()};
   }
+  // Packing and indexing many 1-row constants only pays off once a batch has enough rows to amortize setup.
+  if (active < 64 && expr.fields.size() > 16 && !scratch.constant_nested) return std::nullopt;
 
   auto* resource = scratch.slots.get_allocator().resource();
   auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
