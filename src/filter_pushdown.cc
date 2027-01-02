@@ -600,7 +600,7 @@ class Pusher {
     bool all = true, same = true;
     const bool compares = OnlyCompares(*condition);
     VisitColumnRefs(*condition, [&](size_t c) {
-      all = all && c < columns.size() && !(groups && !SameInGroup(columns[c]->type, compares));
+      all = all && c < columns.size() && !(groups && !SameInGroup(columns[c]->type, compares)) && !IsWholeColumn(*columns[c]);
       same = same && all && columns[c]->op == Op::Column && columns[c]->column == c;
     });
     if (!all) return nullptr;

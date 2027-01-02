@@ -720,6 +720,9 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
 // The largest value, without its sign, that an integer expression can have by its types and literals.
 Int128 LargestInteger(const BoundExpr&);
+// Whether only a whole column can be computed this way: what makes or reads the key of a list, struct or map, and the parts of a
+// series. It can be no part of another expression, so it must not take the place of a column in one.
+bool IsWholeColumn(const BoundExpr&);
 // Whether the expression has no more than `room` nodes, where a shared one counts each time. A pass that puts expressions
 // in place of columns needs a limit: each of some nested selects can use a column twice.
 bool IsShort(const BoundExpr&, int& room);
@@ -764,6 +767,9 @@ struct ScanProjection {
   bool scalar_reduction = false;
   bool grouped_reduction = false;
   std::span<const std::shared_ptr<const BoundExpr>> predicates{};
+  // Each is a condition on one physical column that all rows pass which the consumer needs. The scan may leave out others if it knows them
+  // without a look at each row, and hands on the rest.
+  std::vector<std::shared_ptr<const BoundExpr>> hints;
   // Physical columns whose output slots receive Int64 byte lengths or UTF-8 character lengths.
   // Filter slots continue to see the original column.
   std::vector<size_t> byte_lengths;

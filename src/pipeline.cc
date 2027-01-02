@@ -1050,6 +1050,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       parts.kept_tables = output_->kept_tables;
       parts.end_row = RowsEnd();
       if (filtered_) parts.wanted_rows = FirstRows();
+      for (const JoinTextKeys* join = output_->text_keys.get(); join; join = join->above.get())
+        for (const auto& key : join->keys) if (key.condition) parts.hints.push_back(key.condition);
       scan_ = input_->scan->Open(budget_, parts, contexts, runtime_filters_);
       if ((output_->may_stop & OutputState::kCaller) && !plan_->aggregate && !plan_->single_row) scan_->CallerMayStop();
       // A limit directly above tells the scan how many rows it needs. Behind a join, nobody knows that.
@@ -1065,7 +1067,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
              scan_->EnableKeyOrderCheck(key));
       }
       if (input_->scan->IsInMemory() && !groups_.empty() && !has_distinct_ && !Page() && !SumPredicate() &&
-          RadixGroupState::Eligible(*plan_, groups_.size(), false, false) &&
+          RadixGroupState::Eligible(*plan_, groups_.size(), false) &&
           std::ranges::any_of(plan_->keys, [](const auto& k) {
             return k->op == Op::Column && k->type.has_byte_offsets();
           })) {
@@ -1441,7 +1443,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     context.kept_rows += rows;
     if (radix_active_.load(std::memory_order_relaxed) || !context.state || census_->Done()) return false;
     const auto& state = *context.state;
-    if (&state.plan != plan_.get() || state.compact_sums() || state.DistinctWords()) return false;
+    if (&state.plan != plan_.get() || state.DistinctWords()) return false;
     if (InOrder(state) && !OutOfOrder()) return false;
     census_->Add(context);
     return census_->ManyGroups(input_rows_, groups_.size());
@@ -2115,7 +2117,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!next.rows || next.rows > remaining)
         throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
       if (prune_ranges_) {
-        if (next.first_in_group) groups_[index].range_begin = groups_[index].state->size();
+        // Without one if the partitions have its groups: the row groups can be in order, but not the rows in them.
+        if (next.first_in_group && groups_[index].state) groups_[index].range_begin = groups_[index].state->size();
         end_of_range = next.last_in_group;
       }
       count = next.rows;
@@ -2447,12 +2450,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           !has_distinct_ &&
           // Tuples that fit a word are counted faster by a sort.
           groups_[index].state && groups_[index].state->PackedRows() <= groups_[index].state->size() / 2 &&
-          RadixGroupState::Eligible(*plan_, groups_.size(), false, SumPredicate() != nullptr)) {
+          RadixGroupState::Eligible(*plan_, groups_.size(), false)) {
         groups_[index].input_rows += rows_added;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
         const size_t threshold = GroupsForPartitions();
-        if (!g.compact_sums() && (many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
+        if ((many_groups || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
             (!InOrder(g) || out_of_order_.load(std::memory_order_relaxed) == Known::Yes) && !TablesPay() && !FewTablesPay() &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();
@@ -7713,7 +7716,7 @@ struct ProbeKey {
 };
 // Follows a key of one side of a join through projections and left-side join outputs to the scan or the host's
 // source that gives it. Removing a row early must preserve every expression that would have run on that row.
-std::optional<ProbeKey> FindProbeKey(const JoinChild& side, size_t column) {
+std::optional<ProbeKey> FindProbeKey(const JoinChild& side, size_t column, bool texts = false) {
   const JoinChild* probe = &side;
   for (;;) {
     const auto& plan = *probe->plan;
@@ -7721,7 +7724,7 @@ std::optional<ProbeKey> FindProbeKey(const JoinChild& side, size_t column) {
     const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide); };
     if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) return {};
     const auto* e = plan.values[column].get();
-    if (!KeyLanes::Of(e->type)) return {};
+    if (texts ? !e->type.has_byte_offsets() : !KeyLanes::Of(e->type)) return {};
     // The join may compare a larger integer type than that of the column. Each value stays the same then.
     if (e->op == Op::Cast && e->type.integer_bits() && e->left->type.integer_bits() &&
         (e->left->type.is_unsigned_integer() ? e->left->type.integer_bits() < e->type.integer_bits()
@@ -7737,6 +7740,21 @@ std::optional<ProbeKey> FindProbeKey(const JoinChild& side, size_t column) {
     if (column >= nested->left.plan->schema.fields.size()) return {};
     probe = &nested->left;
   }
+}
+const Type& KeyType(const JoinPlan& join, size_t key) { return join.left.plan->schema.fields[join.left_keys[key]].type; }
+// Beside those of `above`, which the same scan gives. A join without such keys has an empty list of its own, because it writes into what it gets.
+std::shared_ptr<JoinTextKeys> BindTextKeys(const JoinPlan& join, const std::shared_ptr<JoinTextKeys>& above) {
+  auto keys = above ? std::make_shared<JoinTextKeys>() : nullptr;
+  for (size_t k = 0; CanFilterProbe(join.type) && k < join.left_keys.size(); ++k) {
+    const auto& type = KeyType(join, k);
+    if (!type.has_byte_offsets()) continue;
+    const auto found = FindProbeKey(join.left, join.left_keys[k], true);
+    if (!found || !found->input->scan) continue;
+    if (!keys) keys = std::make_shared<JoinTextKeys>();
+    keys->keys.push_back({k, found->column, type});
+  }
+  if (keys) keys->above = above;
+  return keys;
 }
 // The filters by key for the scan below one side of a join, whose rows can go if the other side does not have their keys.
 std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinChild& side, std::span<const size_t> keys) {
@@ -7759,7 +7777,7 @@ JoinBounds BindSourceBounds(const JoinPlan& join) {
     const auto found = FindProbeKey(join.left, join.left_keys[k]);
     if (!found || !found->input->bounds) continue;
     // The table of a host only hears of keys that are compared as one of these.
-    const auto& type = join.left.plan->values[join.left_keys[k]]->type;
+    const auto& type = KeyType(join, k);
     if (type != Type::Int64 && type != Type::Int32 && type != Type::Date32) continue;
     out.source = found->input->bounds;
     out.keys.push_back({k, out.source->keys.size()});
@@ -9317,6 +9335,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = CanFilterProbe(join->type) ? BindRuntimeFilters(join->left, join->left_keys) : nullptr;
     if (probe_filters) probe_filters->downstream = filters;
+    left->text_keys = BindTextKeys(*join, output->text_keys);
     // A shared part does not wait for the join.
     const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
     const auto only_row = pairs ? std::make_shared<OnlyRow>(built) : nullptr;
