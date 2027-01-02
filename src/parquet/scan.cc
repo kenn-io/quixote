@@ -2827,7 +2827,7 @@ static uint64_t PartsOfSize(int64_t rows, int64_t most, uint64_t parts) {
 // Into how many parts a row group with the `most` rows goes, and the others into parts of that size, so that contexts which take one part
 // after the other end at about the same time. With whole row groups, ten of them take two rounds with eight contexts, and in the second one six
 // contexts have nothing to do. Each further part repeats the share `again` of the work of a row group. `usual` is the number otherwise, and it
-// stays if another one saves less than a seventh of the time.
+// stays if another one saves less than a tenth of the time.
 static uint64_t EvenParts(std::span<const int64_t> rows, int64_t most, size_t contexts, double again, uint64_t usual) {
   const auto time = [&](uint64_t parts) {
     uint64_t all = 0;
@@ -2836,7 +2836,7 @@ static uint64_t EvenParts(std::span<const int64_t> rows, int64_t most, size_t co
     return static_cast<double>(rounds) / static_cast<double>(parts) * (1 + static_cast<double>(parts - 1) * again);
   };
   auto best = usual;
-  auto least = 0.85 * time(usual);
+  auto least = 0.9 * time(usual);
   for (auto parts = usual + 1; parts <= 4 * usual + 12; ++parts)
     if (const auto now = time(parts); now < least) best = parts, least = now;
   return best;
@@ -2913,10 +2913,10 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   auto even = usual;
   // Behind a limit, more readers would read rows that nobody needs. And an application that reads its files itself gets no further requests.
   if (contexts > 2 && !plan_.positions && !plan_.ReadsHostFiles() && end_row_ == UINT64_MAX && wanted_rows_ == UINT64_MAX) {
-    // Two contexts decompress the page at a boundary, and each decodes the dictionaries anew. Both count twice: when they counted once or not at
-    // all, text columns took up to a third more CPU time for nothing, and files with large dictionaries up to eight times as long.
+    // Two contexts decompress the page at a boundary, and each decodes the dictionaries anew. Without the dictionaries in this, files with very
+    // large ones took up to eight times as long. With both at twice their bytes, 32 threads gained nothing from 24 row groups, and now a fifth.
     const auto paging = plan_.PagingOf(*largest, selected_);
-    const auto again = 2 / static_cast<double>(paging.pages) + 2 * static_cast<double>(paging.dictionaries) / static_cast<double>(std::max<uint64_t>(paging.stored, 1));
+    const auto again = 1 / static_cast<double>(paging.pages) + static_cast<double>(paging.dictionaries) / static_cast<double>(std::max<uint64_t>(paging.stored, 1));
     even = EvenParts(surviving, largest->rows, contexts, again, usual);
   }
   if (survivors > contexts / 2 && even == usual) return split_ahead(survives);
