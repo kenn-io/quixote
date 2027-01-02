@@ -1076,6 +1076,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     decimal_product_ = has_distinct_ ? std::nullopt : BindDecimalProduct(*plan_);
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);
     FindLongTexts(projection);
+    BeginProjectCap();
     if (!eof_ && plan_->aggregate && groups_.empty() && std::ranges::any_of(plan_->values,
         [](const auto& value) { return value->op == Op::Collect; })) PrepareCollections();
     direct_scan_agg_ = scan_ && plan_->aggregate && groups_.empty() && contexts > 1 &&
@@ -1094,10 +1095,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // joined first, which leaves few locks.
     direct_table_rows_ = input_->table && !plan_->aggregate && !collect_ && contexts > 1 && !plan_->row_limit &&
                          !plan_->ExtendsRows() && !plan_->emit_row_position && !output_->ordered_output && output_->internal_sink && !output_->cutoff &&
-                         HandsOnTexts() && !replay_ && !spill_ && !eof_ && GathersRows() && (!plan_->predicates.empty() || !JoinsSeveral());
+                         HandsOnTexts() && !replay_ && !spill_ && !eof_ && GathersRows() && (!plan_->predicates.empty() || !JoinsSeveral()) &&
+                         may_project_ == contexts_ && project_step_ == UINT64_MAX;
     if ((direct_table_agg_ || direct_table_rows_) && !SliceTable()) direct_table_agg_ = direct_table_rows_ = false;
     takes_rows_ = input_->channel && contexts > 1 && !plan_->row_limit && !spill_ && !texts_ && !replay_ && !eof_ &&
                   plan_->keys.empty() && plan_->distinct == BoundPlan::Distinct::None &&
+                  may_project_ == contexts_ && project_step_ == UINT64_MAX &&
                   (plan_->aggregate ? !has_distinct_ && !distinct_ && !PassesGroups() && !KeepsRowByPlace(*plan_) && collections_.empty()
                                     : !plan_->ExtendsRows() && !plan_->emit_row_position);
     if (direct_table_rows_) {
@@ -1202,6 +1205,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   ScanResult NextScanned(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) {
+    if (project_step_ < max_rows) max_rows = project_step_;
     if (texts_) {
       auto& taken = texts_->taken[index] = texts_->Next();
       const auto share = static_cast<double>(MakingShare());
@@ -1634,17 +1638,20 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     bool end_of_range = false;
     NumericPartitions* numeric = nullptr;
     const bool keeps_rows = KeepsRows();
-    bool wake_after_lock = false, turn_moved = false, resumes = false;
+    bool wake_after_lock = false, turn_moved = false, resumes = false, free_scratch = false;
     struct WakeGuard {
+      Pipeline& self;
       QueryState& query;
-      const bool &all, &busy;
+      size_t index;
+      const bool &all, &busy, &free_scratch;
       ~WakeGuard() {
+        if (free_scratch) self.FreeScratch(self.locals_[index]);
         if (all) query.Wake();
         else if (busy) query.WakeBusy();
       }
     };
     {
-      WakeGuard wake_guard{query, wake_after_lock, turn_moved};
+      WakeGuard wake_guard{*this, query, index, wake_after_lock, turn_moved, free_scratch};
       StateLock lock(*this);
       if (output_->stopped) return InvokeResult::Finished;
       // The runtime ends the query as soon as it has the error. Cancelled would be another one.
@@ -1900,8 +1907,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         // A filtered scan may finish later row groups while an earlier one is
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
-        slot = ordered_.FreeSlot(index, few_wait_ && OneMoreCanWait(index) ? locals_.size() * RowsHeldBack() : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
+        // When wide projections or filters cap concurrent contexts, bound live steps to `may_project_`.
+        // Always let one context holding the next ordered slice proceed when none is active so ordered output cannot deadlock.
+        if (may_project_ < locals_.size() && !locals_[index].finished) {
+          const auto next = scan_ ? scan_->NextOrdinal(index) : std::nullopt;
+          const bool next_turn = scan_ && ordered_.ordered() && !ordered_.front_ready() && active_ == 0 &&
+                                 (!next || *next == ordered_.next());
+          if (!next_turn && ordered_.count() + in_flight >= may_project_) {
+            ordered_waiting_ = true;
+            free_scratch = true;
+            if (ordered_.front_ready() || output_->batch) return output_->BlockProducer();
+            has_own_rows = HasOwnRows(index);
+            return InvokeResult::Waiting;
+          }
+        }
+        slot = ordered_.FreeSlot(index, few_wait_ && OneMoreCanWait(index) ? locals_.size() * RowsHeldBack() : 0);
         bool full = !ahead_ && ordered_.full(output_->Unread() + in_flight);
         if (ahead_ && scan_) {
           const auto next = scan_->NextOrdinal(index);
@@ -2070,6 +2091,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           // The last active reader wakes context zero if it is waiting to start a flush.
           if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
           if (eof_ && !active_) wake_all = true;
+          if (may_project_ < locals_.size() && std::exchange(ordered_waiting_, false)) wake_all = true;
         }
         if (wake_all) query.Wake();
         remaining -= std::min(remaining, next.rows);
@@ -2531,12 +2553,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         ordered_.Publish(slot, std::move(result), bytes);
         // This context can take the rows to the next stage at once. If they went out only when it comes here again, without
         // work, all others would be woken for them.
-        if ((input_->channel || (scan_ && !plan_->row_limit)) && TakeWaiting(DrainOrdered())) turn_moved = true;
+        if ((input_->channel || (scan_ && !plan_->row_limit) || may_project_ < locals_.size()) && TakeWaiting(DrainOrdered()))
+          turn_moved = true;
       }
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
       if (locals_[index].apart.empty()) --active_;
       if (WithFewTables() && LetMoreGroup()) wake_all = true;
+      if (may_project_ < locals_.size() && std::exchange(ordered_waiting_, false)) wake_all = true;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
       if (eof_ && !active_) wake_all = true;
@@ -3177,9 +3201,47 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // What a row that comes out takes, without the bytes of its texts.
   uint64_t FixedRowBytes() const {
     uint64_t bytes = 1;
-    for (const auto& field : plan_->schema.fields)
-      bytes += 1 + (field.type.has_byte_offsets() ? field.type.offset_width() : (ValueBitWidth(field.type) + 7) / 8);
+    for (const auto& field : plan_->schema.fields) {
+      const auto& type = field.type;
+      bytes += 1 + (type.is_nested() ? 2 * sizeof(int64_t)
+                                     : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
+    }
     return bytes;
+  }
+  // Newly allocated fixed bytes per output row. Unfiltered pass-through columns share input buffers and cost zero.
+  uint64_t NewRowBytes() const {
+    if (plan_->aggregate) return 0;
+    if (!plan_->predicates.empty() || filtered_) return FixedRowBytes();
+    return MadeRowBytes();
+  }
+  uint64_t ProjectBudget(uint64_t row_bytes) const {
+    const uint64_t limit = budget_->state()->limit;
+    uint64_t overhead = output_->sink_bytes;
+    if (output_->retained_rows) {
+      const uint64_t retained = row_bytes > limit / output_->retained_rows ? limit : output_->retained_rows * row_bytes;
+      overhead = overhead > limit - retained ? limit : overhead + retained;
+    }
+    const uint64_t usable = limit > overhead ? limit - overhead : 0;
+    return std::max(usable, limit / 4) / 4;
+  }
+  // Caps concurrent projection contexts for wide non-Parquet inputs instead of shrinking narrow steps.
+  // Only shrinks the step when even one full batch of newly allocated columns exceeds the stage budget.
+  void BeginProjectCap() {
+    may_project_ = contexts_;
+    project_step_ = UINT64_MAX;
+    if (plan_->aggregate || (input_->scan && input_->scan->CountsReaders())) return;
+    const uint64_t row_bytes = NewRowBytes();
+    if (!row_bytes) return;
+    const uint64_t step = std::max<uint64_t>(1, ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
+    const uint64_t budget = ProjectBudget(row_bytes);
+    const uint64_t step_bytes = row_bytes > UINT64_MAX / step ? UINT64_MAX : step * row_bytes;
+    may_project_ = std::clamp<size_t>(budget / std::max<uint64_t>(step_bytes, 1), 1, contexts_);
+    if (may_project_ == 1 && step_bytes > budget && !KeepsRows())
+      project_step_ = std::clamp<uint64_t>(budget / row_bytes, 1, step);
+    if (may_project_ < contexts_ || project_step_ != UINT64_MAX) {
+      direct_unordered_ = false;
+      gathered_.reset();
+    }
   }
   // Whether the texts that come out are those of the input, each at most once. Then they are no longer than what the stage reads.
   bool HandsOnTexts() const {
@@ -3968,8 +4030,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     if (eof_) return {};
-    auto count = std::min<uint64_t>(spillable ? remaining : ReadAheadSettings().step_rows.load(std::memory_order_relaxed),
-                                    current_->num_rows() - position_);
+    const uint64_t step = spillable ? remaining : std::min<uint64_t>(ReadAheadSettings().step_rows.load(std::memory_order_relaxed), project_step_);
+    auto count = std::min<uint64_t>(step, current_->num_rows() - position_);
     if (count && KeepsRows()) {
       count = texts_->alone ? 0 : RowsWithRoom(index, *current_, position_, count, next_ordinal_);
       if (!count) return {};
@@ -3999,6 +4061,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // If the next stage takes rows in any order, it gets the batches as they are once the query has much of its memory.
       work.joined = unbound_ && joined_rows_ && (output_->kept_tables || !MemoryIsShort());
       if (work.joined) most = joined_rows_;
+      if (!plan_->aggregate) most = std::min(most, step);
     }
     const size_t most_batches = work.joined ? 1024 : 33;
     const auto joined_bytes = [&](const Batch& batch) { return static_cast<double>(batch.num_rows()) * joined_row_bytes_ + static_cast<double>(NeededTexts(batch)); };
@@ -7142,7 +7205,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   static constexpr std::size_t kScanAhead = 16;
   const bool filtered_;
   const bool few_wait_;  // Whether rows that a filter has left can wait for their turn without a look at the memory.
-  const bool scan_ahead_, direct_unordered_;
+  const bool scan_ahead_;
+  bool direct_unordered_;
+  size_t may_project_ = 0;
+  uint64_t project_step_ = UINT64_MAX;
   bool only_numbers_ = false;  // Whether all texts that come from the scan are numbers of dictionary entries, and stay numbers in the next step.
   std::unique_ptr<ReadAhead> ahead_;
   std::unique_ptr<LongTexts> texts_;  // Only if this stage makes some. Guarded by mutex_.

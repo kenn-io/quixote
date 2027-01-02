@@ -491,6 +491,84 @@ void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
     }
   }
 }
+// Wide non-Parquet scans cap concurrent contexts (and single-context steps when needed) to the query budget,
+// so 50-column filters, projections, and Parquet writes fit at tight limits across many contexts.
+void WideNonParquetScanFitsTightLimits() {
+  struct Nowhere final : parquet_write::WriteFile {
+    void Write(std::span<const std::byte>) override {}
+    void Finish() override {}
+    void RequestCancel() noexcept override {}
+  };
+  const auto select_cols = [](int count) {
+    std::string cols = "i";
+    for (int k = 1; k < count; ++k) cols += ", i + " + std::to_string(k) + " AS c" + std::to_string(k);
+    return cols;
+  };
+  const auto [runtime, order] = ChosenOrder::Make({16, 2, 256 << 20});
+  const std::string sql50_filter = "SELECT " + select_cols(50) + " FROM range(500000) AS t(i) WHERE i % 10 > 0";
+  const std::string sql50_proj = "SELECT " + select_cols(50) + " FROM range(500000) AS t(i)";
+  for (uint64_t seed = 0; seed < 2; ++seed) {
+    order->Seed(seed);
+    order->LetSomeWait(seed % 2 ? 50 : 1);
+    Session session(runtime, 8 << 20);
+    auto stream = session.Sql(sql50_filter).Stream();
+    CHECK(order->TakeAll(stream) == 450'000);
+  }
+  for (uint64_t seed = 0; seed < 2; ++seed) {
+    order->Seed(seed);
+    order->LetSomeWait(seed % 2 ? 50 : 1);
+    Session session(runtime, 8 << 20);
+    auto stream = session.Sql(sql50_proj).Stream();
+    CHECK(order->TakeAll(stream) == 500'000);
+  }
+  const std::string sql12 = "SELECT " + select_cols(12) + " FROM range(500000) AS t(i) WHERE i % 10 > 0";
+  for (uint64_t seed = 0; const uint64_t limit_mib : {20u, 64u}) {
+    order->Seed(seed);
+    order->LetSomeWait(seed++ % 2 ? 50 : 1);
+    Session session(runtime, limit_mib << 20);
+    auto write = parquet_write::StartWrite(session.Sql(sql12), std::make_shared<Nowhere>(), {.row_group_rows = 65'536}, {});
+    order->RunAll();
+    CHECK(write.WaitFor(std::chrono::milliseconds(0)));
+    write.Finish();
+  }
+}
+
+// Wide filters over in-memory tables and channels cap concurrent contexts, while unfiltered pass-through
+// columns are priced at zero so adding one narrow column does not split small batches.
+void WideTableAndChannelFilterFitManyContexts() {
+  std::string cols = "i AS c0";
+  for (int k = 1; k < 50; ++k) cols += ", i + " + std::to_string(k) + " AS c" + std::to_string(k);
+  const auto table = Session(MakeTestRuntime({1, 1, 256 << 20}), 256 << 20)
+                         .Sql("SELECT " + cols + " FROM range(300000) AS t(i)")
+                         .Collect();
+  const auto [runtime, order] = ChosenOrder::Make({16, 2, 256 << 20});
+  for (uint64_t seed = 0; const uint64_t limit_mib : {8u, 16u}) {
+    order->Seed(seed);
+    order->LetSomeWait(seed++ % 2 ? 50 : 1);
+    Session session(runtime, limit_mib << 20);
+    session.RegisterTable("wide", table);
+    auto stream = session.Sql("SELECT * FROM wide WHERE c0 % 10 > 0").Stream();
+    CHECK(order->TakeAll(stream) == 270'000);
+  }
+  const std::string chan_sql = "SELECT * FROM (SELECT " + cols + " FROM range(300000) AS t(i)) WHERE c0 % 10 > 0";
+  for (uint64_t seed = 0; const uint64_t limit_mib : {8u, 16u}) {
+    order->Seed(seed);
+    order->LetSomeWait(seed++ % 2 ? 50 : 1);
+    Session session(runtime, limit_mib << 20);
+    auto stream = session.Sql(chan_sql).Stream();
+    CHECK(order->TakeAll(stream) == 270'000);
+  }
+  // Unfiltered projection passing 50 wide columns through and adding one 1-byte boolean keeps a 512-row batch whole.
+  const auto small = Session(MakeTestRuntime({1, 1, 64 << 20}), 64 << 20)
+                         .Sql("SELECT " + cols + " FROM range(512) AS t(i)")
+                         .Collect();
+  const auto narrow_rt = MakeTestRuntime({1, 1, 64 << 20});
+  Session narrow_session(narrow_rt, 64 << 20);
+  narrow_session.RegisterTable("small_wide", small);
+  const auto out = narrow_session.Sql("SELECT *, TRUE AS flag FROM small_wide").Collect({.memory_limit = 64 << 10});
+  CHECK(out.batches().size() == 1 && out.num_rows() == 512);
+}
+
 // The scan of such a source does not say whether rows can wait. So a stream only lets them wait if each context has plenty of memory.
 void OtherSourcesNeedNoMore() {
   const auto [runtime, order] = ChosenOrder::Make({8, 2, 256 << 20});
@@ -536,5 +614,7 @@ int main() {
   RUN(ListsNeedTheirWholeRowGroup(dir));
   RUN(MoreContextsThanParts(dir));
   RUN(LargerLimitsAreEnoughToo(dir));
+  RUN(WideNonParquetScanFitsTightLimits());
+  RUN(WideTableAndChannelFilterFitManyContexts());
   RUN(OtherSourcesNeedNoMore());
 }
