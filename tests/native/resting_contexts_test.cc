@@ -154,6 +154,8 @@ void NobodyMissesABlockOfAJoin(const std::filesystem::path& dir) {
   joins.source.RegisterTable("b", right);
   const std::string joined = "SELECT a.i, a.s, b.n, b.u FROM a JOIN b ON a.k = b.k";
   for (const std::string& sql : {joined, std::string("SELECT a.i, a.s, b.n FROM a LEFT JOIN b ON a.k = b.k AND b.n > 2000"), std::string("SELECT a.i, a.s, b.n, b.u FROM a FULL JOIN b ON a.k = b.k AND a.i > b.n"),
+                                 // All rows of `b` have one key, so they stay together, and nearly none has a partner. They are long, so a range has about 400 of them.
+                                 std::string("SELECT a.i, b.n, b.u FROM a RIGHT JOIN (SELECT n, u, n // 1000000 AS k FROM b) AS b ON a.k = b.k AND a.i > b.n + 2900"),
                                  std::string("SELECT * FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND b.n > a.i + 2900)"), joined + " UNION ALL SELECT k, s, i, s FROM a"}) {
     const auto rows = joins.source.Sql("SELECT count(*) AS c FROM (" + sql + ") AS j").Collect();
     for (const size_t contexts : {4, 16}) {
