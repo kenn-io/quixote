@@ -2526,8 +2526,9 @@ static BoundVal MapItem(PlannerState& st, BoundVal map, BoundVal key, Position p
 
 // A list and a value, so that the elements and the value have one type in which they can be compared.
 std::pair<BoundVal, BoundVal> UnifyWithElements(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
-  // If neither has a type, INTEGER is only a guess for parameters in them.
-  if (value.is_untyped_null && (list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, "")))) {
+  const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
+  if (value.is_untyped_null && open && !st.settle_elements) {
+    st.open_elements = true;
     RecordParamDefault(st, value, Type::Int32);
     if (list.is_untyped_null) {
       RecordParamDefault(st, list, Type::List(Type::Int32));
@@ -2539,7 +2540,8 @@ std::pair<BoundVal, BoundVal> UnifyWithElements(PlannerState& st, BoundVal list,
     return {std::move(list), {RewriteUntypedNullExpr(std::move(value.expr), guess), guess, false, nullptr, {}, value.has_param}};
   }
   // The elements of NULL, [] and [NULL] have the type of the value.
-  if (list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""))) list = CoerceTo(st, std::move(list), Type::List(value.type), pos);
+  if (list.is_untyped_null || (open && !value.is_untyped_null))
+    list = CoerceTo(st, std::move(list), Type::List(value.is_untyped_null ? Type::Int32 : value.type), pos);
   const Type type = list.type.value_field().type;
   BoundVal element{LitNull(type), type, false, nullptr, {}, false, PartOf(list.untyped_parts, "")};
   if (value.is_untyped_null) value = CoerceTo(st, std::move(value), type, pos);

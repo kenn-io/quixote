@@ -110,6 +110,16 @@ def test_an_integer_if_the_guess_does_not_fit(cursor, more, rest):
     assert cursor.fetchall() == [(False, "A", rest)]
 
 
+@pytest.mark.parametrize("first, others", [
+    ("list_position(NULL, $1)", []), ("$1 = ANY([NULL])", []), ("$1 = ANY($2)", [pa.list_(pa.field("item", pa.int32()))]),
+    ("$1 = ANY($2), md5($3)", [pa.list_(pa.field("item", pa.int32())), pa.string()])])
+def test_an_integer_beside_other_parameters_and_without(cursor, first, others):
+    sql = f"SELECT {first}, hex($1), -$1"
+    assert cursor.adbc_prepare(sql).types == [pa.int32(), *others]
+    cursor.execute(sql, (10,) + (None,) * len(others))
+    assert cursor.fetchall()[0][-2:] == ("A", -10)
+
+
 def test_guesses_for_parameters_that_have_nothing_to_do_with_the_others(cursor):
     sql = "SELECT hex($1), hex($2), hex($3), hex($4), $5 = ANY($6), hex($5)"
     assert cursor.adbc_prepare(sql).types == [pa.string()] * 5 + [pa.list_(pa.field("item", pa.string()))]

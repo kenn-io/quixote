@@ -6729,6 +6729,7 @@ struct InferencePassResult {
   std::vector<std::optional<Type>> insert_types;
   std::vector<std::optional<Type>> defaults;
   bool types_depend = false;
+  bool open_elements = false;
   bool unbound = false;  // A table needs a value, such as the path of a file, so the statement cannot be planned as a whole.
 };
 
@@ -6738,12 +6739,14 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
                                      Type placeholder_type,
                                      const std::vector<std::optional<BoundParam>>* known_params = nullptr,
                                      const TableResolver* resolver = nullptr,
-                                     bool* stopped = nullptr) {  // If given, an error in the statement ends the pass and not the call.
+                                     bool* stopped = nullptr,  // If given, an error in the statement ends the pass and not the call.
+                                     bool settle_elements = false) {
   InferencePassResult out;
   out.candidates.resize(stmt.param_count);
   PlannerState st{session, statement, tables, params};
   st.ends_at_unknown = true;
   st.table_resolver = resolver;
+  st.settle_elements = settle_elements;
   if (params.empty()) {
     st.inferred_params = &out.candidates;
     st.placeholder_type = placeholder_type;
@@ -6789,6 +6792,7 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
   out.insert_types = std::move(st.inferred_insert_types);
   out.defaults = std::move(st.inferred_param_defaults);
   out.types_depend = st.types_depend;
+  out.open_elements = st.open_elements;
   out.unbound = unbound;
   return out;
 }
@@ -6798,13 +6802,15 @@ struct FoundTypes {
   std::vector<bool> certain;  // A place takes only this type. The others are guesses.
   std::vector<std::vector<Type>> others;  // What other places take. It does not have the shape of the type that was found.
   bool depend = false;  // Whether the type of one can follow from that of another.
+  bool open_elements = false;
   bool unbound = false;
 };
 
 FoundTypes FindTypes(StatementState& statement, const Session& session, const StatementAst& stmt, const std::map<std::string, Query>& tables,
-                     const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
+                     const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped,
+                     bool settle_elements = false) {
   const std::vector<BoundParam> params;
-  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver, stopped);
+  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver, stopped, settle_elements);
 
   // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
   // re-plan with a different placeholder type. Candidates that vary with the placeholder
@@ -6821,7 +6827,7 @@ FoundTypes FindTypes(StatementState& statement, const Session& session, const St
   if (needs_probe) {
     for (Type probe : {Type::Utf8, Type::Date32, Type::Int64}) {
       try {
-        pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params, resolver);
+        pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params, resolver, nullptr, settle_elements);
         break;
       } catch (const EngineError&) {
       }
@@ -6831,6 +6837,7 @@ FoundTypes FindTypes(StatementState& statement, const Session& session, const St
 
   FoundTypes found{std::vector<std::optional<Type>>(stmt.param_count), std::vector<bool>(stmt.param_count), std::vector<std::vector<Type>>(stmt.param_count)};
   auto& inferred = found.types;
+  found.open_elements = pass1.open_elements;
   found.unbound = pass1.unbound;
   found.depend = pass1.types_depend || std::ranges::any_of(pass1.defaults, [](const auto& type) { return type && type->is_nested(); });
   for (size_t i = 0; i < stmt.param_count; ++i) {
@@ -6931,7 +6938,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
   // coalesce($1) also takes a DOUBLE for a, or a struct without b. So where types disagree, the statement is planned with them.
   if (found.unbound) return last.types;
   const bool changed = last.types != found.types;
-  if (!changed && !failed && std::ranges::all_of(last.others, [](const auto& types) { return types.empty(); })) return found.types;
+  if (!changed && !failed && !found.open_elements && std::ranges::all_of(last.others, [](const auto& types) { return types.empty(); })) return found.types;
   const auto plans = [&](const std::vector<std::optional<Type>>& types) {
     std::vector<BoundParam> with;
     for (size_t i = 0; i < types.size(); ++i)
@@ -6958,12 +6965,15 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     if (rest) break;
     if (plans(types)) return types;
   }
-  // An INTEGER can fit where a guess does not. The guess for hex($1) is a text, but hex takes numbers too. So do concat($1) and
-  // CAST($1 AS VARCHAR), although they say that they want a text.
-  auto integers = found.types;
-  for (size_t i = 0; i < integers.size(); ++i)
-    if (integers[i] && !integers[i]->is_nested() && (!found.certain[i] || integers[i]->is_text())) integers[i] = Type::Int32;
-  if (integers != found.types && plans(integers)) return integers;
+  // $1 = ANY($2), hex($1), -$1: the guess for hex is a text, which the minus does not take. Integers in the list fit all three.
+  if (found.open_elements) {
+    try {
+      const auto types = FindTypes(statement, session, stmt, tables, known_params, resolver, nullptr, true).types;
+      if (plans(types)) return types;
+    } catch (const EngineError&) {
+      statement.Check();
+    }
+  }
   return found.types;
 }
 }  // namespace
