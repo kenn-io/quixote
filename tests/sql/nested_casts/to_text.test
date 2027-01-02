@@ -81,3 +81,16 @@ statement error Type
 SELECT '[1, 2]'::VARCHAR::INTEGER[]
 ----
 cannot cast utf8 to list<item: int32>
+
+# Nor inside of another value.
+statement error Type
+SELECT map_extract(MAP {['[1]']: 7}, [[1]])
+----
+use CAST
+
+# Lists of bare NULLs are put together first and then written.
+query
+SELECT [list_concat([NULL], [NULL])]::VARCHAR[] AS a, list_concat([NULL], [NULL])::VARCHAR AS b, {'a': list_concat([NULL], [2])}::STRUCT(a VARCHAR) AS c, [coalesce([NULL], [NULL])]::VARCHAR[] AS d
+----
+a list<item: utf8>  b utf8        c struct<a: utf8>  d list<item: utf8>
+["[NULL, NULL]"]    [NULL, NULL]  {a: "[NULL, 2]"}   ["[NULL]"]
