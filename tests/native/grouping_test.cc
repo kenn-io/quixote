@@ -2268,8 +2268,10 @@ void DecimalGroupPartials() {
       std::array<unsigned, 16> counts{};
       for (int block = 0; block < 5; ++block) {
         std::array<uint32_t, 512> ids;
-        std::array<T, 512> values;
-        std::array<uint8_t, 64> bits{};
+        const size_t first = nullable ? block * 3 : 0;  // The block begins in the middle of a byte of the bitmap.
+        std::array<T, 512 + 12> lanes{};
+        auto* const values = lanes.data() + first;
+        std::array<uint8_t, 66> bits{};
         const auto rows = std::span(ids).first(ids.size() - block % 4);
         for (size_t i = 0; i < rows.size(); ++i) {
           auto id = ids[i] = (i * 7 + i / 19) % groups;
@@ -2280,14 +2282,16 @@ void DecimalGroupPartials() {
             values[i] = i % 3 ? -(T{1} << bits) : (T{1} << bits) - 1;
           }
           if (!nullable || (id != 15 && i % 5)) {
-            bits[i / 8] |= uint8_t(1U << (i % 8));
+            bits[(first + i) / 8] |= uint8_t(1U << ((first + i) % 8));
             sums[id] += values[i];
             ++counts[id];
+          } else if (i % 2) {
+            values[i] = std::numeric_limits<T>::max();  // What stands in the place of a NULL does not count.
           }
         }
         constexpr auto kind = sizeof(T) == 8 ? Vector::Decimal64 : Vector::Decimal32;
-        state.AddDecimals(0, {kind, reinterpret_cast<const std::byte*>(values.data()),
-                              nullable ? bits.data() : nullptr}, rows);
+        state.AddDecimals(0, {kind, reinterpret_cast<const std::byte*>(lanes.data()),
+                              nullable ? bits.data() : nullptr, first}, rows);
         for (unsigned id = 0; id < groups; ++id) {
           Int128 actual;
           CHECK(state.Decimal(id, 0).Get(type, actual) && actual == sums[id]);
