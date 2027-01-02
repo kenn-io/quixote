@@ -1618,6 +1618,8 @@ if(BUILD_TESTING)
   # Random histories with the seeds from the first number to the second.
   add_test(NAME small_start_histories COMMAND small_start_test 0 200)
   set_tests_properties(small_start_histories PROPERTIES LABELS core TIMEOUT 60)
+  add_test(NAME small_start_quarters COMMAND small_start_test quarters)
+  set_tests_properties(small_start_quarters PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
   add_executable(query_alone_test tests/native/query_alone_test.cc)
   target_include_directories(query_alone_test PRIVATE src tests/support)
   target_link_libraries(query_alone_test PRIVATE Quixote::core)

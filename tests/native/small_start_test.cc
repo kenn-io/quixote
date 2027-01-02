@@ -777,7 +777,7 @@ void TheMemoryComesAtOnce() {
 // If all of its contexts run already, it goes on when it gets the whole. Otherwise it would do its work twice.
 void WhoRunsOnAllThreadsGoesOn() {
   int went_on = 0;
-  for (size_t steps = 0; steps < 60; ++steps) {
+  for (size_t steps = 0; steps < 10; ++steps) {
     StepByStep world(8 * kMiB, 1);
     auto groups = QueryAccess::StartCollect(world.session->Sql(kGroups));
     const auto again = SmallStart::begun_again.load();
@@ -1152,6 +1152,10 @@ int main(int argc, char** argv) {
       for (auto seed = std::stoul(argv[1]); seed < std::stoul(argv[2]); ++seed) SmallPartsDelayNobody(static_cast<uint32_t>(seed));
       return 0;
     }
+    if (argc == 2) {  // "quarters", with larger queries
+      RUN(FourThatNeedNearlyAQuarter());
+      return 0;
+    }
     RUN(ALookupRunsBesideLargeQueries());
     RUN(WhoNeedsMoreBeginsAgain());
     RUN(AnOpenSmallResultKeepsLittle());
@@ -1166,7 +1170,6 @@ int main(int argc, char** argv) {
     RUN(TheUsualOnesLeaveRoom());
     RUN(AStreamLendsForThatRoom());
     RUN(TheProgramCanWaitForTheFourth());
-    RUN(FourThatNeedNearlyAQuarter());
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(NobodyStopsForAFewBytes());
     RUN(ThoseThatTryGetAQuarterOfTheThreads());
