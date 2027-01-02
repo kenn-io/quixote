@@ -271,7 +271,7 @@ void FewRepeatsSayNothing() {
 void AFrequentKeyHidesTheOthers() {
   const auto usual = ReadAheadSettings().step_rows.exchange(2000);
   Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-  const auto rows = InBatchesOf(2000, maker.Sql("SELECT CASE WHEN x % 10 > 0 THEN 0 ELSE x // 10 % 1201 * 1000003 END AS k, v FROM (SELECT (range * range + 7 * range) * 7919 % 1000003 AS x, range AS v FROM range(160000)) AS q").Collect());
+  auto rows = InBatchesOf(2000, maker.Sql("SELECT CASE WHEN x % 10 > 0 THEN 0 ELSE x // 10 % 1201 * 1000003 END AS k, v FROM (SELECT (range * range + 7 * range) * 7919 % 1000003 AS x, range AS v FROM range(160000)) AS q").Collect());
   const auto fits = [&](size_t contexts, uint64_t limit, uint64_t seed, bool source) {
     const auto [runtime, order] = ChosenOrder::Make({contexts, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
     order->Seed(seed);
@@ -286,6 +286,14 @@ void AFrequentKeyHidesTheOthers() {
     return fits;
   };
   for (const bool source : {false, true}) {
+    // The first batch of a source can have a single row, which foretells nothing.
+    if (source) {
+      maker.RegisterTable("rows", rows);
+      const auto first = maker.Sql("SELECT * FROM rows WHERE v = 0").Collect(), others = InBatchesOf(2000, maker.Sql("SELECT * FROM rows WHERE v > 0 ORDER BY v").Collect());
+      std::vector<Batch> batches(first.batches().begin(), first.batches().end());
+      batches.insert(batches.end(), others.batches().begin(), others.batches().end());
+      rows = Table::FromBatches(rows.schema(), std::move(batches));
+    }
     uint64_t least = 64 << 10;
     while (!fits(1, least, 0, source)) least += least / 8;
     for (const double more : {1.5, 2.0, 3.0})

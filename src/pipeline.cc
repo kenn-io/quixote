@@ -1285,7 +1285,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     group.new_share = std::min(1.0, static_cast<double>(groups - std::min(groups, group.table_groups) + 1) / static_cast<double>(rows));
     if (group.grouped_rows >= 2 * group.half_rows) {
       const auto expected = ExpectedGroups(static_cast<double>(group.half_groups), static_cast<double>(group.half_rows), static_cast<double>(group.grouped_rows));
-      group.as_expected = group.half_rows && static_cast<double>(groups) <= expected * 17 / 16;
+      // Rows that repeat nothing foretell that every row starts a group, which is never too few.
+      group.as_expected = group.half_rows >= group.half_groups + kFewRepeats && static_cast<double>(groups) <= expected * 17 / 16;
       group.half_rows = group.grouped_rows;
       group.half_groups = groups;
     }
