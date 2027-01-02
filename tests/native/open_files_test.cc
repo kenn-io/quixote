@@ -128,6 +128,28 @@ void AReadFindsItsFile(const std::filesystem::path& folder) {
   if (wrong || failed || !opened) throw std::runtime_error(std::to_string(wrong) + " wrong and " + std::to_string(failed) + " failed reads, and " + std::to_string(opened) + " files opened again");
 }
 
+// A reader comes while somebody is about to close the file, and then a second one. The first one must not read from a number that is closed: the next file
+// that anybody opens gets that number, and its bytes would come without an error.
+void AReaderComesWhileItsFileIsClosed(const std::filesystem::path& folder) {
+  const auto mine = (folder / "mine").string(), other = (folder / "other").string();
+  std::ofstream(mine) << "mine.";
+  std::ofstream(other) << "other";
+  const auto open = [](const std::string& path) { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC); };
+  const detail::SharedDescriptor file(open(mine), [&] { return open(mine); });
+  std::optional<detail::SharedDescriptor::Use> first, second;
+  detail::SharedDescriptor::before_taking = [&] { (first ? second : first).emplace(file); };
+  (void)detail::SharedDescriptor::MakeRoomAfter(EMFILE);
+  detail::SharedDescriptor::before_taking = nullptr;
+  if (!first) throw std::runtime_error("nobody wanted to close the file");
+  if (!second) second.emplace(file);
+  const int next = open(other);
+  for (const auto* reader : {&first, &second}) {
+    char bytes[5] = {};
+    if (::pread(**reader, bytes, 5, 0) != 5 || std::string(bytes, 5) != "mine.") throw std::runtime_error("a reader got '" + std::string(bytes, 5) + "'");
+  }
+  ::close(next);
+}
+
 // Many queries stand in the same two files.
 void QueriesShareTheirFiles(Session& session, const std::filesystem::path& folder) {
   const auto query = session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / "same", 7) + "')");
@@ -182,6 +204,7 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{folder};
   Session session(Runtime::Make({2, 1, 1 << 30}), 8 << 20);
   EnableParquetSql(session);
+  RUN(AReaderComesWhileItsFileIsClosed(folder));
   RUN(AReadFindsItsFile(folder));
   RUN(QueriesShareTheirFiles(session, folder));
   RUN(EachQueryHasItsOwnFiles(session, folder));

@@ -32,7 +32,7 @@ size_t MostOpen() {
 }
 }  // namespace
 
-SharedDescriptor::SharedDescriptor(int fd, std::function<int()> open) : open_(std::move(open)), fd_(fd) {
+SharedDescriptor::SharedDescriptor(int fd, std::function<int()> open) : open_(std::move(open)), word_(Word(fd, 0)) {
   auto& all = All();
   {
     std::lock_guard lock(all.mutex);
@@ -50,7 +50,7 @@ SharedDescriptor::~SharedDescriptor() {
     all.files[place_] = all.files.back();
     all.files.pop_back();
   }
-  if (const int fd = fd_.load(std::memory_order_relaxed); fd >= 0) {
+  if (const int fd = Fd(word_.load(std::memory_order_acquire)); fd >= 0) {
     ::close(fd);
     all.open.fetch_sub(1, std::memory_order_relaxed);
   }
@@ -84,38 +84,34 @@ size_t SharedDescriptor::CloseIdle(size_t wanted, bool all_idle) {
   return idle.size();
 }
 
-// Either it sees the user that Begin() has counted, or Begin() sees that the descriptor is gone.
 int SharedDescriptor::TakeIfIdle() const {
-  if (users_.load()) return -1;
-  const int fd = fd_.exchange(-1);
-  if (fd < 0 || !users_.load()) return fd;
-  // Somebody came in between. They can have opened the file again already, and then this one is the one too many.
-  int none = -1;
-  return fd_.compare_exchange_strong(none, fd) ? -1 : fd;
+  auto word = word_.load(std::memory_order_relaxed);
+  const int fd = Fd(word);
+  if (fd < 0 || Users(word)) return -1;
+  if (before_taking) before_taking();
+  return word_.compare_exchange_strong(word, Word(-1, 0), std::memory_order_acquire, std::memory_order_relaxed) ? fd : -1;
 }
 
 int SharedDescriptor::Begin() const {
-  users_.fetch_add(1);
+  const auto before = word_.fetch_add(1, std::memory_order_acquire);
   if (!recent_.load(std::memory_order_relaxed)) recent_.store(true, std::memory_order_relaxed);
-  if (const int fd = fd_.load(); fd >= 0) return fd;
+  if (const int fd = Fd(before); fd >= 0) return fd;
   try {
     return OpenAgain();
   } catch (...) {
-    users_.fetch_sub(1);
+    word_.fetch_sub(1, std::memory_order_release);
     throw;
   }
 }
 
+// Only a user calls this, so from here on nobody takes the descriptor.
 int SharedDescriptor::OpenAgain() const {
   std::lock_guard lock(opening_);
-  if (const int fd = fd_.load(); fd >= 0) return fd;
+  auto word = word_.load(std::memory_order_acquire);
+  if (const int fd = Fd(word); fd >= 0) return fd;
   MakeRoom();
   const int fd = open_();
-  int none = -1;
-  if (!fd_.compare_exchange_strong(none, fd)) {  // TakeIfIdle() has given it back.
-    ::close(fd);
-    return none;
-  }
+  while (!word_.compare_exchange_weak(word, Word(fd, Users(word)), std::memory_order_acq_rel, std::memory_order_relaxed)) {}
   All().open.fetch_add(1, std::memory_order_relaxed);
   return fd;
 }

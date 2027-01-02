@@ -23,7 +23,7 @@ class SharedDescriptor {
   class Use {
    public:
     explicit Use(const SharedDescriptor& file) : file_(file), fd_(file.Begin()) {}
-    ~Use() { file_.users_.fetch_sub(1, std::memory_order_release); }
+    ~Use() { file_.word_.fetch_sub(1, std::memory_order_release); }
     Use(const Use&) = delete;
     Use& operator=(const Use&) = delete;
     operator int() const { return fd_; }
@@ -38,17 +38,24 @@ class SharedDescriptor {
   // For an open that has failed with this error: whether it can try again, as the process had too many files open and some of these are closed now.
   static bool MakeRoomAfter(int error);
 
+  // For tests: what happens between a look whether anybody reads a file and taking its descriptor.
+  static inline std::function<void()> before_taking;
+
  private:
   int Begin() const;
   int OpenAgain() const;
-  // Gives the descriptor to whoever closes it, or -1 if somebody reads the file.
+  // Gives the descriptor to whoever closes it, or -1 if somebody uses it.
   int TakeIfIdle() const;
 
   static size_t CloseIdle(size_t wanted, bool all_idle);
 
   const std::function<int()> open_;
-  mutable std::atomic<int> fd_;
-  mutable std::atomic<uint32_t> users_{0};
+  // The descriptor, or -1, and below it how many use it. Both are in one word, so whoever counts himself as a user knows which descriptor was there in
+  // that moment, and nobody takes one that has a user.
+  static uint64_t Word(int fd, uint32_t users) { return uint64_t{static_cast<uint32_t>(fd)} << 32 | users; }
+  static int Fd(uint64_t word) { return static_cast<int>(static_cast<uint32_t>(word >> 32)); }
+  static uint32_t Users(uint64_t word) { return static_cast<uint32_t>(word); }
+  mutable std::atomic<uint64_t> word_;
   mutable std::atomic<bool> recent_{true};  // Used since MakeRoom() has last seen it.
   mutable std::mutex opening_;
   size_t place_;  // Among all of them.
