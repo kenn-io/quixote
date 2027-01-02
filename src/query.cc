@@ -506,7 +506,9 @@ struct Contexts {
 Contexts QueryContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
-  const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
+  const bool may_choose = !options.max_contexts && RowsPerContext() == kRowsPerContext;
+  if (may_choose) usual = ThreadsWithRoom(data, usual, RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  const bool can_take_fewer = usual > kFewestThreads && may_choose;
   // To count them takes up to some milliseconds on a large machine, once in a process.
   if (const auto cores = can_take_fewer ? PhysicalCores() : 0; cores > kFewestThreads) {
     const auto work = EstimateWork(data, EnoughWork(std::min(usual, cores)));
