@@ -135,7 +135,8 @@ Each change was measured against the code right before it, mostly on workstation
 
 Each row is from one pull request. "Before" is the code right before it, which had some of the other repairs already.
 
-- **Queries that failed by chance with little memory** although the limit was enough: a join above a sort that goes to disk (#1694).
+- **Queries that failed by chance with little memory** although the limit was enough: a join above a sort that goes to disk (#1694), and writing a Parquet
+  file with a few KiB for each thread (#1721).
 - **Parquet files of Impala 1.2** with columns of few different values could not be read ("truncated Parquet packed run"). Thanks to
   [@andrewwowens](https://github.com/andrewwowens) for the report and the bytes in it (#1733).
 - **Four errors name their real reason.** `write_parquet(path, row_group_rows=1000)`, for example, now says that `page_rows` has to be smaller, too
