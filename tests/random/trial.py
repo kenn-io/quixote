@@ -79,7 +79,7 @@ class Trial:
         if FOLDER not in os.environ:
             sys.exit(watch(self.arguments.patience))
         # A turn also depends on the other options, so a report names those that were given.
-        given = {name: value for name, value in vars(self.arguments).items() if name not in ("seconds", "turn", "patience") and (name == "seed" or value != parser.get_default(name))}
+        given = {name: value for name, value in vars(self.arguments).items() if name not in ("seconds", "turn") and (name == "seed" or value != parser.get_default(name))}
         self.again = " ".join(["python", sys.argv[0], *(f"--{name.replace('_', '-')} {value}" for name, value in given.items())])
         self.parts = [self.arguments.part] if parts and self.arguments.part else list(parts)
         self.counts: Counter[str] = Counter()

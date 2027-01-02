@@ -5,7 +5,8 @@
     uv run --no-sync python tests/random/different_values.py --seed 7 --seconds 60 --part side_by_side
 
     by_keys       One or two counts, without a key and by one or two, beside other aggregates, with filters and HAVING. The values are numbers and texts of all
-                  lengths, in any order, in turn, rising, or few at first and then many. By that a thread decides whether it keeps a set of its own.
+                  lengths, in any order, in turn, rising, or few at first and then many. By that a thread decides whether it keeps a set of its own. Pairs
+                  of a key and a value come again late, and some do not fit into 64 bits together (#1878).
     side_by_side  Up to 60 counts of texts in one statement, with little memory and a directory, and texts that come late and are as long as a large part
                   of the memory. This is where a query once wrote the same to disk again and again, for ever (#1806).
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 import sys
 
-from columns import NULL, in_pieces, some_column, texts_from
+from columns import NULL, in_pieces, in_some_order, some_column, texts_from, whole_numbers
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -30,16 +31,31 @@ def by_keys(trial: Trial, turn: Turn) -> None:
     pick = turn.pick
     n = min(pick([1, 900, 30_000, 300_000, 300_000, 1_000_000]), trial.arguments.most_rows)
     values = {name: some_column(turn, n, min(n, pick([1, 50, 1000, 8192, 20_000, 40_000, 300_000, n]))) for name in "xy"}
-    key = some_column(turn, n, min(n, pick([1, 7, 300, 5000, max(1, n // 5), n])))
+    key = some_column(turn, n, min(n, pick([1, 7, 300, 5000, 50_000, max(1, n // 5), n])))
+    # A thread begins with a table for few groups and has to change, a key and its value do not fit into 64 bits together, and several threads merge.
+    change = n > 100_000 and turn.chance(0.4)
+    if change:
+        key = whole_numbers(turn, *in_some_order(turn, n, min(n, pick([33_000, 50_000, 90_000])), "few, then many"), wide=True)
+        values["x"] = whole_numbers(turn, *in_some_order(turn, n, min(n, pick([2000, 40_000, 300_000])), "random"), wide=True)
+    again = ""
+    if change or turn.chance(0.4):  # Rows from before come once more.
+        share = pick([0.1, 0.4])
+        repeated = turn.numpy.random(n) < share
+        before = (turn.numpy.random(n) * np.arange(n)).astype(np.int64)
+        for column in (key, *values.values()):
+            column.codes[repeated] = column.codes[before[repeated]]
+        again = f"{share:.0%} are rows from before; "
     other = turn.numpy.integers(0, 3, n)
     v = turn.numpy.integers(0, 100, n)
     table = pa.table({"k": key.array(), "h": other, "v": v} | {name: column.array() for name, column in values.items()})
     path = write_parquet(table, trial.folder / "values.parquet", row_group_size=pick([5000, 100_000, 1 << 20]), use_dictionary=turn.chance(0.5))
     tables = {"registered": in_pieces(turn, table), "stream": in_pieces(turn, table), "Parquet": path}
-    how = f"{n} rows, k: {key.how}; " + "; ".join(f"{name}: {column.how}" for name, column in values.items())
+    how = f"{n} rows, {again}k: {key.how}; " + "; ".join(f"{name}: {column.how}" for name, column in values.items())
     for _ in range(4):
         keys, names = pick([[], [], ["k"], ["k"], ["h"], ["k", "h"]]), pick([["x"], ["x"], ["y"], ["x", "y"]])
         below, counted, least = pick([100, 100, 60, 3]), pick([100, 100, 50]), pick([0, 0, 1, 2]) if keys else 0
+        if change and turn.chance(0.8):  # Anything else can take another way.
+            keys, names, below, counted = ["k"], ["x"], 100, 100
         rows = np.flatnonzero(v < below)
         group = {"": 0 * other, "k": key.codes, "h": other, "k, h": key.codes * 3 + other}[", ".join(keys)][rows]
         groups, first, group = np.unique(group, return_index=True, return_inverse=True)
@@ -60,16 +76,17 @@ def by_keys(trial: Trial, turn: Turn) -> None:
         if least:
             statement += f" HAVING count(DISTINCT {names[0]}){filters} > {least}"
             expected = expected.filter(pc.greater(expected[largest], least))
-        if keys and turn.chance(0.3):
+        in_order = bool(keys) and turn.chance(0.3)
+        if in_order:
             most = pick([1, 10, 3000])
             statement += f" ORDER BY {largest} DESC, {', '.join(f'{name} NULLS LAST' for name in keys)} LIMIT {most}"
             expected = expected.sort_by([(largest, "descending"), *((name, "ascending") for name in keys)]).slice(0, most)
-        compare(trial, turn, statement, tables, how, expected, keys)
+        compare(trial, turn, statement, tables, how, expected, [] if in_order else keys, change)
 
 
-def compare(trial: Trial, turn: Turn, statement: str, tables: dict[str, object], how: str, expected: pa.Table, keys: list[str]) -> None:
-    source, threads = turn.pick(list(tables)), turn.pick([1, 2, 2, 3, 4, 8, 16])
-    limit = f"{turn.pick([2, 4, 8, 16, 32, 64, 128, 256])} MiB" if turn.chance(0.5) else None
+def compare(trial: Trial, turn: Turn, statement: str, tables: dict[str, object], how: str, expected: pa.Table, sort_by: list[str], many: bool) -> None:
+    source, threads = turn.pick(list(tables)), turn.pick([4, 8, 16] if many else [1, 2, 2, 3, 4, 8, 16])
+    limit = f"{turn.pick([2, 4, 8, 16, 32, 64, 128, 256])} MiB" if turn.chance(0.2 if many else 0.5) else None
     spill = limit is not None and turn.chance(0.7)
     how = f"{how}; {source}, {threads} threads, limit {limit}, on disk {spill}"
     try:
@@ -80,8 +97,8 @@ def compare(trial: Trial, turn: Turn, statement: str, tables: dict[str, object],
     if answer is None:
         return
     answer = answer.cast(expected.schema)
-    order = [(name, "ascending") for name in keys]
-    answer, expected = (table.sort_by(order) if keys else table for table in (answer, expected))
+    order = [(name, "ascending") for name in sort_by]  # None if the statement has to give them in the order of `expected`.
+    answer, expected = (table.sort_by(order) if order else table for table in (answer, expected))
     if answer.combine_chunks().equals(expected.combine_chunks()):
         trial.counts["right"] += 1
     else:

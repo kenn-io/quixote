@@ -51,7 +51,7 @@ A version from before #1796 runs about one statement in 8,000 that fails since t
 A random test that finds nothing proves nothing, unless it finds a fault that somebody has planted. **Whoever adds a script or a fast way to the engine
 plants one,** in a local build that is thrown away. The first twelve were tried on December 30, 2026, one at a time. Each was found within a minute, but the seventh,
 which needs one or two, and the one in `Prepare`, which needs about three. The others are of January 2, 2027, and were found within a minute, too, or within three for
-the one in `LongTextWaits`. That one and the five from the work on #1796 are real ones:
+the one in `LongTextWaits`. That one, the one from #1878 and the five from the work on #1796 are real ones:
 
 | Planted in | Fault | Found by |
 |---|---|---|
@@ -66,6 +66,7 @@ the one in `LongTextWaits`. That one and the five from the work on #1796 are rea
 | `src/distinct_parts.cc`, `Flush` | The rows that wait for the last partition are forgotten at the end | `different_values.py --part by_keys` |
 | there, `Keep` | If a block is full, the wrong rows go to the next one | the same |
 | `src/short_texts.h`, `Find` | Short texts are equal if their first eight letters are | the same |
+| #1878 at 5dee1c993 | If few keys become many, some pairs of large numbers count twice | the same, in about half of the runs of a minute |
 | `src/pipeline.cc`, `LongTextWaits` | After a write that gives no memory back, a long text waits for the next one, for ever (#1806 before 706e57d72) | `different_values.py --part side_by_side` |
 | `src/pair_filter.cc`, `SetRow` | A NULL counts as the number that lies in memory below it | `joins_with_a_range.py` |
 | `src/join_range.cc`, `Prepare` | A NULL at the end of a range counts as the smallest number of the type | `joins_with_a_range.py` |
