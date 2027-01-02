@@ -1930,6 +1930,62 @@ class BuildStore {
     return true;
   }
 
+  // A few texts are a list, and of more only the least and the greatest count. Nothing for a large table, where it takes longer and seldom
+  // excludes anything, or for very long texts.
+  void TellTexts(JoinTextKeys& to) const {
+    constexpr size_t kMostRows = 32768, kMostTexts = 64, kLongest = 1024;
+    // Whoever reads this drops all rows with other texts. So it has to know every one of them, also if the store has only the keys.
+    const auto stored = key_columns_.empty() ? batches_.size() : key_columns_.size() / plan_.right_keys.size();
+    if (rows_.size() > kMostRows || stored != rows_.batches()) return;
+    for (auto& key : to.keys) {
+      std::vector<std::string_view> texts;  // In their order, as long as there are few.
+      std::string_view least, greatest;
+      bool any = false, few = true, fits = true;
+      for (size_t batch = 0; batch < stored; ++batch) {
+        const auto& col = BuildKey(batch, key.key);
+        for (uint64_t row = 0; row < rows_.count(batch); ++row) {
+          if (!Valid(col, row)) continue;
+          const auto text = KeyText(col, row);
+          if (!std::exchange(any, true)) least = greatest = text;
+          else if (text < least) least = text;
+          else if (text > greatest) greatest = text;
+          fits &= text.size() <= kLongest;
+          if (!few) continue;
+          const auto at = std::ranges::lower_bound(texts, text);
+          if (at != texts.end() && *at == text) continue;
+          few = texts.size() < kMostTexts;
+          if (few) texts.insert(at, text);
+        }
+      }
+      if (!fits) continue;
+      auto column = std::make_shared<BoundExpr>();
+      column->op = Op::Column;
+      column->type = key.type;
+      column->column = key.source_column;
+      auto condition = std::make_shared<BoundExpr>();
+      condition->type = Type::Boolean;
+      condition->left = std::move(column);
+      if (few) {  // Or none: then no row has a partner.
+        auto list = std::make_shared<InList>();
+        list->strings.assign(texts.begin(), texts.end());
+        condition->op = Op::IsIn;
+        condition->membership = std::move(list);
+      } else {
+        const auto literal = [&](std::string_view text) {
+          auto value = std::make_shared<BoundExpr>();
+          value->op = Op::Literal;
+          value->type = key.type;
+          value->text = text;
+          return value;
+        };
+        condition->op = Op::Between;
+        condition->right = literal(least);
+        condition->otherwise = literal(greatest);
+      }
+      key.condition = std::move(condition);
+    }
+  }
+
   void MakeFilters(JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource,
                    QueryState& query, Lookup& scratch) const {
     // Divide the optional bitmap allowance across keys. Larger ranges use
@@ -5387,6 +5443,8 @@ class JoinState {
         if (!query.IsTerminal()) {
           if (bounds_.source && !store_->TellSource(bounds_, query)) return;
           const uint64_t known_probe_rows = KnownRows(*plan_.left.input);
+          // To look at each text takes as long as to join some rows, and often nothing comes of it. So the left side has to have many more.
+          if (left.text_keys && (!known_probe_rows || store_->row_count() <= known_probe_rows / 32)) store_->TellTexts(*left.text_keys);
           store_->FinishBuild(budget_, coded_mask_,
                               known_probe_rows ? std::optional<uint64_t>(known_probe_rows) : std::nullopt,
                               locals_.size());

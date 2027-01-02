@@ -20,6 +20,18 @@ struct JoinFilters {
   std::shared_ptr<std::atomic<bool>> probe_gate;
 };
 
+// The keys of a join that are texts and that a scan on its left side gives. Once the join has all right rows in memory, it says of each
+// what a left row with a partner has to pass. The scan leaves out what the statistics of a file exclude, and tests no rows with it.
+struct JoinTextKeys {
+  struct Key {
+    size_t key, source_column;
+    Type type;
+    std::shared_ptr<const BoundExpr> condition{};  // On `source_column`.
+  };
+  std::vector<Key> keys;
+  TreePtr<const JoinTextKeys> above;  // Of the join that reads the result of this one.
+};
+
 // The keys of a join whose smallest and largest value the source of a host's table gets.
 struct JoinBounds {
   struct Key { size_t key, entry; };  // `entry` is a position in SourceBounds::keys.

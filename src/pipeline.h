@@ -84,6 +84,7 @@ class TakesRows {
 };
 // If a test sets this, so many batches go to the channel although the next step could take them, as if it was not ready yet.
 inline std::atomic<int> batches_for_channel{0};
+struct JoinTextKeys;
 struct OutputState {
   std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning, see LetTake.
   size_t taken_by = 0;             // How many steps before this output can take rows from each other.
@@ -99,6 +100,7 @@ struct OutputState {
   // Set during planning. The query has no other stage, and the result goes to the caller.
   bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
+  std::shared_ptr<JoinTextKeys> text_keys;   // of the join that reads this on its left side, and of those above
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
   ProfileSlot* op_above = nullptr;  // The step after this one, if that is known before `op`.
