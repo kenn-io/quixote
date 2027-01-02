@@ -282,8 +282,29 @@ void LooksAtFewRowGroups() {
   // 10 GB of columns take seconds to read. To ask for the values of the keys would change nothing.
   CHECK(!estimate(1e10, 1) && scan->looks.size() < all);
   CHECK(estimate(1e10, 1000) && scan->looks.size() == all);
+  // To find the partners of a million rows, or their groups, takes more than 0.05 seconds, however many keys there are. So only the
+  // condition has asked before that.
+  CHECK(!estimate(1e3, 0.05) && scan->looks.size() == 1);
+  scan->looks.clear();
+  CHECK(!detail::EstimateWork(detail::QueryAccess::Data(session.Sql("SELECT k, v, count(*) FROM t GROUP BY k, v")), 0.05) && scan->looks.empty());
   // What is enough for 64 threads gives a query all of them.
   CHECK(WorthThreads(detail::QueryWork{detail::EnoughWork(64) * 1.001, true}, 64, 64) == 64 && WorthThreads(detail::QueryWork{detail::EnoughWork(64) * 0.9, true}, 64, 64) < 64);
+}
+
+// A condition can keep every second row group, as if each file had two of them in the order of time. The sample must not see only one kind.
+void ASampleSeesAlternatingRowGroups() {
+  Files files;
+  Session session(MakeTestRuntime({2, 1, 1 << 30}));
+  for (const int groups : {512, 1024}) {
+    const auto path = (files.path / (std::to_string(groups) + ".parquet")).string();
+    WriteParquet(session.Sql("SELECT range AS id, range // 4 % 2 AS half FROM range(" + std::to_string(groups * 4) + ")"), path, {.row_group_rows = 4, .page_rows = 4});
+    session.RegisterQuery("t", ScanParquet(session, path));
+    const auto seconds = [&](const std::string& condition) {
+      return detail::EstimateWork(detail::QueryAccess::Data(session.Sql("SELECT id, count(*) FROM t WHERE " + condition + " GROUP BY id")))->seconds;
+    };
+    const auto both = seconds("half >= 0");
+    for (const std::string one : {"half = 0", "half = 1"}) CHECK(seconds(one) > 0.35 * both && seconds(one) < 0.65 * both);
+  }
 }
 // A new operation, type or step is unknown until somebody puts it on the list. So this looks at all of them.
 void WhatIsNotOnTheListIsUnknown() {
@@ -360,5 +381,6 @@ int main() {
   RUN(SomeOfTheThreadsFinishAQuery());
   RUN(OnlyKnownWorkIsEstimated());
   RUN(LooksAtFewRowGroups());
+  RUN(ASampleSeesAlternatingRowGroups());
   RUN(WhatIsNotOnTheListIsUnknown());
 }

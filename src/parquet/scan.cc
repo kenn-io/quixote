@@ -1786,7 +1786,13 @@ class Plan final : public ScanPlan {
     }
     return all;
   }
-  // Which row groups can have a row for the predicates, and have any at all. It looks at each `step`-th.
+  // The row group of a sample that stands for the `step` ones from this one on. Not always the first of them: those of each file can
+  // come in the same order, for example by time. It can be behind the last one.
+  static size_t Sampled(size_t from, size_t step) {
+    constexpr uint32_t kSpread = 2654435769;  // 2^32 by the golden ratio, so that the places are all over the steps
+    return from + static_cast<size_t>(uint64_t{static_cast<uint32_t>(from / step) * kSpread} * step >> 32);
+  }
+  // Which row groups can have a row for the predicates, and have any at all. It looks at one of each `step`.
   std::vector<bool> Survivors(std::span<const std::shared_ptr<const BoundExpr>> predicates, size_t step = 1) const {
     std::vector<size_t> identity(metadata.schema.fields.size());
     std::iota(identity.begin(), identity.end(), size_t{0});
@@ -1796,7 +1802,9 @@ class Plan final : public ScanPlan {
     proj.predicates = predicates;
     std::vector<bool> survives(metadata.groups.size());
     if (predicates.empty() || !ContradictoryRanges(proj))
-      for (size_t g = 0; g < metadata.groups.size(); g += step) {
+      for (size_t from = 0; from < metadata.groups.size(); from += step) {
+        const auto g = Sampled(from, step);
+        if (g >= metadata.groups.size()) continue;
         const auto& group = metadata.groups[g];
         survives[g] = (predicates.empty() || MayMatch(Layout(group), group, identity, predicates)) && VisibleRows(group) > 0;
       }
@@ -2033,7 +2041,9 @@ class Plan final : public ScanPlan {
     } else {
       survives = Survivors(predicates, step);
       uint64_t seen = 0;
-      for (size_t g = 0; g < survives.size(); g += step) {
+      for (size_t from = 0; from < survives.size(); from += step) {
+        const auto g = Sampled(from, step);
+        if (g >= survives.size()) continue;
         seen += VisibleRows(metadata.groups[g]);
         if (!survives[g]) continue;
         ++out.surviving_groups;
@@ -2061,7 +2071,9 @@ class Plan final : public ScanPlan {
       if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
       auto dst = out.columns[c];
       bool total = true, surviving = any;  // Until the bounds of a row group are not known.
-      for (size_t g = 0; g < metadata.groups.size() && (total || surviving); g += step) {
+      for (size_t from = 0; from < metadata.groups.size() && (total || surviving); from += step) {
+        const auto g = Sampled(from, step);
+        if (g >= metadata.groups.size()) continue;
         const auto& group = metadata.groups[g];
         if (group.rows <= 0 || (!total && !survives[g])) continue;
         const auto& layout = Layout(group);

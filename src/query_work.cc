@@ -89,7 +89,9 @@ class Work {
       const auto left = Of(*join.left.input, *join.left.plan);
       if (!left) return {};
       const auto right = Of(*join.right.input, *join.right.plan);
-      if (!right || left->seconds + right->seconds > enough_) return {};
+      if (!right) return {};
+      out.seconds = left->seconds + right->seconds + (left->rows * kProbedRow + right->rows * kBuiltRow) / 1e9;
+      if (out.seconds > enough_) return {};
       // Each row meets all others with the same key. If nobody knows how many keys there are, those are all. So a join is only
       // little work if a key is known to have many values. Of several keys the best one counts: they can repeat together.
       double keys = 1, each = kPair;
@@ -105,7 +107,6 @@ class Work {
       // A condition is tested for each pair, also if the join gives none of them.
       if (join.filter) for (const auto& e : join.filter->predicates) if (const auto cost = Cost(*e, both)) each += *cost; else return {};
       const auto most = std::max(left->rows, right->rows), pairs = left->rows * right->rows / keys;
-      out.seconds = left->seconds + right->seconds + (left->rows * kProbedRow + right->rows * kBuiltRow) / 1e9;
       switch (join.type) {
         case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left->rows; break;
         case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right->rows; break;
@@ -359,6 +360,7 @@ class Work {
     // The best rows are few, and so are totals without keys.
     part.merges = part.merges || !stage.keys.empty() || distinct || (!stage.order.empty() && !only_first);
     part.seconds += part.rows * each / 1e9;
+    if (part.seconds > enough_) return false;
     if (stage.single_row || (stage.aggregate && stage.keys.empty())) part.rows = 1;
     if (stage.aggregate && !stage.keys.empty()) {
       std::optional<double> groups = 1;
