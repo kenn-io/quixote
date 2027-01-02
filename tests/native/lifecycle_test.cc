@@ -741,6 +741,84 @@ void FullSinkLeavesCpuAvailableAndCloseKeepsDeliveredOutput() {
   CHECK(Values(completed) == std::vector<Cell>{3});
 }
 
+void SourceRequestCancelAtMostOnce() {
+  struct CountingSource final : BatchSource {
+    CountingSource(Batch batch, bool unblock_on_cancel)
+        : batch_(std::move(batch)), unblock_on_cancel_(unblock_on_cancel) {}
+    const Schema& schema() const override { return batch_.schema(); }
+    std::optional<Batch> Next() override {
+      std::unique_lock lock(mutex_);
+      if (!sent_) {
+        sent_ = true;
+        return batch_;
+      }
+      cv_.wait(lock, [&] { return released_ || (unblock_on_cancel_ && cancels_ > 0); });
+      return std::nullopt;
+    }
+    void RequestCancel() noexcept override {
+      std::lock_guard lock(mutex_);
+      ++cancels_;
+      cv_.notify_all();
+    }
+    bool WaitCancelled() {
+      std::unique_lock lock(mutex_);
+      return cv_.wait_for(lock, 5s, [&] { return cancels_ > 0; });
+    }
+    void Release() {
+      std::lock_guard lock(mutex_);
+      released_ = true;
+      cv_.notify_all();
+    }
+    int cancels() {
+      std::lock_guard lock(mutex_);
+      return cancels_;
+    }
+    Batch batch_;
+    bool unblock_on_cancel_, sent_ = false, released_ = false;
+    int cancels_ = 0;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+  };
+
+  auto runtime = MakeTestRuntime({4, 1, 8 << 20});
+  const auto batch = FixtureBatch(kX, {{1, 2, 3}});
+
+  // 1. Multiple downstream LIMIT stages stopping the same upstream BatchSource stage.
+  const auto up = [](const Query& q) { return q.Select({Col("x").Add(Lit(int64_t{1})).Alias("x")}); };
+  for (int form = 0; form < 3; ++form) {
+    Session session(runtime, 2 << 20);
+    auto source = std::make_shared<CountingSource>(batch, true);
+    const auto rows = session.FromSource(source);
+    auto q = form == 0 ? up(rows.Limit(3)).Limit(1)
+           : form == 1 ? up(up(rows.Limit(3)).Limit(2)).Limit(1)
+                       : rows.Limit(10).GroupBy({Col("x")}, {}).Limit(2).GroupBy({Col("x")}, {}).Limit(1);
+    auto table = q.Collect();
+    CHECK(table.num_rows() == 1);
+    CHECK(source->cancels() == 1);
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+
+  // 2. Downstream LIMIT stops the source, then session.Cancel() runs the cancel hook while Next() is still blocked.
+  {
+    Session session(runtime, 2 << 20);
+    auto source = std::make_shared<CountingSource>(batch, false);
+    auto stream = session.FromSource(source).Limit(10).GroupBy({Col("x")}, {}).Limit(1).Stream();
+    CHECK(source->WaitCancelled());
+    session.Cancel();
+    source->Release();
+    try {
+      while (stream.Next()) {}
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Cancelled);
+    }
+    stream.Close();
+    CHECK(source->cancels() == 1);
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
 int main() {
   try {
     RUN(WorkerCannotConsumeAnExternalCollection());
@@ -765,6 +843,7 @@ int main() {
     RUN(CancellationReadinessWaitsForSettlement(true));
     RUN(FailureWinsBeforeLaterCancellation());
     RUN(FullSinkLeavesCpuAvailableAndCloseKeepsDeliveredOutput());
+    RUN(SourceRequestCancelAtMostOnce());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
