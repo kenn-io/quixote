@@ -197,23 +197,55 @@ void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
   }
 }
 
-// Passing an ancestor of outer as extra stays a single chain while still observing cancellation.
-void AncestorExtraParentIsDeduplicated() {
-  quixote::CancelSource root;
-  std::vector<std::unique_ptr<detail::CancelSource>> chain;
-  chain.push_back(std::make_unique<detail::CancelSource>(root.token()));
-  for (int i = 0; i < 100; ++i) {
-    chain.push_back(std::make_unique<detail::CancelSource>(chain.back()->token(), root.token()));
+// Keeping both direct parents ensures a child still sees an ancestor's cancellation when a
+// descendant parent finishes normally first and notification is delayed, while diamond DAGs
+// avoid exponential re-traversal.
+void AncestorAndDescendantParentsStayIndependent() {
+  // Both parameter orders: (ancestor, descendant) and (descendant, ancestor).
+  for (const bool ancestor_first : {true, false}) {
+    detail::CancelSource a;
+    detail::CancelSource b(a.token());
+    detail::CancelSource c = ancestor_first
+        ? detail::CancelSource(a.token(), b.token())
+        : detail::CancelSource(b.token(), a.token());
+    const CancelToken ct = c.token();
+    std::atomic<int> calls{0};
+    const auto held = ct.OnCancel([&] { ++calls; });
+
+    // Descendant B finishes normally before A is cancelled.
+    b.End();
+    CHECK(!b.token().cancelled());
+    CHECK(!ct.cancelled());
+
+    // Cancel A without delivering callbacks yet (delayed notification).
+    detail::CancelledTokens delayed;
+    a.Cancel(delayed);
+    CHECK(!b.token().cancelled());
+    CHECK(ct.cancelled());
+
+    // Ending C while A is cancelled (even before A's callbacks run) marks C cancelled and runs C's callback.
+    c.End();
+    CHECK(ct.cancelled());
+    CHECK(calls.load() == 1);
+    delayed.Tell();
   }
-  const CancelToken leaf = chain.back()->token();
-  std::atomic<int> calls{0};
-  const auto held = leaf.OnCancel([&] { ++calls; });
-  CHECK(!leaf.cancelled());
-  root.Cancel();
-  CHECK(leaf.cancelled());
-  chain.back()->End();
-  CHECK(leaf.cancelled());
-  CHECK(calls.load() == 1);
+
+  // Deep diamond / Fibonacci DAG must traverse in linear time without repeated work.
+  detail::CancelSource t0;
+  detail::CancelSource t1(t0.token());
+  std::vector<std::unique_ptr<detail::CancelSource>> dag;
+  dag.push_back(std::make_unique<detail::CancelSource>(t1.token(), t0.token()));
+  for (int i = 0; i < 200; ++i) {
+    const CancelToken prev = dag.back()->token();
+    const CancelToken prev2 = i == 0 ? t1.token() : dag[dag.size() - 2]->token();
+    dag.push_back(std::make_unique<detail::CancelSource>(prev, prev2));
+  }
+  const CancelToken tip = dag.back()->token();
+  CHECK(!tip.cancelled());
+  detail::CancelledTokens delayed;
+  t0.Cancel(delayed);
+  CHECK(tip.cancelled());
+  delayed.Tell();
 }
 
 // Replacing a saved token across many sequential executions skips ended parents and
@@ -241,7 +273,7 @@ void LongChainedTokensDoNotOverflowStack() {
     CHECK(!saved.cancelled());
     saved = {};
 
-    // Deep chain of un-ended tokens released iteratively by TreePtr on a small stack.
+    // Deep chain of un-ended tokens through both outer and extra_outer on a small stack.
     CancelToken live;
     for (int i = 0; i < kDepth; ++i) {
       detail::CancelSource step(live);
@@ -249,6 +281,17 @@ void LongChainedTokensDoNotOverflowStack() {
     }
     CHECK(!live.cancelled());
     live = {};
+
+    detail::CancelSource base;
+    CancelToken extra_chain = base.token();
+    for (int i = 0; i < kDepth; ++i) {
+      detail::CancelSource step(base.token(), extra_chain);
+      extra_chain = step.token();
+    }
+    CHECK(!extra_chain.cancelled());
+    Cancel(base);
+    CHECK(extra_chain.cancelled());
+    extra_chain = {};
   });
 }
 
@@ -370,7 +413,7 @@ int main() {
     RUN(AnEndedTokenStaysAsItIs());
     RUN(EndedChildWithCancelledOuterFiresRetainedCallback());
     RUN(ConcurrentEndAndOuterCancelNeverLoseCallbacks());
-    RUN(AncestorExtraParentIsDeduplicated());
+    RUN(AncestorAndDescendantParentsStayIndependent());
     RUN(LongChainedTokensDoNotOverflowStack());
     RUN(TokensWithoutASourceStayQuiet());
     RUN(TakenBackCallbacksDoNotRun());
