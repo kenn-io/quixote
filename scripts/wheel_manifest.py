@@ -130,6 +130,8 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
     ("test_file_errors", "test_a_write_that_fails_halfway_names_the_file", "Windows has no limit for the size of a file"),
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
+    ("test_fork_with_temporary_files", "test_a_child_changes_no_temporary_file_of_its_parent",
+     "requires POSIX fork"),
     ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
     ("test_command", "test_ctrl_c_and_a_closed_pipe_end_it_as_a_program_and_not_as_python", "Windows has no such signals"),
     ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
