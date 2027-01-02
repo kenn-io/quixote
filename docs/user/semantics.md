@@ -119,7 +119,8 @@ A value that fails is an error only if a row needs it. You can rely on this:
 
 Do not rely on it for anything else, even where it works:
 
-- a condition beside one that reads another table or has a subquery
+- a condition beside one that reads another table or has a subquery. The order of the joins and the
+  parts of an `OR` that read one table decide which rows it sees
 - what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
 - a date or time plus an interval that leaves its type, such as one past the year 294,247 in microseconds
