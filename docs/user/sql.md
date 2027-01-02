@@ -61,8 +61,7 @@ in it do no harm.
   `BIGINT` is a `UBIGINT`. For another type, pass a literal, such as `qe.lit_float32(1.5)`.
 - `None` is a NULL of the type that the statement expects, and an `INTEGER` if it does not
   say, as in `SELECT ?`.
-- Values can stand where an expression can, in `read_parquet(?)`, and after `LIMIT`, `OFFSET`
-  and `FETCH FIRST`. There a value is a whole number from 0 on, and a NULL means no limit. Values
+- Values can stand where an expression can, also after `LIMIT`, and in `read_parquet(?)`. They
   cannot stand for the name of a table or a column. A script of several statements and a view
   cannot have any.
 
@@ -852,6 +851,9 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   `NULLS FIRST` after it apply to each.
 - `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
   `NULLS FIRST`.
+- `LIMIT`, `OFFSET` and `FETCH FIRST` take a constant expression, such as `LIMIT 2 * 10` or
+  `LIMIT coalesce(?, 100)`. It gives a whole number from 0 on, and NULL means no limit. It cannot
+  read a column or have a subquery. DuckDB also takes `2.0` and `'2'`, and rounds.
 - `QUALIFY` takes a boolean or a number, which is true unless it is zero, as
   `WHERE` does. It rejects ambiguous `SELECT` aliases, where DuckDB picks the last
   of them.
