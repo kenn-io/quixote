@@ -3,6 +3,7 @@
 #include "distinct_parts.h"
 #include "grouping.h"
 #include "host_defaults.h"
+#include "short_texts.h"
 #include "swiss_table.h"
 #include <algorithm>
 #include <array>
@@ -503,6 +504,8 @@ class DistinctState {
     std::pmr::vector<StagedChunk> staging;
     uint64_t local_rows = 0;  // That went into `local`.
     size_t next_look = 0;     // See NextLook.
+    ShortTexts short_texts;   // Some that this context has passed on already, to its own set or to a partition.
+    uint32_t looks = 0;       // So many tiles were looked up in the small table.
     uint64_t tiles = 0, counted_rows = 0, counted_values = 0;  // Of some tiles: how many of the rows had a value. See SeenBy.
     bool local_flushed = false;
     // Of texts without keys: which entries of the last dictionary went into the set already.
@@ -510,7 +513,7 @@ class DistinctState {
     std::pmr::vector<uint8_t> seen_entries;
 
     explicit WorkerOperandState(std::pmr::memory_resource* r)
-        : staging(r), seen_entries(r) {}
+        : staging(r), short_texts(r), seen_entries(r) {}
   };
 
   struct FinalCursor {
@@ -542,6 +545,7 @@ class DistinctState {
     // For IngestPlain: the numbers of the keys and values of a tile, those without a key, and texts.
     std::pmr::vector<int64_t> keys, values, without_key;
     std::pmr::vector<std::string_view> texts;
+    std::pmr::vector<uint32_t> unknown;  // See WithoutKnownTexts.
     std::pmr::vector<uint32_t> without_value;  // See RowsWithoutValue.
     std::pmr::vector<int64_t> local_kbuf;
     std::pmr::vector<uint8_t> local_vbuf;
@@ -556,7 +560,7 @@ class DistinctState {
         : ops(r), tile_keys(r), tile_key_valid(r), tile_key_hash(r), tile_wide_keys(r),
           tile_key_strs(r), tile_key_text_copy(r), tile_val64(r), tile_val128(r),
           tile_val_valid(r), tile_val_strs(r), tile_val_text_copy(r), tile_h64(r),
-          tile_h32(r), keys(r), values(r), without_key(r), texts(r), without_value(r), local_kbuf(r), local_vbuf(r), local_hbuf(r), row_scratch(r) {}
+          tile_h32(r), keys(r), values(r), without_key(r), texts(r), unknown(r), without_value(r), local_kbuf(r), local_vbuf(r), local_hbuf(r), row_scratch(r) {}
   };
 
   struct FinalTask {
@@ -571,6 +575,9 @@ class DistinctState {
                    Selection selection);
   static size_t TakeEntries(WorkerState& w, WorkerOperandState& wo, const Column& column, const Column& texts, uint64_t begin,
                             size_t count, Selection selection);
+  // The rows of a tile with a text that the context has not passed on yet, as far as it knows. In `present` are how many have a text. Nothing if
+  // it is not worth a look: see ShortTexts.
+  Selection WithoutKnownTexts(WorkerState& w, WorkerOperandState& own, const Column& column, uint64_t from, size_t rows, Selection selection, size_t& present) const;
   template <class Get>
   static size_t TakeTexts(WorkerState& w, size_t count, Selection selection, Get get);
   void AddPlain(size_t worker, size_t d, bool parts, size_t taken, double seen);

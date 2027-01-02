@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
 #include "distinct_group.h"
+#include "utf8.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/query.h"
@@ -195,10 +196,131 @@ void PartitionsFitTheCache() {
   CHECK(partitions({.input_rows = 15'000'000, .filtered = true}) == 64);  // Only the share that passed so far.
   // Pairs and texts take more memory on their way.
   CHECK(partitions({.input_rows = 100'000'000, .groups = true}) == 256);
+  const auto own_bytes = DistinctState::OwnTextBytes().exchange(0);  // Else the context waits for more texts before it makes some.
   CHECK(partitions({.input_rows = 100'000'000, .counted = Col("v").Cast(Type::Utf8)}) == 256);
+  DistinctState::OwnTextBytes() = own_bytes;
   // With a small limit, additional ones have to be small beside it.
   CHECK(partitions({.input_rows = 100'000'000, .limit = 120 << 20}) == 64);
   CHECK(partitions({.input_rows = 100'000'000, .limit = 40 << 20}) == 16);
+}
+
+// The number of different texts, once all rows have come.
+uint64_t FinishCount(DistinctState& state, size_t contexts, const BoundPlan& plan) {
+  for (size_t context = 0; context < contexts; ++context)
+    while (!state.FinishWorkerFlush(context)) {}
+  state.PrepareFinalTasks();
+  std::vector<Accumulator> counts(plan.values.size());
+  std::vector<DecimalSum> decimals(plan.values.size());
+  for (size_t done = 0; done < state.TotalFinalTasks(); ++done) {
+    auto& claim = state.FinalClaim(0);
+    claim = state.ClaimFinalTask(0);
+    while (!state.RunFinalStep(0, nullptr, counts, decimals)) {}
+    claim = SIZE_MAX;
+  }
+  return static_cast<uint64_t>(counts[0].count);
+}
+
+// A context leaves out short texts that it has passed on before. Here are all lengths up to some that are too long for that, texts that differ only
+// in zeros at their end, rows without a text, and rows that a filter leaves out. With 700 texts the small table has collisions, and with 20,000 no
+// table has room for all.
+void ShortTextsCountOnce() {
+  const Schema schema{{{"v", Type::Utf8, true}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  constexpr size_t batch = 5'000, batches = 12;
+  for (const size_t different : {3, 700, 3'000, 20'000})
+    for (const size_t contexts : {1, 2, 4})
+      for (const bool nulls : {false, true})
+        for (const bool filter : {false, true}) {
+          const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 28);
+          BudgetResource resource(budget);
+          DistinctState state(&resource, budget, *plan, operands, contexts, batch * batches);
+          KernelScratch scratch(&resource);
+          std::set<std::string> expected;
+          for (size_t b = 0; b < batches; ++b) {
+            std::vector<std::optional<std::string>> texts;
+            std::vector<uint32_t> selected;
+            for (size_t i = 0; i < batch; ++i) {
+              const size_t n = ((b * batch + i) * 2'654'435'761 + different) % 4'294'967'291 * 69'621 % 2'147'483'647 % different;
+              auto text = std::to_string(n);
+              if (n % 3 == 1) text.append(n % 7, '\0');
+              if (n % 3 == 2) text.insert(0, n / 3 % 15, 'x');
+              if (n == 0) text.clear();
+              const bool present = !nulls || (b * batch + i) % 11 != 4, chosen = !filter || i % 5 != 2;
+              texts.push_back(present ? std::optional(text) : std::nullopt);
+              if (chosen) selected.push_back(static_cast<uint32_t>(i));
+              if (present && chosen) expected.insert(text);
+            }
+            const auto column = MakeStrings(budget, batch, b % 2 ? 8 : 4, [&](size_t i) -> StringValue { return texts[i] ? StringValue(*texts[i]) : StringValue(); });
+            state.CountInput(b % contexts, batch);
+            state.IngestBatch(b % contexts, scratch, {&column, 1}, 0, batch, filter ? Selection(selected) : Selection());
+          }
+          state.DivideTexts();
+          CHECK(FinishCount(state, contexts, *plan) == expected.size());
+        }
+}
+
+// A context goes on with a set of its own as long as most texts come again there and the set does not get too large. Else the texts go to
+// partitions, and so do the sets of many contexts in the end, where they take longer than the rows.
+void TextsThatComeAgainStay() {
+  const Schema schema{{{"v", Type::Utf8, false}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("v").CountDistinct(), CountRows()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  constexpr uint64_t many = 10'000'000;
+  struct Case {
+    size_t different, rows;  // For each context.
+    bool partitions;         // Once all rows have come.
+    uint64_t input_rows = many;
+    size_t contexts = 2;
+    bool in_turn = false;  // Each text comes once before any comes again.
+    size_t length = 20;
+    uint64_t limit = uint64_t{1} << 30;
+    bool divided = false;  // At the end.
+  };
+  const auto check = [&](const Case& c) {
+    const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), c.limit);
+    BudgetResource resource(budget);
+    DistinctState state(&resource, budget, *plan, operands, c.contexts, c.input_rows);
+    KernelScratch scratch(&resource);
+    std::set<size_t> different;
+    constexpr size_t batch = 10'000;
+    for (size_t begin = 0; begin < c.rows; begin += batch)
+      for (size_t context = 0; context < c.contexts; ++context) {
+        const auto value = [&](size_t row) { return c.in_turn ? row % c.different : (row * 2'654'435'761 + context * 48'271) % 4'294'967'291 * 69'621 % 2'147'483'647 % c.different; };
+        const auto texts = MakeStrings(budget, batch, 4, [&](size_t i) -> StringValue {
+          thread_local std::string text;
+          text = std::to_string(value(begin + i));
+          text.insert(0, c.length - text.size(), '0');
+          return text;
+        });
+        for (size_t i = 0; i < batch; ++i) different.insert(value(begin + i));
+        state.CountInput(context, batch);
+        state.IngestBatch(context, scratch, {&texts, 1}, 0, batch, {});
+      }
+    CHECK(!state.NumPartitions(0) == !c.partitions);
+    state.DivideTexts();
+    CHECK(!state.NumPartitions(0) == !(c.partitions || c.divided));
+    CHECK(FinishCount(state, c.contexts, *plan) == different.size());
+  };
+  check({.different = 20'000, .rows = 100'000, .partitions = false});
+  check({.different = 20'000, .rows = 100'000, .partitions = false, .length = 8});
+  check({.different = 20'000, .rows = 100'000, .partitions = false, .in_turn = true});
+  check({.different = 20'000, .rows = 50'000, .partitions = false, .contexts = 4, .divided = true});
+  check({.different = 2'000, .rows = 50'000, .partitions = false, .contexts = 4});  // One context puts these together in no time.
+  // If no text has come again, a context waits a little longer, but only if many rows are still to come.
+  check({.different = 1'000'000, .rows = 20'000, .partitions = false, .in_turn = true});
+  check({.different = 1'000'000, .rows = 40'000, .partitions = true, .in_turn = true});
+  check({.different = 1'000'000, .rows = 10'000, .partitions = true, .input_rows = 400'000, .in_turn = true});
+  // Each context gets too few rows for its texts to come again often, or the texts take too much.
+  check({.different = 20'000, .rows = 20'000, .partitions = true, .input_rows = 100'000});
+  check({.different = 20'000, .rows = 40'000, .partitions = true, .length = 1'000});
+  check({.different = 20'000, .rows = 40'000, .partitions = true, .limit = 16 << 20});
 }
 
 // Flushing a worker's local distinct table into partitions packs a row's text columns with 32-bit
@@ -415,6 +537,8 @@ int main() {
   SetsWithoutRoomGoToDiskAndStartAgain();
   LateNullKeys();
   PartitionsFitTheCache();
+  TextsThatComeAgainStay();
+  ShortTextsCountOnce();
   LocalFlushChecksRowTextLimit();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {

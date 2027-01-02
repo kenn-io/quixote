@@ -1094,6 +1094,60 @@ size_t DistinctState::TakeEntries(WorkerState& w, WorkerOperandState& wo, const 
   return taken;
 }
 
+namespace {
+// Lists the rows with a text that is not in `known`. Reads the buffer 16 bytes at a time, but never behind its end. As FindShortTexts.
+template <class Offset, bool nullable, bool chosen>
+size_t ListUnknownTexts(const ShortTexts& known, const Column& column, uint64_t from, size_t rows, Selection selection, uint32_t* rest, size_t& present) {
+  const auto* const bytes = reinterpret_cast<const char*>(column.values.data());
+  const auto* const offsets = column.offsets.data() + (column.offset + from) * sizeof(Offset);
+  const auto* const bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
+  const auto readable = static_cast<int64_t>(column.values.size()) - static_cast<int64_t>(ShortText::kMost);
+  size_t left = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    const uint32_t row = chosen ? (*selection)[i] : static_cast<uint32_t>(i);
+    std::array<Offset, 2> ends;
+    std::memcpy(&ends, offsets + row * sizeof(Offset), sizeof(ends));
+    const auto size = static_cast<size_t>(ends[1] - ends[0]);
+    const bool valid = !nullable || bits::GetBit(bitmap, column.offset + from + row);
+    bool found = false;
+    if (size <= ShortText::kMost) [[likely]] {
+      const auto text = ends[0] <= readable ? ShortText::ReadAll(bytes + ends[0], size)
+                                            : ShortText::Read(size ? std::string_view(bytes + ends[0], size) : std::string_view());
+      found = known.Find(text, size);
+    }
+    present += valid;
+    rest[left] = row;
+    left += valid && !found;
+  }
+  return left;
+}
+}  // namespace
+
+Selection DistinctState::WithoutKnownTexts(WorkerState& w, WorkerOperandState& own, const Column& column, uint64_t from, size_t rows, Selection selection, size_t& present) const {
+  auto& known = own.short_texts;
+  const auto fits = [&](size_t places) { return ShortTexts::Bytes(places) <= budget_->state()->Room() / contexts_ / 64; };
+  if (rows < 256 || Dictionary(column) || known.Rests()) return {};
+  if (!known.places()) {
+    if (!fits(ShortTexts::kPlaces)) return {};
+    known.Make(ShortTexts::kPlaces);
+  }
+  w.unknown.resize(kTileRows);
+  const auto list = [&]<class Offset>() {
+    const auto of = [&]<bool nullable>() {
+      return selection ? ListUnknownTexts<Offset, nullable, true>(known, column, from, rows, selection, w.unknown.data(), present)
+                       : ListUnknownTexts<Offset, nullable, false>(known, column, from, rows, selection, w.unknown.data(), present);
+    };
+    return column.validity.size() ? of.template operator()<true>() : of.template operator()<false>();
+  };
+  const auto left = column.offset_width == 8 ? list.template operator()<int64_t>() : list.template operator()<int32_t>();
+  const auto found = present - left;
+  // Some hundred texts already push each other out of the small table. Each row that is not found there costs as much as ten others.
+  const bool collide = known.places() == ShortTexts::kPlaces && ++own.looks > 16 && 2 * found >= present && 16 * left > present;
+  if ((collide || (2 * found < present && known.WantsMore(present, found))) && fits(ShortTexts::kMostPlaces)) known.Make(ShortTexts::kMostPlaces);
+  else known.Judge(present, found);
+  return std::span<const uint32_t>(w.unknown).first(left);
+}
+
 template <class Get>
 size_t DistinctState::TakeTexts(WorkerState& w, size_t count, Selection selection, Get get) {
   // A table for the tile. A frequent text would otherwise fill the blocks of one partition.
@@ -1136,7 +1190,7 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
       if (const auto error = FirstError(out, {}, slice, chosen, false)) ThrowFailure(scratch, expr, input, from, slice, *error);
       return out;
     };
-    size_t taken = 0;
+    size_t taken = 0, passed = 0;
     w.without_key.clear();
     // The first tiles, and then one of 64, tell how many rows have a value. Long texts can fill the memory after some hundred rows, and what is
     // wrong in this number looks like values that repeat.
@@ -1155,7 +1209,13 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
       if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 64) {
         taken = TakeEntries(w, w.ops[d], input[value.column], *entries, from, rows, chosen);
       } else if (value.op == Op::Column) {
-        taken = TakeTexts(w, rows, chosen, [&, texts = StringColumnView(input[value.column])](uint64_t row) { return texts.Get(from + row); });
+        auto& known = w.ops[d].short_texts;
+        const auto unknown = WithoutKnownTexts(w, w.ops[d], input[value.column], from, rows, chosen, passed);
+        taken = TakeTexts(w, unknown ? unknown->size() : rows, unknown ? unknown : chosen, [&, texts = StringColumnView(input[value.column])](uint64_t row) { return texts.Get(from + row); });
+        // All of these are in a set or on their way to one after this tile, also if that goes to disk.
+        if (unknown)
+          for (const auto text : std::span(w.texts).first(taken)) if (text.size() <= ShortText::kMost) known.Add(ShortText::Read(text), text.size(), 0);
+        if (unknown) w.ops[d].local_rows += passed - taken;  // They tell NextLook how often texts come again.
       } else {
         const auto texts = evaluate(value);
         count_values([&](uint64_t row) { return IsValid(texts, row); });
