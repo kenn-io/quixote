@@ -604,6 +604,9 @@ bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false, int64_t own_e
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
+// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
+// same. Empty for any other expression. Two expressions that have one are equal if it is the same.
+std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // A text to find an expression among many. Equal ones have the same. Others can have it too, so AstStructurallyEqual has
 // to decide on each hit.
 std::string AstSignature(const ExprAst& a);

@@ -4234,21 +4234,32 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     // Rewrite any SELECT / HAVING / ORDER BY AST nodes that match a GROUP BY key or collected aggregate
     // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
     // and window functions over aggregates completely seamless!
+    // The columns among the keys are looked up once. To compare each of them with each column of SELECT * takes long for a wide table.
+    std::map<std::vector<std::string>, const std::string*> column_keys;
+    for (const auto& gk : genv.keys)
+      if (auto path = gk.ast ? ColumnPath(*gk.ast, pre_cols) : std::vector<std::string>{}; !path.empty()) column_keys.try_emplace(std::move(path), &gk.physical);
+    // The physical column of the key that `ast` is, or null.
+    const auto key_of = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> const std::string* {
+      if (const auto path = ColumnPath(ast, pre_cols); !path.empty()) {
+        const auto found = column_keys.find(path);
+        return found == column_keys.end() ? nullptr : found->second;
+      }
+      const auto found = std::ranges::find_if(genv.keys, [&](const auto& gk) { return gk.ast && AstStructurallyEqual(ast, *gk.ast, &pre_cols); });
+      return found == genv.keys.end() ? nullptr : &found->physical;
+    };
     // s.a can also be a field of the struct s, which is a key as a whole.
     auto field_of_key = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> ExprAst {
       if (ast.qualifier.empty() || ResolveColumn(pre_cols, ast.qualifier, ast.text, ast.pos, true)) return ast;
       auto key = Node(ExprKind::Column, ast.pos, ast.qualifier);
-      for (const auto& gk : genv.keys) {
-        if (!gk.ast || !AstStructurallyEqual(key, *gk.ast, &pre_cols)) continue;
-        key.text = key.physical = gk.physical;
-        auto name = Node(ExprKind::String, ast.pos, ast.text);
-        auto field = Node(ExprKind::Call, ast.pos, "struct_field");
-        field.args.push_back(std::move(key));
-        field.args.push_back(std::move(name));
-        SetNesting(field);
-        return field;
-      }
-      return ast;
+      const auto* physical = key_of(key);
+      if (!physical) return ast;
+      key.text = key.physical = *physical;
+      auto name = Node(ExprKind::String, ast.pos, ast.text);
+      auto field = Node(ExprKind::Call, ast.pos, "struct_field");
+      field.args.push_back(std::move(key));
+      field.args.push_back(std::move(name));
+      SetNesting(field);
+      return field;
     };
     const auto column_of_group = [](const std::string& physical, const ExprAst& part) {
       auto col = Node(ExprKind::Column, part.pos);
@@ -4284,8 +4295,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     const auto rewrite_subquery = [&](const std::shared_ptr<QueryAst>& sub) {
       std::optional<Position> unclear;
       auto out = !into_subqueries ? nullptr : ReplaceOuterParts(st, sub, pre_cols, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
-        for (const auto& gk : genv.keys)
-          if (gk.ast && AstStructurallyEqual(part, *gk.ast, &pre_cols)) return column_of_group(gk.physical, part);
+        if (const auto* physical = key_of(part)) return column_of_group(*physical, part);
         if (IsGroupingCall(part)) return grouping_value(part);
         if (!IsAggregateCall(part)) return std::nullopt;
         return column_of_group(detail::ExprAccess::Get(BindExpr(st, part, pre_cols, &genv).expr).name, part);
@@ -4307,11 +4317,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         out.subquery = rewrite_subquery(ast.subquery);
         return out;
       }
-      for (const auto& gk : genv.keys) {
-        if (gk.ast && AstStructurallyEqual(ast, *gk.ast, &pre_cols)) {
-          return PhysicalColumn(gk.physical, ast.pos);
-        }
-      }
+      if (const auto* physical = key_of(ast)) return PhysicalColumn(*physical, ast.pos);
       if (ast.kind == ExprKind::Call && !ast.window) {
         if (IsGroupingCall(ast)) return grouping_value(ast);
         if (IsAggregateCall(ast)) {

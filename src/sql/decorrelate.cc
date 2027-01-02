@@ -1037,8 +1037,8 @@ bool IsFieldAccess(const ExprAst& ast) {
          ast.args.size() == 2 && ast.args[1].kind == ExprKind::String;
 }
 
-// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
-// same. Empty for any other expression.
+}  // namespace
+
 std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   std::vector<const std::string*> names;  // the last field first
   const ExprAst* at = &ast;
@@ -1072,7 +1072,6 @@ std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<Column
   }
   return path;
 }
-}  // namespace
 
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
   return std::ranges::equal(a.partition_by, b.partition_by, [&](const auto& x, const auto& y) {
