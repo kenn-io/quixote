@@ -1124,7 +1124,8 @@ order of the list says nothing about the order in which they happen:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
   from Parquet row-group metadata, and from a few rows of large tables in memory
-  and of files with at least ten million rows.
+  and of files with at least ten million rows. If the keys of a join have large gaps
+  between them, it also counts the different ones among some rows of smaller files.
   Then runs DPccp join enumeration to pick the join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
   joins, aggregates, and subqueries. What nobody reads is not computed, so it
