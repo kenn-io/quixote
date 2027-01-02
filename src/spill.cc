@@ -150,7 +150,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) : path_(path) 
       close(fd_);
       fd_ = child;
     }
-    shared_ = std::make_unique<SharedSpillFile>(Create());  // This also checks the same create/unlink operation used by queries.
+    shared_ = std::make_unique<SharedSpillFile>(*this);  // This also checks the same create/unlink operation used by queries.
   } catch (...) {
     close(fd_);
     throw;
@@ -201,7 +201,7 @@ SharedSpillFile* SpillDirectory::Shared() const {
   return shared_.get();
 }
 
-SharedSpillFile::SharedSpillFile(int fd) : fd_(fd), region_bytes_(TestSpillLimits().region_bytes), epoch_(CurrentForkEpoch()) {}
+SharedSpillFile::SharedSpillFile(const SpillDirectory& directory) : fd_(directory.Create()), region_bytes_(TestSpillLimits().region_bytes), epoch_(CurrentForkEpoch()) {}
 SharedSpillFile::~SharedSpillFile() { ::close(fd_); }
 
 SharedSpillFile::Regions::Place SharedSpillFile::Regions::At(uint64_t offset) {

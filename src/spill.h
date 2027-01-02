@@ -18,13 +18,15 @@ using SpillHandle = intptr_t;
 using SpillHandle = int;
 #endif
 
+class SpillDirectory;
+
 #if !defined(_WIN32)
 // One temporary file in place of many, for when a process has too many files open. Each of its users gets regions of it, as many as it needs, and gives
 // them back at the end for others. The file has holes where a region is not full. It ends with the last region that somebody has, so the disk gets back
 // what is behind that.
 class SharedSpillFile {
  public:
-  explicit SharedSpillFile(int fd);
+  explicit SharedSpillFile(const SpillDirectory& directory);
   ~SharedSpillFile();
   SharedSpillFile(const SharedSpillFile&) = delete;
   int fd() const { return fd_; }
