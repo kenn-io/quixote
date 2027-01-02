@@ -2,6 +2,7 @@
 #include "partition_totals.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <limits>
 #include <mutex>
@@ -27,15 +28,17 @@ PartitionTotalsLimits& TotalsLimits() {
 namespace {
 class Totals final : public PartitionTotals {
  public:
-  Totals(std::shared_ptr<const BoundPlan> window, BoundPlan groups, std::vector<size_t> pass_through, std::vector<size_t> compared_texts, size_t contexts)
-      : window_(std::move(window)), groups_(std::move(groups)), pass_through_(std::move(pass_through)), compared_texts_(std::move(compared_texts)),
-        contexts_(contexts) {}
+  Totals(std::shared_ptr<const BoundPlan> window, BoundPlan groups, std::vector<size_t> pass_through, size_t contexts)
+      : window_(std::move(window)), groups_(std::move(groups)), pass_through_(std::move(pass_through)), contexts_(contexts) {}
 
   void Connect(std::shared_ptr<OutputState> input, std::shared_ptr<OutputState> sort) override {
     input_ = std::move(input);
     sort_ = std::move(sort);
   }
-  void SetOutput(std::shared_ptr<OutputState> window) override { output_ = std::move(window); }
+  void SetOutput(std::shared_ptr<OutputState> window) override {
+    output_ = std::move(window);
+    assert(output_->internal_sink);  // A projection stands behind each window, see Compose(). So decimals of a file can go on in 4 or 8 bytes.
+  }
 
   InvokeResult Invoke(QueryState& query, size_t index) override {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
@@ -138,10 +141,7 @@ class Totals final : public PartitionTotals {
       }
       auto& own = *context.grouping;
       const auto rows = kept.batch->num_rows();
-      // A scan can give texts as numbers of entries. The groups take their keys like that, but no texts to compare.
-      std::pmr::vector<Column> columns(Columns(*kept.batch).begin(), Columns(*kept.batch).end(), &own.resource);
-      for (const auto c : compared_texts_)
-        if (Dictionary(columns[c])) columns[c] = WrittenOut(query, kept.batch->schema().fields[c], columns[c], rows);
+      const auto columns = Columns(*kept.batch);
       kept.groups.resize(rows);
       for (uint64_t begin = 0, count; begin < rows; begin += count) {
         if (phase_.load(std::memory_order_relaxed) != Phase::Group) return false;  // Another context has seen that it does not pay.
@@ -310,9 +310,7 @@ class Totals final : public PartitionTotals {
     for (const auto c : pass_through_) {
       const auto out = columns.size();
       const bool takes_entries = (out < 64 && (output_->accepts_coded_text & (uint64_t{1} << out))) || (out < output_->gathers_text.size() && output_->gathers_text[out]);
-      // Nor does everybody take the narrow decimals of a file.
-      const bool as_it_is = Dictionary(input[c]) ? takes_entries : !input[c].value_width || output_->internal_sink;
-      columns.push_back(as_it_is ? input[c] : WrittenOut(query, window_->schema.fields[out], input[c], kept.batch->num_rows()));
+      columns.push_back(takes_entries || !Dictionary(input[c]) ? input[c] : WrittenOut(query, window_->schema.fields[out], input[c], kept.batch->num_rows()));
     }
     const auto results = Columns(*results_).subspan(groups_.keys.size());
     for (const auto& result : results)
@@ -380,7 +378,6 @@ class Totals final : public PartitionTotals {
   const std::shared_ptr<const BoundPlan> window_;
   const BoundPlan groups_;  // Groups by the partition. Its results are those of the functions.
   const std::vector<size_t> pass_through_;
-  const std::vector<size_t> compared_texts_;  // The columns of a min() or max() of texts.
   std::shared_ptr<OutputState> input_, sort_, output_;
   std::vector<Context> contexts_;
   std::atomic<Phase> phase_{Phase::Group};
@@ -409,7 +406,6 @@ std::shared_ptr<PartitionTotals> PartitionTotals::For(const Schema& input, const
   // Where the sort finds its columns.
   const auto source = [&](size_t c) { return sort.values[c]->column; };
   std::vector<Expr> keys, functions;
-  std::vector<size_t> compared_texts;
   for (const auto& key : spec.keys) {
     if (sort.schema.fields[key.column].type.is_nested()) return {};
     keys.push_back(ExprAccess::ColumnAt(source(key.column)).Alias("k" + std::to_string(keys.size())));
@@ -419,15 +415,12 @@ std::shared_ptr<PartitionTotals> PartitionTotals::For(const Schema& input, const
     auto value = CountRows();
     if (function.op != Op::CountRows) {
       const auto argument = ExprAccess::ColumnAt(source(function.column));
-      const auto& type = sort.schema.fields[function.column].type;
       switch (function.op) {
         case Op::Count: value = argument.Count(); break;
         case Op::Sum: value = argument.Sum(); break;
         case Op::Avg: value = argument.Avg(); break;
-        case Op::Min: case Op::Max:
-          value = function.op == Op::Min ? argument.Min() : argument.Max();
-          if (type.has_byte_offsets()) compared_texts.push_back(source(function.column));
-          break;
+        case Op::Min: value = argument.Min(); break;
+        case Op::Max: value = argument.Max(); break;
         default: return {};
       }
     }
@@ -445,6 +438,6 @@ std::shared_ptr<PartitionTotals> PartitionTotals::For(const Schema& input, const
     if (groups.schema.fields[keys.size() + f].type != window->schema.fields[passed + f].type) return {};
   std::vector<size_t> pass_through;
   for (size_t c = 0; c < passed; ++c) pass_through.push_back(source(spec.pass_through.empty() ? c : spec.pass_through[c]));
-  return std::make_shared<Totals>(std::move(window), std::move(groups), std::move(pass_through), std::move(compared_texts), contexts);
+  return std::make_shared<Totals>(std::move(window), std::move(groups), std::move(pass_through), contexts);
 }
 }  // namespace quixote::detail

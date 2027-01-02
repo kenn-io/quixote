@@ -94,21 +94,38 @@ def test_each_type_of_key(key, threads):
 
 
 @pytest.mark.parametrize("threads", [1, 4])
-def test_rows_of_a_parquet_file(tmp_path, threads):
-    """A scan gives texts as numbers of dictionary entries, and decimals in 4 or 8 bytes. The caller gets neither."""
+def test_dictionaries_of_the_application(threads):
+    """The texts of such columns stay numbers of their entries on the way. They are keys here, are compared, and go on to the caller."""
+    texts = ["", "b", "a text of more than twelve bytes", None, "a"]
+    names = [texts[i * 7 % 5] for i in range(5 * N)]
+    rows = pa.Table.from_batches(pa.table({"row": range(5 * N), "odd": [i * 7 % 5 % 2 for i in range(5 * N)], "name": pa.array(names).dictionary_encode()}).to_batches(max_chunksize=500))
+    with make_runtime(cpu_threads=threads) as rt, qe.Session(rt) as session:
+        session.register("t", rows)
+        for query in (session.sql("SELECT *, max(name) OVER (PARTITION BY odd) AS most, min(name) OVER (PARTITION BY odd) AS least, count(*) OVER (PARTITION BY name) AS n FROM t"),
+                      session.sql("SELECT * FROM t").window(qe.count_rows().alias("n"), partition_by="name"),
+                      session.sql("SELECT * FROM t").window(qe.col("name").max().alias("most"), qe.col("name").min().alias("least"), partition_by="odd")):
+            result = query.collect(profile=True)
+            assert not sum(op["rows_in"] for op in result.profile.operators if op["name"] == "Sort")
+            columns = pa.table(result).sort_by("row").to_pydict()
+            assert columns["name"] == names
+            assert columns.get("n", [N] * (5 * N)) == [N] * (5 * N)
+            if "most" in columns:
+                assert columns["most"] == ["b" if odd else "a text of more than twelve bytes" for odd in columns["odd"]]
+                assert columns["least"] == ["b" if odd else "" for odd in columns["odd"]]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_narrow_decimals_of_a_file(tmp_path, threads):
+    """A scan gives decimals in 4 or 8 bytes. If nothing comes after the window, the caller must not get them like that."""
     path = (tmp_path / "rows.parquet").as_posix()
-    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+    with make_runtime(cpu_threads=threads) as rt, qe.Session(rt) as session:
         session.register("t", TABLE)
-        session.sql('SELECT row, "k text" AS key, "k price" AS price, d::DECIMAL(9, 2) AS d, s, i FROM t').write_parquet(path, row_group_rows=200, page_rows=200)
-    functions = ["min(s)", "max(s)", "count(s)", "sum(d)", "max(d)"]
-    for keys in (["key"], ["price"], ["key", "price"]):
-        windows = ", ".join(f'{f} OVER (PARTITION BY {", ".join(keys)}) AS "{f}"' for f in functions)
-        columns, sorted_ = ask(f"SELECT *, {windows} FROM '{path}'", threads)
-        assert not sorted_
-        names = [{"key": "k text", "price": "k price"}[key] for key in keys]
-        for function in functions:
-            assert same(columns[function], expected(function, names)), (function, keys)
-        assert columns["key"] == [row["k text"] for row in ROWS] and columns["d"] == [row["d"] for row in ROWS] and columns["s"] == [row["s"] for row in ROWS]
+        session.sql('SELECT row, "k price" AS price, d::DECIMAL(9, 2) AS small, d FROM t').write_parquet(path, row_group_rows=200, page_rows=200)
+        query = session.scan_parquet(path).window(qe.col("small").sum().alias("s"), qe.col("d").max().alias("m"), partition_by="price")
+        for table in (pa.table(query.collect()), pa.table(pa.RecordBatchReader.from_stream(query.stream()))):
+            columns = table.sort_by("row").to_pydict()
+            assert columns["price"] == [row["k price"] for row in ROWS] and columns["small"] == columns["d"] == [row["d"] for row in ROWS]
+            assert same(columns["s"], expected("sum(d)", ["k price"])) and same(columns["m"], expected("max(d)", ["k price"]))
 
 
 def test_sums_that_do_not_fit():
