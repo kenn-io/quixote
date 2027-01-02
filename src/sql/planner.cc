@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/rewrite.h"
 #include "sql/cardinality.h"
+#include "sql/diagnostics.h"
 #include "sql/functions_catalog.h"
 #include "sql/information_schema.h"
 #include "sql/interval.h"
@@ -2435,6 +2436,7 @@ void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
   if (ref.arg_names.empty()) return;
   const auto fn = detail::FoldAscii(ref.name);
   if (fn == "read_parquet") return (void)OptionsOf(ref);
+  if (IsDiagnosticsTableFunction(fn)) Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes no arguments");
   if (fn == "quixote_functions") Fail(ref.arg_names.back().pos, "table function 'quixote_functions' takes no arguments");
   if (fn != "range" && fn != "generate_series" && fn != "unnest" && !(fn.starts_with("read_") && KnownFileFormat(fn.substr(5))))
     FailUnknownTableFunction(st, ref);
@@ -2489,6 +2491,14 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       }
       if (auto series = PlanSeries(st, ref)) return std::move(*series);
       if (IsUnnest(ref)) return PlanUnnest(st, ref, PlanFromClause(st, nullptr), false);
+      if (auto diag = MakeDiagnosticsScan(st.session, fn)) {
+        if (!ref.func_args.empty()) Fail(ref.pos, "table function '" + fn + "' takes no arguments");
+        Query q = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(std::move(diag)));
+        std::vector<ColumnRef> cols;
+        const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+        q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
+        return {std::move(q), std::move(cols)};
+      }
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
       if (!KnownFileFormat(format)) FailUnknownTableFunction(st, ref);
       const auto hooks = FormatHooks(st, format, ref.pos);
