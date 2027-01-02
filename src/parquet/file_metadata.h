@@ -144,6 +144,31 @@ class FooterColumns {
     const auto* kept = columns_[column].load(std::memory_order_acquire);
     return kept ? kept->ranges[group] : ReadRange(column, group);
   }
+  // Bounds of the values of each row group, side by side, for a column whose bounds are numbers of at most 64 bits. To choose the order of joins the
+  // planner goes through all row groups for each query, and in the ranges they lie far apart and as bytes.
+  struct Integers {
+    enum State : uint8_t { Unknown, Known, NoValue };
+    Type type;
+    std::vector<int64_t> low, high;
+    std::vector<State> states;
+    int64_t least = 0, greatest = 0;  // Of all row groups together.
+    State together = NoValue;         // Unknown if one of them is.
+    std::optional<MetadataCharge> charge;
+  };
+  // Those of a column as `type`. Null if they are there for another type. They are made when somebody asks for the first time, and with `only_kept`
+  // not even then.
+  const Integers* IntegersOf(size_t column, const Type& type, bool only_kept) const;
+  // What all row groups say together about a column that Keep() has kept, or null.
+  struct Together {
+    // As of one row group with the values that each of them may have, as far as they have bounds. What it does not exclude, none of them does.
+    // None if there is no such value.
+    std::optional<ColumnRange> shared;
+    int64_t nulls = 0;  // -1 if one of them does not say.
+  };
+  const Together* TogetherOf(size_t column) const {
+    const auto* kept = columns_[column].load(std::memory_order_acquire);
+    return kept ? &kept->together : nullptr;
+  }
   ColumnIndexes Indexes(size_t column, size_t group) const;
   bool has_bloom() const noexcept { return has_bloom_; }
   BloomCache* bloom_cache() const noexcept { return bloom_cache_.get(); }
@@ -160,6 +185,7 @@ class FooterColumns {
   };
   Extent ExtentOf(size_t column, size_t group) const;
   const Source& source(size_t column) const { return (*sources_)[column]; }
+  size_t groups() const { return rows_.size(); }
 
  private:
   // `counted` holds the same footer, and its bytes are part of the memory that it has reported.
@@ -169,6 +195,7 @@ class FooterColumns {
                 bool has_bloom, std::shared_ptr<BloomCache> bloom_cache);
   struct Column {
     std::vector<ColumnRange> ranges;
+    Together together;
     // The bounds side by side. In the footer they are too far apart to go through quickly.
     std::vector<char> bounds;
     std::optional<MetadataCharge> charge;
@@ -193,6 +220,7 @@ class FooterColumns {
   std::optional<MetadataCharge> charge_;
   mutable std::shared_ptr<HeldBytes> held_;  // See CountIn.
   std::unique_ptr<std::atomic<const Column*>[]> columns_;
+  std::unique_ptr<std::atomic<const Integers*>[]> integers_;
   bool has_bloom_ = false;
   std::shared_ptr<BloomCache> bloom_cache_;
 };
@@ -291,6 +319,9 @@ bool ContradictoryRanges(const ScanProjection&);
 Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 // Of a column of this type. Nothing for UINT64 if it has numbers beyond INT64_MAX.
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding, const Type&);
+// Whether the bounds of a column can be numbers of at most 64 bits, by its type alone and as it is in a file.
+bool HasIntegerBounds(const Type&);
+inline bool HasIntegerBounds(const Type& type, ValueEncoding encoding) { return encoding.bytes > 0 && encoding.bytes <= 8 && HasIntegerBounds(type); }
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,
@@ -327,6 +358,9 @@ std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>
 // Whether the statistics prove that a condition is false for every row, and null for none.
 bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> columns, const BoundExpr& expr,
                  GroupStats* kept = nullptr);
+// Without the conditions that exclude no row group of the file, as far as that is known without a look at each.
+std::vector<std::shared_ptr<const BoundExpr>> ThatMayExclude(const FileLayout&, std::span<const size_t> filters,
+                                                              std::span<const std::shared_ptr<const BoundExpr>> predicates);
 // The first condition that excludes every row, according to the statistics.
 const BoundExpr* Excluding(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept = nullptr);

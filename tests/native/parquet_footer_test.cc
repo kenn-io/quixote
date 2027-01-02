@@ -10,6 +10,9 @@
 #include "parquet/compact_reader.h"
 #include "parquet/file.h"
 #include "parquet/file_metadata.h"
+#include "shared_subplan.h"
+#include "query.h"
+#include "quixote/sql.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
@@ -1035,6 +1038,50 @@ void EstimatesPrunedGroups(const std::string& dir) {
   check(-500, 0, {{}, {}, {}, {}});
 }
 
+// What the footers say together settles a condition that excludes no row group, and the others are tested in each. Both give the
+// same row groups as a test of all conditions in each. The values of `spread` are everywhere in the table but in the sixth row
+// group, and those of `sorted` have a place. One row group has no value of `some`, and one has nothing else than `same`.
+void TheFootersTogetherDecideAsEach(const std::string& dir) {
+  const auto path = (std::filesystem::path(dir) / "together.parquet").string();
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  WriteParquet(session.Sql("SELECT CASE WHEN i // 20 = 5 THEN 7 + i % 2 ELSE i * 7 % 20 END AS spread, i AS sorted, "
+                           "CASE WHEN i // 20 <> 3 AND i % 3 > 0 THEN i * 7 % 20 END AS some, "
+                           "CASE WHEN i // 20 = 8 THEN 0.5 ELSE (i * 7 % 20)::DOUBLE END AS real, "
+                           "CASE WHEN i // 20 = 4 THEN 'same' ELSE 'text ' || (i * 7 % 20) END AS text, "
+                           "DATE '2026-01-01' + (i * 7 % 20)::INTEGER AS day, ((i * 7 % 20) / 10)::DECIMAL(20, 1) AS price FROM range(240) AS r(i)"),
+               path, {.row_group_rows = 20, .page_rows = 20});
+  RegisterParquet(session, "t", path);
+  const auto file = ReadMetadata(MemoryFile(ReadAll(path)), {});
+  CHECK(file.groups.size() == 12);
+  for (const auto& [condition, left] : std::vector<std::pair<std::string, size_t>>{
+           {"spread = 3", 11}, {"spread = 7", 12}, {"spread <> 7", 12}, {"spread < 7", 11}, {"spread BETWEEN 9 AND 30", 11},
+           {"spread IN (2, 8)", 12}, {"spread > 19", 0},
+           {"sorted = 77", 1}, {"sorted < 50", 3}, {"sorted >= 0", 12}, {"sorted < 50 AND spread = 3", 3}, {"sorted < 50 OR spread = 3", 11},
+           {"some IS NULL", 12}, {"some IS NOT NULL", 11}, {"some < 100", 11}, {"spread IS NULL", 0}, {"spread IS NOT NULL", 12},
+           {"real > 0.5", 11}, {"real = 0.5", 12}, {"real < 0.0", 0},
+           {"text = 'text 11'", 11}, {"text LIKE 'text%'", 11}, {"text NOT LIKE 'same%'", 11}, {"text <> 'same'", 11},
+           {"day < DATE '2026-01-05'", 12}, {"day = DATE '2025-12-31'", 0}, {"price >= 1.9", 12}, {"price > 1.9", 0}}) {
+    const auto query = session.Sql("SELECT count(*) AS n FROM t WHERE " + condition);
+    const auto& data = quixote::detail::QueryAccess::Data(query);
+    const auto& bottom = [&]() -> const auto& {
+      const auto* stage = data.plan.get();
+      while (stage->upstream) stage = stage->upstream.get();
+      return *stage;
+    }();
+    CHECK(!bottom.predicates.empty());
+    const auto& scan = *data.input->scan;
+    std::vector<size_t> columns;
+    for (const auto& field : scan.schema().fields)
+      columns.push_back(static_cast<size_t>(std::ranges::find(file.schema.fields, field.name, &Field::name) - file.schema.fields.begin()));
+    const auto each = std::ranges::count_if(file.groups, [&](const auto& group) { return MayMatch(file, group, columns, bottom.predicates); });
+    const auto got = scan.EstimateScan(bottom.predicates, std::vector<bool>(columns.size()));
+    if (got->surviving_groups != static_cast<size_t>(each) || got->surviving_groups != left)
+      throw std::runtime_error(condition + ": " + std::to_string(got->surviving_groups) + " row groups, and " + std::to_string(each) +
+                               " by a look at each");
+  }
+}
+
 // A condition can keep every second row group, as if each file had two of them in the order of time. A sample sees both kinds, however far
 // apart its places are: 466 row groups here for the first one.
 void ASampleSeesAlternatingGroups(const std::string& dir) {
@@ -1086,6 +1133,7 @@ int main(int argc, char** argv) {
   const auto scratch = MakeTestDirectory("quixote-footer");
   const auto groups = ManyGroups(scratch.string());
   RUN(EstimatesPrunedGroups(scratch.string()));
+  RUN(TheFootersTogetherDecideAsEach(scratch.string()));
   RUN(ASampleSeesAlternatingGroups(scratch.string()));
   RUN(DictionariesTellTheNumberOfValues(scratch.string()));
   std::filesystem::remove_all(scratch);
