@@ -306,7 +306,7 @@ bool TryExtractConstDate(const PlannerState& st, const std::vector<ColumnRef>& c
     out = ParseIsoDate(ast.text, ast.pos);
     return true;
   }
-  if (IsNiladicCurrentDate(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+  if (IsNiladicCurrentDate(ast) && !ScopeHas(cols, ast)) {
     out = st.StatementDate();
     return true;
   }
@@ -370,11 +370,11 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     literal(ast.text, ast.pos, ast.flag, ast.flag2);
     return true;
   }
-  if (IsNiladicCurrentTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+  if (IsNiladicCurrentTimestamp(ast) && !ScopeHas(cols, ast)) {
     out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
-  if (IsNiladicLocalTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
+  if (IsNiladicLocalTimestamp(ast) && !ScopeHas(cols, ast)) {
     out = ConstTimestamp{TimestampValue{st.statement.time_us, false}};
     return true;
   }
@@ -3353,7 +3353,9 @@ BoundVal AtTime(BoundVal date, BoundVal time, Position pos) {
 }
 
 // current_date, current_timestamp and localtimestamp, which have no parentheses.
-std::optional<BoundVal> StatementTime(const PlannerState& st, const ExprAst& ast) {
+// Not if there are columns of that name, also if it is not clear which one is meant.
+std::optional<BoundVal> StatementTime(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  if (ScopeHas(cols, ast)) return {};
   if (IsNiladicCurrentDate(ast)) return BoundVal{Lit(st.StatementDate()), Type::Date32, false, nullptr};
   if (!IsCurrentDateOrTimestamp(ast)) return {};
   const Type type = IsNiladicLocalTimestamp(ast) ? Type::TimestampUs() : Type::TimestampUtc();
@@ -3756,7 +3758,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
             }
           }
         } else {
-          if (auto time = StatementTime(st, ast)) return std::move(*time);
+          if (auto time = StatementTime(st, ast, cols)) return std::move(*time);
         }
         FailUngrouped(st, ast, cols);
       }
@@ -3778,7 +3780,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
       }
       if (!c) {
-        if (auto time = StatementTime(st, ast)) return std::move(*time);
+        if (auto time = StatementTime(st, ast, cols)) return std::move(*time);
         RefuseOuterRead(st, ast, cols);
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);

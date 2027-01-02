@@ -707,10 +707,9 @@ is special about some of them.
   cast to `INTERVAL`, and a text constant can. Beside a length, such a constant is one, too, as
   in `x > '1.5 seconds'`, with all digits up to nanoseconds. `INTERVAL '...'` has microseconds.
 
-Not supported yet: unquoted columns named `current_date` or
-`current_timestamp` in ambiguous joins, compound `ORDER BY` expressions, or
-post-aggregation scopes (quote them as `"current_date"` / `"current_timestamp"`
-so they never fall back to the clock); dates outside the microsecond timestamp
+Not supported yet: unquoted columns named `current_date`, `current_timestamp` or
+`localtimestamp` in compound `ORDER BY` expressions or post-aggregation scopes (quote
+them, as in `"current_date"`, so they never fall back to the clock); dates outside the microsecond timestamp
 range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 ### Strings and patterns
