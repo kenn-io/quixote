@@ -4608,15 +4608,18 @@ void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, ui
 
 // Puts integer keys that follow one another in one word, as many as fit. A key alone keeps its own word
 // unless it has nulls, whose flag then shares the word with the value, or is the only one, for a compact index.
+// A rank stays out if the keys before it have as many values as there are rows. Then few rows get to it, and each bit of a word takes
+// time for all of them. Texts without ranks are compared as late.
 void KeyOrder::Pack() {
   const auto integer = [&](std::size_t k) { return keys_[k].measured; };
+  const auto enough = std::size_t(std::bit_width(count_ - 1));
   for (std::size_t first = 0; first < keys_.size();) {
     std::size_t total = 0, end = first;
     for (; end < keys_.size() && integer(end); ++end) {
       auto& state = keys_[end];
       state.bits = state.low > state.high ? 0 : uint8_t(std::bit_width(state.high - state.low));  // no values: all null
       const std::size_t width = state.bits + state.has_nulls;
-      if (total + width > 64) break;
+      if (total + width > 64 || (state.kind == Kind::Rank && end > first && total >= enough)) break;
       total += width;
     }
     if (end - first > 1 || (end - first == 1 && (keys_[first].has_nulls || keys_.size() == 1))) {
