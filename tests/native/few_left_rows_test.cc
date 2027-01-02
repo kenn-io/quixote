@@ -102,7 +102,7 @@ void TheRightSideGivesWhatCounts(Session& session) {
            {"a window whose ends are columns", ends.WindowJoin(quotes, {"k"}, {"k"}, "", "ts", sums, {Col("a"), Col("b")}), 91, 27},
            {"the row that is valid at the start", window(trades, held({})), 96, 22, 378},
            {"that row if it is not too old", window(trades, held(Seconds(15))), 104, 27},
-           {"the row that is valid at a start without an end", window(trades, {.start = Seconds(1000), .valid_at_start = true}), file ? 935U : 1403U, 0, 62},
+           {"the row that is valid at a start without an end", window(trades, {.start = Seconds(1000), .valid_at_start = true}), 935, 0, 62},
            {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 96, 22, 378},
            {"the last quote", asof(trades, {}), 76, 22, 398},
            {"the last quote of ten seconds", asof(trades, {.within = Seconds(10)}), 80, 27},

@@ -849,10 +849,10 @@ floating-point sum or average can depend on the order of the left rows and on ho
 are divided into batches.
 
 **With few left rows, a long table on the right costs little.** Up to about a million of them, the join reads the left side
-first. Of the right one it then keeps only what these rows need: the times around them and, where the match can be as old as
-you like, the last row of each series before. That holds for `asof_join()`, `valid_at_start=True` and `time_mean()`, too. Of a
-file that says which times each of its row groups has, the join reads only those that it needs. A limit on the age, such as
-`within`, lets it leave out the older row groups as well.
+first. Of the right one it then keeps only what these rows need: their own series, such as ten symbols out of thousands, the
+times around them and, where the match can be as old as you like, the last row of each series before. That holds for
+`asof_join()`, `valid_at_start=True` and `time_mean()`, too. Of a file that says which times each of its row groups has, the
+join reads only those that it needs. A limit on the age, such as `within`, lets it leave out the older row groups as well.
 
 **`valid_at_start=True` also takes the row that was still valid when the range begins:** the last one before the
 start, unless one lies exactly there. A quote holds until the next one comes, so a range in which
