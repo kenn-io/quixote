@@ -183,6 +183,18 @@ void OnlyWhereItPays() {
   const Column empty[]{Plain(memory, {std::nullopt, std::nullopt}), Columns(batches[2])[1], Whole(memory, {1, 2}), Whole(memory, {1, 2})};
   batches.back() = MakeUncheckedBatch(memory.budget, kSchema, 2, empty);
   CHECK(ranks(batches, 1000) == std::pair(true, true));
+  // One text among nulls counts, wherever it is. The rows outside of the batch do not.
+  for (const size_t rows : {3, 8, 9, 30}) for (size_t at = 0; at < 40; ++at) {
+    TextRows few(40);
+    few[at] = "pear";
+    for (const size_t begin : {0, 1, 7, 10}) {
+      Column column = Plain(memory, few);
+      column.offset = begin;
+      const Column columns[]{column, column, Whole(memory, std::vector<int64_t>(rows)), Whole(memory, std::vector<int64_t>(rows))};
+      batches.back() = MakeUncheckedBatch(memory.budget, kSchema, rows, columns);
+      CHECK(ranks(batches, 1000).first == (at < begin || at >= begin + rows));
+    }
+  }
 }
 
 // Nobody has looked at the entries of a dictionary of the application that no row has. They can lead out of its texts.

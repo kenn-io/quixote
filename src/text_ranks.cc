@@ -14,9 +14,16 @@ namespace {
 constexpr uint64_t kRowsForEntry = 16;
 constexpr std::size_t kNone = SIZE_MAX;
 
+// Eight rows at a time, because this goes through all batches in one step.
 bool HasNoValues(const Column& column, uint64_t rows) {
-  const auto* valid = reinterpret_cast<const uint8_t*>(column.validity.data());
-  return !rows || (column.validity.size() && std::ranges::none_of(std::views::iota(column.offset, column.offset + rows), [&](uint64_t row) { return valid[row / 8] >> row % 8 & 1; }));
+  if (!rows) return true;
+  if (!column.validity.size()) return false;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(column.validity.data());
+  const auto begin = column.offset, last = begin + rows - 1;
+  const auto first_mask = uint8_t(0xFF << begin % 8), last_mask = uint8_t(0xFF >> (7 - last % 8));
+  if (begin / 8 == last / 8) return !(bytes[begin / 8] & first_mask & last_mask);
+  return !(bytes[begin / 8] & first_mask) && !(bytes[last / 8] & last_mask) &&
+         std::all_of(bytes + begin / 8 + 1, bytes + last / 8, [](uint8_t byte) { return !byte; });
 }
 }  // namespace
 
