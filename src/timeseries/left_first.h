@@ -36,7 +36,7 @@ class LeftFirst {
   // Whether pieces() can have something. Then the join begins with the left rows even if no scan waits for them. The right side is a table or a
   // scan, so it has no part that the left side needs, too.
   bool MakesPieces() const { return ends_ && right_rows_; }
-  // Says that a scan waits and then leaves out the right rows before and after the time of all left ones.
+  // Says that a scan waits. If it can compare the times with a constant, it then leaves out the right rows before and after that of all left ones.
   void ScanWaits() { scan_waits_ = true; }
   // After Look() has said so: tells more about single right rows, if the left ones are few beside them and each has a range.
   const PieceFilter* pieces() const { return pieces_.get(); }

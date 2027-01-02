@@ -115,7 +115,7 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
       out->AddNumbers(left, right, 0, 0);
     }
   }
-  return out->conditions_.empty() ? nullptr : out;
+  return out->conditions_.empty() && !out->MakesPieces() ? nullptr : out;
 }
 
 bool LeftFirst::Look(QueryState& query, OutputState& left) {
@@ -206,8 +206,10 @@ void LeftFirst::MakePieces(QueryState& query) {
   if (!ends_ || right_rows_ / kRightRows < rows_) return;
   for (const auto end : {ends_->first, ends_->last}) if (left[end].type != right[join_.asof->right_time].type) return;
   for (size_t k = 0; k < join_.left_keys.size(); ++k) if (left[join_.left_keys[k]].type != right[join_.right_keys[k]].type) return;
+  // For other times the scan only hears of the keys.
+  const bool inside = scan_waits_ && IsPlainNumber(right[join_.asof->right_time].type);
   try {
-    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, scan_waits_);
+    pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, inside);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
   }
