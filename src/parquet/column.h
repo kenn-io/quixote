@@ -257,7 +257,7 @@ class ColumnReader {
   Column Coded(MutableBuffer numbers, MutableBuffer validity);
   int64_t coded_rows_ = 0;
   bool coded_stay_ = false;
-  static constexpr uint32_t kSampledRows = 1024;
+  static constexpr uint32_t kSampledRows = 8192;  // With fewer, one long text among the first rows makes all others look long.
   bool EntriesRepeat(uint32_t count, size_t rows) const;
   bool NumbersTakeLess(uint32_t count, size_t rows, double text_of_row) const;
   std::optional<double> text_of_row_;  // How many bytes the text of a row has, about, once somebody has asked.
