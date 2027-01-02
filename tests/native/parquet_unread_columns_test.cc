@@ -305,14 +305,14 @@ void MultiFileUnreadNullability() {
 }
 
 void ViewAndTableShareInformationSchemaMetadata() {
-  Tables tables;
-  // Replace `t` with a readable file so both `t` and a `SELECT *` view over `t` can bind cleanly.
-  Save(tables.dir / "t", *Made(Numbers("x", {1, 2, 3})));
+  const auto int_file = Made(Numbers("x", {1, 2, 3}));
+  const auto text_file = Made(Texts("x", {"p", "q", "r"}, Coding::Plain, true));
+  Tables tables(int_file);
   tables.session.Execute("CREATE VIEW a_view AS SELECT * FROM t");
   tables.session.Execute("CREATE VIEW z_view AS SELECT * FROM t");
   // Now replace `t` so `x` changes type from int64 to utf8; both views (before and after `t`
   // in catalog order) must agree with `t` in the same information_schema.columns query.
-  Save(tables.dir / "t", *Made(Texts("x", {"p", "q", "r"}, Coding::Plain, true)));
+  Save(tables.dir / "t", *text_file);
   const Lines expected = {
       "a_view|i|int64", "a_view|x|utf8", "a_view|s|utf8",
       "t|i|int64", "t|x|utf8", "t|s|utf8",
@@ -333,8 +333,6 @@ void ViewAndTableShareInformationSchemaMetadata() {
   // Now wrap the real Parquet scan hook so `t` is replaced on disk immediately after the first
   // metadata inspection. Within one statement, a_view, t, and z_view must all keep the first
   // inspected int64 schema from the shared statement metadata cache.
-  const auto int_file = Made(Numbers("x", {1, 2, 3}));
-  const auto text_file = Made(Texts("x", {"p", "q", "r"}, Coding::Plain, true));
   const auto original_hooks = detail::CatalogAccess::Get(tables.session)->GetFormatHooks("parquet");
   struct HookGuard {
     Session& session;
@@ -380,6 +378,71 @@ void ViewAndTableShareInformationSchemaMetadata() {
                  "WHERE c.table_name = 't' AND EXISTS (SELECT 1 FROM t WHERE t.i > 0)",
                  "schema changed during statement planning", ErrorCode::IO);
   CHECK(scan_calls == 2);
+
+  // If `t` is unavailable on the first inspection and reappears with a different schema later in
+  // the same statement, repeated metadata lookups stay consistent on fallback metadata (without
+  // re-probing the file) and a real scan rejects the schema mismatch.
+  bool restore_text_after_failure = false;
+  detail::FileFormatSqlHooks fail_hooks = original_hooks;
+  fail_hooks.scan = [&](const Session& s, const std::vector<std::string>& paths,
+                        const detail::FileScanOptions& opts) -> Query {
+    if (paths.size() == 1 && paths[0] == tables.Path("t")) {
+      ++scan_calls;
+      if (restore_text_after_failure && scan_calls == 1) {
+        Save(tables.dir / "t", *text_file);
+        throw EngineError(ErrorCode::IO, "transiently unavailable");
+      }
+    }
+    return original_hooks.scan(s, paths, opts);
+  };
+  detail::CatalogAccess::SetFormatHooks(tables.session, "parquet", std::move(fail_hooks));
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Is("SELECT c1.table_name, c1.column_name, c1.data_type "
+            "FROM information_schema.columns c1 "
+            "JOIN information_schema.columns c2 "
+            "  ON c1.table_name = c2.table_name AND c1.column_name = c2.column_name "
+            "  AND c1.data_type = c2.data_type "
+            "WHERE c1.table_name IN ('a_view', 't', 'z_view') "
+            "ORDER BY c1.table_name, c1.ordinal_position",
+            int_expected);
+  CHECK(scan_calls == 1);
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Refuses("SELECT c.table_name, c.column_name, c.data_type "
+                 "FROM information_schema.columns c "
+                 "WHERE c.table_name = 't' AND EXISTS (SELECT 1 FROM t WHERE t.i > 0)",
+                 "schema changed during statement planning", ErrorCode::IO);
+  CHECK(scan_calls == 2);
+
+  // Also cover direct table inspection failing first (no view preceding the table in catalog order).
+  tables.session.Execute("DROP VIEW a_view");
+  tables.session.Execute("DROP VIEW z_view");
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Is("SELECT c1.table_name, c1.column_name, c1.data_type "
+            "FROM information_schema.columns c1 "
+            "JOIN information_schema.columns c2 "
+            "  ON c1.table_name = c2.table_name AND c1.column_name = c2.column_name "
+            "  AND c1.data_type = c2.data_type "
+            "WHERE c1.table_name = 't' "
+            "ORDER BY c1.ordinal_position",
+            {"t|i|int64", "t|x|int64", "t|s|utf8"});
+  CHECK(scan_calls == 1);
+
+  Save(tables.dir / "t", *int_file);
+  scan_calls = 0;
+  restore_text_after_failure = true;
+  tables.Refuses("SELECT c.table_name, c.column_name, c.data_type "
+                 "FROM information_schema.columns c "
+                 "WHERE c.table_name = 't' AND EXISTS (SELECT 1 FROM t WHERE t.i > 0)",
+                 "schema changed during statement planning", ErrorCode::IO);
+  CHECK(scan_calls == 2);
 }
 
 void PrimaryKeySpellingFollowsInspectedParquetSchema() {
@@ -403,6 +466,21 @@ void PrimaryKeySpellingFollowsInspectedParquetSchema() {
             "  ON k.table_name = c.table_name AND k.column_name = c.column_name "
             "WHERE k.table_name = 'orders' ORDER BY k.ordinal_position",
             {"ORDERID|int64|1", "subkey|int64|2"});
+
+  // When a rewritten file contains case-ambiguous duplicates (both ORDERID and orderid),
+  // key_column_usage must deterministically preserve the declared key name regardless of column order.
+  const auto ambig_upper_first = MakeFile({Numbers("ORDERID", {1, 2, 3}), Numbers("orderid", {4, 5, 6}),
+                                           Numbers("subkey", {10, 20, 30})});
+  const auto ambig_lower_first = MakeFile({Numbers("orderid", {4, 5, 6}), Numbers("ORDERID", {1, 2, 3}),
+                                           Numbers("subkey", {10, 20, 30})});
+  Save(tables.dir / "orders", *ambig_upper_first);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"OrderId|1", "subkey|2"});
+  Save(tables.dir / "orders", *ambig_lower_first);
+  tables.Is("SELECT column_name, CAST(ordinal_position AS BIGINT) FROM information_schema.key_column_usage "
+            "WHERE table_name = 'orders' ORDER BY ordinal_position",
+            {"OrderId|1", "subkey|2"});
 
   // When inspection fails (file removed), key_column_usage falls back to the registered spelling.
   std::filesystem::remove(tables.dir / "orders");

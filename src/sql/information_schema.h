@@ -28,7 +28,8 @@ struct InspectedFileMetadata {
 };
 
 using FileMetadataInspector = std::function<std::optional<InspectedFileMetadata>(
-    const std::string& format, const std::vector<std::string>& paths)>;
+    const std::string& format, const std::vector<std::string>& paths,
+    const InspectedFileMetadata* fallback)>;
 
 using ListedViewResolver = std::function<Schema(
     detail::CatalogSnapshot listed_snapshot,

@@ -299,8 +299,9 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
     } else if (const auto* file = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
       std::optional<InspectedFileMetadata> inspected;
       if (inspect_file) {
+        const InspectedFileMetadata fallback{obj.table_schema(), file->unread};
         try {
-          inspected = inspect_file(file->format, file->paths);
+          inspected = inspect_file(file->format, file->paths, &fallback);
         } catch (const EngineError& error) {
           if (error.code() == ErrorCode::Cancelled) throw;
         }
@@ -508,8 +509,9 @@ Table BuildKeyColumnUsage(const detail::ActiveStatement& active, const detail::C
     if (obj.primary_key.empty()) return;
     std::optional<InspectedFileMetadata> inspected;
     if (const auto* file = std::get_if<detail::FileCatalogEntry>(&obj.payload); file && inspect_file) {
+      const InspectedFileMetadata fallback{obj.table_schema(), file->unread};
       try {
-        inspected = inspect_file(file->format, file->paths);
+        inspected = inspect_file(file->format, file->paths, &fallback);
       } catch (const EngineError& error) {
         if (error.code() == ErrorCode::Cancelled) throw;
       }
@@ -519,22 +521,18 @@ Table BuildKeyColumnUsage(const detail::ActiveStatement& active, const detail::C
       std::string col_name = obj.primary_key[i];
       if (inspected) {
         const auto folded = detail::FoldAscii(col_name);
-        bool matched = false;
-        for (const auto& field : inspected->schema.fields) {
-          if (detail::FoldAscii(field.name) == folded) {
-            col_name = field.name;
-            matched = true;
-            break;
-          }
+        std::optional<std::string_view> unique_match;
+        bool ambiguous = false;
+        const auto consider = [&](std::string_view name) {
+          if (detail::FoldAscii(name) != folded) return;
+          if (!unique_match) unique_match = name;
+          else ambiguous = true;
+        };
+        for (const auto& field : inspected->schema.fields) consider(field.name);
+        if (inspected->unread) {
+          for (const auto& col : *inspected->unread) consider(col.name);
         }
-        if (!matched && inspected->unread) {
-          for (const auto& col : *inspected->unread) {
-            if (detail::FoldAscii(col.name) == folded) {
-              col_name = col.name;
-              break;
-            }
-          }
-        }
+        if (unique_match && !ambiguous) col_name = std::string(*unique_match);
       }
       rows.push_back({obj.catalog, obj.schema, cname, obj.name, std::move(col_name), static_cast<int32_t>(i + 1)});
     }

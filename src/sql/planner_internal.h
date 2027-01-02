@@ -262,8 +262,10 @@ struct PlannedSelect;
 // and metadata-only schemas inspected for catalog views without retaining open file handles.
 struct StatementFileCache {
   struct Inspected {
+    enum class Status : uint8_t { Ok, FailedNoFallback, FailedFallback, FailedConflict };
     Schema schema;
     std::shared_ptr<const detail::UnreadColumns> unread;
+    Status status = Status::Ok;
   };
   std::map<std::pair<std::string, std::string>, std::vector<std::string>> lists;
   std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> scans;

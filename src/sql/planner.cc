@@ -376,28 +376,44 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   }
   if (st.statement.metadata_only) {
     if (auto it = files.schemas.find(key); it != files.schemas.end()) {
+      if (it->second.status != StatementFileCache::Inspected::Status::Ok) {
+        throw EngineError(ErrorCode::IO, "registered " + format + " file unavailable during statement planning");
+      }
       return detail::QueryAccess::WithUnread(
           st.session.FromTable(Table::FromBatches(it->second.schema, {})), it->second.unread);
     }
-    Query q = hooks.scan(st.session, paths, options);
-    auto scan = detail::QueryAccess::Data(q).input->scan;
-    auto unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
-    auto [it, _] = files.schemas.insert_or_assign(std::move(key),
-                                                  StatementFileCache::Inspected{q.schema(), std::move(unread)});
-    return detail::QueryAccess::WithUnread(
-        st.session.FromTable(Table::FromBatches(it->second.schema, {})), it->second.unread);
+    try {
+      Query q = hooks.scan(st.session, paths, options);
+      auto scan = detail::QueryAccess::Data(q).input->scan;
+      auto unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
+      auto [it, _] = files.schemas.insert_or_assign(
+          std::move(key),
+          StatementFileCache::Inspected{q.schema(), std::move(unread), StatementFileCache::Inspected::Status::Ok});
+      return detail::QueryAccess::WithUnread(
+          st.session.FromTable(Table::FromBatches(it->second.schema, {})), it->second.unread);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::Cancelled) {
+        files.schemas.try_emplace(
+            std::move(key),
+            StatementFileCache::Inspected{{}, {}, StatementFileCache::Inspected::Status::FailedNoFallback});
+      }
+      throw;
+    }
   }
   Query q = hooks.scan(st.session, paths, options);
   auto scan = detail::QueryAccess::Data(q).input->scan;
   const Schema& actual_schema = scan ? scan->schema() : q.schema();
   auto actual_unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
   if (auto it = files.schemas.find(key); it != files.schemas.end()) {
-    if (it->second.schema != actual_schema || !SameUnreadColumns(it->second.unread, actual_unread)) {
+    using Status = StatementFileCache::Inspected::Status;
+    if (it->second.status == Status::FailedNoFallback || it->second.status == Status::FailedConflict ||
+        it->second.schema != actual_schema || !SameUnreadColumns(it->second.unread, actual_unread)) {
       throw EngineError(ErrorCode::IO,
                         "registered " + format + " file schema changed during statement planning");
     }
   } else {
-    files.schemas.emplace(key, StatementFileCache::Inspected{actual_schema, actual_unread});
+    files.schemas.emplace(
+        key, StatementFileCache::Inspected{actual_schema, actual_unread, StatementFileCache::Inspected::Status::Ok});
   }
   if (scan) files.scans[std::move(key)] = scan;
   return scan ? detail::QueryAccess::WithUnread(q, std::move(actual_unread)) : q;
@@ -954,24 +970,54 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   }
   if (folded_schema == "information_schema" &&
       (folded_catalog.empty() || folded_catalog == detail::FoldAscii(main_catalog.default_catalog()))) {
-    auto inspect_file = [&](const std::string& format,
-                            const std::vector<std::string>& paths) -> std::optional<InspectedFileMetadata> {
+    auto inspect_file = [&](const std::string& format, const std::vector<std::string>& paths,
+                            const InspectedFileMetadata* fallback) -> std::optional<InspectedFileMetadata> {
       auto key = std::tuple{format, paths, detail::FileScanOptions{}};
       auto& files = *st.statement.files;
       if (auto it = files.scans.find(key); it != files.scans.end() && it->second) {
         return InspectedFileMetadata{it->second->schema(), it->second->unread()};
       }
       if (auto it = files.schemas.find(key); it != files.schemas.end()) {
+        using Status = StatementFileCache::Inspected::Status;
+        if (it->second.status != Status::Ok) {
+          if (fallback) {
+            if (it->second.status == Status::FailedNoFallback) {
+              it->second.schema = fallback->schema;
+              it->second.unread = fallback->unread;
+              it->second.status = Status::FailedFallback;
+            } else if (it->second.status == Status::FailedFallback &&
+                       (it->second.schema != fallback->schema ||
+                        !SameUnreadColumns(it->second.unread, fallback->unread))) {
+              it->second.status = Status::FailedConflict;
+            }
+          }
+          return std::nullopt;
+        }
         return InspectedFileMetadata{it->second.schema, it->second.unread};
       }
       auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
       if (!hooks.scan) return std::nullopt;
-      Query q = hooks.scan(st.session, paths, {});
-      auto scan = detail::QueryAccess::Data(q).input->scan;
-      auto unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
-      InspectedFileMetadata out{q.schema(), std::move(unread)};
-      files.schemas.insert_or_assign(std::move(key), StatementFileCache::Inspected{out.schema, out.unread});
-      return out;
+      try {
+        Query q = hooks.scan(st.session, paths, {});
+        auto scan = detail::QueryAccess::Data(q).input->scan;
+        auto unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
+        InspectedFileMetadata out{q.schema(), std::move(unread)};
+        files.schemas.insert_or_assign(
+            std::move(key),
+            StatementFileCache::Inspected{out.schema, out.unread, StatementFileCache::Inspected::Status::Ok});
+        return out;
+      } catch (const EngineError& error) {
+        if (error.code() == ErrorCode::Cancelled) throw;
+        using Status = StatementFileCache::Inspected::Status;
+        if (fallback) {
+          files.schemas.insert_or_assign(
+              std::move(key), StatementFileCache::Inspected{fallback->schema, fallback->unread, Status::FailedFallback});
+        } else {
+          files.schemas.insert_or_assign(std::move(key),
+                                         StatementFileCache::Inspected{{}, {}, Status::FailedNoFallback});
+        }
+        return std::nullopt;
+      }
     };
     auto resolve_view = [&](detail::CatalogSnapshot listed_snapshot,
                             const detail::StoredCatalogObject& obj, bool is_temp) -> Schema {
