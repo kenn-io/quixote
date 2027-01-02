@@ -133,6 +133,7 @@ class Rewriter {
     const auto& first = *stages.back();
     const auto& scan = *child.input->scan;
     if (const auto kind = Classify(first); kind != StageKind::Project && kind != StageKind::Aggregate) return child;
+    if (std::ranges::any_of(stages, [](const auto* stage) { return stage->row_limit == 0u; })) return child;  // Nobody even opens the table.
     // Right below a limit, the list is computed later too: see LimitBeforeSelect.
     if (!first.aggregate && (first.row_limit || (stages.size() > 1 && stages[stages.size() - 2]->row_limit && stages[stages.size() - 2]->order.empty()))) return child;
     const auto width = scan.schema().fields.size();
@@ -290,8 +291,13 @@ EntryResults ComputeEntries(const QueryState* query, const std::shared_ptr<Query
     const StringColumnView texts(entries);
     const auto get = [&](size_t i) { return texts.Get((*used)[done + i]); };
     const auto step = StepOf(rows - done, budget->state()->limit, value, get);
-    const auto taken = MakeStrings(budget, step, entries.offset_width, get);
-    parts.push_back(Project(budget, resource, scratch, plan, {&taken, 1}, 0, step, {}, true));
+    if (step == 1) {
+      // A long text is read where it is. It can be longer than the query's memory.
+      parts.push_back(Project(budget, resource, scratch, plan, {&entries, 1}, (*used)[done], 1, {}, true));
+    } else {
+      const auto taken = MakeStrings(budget, step, entries.offset_width, get);
+      parts.push_back(Project(budget, resource, scratch, plan, {&taken, 1}, 0, step, {}, true));
+    }
     done += step;
   }
   CountsOfEntryValues().values.fetch_add(rows, std::memory_order_relaxed);
@@ -477,6 +483,13 @@ Column ValuesOfTexts(const QueryState* query, const std::shared_ptr<QueryBudget>
   const uint64_t asked = selection ? selection->size() : count;
   const auto values_of = [&](uint64_t begin, uint64_t rows) {
     if (!selection && !Dictionary(texts)) return Columns(Project(budget, resource, scratch, plan, {&texts, 1}, begin, rows, {}, true))[0];
+    const uint64_t row = selection ? (*selection)[begin] : begin;
+    if (const auto* const entries = Dictionary(texts); rows == 1 && view.Get(row)) {
+      // As in ComputeEntries.
+      uint32_t number = static_cast<uint32_t>(row);
+      if (entries) std::memcpy(&number, texts.values.data() + (texts.offset + row) * sizeof(number), sizeof(number));
+      return Columns(Project(budget, resource, scratch, plan, {entries ? entries : &texts, 1}, number, 1, {}, true))[0];
+    }
     const auto taken = MakeStrings(budget, rows, offset_width, [&](size_t i) { return text_of(begin + i); });
     return Columns(Project(budget, resource, scratch, plan, {&taken, 1}, 0, rows, {}, true))[0];
   };
