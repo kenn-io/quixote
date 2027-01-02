@@ -69,6 +69,8 @@ struct Part {
 class Work {
  public:
   explicit Work(double enough) : enough_(enough) {}
+  // Whether it gave nothing because the work is more than `enough`.
+  bool is_more() const noexcept { return is_more_; }
   std::optional<Part> Of(const Input& input, const BoundPlan& plan) {
     CheckStack();
     if (!parts_left_) return {};
@@ -91,7 +93,7 @@ class Work {
       const auto right = Of(*join.right.input, *join.right.plan);
       if (!right) return {};
       out.seconds = left->seconds + right->seconds + (left->rows * kProbedRow + right->rows * kBuiltRow) / 1e9;
-      if (out.seconds > enough_) return {};
+      if (IsMore(out.seconds)) return {};
       // Each row meets all others with the same key. If nobody knows how many keys there are, those are all. So a join is only
       // little work if a key is known to have many values. Of several keys the best one counts: they can repeat together.
       double keys = 1, each = kPair;
@@ -138,9 +140,9 @@ class Work {
     while (!stages.empty()) {
       const auto* stage = stages.back();
       stages.pop_back();
-      if (out.seconds > enough_ || !Step(input, *stage, OnlyFirstRows(*stage, stages.empty() ? nullptr : stages.back()), out)) return {};
+      if (IsMore(out.seconds) || !Step(input, *stage, OnlyFirstRows(*stage, stages.empty() ? nullptr : stages.back()), out)) return {};
     }
-    return out.seconds > enough_ ? std::nullopt : std::optional(std::move(out));
+    return IsMore(out.seconds) ? std::nullopt : std::optional(std::move(out));
   }
 
  private:
@@ -360,7 +362,7 @@ class Work {
     // The best rows are few, and so are totals without keys.
     part.merges = part.merges || !stage.keys.empty() || distinct || (!stage.order.empty() && !only_first);
     part.seconds += part.rows * each / 1e9;
-    if (part.seconds > enough_) return false;
+    if (IsMore(part.seconds)) return false;
     if (stage.single_row || (stage.aggregate && stage.keys.empty())) part.rows = 1;
     if (stage.aggregate && !stage.keys.empty()) {
       std::optional<double> groups = 1;
@@ -374,7 +376,9 @@ class Work {
 
   // Expressions and plans can share parts. To count must not take longer than the threads save.
   size_t parts_left_ = 256, exprs_left_ = 16384;
-  double enough_;
+  const double enough_;
+  bool is_more_ = false;
+  bool IsMore(double seconds) noexcept { return is_more_ = is_more_ || seconds > enough_; }
 };
 }  // namespace
 
@@ -397,5 +401,11 @@ std::size_t ThreadsWithRoom(const QueryData& query, std::size_t threads, uint64_
 std::optional<QueryWork> EstimateWork(const QueryData& query, double enough) {
   const auto part = Work(enough).Of(*query.input, *query.plan);
   return part ? std::optional(QueryWork{part->seconds, part->merges}) : std::nullopt;
+}
+
+bool IsMoreWork(const QueryData& query, double seconds) {
+  Work work(seconds);
+  (void)work.Of(*query.input, *query.plan);
+  return work.is_more();
 }
 }  // namespace quixote::detail

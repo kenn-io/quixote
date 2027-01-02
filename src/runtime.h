@@ -307,7 +307,8 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
   std::size_t publisher_ = SIZE_MAX;  // the context whose I/O waits for all other tasks
   std::atomic<std::size_t> cpu_queued_{0};
-  enum class CpuQueue { None, Unassigned, Assigned };
+  // Trying: with a small part of its memory, see RuntimeState::NextWithWork().
+  enum class CpuQueue { None, Unassigned, Assigned, Trying };
   Phase phase_ = Phase::Admission;
   CpuQueue cpu_queue_ = CpuQueue::None;
   bool io_queued_ = false, has_runnable_cpu_ = false;

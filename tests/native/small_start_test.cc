@@ -577,6 +577,61 @@ void NobodyStopsForAFewBytes() {
   CHECK(stats.held_bytes && stats.active_reserved_bytes == 4 * kLimit + 15 * kMiB && !stopped);
 }
 
+// Many that try run beside large queries that could use all threads. Each large one must not be just one of many: those that try get a
+// quarter of the turns together, and more only when nobody else wants them.
+void ThoseThatTryGetAQuarterOfTheThreads() {
+  struct Runs final : SmallBeginning {
+    explicit Runs(int& turns) : turns(turns) {}
+    Invocation Begin(Invocation, uint64_t) override {
+      return [this](QueryState& query, size_t) { return ++turns, query.IsTerminal() ? InvokeResult::Cancelled : InvokeResult::Ready; };
+    }
+    int& turns;
+  };
+  const auto [runtime, order] = ChosenOrder::Make({8, 1, kAll});
+  Session session(runtime, kLimit);
+  int large = 0, small = 0;
+  bool sleeps = false;
+  std::vector<std::shared_ptr<QueryState>> all;
+  for (int i = 0; i < 4; ++i)
+    all.push_back(RuntimeAccess::Start(session, [&](QueryState& query, size_t) {
+      return ++large, query.IsTerminal() ? InvokeResult::Cancelled : sleeps ? InvokeResult::Waiting : InvokeResult::Ready;
+    }, kLimit, {}, 8));
+  for (int i = 0; i < 15; ++i) all.push_back(Start(session, Waits, kLimit, false, std::make_shared<Runs>(small)));
+  order->Seed(1);
+  order->RunSteps(100);
+  large = small = 0;
+  order->RunSteps(4000);
+  const int part = small * 100 / (large + small);
+  // Now the large ones have nothing to do for a while.
+  sleeps = true;
+  order->RunSteps(1000);
+  large = small = 0;
+  order->RunSteps(1000);
+  const bool all_threads = !large && small >= 1000 && order->waiting() == 8;
+  for (const auto& query : all) query->Cancel();
+  order->RunAll();
+  CHECK(part >= 23 && part <= 27 && all_threads);
+}
+
+// A query with clearly more work than a lookup hardly ever gets by with a small part. To try would only cost the others time.
+void ALargeOneDoesNotTry() {
+  const auto begins_again = [](const std::string& sql) {
+    StepByStep world(8 * kMiB);
+    const auto before = SmallStart::begun_again.load();
+    auto groups = QueryAccess::StartCollect(world.session->Sql(sql));
+    world.order->RunSteps(1);
+    const bool again = SmallStart::begun_again > before;
+    groups.Cancel();
+    world.order->RunAll();
+    return again;
+  };
+  // Each row meets 40,000 others.
+  CHECK(begins_again("SELECT a.v, count(*) AS n FROM large AS a JOIN large AS b ON a.v % 10 = b.v % 10 GROUP BY a.v"));
+  CHECK(!begins_again(kGroups));
+  // Nobody knows how long this one takes, so it tries.
+  CHECK(!begins_again(kLong));
+}
+
 // The query gets all of its memory before its first step. All its contexts are woken for that. While one of them makes the small pipeline,
 // another one can come, find nothing, and sleep. It must be woken then, so here two threads run the steps.
 void TheMemoryComesAtOnce() {
@@ -963,6 +1018,8 @@ int main(int argc, char** argv) {
     RUN(AStreamGetsItsMemoryBack());
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(NobodyStopsForAFewBytes());
+    RUN(ThoseThatTryGetAQuarterOfTheThreads());
+    RUN(ALargeOneDoesNotTry());
     RUN(TheMemoryComesAtOnce());
     RUN(AResultCountsBeforeTheCallerHasIt());
     RUN(TwoThatWantAllOfTheMemory());

@@ -272,11 +272,26 @@ struct RuntimeState : MemoryObserver {
 
   void RemoveCpu(QueryState& query) noexcept {
     if (query.cpu_queue_ == QueryState::CpuQueue::None) return;
-    auto& queue = query.cpu_queue_ == QueryState::CpuQueue::Unassigned ? cpu_unassigned : cpu_assigned;
-    queue.Remove(query, &QueryState::cpu_link_);
+    CpuQueueOf(query.cpu_queue_).Remove(query, &QueryState::cpu_link_);
     query.cpu_queue_ = QueryState::CpuQueue::None;
-    without_thread.store(cpu_unassigned.first, std::memory_order_relaxed);
+    PublishWithoutThread();
   }
+  ReadyQueue& CpuQueueOf(QueryState::CpuQueue queue) noexcept {
+    return queue == QueryState::CpuQueue::Unassigned ? cpu_unassigned : queue == QueryState::CpuQueue::Trying ? cpu_trying : cpu_assigned;
+  }
+
+  // For which query a free thread works next. First for those without a thread, so that none waits for long.
+  //
+  // Those that try with a small part of their memory, see SmallStart, come before these, but only for a quarter of the threads. Beyond that
+  // they take what nobody else wants. Many of them can run beside a few large queries. If each had the same turns, the large ones would
+  // get only a small share of the threads, and take several times as long.
+  QueryState* NextWithWork() const noexcept {
+    if (TryingComesFirst()) return cpu_trying.first;
+    if (cpu_unassigned.first) return cpu_unassigned.first;
+    return cpu_assigned.first ? cpu_assigned.first : cpu_trying.first;
+  }
+  bool TryingComesFirst() const noexcept { return cpu_trying.first && trying_running < std::max<std::size_t>(1, cpu->capacity() / kTryingShare); }
+  void PublishWithoutThread() noexcept { without_thread.store(cpu_unassigned.first || TryingComesFirst(), std::memory_order_relaxed); }
 
   // Publish a single snapshot for readers. XOR recovers the sole query when
   // the number of runnable queries drops from two to one.
@@ -298,14 +313,14 @@ struct RuntimeState : MemoryObserver {
     query.has_cpu_ready_.store(MayRun(query) && query.cpu_ready_ > 0, std::memory_order_release);
     auto desired = QueryState::CpuQueue::None;
     if (MayRun(query) && query.cpu_ready_)
-      desired = query.cpu_running_ ? QueryState::CpuQueue::Assigned : QueryState::CpuQueue::Unassigned;
+      desired = query.begun_small_ ? QueryState::CpuQueue::Trying
+          : query.cpu_running_ ? QueryState::CpuQueue::Assigned : QueryState::CpuQueue::Unassigned;
     if (query.cpu_queue_ == desired) return;
     RemoveCpu(query);
     if (desired != QueryState::CpuQueue::None) {
-      auto& queue = desired == QueryState::CpuQueue::Unassigned ? cpu_unassigned : cpu_assigned;
-      queue.Append(query, &QueryState::cpu_link_);
-      without_thread.store(cpu_unassigned.first, std::memory_order_relaxed);
+      CpuQueueOf(desired).Append(query, &QueryState::cpu_link_);
       query.cpu_queue_ = desired;
+      PublishWithoutThread();
     }
   }
 
@@ -394,7 +409,11 @@ struct RuntimeState : MemoryObserver {
   }
   // The query has the whole of its memory now, or has given the small part back.
   void EndSmallLocked(QueryState& query) noexcept {
-    if (!std::exchange(query.begun_small_, false)) return;
+    if (!query.begun_small_) return;
+    RemoveCpu(query);
+    query.begun_small_ = false;
+    trying_running -= query.cpu_running_;
+    RefreshCpu(query);  // In the queue of the others from now on.
     query.has_to_stop_ = false;
     ledger->trying.store(--small_starts, std::memory_order_relaxed);
     small_bytes -= query.small_bytes_;
@@ -1074,11 +1093,13 @@ struct RuntimeState : MemoryObserver {
   }
 
   void AddRunning(QueryState& query) noexcept {
+    if (query.begun_small_) ++trying_running, PublishWithoutThread();
     if (query.cpu_running_++) return;
     query.works_.store(true, std::memory_order_relaxed);
     cpu_queries.fetch_add(1, std::memory_order_release);
   }
   void DropRunning(QueryState& query) noexcept {
+    if (query.begun_small_) --trying_running, PublishWithoutThread();
     if (--query.cpu_running_) return;
     cpu_queries.fetch_sub(1, std::memory_order_relaxed);
     query.works_.store(false, std::memory_order_release);
@@ -1271,7 +1292,7 @@ struct RuntimeState : MemoryObserver {
 
   NextCpuTask ClaimCpuDirectLocked() noexcept {
     if (stopping.first || cpu_inflight >= cpu->capacity()) return {};
-    auto* ready = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
+    auto* ready = NextWithWork();
     if (!ready) return {};
     auto& query = *ready;
     RemoveCpu(query);
@@ -1467,7 +1488,7 @@ struct RuntimeState : MemoryObserver {
         if (clean) cleanup = NextCleanupLocked(call_hook, on_worker);
         if (cleanup) return cleanup;
       }
-      auto* ready = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
+      auto* ready = NextWithWork();
       if (ready && (!external_cpu_submitting || cpu->IsWorker()) && cpu_inflight < cpu->capacity()) {
         auto& query = *ready;
         RemoveCpu(query);
@@ -1762,7 +1783,9 @@ struct RuntimeState : MemoryObserver {
   uintptr_t runnable_xor = 0;
   std::condition_variable changed;
   std::list<std::shared_ptr<QueryState>> queries;
-  ReadyQueue cpu_unassigned, cpu_assigned, io_ready;
+  ReadyQueue cpu_unassigned, cpu_assigned, cpu_trying, io_ready;
+  std::size_t trying_running = 0;  // CPU tasks of queries that try.
+  static constexpr std::size_t kTryingShare = 4;
   std::size_t cpu_inflight = 0, io_inflight = 0;
   // How many of the CPU tasks run code of the application now: a release function, a cancel hook or the cleanup of a
   // query. That can take any time, so nobody may count on them to look for ready contexts soon.

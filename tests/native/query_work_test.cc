@@ -310,6 +310,11 @@ void LooksAtFewRowGroups() {
   CHECK(!estimate(1e3, 0.05) && scan->looks.size() == 1);
   scan->looks.clear();
   CHECK(!detail::EstimateWork(detail::QueryAccess::Data(session.Sql("SELECT k, v, count(*) FROM t GROUP BY k, v")), 0.05) && scan->looks.empty());
+  // Whether it is more can be known, or not be known.
+  const auto is_more = [&](const std::string& sql, double seconds) { return detail::IsMoreWork(detail::QueryAccess::Data(session.Sql(sql)), seconds); };
+  const std::string groups = "SELECT k, v, count(*) FROM t GROUP BY k, v";
+  CHECK(is_more(groups, 0.05) && !is_more(groups, 1000));
+  CHECK(!detail::EstimateWork(detail::QueryAccess::Data(session.Sql("SELECT sum(range) FROM range(1000000000000)"))) && !is_more("SELECT sum(range) FROM range(1000000000000)", 0.05));
   // What is enough for 64 threads gives a query all of them.
   CHECK(WorthThreads(detail::QueryWork{detail::EnoughWork(64) * 1.001, true}, 64, 64) == 64 && WorthThreads(detail::QueryWork{detail::EnoughWork(64) * 0.9, true}, 64, 64) < 64);
 }

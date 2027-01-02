@@ -20,6 +20,8 @@ struct QueryWork {
 // It looks at no more than some hundred row groups of a scan, and it stops with nothing as soon as the work is more than `enough`
 // seconds: it runs before the query, on one thread, and a file can have many thousands of row groups.
 std::optional<QueryWork> EstimateWork(const QueryData& query, double enough = std::numeric_limits<double>::infinity());
+// Whether the work is more than so many seconds. Not if nobody knows.
+bool IsMoreWork(const QueryData& query, double seconds);
 // What is on that list: an operation with its nanoseconds for a row, and the types of values.
 std::optional<double> CountedOperation(Op op);
 bool CountedType(const Type& type);

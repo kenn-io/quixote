@@ -808,6 +808,11 @@ result.
 - Rows that are there are the caller's: they count in H from then on, in a table and in a stream, also before the caller comes for them.
   So the request can end, and does not wait for its caller.
 - One that tries still wants its whole reservation, so no budget grows meanwhile.
+- Those that try get a quarter of the CPU threads first, and beyond that what nobody else wants (`RuntimeState::NextWithWork`). Up to 15
+  of them can run beside four large requests. With the same turns for each, the large ones would take three times as long.
+- A request whose estimated work (`src/query_work.h`) is more than half a second of one thread does not try, but waits at once. Large
+  groupings and joins nearly always need their whole reservation, and trying in vain cost them a tenth more processor time. The estimate
+  is made only then, so a request that finds its memory free does not pay for it. One whose work nobody knows tries.
 - All small parts together are at most R/16 less one of them. Four requests with the default Q leave R/16, and so the next one of these still
   fits beside what callers hold, up to one small part. Otherwise a small one would have to stop for a few bytes each time a large one
   begins, and then wait behind all large ones. And a request begins with one only if the largest limit of an older request still fits

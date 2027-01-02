@@ -10,6 +10,7 @@
 
 #include "pipeline.h"
 #include "query.h"
+#include "query_work.h"
 #include "quixote/error.h"
 #include "round_gate.h"
 #include "shared_subplan.h"
@@ -76,10 +77,14 @@ class SmallStart::Run {
  private:
   // With a few megabytes for all, each context more only brings the query sooner to the point where it has to begin again.
   static constexpr uint64_t kBytesForEach = 2 << 20;
+  // A query with more work, for one thread, hardly ever gets by with a small part. To try would only take processor time from others.
+  // Lookups and small groupings in files of some million rows take less than a tenth of that.
+  static constexpr double kMostSeconds = 0.5;
 
   InvokeResult Open(QueryState& query, size_t context) {
     const auto source = source_.lock();
     if (!source) throw EngineError(ErrorCode::Cancelled, "query cancelled");  // Nobody wants the result any more.
+    if (IsMoreWork(*source, kMostSeconds)) return Again(query);
     auto output = std::make_shared<OutputState>();
     Set(output, PrepareQuery(*source, output, true, few_, limit_));
     gate_.Open();
@@ -114,6 +119,10 @@ class SmallStart::Run {
       return InvokeResult::Ready;
     }
     table.reset();
+    return Again(query);
+  }
+  // The query waits for the whole of its memory, and has nothing then. No context is inside, and the caller owns everything here.
+  InvokeResult Again(QueryState& query) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     std::ranges::fill(own_, Invocation());
     Set(nullptr, {});
