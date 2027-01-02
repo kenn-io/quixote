@@ -1283,10 +1283,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const uint64_t groups = group.state->size();
     group.grouped_rows += rows;
     group.new_share = std::min(1.0, static_cast<double>(groups - std::min(groups, group.table_groups) + 1) / static_cast<double>(rows));
+    const auto expected = ExpectedGroups(static_cast<double>(group.half_groups), static_cast<double>(group.half_rows), static_cast<double>(group.grouped_rows));
+    // What has been right can become wrong, as with rows in another order further on.
+    const bool right = group.half_rows && std::abs(static_cast<double>(groups) - expected) <= static_cast<double>(groups) / 16;
+    if (!right) group.as_expected = false;
     if (group.grouped_rows >= 2 * group.half_rows) {
-      const auto expected = ExpectedGroups(static_cast<double>(group.half_groups), static_cast<double>(group.half_rows), static_cast<double>(group.grouped_rows));
-      // Rows that repeat nothing foretell that every row starts a group, which is never too few.
-      group.as_expected = group.half_rows >= group.half_groups + kFewRepeats && static_cast<double>(groups) <= expected * 17 / 16;
+      group.as_expected = right;
       group.half_rows = group.grouped_rows;
       group.half_groups = groups;
     }

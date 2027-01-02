@@ -266,13 +266,9 @@ void FewRepeatsSayNothing() {
   }
 }
 
-// Nine of ten rows have the same key, as if it was missing there. So most rows have a group already after a few steps, but of the other
-// keys most are still to come.
-void AFrequentKeyHidesTheOthers() {
-  const auto usual = ReadAheadSettings().step_rows.exchange(2000);
-  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-  auto rows = InBatchesOf(2000, maker.Sql("SELECT CASE WHEN x % 10 > 0 THEN 0 ELSE x // 10 % 1201 * 1000003 END AS k, v FROM (SELECT (range * range + 7 * range) * 7919 % 1000003 AS x, range AS v FROM range(160000)) AS q").Collect());
-  const auto fits = [&](size_t contexts, uint64_t limit, uint64_t seed, bool source) {
+// What one context needs for its table has to be enough for sixteen of them.
+void SixteenFitLikeOne(const std::string& name, const Table& rows, bool source, const std::string& expected) {
+  const auto fits = [&](size_t contexts, uint64_t limit, uint64_t seed) {
     const auto [runtime, order] = ChosenOrder::Make({contexts, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
     order->Seed(seed);
     Session session(runtime, limit);
@@ -281,26 +277,49 @@ void AFrequentKeyHidesTheOthers() {
     auto query = QueryAccess::StartCollect(session.Sql("SELECT count(*) AS n, sum(s)::BIGINT AS s FROM (SELECT k, sum(v) AS s FROM rows GROUP BY k) AS q"), {});
     order->RunAll();
     bool fits = true;
-    try { CHECK(First(query.Finish()) == "1201 | 12799920000"); } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::ResourceLimit); fits = false; }
+    try {
+      if (const auto first = First(query.Finish()); first != expected) throw std::runtime_error(name + ": " + first);
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      fits = false;
+    }
     order->RunAll();
     return fits;
   };
-  for (const bool source : {false, true}) {
-    // The first batch of a source can have a single row, which foretells nothing.
-    if (source) {
-      maker.RegisterTable("rows", rows);
-      const auto first = maker.Sql("SELECT * FROM rows WHERE v = 0").Collect(), others = InBatchesOf(2000, maker.Sql("SELECT * FROM rows WHERE v > 0 ORDER BY v").Collect());
-      std::vector<Batch> batches(first.batches().begin(), first.batches().end());
-      batches.insert(batches.end(), others.batches().begin(), others.batches().end());
-      rows = Table::FromBatches(rows.schema(), std::move(batches));
+  uint64_t least = 64 << 10;
+  while (!fits(1, least, 0)) least += least / 8;
+  for (const double more : {1.5, 2.0, 3.0})
+    for (uint64_t seed = 0; seed < 4; ++seed)
+      if (const auto limit = static_cast<uint64_t>(more * static_cast<double>(least)) + (128 << 10); !fits(16, limit, seed))
+        throw std::runtime_error(name + ": 16 contexts need more than " + std::to_string(limit >> 10) + " KiB, and one needs " + std::to_string(least >> 10));
+}
+
+// Nine of ten rows have the same key, as if it was missing there. So most rows have a group already after a few steps, but of the other
+// keys most are still to come.
+void AFrequentKeyHidesTheOthers() {
+  const auto usual = ReadAheadSettings().step_rows.exchange(2000);
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  // `first` is the key of the first rows, which come in batches of another size.
+  const auto make = [&](int64_t rows, const std::string& first, int64_t first_rows, int64_t first_batch, int64_t batch, int64_t others = 1201) {
+    maker.Execute("CREATE OR REPLACE TABLE made AS SELECT CASE WHEN v < " + std::to_string(first_rows) + " THEN " + first + " WHEN x % 10 > 0 THEN 0 ELSE x // 10 % " + std::to_string(others) + " END * 1000003 AS k, v FROM "
+                  "(SELECT (range * range + 7 * range) * 7919 % 1000003 AS x, range AS v FROM range(" + std::to_string(rows) + ")) AS q");
+    const auto part = [&](const std::string& where, int64_t size) { return InBatchesOf(size, maker.Sql("SELECT * FROM made WHERE v " + where + " ORDER BY v").Collect()); };
+    const auto later = part(">= " + std::to_string(first_rows), batch);
+    std::vector<Batch> batches;
+    if (first_rows) {
+      const auto begin = part("< " + std::to_string(first_rows), first_batch);
+      batches.assign(begin.batches().begin(), begin.batches().end());
     }
-    uint64_t least = 64 << 10;
-    while (!fits(1, least, 0, source)) least += least / 8;
-    for (const double more : {1.5, 2.0, 3.0})
-      for (uint64_t seed = 0; seed < 4; ++seed)
-        if (const auto limit = static_cast<uint64_t>(more * static_cast<double>(least)) + (128 << 10); !fits(16, limit, seed, source))
-          throw std::runtime_error(std::string(source ? "source" : "table") + ": 16 contexts need more than " + std::to_string(limit >> 10) + " KiB, and one needs " + std::to_string(least >> 10));
-  }
+    batches.insert(batches.end(), later.batches().begin(), later.batches().end());
+    return Table::FromBatches(later.schema(), std::move(batches));
+  };
+  SixteenFitLikeOne("a table", make(160'000, "0", 0, 0, 2000), false, "1201 | 12799920000");
+  // Nobody knows how many rows come from a source. A single row first foretells nothing.
+  SixteenFitLikeOne("a source that begins with one row", make(160'000, "0", 1, 1, 2000), true, "1201 | 12799920000");
+  // Five keys up to row 800, and then the others come. At row 1,024 it is too early to go by the first ones.
+  SixteenFitLikeOne("a source whose later rows are different", make(40'000, "v % 5", 800, 100, 100), true, "1156 | 799980000");
+  // The first rows repeat little and foretell far more groups than the next ones make.
+  SixteenFitLikeOne("a source whose first rows differ", make(80'000, "-1 - v * 7 % 970", 1000, 1000, 250, 4001), true, "4454 | 3199960000");
   ReadAheadSettings().step_rows = usual;
 }
 
