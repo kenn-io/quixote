@@ -125,7 +125,7 @@ void TradesFarApart(Session& session) {
   const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("bid").FirstValue().Alias("first")};
   const auto trades = session.Sql("SELECT * FROM apart"), ends = session.Sql("SELECT k, sym, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM apart"),
              gaps = session.Sql("SELECT k, NULLIF(sym, 's1') AS sym, if(at < TIMESTAMP '2026-01-05 10:20:00', NULL, at) AS at FROM apart");
-  // No condition reaches the scan of the last one, because its time can overflow.
+  // The last one computes its time, which could leave its type.
   for (const std::string source : {"memory", "file", "(SELECT k, sym, ts - INTERVAL 1 HOUR + INTERVAL 1 HOUR AS ts, bid FROM file)"}) {
     const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM " + source);
     const auto check = [&](const std::string& name, const Query& query) {
