@@ -89,15 +89,19 @@ class DistinctParts {
   // The same for the first so many partitions. All equal rows are in one.
   template <class Visit>
   void EachRow(size_t partitions, Visit visit) const {
-    for (size_t p = 0; p < partitions; ++p)
-      for (const auto* blocks : {&parts_[p].kept, &parts_[p].waiting})
-        for (const auto& block : *blocks) visit(Rows{block.rows, block.count, p >= hashed_});
+    for (size_t p = 0; p < partitions; ++p) EachRowOf(p, visit);
+  }
+
+  // The same for one partition.
+  template <class Visit>
+  void EachRowOf(size_t p, Visit visit) const {
+    for (const auto* blocks : {&parts_[p].kept, &parts_[p].waiting})
+      for (const auto& block : *blocks) visit(Rows{block.rows, block.count, p >= hashed_});
     for (const auto& c : contexts_)
-      for (size_t p = 0; p < std::min(partitions, c.cursors.size()); ++p)
-        if (const auto& at = c.cursors[p]; at.end) {
-          const auto* const rows = at.end - block_rows_ * words();
-          visit(Rows{rows, static_cast<size_t>(at.next - rows) / words(), p >= hashed_});
-        }
+      if (const auto at = p < c.cursors.size() ? c.cursors[p] : Cursor{}; at.end) {
+        const auto* const rows = at.end - block_rows_ * words();
+        visit(Rows{rows, static_cast<size_t>(at.next - rows) / words(), p >= hashed_});
+      }
   }
 
   // When all contexts are done, each partition is a task, or some with few rows together are one. The functions below are for

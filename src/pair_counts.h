@@ -35,7 +35,8 @@ class PairCounts {
     // Then this is infinite.
     double keys = 0;
   };
-  static KeySample Sample(const GroupState& pairs, size_t keys, std::pmr::memory_resource* memory);
+  // Of the pairs from `begin` to `end`.
+  static KeySample Sample(const GroupState& pairs, size_t begin, size_t end, size_t keys, std::pmr::memory_resource* memory);
   // What both say together: how many keys there are, going by how many of those of one context the other one has met as well. That is
   // infinite if it contradicts what each of them has found.
   struct Together {
@@ -56,6 +57,15 @@ class PairCounts {
   void Take(size_t context, GroupContext& from);
   void Add(size_t context, KernelScratch& scratch, std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection);
 
+  // Whether far more keys have come than it seemed, while only a few million rows have been added. Later it would take too long to change
+  // the way. Then all contexts stop, and each that comes takes some of the pairs back into groups of the first step. Returns whether that was
+  // the last part, or nothing if none is left.
+  bool TooManyKeys() const {
+    const auto keys = keys_numbered_.load(std::memory_order_relaxed), rows = rows_added_.load(std::memory_order_relaxed);
+    return keys > 2 * kMostKeys && rows < kRowsEach * keys && rows < kMostRowsToReturn;
+  }
+  std::optional<bool> Return(GroupContext& to, const BoundPlan& pairs);
+
   // After the input, any context that comes does a part of the work. Each part of `Flush` is for one context, which may not come any
   // more. Nothing if none is left. They return whether that was the last one.
   std::optional<bool> Flush(std::span<GroupContext> groups);
@@ -72,14 +82,14 @@ class PairCounts {
     std::pmr::vector<int64_t> numbers;  // Of each group of `keys`.
     std::pmr::vector<int64_t> lanes, keys_of_rows;
     std::pmr::vector<int64_t> counts;
-    std::pmr::vector<uint8_t> missing;  // The numbers of keys that have a row without x, if that counts, too.
+    std::pmr::vector<uint8_t> missing;  // Which keys have a row without x, by their numbers. It can be their only one.
     size_t part = SIZE_MAX;             // That it counts now.
     DistinctParts::Progress progress;
     bool taken = false;
   };
   static constexpr size_t kTileRows = 1024;
   static constexpr size_t kOwnCounts = 32768;  // With higher numbers all contexts add to the same counts.
-  static constexpr uint64_t kMostKeys = 16384, kRowsEach = 64;
+  static constexpr uint64_t kMostKeys = 16384, kRowsEach = 64, kMostRowsToReturn = 4 << 20;
   // Numbers the keys behind those that have a number.
   void Number(const GroupState& keys, std::pmr::vector<int64_t>& numbers);
   void Miss(Context& c, int64_t number);
@@ -100,6 +110,7 @@ class PairCounts {
   size_t keys_found_ = 0, end_ = 0;  // How many there are in the end, and what is larger than all numbers.
   std::pmr::deque<Context> contexts_;
   std::pmr::vector<std::atomic<int64_t>> shared_;
+  alignas(64) std::atomic<uint64_t> keys_numbered_{0}, rows_added_{0};
   alignas(64) std::atomic<size_t> next_flush_{0};
   std::atomic<size_t> flushes_{0}, next_part_{0}, counted_{0};
   std::atomic<bool> flushed_{false};

@@ -1694,6 +1694,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (result == InvokeResult::Ready) remaining = 0;
         return result;
       }
+      if (returns_pairs_) {
+        if (active_) return InvokeResult::Waiting;
+        remaining = 0;
+        return ReturnPairsStep(query, index, lock);
+      }
       if (!finished_ && eof_ && !active_ && pair_counts_active_.load(std::memory_order_acquire)) {
         const auto result = CountPairsStep(query, index, lock);
         if (result == InvokeResult::Ready) remaining = 0;
@@ -1979,7 +1984,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           --active_;
           // The last active reader wakes context zero if it is waiting to start a flush.
           if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-          if (eof_ && !active_) wake_all = true;
+          if ((eof_ || returns_pairs_) && !active_) wake_all = true;
         }
         if (wake_all) query.Wake();
         remaining -= std::min(remaining, next.rows);
@@ -2012,7 +2017,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           } else if (next.status == ScanStatus::Waiting && scan_->HasToRest(query, index) && GivesUpPlace(index)) {
             wake_all = true;
           }
-          if (eof_ && !active_) wake_all = true;
+          if ((eof_ || returns_pairs_) && !active_) wake_all = true;
           if (!wake_all && ordered_waiting_ && !plan_->aggregate) {
             ordered_waiting_ = false;
             wake_all = true;
@@ -2360,6 +2365,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // until it has the lock again. Then it sets `spilled`, which is for good.
       if (may_group_ != UINT16_MAX) ExpectTable(index, rows_added);
       if (few_keys && !radix_ && !eof_ && StartPairCounts()) wake_all = true;
+      if (pair_counts_ && !eof_ && pair_counts_->TooManyKeys()) returns_pairs_ = true;
       if (!groups_.empty() && !radix_ && !pair_counts_ &&
           (!spillable || (!spill_->spilled && spill_->numeric.empty() && spill_->phase == GroupSpill::Phase::Input)) &&
           // The partitions group rows by the stored plan, which shows a distinct aggregate
@@ -2457,7 +2463,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (WithFewTables() && LetMoreGroup()) wake_all = true;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-      if (eof_ && !active_) wake_all = true;
+      if ((eof_ || returns_pairs_) && !active_) wake_all = true;
       // Nobody waits for the next batch of a table, except for those without a table of groups, and they would only look and sleep again.
       else if (!scan_ && OthersMayWait() && !(input_->table && WithFewTables())) wake_one = true;
       else if (!scan_) owes_wake = true;
@@ -5063,7 +5069,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Looks at the keys of the pairs of this context, once it has some and then whenever it has twice as many, and compares them with what
   // another context has found. Returns whether they are so few that PairCounts is the faster way. Call it without the lock.
   bool LookAtKeys(size_t index) {
-    if (pair_counts_active_.load(std::memory_order_relaxed) || radix_active_.load(std::memory_order_relaxed)) return false;
+    if (pair_counts_active_.load(std::memory_order_relaxed) || radix_active_.load(std::memory_order_relaxed) || keys_apart_.load(std::memory_order_relaxed)) return false;
     auto& group = groups_[index];
     // Many contexts together soon have enough pairs for partitions. That must not come first.
     const auto enough = std::min<size_t>(DistinctState::SmallSetRows().load(std::memory_order_relaxed), 65536 / groups_.size());
@@ -5072,7 +5078,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (group.state->DistinctWords()) return false;
     const auto pairs = group.state->size();
     group.pairs_seen = 2 * pairs;
-    auto sample = PairCounts::Sample(*group.state, prefix_->keys.size(), resource_.get());
+    const auto keys = prefix_->keys.size();
+    // The next pairs of one context already show whether the keys change.
+    if (PairCounts::Compare(PairCounts::Sample(*group.state, 0, pairs / 2, keys, resource_.get()), PairCounts::Sample(*group.state, pairs / 2, pairs, keys, resource_.get())).apart) {
+      keys_apart_.store(true, std::memory_order_relaxed);
+      return false;
+    }
+    auto sample = PairCounts::Sample(*group.state, 0, pairs, keys, resource_.get());
     std::shared_ptr<const PairCounts::KeySample> other;
     {
       std::lock_guard lock(key_sample_mutex_);
@@ -5097,6 +5109,27 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                                     groups_.size(), partitions, rows);
     pair_counts_active_.store(true, std::memory_order_release);
     return std::exchange(may_group_, UINT16_MAX) != UINT16_MAX;
+  }
+  // One bounded step in the middle of the input, while no context has a batch: takes some pairs back into the groups of this context. After
+  // the last one the grouping goes on as if there had been no sets, and the keys choose the partitions.
+  InvokeResult ReturnPairsStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    const auto pairs = pair_counts_;
+    ProfileScope phase(output_->op, "GroupBy.ReturnPairs", ProfilePhase::Build);
+    auto& group = groups_[index];
+    lock.unlock();
+    // A context that has taken no batch since the sets began still has its groups, and adds to these.
+    const auto last = pairs->Return(group, *plan_);
+    if (!last) return InvokeResult::Waiting;
+    if (!*last) return InvokeResult::Ready;
+    lock.lock();
+    for (auto& context : groups_) if (!context.state) context.Init(resource_.get(), *plan_);  // Those that got no pairs back.
+    keys_apart_.store(true, std::memory_order_relaxed);
+    pair_counts_active_.store(false, std::memory_order_release);
+    pair_counts_.reset();
+    returns_pairs_ = false;
+    lock.unlock();
+    query.Wake();
+    return InvokeResult::Ready;
   }
   // One bounded step after the input. First every context hands over what it has, and then they count the partitions. Called with the lock,
   // while no context has a batch.
@@ -6874,6 +6907,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::shared_ptr<const PairCounts::KeySample> key_sample_;
   size_t key_sample_context_ = SIZE_MAX;
   std::atomic<bool> keys_apart_{false};  // Two contexts have met different keys.
+  bool returns_pairs_ = false;           // See ReturnPairsStep.
   bool counts_pairs_ = false;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
   const GroupTopK* GroupLimit() const { return std::get_if<GroupTopK>(&pruning_); }

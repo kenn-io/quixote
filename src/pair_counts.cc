@@ -32,12 +32,12 @@ bool PairCounts::Takes(const BoundPlan& pairs, const BoundPlan& count) {
   return !InternedGroupKey(type) && type != Type::Boolean && !(type.integer_bits() && type.integer_bits() <= 16);
 }
 
-PairCounts::KeySample PairCounts::Sample(const GroupState& pairs, size_t keys, std::pmr::memory_resource* memory) {
+PairCounts::KeySample PairCounts::Sample(const GroupState& pairs, size_t begin, size_t end, size_t keys, std::pmr::memory_resource* memory) {
   constexpr size_t kPairs = 16384;
   constexpr double kNewShare = 0.05;
   KeySample sample{std::pmr::vector<uint64_t>(memory)};
   auto& hashes = sample.hashes;
-  for (size_t id = 0, step = std::max<size_t>(1, pairs.size() / kPairs); id < pairs.size(); id += step) hashes.push_back(pairs.RadixKeyHash(id, keys));
+  for (size_t id = begin, step = std::max<size_t>(1, (end - begin) / kPairs); id < end; id += step) hashes.push_back(pairs.RadixKeyHash(id, keys));
   const auto pairs_seen = hashes.size();
   std::ranges::sort(hashes);
   double once = 0, twice = 0;
@@ -55,7 +55,7 @@ PairCounts::KeySample PairCounts::Sample(const GroupState& pairs, size_t keys, s
 }
 
 PairCounts::Together PairCounts::Compare(const KeySample& a, const KeySample& b) {
-  constexpr size_t kFew = 32;  // With fewer keys it can be a matter of luck.
+  constexpr size_t kFew = 8;  // With fewer keys it can be a matter of luck.
   constexpr auto kNobodyKnows = std::numeric_limits<double>::infinity();
   size_t both = 0;
   for (size_t i = 0, j = 0; i < a.hashes.size() && j < b.hashes.size();) {
@@ -89,12 +89,14 @@ void PairCounts::Number(const GroupState& keys, std::pmr::vector<int64_t>& numbe
     const auto hash = keys.RadixKeyHash(key);
     const size_t table = hash >> (64 - std::countr_zero(kTables));
     std::lock_guard lock(locks_[table].mutex);
-    numbers[key] = tables_[table].state->FindOrAdd(keys, key) * int64_t{kTables} + static_cast<int64_t>(table);
+    auto& numbered = *tables_[table].state;
+    const auto before = numbered.size();
+    numbers[key] = numbered.FindOrAdd(keys, key) * int64_t{kTables} + static_cast<int64_t>(table);
+    if (numbered.size() > before) keys_numbered_.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
 void PairCounts::Miss(Context& c, int64_t number) {
-  if (!counts_missing_) return;
   const auto at = static_cast<size_t>(number);
   if (c.missing.size() <= at) c.missing.resize(std::max(at + 1, 2 * c.missing.size()));
   c.missing[at] = 1;
@@ -145,6 +147,7 @@ void PairCounts::Add(size_t context, KernelScratch& scratch, std::span<const Col
   auto& c = contexts_[context];
   const size_t total = selection ? selection->size() : static_cast<size_t>(count);
   if (!total) return;
+  rows_added_.fetch_add(total, std::memory_order_relaxed);
   auto& keys = *c.keys.state;
   AccumulateGroups(scratch, plain_, input, begin, count, selection, keys);
   if (keys.size() > c.numbers.size()) Number(keys, c.numbers);
@@ -179,6 +182,41 @@ void PairCounts::Add(size_t context, KernelScratch& scratch, std::span<const Col
     });
     if (taken) parts_.AddPairs(context, std::span(c.keys_of_rows).first(taken), std::span(c.lanes).first(taken));
   }
+}
+
+std::optional<bool> PairCounts::Return(GroupContext& to, const BoundPlan& pairs) {
+  const auto part = next_part_.fetch_add(1, std::memory_order_relaxed);
+  if (part >= parts_.partitions()) return {};
+  if (!to.state) to.Init(resource_, pairs);
+  auto& groups = *to.state;
+  // The keys of a number as they are in these groups, once one of its pairs has come.
+  std::pmr::vector<int64_t> keys(resource_), pair(keys_ + 1, resource_);
+  std::pmr::vector<uint8_t> known(resource_), valid(keys_ + 1, resource_);
+  const auto add = [&](size_t number, std::optional<int64_t> x) {
+    if (known.size() <= number) known.resize(number + 1), keys.resize((number + 1) * keys_);
+    const auto& table = *tables_[number % kTables].state;
+    const auto id = number / kTables;
+    const auto here = std::span(keys).subspan(number * keys_, keys_);
+    if (!std::exchange(known[number], 1))
+      for (size_t k = 0; k < keys_; ++k) {
+        const auto lane = table.Key(id)[k];
+        here[k] = table.Valid(id)[k] && InternedGroupKey(count_.keys[k]->type) ? groups.InternKey(table.KeyText(k, lane)) : lane;
+      }
+    std::ranges::copy(here, pair.begin());
+    std::ranges::copy(table.Valid(id), valid.begin());
+    pair[keys_] = x.value_or(0);
+    valid[keys_] = x.has_value();
+    uint64_t hash = 0;
+    for (size_t k = 0; k <= keys_; ++k) hash = HashGroupKey(hash, pair[k], valid[k]);
+    groups.FindOrInsert(pair, valid, hash);
+  };
+  parts_.EachRowOf(part, [&](const DistinctParts::Rows& rows) {
+    for (size_t r = 0; r < rows.count; ++r) add(static_cast<size_t>(rows.words[2 * r]), rows.words[2 * r + 1]);
+  });
+  if (!part)
+    for (const auto& c : contexts_)
+      for (size_t number = 0; number < c.missing.size(); ++number) if (c.missing[number]) add(number, {});
+  return counted_.fetch_add(1, std::memory_order_acq_rel) + 1 == parts_.partitions();
 }
 
 std::optional<bool> PairCounts::Flush(std::span<GroupContext> groups) {
@@ -233,7 +271,7 @@ void PairCounts::Finish(std::pmr::vector<GroupContext>& to) {
       if (number < c.counts.size()) all += static_cast<uint64_t>(c.counts[number]);
       missing |= number < c.missing.size() && c.missing[number];
     }
-    return all + missing;
+    return all + (missing && counts_missing_);
   };
   for (size_t t = 0; t < kTables; ++t) {
     const auto counts = tables_[t].state->accumulators();

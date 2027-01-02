@@ -152,7 +152,7 @@ void WhenItIsUsed() {
       const std::array pair{int64_t(key(row, int64_t((uint64_t(row) * 0x9E3779B97F4A7C15) >> 24))), row * 1'000'003};
       context.state->FindOrInsert(pair, valid, HashGroupKey(HashGroupKey(0, pair[0], true), pair[1], true));
     }
-    return PairCounts::Sample(*context.state, 1, &memory);
+    return PairCounts::Sample(*context.state, 0, kPairs, 1, &memory);
   };
   const auto few = [&](const auto& key, uint64_t rows) {
     const auto a = sample(key, 0), b = sample(key, 50'000);
@@ -172,7 +172,7 @@ void WhenItIsUsed() {
   CHECK(!few([](int64_t row, int64_t random) { return random % 5 ? row / 100 : -1; }, 1'000'000'000));
   CHECK(apart([](int64_t row, int64_t) { return row / 10; }) && apart([](int64_t row, int64_t random) { return random % 5 ? row / 100 : -1; }));
   CHECK(!apart(one_of(1)) && !apart(one_of(100)) && !apart(one_of(3'000)) && !apart(unequal));
-  CHECK(!apart([](int64_t row, int64_t) { return row / 1'000; }));  // Eight of them say too little.
+  CHECK(!apart([](int64_t row, int64_t) { return row / 2'000; }));  // Five of them say too little.
 }
 
 // Each key has five pairs, and they lie together. So a context meets every key several times and could take them for few. Two contexts see
@@ -200,6 +200,42 @@ void KeysThatLieTogetherAreMany() {
       if (counts != kKeys) throw std::runtime_error(std::to_string(counts) + " counts for " + std::to_string(kKeys) + " keys, by " + x + ", seed " + std::to_string(seed));
     }
   PartitionedGroupingActivationGroups() = PartitionHooks().chunk_rows = 0;
+}
+
+// At first all contexts meet the same seven keys, and then each row has one of its own. So the sets were a mistake, and give their pairs back
+// into groups while there are not many yet. Keys of both kinds have rows before and after that, some of them without a number.
+void TheSetsGiveTheirPairsBack() {
+  const Small small;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT CASE WHEN r % 1000 < 3 THEN NULL WHEN r < 6000 OR r % 5 = 0 THEN 'key ' || r % 7 ELSE 'key ' || r % 47000 END AS text, r % 3 = 0 AS flag, "
+                                                      "CASE WHEN r % 13 > 0 THEN r * 7919 % 20011 END AS v FROM (SELECT range AS r FROM range(120000)) AS q").Collect());
+  size_t went_back = 0, runs = 0;
+  const auto returned = [](const Table& result) { return std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) { return span.name == "GroupBy.ReturnPairs"; }); };
+  for (const std::string sql : {"SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", "SELECT text, flag, count(DISTINCT v) AS n FROM rows GROUP BY text, flag",
+                                "SELECT text, count(*) AS n FROM (SELECT DISTINCT text, v FROM rows) AS q GROUP BY text", "SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text ORDER BY n DESC, text LIMIT 9"})
+    for (const size_t partitions_from : {size_t{0}, size_t{2'000}}) {
+      PartitionedGroupingActivationGroups() = partitions_from;
+      Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+      one.RegisterTable("rows", rows);
+      const auto expected = Lines(one.Sql(sql).Collect());
+      for (uint64_t seed = 0; seed < 3; ++seed) {
+        const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+        order->Seed(seed);
+        if (seed % 2) order->LetSomeWait(20);
+        Session session(runtime, 512 << 20);
+        session.RegisterTable("rows", rows);
+        auto query = QueryAccess::StartCollect(session.Sql(sql), {.profile = true});
+        order->RunAll();
+        const auto result = query.Finish();
+        order->RunAll();
+        if (Lines(result) != expected) throw std::runtime_error("other rows, seed " + std::to_string(seed) + ", partitions from " + std::to_string(partitions_from) + ": " + sql);
+        went_back += returned(result);
+        ++runs;
+        CHECK(order->RunForASlowCaller(session, session.Sql(sql), 512 << 20) == expected.size());
+      }
+    }
+  PartitionedGroupingActivationGroups() = 0;
+  CHECK(2 * went_back > runs);
 }
 
 const std::vector<std::string> kQueries{"SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text", "SELECT long_text, flag, count(DISTINCT v_small) AS n FROM rows WHERE r % 7 > 0 GROUP BY long_text, flag ORDER BY n DESC LIMIT 5",
@@ -330,6 +366,7 @@ int main() try {
   RUN(ManyKeysAfterAll());
   RUN(WhenItIsUsed());
   RUN(KeysThatLieTogetherAreMany());
+  RUN(TheSetsGiveTheirPairsBack());
   RUN(AllJoinInOnceThereAreSets());
   RUN(NobodyIsForgotten());
   RUN(AnEndInTheMiddle());
