@@ -254,12 +254,13 @@ class ColumnReader {
   bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;
   Buffer dictionary_lengths_;  // One int32 per dictionary entry.
   int64_t filter_rows_ = 0;
-  Column Coded(MutableBuffer numbers, MutableBuffer validity);
+  Column Coded(MutableBuffer numbers, size_t rows, bool has_nulls);
   int64_t coded_rows_ = 0;
   bool coded_stay_ = false;
   static constexpr uint32_t kSampledRows = 8192;  // With fewer, one long text among the first rows makes all others look long.
   bool EntriesRepeat(uint32_t count, size_t rows) const;
   bool NumbersTakeLess(uint32_t count, size_t rows, double text_of_row) const;
+  bool NumbersTakeLess(uint32_t count, std::span<const uint32_t> numbers) const;
   std::optional<double> text_of_row_;  // How many bytes the text of a row has, about, once somebody has asked.
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
   std::optional<uint32_t> longest_entry_;  // Of string_dictionary_, once somebody has asked.

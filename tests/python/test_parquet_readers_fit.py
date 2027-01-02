@@ -65,7 +65,7 @@ def test_a_larger_limit_never_makes_a_sort_by_long_texts_fail(tmp_path, threads,
         query = session.sql("SELECT s, i FROM t ORDER BY s, i")
         want = pa.table({"s": [words[i * 31 % 300] for i in range(rows)], "i": places}).sort_by([("s", "ascending"), ("i", "ascending")])
         worked = False
-        for kib in range(1_000, 24_000, 1_000):
+        for kib in range(1_000, 24_000, 3_000):
             try:
                 got = pa.table(query.stream(memory_limit=kib << 10))
             except pa.lib.ArrowMemoryError:

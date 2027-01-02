@@ -47,8 +47,8 @@ void DividesTheNumbers(const Directory& directory) {
     want = Rows(session.Sql(sql).Collect());
   }
   sort_step_rows = {.order = 700, .output = 300, .sample = 512, .free = 1 << 10, .piece = 2 << 10, .divided = 0};
-  const auto splits = SortsSplit().load();
   bool worked = false;
+  size_t split = 0;  // queries that divided their rows, and worked
   for (uint64_t limit = 600 << 10; limit < 2 << 20; limit += 120 << 10) {
     auto [runtime, order] = ChosenOrder::Make({4, 1, 256 << 20, directory.path / "disk"});
     order->Seed(unsigned(limit >> 10));
@@ -56,6 +56,7 @@ void DividesTheNumbers(const Directory& directory) {
     session.RegisterQuery("t", ScanParquet(session, path));
     auto stream = session.Sql(sql).Stream({.memory_limit = limit});
     std::vector<std::string> rows;
+    const auto splits = SortsSplit().load();
     try {
       for (;;) {
         order->RunAll();
@@ -70,11 +71,12 @@ void DividesTheNumbers(const Directory& directory) {
       continue;
     }
     worked = true;
+    split += SortsSplit() > splits;
     CHECK(rows == want);
     order->RunAll();
   }
   sort_step_rows = {};
-  CHECK(worked && SortsSplit() > splits);
+  CHECK(worked && split);
 }
 
 // Each row group has a dictionary of its own, and it stays until the sort has given out its rows. So the numbers are only for a sort that
@@ -89,6 +91,7 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   const auto long_path = (directory.path / "half_long.parquet").string();
   WriteParquet(session.Sql("SELECT CASE WHEN i % 2 = 0 THEN 'a' || i % 3 ELSE repeat('word ', 2000) END AS few, i FROM range(4000) AS q(i)"), long_path, {.row_group_rows = 1000, .page_rows = 500});
   session.RegisterQuery("long", ScanParquet(session, long_path));
+  session.RegisterTable("plain_long", session.Sql("SELECT few || '' AS few, i FROM long").Collect());
   const auto dictionaries = [&](const std::string& sql) {
     const auto before = parquet_scan::DictionariesThatStay().load();
     session.Sql(sql).Collect();
@@ -110,6 +113,11 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   // What counts is how long the texts are that stay, and not those that the condition drops.
   CHECK(dictionaries("SELECT few, i FROM long WHERE few > 'b' ORDER BY i") == 4);
   CHECK(dictionaries("SELECT few, i FROM long WHERE few < 'b' ORDER BY i") == 0);
+  // The same if the condition is on another column.
+  CHECK(dictionaries("SELECT few, i FROM long WHERE i % 2 = 1 ORDER BY i") == 4);
+  CHECK(dictionaries("SELECT few, i FROM long WHERE i % 2 = 0 ORDER BY i") == 0);
+  for (const std::string where : {"i % 2 = 0", "i % 2 = 1", "i % 3 = 0", "i % 500 < 2"})
+    CHECK(Rows(session.Sql("SELECT few, i FROM long WHERE " + where + " ORDER BY i").Collect()) == Rows(session.Sql("SELECT few, i FROM plain_long WHERE " + where + " ORDER BY i").Collect()));
   // Nothing keeps these.
   CHECK(dictionaries("SELECT few, count(*) AS n FROM t GROUP BY few") == 0);
 }

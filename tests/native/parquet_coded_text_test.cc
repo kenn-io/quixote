@@ -124,6 +124,7 @@ void SameTextInBothForms() {
       total += int64_t(rows.size());
     }
     Reading coded(chunk, total, total), text(chunk, total, 0);
+    if (seed % 2) coded.reader.AllowCoded(total, true);
     const NestedColumns* dictionary = nullptr;
     for (int64_t row = 0; row < total;) {
       coded.Prepare();
@@ -136,10 +137,10 @@ void SameTextInBothForms() {
       const auto expected = all ? text.reader.Read(count, text.levels) : text.reader.ReadSelected(count, some, text.levels, text.indices);
       auto found = coded.reader.ReadCoded(count, selection, coded.levels, coded.indices);
       if (found) {
-        // All batches of a chunk refer to one dictionary.
-        CHECK(Dictionary(*found) && (!dictionary || dictionary == found->children.get()));
-        dictionary = found->children.get();
-        ++coded_batches;
+        // All batches of a chunk refer to one dictionary. For rows that stay, the reader can also have found that their texts take less.
+        CHECK(Dictionary(*found) ? !dictionary || dictionary == found->children.get() : seed % 2 && !all);
+        if (Dictionary(*found)) dictionary = found->children.get();
+        ++(Dictionary(*found) ? coded_batches : text_batches);
       } else {
         // Nothing was read, so the text is still there.
         found = all ? coded.reader.Read(count, coded.levels) : coded.reader.ReadSelected(count, some, coded.levels, coded.indices);

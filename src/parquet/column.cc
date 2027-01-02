@@ -1810,19 +1810,29 @@ std::atomic<uint64_t>& DictionariesThatStay() {
 // that will be follows from this batch.
 bool ColumnReader::EntriesRepeat(uint32_t count, size_t rows) const {
   constexpr uint64_t kRowsPerEntry = 2;
-  return coded_rows_ && dictionary_indices_ && kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
+  return kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
 }
 
-// Whether the dictionary and the numbers take no more than the texts of these rows in the whole part, if each has about `text_of_row` bytes.
+// If the rows stay, what counts is the memory: whether the dictionary and the numbers take no more than the texts of these rows in the whole
+// part, if each has about `text_of_row` bytes. So if the output gets texts, they take no more than these would have.
 bool ColumnReader::NumbersTakeLess(uint32_t count, size_t rows, double text_of_row) const {
   const auto all = static_cast<double>(coded_rows_) * static_cast<double>(rows) / count;
   const auto dictionary = static_cast<double>(string_dictionary_.values.size() + string_dictionary_.offsets.size());
   return dictionary + all * sizeof(uint32_t) <= all * (text_of_row + type_.offset_width());
 }
 
+// The same for rows whose numbers are known. Under a null is UINT32_MAX.
+bool ColumnReader::NumbersTakeLess(uint32_t count, std::span<const uint32_t> numbers) const {
+  if (numbers.empty()) return false;
+  const auto sample = numbers.first(std::min<size_t>(numbers.size(), kSampledRows));
+  uint64_t bytes = 0;
+  for (const auto number : sample) if (number != UINT32_MAX) bytes += EntryBytes(number);
+  return NumbersTakeLess(count, numbers.size(), static_cast<double>(bytes) / static_cast<double>(sample.size()));
+}
+
 bool ColumnReader::PaysCoded(uint32_t count, size_t rows) {
-  if (!EntriesRepeat(count, rows)) return false;
-  if (!coded_stay_ || !count) return true;
+  if (!coded_rows_ || !dictionary_indices_) return false;
+  if (!coded_stay_ || !count) return EntriesRepeat(count, rows);
   // The first rows that use the dictionary stand for all. A few long entries that hardly any row has are not in most samples.
   if (!text_of_row_) {
     const auto sample = std::min<uint32_t>(count, kSampledRows);
@@ -1831,7 +1841,18 @@ bool ColumnReader::PaysCoded(uint32_t count, size_t rows) {
   return NumbersTakeLess(count, rows, *text_of_row_);
 }
 
-Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {
+// The output for rows with these numbers. Under a null is UINT32_MAX.
+Column ColumnReader::Coded(MutableBuffer numbers, size_t rows, bool has_nulls) {
+  auto* out = reinterpret_cast<uint32_t*>(numbers.data());
+  MutableBuffer validity;
+  if (has_nulls) {
+    validity = MutableBuffer::Allocate(budget_, (rows + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+    for (size_t i = 0; i < rows; ++i) {
+      if (out[i] == UINT32_MAX) out[i] = 0;
+      else validity.data()[i / 8] |= std::byte(1U << (i % 8));
+    }
+  }
   if (!shared_dictionary_) {
     shared_dictionary_ = NestedColumns::MakeDictionary(budget_, type_, dictionary_size_, string_dictionary_);
     if (coded_stay_) DictionariesThatStay().fetch_add(1, std::memory_order_relaxed);
@@ -1844,13 +1865,14 @@ Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {
 std::optional<Column> ColumnReader::ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
                                               std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
   const size_t rows = selection ? selection->size() : count;
-  if (!PaysCoded(count, rows)) return {};
+  // A condition on another column can leave only short or only long texts. Which ones these are is known once the numbers have been read.
+  const bool decides_later = selection && coded_stay_;
+  if (decides_later ? !coded_rows_ || !dictionary_indices_ || !count || !NumbersTakeLess(count, rows, static_cast<double>(MostTextBytes(1))) : !PaysCoded(count, rows)) return {};
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet string row count");
   const uint32_t present = ReadLevels(count, levels);
   const bool has_nulls = present != count;
   auto numbers = MutableBuffer::Allocate(budget_, rows * sizeof(uint32_t));
   auto* out = reinterpret_cast<uint32_t*>(numbers.data());
-  MutableBuffer validity;
   if (!has_nulls && rows == count) {
     ReadIndices({out, rows});
   } else {
@@ -1859,32 +1881,23 @@ std::optional<Column> ColumnReader::ReadCoded(uint32_t count, std::optional<std:
     if (!has_nulls) {
       for (size_t i = 0; i < rows; ++i) out[i] = indices[(*selection)[i]];
     } else {
-      validity = MutableBuffer::Allocate(budget_, (rows + 7) / 8);
-      std::memset(validity.data(), 0, validity.size());
       uint32_t row = 0, next = 0;
       for (size_t i = 0; i < rows; ++i) {
         for (const uint32_t wanted = selection ? (*selection)[i] : i; row < wanted; ++row) next += levels[row];
-        const bool valid = levels[row++];
-        out[i] = valid ? indices[next++] : 0;
-        if (valid) validity.data()[i / 8] |= std::byte(1U << (i % 8));
+        out[i] = levels[row++] ? indices[next++] : UINT32_MAX;
       }
     }
   }
   rows_left_ -= count;
   page_left_ -= count;
-  return Coded(std::move(numbers), std::move(validity));
+  if (decides_later && !NumbersTakeLess(count, {out, rows}))
+    return MakeStrings(budget_, rows, type_.offset_width(), [&](size_t i) { return out[i] == UINT32_MAX ? StringValue() : StringAt(string_dictionary_, out[i]); });
+  return Coded(std::move(numbers), rows, has_nulls);
 }
 
 std::optional<Column> ColumnReader::GatherCoded(const Column& column, uint32_t count, std::span<const uint32_t> selected) {
-  if (!EntriesRepeat(count, selected.size())) return {};
+  if (!coded_rows_ || !dictionary_indices_ || (!coded_stay_ && !EntriesRepeat(count, selected.size()))) return {};
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
-  // The reader is behind these rows already, and a condition on the texts may have left only short or only long ones.
-  if (coded_stay_ && !selected.empty()) {
-    const auto sample = selected.first(std::min<size_t>(selected.size(), kSampledRows));
-    uint64_t bytes = 0;
-    for (const auto row : sample) if (ids[row] != UINT32_MAX) bytes += EntryBytes(ids[row]);
-    if (!NumbersTakeLess(count, selected.size(), static_cast<double>(bytes) / static_cast<double>(sample.size()))) return {};
-  }
   auto numbers = MutableBuffer::Allocate(budget_, selected.size() * sizeof(uint32_t));
   auto* out = reinterpret_cast<uint32_t*>(numbers.data());
   bool has_nulls = false;
@@ -1892,16 +1905,9 @@ std::optional<Column> ColumnReader::GatherCoded(const Column& column, uint32_t c
     out[i] = ids[selected[i]];
     has_nulls |= out[i] == UINT32_MAX;
   }
-  MutableBuffer validity;
-  if (has_nulls) {
-    validity = MutableBuffer::Allocate(budget_, (selected.size() + 7) / 8);
-    std::memset(validity.data(), 0, validity.size());
-    for (size_t i = 0; i < selected.size(); ++i) {
-      if (out[i] == UINT32_MAX) out[i] = 0;
-      else validity.data()[i / 8] |= std::byte(1U << (i % 8));
-    }
-  }
-  return Coded(std::move(numbers), std::move(validity));
+  // The reader is behind these rows already, and the condition was on the texts.
+  if (coded_stay_ && !NumbersTakeLess(count, {out, selected.size()})) return {};
+  return Coded(std::move(numbers), selected.size(), has_nulls);
 }
 
 Column ColumnReader::GatherLengths(const Column& column, std::span<const uint32_t> selected) const {
