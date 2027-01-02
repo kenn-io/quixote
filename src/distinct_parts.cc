@@ -144,6 +144,11 @@ const char* DistinctParts::Write(TextBlock& block, std::string_view text) {
 // Of the block of a context with this number.
 size_t DistinctParts::TextBlockBytes(uint64_t number) { return std::min(kFirstTextBytes << std::min<uint64_t>(number / 4, 4), kMostTextBytes); }
 
+size_t DistinctParts::NextTextBlockBytes(size_t context, size_t others) const {
+  const auto* const last = contexts_[context].text;
+  return TextBlockBytes((last ? last->number + 1 : 0) + others);
+}
+
 const char* DistinctParts::CopyText(Context& c, std::string_view text) {
   const size_t needed = sizeof(uint32_t) + text.size();
   if (!c.text || c.text->size - c.text->used < needed) {

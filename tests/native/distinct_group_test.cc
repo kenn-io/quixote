@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <memory_resource>
 #include <random>
@@ -206,7 +207,7 @@ void PartitionsFitTheCache() {
 }
 
 // The number of different texts, once all rows have come.
-uint64_t FinishCount(DistinctState& state, size_t contexts, const BoundPlan& plan) {
+std::vector<Accumulator> FinishCounts(DistinctState& state, size_t contexts, const BoundPlan& plan) {
   for (size_t context = 0; context < contexts; ++context)
     while (!state.FinishWorkerFlush(context)) {}
   state.PrepareFinalTasks();
@@ -218,8 +219,10 @@ uint64_t FinishCount(DistinctState& state, size_t contexts, const BoundPlan& pla
     while (!state.RunFinalStep(0, nullptr, counts, decimals)) {}
     claim = SIZE_MAX;
   }
-  return static_cast<uint64_t>(counts[0].count);
+  return counts;
 }
+
+uint64_t FinishCount(DistinctState& state, size_t contexts, const BoundPlan& plan) { return static_cast<uint64_t>(FinishCounts(state, contexts, plan)[0].count); }
 
 // A context leaves out short texts that it has passed on before. Here are all lengths up to some that are too long for that, texts that differ only
 // in zeros at their end, rows without a text, and rows that a filter leaves out. With 700 texts the small table has collisions, and with 20,000 no
@@ -279,6 +282,38 @@ void AQueryLeavesOutShortTexts() {
     CHECK(with.Sql(sql).Collect().num_rows() == 1);
     CHECK(DistinctState::RowsLeftOut() > 100'000);
   }
+}
+
+// What a context remembers of dictionaries stays small, however many counts there are. Here each of 40 would take a byte for each of 200,000 entries,
+// which is a quarter of the memory of both contexts. Four of them may do that.
+void CountsRememberEntries(size_t counts, uint64_t least, uint64_t most) {
+  constexpr size_t entries = 200'000, rows = 2'000;
+  Schema schema;
+  std::vector<Expr> values;
+  for (size_t c = 0; c < counts; ++c) schema.fields.push_back({"c" + std::to_string(c), Type::Utf8, false, {}}), values.push_back(Col("c" + std::to_string(c)).CountDistinct());
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, values));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  const auto much = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30), budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{64} << 20);
+  auto texts = MakeStrings(much, entries, 4, [](size_t i) -> StringValue { thread_local std::string text; return text = std::to_string(i); });
+  auto numbers = MutableBuffer::Allocate(much, rows * sizeof(uint32_t));
+  for (uint32_t i = 0; i < rows; ++i) {
+    const uint32_t number = i % 500 * 400;
+    std::memcpy(numbers.data() + i * sizeof(number), &number, sizeof(number));
+  }
+  Column column(std::move(numbers).Freeze(), {});
+  column.children = NestedColumns::MakeDictionary(much, Type::Utf8, entries, std::move(texts));
+  const std::vector<Column> input(counts, column);
+  BudgetResource resource(budget);
+  DistinctState state(&resource, budget, *plan, operands, 2, rows);
+  KernelScratch scratch(&resource);
+  state.CountInput(0, rows);
+  state.IngestBatch(0, scratch, input, 0, rows, {});
+  CHECK(budget->state()->Used() >= least && budget->state()->Used() < most);
+  state.DivideTexts();
+  for (const auto& count : FinishCounts(state, 2, *plan)) CHECK(count.count == 500);
 }
 
 // A context goes on with a set of its own as long as most texts come again there and the set does not get too large. Else the texts go to
@@ -580,6 +615,8 @@ int main() {
   TextsThatComeAgainStay();
   ShortTextsCountOnce();
   AQueryLeavesOutShortTexts();
+  CountsRememberEntries(40, 0, 5 << 20);
+  CountsRememberEntries(4, 4 * 200'000, 5 << 20);
   LocalFlushChecksRowTextLimit();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {

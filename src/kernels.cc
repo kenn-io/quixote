@@ -53,6 +53,7 @@ StringPool::Entry StringPool::Copy(std::string_view text, size_t hash) {
       capacity = std::max(capacity, doubled);
     }
     blocks_.emplace_back(capacity);
+    block_bytes_ += capacity;
     block_used_ = 0;
   }
   // Keep the block at its final size. Inserting through a polymorphic
