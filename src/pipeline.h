@@ -241,6 +241,9 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
+  // Whether these go to a sort that keeps all of its rows. Then a file can give their numbers, too: each part of it has a dictionary of
+  // its own, and that stays for as long as one of its rows does. With a limit, a few rows could keep them all.
+  bool sorts_all = false;
   // Set during planning. The consumer never writes out the texts of a whole batch that come as numbers: a sort or a grouping, or a join that
   // hands them on to such a step. Then such a text counts as the number that it is.
   bool keeps_numbers = false;

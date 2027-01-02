@@ -989,6 +989,7 @@ class State final : public ScanState {
   // Slots whose output is a string length. Empty if there are none.
   std::pmr::vector<bool> lengths_ = std::pmr::vector<bool>(&resource_);
   bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
+  bool texts_stay_ = false;  // Whether the rows with them stay until the input has ended.
   // Slots whose output can have the numbers of dictionary entries. Empty if there are none.
   std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
   bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
@@ -2163,6 +2164,10 @@ class Plan final : public ScanPlan {
     detail::ProjectByteLengths(plan, projection);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
+    // A sort keeps the dictionaries. That has to pay, and how many texts a CASE leaves is not known. So only columns as they are.
+    if (projection.sorts_all)
+      for (size_t c = 0; c < std::min<size_t>({projection.gathers_text.size(), plan.values.size(), 64}); ++c)
+        if (projection.gathers_text[c] && plan.values[c]->op == Op::Column) projection.accepts_coded_text |= uint64_t{1} << c;
     detail::ProjectCodedText(plan, projection, true);
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
@@ -2525,6 +2530,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       if (std::ranges::find(projection.coded_text, projection.outputs[i]) != projection.coded_text.end())
         coded_[output_columns_[i]] = true;
+    texts_stay_ = projection.sorts_all;
   }
   nested_selected_ = std::ranges::any_of(selected_, [&](auto c) { return plan.schema().fields[c].type.is_nested(); });
   // Keep dictionary IDs or PLAIN page offsets through selection only when
@@ -4551,7 +4557,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       const bool decoded_filter = work.filter_plan && slot < eager_columns_ &&
           (HasEntryFilter(slot) || column_terms_.empty() || column_terms_[slot].empty());
       if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
-      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin);
+      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin, texts_stay_);
       if (work.filter_plan && slot < eager_columns_ && HasEntryFilter(slot)) {
         // During a pause the column reads as text, its own terms included.
         if (!context.entry_pauses[slot].groups) {
@@ -4734,7 +4740,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   // dictionary takes no room, and neither does one of which only the length is read.
   auto rows_with_room = [&](auto columns, uint32_t count) {
     if (std::isinf(work.room)) return count;
-    const auto reads_text = [&](const ColumnCursor& c) {
+    const auto reads_text = [&](ColumnCursor& c) {
       const size_t slot = &c - context.columns.data();
       if (deferred && slot < eager_columns_ && !c.reader.CanFilterStrings()) return true;
       // The output has numbers. If a filter leaves too few rows for that, their texts usually take less than twice the
@@ -5053,12 +5059,13 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     // A top-K without a filter keeps every row until the key is read first.
     // Somebody has to list the rows, also if they all pass: without a condition of the query that is this step.
-    const bool tests_keys = !work.runtime_filters.empty() && !(work.any_key && !work.filter_plan->predicates.empty());
+    const bool tests_keys = !work.runtime_filters.empty() && (work.TestsKeys() || work.filter_plan->predicates.empty());
     if (context.encoded_filter || tests_keys || (cutoff_ && predicates_.empty()) ||
         (deferred && integer_membership_ && string_filters_.empty())) {
       ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
     }
+    for (auto& trial : work.key_trials) trial.rest -= std::min<uint64_t>(trial.rest, count);
     if (!deferred) {
       context.row += count;
       CountFound(first_row + count, count);
@@ -5460,12 +5467,18 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
           word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
       };
       if (word && membership) intersect(membership_column_, *integer_membership_);
-      if constexpr (measure) tested += std::popcount(word);
-      for (const auto& binding : work.runtime_filters) {
-        if (!word || work.any_key) break;
-        intersect(binding.column, *binding.filter);
+      if constexpr (measure) {
+        auto rows = std::popcount(word);
+        tested += rows;
+        for (size_t k = 0; k < work.runtime_filters.size() && word; ++k) {
+          if (work.Rests(k)) continue;
+          intersect(work.runtime_filters[k].column, *work.runtime_filters[k].filter);
+          const auto left = std::popcount(word);
+          if (k < work.key_trials.size()) work.key_trials[k].tested += rows, work.key_trials[k].left_out += rows - left;
+          rows = left;
+        }
+        retained += rows;
       }
-      if constexpr (measure) retained += std::popcount(word);
       if (word && left)
         word &= PairMask(left + start * sizeof(int32_t), right + start * sizeof(int32_t),
                          sizeof(int32_t), lanes, true);
@@ -5475,15 +5488,20 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
     if constexpr (measure) {
-      work.keys_tested += tested, work.keys_left_out += tested - retained;
       if (auto* op = work.scan_profile) {
         ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
         ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
       }
     }
   };
-  if (!work.runtime_filters.empty() && !work.any_key) select.template operator()<true>();
-  else select.template operator()<false>();
+  if (work.TestsKeys()) {
+    select.template operator()<true>();
+  } else if (context.encoded_filter || !ranges.view().empty() || membership || left) {
+    select.template operator()<false>();
+  } else {
+    for (uint32_t row = 0; row < count; ++row) selection[row] = row;
+    matches = count;
+  }
   return {prefix, matches};
 }
 
