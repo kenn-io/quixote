@@ -1366,25 +1366,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return 2 * static_cast<double>(spill_->context_memory[context].size()) / static_cast<double>(std::bit_ceil(state->size()));
   }
 
-  // How many different values `all` rows have, if `read` of them had so many `different` ones, and each row takes one of the values at random. The
-  // repeats so far tell how many values there are. Without any, each row has one of its own. It can be too few: if most rows have one of a few
-  // values and the others one of their own, or if the input is in order. Then a file is divided and written once more, which costs far less than
-  // many files with small pieces.
-  static double ExpectedDifferent(double different, double read, double all) {
-    all = std::max(all, read);
-    const auto share = different / read;
-    if (share >= 1) return all * share;
-    // Solves (1 - exp(-x)) / x = share, where x is `read` divided by the number of values. The left side falls from one to zero.
-    double low = 0, high = 1 / share;
-    for (int step = 0; step < 50; ++step) {
-      const auto x = (low + high) / 2;
-      (x > 0 && -std::expm1(-x) / x > share ? low : high) = x;
-    }
-    const auto values = read / high;
-    return -values * std::expm1(-all / values);
-  }
-
-  // The same for the sets of distinct aggregates. One of them comes back as a table with nothing else beside it.
+  // The same for the sets of distinct aggregates. One of them comes back as a table with nothing else beside it. If ExpectedDifferent says too
+  // few, a file is divided and written once more. That costs far less than many files with small pieces.
   void ChooseSetFiles(const QueryState& query) {
     auto& spill = *spill_;
     const auto tuples = static_cast<double>(distinct_->WorkToFinish().tuples);
@@ -4906,7 +4889,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   InvokeResult DistinctFinalizeStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     auto distinct = distinct_;
-    if (spill_ && !std::exchange(distinct->finalize_started, true)) {
+    const bool first = !std::exchange(distinct->finalize_started, true);
+    if (first) distinct->DivideTexts();
+    if (first && spill_) {
       // From here on nothing asks for room.
       auto contexts = locals_.size();
       if (distinct->Asks()) (void)budget_->state()->StaysShort([&] { return !(contexts = ContextsToAddUp(query)); });

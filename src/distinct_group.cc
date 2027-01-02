@@ -268,7 +268,13 @@ void DistinctTable::ReserveMore(size_t rows) {
 void DistinctTable::MergeFrom(const DistinctTable& other, size_t begin, size_t count) {
   const size_t total = begin + count;
   if (pool_only_) {
-    for (size_t i = begin; i < total; ++i) strings_.Intern(other.strings_, i);
+    std::array<std::string_view, 256> texts;
+    std::array<uint64_t, 256> hashes;
+    while (begin < total) {
+      const size_t n = std::min(texts.size(), total - begin);
+      for (size_t i = 0; i < n; ++i, ++begin) texts[i] = other.strings_.Get(begin), hashes[i] = other.strings_.HashOf(begin);
+      strings_.InternAll(std::span(texts).first(n), std::span(hashes).first(n));
+    }
     return;
   }
   if (numbers_only_) return AddNumbers(other.keys().subspan(begin, count));
@@ -704,9 +710,28 @@ bool DistinctReducer::Step(std::pmr::memory_resource* resource, DistinctTable& t
 
 // --- DistinctState ---
 
+double ExpectedDifferent(double different, double read, double all) {
+  all = std::max(all, read);
+  const auto share = different / read;
+  if (share >= 1) return all * share;
+  // Solves (1 - exp(-x)) / x = share, where x is `read` divided by the number of values. The left side falls from one to zero.
+  double low = 0, high = 1 / share;
+  for (int step = 0; step < 50; ++step) {
+    const auto x = (low + high) / 2;
+    (x > 0 && -std::expm1(-x) / x > share ? low : high) = x;
+  }
+  const auto values = read / high;
+  return -values * std::expm1(-all / values);
+}
+
 std::atomic<size_t>& DistinctState::SmallSetRows() {
   static std::atomic<size_t> rows{8192};
   return rows;
+}
+
+std::atomic<uint64_t>& DistinctState::OwnTextBytes() {
+  static std::atomic<uint64_t> bytes{16 << 20};
+  return bytes;
 }
 
 bool DistinctState::HasDistinct(const BoundPlan& plan) {
@@ -1209,7 +1234,7 @@ void DistinctState::AddPlain(size_t worker, size_t d, bool parts, size_t taken, 
   if (kind == DistinctParts::Kind::Number) {
     set.AddNumbers(std::span(w.values).first(taken));
   } else if (kind == DistinctParts::Kind::Text) {
-    for (size_t i = 0; i < taken; ++i) set.InternKey(w.texts[i], w.tile_h64[i]);
+    set.InternKeys(std::span(w.texts).first(taken), std::span(w.tile_h64).first(taken));
   } else {
     const auto insert = [&](size_t rows, bool valid, auto key_at, const int64_t* values) {
       w.local_kbuf.resize(2 * rows);
@@ -1233,13 +1258,40 @@ void DistinctState::AddPlain(size_t worker, size_t d, bool parts, size_t taken, 
 }
 
 void DistinctState::TryActivate(size_t worker, size_t d, double seen) {
-  const auto& w = workers_[worker];
-  const auto& wo = w.ops[d];
-  if (contexts_ < 2 || wo.local->size() <= partition_threshold_) return;
+  auto& w = workers_[worker];
+  auto& wo = w.ops[d];
+  if (contexts_ < 2 || wo.local->size() <= std::max(partition_threshold_, wo.next_look)) return;
   // Of the last rows, what comes later does not count yet.
   const double read = double(w.rows_read) - double(w.last_read) * (1 - seen);
   const double expected = double(input_rows_) * std::min(1.0, double(wo.local_rows) / read);
+  if (operands_[d].layout.kind == DistinctParts::Kind::Text && (wo.next_look = NextLook(*wo.local, double(wo.local_rows), input_rows_ ? expected : std::numeric_limits<double>::infinity()))) return;
   TryActivatePartitioned(d, uint64_t(std::min(expected, double(4 * kManyValues))));
+}
+
+size_t DistinctState::NextLook(const DistinctTable& set, double rows, double expected_rows) const {
+  const double size = double(set.size()), different = ExpectedDifferent(size, rows, std::numeric_limits<double>::infinity());
+  const double text_bytes = double(set.strings().bytes()) / size + 32, each = expected_rows / double(contexts_);
+  const double most = double(std::min(OwnTextBytes().load(std::memory_order_relaxed), budget_->state()->limit.load(std::memory_order_relaxed) / contexts_ / 8));
+  if (different * text_bytes <= most && each >= 4 * different) return 2 * set.size();
+  // Values that come in turn show no repeat before all of them have come. To wait a little longer for that costs a small part of many rows.
+  const size_t later = 4 * partition_threshold_;
+  return set.size() < later && double(later) * text_bytes <= most && each >= 8 * double(later) ? later : 0;
+}
+
+void DistinctState::DivideTexts() {
+  if (contexts_ < 4) return;  // Two are as fast if one of them does it.
+  for (size_t d = 0; d < operands_.size(); ++d) {
+    if (operands_[d].layout.kind != DistinctParts::Kind::Text || operands_[d].partitioned.load(std::memory_order_relaxed)) continue;
+    uint64_t rows = 0, most = 0, bytes = 0;
+    for (const auto& w : workers_) {
+      const auto& own = w.ops[d].local;
+      if (!own) continue;
+      rows += own->size();
+      most = std::max<uint64_t>(most, own->size());
+      bytes += own->strings().bytes();
+    }
+    if (rows - most >= 2 * partition_threshold_ && bytes <= budget_->state()->Room() / 4) TryActivatePartitioned(d, rows);
+  }
 }
 
 // Both rows have non-null operands. A matching hash only selects a
