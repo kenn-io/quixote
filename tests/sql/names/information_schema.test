@@ -1,0 +1,259 @@
+# Built-in information_schema views over the session's local catalog.
+
+# DuckDB names its own catalog memory and includes system/pg_catalog schemas.
+skipif duckdb
+query
+SELECT catalog_name, schema_name, schema_owner
+FROM information_schema.schemata
+ORDER BY catalog_name, schema_name
+----
+catalog_name utf8  schema_name utf8    schema_owner utf8
+quixote            information_schema  NULL
+quixote            main                NULL
+quixote            temp                NULL
+
+query
+SELECT count(*) AS n FROM information_schema.tables
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM information_schema.columns
+----
+n int64
+0
+
+# DuckDB includes its internal views in information_schema.views.
+skipif duckdb
+query
+SELECT count(*) AS n FROM information_schema.views
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM information_schema.table_constraints
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM information_schema.key_column_usage
+----
+n int64
+0
+
+# Create a main table, a view that renames its columns, and a temp table shadowing the name.
+statement ok
+CREATE TABLE Orders (OrderId BIGINT NOT NULL, Note VARCHAR, Price DECIMAL(10, 2), CreatedAt TIMESTAMP)
+
+statement ok
+CREATE VIEW OrderSummary (Id, Label) AS SELECT OrderId, Note FROM Orders
+
+statement ok
+CREATE TEMP TABLE Orders (TempCode INTEGER NOT NULL)
+
+statement ok
+CREATE TEMP VIEW TempOrderView AS SELECT TempCode FROM temp.Orders
+
+# DuckDB reports its own catalog names (memory, temp) and SQL type spellings.
+skipif duckdb
+query
+SELECT t.table_catalog, t.table_schema, t.table_name, t.table_type,
+       t.is_insertable_into, t.commit_action,
+       c.column_name, c.ordinal_position, c.data_type, c.is_nullable
+FROM information_schema.tables AS t
+JOIN information_schema.columns AS c
+  USING (table_catalog, table_schema, table_name)
+ORDER BY t.table_catalog, t.table_schema, t.table_name, c.ordinal_position
+----
+table_catalog utf8  table_schema utf8  table_name utf8  table_type utf8  is_insertable_into utf8  commit_action utf8  column_name utf8  ordinal_position int32  data_type utf8      is_nullable utf8
+quixote             main               OrderSummary     VIEW             NO                       NULL                Id                1                       int64               NO
+quixote             main               OrderSummary     VIEW             NO                       NULL                Label             2                       utf8                YES
+quixote             main               Orders           BASE TABLE       YES                      NULL                OrderId           1                       int64               NO
+quixote             main               Orders           BASE TABLE       YES                      NULL                Note              2                       utf8                YES
+quixote             main               Orders           BASE TABLE       YES                      NULL                Price             3                       decimal128(10, 2)   YES
+quixote             main               Orders           BASE TABLE       YES                      NULL                CreatedAt         4                       timestamp(us)       YES
+quixote             temp               Orders           LOCAL TEMPORARY  YES                      PRESERVE            TempCode          1                       int32               NO
+quixote             temp               TempOrderView    VIEW             NO                       NULL                TempCode          1                       int32               NO
+
+# Numeric and datetime precision metadata in information_schema.columns.
+# DuckDB leaves datetime_precision NULL for TIMESTAMP.
+skipif duckdb
+query
+SELECT column_name, numeric_precision, numeric_precision_radix, numeric_scale, datetime_precision,
+       is_identity, is_generated, is_updatable
+FROM information_schema.columns
+WHERE table_schema = 'main' AND table_name = 'Orders'
+ORDER BY ordinal_position
+----
+column_name utf8  numeric_precision int32  numeric_precision_radix int32  numeric_scale int32  datetime_precision int32  is_identity utf8  is_generated utf8  is_updatable utf8
+OrderId           64                       2                              0                    NULL                      NO                NEVER              YES
+Note              NULL                     NULL                           NULL                 NULL                      NO                NEVER              YES
+Price             10                       10                             2                    NULL                      NO                NEVER              YES
+CreatedAt         NULL                     NULL                           NULL                 6                         NO                NEVER              YES
+
+# View definitions and standard yes/no flags in information_schema.views.
+# DuckDB wraps the definition in CREATE VIEW ... and uses catalog memory.
+skipif duckdb
+query
+SELECT table_catalog, table_schema, table_name, view_definition, check_option,
+       is_updatable, is_insertable_into
+FROM information_schema.views
+ORDER BY table_schema, table_name
+----
+table_catalog utf8  table_schema utf8  table_name utf8  view_definition utf8               check_option utf8  is_updatable utf8  is_insertable_into utf8
+quixote             main               OrderSummary     SELECT OrderId, Note FROM Orders   NONE               NO                 NO
+quixote             temp               TempOrderView    SELECT TempCode FROM temp.Orders   NONE               NO                 NO
+
+# Dropping the shadowing temporary table removes it and leaves main.Orders visible.
+# TempOrderView loses its dependency but keeps its creation-time column schema when listed.
+statement ok
+DROP TABLE temp.Orders
+
+# DuckDB uses catalog memory and errors or rewrites dropped-dependency views differently.
+skipif duckdb
+query
+SELECT t.table_schema, t.table_name, t.table_type, c.column_name, c.ordinal_position
+FROM information_schema.tables AS t
+JOIN information_schema.columns AS c
+  USING (table_catalog, table_schema, table_name)
+WHERE t.table_name IN ('Orders', 'TempOrderView')
+ORDER BY t.table_schema, t.table_name, c.ordinal_position
+----
+table_schema utf8  table_name utf8  table_type utf8  column_name utf8  ordinal_position int32
+main               Orders           BASE TABLE       OrderId           1
+main               Orders           BASE TABLE       Note              2
+main               Orders           BASE TABLE       Price             3
+main               Orders           BASE TABLE       CreatedAt         4
+temp               TempOrderView    VIEW             TempCode          1
+
+# Declared primary keys appear in table_constraints with enforced = 'NO' and in key_column_usage in key order.
+# DuckDB does not support ALTER TABLE ... ADD PRIMARY KEY ... NOT ENFORCED.
+skipif duckdb
+statement ok
+ALTER TABLE Orders ADD PRIMARY KEY (Price, OrderId) NOT ENFORCED
+
+# DuckDB names its catalog memory and does not expose unenforced declared keys.
+skipif duckdb
+query
+SELECT constraint_catalog, constraint_schema, constraint_name,
+       table_catalog, table_schema, table_name,
+       constraint_type, is_deferrable, initially_deferred, enforced, nulls_distinct
+FROM information_schema.table_constraints
+ORDER BY constraint_schema, constraint_name
+----
+constraint_catalog utf8  constraint_schema utf8  constraint_name utf8  table_catalog utf8  table_schema utf8  table_name utf8  constraint_type utf8  is_deferrable utf8  initially_deferred utf8  enforced utf8  nulls_distinct utf8
+quixote                  main                    Orders_pkey           quixote             main               Orders           PRIMARY KEY           NO                  NO                       NO             NULL
+
+# DuckDB does not have the unenforced primary key declared above.
+skipif duckdb
+query
+SELECT tc.table_name, tc.enforced, kcu.column_name, kcu.ordinal_position, kcu.position_in_unique_constraint
+FROM information_schema.table_constraints AS tc
+JOIN information_schema.key_column_usage AS kcu
+  USING (constraint_catalog, constraint_schema, constraint_name)
+ORDER BY kcu.ordinal_position
+----
+table_name utf8  enforced utf8  column_name utf8  ordinal_position int32  position_in_unique_constraint int32
+Orders           NO             Price             1                       NULL
+Orders           NO             OrderId           2                       NULL
+
+# Modifying a table drops its declared primary key.
+statement count 1
+INSERT INTO Orders VALUES (1, 'first', 9.50, TIMESTAMP '2025-01-02 03:04:05')
+
+# DuckDB reports NOT NULL columns as CHECK constraints in table_constraints.
+skipif duckdb
+query
+SELECT count(*) AS n FROM information_schema.table_constraints
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM information_schema.key_column_usage
+----
+n int64
+0
+
+# Case-insensitive and 3-part catalog-qualified access, plus DESCRIBE.
+# DuckDB names its catalog memory.
+skipif duckdb
+query
+SELECT count(*) AS n FROM QUIXOTE.INFORMATION_SCHEMA.TABLES
+----
+n int64
+3
+
+# DuckDB DESCRIBE output has different columns.
+skipif duckdb
+query nosort
+DESCRIBE information_schema.schemata
+----
+column_name utf8               column_type utf8  null utf8  key utf8
+catalog_name                   utf8              NO         ""
+schema_name                    utf8              NO         ""
+schema_owner                   utf8              YES        ""
+default_character_set_catalog  utf8              YES        ""
+default_character_set_schema   utf8              YES        ""
+default_character_set_name     utf8              YES        ""
+sql_path                       utf8              YES        ""
+
+# A persistent view over information_schema sees only persistent objects and does not recurse when listed.
+statement ok
+CREATE VIEW catalog_cols AS SELECT table_schema, table_name, column_name FROM information_schema.columns
+
+query
+SELECT DISTINCT table_schema FROM catalog_cols ORDER BY table_schema
+----
+table_schema utf8
+main
+
+# DuckDB persistent views over information_schema still see temp objects in the session.
+skipif duckdb
+query
+SELECT count(*) AS n FROM catalog_cols WHERE table_name = 'TempOrderView'
+----
+n int64
+0
+
+# DuckDB reports VARCHAR instead of utf8 for data_type.
+skipif duckdb
+query
+SELECT column_name, ordinal_position, data_type
+FROM information_schema.columns
+WHERE table_name = 'catalog_cols'
+ORDER BY ordinal_position
+----
+column_name utf8  ordinal_position int32  data_type utf8
+table_schema      1                       utf8
+table_name        2                       utf8
+column_name       3                       utf8
+
+# Unknown view and write attempts against information_schema fail cleanly.
+statement error Invalid
+SELECT * FROM information_schema.no_such_view
+----
+unknown table or view
+
+statement error Invalid
+CREATE TABLE information_schema.bad (a INT)
+----
+information_schema is read-only
+
+statement error Invalid
+CREATE VIEW information_schema.bad AS SELECT 1 AS a
+----
+information_schema is read-only
+
+statement error Invalid
+DROP VIEW information_schema.tables
+----
+information_schema is read-only
+
+statement error Invalid
+INSERT INTO information_schema.tables VALUES ('a', 'b', 'c', 'd', NULL, NULL, NULL, NULL, NULL, 'NO', 'NO', NULL)
+----
+information_schema is read-only

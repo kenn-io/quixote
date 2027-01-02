@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/rewrite.h"
 #include "sql/cardinality.h"
+#include "sql/information_schema.h"
 #include "sql/interval.h"
 #include "sql/join_order.h"
 #include "batch.h"
@@ -234,7 +235,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
       auto type = column.is_struct ? Type::Struct({{column.name, Type::Boolean, true, {}}}) : Type::Boolean;
       proj.push_back(detail::ExprAccess::Unreadable(type, column.why).Alias(phys));
       const std::string disp = i < named ? (*override_names)[i] : column.name;
-      out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type)});
+      out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, std::move(type), column.nullable, false});
       out_cols.back().unreadable = {unread, &column};
       continue;
     }
@@ -339,6 +340,10 @@ std::string OutputName(const SelectItemAst& item, const std::vector<ColumnRef>& 
 // Catalog Lookup & Table / FROM Planning
 // ============================================================================
 
+static Schema SchemaOfObject(const Session& session, const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
+                             const detail::StoredCatalogObject& obj, bool is_temp,
+                             StatementFileCache* shared_files = nullptr, bool metadata_only = false);
+
 namespace {
 
 using detail::KnownFileFormat;
@@ -352,16 +357,67 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
   return hooks;
 }
 
+bool SameUnreadColumns(const std::shared_ptr<const detail::UnreadColumns>& a,
+                       const std::shared_ptr<const detail::UnreadColumns>& b) {
+  if (a == b) return true;
+  if (!a) return b->empty();
+  if (!b) return a->empty();
+  return *a == *b;
+}
+
 // Each reference gets its own query node, so sharing a scan does not make its readers
 // look like one repeated subplan.
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
                 const std::vector<std::string>& paths, const detail::FileScanOptions& options = {}) {
-  auto& opened = st.statement.file_scans[{format, paths, options}];
-  if (opened)
-    return detail::QueryAccess::WithUnread(detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(opened)), opened->unread());
+  auto key = std::tuple{format, paths, options};
+  auto& files = *st.statement.files;
+  if (auto it = files.scans.find(key); it != files.scans.end() && it->second) {
+    return detail::QueryAccess::WithUnread(
+        detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(it->second)), it->second->unread());
+  }
+  if (st.statement.metadata_only) {
+    if (auto it = files.schemas.find(key); it != files.schemas.end()) {
+      if (it->second.status != StatementFileCache::Inspected::Status::Ok) {
+        throw EngineError(ErrorCode::IO, "registered " + format + " file unavailable during statement planning");
+      }
+      return detail::QueryAccess::WithUnread(
+          st.session.FromTable(Table::FromBatches(it->second.schema, {})), it->second.unread);
+    }
+    try {
+      Query q = hooks.scan(st.session, paths, options);
+      auto scan = detail::QueryAccess::Data(q).input->scan;
+      auto unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
+      auto [it, _] = files.schemas.insert_or_assign(
+          std::move(key),
+          StatementFileCache::Inspected{q.schema(), std::move(unread), StatementFileCache::Inspected::Status::Ok});
+      return detail::QueryAccess::WithUnread(
+          st.session.FromTable(Table::FromBatches(it->second.schema, {})), it->second.unread);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::Cancelled) {
+        files.schemas.try_emplace(
+            std::move(key),
+            StatementFileCache::Inspected{{}, {}, StatementFileCache::Inspected::Status::FailedNoFallback});
+      }
+      throw;
+    }
+  }
   Query q = hooks.scan(st.session, paths, options);
-  opened = detail::QueryAccess::Data(q).input->scan;
-  return opened ? detail::QueryAccess::WithUnread(q, opened->unread()) : q;
+  auto scan = detail::QueryAccess::Data(q).input->scan;
+  const Schema& actual_schema = scan ? scan->schema() : q.schema();
+  auto actual_unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
+  if (auto it = files.schemas.find(key); it != files.schemas.end()) {
+    using Status = StatementFileCache::Inspected::Status;
+    if (it->second.status == Status::FailedNoFallback || it->second.status == Status::FailedConflict ||
+        it->second.schema != actual_schema || !SameUnreadColumns(it->second.unread, actual_unread)) {
+      throw EngineError(ErrorCode::IO,
+                        "registered " + format + " file schema changed during statement planning");
+    }
+  } else {
+    files.schemas.emplace(
+        key, StatementFileCache::Inspected{actual_schema, actual_unread, StatementFileCache::Inspected::Status::Ok});
+  }
+  if (scan) files.scans[std::move(key)] = scan;
+  return scan ? detail::QueryAccess::WithUnread(q, std::move(actual_unread)) : q;
 }
 
 // Thrown only while the types of parameters are found, when an argument of a table function has no
@@ -450,7 +506,7 @@ std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& r
   if (unbound) throw UnboundTableParam{};
   std::vector<std::string> expanded;
   for (const auto& p : raw) {
-    auto& files = st.statement.file_lists[{std::string(format), p}];
+    auto& files = st.statement.files->lists[{std::string(format), p}];
     if (files.empty()) files = detail::CatalogAccess::ExpandFilePath(p, format, [&] { st.statement.Check(); });
     expanded.insert(expanded.end(), files.begin(), files.end());
   }
@@ -919,6 +975,70 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
     }
     Fail(ref.pos, "unknown temporary table or view: " + ref.name);
+  }
+  if (folded_schema == "information_schema" &&
+      (folded_catalog.empty() || folded_catalog == detail::FoldAscii(main_catalog.default_catalog()))) {
+    auto inspect_file = [&](const std::string& format, const std::vector<std::string>& paths,
+                            const InspectedFileMetadata* fallback) -> std::optional<InspectedFileMetadata> {
+      auto key = std::tuple{format, paths, detail::FileScanOptions{}};
+      auto& files = *st.statement.files;
+      if (auto it = files.scans.find(key); it != files.scans.end() && it->second) {
+        return InspectedFileMetadata{it->second->schema(), it->second->unread()};
+      }
+      if (auto it = files.schemas.find(key); it != files.schemas.end()) {
+        using Status = StatementFileCache::Inspected::Status;
+        if (it->second.status != Status::Ok) {
+          if (fallback) {
+            if (it->second.status == Status::FailedNoFallback) {
+              it->second.schema = fallback->schema;
+              it->second.unread = fallback->unread;
+              it->second.status = Status::FailedFallback;
+            } else if (it->second.status == Status::FailedFallback &&
+                       (it->second.schema != fallback->schema ||
+                        !SameUnreadColumns(it->second.unread, fallback->unread))) {
+              it->second.status = Status::FailedConflict;
+            }
+          }
+          return std::nullopt;
+        }
+        return InspectedFileMetadata{it->second.schema, it->second.unread};
+      }
+      auto hooks = detail::CatalogAccess::Get(st.session)->GetFormatHooks(format);
+      if (!hooks.scan) return std::nullopt;
+      try {
+        Query q = hooks.scan(st.session, paths, {});
+        auto scan = detail::QueryAccess::Data(q).input->scan;
+        auto unread = scan ? scan->unread() : detail::QueryAccess::UnreadOf(q);
+        InspectedFileMetadata out{q.schema(), std::move(unread)};
+        files.schemas.insert_or_assign(
+            std::move(key),
+            StatementFileCache::Inspected{out.schema, out.unread, StatementFileCache::Inspected::Status::Ok});
+        return out;
+      } catch (const EngineError& error) {
+        if (error.code() == ErrorCode::Cancelled) throw;
+        using Status = StatementFileCache::Inspected::Status;
+        if (fallback) {
+          files.schemas.insert_or_assign(
+              std::move(key), StatementFileCache::Inspected{fallback->schema, fallback->unread, Status::FailedFallback});
+        } else {
+          files.schemas.insert_or_assign(std::move(key),
+                                         StatementFileCache::Inspected{{}, {}, Status::FailedNoFallback});
+        }
+        return std::nullopt;
+      }
+    };
+    auto resolve_view = [&](detail::CatalogSnapshot listed_snapshot,
+                            const detail::StoredCatalogObject& obj, bool is_temp) -> Schema {
+      return SchemaOfObject(st.session, st.statement.active, listed_snapshot, obj, is_temp,
+                            st.statement.files, /*metadata_only=*/true);
+    };
+    if (auto table = BuildInformationSchemaTable(st.session, st.statement.active, st.catalog, folded_name,
+                                                 st.allow_temp_in_view, inspect_file, resolve_view)) {
+      std::vector<ColumnRef> cols;
+      Query q = RenameToFresh(st, st.session.FromTable(std::move(*table)), disp_qual, cols, aliases);
+      return {std::move(q), std::move(cols)};
+    }
+    Fail(ref.pos, "unknown table or view: " + ref.schema + "." + ref.name);
   }
   if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
     return ExpandStoredObject(st, LookUpHostTable(st, ref), true, disp_qual, aliases, ref.pos);
@@ -5300,8 +5420,10 @@ Table BuildDescribe(const Relation& rel, const std::vector<std::string>& key = {
   for (const auto& c : rel.columns) {
     if (c.hidden) continue;
     bool nullable = c.nullable;
-    for (const auto& f : fields) {
-      if (f.name == c.physical) nullable = f.nullable;
+    if (!c.unreadable) {
+      for (const auto& f : fields) {
+        if (f.name == c.physical) nullable = f.nullable;
+      }
     }
     const bool in_key = std::ranges::find(key, c.physical) != key.end();
     rows.push_back({c.name, c.unreadable ? c.unreadable->type + " (cannot be read)" : c.type.ToString(), nullable ? "YES" : "NO", in_key ? "PRI" : ""});
@@ -5509,6 +5631,9 @@ DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string&
   const auto folded_schema = detail::FoldAscii(schema);
   if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog()))
     RefuseWrite(cat, catalog, pos);
+  if (folded_schema == "information_schema") {
+    Fail(pos, "information_schema is read-only");
+  }
   if (folded_schema == "temp") return {cat.temp, "temp", true};
   if (temporary) {
     if (!schema.empty()) Fail(pos, "temporary objects cannot name schema: " + schema);
@@ -5857,6 +5982,9 @@ std::string VisibleSchema(const detail::SessionCatalog& cat, const std::string& 
   if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog()))
     RefuseWrite(cat, catalog, pos);
   const auto folded_schema = detail::FoldAscii(schema);
+  if (folded_schema == "information_schema") {
+    Fail(pos, "information_schema is read-only");
+  }
   const bool temp_only = folded_schema == "temp";
   const bool main_only = !schema.empty() && !temp_only;
   if (main_only && folded_schema != detail::FoldAscii(cat.database->default_schema())) {
@@ -6671,11 +6799,13 @@ void ValidateStatement(const Session& session, const StatementAst& stmt, const s
 }
 
 static Schema SchemaOfObject(const Session& session, const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
-                             const detail::StoredCatalogObject& obj, bool is_temp) {
+                             const detail::StoredCatalogObject& obj, bool is_temp,
+                             StatementFileCache* shared_files, bool metadata_only) {
   if (!std::holds_alternative<detail::ViewCatalogEntry>(obj.payload)) return obj.table_schema();
   const std::map<std::string, Query> empty_tables;
   const std::vector<BoundParam> empty_params;
-  StatementState statement(active, nullptr, snapshot);  // ExpandStoredObject adds the text of the view
+  // ExpandStoredObject adds the text of the view
+  StatementState statement(active, nullptr, snapshot, shared_files, metadata_only);
   PlannerState st{session, statement, empty_tables, empty_params};
   Relation rel = ExpandStoredObject(st, obj, is_temp, obj.name, nullptr, Position{});
   const auto& fields = rel.query.schema().fields;

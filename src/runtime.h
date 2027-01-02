@@ -191,7 +191,7 @@ class QueryState {
   // For a stream, whose reader comes when it likes, or never. Comes before the query starts.
   void SetReader() noexcept;
   // The reader takes rows or waits for some. Only one thread at a time reads. Who only asks whether there are any can do that for
-  // ever, so the time of the last read changes only if it `took` rows.
+  // ever, and another thread can take them. So this is the last read only if it `took` rows.
   void BeginRead() noexcept;
   void EndRead(bool took) noexcept;
   // Whether the query has not begun, for want of memory, or has given some back and does not have it again. Then the thread that waits
@@ -272,8 +272,9 @@ class QueryState {
   bool counts_as_giver_ = false;        // In RuntimeState::givers.
   std::atomic<bool> reading_{false};
   std::atomic<int64_t> last_read_{0};
-  // The thread that waits for this query, or reads its rows, or did so last. At first the one that has started it.
-  mutable std::atomic<uintptr_t> reader_{0};
+  // The thread that took rows last, and the one that waited for this query last. At first both are the one that has started it.
+  std::atomic<uintptr_t> reader_{0};
+  mutable std::atomic<uintptr_t> waiter_{0};
 };
 
 struct SessionBinding {
