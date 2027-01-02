@@ -257,6 +257,7 @@ class NewVersion {
       for (const auto& p : pieces) sources.push_back(OldRows(budget, others_, p, others_at_));
       gather(others_, others_at_, from);
     }
+    detail::DropIdleBits(columns, rows);
     return detail::MakeBatch(budget, table_.schema(), rows, columns);
   }
 
@@ -265,7 +266,8 @@ class NewVersion {
   }
 
   Batch NewRows(const std::shared_ptr<detail::QueryBudget>& budget, const Piece& piece) const {
-    const auto columns = SliceColumns(changes_.rows.batches()[piece.batch], piece.begin);
+    auto columns = SliceColumns(changes_.rows.batches()[piece.batch], piece.begin);
+    detail::DropIdleBits(columns, piece.rows);
     return detail::MakeBatch(budget, table_.schema(), piece.rows, std::span(columns).subspan(2));
   }
 

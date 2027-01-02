@@ -246,6 +246,17 @@ bool HasRequiredBitmap(const Field& f, const Column& c) {
   return false;
 }
 
+bool AllSet(const uint8_t* bits, uint64_t begin, uint64_t end) {
+  for (; begin < end && begin % 8; ++begin) if (!bits::GetBit(bits, begin)) return false;
+  for (; end - begin >= 64; begin += 64) {
+    uint64_t word;
+    std::memcpy(&word, bits + begin / 8, sizeof word);
+    if (word != UINT64_MAX) return false;
+  }
+  for (; begin < end; ++begin) if (!bits::GetBit(bits, begin)) return false;
+  return true;
+}
+
 // Validate required fields only on ranges visible through every ancestor.
 void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t count) {
   if (!count || !HasRequiredBitmap(f, c)) return;
@@ -261,18 +272,9 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
     }
   };
   if (!c.children || !f.type.is_nested()) {
-    // Nothing below depends on where a null is, so 64 rows take one step.
-    const auto* bits = reinterpret_cast<const uint8_t*>(c.validity.data());
-    auto row = start;
-    bool valid = true;
-    for (; row < end && row % 8; ++row) valid &= bits::GetBit(bits, row);
-    for (; end - row >= 64; row += 64) {
-      uint64_t word;
-      std::memcpy(&word, bits + row / 8, sizeof word);
-      valid &= word == UINT64_MAX;
-    }
-    for (; row < end; ++row) valid &= bits::GetBit(bits, row);
-    if (!valid) throw EngineError(ErrorCode::Invalid, "non-nullable field contains nulls");
+    // Nothing below depends on where a null is.
+    if (!AllSet(reinterpret_cast<const uint8_t*>(c.validity.data()), start, end))
+      throw EngineError(ErrorCode::Invalid, "non-nullable field contains nulls");
     return;
   }
   uint64_t begin = start;
@@ -883,6 +885,30 @@ Table WithSchema(const Table& table, const Schema& schema) {
     } while (first < batch.num_rows());
   }
   return MakeTable(schema, {}, std::move(batches));
+}
+
+void DropIdleBits(std::span<Column> columns, uint64_t rows) {
+  for (auto& column : columns)
+    if (column.validity.size() && AllSet(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset, column.offset + rows))
+      column.validity = {};
+}
+
+Table WithoutIdleBits(const Table& table) {
+  std::shared_ptr<QueryBudget> budget;
+  std::pmr::vector<Batch> batches(table.batches().begin(), table.batches().end(), std::pmr::new_delete_resource());
+  const auto with_bits = [](std::span<const Column> columns) {
+    return std::ranges::count_if(columns, [](const auto& column) { return column.validity.size() != 0; });
+  };
+  for (auto& batch : batches) {
+    const auto before = Columns(batch);
+    if (!with_bits(before)) continue;
+    std::vector<Column> columns(before.begin(), before.end());
+    DropIdleBits(columns, batch.num_rows());
+    if (with_bits(columns) == with_bits(before)) continue;
+    if (!budget) budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
+    batch = MakeUncheckedBatch(budget, table.schema(), batch.num_rows(), columns);
+  }
+  return budget ? MakeTable(table.schema(), {}, std::move(batches)) : table;
 }
 
 uint64_t ExportTableBuffers(const Table& table) {
