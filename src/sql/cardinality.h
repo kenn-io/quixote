@@ -28,6 +28,10 @@ struct QueryStats {
   bool has_parquet_probe = false;
   // The rows are those of a table in memory, of which some may be filtered out, and the planner has looked at a few of them.
   bool looked_at = false;
+  // Of a scan or a table: how many rows a query reads, as far as the metadata tell.
+  double rows_to_read = 0.0;
+  // Of a file: how many rows the planner has seen for its first filter, and how many of them passed.
+  std::pair<uint32_t, uint32_t> seen{};
   // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
@@ -51,7 +55,8 @@ struct JoinCardEstimate {
 // the NDV of the output columns named in `columns`, and reads the bounds of no others,
 // apart from those that decide how many rows there are. With `look`, it also looks at a few
 // rows of each table in memory, which has no metadata but its number of rows.
-QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false);
+struct FileLooks;
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false, FileLooks* files = nullptr);
 double EstimateCardinality(const Query& query);
 // The same for parts of a query. What several of them read is estimated once.
 class PartEstimates {
@@ -71,6 +76,24 @@ double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_p
 // Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
 // less.
 std::atomic<uint64_t>& RowsWorthALook();
+// The planner looks into a file if a query has to read at least so many rows of it, and of another table that it is joined with. With fewer,
+// the query can be so short that the look takes a good part of its time.
+std::atomic<uint64_t>& RowsWorthAFileLook();
+// How much memory such a look can take. Nobody counts it as memory of a query.
+std::atomic<uint64_t>& MemoryOfFileLook();
+
+// What the planner has seen in files for one statement. It plans parts of a statement several times, and looks only once.
+struct FileLooks {
+  static constexpr size_t kMost = 8;  // For the whole statement. Further tables are estimated without.
+  struct One {
+    std::shared_ptr<const void> scan;  // Keeps it, so that no other one gets its address.
+    std::vector<std::shared_ptr<const detail::BoundExpr>> predicates;
+    std::optional<double> share;  // None if the look has failed.
+    double error;
+    std::pair<uint32_t, uint32_t> seen;
+  };
+  std::vector<One> done;
+};
 // But among three tables or more, a bad order can first join two that have little to do with each other. Then fewer rows are worth a look
 // as well, if two of the tables have so many pairs.
 inline constexpr double kPairsWorthALook = 1e7;
