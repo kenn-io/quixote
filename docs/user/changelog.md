@@ -81,9 +81,6 @@ Each change was measured against the code right before it, mostly on workstation
   taxi trips joined with one zone takes 38 % less time, and a month that is sorted by the zone 74 % less (#1695).
 - **`count(DISTINCT x)`** of large columns takes about half the processor time or less for numbers, and 20 to 30 % less for short texts. ClickBench's
   queries 4, 5, 8 and 9 take 43, 76, 48 and 66 % of their former time with 32 threads (#1678).
-- **Groupings by text with little memory stay in memory if they fit,** and no longer write hundreds of MiB to the directory for temporary files. With 3
-  million rows, 1,000 different texts, 16 threads and a limit of 16 MiB, that takes 24 ms and not 2.4 seconds for a category, and 58 ms and not 2.6 seconds
-  for plain texts (#1664).
 - **Large groupings by text that do not fit into memory** are written to disk by all threads, from 32 MiB for each on. Below 128 MiB one thread did it
   alone. With 8 threads and a limit of 1,000 MiB, 12 million texts take 1.2 and not 3.0 seconds. This is the work of
   [@deepyaman](https://github.com/deepyaman), thank you (#1662).
@@ -92,9 +89,10 @@ Each change was measured against the code right before it, mostly on workstation
 - **A few rows against a long time series.** `window_join`, `asof_join` and `ASOF JOIN` read only the times and keys that the few rows need: 3,600 rows of
   one hour against 20 million of eight months take 19 and not 112 ms in memory, and 10 and not 157 ms from a Parquet file with statistics. From the file,
   that takes 6 and not 968 MB of memory (#1617). SQL joins with a range of times do so as well: 6 and not 166 ms from such a file, and 7 and not 87 in
-  memory (#1709). A distance such as `abs(q.ts - t.ts) <= 5000000000` between times from `generate_series()` and those of a long table is as fast as
-  `BETWEEN`: 35 ms and not 1.4 seconds for 1,000 times and 4 million rows (#1731). With left rows in no order against a long history, a window join takes
-  0.8 and not 1.5 seconds in our example, and medians gain most (#1604).
+  memory (#1709). `WHERE t.sym = 'A'` filters both tables of an as-of join or a window join that match by `sym`. With ten of 50 symbols, that takes half of
+  the processor time (#1710). A distance such as `abs(q.ts - t.ts) <= 5000000000` between times from `generate_series()` and those of a long table is as
+  fast as `BETWEEN`: 35 ms and not 1.4 seconds for 1,000 times and 4 million rows (#1731). With left rows in no order against a long history, a window join
+  takes 0.8 and not 1.5 seconds in our example, and medians gain most (#1604).
 - **The next query over the same Parquet files** in a session starts sooner, also if a view or `read_parquet(…)` names them: planning takes 2.0 and not 7.5
   ms over 58 files of taxi trips, and 2.5 and not 6.2 over the 100 files of ClickBench. The session still checks each file for changes.
   [@chicagobuss](https://github.com/chicagobuss) found and measured this, thank you (#1673). If the files of a folder have different columns, the first
@@ -121,8 +119,6 @@ Each change was measured against the code right before it, mostly on workstation
 | `UNION ALL` of `d` and `upper(d)`, grouped, the same | 20 ms | 94 ms | 23 ms | #1696 |
 | A sort above `EXISTS` on a category, 32 threads, 6 MiB | 27 ms | 2,780 ms | 85 ms | #1682 |
 | `SELECT i, d, e … ORDER BY v, i LIMIT 40` with categories, 16 threads, 64 MiB | 1.6 ms | 5.6 ms | 2.0 ms | #1614, #1670 |
-| `GROUP BY` of 1,000 plain texts, 3 million rows, 16 threads, 24 MiB | 56 ms | 558 ms | 43 ms | #1664 |
-| The same with short texts and 8 MiB | 73 ms | 1,275 ms | 61 ms | #1664 |
 | `LIMIT 45000 OFFSET 300000` over pieces of 100 rows, 60 MiB | 0.10 s | 3.80 s | 0.12 s | #1665 |
 | To write three rows into a Parquet file, 128 threads | 0.7 ms | 2.6 ms | 0.6 ms | #1713 |
 | Memory of ClickBench query 8 over a tenth of the files | 77 MiB | 176 MiB | 54 MiB | #1678 |
@@ -140,6 +136,12 @@ Each row is from one pull request. "Before" is the code right before it, which h
 - **The Python package is half as large,** to download and on the disk: 8.9 and not 17.3 MB on Linux with x86-64, 8.1 and not 15.7 on Linux with ARM, 6.4
   and not 12.3 on macOS, and 7.5 and not 14.3 on Windows (#1597, #1685).
 - **`count(DISTINCT x)`** needs about half the memory for numbers. 100 million user numbers of ClickBench take 200 and not 532 MiB with 16 threads (#1678).
+- **`ORDER BY … LIMIT` with something computed from a category** keeps only its rows, and not the texts of all rows around them. The first 1,000 of 2
+  million rows take 13 MiB with one thread and 161 with 16, and took more than 600. Such a query needed a limit of 1 GiB, and now works from 2 MiB on
+  (#1719).
+- **Queries that read Parquet files and then sort, join or group** have more of their memory for that, because a scan gives its memory back once it has
+  read everything. An as-of join of 40 columns with four threads, tried 1,000 times with limits from 400 to 1,350 KiB, was refused once and not 55 times
+  (#1738).
 - **Columns with lists in Parquet files** can be read with little memory also by many threads. An example with 800,000 rows works with 24 MiB, as with one
   thread. With 8 threads and more it needed 192 (#1702).
 - **`kept_memory_limit=0`** gives the memory back after each query. It left it to the C library before, which kept it: after a join of 5 million rows, a
@@ -169,6 +171,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
 - **A program with three or four open streams or ADBC cursors** whose rows it has not all taken cannot run another query with the default settings: it
   waits for ever, as in 0.9.0. Read an open result to its end or close it, or give the session a lower `query_memory_limit`, such as 256 MiB. We are
   repairing this (#1040).
+- **Groupings by text with several threads and little memory** can write to the directory for temporary files although all would fit, as in 0.9.0. With
+  1,000 texts, 3 million rows, 16 threads and a limit of 24 MiB, that takes 0.56 seconds, and 0.06 in 0.8.0. More memory avoids it (#1659).
 - **A sort that also computes a text from a category,** as in `SELECT upper(d), i FROM t ORDER BY i` over a registered table, takes about 1.5 times as long
   as in 0.8.0: 45 and not 30 ms for a million rows with 8 threads. In 0.9.0 it was twice as long as in 0.8.0.
 - **Two points from the [notes of 0.9.0](#disappoint-090) are left.** `SELECT *` of a registered table with categories writes the texts out for each query:
