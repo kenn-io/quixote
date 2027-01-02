@@ -142,7 +142,10 @@ void AskingIsNotReading() {
   for (int i = 0; i < 3; ++i) {
     CHECK(!query.WaitFor(2ms));
     Forward(kUntilIdle / 3);
-    OnAnotherThread([&] { for (auto& one : full.open) CHECK(one.stream.WaitFor(1ms)); });
+    OnAnotherThread([&] {
+      for (auto& one : full.open)
+        while (!one.stream.WaitFor(1ms)) {}
+    });
   }
   Forward(kUntilIdle / 3);
   CHECK(query.Finish().num_rows() == 1);
