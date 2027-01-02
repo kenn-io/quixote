@@ -313,6 +313,7 @@ struct ExternalSort {
   bool together = false;   // Whether they order it together.
   size_t fan_in = max_fan_in;  // Less once there was no memory for so many. See MergeFewer().
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
+  int refused = 0;  // How many steps of a merge in a row got no memory. See TriesAgain().
   bool flush = false, final_merge = false;
   // Several contexts use these at once.
   std::shared_ptr<RunWriter> writer;
@@ -3336,6 +3337,10 @@ class SortState {
     return true;
   }
 
+  // A merge that cannot begin again got no memory. Another step of the query can have it just now and give it back when it ends. So
+  // the next steps try the same once more, but not for ever, because nobody may have any to give.
+  bool TriesAgain() { return ++external_->refused <= 8; }
+
   // The rows of the last merge go to the next stage, which needs some memory for its own batches. A merge that only just fits
   // would let that one fail, although the query works with less memory, where the merge does not fit and takes fewer runs.
   bool LeavesNothingAbove() const {
@@ -3368,9 +3373,10 @@ class SortState {
             try {
               run.head = run.Next(external_->spill_schema, budget_);
             } catch (const EngineError& error) {
-              if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(have)) throw;
+              if (error.code() != ErrorCode::ResourceLimit || (!MergeFewer(have) && !TriesAgain())) throw;
               return;
             }
+            external_->refused = 0;
             run.eof = !run.head;
             run.row = 0;
             if (external_->final_merge && !external_->emitted && LeavesNothingAbove()) MergeFewer(have + 1);
@@ -3403,11 +3409,16 @@ class SortState {
         try {
           if (!rows.empty()) batch.emplace(Materialize(rows, mode));
         } catch (const EngineError& error) {
-          if (error.code() != ErrorCode::ResourceLimit || !MergeFewer(runs.size())) throw;
+          if (error.code() != ErrorCode::ResourceLimit) throw;
+          if (!MergeFewer(runs.size())) {
+            if (!TriesAgain()) throw;
+            for (size_t i = order_.rows.size(); i--;) run_of[order_.rows[i].batch]->row = order_.rows[i].row;  // These rows come again.
+          }
           order_.rows.clear();
           batches_.clear();
           return InvokeResult::Ready;
         }
+        ext.refused = 0;
         ext.emitted += order_.rows.size();
         order_.rows.clear();
         batches_.clear();
@@ -4696,7 +4707,7 @@ bool KeyOrder::Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t
         }
         {
           const auto rest = scratch[range.end];
-          range = {range.end, rest.word, rest.batch, rest.row};
+          range = {range.end, static_cast<size_t>(rest.word), rest.batch, rest.row};
         }
         position = run_begin = range.begin;
         phase = Walk::Phase::Runs;

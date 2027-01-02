@@ -18,6 +18,7 @@ nav = [
   ]},
   { "Guides" = [
     { "SQL" = "sql.md" },
+    { "Command line" = "command.md" },
     { "Python" = "python.md" },
     { "ADBC" = "adbc.md" },
     { "C++" = "cpp.md" },

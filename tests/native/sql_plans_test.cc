@@ -260,6 +260,14 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
            {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
     Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
   Check(session, {{"SELECT count(*) AS n FROM few_file f JOIN many_file m " + both + " AND f.n * 2 - f.n * 2 = m.id - m.id", {}, {{5000}}, {}, {}, {{"259"}}}});
+  // A file with statistics and a series say what their numbers are. If none of them can overflow, the smaller side stays in memory. The series is as
+  // long as the table `few`, but its times come as seconds.
+  const std::string seconds = "(SELECT range AS id, range % 5 AS k, 1767607200 + range * 420 AS s FROM range(20))";
+  for (const auto& [from, built] : std::map<std::string, uint64_t>{
+           {"(SELECT * FROM few_file WHERE id * 3 >= 0) f", 20}, {"(SELECT *, id + id AS twice FROM (SELECT id * 2 AS id, k, ts FROM few_file)) f", 20},
+           {"(SELECT id, k, ts FROM few_file WHERE id * 4000000000000000000 >= 0 OR id > 2) f", 5000}})
+    Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, {{built}}, {}, {}, {{"259"}}}});
+  Check(session, {{"SELECT count(*) AS n FROM " + seconds + " f JOIN many m ON f.k = m.k AND abs(epoch(m.ts)::BIGINT - f.s) <= 60", {}, {{20}}, {}, {}, {{"283"}}}});
   session.RegisterQuery("joined", session.Sql("SELECT * FROM " + file).Join(session.Sql("SELECT id AS g FROM few WHERE id < 15"), {"id"}, {"g"}, JoinType::Inner, Lit(true)));
   Check(session, {{"SELECT count(*) AS n FROM joined f JOIN many_file m " + both, {}, {{15, 5000}}, {}, {}, {{"259"}}}});
 }
