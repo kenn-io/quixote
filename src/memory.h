@@ -115,8 +115,8 @@ class MetadataCharge {
 };
 
 // How much of the runtime's memory a query gets at most that is alone and of which nobody has set the limit, in sixteenths. It
-// begins with a little less than four. With eight, a second and a third one still find a quarter beside it. More would bring a query that is alone
-// little, and several processes on one machine come too near to what it has.
+// begins with a little less than four. With eight, a second and a third one still find a quarter beside it. More would bring a query
+// that is alone little, and several processes on one machine come too near to what it has.
 constexpr uint64_t kMostSixteenths = 8;
 // From so much memory for each thread on, or for a whole query, the engine does some things in another way. These numbers were measured
 // when a query had a quarter of the runtime's memory by default. Now it has 15/64, and round settings, such as 2 GiB with 8 threads, have to
