@@ -956,8 +956,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto& value = *distinct_plan_->operands.front().expr;
       sets_have_groups_ = distinct_->KnowsGroups() && (value.op == Op::Column || !value.nullable) &&
           std::ranges::all_of(InputPlan().values, [](const auto& e) { return IsDistinctAggregate(e->op); });
-      // For texts and wide decimals the old share stays, as nobody adds up what they take.
-      if (spill_ && contexts > 1 && !has_variable_groups_ && GrowthIsKnown()) distinct_->KeepFree(KeptFree());
+      // Texts within groups, texts that are computed and wide decimals stay below a share of the memory, as nobody adds up what they take.
+      // So do all texts with little memory. What a few long ones take would then often be more than what is free.
+      const bool texts = has_variable_groups_ && plan_->keys.empty() && distinct_->SaysTextGrowth() && budget_->state()->limit / contexts >= (16u << 20) &&
+          std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op) || e->type.has_byte_offsets() || e->type.is_nested(); });
+      if (spill_ && contexts > 1 && (texts || (!has_variable_groups_ && GrowthIsKnown()))) distinct_->KeepFree(KeptFree());
+      // Only a text that takes a slice of rows for itself can be longer than what they say.
+      if (spill_ && texts) spill_->long_key_bytes = spill_->input_bytes;
     }
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
@@ -2140,7 +2145,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (scan_ && spillable) {
-      const auto n = spill_->BoundRows(columns, begin, count, selection, large_table_reserve_ && LargeInputTable());
+      auto n = spill_->BoundRows(columns, begin, count, selection, large_table_reserve_ && LargeInputTable());
+      if (LongTextWaits()) n = 0;
       if (n < (selection ? selection->size() : count)) {
         // Scan views and selection indices live until Next on this context.
         // Consume the tail after a flush without advancing the scan cursor.
@@ -2338,7 +2344,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // Then partitions may start below, and they depend on this.
     if (!groups_.empty() && groups_[index].state && groups_[index].state->size() > GroupsForPartitions() && InOrder(*groups_[index].state)) (void)OutOfOrder();
     const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows)
-                                 : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
+                                 : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows, has_variable_groups_ ? spill_->input_bytes : 0) : 0;
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     std::optional<GroupState::CollectedRoom> collected;
@@ -3785,6 +3791,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {},
                                                        large_table_reserve_ && LargeInputTable());
+    if (spillable && LongTextWaits()) count = 0;
     if (count && texts_ && plan_->aggregate) count = RowsInShare(index, *current_, position_, count);
     const bool whole = !position_ && count == current_->num_rows();
     if (unbound_ && (!whole || KeepsRows() || !GathersFreely())) {
@@ -4914,6 +4921,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return has_variable_groups_ ? used >= free / 3 : used >= free / 2;
   }
 
+  // Whether sets of texts have to go to disk before the next rows come. There was a text longer than a slice of rows may be, so nobody
+  // knows how long the next ones are. Then the sets may have only the share that leaves three quarters of the memory to one text. What stays after a
+  // write can be more than that with many counts, such as their tables of short texts. So no text waits for a write that gives nothing back.
+  bool LongTextWaits() const {
+    return distinct_ && has_variable_groups_ && distinct_->Asks() && spill_->oversized_keys.load(std::memory_order_relaxed) && distinct_->HasRows() &&
+        DistinctMemoryPressure();
+  }
+
   // Whether the sets of distinct values, and the groups beside them, have to go to disk after this batch of a context.
   // `set_growth` is what the context can take for the sets with the next one.
   bool SetsMustSpill(size_t index, uint64_t set_growth) {
@@ -4922,6 +4937,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!groups_.empty() && groups_[index].state && groups_[index].state->size()) more = groups_[index].state->GrowthBytes(spill_->input_rows);
     spill_->next_growth[index] = more.value_or(0) + set_growth;
     if (!DistinctMemoryPressure()) return false;
+    if (LongTextWaits()) return true;
     // If the sets ask before they grow, they can have all but what stays free, and what all contexts can take without asking
     // with their next batches.
     return !more || !distinct_->Asks() || !distinct_->KeepRoomForNextBatches(spill_->GrowthToCome());
@@ -6172,6 +6188,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           ++spill.distinct_flush_op;
         }
         spill.distinct_flush_op = 0;
+        NumericPartitionHooks().set_writes.fetch_add(1, std::memory_order_relaxed);
         if (!eof_) distinct_->ResetAfterSpill();
         else distinct_.reset();
       }
