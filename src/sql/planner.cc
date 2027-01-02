@@ -6796,6 +6796,13 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i]) {
       inferred[i] = pass1.insert_types[i];
     }
+    // A default that is a list, a struct or a map comes from a place that takes nothing else, and only what is in it is open. len($1) and
+    // $1::VARCHAR would take a text, and $1::VARCHAR[] a list, but it also has a place beside {'a': NULL}.
+    if (i < pass1.defaults.size() && pass1.defaults[i] && pass1.defaults[i]->is_nested()) {
+      const auto& shape = *pass1.defaults[i];
+      const bool fits = inferred[i] && (shape.is_list() ? inferred[i]->is_list() : inferred[i]->id() == shape.id());
+      if (!fits) inferred[i] = shape;
+    }
     // Tier 3: generic fallback default (e.g. IS NULL, bare SELECT item).
     if (!inferred[i] && i < pass1.defaults.size() && pass1.defaults[i]) {
       inferred[i] = pass1.defaults[i];
