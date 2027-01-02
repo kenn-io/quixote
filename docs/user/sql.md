@@ -206,11 +206,11 @@ To give the columns of a table other names, write them after an alias:
 Use `SELECT * FROM quixote_functions()` to inspect the signatures of all built-in SQL
 functions and any host functions registered on the session.
 
-## Inspect settings, memory and spill
+## Inspect settings, memory, spill and queries
 
 Read-only diagnostic table functions take a fresh snapshot on each execution (not
-during planning), so prepared queries and views observe current counters.
-Runtime-wide counters and settings are off by default; so far only C++ can
+during planning), so prepared queries and views observe current counters and
+executions. Runtime-wide diagnostics are off by default; so far only C++ can
 enable them with `Session::SetRuntimeDiagnostics(true)`.
 
 - `quixote_settings()` returns `(name, value, scope, unit)` for the session's
@@ -224,6 +224,14 @@ enable them with `Session::SetRuntimeDiagnostics(true)`.
 - `quixote_spill()` returns one row with `spilled_bytes`, `peak_spilled_bytes`,
   `total_spilled_bytes`, and `max_spill_bytes` (requires
   `Session::SetRuntimeDiagnostics(true)`).
+- `quixote_queries()` returns one row per in-flight execution with
+  `(execution_id, session_id, state, elapsed_ms, admission_wait_ms, memory_limit, reserved_bytes, tag)`,
+  where `state` is `queued`, `admitted`, or `stopping` and no SQL text is included
+  (non-UTF-8 bytes in a C++ tag are replaced with U+FFFD).
+  By default, a session sees only its own in-flight executions (including the query
+  reading `quixote_queries()` itself); with `Session::SetRuntimeDiagnostics(true)`,
+  it sees all visible executions across the runtime. Entries in one snapshot are
+  read while walking active queries rather than at a single simultaneous instant.
 
 ## Scripts, views and tables
 

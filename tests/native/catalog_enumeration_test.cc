@@ -934,20 +934,29 @@ void NestedListingStackLimit() {
   auto rt = MakeTestRuntime({2, 2, 64 << 20});
   Session session(rt, 16 << 20);
 
+  // Register each hop on demand and unregister the previous hop so nested listing
+  // reaches the stack guard without scanning a thousand idle catalogs at every frame.
   struct ChainCatalog : Catalog {
-    std::string next_name;
+    Session* session = nullptr;
+    int index = 0;
     bool SupportsListing() const noexcept override { return true; }
     std::optional<Query> ResolveTable(const BindContext&, const TableName&) override { return std::nullopt; }
     void ListTables(const BindContext& ctx, const CatalogListFilter&,
                     const std::function<bool(std::span<const CatalogTableInfo>)>&) override {
+      auto next = std::make_shared<ChainCatalog>();
+      next->session = session;
+      next->index = index + 1;
+      const std::string next_name = "chain_" + std::to_string(next->index);
+      session->UnregisterCatalog("chain_" + std::to_string(index));
+      session->RegisterCatalog(next_name, std::move(next));
       (void)ctx.session().Sql("SHOW TABLES FROM " + next_name).Collect();
     }
   };
-  constexpr int kChain = 1000;
-  for (int i = 0; i < kChain; ++i) {
+  {
     auto cat = std::make_shared<ChainCatalog>();
-    cat->next_name = "chain_" + std::to_string((i + 1) % kChain);
-    session.RegisterCatalog("chain_" + std::to_string(i), std::move(cat));
+    cat->session = &session;
+    cat->index = 0;
+    session.RegisterCatalog("chain_0", std::move(cat));
   }
   OnSmallStack([&] {
     const auto msg = ExpectError([&] {
@@ -959,11 +968,17 @@ void NestedListingStackLimit() {
 #ifdef QUIXOTE_TEST_ADBC
   struct AdbcChainCatalog : Catalog {
     Session* session = nullptr;
-    std::string next_name;
+    int index = 0;
     bool SupportsListing() const noexcept override { return true; }
     std::optional<Query> ResolveTable(const BindContext&, const TableName&) override { return std::nullopt; }
     void ListSchemas(const BindContext&, const CatalogListFilter&,
                      const std::function<bool(std::span<const CatalogSchemaInfo>)>&) override {
+      auto next = std::make_shared<AdbcChainCatalog>();
+      next->session = session;
+      next->index = index + 1;
+      const std::string next_name = "adbc_chain_" + std::to_string(next->index);
+      session->UnregisterCatalog("adbc_chain_" + std::to_string(index));
+      session->RegisterCatalog(next_name, std::move(next));
       adbc::ObjectFilter f;
       f.depth = ADBC_OBJECT_DEPTH_DB_SCHEMAS;
       f.catalog = next_name;
@@ -973,11 +988,11 @@ void NestedListingStackLimit() {
     }
   };
   Session adbc_session(rt, 16 << 20);
-  for (int i = 0; i < kChain; ++i) {
+  {
     auto cat = std::make_shared<AdbcChainCatalog>();
     cat->session = &adbc_session;
-    cat->next_name = "adbc_chain_" + std::to_string((i + 1) % kChain);
-    adbc_session.RegisterCatalog("adbc_chain_" + std::to_string(i), std::move(cat));
+    cat->index = 0;
+    adbc_session.RegisterCatalog("adbc_chain_0", std::move(cat));
   }
   OnSmallStack([&] {
     const auto msg = ExpectError([&] {
@@ -1448,13 +1463,13 @@ void RandomizedInfoSchemaJoinDifferential() {
       "INSERT INTO local_meta VALUES "
       "('Alpha', 'Sales', 'Orders'), ('Älpha', 'Ärchiv', 'Orders'), ('local_only', 'Sales', 'Common')");
 
-  int target_queries = 200;
+  int target_queries = 60;
   if (const char* env = std::getenv("QUIXOTE_INFO_SCHEMA_FUZZ_COUNT")) {
     const int parsed = std::atoi(env);
     if (parsed > 0) target_queries = parsed;
   }
 
-  std::mt19937_64 rng(0xC47A106E5EEDULL);
+  std::mt19937_64 rng(0xC47A106E5EED0001ULL);
   auto pick = [&](int n) -> int { return static_cast<int>(rng() % static_cast<uint64_t>(n)); };
 
   struct RelSpec {

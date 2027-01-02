@@ -207,8 +207,9 @@ class QUIXOTE_EXPORT Session {
   std::vector<ExecutionInfo> Executions() const;
   uint64_t query_memory_limit() const noexcept;
   // EXPERIMENTAL: this can still change. Controls whether SQL diagnostic table functions on
-  // this session may read runtime-wide counters and settings (quixote_memory(), quixote_spill(),
-  // and runtime rows of quixote_settings()). Defaults to false; SQL cannot change this setting.
+  // this session may read runtime-wide diagnostics (quixote_memory(), quixote_spill(),
+  // runtime rows of quixote_settings(), and other sessions' executions in quixote_queries()).
+  // Defaults to false; SQL cannot change this setting.
   void SetRuntimeDiagnostics(bool allow);
   bool runtime_diagnostics() const noexcept;
   Query FromTable(Table table) const;
