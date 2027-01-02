@@ -36,4 +36,8 @@ inline constexpr std::size_t kFewestThreads = 32;
 std::size_t WorthThreads(std::optional<QueryWork> work, std::size_t threads, std::size_t cores);
 // From how many seconds of work on a query is worth all of `threads`, whatever it does.
 double EnoughWork(std::size_t threads);
+// How many of `threads` a query takes that may take `limit` bytes. Those of a join would mostly wait for memory if they had less than
+// kJoinThreadBytes each: whenever one gives some back all others wake up, and only one of them can go on. In the end even that one may
+// find nothing. Other steps need less, or find out themselves how many threads have room.
+std::size_t ThreadsWithRoom(const QueryData& query, std::size_t threads, uint64_t limit);
 }  // namespace quixote::detail

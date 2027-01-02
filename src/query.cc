@@ -506,7 +506,9 @@ struct Contexts {
 Contexts QueryContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
-  const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
+  const bool may_choose = !options.max_contexts && RowsPerContext() == kRowsPerContext;
+  if (may_choose) usual = ThreadsWithRoom(data, usual, RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  const bool can_take_fewer = usual > kFewestThreads && may_choose;
   // To count them takes up to some milliseconds on a large machine, once in a process.
   if (const auto cores = can_take_fewer ? PhysicalCores() : 0; cores > kFewestThreads) {
     const auto work = EstimateWork(data, EnoughWork(std::min(usual, cores)));
@@ -804,6 +806,19 @@ Query detail::QueryAccess::Nullable(const Query& query) {
     out.upstream = std::make_shared<BoundPlan>(plan);
     return out;
   }));
+}
+Query detail::QueryAccess::WithSeen(const Query& query, std::pair<uint32_t, uint32_t> seen) {
+  const auto& data = *query.data_;
+  const auto note = [&](const auto& self, const BoundPlan& plan) -> std::shared_ptr<const BoundPlan> {
+    CheckStack();
+    auto copy = std::make_shared<BoundPlan>(plan);
+    if (plan.upstream) copy->upstream = self(self, *plan.upstream);
+    else copy->seen = seen;
+    return copy;
+  };
+  auto copy = std::make_shared<QueryData>(data);
+  copy->plan = note(note, *data.plan);
+  return Query(std::move(copy));
 }
 Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
   return Query(QueryData::Derive(query.data_, [schema = std::move(schema)](const auto& plan) {
@@ -1189,6 +1204,7 @@ void PlanText::Write(const Part& part) {
       continue;
     }
     if (!stage.predicates.empty()) text_ += " -> filter";
+    if (const auto [rows, passed] = stage.seen; rows) text_ += " (" + std::to_string(passed) + " of " + std::to_string(rows) + " rows that the planner has seen passed)";
     if (detail::AlwaysInTwoSteps(stage) && !detail::DistinctInTwoSteps(stage, *part.input).empty()) text_ += " -> group in two steps [";
     else if ((stage.look || stage.many_groups) && !detail::AlwaysInTwoSteps(stage) &&
         (!detail::DistinctInTwoSteps(stage, *part.input).empty() || !detail::GroupingsByArgument(stage, *part.input).empty()))

@@ -213,7 +213,10 @@ its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill
 ### How many threads a query takes
 
 All queries of a runtime share its `cpu_threads`. With 32 cores or fewer, a query takes all of
-them. On a larger machine, one query leaves some idle, and is faster for it:
+them, unless it has a join and little memory: then it takes one thread for each 2 MiB of its memory
+limit, because more of them would mostly wait for memory. With 16 threads that begins below 32 MiB.
+
+On a machine with more than 32 cores, one query leaves some idle, and is faster for it:
 
 - **It takes at most one thread for each core.** With a second thread on each core, most queries
   were slower there when we measured it. Several queries at once still use all threads.
