@@ -60,7 +60,8 @@ else
 fi
 
 if [ -n "$earlier" ]; then
-  [ "$(gh run view "$earlier" --repo "$repository" --json headSha --jq .headSha)" = "$commit" ] || { echo "Run $earlier has another commit."; exit 1; }
+  ended=$(gh run view "$earlier" --repo "$repository" --json headSha,conclusion --jq '"\(.headSha) \(.conclusion)"')
+  [ "$ended" = "$commit success" ] || { echo "Run $earlier is not a good one of this commit: $ended"; exit 1; }
   rm -rf "$work/earlier"
   gh run download "$earlier" -R "$repository" -p 'quixote-wheels-*' -D "$work/earlier" || exit 1
   python3 -I "$here/same_code.py" "$work/earlier" "$work/packages" || { echo "Run $earlier had other code than the files that would be uploaded."; exit 1; }

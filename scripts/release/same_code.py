@@ -3,7 +3,10 @@
 Two builds of one commit never give the same files, because a package has the times of its build inside. What counts is the library or
 the program in it. Those can differ as well: the order of the functions in the Linux packages depends on the processor that built
 them (see scripts/link_start_first.py), and a library for Windows has a number of its build. Then the object files of the engine
-tell, whose hash lies beside the packages. It ends with 1 if something holds other code, or is in one of the folders only.
+tell, whose hash lies beside the packages. There is no such hash for the binding to Python and the program's own few files, so the answer
+says that nobody has compared these. Both runs have to be of one commit, which publish_check.sh asks for.
+
+It ends with 1 if something holds other code, or is in one of the folders only.
 """
 from __future__ import annotations
 
@@ -30,9 +33,10 @@ def code(path: Path) -> dict[str, bytes]:
 
 
 def engine(path: Path) -> str | None:
-    """The hash of the engine's object files. All packages of a system have the same, and release_bundle.py checks that."""
+    """The hash of the engine's object files, if all packages of this system that passed their tests have the same."""
     records = [json.loads(record.read_text()) for record in path.parent.glob("evidence/*/artifact.json")]
-    return next((record["engine"] for record in records if record.get("engine")), None)
+    hashes = {record.get("engine") for record in records if record["outcome"] == "passed"}
+    return hashes.pop() if len(hashes) == 1 else None
 
 
 def compare(earlier: Path, later: Path) -> str:
@@ -42,14 +46,14 @@ def compare(earlier: Path, later: Path) -> str:
     if old == new:
         return "the same code, byte for byte"
     hashes = engine(earlier), engine(later)
-    return "the same object files of the engine, linked anew" if hashes[0] and hashes[0] == hashes[1] else "OTHER CODE"
+    return "the same engine, linked anew (binding and program not compared)" if hashes[0] and hashes[0] == hashes[1] else "OTHER CODE"
 
 
 def main() -> int:
     earlier, later = (packages(Path(folder)) for folder in sys.argv[1:3])
     answers = {name: compare(earlier[name], later[name]) if name in earlier and name in later else "ONLY IN ONE RUN" for name in sorted(earlier | later)}
     for name, answer in answers.items():
-        print(f"{answer:50} {name}")
+        print(f"{answer:64} {name}")
     return int(not answers or any(answer.isupper() for answer in answers.values()))
 
 
