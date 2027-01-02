@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <memory_resource>
 #include <random>
@@ -279,6 +280,38 @@ void AQueryLeavesOutShortTexts() {
     CHECK(with.Sql(sql).Collect().num_rows() == 1);
     CHECK(DistinctState::RowsLeftOut() > 100'000);
   }
+}
+
+// What a context remembers of dictionaries stays small, however many counts there are. Here each of 40 would take a byte for each of 200,000 entries,
+// which is a quarter of the memory of both contexts. Four of them may do that.
+void CountsRememberEntries(size_t counts, uint64_t least, uint64_t most) {
+  constexpr size_t entries = 200'000, rows = 2'000;
+  Schema schema;
+  std::vector<Expr> values;
+  for (size_t c = 0; c < counts; ++c) schema.fields.push_back({"c" + std::to_string(c), Type::Utf8, false, {}}), values.push_back(Col("c" + std::to_string(c)).CountDistinct());
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, values));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  const auto much = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30), budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{64} << 20);
+  auto texts = MakeStrings(much, entries, 4, [](size_t i) -> StringValue { thread_local std::string text; return text = std::to_string(i); });
+  auto numbers = MutableBuffer::Allocate(much, rows * sizeof(uint32_t));
+  for (uint32_t i = 0; i < rows; ++i) {
+    const uint32_t number = i % 500 * 400;
+    std::memcpy(numbers.data() + i * sizeof(number), &number, sizeof(number));
+  }
+  Column column(std::move(numbers).Freeze(), {});
+  column.children = NestedColumns::MakeDictionary(much, Type::Utf8, entries, std::move(texts));
+  const std::vector<Column> input(counts, column);
+  BudgetResource resource(budget);
+  DistinctState state(&resource, budget, *plan, operands, 2, rows);
+  KernelScratch scratch(&resource);
+  state.CountInput(0, rows);
+  state.IngestBatch(0, scratch, input, 0, rows, {});
+  CHECK(budget->state()->Used() >= least && budget->state()->Used() < most);
+  state.DivideTexts();
+  CHECK(FinishCount(state, 2, *plan) == 500);
 }
 
 // A context goes on with a set of its own as long as most texts come again there and the set does not get too large. Else the texts go to
@@ -580,6 +613,8 @@ int main() {
   TextsThatComeAgainStay();
   ShortTextsCountOnce();
   AQueryLeavesOutShortTexts();
+  CountsRememberEntries(40, 0, 5 << 20);
+  CountsRememberEntries(4, 4 * 200'000, 5 << 20);
   LocalFlushChecksRowTextLimit();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {

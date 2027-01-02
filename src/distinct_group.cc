@@ -1216,9 +1216,10 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
       w.texts.resize(kTileRows);
       w.tile_h64.resize(std::max(w.tile_h64.size(), kTileRows));
       const auto* entries = value.op == Op::Column ? Dictionary(input[value.column]) : nullptr;
-      // Each context remembers which entries it has seen. That of an application can have far more of them than there are rows.
+      // Each context remembers for each count which entries it has seen. The dictionary of an application can have far more of them than there are
+      // rows, and a query can have many counts.
       if (value.op == Op::Column) count_values([&, &column = input[value.column]](uint64_t row) { return !column.validity.size() || bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + from + row); });
-      if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 64) {
+      if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 16 / std::max<size_t>(4, operands_.size())) {
         taken = TakeEntries(w, w.ops[d], input[value.column], *entries, from, rows, chosen);
       } else if (value.op == Op::Column) {
         auto& known = w.ops[d].short_texts;
