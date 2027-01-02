@@ -39,7 +39,8 @@ class File {
   // For errors: the path, or another name of the file. Can be empty.
   virtual std::string_view path() const { return {}; }
   virtual bool CanReadAvailable() const noexcept = 0;
-  // Return an immediately available prefix; zero leaves the suffix for I/O.
+  // Return an immediately available prefix; zero leaves the suffix for I/O. A file can leave all reads for I/O that are longer than this.
+  static constexpr std::size_t kSmallRead = 4096;
   virtual std::size_t ReadAvailable(int64_t offset, std::span<std::byte>) const = 0;
   virtual void Read(int64_t offset, std::span<std::byte>) const = 0;
   // Whether nothing was written since the file was opened. Renaming or deleting an

@@ -732,7 +732,7 @@ class ColumnEncoder : public EncodedColumn {
         const auto& column = Columns(slice.batch)[source_index_];
         const auto index = column.offset + slice.begin + slice_offset_;
         // The row group's batch leases remain live through chunk publication.
-        input = {column.values.data() + index * sizeof(Word), count * sizeof(Word)};
+        input = {column.values.data() + index * sizeof(Word), static_cast<size_t>(count * sizeof(Word))};
         row = valid_rows = count;
         slice_offset_ += count;
         if (slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
@@ -1992,6 +1992,17 @@ std::atomic<uint64_t>& PageBytes() {
   return bytes;
 }
 
+namespace {
+// How many columns of a file one of a query becomes.
+size_t FileColumns(const Type& type) {
+  CheckStack();
+  if (!type.is_nested()) return 1;
+  size_t columns = 0;
+  for (const auto& field : type.fields()) columns += FileColumns(field.type);
+  return columns;
+}
+}  // namespace
+
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          ParquetWriteOptions options, ExecutionOptions execution, std::shared_ptr<ParquetFileInfo> info,
                          std::function<void(QueryBudget&)> before_step,
@@ -2015,12 +2026,15 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
   const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows, options.compression_level.value_or(1)};
   const bool calls_application = file->CallsApplication();
+  size_t columns = 0;
+  for (const auto& field : schema.fields) columns += FileColumns(field.type);
   auto backing = upstream ? std::move(upstream) : NewDeleteResource();
   return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer), bloom,
                                         backing = std::move(backing)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget, backing);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer, bloom);
-  }, schema.fields.size(), execution, {uint64_t(options.row_group_rows) * 2, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, bloom.get()), std::move(before_step)});
+  }, schema.fields.size(), execution, {uint64_t(options.row_group_rows) * 2, "ParquetWrite", codecs[static_cast<size_t>(options.compression)], calls_application, EncoderAllowance(schema, encoding, bloom.get()),
+      options.row_group_rows, columns, std::move(before_step)});
 }
 }  // namespace quixote::detail::parquet_write
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "bindings.h"
+#include "python_names.h"
 #include "batch.h"
+#include "command/command.h"
 #include "expression.h"
 #include "file_error.h"
 #include "path_text.h"
@@ -29,10 +31,11 @@
 #include <charconv>
 #include <cstdlib>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
-#if defined(QUIXOTE_OPTIONAL_PYTHON)
+#if defined(QUIXOTE_OPTIONAL_PYTHON) && !defined(_WIN32)
 #include <dlfcn.h>
 #endif
 #include <nanobind/stl/string.h>
@@ -833,6 +836,12 @@ void Bind(nb::module_& module) {
   module.def("_finish_queries", &FinishQueries,
              "Cancel running queries and wait for them, except for Python sources that do not return. Returns whether all have finished.");
   module.def("_after_fork_in_child", &AfterForkInChild);
+  module.def("_run_command", [](const std::vector<nb::bytes>& arguments) {
+    std::vector<const char*> texts;
+    for (const auto& argument : arguments) texts.push_back(argument.c_str());
+    WithoutGil unlock;
+    return command::Main(static_cast<int>(texts.size()), texts.data());
+  }, "arguments"_a, "Runs the program quixote with these arguments and returns its exit code. See quixote._command.");
   RegisterErrors(module);
   BindTypes(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. In a small container, 96 MiB or half\nof it stay free. Thread counts are positive integers. memory_limit accepts integer bytes\nor a KiB/MiB/GiB string. Caller-held output can exceed this admission limit.\nkept_memory_limit is the most memory to keep between queries, and zero keeps none. It\ndefaults to a quarter of memory_limit and at most 8 GiB. Only Linux with 4 KiB pages keeps\nmemory so far.")
@@ -1897,14 +1906,22 @@ NB_MODULE(_native, module) {
 
 #if defined(QUIXOTE_OPTIONAL_PYTHON)
 #undef PyInit__native
-// A program can load this file as the ADBC driver before it has Python. The system fills the references to Python only then, so they
+#if !defined(_WIN32)  // Windows has these in python_names.cc.
+namespace quixote::python {
+const char* MissingPythonName() noexcept { return PyModuleDef_Init ? nullptr : ""; }
+void* FindInPython(const char* name) noexcept { return dlsym(RTLD_DEFAULT, name); }
+}  // namespace quixote::python
+#endif
+// A program can load this file as the ADBC driver before it has Python. Its references to Python are filled only then, so they
 // stay empty when Python comes later. The module cannot work in such a process, and none of these references can be used to say so.
 extern "C" NB_EXPORT PyObject* PyInit__native() {
-  if (PyModuleDef_Init) return quixote_start_module();
-  const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(dlsym(RTLD_DEFAULT, "PyErr_SetString"));
-  const auto type = static_cast<PyObject**>(dlsym(RTLD_DEFAULT, "PyExc_ImportError"));
+  const auto missing = quixote::python::MissingPythonName();
+  if (!missing) return quixote_start_module();
+  const auto set_error = reinterpret_cast<void (*)(PyObject*, const char*)>(quixote::python::FindInPython("PyErr_SetString"));
+  const auto type = static_cast<PyObject**>(quixote::python::FindInPython("PyExc_ImportError"));
   // Without these two, Python says itself that the module has not started.
-  if (set_error && type) set_error(*type, "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
+  if (set_error && type) set_error(*type, *missing ? (std::string("Quixote cannot start: this Python has no ") + missing).c_str()
+    : "Quixote cannot start: this program loaded the same file as an ADBC driver before it started Python. Start Python first");
   return nullptr;
 }
 #endif

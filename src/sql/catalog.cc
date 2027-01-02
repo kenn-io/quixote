@@ -86,9 +86,11 @@ DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::strin
 }
 
 DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
-                                                            const std::vector<std::string>& columns) {
+                                                            const std::vector<std::string>& columns,
+                                                            const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (it->second.kind() == CatalogObjectKind::View)
@@ -100,9 +102,11 @@ DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view sch
 }
 
 DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::string_view name,
-                                                 std::optional<CatalogObjectKind> expected_kind) {
+                                                 std::optional<CatalogObjectKind> expected_kind,
+                                                 const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (expected_kind && it->second.kind() != *expected_kind) {
@@ -314,6 +318,7 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database,
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
+  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}};
   return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
 }
 
@@ -443,8 +448,8 @@ bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name,
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
-  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)
-                      : database->Remove(database->default_schema(), name, kind);
+  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind, cancelled)
+                      : database->Remove(database->default_schema(), name, kind, cancelled);
   return previous != nullptr;
 }
 
@@ -464,8 +469,10 @@ bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
-  if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
-  if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);
+  if (folded.empty() || folded == "temp")
+    previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns, cancelled);
+  if (!previous && folded != "temp")
+    previous = database->DeclarePrimaryKey(database->default_schema(), name, columns, cancelled);
   return previous != nullptr;
 }
 
