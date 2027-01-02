@@ -87,10 +87,11 @@ struct EntryRanks {
 
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r)
-      : keys(r), valid(r), hashes(r), ids(r), entries(r), short_texts(r), small_keys(r), ranks(r), best_ranks(r) {}
+      : keys(r), valid(r), hashes(r), rows_with_key(r), ids(r), entries(r), short_texts(r), small_keys(r), ranks(r), best_ranks(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
+  std::pmr::vector<uint32_t> rows_with_key;  // Of a batch for AccumulateDense, if it has others too.
   // After AccumulateGroups, the group of each row that it grouped, in the order of the selection.
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
@@ -161,6 +162,7 @@ struct NumericPartitionTestHooks {
   std::atomic<size_t> buffered_disk_fallbacks{0};
   std::atomic<size_t> first_set_files{0}, last_set_files{0};  // what the sets of distinct aggregates were divided into when they first went to disk
   std::atomic<size_t> set_writes{0};                          // how often they went there
+  std::atomic<size_t> set_reads{0};                           // how many tasks read them back
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 
@@ -360,7 +362,8 @@ class GroupState {
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
   // Merge `count` bitmap words of `other` from `begin`. A worker can expand
-  // a whole target block, so parallel claims must own disjoint blocks.
+  // a whole target block, so parallel claims must own disjoint blocks. Whoever
+  // has the first word also merges the group of NULL, and nobody else reads it.
   // Returns how many keys became present and appends the overflow. Pass
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
@@ -372,7 +375,7 @@ class GroupState {
     return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
         std::bit_ceil(2 * rows) * sizeof(uint32_t);
   }
-  // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
+  // Whether AddToDense can take the groups of a state that has them in a hash table: no key outside.
   bool FitsDense(const GroupState& hashed) const;
   void AddToDense(const GroupState& hashed);
   // What AddToDense can allocate at most for so many groups: the blocks of counters that are not there yet, and for
@@ -492,7 +495,7 @@ class GroupState {
     return partition_indexed_ ? (key_count_ ? keys_.size() / key_count_ : 0)
          : compact_sums_ ? keys_.size()
          : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size()
-         : distinct_count_;
+         : distinct_count_ + null_group_;
   }
   std::span<const int64_t> Key(std::size_t id) const { return std::span(keys_).subspan(id * key_count_, key_count_); }
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
@@ -521,6 +524,8 @@ class GroupState {
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
   uint32_t Append(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);
   void Grow();
+  // Enters all groups into an empty lookup.
+  void Index(std::pmr::vector<uint32_t>& slots) const;
   void MergePartialPayload(size_t id, std::string_view record, uint8_t width, size_t single_bytes,
                            size_t short_bytes, std::optional<GroupState>& full);
   std::pmr::memory_resource* resource_;
@@ -545,6 +550,8 @@ class GroupState {
   struct CountReader {
     explicit CountReader(const GroupState& group) : group(group), counts(group.resource_) {}
     uint64_t Get(size_t offset);
+    // All the memory that Get can ask for.
+    void Reserve() { if (group.dense_counts_.size() > 1) counts.reserve(kBlockKeys); }
     const GroupState& group;
     CountBlock counts;
     size_t cached = SIZE_MAX;
@@ -558,6 +565,11 @@ class GroupState {
   }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
+  // NULL has no place in the arrays, so its group lies beside them. Neither is in use without arrays.
+  bool null_group_ = false;
+  uint64_t null_count_ = 0;
+  // Whether the hash table has the group of NULL and no other.
+  bool HasOnlyNull() const { return hashes_.size() == 1 && packed_rows_.empty() && !valid_.empty() && !valid_.front(); }
   // Of the batch that these arrays were last refused for: its rows, the groups that there must be more of before it is
   // worth to ask again, and the range of all keys as far as it was known. No rows if the arrays were not tried or cannot
   // come any more.

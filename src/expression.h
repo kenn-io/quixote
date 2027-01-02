@@ -217,6 +217,7 @@ enum class Op {
   ListOrder,     // the same elements in another order, or each value once, as the ListOrders in `value` say
   ListFlatten,   // the elements of the lists in a list
   ListMeet,      // of two lists: whether they share a value and the like, see ListsMeet
+  ListVector,    // inner product, distance, cosine similarity/distance, or L2 norm on numeric lists, see ListVectorOp
   ListZip,       // the first elements of all lists in one struct, then the second ones; to the end of the shortest list if `value` is 1
   MapEntries,    // a map as a list of structs
   // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
@@ -243,6 +244,15 @@ enum ListsMeet : int64_t {
   kFirstHasAny,  // whether the first list has any value of the second one
   kFirstHasAll,  // or all of them
   kListsShare,   // the values that both have, once each, in the order of the first one
+};
+// The value of an Op::ListVector.
+enum ListVectorOp : int64_t {
+  kVecInnerProduct,
+  kVecNegativeInnerProduct,
+  kVecCosineSimilarity,
+  kVecCosineDistance,
+  kVecDistance,
+  kVecNorm,
 };
 inline bool IsLeaf(Op op) { return op <= Op::TypedNull; }
 // Whether the value is a number of digits after the point, to which it rounds. A negative one counts those before it.
@@ -504,6 +514,8 @@ struct ExprAccess {
   static Expr ListOrder(Expr list, int64_t orders) { return Make({Op::ListOrder, {}, orders, {}, list.node_}); }
   static Expr ListFlatten(Expr lists) { return Make({Op::ListFlatten, {}, 0, {}, lists.node_}); }
   static Expr ListMeet(Expr first, Expr second, ListsMeet how) { return Make({Op::ListMeet, {}, how, {}, first.node_, second.node_}); }
+  static Expr ListVector(Expr first, Expr second, ListVectorOp how) { return Make({Op::ListVector, {}, how, {}, first.node_, second.node_}); }
+  static Expr ListVector(Expr first, ListVectorOp how) { return Make({Op::ListVector, {}, how, {}, first.node_}); }
   // Each list has the name that its elements get as a field.
   static Expr ListZip(std::vector<std::pair<std::string, Expr>> lists, bool to_shortest);
   static Expr MapEntries(Expr map) { return Make({Op::MapEntries, {}, 0, {}, map.node_}); }
@@ -571,6 +583,7 @@ struct BoundExpr {
 // Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
 // The same can hold for a time to which a constant interval is added, as it only leaves its type far outside of the times that data has. But
 // whoever gives a condition to an earlier step has to say so: TimesMayHide for these alone, and AllMayHide for both.
+// With MayHide and AllMayHide, it also does not count that the texts that || makes can take more than 2 GiB.
 // Accepted also leaves out decimals that become too large. It is for whoever takes that error for a much faster plan.
 enum class Overflow { Fails, TimesMayHide, MayHide, AllMayHide, Accepted };
 template <typename Visit>
@@ -781,6 +794,7 @@ struct ScanProjection {
   uint64_t accepts_coded_text = 0;
   // See OutputState::gathers_text. And the physical columns of those which no other slot needs as text.
   std::vector<bool> gathers_text;
+  bool sorts_all = false;  // See OutputState::sorts_all.
   std::vector<size_t> gathered_text;
   // Those of them whose filter slots may have the numbers too, because all conditions on them can do with these.
   std::vector<size_t> coded_filters;
@@ -817,6 +831,7 @@ struct ScanProjection {
   // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The
   // scan may skip those behind them.
   uint64_t wanted_rows = UINT64_MAX;
+  bool stops_early = false;  // A limit follows, and nobody knows how many rows of the file it needs, as behind a join.
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

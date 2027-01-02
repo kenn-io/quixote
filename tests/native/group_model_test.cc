@@ -70,7 +70,8 @@ const std::string kFloat = "CASE g % 60 WHEN 0 THEN 'nan' WHEN 1 THEN '-nan' WHE
 
 std::vector<Shape> SmallShapes() {
   std::vector<Shape> shapes{
-      {"a number", 8000, "i * 7919 % 3000", "CASE WHEN g % 100 <> 7 THEN g - 1500 END AS k0"},
+      // Too far apart for an array with a place for each number between them, which would never need the disk.
+      {"a number", 8000, "i * 7919 % 3000", "CASE WHEN g % 100 <> 7 THEN (g - 1500) * 1000003 END AS k0"},
       {"numbers in a wide range", 12000, "i * 7919 % 300007", "g AS k0"},
       {"a late number", 8000, "CASE WHEN i = 7990 THEN 1125899906842624 ELSE i % 2000 END", "g AS k0"},
       {"NULLs in the first and in the last rows", 8000, "CASE WHEN i BETWEEN 50 AND 7949 THEN i % 2000 END", "g AS k0"},

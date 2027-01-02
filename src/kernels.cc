@@ -6,6 +6,7 @@
 #include "list_join.h"
 #include "list_order.h"
 #include "list_reduce.h"
+#include "list_vector.h"
 #include "nested_text.h"
 #include "list_search.h"
 #include "list_series.h"
@@ -53,6 +54,7 @@ StringPool::Entry StringPool::Copy(std::string_view text, size_t hash) {
       capacity = std::max(capacity, doubled);
     }
     blocks_.emplace_back(capacity);
+    block_bytes_ += capacity;
     block_used_ = 0;
   }
   // Keep the block at its final size. Inserting through a polymorphic
@@ -263,11 +265,15 @@ std::string FailureMessage(const BoundExpr& expr) {
 
 void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                   uint64_t begin, uint64_t count, uint64_t row) {
-  const uint32_t rows[1] = {static_cast<uint32_t>(row)};
+  uint64_t eval_count = count;
+  uint64_t eval_row = row;
   if (scratch.reuse) scratch.reuse->End();
-  const auto fails = [&](const BoundExpr& operand) {
+  const auto fails = [&](const BoundExpr& operand, bool single_row) {
     scratch.next = 0;
-    return HasError(Evaluate(scratch, operand, batch, begin, count, Selection(rows)), row);
+    const uint64_t c = single_row ? 1 : eval_count;
+    const uint64_t r = single_row ? 0 : eval_row;
+    const uint32_t rows[1] = {static_cast<uint32_t>(r)};
+    return HasError(Evaluate(scratch, operand, batch, begin, c, Selection(rows)), r);
   };
   // The operands of an operator in the order it reads them: a CASE reads its
   // ELSE last, after every WHEN and THEN.
@@ -282,24 +288,39 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
     if (failed->place.text) place = &failed->place;
     const BoundExpr* first = nullptr;
     const BoundExpr* cause = nullptr;
+    bool first_single = false;
+    bool cause_single = false;
     for (size_t i = 0; !cause && operand(*failed, i); ++i) {
       const auto& candidate = *operand(*failed, i);
-      if (!candidate || !fails(*candidate)) continue;
-      if (!first) first = candidate.get();
+      const bool single = (eval_count == 1 && eval_row == 0) ||
+                          (failed->op == Op::ListVector && candidate && IsPureConstantList(*candidate));
+      if (!candidate || !fails(*candidate, single)) continue;
+      if (!first) {
+        first = candidate.get();
+        first_single = single;
+      }
       // An operator can discard an operand's failure, as CASE does for a branch
       // it does not take. The operand is the cause if the operator succeeds
       // with a constant in its place.
       const bool nested = candidate->type.is_nested();  // Its constant can only be NULL.
       auto without = *failed;
       *operand(without, i) = std::make_shared<BoundExpr>(BoundExpr{nested ? Op::TypedNull : Op::Literal, candidate->type, nested});
-      if (!fails(without)) cause = candidate.get();
+      if (!fails(without, false)) {
+        cause = candidate.get();
+        cause_single = single;
+      }
     }
-    if (!first && failed->op == Op::ListApply) ThrowElementFailure(scratch, *failed, batch, begin, count, row);
+    if (!first && failed->op == Op::ListApply) ThrowElementFailure(scratch, *failed, batch, begin, eval_count, eval_row);
     // Without a single cause, as when two operands that are both used fail, name the first.
     if (!first) {
-      if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, count, row));
+      if (failed->op == Op::MapPack) ThrowAt(*place, ErrorCode::Invalid, MapFailure(scratch, *failed, batch, begin, eval_count, eval_row));
+      if (failed->op == Op::ListVector) ThrowAt(*place, ErrorCode::Invalid, ListVectorFailure(scratch, *failed, batch, begin, eval_count, eval_row));
       const bool too_long = failed->op == Op::Concat || failed->op == Op::Replace || failed->op == Op::FormatNested || (failed->op == Op::ListReduce && failed->type.has_byte_offsets());
       ThrowAt(*place, too_long ? ErrorCode::ResourceLimit : ErrorCode::Invalid, FailureMessage(*failed));
+    }
+    if (cause ? cause_single : first_single) {
+      eval_count = 1;
+      eval_row = 0;
     }
     failed = cause ? cause : first;
   }
@@ -656,6 +677,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.op == Op::ListOrder) return OrderLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListFlatten) return FlattenLists(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListMeet) return MeetLists(scratch, slot, expr, batch, begin, count, selection);
+  if (expr.op == Op::ListVector) return ComputeListVector(scratch, slot, expr, batch, begin, count, selection);
   if (expr.op == Op::ListZip) return ZipLists(scratch, slot, expr, batch, begin, count, selection);
   // A map is stored as the list of its entries.
   if (expr.op == Op::MapEntries) return Evaluate(scratch, *expr.left, batch, begin, count, selection);
@@ -732,7 +754,8 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   const bool decimal = expr.type.id() == TypeId::Decimal128;
   if (narrow_decimals && decimal && TryDecimal64(expr, left, right, count, output)) {
     scratch.next = slot + 1;
-    return {Vector::Decimal64, reinterpret_cast<const std::byte*>(output.values.data())};
+    return {Vector::Decimal64, reinterpret_cast<const std::byte*>(output.values.data()),
+            left.validity || right.validity ? output.validity.data() : nullptr};
   }
   if (decimal) output.decimals.resize(count); else output.values.resize(count);
   const bool checked = decimal && (expr.op == Op::Add || expr.op == Op::Subtract || expr.op == Op::Multiply);

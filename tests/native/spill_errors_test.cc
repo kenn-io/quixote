@@ -26,6 +26,7 @@
 #include "batch.h"
 #include "check.h"
 #include "nobody_asks.h"
+#include "one_spill_file.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -168,7 +169,8 @@ void EachCallThatFails(unsigned threads) try {
     for (auto* call : {&writes, &reads, &creates}) call->Set(Fault::None, 0);
     const auto want = engine.Rows(shape);
     const int64_t calls[]{writes.count, reads.count, creates.count};
-    CHECK(calls[0] > 2 && calls[1] > 2 && calls[2]);
+    // The single file for all is there from the start.
+    CHECK(calls[0] > 2 && calls[1] > 2 && (calls[2] > 0) != all_in_one_spill_file);
     const auto files = OpenFiles();
     const auto run = [&](Call& call, Fault fault, int64_t from) {
       step = shape.sql + "\n  " + (&call == &writes ? "write " : &call == &reads ? "read " : "create ") + std::to_string(from) + ": " + kFaults[int(fault)];
@@ -198,7 +200,7 @@ void EachCallThatFails(unsigned threads) try {
       CHECK(run(writes, Fault::Full, 0).second.empty() && run(writes, Fault::Full, calls[0] / 2).second.empty() && run(creates, Fault::Full, 0).second.empty());
     } else {
       fails(writes, Fault::Full, calls[0], "spill write: " + Text(ENOSPC));
-      fails(creates, Fault::Full, calls[2], "spill create: " + Text(ENOSPC));
+      if (!all_in_one_spill_file) fails(creates, Fault::Full, calls[2], "spill create: " + Text(ENOSPC));
     }
     // The rest of a short transfer and an interrupted one follow in the next call.
     for (auto* call : {&writes, &reads})

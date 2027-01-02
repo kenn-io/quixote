@@ -5,6 +5,7 @@
 #include "executor.h"
 #include "join.h"
 #include "quixote/runtime.h"
+#include "one_spill_file.h"
 #ifdef QUIXOTE_TEST_TBB
 #include "quixote/tbb.h"
 #include "tbb/executor.h"
