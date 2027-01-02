@@ -265,7 +265,7 @@ use and results hold, and no query fails or spills to disk because of it.
 The runtime also keeps something for tables in memory. If a query groups by a text
 column, joins on it or counts its different values, it numbers the texts, unless most of
 them are different. Later queries on the column then often take less than half the time.
-The numbers take at most a quarter of the texts, and a sixteenth of `memory_limit` for
+The numbers take at most two sevenths of the texts, and a sixteenth of `memory_limit` for
 all tables. They go back when a query needs the room, and with the table.
 
 `runtime.stats()["kept_bytes"]` shows how much is kept now, with these numbers. Pass

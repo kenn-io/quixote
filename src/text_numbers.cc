@@ -18,8 +18,8 @@
 namespace quixote::detail {
 namespace {
 constexpr uint64_t kHashBits = ~uint64_t{UINT32_MAX};
-// The numbers of a batch take at most this part of its texts.
-constexpr uint64_t kMostOfColumn = 4;
+// The numbers of a batch take at most 2/7 of its texts with their offsets. These are two bytes beside three characters.
+bool FewBesideTexts(uint64_t numbers, uint64_t texts) { return 7 * numbers <= 2 * texts; }
 }  // namespace
 
 NumberedTexts::Store::Store(uint32_t texts, uint64_t bytes)
@@ -385,9 +385,9 @@ std::optional<Column> ColumnNumbers::TryRead(const Batch& batch, size_t context)
   uint32_t highest = 0;
   for (uint64_t row = 0; row < rows; ++row) highest = std::max(highest, numbers[row]);
   auto entries = Entries(texts_, highest);
-  // At most a quarter of the texts and their offsets, so two bytes only for texts of four and more.
+  // ColumnRangeBytes has one more for each row, which says if it is NULL.
   const auto text_bytes = ColumnRangeBytes(type_, texts, 0, rows) - rows;
-  if (uint64_t{TextEntries::WidthFor(uint64_t{highest} + 1)} * rows <= text_bytes / kMostOfColumn) std::exchange(attempt.piece, nullptr)->Keep(texts_, numbers, rows, highest);
+  if (FewBesideTexts(TextEntries::WidthFor(uint64_t{highest} + 1) * rows, text_bytes)) std::exchange(attempt.piece, nullptr)->Keep(texts_, numbers, rows, highest);
   else std::exchange(attempt.piece, nullptr)->GiveUp(true);
   if (!pays(*entries)) return {};
   return column(std::move(wide), std::move(entries));

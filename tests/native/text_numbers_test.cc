@@ -28,9 +28,9 @@ using namespace quixote;
 const std::string kRows = R"(
   SELECT i, CASE WHEN i % 17 <> 3 THEN 'key ' || i * 31 % 19 END AS few, CASE i % 3 WHEN 0 THEN '' WHEN 1 THEN 'x' END AS empty,
     'number ' || i * 7919 % 3000 AS many, 'a text of more than sixteen bytes ' || i * 7919 % 300 AS long, 'row ' || i AS alone,
-    CAST(100 + i * 7919 % 900 AS VARCHAR) AS short, CAST(NULL AS VARCHAR) AS nothing, 'since ' || i // 500 AS late, i * 271 % 1009 AS v
+    chr(65 + i * 7919 % 676 // 26) || chr(65 + i * 7919 % 676 % 26) AS short, 'X' || chr(65 + i * 7919 % 676 // 26) || chr(65 + i * 7919 % 676 % 26) AS code, CAST(NULL AS VARCHAR) AS nothing, 'since ' || i // 500 AS late, i * 271 % 1009 AS v
   FROM range(ROWS) t(i))";
-enum Columns_ : size_t { kFew = 1, kEmpty, kMany, kLong, kAlone, kShort, kNothing, kLate };
+enum Columns_ : size_t { kFew = 1, kEmpty, kMany, kLong, kAlone, kShort, kCode, kNothing, kLate };
 
 std::shared_ptr<detail::MemoryLedger> LedgerOf(const Session& session) { return detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)); }
 Table Rows(const Session& session, int64_t rows) {
@@ -88,7 +88,7 @@ const std::vector<std::string> kQueries{
     "SELECT count(DISTINCT many) AS a, count(DISTINCT long) AS b, count(DISTINCT nothing) AS c FROM t",
     "SELECT max(long) AS a, min(few) AS b, max(nothing) AS c, max(empty) AS d FROM t",
     "SELECT DISTINCT few, empty FROM t",
-    "SELECT nothing, short, count(*) AS n FROM t GROUP BY nothing, short",
+    "SELECT nothing, short, code, count(*) AS n FROM t GROUP BY nothing, short, code",
     "SELECT alone, count(*) AS n FROM t GROUP BY alone HAVING alone < 'row 11'",
     "SELECT u.v AS v, count(*) AS n FROM t JOIN (SELECT many, v FROM t WHERE i < 500) u ON t.many = u.many GROUP BY u.v",
     "SELECT few, count(*) AS n FROM t LEFT JOIN (SELECT long AS k FROM t WHERE i < 99) u ON t.long = u.k GROUP BY few",
@@ -108,7 +108,7 @@ void SameRows(size_t threads) {
     // A text that is computed has none.
     without.RegisterTable("rows", rows);
     std::string columns;
-    for (const auto* name : {"few", "empty", "many", "long", "alone", "short", "nothing", "late"}) columns += std::string(", ") + name + " || '' AS " + name;
+    for (const auto* name : {"few", "empty", "many", "long", "alone", "short", "code", "nothing", "late"}) columns += std::string(", ") + name + " || '' AS " + name;
     (void)without.Execute("CREATE VIEW t AS SELECT i" + columns + ", v FROM rows");
     const auto want = Lines(without.Sql(query).Collect());
     for (int turn = 0; turn < 3; ++turn)
@@ -144,14 +144,16 @@ void MadeOnce() {
     run("SELECT many, count(*) AS n FROM t " + filter + " GROUP BY many");
     CHECK(!counts.made && counts.read == all);
   }
-  // Two bytes are more than a quarter of a text with three characters, and no text comes twice in the other one.
+  // Two bytes are at most 2/7 of a text with three letters and its offset, but more of one with two. And no text comes twice in the other one.
+  run("SELECT code, count(*) AS n FROM t GROUP BY code");
+  CHECK(Numbered(table, kCode) == all);
   run("SELECT short, count(*) AS n FROM t GROUP BY short");
   run("SELECT alone, count(*) AS n FROM t GROUP BY alone");
   CHECK(!Numbered(table, kShort) && !Numbered(table, kAlone));
   for (const auto column : {kShort, kAlone}) CHECK(detail::FindPieceOf(table.batches().front(), column)->IsHopeless());
   // What they take, and that it goes with the table.
   uint64_t bytes = 0;
-  for (const auto column : {kFew, kEmpty, kMany, kLong}) bytes += 100000 * reading(column).width();
+  for (const auto column : {kFew, kEmpty, kMany, kLong, kCode}) bytes += 100000 * reading(column).width();
   const auto ledger = LedgerOf(session);
   CHECK(ledger->leftovers.bytes() > bytes && ledger->leftovers.bytes() < bytes + 400000 && runtime->stats().kept_bytes >= bytes);
 }

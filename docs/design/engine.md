@@ -703,7 +703,7 @@ column gets no numbers.
 
 No query's budget counts these numbers, as with the pages that `PageHeap` keeps. They go
 first when used and held memory need the room (`Leftovers`), so no query waits or fails
-because of them. In a batch they take at most a quarter of its texts and offsets, and all
+because of them. In a batch they take at most 2/7 of its texts and offsets, and all
 together a sixteenth of the runtime's memory.
 
 Parquet page views retain their backing allocation. A refill may reclaim that
