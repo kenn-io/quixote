@@ -117,6 +117,44 @@ std::optional<RowCount> CountInSample(const Input& input, const std::vector<Expr
   return looked ? std::optional(out) : std::nullopt;
 }
 
+// Some rows of a file, for conditions of which the footers do not say how many rows they drop.
+class RowsOfFile {
+ public:
+  RowsOfFile(const ScanPlan& scan, std::span<const ExprPtr> own, const Conditions& conditions) {
+    std::vector<bool> wanted(scan.schema().fields.size());
+    const auto want = [&](const ExprPtr& expr) { VisitColumnRefs(*expr, [&](size_t c) { wanted[c] = true; }); };
+    for (const auto& expr : own) want(expr);
+    for (const auto& condition : conditions) want(condition.expr);
+    try {
+      places_ = scan.ReadSome(wanted, own, kRowsOfPlace, sql::MemoryOfFileLook().load(std::memory_order_relaxed));
+    } catch (const std::exception&) {
+      places_.clear();  // If it matters, the query fails by itself.
+    }
+  }
+  // None if there are too few of them, or if a condition of the query fails on one.
+  std::optional<double> Share(const std::vector<ExprPtr>& conditions) const {
+    BoundPlan test;
+    test.predicates = conditions;
+    std::pmr::monotonic_buffer_resource memory;
+    KernelScratch scratch(&memory);
+    std::pmr::vector<uint32_t> selection(&memory);
+    double all = 0.0, passed = 0.0;
+    try {
+      for (const auto& place : places_) {
+        all += place.places * place.rows;
+        passed += place.places * static_cast<double>(SelectRows(scratch, test, place.columns, 0, place.rows, selection, nullptr).size());
+      }
+    } catch (const std::exception&) {
+      return {};
+    }
+    return all >= kRowsOfPlace ? std::optional(passed / all) : std::nullopt;
+  }
+
+ private:
+  static constexpr uint32_t kRowsOfPlace = 1024;
+  std::vector<ScanPlan::SomeOfFile> places_;
+};
+
 // The copies that save time where the rows come from. A condition itself is tested once for each group, and its copy
 // for each row. Some groupings take no longer than a few comparisons. So a copy has to drop many of the rows that `own`
 // conditions and other copies leave, and that has to be known before.
@@ -125,11 +163,23 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
   constexpr uint64_t kMostCostInCalendar = 16;
   const bool in_memory = IsInMemory(input);
   auto tested = own;
+  std::optional<RowsOfFile> some;
+  uint64_t left_by_own = 0;  // As far as the footers say.
   const auto count = [&]() -> std::optional<RowCount> {
     if (in_memory) return CountInSample(input, tested);
     // Rows that the footers do not rule out may all pass.
     const auto estimate = input.scan->EstimateScan(tested, std::vector<bool>(input.schema.fields.size()));
-    return estimate ? std::optional<RowCount>({estimate->total_rows, estimate->surviving_rows}) : std::nullopt;
+    if (!estimate) return {};
+    RowCount rows{estimate->total_rows, estimate->surviving_rows};
+    // A look takes some milliseconds. It saves more here than before a join, so a tenth of the rows is enough.
+    if (rows.passed <= rows.all / 2 || rows.passed < sql::RowsWorthAFileLook().load(std::memory_order_relaxed) / 10) return rows;
+    if (!some) {
+      some.emplace(*input.scan, own, conditions);
+      const auto by_own = own.empty() ? std::nullopt : input.scan->EstimateScan(own, std::vector<bool>(input.schema.fields.size()));
+      left_by_own = by_own ? by_own->surviving_rows : rows.all;
+    }
+    if (const auto share = some->Share(tested)) rows.passed = std::min(rows.passed, static_cast<uint64_t>(*share * static_cast<double>(left_by_own)));
+    return rows;
   };
   std::optional<uint64_t> before;  // How many rows pass so far.
   int looks = 0;
@@ -154,8 +204,9 @@ std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>
     }
     if (!before) before = rows->all;
     const auto left = std::min(rows->passed, *before);
-    // In a file, only the rows that are left are tested, and the others are not even read.
-    if (left <= *before / 2 && *cost * (in_memory ? *before : left) < saves * (*before - left)) before = left;
+    // In a file, only the rows that are left are tested, and the others are not even read. But of rows from all over the file, it also reads
+    // most pages for a third of them, and that took as long as to group all.
+    if (left <= *before / (some ? 4 : 2) && *cost * (in_memory ? *before : left) < saves * (*before - left)) before = left;
     // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
     else if (!(!in_memory && below_join && rows->all <= 4 * kRowsPerContext && *cost <= kMostCostInCalendar)) tested.pop_back();
   }
