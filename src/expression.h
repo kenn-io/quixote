@@ -595,6 +595,15 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   if (expr.otherwise) VisitColumnRefs(*expr.otherwise, visit);
   for (const auto& field : expr.fields) VisitColumnRefs(*field, visit);
 }
+inline bool ReadsColumns(const BoundExpr& expr) {
+  CheckStack();
+  if (expr.op == Op::Column || expr.op == Op::Unreadable) return true;
+  if (expr.left && ReadsColumns(*expr.left)) return true;
+  if (expr.right && ReadsColumns(*expr.right)) return true;
+  if (expr.otherwise && ReadsColumns(*expr.otherwise)) return true;
+  for (const auto& field : expr.fields) if (ReadsColumns(*field)) return true;
+  return false;
+}
 // What a column of a subquery is computed from can occur many times in an expression that uses the
 // column. These are one node, and stay one in the copy: `copies` has those that anybody else holds.
 using ExprCopies = std::unordered_map<const BoundExpr*, std::shared_ptr<const BoundExpr>>;

@@ -196,12 +196,6 @@ bool CanFail(const BoundPlan& stage) {
   return GroupingCanFail(stage) || std::ranges::any_of(stage.keys, overflows) || std::ranges::any_of(stage.values, overflows);
 }
 
-bool ReadsColumns(const BoundExpr& expr) {
-  bool any = false;
-  VisitColumnRefs(expr, [&](size_t) { any = true; });
-  return any;
-}
-
 // A value that is the same in every row, such as the year that a branch gives to all rows of its file.
 bool IsConstant(const BoundExpr& expr) { return !ReadsColumns(expr) && !CanFailOnAnyRow(expr); }
 
