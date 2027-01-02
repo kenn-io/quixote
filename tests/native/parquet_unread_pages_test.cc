@@ -330,6 +330,14 @@ void BoundsBesideTexts() {
                                          regex("^bz*"), regex("^bz?"), regex("^bz{0,2}"), regex("^b\xc3\xa4?"), regex("^z|b"), regex("^(z|b)"), regex("(^z)?b"), regex("(?i)^z"), regex("(?m)^z"), regex("z"), regex("^an"), regex("^an."), escaped("an%x"),
                                          regex("^[bz]"), regex("^$"), regex("^z") + " OR id = 1", "NOT " + regex("^z")})
       CannotRead({nothing}, "SELECT id FROM t WHERE " + condition);
+    // The same in C++ and Python, which do not go by way of SQL.
+    {
+      Session session(MakeTestRuntime({.cpu_threads = 1}));
+      const auto rows = ScanParquet(session, {InMemory(nothing)});
+      const auto like = [&](const std::string& pattern) { return Rows(rows.Filter(Col("k").Like(LitUtf8(pattern), "!")).Select({Col("id")}).Collect()); };
+      for (const std::string pattern : {"key!_%", "ab%", "an"}) Same(like(pattern), {}, pattern);
+      for (const std::string pattern : {"be!e", "%!_", "be%"}) Fails(ErrorCode::Invalid, [&] { like(pattern); });
+    }
     for (const auto& condition : Lines{escaped("b%e"), escaped("bee"), escaped("b!ee"), regex("^be+$"), regex("^(b|z)"), regex("^bee$")})
       Same(Ask({file}, "SELECT id FROM t WHERE " + condition), {"1"}, condition);
     Same(Ask({file}, "SELECT id FROM t WHERE NOT (k LIKE 'key%3')"), {"0", "1"}, "all but the NULLs");

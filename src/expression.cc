@@ -633,11 +633,16 @@ Expr Expr::Contains(std::string pattern) const {
 Expr Expr::Like(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::Like, std::move(pattern), 0, Type::Boolean, node_});
 }
+static constexpr size_t kMostAsRegex = 4096;  // Its escapes make it longer, and a regular expression has a limit.
 Expr Expr::Like(Expr pattern, std::string escape) const {
   if (escape.size() > 1 || (!escape.empty() && (escape[0] == '\0' || static_cast<unsigned char>(escape[0]) >= 0x80)))
     throw EngineError(ErrorCode::Invalid, "ESCAPE must be a single non-NUL ASCII character");
-  if (escape.empty() && pattern.node_->op == detail::Op::Literal && pattern.node_->type.is_text())
-    return Like(pattern.node_->name);
+  if (pattern.node_->op == detail::Op::Literal && pattern.node_->type.is_text()) {
+    const auto& text = pattern.node_->name;
+    if (escape.empty() || text.find(escape[0]) == text.npos) return Like(text);
+    // A regular expression says how every match begins, so that a scan of a file can skip what does not.
+    if (text.size() <= kMostAsRegex) return RegexpLike(detail::LikeToRegex(text, escape[0], false));
+  }
   return detail::ExprAccess::Make({detail::Op::LikeExpr, std::move(escape), 0, Type::Boolean, node_, pattern.node_});
 }
 Expr Expr::ILike(Expr pattern, std::string escape) const {
