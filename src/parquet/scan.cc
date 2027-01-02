@@ -179,17 +179,20 @@ class LocalFile final : public VectoredFile {
     fd_ = Open(path, wait, version_, regular_);
     size_ = version_.size;
   }
-  // For many threads and queries. Only this one can be closed while nobody reads it. `check` fails unless the first file is still this one.
-  static std::unique_ptr<LocalFile> Shared(const std::string& path, std::function<void(const LocalFile&, const LocalFile&)> check) {
-    SharedDescriptor::MakeRoom();
-    auto file = std::make_unique<LocalFile>(path, false);
-    file->shared_.emplace(file->fd_, [of = file.get(), check = std::move(check)] {
-      LocalFile again(of->path_, false);
-      check(again, *of);
+  // From here on many threads and queries can read it, and it can be closed while nobody does.
+  void Share() {
+    shared_.emplace(fd_, [this] {
+      LocalFile again(path_, false);
+      CheckAgain(again);
       return std::exchange(again.fd_, -1);
     });
-    file->fd_ = -1;  // Only now, so that somebody closes it if that fails.
-    return file;
+    fd_ = -1;  // Only now, so that somebody closes it if that fails.
+  }
+  // The end of the file as a plan knows it, for CheckAgain(). The file does not keep it: it belongs to the query, which has it while it reads.
+  void Knows(const std::shared_ptr<const FooterColumns>& footer) {
+    std::lock_guard lock(footers_mutex_);
+    std::erase_if(footers_, [](const auto& known) { return known.expired(); });
+    if (std::ranges::none_of(footers_, [&](const auto& known) { return !known.owner_before(footer) && !footer.owner_before(known); })) footers_.push_back(footer);
   }
   bool SameFile(const LocalFile& other) const {
     return regular_ && other.regular_ && version_.device == other.version_.device &&
@@ -405,9 +408,12 @@ class LocalFile final : public VectoredFile {
     std::optional<SharedDescriptor::Use> use_;
     int fd_;
   };
+  void CheckAgain(const LocalFile& again) const;
   Version version_;
   bool regular_;
   int fd_;
+  mutable std::mutex footers_mutex_;
+  std::vector<std::weak_ptr<const FooterColumns>> footers_;
   std::optional<SharedDescriptor> shared_;  // In place of `fd_`.
   std::string path_;
   int64_t size_;
@@ -428,6 +434,19 @@ bool Untouched(LocalFile::Version now, const LocalFile::Version& planned, std::s
 void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
   if (!Untouched(file.version(), planned, file.path()) && !footer.IsFooterOf(file)) FileChanged(file.path());
 }
+
+#if !defined(_WIN32)
+// The same after it was closed. Whoever reads has the end of the file, so at least one of these is there.
+void LocalFile::CheckAgain(const LocalFile& again) const {
+  if (Untouched(again.version_, version_, path_)) return;
+  std::shared_ptr<const FooterColumns> footer;
+  {
+    std::lock_guard lock(footers_mutex_);
+    for (const auto& known : footers_) if ((footer = known.lock())) break;
+  }
+  if (!footer || !footer->IsFooterOf(again)) FileChanged(path_);
+}
+#endif
 
 // Whether the path still leads to that file. Anything else there is not opened, and opening does not wait: a named pipe
 // would do so for its writer.
@@ -667,14 +686,13 @@ struct Partition {
 };
 
 // The local file of a part, if it is still the one that was planned. All who read it at the same time get the same one, as they name the place of each
-// read. A named pipe in its place has another version, and waiting for its writer could take forever.
+// read. Each of them opens it first and lets go of that: on a network drive only an open asks the server if the file is still the same one. A named pipe
+// in its place has another version, and waiting for its writer could take forever.
 std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
-  const auto check = [&](std::shared_ptr<LocalFile> file) {
-    CheckFile(*file, *part.version, *part.layout.columns);
-    return file;
-  };
 #if defined(_WIN32)
-  return check(std::make_shared<LocalFile>(part.path));
+  auto mine = std::make_shared<LocalFile>(part.path);
+  CheckFile(*mine, *part.version, *part.layout.columns);
+  return mine;
 #else
   struct Known {
     LocalFile::Version version;
@@ -684,23 +702,9 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
     std::mutex mutex;
     // By the path, as that is how a file is opened again. Somebody who knows it by another name may not depend on this one.
     std::map<std::string, Known, std::less<>> files;
-    // The one with this version. Whoever gets it has to let it go without the lock, as the last one to do so takes it again.
-    std::shared_ptr<LocalFile> Find(const std::string& path, const LocalFile::Version& version) const {
-      const auto at = files.find(path);
-      return at != files.end() && at->second.version == version ? at->second.file.lock() : nullptr;
-    }
   };
-  auto& open = OfThisProcess<Files>();
-  const auto now = LocalFile::VersionAt(part.path);
-  {
-    std::unique_lock lock(open.mutex);
-    if (auto file = open.Find(part.path, now)) {
-      lock.unlock();
-      return check(std::move(file));
-    }
-  }
-  const auto same = [footer = part.layout.columns](const LocalFile& again, const LocalFile& before) { CheckFile(again, before.version(), *footer); };
-  const std::shared_ptr<LocalFile> mine(LocalFile::Shared(part.path, same).release(), [epoch = CurrentForkEpoch()](LocalFile* file) {
+  SharedDescriptor::MakeRoom();
+  const std::shared_ptr<LocalFile> mine(new LocalFile(part.path, false), [epoch = CurrentForkEpoch()](LocalFile* file) {
     const std::unique_ptr<LocalFile> closes_last(file);
     if (epoch != CurrentForkEpoch()) return;
     auto& open = OfThisProcess<Files>();
@@ -708,15 +712,23 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
     const auto at = open.files.find(file->path());
     if (at != open.files.end() && at->second.file.expired()) open.files.erase(at);
   });
-  // Before others get it: an old plan may not hand on a file that is another one by now, with the end of the old one to compare it with.
-  (void)check(mine);
-  std::shared_ptr<LocalFile> other;
+  CheckFile(*mine, *part.version, *part.layout.columns);
+  // Nobody may let go of a file with the lock, as the last one to do so takes it again.
+  auto file = mine;
   {
+    auto& open = OfThisProcess<Files>();
     std::lock_guard lock(open.mutex);
-    other = open.Find(part.path, mine->version());  // Somebody can have been faster.
-    if (!other) open.files[part.path] = {mine->version(), mine};
+    auto& known = open.files[part.path];
+    auto other = known.version == mine->version() ? known.file.lock() : nullptr;
+    if (other) {
+      file.swap(other);  // `mine` keeps the other one.
+    } else {
+      mine->Share();
+      known = {mine->version(), mine};
+    }
+    file->Knows(part.layout.columns);
   }
-  return other ? check(std::move(other)) : mine;
+  return file;
 #endif
 }
 

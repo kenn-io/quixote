@@ -266,8 +266,30 @@ void QueriesShareTheirFiles(Session& session, const std::filesystem::path& folde
   std::vector<Reader> readers;
   for (int i = 0; i < kQueries; ++i) readers.emplace_back(query), readers.back().Next();
   const auto first = TimesOpen(folder / "same" / "0.parquet"), second = TimesOpen(folder / "same" / "1.parquet");
-  if (first > 1 || second > 1 || first + second == 0) throw std::runtime_error("the files are open " + std::to_string(first) + " and " + std::to_string(second) + " times");
+  // Each of the three threads can have opened one for a moment, to see if it is still the same.
+  if (first > 4 || second > 4 || first + second == 0) throw std::runtime_error("the files are open " + std::to_string(first) + " and " + std::to_string(second) + " times");
   for (auto& reader : readers) reader.Finish(7);
+}
+
+// Two queries of different runtimes share a file. Once the first one and all around it are gone, nothing of it stays, although the other one goes on reading.
+void AFileKeepsNothingOfAQuery(const std::filesystem::path& folder) {
+  const auto make = [] { return Runtime::Make({1, 1, 1 << 30}); };
+  const auto first = make(), second = make();
+  std::optional<Session> one(std::in_place, first, 4 << 20);
+  Session other(second, 4 << 20);
+  for (auto* each : {&*one, &other}) EnableParquetSql(*each);
+  const auto sql = "SELECT * FROM read_parquet('" + WriteFolder(*one, folder / "gone", 0) + "')";
+  const auto before = first->stats().metadata_logical_bytes;
+  std::optional<Reader> reader(std::in_place, one->Sql(sql));
+  reader->Next();
+  Reader stays(other.Sql(sql));
+  stays.Next();
+  if (first->stats().metadata_logical_bytes <= before) throw std::runtime_error("the first query has no metadata");
+  reader.reset(), one.reset();
+  const auto after = first->stats().metadata_logical_bytes;
+  if (after > before) throw std::runtime_error(std::to_string(after - before) + " bytes of a query stay after it");
+  CloseAll();
+  stays.Finish(0);
 }
 
 // Two queries know the same files by different names. One of these names goes while the files are closed, and the other query does not need it.
@@ -357,6 +379,7 @@ int main() {
   RUN(QueriesShareTheirFiles(session, folder));
   // With a second thread a file can be opened for the first time at any moment, and that is another case.
   RUN(ANameOfAnotherQueryGoes(one_thread, folder));
+  RUN(AFileKeepsNothingOfAQuery(folder));
   RUN(AFileIsWrittenInItsPlace(one_thread, folder));
   RUN(EachQueryHasItsOwnFiles(session, folder));
   RUN(AnotherFileInItsPlaceIsNoticed(session, folder));
