@@ -128,6 +128,13 @@ void NumbersWhereTheyTakeLess(const Directory& directory) {
   WriteParquet(session.Sql("SELECT CASE WHEN i < 9000 THEN 'a' || i % 3 ELSE i % 200 || repeat('word ', 60) END AS few, i FROM range(20000) AS q(i)"), first_path, {.row_group_rows = 20000, .page_rows = 20000});
   session.RegisterQuery("first", ScanParquet(session, first_path));
   CHECK(dictionaries("SELECT few, i FROM first ORDER BY i") == 1);
+  // Once a batch has the dictionary, it costs nothing more. So empty texts that come later are numbers, too. The sort could not rank any
+  // text if some batches had none.
+  const auto gap_path = (directory.path / "empty_in_the_middle.parquet").string();
+  WriteParquet(session.Sql("SELECT CASE WHEN i BETWEEN 10000 AND 19999 THEN '' ELSE i % 200 || repeat('word ', 60) END AS few, i FROM range(30000) AS q(i)"), gap_path, {.row_group_rows = 30000, .page_rows = 10000});
+  session.RegisterQuery("gap", ScanParquet(session, gap_path));
+  const auto ranked = SortsWithRanks().load();
+  CHECK(dictionaries("SELECT few, i FROM gap ORDER BY few, i") == 1 && SortsWithRanks() == ranked + 1);
   // Nothing keeps these.
   CHECK(dictionaries("SELECT few, count(*) AS n FROM t GROUP BY few") == 0);
 }

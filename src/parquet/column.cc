@@ -1817,7 +1817,8 @@ bool ColumnReader::EntriesRepeat(uint32_t count, size_t rows) const {
 // part, if each has about `text_of_row` bytes. So if the output gets texts, they take no more than these would have.
 bool ColumnReader::NumbersTakeLess(uint32_t count, size_t rows, double text_of_row) const {
   const auto all = static_cast<double>(coded_rows_) * static_cast<double>(rows) / count;
-  const auto dictionary = static_cast<double>(string_dictionary_.values.size() + string_dictionary_.offsets.size());
+  // Once a batch keeps the dictionary, it takes no more for another one.
+  const auto dictionary = shared_dictionary_ ? 0 : static_cast<double>(string_dictionary_.values.size() + string_dictionary_.offsets.size());
   return dictionary + all * sizeof(uint32_t) <= all * (text_of_row + type_.offset_width());
 }
 
