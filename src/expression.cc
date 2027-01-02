@@ -1800,6 +1800,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       const auto make = [&](Op op, auto a, auto b) { return std::make_shared<const BoundExpr>(BoundExpr{op, Type::Boolean, nullable, 0, 0, a, b}); };
       const auto within = [&](const Binding& from, const Binding& to) {
         NestedCommonType(from.field.type, left.field.type);
+        NestedCommonType(to.field.type, left.field.type);
         return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
       };
       // The second is for SYMMETRIC. The probe is bound once and shared into two comparisons (four for

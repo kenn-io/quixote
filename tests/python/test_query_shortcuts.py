@@ -135,3 +135,17 @@ def test_text_that_is_not_unicode_says_so():
                      lambda: session.sql("SELECT ?", params=[broken]), lambda: session.sql("SELECT 1", tables={broken: one})):
             with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
                 call()
+
+
+def test_between_checks_the_types_of_both_ends():
+    """A struct with fewer fields at one end must not be read as if it had them all."""
+    with qe.Session() as session:
+        two, one = [{"a": 2, "b": 2}], [{"a": 3}]
+        table = session.from_arrow(pa.table({"x": two, "low": [{"a": 1, "b": 9}], "high": [{"a": 2, "b": 3}], "one": one,
+                                             "xs": [two], "lows": [[{"a": 1, "b": 9}]], "ones": [one]}))
+        assert rows(table.select(a=col("x").between(col("low"), col("high")), b=col("x").between(col("high"), col("high")),
+                                 c=col("xs").between(col("lows"), col("xs")))) == {"a": [True], "b": [False], "c": [True]}
+        for probe, low, high in (("x", "one", "high"), ("x", "low", "one"), ("one", "low", "one"), ("one", "one", "high"),
+                                 ("xs", "ones", "xs"), ("xs", "lows", "ones"), ("ones", "ones", "lows")):
+            with pytest.raises(TypeError):
+                table.select(col(probe).between(col(low), col(high)))
