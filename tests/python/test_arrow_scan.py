@@ -142,6 +142,20 @@ def test_least_and_greatest_texts_of_groups_with_several_dictionaries():
         assert row == {"k": k, "a": "abcdefgh-1", "b": "abcdefgh-3", "n": len(texts)}
 
 
+def test_later_dictionaries_change_the_least_and_greatest_texts_of_groups():
+    """The same number stands for another text in the second batch, which gives `both` a new least and greatest text, `later` a new greatest
+    one, and `earlier` none."""
+    first, second = [("both", "m"), ("earlier", "b"), ("earlier", "q"), ("later", "b")], [("both", "a"), ("both", "z"), ("earlier", "m"), ("later", "q")]
+    def batch(rows, entries):
+        return pa.record_batch({"k": [k for k, _ in rows] * 50, "t": pa.DictionaryArray.from_arrays(pa.array([entries.index(t) for _, t in rows] * 50, pa.int32()), pa.array(entries))})
+    table = pa.Table.from_batches([batch(first, ["m", "b", "q", "z"]), batch(second, ["z", "q", "m", "a"])])
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        for least, greatest in (("min(t)", "max(t)"), ("max(t)", "min(t)")):
+            rows = pa.table(session.sql(f"SELECT k, {least} AS x, {greatest} AS y FROM given GROUP BY k ORDER BY k", tables={"given": table}).collect()).to_pylist()
+            want = {"both": ("a", "z"), "earlier": ("b", "q"), "later": ("b", "q")}
+            assert {row["k"]: (row["x"], row["y"]) for row in rows} == {k: v if least == "min(t)" else v[::-1] for k, v in want.items()}
+
+
 def test_numbers_are_not_copied():
     numbers = pa.table({"id": pa.array(range(100), pa.int64())})
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:

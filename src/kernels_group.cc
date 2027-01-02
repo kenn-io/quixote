@@ -586,7 +586,8 @@ namespace {
 // The ranks of the entries of `column`, or null if `rows` more rows are not yet enough for that, if it would take much of the memory that is left, or if
 // an entry that no row has leads out of the texts.
 const EntryRanks* RanksOf(const KernelScratch& kernels, GroupScratch& scratch, size_t place, const Column& column, size_t rows) {
-  constexpr uint64_t kWorthIt = 4;  // So many rows for each entry. Then the sort takes less than these rows did.
+  // So many rows for each entry. Then the sort takes less than these rows did. MIN and MAX both count them, for each compares its texts.
+  constexpr uint64_t kWorthIt = 4;
   const auto entries = column.children->length;
   if (!entries || entries >= EntryRanks::kNull) return nullptr;
   auto& all = scratch.ranks;
@@ -646,6 +647,8 @@ bool ExtremesByRank(const KernelScratch& kernels, const BoundExpr& expr, const V
   if (!known) return false;
   auto& best = scratch.best_ranks;
   const bool least = expr.op == Op::Min;
+  // What stays here until the end must not be missing for the groups.
+  if (best.capacity() < groups.size() && !TakesLittle(kernels, groups.size() * (sizeof(best.front()) / sizeof(uint32_t)))) return false;
   if (!HasMemoryTo([&] { best.assign(groups.size(), {least ? UINT32_MAX : 0, 0}); })) return false;
   const auto* numbers = column.values.data();
   const auto* ranks = known->of_entry.data();
