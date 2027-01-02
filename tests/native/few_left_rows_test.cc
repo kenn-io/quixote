@@ -246,6 +246,36 @@ void ALeftSideThatNeedsMemoryWaits() {
   }
 }
 
+// An as-of join goes to disk while several threads still leave out right rows. No row may get lost or come twice, and of those at one time the last one
+// still counts. Three rows share each time, and there is a left row at the beginning, one at the end and some between them.
+void TheRestGoesToDisk(const std::string& folder) {
+  struct Early {
+    Early() { detail::series_step_rows.spill = true; }
+    ~Early() { detail::series_step_rows.spill = false; }
+  };
+  const auto runtime = Runtime::Make({.cpu_threads = 4, .io_threads = 1, .memory_limit = 256 << 20, .spill_directory = folder});
+  Session session(runtime, 64 << 20);
+  EnableParquetSql(session);
+  session.Execute("CREATE TABLE memory AS SELECT range % 2 AS k, range // 3 AS ts, range AS id FROM range(9000)");
+  const auto path = folder + "/three.parquet";
+  WriteParquet(session.Sql("SELECT * FROM memory"), path, {.row_group_rows = 300, .page_rows = 100});
+  session.Execute("CREATE VIEW file AS SELECT * FROM read_parquet('" + path + "')");
+  const auto left = session.Sql("SELECT range % 2 AS k, range * 333 + 1 AS at FROM range(10)");
+  for (const std::string source : {"memory", "file"})
+    for (const auto& by : {std::vector<std::string>{}, {"k"}})
+      for (const bool forward : {false, true}) {
+        const auto query = left.AsofJoin(session.Sql("SELECT * FROM " + source), by, by, "at", "ts", {.forward = forward, .within = FrameBound{5}});
+        const auto want = [&] { const Few none(0); return Run(query); }(), fewer = Run(query);
+        for (int run = 0; run < 5; ++run) {
+          const Early early;
+          const auto got = Run(query);
+          if (got.rows != want.rows || got.rows.size() != 10) throw std::runtime_error(source + (forward ? ", forward" : "") + ": another answer on disk");
+          // The table comes in one batch. The file has ninety, and only the first of them went through the filter.
+          if (source == "file" && (got.taken <= fewer.taken || got.taken >= want.taken)) throw std::runtime_error("the join got " + std::to_string(got.taken) + " rows on disk");
+        }
+      }
+}
+
 // A view computes the time from whole numbers, and the sum could be too large. So the scan only hears of the keys. If the left rows lie close together
 // at the end of a long history, the join has to leave out the rest by itself.
 void AViewOfTheTime(Session& session) {
@@ -346,6 +376,7 @@ int main() {
   RUN(TheScanOfAJoinGivesWhatCounts(tables.session));
   RUN(SmallBatchesCount(tables.session));
   RUN(ALeftSideThatNeedsMemoryWaits());
+  RUN(TheRestGoesToDisk(dir.generic_string()));
   RUN(AViewOfTheTime(tables.session));
   RUN(UnsignedTimes(tables.session));
   RUN(ACopyNeedsRoom());
