@@ -1211,9 +1211,10 @@ void DistinctState::IngestPlain(size_t worker, size_t d, KernelScratch& scratch,
       w.texts.resize(kTileRows);
       w.tile_h64.resize(std::max(w.tile_h64.size(), kTileRows));
       const auto* entries = value.op == Op::Column ? Dictionary(input[value.column]) : nullptr;
-      // Each context remembers which entries it has seen. That of an application can have far more of them than there are rows.
+      // Each context remembers for each count which entries it has seen. The dictionary of an application can have far more of them than there are
+      // rows, and a query can have many counts.
       if (value.op == Op::Column) count_values([&, &column = input[value.column]](uint64_t row) { return !column.validity.size() || bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + from + row); });
-      if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 64) {
+      if (entries && input[value.column].children->length <= budget_->state()->limit / contexts_ / 16 / std::max<size_t>(4, operands_.size())) {
         taken = TakeEntries(w, w.ops[d], input[value.column], *entries, from, rows, chosen);
       } else if (value.op == Op::Column) {
         auto& known = w.ops[d].short_texts;
@@ -1939,7 +1940,7 @@ std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, siz
 }
 
 uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text_bytes) const {
-  uint64_t bytes = 0, of_texts = 0;
+  uint64_t bytes = 0, of_texts = 0, blocks = 0, least_block = UINT64_MAX;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     const auto& own = workers_[worker].ops[d];
@@ -1948,12 +1949,16 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text
       const bool parts = op.partitioned.load(std::memory_order_acquire);
       const auto growth = [&](uint64_t text) -> uint64_t {
         if (parts) return op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text + has);
-        return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + text) : 0;
+        return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + own.local->strings().TextGrowthBytes(text)) : 0;
       };
-      // The texts are those of all columns together. But each column can begin another block for some of them.
+      // The texts are those of all columns together. One of them gets most, and each other one can begin another block for a few. `without` can have
+      // one already.
       const auto without = growth(0);
-      bytes += without + (of_texts ? DistinctParts::kMostTextBytes : 0);
+      const uint64_t block = parts ? op.parts->NextTextBlockBytes(worker, 1) : StringPool::kLastBlock;
+      bytes += without;
       of_texts = std::max(of_texts, growth(text_bytes) - without);
+      blocks += block;
+      least_block = std::min(least_block, block);
       continue;
     }
     // If another context makes partitions, all tuples move to these first.
@@ -1971,7 +1976,7 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text
     for (const auto& chunk : own.staging) missing += chunk.rows.empty();
     bytes += moves + (missing * op.chunk_rows + rows) * op.layout.row_stride;
   }
-  return bytes + of_texts;
+  return bytes + of_texts + (blocks && text_bytes ? blocks - least_block : 0);
 }
 
 DistinctState::FinalWork DistinctState::WorkToFinish() const {
@@ -1980,12 +1985,12 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     const bool texts = op.layout.kind == DistinctParts::Kind::Text;
-    uint64_t own = 0, own_text = 0;
+    uint64_t own = 0, moved_text = 0;
     for (size_t i = 0; i < workers_.size(); ++i) {
       const auto& local = workers_[i].ops[d].local;
       if (!local) continue;
       own += local->size();
-      if (texts) own_text += local->strings().bytes();
+      if (texts && i) moved_text += local->strings().BlockBytes();
       if (op.parts) work.chunk_bytes += op.parts->GrowthBytes(i, local->size(), op.layout.kind == DistinctParts::Kind::Text ? local->strings().bytes() : 0);
       if (op.num_partitions) work.chunk_bytes += std::min(local->size(), op.num_partitions + local->size() / op.chunk_rows) * op.chunk_rows * op.layout.row_stride;
     }
@@ -2003,12 +2008,12 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
       continue;
     }
     if (!op.num_partitions) {
-      // The first context gets what the others have.
+      // The first context gets what the others have. Its own texts stay where they are.
       const auto& first = workers_[0].ops[d].local;
       const auto more = own - (first ? first->size() : 0);
       work.tuples += own;
       const auto bytes = first ? texts ? first->strings().GrowthBytes(more) : first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1);
-      work.tasks.push_back({bytes + own_text, own});
+      work.tasks.push_back({bytes + moved_text, own});
       continue;
     }
     for (size_t p = 0; p < op.num_partitions; ++p) {

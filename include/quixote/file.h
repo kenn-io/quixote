@@ -21,7 +21,7 @@ class QUIXOTE_EXPORT RandomAccessFile {
   // Quixote asks for the size and the name when it plans a query. Nothing can interrupt these calls, so they must not
   // wait. A file can have up to INT64_MAX bytes.
   virtual uint64_t size() const = 0;
-  // What error messages call the file.
+  // What error messages call the file. ParquetScanOptions::hive_partitioning finds the folders in it.
   virtual std::string name() const { return {}; }
   // Fills all of `to` with the bytes from `offset` on, and returns how many it got. Any other number than to.size()
   // fails the query, and so does an exception, which reaches the caller as it is. The range is always inside of the

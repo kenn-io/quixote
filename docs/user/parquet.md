@@ -318,16 +318,17 @@ In Python, write `qe.scan_parquet("trips/*.parquet", union_by_name=True)`, and i
 
 - a column is `NULL` in the rows of a file that does not have it. This does not work for
   lists, structs and maps yet, so a query that reads one of them fails.
-- a column with several types gets the one that `UNION ALL` gives it: the wider integer,
-  `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
+- a column with several types gets the one that `UNION ALL` gives it: the wider integer, a
+  `DECIMAL` for an integer beside one, for two with other digits and for `UBIGINT` beside a signed
+  integer, `DOUBLE` for an integer beside a floating-point number, the finer unit of two timestamps or
   times, or a timestamp for a date beside one. Lengths of time get the finer unit as well.
 - a column that has no values in a file, and so no type, gets the type that it has in the others.
 - numbers never change without a word. If a file has 9007199254740993 and the column is a
   `DOUBLE`, which would make it 9007199254740992, a query that reads it fails. A file is read in
   pages, so it can fail as well if a condition leaves out that very row.
 
-Text beside a number, a decimal beside another type or with another scale, `UBIGINT` beside
-a signed integer, and lists, structs or maps with other types inside have no common type here.
+Text beside a number, a decimal beside a floating-point number, decimals that need more than 38
+digits together, and lists, structs or maps with other types inside have no common type here.
 Read these files apart, and cast the column in one of them:
 
 ```sql
@@ -338,6 +339,40 @@ SELECT code FROM 'new/*.parquet';
 
 `scan_parquet` without `union_by_name` needs `columns` if some of the columns differ, and fails
 without them.
+
+## Folders such as `year=2024`
+
+Many tools split a data set into folders that say what is in them, as in
+`trips/year=2024/month=05/a.parquet`. With `hive_partitioning`, each such folder is a column with the
+same value in all rows of the file:
+
+```sql
+SELECT year, count(*) AS trips
+FROM read_parquet('trips/**/*.parquet', hive_partitioning => true)
+WHERE year >= 2023
+GROUP BY year;
+```
+
+In Python, write `qe.scan_parquet("trips/**/*.parquet", hive_partitioning=True)`, and in C++ set
+`ParquetScanOptions::hive_partitioning`. The columns come behind those of the files, and in Python
+`columns=["year", "distance"]` can name them too. A condition on them skips the data of the other
+files, which the [profile](profiling.md) counts as skipped row groups. It still opens each file to
+read its description.
+
+- **Types.** The values of all files decide. If all are whole numbers, the column is a `BIGINT`. If all
+  are dates such as `2024-05-31`, it is a `DATE`. Anything else is text. So one folder
+  `year=unknown` beside `year=2024` makes all of them texts.
+- **Zeros in front.** `month=05` is the text `'05'`, because a postcode `01234` looks the same.
+  Write `month = '05'` or `CAST(month AS BIGINT) = 5`. If a month without such a zero is all there is,
+  as in `month=12`, it is a number.
+- **Missing values.** The folder `k=__HIVE_DEFAULT_PARTITION__` stands for `NULL`. Signs written as
+  `%2F` are read as what they stand for, here a slash.
+- **The files have a column with that name too.** You get the value of the folder.
+- **Paths that differ.** A query fails if one path has a folder `year=...` and another has none. With
+  `union_by_name => true` as well, `year` is `NULL` there. It still fails if such a file has a column
+  `year` of its own, because you would not see its values.
+
+Only folders count, not the name of the file, and only those with one `=`.
 
 ## Supported files
 

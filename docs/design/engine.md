@@ -738,6 +738,14 @@ more for each entry, and if there is memory for it. Ranks never leave the sort: 
 disk have texts. No row may have asked for an entry before, and one of the application can
 lead out of its texts. So `EntriesAreValid` looks at all entries of a dictionary first.
 
+A Parquet scan gives such numbers to a grouping, and to a sort that keeps all of its rows
+(`OutputState::sorts_all`). Each part of a file that a context reads has a dictionary of
+its own. In a sort it stays until the rows have gone out, so there can be as many as there
+are parts. The reader decides for each batch (`ColumnReader::PaysCoded`): for a sort, the
+dictionary and 4 bytes for each row may not be more than the texts of that part with their
+offsets. A sort with a limit gets texts, as its few rows could keep all dictionaries.
+What goes to disk or to the caller has its texts.
+
 A scan can compute a function of a text once for each entry of its dictionary
 (`ReadEntryValues`). A query that groups by `upper(t)` then asks the scan for one more
 column. It has the numbers of `t` and a dictionary of its own, or plain values for a

@@ -35,6 +35,10 @@ struct ValueEncoding {
   // whether they are days and those of the column ticks, and how often the unit of the column is a thousandth of theirs.
   bool integers : 1 = false, no_sign : 1 = false, days : 1 = false;
   uint8_t thousandths = 0;
+  // Whether the column is a DECIMAL and they are integers, or decimals with fewer digits behind the point: how many fewer, and whether
+  // their bytes begin with the highest one.
+  bool decimals : 1 = false, stored_big_endian : 1 = false;
+  uint8_t zeros = 0;
   // How many ticks of the column one of them is.
   int64_t factor() const {
     int64_t ticks = days ? 86400 : 1;
@@ -51,8 +55,8 @@ void WriteUuid(const std::byte* from, std::byte* to);
 // The width of an INT96, which only holds timestamps, of files from before there was a type for them.
 constexpr uint8_t kInt96Bytes = 12;
 // Turns the numbers of a file into those of a column of type `to_type`: integers into wider ones or DOUBLE, FLOAT into DOUBLE,
-// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, and days or ticks into those of a finer unit. False if a time does
-// not fit, or if a DOUBLE is not exactly the integer.
+// FLOAT16 into either of FLOAT and DOUBLE, INT96 into a timestamp, days or ticks into those of a finer unit, and integers or decimals
+// into decimals with more digits. False if a time or decimal does not fit, or if a DOUBLE is not exactly the integer.
 bool ConvertNumbers(Type to_type, const ValueEncoding&, std::span<const std::byte> from, std::byte* to);
 constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
@@ -144,6 +148,31 @@ class FooterColumns {
     const auto* kept = columns_[column].load(std::memory_order_acquire);
     return kept ? kept->ranges[group] : ReadRange(column, group);
   }
+  // Bounds of the values of each row group, side by side, for a column whose bounds are numbers of at most 64 bits. To choose the order of joins the
+  // planner goes through all row groups for each query, and in the ranges they lie far apart and as bytes.
+  struct Integers {
+    enum State : uint8_t { Unknown, Known, NoValue };
+    Type type;
+    std::vector<int64_t> low, high;
+    std::vector<State> states;
+    int64_t least = 0, greatest = 0;  // Of all row groups together.
+    State together = NoValue;         // Unknown if one of them is.
+    std::optional<MetadataCharge> charge;
+  };
+  // Those of a column as `type`. Null if they are there for another type. They are made when somebody asks for the first time, and with `only_kept`
+  // not even then.
+  const Integers* IntegersOf(size_t column, const Type& type, bool only_kept) const;
+  // What all row groups say together about a column that Keep() has kept, or null.
+  struct Together {
+    // As of one row group with the values that each of them may have, as far as they have bounds. What it does not exclude, none of them does.
+    // None if there is no such value.
+    std::optional<ColumnRange> shared;
+    int64_t nulls = 0;  // -1 if one of them does not say.
+  };
+  const Together* TogetherOf(size_t column) const {
+    const auto* kept = columns_[column].load(std::memory_order_acquire);
+    return kept ? &kept->together : nullptr;
+  }
   ColumnIndexes Indexes(size_t column, size_t group) const;
   bool has_bloom() const noexcept { return has_bloom_; }
   BloomCache* bloom_cache() const noexcept { return bloom_cache_.get(); }
@@ -160,6 +189,7 @@ class FooterColumns {
   };
   Extent ExtentOf(size_t column, size_t group) const;
   const Source& source(size_t column) const { return (*sources_)[column]; }
+  size_t groups() const { return rows_.size(); }
 
  private:
   // `counted` holds the same footer, and its bytes are part of the memory that it has reported.
@@ -169,6 +199,7 @@ class FooterColumns {
                 bool has_bloom, std::shared_ptr<BloomCache> bloom_cache);
   struct Column {
     std::vector<ColumnRange> ranges;
+    Together together;
     // The bounds side by side. In the footer they are too far apart to go through quickly.
     std::vector<char> bounds;
     std::optional<MetadataCharge> charge;
@@ -193,6 +224,7 @@ class FooterColumns {
   std::optional<MetadataCharge> charge_;
   mutable std::shared_ptr<HeldBytes> held_;  // See CountIn.
   std::unique_ptr<std::atomic<const Column*>[]> columns_;
+  std::unique_ptr<std::atomic<const Integers*>[]> integers_;
   bool has_bloom_ = false;
   std::shared_ptr<BloomCache> bloom_cache_;
 };
@@ -265,13 +297,13 @@ struct TableFile {
   size_t number = 0;  // its place in the list
   // What it calls each column of the scan, if not all files do that alike, see CommonColumns. Otherwise a column has the same name.
   const std::vector<std::optional<std::string>>* names = nullptr;
-  const std::string* path = nullptr;  // As the query has it, for `filename_column`.
+  const std::vector<Value>* behind = nullptr;  // Its values for the columns `behind` the others.
 };
-// With a `filename_column`, a last column of this name holds the path of each file.
+// The columns `behind` the others are in no file. Each file has one value for each of them in its TableFile.
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false, bool each_whole = false, const std::string& filename_column = {});
+                                        bool binary_as_string = false, bool each_whole = false, std::span<const Field> behind = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
@@ -280,10 +312,12 @@ struct PageSelection {
 };
 bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_t footer_start,
                    int64_t rows, std::pmr::vector<PageLocation>&);
-// `before_rest` runs if rows are left, before the pages of the columns behind the first `eager` ones are read.
+// `bounded` are the places in `columns` of those that the predicates, the filters and the hints ask about. `before_rest` runs if rows are
+// left, before the pages of the other columns are read.
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
-                 size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
+                 std::span<const size_t> bounded, std::span<const std::shared_ptr<const BoundExpr>> predicates,
+                 std::span<const ScanKeyFilter>, std::span<const std::shared_ptr<const BoundExpr>> hints, PageSelection&,
+                 int64_t begin, int64_t end,
                  const HiddenRows* hidden = nullptr,
                  const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);
@@ -291,6 +325,9 @@ bool ContradictoryRanges(const ScanProjection&);
 Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 // Of a column of this type. Nothing for UINT64 if it has numbers beyond INT64_MAX.
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding, const Type&);
+// Whether the bounds of a column can be numbers of at most 64 bits, by its type alone and as it is in a file.
+bool HasIntegerBounds(const Type&);
+inline bool HasIntegerBounds(const Type& type, ValueEncoding encoding) { return encoding.bytes > 0 && encoding.bytes <= 8 && HasIntegerBounds(type); }
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,
@@ -327,6 +364,9 @@ std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>
 // Whether the statistics prove that a condition is false for every row, and null for none.
 bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> columns, const BoundExpr& expr,
                  GroupStats* kept = nullptr);
+// Without the conditions that exclude no row group of the file, as far as that is known without a look at each.
+std::vector<std::shared_ptr<const BoundExpr>> ThatMayExclude(const FileLayout&, std::span<const size_t> filters,
+                                                              std::span<const std::shared_ptr<const BoundExpr>> predicates);
 // The first condition that excludes every row, according to the statistics.
 const BoundExpr* Excluding(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept = nullptr);

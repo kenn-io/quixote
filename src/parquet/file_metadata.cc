@@ -622,6 +622,23 @@ bool ToDoubles(std::span<const std::byte> from, std::byte* to) {
   return exact;
 }
 
+// False if a number has more digits than the type of the column. Then it has more than its own type allows, too.
+template <class Number>
+bool ToDecimals(const Type& type, const ValueEncoding& encoding, std::span<const std::byte> from, std::byte* to) {
+  const auto factor = DecimalPower(encoding.zeros), limit = DecimalPower(type.precision() - encoding.zeros);
+  const auto mask = encoding.no_sign ? (Int128{1} << (8 * encoding.stored)) - 1 : Int128{-1};
+  bool fit = true;
+  for (size_t i = 0; i < from.size() / encoding.stored; ++i) {
+    const std::string_view bytes(reinterpret_cast<const char*>(from.data()) + i * encoding.stored, encoding.stored);
+    const auto value = DecodeBound(bytes, encoding.stored_big_endian) & mask;
+    const bool fits = value < limit && value > -limit;
+    fit &= fits;
+    const auto number = static_cast<Number>(fits ? value * factor : 0);
+    std::memcpy(to + i * sizeof(number), &number, sizeof(number));
+  }
+  return fit;
+}
+
 template <class Whole>
 bool ToFinerTicks(int64_t factor, std::span<const std::byte> from, std::byte* to) {
   bool fit = true;
@@ -652,6 +669,7 @@ void WriteUuid(const std::byte* from, std::byte* to) {
 
 bool ConvertNumbers(Type to_type, const ValueEncoding& encoding, std::span<const std::byte> from, std::byte* to) {
   const auto stored = encoding.stored;
+  if (encoding.decimals) return encoding.bytes == sizeof(int64_t) ? ToDecimals<int64_t>(to_type, encoding, from, to) : ToDecimals<Int128>(to_type, encoding, from, to);
   if (stored == kInt96Bytes) return ConvertInt96(to_type.unit(), from, to);
   if (const auto factor = encoding.factor(); factor != 1) return stored == sizeof(int32_t) ? ToFinerTicks<int32_t>(factor, from, to) : ToFinerTicks<int64_t>(factor, from, to);
   if (encoding.integers) {
@@ -690,6 +708,25 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const std::optional<std
   return std::pair{low, high};
 }
 }  // namespace
+
+bool HasIntegerBounds(const Type& type) {
+  switch (type.id()) {
+    case TypeId::Int8:
+    case TypeId::Int16:
+    case TypeId::Int32:
+    case TypeId::Int64:
+    case TypeId::Date32:
+    case TypeId::kDate64:
+    case TypeId::Timestamp:
+    case TypeId::kTime32:
+    case TypeId::kTime64:
+    case TypeId::kDuration:
+    case TypeId::Decimal128:
+      return true;
+    default:
+      return false;
+  }
+}
 
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding, const Type& type) {
   return IntegerBounds(stats.lower, stats.upper, encoding, type);
@@ -857,7 +894,7 @@ struct BoundSizes { size_t stored, converted; };
 BoundSizes SizesOfBound(Type type, const ValueEncoding& encoding) {
   if (encoding.uuid) return {kUuidBytes, encoding.fixed_length()};
   if (!encoding.stored) return {0, 0};
-  return {encoding.stored, type == Type::Float32 ? sizeof(float) : sizeof(int64_t)};
+  return {encoding.stored, encoding.decimals ? encoding.bytes : type == Type::Float32 ? sizeof(float) : sizeof(int64_t)};
 }
 
 // Nothing for a bound that the column cannot hold. Then the file has a value that is an error, or a bound that is none of its values.
@@ -938,19 +975,21 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
 }
 
 void SelectPages(const File& file, const FileLayout& layout, const RowGroup& group,
-                 std::span<const size_t> selected, size_t eager,
-                 std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
+                 std::span<const size_t> selected, std::span<const size_t> bounded,
+                 std::span<const std::shared_ptr<const BoundExpr>> predicates, std::span<const ScanKeyFilter> keys,
+                 std::span<const std::shared_ptr<const BoundExpr>> hints, PageSelection& out, int64_t begin, int64_t limit,
                  const HiddenRows* hidden, const std::function<void()>& before_rest) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
-  filters.reserve(eager);
+  const auto places = bounded.empty() ? 0 : std::ranges::max(bounded) + 1;
+  filters.reserve(places);
+  while (filters.size() < places) filters.emplace_back(resource);
   out.locations.resize(selected.size());
   bool indexed = false;
-  for (size_t i = 0; i < eager; ++i) {
+  for (const auto i : bounded) {
     const auto c = selected[i];
     const auto& chunk = group.Column(c);
-    auto& f = filters.emplace_back(resource);
+    auto& f = filters[i];
     const auto& indexes = group.Indexes(c);
     if (indexes.bounds.valid(layout.footer_start) &&
         ReadLocations(file, chunk, indexes, layout.footer_start, group.rows, out.locations[i]) &&
@@ -968,7 +1007,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   uint64_t runtime_pruned = 0;
   for (int64_t start = begin; start < limit;) {
     int64_t end = limit;
-    for (size_t i = 0; i < eager; ++i) {
+    for (const auto i : bounded) {
       auto& f = filters[i];
       if (f.stats.empty()) continue;
       const auto& pages = out.locations[i];
@@ -977,7 +1016,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       end = std::min(end, page.first_row + page.rows);
     }
     const auto rows = end - start;
-    for (size_t i = 0; i < eager; ++i) {
+    for (const auto i : bounded) {
       auto& f = filters[i];
       auto& stats = f.segment;
       if (!f.stats.empty()) stats = f.stats[f.page];
@@ -1000,6 +1039,10 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       if (s.all_null) match = false;
       if (const auto bounds = IntegerBounds(s.lower, s.upper, layout.encodings[c], layout.schema.fields[c].type);
           bounds && !key.filter->MayMatchRange(bounds->first, bounds->second)) match = false;
+    }
+    for (const auto& hint : hints) {
+      const auto result = Matches(*hint, layout, rows, selected, stats_at);
+      if (result && !*result) match = false;
     }
     if (static_match && !match)
       runtime_pruned += rows - (hidden ? hidden->Count(group.ordinal + start, group.ordinal + end) : 0);
@@ -1083,9 +1126,50 @@ Int128 ValueWithinBounds(const ColumnRange& stats, ValueEncoding encoding) {
   return 0;
 }
 
+namespace {
+// The statistics of the columns of a condition: those of a row group, or without one what all of the file have in common. One type for
+// both, or Matches() would be there twice.
+struct StatsOfFilters {
+  std::span<const size_t> filters;
+  const FileLayout& file;
+  const RowGroup* group = nullptr;
+  GroupStats* kept = nullptr;
+  ColumnRange operator()(size_t slot) const {
+    if (kept) return kept->Column(filters[slot]);
+    return group ? group->Column(filters[slot]) : *file.columns->TogetherOf(filters[slot])->shared;
+  }
+};
+}  // namespace
+
+// Whether a condition reads a part of a text. A bound that is cut inside of a character says nothing about that, and the one of each row group
+// has to be looked at.
+static bool ReadsPartOfText(const BoundExpr& expr) {
+  CheckStack();
+  const auto reads = [](const auto& part) { return part && ReadsPartOfText(*part); };
+  return expr.op == Op::Substr || expr.op == Op::Left || reads(expr.left) || reads(expr.right) || reads(expr.otherwise) || std::ranges::any_of(expr.fields, reads);
+}
+
+// Whether a condition can be tested by statistics at all depends on its form alone. So one that is dropped here has an answer in each row group,
+// and could not have kept the conditions behind it from counting, see Excluding().
+std::vector<std::shared_ptr<const BoundExpr>> ThatMayExclude(const FileLayout& file, std::span<const size_t> filters,
+                                                              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+  std::vector<std::shared_ptr<const BoundExpr>> out(predicates.begin(), predicates.end());
+  std::erase_if(out, [&](const auto& expr) {
+    bool known = !ReadsPartOfText(*expr);
+    VisitColumnRefs(*expr, [&](size_t slot) {
+      const auto* together = file.columns->TogetherOf(filters[slot]);
+      known = known && together && together->shared;
+    });
+    if (!known) return false;
+    const auto possible = Matches(*expr, file, 2, filters, StatsOfFilters{filters, file});
+    return possible && *possible;
+  });
+  return out;
+}
+
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
-  const auto stats_at = [&](size_t slot) { return kept ? kept->Column(filters[slot]) : group.Column(filters[slot]); };
+  const StatsOfFilters stats_at{filters, file, &group, kept};
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     // A condition behind this one counts too, unless this one can fail: then its rows have to be computed.
@@ -2028,6 +2112,15 @@ void ReadAs(const Type& want, const Type& type, ValueEncoding& encoding) {
   const auto same = [](const Type& a, const Type& b) { return a.integer_bits() == b.integer_bits() || std::max(a.integer_bits(), b.integer_bits()) <= 32; };
   // Texts and bytes with wider offsets and a time in another zone are the same in the file.
   if (TypeForBoth(want, type) == want || (type.integer_bits() && want.integer_bits() && same(type, want))) return;
+  if (want.id() == TypeId::Decimal128 && (type.integer_bits() || type.id() == TypeId::Decimal128)) {
+    const bool no_sign = type == Type::UInt32 || type == Type::UInt64;
+    const auto zeros = want.scale() - (type.integer_bits() ? 0 : type.scale());
+    // An integer with a sign has the same bytes as a decimal without digits behind the point.
+    if (zeros || no_sign)
+      encoding = {.bytes = uint8_t(want.precision() <= 18 ? sizeof(int64_t) : sizeof(Int128)), .big_endian = false, .stored = encoding.bytes, .no_sign = no_sign,
+                  .decimals = true, .stored_big_endian = encoding.big_endian, .zeros = static_cast<uint8_t>(zeros)};
+    return;
+  }
   const auto time = [](const Type& t) { return t == Type::Date32 || t.id() == TypeId::Timestamp; };
   const bool known = type.integer_bits() ? want == Type::Float64 || (want == Type::Int64 && type.integer_bits() < 64) : (time(type) && want.id() == TypeId::Timestamp) || (type.is_time() && want.is_time()) || (type.is_duration() && want.is_duration());
   if (!known) throw EngineError(ErrorCode::Internal, "a Parquet column of type " + type.ToString() + " cannot be read as " + want.ToString());
@@ -2272,7 +2365,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
       if (leaf >= leaves.size() || plan->slots[leaf] == SIZE_MAX)
         throw EngineError(ErrorCode::Internal, "Parquet field does not match its schema");
       // The bounds of INT96 are not used, because writers did not agree on their order.
-      const bool type_order = parsed.column_orders.size() == leaves.size() && encodings[l].stored != kInt96Bytes &&
+      const bool type_order = parsed.column_orders.size() == leaves.size() && (encodings[l].decimals || encodings[l].stored != kInt96Bytes) &&
           parsed.column_orders[leaf].__isset.TYPE_ORDER &&
           !parsed.column_orders[leaf].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[leaf].__isset.INT96_TIMESTAMP_ORDER;
@@ -2408,10 +2501,15 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
       result.encodings[c] = made_up[c]->encoding();
     }
   }
-  if (file && file->path) {
+  if (file && file->behind) {
     made_up.resize(result.schema.fields.size());
-    made_up.back() = std::make_shared<const ConstantColumn>(Value::Utf8(*file->path), ledger);
-    result.encodings.back() = made_up.back()->encoding();
+    auto c = made_up.size() - file->behind->size();
+    for (const auto& value : *file->behind) {
+      made_up[c] = std::make_shared<const ConstantColumn>(value, ledger);
+      result.schema.fields[c].nullable = value.is_null();
+      result.encodings[c] = made_up[c]->encoding();
+      ++c;
+    }
   }
   result.columns = std::make_shared<const FooterColumns>(std::move(footer.bytes), footer.length, schema.sources,
       std::move(decoded.rows), std::move(decoded.positions), std::move(made_up), ledger, decoded.has_bloom);
@@ -2490,7 +2588,7 @@ Footer FooterReader::Read(const File& file) {
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
                                         const TableColumns* table, std::span<const TableFile> table_files, bool binary_as_string,
-                                        bool each_whole, const std::string& filename_column) {
+                                        bool each_whole, std::span<const Field> behind) {
   const bool require_all = !columns && !table;
   // Of the file that comes next.
   const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
@@ -2572,15 +2670,15 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
       const auto* unread = files.empty() || each_whole ? nullptr : files.front().unread.get();
       auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, fresh->schema, share, table,
                                   ids_of(files.size()), unread, binary_as_string, names_of(files.size()));
-      if (!filename_column.empty()) AddMadeUp(fresh->schema, {filename_column, Type::Utf8, false});
+      for (const auto& field : behind) AddMadeUp(fresh->schema, field);
       return Assemble(std::move(footer), std::move(decoded), fresh->schema, fresh->schema.rows, ledger, table, file_of(files.size()));
     }));
     if (known.size() == kMostKnown) known.pop_back();
     known.insert(known.begin(), std::move(fresh));
     if (!columns && !table && !each_whole) {
       columns.emplace();
-      for (const auto& field : files.front().schema.fields) columns->push_back(field.name);
-      if (!filename_column.empty()) columns->pop_back();
+      const auto& fields = files.front().schema.fields;
+      for (const auto& field : std::span(fields).first(fields.size() - behind.size())) columns->push_back(field.name);
     }
   }
   return files;
@@ -2710,6 +2808,7 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
       rows_(std::move(rows)), positions_(std::move(positions)), made_up_(std::move(made_up)),
       slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())),
+      integers_(std::make_unique<std::atomic<const Integers*>[]>(sources_->size())),
       has_bloom_(has_bloom),
       bloom_cache_(bloom_cache ? std::move(bloom_cache) : (has_bloom ? std::make_shared<BloomCache>(ledger_) : nullptr)) {
   size_t bound_bytes = 0;
@@ -2739,8 +2838,10 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
 
 void FooterColumns::CountIn(std::shared_ptr<HeldBytes> held) const {
   auto bytes = charge_ ? charge_->bytes() : 0;
-  for (size_t c = 0; c < sources_->size(); ++c)
+  for (size_t c = 0; c < sources_->size(); ++c) {
     if (const auto* kept = columns_[c].load(std::memory_order_acquire); kept && kept->charge) bytes += kept->charge->bytes();
+    if (const auto* kept = integers_[c].load(std::memory_order_acquire); kept && kept->charge) bytes += kept->charge->bytes();
+  }
   held->Add(bytes);
   if (bloom_cache_) bloom_cache_->CountIn(held);
   held_ = std::move(held);
@@ -2769,7 +2870,10 @@ bool FooterColumns::IsFooterOf(const File& file) const {
 }
 
 FooterColumns::~FooterColumns() {
-  for (size_t c = 0; c < sources_->size(); ++c) delete columns_[c].load(std::memory_order_relaxed);
+  for (size_t c = 0; c < sources_->size(); ++c) {
+    delete columns_[c].load(std::memory_order_relaxed);
+    delete integers_[c].load(std::memory_order_relaxed);
+  }
 }
 
 ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
@@ -2864,6 +2968,48 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
   return extent;
 }
 
+// See FooterColumns::Together. The row groups without any value have nothing to say here.
+static FooterColumns::Together Combine(const FooterColumns::Source& source, std::span<const ColumnRange> ranges, std::span<const int64_t> rows) {
+  const auto less = [&](std::string_view a, std::string_view b) {
+    if (source.type.has_byte_offsets()) return a < b;
+    const auto x = DecodeBound(a, source.encoding.big_endian), y = DecodeBound(b, source.encoding.big_endian);
+    if (source.type == Type::Float64) return std::bit_cast<double>(static_cast<int64_t>(x)) < std::bit_cast<double>(static_cast<int64_t>(y));
+    if (source.type == Type::Float32) return std::bit_cast<float>(static_cast<int32_t>(x)) < std::bit_cast<float>(static_cast<int32_t>(y));
+    return x < y;
+  };
+  const auto is_nan = [&](std::string_view bound) {
+    const auto x = DecodeBound(bound, source.encoding.big_endian);
+    if (source.type == Type::Float64) return std::isnan(std::bit_cast<double>(static_cast<int64_t>(x)));
+    return source.type == Type::Float32 && std::isnan(std::bit_cast<float>(static_cast<int32_t>(x)));
+  };
+  // A NaN, or a bound of any other size, says nothing about a row group, and it is not worth a case of its own here.
+  const auto fits = [&](const std::optional<std::string_view>& bound) {
+    if (!bound || source.type.has_byte_offsets()) return true;
+    return source.encoding.bytes && bound->size() == source.encoding.bytes && !is_nan(*bound);
+  };
+  FooterColumns::Together out;
+  ColumnRange shared{};
+  bool comparable = !source.type.is_nested() && !source.type.is_unsigned_integer() && source.type != Type::Boolean;
+  bool any_without = false, any_unknown = false, any_without_nan = false;
+  for (size_t g = 0; g < ranges.size(); ++g) {
+    if (rows[g] <= 0) continue;
+    const auto& range = ranges[g];
+    out.nulls = range.null_count < 0 || out.nulls < 0 ? -1 : out.nulls + range.null_count;
+    any_without |= range.null_count == 0;
+    any_unknown |= range.null_count < 0;
+    any_without_nan |= range.nan_count == 0;
+    const bool only_nan = range.null_count >= 0 && range.nan_count == rows[g] - range.null_count;  // Or only NULLs.
+    comparable = comparable && range.null_count != rows[g] && !only_nan && fits(range.lower) && fits(range.upper);
+    if (!comparable) continue;
+    if (range.lower && (!shared.lower || less(*shared.lower, *range.lower))) shared.lower = range.lower;
+    if (range.upper && (!shared.upper || less(*range.upper, *shared.upper))) shared.upper = range.upper;
+  }
+  shared.null_count = any_without ? 0 : any_unknown ? -1 : 1;  // Of two rows.
+  shared.nan_count = any_without_nan ? 0 : -1;
+  if (comparable && !(shared.lower && shared.upper && less(*shared.upper, *shared.lower))) out.shared = shared;
+  return out;
+}
+
 void FooterColumns::Keep(size_t c) const {
   if (columns_[c].load(std::memory_order_acquire) || MadeUp(c)) return;
   auto column = std::make_unique<Column>();
@@ -2881,6 +3027,7 @@ void FooterColumns::Keep(size_t c) const {
       column->bounds.insert(column->bounds.end(), (*bound)->begin(), (*bound)->end());
       *bound = std::string_view(at, (*bound)->size());
     }
+  column->together = Combine((*sources_)[c], column->ranges, rows_);
   if (ledger_)
     column->charge.emplace(ledger_, sizeof(Column) + column->ranges.capacity() * sizeof(ColumnRange) + bytes);
   // Another thread may have kept the column in the meantime. Then drop this copy.
@@ -2888,6 +3035,40 @@ void FooterColumns::Keep(size_t c) const {
   if (!columns_[c].compare_exchange_strong(none, column.get(), std::memory_order_release, std::memory_order_relaxed)) return;
   const auto* kept = column.release();
   if (held_ && kept->charge) held_->Add(kept->charge->bytes());
+}
+
+const FooterColumns::Integers* FooterColumns::IntegersOf(size_t c, const Type& type, bool only_kept) const {
+  if (const auto* kept = integers_[c].load(std::memory_order_acquire)) return kept->type == type ? kept : nullptr;
+  const auto& source = (*sources_)[c];
+  if (only_kept || MadeUp(c) || !HasIntegerBounds(source.type, source.encoding)) return nullptr;
+  auto made = std::make_unique<Integers>();
+  made->type = type;
+  made->low.resize(rows_.size());
+  made->high.resize(rows_.size());
+  made->states.resize(rows_.size());
+  for (size_t g = 0; g < rows_.size(); ++g) {
+    const auto range = Range(c, g);
+    if (rows_[g] <= 0 || range.null_count == rows_[g]) {
+      made->states[g] = Integers::NoValue;
+    } else if (const auto bounds = IntegerBounds(range, source.encoding, type)) {
+      std::tie(made->low[g], made->high[g]) = *bounds;
+      made->states[g] = Integers::Known;
+      if (made->together == Integers::Unknown) continue;
+      made->least = made->together == Integers::Known ? std::min(made->least, bounds->first) : bounds->first;
+      made->greatest = made->together == Integers::Known ? std::max(made->greatest, bounds->second) : bounds->second;
+      made->together = Integers::Known;
+    } else {
+      made->together = Integers::Unknown;
+    }
+  }
+  if (ledger_) made->charge.emplace(ledger_, sizeof(Integers) + rows_.size() * (2 * sizeof(int64_t) + sizeof(Integers::State)));
+  // Another thread may have been faster. Then take its bounds, which can be of another type.
+  const Integers* none = nullptr;
+  if (!integers_[c].compare_exchange_strong(none, made.get(), std::memory_order_acq_rel, std::memory_order_acquire))
+    return none->type == type ? none : nullptr;
+  const auto* kept = made.release();
+  if (held_ && kept->charge) held_->Add(kept->charge->bytes());
+  return kept;
 }
 
 FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,

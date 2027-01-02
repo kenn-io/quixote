@@ -64,6 +64,10 @@ def test_parquet_columns_by_name(tmp_path):
         assert pa.table(session.scan_parquet(tmp_path / "bytes.parquet", binary_as_string=True).collect()).to_pydict() == {"b": ["x"]}
         both = session.scan_parquet([tmp_path / "t.parquet", tmp_path / "bytes.parquet"], columns=["a"], union_by_name=True)
         assert pa.table(both.collect()).to_pydict() == {"a": [1, 2, None]}
+        (tmp_path / "year=2024").mkdir()
+        (tmp_path / "bytes.parquet").rename(tmp_path / "year=2024/bytes.parquet")
+        found = session.scan_parquet(tmp_path / "year=2024", columns=["year"], hive_partitioning=True)
+        assert pa.table(found.collect()).to_pydict() == {"year": [2024]}
         bloom = tmp_path / "bloom.parquet"
         query.sink_parquet(bloom, bloom_filter_columns=["a"], bloom_filter_false_positive_ratio=0.01, bloom_filter_max_bytes=1024)
         assert pa.table(session.scan_parquet(bloom).collect()).to_pydict() == {"c": [0.5, 1.5], "a": [1, 2]}

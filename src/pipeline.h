@@ -95,6 +95,7 @@ class TakesRows {
 };
 // If a test sets this, so many batches go to the channel although the next step could take them, as if it was not ready yet.
 inline std::atomic<int> batches_for_channel{0};
+struct JoinTextKeys;
 struct OutputState {
   std::weak_ptr<TakesRows> taker;  // The next step, if it can be one of these. Set during planning, see LetTake.
   size_t taken_by = 0;             // How many steps before this output can take rows from each other.
@@ -110,6 +111,7 @@ struct OutputState {
   // Set during planning. The query has no other stage, and the result goes to the caller.
   bool only_stage = false;
   std::shared_ptr<const SourceTexts> texts;  // of the query, which can be gone while it runs
+  std::shared_ptr<JoinTextKeys> text_keys;   // of the join that reads this on its left side, and of those above
   QueryProfiler* profiler = nullptr;
   ProfileSlot* op = nullptr;
   ProfileSlot* op_above = nullptr;  // The step after this one, if that is known before `op`.
@@ -239,6 +241,9 @@ struct OutputState {
   // The texts that the consumer only hands on, for the rows that it keeps. Then it takes the numbers of dictionary entries, too, and
   // writes the texts of these rows out. Empty if there are none.
   std::vector<bool> gathers_text;
+  // Whether these go to a sort that keeps all of its rows. Then a file can give their numbers, too: each part of it has a dictionary of
+  // its own, and that stays for as long as one of its rows does. With a limit, a few rows could keep them all.
+  bool sorts_all = false;
   // Set during planning. The consumer never writes out the texts of a whole batch that come as numbers: a sort or a grouping, or a join that
   // hands them on to such a step. Then such a text counts as the number that it is.
   bool keeps_numbers = false;

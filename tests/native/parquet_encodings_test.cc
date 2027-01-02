@@ -123,6 +123,32 @@ void EveryCompression(Codec codec, const char* name, std::span<KindRows, 2> with
   }
 }
 
+// The reader moves values to their rows in blocks of 64: without a NULL, with nothing else, and with some. So a page is longer here
+// than several blocks, and it ends inside of one.
+void NullsHereAndThere() {
+  Random random(7);
+  const std::pair<const char*, Keep> places[] = {{"few", [&](size_t) { return random() % 100 == 0; }}, {"half", [&](size_t) { return random() % 2 == 0; }},
+                                                 {"most", [&](size_t) { return random() % 50 != 0; }}, {"in long stretches", [](size_t i) { return i / 130 % 2 == 1; }}};
+  for (const auto& [name, is_null] : places) {
+    for (size_t turn = 0; turn < 3; ++turn) {
+      auto rows = AnyRows(kRows, kRows, false, random());
+      for (size_t c = 1; c < rows.columns.size(); ++c) {
+        auto& column = rows.columns[c];
+        column.type.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
+        column.page_rows = 0;
+        std::vector<Coding> possible;
+        std::ranges::copy_if(kCodings, std::back_inserter(possible), [&](Coding coding) { return CodingFor(column.type, coding) == coding; });
+        column.coding = possible[(c + turn) % possible.size()];
+        for (size_t i = 0; i < kRows; ++i)
+          if (is_null(i)) column.values[i] = rows.cells[c][i] = std::nullopt;
+      }
+      Session session(MakeTestRuntime({.cpu_threads = 3, .io_threads = 2}));
+      session.RegisterQuery("t", ScanParquet(session, {InMemory(MakeFile(rows.columns, {.version_2 = turn == 1, .runs = turn == 2}))}));
+      CheckRows(session, rows, std::string("NULL: ") + name + ", turn " + std::to_string(turn), 3);
+    }
+  }
+}
+
 // Only a query that reads the column fails, and it says which compression it is.
 void UnknownCompressions() {
   for (const auto& [codec, name] : {std::pair{3, "LZO"}, {5, "LZ4"}, {42, "42"}}) {
@@ -242,6 +268,7 @@ int main() {
     for (const bool version_2 : {false, true}) RUN(EveryType(coding, version_2));
   std::array without_and_with_nulls{AnyRows(kRows, kGroup, false, 1), AnyRows(kRows, kGroup, true, 2)};
   for (const auto& [codec, name] : {std::pair{Codec::SNAPPY, "snappy"}, {Codec::GZIP, "gzip"}, {Codec::LZ4_RAW, "lz4"}, {Codec::ZSTD, "zstd"}, {Codec::BROTLI, "brotli"}}) RUN(EveryCompression(codec, name, without_and_with_nulls));
+  RUN(NullsHereAndThere());
   RUN(UnknownCompressions());
   RUN(RunsOfEveryLength());
   RUN(OurWriter());

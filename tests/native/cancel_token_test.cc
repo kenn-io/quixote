@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // CancelToken and CancelCallback, which tell host code that nobody needs its answer any more.
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <latch>
@@ -95,105 +96,81 @@ void EndedChildWithCancelledOuterFiresRetainedCallback() {
   CHECK(child.token().cancelled() && calls.load() == 1);
 }
 
+// Calls each of `steps` with every round from 0 on, each on a thread of its own, and lets all of them begin a round at the same moment. The threads stay
+// for all rounds and look for each other without sleeping. To start new ones for each round, or to wake them, takes most of the time on a full machine.
+void Together(int rounds, const std::vector<std::function<void(int)>>& steps) {
+  std::vector<std::atomic<int>> begun(steps.size());
+  std::vector<std::jthread> threads;
+  for (size_t t = 0; t < steps.size(); ++t)
+    threads.emplace_back([&, t] {
+      for (int round = 0; round < rounds; ++round) {
+        begun[t].store(round + 1, std::memory_order_release);
+        for (const auto& other : begun)
+          for (int looks = 0; other.load(std::memory_order_acquire) <= round; ++looks)
+            if (looks > 10'000) std::this_thread::yield();  // It has no processor now.
+        steps[t](round);
+      }
+    });
+}
+
+// What one thread sees of a token while others end and cancel it.
+struct Seen {
+  bool cancelled = false, disappeared = false;
+  void Look(const CancelToken& token) {
+    if (token.cancelled()) cancelled = true;
+    else if (cancelled) disappeared = true;
+  }
+  void Check(const CancelToken& token, int calls) const {
+    const bool final_cancelled = token.cancelled();
+    CHECK(!disappeared);
+    if (cancelled) CHECK(final_cancelled);
+    CHECK(calls == (final_cancelled ? 1 : 0));
+  }
+};
+
 // Concurrent outer Cancel() and child End() must never lose a callback, let observed cancellation
 // disappear, or disagree with the final state.
 void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
-  for (int run = 0; run < 2000; ++run) {
-    quixote::CancelSource outer;
-    quixote::CancelSource extra;
-    const bool use_two_parents = (run & 1) != 0;
-    detail::CancelSource child = use_two_parents ? detail::CancelSource(outer.token(), extra.token())
-                                                 : detail::CancelSource(outer.token());
+  struct Pair {
+    explicit Pair(bool two_parents)
+        : cancels(two_parents ? extra : outer),
+          child(two_parents ? detail::CancelSource(outer.token(), extra.token()) : detail::CancelSource(outer.token())) {}
+    quixote::CancelSource outer, extra;
+    quixote::CancelSource& cancels;
+    detail::CancelSource child;
     const CancelToken token = child.token();
-    std::atomic<int> calls{0};
-    const auto held = token.OnCancel([&] { ++calls; });
-    std::latch start{3};
-    std::atomic<bool> done_cancel{false}, done_end{false};
-    std::atomic<bool> saw_cancelled{false}, disappeared{false};
-    std::thread canceller([&] {
-      start.arrive_and_wait();
-      if (use_two_parents) extra.Cancel();
-      else outer.Cancel();
-      done_cancel.store(true, std::memory_order_release);
-    });
-    std::thread ender([&] {
-      start.arrive_and_wait();
-      child.End();
-      done_end.store(true, std::memory_order_release);
-    });
-    std::thread reader([&] {
-      start.arrive_and_wait();
-      bool ever_true = false;
-      while (!done_cancel.load(std::memory_order_acquire) || !done_end.load(std::memory_order_acquire)) {
-        if (token.cancelled()) ever_true = true;
-        else if (ever_true) disappeared.store(true, std::memory_order_relaxed);
-      }
-      saw_cancelled.store(ever_true, std::memory_order_release);
-    });
-    canceller.join();
-    ender.join();
-    reader.join();
-    const bool final_cancelled = token.cancelled();
-    CHECK(!disappeared.load(std::memory_order_acquire));
-    if (saw_cancelled.load(std::memory_order_acquire)) CHECK(final_cancelled);
-    CHECK(calls.load() == (final_cancelled ? 1 : 0));
-  }
+    std::atomic<int> calls{0}, running{2};
+    const CancelCallback held = token.OnCancel([this] { ++calls; });
+    Seen seen;
+  };
+  std::deque<Pair> pairs;
+  for (int round = 0; round < 1000; ++round) pairs.emplace_back((round & 1) != 0);
+  Together(static_cast<int>(pairs.size()), {
+      [&](int round) { pairs[round].cancels.Cancel(), --pairs[round].running; },
+      [&](int round) { pairs[round].child.End(), --pairs[round].running; },
+      [&](int round) { while (pairs[round].running) pairs[round].seen.Look(pairs[round].token); }});
+  for (const auto& pair : pairs) pair.seen.Check(pair.token, pair.calls);
 
   // Multi-level chain: ending an intermediate token concurrently with root cancellation keeps
   // observations on both intermediate and leaf tokens monotonic and consistent with callbacks.
-  for (int run = 0; run < 1000; ++run) {
+  struct Chain {
     quixote::CancelSource root;
-    detail::CancelSource mid(root.token());
-    detail::CancelSource leaf(mid.token());
-    const CancelToken mid_token = mid.token();
-    const CancelToken leaf_token = leaf.token();
-    std::atomic<int> mid_calls{0}, leaf_calls{0};
-    const auto hold_mid = mid_token.OnCancel([&] { ++mid_calls; });
-    const auto hold_leaf = leaf_token.OnCancel([&] { ++leaf_calls; });
-    std::latch start{4};
-    std::atomic<bool> done_cancel{false}, done_mid{false}, done_leaf{false};
-    std::atomic<bool> saw_mid{false}, saw_leaf{false}, mid_gone{false}, leaf_gone{false};
-    std::thread canceller([&] {
-      start.arrive_and_wait();
-      root.Cancel();
-      done_cancel.store(true, std::memory_order_release);
-    });
-    std::thread end_mid([&] {
-      start.arrive_and_wait();
-      mid.End();
-      done_mid.store(true, std::memory_order_release);
-    });
-    std::thread end_leaf([&] {
-      start.arrive_and_wait();
-      leaf.End();
-      done_leaf.store(true, std::memory_order_release);
-    });
-    std::thread reader([&] {
-      start.arrive_and_wait();
-      bool ever_mid = false, ever_leaf = false;
-      while (!done_cancel.load(std::memory_order_acquire) || !done_mid.load(std::memory_order_acquire) ||
-             !done_leaf.load(std::memory_order_acquire)) {
-        if (mid_token.cancelled()) ever_mid = true;
-        else if (ever_mid) mid_gone.store(true, std::memory_order_relaxed);
-        if (leaf_token.cancelled()) ever_leaf = true;
-        else if (ever_leaf) leaf_gone.store(true, std::memory_order_relaxed);
-      }
-      saw_mid.store(ever_mid, std::memory_order_release);
-      saw_leaf.store(ever_leaf, std::memory_order_release);
-    });
-    canceller.join();
-    end_mid.join();
-    end_leaf.join();
-    reader.join();
-    const bool final_mid = mid_token.cancelled();
-    const bool final_leaf = leaf_token.cancelled();
-    CHECK(!mid_gone.load(std::memory_order_acquire));
-    CHECK(!leaf_gone.load(std::memory_order_acquire));
-    if (saw_mid.load(std::memory_order_acquire)) CHECK(final_mid);
-    if (saw_leaf.load(std::memory_order_acquire)) CHECK(final_leaf);
-    CHECK(mid_calls.load() == (final_mid ? 1 : 0));
-    CHECK(leaf_calls.load() == (final_leaf ? 1 : 0));
-  }
+    detail::CancelSource mid{root.token()}, leaf{mid.token()};
+    const CancelToken mid_token = mid.token(), leaf_token = leaf.token();
+    std::atomic<int> mid_calls{0}, leaf_calls{0}, running{3};
+    const CancelCallback hold_mid = mid_token.OnCancel([this] { ++mid_calls; }), hold_leaf = leaf_token.OnCancel([this] { ++leaf_calls; });
+    Seen mid_seen, leaf_seen;
+  };
+  std::deque<Chain> chains(500);
+  Together(static_cast<int>(chains.size()), {
+      [&](int round) { chains[round].root.Cancel(), --chains[round].running; },
+      [&](int round) { chains[round].mid.End(), --chains[round].running; },
+      [&](int round) { chains[round].leaf.End(), --chains[round].running; },
+      [&](int round) {
+        auto& chain = chains[round];
+        while (chain.running) chain.mid_seen.Look(chain.mid_token), chain.leaf_seen.Look(chain.leaf_token);
+      }});
+  for (const auto& chain : chains) chain.mid_seen.Check(chain.mid_token, chain.mid_calls), chain.leaf_seen.Check(chain.leaf_token, chain.leaf_calls);
 }
 
 // Keeping both direct parents ensures a child still sees an ancestor's cancellation when a

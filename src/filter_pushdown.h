@@ -14,7 +14,8 @@ void MoveFiltersIntoUnions(JoinChild& root, std::vector<SharedProducer>& produce
 // Copies conditions on the keys of a grouping to the tables and files below it, so that rows of groups that nobody
 // wants are not grouped. The conditions themselves stay where they are. Only those are copied that are sure to drop
 // enough rows for the time that they take. But if a value can fail below a condition, the condition moves to the lowest
-// such value that it can reach, whatever that costs: it is no error if a value fails in a row that is not wanted.
+// such value that it can reach, whatever that costs: it is no error if a value fails in a row that is not wanted. One on the
+// keys by which a window divides its rows moves below the window in any case, because that saves the sort.
 void PushFiltersBelowGroupings(JoinChild& root, std::vector<SharedProducer>& producers);
 // What conditions on the rows of these stages, the last one first, say about the rows that the stages read.
 WaitingConditions BelowStages(std::span<const std::shared_ptr<const BoundPlan>> stages, WaitingConditions conditions);

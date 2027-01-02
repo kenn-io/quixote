@@ -24,7 +24,7 @@ shop int32  a decimal128(38, 4)  b decimal128(38, 5)  c float64  d decimal128(38
 2           2.6123               0.33868              0.6607     0.8051
 NULL        -2.4660              1.19970              0.567      0.5670
 
-# With a NULL and with a filter, other steps compute the same.
+# The same with a NULL, and with a filter, where other steps compute it.
 query
 SELECT shop, sum(price + fee) AS a, sum(fee + price) AS b, sum(price - fee) AS c, sum(tax - price) AS d, sum(price + pieces) AS e FROM orders GROUP BY shop ORDER BY shop
 ----
@@ -40,6 +40,47 @@ shop int32  a decimal128(38, 4)  b decimal128(38, 4)
 1           1.5250               -0.5250
 2           1.9821               -0.5821
 NULL        0.5670               1.2330
+
+# More rows than a block has, with NULLs in one factor, in the other and in both. The second query has no NULL, and its sums have to be
+# a hundred times those of the first.
+statement ok
+CREATE TABLE items AS SELECT range AS id, range % 3 AS shop, CAST(CASE WHEN range % 10 = 7 THEN NULL ELSE 900.05 + range END AS DECIMAL(15, 2)) AS price, CAST(CASE WHEN range % 14 = 3 THEN NULL ELSE range % 11 * 0.01 END AS DECIMAL(15, 2)) AS discount, CAST(CASE WHEN range < 600 THEN NULL ELSE 0.05 END AS DECIMAL(15, 2)) AS tax FROM range(1500)
+
+query
+SELECT shop, count(price * (1 - discount)) AS n, sum(price * (1 - discount)) AS a, sum(price * (1 - discount) * (1 + tax)) AS b, avg(discount) AS c, sum(price) - sum(price * discount) AS d FROM items GROUP BY shop ORDER BY shop
+----
+shop int64  n int64  a decimal128(38, 4)  b decimal128(38, 6)  c float64             d decimal128(38, 4)
+0           421      659056.4945          491188.306350        0.049892241379310344  706706.9445
+1           422      661959.7950          492412.222575        0.049849462365591395  707727.1950
+2           422      661594.3625          492464.214900        0.049913793103448276  707851.7625
+
+query
+SELECT shop, count(*) AS n, sum(CAST(price AS DECIMAL(38, 2)) * CAST(100 - discount * 100 AS INTEGER)) AS a FROM items WHERE price IS NOT NULL AND discount IS NOT NULL GROUP BY shop ORDER BY shop
+----
+shop int64  n int64  a decimal128(38, 2)
+0           421      65905649.45
+1           422      66195979.50
+2           422      66159436.25
+
+# Without keys there is another loop for a sum of one product, with and without a filter. The first sum is that of the three shops, and the
+# third is a hundred times the second.
+query
+SELECT sum(price * (1 - discount)) AS a FROM items
+----
+a decimal128(38, 4)
+1982610.6520
+
+query
+SELECT sum(price * discount) AS a FROM items WHERE id >= 100 AND id < 1400
+----
+a decimal128(38, 4)
+90444.0485
+
+query
+SELECT sum(CAST(price AS DECIMAL(38, 2)) * CAST(discount * 100 AS INTEGER)) AS a FROM items WHERE id >= 100 AND id < 1400 AND price IS NOT NULL AND discount IS NOT NULL
+----
+a decimal128(38, 2)
+9044404.85
 
 # 512 numbers of 2^44 are the first whose sum does not fit in the 54 bits that a sum of 512 rows has.
 statement ok
