@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-25T17:01:05Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
 ---
 
 # SQL
@@ -206,7 +206,9 @@ To give the columns of a table other names, write them after an alias:
 ## Inspect settings, memory and spill
 
 Read-only diagnostic table functions take a fresh snapshot on each execution (not
-during planning), so prepared queries and views observe current counters:
+during planning), so prepared queries and views observe current counters.
+Runtime-wide counters and settings are off by default; so far only C++ can
+enable them with `Session::SetRuntimeDiagnostics(true)`.
 
 - `quixote_settings()` returns `(name, value, scope, unit)` for the session's
   effective settings (`query_memory_limit`, `runtime_diagnostics`). When the host
