@@ -11,6 +11,8 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "join.h"
+#include "parquet_files.h"
+#include "parquet_pages.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
@@ -207,6 +209,41 @@ void Times() {
   }
 }
 
+// A UBIGINT from 2^63 on is a negative number in a filter. So the bounds of a row group or page with keys on both sides of that say nothing,
+// and it has to be read. Of the 400 keys in a row here, the second row group has such keys, and its first page too.
+void KeysOnBothSidesOfTheSign(bool index) {
+  Fixture f;
+  constexpr int kRows = 400, kFirst = -130;
+  const auto key = [](int from_border) { return (Int128{1} << 63) + from_border; };
+  std::vector<std::string> keys;
+  for (int v = 0; v < kRows; ++v) keys.push_back(Text(key(kFirst + v)));
+  f.Memory("rows", "UBIGINT", keys);
+  const auto file = test::MakeFile(test::PagesOf(f.session.Sql("SELECT k, v FROM rows ORDER BY v").Collect(), {.statistics = true}), {.group_rows = 100, .page_rows = 50, .index = index});
+  f.session.RegisterQuery("t", ScanParquet(f.session, {test::InMemory(file)}));
+  // The border itself, its neighbors, the ends of row groups and pages, and keys that are not there.
+  const std::vector<std::vector<int>> partners{{0}, {-1}, {1}, {-1, 0}, {-30}, {-31}, {19}, {20}, {69}, {70}, {kFirst}, {kFirst + kRows - 1}, {kFirst, kFirst + kRows - 1}, {-2, 40}, {kFirst - 1}, {kFirst + kRows}, {-131, 5, 270}};
+  for (const auto& wanted : partners) {
+    std::vector<std::string> few{"0", "18446744073709551615"};
+    int64_t count = 0, sum = 0;
+    for (const int n : wanted) {
+      few.push_back(Text(key(n)));
+      if (n >= kFirst && n < kFirst + kRows) ++count, sum += n - kFirst;
+    }
+    const auto expected = std::to_string(count) + "|" + (count ? std::to_string(sum) : "NULL");
+    // With 0 and the greatest number, and with nothing but the keys.
+    for (const bool alone : {false, true}) {
+      f.Memory("s", "UBIGINT", alone ? std::vector(few.begin() + 2, few.end()) : few);
+      for (const bool disk : {false, true}) {
+        const auto [joined, rows_out] = f.Run("SELECT count(*), CAST(sum(t.v) AS BIGINT) FROM t JOIN s ON t.k = s.k", disk);
+        if (joined != expected) std::fprintf(stderr, "key %d from the border: %s, not %s\n", wanted.front(), joined.c_str(), expected.c_str());
+        CHECK(joined == expected);
+        CHECK(!alone || disk || rows_out < kRows);  // There is a filter.
+        CHECK(f.Run("SELECT count(*), CAST(sum(v) AS BIGINT) FROM t WHERE k IN (SELECT k FROM s)", disk).first == expected);
+      }
+    }
+  }
+}
+
 // A DECIMAL with up to 18 digits is a whole number of its smallest unit.
 void Decimals(bool sorted) {
   Fixture f;
@@ -233,6 +270,7 @@ void Decimals(bool sorted) {
 int main() {
   for (const bool sorted : {false, true}) RUN(EveryPairOfIntegers(sorted));
   RUN(Times());
+  for (const bool index : {false, true}) RUN(KeysOnBothSidesOfTheSign(index));
   for (const bool sorted : {false, true}) RUN(Decimals(sorted));
   for (unsigned seed = 1; seed <= 3; ++seed) RUN(RandomJoins(seed));
 }
