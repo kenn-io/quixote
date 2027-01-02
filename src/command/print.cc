@@ -215,7 +215,7 @@ std::string Preview(const Table& result) {
   std::size_t line = 0;
   const auto& fields = result.schema().fields;
   for (std::size_t c = 0; c < fields.size(); ++c) {
-    std::vector<std::string> column{Visible(fields[c].name), fields[c].type.ToString()};
+    std::vector<std::string> column{Visible(fields[c].name), Visible(fields[c].type.ToString())};
     for (const auto& rows : batches)
       for (int64_t i = 0; i < rows->array.length && column.size() < lines.size(); ++i)
         // No character has more than four bytes, so what is left out here is cut below, too.

@@ -1848,7 +1848,13 @@ void Bind(nb::module_& module) {
          "Return all rows as a list of tuples of Python values. Needs no other package.\n"
          "The values are those of PyArrow's to_pylist(), but always of Python itself: a datetime, for example.\n"
          "One that Python cannot hold, such as a time with nanoseconds, is an error. For many rows use to_arrow().")
-    .def("__repr__", &command::Preview)
+    .def("__repr__", [](const Table& self) {
+      try {
+        return command::Preview(self);
+      } catch (const std::exception&) {  // Arrow cannot take every name, such as one with a zero byte. To look at a result must not fail.
+        return "Result(num_rows=" + std::to_string(self.num_rows()) + ", schema=" + FormatSchemaSummary(self.schema()) + ")";
+      }
+    })
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
   nb::class_<Batch>(module, "Batch", "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
     .def_prop_ro("num_rows", &Batch::num_rows)

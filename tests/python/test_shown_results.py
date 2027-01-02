@@ -54,6 +54,13 @@ def test_no_more_columns_than_fit():
     assert wide[0] == r"\x1b" + "n" * 33 + "..."
 
 
+def test_names_cannot_move_the_cursor_or_make_it_fail():
+    nested = shown(pa.table({"s": [{"a\nb\x1b[2J": 1}]}))
+    assert nested.split("\n")[:2] == ["s", r"struct<a\nb\x1b[2J: int64>"] and "\x1b" not in nested
+    with qe.Session() as session:
+        assert repr(session.sql("SELECT 1 AS a").select(qe.col("a").alias("x\0y")).collect()) == "Result(num_rows=1, schema=[x\0y: int64])"
+
+
 def test_a_result_outlives_its_session():
     with qe.Runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         result = session.sql("SELECT 'a' || range AS s, range FROM range(3)").collect()
