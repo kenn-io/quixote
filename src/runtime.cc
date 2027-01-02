@@ -318,6 +318,10 @@ struct RuntimeState : MemoryObserver {
   void QueuePublishLocked(QueryState& query) noexcept {
     if (query.publisher_ == SIZE_MAX || query.phase_ != QueryState::Phase::Active || query.pending_ ||
         query.cpu_ready_ || query.io_ready_) return;
+    if (query.IsCancelPending()) {
+      CancelLocked(query);
+      return;
+    }
     query.publisher_ = SIZE_MAX;
     ++query.io_ready_;
     RefreshIo(query);
@@ -377,7 +381,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   void CancelLocked(QueryState& query) noexcept {
-    if (query.published_) return;
+    if (query.published_.load(std::memory_order_acquire)) return;
     try { throw EngineError(QueryCancelled()); }
     catch (...) { FailLocked(query, std::current_exception()); }
   }
@@ -777,6 +781,7 @@ struct RuntimeState : MemoryObserver {
             auto& context = (*query->contexts_)[index];
             slice_began.reset();
             for (unsigned turn = 0;; ++turn) {
+              if (turn && query->IsTerminal()) break;
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
               const auto news = NewsOf(context);
               completion.wake_generation = gen;
@@ -942,7 +947,8 @@ struct RuntimeState : MemoryObserver {
       {
         std::lock_guard lock(mutex);
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::entry_locked);)
-        if (query->phase_ == QueryState::Phase::Active) io_body = std::move((*query->contexts_)[index].io);
+        if (query->phase_ == QueryState::Phase::Active && !query->IsCancelPending())
+          io_body = std::move((*query->contexts_)[index].io);
       }
       if (io_body) {
         QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
@@ -981,6 +987,8 @@ struct RuntimeState : MemoryObserver {
     std::unique_lock lock(mutex);
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
       FailLocked(*query, std::move(error));
+    if (query->phase_ == QueryState::Phase::Active && query->IsCancelPending())
+      CancelLocked(*query);
     if (!released.empty()) Release(lock, released, false);
     --query->pending_;
     QueuePublishLocked(*query);
@@ -1062,6 +1070,8 @@ struct RuntimeState : MemoryObserver {
     // already there, and if its output is complete, as after a limit, nothing has failed.
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
       FailLocked(*query, std::move(error));
+    if (query->phase_ == QueryState::Phase::Active && query->IsCancelPending())
+      CancelLocked(*query);
     if (lost) {
       // Its new worker says what becomes of it.
     } else if (cpu_task) {
@@ -1588,9 +1598,15 @@ std::shared_ptr<QueryBudget> QueryState::budget() const {
   return budget_;
 }
 
+bool QueryState::IsCancelPending() const noexcept {
+  return CancelSource::HasSource(cancel_token_) &&
+         !published_.load(std::memory_order_acquire) &&
+         cancel_token_.cancelled();
+}
+
 bool QueryState::IsTerminal() const noexcept {
   // This only stops new work; the mutex still protects errors and finalization.
-  return terminal_.load(std::memory_order_acquire);
+  return terminal_.load(std::memory_order_acquire) || IsCancelPending();
 }
 
 void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
@@ -1802,7 +1818,7 @@ void QueryState::MarkPublished() noexcept {
   if (IsForkedChild()) return;
   std::exception_ptr unused;  // It goes after the lock, see FailLocked.
   std::lock_guard lock(runtime_->mutex);
-  published_ = true;
+  published_.store(true, std::memory_order_release);
   if (error_ && IsCancellation(error_)) unused = std::exchange(error_, nullptr);
 }
 

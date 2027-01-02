@@ -95,7 +95,8 @@ void EndedChildWithCancelledOuterFiresRetainedCallback() {
   CHECK(child.token().cancelled() && calls.load() == 1);
 }
 
-// Concurrent outer Cancel() and child End() must never lose a callback or race with readers.
+// Concurrent outer Cancel() and child End() must never lose a callback, let observed cancellation
+// disappear, or disagree with the final state.
 void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
   for (int run = 0; run < 2000; ++run) {
     quixote::CancelSource outer;
@@ -108,6 +109,7 @@ void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
     const auto held = token.OnCancel([&] { ++calls; });
     std::latch start{3};
     std::atomic<bool> done_cancel{false}, done_end{false};
+    std::atomic<bool> saw_cancelled{false}, disappeared{false};
     std::thread canceller([&] {
       start.arrive_and_wait();
       if (use_two_parents) extra.Cancel();
@@ -121,15 +123,76 @@ void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
     });
     std::thread reader([&] {
       start.arrive_and_wait();
+      bool ever_true = false;
       while (!done_cancel.load(std::memory_order_acquire) || !done_end.load(std::memory_order_acquire)) {
-        (void)token.cancelled();
+        if (token.cancelled()) ever_true = true;
+        else if (ever_true) disappeared.store(true, std::memory_order_relaxed);
       }
+      saw_cancelled.store(ever_true, std::memory_order_release);
     });
     canceller.join();
     ender.join();
     reader.join();
     const bool final_cancelled = token.cancelled();
+    CHECK(!disappeared.load(std::memory_order_acquire));
+    if (saw_cancelled.load(std::memory_order_acquire)) CHECK(final_cancelled);
     CHECK(calls.load() == (final_cancelled ? 1 : 0));
+  }
+
+  // Multi-level chain: ending an intermediate token concurrently with root cancellation keeps
+  // observations on both intermediate and leaf tokens monotonic and consistent with callbacks.
+  for (int run = 0; run < 1000; ++run) {
+    quixote::CancelSource root;
+    detail::CancelSource mid(root.token());
+    detail::CancelSource leaf(mid.token());
+    const CancelToken mid_token = mid.token();
+    const CancelToken leaf_token = leaf.token();
+    std::atomic<int> mid_calls{0}, leaf_calls{0};
+    const auto hold_mid = mid_token.OnCancel([&] { ++mid_calls; });
+    const auto hold_leaf = leaf_token.OnCancel([&] { ++leaf_calls; });
+    std::latch start{4};
+    std::atomic<bool> done_cancel{false}, done_mid{false}, done_leaf{false};
+    std::atomic<bool> saw_mid{false}, saw_leaf{false}, mid_gone{false}, leaf_gone{false};
+    std::thread canceller([&] {
+      start.arrive_and_wait();
+      root.Cancel();
+      done_cancel.store(true, std::memory_order_release);
+    });
+    std::thread end_mid([&] {
+      start.arrive_and_wait();
+      mid.End();
+      done_mid.store(true, std::memory_order_release);
+    });
+    std::thread end_leaf([&] {
+      start.arrive_and_wait();
+      leaf.End();
+      done_leaf.store(true, std::memory_order_release);
+    });
+    std::thread reader([&] {
+      start.arrive_and_wait();
+      bool ever_mid = false, ever_leaf = false;
+      while (!done_cancel.load(std::memory_order_acquire) || !done_mid.load(std::memory_order_acquire) ||
+             !done_leaf.load(std::memory_order_acquire)) {
+        if (mid_token.cancelled()) ever_mid = true;
+        else if (ever_mid) mid_gone.store(true, std::memory_order_relaxed);
+        if (leaf_token.cancelled()) ever_leaf = true;
+        else if (ever_leaf) leaf_gone.store(true, std::memory_order_relaxed);
+      }
+      saw_mid.store(ever_mid, std::memory_order_release);
+      saw_leaf.store(ever_leaf, std::memory_order_release);
+    });
+    canceller.join();
+    end_mid.join();
+    end_leaf.join();
+    reader.join();
+    const bool final_mid = mid_token.cancelled();
+    const bool final_leaf = leaf_token.cancelled();
+    CHECK(!mid_gone.load(std::memory_order_acquire));
+    CHECK(!leaf_gone.load(std::memory_order_acquire));
+    if (saw_mid.load(std::memory_order_acquire)) CHECK(final_mid);
+    if (saw_leaf.load(std::memory_order_acquire)) CHECK(final_leaf);
+    CHECK(mid_calls.load() == (final_mid ? 1 : 0));
+    CHECK(leaf_calls.load() == (final_leaf ? 1 : 0));
   }
 }
 

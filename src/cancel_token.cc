@@ -21,27 +21,65 @@ struct CancelEntry {
   std::thread::id runner;  // while it runs
 };
 struct CancelState {
+  static constexpr uint8_t kLive = 0;
+  static constexpr uint8_t kEnding = 1;
+  static constexpr uint8_t kEnded = 2;
+  static constexpr uint8_t kCancelled = 3;
+
+  uint8_t WaitEnding() const noexcept {
+    std::lock_guard lock(mutex);
+    return status.load(std::memory_order_acquire);
+  }
+  bool ConfirmNode() const noexcept {
+    uint8_t s = status.load(std::memory_order_seq_cst);
+    if (s == kEnding) s = WaitEnding();
+    return s != kEnded;
+  }
+  // Confirm every node from `this` up to (excluding) `stop` in reverse order (child of `stop`
+  // back to `this`) after `stop` was confirmed cancelled. Uses fixed stack storage so it stays
+  // non-allocating and non-recursive even on deep chains.
+  bool ConfirmFrom(const CancelState* stop) const noexcept {
+    const CancelState* target = stop;
+    while (target != this) {
+      const CancelState* chunk[64];
+      std::size_t n = 0;
+      for (const CancelState* p = this; p != target; p = p->outer.get()) {
+        chunk[n & 63] = p;
+        ++n;
+      }
+      const std::size_t count = std::min<std::size_t>(n, 64);
+      const std::size_t start = n - count;
+      for (std::size_t i = count; i-- > 0;) {
+        if (!chunk[(start + i) & 63]->ConfirmNode()) return false;
+      }
+      target = chunk[start & 63];
+    }
+    return true;
+  }
   bool IsCancelled() const noexcept {
-    for (const CancelState* state = this; state;) {
-      if (state->cancelled) return true;
-      if (state->ended) return false;
-      if (state->extra_outer && state->extra_outer->IsCancelled()) return true;
-      state = state->outer.get();
+    for (const CancelState* state = this; state; state = state->outer.get()) {
+      uint8_t s = state->status.load(std::memory_order_seq_cst);
+      if (s == kEnding) s = state->WaitEnding();
+      if (s == kCancelled) return ConfirmFrom(state);
+      if (s == kEnded) return false;
+      if (state->extra_outer && state->extra_outer->IsCancelled())
+        return state->ConfirmNode() && ConfirmFrom(state);
     }
     return false;
   }
   bool HasAncestor(const CancelState* target) const noexcept {
     for (const CancelState* state = this; state; state = state->outer.get()) {
       if (state == target) return true;
-      if (state->ended) return false;
+      const uint8_t s = state->status.load(std::memory_order_acquire);
+      if (s == kEnded || s == kEnding) return false;
       if (state->extra_outer && state->extra_outer->HasAncestor(target)) return true;
     }
     return false;
   }
   std::shared_ptr<const CancelState> outer;
   std::shared_ptr<const CancelState> extra_outer;
-  std::atomic<bool> cancelled{false}, ended{false};
-  std::mutex mutex;  // guards what follows and the runners
+  std::atomic<uint8_t> status{kLive};
+  mutable std::mutex mutex;  // guards status transitions, what follows, and the runners
   std::condition_variable returned;
   std::vector<std::shared_ptr<CancelEntry>> waiting;
   std::shared_ptr<CancelState> next_to_tell;  // for the one that cancelled it, see CancelledTokens
@@ -63,21 +101,23 @@ CancelSource::CancelSource(const CancelToken& outer, const CancelToken& extra) {
 void CancelSource::Cancel(CancelledTokens& to_tell) noexcept {
   auto& state = token_.state_;
   std::lock_guard lock(state->mutex);
-  if (state->cancelled || state->ended) return;
-  state->cancelled = true;
+  if (state->status.load(std::memory_order_relaxed) != CancelState::kLive) return;
+  state->status.store(CancelState::kCancelled, std::memory_order_seq_cst);
   state->next_to_tell = std::exchange(to_tell.first_, state);
 }
 
 void CancelSource::End(CancelledTokens& to_tell) noexcept {
   auto& state = token_.state_;
   std::lock_guard lock(state->mutex);
-  if (state->cancelled || state->ended) return;
+  if (state->status.load(std::memory_order_relaxed) != CancelState::kLive) return;
+  state->status.store(CancelState::kEnding, std::memory_order_seq_cst);
   if ((state->outer && state->outer->IsCancelled()) ||
       (state->extra_outer && state->extra_outer->IsCancelled())) {
-    state->cancelled = true;
+    state->status.store(CancelState::kCancelled, std::memory_order_seq_cst);
     state->next_to_tell = std::exchange(to_tell.first_, state);
+  } else {
+    state->status.store(CancelState::kEnded, std::memory_order_seq_cst);
   }
-  state->ended = true;
 }
 
 void CancelSource::End() noexcept {
@@ -124,13 +164,14 @@ CancelCallback CancelToken::OnCancel(std::function<void()> callback) const {
   auto entry = std::make_shared<detail::CancelEntry>(std::move(callback));
   {
     std::lock_guard lock(state_->mutex);
-    if (!state_->cancelled) {
-      if (state_->ended) return held;
+    const uint8_t status = state_->status.load(std::memory_order_relaxed);
+    if (status == detail::CancelState::kLive) {
       state_->waiting.push_back(entry);
       held.state_ = state_;
       held.entry_ = std::move(entry);
       return held;
     }
+    if (status == detail::CancelState::kEnded) return held;
   }
   detail::RunCallback(entry->callback);
   return held;
@@ -173,8 +214,8 @@ void CancelSource::Cancel() noexcept {
   detail::CancelledTokens to_tell;
   {
     std::lock_guard lock(state_->mutex);
-    if (state_->cancelled || state_->ended) return;
-    state_->cancelled = true;
+    if (state_->status.load(std::memory_order_relaxed) != detail::CancelState::kLive) return;
+    state_->status.store(detail::CancelState::kCancelled, std::memory_order_seq_cst);
     state_->next_to_tell = std::exchange(to_tell.first_, state_);
   }
   to_tell.Tell();

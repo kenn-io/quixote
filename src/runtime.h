@@ -264,11 +264,12 @@ class QueryState {
   std::atomic<bool> extra_io_ready_{false};
   std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
   void QueueIO(std::size_t index, std::function<void()> body, bool publish);
+  bool IsCancelPending() const noexcept;
   std::atomic<bool> terminal_{false};
   const std::atomic<bool>* complete_ = nullptr;  // see SetComplete()
   std::atomic<bool>* failed_reads_ = nullptr;    // see ForgiveReads()
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
-  bool published_ = false;
+  std::atomic<bool> published_{false};
   bool serial_start_;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
   int64_t waits_since_ = 0;

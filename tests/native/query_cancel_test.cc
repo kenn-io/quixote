@@ -525,6 +525,70 @@ void TightBudgetWithoutToken() {
   CHECK(res.table.has_value() && OnlyInt64(*res.table) == 1);
 }
 
+// Even when Cancel()'s callback delivery is blocked by an earlier callback on the same source,
+// workers notice cancellation directly between steps and before reporting completion, while
+// preserving earlier errors and already-published writes.
+void DelayedCancelCallbackStopsBetweenStepsAndPreservesErrorsAndPublish() {
+  auto runtime = MakeTestRuntime({2, 2, 128 << 20});
+  Session session(runtime, 32 << 20);
+  const auto binding = detail::RuntimeAccess::Bind(session);
+
+  enum class Mode { ReadyMoreSteps, FinishStep, FailIO, PublishAndFinish };
+  for (const Mode mode : {Mode::ReadyMoreSteps, Mode::FinishStep, Mode::FailIO, Mode::PublishAndFinish}) {
+    CancelSource cancel;
+    std::latch in_step1{1}, release_step1{1};
+    std::latch in_blocker{1}, release_blocker{1};
+    std::atomic<int> steps{0};
+    std::atomic<int> hook_calls{0};
+
+    auto query = detail::RuntimeAccess::Start(
+        binding,
+        [&](detail::QueryState& state, std::size_t) -> detail::InvokeResult {
+          const int step = ++steps;
+          if (step == 1) {
+            in_step1.count_down();
+            release_step1.wait();
+            if (mode == Mode::ReadyMoreSteps) return detail::InvokeResult::Ready;
+            if (mode == Mode::FinishStep) return detail::InvokeResult::Finished;
+            if (mode == Mode::FailIO) throw EngineError(ErrorCode::IO, "disk read failed");
+            state.MarkPublished();
+            return detail::InvokeResult::Finished;
+          }
+          return detail::InvokeResult::Finished;
+        },
+        std::nullopt,
+        [&] { ++hook_calls; },
+        /*contexts=*/1, std::nullopt, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, cancel.token());
+
+    in_step1.wait();
+    // Registered after Start(), so CancelledTokens::Tell() runs this blocker before query's CancelAsync callback.
+    const auto blocker = cancel.token().OnCancel([&] {
+      in_blocker.count_down();
+      release_blocker.wait();
+    });
+    std::thread canceller([&] { cancel.Cancel(); });
+    in_blocker.wait();
+    CHECK(cancel.token().cancelled());
+
+    release_step1.count_down();
+    if (mode == Mode::PublishAndFinish) {
+      query->Wait();
+      CHECK(hook_calls.load() == 0);
+    } else if (mode == Mode::FailIO) {
+      CHECK(ExpectError([&] { query->Wait(); }) == ErrorCode::IO);
+      CHECK(hook_calls.load() == 1);
+    } else {
+      CHECK(ExpectError([&] { query->Wait(); }) == ErrorCode::Cancelled);
+      CHECK(hook_calls.load() == 1);
+    }
+    CHECK(steps.load() == 1);
+
+    release_blocker.count_down();
+    canceller.join();
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
 #if defined(QUIXOTE_TEST_PARQUET)
 struct RecordingOutputFile final : OutputFile {
   void Write(std::span<const std::byte>, const CancelToken& cancel) override {
@@ -625,6 +689,7 @@ int main() {
     RUN(FirstErrorPrecedesCancel());
     RUN(ClosedSessionPrecedesPreCancelledToken());
     RUN(TightBudgetWithoutToken());
+    RUN(DelayedCancelCallbackStopsBetweenStepsAndPreservesErrorsAndPublish());
 #if defined(QUIXOTE_TEST_PARQUET)
     RUN(WriteParquetOutputFileAndPathCancellation());
 #endif
