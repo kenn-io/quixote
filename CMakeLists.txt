@@ -102,7 +102,7 @@ set(quixote_compiled_for_size
   src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
   src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
   src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
-  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
+  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc src/sql/information_schema.cc
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc

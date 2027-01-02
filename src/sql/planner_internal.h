@@ -27,6 +27,7 @@
 namespace quixote::detail {
 class ScanPlan;
 struct UnreadColumn;
+using UnreadColumns = std::vector<UnreadColumn>;
 }
 
 namespace quixote::sql {
@@ -262,6 +263,20 @@ struct OuterContext {
 
 struct PlannedSelect;
 
+// The files that each path or pattern of a statement stands for, the scans it has opened,
+// and metadata-only schemas inspected for catalog views without retaining open file handles.
+struct StatementFileCache {
+  struct Inspected {
+    enum class Status : uint8_t { Ok, FailedNoFallback, FailedFallback, FailedConflict };
+    Schema schema;
+    std::shared_ptr<const detail::UnreadColumns> unread;
+    Status status = Status::Ok;
+  };
+  std::map<std::pair<std::string, std::string>, std::vector<std::string>> lists;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> scans;
+  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, Inspected> schemas;
+};
+
 // What a statement reads once, however often it or a part of it is planned: INSERT plans its source twice, and
 // so does a statement whose parameters get their types. It ends with the last planning. The statement itself
 // lives until it has run, and the snapshot would keep dropped tables in memory for that long.
@@ -270,8 +285,12 @@ struct StatementState {
   StatementState(const detail::ActiveStatement& active, const StatementAst* ast, std::optional<int64_t> time_us = {});
   // For a text in another language that is planned as a whole.
   StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text);
-  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog)
-      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {}
+  StatementState(const detail::ActiveStatement& active, const StatementAst* ast, detail::CatalogSnapshot catalog,
+                 StatementFileCache* shared_files = nullptr, bool metadata_only_scan = false)
+      : StatementState(active, ast ? ast->text : nullptr, ast ? ast->source_text.size() : 0, std::move(catalog), {}) {
+    if (shared_files) files = shared_files;
+    metadata_only = metadata_only_scan;
+  }
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
   ~StatementState();
@@ -297,11 +316,10 @@ struct StatementState {
   // For a statement that writes to a catalog of the host. It ends the transaction, so it cannot share the one of a
   // statement around it. Comes before it reads anything.
   void ReadAlone() noexcept;
-  // The files that each path or pattern of the statement stands for, and the scans it has opened, by format. A statement
-  // or a part of it can be planned several times, and what one plan has found has to hold for the next. Opening a file
-  // also parses its footer, so all references share the immutable scan.
-  std::map<std::pair<std::string, std::string>, std::vector<std::string>> file_lists;
-  std::map<std::tuple<std::string, std::vector<std::string>, detail::FileScanOptions>, std::shared_ptr<detail::ScanPlan>> file_scans;
+  // Shared with nested metadata-only view resolution so table and view inspection see one file cache.
+  StatementFileCache* files = &own_files_;
+  // When true, file scans extract schema/unread metadata into `files->schemas` and release file handles immediately.
+  bool metadata_only = false;
 
  private:
   StatementState(const detail::ActiveStatement& active, std::shared_ptr<const SqlText> text, size_t text_size,
@@ -310,6 +328,7 @@ struct StatementState {
   const bool given_time_;
   detail::StatementReads own_reads_;
   detail::StatementReads* previous_reads_;
+  StatementFileCache own_files_;
 };
 
 struct PlannerState {
