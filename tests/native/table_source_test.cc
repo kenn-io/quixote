@@ -4,11 +4,14 @@
 // caller has to.
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <iostream>
 #include <latch>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -917,7 +920,9 @@ std::string Show(const std::vector<ScanRequest::Filter>& filters) {
   std::string out;
   for (const auto& f : filters) {
     std::string conditions;
-    if (f.min || f.max) conditions = (f.min ? f.min->value.ToString() : "") + ".." + (f.max ? f.max->value.ToString() : "");
+    if (f.min || f.max)
+      conditions = (f.min ? (f.min->inclusive ? "" : "(") + f.min->value.ToString() : "") + ".." +
+                   (f.max ? f.max->value.ToString() + (f.max->inclusive ? "" : ")") : "");
     for (const auto& value : f.one_of) conditions += "='" + std::string(value.as_string()) + "'";
     for (const auto& value : f.none_of) conditions += "!'" + std::string(value.as_string()) + "'";
     CHECK(f.nulls != Nulls::Any && (conditions.empty() || f.nulls == Nulls::None));
@@ -1012,7 +1017,9 @@ void JoinsTellTheSourceTheirKeys() {
       {"SELECT k FROM keys WHERE k IN (SELECT n FROM events)", "1:2..8"},
       {"SELECT k FROM mixed WHERE NOT EXISTS (SELECT 1 FROM events WHERE n = k)", "1:7..11"},
       {"SELECT k FROM mixed WHERE EXISTS (SELECT 1 FROM events WHERE n = k)", "1:7..11"},
-      {"SELECT k, id FROM mixed LEFT JOIN events ON id = k", ""},
+      {"SELECT k, id FROM mixed LEFT JOIN events ON id = k", "0:7..11"},
+      {"SELECT k, id FROM events RIGHT JOIN keys ON id = k", "0:2..8"},
+      {"SELECT k, id FROM nulls LEFT JOIN events ON id = k", "-"},
       {"SELECT k, (SELECT max(id) FROM events WHERE n = k) FROM mixed", "1:7..11"},
       // The order below the join has to see every row.
       {"SELECT id FROM (SELECT id FROM events ORDER BY id DESC LIMIT 95) e JOIN keys ON id = k", ""},
@@ -1046,7 +1053,8 @@ void JoinsTellTheSourceTheirKeys() {
       const auto expected = run(memory, sql);
       if (run(host, sql) != expected) fail(sql, "other rows");
       if (const auto got = opens ? seen : "-"; got != told) fail(sql, "expected '" + std::string(told) + "', got '" + got + "'");
-      if (run(silent, sql) != expected || opens != 1) fail(sql, "other rows without leave");
+      // Without a row on the other side, the join can end before the source has to open.
+      if (run(silent, sql) != expected || opens > 1 || (!opens && !expected.empty())) fail(sql, "other rows without leave");
       // Then the source hears of the query's own filter alone.
       if (seen.find(":2..") != std::string::npos || seen.find("..8") != std::string::npos || seen.find("..11") != std::string::npos)
         fail(sql, "told without leave: " + seen);
@@ -1352,7 +1360,7 @@ void FiltersBecomeHints() {
       values.insert(values.end(), f.none_of.begin(), f.none_of.end());
       for (const auto& end : {f.min, f.max}) {
         if (!end) continue;
-        CHECK(end->inclusive);
+        if (!typed.fields[f.column].type.is_floating()) CHECK(end->inclusive);
         values.push_back(end->value);
       }
       for (const auto& value : values) CHECK(value.type() == typed.fields[f.column].type && !value.is_null());
@@ -1464,9 +1472,9 @@ void FiltersBecomeHints() {
       {"d64 >= TIMESTAMP '2024-01-01 12:00:00'", ""},
       {"i64 NOT BETWEEN 3 AND 8", ""},
       {"i64 > i32", ""},
-      {"f > 1", ""},
+      {"f > 1", "7:(1.0.."},
       {"dec > 1", ""},
-      {"ts > TIMESTAMP '2020-01-01 00:00:00'", ""},
+      {"ts > TIMESTAMP '2020-01-01 00:00:00'", "9:2020-01-01 00:00:00.000001.."},
       {"b", ""},
       // The first filter can fail for a row that the second would exclude.
       {"i64 > 5 AND CAST(s AS INTEGER) = 3", "2:6.."},
@@ -1483,7 +1491,7 @@ void FiltersBecomeHints() {
   // These count or number rows that the outer filter drops.
   expect("SELECT count(*) FROM (SELECT * FROM t LIMIT 5) WHERE i64 > 5", "");
   expect("SELECT count(*) FROM (SELECT * FROM t OFFSET 2) WHERE i64 > 5", "");
-  expect("SELECT count(*) FROM (SELECT i64, row_number() OVER (ORDER BY i8) AS r FROM t) WHERE i64 > 5", "");
+  expect("SELECT sum(r) FROM (SELECT i64, row_number() OVER (ORDER BY i8) AS r FROM t) WHERE i64 > 5", "");
   expect("SELECT i8 FROM t WHERE i64 > 5 GROUP BY i8 HAVING max(i32) < 3", "2:6..");
   // The filter on the outer join sees rows without a match. The one in ON does not.
   expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 WHERE t.i32 IS NULL OR t.i32 > 5", "");
@@ -1532,6 +1540,565 @@ void FiltersBecomeHints() {
   CHECK(last.size() == 1 && last[0].one_of.size() == 1 && last[0].one_of[0].as_string() == with_zero);
   (void)hints(Col("s").NotEqual(LitUtf8(with_zero)));
   CHECK(last.size() == 1 && last[0].none_of.size() == 1 && last[0].none_of[0].as_string() == with_zero);
+}
+
+// Floating-point range hints for Float32 and Float64, including strict bounds, signed zero,
+// infinities, NaN ordering, non-exact Float32 literals, and differential chunk pruning.
+void FloatFilterHints() {
+  const Schema typed{{{"f32", Type::Float32, true, {}},
+                      {"f64", Type::Float64, true, {}},
+                      {"s", Type::Utf8, true, {}}},
+                     {}};
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  std::vector<ScanRequest::Filter> last;
+  std::string seen;
+  int opens = 0;
+  auto empty_source = session.FromSource(typed, [&](const ScanRequest& request) {
+    ++opens;
+    last = request.filters;
+    seen = Show(request.filters);
+    for (const auto& f : request.filters) {
+      CHECK(std::ranges::count(request.columns, f.column) == 1);
+      for (const auto& end : {f.min, f.max}) {
+        if (!end) continue;
+        CHECK(end->value.type() == typed.fields[f.column].type && !end->value.is_null());
+        if (typed.fields[f.column].type.is_floating()) {
+          const double d = end->value.as_double();
+          CHECK(!std::isnan(d));
+          CHECK(!(d == 0.0 && std::signbit(d)));  // -0.0 is canonicalized to +0.0.
+        }
+      }
+      if (f.min && f.max && typed.fields[f.column].type.is_floating()) {
+        const double lo = f.min->value.as_double(), hi = f.max->value.as_double();
+        CHECK(lo < hi || (lo == hi && f.min->inclusive && f.max->inclusive));
+      }
+    }
+    return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(typed, request.columns),
+                                         [](int) -> std::optional<Batch> { return {}; });
+  });
+  session.RegisterQuery("ft", empty_source);
+
+  auto expect = [&](const std::string& where, const std::string& want) {
+    opens = 0;
+    last.clear();
+    seen.clear();
+    (void)session.Sql("SELECT count(*) FROM ft WHERE " + where).Collect();
+    if (opens != 1 || seen != want)
+      throw std::runtime_error(where + ": expected '" + want + "', got '" + seen + "'");
+  };
+
+  // Float64 intervals, inclusive/exclusive endpoints, reversed operands, BETWEEN, and parameters.
+  expect("f64 >= 20.0 AND f64 < 40.0", "1:20.0..40.0)");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->inclusive && last[0].min->value.as_double() == 20.0 &&
+        last[0].max && !last[0].max->inclusive && last[0].max->value.as_double() == 40.0);
+  expect("f64 > 20.0 AND f64 <= 40.0", "1:(20.0..40.0");
+  expect("f64 = 20.0", "1:20.0..20.0");
+  expect("20.0 < f64 AND 40.0 >= f64", "1:(20.0..40.0");
+  expect("f64 >= 20 AND f64 < 40", "1:20.0..40.0)");
+  expect("f64 BETWEEN 20.0 AND 40.0", "1:20.0..40.0");
+  expect("f64 BETWEEN SYMMETRIC 40.0 AND 20.0", "1:20.0..40.0");
+  expect("f64 BETWEEN 40.0 AND 20.0", "");
+  // Strict beats inclusive at the same endpoint in either order.
+  expect("f64 >= 20.0 AND f64 > 20.0", "1:(20.0..");
+  expect("f64 > 20.0 AND f64 >= 20.0", "1:(20.0..");
+  expect("f64 <= 40.0 AND f64 < 40.0", "1:..40.0)");
+  expect("f64 < 40.0 AND f64 <= 40.0", "1:..40.0)");
+  expect("f64 >= 20.0 AND f64 < 20.0", "");
+
+  // Bound Float64 parameters.
+  opens = 0;
+  last.clear();
+  seen.clear();
+  (void)session.Sql("SELECT count(*) FROM ft WHERE f64 >= $1 AND f64 < $2",
+                    {Value::Float64(20.0), Value::Float64(40.0)})
+      .Collect();
+  CHECK(opens == 1 && seen == "1:20.0..40.0)");
+
+  // Signed zero: -0.0 equals 0.0 and bounds normalize -0.0 to +0.0.
+  expect("f64 = '-0.0'::DOUBLE", "1:0.0..0.0");
+  expect("f64 > '-0.0'::DOUBLE", "1:(0.0..");
+  expect("f64 < '-0.0'::DOUBLE", "1:..0.0)");
+  expect("f64 >= '-0.0'::DOUBLE AND f64 <= 0.0", "1:0.0..0.0");
+  expect("f64 > '-0.0'::DOUBLE AND f64 < 0.0", "");
+
+  // Infinities and NaN ordering (-inf < finite < +inf < NaN); Bound::value is never NaN.
+  expect("f64 >= '-inf'::DOUBLE", "");
+  expect("f64 > '-inf'::DOUBLE", "1:(-inf..");
+  expect("f64 < '-inf'::DOUBLE", "");
+  expect("f64 <= '-inf'::DOUBLE", "1:..-inf");
+  expect("f64 = '-inf'::DOUBLE", "1:..-inf");
+  expect("f64 <= 'inf'::DOUBLE", "1:..inf");
+  expect("f64 < 'inf'::DOUBLE", "1:..inf)");
+  expect("f64 = 'inf'::DOUBLE", "1:inf..inf");
+  expect("f64 > 'inf'::DOUBLE", "1:(inf..");
+  expect("f64 <= 'NaN'::DOUBLE", "");
+  expect("f64 < 'NaN'::DOUBLE", "1:..inf");
+  expect("f64 >= 'NaN'::DOUBLE", "1:(inf..");
+  expect("f64 = 'NaN'::DOUBLE", "1:(inf..");
+  expect("f64 > 'NaN'::DOUBLE", "");
+  expect("f64 > 'inf'::DOUBLE AND f64 < 'NaN'::DOUBLE", "");
+  expect("f64 BETWEEN 20.0 AND 'NaN'::DOUBLE", "1:20.0..");
+  expect("f64 BETWEEN 'NaN'::DOUBLE AND 20.0", "");
+  expect("f64 BETWEEN SYMMETRIC 'NaN'::DOUBLE AND 20.0", "1:20.0..");
+
+  // Float32 direct and widened-to-Float64 comparisons, including non-exact literals, subnormals, and >FLT_MAX.
+  expect("f32 >= 20.0 AND f32 < 40.0", "0:20.0..40.0)");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->value.type() == Type::Float32 &&
+        last[0].min->value.as_double() == 20.0 && last[0].max && !last[0].max->inclusive &&
+        last[0].max->value.as_double() == 40.0);
+  expect("f32 >= 20 AND f32 < 40", "0:20.0..40.0)");
+  expect("f32 >= 20.0::FLOAT AND f32 < 40.0::FLOAT", "0:20.0..40.0)");
+  expect("f32 = 'NaN'::DOUBLE", "0:(inf..");
+
+  const float f01 = static_cast<float>(0.1);
+  const float f01_lo = std::nextafter(f01, -std::numeric_limits<float>::infinity());
+  const float f02 = static_cast<float>(0.2);
+  const float f02_lo = std::nextafter(f02, -std::numeric_limits<float>::infinity());
+  CHECK(static_cast<double>(f01) > 0.1 && static_cast<double>(f01_lo) < 0.1);
+  CHECK(static_cast<double>(f02) > 0.2 && static_cast<double>(f02_lo) < 0.2);
+
+  auto query_last = [&](const std::string& where) {
+    opens = 0;
+    last.clear();
+    seen.clear();
+    (void)session.Sql("SELECT count(*) FROM ft WHERE " + where).Collect();
+    CHECK(opens == 1);
+  };
+  query_last("f32 >= 0.1");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->inclusive && last[0].min->value.as_double() == f01 && !last[0].max);
+  query_last("f32 <= 0.1");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->inclusive && last[0].max->value.as_double() == f01_lo);
+  query_last("f32 < 0.1");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->inclusive && last[0].max->value.as_double() == f01_lo);
+  expect("f32 = 0.1", "");  // No Float32 equals double 0.1.
+  query_last("f32 BETWEEN 0.1 AND 0.2");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->inclusive && last[0].min->value.as_double() == f01 &&
+        last[0].max && last[0].max->inclusive && last[0].max->value.as_double() == f02_lo);
+  // Double literals outside [-FLT_MAX, FLT_MAX] and inside (-FLT_TRUE_MIN, +FLT_TRUE_MIN).
+  query_last("f32 >= 1e40");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->inclusive && std::isinf(last[0].min->value.as_double()) &&
+        last[0].min->value.as_double() > 0 && !last[0].max);
+  query_last("f32 <= 1e40");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->inclusive &&
+        last[0].max->value.as_double() == std::numeric_limits<float>::max());
+  query_last("f32 >= -1e40");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->inclusive &&
+        last[0].min->value.as_double() == std::numeric_limits<float>::lowest() && !last[0].max);
+  query_last("f32 <= -1e40");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->inclusive &&
+        std::isinf(last[0].max->value.as_double()) && last[0].max->value.as_double() < 0);
+  query_last("f32 >= 1e-50");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->inclusive &&
+        last[0].min->value.as_double() == std::numeric_limits<float>::denorm_min() && !last[0].max);
+  query_last("f32 <= 1e-50");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->inclusive && last[0].max->value.as_double() == 0.0);
+  query_last("f32 >= -1e-50");
+  CHECK(last.size() == 1 && last[0].min && last[0].min->inclusive && last[0].min->value.as_double() == 0.0 && !last[0].max);
+  query_last("f32 <= -1e-50");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->inclusive &&
+        last[0].max->value.as_double() == -std::numeric_limits<float>::denorm_min());
+
+  // Adjacent float open intervals are empty and emit no min/max hint.
+  expect("f32 > 16777216 AND f32 < 16777218", "");
+  expect("f32 > '-inf'::FLOAT AND f32 < -3.4028234663852886e38", "");
+  // Unsupported / unsafe cases omit min/max hints.
+  expect("CAST(f64 AS FLOAT) >= 20.0::FLOAT", "");
+  expect("f64 <> 20.0", "");
+  expect("f64 < 20.0 OR f64 > 40.0", "");
+  expect("f64 >= 40.0 AND f64 < 20.0", "");
+  expect("CAST(s AS INTEGER) = 3 AND f64 >= 20.0", "");
+  expect("f64 >= 20.0 AND CAST(s AS INTEGER) = 3", "1:20.0..");
+
+  // Differential chunk pruning across Float64 and Float32 chunks with endpoints, -0.0, +0.0, ±inf, NaN, and NULL.
+  auto make_float_batch = [](const Schema& schema, const std::vector<std::optional<double>>& f64s,
+                             const std::vector<std::optional<float>>& f32s,
+                             const std::vector<int64_t>& vals, const Columns& cols) {
+    using namespace quixote::detail;
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+    const std::size_t rows = vals.size();
+    std::vector<Column> views;
+    for (const auto c : cols) {
+      auto valid = std::make_shared<std::vector<std::byte>>((rows + 7) / 8);
+      if (c == 0) {
+        auto data = std::make_shared<std::vector<std::byte>>(rows * 8);
+        for (std::size_t r = 0; r < rows; ++r) {
+          if (f64s[r]) {
+            (*valid)[r / 8] |= std::byte(1 << (r % 8));
+            const double v = *f64s[r];
+            std::memcpy(data->data() + 8 * r, &v, 8);
+          }
+        }
+        views.push_back({Buffer::Import(ledger, data, *data), Buffer::Import(ledger, valid, *valid), 0});
+      } else if (c == 1) {
+        auto data = std::make_shared<std::vector<std::byte>>(rows * 4);
+        for (std::size_t r = 0; r < rows; ++r) {
+          if (f32s[r]) {
+            (*valid)[r / 8] |= std::byte(1 << (r % 8));
+            const float v = *f32s[r];
+            std::memcpy(data->data() + 4 * r, &v, 4);
+          }
+        }
+        views.push_back({Buffer::Import(ledger, data, *data), Buffer::Import(ledger, valid, *valid), 0});
+      } else {
+        auto data = std::make_shared<std::vector<std::byte>>(rows * 8);
+        for (std::size_t r = 0; r < rows; ++r) {
+          (*valid)[r / 8] |= std::byte(1 << (r % 8));
+          std::memcpy(data->data() + 8 * r, &vals[r], 8);
+        }
+        views.push_back({Buffer::Import(ledger, data, *data), Buffer::Import(ledger, valid, *valid), 0});
+      }
+    }
+    return MakeBatch(budget, Narrow(schema, cols), rows, views);
+  };
+
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  constexpr float kInfF = std::numeric_limits<float>::infinity();
+  constexpr float kNanF = std::numeric_limits<float>::quiet_NaN();
+  struct FloatChunk {
+    std::vector<std::optional<double>> lat;
+    std::vector<std::optional<float>> lat32;
+    std::vector<int64_t> temp;
+    // Chunk summaries in Quixote's total order: [lo, hi] over non-NaN non-null values, plus has_nan / has_null.
+    double lo64, hi64;
+    bool has_num64, has_nan64, has_null64;
+    float lo32, hi32;
+    bool has_num32, has_nan32, has_null32;
+  };
+  const std::vector<FloatChunk> chunks{
+      // Chunk 0: -inf, -0.0, +0.0, 10.0, NULL | Float32: -inf, f01_lo, NULL
+      {{-kInf, -0.0, +0.0, 10.0, std::nullopt},
+       {-kInfF, f01_lo, 0.0f, -0.0f, std::nullopt},
+       {1, 2, 4, 8, 16},
+       -kInf, 10.0, true, false, true,
+       -kInfF, f01_lo, true, false, true},
+      // Chunk 1: 20.0, 30.0 (no NaN, no NULL) | Float32: f01, f02_lo
+      {{20.0, 30.0},
+       {f01, f02_lo},
+       {32, 64},
+       20.0, 30.0, true, false, false,
+       f01, f02_lo, true, false, false},
+      // Chunk 2: 40.0, +inf, NaN, NULL | Float32: f02, +inf, NaN, NULL
+      {{40.0, kInf, kNan, std::nullopt},
+       {f02, kInfF, kNanF, std::nullopt},
+       {128, 256, 512, 1024},
+       40.0, kInf, true, true, true,
+       f02, kInfF, true, true, true},
+      // Chunk 3: NaN-only chunk (lat = NaN, lat32 = NaN; no finite/inf numbers, no NULL)
+      {{kNan},
+       {kNanF},
+       {2048},
+       0.0, 0.0, false, true, false,
+       0.0f, 0.0f, false, true, false},
+  };
+  const Schema zarr_schema{{{"lat", Type::Float64, true, {}},
+                            {"lat32", Type::Float32, true, {}},
+                            {"temp", Type::Int64, false, {}}},
+                           {}};
+  int chunks_read = 0;
+  auto can_match = [](const ScanRequest::Filter& f, double lo, double hi, bool has_num, bool has_nan, bool has_null) {
+    using Nulls = ScanRequest::Filter::Nulls;
+    if (f.nulls == Nulls::Only) return has_null;
+    const bool num_ok = has_num &&
+        (!f.min || hi > f.min->value.as_double() || (hi == f.min->value.as_double() && f.min->inclusive)) &&
+        (!f.max || lo < f.max->value.as_double() || (lo == f.max->value.as_double() && f.max->inclusive));
+    // Under Quixote's float order, NaN > every non-NaN bound (including +inf), so NaN passes min and fails any max.
+    const bool nan_ok = has_nan && !f.max;
+    return num_ok || nan_ok;
+  };
+  auto make_zarr = [&](bool prune) {
+    return session.FromSource(zarr_schema, [&, prune](const ScanRequest& request) {
+      std::vector<Batch> out;
+      for (const auto& ch : chunks) {
+        if (prune) {
+          bool keep = true;
+          for (const auto& f : request.filters) {
+            if (f.column == 0) keep &= can_match(f, ch.lo64, ch.hi64, ch.has_num64, ch.has_nan64, ch.has_null64);
+            if (f.column == 1) keep &= can_match(f, ch.lo32, ch.hi32, ch.has_num32, ch.has_nan32, ch.has_null32);
+          }
+          if (!keep) continue;
+        }
+        ++chunks_read;
+        out.push_back(make_float_batch(zarr_schema, ch.lat, ch.lat32, ch.temp, request.columns));
+      }
+      return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(zarr_schema, request.columns),
+          [batches = std::move(out)](int call) -> std::optional<Batch> {
+            if (static_cast<std::size_t>(call) >= batches.size()) return {};
+            return batches[static_cast<std::size_t>(call)];
+          });
+    });
+  };
+  session.RegisterQuery("zf_pruned", make_zarr(true));
+  session.RegisterQuery("zf_full", make_zarr(false));
+
+  struct Case {
+    const char* where;
+    int want_chunks;
+    int64_t want_count;
+    Cell want_sum;
+  };
+  const Case queries[]{
+      // Issue #1639 half-open interval: hits only chunk 1 (20.0 -> 32, 30.0 -> 64; excludes 40.0 and NaN).
+      {"WHERE lat >= 20.0 AND lat < 40.0", 1, 2, int64_t{96}},
+      // Lower bound alone MUST keep NaN rows (chunks 1, 2, 3: 30->64, 40->128, +inf->256, NaN->512, NaN->2048).
+      {"WHERE lat > 20.0", 3, 5, int64_t{3008}},
+      // Upper bound excludes NaN (only chunk 0: -inf->1, -0->2, +0->4, 10->8).
+      {"WHERE lat < 20.0", 1, 4, int64_t{15}},
+      // Signed zero equality matches both -0.0 and +0.0 in chunk 0 (2 + 4).
+      {"WHERE lat = 0.0", 1, 2, int64_t{6}},
+      {"WHERE lat = '-0.0'::DOUBLE", 1, 2, int64_t{6}},
+      // Strict > -0.0 excludes both zeros and keeps 10, 20, 30, 40, +inf, NaN, NaN across all 4 chunks.
+      {"WHERE lat > '-0.0'::DOUBLE", 4, 7, int64_t{3048}},
+      // = NaN prunes chunks 0 and 1 (no NaN), keeping chunks 2 and 3 (512 + 2048).
+      {"WHERE lat = 'NaN'::DOUBLE", 2, 2, int64_t{2560}},
+      // < NaN prunes chunk 3 (NaN-only), keeping chunks 0, 1, 2 (1+2+4+8+32+64+128+256 = 495).
+      {"WHERE lat < 'NaN'::DOUBLE", 3, 8, int64_t{495}},
+      // IS NULL prunes chunks 1 and 3 (no NULLs), keeping chunks 0 and 2 (16 + 1024).
+      {"WHERE lat IS NULL", 2, 2, int64_t{1040}},
+      // Float32 non-exact interval [0.1, 0.2): hits only chunk 1 (f01->32, f02_lo->64; excludes f01_lo and f02).
+      {"WHERE lat32 >= 0.1 AND lat32 < 0.2", 1, 2, int64_t{96}},
+      // Strict non-exact lower bound rounds up to inclusive f02_lo (must keep f02_lo->64, plus f02, +inf, NaN, NaN).
+      {"WHERE lat32 > 0.19999998", 3, 5, int64_t{3008}},
+      // Float32 = 0.1 matches nothing (all chunks scanned since contradictory hint is omitted).
+      {"WHERE lat32 = 0.1", 4, 0, std::nullopt},
+  };
+  for (const auto& q : queries) {
+    chunks_read = 0;
+    const auto pruned = session.Sql(std::string("SELECT count(*), sum(temp) FROM zf_pruned ") + q.where).Collect();
+    const int got_chunks = chunks_read;
+    const auto full = session.Sql(std::string("SELECT count(*), sum(temp) FROM zf_full ") + q.where).Collect();
+    CHECK(got_chunks == q.want_chunks);
+    CHECK(Values(pruned, 0) == (std::vector<Cell>{q.want_count}));
+    CHECK(Values(pruned, 1) == (std::vector<Cell>{q.want_sum}));
+    CHECK(Values(pruned, 0) == Values(full, 0));
+    CHECK(Values(pruned, 1) == Values(full, 1));
+  }
+}
+
+// Unzoned timestamp columns receive exact typed bounds in their own unit; zoned columns and casts do not.
+void TimestampFilterHints() {
+  const Schema schema{
+      {{"ts_s", Type::Timestamp(TimeUnit::Second), true, {}},
+       {"ts_ms", Type::Timestamp(TimeUnit::Milli), true, {}},
+       {"ts_us", Type::TimestampUs(), true, {}},
+       {"ts_ns", Type::Timestamp(TimeUnit::Nano), true, {}},
+       {"ts_utc", Type::TimestampUtc(), true, {}},
+       {"ts_ny", Type::Timestamp(TimeUnit::Micro, "America/New_York"), true, {}},
+       {"s", Type::Utf8, true, {}},
+       {"v", Type::Int64, false, {}}},
+      {}};
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  std::vector<ScanRequest::Filter> last;
+  std::string seen;
+  int opens = 0;
+  auto empty_source = session.FromSource(schema, [&](const ScanRequest& request) {
+    ++opens;
+    last = request.filters;
+    seen = Show(request.filters);
+    for (const auto& f : request.filters) {
+      for (const auto& end : {f.min, f.max}) {
+        if (!end) continue;
+        CHECK(end->inclusive);
+        CHECK(end->value.type() == schema.fields[f.column].type && !end->value.is_null());
+      }
+    }
+    return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(schema, request.columns),
+                                         [](int) -> std::optional<Batch> { return {}; });
+  });
+  session.RegisterQuery("ts_t", empty_source);
+
+  auto expect = [&](const std::string& where, const std::string& want) {
+    opens = 0;
+    last.clear();
+    seen.clear();
+    (void)session.Sql("SELECT count(*) FROM ts_t WHERE " + where).Collect();
+    if (opens != 1 || seen != want)
+      throw std::runtime_error(where + ": expected '" + want + "', got '" + seen + "'");
+  };
+
+  // All four unzoned units, half-open intervals, exact equality, BETWEEN, reversed, subsecond, pre-1970, and DATE.
+  expect("ts_us >= TIMESTAMP '2025-01-01 04:00:00' AND ts_us < TIMESTAMP '2025-01-01 05:00:00'",
+         "2:2025-01-01 04:00:00..2025-01-01 04:59:59.999999");
+  CHECK(last.size() == 1 && last[0].min->value.as_int64() == 1'735'704'000'000'000LL &&
+        last[0].max->value.as_int64() == 1'735'707'599'999'999LL);
+
+  expect("ts_us = TIMESTAMP '2025-01-01 04:00:00.123456'",
+         "2:2025-01-01 04:00:00.123456..2025-01-01 04:00:00.123456");
+  expect("ts_us >= TIMESTAMP '2025-01-01 04:00:00.123456' AND ts_us < TIMESTAMP '2025-01-01 04:00:00.123457'",
+         "2:2025-01-01 04:00:00.123456..2025-01-01 04:00:00.123456");
+  expect("TIMESTAMP '2025-01-01 04:00:00' <= ts_us AND TIMESTAMP '2025-01-01 05:00:00' > ts_us",
+         "2:2025-01-01 04:00:00..2025-01-01 04:59:59.999999");
+  expect("ts_us BETWEEN TIMESTAMP '2025-01-01 04:00:00' AND TIMESTAMP '2025-01-01 05:00:00'",
+         "2:2025-01-01 04:00:00..2025-01-01 05:00:00");
+  expect("ts_us BETWEEN SYMMETRIC TIMESTAMP '2025-01-01 05:00:00' AND TIMESTAMP '2025-01-01 04:00:00'",
+         "2:2025-01-01 04:00:00..2025-01-01 05:00:00");
+  // Pre-1970 negative ticks and crossing epoch.
+  expect("ts_us < TIMESTAMP '1970-01-01 00:00:00'", "2:..1969-12-31 23:59:59.999999");
+  CHECK(last.size() == 1 && !last[0].min && last[0].max->value.as_int64() == -1);
+  expect("ts_us >= TIMESTAMP '1969-12-31 23:59:59.500' AND ts_us < TIMESTAMP '1970-01-01 00:00:00.500'",
+         "2:1969-12-31 23:59:59.5..1970-01-01 00:00:00.499999");
+  CHECK(last.size() == 1 && last[0].min->value.as_int64() == -500'000 && last[0].max->value.as_int64() == 499'999);
+
+  // Coarser and finer units: quoted strings & DATE coerce to the column unit without a cast on the column.
+  expect("ts_s >= '2025-01-01 04:00:00' AND ts_s < '2025-01-01 05:00:00'",
+         "0:2025-01-01 04:00:00..2025-01-01 04:59:59");
+  CHECK(last.size() == 1 && last[0].min->value.type() == Type::Timestamp(TimeUnit::Second) &&
+        last[0].min->value.as_int64() == 1'735'704'000LL && last[0].max->value.as_int64() == 1'735'707'599LL);
+  expect("ts_ms >= '2025-01-01 04:00:00.250' AND ts_ms < '2025-01-01 04:00:00.750'",
+         "1:2025-01-01 04:00:00.25..2025-01-01 04:00:00.749");
+  CHECK(last.size() == 1 && last[0].min->value.type() == Type::Timestamp(TimeUnit::Milli) &&
+        last[0].min->value.as_int64() == 1'735'704'000'250LL && last[0].max->value.as_int64() == 1'735'704'000'749LL);
+  expect("ts_ns >= TIMESTAMP '2025-01-01 04:00:00' AND ts_ns < '2025-01-01 04:00:00.000000005'",
+         "3:2025-01-01 04:00:00..2025-01-01 04:00:00.000000004");
+  CHECK(last.size() == 1 && last[0].min->value.type() == Type::Timestamp(TimeUnit::Nano) &&
+        last[0].max->value.as_int64() - last[0].min->value.as_int64() == 4);
+  expect("ts_s >= DATE '2025-01-01' AND ts_s < DATE '2025-01-02'",
+         "0:2025-01-01 00:00:00..2025-01-01 23:59:59");
+
+  // Mixed precision and offset literals: SQL rewrites safe tick comparisons into exact column-unit bounds.
+  expect("ts_s >= TIMESTAMP '2025-01-01 04:00:00'", "0:2025-01-01 04:00:00..");
+  expect("ts_s >= TIMESTAMP '2025-01-01 04:00:00.500'", "0:2025-01-01 04:00:01..");
+  expect("ts_s < TIMESTAMP '2025-01-01 04:00:00.500'", "0:..2025-01-01 04:00:00");
+  expect("ts_s >= TIMESTAMP '1969-12-31 23:59:59.500'", "0:1970-01-01 00:00:00..");
+  expect("ts_s < TIMESTAMP '1969-12-31 23:59:59.500'", "0:..1969-12-31 23:59:59");
+  expect("ts_us >= TIMESTAMPTZ '2025-01-01 06:00:00+02:00'", "2:2025-01-01 04:00:00..");
+
+  // Bound timestamp parameters produce the same hints as literals.
+  opens = 0;
+  last.clear();
+  seen.clear();
+  (void)session.Sql("SELECT count(*) FROM ts_t WHERE ts_us >= $1 AND ts_us < $2",
+                    {Value::Temporal(Type::TimestampUs(), 1'735'704'000'000'000LL),
+                     Value::Temporal(Type::TimestampUs(), 1'735'707'600'000'000LL)})
+      .Collect();
+  CHECK(opens == 1 && seen == "2:2025-01-01 04:00:00..2025-01-01 04:59:59.999999");
+
+  // Unsafe / unsupported cases must omit min/max hints.
+  expect("ts_utc >= TIMESTAMPTZ '2025-01-01 04:00:00Z'", "");
+  expect("ts_ny >= TIMESTAMPTZ '2025-01-01 04:00:00Z'", "");
+  expect("ts_utc IS NOT NULL", "4:not null");
+  expect("ts_us AT TIME ZONE 'America/New_York' >= TIMESTAMPTZ '2025-01-01 04:00:00Z'", "");
+  // An explicit widening cast can overflow int64 ticks, so it must emit no bound.
+  expect("CAST(ts_s AS TIMESTAMP) >= TIMESTAMP '2025-01-01 04:00:00'", "");
+  // Out-of-range nanosecond bounds emit no bound (either impossible or tautological).
+  expect("ts_ns >= TIMESTAMP '3000-01-01 00:00:00'", "");
+  expect("ts_ns < TIMESTAMP '1600-01-01 00:00:00'", "");
+  expect("ts_ns >= TIMESTAMP '1600-01-01 00:00:00'", "");
+  expect("ts_us <> TIMESTAMP '2025-01-01 04:00:00'", "");
+  expect("ts_us < TIMESTAMP '2025-01-01 04:00:00' OR ts_us > TIMESTAMP '2025-01-01 05:00:00'", "");
+  expect("ts_us >= TIMESTAMP '2025-01-01 05:00:00' AND ts_us < TIMESTAMP '2025-01-01 04:00:00'", "");
+  expect("CAST(s AS INTEGER) = 3 AND ts_us >= TIMESTAMP '2025-01-01 04:00:00'", "");
+  expect("ts_us >= TIMESTAMP '2025-01-01 04:00:00' AND CAST(s AS INTEGER) = 3", "2:2025-01-01 04:00:00..");
+
+  // Extreme int64 tick boundaries via C++ Expr API.
+  auto cpp_hints = [&](const Expr& filter) {
+    opens = 0;
+    last.clear();
+    seen.clear();
+    (void)empty_source.Filter(filter).Select({CountRows()}).Collect();
+    CHECK(opens == 1);
+    return seen;
+  };
+  const auto min_ts = LitTicks(INT64_MIN, Type::TimestampUs());
+  const auto max_ts = LitTicks(INT64_MAX, Type::TimestampUs());
+  CHECK(cpp_hints(Col("ts_us").GreaterEqual(min_ts)).empty());
+  CHECK(cpp_hints(Col("ts_us").Less(min_ts)).empty());
+  CHECK(cpp_hints(Col("ts_us").Greater(max_ts)).empty());
+  CHECK(cpp_hints(Col("ts_us").LessEqual(max_ts)).empty());
+  (void)cpp_hints(Col("ts_us").Greater(min_ts));
+  CHECK(last.size() == 1 && last[0].min && last[0].min->value.as_int64() == INT64_MIN + 1 && !last[0].max);
+  (void)cpp_hints(Col("ts_us").Less(max_ts));
+  CHECK(last.size() == 1 && !last[0].min && last[0].max && last[0].max->value.as_int64() == INT64_MAX - 1);
+
+  // Differential pruning test across three chunks (pre-1970, 2025 00:00..02:00, 2025 03:00..05:00 + subsecond + NULLs).
+  struct Chunk {
+    std::vector<Cell> ts;
+    std::vector<Cell> temp;
+    int64_t lo, hi;  // non-null min/max of `ts`
+    bool has_null;
+  };
+  constexpr int64_t kHourUs = 3'600'000'000LL;
+  constexpr int64_t k2025Us = 1'735'689'600'000'000LL;  // 2025-01-01 00:00:00 UTC
+  const std::vector<Chunk> chunks{
+      // Chunk 0: pre-1970 around epoch (-2h, -0.5s, 0, +0.5s) and a NULL.
+      {{-2 * kHourUs, -500'000, 0, 500'000, std::nullopt}, {10, 20, 30, 40, 50}, -2 * kHourUs, 500'000, true},
+      // Chunk 1: 2025-01-01 00:00, 01:00, 02:00 (no NULLs).
+      {{k2025Us, k2025Us + kHourUs, k2025Us + 2 * kHourUs}, {60, 70, 80}, k2025Us, k2025Us + 2 * kHourUs, false},
+      // Chunk 2: 2025-01-01 03:00, 04:00, 04:30:00.123456, 05:00, and a NULL.
+      {{k2025Us + 3 * kHourUs, k2025Us + 4 * kHourUs, k2025Us + 4 * kHourUs + 1'800'123'456LL,
+        k2025Us + 5 * kHourUs, std::nullopt},
+       {90, 100, 110, 120, 130}, k2025Us + 3 * kHourUs, k2025Us + 5 * kHourUs, true},
+  };
+  const Schema zarr_schema{{{"time", Type::TimestampUs(), true, {}}, {"temp", Type::Int64, false, {}}}, {}};
+  int chunks_read = 0, rows_sent = 0;
+  auto make_zarr = [&](bool prune) {
+    return session.FromSource(zarr_schema, [&, prune](const ScanRequest& request) {
+      std::vector<Batch> out;
+      for (const auto& chunk : chunks) {
+        if (prune) {
+          bool skip = false;
+          for (const auto& f : request.filters) {
+            if (f.column != 0) continue;
+            if (f.nulls == ScanRequest::Filter::Nulls::Only && !chunk.has_null) skip = true;
+            if (f.min && chunk.hi < f.min->value.as_int64()) skip = true;
+            if (f.max && chunk.lo > f.max->value.as_int64()) skip = true;
+          }
+          if (skip) continue;
+        }
+        ++chunks_read;
+        rows_sent += static_cast<int>(chunk.ts.size());
+        std::vector<std::vector<Cell>> cols;
+        for (const auto c : request.columns) cols.push_back(c == 0 ? chunk.ts : chunk.temp);
+        out.push_back(FixtureBatch(Narrow(zarr_schema, request.columns), cols));
+      }
+      return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(zarr_schema, request.columns),
+          [batches = std::move(out)](int call) -> std::optional<Batch> {
+            if (static_cast<std::size_t>(call) >= batches.size()) return {};
+            return batches[static_cast<std::size_t>(call)];
+          });
+    });
+  };
+  session.RegisterQuery("z_pruned", make_zarr(true));
+  session.RegisterQuery("z_full", make_zarr(false));
+
+  struct Case {
+    const char* where;
+    int want_chunks;
+    int64_t want_count;
+    Cell want_sum;
+  };
+  const Case queries[]{
+      // Half-open interval hitting only chunk 2 (04:00 -> 100, 04:30.123456 -> 110; excludes 05:00 -> 120).
+      {"WHERE time >= TIMESTAMP '2025-01-01 04:00:00' AND time < TIMESTAMP '2025-01-01 05:00:00'", 1, 2, int64_t{210}},
+      // Offset TIMESTAMPTZ literal compared with unzoned column (06:00+02 == 04:00 UTC).
+      {"WHERE time >= TIMESTAMPTZ '2025-01-01 06:00:00+02:00' AND time < TIMESTAMPTZ '2025-01-01 07:00:00+02:00'", 1, 2, int64_t{210}},
+      // Subsecond boundary inside chunk 2.
+      {"WHERE time >= TIMESTAMP '2025-01-01 04:30:00.123456' AND time < TIMESTAMP '2025-01-01 04:30:00.123457'", 1, 1, int64_t{110}},
+      // Exact endpoint matching only chunk 1.
+      {"WHERE time = TIMESTAMP '2025-01-01 02:00:00'", 1, 1, int64_t{80}},
+      // Pre-1970 and epoch boundary hitting only chunk 0 (-0.5s -> 20, 0 -> 30; excludes +0.5s -> 40).
+      {"WHERE time >= TIMESTAMP '1969-12-31 23:59:59.500' AND time < TIMESTAMP '1970-01-01 00:00:00.500'", 1, 2, int64_t{50}},
+      {"WHERE time < TIMESTAMP '1970-01-01 00:00:00'", 1, 2, int64_t{30}},
+      // Disjoint future interval prunes all 3 chunks.
+      {"WHERE time >= TIMESTAMP '2030-01-01 00:00:00'", 0, 0, std::nullopt},
+      // IS NULL prunes chunk 1 (which has no NULLs) and matches the 2 NULL rows (50 + 130).
+      {"WHERE time IS NULL", 2, 2, int64_t{180}},
+      // Interval with OR falls back cleanly to all chunks (NULLs 50, 130 + 04:00 100 + 04:30 110 + 05:00 120).
+      {"WHERE time IS NULL OR time >= TIMESTAMP '2025-01-01 04:00:00'", 3, 5, int64_t{510}},
+  };
+  for (const auto& q : queries) {
+    chunks_read = rows_sent = 0;
+    const auto pruned = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_pruned ") + q.where).Collect();
+    const int pruned_chunks = chunks_read;
+    const auto full = session.Sql(std::string("SELECT count(*), sum(temp), min(temp), max(temp) FROM z_full ") + q.where).Collect();
+    CHECK(pruned_chunks == q.want_chunks);
+    CHECK(Values(pruned, 0) == (std::vector<Cell>{q.want_count}));
+    CHECK(Values(pruned, 1) == (std::vector<Cell>{q.want_sum}));
+    for (std::size_t c = 0; c < 4; ++c) CHECK(Values(pruned, c) == Values(full, c));
+  }
 }
 
 // A source may use all of a hint, part of it or nothing. The answer stays.
@@ -1602,10 +2169,11 @@ void SkippingRowsKeepsTheAnswer() {
       if (Values(session.Sql(page).Collect()) != Values(memory.Sql(page).Collect()))
         throw std::runtime_error("differs: " + page);
     }
-    // Rows 0 to 94 have text that is no number. The filter on it comes first, so
-    // the query fails, however few rows the source would like to send.
+    // Rows 0 to 94 have text that is no number. That counts only if no other
+    // condition drops them, whether the source sends them or not.
+    CHECK(Values(session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 95").Collect()) == std::vector<Cell>{5});
     Fails(ErrorCode::Invalid, [&] {
-      (void)session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 95").Collect();
+      (void)session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 94").Collect();
     });
     // What the source sent, so that the answers above are not those of a source that ignores every hint.
     const auto sent = [&](const std::string& where) {
@@ -1721,6 +2289,8 @@ int main() {
       {"a chain of joins that ends early", AChainOfJoinsThatEndsEarlyOpensNothing},
       {"cancel before a join", ACancelReachesASourceThatWaitsForAJoin},
       {"hints", FiltersBecomeHints},
+      {"timestamp hints", TimestampFilterHints},
+      {"float hints", FloatFilterHints},
       {"skipped rows", SkippingRowsKeepsTheAnswer},
       {"replay budget", ReplayingMoreThanTheBudgetFails},
       {"dropped stream", DroppingAStreamReleasesTheSourceButNotItsBatches},

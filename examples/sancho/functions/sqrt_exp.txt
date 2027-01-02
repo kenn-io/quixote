@@ -1,0 +1,6 @@
+place  ts                   celsius  root     grow
+text   instant              float    float?   float
+roof   2026-03-07 15:00:00  4.0      2.0      1.49
+roof   2026-03-08 04:30:00  -1.5     missing  0.86
+roof   2026-03-08 15:00:00  6.5      2.55     1.92
+roof   2026-03-09 15:00:00  8.0      2.83     2.23

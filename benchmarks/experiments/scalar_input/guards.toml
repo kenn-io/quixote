@@ -1,5 +1,0 @@
-# Apply once to a clean bf873bc snapshot before the red qualification.
-[[build]]
-name = "apply-scalar-input-guards"
-cwd = "$source"
-argv = ["patch", "--batch", "--forward", "-p1", "-i", "$source/benchmarks/experiments/scalar_input/guards.patch"]

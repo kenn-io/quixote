@@ -86,6 +86,23 @@ def _eval_report(
     }
 
 
+def _small_report(run_us: float = 50.0) -> dict[str, Any]:
+    return {threads: {query: {"plan": 20.0, "run": run_us} for query in ("SELECT 1", "join")} for threads in ("1", "8")}
+
+
+@pytest.fixture(autouse=True)
+def small_runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The sides that ran the small queries, one after the other. Their times are equal."""
+    runs: list[str] = []
+
+    def run(wt: Path, **kwargs: Any) -> dict[str, Any]:
+        runs.append(wt.name)
+        return _small_report()
+
+    monkeypatch.setattr(pr_smoke, "_run_small_queries", run)
+    return runs
+
+
 class _PrHeads:
     """For a client whose pull requests stay open and get no new commit during a run."""
 
@@ -403,7 +420,6 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_non_engine_only([]) is False
     assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only(["CMakeLists.txt"]) is False
-    assert pr_smoke.is_non_engine_only(["benchmarks/experiments/writer_compose/native-port.cmake"]) is False
     assert pr_smoke.touches_tpch_harness(["benchmarks/tpch/queries.py"]) is True
     assert pr_smoke.touches_tpch_harness(["src/engine/scan.cc"]) is False
 
@@ -622,7 +638,9 @@ def test_terminate_process_group_sends_sigterm_before_sigkill_and_sigterm_cleans
         "pr_smoke._run_checked = fake_run_checked\n"
         "def slow_compare(*args, **kwargs):\n"
         "    real_run_checked([sys.executable, '-c', "
-        f"\"import os, pathlib, time; pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)\""
+        # The file has its name only once the number is in it.
+        f"\"import os, pathlib, time; part = pathlib.Path({str(child_pid_file) + '.part'!r}); "
+        f"part.write_text(str(os.getpid())); part.replace({str(child_pid_file)!r}); time.sleep(60)\""
         f"], cwd=pathlib.Path({str(tmp_path)!r}), timeout=60)\n"
         "pr_smoke.run_paired_comparison = slow_compare\n"
         "raise SystemExit(pr_smoke.main([\n"
@@ -1420,14 +1438,16 @@ def test_a_total_that_moved_is_judged_by_the_mean_over_builds(
     assert "aaaaaaaa: TPC-H (total 4.0% slower) moved; pair of builds 2 of 4\n" in capsys.readouterr().out
 
 
-def test_a_comparison_can_end_before_each_of_its_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_comparison_can_end_before_each_of_its_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, small_runs: list[str]
+) -> None:
     # Head is 4% slower in its first build, so this takes all builds and rounds that there are.
     bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q00": 1040.0 if (side, shift) == ("head", 0) else 1000.0})
     steps, last = [0], [math.inf]
 
     def before_step() -> None:
-        # Everything that takes time has come after a call of its own.
-        assert len(bench.builds) + len(bench.runs) == steps[0]
+        # Everything that takes time has come after a call of its own. All rounds of the small queries are one step.
+        assert len(bench.builds) + len(bench.runs) + bool(small_runs) == steps[0]
         if steps[0] == last[0]:
             raise pr_smoke.HeadMovedError("outdated")
         steps[0] += 1
@@ -1436,13 +1456,14 @@ def test_a_comparison_can_end_before_each_of_its_steps(tmp_path: Path, monkeypat
         steps[0] = 0
         bench.builds.clear()
         bench.runs.clear()
+        small_runs.clear()
         return bench.compare(
             rounds=2, preheat_queries="0", clickbench_data_dir=bench.dirs["clickbench"], clickbench_rounds=2,
             clickbench_queries="0", before_step=before_step,
         )
 
     assert compare().status == "no_regression" and bench.builds == ALL_BUILDS
-    assert steps[0] == len(bench.builds) + len(bench.runs)
+    assert steps[0] == len(bench.builds) + len(bench.runs) + 1
     for last[0] in range(steps[0]):
         with pytest.raises(pr_smoke.HeadMovedError):
             compare()
@@ -1527,6 +1548,30 @@ def test_the_first_builds_can_be_enough(
     assert (result.status, result.builds) == (status, 1) and bench.builds == ALL_BUILDS[:2]
 
 
+@pytest.mark.parametrize("driver", ["libquixote_adbc.so", "libquixote_adbc.dylib"])
+@pytest.mark.parametrize(("head_files", "headline", "line"), [
+    ({"_native.so": 21_500_000, "driver": 20_042_000}, "no regression", "+42 KB (+0.1%), now 41.5 MB"),
+    ({"_native.so": 21_500_000, "driver": 20_000_000}, "no regression", "no change (41.5 MB)"),
+    # The package has the engine only once.
+    ({"_native.so": 21_580_000}, "no regression", "-19.9 MB (-48.0%), now 21.6 MB"),
+    ({"_native.so": 21_580_000, "driver": 20_080_000}, "no regression, 160 KB larger",
+     "+160 KB (+0.4%), now 41.7 MB. Please say in the description what it is for. `scripts/code_size.py` shows where it is from"),
+])
+def test_the_comment_says_how_much_larger_the_libraries_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head_files: dict[str, int], headline: str, line: str, driver: str
+) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0})
+    for side, files in (("base", {"_native.so": 21_500_000, "driver": 20_000_000}), ("head", head_files)):
+        package = bench.work / "worktrees" / side / ".venv" / "lib" / "python3.14" / "site-packages" / "quixote"
+        package.mkdir(parents=True)
+        for name, size in files.items():
+            with (package / name.replace("driver", driver)).open("wb") as library:
+                library.truncate(size)  # Takes no space on the disk.
+        (package / "sql.py").write_text("not a library", encoding="utf-8")
+    comment = pr_smoke.render_comment(bench.compare())
+    assert f": {headline} (total no change)\n" in comment and f"\n- **Size:** {line}\n" in comment
+
+
 @pytest.mark.parametrize("shifted, attributable", [
     # A build that fails only with its code moved, or a base that fails, is not the pull request's fault.
     ({"build": RuntimeError("ld: out of memory")}, False),
@@ -1549,6 +1594,26 @@ def test_a_further_build_that_fails(
     result = bench.compare()
     assert result.status == "failed" and pr_smoke._is_pr_attributable_failure(result) is attributable
     assert str(next(iter(shifted.values()))) in (result.failure_detail or "")
+
+
+@pytest.mark.parametrize("moves", [True, False])
+def test_a_further_build_with_the_same_code_is_no_further_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moves: bool) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0 if side == "base" else 1200.0})
+    first = pr_smoke.prepare_worktree_and_build
+
+    def build(repo: Path, wt: Path, *args: Any, shift: int = 0, **kwargs: Any) -> None:
+        first(repo, wt, *args, shift=shift, **kwargs)
+        package = wt / ".venv" / "lib" / "python3.14" / "site-packages" / "quixote"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "_native.so").write_bytes(b"\x90" * (shift if moves else 0) + b"code of " + wt.name.encode())
+
+    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", build)
+    result = bench.compare()
+    if moves:
+        assert (result.status, result.builds) == ("slower", 4)
+    else:
+        assert result.status == "failed" and "is the same as the first one" in (result.failure_detail or "")
+        assert not pr_smoke._is_pr_attributable_failure(result)
 
 
 def test_noise_beside_a_further_build_leaves_no_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1578,6 +1643,69 @@ def test_total_verdict_needs_more_than_the_scatter_of_the_rounds(
     assert pr_smoke._total_verdict(base, head, 3.0) == verdict
     opposite = {"slower": "faster", "faster": "slower", None: None}[verdict]
     assert pr_smoke._total_verdict(head, base, 3.0) == opposite
+
+
+def test_small_queries_have_a_verdict_of_their_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, small_runs: list[str]
+) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0})
+    headline = "### TPC-H smoke (SF 100, 16t): "
+    result = bench.compare()
+    assert small_runs[:6] == ["base", "head", "head", "base", "base", "head"] and len(small_runs) == 2 * pr_smoke.SMALL_QUERY_ROUNDS
+    comment = pr_smoke.render_comment(result)
+    assert result.status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
+    assert "- **Small queries:** plan no change, run no change\n" in comment
+
+    def compare(head_us: float) -> tuple[str, str]:
+        calls: list[str] = []
+
+        def run(wt: Path, **kwargs: Any) -> dict[str, Any]:
+            calls.append(wt.name)
+            # The machine gets faster halfway, between the two sides of a round. So the medians over all rounds are a slow
+            # round for head and not for base. And one process on head is slow.
+            speed = 1.4 if len(calls) <= pr_smoke.SMALL_QUERY_ROUNDS + 1 else 1.0
+            return _small_report((50.0 if wt.name == "base" else head_us) * speed * (9.0 if len(calls) == 6 else 1.0))
+
+        monkeypatch.setattr(pr_smoke, "_run_small_queries", run)
+        result = bench.compare()
+        return result.status, pr_smoke.render_comment(result)
+
+    beyond, within = (50.0 * (1.0 + factor * pr_smoke.SMALL_QUERY_LIMIT_PCT / 100.0) for factor in (1.2, 0.8))
+    status, comment = compare(beyond)
+    assert status == "slower" and f"{headline}small queries slower (total no change)\n" in comment
+    assert "% slower\n\n<details><summary>2 queries over 1,000 rows, in µs</summary>\n" in comment
+    assert "| join | 8 | 20.0 | no change | 60.0 | 2.4% slower |\n" in comment
+    status, comment = compare(within)
+    assert status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
+    status, comment = compare(25.0)
+    assert status == "faster" and f"{headline}small queries faster (total no change)\n" in comment
+
+    # Others kept three CPUs busy, but only during the small queries.
+    seconds = [0.0]
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: seconds[0] * 3)
+    monkeypatch.setattr(pr_smoke.tpch_cpus, "children_cpu_seconds", lambda: 0.0)
+    monkeypatch.setattr(pr_smoke.time, "monotonic", lambda: seconds[0])
+
+    def beside_others(wt: Path, **kwargs: Any) -> dict[str, Any]:
+        seconds[0] += 1.0
+        return _small_report(50.0 if wt.name == "base" else 90.0)
+
+    monkeypatch.setattr(pr_smoke, "_run_small_queries", beside_others)
+    result = bench.compare()
+    comment = pr_smoke.render_comment(result)
+    assert result.status == "no_regression" and f"{headline}no regression (total no change)\n" in comment
+    assert "run 80.0% slower (no verdict: other work kept 3.0 CPUs busy)\n" in comment
+    assert bench.compare(max_other_cpus=None).status == "slower"
+
+    def hangs(wt: Path, **kwargs: Any) -> dict[str, Any]:
+        if wt.name == "base":
+            return _small_report()
+        raise pr_smoke.BuildPhaseError("eval_timeout", "small_queries.py did not end within a minute")
+
+    monkeypatch.setattr(pr_smoke, "_run_small_queries", hangs)
+    result = bench.compare()
+    assert result.status == "failed" and pr_smoke._is_pr_attributable_failure(result)
+    assert "- **Detail:** `small queries: small_queries.py did not end within a minute`" in pr_smoke.render_comment(result)
 
 
 def test_comment_gives_the_change_that_the_verdict_is_about() -> None:
@@ -1905,7 +2033,8 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     source = wt / pr_smoke.SHIFTED_SOURCE
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=21040)
     assert len(uv_calls) == 4 and not stale.exists()
-    assert source.read_text(encoding="utf-8") == 'int f();\n\nasm(".text\\n.skip 21040, 0x90\\n");\n'
+    shifted = source.read_text(encoding="utf-8")
+    assert shifted.startswith("int f();\n") and "\\n.skip 21040, 0x90\\n" in shifted and (".no_dead_strip _QxPad" if sys.platform == "darwin" else '\\"axR\\"') in shifted
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=9008)
     assert source.read_text(encoding="utf-8").count("asm") == 1 and ".skip 9008," in source.read_text(encoding="utf-8")
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)

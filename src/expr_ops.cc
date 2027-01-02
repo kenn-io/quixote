@@ -53,21 +53,69 @@ bool ParseFloat(std::string_view text, std::pmr::string& scratch, Float& value, 
   return end == scratch.data() + scratch.size() && (sql_mode || !(errno == ERANGE && std::isinf(value)));
 }
 
-// EvaluateExprOp is so large that any change to it could make this loop a call for each row.
-[[gnu::always_inline]] inline void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
+// Changes the letters of eight, four or one bytes at once, and collects the bits of all bytes in `all`. The high bit of
+// a byte in `letters` says whether it reaches `first`, and is not past the last letter.
+template <class Word>
+[[gnu::always_inline]] inline void ChangeAsciiWord(const char* from, char* to, uint64_t first, uint64_t& all) {
+  constexpr auto kOnes = static_cast<Word>(0x0101010101010101);
+  Word word;
+  std::memcpy(&word, from, sizeof(word));
+  all |= word;
+  const auto low = static_cast<Word>(word & static_cast<Word>(kOnes * 0x7f));
+  const auto letters = static_cast<Word>((low + kOnes * (0x80 - first)) ^ (low + kOnes * (0x80 - 26 - first)));
+  word ^= static_cast<Word>((letters & static_cast<Word>(kOnes * 0x80)) >> 2);
+  std::memcpy(to, &word, sizeof(word));
+}
+
+// The same for sixteen bytes. `seen` stays in a register of its own, so that a long loop does not wait for it.
+using AsciiBlock = unsigned char __attribute__((vector_size(16)));
+[[gnu::always_inline]] inline void ChangeAsciiBlock(const char* from, char* to, unsigned char first, AsciiBlock& seen) {
+  AsciiBlock block;
+  std::memcpy(&block, from, sizeof(block));
+  seen |= block;
+  block ^= reinterpret_cast<AsciiBlock>(block - first < 26) & 32;
+  std::memcpy(to, &block, sizeof(block));
+}
+
+// Returns whether the text is ASCII. If not, the result is of no use. EvaluateExprOp is so large that any change to it
+// could make this loop a call for each row.
+[[gnu::always_inline]] inline bool ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
   const unsigned char first = lower ? 'A' : 'a';
-  auto change = [first](unsigned char c) {
-    return static_cast<unsigned char>(c ^ (static_cast<unsigned char>(c - first) < 26 ? 32 : 0));
-  };
-  // Fixed-size blocks let the compiler vectorize without assuming alignment.
+  const auto* const from = text.data();
+  const auto size = text.size();
+  uint64_t all = 0;
   size_t i = 0;
-  for (; text.size() - i >= 16; i += 16) {
-    unsigned char bytes[16];
-    std::memcpy(bytes, text.data() + i, sizeof(bytes));
-    for (auto& byte : bytes) byte = change(byte);
-    std::memcpy(dst + i, bytes, sizeof(bytes));
+  if (size >= 16) {
+    AsciiBlock seen{};
+    for (size_t block = 0; block + 16 < size; block += 16) ChangeAsciiBlock(from + block, dst + block, first, seen);
+    // The last block overlaps the one before it.
+    ChangeAsciiBlock(from + size - 16, dst + size - 16, first, seen);
+    i = size;
+    const auto words = std::bit_cast<std::array<uint64_t, 2>>(seen);
+    all = words[0] | words[1];
   }
-  for (; i < text.size(); ++i) dst[i] = static_cast<char>(change(text[i]));
+  // The last word overlaps the one before it.
+  const auto rest = [&]<class Word>(Word) {
+    const auto last = size - sizeof(Word);
+    ChangeAsciiWord<Word>(from + i, dst + i, first, all);
+    ChangeAsciiWord<Word>(from + last, dst + last, first, all);
+  };
+  if (size - i >= 8) {
+    rest(uint64_t{});
+  } else if (size - i >= 4) {
+    rest(uint32_t{});
+  } else {
+    for (; i < size; ++i) ChangeAsciiWord<uint8_t>(from + i, dst + i, first, all);
+  }
+  return !(all & 0x8080808080808080);
+}
+
+[[gnu::noinline]] std::string_view OtherCase(std::string_view text, bool lower, BuiltText& built) {
+  const auto room = LetterCaseRoom(text.size());
+  auto* const value = built.Allocate(room);
+  const auto size = ChangeLetterCase(text, value, lower);
+  built.Return(room - size);
+  return {value, size};
 }
 
 // ReplaceText points here if the result would be longer than `max_bytes`. An optional would not fit into registers.
@@ -552,7 +600,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     if (valid && !failed) {
       switch (expr.op) {
         case Op::ParseInteger: {
-          if (expr.value & 1) {
+          if (expr.value & kCastOfSql) {
             Int128 n = 0;
             failed = !ParseSqlInteger(text_at(row), expr.type, n);
             if (!failed) out.values[row] = static_cast<int64_t>(n);
@@ -570,15 +618,15 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
               if (!failed) out.values[row] = static_cast<int64_t>(n);
             }
           }
-          if (failed && (expr.value & 2)) {
+          if (failed && (expr.value & kCastTries)) {
             failed = false;
             valid = false;
           }
           break;
         }
         case Op::ParseDecimal:
-          failed = !ParseSqlDecimal(text_at(row), expr.type, (expr.value & 1) != 0, out.decimals[row]);
-          if (failed && (expr.value & 2)) failed = valid = false;
+          failed = !ParseSqlDecimal(text_at(row), expr.type, !(expr.value & kCastTruncates), out.decimals[row]);
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         case Op::ParseBlob: {
           const auto text = text_at(row);
@@ -589,7 +637,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             ParseBlob(text, dst);
             out.strings[row] = {dst, *size};
           }
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::FormatBlob: {
@@ -601,25 +649,25 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             FormatBlob(bytes, dst);
             out.strings[row] = {dst, size};
           }
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::DecodeUtf8: {
           const auto bytes = text_at(row);
           failed = bytes.size() > max_bytes || !ValidUtf8(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
           if (!failed) out.strings[row] = bytes;
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::ParseBoolean: {
           bool value = false;
           failed = !ParseSqlBoolean(text_at(row), value);
           out.values[row] = value;
-          if (failed && (expr.value & 2)) failed = valid = false;
+          if (failed && (expr.value & kCastTries)) failed = valid = false;
           break;
         }
         case Op::ParseFloat32: {
-          const bool sql_mode = (expr.value & 1) != 0;
+          const bool sql_mode = (expr.value & kCastOfSql) != 0;
           if (expr.type == Type::Float64) {
             double value{};
             failed = !ParseFloat(text_at(row), out.building, value, sql_mode);
@@ -629,7 +677,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             failed = !ParseFloat(text_at(row), out.building, value, sql_mode);
             out.values[row] = std::bit_cast<int32_t>(value);
           }
-          if (failed && (expr.value & 2)) {
+          if (failed && (expr.value & kCastTries)) {
             failed = false;
             valid = false;
           }
@@ -639,7 +687,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           int64_t val = 0;
           failed = !ParseTemporal(text_at(row), expr.type, val);
           if (!failed) out.values[row] = val;
-          if (failed && (expr.value & 2)) {
+          if (failed && (expr.value & kCastTries)) {
             failed = false;
             valid = false;
           }
@@ -671,16 +719,20 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           if (!failed) out.values[row] = micros;
           break;
         }
-        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
+        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::RoundEven: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (expr.op == Op::Abs && value < 0) {
             failed = value == IntegerMinimum(expr.type);
             if (!failed) out.values[row] = -value;
-          } else if (expr.op == Op::Trunc && expr.value < 0) {
+          } else if (TakesDigits(expr.op) && expr.value < 0) {
             if (expr.value <= -20) out.values[row] = 0;
             else {
-              const auto p = DecimalPower(static_cast<int>(-expr.value));
-              out.values[row] = static_cast<int64_t>((value / p) * p);
+              const auto tens = static_cast<uint64_t>(DecimalPower(static_cast<int>(-expr.value)));
+              const auto whole = static_cast<uint64_t>(value < 0 ? -value : value), rest = whole % tens;
+              const bool up = expr.op == Op::Round ? rest >= tens / 2 : (expr.op == Op::RoundEven && rest + ((whole / tens) & 1) > tens / 2);
+              const auto rounded = whole - rest + (up ? tens : 0);
+              if (up) failed = rounded < whole || !FitsInteger(value < 0 ? -Int128{rounded} : Int128{rounded}, expr.type);
+              if (!failed) out.values[row] = static_cast<int64_t>(value < 0 ? -rounded : rounded);
             }
           } else out.values[row] = static_cast<int64_t>(value);
           break;
@@ -770,9 +822,13 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::Lower: case Op::Upper: {
           const auto text = text_at(row);
+          const bool lower = expr.op == Op::Lower;
           auto* value = out.built.Allocate(text.size());
-          ChangeAsciiCase(text, value, expr.op == Op::Lower);
           out.strings[row] = {value, text.size()};
+          if (!ChangeAsciiCase(text, value, lower)) {
+            out.built.Return(text.size());
+            out.strings[row] = OtherCase(text, lower, out.built);
+          }
           break;
         }
         case Op::IsIn: {
@@ -819,7 +875,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         }
         case Op::Replace:
-          out.strings[row] = ReplaceText(text_at(row), expr.text, *ReadString(right, row),
+          out.strings[row] = ReplaceText(text_at(row), expr.otherwise ? *ReadString(other, row) : expr.text, *ReadString(right, row),
                                          !left.strings, max_bytes, literal_search, out);
           failed = out.strings[row].data() == &kTooLong;
           break;
@@ -828,7 +884,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.strings[row] = !expr.right ? Substring(text_at(row), expr.value, expr.length)
               : Substring(text_at(row), ReadLane(right, row), expr.otherwise ? ReadLane(other, row) : Int128{1} << 100);
           break;
-        case Op::Slice: out.strings[row] = SliceString(text_at(row), ReadLane(right, row), ReadLane(expr.otherwise ? other : right, row)); break;
+        case Op::Slice: {
+          const auto [first, last] = SlicePositions(expr.value, ReadLane(right, row), ReadLane(expr.otherwise ? other : right, row));
+          out.strings[row] = SliceString(text_at(row), first, last);
+          break;
+        }
         case Op::Left: {
           const auto n = ReadLane(right, row);
           const bool neg = n < 0;
@@ -935,6 +995,12 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Strpos:
           out.values[row] = StrposString(text_at(row), *ReadString(right, row), literal_search, count_utf8);
           break;
+        case Op::FindText: {
+          const auto text = text_at(row), part = *ReadString(right, row);
+          const auto place = static_cast<TextPlace>(expr.value);
+          out.values[row] = place == TextPlace::Begin ? text.starts_with(part) : place == TextPlace::End ? text.ends_with(part) : ContainsString(text, part, search);
+          break;
+        }
         case Op::LikeExpr: {
           const char esc = expr.text.empty() ? '\0' : expr.text[0];
           bool valid_pattern = true;
@@ -948,9 +1014,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           if (text.empty()) {
             out.strings[row] = {};
           } else {
-            char* dst = out.built.Allocate(text.size());
-            InitCapString(text, dst);
-            out.strings[row] = {dst, text.size()};
+            const auto room = LetterCaseRoom(text.size());
+            char* dst = out.built.Allocate(room);
+            const auto size = InitCapString(text, dst);
+            out.built.Return(room - size);
+            out.strings[row] = {dst, size};
           }
           break;
         }

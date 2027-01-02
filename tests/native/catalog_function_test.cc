@@ -32,7 +32,7 @@
 using namespace quixote;
 
 namespace {
-using Resolve = std::function<std::optional<Query>(const BindContext&, std::string_view schema, std::string_view table)>;
+using Resolve = std::function<std::optional<Query>(const BindContext&, const TableName& name)>;
 using Cells = std::vector<Cell>;
 
 const Schema kReviews{{{"id", Type::Int64, false, {}}, {"rating", Type::Int64, true, {}}}, {}};
@@ -47,8 +47,8 @@ struct Host {
   std::vector<std::string> calls;
   std::mutex mutex;
   Resolve resolve() {
-    return [this](const BindContext&, std::string_view schema, std::string_view table) -> std::optional<Query> {
-      auto name = std::string(schema) + "." + std::string(table);
+    return [this](const BindContext&, const TableName& asked) -> std::optional<Query> {
+      auto name = std::string(asked.schema) + "." + std::string(asked.table);
       {
         std::lock_guard lock(mutex);
         calls.push_back(name);
@@ -212,7 +212,7 @@ void ReferencesShareAnyQuery() {
   };
   f.host.tables["q.limited"] = [&] { return rows().Limit(2); };
   f.host.tables["q.ranked"] = [&] {
-    return rows().Window({}, {{"rating"}}, {RowNumber().Alias("n")}).Select({Col("id"), Col("n").Alias("rating")});
+    return rows().Window({}, {{"rating"}}, {RowNumber().Alias("n")}).Filter(Col("n").Greater(Lit(int64_t{0}))).Select({Col("id"), Col("n").Alias("rating")});
   };
   f.session.Execute("CREATE TABLE copy AS SELECT * FROM feedback.public.reviews WHERE id = 0");
   for (const auto& [table, count] : {std::pair{"once", 2}, {"limited", 2}, {"ranked", 4}}) {
@@ -326,7 +326,7 @@ void ViewsLookNamesUpWhenRead() {
 
   // Listing neither asks the host nor fails with it. It reports the columns that
   // the views had when they were created.
-  f.session.RegisterCatalog("feedback", [&](const auto&, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("feedback", [&](const auto&, const TableName&) -> std::optional<Query> {
     f.host.calls.push_back("listed");
     throw ProviderError("offline");
   });
@@ -347,14 +347,16 @@ void ViewsLookNamesUpWhenRead() {
 void WritesAreRefused() {
   Fixture f;
   for (const std::string sql : {
-           "INSERT INTO feedback.public.reviews VALUES (1, 1)", "UPDATE feedback.public.reviews SET rating = 1",
-           "DELETE FROM feedback.public.reviews", "CREATE TABLE feedback.public.x AS SELECT 1 AS a",
-           "MERGE INTO feedback.public.reviews r USING feedback.public.reviews s ON r.id = s.id WHEN MATCHED THEN DELETE",
-           "CREATE TABLE IF NOT EXISTS feedback.temp.x AS SELECT 1 AS a", "CREATE VIEW feedback.public.v AS SELECT 1 AS a",
-           "CREATE TEMP VIEW feedback.public.v AS SELECT 1 AS a", "DROP TABLE feedback.public.reviews",
-           "DROP TABLE IF EXISTS FEEDBACK.public.reviews", "DROP VIEW IF EXISTS feedback.public.v",
-           "ALTER TABLE feedback.public.reviews ADD PRIMARY KEY (id) NOT ENFORCED"})
+           "INSERT INTO feedback.public.reviews VALUES (1, 1)", "CREATE TABLE feedback.public.x AS SELECT 1 AS a",
+           "CREATE TABLE IF NOT EXISTS feedback.temp.x AS SELECT 1 AS a", "DROP TABLE feedback.public.reviews",
+           "DROP TABLE IF EXISTS FEEDBACK.public.reviews",
+           "UPDATE feedback.public.reviews SET rating = 1", "DELETE FROM feedback.public.reviews"})
     FAILS_WITH("read-only", f.session.Execute(sql));
+  for (const std::string sql : {
+           "MERGE INTO feedback.public.reviews r USING feedback.public.reviews s ON r.id = s.id WHEN MATCHED THEN DELETE",
+           "CREATE VIEW feedback.public.v AS SELECT 1 AS a", "CREATE TEMP VIEW feedback.public.v AS SELECT 1 AS a",
+           "DROP VIEW IF EXISTS feedback.public.v", "ALTER TABLE feedback.public.reviews ADD PRIMARY KEY (id) NOT ENFORCED"})
+    FAILS_WITH("only INSERT, UPDATE, DELETE, CREATE TABLE and DROP TABLE can write", f.session.Execute(sql));
   CHECK(f.host.calls.empty());
   FAILS_WITH("unknown catalog: other", f.session.Execute("DROP TABLE IF EXISTS other.public.reviews"));
   // Reading from it into the session's own tables works.
@@ -372,7 +374,7 @@ void RegistrationRules() {
   FAILS_WITH("function", f.session.RegisterCatalog("x", Resolve{}));
   FAILS_WITH("missing catalog", f.session.RegisterCatalog("x", std::shared_ptr<Catalog>{}));
   // Registering in another case replaces the function.
-  f.session.RegisterCatalog("FEEDBACK", [&](const auto&, auto, auto) { return f.session.FromTable(Reviews({42}, {42})); });
+  f.session.RegisterCatalog("FEEDBACK", [&](const auto&, const TableName&) { return f.session.FromTable(Reviews({42}, {42})); });
   CHECK(f.Run("SELECT id FROM feedback.any.thing") == Cells{42});
   // Tables and catalogs are named independently.
   f.session.RegisterTable("feedback", Reviews({8}, {8}));
@@ -400,7 +402,7 @@ struct Reentrant {
   static inline int destroyed = 0;
 };
 Resolve Holding(Session& session) {
-  return [&session, held = std::make_shared<Reentrant>(session)](const auto&, auto, auto) -> std::optional<Query> {
+  return [&session, held = std::make_shared<Reentrant>(session)](const auto&, const TableName&) -> std::optional<Query> {
     return session.FromTable(Reviews({1, 2}, {1, 2}));
   };
 }
@@ -421,7 +423,7 @@ void FunctionsLiveInTheSessionAlone() {
   CHECK(Values(query.Collect()) == (Cells{1, 2}));
 
   // A registration that fails at any allocation changes nothing.
-  session.RegisterCatalog("c", [&](const auto&, auto, auto) { return session.FromTable(Reviews({7}, {7})); });
+  session.RegisterCatalog("c", [&](const auto&, const TableName&) { return session.FromTable(Reviews({7}, {7})); });
   for (int n = 0;; ++n) {
     auto next = Holding(session);
     const int before = Reentrant::destroyed;
@@ -473,7 +475,7 @@ void LookupsHoldNoLock() {
   Fixture f;
   // Neither call returns until both threads are inside the function.
   std::latch together{2};
-  f.session.RegisterCatalog("slow", [&](const auto&, auto, auto) {
+  f.session.RegisterCatalog("slow", [&](const auto&, const TableName&) {
     together.arrive_and_wait();
     return f.session.FromTable(Reviews({1}, {1}));
   });
@@ -485,7 +487,7 @@ void LookupsHoldNoLock() {
 
   // Unregistering does not wait for a call that runs. That call completes.
   std::latch entered{1}, release{1};
-  f.session.RegisterCatalog("slow", [&](const auto&, auto, auto) {
+  f.session.RegisterCatalog("slow", [&](const auto&, const TableName&) {
     entered.count_down();
     release.wait();
     return f.session.FromTable(Reviews({2}, {2}));
@@ -499,7 +501,7 @@ void LookupsHoldNoLock() {
   FAILS_WITH("unknown catalog", f.session.Sql("SELECT 1 FROM slow.s.t"));
 
   // The function may use the session, and may remove itself.
-  f.session.RegisterCatalog("own", [&](const auto&, auto, auto) {
+  f.session.RegisterCatalog("own", [&](const auto&, const TableName&) {
     CHECK(f.session.UnregisterCatalog("own"));
     f.session.RegisterTable("found", Reviews({3}, {3}));
     return f.session.Sql("SELECT id FROM found");
@@ -508,7 +510,7 @@ void LookupsHoldNoLock() {
 
   // Closing does not wait for a call that runs either. The statement ends when the call does.
   std::latch inside{1}, closed{1};
-  f.session.RegisterCatalog("slow", [&](const auto&, auto, auto) {
+  f.session.RegisterCatalog("slow", [&](const auto&, const TableName&) {
     inside.count_down();
     closed.wait();
     return f.session.FromTable(Reviews({2}, {2}));
@@ -533,7 +535,7 @@ void CyclesAreReported() {
   f.host.tables["s.viewed"] = sql("SELECT id FROM through");
   FAILS_WITH("cyclic", f.session.Sql("SELECT * FROM through"));
   // A function that renews its own registration is still the same catalog.
-  Resolve renewing = [&](const auto&, auto, auto) -> std::optional<Query> {
+  Resolve renewing = [&](const auto&, const TableName&) -> std::optional<Query> {
     f.session.RegisterCatalog("renewed", renewing);
     return f.session.Sql("SELECT * FROM renewed.s.t");
   };
@@ -541,18 +543,18 @@ void CyclesAreReported() {
   FAILS_WITH("cyclic", f.session.Sql("SELECT * FROM renewed.s.t"));
   // A catalog that always needs another table does not overflow the stack, neither on the way in nor when the
   // error passes through all the lookups.
-  f.session.RegisterCatalog("endless", [&](const auto& context, auto, std::string_view table) -> std::optional<Query> {
-    return context.session().Sql("SELECT * FROM endless.s.t" + std::to_string(std::stoll(std::string(table.substr(1))) + 1));
+  f.session.RegisterCatalog("endless", [&](const auto& context, const TableName& name) -> std::optional<Query> {
+    return context.session().Sql("SELECT * FROM endless.s.t" + std::to_string(std::stoll(std::string(name.table.substr(1))) + 1));
   });
   FAILS_WITH("nest", f.session.Sql("SELECT * FROM endless.s.t0"));
-  f.session.RegisterCatalog("executes", [&](const auto&, auto, std::string_view table) -> std::optional<Query> {
-    (void)f.session.Execute("SELECT * FROM executes.s.t" + std::to_string(std::stoll(std::string(table.substr(1))) + 1));
+  f.session.RegisterCatalog("executes", [&](const auto&, const TableName& name) -> std::optional<Query> {
+    (void)f.session.Execute("SELECT * FROM executes.s.t" + std::to_string(std::stoll(std::string(name.table.substr(1))) + 1));
     return {};
   });
   FAILS_WITH("nest", f.session.Sql("SELECT * FROM executes.s.t0"));
   // The same name in another session is another table.
   Session other(f.runtime, 16 << 20);
-  other.RegisterCatalog("feedback", [&](const auto&, auto, auto) { return other.FromTable(Reviews({1, 2}, {1, 2})); });
+  other.RegisterCatalog("feedback", [&](const auto&, const TableName&) { return other.FromTable(Reviews({1, 2}, {1, 2})); });
   f.host.tables["s.copied"] = [&] {
     return f.session.FromTable(other.Sql("SELECT * FROM feedback.s.copied").Collect());
   };
@@ -566,7 +568,7 @@ void CancelReachesAWaitingLookup() {
   Fixture f;
   std::latch entered{1};
   std::atomic<bool> stalls{true};
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName&) -> std::optional<Query> {
     if (stalls) {
       entered.count_down();
       WaitForCancel(context.cancel());
@@ -590,7 +592,7 @@ void CancelReachesAWaitingLookup() {
 void ALookupCanEndItsThread() {
 #if defined(__GLIBC__)
   Fixture f;
-  f.session.RegisterCatalog("ends", [](const auto&, auto, auto) -> std::optional<Query> { pthread_exit(nullptr); });
+  f.session.RegisterCatalog("ends", [](const auto&, const TableName&) -> std::optional<Query> { pthread_exit(nullptr); });
   for (void* (*run)(void*) : {
            +[](void* session) -> void* { (void)static_cast<Session*>(session)->Sql("WITH a AS (SELECT * FROM ends.s.t) SELECT * FROM a"); return session; },
            +[](void* session) -> void* { (void)static_cast<Session*>(session)->Execute("SELECT * FROM ends.s.t"); return session; }}) {
@@ -622,12 +624,12 @@ void NothingCountsAfterCancel() {
         return end();
       };
       if (with_callback) {
-        f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto table) {
+        f.session.RegisterCatalog("remote", [&](const auto& context, const TableName& name) {
           const auto callback = context.cancel().OnCancel([&] { ++told; });
-          return resolve(table);
+          return resolve(name.table);
         });
       } else {
-        f.session.RegisterCatalog("remote", [&](const auto&, auto, auto table) { return resolve(table); });
+        f.session.RegisterCatalog("remote", [&](const auto&, const TableName& name) { return resolve(name.table); });
       }
       const std::string both = "SELECT a.id FROM remote.s.t a JOIN remote.s.u b ON a.id = b.id";
       Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql(both); });
@@ -638,9 +640,9 @@ void NothingCountsAfterCancel() {
     }
   }
   // A view, read by a statement or described.
-  f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) { return f.session.FromTable(Reviews({1}, {1})); });
+  f.session.RegisterCatalog("remote", [&](const auto&, const TableName&) { return f.session.FromTable(Reviews({1}, {1})); });
   f.session.Execute("CREATE TEMP VIEW v AS SELECT id FROM remote.s.t");
-  f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) {
+  f.session.RegisterCatalog("remote", [&](const auto&, const TableName&) {
     f.session.Cancel();
     return f.session.FromTable(Reviews({1}, {1}));
   });
@@ -651,7 +653,7 @@ void NothingCountsAfterCancel() {
 void CloseReachesAWaitingLookup() {
   Fixture f;
   std::latch entered{1};
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName&) -> std::optional<Query> {
     entered.count_down();
     WaitForCancel(context.cancel());
     return std::nullopt;
@@ -668,7 +670,7 @@ void EachStatementHasItsOwnToken() {
   std::latch entered{2};
   std::atomic<int> told{0};
   const auto canceller = std::this_thread::get_id();
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName&) -> std::optional<Query> {
     std::latch over{1};
     const auto callback = context.cancel().OnCancel([&] {
       told += std::this_thread::get_id() == canceller;
@@ -689,10 +691,10 @@ void EachStatementHasItsOwnToken() {
   std::vector<CancelToken> tokens;
   const auto requested = [&] { return std::ranges::count_if(tokens, [](const auto& s) { return s.cancelled(); }); };
   bool cancels = false;
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto table) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName& name) -> std::optional<Query> {
     tokens.push_back(context.cancel());
-    if (table == "outer") return context.session().Sql("SELECT * FROM remote.s.inner");
-    if (cancels && table == "inner") f.session.Cancel();
+    if (name.table == "outer") return context.session().Sql("SELECT * FROM remote.s.inner");
+    if (cancels && name.table == "inner") f.session.Cancel();
     return context.session().FromTable(Reviews({1}, {1}));
   });
   const auto query = f.session.Sql("SELECT a.id FROM remote.s.t a, remote.s.outer b");
@@ -709,8 +711,8 @@ void EachStatementHasItsOwnToken() {
   // for a session of its own too.
   Session helper(f.runtime, 16 << 20);
   for (auto* session : {&f.session, &helper}) {
-    session->RegisterCatalog("stalled", [](const auto&, auto, auto) -> std::optional<Query> { std::terminate(); });
-    f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) {
+    session->RegisterCatalog("stalled", [](const auto&, const TableName&) -> std::optional<Query> { std::terminate(); });
+    f.session.RegisterCatalog("remote", [&](const auto&, const TableName&) {
       f.session.Cancel();
       return f.session.FromTable(session->Sql("SELECT * FROM stalled.s.t").Collect());
     });
@@ -718,12 +720,12 @@ void EachStatementHasItsOwnToken() {
   }
   // The token of such a statement comes with that of the outer one.
   bool told_inside = false;
-  helper.RegisterCatalog("stalled", [&](const auto& context, auto, auto) -> std::optional<Query> {
+  helper.RegisterCatalog("stalled", [&](const auto& context, const TableName&) -> std::optional<Query> {
     f.session.Cancel();
     told_inside = context.cancel().cancelled();
     return std::nullopt;
   });
-  f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) {
+  f.session.RegisterCatalog("remote", [&](const auto&, const TableName&) {
     return f.session.FromTable(helper.Sql("SELECT * FROM stalled.s.t").Collect());
   });
   Fails(ErrorCode::Cancelled, [&] { (void)f.session.Sql("SELECT * FROM remote.s.t"); });
@@ -733,7 +735,7 @@ void EachStatementHasItsOwnToken() {
 
   // Another session is not affected.
   Session other(f.runtime, 16 << 20);
-  other.RegisterCatalog("remote", [&](const auto& context, auto, auto) {
+  other.RegisterCatalog("remote", [&](const auto& context, const TableName&) {
     f.session.Cancel();
     CHECK(!context.cancel().cancelled());
     return other.FromTable(Reviews({5}, {5}));
@@ -772,7 +774,7 @@ void CancelReachesAQueryOfAnotherSession() {
   for (const std::string text : {"SELECT id FROM held", "CREATE TABLE copied AS SELECT id FROM held", "INSERT INTO kept SELECT id FROM held"}) {
     helper.Execute("CREATE OR REPLACE TABLE kept AS SELECT 1::BIGINT AS id");
     const auto source = std::make_shared<HeldSource>(true);
-    f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) -> std::optional<Query> {
+    f.session.RegisterCatalog("remote", [&](const auto&, const TableName&) -> std::optional<Query> {
       helper.Execute(text, {{"held", helper.FromSource(source)}});
       return std::nullopt;
     });
@@ -797,8 +799,8 @@ void CancelDecidesBeforeItTells(bool told_first) {
   CancelCallback kept;
   std::optional<ErrorCode> before;
   std::optional<Planning> planned_before, planned_later, ran_before, ran_later;
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto table) -> std::optional<Query> {
-    if (table == "told") {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName& name) -> std::optional<Query> {
+    if (name.table == "told") {
       std::latch over{1};
       const auto callback = context.cancel().OnCancel([&] {
         // The host is told. A statement that was planned before the cancel gets its answer now ...
@@ -819,7 +821,7 @@ void CancelDecidesBeforeItTells(bool told_first) {
       over.wait();
       return std::nullopt;
     }
-    if (table == "slow") {
+    if (name.table == "slow") {
       // The host can keep these, for a connection that it goes on using. This statement ends before the host
       // was told about it.
       kept_token = context.cancel();
@@ -942,7 +944,7 @@ void WhatFollowsACancelIsNotHit() {
 // Somebody may cancel because memory is short. The statement still says that it was cancelled.
 void ACancelNeedsNoMemory() {
   Fixture f;
-  f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto&, const TableName&) -> std::optional<Query> {
     f.session.Cancel();
     FailNewAfter(0);
     return std::nullopt;
@@ -976,7 +978,7 @@ void CancellingAQueryNeedsNoMemory() {
 void TheErrorAgreesWithTheToken() {
   Fixture f;
   std::optional<CancelToken> kept;  // of this statement, if it got as far as asking
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName&) -> std::optional<Query> {
     kept = context.cancel();
     throw ProviderError("no such table there");
   });
@@ -1045,9 +1047,9 @@ void ClosedSessionsStartNoStatement() {
 // A class of the host, and one that knows no tables.
 void CatalogsAreObjects() {
   struct Numbers final : Catalog {
-    std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema, std::string_view table) override {
+    std::optional<Query> ResolveTable(const BindContext& context, const TableName& name) override {
       Table rows = Reviews({1, 2}, {3, 4});  // the type, not a member of Catalog
-      if (schema != "s" || table != "t") return std::nullopt;
+      if (name.schema != "s" || name.table != "t") return std::nullopt;
       return context.session().FromTable(std::move(rows));
     }
   };
@@ -1067,7 +1069,7 @@ void CancelDecidesBeforeItTells() {
 // Statements that come and go while others cancel: each one succeeds or was cancelled, and none is left behind.
 void CancelAtAnyTime() {
   Fixture f;
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName&) -> std::optional<Query> {
     const auto callback = context.cancel().OnCancel([] {});
     if (context.cancel().cancelled()) return std::nullopt;
     return f.session.FromTable(f.session.Sql("SELECT * FROM feedback.archive.reviews").Collect());
@@ -1174,12 +1176,12 @@ void ATokenDoesNotChangeAfterItsStatement() {
   std::vector<CancelToken> tokens;
   std::vector<CancelCallback> callbacks;
   int told = 0;
-  helper.RegisterCatalog("own", [&](const auto& context, auto, auto) {
+  helper.RegisterCatalog("own", [&](const auto& context, const TableName&) {
     tokens.push_back(context.cancel());
     callbacks.push_back(context.cancel().OnCancel([&] { ++told; }));
     return context.session().FromTable(Reviews({1}, {1}));
   });
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName&) -> std::optional<Query> {
     (void)helper.Sql("SELECT * FROM own.s.t");
     helper.Execute("CREATE TABLE copied AS SELECT * FROM own.s.t");
     f.session.Cancel();
@@ -1224,16 +1226,16 @@ void ANestedStatementKnowsBeforeItIsTold() {
   std::atomic<int> kept_told{0};
   CancelCallback kept;
   std::optional<ErrorCode> inner;
-  helper.RegisterCatalog("own", [&](const auto& context, auto, auto table) {
-    asked.emplace_back(table);
+  helper.RegisterCatalog("own", [&](const auto& context, const TableName& name) {
+    asked.emplace_back(name.table);
     kept = context.cancel().OnCancel([&] { ++kept_told; });
     inside.count_down();
     callback_runs.wait();
     inner_knew = context.cancel().cancelled();
     return context.session().FromTable(Reviews({1}, {1}));
   });
-  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto table) -> std::optional<Query> {
-    if (table == "stuck") {
+  f.session.RegisterCatalog("remote", [&](const auto& context, const TableName& name) -> std::optional<Query> {
+    if (name.table == "stuck") {
       const auto callback = context.cancel().OnCancel([&] {
         callback_runs.count_down();
         go_on.wait();
@@ -1265,7 +1267,7 @@ void ClosingTheRuntimeReachesAWaitingLookup() {
   Session session(runtime, 16 << 20), other(runtime, 16 << 20);
   std::latch entered{2};
   for (auto* s : {&session, &other})
-    s->RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+    s->RegisterCatalog("remote", [&](const auto& context, const TableName&) -> std::optional<Query> {
       entered.count_down();
       WaitForCancel(context.cancel());
       return std::nullopt;
@@ -1303,7 +1305,7 @@ void CloseAtAnyTime() {
   for (int run = 0; run < 300; ++run) {
     Session session(runtime, 1 << 20);
     bool begun = false;
-    session.RegisterCatalog("remote", [&](const auto& context, auto, auto) {
+    session.RegisterCatalog("remote", [&](const auto& context, const TableName&) {
       begun = true;
       return context.session().FromTable(Reviews({1}, {1}));
     });

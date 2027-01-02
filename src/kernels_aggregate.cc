@@ -7,9 +7,11 @@
 #include "decimal_reduce.h"
 #include "masked_reduce.h"
 #include "simd_filter.h"
+#include "string_ops_view.h"
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <limits>
 #include <tuple>
 
@@ -214,7 +216,7 @@ bool ReduceLanes(const BoundExpr& expr, const Vector& values, uint64_t count, Se
     ReduceFloat<double>(values, count, selection, expr.op, state);
     return true;
   }
-  if (!(type.integer_bits() && type != Type::UInt64) && !(type == Type::Date32 && (minimum || maximum))) return false;
+  if (!(type.integer_bits() && type != Type::UInt64) && !((type == Type::Date32 || type.has_unit()) && (minimum || maximum))) return false;
   if (minimum || maximum) {
     Extremes<int64_t>(values, count, selection, minimum ? &state : nullptr, maximum ? &state : nullptr);
     return true;
@@ -231,9 +233,26 @@ bool ReduceLanes(const BoundExpr& expr, const Vector& values, uint64_t count, Se
 }
 
 bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
-                    uint64_t begin, uint64_t count, Accumulator& state) {
+                    uint64_t begin, uint64_t count, Accumulator& state, bool exact) {
   if (branch.op != Op::IfElse || branch.otherwise->op != Op::Literal ||
       branch.otherwise->value != 0) return false;
+  if (branch.right->op == Op::Literal && branch.right->type.integer_bits()) {
+    PredicateMask predicate;
+    if (!predicate.Bind(*branch.left, input, begin)) return false;
+    uint64_t hits = 0;
+    for (uint64_t base = 0; base < count; base += 64) {
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
+      hits += static_cast<uint64_t>(std::popcount(predicate.Mask(base, n)));
+    }
+    const Int128 total = Int128(hits) * Int128(branch.right->value);
+    if (exact) {
+      AddExact(state, total, count != 0);
+      return true;
+    }
+    state.sum += static_cast<uint64_t>(total);
+    state.count += count;
+    return true;
+  }
   size_t index;
   Type type;
   if (!UnwrapIntColumn(*branch.right, index, type)) return false;
@@ -241,6 +260,7 @@ bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
   if (!predicate.Bind(*branch.left, input, begin)) return false;
   const auto values = ColumnVector(type, input[index], begin);
   uint64_t sum = 0, present = count;
+  Int128 wide = 0;
   for (uint64_t base = 0; base < count; base += 64) {
     const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
     auto mask = predicate.Mask(base, n);
@@ -251,20 +271,125 @@ bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
       present -= std::popcount(mask & ~valid);
       mask &= valid;
     }
+    if (type.integer_bits() == 64) {
+      for (; mask; mask &= mask - 1) wide += ReadLane(values, base + std::countr_zero(mask));
+      continue;
+    }
     while (mask) {
       sum += static_cast<uint64_t>(ReadLane(values, base + std::countr_zero(mask)));
       mask &= mask - 1;
     }
+  }
+  if (exact) {
+    AddExact(state, wide + std::bit_cast<int64_t>(sum), present != 0);
+    return true;
   }
   state.sum += sum;
   state.count += present;
   return true;
 }
 
-uint64_t CountColumn(const Column& col, uint64_t begin, uint64_t count, Selection selection) {
-  if (!col.validity.size()) return selection ? selection->size() : count;
-  const auto* valid = reinterpret_cast<const uint8_t*>(col.validity.data());
-  const auto offset = col.offset + begin;
+bool ConditionalCount(const BoundExpr& branch, std::span<const Column> input,
+                      uint64_t begin, uint64_t count, Selection selection, Accumulator& state) {
+  if (branch.op != Op::IfElse || !branch.left || !branch.right || !branch.otherwise) return false;
+  if (branch.right->op != Op::Literal || branch.otherwise->op != Op::TypedNull) return false;
+  PredicateMask predicate;
+  if (!predicate.Bind(*branch.left, input, begin)) return false;
+  uint64_t hits = 0;
+  if (selection) {
+    const auto& sel = *selection;
+    for (size_t i = 0; i < sel.size();) {
+      const uint64_t base = sel[i] & ~uint64_t{63};
+      uint64_t open = 0;
+      do { open |= uint64_t{1} << (sel[i++] - base); } while (i < sel.size() && sel[i] < base + 64);
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
+      hits += static_cast<uint64_t>(std::popcount(predicate.Mask(base, n, open)));
+    }
+  } else {
+    for (uint64_t base = 0; base < count; base += 64) {
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - base));
+      hits += static_cast<uint64_t>(std::popcount(predicate.Mask(base, n)));
+    }
+  }
+  state.count += hits;
+  return true;
+}
+
+void DictStringExtremes(const BoundExpr* min_expr, Accumulator* minimum,
+                        const BoundExpr* max_expr, Accumulator* maximum,
+                        const Column& col, uint64_t begin, uint64_t count, Selection selection,
+                        AggregateStorage& storage) {
+  const auto* dict = Dictionary(col);
+  const uint64_t entries = col.children->length;
+  const uint64_t rows = selection ? selection->size() : count;
+  if (!entries || !rows) return;
+  auto dict_text = [&](uint32_t code) -> std::optional<std::string_view> {
+    if (dict->validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(dict->validity.data()), code))
+      return std::nullopt;
+    const int64_t a = StringOffset(*dict, code);
+    const int64_t b = StringOffset(*dict, code + 1);
+    return b > a ? std::string_view(reinterpret_cast<const char*>(dict->values.data()) + a, static_cast<size_t>(b - a))
+                 : std::string_view{};
+  };
+  constexpr uint64_t kMaxBitsetEntries = 65536;
+  std::optional<std::string_view> best_min, best_max;
+  if (entries <= kMaxBitsetEntries && rows > 64) {
+    const size_t words = static_cast<size_t>((entries + 63) / 64);
+    std::array<uint64_t, kMaxBitsetEntries / 64> seen;
+    std::memset(seen.data(), 0, words * sizeof(uint64_t));
+    const auto* numbers = col.values.data() + (col.offset + begin) * sizeof(uint32_t);
+    const auto* valid = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+    const uint64_t base = col.offset + begin;
+    if (!selection) {
+      if (!valid) {
+        for (uint64_t i = 0; i < count; ++i) {
+          uint32_t code;
+          std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+          seen[code >> 6] |= uint64_t{1} << (code & 63);
+        }
+      } else {
+        for (uint64_t i = 0; i < count; ++i) {
+          if (!bits::GetBit(valid, base + i)) continue;
+          uint32_t code;
+          std::memcpy(&code, numbers + i * sizeof(uint32_t), sizeof(uint32_t));
+          seen[code >> 6] |= uint64_t{1} << (code & 63);
+        }
+      }
+    } else {
+      for (const uint32_t row : *selection) {
+        if (valid && !bits::GetBit(valid, base + row)) continue;
+        uint32_t code;
+        std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+        seen[code >> 6] |= uint64_t{1} << (code & 63);
+      }
+    }
+    for (size_t w = 0; w < words; ++w) {
+      uint64_t word = seen[w];
+      while (word) {
+        const uint32_t code = static_cast<uint32_t>(w * 64 + static_cast<size_t>(std::countr_zero(word)));
+        word &= word - 1;
+        if (const auto s = dict_text(code)) {
+          if (minimum && (!best_min || *s < *best_min)) best_min = *s;
+          if (maximum && (!best_max || *s > *best_max)) best_max = *s;
+        }
+      }
+    }
+  } else {
+    const StringColumnView view(col);
+    for (uint64_t r = 0; r < rows; ++r) {
+      const uint64_t row = selection ? (*selection)[r] : r;
+      if (const auto s = view.Get(begin + row)) {
+        if (minimum && (!best_min || *s < *best_min)) best_min = *s;
+        if (maximum && (!best_max || *s > *best_max)) best_max = *s;
+      }
+    }
+  }
+  if (minimum && best_min) AccumulateExtended(*min_expr, Vector{.string_literal = *best_min}, 0, *minimum, nullptr, storage);
+  if (maximum && best_max) AccumulateExtended(*max_expr, Vector{.string_literal = *best_max}, 0, *maximum, nullptr, storage);
+}
+
+uint64_t CountPresent(const uint8_t* valid, uint64_t offset, uint64_t count, Selection selection) {
+  if (!valid) return selection ? selection->size() : count;
   uint64_t total = 0;
   if (selection) {
     for (auto row : *selection) total += bits::GetBit(valid, offset + row);
@@ -278,9 +403,81 @@ uint64_t CountColumn(const Column& col, uint64_t begin, uint64_t count, Selectio
 }
 }  // namespace
 
+bool CollectNumbers(const Type& type, const Vector& values, uint64_t rows, Selection selection, const RowStates& to) {
+  if (type.has_byte_offsets() || type.is_nested() || !values.values) return false;
+  if (!rows) return true;
+  const auto width = VisitCollectedType(type, [](auto value) { return sizeof(value); });
+  const auto copy = [&]<size_t Width>() {
+    // Computed narrow values can occupy 64 bits. A decimal in 128 bits may
+    // need an overflow check before it can be stored in 64.
+    if (width != Width) return false;
+    const auto* data = reinterpret_cast<const char*>(values.values) + values.offset * Width;
+    if (to.ids) {
+      CollectGroupedNumbers(to, rows, Width, [&](size_t r) {
+        const auto row = selection ? (*selection)[r] : r;
+        return IsValid(values, row) ? data + row * Width : nullptr;
+      });
+    } else {
+      // Size the partial once, including only rows that contribute.
+      const auto n = CountPresent(values.validity, values.offset, rows, selection);
+      if (!n) return true;
+      auto& out = CollectedBytes(*to.states, to.storage);
+      MakeRoom(out, n * Width);
+      if (!selection && n == rows) out.append(data, n * Width);
+      else {
+        const auto begin = out.size();
+        out.resize(begin + n * Width);
+        auto* next = out.data() + begin;
+        VisitPresent(values, rows, selection, [&](uint64_t row) {
+          std::memcpy(next, data + row * Width, Width);
+          next += Width;
+        });
+      }
+      to.states->count += n;
+    }
+    return true;
+  };
+  switch (values.kind) {
+    case Vector::Int8: case Vector::UInt8: return copy.template operator()<1>();
+    case Vector::Int16: case Vector::UInt16: return copy.template operator()<2>();
+    case Vector::Integers32: case Vector::UInt32: return copy.template operator()<4>();
+    case Vector::Integers: case Vector::UInt64: case Vector::Decimal64: return copy.template operator()<8>();
+    case Vector::Decimal128: return copy.template operator()<16>();
+    default: return false;
+  }
+}
+
+size_t CollectedColumn::Prepare(const std::shared_ptr<QueryBudget>& budget, const BoundExpr& aggregate, const Table& table) {
+  if (aggregate.op != Op::Collect || aggregate.left->op != Op::Column) return 0;
+  const auto& type = aggregate.left->type;
+  if (type.has_byte_offsets() || type.is_nested()) return 0;
+  const auto width = VisitCollectedType(type, [](auto value) { return sizeof(value); });
+  if (width * 8 != ValueBitWidth(type)) return 0;
+  const Column* first = nullptr;
+  uint64_t rows = 0;
+  bool contiguous = true;
+  for (const auto& batch : table.batches()) {
+    const auto& col = Columns(batch)[aggregate.left->column];
+    if (col.validity.size() || col.value_width) return 0;
+    if (!batch.num_rows()) continue;
+    if (!first) first = &col;
+    contiguous &= col.values.data() == first->values.data() && col.offset == first->offset + rows &&
+                  col.values.storage().origin == first->values.storage().origin;
+    rows += batch.num_rows();
+  }
+  const auto bytes = CheckedSize(rows, width);
+  // One owner on this ledger must already cover the entire slice. Even
+  // adjacent addresses can have independent release callbacks.
+  if (contiguous && first && !first->values.ForeignOwner(budget->state()->ledger.get()).first &&
+      first->offset + rows <= first->values.size() / width)
+    view = first->values.Slice(first->offset * width, bytes);
+  else if (bytes) buffer = MutableBuffer::Allocate(budget, bytes);
+  return width;
+}
+
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
-    std::span<Accumulator> state, std::span<DecimalSum> decimals) {
+    std::span<Accumulator> state, std::span<DecimalSum> decimals, std::span<CollectedColumn> collected) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   if (!rows) return;
@@ -299,18 +496,62 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     // The values of a distinct aggregate are reduced once its operand's set is complete.
     if (IsDistinctAggregate(expr.op)) continue;
     if (expr.op == Op::CountRows) { state[c].count += rows; continue; }
+    if (expr.exact_sum && expr.left->type.id() == TypeId::Decimal128) {
+      // A total of such totals, see DistinctInTwoSteps.
+      VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+        VisitExpression(scratch, *expr.left, input, begin, count, selection, [&](auto get, auto is_valid) {
+          for (uint64_t r = 0; r < rows; ++r)
+            if (const auto row = index(r); is_valid(row)) AddExact(state[c], static_cast<Int128>(get(row)), true);
+        });
+      });
+      continue;
+    }
     if (expr.left->op == Op::Column) {
       const auto& col = input[expr.left->column];
       const auto& type = expr.left->type;
-      if (expr.op == Op::Count) {
-        state[c].count += CountColumn(col, begin, count, selection);
+      if (expr.op == Op::Collect && !collected.empty() && collected[c].size()) {
+        const auto width = ValueBitWidth(type) / 8;
+        assert(!selection && (scratch.place + begin + count) * width <= collected[c].size());
+        if (!collected[c].view.size())
+          std::memcpy(collected[c].buffer.data() + (scratch.place + begin) * width,
+                      col.values.data() + (col.offset + begin) * width, count * width);
+        state[c].count += count;
         continue;
       }
-      if (expr.op == Op::Avg && type.integer_bits() == 64 && rows <= UINT32_MAX) {
+      if (expr.op == Op::Count) {
+        const auto* valid = col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr;
+        state[c].count += CountPresent(valid, col.offset + begin, count, selection);
+        continue;
+      }
+      if ((expr.op == Op::Avg || (expr.op == Op::Sum && expr.exact_sum)) && type.integer_bits() == 64 && rows <= UINT32_MAX) {
         if (!selection && !col.validity.size()) {
-          decimals[c].Add(SumInt64(col.values.data() + (col.offset + begin) * 8,
-                                   count, type.is_unsigned_integer()));
+          const auto total = SumInt64(col.values.data() + (col.offset + begin) * 8, count, type.is_unsigned_integer());
+          if (expr.op == Op::Sum) {
+            AddExact(state[c], total, count != 0);
+            continue;
+          }
+          decimals[c].Add(total);
           state[c].count += count;
+        } else if (expr.op == Op::Sum) {
+          // The low and the high halves add up on their own, and none of the two can overflow within a batch.
+          const auto values = ColumnVector(type, col, begin);
+          const bool is_unsigned = type.is_unsigned_integer();
+          uint64_t low = 0, present = 0;
+          int64_t high = 0;
+          VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+            VisitValidity(values, [&](auto valid) {
+              for (uint64_t i = 0; i < rows; ++i) {
+                const auto row = index(i);
+                const bool some = valid(row);
+                const auto lane = some ? LoadLane<int64_t>(values, row) : 0;
+                present += some;
+                low += static_cast<uint32_t>(lane);
+                high += is_unsigned ? static_cast<int64_t>(static_cast<uint64_t>(lane) >> 32) : lane >> 32;
+              }
+            });
+          });
+          AddExact(state[c], (static_cast<Int128>(high) << 32) + low, present != 0);
+          continue;
         } else {
           const auto values = ColumnVector(type, col, begin);
           Int128 total = 0;
@@ -330,7 +571,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         continue;
       }
       if ((expr.op == Op::Min || expr.op == Op::Max) &&
-          (type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp)) {
+          (type.integer_bits() || type.is_date() || type.has_unit())) {
         auto* minimum = &state[c];
         Accumulator* maximum = nullptr;
         if (c + 1 < plan.values.size()) {
@@ -346,14 +587,51 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         });
         continue;
       }
+      if ((expr.op == Op::Min || expr.op == Op::Max) && type.has_byte_offsets() && Dictionary(col)) {
+        const BoundExpr* min_expr = &expr;
+        const BoundExpr* max_expr = nullptr;
+        Accumulator* minimum = &state[c];
+        Accumulator* maximum = nullptr;
+        if (c + 1 < plan.values.size()) {
+          const auto& next = *plan.values[c + 1];
+          if (next.op == (expr.op == Op::Min ? Op::Max : Op::Min) && next.left->op == Op::Column &&
+              next.left->column == expr.left->column) {
+            max_expr = &next;
+            maximum = &state[++c];
+          }
+        }
+        if (expr.op == Op::Max) {
+          std::swap(min_expr, max_expr);
+          std::swap(minimum, maximum);
+        }
+        DictStringExtremes(min_expr, minimum, max_expr, maximum, col, begin, count, selection, scratch.aggregate_storage);
+        continue;
+      }
+      if (expr.op == Op::AnyValue && type.has_byte_offsets()) {
+        if (state[c].count) continue;
+        const StringColumnView view(col);
+        for (uint64_t r = 0; r < rows; ++r) {
+          const uint64_t row = selection ? (*selection)[r] : r;
+          if (const auto s = view.Get(begin + row)) {
+            AccumulateExtended(expr, Vector{.string_literal = *s}, 0, state[c], nullptr, scratch.aggregate_storage);
+            break;
+          }
+        }
+        continue;
+      }
     }
+    if (expr.op == Op::Count && ConditionalCount(*expr.left, input, begin, count, selection, state[c])) continue;
     if (!selection && expr.op == Op::Sum && expr.type == Type::Int64 &&
-        ConditionalSum(*expr.left, input, begin, count, state[c])) continue;
+        ConditionalSum(*expr.left, input, begin, count, state[c], expr.exact_sum)) continue;
     std::size_t col_idx = 0;
     Type col_type = Type::Int64;
     int64_t sign = 1;
     uint64_t offset = 0;
-    if (ExtractIntegerTotal(expr, rows, col_idx, col_type, sign, offset)) {
+    // The subtotal of a batch is exact if the column is narrow. A literal near the limit could take single rows over it.
+    constexpr int64_t kSmallOffset = int64_t{1} << 62;
+    if (!(expr.left && expr.left->can_overflow) && ExtractIntegerTotal(expr, rows, col_idx, col_type, sign, offset) &&
+        (!expr.exact_sum || (col_type.integer_bits() <= 32 && rows <= UINT32_MAX && std::bit_cast<int64_t>(offset) < kSmallOffset &&
+                             std::bit_cast<int64_t>(offset) > -kSmallOffset))) {
       uint64_t col_sum = 0, col_count = 0;
       bool hit = false;
       for (std::size_t k = 0; k < col_cache_size; ++k) {
@@ -374,6 +652,10 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       if (expr.op == Op::Avg) {
         const auto total = col_type.is_unsigned_integer() ? Int128(col_sum) : Int128(std::bit_cast<int64_t>(col_sum));
         AddNarrowAverage(state[c], scratch.aggregate_storage, col_type, total, col_count);
+        continue;
+      } else if (expr.exact_sum) {
+        AddExact(state[c], Int128(std::bit_cast<int64_t>(col_sum)) * sign + Int128(std::bit_cast<int64_t>(offset)) * col_count,
+                 col_count != 0);
         continue;
       } else {
         const uint64_t signed_sum = (sign >= 0) ? col_sum : (uint64_t{0} - col_sum);
@@ -427,6 +709,20 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
           if (valid_count > UINT64_MAX - accumulator.count)
             throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
           accumulator.count += valid_count;
+        } else if (expr.exact_sum) {
+          // The low and the high halves add up on their own, and none of the two can overflow within a batch.
+          uint64_t low = 0, valid_count = 0;
+          int64_t high = 0;
+          const bool is_unsigned = expr.type == Type::UInt64;
+          for (uint64_t row = 0; row < rows; ++row) {
+            const auto i = index(row);
+            const bool valid = is_valid(i);
+            const auto lane = valid ? static_cast<int64_t>(get(i)) : 0;
+            valid_count += valid;
+            low += static_cast<uint32_t>(lane);
+            high += is_unsigned ? static_cast<int64_t>(static_cast<uint64_t>(lane) >> 32) : lane >> 32;
+          }
+          AddExact(accumulator, (static_cast<Int128>(high) << 32) + low, valid_count != 0);
         } else {
           uint64_t sum = 0, valid_count = 0;
           for (uint64_t row = 0; row < rows; ++row) {
@@ -445,12 +741,13 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
-    const QueryState* query) {
+    const QueryState* query, std::span<CollectedColumn> collected) {
   return BuildBatch(budget, plan.schema, 1, [&](size_t c) {
     const auto sum = plan.values[c]->op == Op::Sum;
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
+    if (expr.exact_sum && !FitsResult(state[c], expr.type)) ThrowSumOverflow(expr.place);
     if (expr.type.is_nested() && KeepsKey(expr.op)) {
       return DecodeKeys(budget, expr.type, 1, [&](size_t) -> StringValue {
         return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
@@ -462,6 +759,10 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
       });
     }
     if (expr.type.has_byte_offsets()) {
+      if (expr.op == Op::Collect && state[c].count && !collected.empty()) {
+        const int64_t offsets[] = {0, static_cast<int64_t>(collected[c].size())};
+        return Column{std::move(collected[c]).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets))), 8};
+      }
       return MakeStrings(budget, 1, expr.type.offset_width(), [&](size_t) -> StringValue {
         return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
       });
@@ -474,8 +775,9 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     }
     if (plan.values[c]->type.id() == TypeId::Decimal128) {
       Int128 decimal = 0;
-      if (valid && !decimals[c].Get(plan.values[c]->type, decimal))
-        throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+      if (expr.exact_sum) decimal = ExactTotal(state[c]);
+      else if (valid && !decimals[c].Get(plan.values[c]->type, decimal))
+        ThrowAt(expr.place, ErrorCode::Invalid, "decimal sum overflow");
       Write(output, plan.schema.fields[c].type, 1, [](uint64_t row) { return row; },
             [=](uint64_t) { return decimal; }, [=](uint64_t) { return valid; });
     } else {

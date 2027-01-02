@@ -1,0 +1,383 @@
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:00+00', 10.5::DOUBLE, 1::BIGINT, 'ice', true),
+  ('A', TIMESTAMPTZ '2026-01-05 14:30:02+00', NULL, NULL, 'iex', false),
+  ('B', TIMESTAMPTZ '2026-01-05 14:30:01+00', 'nan', 5, 'ice', NULL),
+  (NULL, TIMESTAMPTZ '2026-01-05 14:30:03+00', 20.0, 0, 'Ice', true)) AS t(sym, ts, price, size, venue, buy)
+
+# A comparison with a missing value is missing. NaN equals itself and is the largest number.
+program
+input trades
+  time ts : instant
+  price : float?
+
+table result: each row of trades
+  cheap = price < 15
+  is_nan = price == price * 1.0
+  above = price > 1e300
+  other = price != 10.5
+  least = price >= 20
+  most  = price <= 20
+----
+ts timestamp(ns, UTC)   cheap boolean?  is_nan boolean?  above boolean?  other boolean?  least boolean?  most boolean?
+2026-01-05 14:30:00+00  true            true             false           false           false           true
+2026-01-05 14:30:01+00  false           true             true            true            true            false
+2026-01-05 14:30:02+00  NULL            NULL             NULL            NULL            NULL            NULL
+2026-01-05 14:30:03+00  false           true             false           true            true            true
+
+query
+SELECT ts, price < 15 AS cheap, price = price * 1.0 AS is_nan, price > 1e300 AS above, price <> 10.5 AS other, price >= 20 AS least, price <= 20 AS most
+FROM trades ORDER BY ts
+----
+ts timestamp(us, UTC)   cheap boolean  is_nan boolean  above boolean  other boolean  least boolean  most boolean
+2026-01-05 14:30:00+00  true           true            false          false          false          true
+2026-01-05 14:30:01+00  false          true            true           true           true           false
+2026-01-05 14:30:02+00  NULL           NULL            NULL           NULL           NULL           NULL
+2026-01-05 14:30:03+00  false          true            false          true           true           true
+
+# `and`, `or` and `not` know three values: what is settled by one side does not need the other.
+program
+input trades
+  time ts : instant
+  price : float?
+  size : int?
+  buy : bool?
+
+table result: each row of trades
+  both   = price > 15 and buy
+  either = price > 15 or buy
+  no     = not buy
+  mixed  = not price > 15 and size > 0 or buy
+----
+ts timestamp(ns, UTC)   both boolean?  either boolean?  no boolean?  mixed boolean?
+2026-01-05 14:30:00+00  false          true             false        true
+2026-01-05 14:30:01+00  NULL           true             NULL         NULL
+2026-01-05 14:30:02+00  false          NULL             true         NULL
+2026-01-05 14:30:03+00  true           true             false        true
+
+query
+SELECT ts, price > 15 AND buy AS both, price > 15 OR buy AS either, NOT buy AS no, NOT price > 15 AND size > 0 OR buy AS mixed FROM trades ORDER BY ts
+----
+ts timestamp(us, UTC)   both boolean  either boolean  no boolean  mixed boolean
+2026-01-05 14:30:00+00  false         true            false       true
+2026-01-05 14:30:01+00  NULL          true            NULL        NULL
+2026-01-05 14:30:02+00  false         NULL            true        NULL
+2026-01-05 14:30:03+00  true          true            false       true
+
+# These are never missing.
+program
+input trades
+  sym : text?
+  time ts : instant
+  size : int?
+
+table result: each row of trades
+  nobody = sym is missing
+  known  = sym is present
+  is_a   = sym same as "A"
+  none   = size same as missing
+  same   = sym same as trim(sym)
+----
+ts timestamp(ns, UTC)   nobody boolean  known boolean  is_a boolean  none boolean  same boolean
+2026-01-05 14:30:00+00  false           true           true          false         true
+2026-01-05 14:30:01+00  false           true           false         false         true
+2026-01-05 14:30:02+00  false           true           true          true          true
+2026-01-05 14:30:03+00  true            false          false         false         true
+
+# A list finds an equal value, and one that is missing in it could have been the same.
+program
+input trades
+  time ts : instant
+  size : int?
+  price : float?
+  venue : text
+
+table result: each row of trades
+  few   = size in (0, 1)
+  maybe = size in (1, missing)
+  not_a = venue not in ("ice", "Ice")
+  mixed = price in (10.5, 20)
+----
+ts timestamp(ns, UTC)   few boolean?  maybe boolean?  not_a boolean  mixed boolean?
+2026-01-05 14:30:00+00  true          true            false          true
+2026-01-05 14:30:01+00  false         NULL            false          false
+2026-01-05 14:30:02+00  NULL          NULL            true           NULL
+2026-01-05 14:30:03+00  true          NULL            false          true
+
+# The bounds are the words for time: `from` and `through` are part of it, `after` and `before` are not.
+program
+input trades
+  time ts : instant
+  size : int?
+  venue : text
+
+table result: each row of trades
+  a = size from 0 before 5
+  b = size after 0 through 5
+  c = size before 1
+  d = venue like "i%"
+  e = venue not like "_ce"
+----
+ts timestamp(ns, UTC)   a boolean?  b boolean?  c boolean?  d boolean  e boolean
+2026-01-05 14:30:00+00  true        true        false       true       false
+2026-01-05 14:30:01+00  false       true        false       true       false
+2026-01-05 14:30:02+00  NULL        NULL        NULL        true       true
+2026-01-05 14:30:03+00  true        false       true        false      false
+
+# `where` keeps the rows for which the condition is true, and not those for which it is missing. What it has asked for is there afterwards.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  price : float?
+  size : int?
+
+table result: each row of trades where sym is present
+  let paid = price * size
+  where price < 15 and size > 0
+  keep all
+  paid_twice = paid * 2
+----
+sym utf8  ts timestamp(ns, UTC)   price float64?  size int64?  paid_twice float64?
+A         2026-01-05 14:30:00+00  10.5            1            21.0
+
+# In a table of groups it chooses the rows of the groups, and a group without rows is none.
+program
+input trades
+  sym : text?
+  price : float?
+  size : int?
+
+table result: each group of trades by sym where size is present
+  where price is present
+  rows = count()
+  most = max(size)
+----
+sym utf8?  rows int64  most int64
+A          1           1
+B          1           5
+NULL       1           0
+
+query
+SELECT sym, count(*) AS rows, max(size) AS most FROM trades WHERE size IS NOT NULL AND price IS NOT NULL GROUP BY sym ORDER BY sym NULLS LAST
+----
+sym utf8  rows int64  most int64
+A         1           1
+B         1           5
+NULL      1           0
+
+# A single group is there even without rows.
+program
+input trades
+  price : float?
+
+table result: one group of trades where price < 0
+  rows = count()
+  most = max(price)
+----
+rows int64  most float64?
+0           NULL
+
+# A row that a condition drops computes nothing, so it cannot fail.
+program
+input trades
+  time ts : instant
+  size : int?
+
+table result: each row of trades
+  huge = size * 9223372036854775807
+  where size in (0, 1)
+----
+ts timestamp(ns, UTC)   huge int64?
+2026-01-05 14:30:00+00  9223372036854775807
+2026-01-05 14:30:03+00  0
+
+# So does one for a condition below it, also if a lookup stands between them.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  size : int?
+
+table known: each row of trades where sym is present
+  keep size
+
+table result: each row of known
+  let huge = size * 9223372036854775807
+  let one = last(trades of sym before ts)
+  where size in (0, 1)
+  where huge > 5 and one is missing
+  keep size
+----
+sym utf8  ts timestamp(ns, UTC)   size int64?
+A         2026-01-05 14:30:00+00  1
+
+# A lookup can be a part of a condition, and a row can be asked for as a whole.
+program
+input trades
+  series sym : text?
+  time ts : instant
+  price : float?
+
+table first: each row of trades where sym is present
+  keep price
+
+table result: each row of first
+  let one = last(trades of sym before ts)
+  where one is present
+  earlier = one.ts
+  old     = one.price
+----
+sym utf8  ts timestamp(ns, UTC)   earlier timestamp(ns, UTC)  old float64?
+A         2026-01-05 14:30:02+00  2026-01-05 14:30:00+00      10.5
+
+program error Invalid
+input trades
+  sym : text?
+  size : int?
+
+table result: each group of trades by sym
+  rows = count()
+  where size > 0
+----
+line 7, column 3: `where` chooses the rows of the groups, so it stands above the lines that calculate
+
+program error Invalid
+input trades
+  sym : text?
+  size : int?
+
+table result: each group of trades by sym where count() > 1
+  rows = count()
+----
+line 5, column 49: `where` chooses the rows of the groups, and `count` is about a whole group
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades where size
+  keep size
+----
+line 4, column 40: a condition is true or false, and this is of the type int
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = 0 < size < 5
+----
+line 5, column 16: comparisons cannot be chained
+    write `a < b and b < c`, or `b from a before c`
+
+program error Invalid
+input trades
+  size : int?
+  sym : text?
+
+table result: each row of trades
+  x = size == sym
+----
+line 6, column 12: int and text cannot be compared
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size == missing
+----
+line 5, column 12: nothing equals missing
+    ask `is missing` or `is present`
+
+# Words of other languages, and what stands for them here.
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size is null
+----
+line 5, column 15: after `is` stands `missing` or `present`
+    write `size is missing`
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size is not null
+----
+line 5, column 15: after `is` stands `missing` or `present`
+    write `size is present`
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size is not missing
+----
+line 5, column 15: after `is` stands `missing` or `present`
+    write `size is present`
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size is 3
+----
+line 5, column 15: after `is` stands `missing` or `present`
+    to compare values write `size == …`
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size is true
+----
+line 5, column 15: after `is` stands `missing` or `present`
+    write `size`, or `size otherwise false` if it can be missing
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size is not true
+----
+line 5, column 15: after `is` stands `missing` or `present`
+    write `not size`, or `not (size otherwise false)` if it can be missing
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size = 3
+----
+line 5, column 12: '=' defines a name
+    compare with `==`
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size <> 3
+----
+line 5, column 13: expected a value, found '>'
+    unequal is `!=`
+
+program error Invalid
+input trades
+  size : int?
+
+table result: each row of trades
+  x = size in 3
+----
+line 5, column 15: `in` compares with a list of values, such as `(1, 2)`
+    `exists(quotes as q where q.size == size)` asks whether another table has it

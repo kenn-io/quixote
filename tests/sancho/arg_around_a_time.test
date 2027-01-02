@@ -1,0 +1,68 @@
+# arg_min and arg_max over the rows of another table around a time. Of equal ones the first by time counts, and of those with one time the first in the data. A
+# row that lacks either value does not count.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  ('A', TIMESTAMPTZ '2026-01-05 14:07:00+00', 7.0::DOUBLE, 300::BIGINT, 'x'), ('A', TIMESTAMPTZ '2026-01-05 14:01:00+00', 1.0, 100, 'y'),
+  ('A', TIMESTAMPTZ '2026-01-05 14:03:00+00', 3.0, 300, NULL), ('A', TIMESTAMPTZ '2026-01-05 14:05:00+00', NULL, 900, 'z'),
+  ('A', TIMESTAMPTZ '2026-01-05 14:07:00+00', 8.0, 50, 'w'), ('A', TIMESTAMPTZ '2026-01-05 14:07:00+00', 9.0, NULL, 'v'),
+  ('B', TIMESTAMPTZ '2026-01-05 14:06:00+00', 5.0, 10, 'y')) AS t(sym, ts, price, size, venue)
+
+statement ok
+CREATE TABLE news AS SELECT * FROM (VALUES
+  (1, 'A', TIMESTAMPTZ '2026-01-05 14:08:00+00'), (2, 'A', TIMESTAMPTZ '2026-01-05 14:04:00+00'), (3, 'B', TIMESTAMPTZ '2026-01-05 14:06:00+00'),
+  (4, 'A', TIMESTAMPTZ '2026-01-05 14:00:00+00'), (5, 'C', TIMESTAMPTZ '2026-01-05 14:06:00+00')) AS n(id, sym, ts)
+
+program
+input news
+  key id : int
+  series sym : text
+  time ts : instant
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float?
+  size : int?
+  venue : text?
+
+table result: each row of news
+  let near = trades of sym from ts - 5 min through ts
+  a = arg_max(near.price, near.size)
+  b = arg_min(near.venue, near.size)
+  c = arg_max(near.price, near.size where near.size < 300)
+  d = arg_max(near.size, near.ts)
+  e = arg_min(near.price * 2, near.size + near.price) - min(near.price)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)  a float64?  b utf8?  c float64?  d int64?  e float64?
+4  A  2026-01-05 14:00:00+00  NULL  NULL  NULL  NULL  NULL
+2  A  2026-01-05 14:04:00+00  3.0  y  1.0  300  1.0
+1  A  2026-01-05 14:08:00+00  3.0  w  8.0  300  13.0
+3  B  2026-01-05 14:06:00+00  5.0  y  5.0  10  5.0
+5  C  2026-01-05 14:06:00+00  NULL  NULL  NULL  NULL  NULL
+
+# A range on both sides, and one without a beginning.
+program
+input news
+  key id : int
+  series sym : text
+  time ts : instant
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float?
+  size : int?
+  venue : text?
+
+table result: each row of news
+  let around = trades of sym after ts - 1 min before ts + 3 min
+  let past = trades of sym before ts
+  hindsight a = arg_max(around.venue, around.size)
+  b = arg_max(past.price, past.size)
+----
+id int64  sym utf8  ts timestamp(ns, UTC)  a utf8?  b float64?
+4  A  2026-01-05 14:00:00+00  y  NULL
+2  A  2026-01-05 14:04:00+00  z  3.0
+1  A  2026-01-05 14:08:00+00  NULL  3.0
+3  B  2026-01-05 14:06:00+00  y  NULL
+5  C  2026-01-05 14:06:00+00  NULL  NULL

@@ -3,6 +3,8 @@
 #include "batches_source.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "sort.h"
 #include "test_platform.h"
@@ -11,9 +13,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <numeric>
 #include <set>
 #include <utility>
@@ -57,6 +61,13 @@ void FramesFromCpp() {
   CHECK(run(CountRows(), {Unit::Groups, -1, 0}) == (std::vector<Cell>{1, 3, 3, 3, 2}));
   CHECK(run(CountRows(), {Unit::Range, -1, LitDecimal("3.5")}) == (std::vector<Cell>{3, 4, 4, 1, 1}));
   CHECK(run(CountRows(), {Unit::Range, LitDecimal("0.5"), {}}) == (std::vector<Cell>{4, 2, 2, 1, 1}));
+  // Only up to the current row, or only after it. The two rows with k = 2 differ.
+  CHECK(run(CountRows(), {Unit::Range, -1, 0, Exclude::Following}) == (std::vector<Cell>{1, 2, 3, 1, 1}));
+  CHECK(run(CountRows(), {Unit::Range, {}, 0, Exclude::Following}) == (std::vector<Cell>{1, 2, 3, 4, 5}));
+  CHECK(run(CountRows(), {Unit::Groups, -1, 0, Exclude::Following}) == (std::vector<Cell>{1, 2, 3, 3, 2}));
+  CHECK(run(CountRows(), {Unit::Rows, -1, 1, Exclude::Following}) == (std::vector<Cell>{1, 2, 2, 2, 2}));
+  CHECK(run(CountRows(), {Unit::Range, 0, 3, Exclude::Preceding}) == (std::vector<Cell>{2, 2, 1, 0, 0}));
+  CHECK(run(Col("v").LastValue(), {Unit::Range, {}, 0, Exclude::Following}) == (std::vector<Cell>{10, 20, {}, 40, 50}));
   CHECK(run(Col("v").FirstValue(), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, {}, 40, 50, {}}));
   CHECK(run(Col("v").FirstValue(true), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, 40, 40, 50, {}}));
   CHECK(run(Col("v").LastValue(), {}) == (std::vector<Cell>{10, {}, {}, 40, 50}));
@@ -127,6 +138,115 @@ void DecayedMeansFromCpp() {
   }
 }
 
+// Weights by the distance between times of every kind, against the definition: a weighted mean over all rows so far.
+void DecayedMeansByTime() {
+  constexpr double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+  const auto bits = [](const std::vector<double>& numbers) {
+    std::vector<Cell> cells;
+    for (const auto number : numbers) cells.push_back(std::bit_cast<int64_t>(number));
+    return cells;
+  };
+  // `mean` over the rows in the order of `times`, with `distance` between two of them in half-lives.
+  const auto check = [&](Type type, const std::vector<Cell>& times, const std::vector<Cell>& values, Expr mean, const auto& distance, bool descending = false) {
+    const auto cells = RunFrame({{{"t", type, true, {}}, {"x", Type::Float64, true, {}}}, {}}, {times, values}, {{"t", descending}}, std::move(mean), {});
+    CHECK(cells.size() == times.size());
+    for (size_t row = 0; row < cells.size(); ++row) {
+      double sum = 0, weights = 0;
+      for (size_t other = 0; other <= row && times[row]; ++other) {
+        const double weight = values[other] ? std::exp2(-distance(row, other)) : 0;
+        if (weight > 0) sum += weight * std::bit_cast<double>(*values[other]), weights += weight;
+      }
+      CHECK(cells[row].has_value() == (weights > 0));
+      if (cells[row]) CHECK(std::abs(std::bit_cast<double>(*cells[row]) - sum / weights) <= 1e-12 * (1 + std::abs(sum / weights)));
+    }
+  };
+  // Irregular times with peers, one without a value, and one without a time.
+  const std::vector<Cell> seconds{0, 10, 10, 25, 4000, 4001, {}};
+  auto values = bits({1, 5, 9, 0, 2, 8, 3});
+  values[3] = {};
+  const auto twenty = [&](size_t a, size_t b) { return double(*seconds[a] - *seconds[b]) / 20; };
+  for (const auto& [unit, ticks] : std::vector<std::pair<TimeUnit, int64_t>>{{TimeUnit::Second, 1}, {TimeUnit::Milli, 1000}, {TimeUnit::Micro, 1'000'000}, {TimeUnit::Nano, 1'000'000'000}}) {
+    auto times = seconds;
+    for (auto& time : times) if (time) *time *= ticks;
+    check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(20, "second"), twenty);
+    check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(20'000'000, "microsecond"), twenty);
+    check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(20'000'000'000, "nanosecond"), twenty);
+    // A half-life between two units of the time, such as 1.5 seconds.
+    check(Type::Timestamp(unit), times, values, Col("x").EwmMeanByTime(1500, "millisecond"), [&](size_t a, size_t b) { return twenty(a, b) * 20 / 1.5; });
+  }
+  check(Type::Time(TimeUnit::Second), seconds, values, Col("x").EwmMeanByTime(1500, "millisecond"), [&](size_t a, size_t b) { return twenty(a, b) * 20 / 1.5; });
+  check(Type::Date32, seconds, values, Col("x").EwmMeanByTime(36, "hour"), [&](size_t a, size_t b) { return twenty(a, b) * 20 / 1.5; });
+  const std::vector<Cell> back{70, 60, 60, 20};
+  check(Type::Int64, back, bits({1, 5, 9, 2}), Col("x").EwmMeanByTime(20), [&](size_t a, size_t b) { return double(*back[b] - *back[a]) / 20; }, true);
+  // Nanoseconds that a double cannot tell apart are subtracted as whole numbers.
+  const std::vector<Cell> late{1'800'000'000'000'000'000, 1'800'000'000'000'000'100};
+  check(Type::Int64, late, bits({0, 1}), Col("x").EwmMeanByTime(100), [&](size_t a, size_t b) { return double(*late[a] - *late[b]) / 100; });
+  // Equal times lie together, also infinite ones and NaNs, which come last. Every other time is endlessly far from these.
+  const std::vector<double> numbers{-inf, -inf, 0, 1, inf, inf, nan, nan};
+  check(Type::Float64, bits(numbers), bits({1, 3, 5, 8, 20, 30, 6, 7}), Col("x").EwmMeanByTime(1), [&](size_t a, size_t b) {
+    if (numbers[a] == numbers[b] || (std::isnan(numbers[a]) && std::isnan(numbers[b]))) return 0.;
+    return std::isfinite(numbers[a]) && std::isfinite(numbers[b]) ? numbers[a] - numbers[b] : inf;
+  });
+
+  // Values of very different size: a mean without weight is replaced, whatever it was, and no step on the way is too large for a double.
+  const auto exactly = [&](const std::vector<Cell>& times, const std::vector<double>& x, Expr mean, const std::vector<double>& want) {
+    CHECK(RunFrame({{{"t", Type::Int64, true, {}}, {"x", Type::Float64, true, {}}}, {}}, {times, bits(x)}, {{"t"}}, std::move(mean), {}) == bits(want));
+  };
+  exactly({0, 10'000'000, 10'000'001}, {1e16, 1, 3}, Col("x").EwmMean(1), {1e16, 1, 3});
+  exactly({0, 10'000'000, 10'000'001}, {1e16, 1, 3}, Col("x").EwmMeanByTime(1), {1e16, 1, 3.5 / 1.5});
+  exactly({0, 1, 2}, {1.5e308, -1.5e308, 1.5e308}, Col("x").EwmMean(0.5, false), {1.5e308, 0, 0.75e308});
+  // The mean of equal values is that value, to the last bit.
+  std::vector<Cell> fifty;
+  for (int64_t i = 0; i < 50; ++i) fifty.push_back(i);
+  const std::vector<double> tenths(50, 0.1);
+  exactly(fifty, tenths, Col("x").EwmMean(0.3), tenths);
+  // An infinity stays, also if only the last value counts.
+  exactly({0, 1, 2}, {1, inf, 5}, Col("x").EwmMean(1), {1, inf, inf});
+  const auto mixed = RunFrame({{{"t", Type::Int64, true, {}}, {"x", Type::Float64, true, {}}}, {}}, {{0, 1, 2, 3}, bits({1, inf, 5, -inf})}, {{"t"}}, Col("x").EwmMean(0.5), {});
+  CHECK(std::vector(mixed.begin(), mixed.begin() + 3) == bits({1, inf, inf}) && std::isnan(std::bit_cast<double>(*mixed[3])));
+
+  const auto refused = [&](Type type, Type value, std::vector<SortKey> order, const auto& mean) -> std::string {
+    try {
+      (void)RunFrame({{{"t", type, true, {}}, {"x", value, true, {}}}, {}}, {{0}, {0}}, std::move(order), mean(), {});
+    } catch (const EngineError& error) { return error.what(); }
+    return {};
+  };
+  const auto by_time = [](int64_t count, std::string unit) { return [=] { return Col("x").EwmMeanByTime(count, unit); }; };
+  const auto has = [](const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; };
+  CHECK(refused(Type::Int64, Type::Decimal128(9, 2), {{"t"}}, by_time(1, "")).empty() && refused(Type::Int64, Type::Int8, {{"t"}}, by_time(1, "")).empty());
+  CHECK(has(refused(Type::Int64, Type::Boolean, {{"t"}}, by_time(1, "")), "requires numbers"));
+  CHECK(has(refused(Type::Int64, Type::Float64, {}, by_time(1, "")), "one order key") && has(refused(Type::Int64, Type::Float64, {{"t"}, {"x"}}, by_time(1, "")), "one order key"));
+  CHECK(has(refused(Type::Date32, Type::Float64, {{"t"}}, by_time(1, "month")), "not months"));
+  CHECK(has(refused(Type::Int64, Type::Float64, {{"t"}}, by_time(0, "")), "must be positive") && has(refused(Type::Int64, Type::Float64, {{"t"}}, by_time(-1, "")), "must be positive"));
+  CHECK(!refused(Type::Int64, Type::Float64, {{"t"}}, by_time(1, "second")).empty());
+}
+
+// The default of lag() and lead() is a literal that becomes one of the column's type, or an error.
+void DefaultsOfEveryType() {
+  Session session(MakeTestRuntime({1, 1, 8 << 20}), 4 << 20);
+  // What follows the last row of a column with such values, as text.
+  const auto next = [&](const std::string& value, Expr fallback) -> std::string {
+    try {
+      const auto result = session.Sql("SELECT i AS t, " + value + " AS x FROM range(2) AS r(i)").Window({}, {{"t"}}, {Col("x").Lead(1, std::move(fallback)).Alias("next")});
+      const auto last = session.Sql("SELECT next::VARCHAR AS next FROM q ORDER BY t DESC LIMIT 1", {{"q", result}}).Collect();
+      return std::string(*detail::StringAt(detail::Columns(FirstBatch(last))[0], 0));
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Type);
+      return "refused";
+    }
+  };
+  for (const std::string type : {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "UBIGINT"}) CHECK(next("5::" + type, Lit(int64_t{9})) == "9");
+  CHECK(next("5::TINYINT", Lit(int64_t{300})) == "refused" && next("5::UTINYINT", Lit(int64_t{-1})) == "refused");
+  CHECK(next("5", Lit("two")) == "refused" && next("5", Lit(2.)) == "refused" && next("5", Col("t")) == "refused" && next("'a'", Lit(int64_t{2})) == "refused");
+  CHECK(next("0::FLOAT", LitFloat32(2)) == "2.0" && next("0::FLOAT", Lit(2.)) == "2.0" && next("0::FLOAT", Lit(int64_t{2})) == "2.0" && next("0::DOUBLE", Lit(2.)) == "2.0");
+  CHECK(next("true", Lit(false)) == "false" && next("'a'", Lit("two")) == "two");
+  const auto day = Lit(std::chrono::sys_days{std::chrono::days{3}});
+  CHECK(next("DATE '2024-01-01'", day) == "1970-01-04" && next("DATE '2024-01-01'::DATE64", day) == "1970-01-04" && next("TIMESTAMP '2024-01-01'", day) == "refused");
+  // A decimal is rounded to the digits of the column, and must fit.
+  CHECK(next("0.5::DECIMAL(5, 2)", LitDecimal("-1.235")) == "-1.24" && next("0.5::DECIMAL(5, 2)", LitDecimal("2")) == "2.00");
+  CHECK(next("0.5::DECIMAL(5, 2)", LitDecimal("1000")) == "refused");
+}
+
 // A mean goes on where the last step of five rows ended, and starts afresh with each partition. The expected
 // values come from the definition: a weighted mean over all rows of the partition so far.
 void DecayedMeansAcrossRanges() {
@@ -183,15 +303,16 @@ void FramesAcrossPartitionRanges() {
   const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {partitions, positions, values}, 3, true)});
   auto runtime = MakeTestRuntime({4, 1, 512 << 20});
   Session session(runtime, 384 << 20);
-  for (const auto& [start, end] : {std::pair<int64_t, int64_t>{-2, 0}, {-1, 1}, {-9, -1}, {1, 6}, {-100, 100}, {0, 100}}) {
-    std::vector<Cell> count, sum, low, high, distinct, first;
+  for (const auto& [start, end, exclude] : {std::tuple<int64_t, int64_t, bool>{-2, 0, false}, {-1, 1, false}, {-9, -1, false}, {1, 6, false},
+                                            {-100, 100, false}, {0, 100, false}, {-9, 6, true}, {-100, 100, true}}) {
+    std::vector<Cell> count, sum, low, high, distinct, first, middle;
     for (size_t row = 0; row < values.size(); ++row) {
       std::vector<int64_t> frame;
       Cell leading;
       bool started = false;
       for (size_t other = 0; other < values.size(); ++other) {
         const auto distance = *positions[other] - *positions[row];
-        if (partitions[other] != partitions[row] || distance < start || distance > end) continue;
+        if (partitions[other] != partitions[row] || distance < start || distance > end || (exclude && other == row)) continue;
         if (!std::exchange(started, true)) leading = values[other];
         if (values[other]) frame.push_back(*values[other]);
       }
@@ -207,26 +328,32 @@ void FramesAcrossPartitionRanges() {
       sum.push_back(total);
       low.push_back(least);
       high.push_back(most);
+      std::ranges::sort(frame);
+      middle.push_back(frame.empty() ? Cell{} : Cell{frame[(frame.size() - 1) / 2]});
     }
     const auto v = Col("v");
-    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
-        .Window({"p"}, {{"o"}},
-                {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
-                 v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first")},
-                {WindowFrame::Unit::Rows, start, end})
-        .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
-                 Col("d"), Col("first")})
-        .Collect({.profile = true});
-    CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
-    CHECK(Values(result, 2) == count);
-    CHECK(Values(result, 3) == sum);
-    CHECK(Values(result, 4) == sum);
-    CHECK(Values(result, 5) == low);
-    CHECK(Values(result, 6) == high);
-    CHECK(Values(result, 7) == distinct);
-    CHECK(Values(result, 8) == first);
-    // The ranges did run apart.
-    CHECK(HasSpan(result.profile(), "Window.Partition"));
+    // The order key counts the rows of a partition, so a distance in it is as many rows.
+    for (const auto unit : {WindowFrame::Unit::Rows, WindowFrame::Unit::Range}) {
+      auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({"p"}, {{"o"}},
+                  {v.Count().Alias("n"), v.Sum().Alias("s"), v.Cast(Type::Float64).Sum().Alias("f"), v.Min().Alias("lo"),
+                   v.Max().Alias("hi"), v.CountDistinct().Alias("d"), v.FirstValue().Alias("first"), v.QuantileDisc(0.5).Alias("mid")},
+                  {unit, start, end, exclude ? WindowFrame::Exclude::CurrentRow : WindowFrame::Exclude::None})
+          .Select({Col("p"), Col("o"), Col("n"), Col("s"), Col("f").Cast(Type::Int64).Alias("f"), Col("lo"), Col("hi"),
+                   Col("d"), Col("first"), Col("mid")})
+          .Collect({.profile = true});
+      CHECK(Values(result, 0) == partitions && Values(result, 1) == positions);
+      CHECK(Values(result, 2) == count);
+      CHECK(Values(result, 3) == sum);
+      CHECK(Values(result, 4) == sum);
+      CHECK(Values(result, 5) == low);
+      CHECK(Values(result, 6) == high);
+      CHECK(Values(result, 7) == distinct);
+      CHECK(Values(result, 8) == first);
+      CHECK(Values(result, 9) == middle);
+      // The ranges did run apart.
+      CHECK(HasSpan(result.profile(), "Window.Partition"));
+    }
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
@@ -253,10 +380,10 @@ void FramesAcrossRowRanges() {
     }
     const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {positions, values}, 3, true)});
     for (const auto& [start, end] : {std::pair<int64_t, int64_t>{-2, 0}, {-1, 1}, {-5, -1}, {1, 4}, {0, 0}, {-3, -3}, {2, 1}}) {
-      std::vector<Cell> count, sum, least, first, number, lag, lead;
+      std::vector<Cell> count, sum, least, first, number, lag, lead, best;
       for (int64_t row = 0; row < rows; ++row) {
         int64_t present = 0;
-        Cell total, low, leading;
+        Cell total, low, leading, high, greatest;
         const auto from = std::max<int64_t>(0, row + start), to = std::min(rows - 1, row + end);
         for (auto other = from; other <= to; ++other) {
           const auto value = values[other];
@@ -265,7 +392,9 @@ void FramesAcrossRowRanges() {
           ++present;
           total = total.value_or(0) + *value;
           low = std::min(low.value_or(*value), *value);
+          if (!high || *value > *high) high = value, greatest = other;
         }
+        best.push_back(greatest);
         count.push_back(present);
         sum.push_back(total);
         least.push_back(low);
@@ -276,7 +405,7 @@ void FramesAcrossRowRanges() {
       }
       const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
           .Window({}, {{"o"}}, {v.Count().Alias("n"), v.Sum().Alias("s"), v.Min().Alias("lo"), v.FirstValue().Alias("first"),
-                                RowNumber().Alias("row"), v.Lag(4).Alias("lag"), v.Lead(2).Alias("lead")},
+                                RowNumber().Alias("row"), v.Lag(4).Alias("lag"), v.Lead(2).Alias("lead"), Col("o").ArgMax(v).Alias("best")},
                   {WindowFrame::Unit::Rows, start, end})
           .Collect({.profile = true});
       CHECK(EvaluatedByRows(result.profile()));
@@ -288,6 +417,7 @@ void FramesAcrossRowRanges() {
       CHECK(Values(result, 6) == number);
       CHECK(Values(result, 7) == lag);
       CHECK(Values(result, 8) == lead);
+      CHECK(Values(result, 9) == best);
     }
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
@@ -826,10 +956,15 @@ void TextAcrossRanges() {
     const auto two = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({}, {{"o"}}, {t.FirstValue().Alias("first")}, {WindowFrame::Unit::Rows, -1, 0})
         .Collect({.profile = true});
-    CHECK(!EvaluatedByRows(two.profile()));
+    const auto latest = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"o"}}, {t.ArgMax(Col("o")).Alias("last")}, {WindowFrame::Unit::Rows, -1, 0})
+        .Collect({.profile = true});
+    CHECK(!EvaluatedByRows(two.profile()) && !EvaluatedByRows(latest.profile()));
     std::vector<Text> before{values[0]};
     before.insert(before.end(), values.begin(), values.end() - 1);
     CHECK(texts(two, 3) == before);
+    for (size_t row = 0; row < rows; ++row) if (values[row]) before[row] = values[row];
+    CHECK(texts(latest, 3) == before);
 
     // The first string can go into every row too. The last one up to a row is that of the row itself.
     const auto so_far = [&](const Expr& function) {
@@ -864,11 +999,14 @@ void RowRangesKeepFloatingPointBits() {
     const auto run = [&](size_t range, size_t contexts) {
       Scoped steps(sort_step_rows, SortStepRows{.output = range});
       const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
-          .Window({}, {{"o"}}, {v.Sum().Alias("s"), v.Avg().Alias("a"), v.VarPop().Alias("p"), v.Min().Alias("lo")},
+          .Window({}, {{"o"}}, {v.Sum().Alias("s"), v.Avg().Alias("a"), v.VarPop().Alias("p"), v.Min().Alias("lo"),
+                                v.CovarPop(Col("o")).Alias("c"), Col("o").RegrSlope(v).Alias("slope"), Col("o").ArgMin(v).Alias("least")},
                   {WindowFrame::Unit::Rows, start, end})
           .Collect({.max_contexts = contexts, .profile = true});
       CHECK(EvaluatedByRows(result.profile()));
-      return std::array{Values(result, 0), Values(result, 2), Values(result, 3), Values(result, 4), Values(result, 5)};
+      std::array<std::vector<Cell>, 8> columns;
+      for (size_t c = 0; c < columns.size(); ++c) columns[c] = Values(result, c ? c + 1 : 0);
+      return columns;
     };
     const auto whole = run(1000, 1);
     for (const size_t range : {11, 16, 40}) CHECK(run(range, 4) == whole);
@@ -946,20 +1084,22 @@ void CancelledFrameStops() {
 }
 
 int main() {
-  CancelledFrameStops();
-  FramesFromCpp();
-  DecayedMeansFromCpp();
-  DecayedMeansAcrossRanges();
-  FramesAcrossPartitionRanges();
-  FramesAcrossRowRanges();
-  RunningTotalsAcrossRowRanges();
-  FirstAndLastValuesAcrossRowRanges();
-  PartitionsAcrossRowRanges();
-  for (const int64_t offset : {1, 50}) for (const bool lead : {false, true}) WideRowsInShortMemory(offset, lead);
-  TotalsOfAllRowsAcrossRowRanges();
-  TotalsOfAllRowsBehindASpillingSort();
-  TotalsOnlyForWindowsThatReadThem();
-  TextAcrossRanges();
-  RowRangesKeepFloatingPointBits();
-  DistinctFrameExceedsBudget();
+  RUN(CancelledFrameStops());
+  RUN(FramesFromCpp());
+  RUN(DecayedMeansFromCpp());
+  RUN(DecayedMeansByTime());
+  RUN(DefaultsOfEveryType());
+  RUN(DecayedMeansAcrossRanges());
+  RUN(FramesAcrossPartitionRanges());
+  RUN(FramesAcrossRowRanges());
+  RUN(RunningTotalsAcrossRowRanges());
+  RUN(FirstAndLastValuesAcrossRowRanges());
+  RUN(PartitionsAcrossRowRanges());
+  for (const int64_t offset : {1, 50}) for (const bool lead : {false, true}) RUN(WideRowsInShortMemory(offset, lead));
+  RUN(TotalsOfAllRowsAcrossRowRanges());
+  RUN(TotalsOfAllRowsBehindASpillingSort());
+  RUN(TotalsOnlyForWindowsThatReadThem());
+  RUN(TextAcrossRanges());
+  RUN(RowRangesKeepFloatingPointBits());
+  RUN(DistinctFrameExceedsBudget());
 }

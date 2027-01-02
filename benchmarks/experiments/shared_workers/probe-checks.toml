@@ -1,9 +1,0 @@
-[inputs]
-"$source/benchmarks/test_query_probe.py" = "d64154ef405cdcb576726911753a9066ac4bd8ce80f98604b1f2701365ac2b69"
-"$repo/benchmarks/experiments/shared_workers/probe-checks.patch" = "ebfba4ecdfe8bf410079028e99bf12f4e237d0e007248c1f6bbfc27edb07bddd"
-
-[[build]]
-name = "check-probe-task-roles"
-cwd = "$source"
-argv = ["git", "apply", "$repo/benchmarks/experiments/shared_workers/probe-checks.patch"]
-environment = { GIT_CEILING_DIRECTORIES = "$work" }

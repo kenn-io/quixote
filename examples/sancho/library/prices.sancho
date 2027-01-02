@@ -1,0 +1,4 @@
+-- What every study of prices needs.
+let _least = 1
+
+function vwap(price, size) = sum(price * size where size >= _least) / sum(size where size >= _least)

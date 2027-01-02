@@ -1,0 +1,84 @@
+# The conditions of DELETE, UPDATE and MERGE, where a subquery inside a subquery reads the table that changes. The planner
+# notices that when the first plan fails, and plans again.
+
+statement ok
+CREATE TABLE x (id INTEGER, v INTEGER)
+
+statement ok
+CREATE TABLE u (id INTEGER, v INTEGER)
+
+statement count 3
+INSERT INTO u VALUES (2, 20), (3, 30), (4, 40)
+
+statement count 4
+INSERT INTO x VALUES (1, 1), (2, 2), (3, 3), (5, 5)
+
+statement count 2
+DELETE FROM x WHERE (SELECT NOT EXISTS (SELECT 1 FROM u WHERE u.id = x.id))
+
+query
+SELECT * FROM x ORDER BY id
+----
+id int32  v int32
+2         2
+3         3
+
+# The second condition runs only for the rows that the first one keeps.
+statement count 1
+DELETE FROM x WHERE id > 2 AND (SELECT max((SELECT min(u.v) FROM u WHERE u.id = x.id)) FROM u) = 30
+
+statement count 3
+INSERT INTO x VALUES (1, 1), (3, 3), (4, 4)
+
+statement count 1
+DELETE FROM x WHERE id IN (SELECT o.id FROM u AS o WHERE EXISTS (SELECT 1 FROM u WHERE u.id = x.id AND u.v = 40))
+
+statement count 2
+UPDATE x SET v = (SELECT (SELECT max(u.v) + x.v FROM u WHERE u.id = x.id)) WHERE (SELECT EXISTS (SELECT 1 FROM u WHERE u.id = x.id))
+
+query
+SELECT * FROM x ORDER BY id
+----
+id int32  v int32
+1         1
+2         22
+3         33
+
+statement count 1
+MERGE INTO x USING u ON x.id = u.id WHEN MATCHED AND (SELECT EXISTS (SELECT 1 FROM u AS o WHERE o.v + 2 = x.v)) AND x.id = 2 THEN DELETE
+
+statement count 1
+MERGE INTO x USING u ON x.id = u.id WHEN NOT MATCHED AND (SELECT NOT EXISTS (SELECT 1 FROM x AS o WHERE o.id + 1 = u.id AND o.v > 1)) THEN INSERT VALUES (u.id, 0)
+
+query
+SELECT * FROM x ORDER BY id
+----
+id int32  v int32
+1         1
+2         0
+3         33
+
+statement count 1
+MERGE INTO x USING u ON x.id = u.id AND (SELECT EXISTS (SELECT 1 FROM u AS o WHERE o.id = x.id + 2)) WHEN MATCHED THEN UPDATE SET v = 7
+
+query
+SELECT * FROM x ORDER BY id
+----
+id int32  v int32
+1         1
+2         7
+3         33
+
+# A read that no second plan can help is still refused. DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+DELETE FROM x WHERE (SELECT EXISTS (SELECT 1 FROM u LEFT JOIN u AS o ON x.id = 1))
+----
+SQL error at line 1, column 73: a subquery cannot read 'x.id' from more than one query further out
+
+# The message names what cannot be read. It does not say that there is no w.
+skipif duckdb
+statement error NotImplemented
+SELECT u.id FROM u WHERE EXISTS (SELECT (SELECT max(id) FROM x) FROM (WITH w AS (SELECT id FROM x) SELECT * FROM w UNION SELECT * FROM w) a CROSS JOIN LATERAL (SELECT 1 WHERE u.v = 1) l)
+----
+SQL error at line 1, column 176: a subquery cannot read 'u.v' in FROM

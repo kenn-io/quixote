@@ -32,6 +32,12 @@ __all__ = [
     "tables", "union_all", "unregister",
 ]
 
+
+def __getattr__(name: str) -> object:
+    hint = ". Count rows with quixote.count_rows()" if name == "count" else ""
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}{hint}", name=name)
+
+
 _state_lock = threading.Lock()
 _default_runtime: Runtime | None = None
 _default_session: Session | None = None
@@ -198,7 +204,10 @@ if hasattr(os, "register_at_fork"):
 
 
 def from_arrow(input: object) -> Query:
-    """Import an Arrow PyCapsule array/stream producer on the default Session."""
+    """Import an Arrow PyCapsule array/stream producer on the default Session.
+
+    A query over a table, a frame or a batch can run any number of times, and one over a stream or a reader once.
+    """
     return default_session().from_arrow(input)
 
 
@@ -208,9 +217,9 @@ def from_polars(df: object) -> Query:
 
 
 def scan_parquet(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,
-                 columns: Sequence[str] | None = None) -> Query:
+                 columns: Sequence[str] | None = None, binary_as_string: bool = False, union_by_name: bool = False) -> Query:
     """Scan local Parquet files, directories, or globs on the default Session."""
-    return default_session().scan_parquet(path, columns=columns)
+    return default_session().scan_parquet(path, columns=columns, binary_as_string=binary_as_string, union_by_name=union_by_name)
 
 
 def scan_vortex(path: str | os.PathLike[str] | Iterable[str | os.PathLike[str]], *,
@@ -234,27 +243,30 @@ def tables() -> list[str]:
     return default_session().tables()
 
 
-def sql(statement: str, *, tables: Mapping[str, object] | None = None,
+def sql(statement: str, *, params: Sequence[object] | None = None, tables: Mapping[str, object] | None = None,
         python_tables: bool = False) -> Query:
     """Plan one read-only SQL statement as a lazy Query on the default Session.
 
+    params has a value for each ? of the statement, or for $1, $2 and so on.
     Pass python_tables=True (when tables is omitted) to resolve missing
     unqualified names from the caller's Python locals and globals.
     """
-    return default_session().sql(statement, tables=tables, python_tables=python_tables)
+    return default_session().sql(statement, params=params, tables=tables, python_tables=python_tables)
 
 
-def execute(statement: str, *, tables: Mapping[str, object] | None = None,
+def execute(statement: str, *, params: Sequence[object] | None = None, tables: Mapping[str, object] | None = None,
             memory_limit: int | str | None = None, max_contexts: int | None = None,
             profile: bool = False, python_tables: bool = False) -> Result | None:
     """Run one or more semicolon-separated SQL statements on the default Session.
 
+    params has a value for each ? of a single statement, or for $1, $2 and so on.
     Pass python_tables=True (when tables is omitted) to resolve missing
     unqualified names from the caller's Python locals and globals (except
     inside CREATE VIEW).
     """
     return default_session().execute(
         statement,
+        params=params,
         tables=tables,
         memory_limit=memory_limit,
         max_contexts=max_contexts,

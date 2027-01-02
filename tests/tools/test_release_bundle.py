@@ -1,5 +1,4 @@
 """Assemble usable artifacts without rebuilding or changing qualified bytes."""
-from compression import zstd
 import hashlib
 import importlib.util
 import io
@@ -21,9 +20,9 @@ def artifacts(candidates, tmp_path):
     (root / "quixote-source").mkdir(parents=True)
     shutil.move(source, root / "quixote-source" / source.name)
     lines = (wheels / "build.log").read_text().splitlines()
-    platform_tags = {"linux": "manylinux", "macos": "macosx", "windows": "win_"}
-    platform_evidence = {"linux": "linux", "macos": "darwin", "windows": "windows"}
-    for platform in ("linux", "macos", "windows"):
+    platform_tags = {"linux": "x86_64", "linux-aarch64": "aarch64", "macos": "macosx", "windows": "win_"}
+    platform_evidence = {"linux": "linux", "linux-aarch64": "linux-aarch64", "macos": "darwin", "windows": "windows"}
+    for platform in platform_tags:
         target = root / f"quixote-wheels-{platform}" / platform
         (target / "evidence").mkdir(parents=True)
         for wheel in list(wheels.glob("*.whl")):
@@ -37,11 +36,13 @@ def artifacts(candidates, tmp_path):
         receipts = [line for line in lines if line.startswith("QUIXOTE_WHEEL_INTEROP_OK ")
                     and json.loads(line.split(" ", 1)[1])["module_sha256"] in modules]
         (target / "build.log").write_text("\n".join([lines[0], *receipts]) + "\n")
+        name = {"linux": "linux-x86_64.tar.gz", "linux-aarch64": "linux-aarch64.tar.gz", "macos": "macos-arm64.tar.gz", "windows": "windows-x86_64.zip"}[platform]
+        (target / f"quixote-{name}").write_bytes(b"program for " + platform.encode())
     guide = root / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site"
     guide.mkdir(parents=True)
     (guide / "index.html").write_bytes(b"<h1>Quixote</h1>")
     (guide / "llms.txt").write_bytes(b"Guide for agents\n")
-    for platform in ("linux", "macos"):
+    for platform in ("linux", "linux-aarch64", "macos"):
         sdk = root / f"quixote-sdk-{platform}" / "sdk-qualified"
         prefix = sdk / "relocated-parquet"
         (prefix / "lib/cmake/Quixote").mkdir(parents=True)
@@ -56,18 +57,8 @@ def artifacts(candidates, tmp_path):
         }}))
         for name in ("dev", "parquet", "consumer-core", "consumer-parquet",
                      "consumer-parquet-core-only"):
-            payload = b"qualified consumer image"
-            archive = sdk / f"native-{name}.tar.zst"
-            with zstd.open(archive, "wb") as stream:
-                with tarfile.open(fileobj=stream, mode="w|") as tar:
-                    member = tarfile.TarInfo("consumer")
-                    member.size = len(payload)
-                    tar.addfile(member, io.BytesIO(payload))
-            archive.with_suffix("").with_suffix(".json").write_text(json.dumps({
-                "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-                "members": {"consumer": hashlib.sha256(payload).hexdigest()},
-                "retired_images": {}, "tests": {"tests": [{"name": "consumer"}]},
-            }))
+            (sdk / f"native-{name}.json").write_text(json.dumps({
+                "tests": {"tests": [{"name": "consumer"}]}, "files": {"consumer": {"sha256": "0" * 64, "size": 3}}}))
     return root
 
 
@@ -86,15 +77,23 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     bundle_tool.build_bundle(artifacts, output, revision="a" * 40,
                              run_url="https://github.com/example/quixote/actions/runs/123")
     assert len(list((output / "wheels/linux").glob("*.whl"))) == 5
+    assert len(list((output / "wheels/linux-aarch64").glob("*.whl"))) == 5
     assert len(list((output / "wheels/macos").glob("*.whl"))) == 5
     assert len(list((output / "wheels/windows").glob("*.whl"))) == 5
     assert (output / "sdk/linux/lib/libquixote_core.a").read_bytes() == b"linux"
+    assert (output / "sdk/linux-aarch64/lib/libquixote_core.a").read_bytes() == b"linux-aarch64"
     assert (output / "sdk/macos/lib/libquixote_core.a").read_bytes() == b"macos"
     assert (output / "docs/index.html").read_bytes() == b"<h1>Quixote</h1>"
     assert (output / "README.md").read_bytes() == b"Install instructions from this source archive"
     assert b"- Changes from this source archive" in (output / "CHANGELOG.md").read_bytes()
     assert (output / "examples/getting_started.py").read_bytes() == b"print('quickstart')\n"
     assert (output / "data/tpch_q6.parquet").read_bytes() == b"fixture parquet"
+    programs = {path.name: path.read_bytes() for path in (output / "command").iterdir()}
+    sums = programs.pop("SHA256SUMS").decode()
+    assert programs == {"quixote-linux-x86_64.tar.gz": b"program for linux", "quixote-linux-aarch64.tar.gz": b"program for linux-aarch64",
+                        "quixote-macos-arm64.tar.gz": b"program for macos", "quixote-windows-x86_64.zip": b"program for windows"}
+    assert sums == "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(programs.items()))
+    assert not [path for path in (output / "wheels").rglob("quixote-*") if "evidence" not in path.parts]
     receipt = json.loads((output / "qualification.json").read_text())
     assert receipt["revision"] == "a" * 40
     assert receipt["run_url"].endswith("/123")
@@ -104,13 +103,13 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
         assert hashlib.sha256((output / name).read_bytes()).hexdigest() == digest
     assert {line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()} == {
         str(path.relative_to(output)) for path in output.rglob("*")
-        if path.is_file() and path.name != "SHA256SUMS"}
+        if path.is_file() and path != output / "SHA256SUMS"}
     with pytest.raises(FileExistsError):
         bundle_tool.build_bundle(artifacts, output, revision="b" * 40, run_url="other")
     assert json.loads((output / "qualification.json").read_text()) == receipt
 
 
-@pytest.mark.parametrize("fault", ["wheel", "windows-wheel", "sdk", "capsule", "native-member", "empty-native", "guide"])
+@pytest.mark.parametrize("fault", ["wheel", "windows-wheel", "sdk", "no-native", "no-native-tests", "no-native-files", "no-program", "two-programs", "guide"])
 def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, fault):
     if fault == "wheel":
         next((artifacts / "quixote-wheels-linux/linux").glob("*.whl")).write_bytes(b"changed wheel")
@@ -118,15 +117,19 @@ def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, faul
         next((artifacts / "quixote-wheels-windows/windows").glob("*.whl")).unlink()
     elif fault == "sdk":
         shutil.rmtree(artifacts / "quixote-sdk-macos/sdk-qualified/relocated-parquet")
-    elif fault == "capsule":
-        (artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.tar.zst").write_bytes(b"changed image")
-    elif fault in ("native-member", "empty-native"):
+    elif fault == "no-program":
+        (artifacts / "quixote-wheels-macos/macos/quixote-macos-arm64.tar.gz").unlink()
+    elif fault == "two-programs":
+        (artifacts / "quixote-wheels-linux/linux/quixote-0.1.0-linux-x86_64.tar.gz").write_bytes(b"of an older build")
+    elif fault == "no-native":
+        (artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.json").unlink()
+    elif fault in ("no-native-tests", "no-native-files"):
         path = artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.json"
         record = json.loads(path.read_text())
-        if fault == "native-member":
-            record["members"]["consumer"] = "0" * 64
-        else:
+        if fault == "no-native-tests":
             record["tests"]["tests"] = []
+        else:
+            record["files"] = {}
         path.write_text(json.dumps(record))
     else:
         (artifacts / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site/index.html").unlink()
@@ -136,7 +139,7 @@ def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, faul
     assert not output.exists()
 
 
-@pytest.mark.parametrize("platform", ["linux", "macos"])
+@pytest.mark.parametrize("platform", ["linux", "linux-aarch64", "macos"])
 @pytest.mark.parametrize("file", ["lib/libquixote_core.a", "include/quixote/query.h"])
 @pytest.mark.parametrize("fault", ["missing", "changed"])
 def test_sdk_payload_must_match_producer_inventory(artifacts, bundle_tool, tmp_path,

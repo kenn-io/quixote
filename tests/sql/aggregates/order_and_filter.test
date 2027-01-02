@@ -1,0 +1,74 @@
+# What the order inside of an aggregate decides, and which rows a FILTER keeps away from it. The template aggregates.py has the
+# combinations.
+statement ok
+CREATE TABLE t (id BIGINT, g INTEGER, k SMALLINT, v INTEGER, s VARCHAR, f DOUBLE)
+
+statement ok
+INSERT INTO t VALUES (0, 1, 2, 3, 'b', 0.5), (1, 1, NULL, NULL, '', 'nan'), (2, 1, 1, 1, NULL, NULL), (3, 1, 2, 3, 'é,é', '-0.0'),
+  (4, 1, NULL, 2, 'b', 'inf'), (5, 2, 5, 9, 'x', 0.0), (6, 2, 5, 8, 'a', 1.0), (7, 2, -1, NULL, 'x', 0.0)
+
+# The spelling of the standard.
+# DuckDB does not have it for these functions.
+skipif duckdb
+query
+SELECT listagg(s, '/') WITHIN GROUP (ORDER BY id DESC) AS a, string_agg(s) WITHIN GROUP (ORDER BY k NULLS FIRST, id DESC) AS b FROM t WHERE g = 1
+----
+a utf8    b utf8
+b/é,é//b  b,,é,é,b
+
+# A value that repeats keeps its first place.
+# DuckDB orders by the value itself only.
+skipif duckdb
+query
+SELECT string_agg(DISTINCT s, '|' ORDER BY id) AS a, list(DISTINCT f ORDER BY id DESC) AS b FROM t
+----
+a utf8      b list<item: float64>
+b||é,é|x|a  [0.0, 1.0, inf, NULL, nan, 0.5]
+
+# A row that the FILTER leaves out cannot fail.
+# DuckDB computes the argument for every row first.
+skipif duckdb
+query
+SELECT list(CAST(s AS INTEGER) ORDER BY id) FILTER (WHERE s <> 'x') AS a, string_agg(s, ',' ORDER BY CAST(s AS INTEGER) DESC) FILTER (WHERE s <> 'x') AS b,
+  arg_max(CAST(s AS INTEGER), id) FILTER (WHERE s <> 'x') AS c, arg_min(id, CAST(s AS INTEGER)) FILTER (WHERE s <> 'x') AS d,
+  any_value(CAST(s AS INTEGER) ORDER BY id) FILTER (WHERE s <> 'x') AS e, regr_count(id, CAST(s AS INTEGER)) FILTER (WHERE s <> 'x') AS f,
+  regr_count(CAST(s AS INTEGER), id) FILTER (WHERE s <> 'x') AS g, count_if(CAST(s AS INTEGER) > 5) FILTER (WHERE s <> 'x') AS h,
+  bit_or(CAST(s AS INTEGER)) FILTER (WHERE s <> 'x') AS i, max(CAST(s AS INTEGER)) FILTER (WHERE s <> 'x') AS j
+FROM (VALUES (1, '1'), (2, 'x'), (3, '20'), (4, NULL)) AS q(id, s)
+----
+a list<item: int32>  b utf8  c int32  d int64  e int32  f int64  g int64  h int64  i int32  j int32
+[1, 20]              20,1    20       1        1        2        2        1        21       20
+
+foreach call "list(CAST(s AS INTEGER)) FILTER (WHERE s <> 'a')" "list(id) FILTER (WHERE CAST(s AS INTEGER) > 0)" "max(CAST(s AS INTEGER))"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+a string cannot be converted to int32
+
+endloop
+
+# A row that fails in an aggregate fails the query, unless a condition drops it.
+foreach group "" "GROUP BY g"
+
+statement error Invalid
+SELECT max(100 % (id - 5)) FROM t ${group}
+----
+division by zero
+
+endloop
+
+query
+SELECT g, max(100 % (id - 5)) AS m FROM t WHERE id <> 5 GROUP BY g ORDER BY g
+----
+g int32  m int64
+1        1
+2        0
+
+# Without an order, first() takes a NULL as well.
+query
+SELECT g, first(CAST(NULL AS INTEGER)) AS a, first(g) AS b FROM t GROUP BY g ORDER BY g
+----
+g int32  a int32  b int32
+1        NULL     1
+2        NULL     2

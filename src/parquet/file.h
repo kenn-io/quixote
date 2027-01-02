@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "file_scan_options.h"
 #include "memory.h"
 #include "quixote/cancel_token.h"
 #include "quixote/parquet.h"
@@ -38,7 +39,8 @@ class File {
   // For errors: the path, or another name of the file. Can be empty.
   virtual std::string_view path() const { return {}; }
   virtual bool CanReadAvailable() const noexcept = 0;
-  // Return an immediately available prefix; zero leaves the suffix for I/O.
+  // Return an immediately available prefix; zero leaves the suffix for I/O. A file can leave all reads for I/O that are longer than this.
+  static constexpr std::size_t kSmallRead = 4096;
   virtual std::size_t ReadAvailable(int64_t offset, std::span<std::byte>) const = 0;
   virtual void Read(int64_t offset, std::span<std::byte>) const = 0;
   // Whether nothing was written since the file was opened. Renaming or deleting an
@@ -71,8 +73,29 @@ struct ReadAhead {
   // A store takes about as long to begin with an answer as it then needs for several megabytes. So it costs less to read
   // this much for nothing than to ask once more.
   std::atomic<int64_t> cheap{1 << 20};
+  // From how many nanoseconds of waiting on, a request is long enough that others are worth sending meanwhile.
+  std::atomic<int64_t> long_wait{1'000'000};
 };
 ReadAhead& HostReadAhead();
+
+// How long the application lets a request wait lately, as the mean of about 16. All files of a table share it, and all
+// queries over them, so the footers already tell the first query. On a busy machine, a request that reads from memory can
+// stand in line for a core for many milliseconds. So a single one never counts for much. Many threads note their requests
+// here. If two do at once, one of the notes can get lost, which does not matter.
+class RequestTimes {
+ public:
+  void Note(int64_t waited) noexcept {
+    constexpr int64_t kNotes = 16, kMost = 8'000'000;
+    const auto notes = std::min(notes_.load(std::memory_order_relaxed) + 1, kNotes);
+    const auto before = average_.load(std::memory_order_relaxed);
+    average_.store(before + (std::min(waited, kMost) - before) / notes, std::memory_order_relaxed);
+    notes_.store(notes, std::memory_order_relaxed);
+  }
+  bool AreLong() const noexcept { return average_.load(std::memory_order_relaxed) >= HostReadAhead().long_wait.load(std::memory_order_relaxed); }
+
+ private:
+  std::atomic<int64_t> average_{0}, notes_{0};
+};
 
 // What a context has read ahead and not yet used.
 class Windows {
@@ -106,10 +129,13 @@ class Windows {
 // A file that the application reads. A read can take any time.
 class HostFile final : public File {
  public:
-  HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel);
+  HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel,
+           std::shared_ptr<RequestTimes> times = std::make_shared<RequestTimes>());
   // The same file for one context of an execution. Asks the application nothing.
   HostFile(const HostFile& planned, CancelToken cancel, Windows* windows = nullptr)
-      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)), windows_(windows) {}
+      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)), windows_(windows),
+        times_(planned.times_) {}
+  const RequestTimes& times() const { return *times_; }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return *name_; }
   bool IsSlow() const override { return true; }
@@ -130,6 +156,7 @@ class HostFile final : public File {
   int64_t size_;
   CancelToken cancel_;
   Windows* windows_ = nullptr;
+  std::shared_ptr<RequestTimes> times_;
   mutable bool failed_ = false;
 };
 std::shared_ptr<File> OpenFile(const std::string& path);
@@ -144,14 +171,20 @@ struct ScanFile {
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
     std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
-    const Share& = {});
+    const Share& = {}, bool binary_as_string = false);
 class TableColumns;
-// Of at least one file. With a `table`, the scan has its columns, and `columns` is not used.
+// Of at least one file. With a `table`, the scan has its columns, and `columns` is not used. For `options`, see
+// ParquetScanOptions.
 std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>&, std::shared_ptr<MemoryLedger>,
     std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
-    const Share& = {}, const TableColumns* table = nullptr);
-// RegisterParquet at another time than now. The first statement gets the footers of files that have
-// not changed for a while, and a test cannot wait for that.
-void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,
-                       std::chrono::system_clock::time_point now);
+    const Share& = {}, const TableColumns* table = nullptr, FileScanOptions options = {});
+// ScanParquet of paths and patterns, with options of ParquetScanOptions.
+Query ScanParquetPaths(const Session&, const std::vector<std::string>& paths,
+                       std::optional<std::vector<std::string>> columns, FileScanOptions options);
+// A session keeps the footers only of files that have not changed for a while. A test cannot wait for that, so it sets this clock ahead
+// on its thread.
+inline thread_local std::chrono::seconds footer_clock_ahead{0};
+// RegisterParquet with a declared primary key, in one step. A wrong key changes nothing.
+void RegisterParquetWithKey(Session&, std::string name, const std::vector<std::string>& paths,
+                            const std::vector<std::string>& primary_key);
 }  // namespace quixote::detail::parquet_scan

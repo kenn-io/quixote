@@ -1,4 +1,4 @@
-"""Validate the fifteen repaired candidates and their source/execution identities."""
+"""Validate the repaired candidates of all platforms and their source/execution identities."""
 import argparse
 from email.parser import BytesParser
 import hashlib
@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 EXPECTED_ABIS = tuple(f"cp3{minor}" for minor in range(11, 16))
-EXPECTED_PLATFORMS = ("manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64")
+EXPECTED_PLATFORMS = ("manylinux_2_28_x86_64", "manylinux_2_28_aarch64", "macosx_15_0_arm64", "win_amd64")
 EXPECTED_CELLS = tuple((abi, platform) for platform in EXPECTED_PLATFORMS for abi in EXPECTED_ABIS)
 
 
@@ -39,7 +39,17 @@ def native_module_suffix(wheel_name):
 
 def artifact_directory(root, wheel):
     abi = wheel.name.split("-")[-3]
-    return root / f"{abi}-{wheel_platform_os(wheel.name)}"
+    machine = "-aarch64" if "aarch64" in wheel.name else ""
+    return root / f"{abi}-{wheel_platform_os(wheel.name)}{machine}"
+
+
+def engine_digest(build):
+    """The hash of all object files of the engine. They are the same for each Python: the binding to it is not among them, and
+    neither is the program quixote, which is built for one Python only."""
+    objects = sorted(path for directory in (build / "CMakeFiles").glob("quixote_*.dir") if directory.name != "quixote_command.dir"
+                     for path in directory.rglob("*.o*") if path.suffix in {".o", ".obj"})
+    lines = [f"{path.relative_to(build).as_posix()} {digest(path)}\n" for path in objects]
+    return hashlib.sha256("".join(lines).encode()).hexdigest() if lines else None
 
 
 def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
@@ -69,7 +79,7 @@ def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
         require(set(reports) == {"CMakeCache.txt", "build.ninja", "rules.ninja", "checks.xml"}
                 and module is not None, "passed check is missing artifacts")
     result = dict(outcome=outcome, python=sys.version,
-                  wheel=dict(name=wheel.name, sha256=digest(wheel)),
+                  wheel=dict(name=wheel.name, sha256=digest(wheel)), engine=engine_digest(build),
                   module=module, reports=reports, error=error)
     temporary = directory / "artifact.json.tmp"
     temporary.write_text(json.dumps(result, indent=2) + "\n")
@@ -95,7 +105,10 @@ VORTEX_SKIPS = {
         "test_deferred_composite_join_aligns_payload_across_files",
         "test_join_with_only_key_bounds_leaves_filtering_to_join",
         "test_overwrite_rule",
+        "test_a_write_that_fails_halfway_names_the_file",
+        "test_reading_names_the_file",
         "test_pathlike_and_list",
+        "test_folder_and_pattern",
         "test_sql_tables_accept_vortex_directories",
         "test_late_topk_vortex",
     )
@@ -112,18 +125,16 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
      "os.replace cannot replace a file another handle has open on Windows"),
     ("test_parquet", "test_multi_file_descriptor_lifetime",
      "requires a file descriptor directory"),
-    *(("test_parquet_many_files", f"test_one_free_file_handle_is_enough[{free}]", "Windows has no such limit")
-      for free in (1, 3)),
+    ("test_file_errors", "test_reading_names_a_link_that_leads_nowhere", "needs symbolic links"),
+    ("test_file_errors", "test_a_file_deleted_after_planning_is_named", "Windows does not delete an open file"),
+    ("test_file_errors", "test_a_write_that_fails_halfway_names_the_file", "Windows has no limit for the size of a file"),
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
-    *(
-        ("test_cancellation",
-         f"test_sigint_while_python_producer_needs_gil[{contexts}-{cancel_first}-{operation}]",
-         "sends SIGINT and polls pipes with select(), which are POSIX-only")
-        for contexts in (1, 4)
-        for cancel_first in (False, True)
-        for operation in ("collect", "next", "sink")
-    ),
+    ("test_cancellation", "test_sigint_while_python_producer_needs_gil", "sends SIGINT, which is POSIX-only"),
+    ("test_command", "test_ctrl_c_and_a_closed_pipe_end_it_as_a_program_and_not_as_python", "Windows has no such signals"),
+    ("test_command", "test_the_examples_of_the_guide", "the examples are lines for a shell"),
+    ("test_optional_python", "test_this_python_has_every_name_that_the_module_uses",
+     "On Windows the start of the module looks for them"),
 }
 
 EXPECTED_SKIPS = {
@@ -133,7 +144,75 @@ EXPECTED_SKIPS = {
 }
 
 
-def validate_checks(path, *, platform=None, macos=None):
+# All wheels of a platform hold the same engine, and write_manifest() checks that. So one of them runs all tests, and
+# the others only those of the binding. The oldest Python runs all, because other workflows do that with a newer one.
+FULL_SUITE_ABI = EXPECTED_ABIS[0]
+# What can differ between versions of Python: exchange of data, errors, threads, signals, lifetimes and the exit. And
+# every public name once, because each version compiles its own binding. test_wheel_manifest.py checks the names.
+BINDING_TESTS = (
+    "test_adbc",
+    "test_adbc_append_schemas",
+    "test_adbc_bound_slices",
+    "test_adbc_many_rows",
+    "test_arrow_needed_columns",
+    "test_arrow_types",
+    "test_binding_calls",
+    "test_bit_aggregates",
+    "test_cancellation",
+    "test_capsules",
+    "test_date_format",
+    "test_ergonomics",
+    "test_errors",
+    "test_ewm_mean",
+    "test_executor",
+    "test_expression_ops",
+    "test_file_errors",
+    "test_fill_gaps",
+    "test_inspection",
+    "test_installed",
+    "test_interchange_batch_perf",
+    "test_kept_memory",
+    "test_leak_warnings",
+    "test_lifecycle",
+    "test_map",
+    "test_math_expr",
+    "test_nested_parquet",
+    "test_optional_python",
+    "test_package",
+    "test_pair_aggregates",
+    "test_parquet_brotli",
+    "test_parquet_compression_level",
+    "test_parquet_write",
+    "test_paths",
+    "test_polars",
+    "test_profiling",
+    "test_quantiles",
+    "test_query",
+    "test_query_shortcuts",
+    "test_radix_swiss_regex_perf",
+    "test_regex",
+    "test_retention",
+    "test_rows",
+    "test_runtime_bindings_perf",
+    "test_sancho",
+    "test_shutdown",
+    "test_sql",
+    "test_sql_create_table_as",
+    "test_sql_dates",
+    "test_sql_nested_casts",
+    "test_sql_structs",
+    "test_stats_expr",
+    "test_stream_inputs",
+    "test_string_and_list_aggregates",
+    "test_text_expr",
+    "test_time_bucket",
+    "test_waiting_streams",
+    "test_window",
+    "test_window_join",
+)
+
+
+def validate_checks(path, *, platform=None, macos=None, abi=FULL_SUITE_ABI):
     if platform is None:
         platform = "darwin" if macos else "linux"
     require(platform in EXPECTED_SKIPS, f"unsupported platform: {platform}")
@@ -144,6 +223,12 @@ def validate_checks(path, *, platform=None, macos=None):
     skips = [(case.get("classname", "").rsplit(".", 1)[-1], case.get("name"), skip.get("message"))
              for case in suite.findall("testcase") for skip in case.findall("skipped")]
     expected = EXPECTED_SKIPS[platform]
+    modules = {part for case in suite.findall("testcase") for part in case.get("classname", "").split(".")
+               if part.startswith("test_")}
+    wanted = (set(BINDING_TESTS) if abi != FULL_SUITE_ABI else
+              {path.stem for path in (Path(__file__).resolve().parents[1] / "tests/python").glob("test_*.py")})
+    require(modules == wanted, f"other test files ran than expected: {sorted(modules ^ wanted)}")
+    expected = {skip for skip in expected if skip[0] in modules}
     require(counts["failures"] == counts["errors"] == 0 and counts["tests"] > counts["skipped"],
             "JUnit contains failed checks or no passing tests")
     if not (counts["skipped"] == len(skips) == len(expected) and set(skips) == expected):
@@ -173,7 +258,8 @@ def validate_artifacts(wheel, module_name, module_hash):
     for name, expected in record["reports"].items():
         require((directory / name).is_file() and digest(directory / name) == expected,
                 f"wheel report differs: {name}")
-    counts = validate_checks(directory / "checks.xml", platform=wheel_platform_os(wheel.name))
+    counts = validate_checks(directory / "checks.xml", platform=wheel_platform_os(wheel.name),
+                             abi=wheel.name.split("-")[-3])
     return directory, record, counts
 
 
@@ -250,7 +336,7 @@ def write_manifest(source, artifacts, output):
     by_hash = {row["module_sha256"]: row for row in receipts}
     require(len(receipts) == len(by_hash) == len(EXPECTED_CELLS),
             f"expected {len(EXPECTED_CELLS)} distinct execution receipts")
-    cells = []
+    cells, engines = [], {}
     for wheel in wheels:
         name, wheel_version, _, tags = parse_wheel_filename(wheel.name)
         require(name == canonicalize_name(project["name"]) and wheel_version == version,
@@ -261,7 +347,7 @@ def write_manifest(source, artifacts, output):
         expected.remove(cell)
         abi, platform = cell
         require(all(tag.interpreter == tag.abi == abi for tag in tags), "unexpected interpreter ABI")
-        allowed = {platform} | ({"manylinux_2_27_x86_64"} if platform.startswith("manylinux") else set())
+        allowed = {platform} | ({platform.replace("_2_28_", "_2_27_")} if platform.startswith("manylinux") else set())
         require(all(tag.platform in allowed for tag in tags), "unexpected platform tag")
         suffix = ".pyd" if platform.startswith("win_") else ".so"
         with zipfile.ZipFile(wheel) as archive:
@@ -274,7 +360,7 @@ def write_manifest(source, artifacts, output):
             require(Version(receipt["version"]) == version, "native version mismatch")
             runtime = "cp" + receipt["python"].split()[0].rsplit(".", 1)[0].replace(".", "")
             require(runtime == abi, "receipt interpreter mismatch")
-            _, _, checks = validate_artifacts(wheel, Path(native[0]).name, module_hash)
+            _, record, checks = validate_artifacts(wheel, Path(native[0]).name, module_hash)
             require(checks == receipt["checks"], "JUnit and execution receipt differ")
             info, = [name for name in names if name.endswith(".dist-info/METADATA")]
             metadata = BytesParser().parsebytes(archive.read(info))
@@ -285,13 +371,7 @@ def write_manifest(source, artifacts, output):
             wheel_info = BytesParser().parsebytes(archive.read((Path(info).parent / "WHEEL").as_posix()))
             require(set(wheel_info.get_all("Tag", [])) == {str(tag) for tag in tags},
                     "filename and WHEEL tags disagree")
-            if platform.startswith("macosx"):
-                driver = "libquixote_adbc.dylib"
-            elif platform.startswith("win_"):
-                driver = "quixote_adbc.dll"
-            else:
-                driver = "libquixote_adbc.so"
-            required = {"quixote/__init__.pyi", "quixote/py.typed", "quixote/" + driver}
+            required = {"quixote/__init__.pyi", "quixote/py.typed"}
             required.update("quixote/licenses/" + name for name in [
                 "adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
@@ -299,6 +379,9 @@ def write_manifest(source, artifacts, output):
                 "brotli-LICENSE.txt"])
             required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
+            engine = record["engine"]
+            require(engine and engines.setdefault(platform, engine) == engine,
+                    f"{wheel.name} holds another engine than the wheel that ran all tests")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,
                           sha256=hashlib.sha256(wheel.read_bytes()).hexdigest(),
                           module_sha256=module_hash, checks=checks))

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "masked_projection.h"
+#include "masked_reduce.h"
+#include "kernels_visit.h"
 #include "profile.h"
+#include "quixote/error.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -158,6 +161,18 @@ uint64_t SelectProjectionMasks(const BoundPlan& plan, std::span<const Column> in
       count, p.right->value, p.op == Op::Less, masks.data());
 }
 
+void CheckMaskedSums(const BoundExpr& sum, const std::byte* left, const std::byte* right, uint64_t rows, const uint64_t* masks) {
+  if (!AnyOverflow(false, false, left, right, rows)) return;
+  for (uint64_t base = 0; base < rows; base += 64) {
+    for (auto mask = masks[base / 64]; mask; mask &= mask - 1) {
+      int64_t a, b, result;
+      std::memcpy(&a, left + (base + std::countr_zero(mask)) * 8, 8);
+      std::memcpy(&b, right + (base + std::countr_zero(mask)) * 8, 8);
+      if (__builtin_add_overflow(a, b, &result)) ThrowAt(sum.place, ErrorCode::Invalid, FailureMessage(sum));
+    }
+  }
+}
+
 std::optional<Batch> ProjectMasked(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Column> input, uint64_t begin, uint64_t count,
     std::pmr::vector<uint64_t>& masks, ProfileSlot* filter) {
@@ -167,8 +182,10 @@ std::optional<Batch> ProjectMasked(const std::shared_ptr<QueryBudget>& budget,
   const auto& expr = *plan.values[0];
   const auto& left = input[expr.left->column];
   const auto& right = input[expr.right->column];
-  AddMaskedInt64(left.values.data() + (left.offset + begin) * 8,
-      right.values.data() + (right.offset + begin) * 8, count, masks.data(), selected, values.data());
+  const auto* const x = left.values.data() + (left.offset + begin) * 8;
+  const auto* const y = right.values.data() + (right.offset + begin) * 8;
+  CheckMaskedSums(expr, x, y, count, masks.data());
+  AddMaskedInt64(x, y, count, masks.data(), selected, values.data());
   const std::array<Column, 1> columns{{{std::move(values).Freeze(), {}, 0}}};
   return MakeBatch(budget, plan.schema, selected, columns);
 }

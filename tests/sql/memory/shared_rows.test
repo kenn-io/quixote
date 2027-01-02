@@ -1,0 +1,69 @@
+# Parts of a query that several readers share. With little memory they go to disk.
+
+statement ok
+CREATE TABLE t AS SELECT range AS id, CASE WHEN range % 7 <> 3 THEN range / 8 END AS number, CASE WHEN range % 7 <> 3 THEN repeat('ä', (range % 5)::INTEGER) || range % 100 END AS text, CASE WHEN range % 7 <> 3 THEN range % 3 = 0 END AS flag, CASE WHEN range % 7 <> 3 THEN DATE '2020-01-01' + (range % 28)::INTEGER END AS day, CASE WHEN range % 7 <> 3 THEN (range / 100)::DECIMAL(12,2) END AS price, CASE WHEN range % 7 <> 3 THEN CASE range % 4 WHEN 0 THEN [] WHEN 1 THEN [0] ELSE [0, range] END END AS list, CASE WHEN range % 7 <> 3 THEN {'a': range, 'b': repeat('x', (range % 6)::INTEGER)} END AS pair
+FROM range(0, 1500)
+
+query
+WITH p AS (SELECT *, row_number() OVER (ORDER BY id) AS n FROM t)
+SELECT * FROM p WHERE n <= (SELECT max(n) - 5 FROM p) AND id % 97 = 0 ORDER BY id
+----
+id int64  number float64  text utf8  flag boolean  day date32  price decimal128(12, 2)  list list<item: int64>  pair struct<a: int64, b: utf8>  n int64
+0         0.0             0          true          2020-01-01  0.00                     []                      {a: 0, b: ""}                   1
+97        12.125          ää97       false         2020-01-14  0.97                     [0]                     {a: 97, b: "x"}                 98
+194       24.25           ääää94     false         2020-01-27  1.94                     [0, 194]                {a: 194, b: "xx"}               195
+291       36.375          ä91        true          2020-01-12  2.91                     [0, 291]                {a: 291, b: "xxx"}              292
+388       NULL            NULL       NULL          NULL        NULL                     NULL                    NULL                            389
+485       60.625          85         false         2020-01-10  4.85                     [0]                     {a: 485, b: "xxxxx"}            486
+582       72.75           ää82       true          2020-01-23  5.82                     [0, 582]                {a: 582, b: ""}                 583
+679       84.875          ääää79     false         2020-01-08  6.79                     [0, 679]                {a: 679, b: "x"}                680
+776       97.0            ä76        false         2020-01-21  7.76                     []                      {a: 776, b: "xx"}               777
+873       109.125         äää73      true          2020-01-06  8.73                     [0]                     {a: 873, b: "xxx"}              874
+970       121.25          70         false         2020-01-19  9.70                     [0, 970]                {a: 970, b: "xxxx"}             971
+1067      NULL            NULL       NULL          NULL        NULL                     NULL                    NULL                            1068
+1164      145.5           ääää64     true          2020-01-17  11.64                    []                      {a: 1164, b: ""}                1165
+1261      157.625         ä61        false         2020-01-02  12.61                    [0]                     {a: 1261, b: "x"}               1262
+1358      169.75          äää58      false         2020-01-15  13.58                    [0, 1358]               {a: 1358, b: "xx"}              1359
+1455      181.875         55         true          2020-01-28  14.55                    [0, 1455]               {a: 1455, b: "xxx"}             1456
+
+query
+WITH p AS (SELECT *, row_number() OVER (ORDER BY id) AS n FROM t)
+SELECT a.id, b.text, b.list, b.pair FROM p a JOIN p b ON a.n = b.n + 1 WHERE a.id % 100 = 1 ORDER BY a.id
+----
+id int64  text utf8  list list<item: int64>  pair struct<a: int64, b: utf8>
+1         0          []                      {a: 0, b: ""}
+101       0          []                      {a: 100, b: "xxxx"}
+201       0          []                      {a: 200, b: "xx"}
+301       0          []                      {a: 300, b: ""}
+401       0          []                      {a: 400, b: "xxxx"}
+501       NULL       NULL                    NULL
+601       0          []                      {a: 600, b: ""}
+701       0          []                      {a: 700, b: "xxxx"}
+801       0          []                      {a: 800, b: "xx"}
+901       0          []                      {a: 900, b: ""}
+1001      0          []                      {a: 1000, b: "xxxx"}
+1101      0          []                      {a: 1100, b: "xx"}
+1201      NULL       NULL                    NULL
+1301      0          []                      {a: 1300, b: "xxxx"}
+1401      0          []                      {a: 1400, b: "xx"}
+
+query
+WITH p AS (SELECT *, row_number() OVER (ORDER BY id) AS n FROM t)
+SELECT (SELECT count(*) FROM p) AS n, (SELECT max(n) FROM p) AS most, (SELECT count(*) FROM p WHERE flag) AS flags, (SELECT sum(price) FROM p) AS s
+----
+n int64  most int64  flags int64  s decimal128(38, 2)
+1500     1500        428          9640.71
+
+query
+WITH p AS (SELECT *, row_number() OVER (ORDER BY id) AS n FROM t)
+SELECT id, text FROM p WHERE n > (SELECT avg(n) FROM p) AND text IS NOT NULL ORDER BY id LIMIT 8
+----
+id int64  text utf8
+750       50
+751       ä51
+753       äää53
+754       ääää54
+755       55
+756       ä56
+757       ää57
+758       äää58

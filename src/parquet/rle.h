@@ -41,11 +41,35 @@ class RleDecoder {
   bool ConsumeRepeated(uint32_t value, uint32_t count);
  private:
   void NextRun();
+  void LastOfShortRun();
   template<class T> void Decode(std::span<T> out);
   std::span<const uint8_t> input_;
   const uint8_t* packed_ = nullptr;
   std::array<uint32_t, 8> tail_{};
   uint32_t remaining_ = 0, repeated_ = 0;
   unsigned width_ = 0, tail_begin_ = 0, tail_end_ = 0;
+  bool short_ = false;  // What is left of the input belongs to the packed run before it, and is less than a group.
+};
+
+// The definition levels of a page of a column with one value in each row. The value is there at the highest level. At a lower
+// one it is NULL, or a struct around it is, which makes no difference to who reads the column alone.
+class DefinitionLevels {
+ public:
+  // `highest` is not zero.
+  void Reset(std::span<const uint8_t> data, int16_t highest);
+  // The same for the levels of old writers, which have no runs. Each takes BitsOf(highest) bits, from the highest bit of a byte on.
+  void ResetPacked(std::span<const uint8_t> data, int16_t highest);
+  static unsigned BitsOf(int16_t highest);
+  // Goes on by so many rows if one run says that all of them have a value.
+  bool SkipValues(uint32_t rows) { return !packed_.data() && levels_.ConsumeRepeated(highest_, rows); }
+  // The same if none of them has one.
+  bool SkipNulls(uint32_t rows) { return !packed_.data() && levels_.ConsumeRepeated(0, rows); }
+  // Writes 1 for a value and 0 for a NULL. Returns the number of values.
+  uint32_t Read(std::span<int16_t> out);
+ private:
+  RleDecoder levels_;
+  std::span<const uint8_t> packed_;
+  uint64_t bit_ = 0;  // The next one of `packed_`.
+  uint32_t highest_ = 1;
 };
 }  // namespace quixote::detail::parquet_scan

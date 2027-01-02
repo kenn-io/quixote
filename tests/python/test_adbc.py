@@ -1,5 +1,6 @@
 """The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import importlib.metadata
 import os
 
@@ -64,6 +65,61 @@ def test_cancel_reaches_the_schema_of_a_view(conn):
             pytest.fail("no lookup was cancelled")
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="no operation to cancel"):
         raw.cancel()
+
+
+def test_cancel_ends_the_planning_of_its_own_statement(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE VIEW v0 AS SELECT 1 AS x")
+        for i in range(1, 11):
+            cur.execute(f"CREATE VIEW v{i} AS SELECT a.x FROM v{i - 1} a JOIN v{i - 1} b ON a.x = b.x")
+    with unread_stream(conn) as rows, conn.cursor() as cur, ThreadPoolExecutor(1) as pool:
+        statement = cur.adbc_statement
+        statement.set_sql_query("SELECT x FROM v10")
+        # A cancel can come before the planning begins or after it has ended. Then another one follows.
+        for _ in range(200):
+            planning = pool.submit(statement.execute_schema)
+            cancel_until_done(statement, planning)
+            if error := planning.exception():
+                assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error)
+                break
+        else:
+            pytest.fail("no planning was cancelled")
+        assert sum(batch.num_rows for batch in rows) == UNREAD
+
+
+def test_cancel_ends_only_the_statement_that_writes(conn):
+    with unread_stream(conn) as rows, conn.cursor() as cur, ThreadPoolExecutor(1) as pool:
+        statement = cur.adbc_statement
+        # Without a cancel it would run for years.
+        statement.set_sql_query("CREATE TABLE big AS SELECT sum(a.x * b.x * c.x) AS x FROM range(100000) a(x), range(100000) b(x), range(100000) c(x)")
+        writing = pool.submit(statement.execute_update)
+        try:
+            with qadbc.connect() as elsewhere, elsewhere.cursor() as queries:
+                for _ in range(20):  # Meanwhile it has got to its rows. If it has not, the cancel ends it earlier.
+                    queries.execute("SELECT 1")
+        finally:
+            cancel_until_done(statement, writing)
+        error = writing.exception()
+        assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error)
+        assert sum(batch.num_rows for batch in rows) == UNREAD
+
+
+UNREAD = 1_000_000  # Far more rows than a stream makes before somebody reads them. As Arrow batches they cost next to nothing.
+
+
+@contextlib.contextmanager
+def unread_stream(conn):
+    """The result of another statement, which has not ended yet, because nobody has read anything."""
+    with contextlib.closing(adbc_driver_manager.AdbcStatement(conn.adbc_connection)) as statement:
+        statement.set_sql_query(f"SELECT x FROM range({UNREAD}) t(x)")
+        handle, _ = statement.execute_query()
+        yield pa.RecordBatchReader._import_from_c(handle.address)
+
+
+def cancel_until_done(statement, running):
+    while not running.done():
+        with contextlib.suppress(adbc_driver_manager.ProgrammingError):  # There is no operation to cancel.
+            statement.cancel()
 
 
 def test_ingest_and_metadata(conn):
@@ -250,6 +306,21 @@ def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
         assert cur.fetchall() == [(9,)]
         # Arithmetic without a date keeps its integer parameter.
         assert cur.adbc_prepare("SELECT 1 + ?").field(0).type == pa.int64()
+        assert cur.adbc_prepare("SELECT 1::SMALLINT BETWEEN ? AND 10").field(0).type == pa.int64()
+
+
+def test_a_parameter_added_to_a_timestamp_is_a_length_of_time(conn):
+    import datetime
+
+    hour = datetime.timedelta(hours=1)
+    with conn.cursor() as cur:
+        for sql in ("SELECT TIMESTAMP '2024-01-10' + ?", "SELECT ? + TIMESTAMP '2024-01-10'"):
+            schema = cur.adbc_prepare(sql)
+            assert schema.field(0).type == pa.duration("us"), sql
+            cur.execute(sql, pa.record_batch([pa.array([hour, None], pa.duration("us"))], schema=schema))
+            assert cur.fetchall() == [(datetime.datetime(2024, 1, 10, 1),), (None,)], sql
+            cur.execute(sql, (None,))
+            assert cur.fetch_arrow_table().column(0).combine_chunks().equals(pa.array([None], pa.timestamp("us"))), sql
 
 
 def test_a_datetime_beside_a_timestamp_of_another_unit(conn):
@@ -307,6 +378,31 @@ def test_adbc_view_metadata_tracks_replaced_base_table(conn):
             for col in (t["table_columns"] or [])
         ]
         assert cols == [("a", "utf8"), ("b", "float64")]
+
+
+def test_lengths_of_time(conn):
+    import datetime
+
+    lengths = pa.array([5, None, -7], pa.duration("ms"))
+    with conn.cursor() as cur:
+        cur.adbc_ingest("waits", pa.table({"i": [1, 2, 3], "x": lengths}))
+        cur.execute("SELECT x FROM waits ORDER BY i")
+        assert cur.fetch_arrow_table()["x"].combine_chunks().equals(lengths)
+        for unit in ("s", "ms", "us", "ns"):
+            second = pa.array([{"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}[unit]], pa.duration(unit))
+            cur.execute("SELECT ? AS given, x + ? AS later FROM waits WHERE x < ? AND x > INTERVAL 0 DAY", pa.record_batch([second] * 3, names=["a", "b", "c"]))
+            assert cur.fetch_arrow_table().to_pylist() == [{"given": datetime.timedelta(seconds=1), "later": datetime.timedelta(seconds=1, milliseconds=5)}]
+
+
+def test_parameters_in_rows_of_values(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE p (a INTEGER, b VARCHAR)")
+        assert cur.adbc_prepare("INSERT INTO p VALUES (?, ?), (?, 'x')").types == [pa.int32(), pa.string(), pa.int32()]
+        cur.execute("INSERT INTO p VALUES (?, ?), (?, 'x'), (3, ?)", (1, "a", 2, None))
+        cur.executemany("INSERT INTO p VALUES (?, ?), (0, 'z')", [(4, "d"), (5, "e")])
+        cur.execute("SELECT * FROM p")
+        assert cur.fetchall() == [(1, "a"), (2, "x"), (3, None), (4, "d"), (0, "z"), (5, "e"), (0, "z")]
+        assert cur.adbc_prepare("SELECT * FROM (VALUES (?, 1), (2.5, ?)) v").types == [pa.decimal128(2, 1), pa.int64()]
 
 
 def test_adbc_rejects_extension_parameters(conn):
@@ -508,6 +604,7 @@ def test_insert_parameters_take_destination_types(conn):
         assert cur.adbc_prepare("SELECT LAG(?, 1, ?) OVER ()").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT LAG(DATE '2024-01-01', 1, ?) OVER ()").field(0).type == pa.date32()
         assert cur.adbc_prepare("SELECT LAG(?, 1, DATE '2024-01-01') OVER ()").field(0).type == pa.date32()
+        assert cur.adbc_prepare("SELECT COALESCE(ARG_MAX(?, 1) OVER (), DATE '2024-01-01')").field(0).type == pa.date32()
         assert cur.adbc_prepare("SELECT x FROM (SELECT ? AS x)").field(0).type == pa.int32()
         assert cur.adbc_prepare("SELECT MIN(?)").field(0).type == pa.int32()
         # Ordinary query parameter inference still falls back to generic defaults,
@@ -570,6 +667,16 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
             with pytest.raises(adbc_dbapi.ProgrammingError):
                 cur.execute(throwing_sql)
                 cur.fetchall()
+
+
+def test_parameters_of_operators_and_functions(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT ? & 6, 1 << ?, ? ^ 2, sin(?), ~?", (5, 3, 3.0, 0.0, 0))
+        assert cur.fetchall() == [(4, 8, 9.0, 0.0, -1)]
+        # Without values yet, a parameter takes the type of the column beside it, or the one that a function computes in.
+        cur.execute("CREATE TABLE b (u UBIGINT, s TINYINT, m DECIMAL(9, 2))")
+        assert cur.adbc_prepare("SELECT xor(?, u), s & ?, ? + u, s * ?, m - ? FROM b").types == [pa.uint64(), pa.int8(), pa.uint64(), pa.int8(), pa.decimal128(9, 2)]
+        assert cur.adbc_prepare("SELECT ? | ?, ~?, sin(?), power(2, ?)").types == [pa.int64()] * 3 + [pa.float64()] * 2
 
 
 def test_adbc_try_cast_parameters(conn):
@@ -710,3 +817,5 @@ def test_read_parquet_parameters_and_globs(conn, tmp_path):
             cur.execute("SELECT * FROM read_parquet(?)", (123,))
         with pytest.raises(Exception, match="no files matched"):
             cur.execute("SELECT * FROM read_parquet(?)", (str(tmp_path / "nope-*.parquet"),))
+        with pytest.raises(Exception, match="nope.parquet"):
+            cur.execute("SELECT * FROM read_parquet(?)", (str(tmp_path / "nope.parquet"),))

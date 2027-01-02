@@ -1,0 +1,153 @@
+# Subqueries that read the outer query in a derived table: what is refused, and UPDATE and DELETE. The answers of the many forms come from
+# tests/sql_templates/outer_values.py.
+
+statement ok
+CREATE TABLE t (id BIGINT, k BIGINT, v BIGINT)
+
+statement ok
+CREATE TABLE u (k BIGINT, w BIGINT)
+
+statement ok
+CREATE TABLE x (k BIGINT, m BIGINT)
+
+statement ok
+INSERT INTO t VALUES (1, 1, 10), (2, 2, 25), (3, NULL, 40)
+
+statement ok
+INSERT INTO u VALUES (1, 5), (1, 15), (2, 30)
+
+# As in PostgreSQL, a derived table without LATERAL does not see the tables beside it. Here t.k is of the outer query.
+# DuckDB takes the one beside it.
+skipif duckdb
+query
+SELECT id, (SELECT max(q.y) FROM t, (SELECT t.k AS y) q) AS y FROM t ORDER BY id
+----
+id int64  y int64
+1         1
+2         2
+3         NULL
+
+statement error Invalid
+SELECT id, (SELECT u.w FROM u WHERE u.k = t.k UNION ALL SELECT 1) AS m FROM t
+----
+more than one row
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM (SELECT u.k FROM u WHERE u.w > t.v) q FULL JOIN x ON q.k = x.k) FROM t
+----
+a FULL JOIN with a subquery
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM x LEFT JOIN (SELECT u.k FROM u WHERE u.w > t.v) q USING (k)) FROM t
+----
+USING or NATURAL
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM x NATURAL LEFT JOIN (SELECT u.k FROM u WHERE u.w > t.v) q) FROM t
+----
+USING or NATURAL
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY u.w) AS r FROM u WHERE u.k = t.k) q) FROM t
+----
+a window function
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM (SELECT u.k FROM u WHERE u.k = t.k GROUP BY ROLLUP (u.k)) q) FROM t
+----
+GROUPING SETS
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM (VALUES (t.k)) q) FROM t
+----
+'t.k' in FROM
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM (SELECT 1 UNION ALL VALUES (t.k)) q) FROM t
+----
+'t.k' in FROM
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM u JOIN x ON x.m > t.v) FROM t
+----
+'t.v' in FROM
+
+# DuckDB can answer this.
+skipif duckdb
+statement error NotImplemented
+SELECT (SELECT count(*) FROM (SELECT unnest([t.v]) AS e, count(*) FROM u GROUP BY unnest([t.v])) q) FROM t
+----
+in GROUP BY
+
+# Neither side reads t, although both have a column k as t does.
+statement error NotImplemented
+SELECT (SELECT count(*) FROM (SELECT k FROM u UNION ALL SELECT k FROM x ORDER BY t.v) q) FROM t
+----
+'t.v' in
+
+statement error NotImplemented
+SELECT (SELECT count(*) FROM (SELECT k FROM u WHERE u.k = t.k UNION ALL SELECT k FROM x ORDER BY t.v) q) FROM t
+----
+'t.v' in
+
+# After GROUP BY, a subquery reads the groups of the outer query.
+statement error Invalid
+SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w = t.v)
+----
+'t.v' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE sum(u.w) > 3)
+----
+aggregate function 'sum' is not allowed here
+
+statement error Invalid
+SELECT k FROM t GROUP BY k HAVING EXISTS (SELECT 1 FROM u WHERE u.w = t.nothing)
+----
+unknown column: t.nothing
+
+statement ok
+CREATE TABLE a AS SELECT i AS k, 0 AS n FROM range(5) AS r(i)
+
+statement ok
+CREATE TABLE b AS SELECT i % 3 AS k, i AS w FROM range(10) AS r(i)
+
+statement count 5
+UPDATE a SET n = (SELECT sum(y) FROM (SELECT b.w AS y FROM b WHERE b.k = a.k UNION ALL SELECT 100) q)
+
+query
+SELECT k, n FROM a ORDER BY k
+----
+k int64  n int64
+0        118
+1        112
+2        115
+3        100
+4        100
+
+statement count 2
+DELETE FROM a WHERE EXISTS (SELECT 1 FROM (SELECT b.w FROM b WHERE b.k = a.k) q WHERE w > 7)
+
+query
+SELECT k FROM a ORDER BY k
+----
+k int64
+1
+3
+4

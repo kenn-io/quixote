@@ -19,40 +19,6 @@ def set_codec(path, column, codec):
     path.write_bytes(data[:end] + footer.replace(field + b"\x0e", field + bytes([2 * codec])))
 
 
-# Field numbers in the Parquet format's Statistics.
-OLD_MAX, OLD_MIN, NULL_COUNT, MAX, MIN, MAX_EXACT, MIN_EXACT = 1, 2, 3, 5, 6, 7, 8
-
-
-def edit_statistics(path, column, change, column_orders=True):
-    """Call change(statistics, row group) for each chunk of a top-level column.
-
-    The statistics are a dictionary from field number to value, where a string is
-    bytes. Without column_orders the file does not say how its bounds are ordered,
-    like files from before that field existed.
-    """
-    data = path.read_bytes()
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = _read_struct(io.BytesIO(data[end:-8]))
-    for index, group in enumerate(footer[4][1][1]):
-        for chunk in group[1][1][1]:
-            meta = chunk[3][1]
-            if meta[3][1][1] == [column.encode()]:
-                statistics = {number: value for number, (_, value) in meta[12][1].items()}
-                change(statistics, index)
-                meta[12] = (12, {number: _field(value) for number, value in sorted(statistics.items())})
-    if not column_orders:
-        del footer[7]
-    _replace(path, data[:end], footer)
-
-
-def converted_types(path):
-    """The old annotation of each column as the footer has it, or None. pyarrow shows one of its own for files without."""
-    data = path.read_bytes()
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = _read_struct(io.BytesIO(data[end:-8]))
-    return [element[6][1] if 6 in element else None for element in footer[2][1][1] if 1 in element]
-
-
 def keep_only_old_annotations(path):
     """Take away what a reader from before the logical types does not know."""
     data = path.read_bytes()
@@ -73,22 +39,6 @@ def declare_precision(path, column, precision):
         if element.get(4) == (8, column.encode()):
             element[8] = (5, precision)
             element[10][1][5][1][2] = (5, precision)
-    footer.pop(5, None)  # The metadata, where Arrow keeps its own schema.
-    _replace(path, data[:end], footer)
-
-
-def annotate_time(path, column, converted=None, unit=None, utc=True, of_day=False):
-    """Declare an integer column to be a timestamp or a time of day: with the old annotation, a unit in the new one, or both."""
-    data = path.read_bytes()
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    footer = _read_struct(io.BytesIO(data[end:-8]))
-    for element in footer[2][1][1]:
-        if element.get(4) == (8, column.encode()):
-            if converted:
-                element[6] = (5, {"ms": 9, "us": 10}[converted] - 2 * of_day)
-            if unit:
-                timestamp = {1: _field(utc), 2: (12, {{"ms": 1, "us": 2, "ns": 3}[unit]: (12, {})})}
-                element[10] = (12, {7 if of_day else 8: (12, timestamp)})
     footer.pop(5, None)  # The metadata, where Arrow keeps its own schema.
     _replace(path, data[:end], footer)
 

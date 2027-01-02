@@ -1,0 +1,5 @@
+sym   ts                   over_time  while_fresh  of_quotes
+text  instant              float?     float?       float?
+AAPL  2026-03-02 14:35:20  180.2708   180.2708     180.5
+AAPL  2026-03-02 14:36:10  180.4792   180.4792     180.5
+MSFT  2026-03-02 14:35:30  420.0208   420.0455     420.25

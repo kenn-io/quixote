@@ -1,0 +1,154 @@
+# LIMIT 1 in a subquery that compares with the outer row by < or >. With this many rows for each outer row, the planner
+# keeps the first row alone and does not number them all. Every column has to come from that same row.
+
+statement ok
+CREATE TABLE t (id INTEGER, ts INTEGER)
+
+statement count 5
+INSERT INTO t VALUES (1, 100), (2, 399), (3, -1), (4, NULL), (5, 100)
+
+# ts is each number from 0 to 499 once. The texts, lists and structs hold it too, and each third v is NULL.
+statement ok
+CREATE TABLE u AS SELECT ts, ts // 10 AS tens, CASE WHEN ts % 3 <> 0 THEN ts END AS v, 'text ' || ts AS s, [ts, NULL] AS l, {'a': ts, 'b': 'x' || ts} AS r,
+  CAST(ts AS DECIMAL(9, 2)) AS d FROM (SELECT CAST(range * 7 % 500 AS INTEGER) AS ts FROM range(500)) q
+
+query
+SELECT t.id, (SELECT u.s FROM u WHERE u.ts < t.ts ORDER BY u.ts DESC LIMIT 1) AS s, (SELECT u.v FROM u WHERE u.ts > t.ts ORDER BY u.ts LIMIT 1) AS v FROM t ORDER BY t.id
+----
+id int32  s utf8    v int32
+1         text 99   101
+2         text 398  400
+3         NULL      NULL
+4         NULL      NULL
+5         text 99   101
+
+query
+SELECT t.id, l.* FROM t, LATERAL (SELECT u.ts, u.v FROM u WHERE u.ts < t.ts ORDER BY u.ts DESC LIMIT 1) l ORDER BY t.id
+----
+id int32  ts int32  v int32
+1         99        NULL
+2         398       398
+5         99        NULL
+
+query
+SELECT t.id, l.* FROM t LEFT JOIN LATERAL (SELECT u.ts, u.v, u.s, u.l, u.r, u.d FROM u WHERE u.ts < t.ts ORDER BY u.ts DESC LIMIT 1) l ON true ORDER BY t.id
+----
+id int32  ts int32  v int32  s utf8    l list<item: int32>  r struct<a: int32, b: utf8>  d decimal128(9, 2)
+1         99        NULL     text 99   [99, NULL]           {a: 99, b: "x99"}            99.00
+2         398       398      text 398  [398, NULL]          {a: 398, b: "x398"}          398.00
+3         NULL      NULL     NULL      NULL                 NULL                         NULL
+4         NULL      NULL     NULL      NULL                 NULL                         NULL
+5         99        NULL     text 99   [99, NULL]           {a: 99, b: "x99"}            99.00
+
+# Several sort keys, NULL first or last, and a sort key that is no output.
+query
+SELECT t.id, l.* FROM t, LATERAL (SELECT u.v, u.ts, u.s FROM u WHERE u.ts < t.ts ORDER BY u.v NULLS FIRST, u.ts DESC LIMIT 1) l ORDER BY t.id
+----
+id int32  v int32  ts int32  s utf8
+1         NULL     99        text 99
+2         NULL     396       text 396
+5         NULL     99        text 99
+
+query
+SELECT t.id, l.* FROM t, LATERAL (SELECT u.s, u.r, u.l FROM u WHERE u.ts < t.ts ORDER BY u.tens DESC, u.v DESC NULLS LAST LIMIT 1) l ORDER BY t.id
+----
+id int32  s utf8    r struct<a: int32, b: utf8>  l list<item: int32>
+1         text 98   {a: 98, b: "x98"}            [98, NULL]
+2         text 398  {a: 398, b: "x398"}          [398, NULL]
+5         text 98   {a: 98, b: "x98"}            [98, NULL]
+
+query
+SELECT t.id, l.* FROM t, LATERAL (SELECT u.s, u.ts FROM u WHERE u.ts < t.ts ORDER BY u.s DESC LIMIT 1) l ORDER BY t.id
+----
+id int32  s utf8   ts int32
+1         text 99  99
+2         text 99  99
+5         text 99  99
+
+# An order by a list or a struct, and one with more keys than an aggregate takes.
+query
+SELECT t.id, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.l DESC LIMIT 1) AS list, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.r DESC LIMIT 1) AS struct FROM t ORDER BY t.id
+----
+id int32  list int32  struct int32
+1         99          99
+2         398         398
+3         NULL        NULL
+4         NULL        NULL
+5         99          99
+
+query
+SELECT t.id, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.ts // 1000, u.ts // 1001, u.ts // 1002, u.ts // 1003, u.ts // 1004, u.ts // 1005, u.ts // 1006, u.ts // 1007, u.ts // 1008, u.ts // 1009, u.ts // 1010, u.ts // 1011, u.ts // 1012, u.ts // 1013, u.ts // 1014, u.ts // 1015, u.ts // 1016, u.ts // 1017, u.ts // 1018, u.ts // 1019, u.ts // 1020, u.ts // 1021, u.ts // 1022, u.ts // 1023, u.ts // 1024, u.ts // 1025, u.ts // 1026, u.ts // 1027, u.ts // 1028, u.ts // 1029, u.ts // 1030, u.ts // 1031, u.ts DESC LIMIT 1) AS ts FROM t ORDER BY t.id
+----
+id int32  ts int32
+1         99
+2         398
+3         NULL
+4         NULL
+5         99
+
+# Columns of the outer row, computed ones and a constant.
+query
+SELECT t.id, l.* FROM t, LATERAL (SELECT u.ts + t.ts AS total, t.id * 10 AS ten, 'x' AS x, u.ts FROM u WHERE u.ts < t.ts ORDER BY total DESC LIMIT 1) l ORDER BY t.id
+----
+id int32  total int32  ten int64  x utf8  ts int32
+1         199          10         x       99
+2         797          20         x       398
+5         199          50         x       99
+
+# The row is chosen from groups, or from distinct rows.
+query
+SELECT t.id, l.* FROM t, LATERAL (SELECT u.tens, count(*) AS n, max(u.ts) AS top FROM u WHERE u.ts < t.ts GROUP BY u.tens ORDER BY u.tens DESC LIMIT 1) l ORDER BY t.id
+----
+id int32  tens int64  n int64  top int32
+1         9           10       99
+2         39          9        398
+5         9           10       99
+
+query
+SELECT t.id, l.* FROM t, LATERAL (SELECT DISTINCT u.tens FROM u WHERE u.ts < t.ts ORDER BY u.tens DESC LIMIT 1) l ORDER BY t.id
+----
+id int32  tens int64
+1         9
+2         39
+5         9
+
+# Without an order any row will do, as long as its columns belong together.
+query
+SELECT t.id, l.v IS NOT DISTINCT FROM CASE WHEN l.ts % 3 <> 0 THEN l.ts END AND l.s = 'text ' || l.ts AND l.r.a = l.ts AND l.ts < t.ts AS same_row
+FROM t, LATERAL (SELECT u.ts, u.v, u.s, u.r FROM u WHERE u.ts < t.ts LIMIT 1) l ORDER BY t.id
+----
+id int32  same_row boolean
+1         true
+2         true
+5         true
+
+query
+SELECT t.id FROM t WHERE 99 IN (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.ts DESC LIMIT 1) OR NOT EXISTS (SELECT 1 FROM u WHERE u.ts < t.ts LIMIT 1) ORDER BY t.id
+----
+id int32
+1
+3
+4
+5
+
+# More than one row, a later one, or none.
+query
+SELECT t.id, l.ts FROM t, LATERAL (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.ts DESC LIMIT 2) l ORDER BY t.id, l.ts
+----
+id int32  ts int32
+1         98
+1         99
+2         397
+2         398
+5         98
+5         99
+
+query
+SELECT t.id, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.ts DESC LIMIT 1 OFFSET 1) AS ts, (SELECT u.ts FROM u WHERE u.ts < t.ts ORDER BY u.ts LIMIT 0) AS none FROM t ORDER BY t.id
+----
+id int32  ts int32  none int32
+1         98        NULL
+2         397       NULL
+3         NULL      NULL
+4         NULL      NULL
+5         98        NULL

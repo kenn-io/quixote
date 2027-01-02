@@ -1,0 +1,264 @@
+# Calls of aggregates that are refused before a row is read.
+statement ok
+CREATE TABLE t (id BIGINT, g INTEGER, v INTEGER, x DOUBLE, s VARCHAR, b BOOLEAN, n BIGINT[])
+
+foreach call "string_agg(s, s)" "string_agg(s, (SELECT ','))"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+string_agg separator must be a constant
+
+endloop
+
+statement error Invalid
+SELECT string_agg(s, 1) FROM t
+----
+string_agg separator must be a constant string
+
+foreach call "concat(s ORDER BY s)" "GREATEST(v ORDER BY id)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+which is not an aggregate
+
+endloop
+
+statement error Invalid
+SELECT string_agg() FROM t
+----
+requires 1 or 2 arguments
+
+foreach call "list(v, 1)" "first(v, id)" "median(v, 0.5)" "bit_and(v, 1)" "count_if()"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+requires 1 argument
+
+endloop
+
+foreach call "string_agg(s, ',' ORDER BY absent)" "sum(v ORDER BY absent)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+unknown column: absent
+
+endloop
+
+foreach call "string_agg(s, ',' ORDER BY max(id))" "arg_max(max(v), id)" "median(max(v))"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+nested aggregate functions are not allowed
+
+endloop
+
+statement error Invalid
+SELECT string_agg(s, ',' ORDER BY id) WITHIN GROUP (ORDER BY id) FROM t
+----
+an aggregate takes one ORDER BY clause
+
+foreach call "arg_max(v)" "arg_max(v ORDER BY id)" "corr(v)" "regr_count(v)" "quantile_cont(v)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+requires 2 arguments
+
+endloop
+
+foreach call "corr(v, s)" "regr_count(v, s)"
+
+statement error Type
+SELECT ${call} FROM t
+----
+a statistic of pairs requires numeric input
+
+endloop
+
+foreach call "last(DISTINCT v ORDER BY id)" "any_value(DISTINCT v ORDER BY id)"
+
+statement error NotImplemented
+SELECT ${call} FROM t
+----
+(DISTINCT ...) is not supported
+
+endloop
+
+foreach call "quantile_cont(v, 1.5)" "quantile_cont(v, -1.01)" "quantile_cont(v, CAST('18446744073709551615' AS UBIGINT))"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+a quantile must lie between -1 and 1
+
+endloop
+
+statement error Invalid
+SELECT quantile_cont(v, NULL) FROM t
+----
+a quantile must not be null
+
+statement error Invalid
+SELECT percentile_cont(-0.3) WITHIN GROUP (ORDER BY v) FROM t
+----
+a percentile must lie between 0 and 1
+
+statement error Type
+SELECT quantile_cont(v, 'half') FROM t
+----
+a quantile must be a number
+
+statement error Invalid
+SELECT percentile_cont(0.5) FROM t
+----
+percentile_cont requires WITHIN GROUP (ORDER BY ...)
+
+statement error Invalid
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v, x) FROM t
+----
+percentile_cont takes one ORDER BY expression
+
+statement error NotImplemented
+SELECT sum(v) WITHIN GROUP (ORDER BY v) FROM t
+----
+WITHIN GROUP is not supported for sum
+
+foreach call "bit_and(x)" "bit_or(b)"
+
+statement error Type
+SELECT ${call} FROM t
+----
+bitwise aggregate requires integer input
+
+endloop
+
+statement error Type
+SELECT count_if(v) FROM t
+----
+count_if requires a boolean argument
+
+foreach call "quantile_cont(x, v)" "percentile_disc(v) WITHIN GROUP (ORDER BY x)" "quantile_cont(x, 0.1 * v)" "percentile_disc(0.1 * v) WITHIN GROUP (ORDER BY x)" "quantile_cont(x, (SELECT 0.5))" "percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY x)" "quantile_cont(x, abs((SELECT 0.5)))" "percentile_disc(abs((SELECT 0.5))) WITHIN GROUP (ORDER BY x)"
+
+statement error Invalid
+SELECT ${call} FROM t
+----
+a quantile must be a constant
+
+endloop
+
+foreach call "quantile_cont(s, 0.5)" "quantile_cont(b, 0.5)"
+
+statement error Type
+SELECT ${call} FROM t
+----
+quantile_cont requires numeric or temporal input
+
+endloop
+
+# DuckDB takes it.
+skipif duckdb
+statement error Invalid
+SELECT string_agg(s, NULL) FROM t
+----
+string_agg separator must be a constant string
+
+foreach call "lag(v ORDER BY 2) OVER (ORDER BY id)" "lead(v, 1 ORDER BY 99) OVER (ORDER BY id)" "sum(v ORDER BY id) OVER ()"
+
+# DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+SELECT ${call} FROM t
+----
+ORDER BY among the arguments of a window function is not supported
+
+endloop
+
+foreach call "string_agg(s, ',' ORDER BY n)" "arg_max(v, n)" "arg_max(v, id ORDER BY n)"
+
+# DuckDB takes it.
+skipif duckdb
+statement error Type
+SELECT ${call} FROM t
+----
+nested sort keys are unsupported
+
+endloop
+
+# DuckDB takes it.
+skipif duckdb
+statement error Type
+SELECT list(DISTINCT n) FROM t
+----
+nested distinct values are unsupported
+
+foreach call "sum(x ORDER BY id)" "avg(DISTINCT x ORDER BY x DESC)" "stddev(v ORDER BY id)" "var_pop(x ORDER BY id)" "corr(v, x ORDER BY id)"
+
+# DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+SELECT ${call} FROM t
+----
+where it can change a floating-point result
+
+endloop
+
+foreach call "arg_max(v, id, 2)" "arg_max(v, id, 2 ORDER BY id)"
+
+# DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+SELECT ${call} FROM t
+----
+requires 2 arguments
+
+endloop
+
+foreach call "corr(DISTINCT v, id)" "regr_count(DISTINCT v, id)" "bit_xor(DISTINCT v)"
+
+# DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+SELECT ${call} FROM t
+----
+(DISTINCT ...) is not supported
+
+endloop
+
+# DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+SELECT last(v) FROM t
+----
+last() requires an ORDER BY, because rows have no order of their own
+
+foreach call "bit_and(v) OVER ()" "count_if(b) OVER ()" "string_agg(s, ',') OVER ()" "listagg(s) OVER ()" "list(v) OVER ()" "array_agg(v) OVER ()"
+
+# DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+SELECT ${call} FROM t
+----
+unsupported window function
+
+endloop
+
+foreach call "quantile_disc(v, 0.3 ORDER BY v DESC)" "median(v ORDER BY v DESC)"
+
+# DuckDB takes it.
+skipif duckdb
+statement error NotImplemented
+SELECT ${call} FROM t
+----
+Use percentile_cont or percentile_disc WITHIN GROUP
+
+endloop
+
+statement error Invalid
+SELECT grouping(g ORDER BY g) FROM t GROUP BY ROLLUP (g)
+----
+ORDER BY among the arguments of grouping

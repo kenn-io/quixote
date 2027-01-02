@@ -10,6 +10,7 @@
 #include "query.h"
 #include "pipeline.h"
 #include "runtime.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
 #include <algorithm>
@@ -172,7 +173,6 @@ void GroupedSums(const Session& s, const TempDir& dir) {
   check({a, hidden}, {-1, 0, 1}, {301, 301, 301});
   check({a, nulls}, {0, 3, {}}, {301, 301, 301});
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // The budget fits one range and the retained endpoints, but not all
   // 4096 groups. Only the last group survives HAVING.
   const auto path = dir.File("ordered_sum.vortex");
@@ -182,7 +182,6 @@ void GroupedSums(const Session& s, const TempDir& dir) {
       .Filter(Col("total").Greater(LitDecimal("4094.00")));
   const auto result = query.Collect({.memory_limit = 64 << 10, .max_contexts = 1});
   CHECK(Values(result, 1) == (std::vector<Cell>{409500}));
-#endif
 }
 
 void BatchesLargerThanMaxRows(const Session& s, const TempDir& dir) {
@@ -251,8 +250,21 @@ void PathsAreLiteral(const Session& s, const TempDir& dir) {
   // Vortex treats paths as glob patterns; Quixote passes a normalized path.
   const auto dotted = (dir.path() / "sub" / ".." / "literal.vortex").string();
   CHECK(Int64s(ScanVortex(s, dotted).Collect(), 0) == Range(0, 3));
-  ExpectThrows([&] { (void)ScanVortex(s, dir.File("lit*.vortex")); }, ErrorCode::NotImplemented,
-               "glob characters");
+
+  // Quixote itself finds the files of a pattern or a folder, in sorted order, as ScanParquet does.
+  std::filesystem::create_directories(dir.path() / "parts" / "more.vortex");
+  Write(Ids(s, 2, 20), dir.File("parts/b.vortex"));
+  Write(Ids(s, 2, 10), dir.File("parts/a.vortex"));
+  Write(Ids(s, 1, 90), dir.File("parts/more.vortex/z.vortex"));
+  const std::vector<Cell> both{10, 11, 20, 21};
+  CHECK(Int64s(ScanVortex(s, dir.File("lit*.vortex")).Collect(), 0) == Range(0, 3));
+  CHECK(Int64s(ScanVortex(s, dir.File("parts")).Collect(), 0) == both);
+  CHECK(Int64s(ScanVortex(s, dir.File("parts/[ab].vortex")).Collect(), 0) == both);
+  CHECK(Int64s(ScanVortex(s, dir.File("parts/**/z.vortex")).Collect(), 0) == (std::vector<Cell>{90}));
+  CHECK(Int64s(ScanVortex(s, std::vector<std::string>{path, dir.File("parts/b*"), dir.File("parts")}).Collect(), 0) ==
+        (std::vector<Cell>{0, 1, 2, 20, 21, 10, 11, 20, 21}));
+  ExpectThrows([&] { (void)ScanVortex(s, dir.File("none*.vortex")); }, ErrorCode::IO, "no files matched");
+  ExpectThrows([&] { (void)ScanVortex(s, dir.File("sub")); }, ErrorCode::IO, "contains no .vortex files");
 
   // ".." after a symlink resolves from the link's target, as the OS does.
   std::filesystem::create_directories(dir.path() / "target" / "inner");
@@ -548,6 +560,7 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
       {"day range", day.GreaterEqual(date(9100)).And(day.Less(date(9200)))},
       {"day < day2", day.Less(Col("day2"))},
       {"i32 < j32", i32.Less(j32)},
+      {"i32 + 1 < 5", i32.Add(Lit(int64_t{1})).Less(Lit(int64_t{5}))},  // The engine makes it i32 < 4.
       {"dec < 1.5", dec.Less(LitDecimal("1.5"))},
       {"dec <= 3", dec.LessEqual(LitDecimal("3"))},
       {"dec = -2.25", dec.Equal(LitDecimal("-2.25"))},
@@ -591,7 +604,7 @@ void PushdownMatchesQuixote(const Session& s, const TempDir& dir) {
       {"float literal", i32.Cast(Type::Float64).Less(Lit(1.5))},
       {"string order", flag.Less(LitUtf8("b"))},
       {"inexact decimal", dec.Less(LitDecimal("0.555"))},
-      {"computed", i32.Add(Lit(int64_t{1})).Less(Lit(int64_t{5}))},
+      {"computed", i32.Add(j32).Less(Lit(int64_t{5}))},
       {"literal outside the column type", Col("i8").Less(Lit(int64_t{1000}))},
       {"negative in unsigned list", Col("u64").IsIn({int64_t{-1}, int64_t{3}})},
       {"decimal past the column's precision", Col("d38").Less(LitDecimal("30000000000000000000000000000000000000"))},
@@ -679,13 +692,13 @@ void PartialPushdown(const Session& s, const TempDir& dir) {
     (void)Scan(s, {a}, 2, std::nullopt, vx::Pushdown::Always).Filter(mixed).Collect();
   }, ErrorCode::NotImplemented, "Vortex cannot evaluate");
 
-  // An AND evaluates both arms, but separate filters run in order. Moving a
-  // later condition past checked arithmetic would hide the error on id 0.
+  // A division by zero counts only in a row that all conditions keep, whatever their order. Alone it fails.
   const auto positive = id.Greater(Lit(int64_t{0}));
   const auto checked = Lit(int64_t{4}).IntDivide(id).Greater(Lit(int64_t{1}));
   const auto scan = Scan(s, {a}, 2);
-  ExpectThrows([&] { (void)scan.Filter(positive.And(checked)).Collect(); }, ErrorCode::Invalid, "division by zero");
-  ExpectThrows([&] { (void)scan.Filter(checked).Filter(positive).Collect(); }, ErrorCode::Invalid, "division by zero");
+  CHECK(Int64s(scan.Filter(positive.And(checked)).Select({id}).Collect(), 0) == (std::vector<Cell>{1, 2}));
+  CHECK(Int64s(scan.Filter(checked).Filter(positive).Select({id}).Collect(), 0) == (std::vector<Cell>{1, 2}));
+  ExpectThrows([&] { (void)scan.Filter(checked).Collect(); }, ErrorCode::Invalid, "division by zero");
   const auto computed = scan.Filter(positive).Filter(checked).Select({id}).Collect({.profile = true});
   CHECK(Int64s(computed, 0) == (std::vector<Cell>{1, 2}));
   const auto profile = computed.profile();
@@ -829,6 +842,29 @@ void RuntimeJoinFilters(const Session& s, const TempDir& dir) {
       }
     }
   });
+  // Keys around the number whose highest bit is set first, at id 68. Read with a sign, they would find no partner from there on.
+  const std::vector<std::pair<Type, int64_t>> unsigned_keys{
+      {Type::UInt8, (1LL << 7) - 68}, {Type::UInt16, (1LL << 15) - 68}, {Type::UInt32, (1LL << 31) - 68}};
+  for (const auto& [type, first] : unsigned_keys) {
+    const auto file = dir.File("join-" + type.ToString() + ".vortex");
+    Write(Ids(s, 145).Select({id, id.Add(Lit(first)).Cast(type).Alias("k")}), file);
+    const Schema wide{{{"b", Type::Int64, false, {}}}, {}};
+    const auto keys = s.FromTable(Table::FromBatches(wide, {FixtureBatch(wide, {{first, first + 67, first + 68, first + 144}})}));
+    ForContexts([&](ExecutionOptions options) {
+      options.profile = true;
+      const auto result = Scan(s, {file}, 145)
+                              .Select({id, Col("k").Cast(Type::Int64).Alias("k")})  // As SQL compares two integer types.
+                              .Join(keys, {"k"}, {"b"}, JoinType::LeftSemi)
+                              .Select({id})
+                              .Collect(options);
+      CHECK(Int64s(result, 0) == (std::vector<Cell>{0, 67, 68, 144}));
+      const auto profile = result.profile();
+      CHECK(profile.has_value());
+      const auto scan = std::ranges::find(profile->operators, "VortexScan", &OperatorProfile::name);
+      CHECK(scan != profile->operators.end());
+      CHECK(scan->runtime_filter_rows_in == 145 && scan->runtime_filter_rows_pruned == 141);
+    });
+  }
 }
 
 void DeferredJoin(const Session& s, const TempDir& dir) {
@@ -1237,39 +1273,39 @@ int main() {
   auto runtime = MakeTestRuntime({4, 2, 512 << 20});
   Session session(runtime, 256 << 20);
   TempDir dir;
-  OrderedEqualsSource(session, dir);
-  ReduceAcrossFiles(session, dir);
-  ReductionSlices(session, dir);
-  GranuleBoundaries(session, dir);
-  GroupedSums(session, dir);
-  BatchesLargerThanMaxRows(session, dir);
-  EmptyFilesInList(session, dir);
-  MultiFileTypeMismatch(session, dir);
-  AllColumnsRequireTheSameColumnSet(session, dir);
-  MissingColumnAndFile(session, dir);
-  PathsAreLiteral(session, dir);
-  CountRowsWithoutColumns(session, dir);
-  DecimalSlices();
-  DecimalsBeyond64Bits();
-  GroupedSlices(session, dir);
-  DenseGroupReaders(session, dir);
-  DenseSelection(session, dir);
-  FilterAndProject(session, dir);
-  PushdownMatchesQuixote(session, dir);
-  StringFilters(session, dir);
-  PartialPushdown(session, dir);
-  AdaptivePushdownMixesGranules(session, dir);
-  ProfileAdaptivePushdown(session, dir);
-  DenseDecimalGroups(session, dir);
-  RuntimeJoinFilters(session, dir);
-  DeferredJoin(session, dir);
-  DeferredBatchBoundaries();
-  Repeatable(session, dir);
-  CancelDuringPull(dir);
-  SmallBudgetFailsCleanly(dir);
-  RetainedBatchDoesNotBlock(dir);
-  FilteredEmptyBatchesReleasePreviousViews(dir);
-  FetchPositionsDirectAndMultiFile(session, dir);
-  LateMaterializedTopK(session, dir);
+  RUN(OrderedEqualsSource(session, dir));
+  RUN(ReduceAcrossFiles(session, dir));
+  RUN(ReductionSlices(session, dir));
+  RUN(GranuleBoundaries(session, dir));
+  RUN(GroupedSums(session, dir));
+  RUN(BatchesLargerThanMaxRows(session, dir));
+  RUN(EmptyFilesInList(session, dir));
+  RUN(MultiFileTypeMismatch(session, dir));
+  RUN(AllColumnsRequireTheSameColumnSet(session, dir));
+  RUN(MissingColumnAndFile(session, dir));
+  RUN(PathsAreLiteral(session, dir));
+  RUN(CountRowsWithoutColumns(session, dir));
+  RUN(DecimalSlices());
+  RUN(DecimalsBeyond64Bits());
+  RUN(GroupedSlices(session, dir));
+  RUN(DenseGroupReaders(session, dir));
+  RUN(DenseSelection(session, dir));
+  RUN(FilterAndProject(session, dir));
+  RUN(PushdownMatchesQuixote(session, dir));
+  RUN(StringFilters(session, dir));
+  RUN(PartialPushdown(session, dir));
+  RUN(AdaptivePushdownMixesGranules(session, dir));
+  RUN(ProfileAdaptivePushdown(session, dir));
+  RUN(DenseDecimalGroups(session, dir));
+  RUN(RuntimeJoinFilters(session, dir));
+  RUN(DeferredJoin(session, dir));
+  RUN(DeferredBatchBoundaries());
+  RUN(Repeatable(session, dir));
+  RUN(CancelDuringPull(dir));
+  RUN(SmallBudgetFailsCleanly(dir));
+  RUN(RetainedBatchDoesNotBlock(dir));
+  RUN(FilteredEmptyBatchesReleasePreviousViews(dir));
+  RUN(FetchPositionsDirectAndMultiFile(session, dir));
+  RUN(LateMaterializedTopK(session, dir));
   std::cout << "vortex scan tests passed\n";
 }

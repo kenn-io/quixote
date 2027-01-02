@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -8,6 +9,9 @@
 #include "check.h"
 
 using Cell = std::optional<int64_t>;
+
+// Of a table that nobody keeps: Table::batches() is a view, so a temporary has none.
+inline quixote::Batch FirstBatch(const quixote::Table& table) { return table.batches().front(); }
 
 // A cell of a Float64 column holds the bits of the number, as Values() returns them.
 inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
@@ -22,11 +26,10 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
   for (std::size_t c = 0; c < columns.size(); ++c) {
     CHECK(columns[c].size() == rows);
     const auto length = rows + offset;
-    const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64 ||
-                             schema.fields[c].type.id() == TypeId::Timestamp;
-    // Of an integer of up to 32 bits, or a date.
-    const std::size_t narrow_bytes = schema.fields[c].type == Type::Date32 ? 4 :
-                                     eight_bytes ? 0 : schema.fields[c].type.integer_bits() / 8;
+    const bool eight_bytes = schema.fields[c].type.id() != TypeId::Decimal128 && ValueBitWidth(schema.fields[c].type) == 64;
+    // Of an integer of up to 32 bits, a date or a time.
+    const std::size_t narrow_bytes = schema.fields[c].type == Type::Date32 || schema.fields[c].type.is_time() ? 4 :
+                                     schema.fields[c].type.integer_bits() / 8;
     const auto bytes = eight_bytes ? length * 8 :
                        narrow_bytes ? length * narrow_bytes :
                        schema.fields[c].type.id() == TypeId::Decimal128 ? length * 16 : (length + 7) / 8;
@@ -58,6 +61,21 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
   return MakeBatch(budget, schema, rows, views);
 }
 
+// The same rows in batches of at most `rows`, of which the first can be smaller.
+inline quixote::Table InBatchesOf(uint64_t rows, const quixote::Table& table, uint64_t first = UINT64_MAX) {
+  using namespace quixote::detail;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  std::vector<quixote::Batch> batches;
+  for (const auto& batch : table.batches())
+    for (uint64_t at = 0, count; at < batch.num_rows(); at += count) {
+      count = std::min({rows, batch.num_rows() - at, batches.empty() ? first : rows});
+      std::vector<Column> columns(Columns(batch).begin(), Columns(batch).end());
+      for (auto& column : columns) column.offset += at;
+      batches.push_back(MakeBatch(budget, batch.schema(), count, columns));
+    }
+  return quixote::Table::FromBatches(table.schema(), std::move(batches));
+}
+
 inline std::vector<Cell> Values(const quixote::Table& table, std::size_t column = 0) {
   std::vector<Cell> values;
   for (const auto& batch : table.batches()) {
@@ -69,19 +87,18 @@ inline std::vector<Cell> Values(const quixote::Table& table, std::size_t column 
         values.push_back({});
       } else if (batch.schema().fields[column].type == quixote::Type::Boolean) {
         values.push_back((std::to_integer<unsigned>(data.values.data()[index / 8]) >> (index % 8)) & 1);
-      } else if (batch.schema().fields[column].type == quixote::Type::Date32) {
-        int32_t days;
-        std::memcpy(&days, data.values.data() + index * 4, 4);
-        values.push_back(days);
       } else if (batch.schema().fields[column].type.id() == quixote::TypeId::Decimal128) {
         __int128_t value;
         std::memcpy(&value, data.values.data() + index * 16, 16);
         CHECK(value >= INT64_MIN && value <= INT64_MAX);
         values.push_back(static_cast<int64_t>(value));
       } else {
-        int64_t value;
-        std::memcpy(&value, data.values.data() + index * 8, 8);
-        values.push_back(value);
+        const auto& type = batch.schema().fields[column].type;
+        const auto bits = quixote::detail::ValueBitWidth(type);
+        uint64_t value = 0;
+        std::memcpy(&value, data.values.data() + index * (bits / 8), bits / 8);
+        const auto rest = 64 - bits;  // Moved out and back in, with the sign if the type has one.
+        values.push_back(type.is_unsigned_integer() ? static_cast<int64_t>(value) : static_cast<int64_t>(value << rest) >> rest);
       }
     }
   }

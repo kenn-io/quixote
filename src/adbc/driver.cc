@@ -2,21 +2,25 @@
 // ADBC 1.1 driver over Session::Sql/Execute. Every entry point is noexcept at
 // the C boundary and converts exceptions to ADBC status codes.
 #include "active_statement.h"
+#include "pipeline.h"
 #include "adbc/internal.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <new>
 #include <unordered_map>
 
 #include "batch.h"
+#include "cancel_token.h"
 #include "decimal.h"
 #include "interchange/internal.h"
 #include "nanoarrow/nanoarrow.h"
 #include "query.h"
+#include "sancho/plan.h"
 #include "quixote/adbc.h"
 #include "quixote/interchange.h"
 #include "quixote/sql.h"
@@ -170,6 +174,8 @@ constexpr std::string_view kCpuThreads = "quixote.cpu_threads";
 constexpr std::string_view kIoThreads = "quixote.io_threads";
 constexpr std::string_view kMemoryLimit = "quixote.memory_limit";
 constexpr std::string_view kQueryMemoryLimit = "quixote.query_memory_limit";
+// EXPERIMENTAL: this can still change. An option of a statement: sql or sancho.
+constexpr std::string_view kStatementLanguage = "quixote.statement.language";
 constexpr std::string_view kKeptMemoryLimit = "quixote.kept_memory_limit";
 
 struct DatabaseState {
@@ -205,7 +211,11 @@ struct DatabaseState {
 struct ConnectionState {
   DatabaseState* database = nullptr;
   std::unique_ptr<Session> session;
-  std::atomic<int64_t> statements{0};
+  // The connection, until it is released, and its open statements. The last one deletes this.
+  std::atomic<int64_t> users{1};
+  void Leave() noexcept {
+    if (users.fetch_sub(1) == 1) delete this;
+  }
   std::mutex mutex;  // serializes statement work and metadata on this connection
   uint64_t query_memory_limit = 0;  // also caps data buffered by BindStream
   // Advanced by ConnectionCancel; operations and streams started earlier observe the change.
@@ -276,9 +286,12 @@ struct BoundData {
 struct StatementState {
   ConnectionState* connection = nullptr;
   std::optional<std::string> sql;
-  std::optional<std::vector<sql::StatementAst>> prepared;
+  bool sancho = false;  // `sql` is a program in Sancho.
+  std::optional<std::vector<sql::StatementAst>> prepared;  // Not for Sancho.
   std::unique_ptr<BoundData> bound;
   std::optional<std::string> target_table, target_catalog, target_schema;
+  // The query that the statement had when it got the target of an ingest that has not been executed yet.
+  std::optional<std::string> sql_before_ingest;
   bool temporary = false;
   IngestMode mode = IngestMode::Create;
   // Written by execute calls and read by StatementCancel from another thread.
@@ -286,9 +299,20 @@ struct StatementState {
   mutable std::mutex active_mutex;
   std::shared_ptr<Execution> active;
   std::atomic<bool> executing{false};         // StatementExecuteQuery loop in progress
-  std::atomic<bool> ddl_running{false};       // cancelled through the session
   std::atomic<bool> binding{false};           // BindStream or ingest in progress
   std::atomic<bool> cancel_requested{false};  // checked by binding, ingest, and script execution
+  detail::CancelSource* planning = nullptr;  // Of the operation in progress. Needs active_mutex.
+
+  // Goes back from an ingest that cannot run to the query before it. The cursor of the Python driver manager takes the
+  // statement to have that query until it executes the ingest, and does not send the same text again. The parameters
+  // of its next call would then be the data of the ingest. Without a query before it, the ingest can be tried again.
+  void LeaveIngest() noexcept {
+    if (!target_table || !sql_before_ingest) return;
+    sql.swap(sql_before_ingest);
+    sql_before_ingest.reset();
+    target_table.reset();
+    bound.reset();
+  }
 
   std::shared_ptr<Execution> LoadActive() const noexcept {
     std::lock_guard lock(active_mutex);
@@ -312,6 +336,15 @@ struct StatementState {
   }
 };
 
+// Leaves the ingest if its data cannot be bound.
+struct BindingGuard {
+  StatementState& st;
+  int before = std::uncaught_exceptions();
+  ~BindingGuard() {
+    if (std::uncaught_exceptions() > before) st.LeaveIngest();
+  }
+};
+
 // Counts as work of a connection that ConnectionCancel can stop. As in Operation, a cancel that sees it
 // also advances the epoch past it, even if the session has no statement to cancel yet.
 struct Busy {
@@ -327,9 +360,13 @@ struct Busy {
 // Marks an operation in progress for StatementCancel and ConnectionCancel.
 struct Operation {
   // The epoch is read before busy is raised, so a ConnectionCancel that sees this
-  // operation also advances the epoch past it.
+  // operation also advances the epoch past it. A statement has one operation at a time.
   Operation(StatementState& st, std::atomic<bool>& flag)
       : st(st), flag(flag), epoch(st.connection->cancel_epoch->load()) {
+    {
+      std::lock_guard lock(st.active_mutex);
+      st.planning = &planning;
+    }
     st.cancel_requested = false;
     flag = true;
     ++*st.connection->busy;
@@ -337,18 +374,21 @@ struct Operation {
   ~Operation() {
     flag = false;
     --*st.connection->busy;
+    std::lock_guard lock(st.active_mutex);
+    st.planning = nullptr;
   }
+  Operation(const Operation&) = delete;
+  Operation& operator=(const Operation&) = delete;
   // StatementCancel, or ConnectionCancel since this operation started.
   bool Cancelled() const { return st.cancel_requested || st.connection->cancel_epoch->load() != epoch; }
+  void Check() const { if (Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled"); }
   StatementState& st;
   std::atomic<bool>& flag;
   uint64_t epoch;
-};
-
-struct ScopedFlag {
-  explicit ScopedFlag(std::atomic<bool>& flag) : flag(flag) { flag = true; }
-  ~ScopedFlag() { flag = false; }
-  std::atomic<bool>& flag;
+  // What is planned meanwhile, on this thread, ends as soon as StatementCancel is called, and not only when somebody asks
+  // Cancelled(). Other statements of the connection go on.
+  detail::CancelSource planning;
+  const detail::CancelledWith cancelled_with{&planning.token()};
 };
 
 template <class T>
@@ -578,6 +618,7 @@ Type ParamType(const ArrowSchemaView& view, const std::optional<Type>& inferred)
     case NANOARROW_TYPE_DATE64: return Type::Date64();
     case NANOARROW_TYPE_TIMESTAMP: return Type::Timestamp(UnitOf(view.time_unit), view.timezone ? view.timezone : "");
     case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64: return Type::Time(UnitOf(view.time_unit));
+    case NANOARROW_TYPE_DURATION: return Type::Duration(UnitOf(view.time_unit));
     case NANOARROW_TYPE_DECIMAL128: return Type::Decimal128(view.decimal_precision, view.decimal_scale);
     default: Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unsupported parameter type: " + std::string(ArrowTypeString(view.type)));
   }
@@ -807,7 +848,7 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
           case NANOARROW_TYPE_INT64: case NANOARROW_TYPE_DATE64:
             p.int_val = LoadUnaligned<int64_t>(buf1, phys);
             break;
-          case NANOARROW_TYPE_TIMESTAMP: case NANOARROW_TYPE_TIME64:
+          case NANOARROW_TYPE_TIMESTAMP: case NANOARROW_TYPE_TIME64: case NANOARROW_TYPE_DURATION:
             p.int_val = LoadUnaligned<int64_t>(buf1, phys);  // ticks of the column's own unit
             break;
           case NANOARROW_TYPE_TIME32: p.int_val = LoadUnaligned<int32_t>(buf1, phys); break;
@@ -928,13 +969,6 @@ void ReferencedBytes::Add(const ArrowArrayView& view, const ArrowArray& array) {
   if (view.dictionary && array.dictionary) Add(*view.dictionary, *array.dictionary);
 }
 
-bool ProducesRows(const sql::StatementAst& stmt) {
-  return std::holds_alternative<sql::QueryAst>(stmt.body) ||
-         std::holds_alternative<sql::ShowTablesAst>(stmt.body) ||
-         std::holds_alternative<sql::DescribeAst>(stmt.body) ||
-         (std::holds_alternative<sql::ExplainAst>(stmt.body) && !std::get<sql::ExplainAst>(stmt.body).analyze);
-}
-
 // --------------------------------------------------------------------------
 // Ingest
 // --------------------------------------------------------------------------
@@ -976,8 +1010,16 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
   const auto rows = static_cast<int64_t>(data.num_rows());
   const auto status = [&] {
     try {
+      auto materialize_scan = [&](const detail::RegisteredScan& scan) {
+        auto col = detail::QueryAccess::StartCollect(
+            detail::QueryAccess::Make(*st.connection->session, std::make_shared<detail::Input>(scan.plan)));
+        while (!col.WaitFor(std::chrono::milliseconds(10))) {
+          if (operation.Cancelled()) col.Cancel();
+        }
+        return col.Finish();
+      };
       return catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
-                             [&] { return operation.Cancelled(); });
+                             [&] { return operation.Cancelled(); }, materialize_scan);
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::Invalid) throw;
       throw EngineError(e.code(), "ingest into " + *st.target_table + ": " + e.what());
@@ -1016,6 +1058,24 @@ const std::vector<sql::StatementAst>& Parsed(StatementState& st) {
   return *st.prepared;
 }
 
+const std::string& SanchoProgram(const StatementState& st) {
+  if (!st.sql) Fail(ADBC_STATUS_INVALID_STATE, "statement has no Sancho program");
+  if (st.bound) Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a Sancho program takes no parameters");
+  return *st.sql;
+}
+
+// Refuses a program that no table can make right. A large one takes a while.
+void CheckSancho(StatementState& st) {
+  const auto& program = SanchoProgram(st);
+  const Operation operation(st, st.executing);
+  detail::PlanWork work{detail::PlanWorkFor(program.size()), [&] {
+    if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+  }};
+  const detail::PlanWorkScope scope(work);
+  sancho::ProgramText text(sancho::Gather(program, {}));
+  (void)sancho::Read(text, {}, work);
+}
+
 // Whether a value depends on nothing but itself and the parameters. A subquery can read the table that the rows go to,
 // and a function can give something else each time.
 bool IsPlainValue(const sql::ExprAst& value) {
@@ -1030,7 +1090,7 @@ bool IsPlainValue(const sql::ExprAst& value) {
 // Whether a statement is INSERT ... VALUES with one row of plain values.
 bool InsertsPlainRow(const sql::StatementAst& stmt) {
   const auto* insert = std::get_if<sql::InsertAst>(&stmt.body);
-  if (!insert || !insert->query) return false;
+  if (!insert || !insert->query || !stmt.limit_params.empty()) return false;
   const auto& query = *insert->query;
   const auto* values = std::get_if<sql::ValuesAst>(&query.body);
   return values && values->rows.size() == 1 && query.ctes.empty() && query.order_by.empty() && !query.limit && !query.offset &&
@@ -1077,9 +1137,7 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   if (columns != stmt.param_count)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "statement has " + std::to_string(stmt.param_count) + " parameters but " +
                                            std::to_string(columns) + " values are bound");
-  // Only Arrow null columns need the statement's expected types. Supply already-bound
-  // non-null columns so table functions such as read_parquet(?) can resolve schemas and
-  // infer types for remaining null columns (e.g. filters or COALESCE fallbacks).
+  // Only Arrow null columns need the statement's expected types.
   std::vector<bool> is_na(columns, false);
   bool any_na = false;
   for (size_t c = 0; c < columns; ++c) {
@@ -1094,28 +1152,42 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   for (auto& row : rows) {
     // Each row plans the statement, and the bound data can have many.
     if (cancelled && cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-    std::vector<std::optional<sql::BoundParam>> known(columns);
-    for (size_t c = 0; c < columns; ++c) {
-      if (!is_na[c]) known[c] = row[c];
-    }
-    std::vector<std::optional<Type>> inferred;
-    try {
-      inferred = sql::InferParameterTypes(*st.connection->session, stmt, {}, &known);
-    } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) throw;
-    }
-    for (size_t c = 0; c < columns; ++c) {
-      if (is_na[c] && c < inferred.size() && inferred[c]) row[c].type = *inferred[c];
-    }
+    sql::InferNullTypes(*st.connection->session, stmt, is_na, row);
   }
   return rows;
+}
+
+// The rows of a query for each row of bound parameters, one after the other. UNION ALL goes by the place of a column. But
+// a statement such as SELECT * FROM read_parquet(?) can have its columns in another order for another row.
+Query OneAfterTheOther(std::vector<Query> parts) {
+  const auto& first = parts.front().schema();
+  for (size_t part = 1; part < parts.size(); ++part) {
+    const auto& schema = parts[part].schema();
+    if (std::ranges::equal(first.fields, schema.fields, {}, &Field::name, &Field::name)) continue;
+    std::vector<Expr> columns;
+    for (const auto& wanted : first.fields) {
+      const auto& name = wanted.name;
+      auto field = std::ranges::find(schema.fields, name, &Field::name);
+      if (field == schema.fields.end())
+        field = std::ranges::find(schema.fields, detail::FoldAscii(name), [](const Field& f) { return detail::FoldAscii(f.name); });
+      if (field == schema.fields.end() || schema.fields.size() != first.fields.size())
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "row " + std::to_string(part + 1) + " of the bound parameters gives other columns than the first row: " +
+                                               (field == schema.fields.end() ? "there is no '" + name + "'" : std::to_string(schema.fields.size()) +
+                                                " and not " + std::to_string(first.fields.size())));
+      columns.push_back(Col(field->name).Alias(name));
+    }
+    parts[part] = parts[part].Select(std::move(columns));
+  }
+  return detail::UnionAllInOrder(parts);
 }
 
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
   st.InvalidateActive();
   if (rows_affected) *rows_affected = -1;
+  if (out && !st.bound) st.LeaveIngest();  // An ingest has data and no result, so this call means the query.
   if (st.target_table) {
     if (out) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bulk ingest does not return a result set");
+    st.sql_before_ingest.reset();
     Operation operation(st, st.binding);
     const auto rows = Ingest(st, operation);
     if (rows_affected) *rows_affected = rows;
@@ -1134,6 +1206,24 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     Operation execution_op(st, st.executing);
     auto cancelled = [&] { return execution_op.Cancelled(); };
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+    // As this statement's own stream, so that StatementCancel stops only this one.
+    const auto start = [&](const Query& planned, const ExecutionOptions& options = {}) {
+      if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+      auto execution = StartStream(planned, *st.connection, options);
+      st.SetActive(execution);
+      if (cancelled()) {
+        st.InvalidateActive();
+        execution->CloseStream();
+        Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+      }
+      return execution;
+    };
+    if (st.sancho) {
+      const auto execution = start(session.Sancho(SanchoProgram(st)));
+      if (out) ExportExecution(execution, out);
+      else Drain(*execution);
+      return;
+    }
     const auto& statements = Parsed(st);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     const auto param_rows = BoundParamRows(st, statements.back(), cancelled);
@@ -1146,7 +1236,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     }
     if (out && param_rows.size() > 1 && std::holds_alternative<sql::ExplainAst>(statements.back().body))
       Fail(ADBC_STATUS_NOT_IMPLEMENTED, "EXPLAIN cannot run for several rows of bound parameters");
-    if (out && param_rows.size() > 1 && ProducesRows(statements.back())) {
+    if (out && param_rows.size() > 1 && sql::ProducesRows(statements.back())) {
       // A query runs once per bound row; its results arrive in row order as one stream.
       if (statements.size() != 1)
         Fail(ADBC_STATUS_NOT_IMPLEMENTED, "a script cannot return a result set for several rows of bound parameters");
@@ -1159,13 +1249,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         parts.push_back(sql::PlanStatement(session, statements.front(), {}, params, {}, exec_time_us));
       }
       if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      auto execution = StartStream(detail::UnionAllInOrder(parts), *st.connection);
-      st.SetActive(execution);
-      if (cancelled()) {
-        st.InvalidateActive();
-        execution->CloseStream();
-        Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      }
+      start(OneAfterTheOther(std::move(parts)));
     } else {
       std::optional<int64_t> batch_time_us;
       if (statements.size() == 1 && param_rows.size() > 1) {
@@ -1175,10 +1259,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       const auto execute = [&](const sql::StatementAst& stmt, const std::vector<sql::BoundParam>& params) {
         SqlExecutionResult result;
         {
-          // DDL collects inside the SQL layer; StatementCancel reaches it via both the
-          // session and the operation cancellation token checked during planning,
-          // collection startup, and publication.
-          ScopedFlag ddl(st.ddl_running);
+          // What a statement writes is collected inside the SQL layer. The operation cancels it there.
           result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
         }
         if (result.rows_affected >= 0) {
@@ -1189,7 +1270,9 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       };
       // Many rows for one INSERT go in together, some at a time, because most of what an INSERT costs does not depend on
       // its rows. If one of them fails, none of these is in the table yet. Then they go in one by one, so that the rows
-      // before it are there, and the error is its own. Long texts, which would be copied, go in with few rows or alone.
+      // before it are there, and the error is its own. That holds for tables of the session, and a session of the driver
+      // has no others. A catalog of an application can fail in its commit after it has kept the rows.
+      // Long texts, which would be copied, go in with few rows or alone.
       constexpr size_t kMostRows = 128, kMostText = 64 << 10;
       bool together = statements.size() == 1 && param_rows.size() > 1 && InsertsPlainRow(statements.front());
       size_t constant_text = 0;
@@ -1229,33 +1312,14 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
           if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
           const auto& stmt = statements[i];
           const bool last = i + 1 == statements.size();
-          if (ProducesRows(stmt)) {
-            // Queries run as this statement's own stream, so StatementCancel stops only them.
-            const Query planned = sql::PlanStatement(session, stmt, no_tables, params, {}, batch_time_us);
-            if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            auto execution = StartStream(planned, *st.connection);
-            st.SetActive(execution);
-            if (cancelled()) {
-              st.InvalidateActive();
-              execution->CloseStream();
-              Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            }
+          if (sql::ProducesRows(stmt)) {
+            const auto execution = start(sql::PlanStatement(session, stmt, no_tables, params, {}, batch_time_us));
             if (!(last && out)) Drain(*execution);
             continue;
           }
           if (const auto* explain = std::get_if<sql::ExplainAst>(&stmt.body); explain && explain->analyze) {
-            // The profiled query is this statement's own stream too.
             const Query planned = sql::PlanExplained(session, stmt, no_tables, params);
-            if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            ExecutionOptions options;
-            options.profile = true;
-            auto execution = StartStream(planned, *st.connection, options);
-            st.SetActive(execution);
-            if (cancelled()) {
-              st.InvalidateActive();
-              execution->CloseStream();
-              Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-            }
+            const auto execution = start(planned, {.profile = true});
             Drain(*execution);
             if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
             continue;
@@ -1287,10 +1351,11 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
 }
 
 Schema ExecuteSchema(StatementState& st) {
+  if (st.sancho) return st.connection->session->Sancho(SanchoProgram(st)).schema();
   const auto& statements = Parsed(st);
   const auto& stmt = statements.back();
   if (std::holds_alternative<sql::ExplainAst>(stmt.body)) return Schema{{{"plan", Type::Utf8, false, {}}}, {}};
-  if (!ProducesRows(stmt)) {
+  if (!sql::ProducesRows(stmt)) {
     // Plan DDL and DML without running them, so an unknown table or column fails here,
     // with the bound values when there are any.
     std::vector<sql::BoundParam> params;
@@ -1310,7 +1375,7 @@ Schema ExecuteSchema(StatementState& st) {
       std::vector<Query> parts;
       parts.reserve(rows.size());
       for (const auto& params : rows) parts.push_back(sql::PlanStatement(*st.connection->session, stmt, {}, params));
-      return detail::UnionAllInOrder(parts).schema();
+      return OneAfterTheOther(std::move(parts)).schema();
     }
     if (!rows.empty()) row = std::move(rows.front());
   }
@@ -1465,14 +1530,17 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
     std::shared_ptr<Runtime> runtime;
     std::shared_ptr<detail::DatabaseCatalog> catalog;
     uint64_t limit;
+    bool usual_limit;
     {
       std::lock_guard lock(db->mutex);
       if (!db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database is not initialized");
       runtime = db->runtime;
       catalog = db->catalog;
       limit = db->resolved_query_memory_limit;
+      usual_limit = !db->query_memory_limit;
     }
     conn->session = detail::CatalogAccess::NewSession(runtime, limit, catalog);
+    if (usual_limit) detail::RuntimeAccess::LetQueriesGrow(*conn->session);
     conn->query_memory_limit = limit;
 #ifdef QUIXOTE_ADBC_PARQUET
     EnableParquetSql(*conn->session);
@@ -1486,16 +1554,16 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
 AdbcStatusCode QxConnectionRelease(AdbcConnection* connection, AdbcError* error) {
   return Guard(error, [&] {
     auto* conn = Get<ConnectionState>(connection ? connection->private_data : nullptr, "connection");
-    if (conn->statements.load() > 0) Fail(ADBC_STATUS_INVALID_STATE, "connection still has open statements");
+    // The ADBC driver manager forgets the driver after this call, whatever it returns, and takes private_data for its own
+    // in the next one. So open statements cannot stop a release. They keep the closed session until they are released too.
     if (conn->session) {
       ++*conn->cancel_epoch;
       conn->session->Cancel();
       conn->session->Close();
-      conn->session.reset();
       conn->database->connections.fetch_sub(1);
     }
-    delete conn;
     connection->private_data = nullptr;
+    conn->Leave();
   });
 }
 
@@ -1613,7 +1681,7 @@ AdbcStatusCode QxStatementNew(AdbcConnection* connection, AdbcStatement* stateme
     auto st = std::make_unique<StatementState>();
     st->connection = conn;
     statement->private_data = st.release();
-    conn->statements.fetch_add(1);
+    conn->users.fetch_add(1);
   });
 }
 
@@ -1625,9 +1693,10 @@ AdbcStatusCode QxStatementRelease(AdbcStatement* statement, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
     st->InvalidateActive();
-    st->connection->statements.fetch_sub(1);
+    auto* conn = st->connection;
     delete st;
     statement->private_data = nullptr;
+    conn->Leave();
   });
 }
 
@@ -1636,6 +1705,7 @@ AdbcStatusCode QxStatementSetSqlQuery(AdbcStatement* statement, const char* quer
     auto* st = LiveStatement(statement);
     st->sql = std::string(Required(query, "query"));
     st->prepared.reset();
+    st->sql_before_ingest.reset();
     st->target_table.reset();
     st->bound.reset();  // bindings belong to the previous query
   });
@@ -1648,7 +1718,8 @@ AdbcStatusCode QxStatementPrepare(AdbcStatement* statement, AdbcError* error) {
     st->InvalidateActive();
     if (st->target_table) return;
     st->prepared.reset();
-    (void)Parsed(*st);
+    if (st->sancho) CheckSancho(*st);
+    else (void)Parsed(*st);
   });
 }
 
@@ -1667,7 +1738,10 @@ AdbcStatusCode QxStatementExecuteSchema(AdbcStatement* statement, ArrowSchema* s
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
     std::lock_guard lock(st->connection->mutex);
     st->InvalidateActive();
-    detail::interop::WriteSchema(ExecuteSchema(*st), schema);
+    const Operation operation(*st, st->executing);
+    const auto result = ExecuteSchema(*st);
+    operation.Check();  // A cancel can come while the text is parsed, or between two passes of planning.
+    detail::interop::WriteSchema(result, schema);
   });
 }
 
@@ -1676,9 +1750,11 @@ AdbcStatusCode QxStatementGetParameterSchema(AdbcStatement* statement, ArrowSche
     auto* st = LiveStatement(statement);
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
     std::lock_guard lock(st->connection->mutex);
-    const auto& statements = Parsed(*st);
-    const auto& stmt = statements.back();
-    auto types = sql::InferParameterTypes(*st->connection->session, stmt);
+    std::vector<std::optional<Type>> types;
+    const Operation operation(*st, st->executing);
+    if (st->sancho) (void)SanchoProgram(*st);
+    else types = sql::InferParameterTypes(*st->connection->session, Parsed(*st).back());
+    operation.Check();
     ArrowSchemaInit(schema);
     if (ArrowSchemaSetTypeStruct(schema, static_cast<int64_t>(types.size())) != NANOARROW_OK) {
       schema->release(schema);
@@ -1710,6 +1786,7 @@ bool IsStruct(const ArrowSchema& schema) { return schema.format && std::string_v
 AdbcStatusCode QxStatementBind(AdbcStatement* statement, ArrowArray* values, ArrowSchema* schema, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
+    const BindingGuard guard{*st};
     if (!values || !schema || !values->release || !schema->release)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound array and schema must be valid");
     if (!IsStruct(*schema)) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound values must be a struct (record batch) array");
@@ -1742,6 +1819,7 @@ AdbcStatusCode QxStatementBind(AdbcStatement* statement, ArrowArray* values, Arr
 AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream* stream, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
+    const BindingGuard guard{*st};
     if (!stream || !stream->release) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound stream must be valid");
     // The driver owns the stream from here on, and drains it on this thread: a stream
     // from another connection to the same database cannot be pulled inside the runtime.
@@ -1822,6 +1900,7 @@ AdbcStatusCode QxStatementSetOption(AdbcStatement* statement, const char* key, c
     const auto k = Required(key, "option key");
     if (k == ADBC_INGEST_OPTION_TARGET_TABLE) {
       st->target_table = std::string(Required(value, "target table"));
+      if (st->sql) st->sql_before_ingest = std::move(st->sql);
       st->sql.reset();
       st->prepared.reset();
     } else if (k == ADBC_INGEST_OPTION_TARGET_CATALOG) {
@@ -1840,6 +1919,11 @@ AdbcStatusCode QxStatementSetOption(AdbcStatement* statement, const char* key, c
       else if (v == ADBC_INGEST_OPTION_MODE_REPLACE) st->mode = IngestMode::Replace;
       else if (v == ADBC_INGEST_OPTION_MODE_CREATE_APPEND) st->mode = IngestMode::CreateAppend;
       else Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid ingest mode: " + std::string(v));
+    } else if (k == kStatementLanguage) {
+      const std::string_view v = Required(value, "language");
+      if (v != "sql" && v != "sancho") Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid language: " + std::string(v) + "; it is sql or sancho");
+      st->sancho = v == "sancho";
+      st->prepared.reset();
     } else {
       Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unknown statement option: " + std::string(k));
     }
@@ -1861,11 +1945,19 @@ AdbcStatusCode QxStatementCancel(AdbcStatement* statement, AdbcError* error) {
   return Guard(error, [&] {
     auto* st = LiveStatement(statement);
     bool cancelled = false;
-    // Set cancel_requested before inspecting active/ddl_running so ExecuteQuery
-    // cannot publish a new stream or start a DDL collection without seeing it.
+    // Set cancel_requested before inspecting active, so ExecuteQuery cannot publish a
+    // new stream without seeing it.
     if (st->executing) {
       st->cancel_requested = true;
       cancelled = true;
+    }
+    if (cancelled || st->binding) {
+      detail::CancelledTokens to_tell;
+      {
+        std::lock_guard lock(st->active_mutex);
+        if (st->planning) st->planning->Cancel(to_tell);
+      }
+      to_tell.Tell();
     }
     // An unfinished result stream (or synchronous query) of this statement only.
     if (auto active = st->LoadActive(); active && !active->done) {
@@ -1874,12 +1966,6 @@ AdbcStatusCode QxStatementCancel(AdbcStatement* statement, AdbcError* error) {
     }
     if (st->binding) {
       st->cancel_requested = true;  // checked before bound data or ingest is published
-      cancelled = true;
-    }
-    if (st->ddl_running) {
-      // DDL collects inside the SQL layer, which has no per-statement handle.
-      st->cancel_requested = true;
-      st->connection->session->Cancel();
       cancelled = true;
     }
     if (!cancelled) Fail(ADBC_STATUS_INVALID_STATE, "statement has no operation to cancel");

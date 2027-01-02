@@ -8,6 +8,7 @@
 #include <numeric>
 #include <ranges>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 
@@ -131,6 +132,49 @@ void ForEachBuffer(const Type& type, const Column& col, uint64_t start, uint64_t
   }
 }
 
+// The dictionary of the entries of a column, or null.
+const detail::NestedColumns* DictionaryOf(const Batch& batch, size_t column) {
+  const auto* entries = detail::TextEntriesOf(detail::Columns(batch)[column]);
+  return entries ? entries->dictionary.get() : nullptr;
+}
+
+uint64_t DictionaryBytes(const detail::NestedColumns& dictionary) {
+  const auto& texts = dictionary.columns.front();
+  return texts.values.capacity() + texts.offsets.capacity() + texts.validity.capacity();
+}
+
+// Rows that follow on one another in one batch.
+struct Run {
+  size_t batch;
+  uint64_t row, rows;
+};
+std::pmr::vector<Run> RunsOf(const std::pmr::vector<detail::SortRow>& rows) {
+  std::pmr::vector<Run> runs(rows.get_allocator());
+  for (size_t begin = 0, end = 0; begin < rows.size(); begin = end) {
+    const auto first = rows[begin];
+    while (++end < rows.size() && rows[end].batch == first.batch && rows[end].row - first.row == end - begin) {}
+    runs.push_back({first.batch, first.row, end - begin});
+  }
+  return runs;
+}
+
+// The entries of rows that become one batch, if all batches with these rows share a dictionary, as neighbors from one file do.
+std::shared_ptr<const detail::TextEntries> JoinedEntries(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Batch> sources,
+                                                         size_t column, std::span<const Run> runs, uint64_t rows) {
+  const auto* const dictionary = DictionaryOf(sources.front(), column);
+  if (!rows || !dictionary || std::ranges::any_of(sources, [&](const auto& batch) { return DictionaryOf(batch, column) != dictionary; })) return {};
+  const auto entries_of = [&](size_t batch) { return detail::TextEntriesOf(detail::Columns(sources[batch])[column]); };
+  const uint64_t width = entries_of(0)->width;
+  auto numbers = detail::MutableBuffer::Allocate(budget, rows * width);
+  auto* to = numbers.data();
+  for (const auto& run : runs) {
+    std::memcpy(to, entries_of(run.batch)->numbers.data() + (detail::Columns(sources[run.batch])[column].offset + run.row) * width, run.rows * width);
+    to += run.rows * width;
+  }
+  return std::make_shared<const detail::TextEntries>(budget->state()->ledger, std::move(numbers).Freeze(), entries_of(0)->width,
+                                                     entries_of(0)->dictionary_rows, entries_of(0)->dictionary);
+}
+
 class NewVersion {
  public:
   NewVersion(const Table& table, const TableChanges& changes) : table_(table), changes_(changes) {
@@ -154,7 +198,7 @@ class NewVersion {
   bool new_storage() const { return new_storage_; }
 
   // The rows of one or more pieces with their changes, as one batch.
-  Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Piece> pieces) const {
+  Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Piece> pieces, detail::StoredNumbers& numbers) const {
     const auto& piece = pieces.front();
     const bool same = pieces.size() == 1 && !piece.removed;  // the rows are the same ones as before
     uint64_t rows = 0, changed = 0;
@@ -169,7 +213,15 @@ class NewVersion {
     std::vector<Batch> sources;
     const auto gather = [&](const Schema& schema, const Places& at, const std::pmr::vector<detail::SortRow>& from) {
       const auto made = detail::MaterializeRows(budget, &scratch, schema, sources, from);
-      for (size_t c = 0; c < at.size(); ++c) columns[at[c].first] = detail::Columns(made)[c];
+      std::pmr::vector<Run> runs(&scratch);
+      for (size_t c = 0; c < at.size(); ++c) {
+        columns[at[c].first] = detail::Columns(made)[c];
+        if (!DictionaryOf(sources.front(), c)) continue;
+        columns[at[c].first].children = numbers.Keep(budget, [&] {
+          if (runs.empty()) runs = RunsOf(from);
+          return JoinedEntries(budget, sources, c, runs, from.size());
+        });
+      }
       sources.clear();
     };
     if (!updated_at_.empty()) {
@@ -296,6 +348,76 @@ Table WithPlaces(const Table& table, StatementRunner& run) {
 }
 
 namespace {
+// How many rows share each dictionary that the table keeps, for each column.
+using KeptDictionaries = std::vector<std::unordered_map<const detail::NestedColumns*, uint64_t>>;
+KeptDictionaries UsefulDictionaries(const Table& table) {
+  const auto batches = table.batches();
+  const auto& fields = table.schema().fields;
+  KeptDictionaries kept(fields.size());
+  for (const auto& batch : batches)
+    for (size_t c = 0; c < fields.size(); ++c)
+      if (const auto* dictionary = DictionaryOf(batch, c)) kept[c][dictionary] += batch.num_rows();
+  if (std::ranges::all_of(kept, [](const auto& rows) { return rows.empty(); })) return kept;
+  // The bytes of each column, and those of the numbers and dictionaries beside it.
+  std::vector<uint64_t> bytes(fields.size()), more(fields.size());
+  for (size_t c = 0; c < fields.size(); ++c) {
+    for (const auto& batch : batches) bytes[c] += detail::ColumnRangeBytes(fields[c].type, detail::Columns(batch)[c], 0, batch.num_rows());
+    std::erase_if(kept[c], [](const auto& entry) {
+      return !detail::TextEntries::WorthKeeping(entry.first->length, DictionaryBytes(*entry.first), entry.second);
+    });
+    for (const auto& [dictionary, rows] : kept[c]) more[c] += DictionaryBytes(*dictionary) + rows * detail::TextEntries::WidthFor(dictionary->length);
+  }
+  // Long texts gain most from the numbers, and pay the least for them. So the column comes first whose numbers take the smallest part of it.
+  auto room = std::max(std::reduce(bytes.begin(), bytes.end()) / detail::TextEntries::kMostOfTable, detail::TextEntries::kSmall);
+  const auto part = [&](size_t c) { return static_cast<double>(more[c]) / static_cast<double>(std::max<uint64_t>(bytes[c], 1)); };
+  for (std::vector<bool> done(fields.size());;) {
+    std::optional<size_t> best;
+    for (size_t c = 0; c < fields.size(); ++c) if (more[c] && !done[c] && (!best || part(c) < part(*best))) best = c;
+    if (!best) break;
+    done[*best] = true;
+    if (more[*best] > room) kept[*best].clear();
+    else room -= more[*best];
+  }
+  return kept;
+}
+
+uint64_t RowsOf(const KeptDictionaries& kept, const Batch& batch, size_t column) {
+  const auto found = kept[column].find(DictionaryOf(batch, column));
+  return found == kept[column].end() ? 0 : found->second;
+}
+
+// The batches of a new version, some of which the old one has, too.
+std::vector<Batch> WithoutUselessEntries(const Table& table, StatementRunner& run) {
+  const auto kept = UsefulDictionaries(table);
+  const auto batches = table.batches();
+  const auto columns = table.schema().fields.size();
+  const auto useless = [&](const Batch& batch, size_t c) { return DictionaryOf(batch, c) && !RowsOf(kept, batch, c); };
+  std::vector<size_t> to_make;
+  for (size_t b = 0; b < batches.size(); ++b)
+    if (std::ranges::any_of(std::views::iota(size_t{0}, columns), [&](size_t c) { return useless(batches[b], c); })) to_make.push_back(b);
+  auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
+    const auto& batch = batches[to_make[i]];
+    auto without = SliceColumns(batch, 0);
+    for (size_t c = 0; c < columns; ++c) if (useless(batch, c)) without[c].children.reset();
+    return detail::MakeBatch(budget, batch.schema(), batch.num_rows(), without);
+  });
+  std::vector<Batch> out(batches.begin(), batches.end());
+  for (size_t i = 0; i < to_make.size(); ++i) out[to_make[i]] = std::move(made[i]);
+  return out;
+}
+}  // namespace
+
+void SettleEntries(const Table& rows) {
+  const auto kept = UsefulDictionaries(rows);
+  for (const auto& batch : rows.batches())
+    for (size_t c = 0; c < kept.size(); ++c)
+      if (const auto* entries = detail::TextEntriesOf(detail::Columns(batch)[c]); entries && entries->open) {
+        entries->Settle(RowsOf(kept, batch, c));
+        entries->open = false;
+      }
+}
+
+namespace {
 // Calls `f` with the old rows in order: pieces with changes, and between them those without, which can be longer.
 template <class F>
 ChangeCursor ForEachPiece(const Table& table, const TableChanges& changes, const F& f) {
@@ -337,8 +459,21 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
     uint64_t rows, bytes;
   };
   std::optional<Room> room;  // in the last part, if more pieces can join it
+  bool shrunk = false;  // whether the rows that are left need some dictionary no more
+  uint64_t changed_rows = 0;
   const auto put = [&](Piece& piece) {
     const Batch& batch = old[piece.batch];
+    if (piece.changes) {
+      uint64_t changed = 0;
+      for (auto change = piece.changes->first; !(change == piece.changes->second); change.Next()) ++changed;
+      changed_rows += changed;
+      // Most statements leave enough rows in the same place, and need not look at the rest of the table.
+      for (size_t c = 0; c < fields.size(); ++c) {
+        const auto lost = std::min(piece.rows, changes.updated[c] ? changed : piece.removed);
+        const auto* dictionary = lost ? DictionaryOf(batch, c) : nullptr;
+        shrunk |= dictionary && !detail::TextEntries::WorthKeeping(dictionary->length, DictionaryBytes(*dictionary), piece.rows - lost);
+      }
+    }
     const bool whole = piece.rows == batch.num_rows();
     // Each batch costs all later queries, so small neighbors become one, but only once for a table: any two of them fit
     // into one batch.
@@ -359,7 +494,12 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
     }
     // Where rows go away, all columns are made anew. So neighbors can become one batch at no further cost.
     const auto stay = piece.rows - std::min(piece.rows, piece.removed);
-    if (!room || stay > room->rows || size > room->bytes) {
+    // But not where a file goes on with another dictionary, because the entries of the texts would be lost.
+    const auto same_dictionaries = [&](const Batch& before) {
+      return std::ranges::all_of(std::views::iota(size_t{0}, fields.size()),
+                                 [&](size_t c) { return DictionaryOf(before, c) == DictionaryOf(batch, c); });
+    };
+    if (!room || stay > room->rows || size > room->bytes || !same_dictionaries(old[std::get<1>(parts.back()).back().batch])) {
       room = Room{most, std::max(size, kMostBytes)};
       parts.push_back(std::vector<Piece>());
     }
@@ -375,7 +515,8 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
   });
   if (!change.AtEnd()) {
     if (!change.IsNewRow()) throw EngineError(ErrorCode::Internal, "a change has no row in the table");
-    for (auto b = change.batch(), begin = size_t{change.row()}; b < added.size(); ++b, begin = 0)
+    uint64_t begin = change.row();
+    for (size_t b = change.batch(); b < added.size(); ++b, begin = 0)
       if (begin < added[b].num_rows())
         parts.push_back(std::vector{Piece{.batch = b, .begin = begin, .rows = added[b].num_rows() - begin, .added = true}});
   }
@@ -391,19 +532,24 @@ Table WriteVersion(const Table& table, const TableChanges& changes, const NewVer
     }
     to_make.push_back(i);
   }
+  detail::StoredNumbers numbers;
   auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
     const auto& pieces = std::get<1>(parts[to_make[i]]);
     const auto& piece = pieces.front();
     if (piece.added) return version.NewRows(budget, piece);
     if (pieces.size() == 1 && !piece.changes && !piece.copy) return version.Unchanged(budget, piece);
-    return version.Changed(budget, pieces);
+    return version.Changed(budget, pieces, numbers);
   });
+  numbers.Close();
   for (size_t i = 0; i < to_make.size(); ++i) parts[to_make[i]] = std::move(made[i]);
   std::vector<Batch> out;
   out.reserve(parts.size());
   for (auto& part : parts)
     if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
-  return Table::FromBatches(table.schema(), std::move(out));
+  auto changed = Table::FromBatches(table.schema(), std::move(out));
+  // Where many rows are new or gone, those that are left can have much shorter texts. Then the numbers may be too large a part of the table.
+  shrunk |= changed_rows && changed_rows >= table.num_rows() / 4;
+  return shrunk ? Table::FromBatches(table.schema(), WithoutUselessEntries(changed, run)) : changed;
 }
 }  // namespace
 
@@ -511,21 +657,11 @@ namespace {
 constexpr const char* kPlace = "__qx_place";
 
 ExprAst BooleanLiteral(bool value, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Boolean;
-  out.pos = pos;
+  auto out = Node(ExprKind::Boolean, pos);
   out.flag = value;
   return out;
 }
 }  // namespace
-
-ExprAst PhysicalColumn(const std::string& physical, Position pos) {
-  ExprAst out;
-  out.kind = ExprKind::Column;
-  out.pos = pos;
-  out.text = out.physical = physical;
-  return out;
-}
 
 std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos) {
   auto out = std::make_shared<TableRefAst>();
@@ -560,15 +696,21 @@ PreparedChanges PrepareChanges(const detail::SessionCatalog& cat, const detail::
     out.places = false;
     PrepareMerge(*merge, out);
   } else if (const auto* up = std::get_if<UpdateAst>(&stmt.body)) {
-    const auto values = ValuesOf(up->assignments, schema, up->pos);
-    for (size_t i = 0; i < values.size(); ++i) {
-      if (!values[i]) continue;
-      // An aggregate or window would change how many rows there are.
-      if (ContainsAggregate(*values[i]) || ContainsWindow(*values[i]) || ContainsUnnest(*values[i]))
-        Fail(values[i]->pos, "UPDATE values cannot use aggregate or window functions or unnest; use a scalar subquery");
-      out.updated[i] = true;
-      out.columns.push_back(i);
-    }
+    out.columns = ColumnsOf(*up, schema);
+    for (const auto i : out.columns) out.updated[i] = true;
+  }
+  return out;
+}
+
+std::vector<size_t> ColumnsOf(const UpdateAst& update, const Schema& schema) {
+  std::vector<size_t> out;
+  const auto values = ValuesOf(update.assignments, schema, update.pos);
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (!values[i]) continue;
+    // An aggregate or window would change how many rows there are.
+    if (ContainsAggregate(*values[i]) || ContainsWindow(*values[i]) || ContainsUnnest(*values[i]))
+      Fail(values[i]->pos, "UPDATE values cannot use aggregate or window functions or unnest; use a scalar subquery");
+    out.push_back(i);
   }
   return out;
 }
@@ -592,12 +734,12 @@ void ForEachValue(const StatementAst& stmt, const Schema& schema, const RecordTy
   }
 }
 
-TargetRows ReadTarget(PlannerState& st, const std::string& name, bool places) {
+TargetRows ReadTarget(PlannerState& st, const std::string& name, size_t hidden) {
   TargetRows out{{*st.rewrite_source, {}}, {}};
-  out.rows.query = RenameToFresh(st, out.rows.query, name, out.rows.columns);
-  if (places) {
-    auto& c = out.rows.columns.back();
-    out.place = c.physical;
+  auto& columns = out.rows.columns;
+  out.rows.query = RenameToFresh(st, out.rows.query, name, columns);
+  for (auto& c : std::span(columns).last(hidden)) {
+    out.hidden.push_back(c.physical);
     c.qualifier = c.folded_qualifier = c.name = c.folded_name = {};
     c.hidden = true;
   }
@@ -620,12 +762,20 @@ Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, b
 
 Query SortChanges(const Query& changes) { return changes.Sort({{kPlace}}); }
 
-std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared) {
-  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) return PlanMerge(st, *merge, prepared);
+namespace {
+// The rows that an UPDATE or DELETE changes.
+struct ChangedRows {
+  TargetRows target;
+  std::vector<ExprAst> values;  // of the columns that an UPDATE sets, in the order of the table
+  bool in_order = true;         // as in the table
+};
+
+ChangedRows PlanChangedRows(PlannerState& st, const StatementAst& stmt, const Schema& schema, size_t hidden) {
   const auto* up = std::get_if<UpdateAst>(&stmt.body);
   const auto& where = up ? up->where : std::get<DeleteAst>(stmt.body).where;
   const auto s = AsChanging(stmt).value();
-  auto [rows, place] = ReadTarget(st, s.name, true);
+  ChangedRows out{ReadTarget(st, s.name, hidden), {}};
+  auto& rows = out.target.rows;
   // Before the SELECT below, so that no name in the condition can mean one of its outputs.
   if (where) {
     RefuseHostCalls(st, *where, "WHERE");
@@ -634,22 +784,48 @@ std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, con
     SplitConjuncts(*where, conjuncts);
     std::vector<ExprAst> conditions;
     for (const auto* c : conjuncts) conditions.push_back(*c);
-    rows = PlanFromWithPredicates(st, *PlannedTable(std::move(rows), s.pos), std::move(conditions));
+    const auto table = PlannedTable(std::move(rows), s.pos);
+    rows = PlanWithSubqueries(st, SelectAst(), [&] { return PlanFromWithPredicates(st, *table, conditions); });
   }
   // A filter and a projection keep the order of the rows. The joins for a subquery do not, and nobody
   // promises it for a function of the host.
-  bool in_order = !(where && ContainsSubquery(*where));
+  out.in_order = !(where && ContainsSubquery(*where));
   const HostCalls host(st, rows);
-  std::vector<ExprAst> values;
   if (up) {
-    for (const auto* value : ValuesOf(up->assignments, prepared.stored.table.schema(), up->pos)) {
+    for (const auto* value : ValuesOf(up->assignments, schema, up->pos)) {
       if (!value) continue;
-      in_order = in_order && !ContainsSubquery(*value) && !host.In({{*value, ""}});
-      values.push_back(*value);
-      SettleOnNames(st, values.back(), {rows}, {0});
+      out.in_order = out.in_order && !ContainsSubquery(*value) && !host.In({{*value, ""}});
+      out.values.push_back(*value);
+      SettleOnNames(st, out.values.back(), {rows}, {0});
     }
   }
-  auto changes = SelectChanges(st, std::move(rows), place, !up, std::move(values), prepared, s.pos);
+  return out;
+}
+}  // namespace
+
+std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared) {
+  if (const auto* merge = std::get_if<MergeAst>(&stmt.body))
+    return PlanWithSubqueries(st, SelectAst(), [&] { return PlanMerge(st, *merge, prepared); });
+  auto [target, values, in_order] = PlanChangedRows(st, stmt, prepared.stored.table.schema(), 1);
+  auto changes = SelectChanges(st, std::move(target.rows), target.hidden.front(), std::holds_alternative<DeleteAst>(stmt.body),
+                               std::move(values), prepared, AsChanging(stmt)->pos);
   return in_order ? changes : SortChanges(changes);
+}
+
+Query PlanChangesOfHost(PlannerState& st, const StatementAst& stmt, const Schema& schema, const std::vector<size_t>& columns) {
+  const auto pos = AsChanging(stmt)->pos;
+  const auto* up = std::get_if<UpdateAst>(&stmt.body);
+  auto [target, values, in_order] = PlanChangedRows(st, stmt, schema, st.rewrite_source->schema().fields.size() - schema.fields.size());
+  std::vector<SelectItemAst> items;
+  for (const auto& hidden : target.hidden) items.push_back({PhysicalColumn(hidden, pos), "__qx_row" + std::to_string(items.size())});
+  auto value = values.begin();
+  const auto set = up ? ColumnsOf(*up, schema) : std::vector<size_t>();
+  for (const auto column : columns) {
+    const bool changes = std::ranges::binary_search(set, column);
+    items.push_back({changes ? CastTo(std::move(*value++), schema.fields[column].type, pos)
+                             : PhysicalColumn(target.rows.columns[column].physical, pos),
+                     "__qx_value" + std::to_string(column)});
+  }
+  return PlanQuery(st, SelectFrom(PlannedTable(std::move(target.rows), pos), std::move(items), std::nullopt, pos)).query;
 }
 }  // namespace quixote::sql

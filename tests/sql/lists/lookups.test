@@ -1,0 +1,279 @@
+# A lookup in a list or a map finds what = finds. A DOUBLE and another number are compared as DOUBLE, which tells numbers
+# of up to 15 digits apart. From 2^53 = 9007199254740992 on, several whole numbers are equal to the same DOUBLE.
+
+query
+SELECT 9007199254740993 = 9007199254740992e0 AS eq, list_contains([9007199254740993], 9007199254740992e0) AS contains,
+       9007199254740992e0 IN [9007199254740993] AS is_in, 9007199254740992e0 = ANY([9007199254740993]) AS is_any,
+       list_position([1, 9007199254740993], 9007199254740992e0) AS place, MAP([9007199254740993], ['x'])[9007199254740992e0] AS item
+----
+eq boolean  contains boolean  is_in boolean  is_any boolean  place int64  item utf8
+true        true              true           true            2            x
+
+# The same from columns.
+statement ok
+CREATE TABLE whole AS SELECT * FROM (VALUES
+  (1, [9007199254740993, 5], 9007199254740992e0), (2, [9007199254740994], 9007199254740992e0), (3, [-9007199254740993], -9007199254740992e0),
+  (4, [7, 5], 5e0), (5, [7, 5], 5.5e0), (6, [NULL, 9223372036854775807], 9223372036854775808e0), (7, [1000000000000001], 1000000000000001e0),
+  (8, [1000000000000001], 1000000000000000e0), (9, [1], 'nan'::DOUBLE), (10, [1], 'infinity'::DOUBLE), (11, [1], NULL), (12, NULL, 1e0),
+  (13, [], 1e300)) AS t(i, l, x)
+
+query
+SELECT i, list_contains(l, x) AS contains, list_position(l, x) AS place, l[1] = x AS first
+FROM whole ORDER BY i
+----
+i int64  contains boolean  place int64  first boolean
+1        true              1            true
+2        false             NULL         false
+3        true              1            true
+4        true              2            false
+5        false             NULL         false
+6        true              2            NULL
+7        true              1            true
+8        false             NULL         false
+9        false             NULL         false
+10       false             NULL         false
+11       NULL              NULL         NULL
+12       NULL              NULL         NULL
+13       false             NULL         NULL
+
+query
+SELECT i, MAP(l, l)[x] AS item FROM whole WHERE i NOT IN (6, 12) ORDER BY i
+----
+i int64  item int64
+1        9007199254740993
+2        NULL
+3        -9007199254740993
+4        5
+5        NULL
+7        1000000000000001
+8        NULL
+9        NULL
+10       NULL
+11       NULL
+13       NULL
+
+# A part of a list, and a list that is made for each row.
+query
+SELECT i, list_contains(l[1:1], x) AS part, list_contains([i, l[1]], x) AS made, MAP([l[1] + 0], [i])[x] AS item
+FROM whole WHERE i IN (1, 2, 3, 4, 7, 8) ORDER BY i
+----
+i int64  part boolean  made boolean  item int64
+1        true          true          1
+2        false         false         NULL
+3        true          true          3
+4        false         false         NULL
+7        true          true          7
+8        false         false         NULL
+
+# A constant and lists from a column.
+query
+SELECT i, list_contains(l, 9007199254740992e0) AS large, list_contains(l, 5e0) AS small, list_contains(l, 5.5e0) AS middle,
+       list_contains(l, 'nan'::DOUBLE) AS no_number, list_contains(l, 1e300) AS too_large
+FROM whole ORDER BY i
+----
+i int64  large boolean  small boolean  middle boolean  no_number boolean  too_large boolean
+1        true           true           false           false              false
+2        false          false          false           false              false
+3        false          false          false           false              false
+4        false          true           false           false              false
+5        false          true           false           false              false
+6        false          false          false           false              false
+7        false          false          false           false              false
+8        false          false          false           false              false
+9        false          false          false           false              false
+10       false          false          false           false              false
+11       false          false          false           false              false
+12       NULL           NULL           NULL            NULL               NULL
+13       false          false          false           false              false
+
+query
+SELECT list_contains([18446744073709551615::UBIGINT, x], 18446744073709551616e0) AS made, list_contains([18446744073709551615::UBIGINT], x) AS other,
+       list_contains([x], 9223372036854775808e0) AS half
+FROM (VALUES (9223372036854775809::UBIGINT)) AS t(x)
+----
+made boolean  other boolean  half boolean
+true          false          true
+
+# Decimals of many digits. 9007199254740988.8 and 9007199254740989.0 are the same DOUBLE.
+statement ok
+CREATE TABLE decimals AS SELECT i, [a::DECIMAL(17, 1)] AS l, [a::DECIMAL(38, 20)] AS wide, x FROM (VALUES
+  (1, 9007199254740988.8, 9007199254740989e0), (2, 9007199254740989.0, 9007199254740989e0), (3, 9007199254740987.0, 9007199254740989e0),
+  (4, 0.1, 0.1e0), (5, 0.2, 0.1e0), (6, -2.5, -2.5e0), (7, 2.5, 2.55e0)) AS t(i, a, x)
+
+query
+SELECT i, l[1] = x AS eq, list_contains(l, x) AS contains, list_contains(wide, x) AS wide, MAP(l, [i])[x] AS item, list_contains(l, 9007199254740989e0) AS large
+FROM decimals ORDER BY i
+----
+i int64  eq boolean  contains boolean  wide boolean  item int64  large boolean
+1        true        true              true          1           true
+2        true        true              true          2           true
+3        false       false             false         NULL        false
+4        true        true              true          4           false
+5        false       false             false         NULL        false
+6        true        true              true          6           false
+7        false       false             false         NULL        false
+
+query
+SELECT list_contains([0.12345678901234567891::DECIMAL(38, 20)], 0.12345678901234568e0) AS near,
+       list_contains([0.12345678901234567891::DECIMAL(38, 20)], 0.123456789012345e0) AS not_near,
+       list_contains([1::DECIMAL(38, 23)], 1e0) AS one, list_contains([0.99999999999999991611392::DECIMAL(38, 23)], 1e0) AS below_one
+----
+near boolean  not_near boolean  one boolean  below_one boolean
+true          false             true         false
+
+# A constant with more digits after the point than the elements have is equal to none of them, and one that is too large for
+# their type neither.
+query
+SELECT i, list_contains(l, 2.55) AS contains, list_contains(l, 2.50) AS half, list_contains(l, 12345678901234567890) AS large
+FROM (SELECT i, l FROM decimals WHERE i > 5 UNION ALL SELECT 8, NULL UNION ALL SELECT 9, []) t ORDER BY i
+----
+i int64  contains boolean  half boolean  large boolean
+6        false             false         false
+7        false             true          false
+8        NULL              NULL          NULL
+9        false             false         false
+
+query
+SELECT i, MAP(l, [i])[2.55] AS none, MAP(l, [i])[2.50] AS half FROM decimals WHERE i > 5 ORDER BY i
+----
+i int64  none int64  half int64
+6        NULL        NULL
+7        NULL        7
+
+# The largest numbers of a type have an equal, and those that are larger than all of them, infinite or no number have none.
+query
+SELECT x, list_contains([-2147483648, 2147483647]::INTEGER[], x) AS narrow, list_contains([-9223372036854775808, i], x) AS whole,
+       list_contains([9223372036854775807, i], x) AS largest, list_contains([18446744073709551615::UBIGINT, i::UBIGINT], x) AS unsigned,
+       list_contains([99999999999999999999999999999999999999::DECIMAL(38, 0), i::DECIMAL(38, 0)], x) AS decimals,
+       list_contains(['0.99999999999999999999999999999999999999'::DECIMAL(38, 38), 0::DECIMAL(38, 38)], x) AS fractions
+FROM (VALUES (1, -9223372036854775808e0), (1, 18446744073709551616e0), (1, 9223372036854775808e0), (1, 1e19), (1, 1e18), (1, -2147483648e0),
+      (1, 1e38), (1, 1e0), (1, 1e300), (1, -1e300), (1, 'infinity'::DOUBLE),
+      (1, 'nan'::DOUBLE)) AS t(i, x) ORDER BY x
+----
+x float64               narrow boolean  whole boolean  largest boolean  unsigned boolean  decimals boolean  fractions boolean
+-1e+300                 false           false          false            false             false             false
+-9.223372036854776e+18  false           true           false            false             false             false
+-2147483648.0           true            false          false            false             false             false
+1.0                     false           true           true             true              true              true
+1e+18                   false           false          false            false             false             false
+9.223372036854776e+18   false           false          true             false             false             false
+1e+19                   false           false          false            false             false             false
+1.8446744073709552e+19  false           false          false            true              false             false
+1e+38                   false           false          false            false             true              false
+1e+300                  false           false          false            false             false             false
+inf                     false           false          false            false             false             false
+nan                     false           false          false            false             false             false
+
+# A FLOAT is looked for as a FLOAT, so that 0.1 is found.
+query
+SELECT list_contains([0.1::DECIMAL(3, 1)], 0.1::FLOAT) AS in_decimals, list_contains([0.1::FLOAT], 0.1::DECIMAL(3, 1)) AS in_floats,
+       list_contains([5], 5::FLOAT) AS whole
+----
+in_decimals boolean  in_floats boolean  whole boolean
+true                 true               true
+
+# A day that nanoseconds do not reach is in no list of them, and no key.
+statement ok
+CREATE TABLE moments (id INTEGER, l TIMESTAMP_NS[], m MAP(TIMESTAMP_NS, INTEGER), d DATE, s TIMESTAMP(0))
+
+statement ok
+INSERT INTO moments VALUES
+  (0, [TIMESTAMP_NS '2024-01-01'], MAP([TIMESTAMP_NS '2024-01-01'], [1]), '9999-12-31', '9999-12-31'), (1, [], MAP([]::TIMESTAMP_NS[], []::INTEGER[]), NULL, '1970-01-01'),
+  (2, NULL, NULL, '0001-01-01', '1970-01-01'), (3, [TIMESTAMP_NS '2025-01-01'], MAP([TIMESTAMP_NS '2025-01-01'], [2]), '2025-01-01', '2025-01-01')
+
+# DuckDB says that the day is out of range.
+skipif duckdb
+query
+SELECT id, list_contains(l, DATE '9999-12-31') AS a, m[DATE '9999-12-31'] AS b, list_contains(l, DATE '2025-01-01') AS c, m[DATE '2025-01-01'] AS d,
+       list_contains(l, d) AS e, m[d] AS f, list_contains(l, s) AS g, m[s] AS h
+FROM moments ORDER BY id
+----
+id int32  a boolean  b int32  c boolean  d int32  e boolean  f int32  g boolean  h int32
+0         false      NULL     false      NULL     false      NULL     false      NULL
+1         false      NULL     false      NULL     false      NULL     false      NULL
+2         NULL       NULL     NULL       NULL     NULL       NULL     NULL       NULL
+3         false      NULL     true       2        true       2        true       2
+
+# What a map gives can be the next key. The value stands in such an expression only once: three times at each of 40 levels would never end.
+query
+SELECT x, m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[m[x]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]] AS v
+FROM (SELECT MAP([1, 2, 3], [2.0::DOUBLE, 1.0, 2.5]) AS m, x FROM (VALUES (1.0::DOUBLE), (3.0), (0.5)) AS t(x)) AS q ORDER BY x
+----
+x float64  v float64
+0.5        NULL
+1.0        1.0
+3.0        NULL
+
+# Keys and values from columns.
+statement ok
+CREATE TABLE words (id INTEGER, k VARCHAR, l VARCHAR[], m MAP(VARCHAR, INTEGER))
+
+statement ok
+INSERT INTO words VALUES (0, 'b', ['a', 'b'], MAP(['a', 'b'], [1, NULL])), (1, 'a', [NULL, 'a'], MAP(['a', 'b'], [2, 3])), (2, 'a', [], MAP([]::VARCHAR[], []::INTEGER[])),
+  (3, NULL, ['a'], MAP(['a'], [4])), (4, 'a', NULL, NULL), (5, 'a word of more than twelve letters', ['b', 'a word of more than twelve letters'], MAP(['b', 'a word of more than twelve letters'], [5, 6]))
+
+query
+SELECT id, list_contains(l, k) AS a, m[k] AS b FROM words ORDER BY id
+----
+id int32  a boolean  b int32
+0         true       NULL
+1         true       2
+2         false      NULL
+3         NULL       NULL
+4         NULL       NULL
+5         true       6
+
+query
+SELECT id, list_contains(l, k) AS a, m[k] AS b FROM words WHERE id % 2 = 1 ORDER BY id
+----
+id int32  a boolean  b int32
+1         true       2
+3         NULL       NULL
+5         true       6
+
+# Whether a map has a key, also with NULL as its value.
+query
+SELECT id, map_contains(m, 'a') AS a, map_contains(m, k) AS own, map_contains(m, NULL) AS none, map_contains(MAP {1: 'x', 2: NULL}, id) AS number
+FROM (VALUES (1, MAP {'a': 1, 'b': NULL}, 'b'), (2, MAP {}, 'a'), (3, NULL, 'a'), (4, MAP {'b': 2}, NULL)) AS v(id, m, k) ORDER BY id
+----
+id int64  a boolean  own boolean  none boolean  number boolean
+1         true       true         NULL          true
+2         false      false        false         true
+3         NULL       NULL         NULL          false
+4         false      NULL         NULL          false
+
+query
+SELECT map_contains(MAP {DATE '2026-01-01': 1}, '2026-01-01') AS a, map_contains(MAP {1.5: 1}, 1.50) AS b, map_contains(MAP {[1, 2]: 1}, [1, 2]) AS c, map_contains(MAP {}, 1) AS d, map_contains(MAP {'A': 1}, 'a') AS e
+----
+a boolean  b boolean  c boolean  d boolean  e boolean
+true       true       true       false      false
+
+query
+SELECT map_contains(MAP {}, DATE '2026-01-01') AS a, map_contains(MAP {}, [1]) AS b, map_contains(MAP {}, {'x': 'y'}) AS c, map_contains(MAP {}, 'text') AS d, map_contains(MAP {}, NULL) AS e, map_contains(MAP([], []), 1.5) AS f, map_contains(MAP {}, k) AS g FROM (VALUES (TIME '10:00:00')) AS t(k)
+----
+a boolean  b boolean  c boolean  d boolean  e boolean  f boolean  g boolean
+false      false      false      false      false      false      false
+
+# So does a part of a key that has no type.
+query
+SELECT map_contains(MAP {[NULL]: 1}, [NULL::DATE]) AS a, map_contains(MAP {[NULL]: 1}, [DATE '2026-01-01']) AS b, map_contains(MAP {[]: 1}, ['x']) AS c, map_contains(MAP {{'x': NULL, 'y': 1}: 1}, {'x': NULL::DATE, 'y': 1}) AS d, map_contains(MAP {[NULL]: 1}, [NULL]) AS e
+----
+a boolean  b boolean  c boolean  d boolean  e boolean
+true       false      false      true       true
+
+# The keys and values of a map without types take them from what they meet, too.
+query
+SELECT map_keys(MAP {})::DATE[] AS a, map_values(MAP {})::TEXT[] AS b, map_values(MAP {'a': NULL})::DATE[] AS c, coalesce(map_values(MAP {'a': NULL}), ['x']) AS d, map_keys(MAP {'a': NULL}) AS e, map_values(MAP {'a': NULL, 'b': 2})::DOUBLE[] AS f, list_contains(map_keys(MAP {}), 'x') AS g
+----
+a list<item: date32>  b list<item: utf8>  c list<item: date32>  d list<item: utf8>  e list<item: utf8>  f list<item: float64>  g boolean
+[]                    []                  [NULL]                [NULL]              ["a"]               [NULL, 2.0]            false
+
+statement error Type
+SELECT map_contains([1], 1)
+----
+MAP_CONTAINS requires a map
+
+statement error Invalid
+SELECT map_contains(MAP {'a': 1})
+----
+MAP_CONTAINS requires 2 arguments

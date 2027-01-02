@@ -11,11 +11,14 @@ extra_css = ["stylesheets/extra.css"]
 nav = [
   { "Get Started" = [
     { "Overview" = "index.md" },
+    { "Quickstart" = "quickstart.md" },
     { "Install" = "installation.md" },
+    { "Built by coding agents" = "built-by-agents.md" },
     { "Contribute" = "contribute.md" },
   ]},
   { "Guides" = [
     { "SQL" = "sql.md" },
+    { "Command line" = "command.md" },
     { "Python" = "python.md" },
     { "ADBC" = "adbc.md" },
     { "C++" = "cpp.md" },
@@ -23,8 +26,18 @@ nav = [
     { "Vortex" = "vortex.md" },
     { "Profiling" = "profiling.md" },
   ]},
+  { "Sancho (experimental)" = [
+    { "Introduction" = "sancho/index.md" },
+    { "Coming from SQL" = "sancho/from-sql.md" },
+    { "Time series and windows" = "sancho/time.md" },
+    { "Built-in functions" = "sancho/functions.md" },
+    { "User-defined functions" = "sancho/reuse.md" },
+    { "Language reference" = "sancho/reference.md" },
+    { "Errors and diagnostics" = "sancho/errors.md" },
+  ]},
   { "Reference" = [
     { "Benchmarks" = "benchmarks.md" },
+    { "Benchmark details" = "benchmarks-details.md" },
     { "Semantics & Limits" = "semantics.md" },
     { "Changelog" = "changelog.md" },
   ]},
@@ -93,6 +106,15 @@ base_url = "."
 full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
-Start = ["index.md", "installation.md", "contribute.md"]
+Start = ["index.md", "quickstart.md", "installation.md", "built-by-agents.md", "contribute.md"]
 Queries = ["python.md", "sql.md", "adbc.md", "cpp.md", "parquet.md", "vortex.md", "profiling.md"]
-Reference = ["benchmarks.md", "semantics.md", "changelog.md"]
+"Sancho (experimental query language)" = [
+  { "sancho/index.md" = "Start here: core concepts, small examples, running and checking programs from Python, C++, and ADBC." },
+  { "sancho/from-sql.md" = "Side-by-side SQL and Sancho queries for filters, joins, grouping, subqueries, windows, and parameters." },
+  { "sancho/time.md" = "Time series: point-in-time lookups, bars, moving averages, rolling windows, look-ahead checks, hindsight, late data, and time zones." },
+  { "sancho/functions.md" = "All built-in functions with signatures, types, missing-value rules, tested examples, and SQL equivalents." },
+  { "sancho/reuse.md" = "User-defined functions, table definitions and measures, reusable table templates, and program parameters." },
+  { "sancho/reference.md" = "Complete language rules: types, roles, tables, lookups, windows, operators, missing values, SQL interop, grammar." },
+  { "sancho/errors.md" = "Error messages, check_sancho diagnostic fields, and how to fix each mistake." },
+]
+Reference = ["benchmarks.md", "benchmarks-details.md", "semantics.md", "changelog.md"]

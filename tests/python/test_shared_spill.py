@@ -49,18 +49,19 @@ def run(rows, query, tmp_path, workers, limit):
 PART = "WITH p AS (SELECT *, row_number() OVER (ORDER BY id) AS n FROM t)"
 
 
-@pytest.mark.parametrize("workers", [1, 4])
-@pytest.mark.parametrize("query", [
-    f"{PART} SELECT * FROM p WHERE n <= (SELECT max(n) - 5 FROM p) ORDER BY id",
-    f"{PART} SELECT a.id, b.text, b.list, b.pair FROM p a JOIN p b ON a.n = b.n + 1 WHERE a.id % 10 = 0 ORDER BY a.id",
-    f"{PART} SELECT (SELECT count(*) FROM p) AS n, (SELECT count(*) FROM p WHERE flag) AS flags, (SELECT sum(price) FROM p) AS s",
-    f"{PART} SELECT id, text FROM p WHERE n > (SELECT avg(n) FROM p) AND text IS NOT NULL ORDER BY id LIMIT 50",
-], ids=["all columns", "join", "counts", "limit"])
-def test_same_rows_as_in_memory(rows, query, workers, tmp_path):
-    expected, _ = run(rows, query, tmp_path, workers, "256 MiB")
-    actual, spilled = run(rows, query, tmp_path, workers, "2 MiB" if "avg" in query or "count" in query else "3 MiB")
-    assert spilled and actual.equals(expected)
-    assert actual.schema.equals(expected.schema, check_metadata=True)
+def test_same_rows_as_in_memory(rows, tmp_path, subtests):
+    for query, limit in [
+        (f"{PART} SELECT * FROM p WHERE n <= (SELECT max(n) - 5 FROM p) ORDER BY id", "3 MiB"),
+        (f"{PART} SELECT a.id, b.text, b.list, b.pair FROM p a JOIN p b ON a.n = b.n + 1 WHERE a.id % 10 = 0 ORDER BY a.id", "3 MiB"),
+        (f"{PART} SELECT (SELECT max(n) FROM p) AS n, (SELECT count(*) FROM p WHERE flag) AS flags, (SELECT sum(price) FROM p) AS s", "2 MiB"),
+        (f"{PART} SELECT id, text FROM p WHERE n > (SELECT avg(n) FROM p) AND text IS NOT NULL ORDER BY id LIMIT 50", "2 MiB"),
+    ]:
+        for workers in (1, 4):
+            with subtests.test(query=query, workers=workers):
+                expected, _ = run(rows, query, tmp_path, workers, "256 MiB")
+                actual, spilled = run(rows, query, tmp_path, workers, limit)
+                assert spilled and actual.equals(expected)
+                assert actual.schema.equals(expected.schema, check_metadata=True)
 
 
 def test_batches_of_a_stream_count(tmp_path):

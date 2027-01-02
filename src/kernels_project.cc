@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include "kernels_visit.h"
 #include "list_column.h"
+#include "list_series.h"
 #include "nested.h"
 #include "nested_copy.h"
 #include "nested_key.h"
 #include "kernels_output.h"
 #include "profile.h"
+#include "quantile.h"
 #include "range_selection.h"
 #include "scan_predicate.h"
+#include "string_ops_view.h"
 #include <array>
 #include <numeric>
 
@@ -15,7 +18,9 @@ namespace quixote::detail {
 namespace {
 // A comparison of two columns or literals of one type, or of two decimals of
 // any scales, a membership or null test on a column, and a Boolean column
-// cannot fail.
+// cannot fail. None of them computes a value. The right arm of an OR sees only
+// the rows that the left one drops, and the outputs could not use such a value
+// for the others. See KeptResults::SameColumns.
 bool CannotFail(const BoundExpr& e) {
   auto operand = [](const BoundExpr& x) { return x.op == Op::Column || x.op == Op::Literal; };
   auto decimal = [](const BoundExpr& x) { return x.type.id() == TypeId::Decimal128; };
@@ -70,14 +75,153 @@ std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Colu
 uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<const Column> input,
                 uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active, bool all) {
   CheckStack();
-  if (predicate.op == Op::Equal || predicate.op == Op::NotEqual) {
-    auto* field = predicate.left.get();
-    auto* literal = predicate.right.get();
-    if (field->op == Op::Literal) std::swap(field, literal);
+  if (const auto test = TextComparison::Bind(predicate)) {
+    const auto& column = input[test->column];
+    if (Dictionary(column)) {
+      if (test->literal.empty() && column.children->dictionary_identity &&
+          column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire)) {
+        const uint64_t cached = column.children->dictionary_identity->empty_info.load(std::memory_order_acquire);
+        if (cached || active >= column.children->length) {
+          const auto [empty_count, empty_code] = DictionaryEmptyInfo(*column.children);
+          if (empty_count <= 1) {
+            const bool want_empty = predicate.op == Op::Equal;
+            const auto* validity = column.validity.size()
+                ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+            const auto base = column.offset + begin;
+            if (empty_count == 0) {
+              if (want_empty) return 0;
+              if (!validity) {
+                if (all) std::iota(rows, rows + active, uint32_t{0});
+                return active;
+              }
+              uint64_t selected = 0;
+              for (uint64_t j = 0; j < active; ++j) {
+                const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+                const bool keep = bits::GetBit(validity, base + row);
+                rows[selected] = row;
+                selected += keep;
+              }
+              return selected;
+            }
+            const auto* numbers = column.values.data() + base * sizeof(uint32_t);
+            uint64_t selected = 0;
+            if (!validity) {
+              for (uint64_t j = 0; j < active; ++j) {
+                const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+                uint32_t code;
+                std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+                rows[selected] = row;
+                selected += (code == empty_code) == want_empty;
+              }
+            } else {
+              for (uint64_t j = 0; j < active; ++j) {
+                const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+                if (!bits::GetBit(validity, base + row)) continue;
+                uint32_t code;
+                std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+                rows[selected] = row;
+                selected += (code == empty_code) == want_empty;
+              }
+            }
+            return selected;
+          }
+        }
+      }
+      const auto* dict = Dictionary(column);
+      const bool want_eq = predicate.op == Op::Equal;
+      const auto lit_len = static_cast<int64_t>(test->literal.size());
+      const char* lit_data = test->literal.data();
+      if (dict->offset_width == 4 && !column.validity.size() && !dict->validity.size()) {
+        const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
+        const auto* offsets = dict->offsets.data();
+        const auto* bytes = reinterpret_cast<const char*>(dict->values.data());
+        const auto match_codes = [&](auto&& eq_bytes) -> std::pair<uint32_t, uint32_t> {
+          const uint64_t entries = column.children->length;
+          if (!entries || entries > active * 2 || !column.children->dictionary_identity ||
+              !column.children->dictionary_identity->offsets_valid.load(std::memory_order_acquire))
+            return {2, 0};
+          const int64_t total_end = StringOffset(offsets, entries, 4);
+          if (total_end < 0 || static_cast<uint64_t>(total_end) > dict->values.size()) return {2, 0};
+          uint32_t count_found = 0, found_code = 0;
+          int32_t start;
+          std::memcpy(&start, offsets, sizeof(int32_t));
+          for (uint64_t i = 0; i < entries; ++i) {
+            int32_t end;
+            std::memcpy(&end, offsets + (i + 1) * sizeof(int32_t), sizeof(int32_t));
+            if (static_cast<int64_t>(end) - start == lit_len && eq_bytes(bytes + start)) {
+              found_code = static_cast<uint32_t>(i);
+              if (++count_found > 1) return {2, 0};
+            }
+            start = end;
+          }
+          return {count_found, found_code};
+        };
+        auto run = [&](auto&& eq_bytes) {
+          const auto [found_count, found_code] = match_codes(eq_bytes);
+          if (found_count == 0) {
+            if (want_eq) return uint64_t{0};
+            if (all) std::iota(rows, rows + active, uint32_t{0});
+            return active;
+          }
+          if (found_count == 1) {
+            uint64_t selected = 0;
+            for (uint64_t j = 0; j < active; ++j) {
+              const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+              uint32_t code;
+              std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+              rows[selected] = row;
+              selected += ((code == found_code) == want_eq);
+            }
+            return selected;
+          }
+          uint64_t selected = 0;
+          for (uint64_t j = 0; j < active; ++j) {
+            const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+            uint32_t code;
+            std::memcpy(&code, numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+            int32_t start, end;
+            std::memcpy(&start, offsets + code * sizeof(int32_t), sizeof(int32_t));
+            std::memcpy(&end, offsets + (code + 1) * sizeof(int32_t), sizeof(int32_t));
+            const bool eq = (static_cast<int64_t>(end) - start == lit_len) && eq_bytes(bytes + start);
+            rows[selected] = row;
+            selected += (eq == want_eq);
+          }
+          return selected;
+        };
+        if (lit_len == 0) return run([](const char*) { return true; });
+        if (lit_len == 1) {
+          const char c = lit_data[0];
+          return run([c](const char* p) { return p[0] == c; });
+        }
+        if (lit_len == 2) {
+          uint16_t lit;
+          std::memcpy(&lit, lit_data, 2);
+          return run([lit](const char* p) { uint16_t v; std::memcpy(&v, p, 2); return v == lit; });
+        }
+        if (lit_len == 4) {
+          uint32_t lit;
+          std::memcpy(&lit, lit_data, 4);
+          return run([lit](const char* p) { uint32_t v; std::memcpy(&v, p, 4); return v == lit; });
+        }
+        if (lit_len == 8) {
+          uint64_t lit;
+          std::memcpy(&lit, lit_data, 8);
+          return run([lit](const char* p) { uint64_t v; std::memcpy(&v, p, 8); return v == lit; });
+        }
+        return run([lit_data, n = static_cast<size_t>(lit_len)](const char* p) { return std::memcmp(p, lit_data, n) == 0; });
+      }
+      const StringColumnView texts(column);
+      uint64_t selected = 0;
+      for (uint64_t j = 0; j < active; ++j) {
+        const auto row = all ? static_cast<uint32_t>(j) : rows[j];
+        const auto text = texts.Get(begin + row);
+        rows[selected] = row;
+        selected += text && ((*text == test->literal) == want_eq);
+      }
+      return selected;
+    }
     // Equality with an empty string needs only the two offsets and validity.
-    if (field->op == Op::Column && field->type.has_byte_offsets() &&
-        literal->op == Op::Literal && literal->text.empty()) {
-      const auto& column = input[field->column];
+    if (test->literal.empty()) {
       const auto* offsets = column.offsets.data();
       const auto* validity = column.validity.size() ?
           reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
@@ -106,16 +250,16 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
                        column.offset + begin);
   }
   if (auto range = BindIntegerRange(predicate, input, begin)) {
-    if (!all) return range->Refine({rows, active});
+    if (!all) return range->Refine({rows, static_cast<size_t>(active)});
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows),
                         [&](size_t row, unsigned n) { return range->Mask(row, n); });
   }
   const bool pair = predicate.left && predicate.right &&
       predicate.left->op == Op::Column && predicate.right->op == Op::Column;
-  const bool text = (predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets();
+  const bool text = ((predicate.op == Op::Equal || predicate.op == Op::NotEqual) && predicate.left->type.has_byte_offsets()) || IsTextRange(predicate);
   if (pair || text || predicate.op == Op::And || predicate.op == Op::Or ||
       predicate.op == Op::Not || predicate.op == Op::IsIn) {
-    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, active}, all))
+    if (auto matched = SelectCompound(predicate, input, begin, count, {rows, static_cast<size_t>(active)}, all))
       return *matched;
   }
   if ((predicate.op == Op::IsNull || predicate.op == Op::IsNotNull) &&
@@ -181,6 +325,44 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
   });
   return selected;
 }
+
+using Conditions = std::pmr::vector<const BoundExpr*>;
+
+// Narrow() for several conditions after one has failed. That matters only for a row that all the others let through. So
+// such a row stays until they are tested, and then the condition fails after all.
+uint64_t NarrowAgain(KernelScratch& scratch, const Conditions& conditions, std::span<const Column> input,
+                     uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active) {
+  for (const auto* condition : conditions) {
+    if (!active) return 0;
+    if (!CanFailOnAnyRow(*condition)) {
+      active = Narrow(scratch, *condition, input, begin, count, rows, active, false);
+      continue;
+    }
+    scratch.next = 0;
+    const auto passes = Evaluate(scratch, *condition, input, begin, count, Selection{std::span<const uint32_t>(rows, active)});
+    uint64_t kept = 0;
+    for (uint64_t i = 0; i < active; ++i) {
+      const auto row = rows[i];
+      rows[kept] = row;
+      kept += (passes.errors && bits::GetBit(passes.errors, row)) || (IsValid(passes, row) && ReadLane(passes, row) != 0);
+    }
+    active = kept;
+  }
+  for (const auto* condition : conditions)
+    if (active && CanFailOnAnyRow(*condition)) active = Narrow(scratch, *condition, input, begin, count, rows, active, false);
+  return active;
+}
+
+// The parts of the condition that can fail on a row, or those that cannot.
+void AddConditions(const BoundExpr& condition, bool can_fail, Conditions& conditions) {
+  CheckStack();
+  if (condition.op == Op::And) {
+    AddConditions(*condition.left, can_fail, conditions);
+    AddConditions(*condition.right, can_fail, conditions);
+  } else if (CanFailOnAnyRow(condition) == can_fail) {
+    conditions.push_back(&condition);
+  }
+}
 }  // namespace
 
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
@@ -191,9 +373,10 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   ProfileScope filter_scope(filter);
   if (selection.size() < count) {
     // Discard old indices and reserve directly; growth must not double scratch capacity.
+    const auto needed = CheckedSize(count);
     selection.clear();
-    selection.reserve(count);
-    selection.resize(count);
+    selection.reserve(needed);
+    selection.resize(needed);
   }
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
@@ -206,17 +389,63 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
     if (!active) return {};
     all = active == count;
   }
-  for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
-    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), active, all);
-    if (!active) break;
+  auto rest = predicates.subspan(prefix ? prefix->predicates : ranges.predicates);
+  for (; active && !rest.empty(); rest = rest.subspan(1)) {
+    const auto& predicate = *rest.front();
+    // Whether another condition can still drop a row on which this one fails.
+    const bool others = rest.size() > 1 || predicate.op == Op::And;
+    Conditions conditions(scratch.slots.get_allocator().resource());
+    std::pmr::vector<uint32_t> before(conditions.get_allocator().resource());
+    if (others && !all && CanFailOnAnyRow(predicate)) before.assign(selection.begin(), selection.begin() + active);
+    try {
+      active = Narrow(scratch, predicate, input, begin, count, selection.data(), active, all);
+    } catch (const EngineError& error) {
+      // Only an error about a value depends on the row. Those that cannot fail go first now, as they are quicker.
+      if (error.code() != ErrorCode::Invalid || !others || (!all && before.empty())) throw;
+      if (all) std::iota(selection.begin(), selection.begin() + active, uint32_t{0});
+      else std::ranges::copy(before, selection.begin());
+      for (const bool can_fail : {false, true})
+        for (const auto& condition : rest) AddConditions(*condition, can_fail, conditions);
+      return {selection.data(), static_cast<size_t>(NarrowAgain(scratch, conditions, input, begin, count, selection.data(), active))};
+    }
     all = active == count;
   }
-  return {selection.data(), active};
+  return {selection.data(), static_cast<size_t>(active)};
 }
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
                     const Column& column, std::span<const uint32_t> selection, bool preserve_storage) {
   if (field.type.is_nested()) return GatherNested(budget, field.type, column, selection);
+  if (Dictionary(column)) {
+    if (!preserve_storage) {
+      const StringColumnView view(column);
+      return MakeStrings(budget, selection.size(), field.type.offset_width(),
+                         [&](size_t i) { return view.Get(selection[i]); });
+    }
+    if (selection.empty()) {
+      Column empty{{}, {}, 0, 0, {}, column.offset_width};
+      empty.children = column.children;
+      return empty;
+    }
+    auto values = MutableBuffer::Allocate(budget, CheckedSize(selection.size(), sizeof(uint32_t)));
+    auto* out = reinterpret_cast<uint32_t*>(values.data());
+    const auto* src = column.values.data() + column.offset * sizeof(uint32_t);
+    for (size_t i = 0; i < selection.size(); ++i)
+      std::memcpy(out + i, src + static_cast<size_t>(selection[i]) * sizeof(uint32_t), sizeof(uint32_t));
+    Buffer validity;
+    if (column.validity.size()) {
+      auto bits = MutableBuffer::Allocate(budget, (selection.size() + 7) / 8);
+      std::memset(bits.data(), 0, bits.size());
+      const auto* valid_src = reinterpret_cast<const uint8_t*>(column.validity.data());
+      auto* valid_out = reinterpret_cast<uint8_t*>(bits.data());
+      for (size_t i = 0; i < selection.size(); ++i)
+        if (bits::GetBit(valid_src, column.offset + selection[i])) valid_out[i >> 3] |= uint8_t(1u << (i & 7));
+      validity = std::move(bits).Freeze();
+    }
+    Column gathered{std::move(values).Freeze(), std::move(validity), 0, 0, {}, column.offset_width};
+    gathered.children = column.children;
+    return gathered;
+  }
   if (field.type.has_byte_offsets())
     return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};
@@ -267,17 +496,90 @@ Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& fie
   return output.Finish();
 }
 
+namespace {
+// The column in which a field of a struct is stored, if it can stand for the field in these rows: no struct is NULL there,
+// or the fields have no NULLs of their own and those of the structs can take their place.
+std::optional<Column> StoredField(const BoundExpr& expr, std::span<const Column> input, uint64_t begin, uint64_t count) {
+  if (expr.op == Op::Column) return input[expr.column];
+  if (expr.op != Op::StructField) return {};
+  const auto structs = StoredField(*expr.left, input, begin, count);
+  if (!structs || !structs->children) return {};
+  auto field = structs->children->columns[expr.column];
+  const auto* valid = structs->validity.size() ? reinterpret_cast<const uint8_t*>(structs->validity.data()) : nullptr;
+  bool all = true;
+  for (uint64_t row = 0; valid && all && row < count; row += 64) {
+    const auto rows = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
+    all = !(~ValidityMask(valid, structs->offset + begin + row, rows) << (64 - rows));
+  }
+  if (!all) {
+    if (field.validity.size() || field.offset) return {};
+    field.validity = structs->validity;
+  }
+  field.offset += structs->offset;
+  return field;
+}
+}  // namespace
+
+// For ChosenText() of a column that holds numbers of dictionary entries: the numbers stay, and only the rows that are NULL are new.
+// Text itself is copied, because a result must not take along that of the rows which the condition rejects.
+static Column ChooseNumbers(const std::shared_ptr<QueryBudget>& budget, KernelScratch& scratch, const Field& field, const BoundExpr& expr,
+                            std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) {
+  scratch.next = 0;
+  Vector holds;
+  if (!EvaluateCondition(scratch, *expr.left, input, begin, count, selection, holds)) holds = Evaluate(scratch, *expr.left, input, begin, count, selection);
+  if (const auto row = FirstError(holds, {}, count, selection, false)) ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+  auto column = input[expr.right->column];
+  column.offset += begin;
+  const auto rows = selection ? selection->size() : count;
+  auto validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+  auto* kept = reinterpret_cast<uint8_t*>(validity.data());
+  std::memset(kept, 0, validity.size());
+  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  uint64_t all = 0;
+  VisitValues(holds, [&](auto get) {
+    for (uint64_t i = 0; i < rows; ++i) {
+      const uint64_t row = selection ? (*selection)[i] : i;
+      const bool keep = get(row) && IsValid(holds, row) && (!valid || bits::GetBit(valid, column.offset + row));
+      kept[i / 8] |= static_cast<uint8_t>(keep << (i % 8));
+      all += keep;
+    }
+  });
+  // The bits begin at the first row, so the numbers have to as well.
+  if (selection) column = GatherColumn(budget, field, column, *selection, true);
+  column.values = column.values.Slice(column.offset * sizeof(uint32_t), rows * sizeof(uint32_t));
+  column.offset = 0;
+  column.validity = all < rows ? std::move(validity).Freeze() : Buffer{};
+  return column;
+}
+
 Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
     KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, bool preserve_storage,
-    std::optional<Column> row_positions) {
+    std::optional<Column> row_positions, bool checked, bool takes_numbers) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.values.size() + (row_positions.has_value() ? 1 : 0));
+  std::pmr::vector<uint8_t> passed(plan.values.size() + row_positions.has_value(), resource);
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    passed[c] = expr.op == Op::Column;
+    if (expr.op == Op::StructField) {
+      if (auto column = StoredField(expr, input, begin, count)) {
+        column->offset += begin;
+        passed[c] = true;
+        columns.push_back(filtered ? GatherColumn(budget, plan.schema.fields[c], *column, *selection, true) : std::move(*column));
+        continue;
+      }
+    }
+    if (IsQuantile(expr.op) && expr.left->op == Op::Column && c + 1 < plan.values.size()) {
+      const auto values = ColumnVector(expr.left->type, input[expr.left->column], begin);
+      if (const auto n = ProjectQuantiles(budget, plan, c, values, count, selection, columns, scratch.query)) {
+        c += n - 1;
+        continue;
+      }
+    }
     if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey) {
       scratch.next = 0;
       const auto values = Evaluate(scratch, *expr.left, input, begin, count, selection);
@@ -288,6 +590,10 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
           DecodeKeys(budget, expr.type, rows, [&](size_t i) -> StringValue {
             return IsValid(values, at(i)) ? ReadString(values, at(i)) : std::nullopt;
           }, scratch.query));
+      continue;
+    }
+    if (expr.op == Op::SeriesParts) {
+      columns.push_back(PackSeriesParts(scratch, budget, expr, input, begin, count, selection));
       continue;
     }
     if (expr.type.is_nested() && expr.op != Op::Column) {
@@ -301,12 +607,17 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       }));
       continue;
     }
+    if (const auto* chosen = ChosenText(expr); chosen && Dictionary(input[chosen->column])) {
+      columns.push_back(ChooseNumbers(budget, scratch, plan.schema.fields[c], expr, input, begin, count, selection));
+      passed[c] = true;
+      continue;
+    }
     if (expr.type.has_byte_offsets() && expr.op != Op::Column) {
       scratch.next = 0;
       // MakeStrings checks the cumulative offsets of the selected output.
       // A final offset-width cast can therefore materialize its operand directly.
       const auto& operand =
-          expr.op == Op::Cast && !(expr.value & 2) && expr.left->type.has_byte_offsets() ? *expr.left : expr;
+          expr.op == Op::Cast && !(expr.value & kCastTries) && expr.left->type.has_byte_offsets() ? *expr.left : expr;
       auto value = Evaluate(scratch, operand, input, begin, count, selection);
       if (const auto row = FirstError(value, {}, count, selection, false))
         ThrowFailure(scratch, operand, input, begin, count, *row);
@@ -334,7 +645,10 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
     }
   }
   if (row_positions) columns.push_back(std::move(*row_positions));
-  return preserve_storage ? MakeSinkBatch(budget, plan.schema, rows, columns) :
-                            MakeBatch(budget, plan.schema, rows, columns);
+  if (checked && !filtered) {
+    return MakeProjectedBatch(budget, plan.schema, rows, columns, passed, preserve_storage || takes_numbers);
+  }
+  return preserve_storage || takes_numbers ? MakeSinkBatch(budget, plan.schema, rows, columns) :
+                                             MakeBatch(budget, plan.schema, rows, columns);
 }
 }  // namespace quixote::detail

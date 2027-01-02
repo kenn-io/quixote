@@ -1,0 +1,8 @@
+input trades
+  price : float
+  series sym : text
+  time ts : instant
+  key sym, ts
+
+table prices: each row of trades
+  keep price

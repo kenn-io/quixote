@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "window.h"
 #include "window_frame.h"
+#include "collected.h"
 #include "nested.h"
 #include "sort.h"
 
@@ -38,6 +39,7 @@ Expr Expr::EwmMeanByTime(int64_t count, std::string unit) const {
   if (count <= 0) throw EngineError(ErrorCode::Invalid, "the half-life of an exponentially weighted mean must be positive");
   return detail::ExprAccess::Make({detail::Op::EwmMean, std::move(unit), 1, Type::Float64, node_, Lit(count).node_});
 }
+Expr Expr::TimeMean() const { return detail::ExprAccess::Make({detail::Op::TimeMean, {}, 0, Type::Float64, node_}); }
 Expr Expr::Lag(int64_t offset, std::optional<Expr> fallback, bool ignore_nulls) const {
   return ReadValue(detail::Op::Lag, node_, offset, ignore_nulls, fallback ? fallback->node_ : nullptr);
 }
@@ -266,16 +268,11 @@ void AccumulateFloatSum(const Vector& view, size_t local, size_t count, Aggregat
 template <class T, bool IsMax>
 void AccumulateIntExtremum(const Vector& view, size_t local, size_t count, AggregateState& state) {
   const auto* src = view.values + (view.offset + local) * sizeof(T);
-  bool has = state.extremum.valid;
-  T best = has ? static_cast<T>(state.extremum.value) : T{};
+  T best{};
+  uint64_t valid = 0;
   if (!view.validity) {
-    size_t i = 0;
-    if (!has) {
-      std::memcpy(&best, src, sizeof(T));
-      has = true;
-      i = 1;
-    }
-    for (; i < count; ++i) {
+    std::memcpy(&best, src, sizeof(T));
+    for (size_t i = 1; i < count; ++i) {
       T v;
       std::memcpy(&v, src + i * sizeof(T), sizeof(T));
       if constexpr (IsMax) {
@@ -284,27 +281,23 @@ void AccumulateIntExtremum(const Vector& view, size_t local, size_t count, Aggre
         if (v < best) best = v;
       }
     }
-    state.extremum.value = static_cast<Int128>(best);
-    state.extremum.valid = true;
-    state.acc.count += count;
-    return;
-  }
-  uint64_t valid = 0;
-  for (size_t i = 0; i < count; ++i) {
-    if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
-    T v;
-    std::memcpy(&v, src + i * sizeof(T), sizeof(T));
-    if (!has || (IsMax ? (v > best) : (v < best))) {
-      best = v;
-      has = true;
+    valid = count;
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      if (!bits::GetBit(view.validity, view.offset + local + i)) continue;
+      T v;
+      std::memcpy(&v, src + i * sizeof(T), sizeof(T));
+      if (!valid || (IsMax ? (v > best) : (v < best))) best = v;
+      ++valid;
     }
-    ++valid;
   }
-  if (has) {
-    state.extremum.value = static_cast<Int128>(best);
-    state.extremum.valid = true;
-  }
+  if (!valid) return;
   state.acc.count += valid;
+  // The batches of a decimal can differ in width, and what an earlier one had may not fit a T.
+  const auto found = static_cast<Int128>(best);
+  if (state.extremum.valid && (IsMax ? found <= state.extremum.value : found >= state.extremum.value)) return;
+  state.extremum.value = found;
+  state.extremum.valid = true;
 }
 
 template <class Float, bool IsMax>
@@ -519,7 +512,7 @@ Type TypeOf(const Schema& input, const WindowFunction& function) {
 bool RepeatsText(const Schema& input, const WindowFunction& function) {
   if (!TypeOf(input, function).has_byte_offsets()) return false;
   switch (function.op) {
-    case Op::Min: case Op::Max: case Op::FirstValue: case Op::LastValue: case Op::NthValue: return true;
+    case Op::Min: case Op::Max: case Op::FirstValue: case Op::LastValue: case Op::NthValue: case Op::FirstKept: case Op::QuantileDisc: return true;
     case Op::Lag: case Op::Lead: return function.ignore_nulls;
     default: return false;
   }
@@ -640,8 +633,7 @@ uint64_t LongestText(const Column& column, size_t rows) {
 
 // The working memory that the query has left.
 uint64_t MemoryLeft(const QueryBudget& budget) {
-  const auto& state = *budget.state();
-  return state.limit - std::min(state.limit, state.used.load(std::memory_order_relaxed));
+  return budget.state()->Room();
 }
 
 class WindowState {
@@ -659,6 +651,14 @@ class WindowState {
     }
     if (std::ranges::any_of(spec_.functions, WindowFrames::Handles))
       frames_.emplace(resource_, budget_, input_.schema, spec_, frame_block_bits);
+  }
+
+  // Lets a batch have up to `rows` rows, for a range that has room for all of its results. Each batch takes its turn at
+  // the locks of the steps after the window, and wakes threads. A text can be long, and a frame much work for each row.
+  void AllowBatches(size_t rows) {
+    const auto flat = [](const Field& field) { return !field.type.has_byte_offsets() && !field.type.is_nested(); };
+    if (!frames_ && std::ranges::all_of(std::span(plan_.schema.fields).last(spec_.functions.size()), flat))
+      batch_rows_ = std::max(rows, quantum);
   }
 
   InvokeResult Invoke(QueryState& query, OutputState& output) {
@@ -724,7 +724,16 @@ class WindowState {
   // The rows of the next batch.
   size_t NextRows() const {
     const size_t b = RangeIndex(starts_, position_);
-    return std::min({quantum, size_t(batches_[b].num_rows() - (position_ - starts_[b])), ReadyRows() - position_});
+    return std::min({batch_rows_, size_t(batches_[b].num_rows() - (position_ - starts_[b])), ReadyRows() - position_});
+  }
+
+  // As many of `rows` as take a quarter of the memory that is left, if each result were as large as the longest string so
+  // far allows.
+  size_t RowsThatFit(size_t rows) const {
+    uint64_t row = 0;
+    for (const auto bytes : result_bytes_)
+      if (bytes != SIZE_MAX) row += bytes;
+    return std::clamp<uint64_t>(MemoryLeft(*budget_) / 4 / std::max<uint64_t>(row, 1), 1, rows);
   }
 
   // Whether the output may get another batch before the last ones have left. A result can repeat a
@@ -1013,7 +1022,7 @@ class WindowState {
     if (fn.op == Op::Avg || output == Type::Float64)
       return {FinishExtended(*fn.aggregate, state.acc, &state.wide, {})};
     Int128 sum;
-    if (!state.wide.Get(output, sum)) throw EngineError(ErrorCode::Invalid, "window sum overflow");
+    if (!state.wide.Get(output, sum)) ThrowWindowSum(fn, output);
     return {sum};
   }
 
@@ -1030,7 +1039,7 @@ class WindowState {
       return {FinishExtended(*fn.aggregate, acc, &wide, {})};
     }
     Int128 sum;
-    if (!wide.Get(output, sum)) throw EngineError(ErrorCode::Invalid, "window sum overflow");
+    if (!wide.Get(output, sum)) ThrowWindowSum(fn, output);
     return {sum};
   }
 
@@ -1418,7 +1427,7 @@ class WindowState {
     const size_t b = RangeIndex(starts_, position_);
     const auto& batch = batches_[b];
     const auto offset = position_ - starts_[b];
-    if (emit_count_ == 0) emit_count_ = NextRows();
+    if (emit_count_ == 0) emit_count_ = RowsThatFit(NextRows());
     const auto count = emit_count_;
     const size_t original = plan_.schema.fields.size() - spec_.functions.size();
     if (columns_.empty() && next_cell_ == 0) {
@@ -1488,6 +1497,7 @@ class WindowState {
   }
 
   static constexpr size_t quantum = 4096;
+  size_t batch_rows_ = quantum;
   static constexpr size_t kMeasuredRows = 32768;  // In one step of Measure().
   static constexpr size_t kBatchesInOneCall = 32;  // Of `quantum` rows, by Invoke().
   // Bits of changed_: the row starts a peer group, and it starts a partition.
@@ -1570,9 +1580,12 @@ class WindowRanges {
     {
       ProfileScope work(output.op, span_);
       if (job.state->CanEmit())
-        if (auto batch = job.state->Emit(query)) job.ready.push_back(std::move(*batch));
+        if (auto batch = job.state->Emit(query)) {
+          job.ready_rows += batch->num_rows();
+          job.ready.push_back(std::move(*batch));
+        }
       if (!job.state->CanEmit()) job.state.reset();
-      else if (!job.at_once && job.ready.size() < job.batches) return InvokeResult::Ready;
+      else if (!job.at_once && job.ready_rows < job.rows) return InvokeResult::Ready;
     }
     return HandOver(query, output, job);
   }
@@ -1590,8 +1603,8 @@ class WindowRanges {
     // Results leave batch by batch, not after the whole range. That is for short memory: it needs
     // less, and wakes the consumer more often.
     bool at_once = false;
-    // Otherwise they leave after so many. The consumer of a large range need not wait for its end.
-    size_t batches = SIZE_MAX;
+    // Otherwise they leave after so many rows. The consumer of a large range need not wait for its end.
+    size_t rows = SIZE_MAX, ready_rows = 0;
     bool prepared = false, serial = false, last = false;
     // Whether the results are on their way out, and the next one. Only for output that needs no order.
     bool leaving = false;
@@ -1646,6 +1659,7 @@ class WindowRanges {
       if (done.ready.empty()) done.ready.swap(job.ready);
       else std::ranges::move(job.ready, std::back_inserter(done.ready));
       job.ready.clear();
+      job.ready_rows = 0;
       if (!job.state) {
         done.last = std::exchange(job.last, false);
         done.complete = true;
@@ -1667,7 +1681,7 @@ class WindowRanges {
       if (job.leaving) return output.BlockProducer();
     }
     job.ready.clear();
-    job.next = 0;
+    job.next = job.ready_rows = 0;
     if (job.state) return InvokeResult::Ready;
     {
       std::lock_guard lock(publish_mutex_);
@@ -1882,13 +1896,13 @@ class PartitionWindows : public WindowRanges {
           batch.emplace(std::move(next));
         }
         promised_ += job.promised = *promise;
-        job.batches = tail_rows_ > 2 * chunk_ ? kBatches : SIZE_MAX;
+        job.rows = tail_rows_ > 2 * chunk_ ? kRows : SIZE_MAX;
         TakeTail(job);
         Collect(std::move(*batch));
       }
     } else if (issued) {
       job.last = true;
-      job.batches = kBatches;
+      job.rows = kRows;
       TakeTail(job);
     }
     if (issued) job.ordinal = issued_++;
@@ -1903,6 +1917,7 @@ class PartitionWindows : public WindowRanges {
     // Input without rows still has to end.
     if (job.input.empty()) return HandOver(query, output, job);
     job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
+    job.state->AllowBatches(chunk_);
     (void)Prepare(query, job);
     return InvokeResult::Ready;
   }
@@ -1921,7 +1936,9 @@ class PartitionWindows : public WindowRanges {
     return true;
   }
 
-  static constexpr size_t kBatches = 8;
+  // Of a range with a large partition. Each time they leave, all threads wake, although a cheap step after the window is
+  // done with them in microseconds.
+  static constexpr size_t kRows = 262144;
 
   // What a range with this batch and those before it needs beyond what each range has anyway. Null
   // if that is not there, or not enough for the ranges of all contexts besides it.
@@ -2129,6 +2146,7 @@ class RowWindows : public WindowRanges {
           for (const auto& one : std::span(held_).first(held)) bytes += TextBytes(one, one.num_rows());
           need_ = std::max(need_, bytes);
           job.at_once = Room() / 2 < need_;
+          if (!job.at_once) job.state->AllowBatches(chunk_);
           job.prepared = !needs_.totals && !needs_.peers && !partitioned_;
         }
         rows_ = chunk_;
@@ -2305,6 +2323,8 @@ bool HasFlatColumns(const Schema& input, const BoundPlan& plan) {
 }
 }  // namespace
 
+bool HasSecondColumn(Op op) { return op == Op::FirstKept || IsPairStatistic(op); }
+
 bool IgnoresOrder(const Schema& input, const WindowFunction& function) {
   switch (function.op) {
     case Op::CountRows: case Op::Count: case Op::CountDistinct: return true;
@@ -2353,7 +2373,7 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       ProfileScope init(output->op);
       auto budget = query.budget();
       auto resource = std::make_shared<BudgetResource>(budget);
-      const auto limit = budget->state()->limit;
+      const uint64_t limit = budget->state()->limit;
       const auto rows = needs ? RowWindows::RangeRows(needs->reach, chunk) : chunk;
       const auto bytes = eligible ? WindowRanges::RangeBytes(limit, *input, *plan, rows) : 0;
       if (eligible && needs)

@@ -64,6 +64,7 @@ QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile
 // A column of a table, whatever its files call it.
 struct ParquetColumn {
   std::string name;
+  // The unit of a Duration has to be the one that a file notes, as nothing is converted. A file that notes none has this one.
   Type type;
   bool nullable = true;
   // What finds the column in a file: its field ID, and after it those of the fields inside it, depth first,
@@ -81,12 +82,26 @@ struct ParquetScanOptions {
   //   has no IDs is an error: a name could belong to a column that was dropped. ParquetFile::field_ids can tell.
   //   Without IDs, no name may have belonged to another column before.
   // - A file that has a column must have it with this type or a narrower one: an integer with fewer bits and as
-  //   signed or unsigned, Float32 for Float64, or a decimal with fewer digits and the same scale.
+  //   signed or unsigned, Float32 for Float64, or a decimal with fewer digits and the same scale. A UUID in the file
+  //   can be Type::Utf8, as SQL reads it, or Type::Binary() with its 16 bytes.
   // - A struct, list or map must have the same fields inside, whose types can be narrower too. What a file calls
   //   the items of a list and the keys and values of a map does not matter. No map can be one with sorted keys,
   //   which a scan does not check.
   // - A column that is not nullable here is nullable in the query if a file could hold a null.
   std::vector<ParquetColumn> columns = {};
+  // The names of two more columns behind these, if not empty: the place of the file in the list, and that of the row in
+  // its file. So they say which row it is, whatever a query leaves out. Both count from 0, and hidden rows count too. They
+  // are Int64 and not nullable, and never come from a file, whatever its columns are called. Only with `columns`.
+  std::string file_number_column = {}, row_number_column = {};
+  // Read bytes as text where a file does not say what they are. Old writers left that out for texts. A query fails if it
+  // reads such a text that is not valid UTF-8. In `columns`, only those with the type of a text are read so.
+  bool binary_as_string = false;
+  // Without `columns`: read all columns of all files, in the order in which they appear. A column is NULL where a file does not
+  // have it, and gets the type that UNION ALL gives it if the files have several: DOUBLE for BIGINT and DOUBLE. A query fails if
+  // it reads a page with a value that this type does not have, such as 2^53 + 1, also if that row is hidden or filtered out. Without this option, a query that reads a column fails if
+  // the files do not all have it, with one type. Names that differ in upper and lower case only are one column,
+  // unless one of the files has two of them. Then each is a column of its own.
+  bool union_by_name = false;
 };
 // Scan the files of a table. If `columns` are given, `files` can be empty: a table without rows.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options);
@@ -103,6 +118,14 @@ struct ParquetWriteOptions {
   // its own ID and then those of the fields inside it, depth first. A list or a map has the IDs of its element, or of
   // its key and its value, after its own. No ID is negative, and none occurs twice.
   std::vector<std::vector<int32_t>> field_ids = {};
+  // Top-level integer, text or binary columns to write split-block Bloom filters for.
+  // Empty (the default): write no Bloom filters.
+  std::vector<std::string> bloom_filter_columns = {};
+  // Target false positive ratio in (0, 1). Default 0.01 when bloom_filter_columns is non-empty.
+  std::optional<double> bloom_filter_false_positive_ratio = {};
+  // Maximum bitset size in bytes for one column in one row group, rounded down to a power of two
+  // in [32, 8 MiB] (excluding the header). Default 1 MiB when bloom_filter_columns is non-empty.
+  std::optional<uint32_t> bloom_filter_max_bytes = {};
 };
 QUIXOTE_EXPORT void WriteParquet(const Query&, const std::string& path,
     ParquetWriteOptions = {}, ExecutionOptions = {});
@@ -131,6 +154,7 @@ struct ParquetFileInfo {
   uint64_t rows = 0;
   uint64_t bytes = 0;         // Of the whole file.
   uint64_t footer_bytes = 0;  // Of the metadata, without the 8 bytes behind it.
+  uint64_t bloom_filters_omitted = 0;  // Requested column chunks whose Bloom filter did not fit the memory limit.
   std::vector<ParquetColumnInfo> columns = {};
 };
 // Writes one Parquet file to `file`. Waits for a slow one with little memory. A temporary file on the local disk

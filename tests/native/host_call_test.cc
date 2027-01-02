@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Sources and functions of the application can wait for as long as they like. Nothing else waits for them.
-// A test that fails here can also hang, until its time limit. The last name in the output is the one.
+// A test that fails here can also hang, until the watch ends it. The last name in the output is the one.
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -29,6 +29,7 @@
 #include "array_fixture.h"
 #include "c_producer.h"
 #include "controlled_source.h"
+#include "end_if_stuck.h"
 #include "executor.h"
 #include "failing_new.h"
 #include "memory.h"
@@ -40,6 +41,7 @@
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "stack_guard.h"
 
 using namespace quixote;
 using detail::Executor;
@@ -47,6 +49,9 @@ using detail::MakeWaitingThreads;
 
 namespace {
 constexpr uint64_t MiB = 1 << 20;
+// A sanitizer makes a new thread, an exception and most of all a fork far slower. Some tests here do the same many times,
+// and then do so less often.
+constexpr int Rounds(int usual, int sanitized) { return detail::kFrameScale > 1 ? sanitized : usual; }
 using Cells = std::vector<Cell>;
 const Schema kX{{{"x", Type::Int64, false, {}}}, {}};
 
@@ -300,7 +305,7 @@ void WithoutAThreadTheQueryFails() {
   const int needed = Observed::calls;
   CHECK(needed >= 24);
   for (const auto& sql : {join, std::string("SELECT acme_same(x) FROM s0")}) {
-    for (int allowed = 0; allowed < (sql == join ? 24 : 3); ++allowed) {
+    for (int allowed = 0; allowed < (sql == join ? 24 : 3); allowed += sql == join ? Rounds(1, 5) : 1) {
       Observed::allowed = allowed;
       const auto error = Fails([&] { (void)session.Sql(sql).Collect(); });
       CHECK(error.code() == ErrorCode::ResourceLimit);
@@ -348,12 +353,20 @@ struct Quick {
 // While the calls are quick, a thread makes as many of them as the query has already taken. Otherwise each may wait, and
 // has a hand-over of its own.
 void QuickCallsStayOnOneThread() {
-  for (const bool all : {true, false}) {
+  for (const bool all : {true, false}) for (const bool stream : {false, true}) {
     const Quick quick(all);
     auto runtime = Observed::Make({2, 1, 64 * MiB});
     Session session(runtime, 32 * MiB);
-    const auto query = From(session, std::make_shared<Source>(Cells(100, Cell(1)), [] {})).Select({Col("x").Sum()});
-    CHECK(Values(query.Collect()) == Cells{100});
+    const auto source = From(session, std::make_shared<Source>(Cells(100, Cell(1)), [] {}));
+    if (stream) {
+      // The caller could stop this one early. It only gets no further ahead than the caller has got.
+      auto rows = source.Select({Col("x").Add(Lit(int64_t{1}))}).Stream();
+      int count = 0;
+      while (rows.Next()) ++count;
+      CHECK(count == 100);
+    } else {
+      CHECK(Values(source.Select({Col("x").Sum()}).Collect()) == Cells{100});
+    }
     // One, one, two, four and so on, so it is mostly 8. Each time that a thread is held up at the wrong moment, it is one more.
     if (all) CHECK(Observed::calls < 50);
     else CHECK(Observed::calls == 101);
@@ -676,7 +689,7 @@ void ALimitAsksForNoMoreRows() {
 }
 
 void ALongUnionOfSources() {
-  constexpr int kSources = 2'000;
+  constexpr int kSources = Rounds(2'000, 400);
   auto runtime = Observed::Make({4, 1, 256 * MiB});
   Session session(runtime, 128 * MiB);
   std::atomic<int> ended{0};
@@ -875,7 +888,7 @@ void AForkedChildEnds() {
     }
     begun.wait();
     bool ended = true;
-    for (int i = 0; i < 40 && ended; ++i) {
+    for (int i = 0; i < Rounds(40, 8) && ended; ++i) {
       const auto child = fork();
       if (child == 0) {
         alarm(10);
@@ -1227,6 +1240,7 @@ void AnErrorIsToldFirst(bool throws) {
 }  // namespace
 
 int main(int count, char** names) {
+  const EndIfStuck watch(std::chrono::seconds(80));  // Four threads for twenty seconds.
   const std::vector<std::pair<std::string, void (*)()>> tests = {
       {"sessions", AWaitingSourceStopsNoOtherSession},
       {"itself", AQueryDoesNotStopItself},

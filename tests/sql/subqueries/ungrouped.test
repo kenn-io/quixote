@@ -1,0 +1,56 @@
+# A subquery behind GROUP BY reads the groups of the query around it. If it names another column of that query, the
+# error has to say so in every clause, and not that there is no such column.
+
+statement ok
+CREATE TABLE t (a BIGINT, b BIGINT)
+
+statement count 2
+INSERT INTO t VALUES (1, 3), (2, 4)
+
+statement ok
+CREATE TABLE u (a BIGINT, c BIGINT)
+
+statement count 2
+INSERT INTO u VALUES (1, 3), (5, 4)
+
+statement error Invalid
+SELECT (SELECT max(c) + t.b FROM u) AS r FROM t GROUP BY a
+----
+column 't.b' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT a FROM t GROUP BY a HAVING (SELECT max(c) + t.b FROM u) > 0
+----
+column 't.b' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT a FROM t GROUP BY a ORDER BY (SELECT max(c) + t.b FROM u)
+----
+column 't.b' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT DISTINCT ON ((SELECT max(c) + t.b FROM u)) a FROM t GROUP BY a
+----
+column 't.b' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT sum(a) OVER (ORDER BY (SELECT max(c) + t.b FROM u)) AS r FROM t GROUP BY a
+----
+column 't.b' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT sum(a) OVER w AS r FROM t GROUP BY a WINDOW w AS (ORDER BY (SELECT max(c) + t.b FROM u))
+----
+column 't.b' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT a FROM t GROUP BY a QUALIFY row_number() OVER (ORDER BY a) > (SELECT max(c) + t.b FROM u)
+----
+column 't.b' must appear in the GROUP BY clause
+
+# A group is there in each of them.
+query
+SELECT a, (SELECT max(c) + t.a FROM u) AS r FROM t GROUP BY a HAVING (SELECT max(c) + t.a FROM u) > 5 ORDER BY (SELECT max(c) - t.a FROM u)
+----
+a int64  r int64
+2        6

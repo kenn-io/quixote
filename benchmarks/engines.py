@@ -35,11 +35,30 @@ class Configuration:
     options: dict[str, str] = field(default_factory=dict)  # As written after SET.
     keeps: str = "nothing"  # What stays in memory from one query to the next.
     link: str = ""
+    package: str = ""  # What runs in place of the version that bench_<engine>.py pins: a development build, or a wheel of our own.
 
     @property
     def settings(self) -> str:
         return describe(self.options)
 
+    @property
+    def pinned(self) -> str:
+        """What has one version in a set: an engine as its script pins it, or one other package of it."""
+        return self.package or self.engine
+
+    @property
+    def version(self) -> str:
+        """The version of the package, from a requirement (`duckdb==2.1.0`) or the name of a wheel (`duckdb-2.1.0-cp312-abi3-linux_x86_64.whl`)."""
+        name, _, version = self.package.partition("==")
+        return version or (name.rsplit("/", 1)[-1].split("-")[1] if name else "")
+
+    def script(self, benchmark: str) -> list[str]:
+        """The command that runs this engine's script, without its arguments."""
+        return ["uv", "run", "--no-project", *(["--with", self.package] if self.package else []), f"benchmarks/{benchmark}/bench_{self.engine}.py"]
+
+
+# prepare_parquet.py writes the v2 files with the same build.
+DUCKDB_DEV = "duckdb==2.1.0.dev2612211253"
 
 CONFIGURATIONS = {
     "duckdb": Configuration("duckdb", "DuckDB"),
@@ -49,6 +68,16 @@ CONFIGURATIONS = {
         {"parquet_metadata_cache": "true"},
         keeps="footers",
         link="https://duckdb.org/docs/2.0/configuration/overview.html",
+    ),
+    # The next release, as far as it is. It has rows of its own, beside those of the newest release.
+    "duckdb-dev": Configuration("duckdb", "DuckDB development build", package=DUCKDB_DEV),
+    "duckdb-dev-metadata-cache": Configuration(
+        "duckdb",
+        "DuckDB development build (metadata cache)",
+        {"parquet_metadata_cache": "true"},
+        keeps="footers",
+        link="https://duckdb.org/docs/2.0/configuration/overview.html",
+        package=DUCKDB_DEV,
     ),
     "datafusion": Configuration("datafusion", "DataFusion", keeps="up to 50 MB of footers, and statistics"),
     # Two settings from its tuning guide, in 56.0.0 at 64 threads. A larger cache makes TPC-H
@@ -74,13 +103,13 @@ CONFIGURATIONS = {
     # It also remembers how large the hash tables of a join were, and orders the joins of
     # the next run accordingly. That is the default, and both keep it. Two rounds each, with it and without:
     #
-    #   TPC-H SF 100, 64 threads   ClickHouse 26.12.7   33.6, 29.9 s   31.4, 31.4 s
+    #   TPC-H SF 100, 64 threads   ClickHouse 26.12.11  30.2, 30.2 s   31.8, 31.7 s
     #                              chDB 4.6.0           32.0, 31.5 s   33.7, 33.5 s
-    #   TPC-H SF 10, 12 threads    ClickHouse 26.12.7   10.4, 10.3 s   10.8, 10.8 s
+    #   TPC-H SF 10, 12 threads    ClickHouse 26.12.11  10.7, 10.4 s   10.9, 10.9 s
     #                              chDB 4.6.0           10.3, 10.3 s   11.1, 11.1 s
     #
-    # The 33.6 s come from Q09 alone. In some sessions it gets a slower plan with what it remembers,
-    # 5.7 s and not 1.9 s, which 26.12.2 did as well.
+    # In some sessions Q09 alone takes 5.7 s and not 1.9 s with what ClickHouse remembers. With 26.12.7
+    # one of these rounds took 33.6 s for that reason.
     "chdb": Configuration(
         "chdb",
         "chDB",
@@ -117,11 +146,21 @@ CONFIGURATIONS = {
 WITH_CLIENT = {"duckdb", "datafusion"}
 
 
+def has_client(engine: str) -> bool:
+    """Whether our script can be compared with the engine's own client. There is none for a package that the script does not pin."""
+    configuration = CONFIGURATIONS.get(engine)
+    return configuration is not None and configuration.engine in WITH_CLIENT and not configuration.package
+
+
 def configurations_of(engine: str) -> list[str]:
     """The names that bench_<engine>.py accepts, its default first."""
     return [name for name, configuration in CONFIGURATIONS.items() if configuration.engine == engine]
 
 
 def ran_as_configured(engine: str, report: dict) -> bool:
-    """Whether a finished report used the settings that this file gives for the engine now."""
-    return engine not in CONFIGURATIONS or (report.get("settings") or {}).get("options") == CONFIGURATIONS[engine].options
+    """Whether a finished report used the settings and the package that this file gives for the engine now."""
+    if (configuration := CONFIGURATIONS.get(engine)) is None:
+        return True
+    # Without its package the script would run the version that it pins, and the report would have the wrong name.
+    return ((report.get("settings") or {}).get("options") == configuration.options
+            and configuration.version in ("", report.get("version")))

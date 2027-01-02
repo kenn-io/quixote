@@ -17,13 +17,17 @@
 #pragma once
 #include "kernels.h"
 #include "key_runs.h"
+#include "short_texts.h"
 #include "small_keys.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <functional>
 #include <map>
 #include <memory_resource>
 #include <optional>
 #include "group_hash.h"
+#include "growth_room.h"
 #include "swiss_table.h"
 
 namespace quixote::detail {
@@ -40,12 +44,6 @@ inline uint64_t RadixNumericLaneHash(int64_t value, bool valid) noexcept {
   if (!valid) return 0x9e3779b97f4a7c15ULL;
   return __builtin_bswap64(static_cast<uint64_t>(value) * 11400714785074694791ULL);
 }
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-using GroupHash = uint32_t;
-inline uint32_t CombineGroupHashes(uint32_t previous, uint32_t hash) {
-  return previous ^ (hash + 0x9e3779b9u + (previous << 6) + (previous >> 2));
-}
-#else
 using GroupHash = uint64_t;
 
 // Integer multiply/byte-swap and combine adapted from Arrow Hashing64 at the
@@ -58,7 +56,6 @@ inline uint64_t HashGroupKey(uint64_t previous, int64_t value, bool valid) {
   }
   return previous ^ (hash + 0x9e3779b9UL + (previous << 6) + (previous >> 2));
 }
-#endif
 
 // The lookup table stores one 64-bit lane per key. Wider values use local
 // dictionary IDs, translated by value when contexts merge or spill. A decimal
@@ -79,13 +76,20 @@ struct EntryStrings {
 
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r)
-      : keys(r), valid(r), hashes(r), ids(r), entries(r), small_keys(r) {}
+      : keys(r), valid(r), hashes(r), ids(r), entries(r), short_texts(r), small_keys(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
   // After AccumulateGroups, the group of each row that it grouped, in the order of the selection.
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
+  // That of a key if it is for the dictionary of `column`. See EntriesOf.
+  EntryStrings* KnownEntries(size_t key, const Column& column) {
+    if (key >= entries.size()) return nullptr;
+    auto& known = entries[key];
+    return !known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary) ? &known : nullptr;
+  }
+  std::pmr::vector<ShortTexts> short_texts;  // Of each key, if it comes as plain text.
   SmallKeys small_keys;
   RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
   // Whether two keys are single bytes or take few values, which both have a faster way than runs. The first batch finds
@@ -106,6 +110,10 @@ class NumericPartitions {
   void Append(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   void Append(const Batch& partials);
   void Finish();
+  // What so many more rows can allocate at most, whatever their keys are.
+  uint64_t GrowthBytes(uint64_t rows) const;
+  // What a frame takes, however many rows it has.
+  uint64_t FrameBytes() const { return capacity_ + (max_rows_ + 1) * sizeof(int32_t); }
 
   struct Partition {
     explicit Partition(std::pmr::memory_resource* resource) : frames(resource) {}
@@ -146,6 +154,10 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> parallel_headroom_spills{0};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
+// Counts the frames of groups that other contexts than the first one have written to disk.
+std::atomic<size_t>& ParallelSpillFrames();
+// Lets a test hold a context that has collected the values of a batch and has not yet looked at what the next one can add.
+std::function<void()>& AfterCollecting();
 // The decoded text a scan can hold of a column with 32-bit offsets. A test
 // sets less, to let a small budget keep a large table.
 std::atomic<uint64_t>& LargestTextBatch();
@@ -179,18 +191,6 @@ class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, const BoundPlan& plan,
              std::pmr::memory_resource* key_storage);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  void Map(std::span<const int64_t> keys, std::span<const uint8_t> valid,
-           std::span<const uint32_t> hashes, std::span<uint32_t> ids);
-  uint32_t FindOrInsert(std::span<const int64_t> key, std::span<const uint8_t> valid, uint32_t hash) {
-    uint32_t id = 0;
-    Map(key, valid, {&hash, 1}, {&id, 1});
-    return id;
-  }
-  uint32_t FindOne(int64_t value, uint8_t valid) {
-    return FindOrInsert({&value, 1}, {&valid, 1}, HashNumericGroupKey(value, valid));
-  }
-#else
   uint32_t FindOne(int64_t value, uint8_t valid) {
     const auto hash = HashGroupKey(0, value, valid);
     if (slots_.empty()) Grow();
@@ -263,6 +263,9 @@ class GroupState {
   // The hash of group `id`'s key by value: the same for equal keys in any
   // state, whatever IDs the pool gave their strings.
   uint64_t KeyHash(size_t id) const;
+  // How many entries of the aggregate storage each group can take.
+  size_t StoredNumbers() const;
+  size_t StoredTexts() const;
   // Counts the sampled runs in one batch of ordinary lookups. `groups` and
   // `strings` are the sizes of the state and its pool ahead of the batch.
   void ObserveLookups(std::span<const uint32_t> ids, size_t groups, size_t strings);
@@ -275,21 +278,25 @@ class GroupState {
   uint32_t FindInterned(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash, bool sampled);
   // Stores a key with an appended string as a new group.
   uint32_t AppendGroup(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash);
-#endif
   static constexpr size_t small_groups = 16;
   // `accumulating` is the plan whose rows are being added. It differs from
   // `plan` where it has distinct aggregates, which read no rows.
   bool ReuseDecimalColumn(const BoundPlan& accumulating, size_t aggregate);
   void AddDecimals(size_t aggregate, const Vector&, std::span<const uint32_t> ids);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // A nonempty, index-free integer state has strictly increasing, non-null keys.
   std::span<const int64_t> OrderedKeys() const {
     return slots_.empty() && distinct_bits_.empty() ? std::span<const int64_t>(keys_) : std::span<const int64_t>{};
   }
   bool CoversDistinct(const GroupState& other) const {
-    return !distinct_bits_.empty() && (other.size() == 0 ||
-        (!other.distinct_bits_.empty() && distinct_base_ == other.distinct_base_ &&
-         distinct_bits_.size() >= other.distinct_bits_.size()));
+    if (distinct_bits_.empty() || other.size() == 0) return !distinct_bits_.empty();
+    return !other.distinct_bits_.empty() && other.distinct_base_ >= distinct_base_ &&
+        WordsBefore(other) <= distinct_bits_.size() &&
+        other.distinct_bits_.size() <= distinct_bits_.size() - WordsBefore(other);
+  }
+  // How many words these arrays have before the first one of `other`, whose range they cover. Arrays with several blocks
+  // start at a multiple of a block, so their blocks lie on one another.
+  size_t WordsBefore(const GroupState& other) const {
+    return (uint64_t(other.distinct_base_) - uint64_t(distinct_base_)) / 64;
   }
   bool BufferDistinct(std::span<const Column>, uint64_t begin, uint64_t count, Selection, size_t row_limit);
   // Each context interns the texts of packed tuples and so does the merge.
@@ -306,17 +313,28 @@ class GroupState {
   uint64_t EstimatePrefixes() const;
   bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count, bool filtered);
   void ExpandOrderedSums();
+  // Is called before the sums of keys in order become a table, which takes several times as much. It can take them with PutAside().
+  const std::function<void()>* before_expanding = nullptr;
   void PruneOrderedRange(size_t begin, const SumFilter&);
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
+  // Arrays that start take `byte_limit` at most, and `wider_limit` when they become wider, if it is given.
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts, uint64_t input_rows = 0);
-  void MoveBitmapTo(GroupState& empty);
+                       size_t contexts, uint64_t input_rows = 0, std::optional<uint64_t> wider_limit = {});
+  // Moves the bitmap, or the sums of keys in order, to an empty state. The groups of this one begin anew.
+  void PutAside(GroupState& empty);
   void MaterializeDistinct();
-  Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
+  // The keys of so many words of the bitmap, with their counts. `rows` is how many there are, if the caller has counted.
+  Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words, std::optional<size_t> rows = {}) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
+  size_t DistinctRows(size_t begin, size_t words) const;
   // A merge claim covers one block of 16-bit key offsets.
   static constexpr size_t kDenseBlockWords = (size_t{1} << 16) / 64;
+  // A batch from the arrays costs far more than the words that it covers if only a few keys come from a wide range. So it
+  // goes on until it has enough keys. But it ends after so many words, so that others can help and a cancelled query stops
+  // soon.
+  static constexpr size_t kDenseStepWords = 64 * kDenseBlockWords;
+  // `begin` and `count` are words of these arrays. The arrays of the other can lack them.
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   // Counter overflow found while merging a range: key offset and amount.
   using DenseCarries = std::pmr::vector<std::pair<size_t, uint64_t>>;
@@ -326,6 +344,13 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
+  // The most memory that MaterializeDistinct or ExpandOrderedSums and a few new groups take at once. The arrays for the rows
+  // double then, one after the other, and the lookup has at least two places for each.
+  uint64_t MaterializePeak() const {
+    const uint64_t rows = size() + 1;
+    return 3 * rows * (sizeof(int64_t) + sizeof(uint8_t) + sizeof(GroupHash) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
+        std::bit_ceil(2 * rows) * sizeof(uint32_t);
+  }
   // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
   bool FitsDense(const GroupState& hashed) const;
   void AddToDense(const GroupState& hashed);
@@ -344,7 +369,6 @@ class GroupState {
   std::span<const KeyRange> KeyRanges() const { return ranges_; }
   bool MapFixedKeys(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   bool MapBytePairs(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
-#endif
   using Buckets = std::pmr::vector<std::pmr::vector<uint32_t>>;
   uint32_t PartitionHash(std::span<const int64_t> keys, std::span<const uint8_t> valid) const;
   // Rows whose first `prefix` keys agree go to one bucket, unless the hash of
@@ -354,20 +378,23 @@ class GroupState {
   // Adds the hashes of the first `prefix` keys of every `step`th row.
   void SamplePrefixes(size_t prefix, size_t step, std::pmr::vector<uint32_t>& hashes) const;
   size_t PackedRows() const {
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    return 0;
-#else
     return packed_rows_.size();
-#endif
   }
   static const Schema& SpillSchema(const BoundPlan&);
   size_t SpillExtent() const;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  // The most that `rows` more groups can allocate at once, beside the text of
-  // their keys and beside what their aggregates store elsewhere. Nothing if
-  // the groups are not held one entry each.
+  // The most that `rows` more groups can allocate at once, beside their texts
+  // and what aggregates of a list or a struct store. Nothing if the groups are
+  // not held one entry each.
   std::optional<size_t> GrowthBytes(size_t rows) const;
-#endif
+  // The values that Op::Collect keeps, in one string for each group. A string doubles when it is full, and its old bytes are there
+  // until the new ones are. Those of a small string stay in the GroupKeyStorage.
+  struct CollectedRoom {
+    uint64_t more = 0;     // The most by which the state grows with so many bytes of values in so many rows, beside NextBlock().
+    uint64_t largest = 0;  // What the largest string takes.
+    uint64_t merged = 0;   // The most that strings take to which the values of these are appended.
+  };
+  // Nothing if there are so many strings that it takes long to look at each.
+  std::optional<CollectedRoom> RoomForCollected(uint64_t next_bytes, size_t rows) const;
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
@@ -376,6 +403,9 @@ class GroupState {
   // encodes in at most `max_bytes`: at least one group, and none from `end` on.
   size_t FitPartials(size_t begin, size_t end, size_t max_bytes) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
+  // What it takes to add `rows` groups to the arrays of a partition, without the bytes of texts. With `tight` the arrays grow
+  // as ReserveMore lets them.
+  ArrayGrowth GrowthOfPartition(size_t rows, bool tight) const;
   // Makes room for the keys and aggregates of this many groups.
   void Reserve(size_t groups);
   // Makes room for that many more groups, growing by an eighth and not to twice the
@@ -383,8 +413,25 @@ class GroupState {
   void ReserveMore(size_t groups);
   // The memory of those arrays.
   size_t ReservedBytes() const;
-  // Gives back the room of the groups that KeepTopK dropped.
-  void ShrinkToFit();
+  // How many bytes the texts in the keys of a group have, as the average of the latest few.
+  size_t KeyTextBytes() const;
+  // The average over groups from all parts of the table.
+  size_t AverageKeyText() const;
+  // What the groups take, without the room that is left in their arrays.
+  uint64_t FilledBytes() const;
+  // Gives back the room of the groups that KeepTopK dropped. The texts of all groups lie together, so for theirs the others
+  // have to be copied. That happens only for few groups, because it is one long step.
+  void ShrinkToFit(size_t most_groups = 32768);
+  // When set for text key `c`, Key(id)[c] stores a canonical uint32_t code in key_dictionaries_[c] instead of a StringPool ID.
+  void SetKeyDictionaries(std::vector<std::shared_ptr<const NestedColumns>> dicts) { key_dictionaries_ = std::move(dicts); }
+  const std::vector<std::shared_ptr<const NestedColumns>>& KeyDictionaries() const noexcept { return key_dictionaries_; }
+  bool HasKeyDictionaries() const noexcept { return !key_dictionaries_.empty(); }
+  const Column* KeyDictionary(size_t c) const noexcept {
+    return c < key_dictionaries_.size() && key_dictionaries_[c] ? &key_dictionaries_[c]->columns.front() : nullptr;
+  }
+  std::string_view KeyText(size_t c, int64_t lane) const;
+  uint64_t KeyTextHash(size_t c, int64_t lane) const;
+  void AppendCountedGroup(int64_t key, bool valid, uint64_t count);
   // With an empty lookup, reserve only if every partial and any retained
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);
@@ -393,13 +440,22 @@ class GroupState {
   // aggregates of their slots: the summary's groups from `begin` to `end`.
   void AddDistinct(const GroupDistinctSummary&, size_t begin = 0, size_t end = SIZE_MAX);
   void MergePartialsWithSwiss(const Batch&, SwissTable&, swiss_util::TempVectorStack&);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   void MergePartialsTextKey(const Batch&, uint32_t& null_group);
-#endif
   void MapKeysWithSwiss(SwissTable&, swiss_util::TempVectorStack&, std::span<const int64_t> keys,
                         std::span<const uint8_t> valid, std::span<const uint32_t> hashes,
                         std::span<uint32_t> ids);
-  uint64_t RadixKeyHash(size_t id) const;
+  uint64_t RadixKeyHash(size_t id, size_t first_keys = SIZE_MAX) const;  // Of all keys, or of so many.
+  // Looks up groups of `source` in this partition, whose lookup is `table`: sets `found` of each one whose key is here too.
+  // Its hash is the lower half of its RadixKeyHash. Several threads can ask at once.
+  void FindGroups(const SwissTable& table, swiss_util::TempVectorStack&, const GroupState& source, std::span<const uint32_t> ids,
+                  std::span<const uint32_t> hashes, std::span<uint8_t> found) const;
+  // Of a partition without aggregates and without a lookup: moves those of the groups from `begin` to `end` that are not marked
+  // behind the first `kept` ones. Returns how many are there now. KeepFirst() ends this.
+  size_t MoveGroups(std::span<const uint8_t> marked, size_t begin, size_t end, size_t kept);
+  void KeepFirst(size_t groups);
+  // Removes the groups for which `dropped` returns true, in steps of at most so many groups. Begin with zero for `next` and `kept`,
+  // and call it until it returns true. The state must not get more rows after that.
+  bool DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped);
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);
@@ -411,16 +467,12 @@ class GroupState {
   // After DropLookup, while this context still owns the entire partition.
   // Returns false if another step is needed before publication.
   bool KeepTopK(const GroupTopK&, size_t step_rows = 32768);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  std::size_t size() const { return keys_.size() / key_count_; }
-#else
   std::size_t size() const {
     return partition_indexed_ ? (key_count_ ? keys_.size() / key_count_ : 0)
          : compact_sums_ ? keys_.size()
          : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size()
          : distinct_count_;
   }
-#endif
   std::span<const int64_t> Key(std::size_t id) const { return std::span(keys_).subspan(id * key_count_, key_count_); }
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
   std::span<Accumulator> accumulators() { return accumulators_; }
@@ -443,23 +495,11 @@ class GroupState {
   KeptStrings kept_strings;  // of aggregate_storage
   const BoundPlan& plan;
  private:
+  void ReleaseTexts(size_t most_groups);
   size_t EncodePartial(size_t row, std::byte* destination, uint8_t width, bool brief) const;
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  struct Lookup {
-    explicit Lookup(std::pmr::memory_resource* resource)
-        : table(resource), temp(resource, 8 * SwissTable::kMiniBatchLength) {}
-    SwissTable table;
-    swiss_util::TempVectorStack temp;
-  };
-
-  void MapMinibatch(std::span<const int64_t> keys, std::span<const uint8_t> valid,
-                    std::span<const uint32_t> hashes, std::span<uint32_t> ids);
-  std::optional<Lookup> lookup_;
-#else
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
   uint32_t Append(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);
   void Grow();
-#endif
   void MergePartialPayload(size_t id, std::string_view record, uint8_t width, size_t single_bytes,
                            size_t short_bytes, std::optional<GroupState>& full);
   std::pmr::memory_resource* resource_;
@@ -468,7 +508,6 @@ class GroupState {
   std::pmr::vector<uint8_t> valid_;
   std::pmr::vector<Accumulator> accumulators_;
   std::pmr::vector<GroupHash> hashes_;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<uint32_t> slots_;
   // Appended groups that are not in slots_. While any exist, slots_ is not empty.
   uint32_t unindexed_ = 0;
@@ -507,6 +546,8 @@ class GroupState {
   bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit, size_t contexts, Read);
   // The arrays start with the groups that the hash table has.
   void StartDense(size_t words, bool blocks);
+  // Makes the arrays longer, and moves their first key down to `base`.
+  void WidenDense(int64_t base, size_t words, bool blocks);
   bool FitsCounters() const;
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;
@@ -528,14 +569,20 @@ class GroupState {
   // The partition's SwissTable or string pool supplies group IDs.
   // These dense payloads have neither per-group hashes nor packed rows.
   bool partition_indexed_ = false;
-#endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
   std::size_t decimal_count_ = 0;
   // A secondary sort key can require every group at the primary cutoff.
   // First find the cutoff, then compact in source order in bounded steps.
   size_t top_cursor_ = 0, top_output_ = SIZE_MAX;
+  std::vector<std::shared_ptr<const NestedColumns>> key_dictionaries_;
 };
+
+// How many groups these states have together, or a little more. Many of them can have the same ones, so of a sample of the keys
+// each counts once. The sample takes at most `room` bytes from `resource`. If that is too little, or `stop` says that nobody
+// waits for the answer any more, it is the sum of them all. Never less than the largest state has, and never more than the sum.
+uint64_t DifferentGroups(std::span<const GroupState* const> states, uint64_t room, std::pmr::memory_resource* resource,
+                         const std::function<bool()>& stop);
 // Keep the downstream predicate in place. For sparse HAVING results the
 // group publisher can avoid constructing rows that the next stage discards.
 struct SumFilter {
@@ -552,25 +599,66 @@ struct SumFilter {
 };
 static_assert(sizeof(GroupTopK) <= sizeof(SumFilter));
 
-// Pool small interned strings and map nodes. An oversized key must not set
-// the arena's next chunk size when the map then allocates a small node.
+// Small strings and lookups share larger blocks, which go back together at the end. An oversized key must not set the size of
+// the next block when a small string comes after it.
 class GroupKeyStorage final : public std::pmr::memory_resource {
  public:
-  explicit GroupKeyStorage(std::pmr::memory_resource* upstream) : arena_(upstream) {}
+  // What takes so much has memory of its own, and gives it back.
+  static constexpr size_t kLarge = 4096;
+  explicit GroupKeyStorage(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
+  GroupKeyStorage(const GroupKeyStorage&) = delete;
+  ~GroupKeyStorage() {
+    while (last_) {
+      auto* const block = last_;
+      last_ = block->before;
+      upstream_->deallocate(block, block->bytes, alignof(std::max_align_t));
+    }
+  }
+  // The size of the next block. Growth in small steps, so that a state never needs half of its memory once more at once.
+  size_t NextBlock() const { return std::max<size_t>(1024, bytes_ / 16); }
 
  private:
-  std::pmr::memory_resource* ResourceFor(size_t bytes) {
-    return bytes >= 4096 ? arena_.upstream_resource() : &arena_;
-  }
+  struct alignas(std::max_align_t) Block {
+    Block* before;
+    size_t bytes;
+  };
   void* do_allocate(size_t bytes, size_t alignment) override {
-    return ResourceFor(bytes)->allocate(bytes, alignment);
+    if (bytes >= kLarge || alignment > alignof(std::max_align_t)) return upstream_->allocate(bytes, alignment);
+    void* at = next_;
+    if (!std::align(alignment, bytes, at, left_)) {
+      const size_t size = std::max(NextBlock(), sizeof(Block) + bytes);
+      last_ = new (upstream_->allocate(size, alignof(std::max_align_t))) Block{last_, size};
+      bytes_ += size;
+      at = last_ + 1;
+      left_ = size - sizeof(Block);
+    }
+    next_ = static_cast<std::byte*>(at) + bytes;
+    left_ -= bytes;
+    return at;
   }
   void do_deallocate(void* p, size_t bytes, size_t alignment) override {
-    ResourceFor(bytes)->deallocate(p, bytes, alignment);
+    if (bytes >= kLarge || alignment > alignof(std::max_align_t)) upstream_->deallocate(p, bytes, alignment);
   }
   bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
-  std::pmr::monotonic_buffer_resource arena_;
+  std::pmr::memory_resource* upstream_;
+  Block* last_ = nullptr;
+  std::byte* next_ = nullptr;
+  size_t left_ = 0, bytes_ = 0;
 };
+
+struct GroupSlice {
+  size_t source, begin, end;
+  // A dense range counts bitmap words and holds one block or its second half.
+  bool dense_words = false;
+  uint32_t dense_rows = 0;
+};
+
+struct GroupContext;
+
+// Combine equal endpoints of sorted groups. On success, slices name the finished groups in key order.
+// If either bound would be exceeded, the original states can still go through the ordinary merge.
+bool MergeOrderedGroups(std::span<GroupContext> groups, size_t max_slices, uint64_t max_copy_bytes,
+                        std::pmr::vector<GroupSlice>& slices);
 
 struct GroupContext {
   std::optional<GroupKeyStorage> key_storage;
@@ -590,6 +678,10 @@ struct GroupContext {
   uint32_t settled = 0;
   uint32_t batches = 0;
   uint64_t input_rows = 0;
+  // For the GroupCensus: the groups that it has, the rows that this context has read
+  // since, before any filter, and those that were left to group.
+  size_t counted = 0;
+  uint64_t read_rows = 0, kept_rows = 0;
   // Whether the state held its groups as a bitmap after this context's last
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
@@ -604,7 +696,29 @@ struct GroupContext {
     key_storage.reset();
     batches = 0;
     input_rows = 0;
+    counted = 0;
+    read_rows = kept_rows = 0;
     bitmap = false;
   }
+};
+
+// Numeric quantiles collect each group's values as a single binary value.
+// The workers own the pieces until the last output batch has been made.
+class GroupNumberMerge {
+ public:
+  // Zero keeps the ordinary merge, which releases workers one by one.
+  static size_t BatchBytes(std::span<const GroupContext>, size_t limit);
+  GroupNumberMerge(BudgetResource*, std::span<const GroupContext>, GroupState& target,
+                   size_t batch_bytes, const QueryState*);
+  Batch Output(const std::shared_ptr<QueryBudget>&, BudgetResource*, const GroupState&,
+               size_t begin, const QueryState*) const;
+
+ private:
+  std::span<const std::string_view> Pieces(size_t group) const {
+    return std::span(pieces_).subspan(offsets_[group], offsets_[group + 1] - offsets_[group]);
+  }
+  size_t batch_bytes_;
+  std::pmr::vector<uint32_t> offsets_;
+  std::pmr::vector<std::string_view> pieces_;
 };
 }  // namespace quixote::detail

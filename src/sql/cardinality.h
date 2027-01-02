@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -8,14 +12,32 @@
 
 #include "quixote/query.h"
 
+namespace quixote::detail {
+struct BoundPlan;
+struct Input;
+class ScanPlan;
+struct BoundExpr;
+}  // namespace quixote::detail
 namespace quixote::sql {
+
+using ValueRange = std::pair<double, double>;  // The least and the greatest value.
 
 struct QueryStats {
   double rows = 0.0;
   double base_rows = 0.0;
   bool has_parquet_probe = false;
+  // The rows are those of a table in memory, of which some may be filtered out, and the planner has looked at a few of them.
+  bool looked_at = false;
   // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
+  // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
+  // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
+  std::vector<std::optional<std::pair<double, double>>> col_range;
+  // Of a table in memory: how many rows that stand together have the same value on average, such as the lines of an order. Known like the range.
+  std::vector<std::optional<double>> col_run;
+  // About how many different values an output column has at most, as far as somebody has counted or knows its bounds: as many as there are
+  // rows if it has many. Nobody knows it of computed values. See NdvOfKeys for what it says about a join.
+  std::vector<std::optional<double>> col_most;
   // Sets of output columns in which no two rows agree, as far as the plan tells.
   std::vector<std::vector<size_t>> unique;
 };
@@ -27,9 +49,52 @@ struct JoinCardEstimate {
 
 // Metadata-only cardinality and column-NDV estimation (performs no data I/O). It gives
 // the NDV of the output columns named in `columns`, and reads the bounds of no others,
-// apart from those that decide how many rows there are.
-QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {});
+// apart from those that decide how many rows there are. With `look`, it also looks at a few
+// rows of each table in memory, which has no metadata but its number of rows.
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {}, bool look = false);
 double EstimateCardinality(const Query& query);
+// The same for parts of a query. What several of them read is estimated once.
+class PartEstimates {
+ public:
+  PartEstimates();
+  ~PartEstimates();
+  double RowsOf(const detail::Input& input, const detail::BoundPlan& plan);
+
+ private:
+  struct Known;
+  std::unique_ptr<Known> known_;
+};
+// The share of those rows of a scan that pass its `own` conditions which pass these too. It is a guess, apart from the parts of the scan
+// that the metadata rule out.
+double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_ptr<const detail::BoundExpr>> own,
+                     std::span<const std::shared_ptr<const detail::BoundExpr>> conditions);
+// Joins of fewer rows together are done before a better order could save the time that a look at their tables takes. Tests set
+// less.
+std::atomic<uint64_t>& RowsWorthALook();
+// But among three tables or more, a bad order can first join two that have little to do with each other. Then fewer rows are worth a look
+// as well, if two of the tables have so many pairs.
+inline constexpr double kPairsWorthALook = 1e7;
+
+// The NDVs of two columns that a join compares. Bounds can be far too high, so they only make NDVs smaller than they are without them. The
+// larger one of the two counts. So a join gets more rows than without bounds if both columns have few values, and never fewer. If one of
+// them may be the key of a table, each row has one partner, however few values the other one has.
+std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column);
+
+// What is known of a key on one side of a join.
+struct SideKey {
+  std::optional<double> ndv;
+  std::optional<ValueRange> range;
+  // Only the values in the other range are left, at least one. Returns which part of all it is.
+  double Narrow(const std::optional<ValueRange>& other) {
+    if (!range || !other) return 1.0;
+    const double low = std::max(range->first, other->first), high = std::max(low, std::min(range->second, other->second));
+    const double part = (high - low + 1.0) / (range->second - range->first + 1.0);
+    if (part >= 1.0) return 1.0;
+    if (ndv) ndv = std::max(1.0, *ndv * part);
+    range = {low, high};
+    return part;
+  }
+};
 
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
 JoinCardEstimate EstimateEquiJoinCardinality(

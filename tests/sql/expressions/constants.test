@@ -1,0 +1,50 @@
+# A value that has to be known before the query runs may take 16 MiB.
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) v(i, s)
+
+# DuckDB has no such limit.
+skipif duckdb
+statement error ResourceLimit
+SELECT length(lag(s, 1, repeat('x', 17000000)) OVER (ORDER BY i)) AS n FROM t ORDER BY i
+----
+a constant takes more than 16 MiB to compute
+
+# Each text fits, and their sum does too, but not all three. DuckDB has no such limit.
+skipif duckdb
+statement error ResourceLimit
+SELECT length(lag(s, 1, repeat('x', 6000000) || repeat('y', 6000000)) OVER (ORDER BY i)) AS n FROM t ORDER BY i
+----
+a constant takes more than 16 MiB to compute
+
+# DuckDB has no such limit.
+skipif duckdb
+statement error ResourceLimit
+SELECT * FROM range(length(repeat('x', 17000000)) - 16999999)
+----
+a constant takes more than 16 MiB to compute
+
+query
+SELECT length(lag(s, 1, repeat('x', 200000)) OVER (ORDER BY i)) AS n FROM t ORDER BY i
+----
+n int64
+200000
+1
+
+# Where a value does not have to be known before, the query computes it within its own limit, which is larger.
+query
+SELECT count(*) AS n FROM t WHERE s < repeat('x', 17000000)
+----
+n int64
+2
+
+query
+SELECT length(repeat('x', 17000000)) AS n, length(repeat(s, 17000000)) AS m FROM t WHERE i = 1
+----
+n int64   m int64
+17000000  17000000
+
+query
+SELECT length(repeat('x', 17000000)) AS n
+----
+n int64
+17000000

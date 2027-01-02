@@ -13,6 +13,7 @@
 #include "array_fixture.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "sql/rewrite.h"
 
@@ -728,7 +729,8 @@ void AMergeWaitsToAddUp() {
   // An UPDATE does not wait.
   Store(session, large);
   session.Execute("UPDATE t SET v = -1 WHERE k = 4");
-  for (const auto& batch : Stored(session).batches()) CHECK(detail::Columns(batch)[0].values.storage().origin != origin);
+  const auto updated = Stored(session);
+  for (const auto& batch : updated.batches()) CHECK(detail::Columns(batch)[0].values.storage().origin != origin);
 
   // A MERGE that has no memory for a copy shares the rows, as it needs little for that.
   const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
@@ -761,7 +763,8 @@ void AnInsertCountsWhatItJoins() {
   }
   detail::joined_batch_bytes = 0;  // and now none is joined
   session.Execute("INSERT INTO t VALUES (1000, 1, 1)");
-  CHECK(count() == 15 && Stored(session).batches().back().num_rows() == 1);
+  const auto appended = Stored(session);
+  CHECK(count() == 15 && appended.batches().back().num_rows() == 1);
   detail::joined_batch_bytes = 1 << 20;
   // An UPDATE adds up, and then rows with storage that nobody has looked at follow.
   session.Execute("UPDATE t SET v = 0 WHERE k = 7");
@@ -896,24 +899,24 @@ void ASourceCannotRunOne() {
 }  // namespace
 
 int main() {
-  RandomChanges();
-  PiecesShareColumns();
-  NearlyEmptyBatchesAreJoined();
-  SmallBatchesAreJoinedOrLeftAlone();
-  FewRowsAreCopied();
-  OldStorageIsReleased();
-  OldValuesCountAgain();
-  StorageIsBounded();
-  EmptyListsLetGoOfTheElements();
-  AnImportIsReleasedAsAWhole();
-  ImportsThatShareABuffer();
-  ACopyNeedsNoLargerLimit();
-  ChangesThatDoNotFit();
-  StatementsShareStorage();
-  FewStatementsCopyTheTable();
-  AMergeWaitsToAddUp();
-  AnInsertCountsWhatItJoins();
-  AnEarlyEndChangesNothing();
-  NoProfileIsMade();
-  ASourceCannotRunOne();
+  RUN(RandomChanges());
+  RUN(PiecesShareColumns());
+  RUN(NearlyEmptyBatchesAreJoined());
+  RUN(SmallBatchesAreJoinedOrLeftAlone());
+  RUN(FewRowsAreCopied());
+  RUN(OldStorageIsReleased());
+  RUN(OldValuesCountAgain());
+  RUN(StorageIsBounded());
+  RUN(EmptyListsLetGoOfTheElements());
+  RUN(AnImportIsReleasedAsAWhole());
+  RUN(ImportsThatShareABuffer());
+  RUN(ACopyNeedsNoLargerLimit());
+  RUN(ChangesThatDoNotFit());
+  RUN(StatementsShareStorage());
+  RUN(FewStatementsCopyTheTable());
+  RUN(AMergeWaitsToAddUp());
+  RUN(AnInsertCountsWhatItJoins());
+  RUN(AnEarlyEndChangesNothing());
+  RUN(NoProfileIsMade());
+  RUN(ASourceCannotRunOne());
 }

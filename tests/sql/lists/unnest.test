@@ -1,0 +1,89 @@
+# unnest: names of its columns, UPDATE and MERGE. The answers of the many forms come from tests/sql_templates/unnest.py.
+
+statement ok
+CREATE TABLE t (l INTEGER[], m VARCHAR[])
+
+statement ok
+INSERT INTO t VALUES ([1], ['a']), ([], ['b'])
+
+query
+SELECT unnest(l), unnest(m) AS x FROM t ORDER BY x
+----
+unnest(l) int32  x utf8
+1                a
+NULL             b
+
+query
+SELECT * FROM unnest([1])
+----
+unnest int64
+1
+
+query
+SELECT * FROM unnest([1]) AS u
+----
+u int64
+1
+
+query
+SELECT * FROM unnest([1]) AS u(x)
+----
+x int64
+1
+
+query
+SELECT * FROM unnest([1]) WITH ORDINALITY
+----
+unnest int64  ordinality int64
+1             1
+
+query
+SELECT * FROM unnest([1]) WITH ORDINALITY AS u
+----
+u int64  ordinality int64
+1        1
+
+statement ok
+CREATE TABLE changed (id INTEGER, l INTEGER[])
+
+statement ok
+INSERT INTO changed VALUES (1, [1, 2]), (2, [])
+
+statement ok
+CREATE TABLE more AS SELECT * FROM changed
+
+# One row would come twice and one not at all, with the same number of rows as before.
+foreach change "id = unnest(l)" "id = unnest(l) + 1 WHERE id < 3"
+
+statement error Invalid
+UPDATE changed SET ${change}
+----
+UPDATE values cannot use
+
+endloop
+
+foreach clause "WHEN MATCHED THEN UPDATE SET id = unnest(r.l)" "WHEN NOT MATCHED THEN INSERT VALUES (unnest(r.l), r.l)" "WHEN MATCHED AND unnest(r.l) = 1 THEN DELETE"
+
+statement error Invalid
+MERGE INTO changed c USING more r ON c.id = r.id ${clause}
+----
+MERGE cannot use
+
+endloop
+
+query
+SELECT id FROM changed ORDER BY id
+----
+id int32
+1
+2
+
+statement count 1
+UPDATE changed SET id = (SELECT count(*) + max(x) FROM unnest(l) AS u(x)) WHERE id = 1
+
+query
+SELECT id FROM changed ORDER BY id
+----
+id int32
+2
+4

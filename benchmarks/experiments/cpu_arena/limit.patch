@@ -1,7 +1,0 @@
---- a/src/tbb/executor.cc
-+++ b/src/tbb/executor.cc
-@@ -36,3 +36,3 @@
-   }
--  return static_cast<int>(workers);
-+  return static_cast<int>(options.cpu_threads);
- }

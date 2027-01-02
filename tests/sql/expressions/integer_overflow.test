@@ -1,0 +1,291 @@
+# A result of +, - or * that does not fit into the type of the operands is an error, and never another number. It is no
+# error for a row that WHERE or CASE leaves out.
+
+statement ok
+CREATE TABLE small (i INTEGER, a TINYINT, b TINYINT, k VARCHAR)
+
+statement ok
+INSERT INTO small VALUES (1, 100, 27, 'fits'), (2, 100, 28, 'too large'), (3, -100, 28, 'fits'), (4, -100, 29, 'too small'), (5, NULL, 5, 'none')
+
+query
+SELECT i, a + b AS sum FROM small WHERE i IN (1, 3, 5) ORDER BY i
+----
+i int32  sum int8
+1        127
+3        -72
+5        NULL
+
+statement error Invalid
+SELECT a + b FROM small
+----
+integer overflow: a result of + does not fit into int8
+
+statement error Invalid
+SELECT a - b FROM small
+----
+integer overflow: a result of - does not fit into int8
+
+statement error Invalid
+SELECT a * b FROM small
+----
+integer overflow: a result of * does not fit into int8
+
+# With a larger type it fits.
+query
+SELECT i, CAST(a AS SMALLINT) + b AS sum, CAST(a AS SMALLINT) - b AS difference, CAST(a AS SMALLINT) * b AS product FROM small ORDER BY i
+----
+i int32  sum int16  difference int16  product int16
+1        127        73                2700
+2        128        72                2800
+3        -72        -128              -2800
+4        -71        -129              -2900
+5        NULL       NULL              NULL
+
+# The limits of each type fit, and one more does not.
+foreach type TINYINT SMALLINT INTEGER BIGINT UTINYINT USMALLINT UINTEGER UBIGINT
+
+statement ok
+CREATE TABLE limits AS SELECT CAST(x AS ${type}) AS x, CAST(1 AS ${type}) AS one FROM (VALUES
+  (CASE '${type}' WHEN 'TINYINT' THEN 127 WHEN 'SMALLINT' THEN 32767 WHEN 'INTEGER' THEN 2147483647 WHEN 'BIGINT' THEN 9223372036854775807
+   WHEN 'UTINYINT' THEN 255 WHEN 'USMALLINT' THEN 65535 WHEN 'UINTEGER' THEN 4294967295 ELSE CAST(18446744073709551615 AS DECIMAL(20, 0)) END)) AS v(x)
+
+query
+SELECT (x - one) + one = x AS upper, x * one = x AS product, x - x = one - one AS zero FROM limits
+----
+upper boolean  product boolean  zero boolean
+true           true             true
+
+statement error Invalid
+SELECT x + one FROM limits
+----
+integer overflow: a result of + does not fit into
+
+statement error Invalid
+SELECT x * (one + one) FROM limits
+----
+integer overflow: a result of * does not fit into
+
+statement error Invalid
+SELECT (one - x) - one - one - one FROM limits
+----
+integer overflow: a result of - does not fit into
+
+statement ok
+DROP TABLE limits
+
+endloop
+
+# The smallest number has no positive counterpart.
+query
+SELECT -(x + 1) AS largest FROM (VALUES (CAST(-9223372036854775808 AS BIGINT))) AS v(x)
+----
+largest int64
+9223372036854775807
+
+statement error Invalid
+SELECT -x FROM (VALUES (CAST(-9223372036854775808 AS BIGINT))) AS v(x)
+----
+integer overflow: a result of - does not fit into int64
+
+statement error Invalid
+SELECT x * -1 FROM (VALUES (CAST(-9223372036854775808 AS BIGINT))) AS v(x)
+----
+integer overflow: a result of * does not fit into int64
+
+# A NULL has no overflow, whatever the number was that did not fit.
+query
+SELECT TRY_CAST(v AS TINYINT) * CAST(-1 AS TINYINT) AS a, TRY_CAST(v AS TINYINT) - CAST(1 AS TINYINT) AS b, TRY_CAST(v AS INTEGER) + TRY_CAST(v AS INTEGER) AS c, -TRY_CAST(v AS SMALLINT) AS d
+FROM (VALUES (CAST(-9223372036854775808 AS BIGINT)), (5)) AS t(v) ORDER BY 1 NULLS FIRST
+----
+a int8  b int8  c int32  d int16
+NULL    NULL    NULL     NULL
+-5      4       10       -5
+
+# Rows that a condition leaves out do not count, wherever the condition stands.
+query rowsort
+SELECT i, a + b AS sum FROM small WHERE k = 'fits' AND a + b > 0
+----
+i int32  sum int8
+1        127
+
+query rowsort
+SELECT i, a + b AS sum FROM small WHERE a + b > 0 AND k = 'fits'
+----
+i int32  sum int8
+1        127
+
+query
+SELECT count(*) AS n FROM small WHERE a + b > 0 AND a - b > 0 AND i < 2
+----
+n int64
+1
+
+# The same holds inside of an OR or a NOT.
+foreach condition "(a + b > 0 AND k = 'fits') OR i = 9" "NOT (a + b <= 0 OR k <> 'fits')"
+
+# DuckDB computes both sides for all rows.
+skipif duckdb
+query
+SELECT i, a + b AS sum FROM small WHERE ${condition}
+----
+i int32  sum int8
+1        127
+
+endloop
+
+# The same for a cast that fails, or an overflow inside of something that can fail by itself.
+query
+SELECT i FROM small WHERE CAST(k AS INTEGER) + a > 0 AND i > 9
+----
+i int32
+
+query rowsort
+SELECT i FROM small WHERE abs(a + b) > 0 AND k = 'fits'
+----
+i int32
+1
+3
+
+query
+SELECT i, CASE WHEN k LIKE 'too%' THEN CAST(0 AS TINYINT) ELSE a + b END AS sum FROM small ORDER BY i
+----
+i int32  sum int8
+1        127
+2        0
+3        -72
+4        0
+5        NULL
+
+query
+SELECT max(sum) AS largest FROM (SELECT i, a + b AS sum FROM small) AS s WHERE i <> 2 AND i <> 4
+----
+largest int8
+127
+
+# Nor do rows behind a LIMIT, also if it takes more than one batch.
+statement ok
+CREATE TABLE behind AS SELECT i, CASE WHEN i < 40000 THEN 1 ELSE 9223372036854775807 END AS x FROM range(60000) AS r(i)
+
+foreach rows "10" "32768" "32769"
+
+query
+SELECT count(*) - ${rows} AS missing, max(y) AS y FROM (SELECT x + 1 AS y FROM behind WHERE i >= 0 LIMIT ${rows}) AS s
+----
+missing int64  y int64
+0              2
+
+endloop
+
+foreach rows "39999" "40000"
+
+# DuckDB computes the rest of its batch.
+skipif duckdb
+query
+SELECT count(*) - ${rows} AS missing, max(y) AS y FROM (SELECT x + 1 AS y FROM behind WHERE i >= 0 LIMIT ${rows}) AS s
+----
+missing int64  y int64
+0              2
+
+endloop
+
+# Nor do rows of a subquery that a later step drops: a condition above a UNION, a join, or a subquery in a condition.
+statement ok
+CREATE TABLE good AS SELECT i, k FROM small WHERE i IN (1, 3, 5)
+
+foreach query "SELECT i, sum FROM (SELECT i, k, a + b AS sum FROM small UNION ALL SELECT i, 'other', a FROM small) AS s WHERE k = 'fits'" "SELECT i, sum FROM (SELECT i, k, a + b AS sum FROM small UNION SELECT i, k, a + b FROM small) AS s WHERE length(k) = 4 AND i < 4" "SELECT g.i, s.sum FROM good AS g JOIN (SELECT i, a + b AS sum FROM small) AS s ON s.i = g.i WHERE g.k = 'fits'" "SELECT i, sum FROM (SELECT i, a + b AS sum FROM small) AS s WHERE i IN (SELECT i FROM good WHERE k = 'fits')" "SELECT i, sum FROM (SELECT i, a + b AS sum FROM small) AS s WHERE EXISTS (SELECT 1 FROM good WHERE good.i = s.i AND good.k = 'fits')"
+
+query rowsort
+${query}
+----
+i int32  sum int8
+1        127
+3        -72
+
+endloop
+
+# A condition that overflows itself waits for one on a value of the subquery. Here only i = 5 is too large.
+query rowsort
+SELECT i, sum FROM (SELECT i, CAST(i AS DOUBLE) AS d, a + b AS sum FROM small WHERE i IN (1, 3, 5) UNION ALL SELECT i, 0, a FROM small WHERE i = 2) AS s
+WHERE i + CAST(2147483643 AS INTEGER) > 0 AND d < 4
+----
+i int32  sum int8
+1        127
+2        100
+3        -72
+
+# A branch of a UNION ALL can have a constant or a computed column that a condition above asks for.
+foreach condition "tag = 2" "tag + 1 = 3 AND name LIKE 't%'" "name IN ('two', 'three')" "next > 10" "odd AND i < 3" "tag = 1 AND i = 9 OR tag = 2" "i <> 20 AND i <> 21 AND i <> 22 AND i <> 23 AND i <> 24 AND i <> 25 AND i <> 26 AND i <> 27 AND i <> 28 AND i <> 29 AND i <> 30 AND i <> 31 AND i <> 32 AND i <> 33 AND i <> 34 AND i <> 35 AND i <> 36 AND tag = 2"
+
+query rowsort
+SELECT i, sum FROM (SELECT 1 AS tag, 'one' AS name, i + 1 AS next, k = 'none' AS odd, i, a + b AS sum FROM small
+  UNION ALL SELECT 2, 'two', i + 10, true, i, a FROM small WHERE i < 3) AS s WHERE ${condition}
+----
+i int32  sum int8
+1        100
+2        100
+
+endloop
+
+# DuckDB computes the sum once for both readers.
+skipif duckdb
+query rowsort
+WITH s AS (SELECT i, k, a + b AS sum FROM small) SELECT x.i, y.sum FROM s AS x JOIN good AS g ON g.i = x.i JOIN s AS y ON y.i = g.i WHERE g.k = 'fits'
+----
+i int32  sum int8
+1        127
+3        -72
+
+# A row without a partner has no sum.
+# DuckDB computes the sum before the join.
+skipif duckdb
+query
+SELECT g.i, s.sum, s.other FROM good AS g LEFT JOIN (SELECT i, a + b AS sum, a + 1 AS other FROM small WHERE k <> 'none') AS s ON s.i = g.i ORDER BY g.i
+----
+i int32  sum int8  other int64
+1        127       101
+3        -72       -99
+5        NULL      NULL
+
+# But a condition on one table is tested before the join.
+statement error Invalid
+SELECT i FROM small WHERE a + b > 0 AND i IN (SELECT i FROM good)
+----
+integer overflow: a result of + does not fit into int8
+
+# DuckDB computes the sums of all rows before the FILTER.
+skipif duckdb
+query
+SELECT max(a + b) FILTER (WHERE k = 'fits') AS largest FROM small
+----
+largest int8
+127
+
+statement error Invalid
+SELECT i FROM small WHERE a + b > 0
+----
+integer overflow: a result of + does not fit into int8
+
+# A sum of results fails in the same way as the results.
+statement error Invalid
+SELECT sum(a + b) FROM small
+----
+integer overflow: a result of + does not fit into int8
+
+query
+SELECT CAST(sum(a + b) AS INTEGER) AS total FROM small WHERE k = 'fits'
+----
+total int32
+55
+
+query rowsort
+SELECT k, CAST(sum(a + b) AS INTEGER) AS total FROM small WHERE k NOT LIKE 'too%' GROUP BY k
+----
+k utf8  total int32
+fits    55
+none    NULL
+
+# An aggregate computes with 64 bits.
+statement error Invalid
+SELECT max(i) * 9223372036854775807 FROM small
+----
+integer overflow: a result of * does not fit into int64

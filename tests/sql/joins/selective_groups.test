@@ -1,0 +1,88 @@
+# Joins with groups that HAVING leaves over, and with keys that the other tables narrow down.
+
+statement ok
+CREATE TABLE sales (shop BIGINT, units BIGINT)
+
+statement ok
+INSERT INTO sales VALUES (1, 2), (1, 1), (1, 3), (1, 4), (1, 5), (2, NULL), (2, 3), (3, 1), (4, 2), (5, 3), (6, 4), (7, 5), (8, 6), (NULL, 7)
+
+statement ok
+CREATE TABLE shops (id BIGINT, name VARCHAR)
+
+statement ok
+INSERT INTO shops VALUES (1, 'west'), (2, 'east')
+
+# DuckDB has only keys that it enforces.
+skipif duckdb
+statement ok
+ALTER TABLE shops ADD PRIMARY KEY (id) NOT ENFORCED
+
+foreach condition "count(*) > 4" "5 <= count(units)" "count(*) = 5" "count(DISTINCT units) >= 5" "count(*) > 4 OR count(*) = 1"
+
+query
+SELECT name, total FROM shops JOIN (SELECT shop, sum(units)::BIGINT AS total FROM sales GROUP BY shop HAVING ${condition}) AS totals ON shop = id
+----
+name utf8  total int64
+west       15
+
+endloop
+
+statement ok
+CREATE TABLE events (site BIGINT, value BIGINT)
+
+statement ok
+INSERT INTO events VALUES (1, 1), (1, 2), (1, 3), (2, 7), (3, NULL), (NULL, 7)
+
+statement ok
+CREATE TABLE sites (id BIGINT, region BIGINT)
+
+statement ok
+INSERT INTO sites VALUES (1, 10), (2, 20), (3, 30)
+
+# DuckDB has only keys that it enforces.
+skipif duckdb
+statement ok
+ALTER TABLE sites ADD PRIMARY KEY (id) NOT ENFORCED
+
+statement ok
+CREATE TABLE routes (dest BIGINT, zone BIGINT)
+
+statement ok
+INSERT INTO routes VALUES (1, 10), (1, 10), (1, 20), (2, 20), (3, 30)
+
+statement ok
+CREATE TABLE zones (code BIGINT, name VARCHAR)
+
+statement ok
+INSERT INTO zones VALUES (10, 'aa'), (20, 'ab'), (30, 'bc')
+
+# The conditions of these joins form a circle.
+query
+SELECT name, total FROM sites JOIN routes ON id = dest JOIN zones ON zone = code AND code = region
+JOIN (SELECT site, sum(value)::BIGINT AS total FROM events GROUP BY site HAVING (count(*) >= 3 AND sum(value) BETWEEN 5 AND 8) OR max(value) = 7) AS g ON site = id
+WHERE name LIKE 'a%' AND id IN (SELECT site FROM events WHERE value IN (1, 7)) ORDER BY name
+----
+name utf8  total int64
+aa         6
+aa         6
+ab         7
+
+query
+SELECT name, total FROM sites JOIN routes ON id = dest JOIN zones ON zone = code AND code = region
+JOIN (SELECT site, sum(value)::BIGINT AS total FROM (SELECT * FROM events WHERE value > 9) GROUP BY site HAVING (count(*) >= 3 AND sum(value) BETWEEN 5 AND 8) OR max(value) = 7) AS g ON site = id
+WHERE name LIKE 'a%' AND id IN (SELECT site FROM (SELECT * FROM events WHERE value > 9) WHERE value IN (1, 7)) ORDER BY name
+----
+name utf8  total int64
+
+statement ok
+CREATE TABLE typed (site BIGINT, value VARCHAR)
+
+statement ok
+INSERT INTO typed VALUES (1, '4'), (1, '5'), (1, '3'), (2, 'bad')
+
+# A sum that nobody reads, and an error in a group that HAVING removes.
+query
+SELECT id FROM sites JOIN (SELECT site, sum(value::INTEGER) AS unused FROM typed GROUP BY site HAVING count(*) >= 3) AS totals ON id = site
+----
+id int64
+1

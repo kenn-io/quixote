@@ -2,7 +2,7 @@
 type: Guide
 title: "Profile a query"
 description: "Capture query operator timings, memory peaks, and execution traces, and compare saved profiles."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T09:42:53Z" }
 ---
 
 # Profile a query
@@ -11,7 +11,8 @@ Run `profile = query.collect(profile=True).profile` and print `profile.summary()
 to inspect each operator's input and output rows, worker time, I/O, and
 spilling. For structured output:
 
-- `profile.to_dict()` returns counters and phase spans.
+- `profile.to_dict()` returns counters and phase spans. `profile.to_json()` returns
+  the same as a string.
 - `profile.to_chrome_trace_json()` returns a timeline as JSON. Save it to a file
   to open in Perfetto.
 - `profile.to_otel_json()` returns OTLP JSON that you can send to an OTLP/HTTP
@@ -20,10 +21,18 @@ spilling. For structured output:
 For streamed results, read `stream.profile` after EOF or `close()`.
 `query.sink_parquet(path, profile=True)` returns the writer and query profile.
 
+The unit is in the name. The attributes `profile.total_wall_ms` and
+`profile.total_cpu_ms` are milliseconds. All times in `to_dict()` and `to_json()`
+are nanoseconds: `total_wall_ns` and `total_cpu_ns`, and `wall_ns`, `cpu_ns` and
+others for each operator.
+
 ## Reading the counters
 
 - Operator wall times sum across worker threads and can exceed elapsed query
   time.
+- `query_threads` is how many of the `cpu_threads` the query took at most. If it took fewer than one
+  for each core because it is small, `estimated_cpu_ns` is
+  [the estimate behind it](python.md#how-many-threads-a-query-takes), and otherwise 0.
 - An operator's memory peak records query working bytes while that operator
   allocates.
 - A Parquet scan records reads during execution. Footer reads used to construct
@@ -32,6 +41,8 @@ For streamed results, read `stream.profile` after EOF or `close()`.
   physical reads and bytes.
 - `FilterAggregate` measures a fused predicate and partial sum. Its output row
   count is the number of rows that passed the predicate.
+- A table with 0 rows was not read, because a `LIMIT` had enough rows or the other
+  side of a join had none. Its row groups do not count as skipped.
 - Trace storage grows within the query memory budget. The timeline retains up to
   65,536 phase spans and may retain fewer under memory pressure.
   `spans_dropped` counts the rest, while operator counters continue throughout.

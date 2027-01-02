@@ -13,6 +13,7 @@
 #include "grouping.h"
 #include "kernels.h"
 #include "profile.h"
+#include "string_ops_view.h"
 #include "quixote/error.h"
 #include "window.h"
 
@@ -25,8 +26,8 @@ PartitionTotalsLimits& TotalsLimits() {
 namespace {
 class Totals final : public PartitionTotals {
  public:
-  Totals(std::shared_ptr<const BoundPlan> window, BoundPlan groups, std::vector<size_t> pass_through, size_t contexts)
-      : window_(std::move(window)), groups_(std::move(groups)), pass_through_(std::move(pass_through)),
+  Totals(std::shared_ptr<const BoundPlan> window, BoundPlan groups, std::vector<size_t> pass_through, std::vector<size_t> compared_texts, size_t contexts)
+      : window_(std::move(window)), groups_(std::move(groups)), pass_through_(std::move(pass_through)), compared_texts_(std::move(compared_texts)),
         has_texts_(std::ranges::any_of(groups_.keys, [](const auto& key) { return key->type.has_byte_offsets(); })), contexts_(contexts) {}
 
   void Connect(std::shared_ptr<OutputState> input, std::shared_ptr<OutputState> sort) override {
@@ -135,8 +136,11 @@ class Totals final : public PartitionTotals {
         ++groupings_;
       }
       auto& own = *context.grouping;
-      const auto columns = Columns(*kept.batch);
       const auto rows = kept.batch->num_rows();
+      // A scan can give texts as numbers of entries. The groups take their keys like that, but no texts to compare.
+      std::pmr::vector<Column> columns(Columns(*kept.batch).begin(), Columns(*kept.batch).end(), &own.resource);
+      for (const auto c : compared_texts_)
+        if (Dictionary(columns[c])) columns[c] = WrittenOut(query, kept.batch->schema().fields[c], columns[c], rows);
       kept.groups.resize(rows);
       for (uint64_t begin = 0, count; begin < rows; begin += count) {
         if (phase_.load(std::memory_order_relaxed) != Phase::Group) return false;  // Another context has seen that it does not pay.
@@ -148,11 +152,20 @@ class Totals final : public PartitionTotals {
         own.rows += count;
         if (TooMany(own, count)) return false;
       }
-    } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
+    } catch (const EngineError&) {
+      // Not only without memory. A sum of some rows can be too large for its type, and that of all rows is not. The window adds them up
+      // exactly, and its errors know their place in the SQL text.
+      if (query.IsTerminal()) throw;
       return false;
     }
     return !IsMemoryShort(query);
+  }
+
+  static Column WrittenOut(QueryState& query, const Field& field, const Column& column, uint64_t rows) {
+    BudgetResource resource(query.budget());
+    std::pmr::vector<uint32_t> all(rows, &resource);
+    std::iota(all.begin(), all.end(), 0U);
+    return GatherColumn(query.budget(), field, column, all, false);
   }
 
   // Two things grow with the partitions and not for a sort. At the end one thread puts the groups of all contexts together,
@@ -190,12 +203,16 @@ class Totals final : public PartitionTotals {
     return low;
   }
 
-  // A sort that can write to disk begins with that when a third of the memory is in use. It needs the rows for that.
-  static bool IsMemoryShort(QueryState& query) {
-    const auto& state = *query.budget()->state();
-    if (!state.ledger->spill) return false;
-    std::lock_guard lock(state.ledger->mutex);
-    return state.used >= state.limit / 3;
+  // A sort that can write to disk begins with that when a third of the memory is in use that the stages below leave. It needs the rows
+  // for that.
+  bool IsMemoryShort(QueryState& query) const {
+    auto& state = *query.budget()->state();
+    return state.ledger->spill && state.StaysShort([&] {
+      const uint64_t used = state.Used(), limit = state.limit;
+      if (used < limit / 3) return false;
+      const auto held = std::min(input_->Held(), used);
+      return used - held >= (limit - std::min(limit, held)) / 3;
+    });
   }
 
   void StopGrouping(QueryState& query) {
@@ -224,9 +241,9 @@ class Totals final : public PartitionTotals {
       }
       if (whole)
         results_.emplace(ReduceGroups(query.budget(), &resource, groups_, whole->groups, 0, whole->groups.size(), &query));
-    } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
-      // The rows are all here, and now they wait for the sort. For who looks next, both have changed at once: in between it
+    } catch (const EngineError&) {
+      if (query.IsTerminal()) throw;
+      // As in Add(). The rows are all here, and now they wait for the sort. For who looks next, both have changed at once: in between it
       // would take this for the end, and close the input of the sort.
       {
         std::lock_guard lock(input_->mutex);
@@ -289,7 +306,13 @@ class Totals final : public PartitionTotals {
     std::pmr::vector<Column> columns(&resource);
     columns.reserve(window_->schema.fields.size());
     const auto input = Columns(*kept.batch);
-    for (const auto c : pass_through_) columns.push_back(input[c]);
+    for (const auto c : pass_through_) {
+      const auto out = columns.size();
+      const bool takes_entries = (out < 64 && (output_->accepts_coded_text & (uint64_t{1} << out))) || (out < output_->gathers_text.size() && output_->gathers_text[out]);
+      // Nor does everybody take the narrow decimals of a file.
+      const bool as_it_is = Dictionary(input[c]) ? takes_entries : !input[c].value_width || output_->internal_sink;
+      columns.push_back(as_it_is ? input[c] : WrittenOut(query, window_->schema.fields[out], input[c], kept.batch->num_rows()));
+    }
     const auto results = Columns(*results_).subspan(groups_.keys.size());
     for (const auto& result : results)
       columns.push_back(GatherColumn(budget, window_->schema.fields[columns.size()], result, kept.groups, true));
@@ -348,6 +371,7 @@ class Totals final : public PartitionTotals {
   const std::shared_ptr<const BoundPlan> window_;
   const BoundPlan groups_;  // Groups by the partition. Its results are those of the functions.
   const std::vector<size_t> pass_through_;
+  const std::vector<size_t> compared_texts_;  // The columns of a min() or max() of texts.
   const bool has_texts_;  // Among the keys.
   std::shared_ptr<OutputState> input_, sort_, output_;
   std::vector<Context> contexts_;
@@ -377,6 +401,7 @@ std::shared_ptr<PartitionTotals> PartitionTotals::For(const Schema& input, const
   // Where the sort finds its columns.
   const auto source = [&](size_t c) { return sort.values[c]->column; };
   std::vector<Expr> keys, functions;
+  std::vector<size_t> compared_texts;
   for (const auto& key : spec.keys) {
     if (sort.schema.fields[key.column].type.is_nested()) return {};
     keys.push_back(ExprAccess::ColumnAt(source(key.column)).Alias("k" + std::to_string(keys.size())));
@@ -389,11 +414,12 @@ std::shared_ptr<PartitionTotals> PartitionTotals::For(const Schema& input, const
       const auto& type = sort.schema.fields[function.column].type;
       switch (function.op) {
         case Op::Count: value = argument.Count(); break;
-        // A window adds up whole numbers without an end, and a grouping in 64 bits.
-        case Op::Sum: value = (type.integer_bits() ? argument.Cast(Type::Decimal128(38, 0)) : argument).Sum(); break;
+        case Op::Sum: value = argument.Sum(); break;
         case Op::Avg: value = argument.Avg(); break;
-        case Op::Min: value = argument.Min(); break;
-        case Op::Max: value = argument.Max(); break;
+        case Op::Min: case Op::Max:
+          value = function.op == Op::Min ? argument.Min() : argument.Max();
+          if (type.has_byte_offsets()) compared_texts.push_back(source(function.column));
+          break;
         default: return {};
       }
     }
@@ -411,6 +437,6 @@ std::shared_ptr<PartitionTotals> PartitionTotals::For(const Schema& input, const
     if (groups.schema.fields[keys.size() + f].type != window->schema.fields[passed + f].type) return {};
   std::vector<size_t> pass_through;
   for (size_t c = 0; c < passed; ++c) pass_through.push_back(source(spec.pass_through.empty() ? c : spec.pass_through[c]));
-  return std::make_shared<Totals>(std::move(window), std::move(groups), std::move(pass_through), contexts);
+  return std::make_shared<Totals>(std::move(window), std::move(groups), std::move(pass_through), std::move(compared_texts), contexts);
 }
 }  // namespace quixote::detail

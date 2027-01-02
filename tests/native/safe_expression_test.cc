@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <iostream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -30,20 +31,24 @@ const std::vector<Ends> kColumns = {
     {"n", "DECIMAL(38, 10)", "-9999999999999999999999999999.9999999999", "9999999999999999999999999999.9999999999"}};
 
 enum class Outcome { NotPlanned, Works, Fails };
-struct Result { Outcome outcome; bool safe; };
+// `but` tells whether nothing goes wrong apart from an integer that overflows.
+struct Result { Outcome outcome; bool safe, but; std::string error = {}; };
 
 Result Try(Session& session, const std::string& expression) {
   std::optional<Query> query;
   try {
     query = session.Sql("SELECT " + expression + " AS x FROM t");
-  } catch (const EngineError&) { return {Outcome::NotPlanned, false}; }
+  } catch (const EngineError&) { return {Outcome::NotPlanned, false, false}; }
   const auto& plan = *QueryAccess::Data(*query).plan;
-  const bool safe = !plan.upstream && plan.predicates.empty() &&
-                    std::ranges::all_of(plan.values, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
+  const auto all = [&](Overflow overflow) {
+    return !plan.upstream && plan.predicates.empty() &&
+           std::ranges::all_of(plan.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, overflow); });
+  };
+  const bool safe = all(Overflow::Fails), but = all(Overflow::MayHide);
   try {
     query->Collect();
-  } catch (const EngineError&) { return {Outcome::Fails, safe}; }
-  return {Outcome::Works, safe};
+  } catch (const EngineError& error) { return {Outcome::Fails, safe, but, error.what()}; }
+  return {Outcome::Works, safe, but};
 }
 
 // A column that cannot be read counts as safe, because nothing goes wrong until somebody computes it. Then the query
@@ -126,6 +131,10 @@ int main() {
         expressions.push_back(a + " " + op + " " + operand);
         expressions.push_back(operand + " " + op + " " + a);
       }
+      for (const char* choice : {"coalesce", "greatest", "least", "nullif"}) {
+        expressions.push_back(std::string(choice) + "(" + a + ", " + operand + ")");
+        expressions.push_back(std::string(choice) + "(" + operand + ", " + a + ")");
+      }
       expressions.push_back("(" + a + " + " + operand + ") * " + operand);
       expressions.push_back(a + " * 2 <= " + operand);
     }
@@ -134,29 +143,44 @@ int main() {
     for (const char* f : {"substring(a_s, 1, ", "substring(a_s, ", "left(a_s, ", "right(a_s, "})
       expressions.push_back(std::string(f) + a + ")");
   }
-  size_t safe = 0, fail = 0;
+  size_t safe = 0, fail = 0, overflow = 0;
   for (const auto& expression : expressions) {
-    const auto [outcome, is_safe] = Try(session, expression);
-    if (is_safe && outcome == Outcome::Fails) std::cerr << "called safe, but fails: " << expression << '\n';
-    CHECK(!(is_safe && outcome == Outcome::Fails));
+    const auto [outcome, is_safe, but, error] = Try(session, expression);
+    const bool overflows = error.find("integer overflow: ") != error.npos;
+    const bool wrong = outcome == Outcome::Fails && (is_safe || (but && !overflows));
+    if (wrong) std::cerr << "called safe, but fails: " << expression << ": " << error << '\n';
+    CHECK(!wrong && (but || !is_safe));
     safe += is_safe;
     fail += outcome == Outcome::Fails;
+    overflow += but && overflows;
   }
-  CHECK(safe > 500 && fail > 200);  // The loop has seen both kinds.
+  CHECK(safe > 500 && fail > 200 && overflow > 200);  // The loop has seen all kinds.
 
-  for (const char* expression : {"a_l + b_l", "a_l * 2", "a_d / b_d", "a_d * 0.1", "-a_i", "a_l % 7", "a_l // 7", "a_p + b_p", "a_p * b_p",
+  for (const char* expression : {"a_l + b_l", "a_l * 2", "-a_i", "a_i + b_i", "a_i * b_i", "(a_l + 1) % 7", "a_ul - b_ul", "a_l + 1 > b_l"}) {
+    const auto result = Try(session, expression);
+    if (!result.but || result.safe) std::cerr << expression << '\n';
+    CHECK(result.but && !result.safe);
+  }
+  // The types leave no room for an overflow.
+  for (const char* expression : {"CAST(a_i AS BIGINT) + b_i", "CAST(a_i AS BIGINT) * b_i", "-CAST(a_i AS BIGINT)", "a_i + 1", "a_h * CAST(b_h AS INTEGER) - 7",
+                                 "a_d / b_d", "a_d * 0.1", "a_l % 7", "a_l // 7", "a_p + b_p", "a_p * b_p",
                                  "a_p <= 0.1 * b_d", "CAST(a_m AS DOUBLE)", "CAST(a_l AS DOUBLE)", "CAST(a_i AS BIGINT)", "CAST(a_l AS DECIMAL(19, 0))",
                                  "substring(a_s, 1, 5)", "substring(a_s, 2)", "substring(a_s, a_l, b_l)", "left(a_s, 3) <> right(b_s, 3)",
-                                 "trim(a_s)", "substring(trim(a_s), 1, 2) = 'a'"})
-    CHECK(Try(session, expression).safe);
+                                 "trim(a_s)", "substring(trim(a_s), 1, 2) = 'a'",
+                                 // They give one of their operands.
+                                 "coalesce(a_i, 0)", "coalesce(a_i, b_l, 7)", "coalesce(a_d, b_i)", "coalesce(a_s, b_s, '')", "coalesce(a_p, b_p)", "greatest(a_l, b_l)", "greatest(a_i, 0)",
+                                 "least(a_d, b_d, 1.5)", "least(a_s, 'text')", "nullif(a_i, 7)", "nullif(a_l, b_d)", "nullif(a_s, '')", "nullif(a_p, 0)", "nullif(coalesce(a_i, 1), 2) > 3"})
+    if (!Try(session, expression).safe) throw std::runtime_error(std::string("not called safe: ") + expression);
   // Other letters of UPPER and LOWER can take more bytes, a literal can have a part for each row, and the rest
   // fails for some values.
   for (const char* expression : {"upper(a_s)", "lower(a_s)", "a_s || b_s", "substring('text', a_i)", "trim(CASE WHEN a_i > 0 THEN 'text' ELSE a_s END)", "left(nullif(a_s, 'x'), 2)",
                                  "a_l // b_l", "a_l % b_l", "a_l // 0", "abs(a_l)",
                                  "a_m + b_m", "a_m * b_m", "CAST(a_l AS INTEGER)", "CAST(a_ul AS BIGINT)", "CAST(a_l AS DECIMAL(18, 0))",
                                  "CAST(a_m AS DECIMAL(12, 2))", "CAST(a_d AS BIGINT)", "CAST(a_s AS INTEGER)", "1 + CAST(a_s AS INTEGER)",
-                                 "left(a_s, a_l // b_l)"})
-    CHECK(!Try(session, expression).safe);
+                                 "left(a_s, a_l // b_l)",
+                                 // An operand can fail.
+                                 "coalesce(a_i, a_l // b_l)", "coalesce(a_l // b_l, 0)", "greatest(a_l, abs(b_l))", "least(CAST(a_s AS INTEGER), 1)", "nullif(a_l, 7 // b_l)", "nullif(a_l % b_l, 0)"})
+    if (Try(session, expression).safe) throw std::runtime_error(std::string("called safe: ") + expression);
 
   // A grouping by a list computes its keys and what it adds up in a stage of their own, for all rows. But not the length
   // of two texts that could be too long together, since the CASE may leave out just the row where they are.

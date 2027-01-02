@@ -1,0 +1,169 @@
+# The best groups, with columns of a table that the key of the group finds. The planner can fetch these columns after it has
+# ranked the groups, for the rows of the answer alone.
+
+statement ok
+CREATE TABLE shops AS SELECT range AS id, CASE WHEN range <> 509 THEN range::VARCHAR END AS label,
+  CASE WHEN range % 2 = 0 THEN 'east' ELSE 'west' END AS city, CASE WHEN range = 0 THEN 'bad' ELSE '1' END AS code FROM range(0, 512)
+
+# DuckDB has only keys that it enforces.
+skipif duckdb
+statement ok
+ALTER TABLE shops ADD PRIMARY KEY (id) NOT ENFORCED
+
+# The two largest sums have no shop.
+statement ok
+CREATE TABLE sales AS SELECT range % 512 AS shop, range % 512 AS amount FROM range(0, 1024)
+
+statement ok
+INSERT INTO sales VALUES (999, 9000), (NULL, 8000)
+
+query
+SELECT label AS name, sum(amount)::BIGINT AS total, city FROM sales JOIN shops ON shop = id GROUP BY id, label, city ORDER BY 2 DESC, id LIMIT 2 OFFSET 1
+----
+name utf8  total int64  city utf8
+510        1020         east
+NULL       1018         west
+
+query
+SELECT id, label AS name, city, code, count(*) AS n FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY name NULLS FIRST, id LIMIT 3
+----
+id int64  name utf8  city utf8  code utf8  n int64
+509       NULL       west       1          2
+0         0          east       bad        2
+1         1          west       1          2
+
+query
+SELECT label, sum(amount)::BIGINT AS total FROM sales JOIN shops ON shop = id GROUP BY id, label ORDER BY total DESC LIMIT 1
+----
+label utf8  total int64
+511         1022
+
+query
+SELECT label, city FROM sales JOIN shops ON shop = id GROUP BY id, label, city HAVING sum(amount) < 10 ORDER BY id DESC LIMIT 2
+----
+label utf8  city utf8
+4           east
+3           west
+
+query
+SELECT label, city FROM sales JOIN shops ON shop = id GROUP BY id, label, city ORDER BY id LIMIT 1 OFFSET 512
+----
+label utf8  city utf8
+
+query
+SELECT id, label, city, count(*) AS n FROM (SELECT shop FROM sales WHERE amount < 0) JOIN shops ON shop = id GROUP BY id, label, city ORDER BY n LIMIT 1
+----
+id int64  label utf8  city utf8  n int64
+
+# DISTINCT leaves three rows of 512 groups, and the limit counts those.
+query
+SELECT * FROM (SELECT DISTINCT city, code, count(*) AS n FROM shops JOIN sales ON id = shop GROUP BY id, city, code ORDER BY n LIMIT 3) ORDER BY ALL
+----
+city utf8  code utf8  n int64
+east       1          2
+east       bad        2
+west       1          2
+
+query
+SELECT DISTINCT city, code, count(*) AS n FROM shops JOIN sales ON id = shop GROUP BY id, city, code ORDER BY n LIMIT 3 OFFSET 3
+----
+city utf8  code utf8  n int64
+
+# A value that fails for a group counts only if the order needs it. The LIMIT leaves that group out.
+# DuckDB computes it for every group here.
+skipif duckdb
+query
+SELECT id, label, city, CAST(id AS TINYINT) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY total LIMIT 1 OFFSET 1
+----
+id int64  label utf8  city utf8  checked int8  total int64
+1         1           west       1             2
+
+statement error Invalid
+SELECT id, label, city, CAST(id AS TINYINT) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY checked LIMIT 1 OFFSET 1
+----
+overflow
+
+# DuckDB computes this for every group, too.
+skipif duckdb
+query
+SELECT id, label, city, 10 // id AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY total LIMIT 1 OFFSET 1
+----
+id int64  label utf8  city utf8  checked int64  total int64
+1         1           west       10             2
+
+statement error Invalid
+SELECT id, label, city, 10 // id AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY checked LIMIT 1 OFFSET 1
+----
+division by zero
+
+# DuckDB computes this for every group, too.
+skipif duckdb
+query
+SELECT id, label, city, CAST(code AS INTEGER) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY total LIMIT 1 OFFSET 1
+----
+id int64  label utf8  city utf8  checked int32  total int64
+1         1           west       1              2
+
+statement error Invalid
+SELECT id, label, city, CAST(code AS INTEGER) AS checked, sum(amount) AS total FROM shops JOIN sales ON id = shop GROUP BY id, label, city, code ORDER BY checked LIMIT 1 OFFSET 1
+----
+invalid cast
+
+# A key of two columns, and an order by a sum that is not in the answer.
+statement ok
+CREATE TABLE bins AS SELECT range // 2 AS section, range % 2 AS slot, range::VARCHAR AS item, CASE WHEN range % 2 = 0 THEN 'blue' ELSE 'red' END AS color,
+  NULL::VARCHAR AS note FROM range(0, 256)
+
+# DuckDB has only keys that it enforces.
+skipif duckdb
+statement ok
+ALTER TABLE bins ADD PRIMARY KEY (section, slot) NOT ENFORCED
+
+statement ok
+CREATE TABLE stock AS SELECT range % 256 // 2 AS s, range % 2 AS k, range % 256 AS qty FROM range(0, 512)
+
+query
+SELECT item, color, note FROM stock JOIN bins ON slot = k AND section = s GROUP BY slot, section, item, color, note ORDER BY sum(qty) DESC LIMIT 2
+----
+item utf8  color utf8  note utf8
+255        red         NULL
+254        blue        NULL
+
+# Two groups for one row that is looked up.
+statement ok
+CREATE TABLE staff AS SELECT range AS id, range // 4 AS manager, range % 2 AS shift, range::VARCHAR AS name, 'HQ' AS office FROM range(0, 512)
+
+# DuckDB has only keys that it enforces.
+skipif duckdb
+statement ok
+ALTER TABLE staff ADD PRIMARY KEY (id) NOT ENFORCED
+
+query
+SELECT boss.name, boss.office, worker.shift, count(*) AS n FROM staff worker JOIN staff boss ON worker.manager = boss.id
+GROUP BY boss.id, boss.name, boss.office, worker.shift ORDER BY n DESC, boss.id DESC, worker.shift LIMIT 3
+----
+name utf8  office utf8  shift int64  n int64
+127        HQ           0            2
+127        HQ           1            2
+126        HQ           0            2
+
+# A table without a key, in which a number is twice.
+statement ok
+CREATE TABLE tags (k BIGINT, value VARCHAR)
+
+statement ok
+INSERT INTO tags VALUES (0, 'a'), (0, 'a'), (1, 'b')
+
+statement ok
+CREATE TABLE items (ref BIGINT, price BIGINT)
+
+statement ok
+INSERT INTO items VALUES (0, 3), (0, 5), (1, 2), (NULL, 7), (4, 6)
+
+query
+SELECT k, value, sum(price)::BIGINT AS total, count(*) AS n FROM items LEFT JOIN tags ON ref = k GROUP BY k, value ORDER BY k NULLS FIRST LIMIT 3
+----
+k int64  value utf8  total int64  n int64
+NULL     NULL        13           2
+0        a           16           4
+1        b           2            1

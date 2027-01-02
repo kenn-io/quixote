@@ -105,23 +105,25 @@ def test_make_date_time_and_timestamp(session):
     }
 
 
-@pytest.mark.parametrize("build, message", [
-    (lambda: qe.make_date(2023, 2, 29), "make_date"),
-    (lambda: qe.make_date(2**40, 1, 1), "make_date"),
-    (lambda: qe.make_time(24, 0, 0.0), "make_time"),
-    (lambda: qe.make_timestamp(2024, 1, 1, 24, 0, 1.0), "make_time"),
-])
-def test_make_date_and_time_check_their_range(session, build, message):
-    query = session.from_arrow(pa.table({"x": [1]})).select(build().alias("v"))
-    with pytest.raises(ValueError, match=message):
-        query.collect()
+def test_make_date_and_time_check_their_range(session, subtests):
+    for build, message in [
+        (lambda: qe.make_date(2023, 2, 29), "make_date"),
+        (lambda: qe.make_date(2**40, 1, 1), "make_date"),
+        (lambda: qe.make_time(24, 0, 0.0), "make_time"),
+        (lambda: qe.make_timestamp(2024, 1, 1, 24, 0, 1.0), "make_time"),
+    ]:
+        with subtests.test(build=str(build), message=str(message)):
+            query = session.from_arrow(pa.table({"x": [1]})).select(build().alias("v"))
+            with pytest.raises(ValueError, match=message):
+                query.collect()
 
 
-@pytest.mark.parametrize("build", [
-    lambda: qe.col("i").strftime("%Y"), lambda: qe.col("d").strptime("%Y"), lambda: qe.make_date(1.5, 1, 1),
-    lambda: qe.make_time(1, "x", 1.0), lambda: qe.make_time(1, 1, "x"),
-])
-def test_date_functions_check_operand_types(session, build):
-    query = session.from_arrow(pa.table({"i": [1], "d": pa.array([dt.date(2024, 1, 1)])}))
-    with pytest.raises(TypeError):
-        query.select(build().alias("v")).collect()
+def test_date_functions_check_operand_types(session, subtests):
+    for build in [
+        lambda: qe.col("i").strftime("%Y"), lambda: qe.col("d").strptime("%Y"), lambda: qe.make_date(1.5, 1, 1),
+        lambda: qe.make_time(1, "x", 1.0), lambda: qe.make_time(1, 1, "x"),
+    ]:
+        with subtests.test(build=str(build)):
+            query = session.from_arrow(pa.table({"i": [1], "d": pa.array([dt.date(2024, 1, 1)])}))
+            with pytest.raises(TypeError):
+                query.select(build().alias("v")).collect()

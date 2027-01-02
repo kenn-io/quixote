@@ -30,8 +30,16 @@ def test_from_polars_dataframe_and_series():
     )
     assert out.to_dict(as_series=False) == {"region": ["east", "west"], "total": [40, 20]}
 
-    series = pl.Series("word", ["short", "longer than twelve bytes"])
-    assert qe.from_polars(series).to_polars().to_dict(as_series=False) == {
+    for series in (pl.Series("word", ["short", "longer than twelve bytes"]), pl.Series("pair", [{"a": 1}, {"a": 2}]), pl.Series("n", [1, 2])):
+        query = qe.from_polars(series)
+        want = query.to_polars()
+        assert want.height == 2 and query.to_polars().equals(want)
+        # Also if nobody reads the column.
+        counted = qe.sql("SELECT count(*) AS n FROM words", tables={"words": series})
+        assert [counted.to_polars()["n"].to_list() for _ in range(2)] == [[2], [2]]
+        both = qe.sql("SELECT count(*) AS n FROM words a, words b", tables={"words": series})
+        assert both.to_polars()["n"].to_list() == [4]
+    assert qe.from_polars(pl.Series("word", ["short", "longer than twelve bytes"])).to_polars().to_dict(as_series=False) == {
         "word": ["short", "longer than twelve bytes"],
     }
 

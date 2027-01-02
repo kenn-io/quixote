@@ -1,0 +1,287 @@
+# A grouped subquery below IN has often computed what the outer query groups for again. The planner then takes the sums
+# from there, but only if they are of the same rows.
+
+statement ok
+CREATE TABLE shops (id BIGINT, label VARCHAR)
+
+statement ok
+INSERT INTO shops VALUES (1, 'a'), (2, 'a'), (3, 'b'), (4, 'c')
+
+statement ok
+CREATE TABLE sales (shop BIGINT, units SMALLINT, cost BIGINT)
+
+statement ok
+INSERT INTO sales VALUES (1, 5, 1), (1, 5, 2), (1, NULL, 3), (2, 7, 4), (2, 8, 5), (3, NULL, 6), (5, 25, 7), (NULL, 40, 8)
+
+statement ok
+CREATE TABLE regions (code VARCHAR, area BIGINT)
+
+statement ok
+INSERT INTO regions VALUES ('a', 1), ('c', 9)
+
+statement ok
+CREATE TABLE areas (number BIGINT, place VARCHAR)
+
+statement ok
+INSERT INTO areas VALUES (1, 'east'), (2, 'west')
+
+statement ok
+CREATE TABLE tags (ref BIGINT)
+
+statement ok
+INSERT INTO tags VALUES (1), (1), (2), (4)
+
+statement ok
+CREATE TABLE returns (shop BIGINT, units SMALLINT)
+
+statement ok
+INSERT INTO returns VALUES (1, 4), (1, 5), (2, 2)
+
+statement ok
+CREATE TABLE branches (id BIGINT, parent BIGINT)
+
+statement ok
+INSERT INTO branches VALUES (1, 4), (2, 1), (3, 2), (4, 3)
+
+statement ok
+CREATE TABLE accounts (id BIGINT)
+
+statement ok
+INSERT INTO accounts VALUES (9007199254740992), (9007199254740993), (2), (3)
+
+statement ok
+CREATE TABLE bills (account BIGINT, price BIGINT)
+
+statement ok
+INSERT INTO bills VALUES (9007199254740992, 10), (9007199254740993, 1)
+
+statement ok
+CREATE TABLE places (code VARCHAR, place VARCHAR)
+
+statement ok
+INSERT INTO places VALUES ('a', 'east'), ('b', 'west'), ('c', 'north'), ('d', 'south'), ('e', 'nw'), ('f', 'ne'), ('g', 'sw'), ('h', 'se')
+
+statement ok
+CREATE TABLE invoices (store BIGINT, price DECIMAL(15,2))
+
+statement ok
+INSERT INTO invoices VALUES (1, 9.05), (1, 9.05), (2, 7.00), (3, NULL), (4, -0.01), (NULL, 50.00)
+
+statement ok
+CREATE TABLE charges (shop BIGINT, amount DECIMAL(38,0))
+
+foreach key "shops ADD PRIMARY KEY (id)" "regions ADD PRIMARY KEY (code)" "areas ADD PRIMARY KEY (number)" "branches ADD PRIMARY KEY (id)" "accounts ADD PRIMARY KEY (id)" "places ADD PRIMARY KEY (code)"
+
+# DuckDB has only keys that it enforces.
+skipif duckdb
+statement ok
+ALTER TABLE ${key} NOT ENFORCED
+
+endloop
+
+query
+SELECT id, label, sum(units)::BIGINT AS total, count(*) AS n, count(units) AS present FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT k FROM sales AS history(k, x, y) GROUP BY k HAVING (sum(x) >= 10 OR count(x) = 0) AND count(*) > 0)
+GROUP BY id, label ORDER BY id
+----
+id int64  label utf8  total int64  n int64  present int64
+1         a           10           3        2
+2         a           15           2        2
+3         b           NULL         1        0
+
+query
+SELECT id, min(cost) AS first_cost, max(cost) AS latest FROM shops JOIN sales ON id = shop
+WHERE id <> 3 AND id IN (SELECT shop FROM sales GROUP BY shop HAVING max(cost) >= 3 AND min(cost) > 0) GROUP BY id ORDER BY id
+----
+id int64  first_cost int64  latest int64
+1         1                 3
+2         4                 5
+
+# These groups are smaller than those of the subquery.
+query
+SELECT id, cost, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) = 10) GROUP BY id, cost ORDER BY cost
+----
+id int64  cost int64  total int64
+1         1           5
+1         2           5
+1         3           NULL
+
+# The subquery has other rows, or another aggregate, or fewer groups.
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales WHERE cost > 1 GROUP BY shop HAVING sum(units) > 6) GROUP BY id ORDER BY id
+----
+id int64  total int64
+2         15
+
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) > 6) AND cost > 1 GROUP BY id ORDER BY id
+----
+id int64  total int64
+1         5
+2         15
+
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(cost) > 4) GROUP BY id ORDER BY id
+----
+id int64  total int64
+1         10
+2         15
+3         NULL
+
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) > 6 LIMIT 0) GROUP BY id ORDER BY id
+----
+id int64  total int64
+
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT shop + 1 FROM sales GROUP BY shop HAVING sum(units) > 6) GROUP BY id ORDER BY id
+----
+id int64  total int64
+2         15
+3         NULL
+
+# One shop is NULL, and its sum is large enough.
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE id NOT IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) > 6) GROUP BY id ORDER BY id
+----
+id int64  total int64
+
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop
+WHERE EXISTS (SELECT 1 FROM sales h WHERE h.shop = id AND h.cost > sales.cost) GROUP BY id ORDER BY id
+----
+id int64  total int64
+1         10
+2         7
+
+query
+SELECT id, sum(DISTINCT units)::BIGINT AS a, (sum(units) FILTER (WHERE cost > 1))::BIGINT AS b, avg(units) AS c, count(*) AS d FROM shops JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10 AND count(units) > 0) GROUP BY id ORDER BY id
+----
+id int64  a int64  b int64  c float64  d int64
+1         5        5        5.0        3
+2         15       15       7.5        2
+
+# The shops can be joined to other tables first. No region has the code b.
+query
+SELECT id, label, area, sum(units)::BIGINT AS total, count(*) AS n FROM shops JOIN regions ON label = code JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10 OR count(*) = 1) GROUP BY id, label, area ORDER BY id
+----
+id int64  label utf8  area int64  total int64  n int64
+1         a           1           10           3
+2         a           1           15           2
+
+query
+SELECT id, label, place, sum(units)::BIGINT AS total, count(*) AS n FROM shops JOIN regions ON label = code JOIN areas ON area = number JOIN sales ON id = shop
+WHERE id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10 OR count(*) = 1) GROUP BY id, label, place ORDER BY id
+----
+id int64  label utf8  place utf8  total int64  n int64
+1         a           east        10           3
+2         a           east        15           2
+
+query
+SELECT id, area, sum(units)::BIGINT AS total FROM shops JOIN regions ON label = code JOIN sales ON id = shop
+WHERE area = 1 AND id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10) GROUP BY id, area ORDER BY id
+----
+id int64  area int64  total int64
+1         1           10
+2         1           15
+
+query
+SELECT id, area, sum(units)::BIGINT AS total FROM shops JOIN regions ON label = code JOIN sales ON id = shop
+WHERE area = 9 AND id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10) GROUP BY id, area ORDER BY id
+----
+id int64  area int64  total int64
+
+query
+SELECT id, area, sum(units)::BIGINT AS total FROM shops JOIN regions ON label = code JOIN sales ON id = shop
+WHERE cost > 1 AND id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10) GROUP BY id, area ORDER BY id
+----
+id int64  area int64  total int64
+1         1           5
+2         1           15
+
+query
+SELECT id, area, sum(units + area)::BIGINT AS total FROM shops JOIN regions ON label = code JOIN sales ON id = shop
+WHERE true AND id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10) GROUP BY id, area ORDER BY id
+----
+id int64  area int64  total int64
+1         1           12
+2         1           17
+
+query
+SELECT id, area, sum(area)::BIGINT AS total FROM shops JOIN regions ON label = code JOIN sales ON id = shop
+WHERE true AND id IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10) GROUP BY id, area ORDER BY id
+----
+id int64  area int64  total int64
+1         1           3
+2         1           2
+
+# A shop has two tags.
+foreach how LEFT INNER
+
+query
+SELECT ref, sum(units)::BIGINT AS total FROM tags ${how} JOIN sales ON ref = shop
+WHERE ref IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) > 6) GROUP BY ref ORDER BY ref
+----
+ref int64  total int64
+1          20
+2          15
+
+endloop
+
+# The same columns of another table.
+query
+SELECT id, sum(units)::BIGINT AS total FROM shops JOIN sales ON id = shop WHERE id IN (SELECT shop FROM returns GROUP BY shop HAVING sum(units) > 5) GROUP BY id
+----
+id int64  total int64
+1         10
+
+query
+SELECT id, sum(units)::BIGINT AS total FROM branches JOIN sales ON id = shop
+WHERE parent IN (SELECT shop FROM sales GROUP BY shop HAVING sum(units) >= 10) GROUP BY id ORDER BY id
+----
+id int64  total int64
+2         15
+3         NULL
+
+# Both accounts are the same number as a DOUBLE, and only the first one has a large sum.
+query
+SELECT id, sum(price)::BIGINT AS total FROM accounts JOIN bills ON account = id
+WHERE id::DOUBLE IN (SELECT account FROM bills GROUP BY account HAVING sum(price) > 5) GROUP BY id ORDER BY id
+----
+id int64          total int64
+9007199254740992  10
+9007199254740993  1
+
+# The region of a group is looked up after its sum is known.
+query
+SELECT store, place, sum(price) AS total FROM invoices JOIN shops ON store = id JOIN places ON label = code
+WHERE id IN (SELECT store FROM invoices GROUP BY store HAVING sum(price) > 7) GROUP BY store, place
+----
+store int64  place utf8  total decimal128(38, 2)
+1            east        18.10
+
+query
+SELECT id, sum(amount) AS total FROM shops JOIN charges ON id = shop
+WHERE id IN (SELECT shop FROM charges GROUP BY shop HAVING sum(amount) > 0) GROUP BY id
+----
+id int64  total decimal128(38, 0)
+
+statement ok
+INSERT INTO charges VALUES (7, 99999999999999999999999999999999999999), (7, 1)
+
+# A sum that is too large is an error, also for a shop that does not exist. DuckDB does not compute that one.
+skipif duckdb
+statement error Invalid
+SELECT id, sum(amount) AS total FROM shops JOIN charges ON id = shop
+WHERE id IN (SELECT shop FROM charges GROUP BY shop HAVING sum(amount) > 0) GROUP BY id
+----
+overflow

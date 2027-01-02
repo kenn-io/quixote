@@ -15,11 +15,13 @@
 
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "end_if_stuck.h"
 #include "iterate.h"
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/profile.h"
 #include "quixote/query.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -367,7 +369,7 @@ void TestStopReachesTheSeedsSource(std::size_t workers) {
     auto seed = engine.session.FromSource(source);
     if (run % 2) seed = seed.Sort({{"n"}}).Filter(Col("n").Greater(Lit(int64_t{0})));
     const auto first = std::make_shared<BatchesSource>(Table::FromBatches(table.schema(),
-        {engine.Ints({"n"}, {{1}}).batches()[0], engine.Ints({"n"}, {{2}}).batches()[0]}));
+        {FirstBatch(engine.Ints({"n"}, {{1}})), FirstBatch(engine.Ints({"n"}, {{2}}))}));
     auto stream = engine.session.Sql(
         "SELECT u.n FROM (SELECT n FROM f UNION ALL SELECT n FROM r) u JOIN k ON u.n = k.n LIMIT 2",
         {{"r", QueryAccess::Iterate(seed, engine.Reading(kCount), false)}, {"f", engine.session.FromSource(first)},
@@ -399,7 +401,7 @@ void TestMemory(std::size_t workers) {
   stream.Close();
   // The caller drops the first of three batches, and its memory is free, although the next round has yet to
   // read those rows.
-  const auto batch = engine.Ints({"n"}, {{1}, {2}}).batches()[0];
+  const auto batch = FirstBatch(engine.Ints({"n"}, {{1}, {2}}));
   const auto three = engine.session.FromTable(Table::FromBatches(batch.schema(), {batch, batch, batch}));
   auto paused = QueryAccess::Iterate(three, engine.Reading(kCount), false).Stream();
   CHECK(paused.Next()->num_rows() == 2);
@@ -624,7 +626,7 @@ void TestTwoRecursionsInARound(std::size_t workers) {
 void TestPartsThatDependOnTheOrderOfTheirRows(std::size_t workers) {
   Engine engine(workers);
   std::vector<Batch> batches;
-  for (int64_t b = 0; b < 200; ++b) batches.push_back(engine.Ints({"v"}, {{b}, {b + 1000}}).batches()[0]);
+  for (int64_t b = 0; b < 200; ++b) batches.push_back(FirstBatch(engine.Ints({"v"}, {{b}, {b + 1000}})));
   engine.tables.insert_or_assign("t", engine.session.FromTable(Table::FromBatches(batches[0].schema(), batches)));
   for (const std::string part : {"SELECT v FROM t WHERE v % 7 = 3 LIMIT 1", "SELECT any_value(v) AS v FROM t WHERE v % 7 = 3"})
     for (const std::string limit : {"", " LIMIT 1"}) {  // a limit in the step itself, which leaves other parts unkept
@@ -667,10 +669,11 @@ void TestKeptStreamsAreClosed(std::size_t workers) {
     const auto limited = walk(kOne, *host.query).Limit(1);
     int opened = host.opened;
     CHECK(Run(limited) == Rows({{1}}) && host.opened == opened);
-    // An empty seed does not end the recursion. One round runs over no rows.
+    // An empty seed does not end the recursion. One round runs over no rows, and may not need the stream.
     CHECK(walk("SELECT 1::BIGINT AS n WHERE false", *host.query).Collect().num_rows() == 0);
-    CHECK(host.opened == opened + 1 && host.last.expired());
-    CHECK(walk(kOne, *host.query).Collect().num_rows() > 1 && host.opened == opened + 2 && host.last.expired());
+    CHECK(host.opened <= opened + 1 && host.last.expired());
+    opened = host.opened;
+    CHECK(walk(kOne, *host.query).Collect().num_rows() > 1 && host.opened == opened + 1 && host.last.expired());
     // Here the limit is met further up, before the first round, in it or after it.
     for (int run = 0; run < 20; ++run) {
       CHECK(engine.session.Sql("SELECT r.n FROM r JOIN k ON r.n = k.n LIMIT 1",
@@ -694,7 +697,7 @@ void TestKeptPartFailsBesideTheSeed(std::size_t workers) {
   for (int64_t i = 0; i < 100000; ++i) many.push_back({i, i + 1});
   engine.Add("many", {"a", "b"}, many);
   tight.Add("many", {"a", "b"}, many);
-  const auto edges = engine.Ints({"a", "b", "c"}, kEdges).batches()[0];
+  const auto edges = FirstBatch(engine.Ints({"a", "b", "c"}, kEdges));
   const std::string seed = "SELECT a AS n FROM many WHERE a < 60000";
   const auto query = [&](const Engine& in, const Query& part) {
     const auto walk = QueryAccess::Iterate(in.Sql(seed), [&](const Query& working) {
@@ -738,7 +741,7 @@ void TestErrorsInKeptParts(std::size_t workers) {
   engine.Add("t", {"a", "b", "c"}, kEdges);
   const auto query = [&](const std::string& edges) {
     const auto source = engine.session.FromSource(
-        std::make_shared<FailingSource>(engine.Ints({"a", "b", "c"}, kEdges).batches()[0]));
+        std::make_shared<FailingSource>(FirstBatch(engine.Ints({"a", "b", "c"}, kEdges))));
     return QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
       return engine.session.Sql("SELECT g.b FROM (" + edges + ") g JOIN w ON a = n",
                                 {{"e", source}, {"t", engine.tables.at("t")}, {"w", working}});
@@ -824,7 +827,7 @@ void TestPartsThatARoundDoesNotReach(std::size_t workers) {
 void TestLimitWhileASharedStreamBlocks(std::size_t workers) {
   if (workers == 1) return;  // the caller does not take its row, so this context never begins the round
   Engine engine(workers);
-  const auto batch = engine.Ints({"n"}, {{1}}).batches()[0];
+  const auto batch = FirstBatch(engine.Ints({"n"}, {{1}}));
   // Each batch waits in a stage of its own while the caller has only the first one.
   const auto seed = engine.session.FromTable(Table::FromBatches(batch.schema(), {batch, batch, batch}));
   for (int run = 0; run < 20; ++run) {
@@ -945,6 +948,7 @@ void TestExplainAndProfile(std::size_t workers) {
 }  // namespace
 
 int main() {
+  const EndIfStuck watch(std::chrono::seconds(60));
   try {
     // One worker, several of which one runs the small rounds, several in every round, and a number that
     // changes from round to round. Then with memory that the runtime keeps.
@@ -954,43 +958,43 @@ int main() {
          {Setup{1, rows, 0}, Setup{4, rows, 0}, Setup{4, 1, 0}, Setup{4, 7, 0}, Setup{1, rows, keep}, Setup{4, 7, keep}}) {
       detail::RoundRowsPerContext() = rows_per_context;
       kept_memory = kept;
-      TestHierarchy(workers);
-      TestUnionEndsOnCycles(workers);
-      TestUnionComparesWholeRows(workers);
-      TestStringKeys(workers);
-      TestTypes(workers);
-      TestEmptySeedRunsTheStepOnce(workers);
-      TestStepsThatReadTheRoundTwice(workers);
-      TestPartOfAStepThatIsReadTwice(workers);
-      TestLargeRounds(workers);
-      TestLimitEndsAnEndlessRecursion(workers);
-      TestCancellation(workers);
-      TestCancellationInsideAStep(workers, false);
-      TestCancellationInsideAStep(workers, true);
-      TestStopReachesTheSeedsSource(workers);
-      TestMemory(workers);
-      TestEndlessRecursionReadTwice(workers);
-      TestReadTwice(workers);
-      TestSeveralRecursions(workers);
-      TestNestedRecursion(workers);
-      TestStepsWithOwnState(workers);
-      TestStepsThatReadStreams(workers);
-      TestNestedRecursionsThatReadStreams(workers);
-      TestTwoRecursionsInARound(workers);
-      TestPartsThatDependOnTheOrderOfTheirRows(workers);
-      TestErrorsInKeptParts(workers);
-      TestKeptStreamsAreClosed(workers);
-      TestKeptPartFailsBesideTheSeed(workers);
-      TestLimitWhileTheStepWaitsForAStream(workers);
-      TestRecursionWithKeptPartsReadTwice(workers);
-      TestKeptRowsAreReleased(workers);
-      TestPartsThatARoundDoesNotReach(workers);
-      TestLimitWhileASharedStreamBlocks(workers);
-      TestRoundsThatNeedNoKeptPart(workers);
-      TestRowsThatRoundsDidNotReadAreReleased(workers);
-      TestExplainAndProfile(workers);
+      RUN(TestHierarchy(workers));
+      RUN(TestUnionEndsOnCycles(workers));
+      RUN(TestUnionComparesWholeRows(workers));
+      RUN(TestStringKeys(workers));
+      RUN(TestTypes(workers));
+      RUN(TestEmptySeedRunsTheStepOnce(workers));
+      RUN(TestStepsThatReadTheRoundTwice(workers));
+      RUN(TestPartOfAStepThatIsReadTwice(workers));
+      RUN(TestLargeRounds(workers));
+      RUN(TestLimitEndsAnEndlessRecursion(workers));
+      RUN(TestCancellation(workers));
+      RUN(TestCancellationInsideAStep(workers, false));
+      RUN(TestCancellationInsideAStep(workers, true));
+      RUN(TestStopReachesTheSeedsSource(workers));
+      RUN(TestMemory(workers));
+      RUN(TestEndlessRecursionReadTwice(workers));
+      RUN(TestReadTwice(workers));
+      RUN(TestSeveralRecursions(workers));
+      RUN(TestNestedRecursion(workers));
+      RUN(TestStepsWithOwnState(workers));
+      RUN(TestStepsThatReadStreams(workers));
+      RUN(TestNestedRecursionsThatReadStreams(workers));
+      RUN(TestTwoRecursionsInARound(workers));
+      RUN(TestPartsThatDependOnTheOrderOfTheirRows(workers));
+      RUN(TestErrorsInKeptParts(workers));
+      RUN(TestKeptStreamsAreClosed(workers));
+      RUN(TestKeptPartFailsBesideTheSeed(workers));
+      RUN(TestLimitWhileTheStepWaitsForAStream(workers));
+      RUN(TestRecursionWithKeptPartsReadTwice(workers));
+      RUN(TestKeptRowsAreReleased(workers));
+      RUN(TestPartsThatARoundDoesNotReach(workers));
+      RUN(TestLimitWhileASharedStreamBlocks(workers));
+      RUN(TestRoundsThatNeedNoKeptPart(workers));
+      RUN(TestRowsThatRoundsDidNotReadAreReleased(workers));
+      RUN(TestExplainAndProfile(workers));
     }
-    TestErrors();
+    RUN(TestErrors());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

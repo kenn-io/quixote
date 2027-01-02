@@ -1,0 +1,117 @@
+# Conditions with subqueries that a join settles on its own, and others that a filter still has to test.
+
+statement ok
+CREATE TABLE t (k VARCHAR, n BIGINT, x VARCHAR)
+
+statement ok
+INSERT INTO t VALUES ('a', 1, 'w'), ('b', 2, 'x'), (NULL, 3, 'y'), ('c', NULL, 'z')
+
+statement ok
+CREATE TABLE same (k VARCHAR, n BIGINT)
+
+statement ok
+INSERT INTO same VALUES ('a', 1), ('b', 2), ('c', 3)
+
+statement ok
+CREATE TABLE some_rows (k VARCHAR, n BIGINT)
+
+statement ok
+INSERT INTO some_rows VALUES ('a', 2), (NULL, NULL)
+
+query
+SELECT * FROM t WHERE k IN (SELECT k FROM same) ORDER BY x
+----
+k utf8  n int64  x utf8
+a       1        w
+b       2        x
+c       NULL     z
+
+query
+SELECT * FROM t WHERE (k, n) IN (SELECT k, n FROM same) ORDER BY x
+----
+k utf8  n int64  x utf8
+a       1        w
+b       2        x
+
+query
+SELECT * FROM t WHERE EXISTS (SELECT 1 FROM same WHERE same.k = t.k AND same.n <= t.n) ORDER BY x
+----
+k utf8  n int64  x utf8
+a       1        w
+b       2        x
+
+query
+SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM some_rows WHERE some_rows.k = t.k) ORDER BY x
+----
+k utf8  n int64  x utf8
+b       2        x
+NULL    3        y
+c       NULL     z
+
+query
+SELECT * FROM t WHERE NOT (NOT EXISTS (SELECT 1 FROM same WHERE same.k = t.k)) ORDER BY x
+----
+k utf8  n int64  x utf8
+a       1        w
+b       2        x
+c       NULL     z
+
+query
+SELECT * FROM t WHERE k IN (SELECT k FROM same) AND EXISTS (SELECT 1 FROM some_rows WHERE some_rows.n = t.n) ORDER BY x
+----
+k utf8  n int64  x utf8
+b       2        x
+
+# The NULL of the subquery could be any value, so no value is known to be missing.
+query
+SELECT * FROM t WHERE k NOT IN (SELECT k FROM some_rows) ORDER BY x
+----
+k utf8  n int64  x utf8
+
+query
+SELECT * FROM t WHERE NOT (k IN (SELECT k FROM some_rows)) ORDER BY x
+----
+k utf8  n int64  x utf8
+
+query
+SELECT * FROM t WHERE k NOT IN (SELECT k FROM same) ORDER BY x
+----
+k utf8  n int64  x utf8
+
+query
+SELECT * FROM t WHERE n NOT IN (SELECT n FROM same WHERE n < 2) ORDER BY x
+----
+k utf8  n int64  x utf8
+b       2        x
+NULL    3        y
+
+query
+SELECT * FROM t WHERE n NOT IN (SELECT n FROM same WHERE n > 5) ORDER BY x
+----
+k utf8  n int64  x utf8
+a       1        w
+b       2        x
+NULL    3        y
+c       NULL     z
+
+query
+SELECT * FROM t WHERE k IN (SELECT k FROM same) AND length(x) + n > 2 ORDER BY x
+----
+k utf8  n int64  x utf8
+b       2        x
+
+query
+SELECT t.x FROM t JOIN same s ON t.k = s.k AND t.k IN (SELECT k FROM same) ORDER BY 1
+----
+x utf8
+w
+x
+z
+
+query
+SELECT k, count(*) AS c FROM t GROUP BY k HAVING k IN (SELECT k FROM same) ORDER BY k
+----
+k utf8  c int64
+a       1
+b       1
+c       1

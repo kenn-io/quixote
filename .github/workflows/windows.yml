@@ -61,26 +61,23 @@ jobs:
           path: prefix/ccache-store
           key: ccache-windows-tests-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-windows-tests-v2-
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.23
+          add_shims_to_path: false
+          cache: false
       - name: Prepare workspace-local tools
         run: |
-          # Windows' bsdtar reads the xz and zip archives directly.
-          bsdtar=/c/Windows/System32/tar.exe
-          mkdir -p prefix/llvm prefix/ccache
-          curl -fL https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz -o prefix/llvm.tar.xz
-          printf '%s  %s\n' 16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2 prefix/llvm.tar.xz | sha256sum --check
-          "$bsdtar" -xf prefix/llvm.tar.xz -C prefix/llvm --strip-components=1
-          rm prefix/llvm.tar.xz
-          curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip -o prefix/ccache/ccache.zip
-          printf '%s  %s\n' 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84 prefix/ccache/ccache.zip | sha256sum --check
-          "$bsdtar" -xf prefix/ccache/ccache.zip -C prefix/ccache --strip-components=1
-          rm prefix/ccache/ccache.zip
-          uv python install --no-bin 3.14.4
-          uv venv prefix/tools --python 3.14.4
-          uv pip install --python prefix/tools cmake==4.4.5 ninja==1.13.2
+          uv python install --no-bin
           uv sync --locked --no-install-project --group dev --group interop
-          for dir in prefix/llvm/bin prefix/ccache prefix/tools/Scripts; do cygpath -w "$PWD/$dir" >> "$GITHUB_PATH"; done
           # The restored cache carries earlier runs' counts; report this run's.
-          prefix/ccache/ccache --zero-stats
+          ccache --zero-stats
+      - name: Put temporary files on the disk of the checkout
+        # The usual folder is on the system disk. Now and then tests that write files stand still there for up to 20
+        # seconds, which is their limit.
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          for name in TEMP TMP; do echo "$name=$RUNNER_TEMP\\tests" >> "$GITHUB_ENV"; done
       - name: Build and run native tests
         run: |
           clang-cl --version
@@ -111,15 +108,15 @@ jobs:
           PYTHONUTF8: "1"
         run: |
           driver=$(cygpath -w "$PWD/build/windows/quixote_adbc.dll")
-          uv sync --project validation --locked --python 3.14.4
+          uv sync --project validation --locked
           cd validation
           QUIXOTE_ADBC_DRIVER="$driver" uv run --no-sync pytest -q -rfEsxX tests/
       - name: Compiler cache statistics
         id: ccache-stats
         if: always()
         run: |
-          prefix/ccache/ccache --show-stats --verbose || true
-          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
+          ccache --show-stats --verbose || true
+          writes=$( (ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
           if [ "${writes:-0}" -gt 0 ]; then
             echo "save=true" >> "$GITHUB_OUTPUT"
           else

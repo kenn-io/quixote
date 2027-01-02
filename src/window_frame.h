@@ -7,6 +7,15 @@ namespace quixote::detail {
 // Null when `frame` selects the rows of the default frame. `order` holds the
 // types of the order keys.
 std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<const Type> order);
+// Distances that are not rounded to the unit of the time, so that they can be compared and subtracted. `unit` of them are one unit of it.
+struct ExactBounds {
+  std::vector<std::optional<Int128>> distances;
+  Int128 unit = 1;
+  // The distance in units of the time, rounded up.
+  Int128 Up(Int128 distance) const;
+};
+// For bounds that BindFrame takes and that have a fixed length.
+ExactBounds ReadExactly(std::initializer_list<const FrameBound*> bounds, const Type& time);
 // The weights of an exponentially weighted mean. `order` holds the types of the order keys.
 std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Type> order);
 // Whether a frame is all rows up to the current one, and the function an aggregate that can add
@@ -15,6 +24,9 @@ bool RunsByRow(const BoundFrame& frame, Op function, Type input);
 // Turns a first_value whose frame always begins with the first row of the partition into one with
 // the default frame, and a last_value that is always the value of the current row into lag(x, 0).
 void SimplifyFrame(WindowFunction& function);
+
+// For a sum or an average in a window that does not fit `type`.
+[[noreturn]] void ThrowWindowSum(const WindowFunction& function, Type type);
 
 // Rows, peer groups and partitions are numbered through the whole sorted input.
 struct RowRange {
@@ -29,6 +41,15 @@ struct SortedInput {
   std::span<const size_t> peers;       // The first row of each peer group from `peer_base` on, then the end.
   std::span<const size_t> partitions;  // The first peer group of each partition, then the end.
   size_t peer_base = 0;
+};
+// What a mean over time needs besides the rows: from when to when each output row looks, and how long each row holds.
+struct TimeSpans {
+  struct Span { Int128 start, end; };
+  const int64_t* times;  // Of the rows by their number.
+  Int128 unit;           // One unit of these times. All other times and lengths here are in the same smaller parts of it.
+  std::optional<Int128> valid_for;  // How long a value holds at most.
+  std::span<const RowRange> ranges;  // With the row that was valid at the start.
+  std::span<const Span> spans;
 };
 class FramedFunctions;
 
@@ -78,7 +99,7 @@ class RangeFunctions {
   ~RangeFunctions();
   // `starts` has the first row of each batch. Every output row belongs to one stretch. These can be in any order.
   Column Evaluate(size_t function, Type output, std::span<const Batch> batches, std::span<const size_t> starts,
-                  std::span<const Stretch> stretches, std::span<const RowRange> ranges, const QueryState& query);
+                  std::span<const Stretch> stretches, std::span<const RowRange> ranges, const QueryState& query, const TimeSpans* spans = nullptr);
 
  private:
   struct State;

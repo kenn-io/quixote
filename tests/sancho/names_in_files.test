@@ -1,0 +1,283 @@
+# A file and the program that uses it have the same names for different things. What the program does not take from the file has nothing to do with it, so
+# each name means what whoever reads that text sees. Each answer here would be another number for another meaning.
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1::BIGINT, 7::BIGINT), (2, 8)) AS t(x, step)
+
+statement ok
+CREATE TABLE s AS SELECT * FROM (VALUES (10::BIGINT), (20)) AS t(x)
+
+statement ok
+CREATE TABLE names AS SELECT * FROM (VALUES (1::BIGINT, 'one'), (2, 'two')) AS t(x, name)
+
+file library.sancho
+input names
+  key x : int
+  name : text
+
+let factor = 100
+
+input t
+  x : int
+  step : int
+  define called = names[x]
+  define more = x * factor
+
+table totals: one group of t
+  n = count()
+
+table beside(v): each row of t
+  y = v * factor
+
+table with_totals(T, v = totals.n): each row of T
+  let near = totals.n
+  y = v + near
+  define summary = totals
+----
+
+# The table `t` of the program, and not the one that `beside` is about, which has 1 and 2.
+program
+use beside from "library.sancho"
+
+input s
+  x : int
+
+table t: one group of s
+  x = sum(x)
+
+table result = beside(t.x)
+----
+y int64
+3000
+3000
+
+# Here it is that one.
+program
+use beside, t from "library.sancho"
+
+table result = beside(t.x)
+----
+y int64
+100
+200
+
+# The table that is made has the name of one that its text reads.
+program
+use with_totals from "library.sancho"
+
+input s
+  x : int
+
+table totals = with_totals(s)
+
+table result: each row of totals
+  y = y
+  n = totals.summary.n
+----
+y int64  n int64
+4        2
+4        2
+
+# So has the table that is given, and the text still means its own.
+program
+use with_totals from "library.sancho"
+
+input s
+  x : int
+
+table totals: each row of s where x > 10
+  keep x
+
+table result = with_totals(totals)
+----
+y int64
+4
+
+# And so have a value, a row in an argument and the columns.
+program
+use with_totals from "library.sancho"
+
+input s
+  x : int
+
+let factor = 5
+let near = 1000
+
+table result = with_totals(s, count(s as totals where totals.x < near) * factor)
+----
+y int64
+12
+12
+
+# A column of a table that only the file has. Whoever reads the program cannot know that there is one with the name of a value or a table there.
+program error Invalid
+use beside from "library.sancho"
+
+let step = 1000
+
+table result = beside(step)
+----
+Sancho error at line 5, column 23: 'step' is a value above and also a column of 't' in line 7 of library.sancho
+    choose another name for the value
+
+program error Invalid
+use beside from "library.sancho"
+
+input s
+  x : int
+
+table called: one group of s
+  n = sum(x)
+
+table result = beside(called.n)
+----
+Sancho error at line 9, column 23: 'called' is a table above and also defined in 't' in line 7 of library.sancho
+    choose another name for the table
+
+program
+use beside from "library.sancho"
+
+let other = 1000
+
+table result = beside(step + other)
+----
+y int64
+100700
+100800
+
+# What the file defines reads the values of the file.
+program
+use t from "library.sancho"
+
+let factor = 5
+
+table result: each row of t
+  y = more + factor
+----
+y int64
+105
+205
+
+# A program that takes the table sees its columns, and they come before a value, as in each table.
+program
+use beside, t from "library.sancho"
+
+let step = 1000
+
+table result = beside(step)
+----
+y int64
+700
+800
+
+# A measure of the table that is given has the name of a function in the file. Only a measure takes a condition by itself.
+file measures.sancho
+function most(a) = a * 2
+
+table large(T): one group of T
+  a = most(where x > 1)
+  b = most(a)
+----
+
+program
+use large from "measures.sancho"
+
+input s
+  x : int
+  measure most = max(x)
+
+table result = large(s)
+----
+a int64?  b int64?
+20        40
+
+program error Invalid
+use large from "measures.sancho"
+
+input s
+  x : int
+
+table result = large(s)
+----
+Sancho error in measures.sancho at line 4, column 7: 's' has no measure 'most'
+    in `large`, used in line 6, column 16 of the program
+    a function of the program takes values, and has a `where` in its body
+
+# In a file, too, a table is not one value.
+file itself.sancho
+table larger(T): each row of T
+  y = 1
+  define z = larger + 1
+----
+
+program error Invalid
+use larger from "itself.sancho"
+
+input s
+  x : int
+
+table result = larger(s)
+----
+Sancho error in itself.sancho at line 3, column 14: 'larger' is the table itself, and one value is needed
+
+# The rows of a condition have a name of their own, in a file as in a program.
+file rows.sancho
+input t
+  x : int
+
+table larger: each row of t
+  n = count(t as t where t.x > x)
+----
+
+program error Invalid
+use larger from "rows.sancho"
+
+table result: each row of larger
+----
+Sancho error in rows.sancho at line 5, column 13: 't' already means something here
+    choose another name for the row
+
+# A table with one row, by itself, is the one of the file, and so is the table that a message names.
+file only_rows.sancho
+input t
+  x : int
+
+table totals: one group of t
+  n = count()
+
+table larger(T): each row of T
+  let whole = totals
+  y = whole.n
+
+table wrong(T): each row of T
+  y = totals
+----
+
+program
+use larger from "only_rows.sancho"
+
+input s
+  x : int
+
+table totals: one group of s
+  n = max(x)
+
+table result = larger(s)
+----
+y int64
+2
+2
+
+program error Invalid
+use wrong from "only_rows.sancho"
+
+input s
+  x : int
+
+table totals: each row of s
+  y = x
+
+table result = wrong(totals)
+----
+Sancho error in only_rows.sancho at line 12, column 7: 'totals' is a row, and one value is needed
+    in `wrong`, used in line 9, column 16 of the program
+    write one of its columns, such as `totals.n`

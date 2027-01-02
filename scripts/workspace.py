@@ -8,7 +8,7 @@ import stat
 
 GIB = 1024 ** 3
 DISPOSABLE_CI = os.environ.get('GITHUB_ACTIONS') == 'true'
-MAX_BUILD_BYTES = (8 if DISPOSABLE_CI else 80) * GIB
+MAX_BUILD_BYTES = (16 if DISPOSABLE_CI else 80) * GIB
 MIN_FREE_BYTES = (4 if DISPOSABLE_CI else 50) * GIB
 CCACHE_MAX_SIZE = '2GiB' if DISPOSABLE_CI else '8GiB'
 

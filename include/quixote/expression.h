@@ -2,6 +2,7 @@
 #pragma once
 #include <chrono>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -29,6 +30,9 @@ struct SortKey {
   bool descending = false;
   bool nulls_first = false;
 };
+// What a cast does with digits that the type does not keep. To a decimal, Nearest takes a half away from zero. A
+// floating-point number becomes the nearest integer, and a half the even one.
+enum class Rounding : uint8_t { Nearest, Truncate };
 class QUIXOTE_EXPORT Expr {
  public:
   Expr Add(Expr other) const;
@@ -37,8 +41,9 @@ class QUIXOTE_EXPORT Expr {
   Expr IntDivide(Expr other) const;
   Expr Modulo(Expr other) const;
   Expr Negate() const;
-  Expr Cast(Type type) const;
-  Expr TryCast(Type type) const;
+  Expr Cast(Type type, Rounding rounding = Rounding::Nearest) const;
+  // Null in place of an error.
+  Expr TryCast(Type type, Rounding rounding = Rounding::Nearest) const;
   Expr Min() const;
   Expr Max() const;
   // Combine the bits of a group's non-null integers.
@@ -50,6 +55,7 @@ class QUIXOTE_EXPORT Expr {
   Expr StddevPop() const;
   Expr VarSamp() const;
   Expr VarPop() const;
+  // One of the values of a group. It is only null if all are.
   Expr AnyValue() const;
   // The middle value, or halfway between the two middle ones where the type allows it.
   Expr Median() const;
@@ -61,8 +67,9 @@ class QUIXOTE_EXPORT Expr {
   // Without an order the values can come in any.
   Expr StringAgg(std::string separator = ",", std::vector<SortKey> order_by = {}) const;
   Expr ListAgg(std::vector<SortKey> order_by = {}) const;
-  // The value in the first row of a group, which can be null. Without an order it is any row.
-  Expr First(std::vector<SortKey> order_by = {}) const;
+  // The value in the first or last row of a group in an order. It can be null.
+  Expr First(std::vector<SortKey> order_by) const;  // It needs an order. AnyValue() gives any one of the values.
+  Expr Last(std::vector<SortKey> order_by) const;
   // The value in the row where `by` is least or greatest. Rows where either is null do not count.
   Expr ArgMin(Expr by) const;
   Expr ArgMax(Expr by) const;
@@ -132,6 +139,9 @@ class QUIXOTE_EXPORT Expr {
   Expr Minute() const;
   Expr Second() const;
   Expr DateTrunc(std::string unit) const;
+  // The start of the bucket that a date or timestamp lies in, such as {15, "minute"}. Buckets of months count from
+  // January 2000 and all others from Monday, 3 January 2000.
+  Expr TimeBucket(int64_t count, std::string unit) const;
   Expr DayOfWeek() const;
   Expr IsoDayOfWeek() const;
   Expr DayOfYear() const;
@@ -182,9 +192,12 @@ class QUIXOTE_EXPORT Expr {
   // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;
-  // Characters `first` to `last` of a string, or these elements of a list, both included. Positions
-  // start at one, and negative ones count from the end.
-  Expr Slice(Expr first, std::optional<Expr> last = {}) const;
+  // The characters of a string, or the elements of a list, from `begin` up to but not including `end`, or all that
+  // follow. Positions count from zero, and negative ones from the end, as in Python: SliceRange(0, 2) has the first two
+  // and SliceRange(-2) the last two.
+  Expr SliceRange(int64_t begin, std::optional<int64_t> end = {}) const;
+  Expr SliceRange(Expr begin, std::optional<Expr> end = {}) const;
+  Expr Slice(Expr first, std::optional<Expr> last = {}) const = delete;  // Slice(2, 3) is SliceRange(1, 3) now.
   Expr Left(Expr count) const;
   Expr Right(Expr count) const;
   Expr LPad(Expr length, std::optional<Expr> pad = {}) const;
@@ -216,6 +229,10 @@ class QUIXOTE_EXPORT Expr {
   // The same with weights that halve for every `count` of `unit`, such as {5, "minute"}, between the row's
   // order key and that of the current row. For an integer key, leave out the unit.
   Expr EwmMeanByTime(int64_t count, std::string unit = {}) const;
+  // The mean over time, a Float64: each value counts for as long as it holds, which is until the next row of its series. Only in a window
+  // join whose range has an end. It begins with the row that was valid at the start, also without TimeRange::valid_at_start. The time of a
+  // null does not count. If no time counts at all, the result is the value that holds at the end.
+  Expr TimeMean() const;
   Expr Lag(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
   Expr Lead(int64_t offset = 1, std::optional<Expr> fallback = {}, bool ignore_nulls = false) const;
   Expr Alias(std::string name) const;
@@ -251,6 +268,12 @@ QUIXOTE_EXPORT Expr LitTimestamp(TimestampValue value);
 QUIXOTE_EXPORT Expr LitTicks(int64_t ticks, Type type);
 QUIXOTE_EXPORT Expr LitUtf8(std::string_view value);
 QUIXOTE_EXPORT Expr Lit(bool value);
+// Text, the same as LitUtf8. Any other pointer would turn into a bool, so it does not compile.
+inline Expr Lit(std::string_view value) { return LitUtf8(value); }
+inline Expr Lit(const std::string& value) { return LitUtf8(value); }
+inline Expr Lit(const char* value) { return LitUtf8(value); }
+Expr Lit(const volatile void*) = delete;
+Expr Lit(std::nullptr_t) = delete;
 QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);
 QUIXOTE_EXPORT Expr LitDecimal(std::string_view value);
 QUIXOTE_EXPORT Expr LitNull(Type type);

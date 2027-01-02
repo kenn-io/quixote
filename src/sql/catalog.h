@@ -3,15 +3,19 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <variant>
 #include <vector>
 
+#include "file_scan_options.h"
+#include "held_bytes.h"
 #include "quixote/sql.h"
 #include "quixote/value.h"
 #include "sink.h"
@@ -22,27 +26,58 @@ class ActiveStatement;
 struct HostAggregate;
 struct HostFunction;
 struct HostTableFunction;
+struct UnreadColumn;
+class ScanPlan;
+
+// A registered in-memory table scanned through a ScanPlan (for example, keeping Arrow text/binary dictionaries),
+// materialized through the engine on demand when DML mutates it.
+struct RegisteredScan {
+  Schema schema;
+  std::shared_ptr<ScanPlan> plan;
+  uint64_t rows = 0;
+};
 
 std::string FoldAscii(std::string_view text);
+// Whether an optional component reads and writes files of this format, by its lower-case name.
+bool KnownFileFormat(std::string_view format);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
 std::string FileFormatLabel(std::string_view format);
 
-// What a file format learned about files when they were registered, for the first statement that
-// reads them. Only the format knows what is inside. It holds no file open.
+// What a file format has read of files to plan a statement, for later ones that read the same files. Only the format knows what is
+// inside, and says in `held` how many bytes it takes. It can grow while statements use it. It holds no file open.
 struct OpenedFiles {
   virtual ~OpenedFiles() = default;
-  virtual uint64_t bytes() const = 0;
+  const std::shared_ptr<HeldBytes> held = std::make_shared<HeldBytes>();
 };
-using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
+// The same of all files that a session has read lately.
+struct KeptFiles {
+  using Key = std::tuple<std::string, std::vector<std::string>, FileScanOptions>;  // The format, and the files in their order.
+  struct Entry {
+    std::shared_ptr<const OpenedFiles> files;
+    std::map<Key, std::list<Entry>::iterator, std::less<>>::iterator place;
+  };
+  std::list<Entry> entries;  // The one that was used last comes first.
+  std::map<Key, std::list<Entry>::iterator, std::less<>> places;
+  const std::shared_ptr<HeldBytes::Sum> bytes = std::make_shared<HeldBytes::Sum>(0);  // Of all entries.
+};
+
+// Options parsed from SQL COPY ... TO ... (...).
+struct CopyWriteOptions {
+  std::string_view compression;
+  std::optional<int> compression_level;
+  bool overwrite = true;
+  std::vector<std::string> bloom_filter_columns;
+  std::optional<double> bloom_filter_false_positive_ratio;
+  std::optional<uint32_t> bloom_filter_max_bytes;
+};
 
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
-  // The last argument may be null. The format has to check that the files are still the same.
-  std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
+  std::function<Query(const Session&, const std::vector<std::string>&, const FileScanOptions&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
-  std::function<SinkExecution(const Query&, const std::string&, std::string_view compression,
-                              std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
+  std::function<SinkExecution(const Query&, const std::string&, const CopyWriteOptions&,
+                              ExecutionOptions, const std::function<bool()>& cancelled)>
       write;
 };
 
@@ -51,6 +86,11 @@ inline thread_local uint64_t joined_batch_bytes = 1 << 20;
 
 struct TableCatalogEntry {
   Table table;
+  // The columns that the Arrow data had besides, or null. The table cannot be changed then.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
+  // Optional registered scan (for example, keeping Arrow text/binary dictionaries), or null.
+  // When set, `table` is empty with the same schema and materialized on demand for DML.
+  std::shared_ptr<const RegisteredScan> scan = {};
 };
 
 struct FileCatalogEntry {
@@ -76,6 +116,13 @@ using SharedCatalogPayload = std::variant<TableCatalogEntry, FileCatalogEntry, V
 // A fresh, process-wide catalog object version.
 uint64_t NextCatalogVersion() noexcept;
 
+inline const Schema& SchemaOf(const SharedCatalogPayload& payload) noexcept {
+  if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
+  if (const auto* p = std::get_if<FileCatalogEntry>(&payload)) return p->schema;
+  if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
+  return std::get<ViewCatalogEntry>(payload).schema;
+}
+
 struct StoredCatalogObject {
   std::string catalog;
   std::string schema;
@@ -93,13 +140,12 @@ struct StoredCatalogObject {
   CatalogObjectKind kind() const noexcept {
     return std::holds_alternative<ViewCatalogEntry>(payload) ? CatalogObjectKind::View : CatalogObjectKind::Table;
   }
-  const Schema& table_schema() const noexcept {
-    if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
-    if (const auto* p = std::get_if<FileCatalogEntry>(&payload)) return p->schema;
-    if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
-    return std::get<ViewCatalogEntry>(payload).schema;
-  }
+  const Schema& table_schema() const noexcept { return SchemaOf(payload); }
 };
+
+// The columns of `schema` that a declared primary key names, spelled as there. Throws Invalid for a key without
+// columns, and for one that is unknown, ambiguous or listed twice.
+std::vector<std::string> ResolvePrimaryKey(std::string_view table, const Schema& schema, const std::vector<std::string>& columns);
 
 // Catalog of named tables and views, safe to share across ADBC connections on one
 // Database. A shared instance never stores QueryCatalogEntry (see above).
@@ -120,14 +166,17 @@ class DatabaseCatalog {
 
   Version Current() const;
   std::optional<StoredCatalogObject> Find(const Version& version, std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List(const Version& version) const;
 
   Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
   // Publishes the object again with `columns` as its declared primary key. Returns
-  // null when the name is absent; throws Invalid for a view or an unknown column.
-  Version DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns);
-  // Returns null when nothing matched; throws Invalid when the object has another kind.
-  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
+  // null when the name is absent; throws Invalid for a view or an unknown column,
+  // or Cancelled when `cancelled()` is true under the catalog lock.
+  Version DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns,
+                            const std::function<bool()>& cancelled = {});
+  // Returns null when nothing matched; throws Invalid when the object has another kind,
+  // or Cancelled when `cancelled()` is true under the catalog lock.
+  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {},
+                 const std::function<bool()>& cancelled = {});
   // Publishes an empty version without allocating.
   Version TakeAll() noexcept;
 
@@ -159,15 +208,14 @@ class DatabaseCatalog {
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
   bool Drop(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
   std::optional<StoredCatalogObject> Lookup(std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List() const;
-  void Clear();
 
  private:
   friend class SessionCatalog;
   Key MakeKey(std::string_view schema, std::string_view name) const;
   // Pure builders: a new version derived from `base`; nothing is published.
-  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload) const;
-  Version Without(const Version& base, std::string_view name, std::optional<CatalogObjectKind> expected_kind) const;
+  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload,
+               std::vector<std::string> primary_key = {}) const;
+  Version Without(const Version& base, std::string_view name) const;
   std::string default_catalog_;
   std::string default_schema_;
   mutable std::mutex mutex_;
@@ -182,16 +230,34 @@ using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
 using HostAggregates = std::map<std::string, std::shared_ptr<const HostAggregate>>;
 
-// What the host has answered to one statement: a table of a host catalog, by case-folded catalog, schema
-// and table, or a call of a table function, by "", "" and its case-folded name and by its arguments.
-// References to one table must read one query, and so must calls with the same values. All of a statement
-// reads one snapshot, in which a name stands for one registration.
+// What the host has answered to one statement: a table of one of its catalogs, by case-folded catalog, schema and table,
+// or a call of a table function, by "", "", its case-folded name and its arguments. In CatalogRead below, the catalog is
+// "", and a version of a table counts as an argument. References to one table must read one query, and so must calls
+// with the same values.
 using HostName = std::array<std::string, 3>;
 struct HostAnswer {
   TableFunctionArguments arguments;
   StoredCatalogObject table;
 };
 using HostTables = std::map<HostName, std::deque<HostAnswer>>;
+
+// A catalog of the host that a statement reads.
+struct CatalogRead {
+  std::shared_ptr<Catalog> catalog;
+  std::shared_ptr<CatalogTransaction> transaction = {};  // What Catalog::BeginStatement() has returned. Can be nothing.
+  bool beginning = true;
+  HostTables tables = {};
+};
+// What a statement shares with those that the host plans on its thread and session to find an answer, such as the
+// SQL of a view. All of them together read one moment.
+struct StatementReads {
+  int64_t time_us;
+  // What is registered when each of the statements that are being planned now starts, the one around all others first.
+  std::list<std::shared_ptr<const HostCatalogs>> hosts = {};
+  std::list<CatalogRead> catalogs = {};
+};
+
+std::shared_ptr<Catalog> FindHost(const std::shared_ptr<const HostCatalogs>& hosts, std::string_view catalog);
 
 // One consistent view of a session's temporary and main schemas, its host functions and
 // its host catalogs, taken once per statement so every table reference in it reads the same
@@ -203,10 +269,10 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
+  bool only_listed = false;  // Asks no catalog of the host, also none that a statement around this one reads.
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
-  std::vector<CatalogEntry> List() const;
 };
 
 // Per-session catalog container stored on SessionState: the session's temporary
@@ -236,13 +302,16 @@ class SessionCatalog {
   // Rows appended to a table take its schema: they may differ in which fields may be null and in metadata. A null
   // where the table allows none throws Invalid.
   DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
-                                       DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {});
+                                       DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {},
+                                       const std::function<Table(const RegisteredScan&)>& materialize_scan = {});
   DatabaseCatalog::RewriteStatus Rewrite(DatabaseCatalog& target, std::string_view schema, std::string_view name,
                                          uint64_t expected_version, Table replacement,
                                          const std::function<bool()>& cancelled = {});
   // Registers a name so that it reads `payload`: a temporary registration also removes
   // the name from a session-owned main schema; a main one removes the temporary object.
-  void Register(bool temporary, std::string name, SharedCatalogPayload payload);
+  // With `primary_key`, no reader sees the object without its key, and a wrong key changes nothing.
+  void Register(bool temporary, std::string name, SharedCatalogPayload payload,
+                const std::vector<std::string>& primary_key = {});
   // Drops the object a statement would read: schema "" checks temp first, then main.
   // A visible object of another kind fails without removing anything.
   bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind,
@@ -271,13 +340,17 @@ class SessionCatalog {
   FileFormatSqlHooks GetFormatHooks(std::string_view format);
   void SetFormatHooks(std::string format, FileFormatSqlHooks hooks);
 
-  // Registering files reads their metadata, and the next statement needs it again. It takes
-  // everything that is here and drops what it does not read, so nothing stays for long. Until
-  // then a session holds at most kMostOpenedBytes. Files beyond that are read twice. Null
-  // files remove what an earlier registration of the same paths has left.
-  static constexpr uint64_t kMostOpenedBytes = 64 << 20;
-  void LeaveOpened(std::string format, std::vector<std::string> paths, std::shared_ptr<const OpenedFiles> files);
-  std::unique_ptr<OpenedFilesMap> TakeOpened() noexcept;  // Null if there is nothing.
+  // A cache of what statements have read of their files to plan, such as the footers of Parquet files. It has a limit for the whole
+  // session, and what was not used for the longest time goes first. If a statement makes something grow beyond the limit, the next one
+  // that asks for any files makes room. It does not know whether a file has changed: whoever takes something from here has to check each
+  // file, for each statement.
+  // It is not part of the memory limit of the runtime, so with a small one it gets less. Only tests change it, before the first statement.
+  uint64_t most_kept_bytes = 64 << 20;
+  std::shared_ptr<const OpenedFiles> FindOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options);
+  // Null files remove what is there for the same paths.
+  void KeepOpened(std::string format, std::vector<std::string> paths, const FileScanOptions& options, std::shared_ptr<const OpenedFiles> files);
+  // For files that are not the same any more, unless another thread has replaced them already.
+  void DropOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options, const OpenedFiles& files) noexcept;
 
  private:
   // Set or remove one name of what the host has registered.
@@ -296,9 +369,12 @@ class SessionCatalog {
   std::shared_ptr<const HostAggregates> aggregates_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
-  std::mutex opened_mutex_;
-  std::unique_ptr<OpenedFilesMap> opened_;  // Moving a map allocates on Windows, and Close must not.
-  uint64_t opened_bytes_ = 0;
+  // What is taken out goes into `dropped`, to be released after the lock.
+  void Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept;
+  // From the end, until the others fit.
+  void DropOldest(std::list<KeptFiles::Entry>& dropped) noexcept;
+  std::mutex kept_mutex_;
+  std::unique_ptr<KeptFiles> kept_;  // Moving a map allocates on Windows, and Close must not.
 };
 
 // Internal access for file-format hooks, ADBC shared catalogs, and SQL planner.
@@ -314,23 +390,30 @@ struct CatalogAccess {
                                                        std::shared_ptr<DatabaseCatalog> shared_database);
   static void SetFormatHooks(Session& session, std::string format, FileFormatSqlHooks hooks);
   static void RegisterFileEntry(Session& session, std::string format, std::string name,
-                                std::vector<std::string> paths, Schema schema, bool temporary = false);
+                                std::vector<std::string> paths, Schema schema, bool temporary = false,
+                                const std::vector<std::string>& primary_key = {});
+  // Session::RegisterTable and RegisterQuery with a declared key, in one step.
+  static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key,
+                              std::shared_ptr<const std::vector<UnreadColumn>> unread = {},
+                              std::shared_ptr<const RegisteredScan> scan = {});
+  static void RegisterWithKey(Session& session, std::string name, Query query, const std::vector<std::string>& primary_key);
   // A directory expands to its sorted "*.<format>" files; any other path is kept.
-  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format);
+  static std::vector<std::string> ExpandFilePath(const std::string& path, std::string_view format,
+                                                 const std::function<void()>& check_cancel = {},
+                                                 size_t* visited_dirs = nullptr);
 };
 
 }  // namespace quixote::detail
 
 namespace quixote::sql {
-// Resolves the live schema of a catalog object against one snapshot (re-binding views
-// so metadata agrees with query output after base table replacement).
 // Fails unless a host can register a function by this name, for the SELECT list or for FROM.
 void CheckFunctionName(const Session& session, const std::string& name);
 // Fails unless SQL could call `function`, apart from its name.
 void CheckTableFunction(const std::string& name, const TableFunction& function);
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement,
-                                  const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
-                                  bool is_temp);
+// Resolves the live schema of a catalog object against one snapshot (re-binding views
+// so metadata agrees with query output after base table replacement).
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement, detail::CatalogSnapshot snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp);
 // The same for a list of tables, which must not ask the host. A view that reads a host catalog or a table
 // function does not plan without it, so this throws, and the caller lists it with the columns from its creation.
 Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,

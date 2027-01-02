@@ -14,6 +14,7 @@
 
 #include "check.h"
 #include "give_way.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "controlled_source.h"
 #include "host_defaults.h"
@@ -1794,7 +1795,7 @@ void CompletedQueryReleasesMetadataBeforeWaitReturns() {
     // Profiled queries release the runtime's profiler reference before Wait returns.
     auto binding = RuntimeAccess::Bind(session);
     {
-      auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+      auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1, 1, std::nullopt);
       auto profiled = RuntimeAccess::Start(binding, [](QueryState&, std::size_t) {
         return InvokeResult::Finished;
       }, {}, {}, 1, {}, false, profiler);
@@ -1875,6 +1876,21 @@ void HostDefaultsAndCgroupParsing() {
   CHECK(!ParseCgroupMemoryMax("0\n", host_16g).has_value());
   CHECK(!ParseCgroupMemoryMax("9223372036854771712\n", host_16g).has_value());
   CHECK(ParseCgroupMemoryMax("1073741824\n", host_16g) == std::optional<uint64_t>{1024ULL * MiB});
+  // What is left. An answer that makes no sense is none, and then no query takes more on account of it.
+  CHECK(ParseMemAvailable("MemTotal:  16000 kB\nMemFree:    100 kB\nMemAvailable:    2048 kB\nBuffers: 1 kB\n") == std::optional<uint64_t>{2 * MiB});
+  for (const auto* wrong : {"", "MemTotal: 16000 kB\n", "MemAvailable:\n", "MemAvailable: many kB\n", "MemAvailable: 2048\n", "NotMemAvailable: 2048 kB\n", "MemAvailable: 99999999999999999999 kB\n"})
+    CHECK(!ParseMemAvailable(wrong));
+  const std::string stat = "anon 7\nfile 3145728\ninactive_file 1048576\nactive_file 2097152\n";
+  CHECK(LeftInContainer(8 * MiB, "5242880\n", stat, {"inactive_file"}) == std::optional<uint64_t>{4 * MiB});
+  CHECK(LeftInContainer(8 * MiB, "5242880\n", "", {"inactive_file"}) == std::optional<uint64_t>{3 * MiB});  // Nothing can go.
+  CHECK(LeftInContainer(4 * MiB, "9242880\n", stat, {"inactive_file"}) == std::optional<uint64_t>{0});
+  CHECK(!LeftInContainer(8 * MiB, "", stat, {"inactive_file"}) && !LeftInContainer(8 * MiB, "much", stat, {"inactive_file"}));
+  CHECK(LeftInContainer(8 * MiB, "5242880\n", stat, {"inactive_file", "active_file"}) == std::optional<uint64_t>{6 * MiB});
+  const auto now = AvailableMemory();
+  CHECK(now && *now > 0 && *now < uint64_t{1} << 50);  // Each system that the tests run on answers.
+  // 80% from 480 MiB on. Below, 96 MiB stay free, but at least half is for queries.
+  for (const auto& [container, limit] : {std::pair{4000, 3200}, {1000, 800}, {500, 400}, {480, 384}, {384, 288}, {256, 160}, {192, 96}, {128, 64}, {10, 5}})
+    CHECK(DefaultLimitInContainer(container * MiB) == limit * MiB);
 
   const auto mounts = ParseProcSelfMountinfo(
       "29 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n"
@@ -1977,65 +1993,65 @@ void HostDefaultsAndCgroupParsing() {
 
 int main() {
   try {
-    HostDefaultsAndCgroupParsing();
-    InitialGrantSafety();
-    SharedWork();
-    SharedWorkRunsNoCancelHook();
+    RUN(HostDefaultsAndCgroupParsing());
+    RUN(InitialGrantSafety());
+    RUN(SharedWork());
+    RUN(SharedWorkRunsNoCancelHook());
 #ifdef QUIXOTE_TEST_TBB
-    SharedWorkWithoutAWorker();
-    ReadyQueryReturnsTheSharedTbbWorker();
-    ExternalWorkerLimitPreservesQueryFairness();
-    ReleasedWorkerLimitAllowsIndependentProgress();
-    SubmittedOwnContextsAndCancellationDoNotStarve();
+    RUN(SharedWorkWithoutAWorker());
+    RUN(ReadyQueryReturnsTheSharedTbbWorker());
+    RUN(ExternalWorkerLimitPreservesQueryFairness());
+    RUN(ReleasedWorkerLimitAllowsIndependentProgress());
+    RUN(SubmittedOwnContextsAndCancellationDoNotStarve());
 #endif
     // From here on with the own pool too, where time_slice_test looks at when a context gives way.
     const GiveWayAtOnce at_once;
-    CompetingCPUReadiness();
-    OwnReadyContextsDoNotCompete();
-    AnotherQueryWorksWhileItHoldsAThread();
-    AHostCallSeesOneOtherQuery();
-    AQueryAloneSeesNoOthers();
-    AssignedQueryWithReadyContextCompetes();
-    HeldResultsAndRetry();
-    OldestFittingAdmission();
-    QueuedAdmissionSurvivesFailuresAndCancellation();
-    CancellationHookAllowsUnrelatedCompletion();
-    TaskBodyRunsNoHook();
-    OutsideFreeRunsNoHook();
-    RefusedQueryIsCleanedUpByAFreeWorker();
-    RefusedQueryDoesNotWaitForALongTask();
-    ASlowHookDoesNotHideTheNextOne();
-    ASlowHookDoesNotKeepTheHandOver();
-    HandoffRechecksQueuedAdmission();
-    HeldReleaseWakesAdmission();
-    IdleWorkerStealsOldestLocalTask();
-    YieldingQueryCannotStarveAnOlderLocalQuery();
-    BlockedPeerGetsService(64, 0);
-    BlockedPeerGetsService(0, 64);
-    BlockedPeerGetsService(64, 64);
-    ThiefRotatesAcrossBackloggedPeers(false);
-    ThiefRotatesAcrossBackloggedPeers(true);
-    ReadyContinuationYieldsToExecutorWork(false);
-    ReadyContinuationYieldsToExecutorWork(true);
-    UncontendedReadyTurnsShareOneDispatch();
-    WakeBeforeSuspensionAndRotation();
-    ConcurrentWakeAndDirectHandoffStress();
-    OutstandingIOAcrossWordBoundary();
-    BlockedIOAndFirstFailure();
-    HostCallLeavesItsContextFree();
-    ReleaseLeavesTheContextFree();
-    ABusyWorkerTakesTheContextOfARelease();
-    PendingIOCancellationAndSessionClose();
-    ContextFailureAndRuntimeDestruction();
-    AcceptedQueuedTaskStillSettles();
-    LastPublicOwnersDrainExternally();
-    InvalidLimitsAndContextBudget();
-    AdmittedOutputCanExceedRuntimeLimit();
-    IOFailureAndRuntimeClose();
-    ParallelQueriesNeverOverlapTheirOwnContext();
-    CompletedOutputDrainsAndPreservesFailure();
-    WorkerGivesUpOnACompletedQuery();
-    CompletedQueryReleasesMetadataBeforeWaitReturns();
+    RUN(CompetingCPUReadiness());
+    RUN(OwnReadyContextsDoNotCompete());
+    RUN(AnotherQueryWorksWhileItHoldsAThread());
+    RUN(AHostCallSeesOneOtherQuery());
+    RUN(AQueryAloneSeesNoOthers());
+    RUN(AssignedQueryWithReadyContextCompetes());
+    RUN(HeldResultsAndRetry());
+    RUN(OldestFittingAdmission());
+    RUN(QueuedAdmissionSurvivesFailuresAndCancellation());
+    RUN(CancellationHookAllowsUnrelatedCompletion());
+    RUN(TaskBodyRunsNoHook());
+    RUN(OutsideFreeRunsNoHook());
+    RUN(RefusedQueryIsCleanedUpByAFreeWorker());
+    RUN(RefusedQueryDoesNotWaitForALongTask());
+    RUN(ASlowHookDoesNotHideTheNextOne());
+    RUN(ASlowHookDoesNotKeepTheHandOver());
+    RUN(HandoffRechecksQueuedAdmission());
+    RUN(HeldReleaseWakesAdmission());
+    RUN(IdleWorkerStealsOldestLocalTask());
+    RUN(YieldingQueryCannotStarveAnOlderLocalQuery());
+    RUN(BlockedPeerGetsService(64, 0));
+    RUN(BlockedPeerGetsService(0, 64));
+    RUN(BlockedPeerGetsService(64, 64));
+    RUN(ThiefRotatesAcrossBackloggedPeers(false));
+    RUN(ThiefRotatesAcrossBackloggedPeers(true));
+    RUN(ReadyContinuationYieldsToExecutorWork(false));
+    RUN(ReadyContinuationYieldsToExecutorWork(true));
+    RUN(UncontendedReadyTurnsShareOneDispatch());
+    RUN(WakeBeforeSuspensionAndRotation());
+    RUN(ConcurrentWakeAndDirectHandoffStress());
+    RUN(OutstandingIOAcrossWordBoundary());
+    RUN(BlockedIOAndFirstFailure());
+    RUN(HostCallLeavesItsContextFree());
+    RUN(ReleaseLeavesTheContextFree());
+    RUN(ABusyWorkerTakesTheContextOfARelease());
+    RUN(PendingIOCancellationAndSessionClose());
+    RUN(ContextFailureAndRuntimeDestruction());
+    RUN(AcceptedQueuedTaskStillSettles());
+    RUN(LastPublicOwnersDrainExternally());
+    RUN(InvalidLimitsAndContextBudget());
+    RUN(AdmittedOutputCanExceedRuntimeLimit());
+    RUN(IOFailureAndRuntimeClose());
+    RUN(ParallelQueriesNeverOverlapTheirOwnContext());
+    RUN(CompletedOutputDrainsAndPreservesFailure());
+    RUN(WorkerGivesUpOnACompletedQuery());
+    RUN(CompletedQueryReleasesMetadataBeforeWaitReturns());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

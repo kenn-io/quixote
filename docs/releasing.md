@@ -7,13 +7,16 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 
 # Alpha release preparation
 
-A release delivers one source distribution, fifteen tested wheels, relocated
+A release delivers one source distribution, twenty tested wheels, relocated
 Linux and macOS C++ SDKs, and a user guide built from that source. The current
 development version is not the final alpha, and building candidates does not
-authorize publication. Write the release's section of
-[the changelog](user/changelog.md) from the changes merged since the last
-release as part of preparing it. See [the roadmap](roadmap.md) for remaining
-work and [development](development.md) for toolchain and qualification commands.
+authorize publication. Write the release's section of [the
+changelog](user/changelog.md) from the changes merged since the last release as
+part of preparing it. In the same change, name the new release and its Python
+versions in `README.md`, `docs/user/index.md` and `docs/user/installation.md`,
+and remove the note there that the release cannot do all that the guide
+describes. Put the note back with the first feature after the release. See
+[development](development.md) for toolchain and qualification commands.
 
 ## Candidate identity
 
@@ -23,11 +26,11 @@ Before freezing an alpha, record these values in its release receipt:
 | --- | --- |
 | Distribution | `quixote-engine` for the local candidate |
 | Python import | `quixote`; incompatible with the unrelated Quixote web framework |
-| Python release version | `0.5.1`; package metadata and native `__version__` agree |
-| CMake version | Numeric release base agrees with Python (`0.5.1` here; `0.1.0` for `0.1.0a1`) |
+| Python release version | `0.9.0`; package metadata and native `__version__` agree |
+| CMake version | Numeric release base agrees with Python (`0.9.0` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
-| Platforms | CPython 3.11–3.15; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
+| Platforms | CPython 3.11–3.15; Linux x86-64 and aarch64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
 | Actual execution | Name the OS/runtime used; a deployment target is not an OS execution result |
 
 Do not change identity after qualification while keeping old receipts. Name
@@ -62,14 +65,20 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    Retain `quixote-release-docs`, both `quixote-sdk-*` artifacts, the source,
    wheels, and validated manifest before their seven-day expiry. The separate
    docs workflow is a checkout preview, and its `quixote-user-docs` artifact
-   does not replace the release guide. SDK artifacts contain installed prefixes,
-   test capsules and results, logs, and build flags, not complete build trees.
+   does not replace the release guide. SDK artifacts contain the installed SDK
+   with Parquet, logs, build flags, and a record of the native tests with the
+   SHA-256 and size of each program that ran. They do not contain the programs.
+   If a native test fails, `crash-reports-<platform>` has its program.
    Record completed run identities and actual results. A lint check or a replay
    of previous wheels does not qualify those workflows.
 
 4. **Verify every repaired wheel.** Each wheel runs the bare standalone Parquet
-   check before installing optional consumers, then runs the complete installed
-   runtime suite and `examples/getting_started.py`. Retain module hashes,
+   check before installing optional consumers. Then it runs the installed tests and
+   the examples that `tests/wheel/run.py` lists. The wheel for the oldest Python
+   runs the whole Python suite, and the others only the tests that can depend on the
+   version of Python (`FULL_SUITE_ABI` and `BINDING_TESTS` in
+   `scripts/wheel_manifest.py`). The manifest check refuses wheels of one platform
+   that do not hold the same engine. Retain module hashes,
    loaded-library mappings, JUnit, and actual CMake and Ninja files for
    every cell. A source or editable import fails qualification, and structured
    counts in a build log do not replace those files.
@@ -95,13 +104,13 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    ```
 
    Replace the placeholders with the producer's actual run and revision, and
-   reuse the same command locally and in CI. The script validates all fifteen
-   wheels against the source and execution receipts, verifies native capsules
-   and installed SDK inventories, and preserves SDKs, guide, runnable examples,
-   notices, and checksums. Existing output is never replaced, and failed
-   assembly leaves no candidate directory. Preserve failed inputs instead of
-   editing receipts. CI uploads `quixote-alpha-candidate` alongside the separate
-   producer artifacts and wheel manifest.
+   reuse the same command locally and in CI. The script validates all twenty
+   wheels against the source and execution receipts, requires the records of the
+   native tests, verifies installed SDK inventories, and preserves SDKs, guide,
+   runnable examples, notices, and checksums. Existing output is never replaced,
+   and failed assembly leaves no candidate directory. Preserve failed inputs
+   instead of editing receipts. CI uploads `quixote-release-bundle` alongside the
+   separate producer artifacts and wheel manifest.
 
    SDK producers record `installed-<preset>.json` immediately after
    installation, before moving the prefix. Assembly requires the Parquet SDK
@@ -110,7 +119,7 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    receipt need a new producer run. Do not generate receipts from downloaded
    SDKs.
 
-6. **Finish remaining roadmap gates.** Complete the roadmap's final native,
+6. **Finish the remaining gates.** Complete the native,
    sanitizer, installed SDK, cancellation, write-cleanup, retained-output, and
    exact-Q6 gates on Linux and Apple, using the bounded CTest runner for
    sanitizer suites. Review changed engine paths against their performance
@@ -128,7 +137,7 @@ in the release receipt.
 
 ## Reviewable handoff
 
-Download `quixote-alpha-candidate` from a successful Wheel candidates run. Its
+Download `quixote-release-bundle` from a successful Wheel candidates run. Its
 README provides index-free wheel installation, both Python examples, exact Q6, a
 relocated C++ SDK example, and a local guide command. `qualification.json`
 identifies the source and producer run. `wheel-manifest.json` connects all cells
@@ -145,17 +154,19 @@ does not establish that it ran against an installed artifact.
 
 | Public workflow | Behavioral checks |
 | --- | --- |
-| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_boolean.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
+| Schema inspection, typing, nullable expressions | `tests/python/test_inspection.py`, `test_arrow_types.py`, `test_expression_ops.py`; `tests/typing/usage.py` and negative cases in `tests/tools/test_typing.py` |
 | Aggregation followed by filter/project/limit | `tests/python/test_stages.py`, `test_limit.py`; installed `tests/consumer/query.cc` |
 | Arrow interchange and independent result lifetimes | `tests/python/test_capsules.py`, `test_lifecycle.py`; installed `tests/consumer/interchange_consumer.cc` and optional `arrow_query.cc` |
 | Retained streams beyond budgets, failures and interruption | `tests/python/test_parallel.py`, `test_errors.py`, `test_cancellation.py`, `test_parquet.py`; native lifecycle/runtime tests |
 | Parquet read/query/write and exact Q6 | `tests/python/test_parquet_write.py`, installed `tests/consumer/parquet.cc`, actual `examples/tpch/q6.py` |
+| SQL queries, scripts and files | `tests/python/test_sql_*.py`; `examples/sql.py`, `sql_asof_join.py`, `sql_parquet.py`, `sql_merge.py`, `sql_recursive.py` and `sql_window_frames.py` |
+| ADBC connections, ingest, parameters and options | `tests/python/test_adbc*.py` |
 | Ordinary Python/C++ installation | `examples/getting_started.py`, `examples/cpp`; bare repaired-wheel checks and relocated CMake consumers |
 
-Compare the public headers, Python exports and stubs, and six user pages while
-reviewing those workflows. Distinguish in-memory boolean support from
-unsupported selected Parquet booleans, and ordinary C interchange from the
-optional official Arrow adapter. A supported-workflow audit does not replace the
+Compare the public headers, Python exports and stubs, and all pages of the guide
+(`nav` in `zensical.toml`) while reviewing those workflows. Write a boolean column
+to Parquet and read it back. Distinguish ordinary C interchange from the optional
+official Arrow adapter. A supported-workflow audit does not replace the
 final branch review or retained performance gates.
 
 The candidate handoff contains source, wheel, and SDK checksums, verified
@@ -164,10 +175,60 @@ artifact, both quickstart results, exact Q6 result, notices, and known limits.
 Include a short release section in the changelog describing supported scope and
 the experimental API, and identify any missing gate explicitly.
 
+## Release day
+
+The scripts in `scripts/release/` try a release the way its users get it, and check everything around it that no workflow checks.
+They need `docker`, `gh`, `readelf`, `strace` and `uv` on an x86-64 Linux machine. Only the last call in the table changes anything outside
+of it. In this order no link is ever dead:
+
+| | Step | Command |
+| --- | --- | --- |
+| 1 | Merge the release pull request, and nothing else into `main` until the tag is set. When all workflows are green on that commit, try its packages and check the commit. | `candidate.sh RUN`, then `github_release.sh VERSION COMMIT ENGINE` |
+| 2 | The owner agrees to this commit. | |
+| 3 | Set the tag `v<version>` on it and push the tag. **This starts `publish.yml`.** | |
+| 4 | Try exactly the files that would be uploaded. The run takes about 40 minutes and then waits. | `publish_check.sh RUN COMMIT VERSION` |
+| 5 | The owner approves the environment `pypi` in that run. **An upload cannot be taken back.** GitHub asks only if the environment has a required reviewer, so `github_release.sh` looks for one before the tag. | |
+| 6 | Install the release from PyPI. | `from_pypi.sh VERSION build/release-check/SHA256SUMS-VERSION` |
+| 7 | Put the website of the same commit live, as described below. | |
+| 8 | Check the tag, PyPI, the website and the four programs of step 4, then publish the release on GitHub at that tag, with the programs. | `github_release.sh VERSION COMMIT ENGINE tagged`, then the same with `publish` |
+
+`RUN` is the number of a run of `wheels.yml`, and in step 4 that of `publish.yml`. `COMMIT` and `ENGINE` have all 40 digits. `ENGINE`
+is the commit that was measured and went through the whole of `scripts/qualify_install.py`; the workflows run only its native part.
+After that commit, only documents, examples, tests and the version may change, and `github_release.sh` refuses anything else.
+
+- **macOS:** with `QUIXOTE_RELEASE_MAC=<host>`, `candidate.sh` and `from_pypi.sh` also use the packages on a Mac with Apple silicon, by
+  `ssh`. Without it they say that no Mac was tried. **Windows** is tried only by the workflow.
+- **The program `quixote`:** the job of the wheels builds it once for each system, and runs its tests. The bundle has the four archives in
+  `command/`, and `publish.yml` lets GitHub attest from which commit they come. The guide gives their addresses without a version, so
+  their names stay the same in each release. Nobody signs them for macOS or Windows.
+- **What the changelog says about behavior:** `claims.py` prints what a release answers where something has changed. Run it with the last
+  release and with the new wheel, and compare. Each line that differs has to be in the changelog. Add the cases of the new release first.
+- **Old numbers in the guide:** `check_site.py FOLDER --mentions <last version>` shows where the website still names the last release.
+- **If a job of the publish run fails,** read why. Only a fault of the machine may be answered with `gh run rerun RUN --failed`, once, and
+  then step 4 again. The tag stays where it is. Repair anything else on `main` and release it as the next version.
+
+### Put the website live
+
+The website does not go live by itself. It needs somebody with access to its Vercel project.
+
+1. Build it in a clean worktree of the tagged commit, because its pages name the version. The site is then in `build/docs/site`.
+
+   ```sh
+   uv sync --frozen --only-group docs --no-install-project
+   uv run --no-sync zensical build --strict
+   uv run --no-sync python scripts/release/check_site.py build/docs/site
+   ```
+
+2. Deploy that folder as a preview, and look at it: the version on the front page, the changelog, the charts of the benchmarks, and a
+   page of Sancho.
+3. Note the address of the deployment that is live now. Then `vercel promote <address of the preview>` makes live exactly what you looked at.
+4. Load the front page and `/changelog/` from another machine. New pages can answer 404 for the first seconds. The way back is
+   `vercel promote` with the address that you noted.
+
 ## PyPI Trusted Publishing
 
-`.github/workflows/publish.yml` publishes the verified sdist and fifteen wheels
-from `quixote-alpha-candidate` through PyPI OIDC Trusted Publishing
+`.github/workflows/publish.yml` publishes the verified sdist and twenty wheels
+from `quixote-release-bundle` through PyPI OIDC Trusted Publishing
 (`id-token: write`) in the `pypi` GitHub environment. Before cutting the first
 release, a maintainer registers a pending publisher on PyPI:
 

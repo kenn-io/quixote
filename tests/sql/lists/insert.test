@@ -1,0 +1,34 @@
+# Lists and structs that INSERT and UPDATE write take the types of the table.
+
+statement ok
+CREATE TABLE dst (i INTEGER, tags VARCHAR[], p STRUCT(x DOUBLE, y DATE), days DATE[], n STRUCT(a INTEGER[])[])
+
+statement count 4
+INSERT INTO dst VALUES (1, ['a', 'b'], {'x': 1, 'y': '2024-01-02'}, ['2024-01-01', NULL], [{'a': [1]}, {'a': []}]), (2, [], {'y': NULL, 'x': 2.5}, [], []),
+  (3, NULL, NULL, NULL, NULL), (4, [NULL], {'x': NULL, 'y': DATE '2024-01-01'}, [NULL], [NULL, {'a': NULL}])
+
+statement count 1
+INSERT INTO dst (tags, i) VALUES ([1, 2.5], 5)
+
+statement count 1
+INSERT INTO dst SELECT 6, ['c'], {'x': 1, 'y': '2024-01-02'}, ['2024-01-01'], [{'a': [7]}]
+
+statement count 1
+INSERT INTO dst (i, p) VALUES (7, {'x': 1.5, 'y': NULL})
+
+statement count 1
+UPDATE dst SET tags = ['n', 'm'], days = [], p = {'x': 5, 'y': '2024-03-03'} WHERE i = 3
+
+statement count 1
+DELETE FROM dst WHERE tags = ['a', 'b'] AND i = 1
+
+query
+SELECT * FROM dst ORDER BY i
+----
+i int32  tags list<item: utf8>  p struct<x: float64, y: date32>  days list<item: date32>  n list<item: struct<a: list<item: int32>>>
+2        []                     {x: 2.5, y: NULL}                []                       []
+3        ["n", "m"]             {x: 5.0, y: 2024-03-03}          []                       NULL
+4        [NULL]                 {x: NULL, y: 2024-01-01}         [NULL]                   [NULL, {a: NULL}]
+5        ["1.0", "2.5"]         NULL                             NULL                     NULL
+6        ["c"]                  {x: 1.0, y: 2024-01-02}          [2024-01-01]             [{a: [7]}]
+7        NULL                   {x: 1.5, y: NULL}                NULL                     NULL

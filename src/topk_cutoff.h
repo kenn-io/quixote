@@ -9,6 +9,7 @@
 #include <optional>
 #include <string_view>
 #include "batch.h"
+#include "column_range.h"
 #include "expression.h"
 #include "simd_filter.h"
 
@@ -51,10 +52,13 @@ class TopKCutoff {
   // `column` is the first sort key's position in the scan's schema.
   TopKCutoff(size_t column, Type type, const BoundPlan::OrderKey& key, bool only_key)
       : column(column), type(type), descending(key.descending), nulls_first(key.nulls_first), only_key(only_key) {}
+  // For a first key that is a conversion of a column. The bound is then the one of the column, which the scan reads.
+  TopKCutoff(std::shared_ptr<const WayBack> back, const BoundPlan::OrderKey& key, bool only_key)
+      : column(back->column), type(back->type), descending(key.descending != back->turned), nulls_first(key.nulls_first), only_key(only_key), back_(std::move(back)) {}
 
   // Only the Parquet reader takes a cutoff, and it refuses a decimal of up to 18 digits that needs more than 64 bits.
   static bool Supports(Type type) {
-    return type.has_byte_offsets() || type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp ||
+    return type.has_byte_offsets() || type.integer_bits() || type.is_date() || type.has_unit() ||
         (type.id() == TypeId::Decimal128 && type.precision() <= 18);
   }
 
@@ -63,8 +67,13 @@ class TopKCutoff {
     return descending ? ~rank : rank;
   }
 
-  // Never waits: a context that meets another writer tries again after its next batch.
+  // `value` is one of the first key. Never waits: a context that meets another writer tries again after its next batch.
   void Tighten(Int128 value, uint64_t ordinal) {
+    if (back_) {
+      const auto last = back_->last(value, descending != back_->turned);
+      if (!last) return;
+      value = *last;
+    }
     const Bound bound{Rank(value), only_key ? ordinal : UINT64_MAX};
     auto version = version_.load(std::memory_order_acquire);
     if (version % 2 || bound >= Bound{rank_.load(std::memory_order_relaxed), ordinal_.load(std::memory_order_relaxed)} ||
@@ -87,6 +96,9 @@ class TopKCutoff {
   }
 
   bool is_text() const { return type.has_byte_offsets(); }
+  // Whether the scan drops every row that comes after the bound. If many values of the column give the same key, or if there are more
+  // keys, it keeps some that the sort has to drop.
+  bool drops_all() const { return only_key && !is_text() && (!back_ || back_->one_to_one); }
 
   // Tighten, for a text or binary key.
   void TightenText(std::string_view value, uint64_t ordinal) {
@@ -149,6 +161,7 @@ class TopKCutoff {
   const bool descending, nulls_first, only_key;
 
  private:
+  const std::shared_ptr<const WayBack> back_;
   // Even versions are stable. Writers are rare once the bound settles, so
   // readers share this line without contention.
   alignas(64) std::atomic<uint64_t> version_{0};

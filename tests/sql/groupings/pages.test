@@ -1,0 +1,110 @@
+# A LIMIT over groups, which are dropped as soon as they cannot be in the answer.
+
+# Up to 16 groups have a way of their own, so there are 30.
+statement ok
+CREATE TABLE t (k BIGINT, v BIGINT, d DECIMAL(38, 0))
+
+statement count 31
+INSERT INTO t SELECT CASE WHEN i = 30 THEN 29 ELSE i END, CASE i WHEN 29 THEN 0 WHEN 30 THEN 1000 ELSE 1 END,
+  CASE WHEN i < 29 THEN 1 ELSE CAST(repeat('9', 38) AS DECIMAL(38, 0)) END FROM range(31) AS r(i)
+
+# The first groups do not pass the filter on groups.
+query
+SELECT k FROM t GROUP BY k HAVING count(*) > 1 LIMIT 1
+----
+k int64
+29
+
+query
+SELECT k, CAST(sum(v) + k AS BIGINT) AS x FROM t GROUP BY k HAVING sum(v) < 1000 ORDER BY count(*) DESC, x DESC LIMIT 1
+----
+k int64  x int64
+28       29
+
+query
+SELECT k, count(DISTINCT v) AS vs FROM t GROUP BY k HAVING count(DISTINCT v) <= 1 ORDER BY k DESC LIMIT 2
+----
+k int64  vs int64
+28       1
+27       1
+
+# A window reads all groups before the LIMIT.
+query
+SELECT count(*) OVER () AS n FROM (SELECT k, count(*) AS c FROM t GROUP BY k) g LIMIT 1
+----
+n int64
+30
+
+# So does a second grouping whose keys are not the first keys of the first one.
+query rowsort
+SELECT c, count(*) AS n FROM (SELECT k, count(*) AS c FROM t GROUP BY k) g GROUP BY c LIMIT 2
+----
+c int64  n int64
+1        29
+2        1
+
+# There can be no group, or no page.
+foreach page "LIMIT 0" "LIMIT 1 OFFSET 30"
+
+query
+SELECT k FROM t GROUP BY k ORDER BY count(*) DESC ${page}
+----
+k int64
+
+query
+SELECT k FROM t GROUP BY k ${page}
+----
+k int64
+
+endloop
+
+query
+SELECT k FROM t WHERE k > 100 GROUP BY k ORDER BY max(v) DESC, k LIMIT 1
+----
+k int64
+
+# Only group 29 has an error, and it is not in the answer. The error still has to come.
+foreach order "" "ORDER BY k" "ORDER BY count(*), k"
+
+statement error Invalid
+SELECT k, sum(100 % v) AS x FROM t GROUP BY k ${order} LIMIT 1
+----
+invalid modulo
+
+statement error Invalid
+SELECT k, sum(CAST(v AS TINYINT)) AS x FROM t GROUP BY k ${order} LIMIT 1
+----
+cast overflow
+
+endloop
+
+# Not without an order: if the groups are on disk, the page can be full before this one is read.
+foreach order "ORDER BY k" "ORDER BY count(*), k"
+
+statement error Invalid
+SELECT k, sum(d) AS x FROM t GROUP BY k ${order} LIMIT 1
+----
+decimal sum overflow
+
+endloop
+
+statement error Invalid
+SELECT k, sum(d) AS x FROM t GROUP BY k ORDER BY x LIMIT 1
+----
+decimal sum overflow
+
+statement error Invalid
+SELECT k, 1 + 5 % (sum(v) - 1000) AS x FROM t GROUP BY k ORDER BY k, x LIMIT 1
+----
+invalid modulo
+
+# But what a SELECT computes from finished groups is not computed for those beyond the LIMIT.
+foreach expression "100 % (n - 2)" "CAST(s AS TINYINT)"
+
+query
+SELECT count(x) AS n FROM (SELECT k, ${expression} AS x FROM (SELECT k, count(*) AS n, sum(v) AS s FROM t GROUP BY k ORDER BY k) g LIMIT 5) h
+----
+n int64
+5
+
+endloop

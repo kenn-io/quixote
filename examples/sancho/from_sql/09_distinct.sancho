@@ -1,0 +1,4 @@
+input orders
+  status : text
+
+table result: each group of orders by status

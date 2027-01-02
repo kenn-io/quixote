@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // quixote::Value: one value of a column type, as a host gets it.
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -13,6 +14,7 @@
 
 #include "check.h"
 #include "quixote/error.h"
+#include "quixote/query.h"
 #include "quixote/value.h"
 #include "value.h"
 
@@ -38,6 +40,45 @@ struct Expected {
   std::optional<std::pair<int64_t, uint64_t>> decimal;
   std::string text;
 };
+
+template <class T> concept Literal = requires(T value) { Lit(value); };
+static_assert(Literal<const char*> && Literal<char*> && Literal<std::string> && Literal<std::string_view> && Literal<bool>);
+static_assert(!Literal<std::nullptr_t> && !Literal<int*> && !Literal<const void*> && !Literal<const Type*>);
+
+// A view of a part of a temporary would point to nothing, so there is none. In place of a reference it gives a copy.
+template <class T> concept HasBatches = requires(T&& value) { std::forward<T>(value).batches(); };
+template <class T> concept HasFields = requires(T&& value) { std::forward<T>(value).fields(); };
+template <class T> concept HasZone = requires(T&& value) { std::forward<T>(value).timezone(); };
+template <class T> concept HasText = requires(T&& value) { std::forward<T>(value).as_string(); };
+static_assert(HasBatches<const Table&> && !HasBatches<Table> && !HasBatches<const Table>);
+static_assert(HasText<const Value&> && !HasText<Value> && !HasText<const Value>);
+static_assert(HasFields<const Type&> && !HasFields<Type> && !HasFields<const Type>);
+static_assert(HasZone<const Type&> && !HasZone<Type> && !HasZone<const Type>);
+template <class T> using SchemaOf = decltype(std::declval<T>().schema());
+static_assert(std::is_same_v<SchemaOf<const Table&>, const Schema&> && std::is_same_v<SchemaOf<Table>, Schema>);
+static_assert(std::is_same_v<SchemaOf<const Batch&>, const Schema&> && std::is_same_v<SchemaOf<Batch>, Schema>);
+static_assert(std::is_same_v<SchemaOf<const Query&>, const Schema&> && std::is_same_v<SchemaOf<Query>, Schema>);
+static_assert(std::is_same_v<SchemaOf<const ResultStream&>, const Schema&> && std::is_same_v<SchemaOf<ResultStream>, Schema>);
+static_assert(std::is_same_v<SchemaOf<const Table>, Schema> && std::is_same_v<SchemaOf<const Batch>, Schema> && std::is_same_v<SchemaOf<const Query>, Schema>);
+static_assert(std::is_same_v<decltype(std::declval<const Type>().key_field()), Field> && std::is_same_v<decltype(std::declval<const Type>().item_field()), Field>);
+static_assert(std::is_same_v<decltype(std::declval<Type>().value_field()), Field> && std::is_same_v<decltype(std::declval<Value>().type()), Type>);
+
+void TextIsATextLiteral() {
+  char written[] = "east";
+  const std::string text(written);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto runtime = Runtime::Make({.cpu_threads = 1, .memory_limit = 64 << 20});
+  Session session(runtime, 16 << 20);
+  const auto query = session.FromTable(Table::FromBatches(schema, {})).Select(
+      {Lit("east").Alias("a"), Lit(written).Alias("b"), Lit(text).Alias("c"), Lit(std::string_view(text)).Alias("d"), Lit(true).Alias("e")});
+  for (size_t i = 0; i < 4; ++i) CHECK(query.schema().fields[i].type == Type::Utf8);
+  CHECK(query.schema().fields[4].type == Type::Boolean);
+  // The copy that a temporary gives lives as long as the loop.
+  std::string names;
+  for (const auto& field : session.FromTable(Table::FromBatches(schema, {})).Select({Lit("a").Alias("one"), Lit("b").Alias("two")}).schema().fields)
+    names += field.name + ' ';
+  CHECK(names == "one two ");
+}
 
 void EachTypeReadsAsItsOwnKind() {
   const auto integer = [](Value value, int64_t number, std::string text) {
@@ -77,6 +118,8 @@ void EachTypeReadsAsItsOwnKind() {
       temporal(Type::Date64(), 86400000, "1970-01-02"),
       temporal(Type::TimestampUs(), -1, "1969-12-31 23:59:59.999999"),
       temporal(Type::Time(TimeUnit::Second), 61, "00:01:01"),
+      temporal(Type::Duration(TimeUnit::Micro), -5400000001, "-01:30:00.000001"),
+      temporal(Type::Duration(TimeUnit::Second), INT64_MIN, "-106751991167300 days -15:30:08"),
       decimal(Type::Decimal128(10, 2), -1, static_cast<uint64_t>(-5), "-0.05"),
       decimal(Type::Decimal128(38, 0), 1, 1, "18446744073709551617"),
       {Value::Null(Type::Int64), {}, {}, {}, {}, {}, {}, "NULL"},
@@ -186,6 +229,7 @@ static_assert(MakesUtf8<const char*> && MakesUtf8<std::string> && !MakesUtf8<std
 
 int main() {
   try {
+    TextIsATextLiteral();
     EachTypeReadsAsItsOwnKind();
     AValueFitsItsType();
     EqualMeansTheSameTypeAndValue();

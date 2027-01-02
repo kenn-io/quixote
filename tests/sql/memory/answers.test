@@ -1,0 +1,89 @@
+# Queries of each kind that keeps rows, over more of them than their memory holds. They have to write to disk and answer.
+
+statement ok
+CREATE TABLE a AS SELECT i::INTEGER AS i, i * 7919 % 1500 AS k, 'key ' || (i * 7919 % 1500) AS s, i % 40 AS few, repeat(chr((97 + i % 26)::INTEGER), i % 90) AS t FROM range(2000) AS r(i)
+
+statement ok
+CREATE TABLE b AS SELECT i::INTEGER AS i, i * 104729 % 2000 AS k, 'key ' || (i * 104729 % 2000) AS s, i % 40 AS few, repeat('é', i % 40) AS t FROM range(2000) AS r(i)
+
+# A join, with the longer texts on the side that is kept.
+answers with 168 KiB
+query
+SELECT count(*) AS n, sum(b.i * (a.i % 7))::BIGINT AS h, max(a.t) AS t FROM b JOIN a ON a.s = b.s
+----
+n int64  h int64  t utf8
+2000     5980555  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+
+# Rows without a partner stay, and the condition reads both sides.
+answers with 168 KiB
+query
+SELECT count(*) AS n, count(b.i) AS c, sum(a.i * coalesce(b.i, 1))::BIGINT AS h FROM a LEFT JOIN b ON a.s = b.s AND a.i > b.i AND a.t > b.t
+----
+n int64  c int64  h int64
+2000     21       17751660
+
+answers with 168 KiB
+query
+SELECT count(*) AS n, sum(length(t))::BIGINT AS h FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.s = a.s AND b.t < a.t)
+----
+n int64  h int64
+1956     86330
+
+answers with 54 KiB
+query
+SELECT count(*) AS n, sum(v * (i % 7))::BIGINT AS h FROM (SELECT i, row_number() OVER (ORDER BY t, i) AS v FROM a)
+----
+n int64  h int64
+2000     5986285
+
+answers with 78 KiB
+query
+SELECT count(*) AS n, sum(v * (i % 7))::BIGINT AS h FROM (SELECT i, sum(k) OVER (PARTITION BY few ORDER BY t, i ROWS 5 PRECEDING) AS v FROM a)
+----
+n int64  h int64
+2000     25644501
+
+# For a LIMIT of up to 2,048 rows a sort keeps only the best ones, as long as they fit.
+answers with 150 KiB
+query
+SELECT count(*) AS n, sum(i)::BIGINT AS h, sum(length(t))::BIGINT AS t FROM (SELECT i, t FROM a ORDER BY t, i LIMIT 1500)
+----
+n int64  h int64  t int64
+1500     1495264  65164
+
+# For a larger one it sorts all rows.
+answers with 96 KiB
+query
+SELECT count(*) AS n, sum(i)::BIGINT AS h, sum(length(t))::BIGINT AS t FROM (SELECT i, t FROM a UNION ALL SELECT i + 2000, t FROM b ORDER BY t, i LIMIT 2500)
+----
+n int64  h int64  t int64
+2500     3491250  90550
+
+answers with 48 KiB
+query
+SELECT count(*) AS n, sum(v * (length(s) + 1))::BIGINT AS h FROM (SELECT s, max(length(t)) AS v FROM a GROUP BY s)
+----
+n int64  h int64
+1500     632865
+
+answers with 108 KiB
+query
+SELECT count(*) AS n, sum(v * (few + 1))::BIGINT AS h FROM (SELECT few, count(DISTINCT t) AS v FROM a GROUP BY few)
+----
+n int64  h int64
+40       40711
+
+answers with 78 KiB
+query
+SELECT count(*) AS n, sum(length(s) * (k % 7 + 1))::BIGINT AS h FROM (SELECT s, k FROM a EXCEPT SELECT s, k FROM b WHERE few < 30)
+----
+n int64  h int64
+374      10856
+
+# Both sides of the join read one part, which is held once.
+answers with 180 KiB
+query
+WITH p AS MATERIALIZED (SELECT i, k, t, few FROM a WHERE few <> 7) SELECT count(*) AS n, sum(x.i * (y.i % 7))::BIGINT AS h, max(x.t) AS t FROM p AS x JOIN p AS y ON x.i = y.k AND y.few < 20
+----
+n int64  h int64  t utf8
+926      2057445  zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz

@@ -39,13 +39,16 @@ void ProfileMaximum(uint64_t& value, uint64_t sample) {
   auto current = ref.load(std::memory_order_relaxed);
   while (current < sample && !ref.compare_exchange_weak(current, sample, std::memory_order_relaxed)) {}
 }
-QueryProfiler::QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_threads, size_t io_threads)
+QueryProfiler::QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_threads, size_t io_threads, size_t query_threads,
+                             std::optional<double> estimated_seconds)
     : origin(Wall()), metadata_(ledger, sizeof(QueryProfiler)) {
   result_.lease_.ledger_ = std::move(ledger);
   result_.start_unix_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
   result_.cpu_threads = cpu_threads;
   result_.io_threads = io_threads;
+  result_.query_threads = query_threads;
+  result_.estimated_cpu_ns = static_cast<uint64_t>(std::min(estimated_seconds.value_or(0), 1e9) * 1e9);
   std::random_device random;
   constexpr char digits[] = "0123456789abcdef";
   result_.trace_id.resize(32);
@@ -56,6 +59,9 @@ QueryProfiler::QueryProfiler(std::shared_ptr<MemoryLedger> ledger, size_t cpu_th
   }
 }
 ProfileSlot* QueryProfiler::Operator(std::string name, std::string detail) {
+  // Of a query that prepares a part of its plan while it runs. Admit() has charged only what was there before.
+  if (auto& lease = result_.lease_; lease.working_ && !lease.Reserve(sizeof(OperatorProfile) + StringBytes(name) + StringBytes(detail)))
+    throw EngineError(ErrorCode::ResourceLimit, "operator profile exceeds query budget");
   const auto id = static_cast<uint32_t>(slots_.size());
   auto& slot = slots_.emplace_back(std::make_unique<ProfileSlot>(*this, OperatorProfile{
       .id = id, .name = std::move(name), .detail = std::move(detail), .start_ns = UINT64_MAX}));
@@ -162,6 +168,7 @@ void QueryProfiler::Admit(const std::shared_ptr<QueryBudget>& budget) {
   const auto blocks = (limit + block_size - 1) / block_size;
   // The shared control block and object also survive EOF. Charge their exact
   // allocation now so publishing a full or memory-limited snapshot cannot fail.
+  result_.memory_limit = state->limit;
   snapshot_resource_ = std::make_shared<BudgetResource>(budget);
   snapshot_ = std::allocate_shared<QueryProfile>(ResourceAllocator<QueryProfile>(snapshot_resource_));
   lease.working_ = state;

@@ -1,0 +1,27 @@
+# The two views have the same text. In the first, a is a column of the stored table s. The temporary s has no such column, so in
+# the second a is t.a.
+
+statement ok
+CREATE TABLE t AS SELECT 1 AS a UNION ALL SELECT 5
+
+statement ok
+CREATE TABLE s AS SELECT 1 AS a
+
+statement ok
+CREATE VIEW stored AS SELECT t.a FROM t, LATERAL (SELECT count(*) AS n FROM s WHERE a = 1) l WHERE n > 0
+
+statement ok
+CREATE TEMP TABLE s AS SELECT 7 AS c
+
+statement ok
+CREATE TEMP VIEW temporary AS SELECT t.a FROM t, LATERAL (SELECT count(*) AS n FROM s WHERE a = 1) l WHERE n > 0
+
+# DuckDB looks up the names of a view when it is read, so it finds the temporary table for both.
+skipif duckdb
+query
+SELECT 'stored' AS v, a FROM stored UNION ALL SELECT 'temporary', a FROM temporary ORDER BY ALL
+----
+v utf8     a int64
+stored     1
+stored     5
+temporary  1

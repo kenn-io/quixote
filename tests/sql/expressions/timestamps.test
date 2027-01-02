@@ -1,0 +1,108 @@
+# 1970-01-02 03:04:05.678 in each unit. DuckDB cuts off to microseconds.
+skipif duckdb
+query
+SELECT u, day(t)::BIGINT AS d, hour(t)::BIGINT AS h, minute(t)::BIGINT AS m, second(t)::BIGINT AS s, date_trunc('hour', t) AS hour FROM (SELECT 'ms' AS u, TIMESTAMP_MS '1970-01-02 03:04:05.678' AS t) q
+----
+u utf8  d int64  h int64  m int64  s int64  hour timestamp(ms)
+ms      2        3        4        5        1970-01-02 03:00:00
+
+# DuckDB as above.
+skipif duckdb
+query
+SELECT day(s)::BIGINT AS d, hour(s)::BIGINT AS h, second(s)::BIGINT AS s, date_trunc('hour', s) AS x, day(ns)::BIGINT AS dn, hour(ns)::BIGINT AS hn, second(ns)::BIGINT AS sn, date_trunc('hour', ns) AS xn FROM (SELECT TIMESTAMP_S '1970-01-02 03:04:05' AS s, TIMESTAMP_NS '1970-01-02 03:04:05.678' AS ns) q
+----
+d int64  h int64  s int64  x timestamp(s)       dn int64  hn int64  sn int64  xn timestamp(ns)
+2        3        5        1970-01-02 03:00:00  2         3         5         1970-01-02 03:00:00
+
+# Two units are compared at the finer one.
+query
+SELECT ms < ns AS lt, ns::TIMESTAMP_MS = ms AS eq FROM (SELECT TIMESTAMP_MS '1970-01-01 00:00:01.001' AS ms, TIMESTAMP_NS '1970-01-01 00:00:01.001000001' AS ns) q
+----
+lt boolean  eq boolean
+true        true
+
+query
+SELECT TIME '01:00:00' < TIME '02:00:00' AS lt, TIME '01:00:00' BETWEEN '00:00:00' AND '02:00:00' AS among
+----
+lt boolean  among boolean
+true        true
+
+# TIMESTAMP(p) and TIME(p) have the unit for so many digits. DuckDB reads (p) and ignores it for TIME.
+skipif duckdb
+query
+SELECT '2023-05-15 13:45:30'::TIMESTAMP(0) AS s, '2023-05-15 13:45:30.123'::TIMESTAMP(3) AS ms, '1677-09-21 00:12:43.145224193'::TIMESTAMP(9) AS ns, '12:30:45.500'::TIME(3) AS t
+----
+s timestamp(s)       ms timestamp(ms)         ns timestamp(ns)               t time32(ms)
+2023-05-15 13:45:30  2023-05-15 13:45:30.123  1677-09-21 00:12:43.145224193  12:30:45.5
+
+# Without a time zone, an offset in the text does not count. With one, it does.
+query
+SELECT TIMESTAMP WITHOUT TIME ZONE '2024-01-01 00:00:00Z' AS a, TIMESTAMPTZ '2023-05-15 13:45:30+05:30' AS b
+----
+a timestamp(us)      b timestamp(us, UTC)
+2024-01-01 00:00:00  2023-05-15 08:15:30+00
+
+statement error Invalid
+SELECT '1970-01-01 00:00:00+-1'::TIMESTAMPTZ
+----
+UTC offset
+
+statement error Invalid
+SELECT TIME '-0:-0:-0'
+----
+-0:-0:-0
+
+# DuckDB takes this as the year 2 BC.
+skipif duckdb
+statement error Invalid
+SELECT DATE '-001-01-01'
+----
+-001-01-01
+
+# The year 1 needs more nanoseconds than 64 bits hold. DuckDB drops the digits after the sixth.
+skipif duckdb
+statement error Invalid
+SELECT TIMESTAMP '0001-01-01 00:00:00.000000001'
+----
+out of range
+
+# The cast has to fit before the interval is added. DuckDB fails, too, with other words.
+statement error Invalid
+SELECT CAST('1600-01-01' AS TIMESTAMP(9)) + INTERVAL '100' YEAR
+----
+out of range
+
+# A comparison with nothing but NULL is NULL, and does not compute the other side. DuckDB computes it and fails.
+skipif duckdb
+query
+SELECT s::TIMESTAMP_MS IN (NULL::TIMESTAMP_MS) AS a, s::TIMESTAMP NOT IN (NULL::TIMESTAMP, NULL) AS b, s::TIMESTAMP_NS IN (NULL::DATE) AS c, s::TIMESTAMP_S = NULL::DATE AS d FROM (VALUES ('bad')) v(s)
+----
+a boolean  b boolean  c boolean  d boolean
+NULL       NULL       NULL       NULL
+
+# But no constant hides a value that fails.
+statement error Invalid
+SELECT s::TIMESTAMP_NS BETWEEN SYMMETRIC DATE '9999-12-31' AND NULL FROM (VALUES ('bad')) v(s)
+----
+a string cannot be converted
+
+statement error Invalid
+SELECT s::TIMESTAMP_NS < DATE '9999-12-31' FROM (VALUES ('bad')) v(s)
+----
+a string cannot be converted
+
+# A quoted date takes the finest unit of the others beside it, and not that of the column.
+query
+SELECT t FROM (VALUES (TIMESTAMP_MS '1970-01-01 00:00:00'), ('1970-01-01 00:00:00.001')) v(t) WHERE t BETWEEN '1970-01-01 00:00:00.0005' AND TIMESTAMP '1970-01-01 00:00:00.0015' ORDER BY t
+----
+t timestamp(ms)
+1970-01-01 00:00:00.001
+
+# So it can stand beside a date that nanoseconds do not reach. DuckDB fails at that date.
+skipif duckdb
+query
+SELECT t, t IN (DATE '9999-12-31', '1970-01-01') AS among, t BETWEEN '1970-01-01' AND DATE '9999-12-31' AS after FROM (VALUES (TIMESTAMP_NS '1970-01-01 00:00:00'), (TIMESTAMP_NS '1969-12-31 00:00:00')) v(t) ORDER BY t
+----
+t timestamp(ns)      among boolean  after boolean
+1969-12-31 00:00:00  false          false
+1970-01-01 00:00:00  true           true

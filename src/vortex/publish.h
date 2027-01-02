@@ -14,6 +14,7 @@ class TemporaryPath {
   TemporaryPath& operator=(const TemporaryPath&) = delete;
   ~TemporaryPath();
   const std::string& path() const noexcept { return write_path_; }
+  const std::string& target() const noexcept { return target_; }
   void Publish();
   // Opens and validates an existing staging directory (shared with the
   // constructor after mkdtemp; exposed for deterministic substitution tests).

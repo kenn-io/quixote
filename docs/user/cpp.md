@@ -13,11 +13,12 @@ with the SDK prefix:
 
 ```sh
 cmake -S examples/cpp -B build/quickstart -G Ninja -DCMAKE_PREFIX_PATH=/path/to/sdk
-cmake --build build/quickstart
+cmake --build build/quickstart --target quixote_quickstart
 ./build/quickstart/quixote_quickstart
 ```
 
-The program prints `total=36 rows=3`. Its CMake file links
+The program prints `total=36 rows=3`. Without `--target`, CMake builds all examples of this
+page. The CMake file links
 `Quixote::interchange`, which also links the core query engine.
 
 ```cmake
@@ -38,24 +39,30 @@ the query uses them.
   `Session::FromSource` or `ScanParquet`. To read data that your application
   supplies, see [Read your own data source](#read-your-own-data-source). Use
   `Filter` to keep rows, `Select`
-  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, and
+  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, also with several
+  aggregates [in one expression](semantics.md#aggregates-in-one-expression), and
   `query.Limit(rows, offset)` to page through a sorted query. For SQL and ADBC
   from C++, see [SQL](sql.md#c) (`<quixote/sql.h>`) and
   [ADBC](adbc.md#c-and-c) (`<quixote/adbc.h>`).
 - **Literals and types.** Use `Lit(int64_t{10})` for Int64, `LitInt8(-128)` for
   Int8, `LitUInt64(UINT64_MAX)` for UInt64, `LitFloat32(1.5f)` for
-  `Type::Float32`, `LitUtf8("west")` for text and `LitDecimal("0.05")` for an
+  `Type::Float32`, `Lit("west")` for text and `LitDecimal("0.05")` for an
   exact decimal. Pass a `std::string_view` to `LitBinary` for opaque bytes.
   Use `LitTimestamp({micros, true})` for UTC and `LitTimestamp({micros, false})`
-  for a naive timestamp. Dates use `std::chrono::sys_days`. Check type
-  descriptors with `Type::Date64()`, `Type::LargeUtf8()`, `Type::LargeBinary()`,
-  `Type::Binary()`, `Type::TimestampUtc()` and `Type::TimestampUs()`.
+  for a naive timestamp. For another unit or time zone, a time of day or a length of time, use
+  `LitTicks` with a count in the unit of the type:
+  `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))`,
+  `LitTicks(seconds, Type::Time(TimeUnit::Second))` or
+  `LitTicks(5000, Type::Duration(TimeUnit::Milli))`. `LitNull(type)` is a null.
+  Dates use `std::chrono::sys_days`. Check type descriptors with
+  `Type::Date64()`, `Type::LargeUtf8()`, `Type::LargeBinary()`, `Type::Binary()`,
+  `Type::TimestampUtc()` and `Type::TimestampUs()`.
 - **Dates and text.** Use `Col("shipped").DateDiffDays(Col("ordered"))` for
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
-  to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
+  or `Col("time").TimeBucket(15, "minute")` to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
   `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
-  `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
+  `SliceRange(begin, end)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
   `Expr::RegexpReplace` for regular expressions (pass `true` as the third
   argument to `RegexpReplace` to replace every match). See
@@ -65,21 +72,140 @@ the query uses them.
   remainders, and `Abs()`, `Floor()`, `Ceil()` and `Round(digits)` on numbers.
   In `Select` or `GroupBy`, use `StddevSamp()`, `StddevPop()`, `VarSamp()` and
   `VarPop()` to measure spread, and `AnyValue()` to keep one non-null value in
-  its original type.
+  its original type. It is null only if all values are. `Col("price").First({{"time"}})` and `Col("price").Last({{"time"}})`
+  take the value in the first and in the last row by time.
 - **Set operations, joins and sorting.** Use `left.Intersect(right)` to keep
   common rows and `left.Except(right)` to keep rows found only on the left
   (pass `true` as the second argument to compare duplicate counts).
   `Query::Join` takes the right query, two key lists, a `JoinType`, an optional
   filter and a suffix for duplicate names; use `JoinType::Right` or
   `JoinType::Full` for right or full outer joins, and empty key lists for
-  `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
+  `JoinType::Cross`. The result has the keys of both sides. For keys that have one name on both,
+  `left.JoinUsing(right, {"id"}, JoinType::Full)` gives each of them once, always with its value.
+  `Query::AsofJoin` finds the latest row of a series
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
+  The last argument is an `AsofOptions`, which can also look forward or leave out the same time.
+  `trades.AsofJoinUsing(quotes, {"sym"}, "ts", "ts")` gives the key once.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
-  `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
+  `Query::WindowJoin` aggregates all rows of a series in a range of time around each row, which a
+  `TimeRange` gives:
+  `news.WindowJoin(trades, {"sym"}, {"sym"}, "ts", "ts", {Col("size").Sum().Alias("volume")}, {.start = {-5, "minute"}, .end = 0})`.
+  `bars.FillGaps("minute", {"sym"}, {1, "minute"}, {.carry = {"close"}, .zero = {"volume"}})` adds the
+  [missing rows of a series](semantics.md#missing-rows-of-a-series). Its last argument is a `GapOptions`.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
-  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
+  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`. Without the second, a query
+  [takes as many threads as its work is worth](python.md#how-many-threads-a-query-takes).
+  Without a limit of its own, a query gets that of its session, which is 128 MiB for
+  `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
+  read a Parquet file at the same time, and the query is slower than it could be. Give the
+  session a larger limit then, for example the one that Python takes: see
+  [Memory budgets](semantics.md#memory-budgets).
+- **Casts.** `Cast(type)` and `TryCast(type)` round as a SQL `CAST` does, so 2.7 becomes 3.
+  Pass `Rounding::Truncate` to drop the digits.
+- **Views.** `Table::batches()`, `Type::fields()`, `Type::timezone()` and `Value::as_string()`
+  show what their object holds, so they do not compile on a temporary one, as in
+  `session.Sql(text).Collect().batches()`. Keep the table in a variable.
+
+## Profile and memory stats
+
+Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.
+Print `profile->Summary()` for operator timings and row counts, or export data
+with `ToJson()`, `ToOtelJson()` and `ToChromeTraceJson()` (for Perfetto).
+A profiled stream exposes its profile after EOF or `Close()`. Use
+`WriteParquetWithProfile` to include writing in the profile. Trace storage uses
+the query budget, `spans_dropped` counts omitted phases, and retained profiles
+count toward caller-held memory. See [Profile a query](profiling.md) for
+operator details.
+
+Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
+`peak_working_bytes` is the most working memory in use at once,
+`peak_reserved_bytes` is the largest total of active query reservations, and
+`peak_held_bytes` is the most memory held by callers. Each peak covers the
+lifetime of the runtime. `kept_bytes` is the freed memory that the runtime keeps
+now for its next queries. Set `RuntimeOptions::kept_memory_limit` to change how
+much it may keep, or to zero to keep none. See
+[memory between queries](python.md#memory-between-queries) for the default and
+for when the memory goes back.
+
+## Share an in-memory database
+
+Use `Database::Make(runtime)` and `db->Connect()` to open several sessions
+against the same in-memory `main` schema on one runtime. Ordinary tables and
+views survive after all sessions close while the database handle stays alive;
+temporary objects, registered queries, host functions, external catalogs,
+file-format SQL hooks and `Session::Cancel()` remain per session. Materialize remote or expensive inputs once with `CREATE TABLE ... AS SELECT`:
+stored tables stay in `held_bytes` until dropped or until the database, its
+sessions, and any `Query` built from those sessions are destroyed. Another
+session reading a shared file registered with `RegisterParquet` or
+`RegisterVortex` still needs `EnableParquetSql` or `EnableVortexSql` on that
+session.
+
+## Exchange Arrow data
+
+Link `Quixote::interchange` and include `<quixote/interchange.h>` for the functions below. They
+use only the structs of the Arrow C Data Interface, so your program needs no Arrow library. If it
+uses Arrow's own C++ classes, link [`Quixote::arrow`](installation.md#optional-cmake-components) as
+well. `FromArrow` and `ToArrow` in `<quixote/arrow.h>` then convert record batches and readers.
+
+On success, `ImportArray` and `ImportStream` take ownership of the C structs
+and clear their release callbacks. On failure the caller retains ownership.
+Keep imported buffers immutable until release.
+
+Pass empty output structs to `ExportArray`, `ExportTable` and `ExportStream`.
+Each export stays valid after the runtime closes. Call each release callback
+when finished. Serialize all calls on a C Stream, including release. Check the
+return status of `get_schema` and `get_next`. At end of stream, `get_next`
+succeeds with a null array release callback.
+
+For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
+failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
+Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
+the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
+`RequestCancel()`, and the destructors of sources and functions.
+
+Such code can own a stream, a session or a runtime, and can be the last to give it up.
+The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
+their sources is called on another thread meanwhile, or when your code returns. Memory
+and sources stay until the queries have ended. The threads of a runtime end in the
+background in that case. If your program must know that all is over before it exits, keep
+the runtime in your own code and close it there.
+
+If the stream or session belongs to another runtime, its destructor waits as usual. Two
+runtimes whose sources wait for each other in this way hang.
+
+## Window functions
+
+Call `query.Window({"region"}, {{"sales", true}}, {Rank().Alias("place")})`
+to rank sales within each region, highest first. Use an empty vector for
+either set of keys. Each expression needs a unique output alias. Add
+`Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
+to read the preceding Int64 sale, with zero for the first sale in each region.
+Pass a frame last to choose the rows that aggregates read:
+`{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
+and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
+Add `WindowFrame::Exclude::Following` to leave out later rows with the same key.
+See [window functions](semantics.md#window-functions) for the rules.
+
+## Disk spilling
+
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+
+## Nested Arrow columns
+
+`Type::Struct({{"id", Type::Int64}, {"items", Type::List(Type::Utf8)}})`
+describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
+Pass a `Field` to either list constructor to preserve the item name, nullability
+and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
+on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
+constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
+makes a list of these values in each row. They need a common type.
+
+Build a map with `Type::Map(key_type, item_type)`. The overload taking two
+fields preserves their names, nullability and metadata. The key field must
+be required. Pass `true` as the third argument for sorted keys. Use
+`MapKeys()`, `MapValues()`, `MapGet(key)` or `ListLength()` on a map expression.
 
 ## Read your own data source
 
@@ -109,9 +235,10 @@ you already have an Arrow C Stream of the requested columns, return
 - **Filters.** Quixote filters every row itself, so you can return all of them. To
   send less, use `request.filters`. Each entry has a `column`, which is a position in
   the registered schema, and says what a row needs there to pass:
-    - `min` and `max`: the smallest and largest value of an integer or date column,
-      from filters such as `id >= 95` or `BETWEEN`. Each has a `value`. If `inclusive` is
-      false, that value itself does not pass. For now it is always true.
+    - `min` and `max`: the smallest and largest value of an integer, date, unzoned
+      timestamp, or floating-point column, from filters such as `id >= 95`, `lat < 40.0`,
+      or `BETWEEN`. Each has a `value`. If `inclusive` is false, that value itself does
+      not pass.
     - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
     - `none_of`: it must have none of these, from `site <> 'oslo'`. Never beside `one_of`.
     - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`
@@ -120,15 +247,25 @@ you already have an Arrow C Stream of the requested columns, return
     Each of them stands for itself. Use the ones you like, leave out the rows that
     break them, and no others. A later release can fill them for more types, so skip an
     entry if you do not handle the type of its column. `as_int64()` reads a date as
-    days since 1970 for Date32 and as milliseconds for Date64. Compare those numbers and
-    not whole days: for `day < DATE '1970-01-03'`, the largest value is the last
-    millisecond of the day before. Text is compared byte by byte, zeros included.
+    days since 1970 for Date32, as milliseconds for Date64, and as ticks in the column's
+    time unit for an unzoned timestamp. Compare those numbers and not whole days or
+    seconds: for `day < DATE '1970-01-03'`, the largest value is the last millisecond of
+    the day before, and for `time < TIMESTAMP '2025-01-01 05:00:00'` on a microsecond
+    column, it is `2025-01-01 04:59:59.999999`. For `Float32` and `Float64`, read bounds
+    with `as_double()`; `inclusive` describes the emitted endpoint (adjusted to a
+    representable value of the column's type and never `NaN` or `-0.0`), `-0.0` equals
+    `0.0`, and `NaN` is greater than every number (including `+inf`), so `x > 5` lets
+    `NaN` pass in SQL — treat `NaN` as above `+inf` (and keep rows or chunks that may
+    hold `NaN` when there is no `max`), because a plain C++ `>` check would drop it.
+    Text is compared byte by byte, zeros included.
+
 - **What leaves the machine.** A hint contains values from the query: its literals and the
   values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
-  `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
-  can fail. If a query reads the table twice, the source is opened once for both, and
-  usually gets no hints, even if both parts have the same `WHERE`.
+  `OR`, most `IN`, `LIKE`, a range on a UInt64 or zoned timestamp column, and a filter
+  that follows one that can fail. If a query reads the table twice, the source is
+  opened once for both, and usually gets no hints, even if both parts have the same
+  `WHERE`.
 - **Size.** If you know about how many rows the table has, say so with
   `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
   side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole
@@ -141,15 +278,17 @@ you already have an Arrow C Stream of the requested columns, return
   table has no key, or none within the filter of the query, it does not call `open`. A
   range comes under these conditions:
     - A row of your table counts only if it has a match, as in an inner join,
-      `IN (SELECT ...)` or `EXISTS`. A list such as `IN (2, 5)` is not a join.
+      `IN (SELECT ...)` or `EXISTS`, or if it comes second in a `LEFT JOIN` with a
+      smaller table. A list such as `IN (2, 5)` is not a join.
     - The keys are compared as `INTEGER`, `BIGINT` or `DATE`. Your column can have a smaller
       whole-number type if the other side has one of these.
     - The query reads your table only once, and the other side fits in memory.
 
-  It is off because it shows your source values of another table: with a single key, the
-  key itself. If the source asks a server, the server sees them. So the application
-  should decide about it. A library that provides the source should ask and not turn it
-  on by itself.
+    It is off because it shows your source values of another table: with a single key, the
+    key itself. If the source asks a server, the server sees them. So the application
+    should decide about it. A library that provides the source should ask and not turn it
+    on by itself.
+
 - **Waiting.** `open` and `Next()` may wait for a server as long as they like. Each
   call runs on a thread that has nothing else to do, so other queries, files and
   [your functions](#call-your-own-function) go on meanwhile. Quixote starts such a thread
@@ -160,8 +299,9 @@ you already have an Arrow C Stream of the requested columns, return
   [memory budget](semantics.md#memory-budgets) while its source waits. Give sessions small
   budgets if many of them wait, or the next query has to wait for memory.
 - **Limits of a server.** Sources wait at the same time, however many there are.
-  `RuntimeOptions::io_threads` limits only local files. If a server allows a certain number of
-  requests, count them in your code, for example with a semaphore. The wait for it must
+  `RuntimeOptions::io_threads` does not limit them. Those threads read and write local
+  files, spill to disk and call an [`OutputFile`](parquet.md#write-to-your-own-storage).
+  If a server allows a certain number of requests, count them in your code, for example with a semaphore. The wait for it must
   end when the query is cancelled.
 - **Reading ahead.** While other queries are at work and `Next()` answers within 50 µs,
   Quixote calls it again at once, for up to 32,768 rows more than the query needs at the
@@ -195,7 +335,7 @@ you already have an Arrow C Stream of the requested columns, return
   `Next()` wait until an earlier batch is released. A sort can keep all of them until
   it has read the last one, so the query would hang. When a query reads the table
   twice, the copies that Quixote keeps for the second read do count, and the query
-  fails if they exceed the limit.
+  fails if they exceed the limit. They cannot go to a spill directory.
 
 Quixote checks what it can and fails the query when a check does not hold:
 
@@ -231,7 +371,8 @@ for it there.
 
 If your application has many tables, you do not have to register each of them.
 Register a catalog name and a function. When SQL reads `name.schema.table`,
-Quixote calls the function and reads the query that it returns.
+Quixote calls the function with a `TableName`, which is the schema and the table,
+and reads the query that it returns.
 
 ```cpp
 --8<-- "examples/cpp/catalog.cc"
@@ -257,8 +398,11 @@ The program prints `lookup: eu.orders` and `total=55`.
   lookup".
 - **Views.** A temporary view looks its tables up again each time it is read. A
   persistent view cannot use the catalog.
-- **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
-  copy from it into tables of the session.
+- **Writes.** Such a catalog is read-only, but a class of your own can
+  [let `INSERT` write to it](#let-insert-write-to-your-catalog),
+  [change its rows](#let-update-and-delete-change-your-tables) and
+  [create and drop tables](#let-create-table-and-drop-table-change-your-catalog).
+  `CREATE TABLE ... AS SELECT` and `INSERT` can copy from a catalog into tables of the session.
 - **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
   session drop the function. Queries that are already planned keep working.
   `Session::Close()` drops it too. It also cancels the statements and queries of the
@@ -270,6 +414,206 @@ The program prints `lookup: eu.orders` and `total=55`.
 
 Instead of a function you can register a `std::shared_ptr` to your own class that
 derives from `Catalog` and overrides `ResolveTable`. It gets the same arguments.
+
+### One moment for all tables of a statement
+
+This feature is experimental and can still change.
+
+If somebody commits while a statement is planned, two of its tables could be from different
+moments. To prevent that, override `BeginStatement` in your class. Quixote calls it before the
+first table of your catalog that a statement names. All tables of the statement then come from
+the object that it returns, and none from `ResolveTable` of your class. The same object can give
+a table as it was before:
+
+```cpp
+--8<-- "examples/cpp/catalog_versions.cc"
+```
+
+The program prints `now=140` and `change=20`.
+
+- **What shares the object.** All tables of one statement, also those in SQL that you run with
+  `context.session()` on the thread of a lookup to answer it, such as a view. That SQL also has
+  the same `now()`, and it keeps your catalog even if you register another one by its name
+  meanwhile. A table that both name is looked up once if you return it. If a lookup fails and
+  such a view goes on without it, Quixote can ask again. Otherwise each statement has its own
+  object, also in a script and on other threads.
+- **Calls inside calls.** While you plan such a view, Quixote asks the same object for its
+  tables. So do not hold a lock that your lookup takes.
+- **How long it lives.** Until the statement is planned, or fails, and before it runs.
+  So the queries that you return must keep what they need, for example a pin of the snapshot.
+  A plan can run several times or never. Only a statement that writes to the catalog keeps the
+  object until its end.
+- **SQL that you run.** Return the query of a view without running it, if you can. If you call
+  `Collect()` in a lookup, rows are read while your object still lives, and the statement can
+  read the same tables again. So they need a source that can be opened several times, as in
+  `FromSource(schema, open)`.
+- **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
+  **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. You always get microseconds, and a
+  time with finer digits is an error. Both can be any constant expression. They can stand
+  before the alias or, as in DuckDB, after it.
+- **No such version.** Throw an exception that says why. Quixote never reads the current table
+  instead. If your class does not override `ResolveTableAt`, `AT` is an error, and so it is
+  for a table that is not in your catalog.
+
+### Let `INSERT` write to your catalog
+
+This feature is experimental and can still change.
+
+Override `ResolveWriteTarget` and `Commit` in the class that `BeginStatement` returns.
+`ResolveWriteTarget` gives the columns of the table and a function that opens a `TableWriter`.
+The writer takes the rows and keeps them where nobody sees them. `Commit` makes them visible.
+
+```cpp
+--8<-- "examples/cpp/catalog_insert.cc"
+```
+
+The program prints `copied=2` and `refused, orders=4`.
+
+- **The order of the calls.** `BeginStatement`, `ResolveWriteTarget`, `open`, one `Insert` for
+  each batch, `Finish`, `Commit`. They come one after another on the thread that called
+  `Execute`, and each may wait. Without rows, only `Insert` is left out. The number of rows that
+  `Execute` returns is what `Insert` got.
+- **Failures.** If the query, a call or a cancel ends the statement before `Commit`, Quixote
+  calls `Abandon`, unless there is no writer or it called `Finish` before, and then
+  `Rollback`. The caller of `Execute` gets the error that came first. An exception from
+  one of these calls arrives unchanged. An `EngineError` from your source or function in the query
+  can get the name of the table in front of its text.
+- **The commit.** What `Commit` does is the result, also if somebody cancels meanwhile. If it
+  throws, Quixote calls nothing more, and the caller gets your exception. The rows may be there
+  even so, for example if the answer of a server was lost. So say in your exception whether it
+  is safe to run the statement again.
+- **Tables that take no rows.** Return nothing from `ResolveWriteTarget` if there is no such
+  table. If there is one that takes no rows, throw an exception that says so. In both cases
+  there is nothing to roll back, and Quixote calls neither `Rollback` nor `Commit`.
+- **Only planned.** Finding the types of parameters or a mistake in the query also calls
+  `ResolveWriteTarget`. So open files in `open` or later. `Rollback` follows each target that is
+  not committed.
+- **Columns.** The rows have the columns that the statement names, in the order of the table,
+  whatever their order in the statement. `WriteRequest::columns` says which ones. Quixote
+  casts them to the types in `schema` and refuses a null in a column that is not nullable. To
+  leave out such a column is an error, unless you list it in `columns_with_default` and fill
+  it yourself. Fields inside of lists, maps and structs should be nullable in `schema`: a
+  required one only takes rows from a column that has it too.
+- **Staging.** When `Finish` returns, all rows have to be staged, also those that your writer
+  has collected. An error in `Finish` still rolls back, and one in `Commit` does not.
+- **Memory.** The input can be larger than memory, because the query waits while you are in
+  `Insert`. If you keep batches, their memory counts as held by you. This does not stop the
+  statement, so limit it yourself. But another query, such as one that you run in `Commit`,
+  fails at its start if the runtime has too little room beside them.
+- **Slow writers.** While you are in `Insert`, the query mostly keeps the memory that it has
+  reserved, and other queries of the runtime may have to wait for it. In `Finish` and `Commit`
+  it has given it back. So a long upload is better placed there than in `Insert`.
+- **Small batches.** Batches come as the query makes them, and one can have a single row. If
+  each of your calls to a server or each file has a cost, collect rows first.
+- **What `Insert` must not do.** The query is still running and keeps its memory. So no other
+  query can run on the same runtime in there: `Collect()`, `ResultStream::Next()` and an `Execute`
+  that reads rows fail with an error. Do not wait for another thread that calls them, or for something that a source of the
+  query holds, such as the last connection of a pool. In `open`, `Finish` and `Commit` you can
+  run queries. A statement in there has a `BeginStatement` of its own, so do not hold a lock that it
+  needs.
+- **Reading the same table.** `INSERT INTO t SELECT * FROM t` reads while it writes. Answer
+  `ResolveTable` with the table as it was at `BeginStatement`, without the new rows.
+- **Cancelling.** `WriteRequest::cancel` also says that the query has failed. An `Insert` that
+  waits should then return or throw.
+- **What is missing.** `RETURNING` and `MERGE` do not work with your tables yet.
+
+### Let `UPDATE` and `DELETE` change your tables
+
+This feature is experimental and can still change.
+
+Quixote finds the rows that a statement changes, but only you know where they are stored. So
+your catalog gives the rows with more columns behind those of the table, which say which row it
+is: a key, or a file and the place in it. For each row that changes, your writer gets these
+columns back.
+
+```cpp
+--8<-- "examples/cpp/catalog_change.cc"
+```
+
+The program prints `changed=10 deleted=11` and `left=9`. It keeps a table as a list of Parquet
+files that never change, as table formats do. A deleted row is hidden from then on, and a changed
+one is also written into a new file.
+
+- **What to return.** `ResolveWriteTarget` gets the kind of the statement. Refuse one that you do
+  not know, because others can come. For `UPDATE` and `DELETE`, put a query of the session into
+  `WriteTarget::rows`: the columns of `schema`, in the same order, and at least one more. If you leave
+  it out, the statement fails with "its catalog does not support this". So a catalog that only takes
+  `INSERT` needs no change.
+- **What the writer gets.** `Update` gets the columns that say which row it is and then the new
+  values of `WriteRequest::columns`, which are those that the statement sets. If you have to write the
+  whole row, set `whole_rows`: then all columns of the table come instead, with the old values where
+  nothing is set. `Delete` gets only the columns that say which row it is.
+- **Columns that nobody may change.** `WriteRequest::columns` always has only those that `SET` names.
+  If a key or the column of a partition is among them and you cannot take that, throw in `open`.
+- **Each row comes once,** in batches of any size and in any order. Rows that are the same in all
+  columns of the table are still different rows.
+- **Which rows you give.** Those that `ResolveTable` would give, as they were at `BeginStatement`. What
+  the writer has staged must not be among them, because the query still runs while it writes.
+- **Hidden names.** No statement can name the additional columns.
+- **Somebody else is faster.** If another program has changed the table since `BeginStatement`,
+  throw in `Commit`, as the example does. The caller can run the statement again.
+- **The rest** is as for `INSERT`: the order of the calls, failures, memory and what a writer must
+  not do. The number of rows that `Execute` returns is what `Update` or `Delete` got.
+
+### Let `CREATE TABLE` and `DROP TABLE` change your catalog
+
+This feature is experimental and can still change.
+
+Override `CreateTable` and `DropTable` in the same class. Like the writer, they only stage, and
+`Commit` makes the change visible.
+
+```cpp
+--8<-- "examples/cpp/catalog_create.cc"
+```
+
+The program prints `large=2` and `orders are gone`.
+
+- **There already, or not there.** Return false, and stage nothing. Quixote then reports the
+  error, or does nothing if the statement says `IF NOT EXISTS` or `IF EXISTS`. If something
+  else has the name, such as a view, throw an exception.
+- **`CREATE TABLE AS`** creates and fills the table in one transaction, so a failure before
+  `Commit` leaves nothing. Quixote calls `CreateTable` with the columns of the query, which can all hold
+  nulls, and then `ResolveWriteTarget` for the new table, which has to find what is staged. Its
+  `schema` may differ: the rows are cast to your types, and the columns go by name.
+- **Reading and writing in one statement.** `ResolveTable` answers with the tables as they were
+  at `BeginStatement`, and `ResolveWriteTarget` with what is staged. So `CREATE OR REPLACE TABLE
+  t AS SELECT ... FROM t` reads the old table.
+- **If somebody else is faster.** Another program can create or drop the table between your
+  answer and `Commit`. Then throw in `Commit`. The caller gets this error also with `IF NOT
+  EXISTS` or `IF EXISTS`, and can run the statement again.
+- **When they are called.** Only when the statement runs. `CREATE TABLE IF NOT EXISTS ... AS`
+  plans its query before it asks you, so an unknown column in the query is an error even if the
+  table exists.
+- **Names.** A name that begins with that of your catalog never means a table of the session. `CREATE
+  TEMP TABLE` cannot use your catalog, and views, schemas and `ALTER TABLE` cannot either.
+
+### Keep a transaction open over several statements
+
+Quixote has no `BEGIN` and `COMMIT` in SQL. If several statements belong together, such as new
+orders and the number of the import that brought them, keep the transaction in your catalog.
+The object that `BeginStatement` returns for each statement then works on top of it: its `Commit` only
+stages the rows, and `ResolveTable` answers with what is staged.
+
+```cpp
+--8<-- "examples/cpp/catalog_transaction.cc"
+```
+
+The program prints the number of orders and the last import, as each session sees them:
+
+```text
+open: mine=2/42 other=0/0
+rolled back: mine=0/0 other=0/0
+committed: mine=2/42 other=2/42
+```
+
+- **One catalog object for each session.** So the statements of one session see its open
+  transaction, and those of another do not.
+- **One statement after another.** While a transaction is open, do not run two statements of
+  its session at the same time. Quixote does not put them in an order.
+- **A statement that fails** has staged nothing. Your application decides whether to go on or
+  to roll back all of it.
+- **The end.** Quixote does not know about your transaction. If your application ends or
+  closes the session, roll back what is still open.
 
 ### Cancel a lookup that waits
 
@@ -368,7 +712,7 @@ The details:
   with `as_int64()` or `as_uint64()`, a `REAL` or `DOUBLE` with `as_double()`, a `DECIMAL`
   with `as_decimal()`, text and binary with `as_string()`, and a `BOOLEAN` with
   `as_bool()`. These fail for NULL, so ask `is_null()` first. `as_int64()` also reads
-  dates, times and timestamps, in the unit of the type: a `Date32` counts days and a
+  dates, times, timestamps and intervals, in the unit of the type: a `Date32` counts days and a
   `Date64` milliseconds. `ToString()` works for every type. A copy of `call` can outlive
   the statement.
 - **What SQL can pass.** Constants and expressions of them, such as `10 * 10` or
@@ -432,6 +776,8 @@ The program prints `most=2`.
   makes all calls before it looks at the condition. A call with constant arguments
   alone is an error in a `SELECT` that groups.
 - **Which rows it gets.** The rows that pass `FROM` and `WHERE` of the same `SELECT`.
+  A call that takes an aggregate, such as `acme_score(max(body))`, gets one row for each
+  group that passes `HAVING`.
   `LIMIT 10` alone sends 10 rows, but `ORDER BY ... LIMIT 10` sends all of them. Put
   the `LIMIT` into a subquery and call the function outside it to send fewer.
   A `WITH` query that is read twice makes all its calls before it gives its first row,
@@ -448,8 +794,9 @@ The program prints `most=2`.
   later, for example for a request that is still being sent. Quixote uses the memory
   again at once: a pointer that you read after the release can show the data of another
   query.
-- **Threads.** Each run of a query makes its own evaluators and calls each of them from
-  one thread at a time. Runs can overlap.
+- **Threads.** Each run of a query makes its own evaluators. An evaluator gets one call of
+  `Evaluate` at a time, not always on the same thread. `RequestCancel()` can come on another
+  thread while `Evaluate` runs, so guard what the two share. Runs can overlap.
 - **Waiting.** As with a data source above, `open` and `Evaluate` may wait for a server as
   long as they like, and nothing else waits for them. They must not wait for something that
   another evaluator or source keeps between its calls. Borrow a connection for each call.
@@ -492,8 +839,8 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   with `FILTER`, in `HAVING` and `ORDER BY`, with `ROLLUP`, and without `GROUP BY`.
 - **Where you cannot.** `DISTINCT` or `ORDER BY` inside the call, `OVER`, a stored view, a
   subquery without `GROUP BY` that reads columns of the outer query, and a `SELECT` that also
-  has `count`, `sum` or `avg` with `DISTINCT` report an error. To call one of your scalar
-  functions on the result, group in a subquery first.
+  has `count`, `sum` or `avg` with `DISTINCT` report an error. You can call one of your
+  scalar functions on the result in the same `SELECT`, as in `acme_estimate(acme_sketch(users))`.
 - **Order.** Threads group their rows independently of each other and merge their states at
   the end. Rows and merges come in an order that changes from run to run, so the result
   should not depend on it.
@@ -502,6 +849,8 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   share. After `merge`, the states in `from` are destroyed, so you can move their contents.
 - **Waiting.** The functions run on the threads that do the query's work. They must not wait
   for a server, a lock that is held for long, or another query.
+- **Pointers into the arguments.** As in a scalar function, release what `ExportArray` gave you
+  before `update` returns, and copy what the state needs.
 - **Nulls and empty groups.** Null arguments are passed on. A group whose rows a `FILTER`
   drops has a state that has seen no row. So has a query without `GROUP BY` that reads no
   rows.
@@ -513,90 +862,12 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   groups it sees, so with many groups there can be several states for each. A query that
   exceeds its limit ends with an error, because states cannot go to temporary files.
   `list(x)` in a subquery and a scalar function that takes the list can use them.
-- **Results.** Return one column with a row for each state. `finish` can be called again for
-  the same states, so do not change them. Quixote copies your result.
+- **Results.** Return one column with a row for each state. Its buffers must be your own: they
+  must not lie in a state or in memory from `AggregateRequest::memory`, although Quixote
+  copies the result. `finish` can be called again for the same states, for example if there
+  was no memory for that copy, so do not change them.
 - **Errors and cancelling.** An exception in any function ends the query and reaches the
   caller unchanged. Quixote looks for a cancel between two calls, but `create` can run up to
   256 times before that.
 - **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
   function and an aggregate.
-
-## Profile and memory stats
-
-Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.
-Print `profile->Summary()` for operator timings and row counts, or export data
-with `ToJson()`, `ToOtelJson()` and `ToChromeTraceJson()` (for Perfetto).
-A profiled stream exposes its profile after EOF or `Close()`. Use
-`WriteParquetWithProfile` to include writing in the profile. Trace storage uses
-the query budget, `spans_dropped` counts omitted phases, and retained profiles
-count toward caller-held memory. See [Profile a query](profiling.md) for
-operator details.
-
-Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
-`peak_working_bytes` is the most working memory in use at once,
-`peak_reserved_bytes` is the largest total of active query reservations, and
-`peak_held_bytes` is the most memory held by callers. Each peak covers the
-lifetime of the runtime. `kept_bytes` is the freed memory that the runtime keeps
-now for its next queries. Set `RuntimeOptions::kept_memory_limit` to change how
-much it may keep, or to zero to keep none. See
-[memory between queries](python.md#memory-between-queries) for the default and
-for when the memory goes back.
-
-## Exchange Arrow data
-
-On success, `ImportArray` and `ImportStream` take ownership of the C structs
-and clear their release callbacks. On failure the caller retains ownership.
-Keep imported buffers immutable until release.
-
-Pass empty output structs to `ExportArray`, `ExportTable` and `ExportStream`.
-Each export stays valid after the runtime closes. Call each release callback
-when finished. Serialize all calls on a C Stream, including release. Check the
-return status of `get_schema` and `get_next`. At end of stream, `get_next`
-succeeds with a null array release callback.
-
-For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
-failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
-Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
-the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
-`RequestCancel()`, and the destructors of sources and functions.
-
-Such code can own a stream, a session or a runtime, and can be the last to give it up.
-The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
-their sources is called on another thread meanwhile, or when your code returns. Memory
-and sources stay until the queries have ended. The threads of a runtime end in the
-background in that case. If your program must know that all is over before it exits, keep
-the runtime in your own code and close it there.
-
-If the stream or session belongs to another runtime, its destructor waits as usual. Two
-runtimes whose sources wait for each other in this way hang.
-
-## Window functions
-
-Call `query.Window({"region"}, {{"sales", true}}, {Rank().Alias("place")})`
-to rank sales within each region, highest first. Use an empty vector for
-either set of keys. Each expression needs a unique output alias. Add
-`Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
-to read the preceding Int64 sale, with zero for the first sale in each region.
-Pass a frame last to choose the rows that aggregates read:
-`{WindowFrame::Unit::Rows, -2, 0}` takes the current row and the two before it,
-and `{WindowFrame::Unit::Range, {-1, "month"}, 0}` the month up to a date key.
-See [window functions](semantics.md#window-functions) for the rules.
-
-## Disk spilling
-
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
-
-## Nested Arrow columns
-
-`Type::Struct({{"id", Type::Int64}, {"items", Type::List(Type::Utf8)}})`
-describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
-Pass a `Field` to either list constructor to preserve the item name, nullability
-and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
-on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
-constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
-makes a list of these values in each row. They need a common type.
-
-Build a map with `Type::Map(key_type, item_type)`. The overload taking two
-fields preserves their names, nullability and metadata. The key field must
-be required. Pass `true` as the third argument for sorted keys. Use
-`MapKeys()`, `MapValues()`, `MapGet(key)` or `ListLength()` on a map expression.

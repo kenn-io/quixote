@@ -1,0 +1,69 @@
+# The sum of a BOOLEAN counts the rows where it is true. It is a BIGINT, and a HUGEINT in DuckDB, so most queries here cast it.
+statement ok
+CREATE TABLE t (i BIGINT, k INTEGER, b BOOLEAN)
+
+statement ok
+INSERT INTO t VALUES (0, 1, true), (1, 1, false), (2, 1, true), (3, 2, NULL), (4, 2, NULL), (5, 3, false), (6, 3, NULL), (7, NULL, true)
+
+# DuckDB returns HUGEINT.
+skipif duckdb
+query
+SELECT sum(b) AS s, sum(b) OVER () AS w, sum(DISTINCT b) AS d FROM (SELECT true AS b) AS q GROUP BY b
+----
+s int64  w int64  d int64
+1        1        1
+
+query
+SELECT sum(b)::BIGINT AS s, sum(DISTINCT b)::BIGINT AS d, sum(b) FILTER (WHERE i > 1)::BIGINT AS f, sum(i < 3)::BIGINT AS c, sum(NOT b)::BIGINT AS n FROM t
+----
+s int64  d int64  f int64  c int64  n int64
+3        1        2        3        2
+
+query
+SELECT k, sum(b)::BIGINT AS s, sum(DISTINCT b)::BIGINT AS d, count(b) AS n FROM t GROUP BY k ORDER BY k
+----
+k int32  s int64  d int64  n int64
+1        2        1        3
+2        NULL     NULL     0
+3        0        0        1
+NULL     1        1        1
+
+query
+SELECT k, sum(b)::BIGINT AS s FROM t GROUP BY ROLLUP (k) HAVING sum(b) > 0 ORDER BY s, k
+----
+k int32  s int64
+NULL     1
+1        2
+NULL     3
+
+query
+SELECT sum(b)::BIGINT AS s FROM t WHERE i > 100
+----
+s int64
+NULL
+
+query
+SELECT i, sum(b) OVER (PARTITION BY k ORDER BY i)::BIGINT AS s FROM t ORDER BY i
+----
+i int64  s int64
+0        1
+1        1
+2        2
+3        NULL
+4        NULL
+5        0
+6        0
+7        1
+
+query
+SELECT k, sum(k = 1 AND b)::BIGINT AS s FROM t GROUP BY k ORDER BY s DESC NULLS LAST, k LIMIT 2
+----
+k int32  s int64
+1        2
+2        0
+
+# An average of a BOOLEAN is an error in DuckDB, too.
+statement error Type
+SELECT avg(b) FROM t
+----
+numeric input

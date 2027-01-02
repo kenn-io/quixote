@@ -200,6 +200,19 @@ def test_physical_cores_takes_one_cpu_per_core_on_the_node(tmp_path: Path, monke
     assert cpus.physical_cores(1) == []
 
 
+def test_equal_cores_leaves_out_the_faster_ones(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cpus, "SYSFS", tmp_path)
+    assert cpus.equal_cores([0, 1, 2], 1) == [0, 1, 2]  # The platform does not say.
+    for cpu in range(12):
+        path = tmp_path / "cpu" / f"cpu{cpu}" / "cpufreq"
+        path.mkdir(parents=True)
+        (path / "cpuinfo_max_freq").write_text("5157895\n" if cpu < 4 else "3289474\n")
+    assert cpus.equal_cores(list(range(12)), 8) == list(range(4, 12))
+    assert cpus.equal_cores([0, 1, 5], 2) == [0, 1]
+    assert cpus.equal_cores([0, 1, 5], 3) == [0, 1, 5]
+    assert cpus.equal_cores([], 8) == []
+
+
 def test_suite_is_complete_report_rejects_failed_or_unnormalized(tmp_path: Path):
     from benchmarks.tpch import suite
 
@@ -266,6 +279,20 @@ def test_a_report_with_older_settings_of_an_engine_is_measured_again(tmp_path: P
     assert is_complete_report(path, "duckdb-metadata-cache", 8, "warm-session")
     _rewrite(path, lambda r: r["settings"].update(options={"parquet_metadata_cache": "false"}))
     assert not is_complete_report(path, "duckdb-metadata-cache", 8, "warm-session")
+
+
+@pytest.mark.parametrize("package", ["duckdb==2.1.0.dev5", "build/wheels/duckdb-2.1.0.dev5-cp312-abi3-manylinux_2_28_x86_64.whl"])
+def test_a_report_of_the_pinned_version_is_none_of_the_package_that_replaces_it(tmp_path: Path, monkeypatch, package: str):
+    from dataclasses import replace
+
+    from benchmarks.tpch.suite import is_complete_report
+
+    monkeypatch.setitem(CONFIGURATIONS, "duckdb-dev", replace(CONFIGURATIONS["duckdb-dev"], package=package))
+    path = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb-dev", 8, 30.0)]) / "duckdb-dev-8t-warm-session.json"
+    _rewrite(path, lambda r: r.update(version="2.1.0.dev5"))
+    assert is_complete_report(path, "duckdb-dev", 8, "warm-session")
+    _rewrite(path, lambda r: r.update(version="2.0.1"))
+    assert not is_complete_report(path, "duckdb-dev", 8, "warm-session")
 
 
 def test_cpu_time_of_an_engines_own_client_is_not_noise():
@@ -430,8 +457,8 @@ def _scaling_dir(root: Path, name: str, commit: str, cpu: str, reports: list[tup
                   "pin": "physical", "dataset_sha256": "d" * 64, "condition": "warm-session", "timed_runs": 3, "runs": []}
     for engine, threads, seconds in reports:
         each = seconds * 1000 / 22
-        options = CONFIGURATIONS[engine].options if engine in CONFIGURATIONS else {}
-        report = {"condition": "warm-session", "engine": engine, "threads": threads, "version": "1", "runs": 3, "settings": {"options": options},
+        options, version = (CONFIGURATIONS[engine].options, CONFIGURATIONS[engine].version or "1") if engine in CONFIGURATIONS else ({}, "1")
+        report = {"condition": "warm-session", "engine": engine, "threads": threads, "version": version, "runs": 3, "settings": {"options": options},
                   "frontend": "plans" if engine == "quixote" else "sql", "file_format": "parquet",
                   "open_scans": "-open" in engine, "primary_keys": engine.endswith("-keys"), "one_runtime": True,
                   "total_median_ms": seconds * 1000, "summary": {"passed": 22, "failed": 0, "total": 22},

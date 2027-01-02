@@ -34,7 +34,9 @@ the averages. The second sort key breaks ties by region name.
 
 Use `qe.col("sale").stddev_samp()` or `.var_samp()` for a sample. Use
 `.stddev_pop()` or `.var_pop()` for the whole population. To keep an arbitrary
-non-null label per group, include `qe.col("label").any_value()` in `agg()`.
+non-null label per group, include `qe.col("label").any_value()` in `agg()`. For the
+first or last value of a group say in which order, as in
+`qe.col("price").first(order_by="time")`.
 
 You can also filter, select or aggregate again after grouping. Operations run
 in their written order. Filtering before a limit can give a different result
@@ -54,31 +56,60 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 ## Build and run a query
 
 - Use `qe.from_arrow()` or `qe.from_polars()` (or the matching `Session`
-  methods) with a Polars `DataFrame` or `Series`, a PyArrow `Table` or
-  `RecordBatch`, or any Arrow C Array / C Stream producer. A PyArrow
-  `RecordBatch` can run repeatedly; import a PyArrow `Table` or Polars
-  `DataFrame` again for a separate execution because it supplies a single-use
-  stream. Call `.collect()` before passing a `polars.LazyFrame`.
+  methods) with a Polars `DataFrame` or `Series`, a PyArrow `Table`, `ChunkedArray` or
+  `RecordBatch`, or any Arrow C Array / C Stream producer. A query over a table, an array, a
+  frame or a batch can run any number of times. One over a stream or a reader, such
+  as a PyArrow `RecordBatchReader`, runs once, because the rows are gone after that;
+  `register()` keeps them. Call `.collect()` before passing a `polars.LazyFrame`.
+  A pandas `DataFrame` works too, if PyArrow is there. While you use a query or its result, do
+  not change the data that it reads in place: not a frame, and not a NumPy array or buffer that
+  a table or the batches of a stream use. Quixote does not copy them, so the answer can be
+  wrong or the program can crash.
+- An Arrow file that PyArrow has mapped into memory (`pa.memory_map()`) works like any other
+  table. Open it once and keep the table: a new mapping has to load its pages again. The file
+  must not get shorter or change meanwhile. If it gets shorter, the operating system ends
+  the program with a bus error (`SIGBUS`), in Quixote as in PyArrow itself.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
-  column and `.alias("name")` to name an output.
+  column. A keyword names an output, as in `select("city", total=qe.col("fare") + qe.col("tip"))`,
+  and so does `.alias("total")`. `agg()` takes names in the same way.
+- Use `with_columns(total=qe.col("fare") + qe.col("tip"))` to keep all columns and add one.
+  If there is a column of this name already, the new one takes its place. `drop("tip")`
+  leaves a column out.
+- Use `qe.count_rows()` to count rows, and `head()` for the first five.
+  `qe.col("fare").between(10, 20)` includes both ends.
+- Sort by names, with `descending=True` for all of them or a list such as `descending=[True, False]`.
+  Or give a key its own direction: `sort(qe.SortKey("fare", descending=True), "city")`.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
-  `int` to Int64, `float` to Float64, `datetime.date` to Date32,
-  `decimal.Decimal` to Decimal128, `bytes` to Binary, and a naive or UTC
+  `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
+  `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,
+  `datetime.timedelta` to a Duration in microseconds,
+  `decimal.Decimal` to Decimal128, and a naive or UTC
   `datetime.datetime` to a microsecond timestamp. Use helpers such as
   `qe.lit_int8(-128)`, `qe.lit_uint64(2**64 - 1)` and `qe.lit_float32(1.5)` for
-  other numeric widths. Cast with type descriptors such as `qe.float32` and
-  `qe.uint16`. Integer membership lists accept the full UInt64 range.
-- Compare schema descriptors with `qe.Type.date64()`, `qe.Type.large_utf8()`,
-  `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.timestamp("us")` and
-  `qe.Type.timestamp("us", tz="UTC")`.
+  other numeric widths, and `qe.lit_null(qe.Type.int64)` for a null of a type.
+  Integer membership lists accept the full UInt64 range.
+- Cast to the types in `qe.Type`, as in `qe.col("x").cast(qe.Type.int64)`, and
+  compare the fields of a schema with them. Simple types are values, such as
+  `qe.Type.utf8`, `qe.Type.date32` and `qe.Type.uint16`. The others are calls:
+  `qe.Type.decimal128(12, 2)`, `qe.Type.date64()`, `qe.Type.large_utf8()`,
+  `qe.Type.large_binary()`, `qe.Type.binary()`, `qe.Type.time("us")`,
+  `qe.Type.duration("us")`, `qe.Type.timestamp("us")` and `qe.Type.timestamp("us", tz="UTC")`.
+- Subtract two times to get the length between them, as in
+  `trips.filter(qe.col("dropoff") - qe.col("pickup") > timedelta(minutes=5))`. It is a
+  `timedelta` in Python and a `duration` in Arrow, pandas and Polars. See
+  [lengths of time](semantics.md#lengths-of-time).
+- A cast rounds, as in SQL: 2.7 becomes 3 as an Int64. Polars, NumPy and pandas drop the
+  digits and give 2. Pass `rounding="truncate"` for that. `try_cast()` gives null for a value
+  that cannot be converted, where `cast()` raises an error.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
   Format a date with `.strftime("%Y-%m")` and parse text with
   `.strptime("%d/%m/%Y")`.
-  Extract calendar parts with `.month()` and `.day()`.
+  Extract calendar parts with `.month()` and `.day()`, and find the start of a time
+  bucket with `.time_bucket(timedelta(minutes=15))`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
-  Use `.trim("-")` to remove other characters, `.slice(2, -2)` to cut by
+  Use `.trim("-")` to remove other characters, `qe.col("name")[1:-1]` to cut by
   position, `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
   to take the last field of a path. To extract the digits from a label such as
   `"item-42"`, use `qe.col("label").regexp_extract(r"item-(\d+)", 1)`.
@@ -86,20 +117,48 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Use `qe.null_if(qe.col("amount"), 0)` to treat zero as missing. Use
   `qe.col("amount") % 10` to compute a remainder.
 - Combine parenthesized comparisons with `&`, `|` and `~`.
+- In `agg()` and in `select()` without keys, use `sum()`, `avg()`, `min()`, `max()`, `count()`
+  and `count_distinct()`, but also `median()`, `quantile_cont(0.9)`, `quantile_disc(0.9)`,
+  `string_agg(",")`, `list_agg()`, `first(order_by="ts")`, `last(order_by="ts")`,
+  `arg_max("price")` and `arg_min("price")`. See [Aggregates](semantics.md#aggregates).
 - Read `query.schema` (and `query.schema.names`) or call `query.explain()` to
   inspect a plan before execution. Call `collect()`, `to_arrow()`, `to_polars()`
-  or `stream()` to read results. Use `sink_parquet(path)` or
+  or `stream()` to read results, or `collect().rows()` for
+  [Python values](#read-rows-as-python-values). Use `sink_parquet(path)` or
   `write_parquet(path)` to write them to a file.
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.
+  `result.iter_batches()` goes through its batches.
   To read incrementally, use `with query.stream() as stream:` and call
   `batch.to_arrow()` (or `pa.record_batch(batch)`). The context manager closes
-  the stream even if you stop early.
+  the stream even if you stop early. A query cannot read a stream of its own
+  runtime: use the first query itself in the same session, or its `collect()`.
+  A stream that you have not read to its end counts like a running query, also while
+  nothing reads it. After three or four of them the next query
+  [waits](#runtimes-sessions-and-limits), without a message, and in a program with one
+  thread for ever. Read each stream to its end or close it. If you need more at once,
+  give each a smaller limit: `query.stream(memory_limit="256 MiB")`.
 
 Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
 such as `"64 MiB"`. Set `max_contexts=1` to run with one execution context.
+
+## Read rows as Python values
+
+For a few rows you need neither PyArrow nor Polars:
+
+```python
+--8<-- "examples/rows.py"
+```
+
+Each row is a tuple. A null is `None`, and the other values are those of Python, such as `Decimal`,
+`date`, `datetime`, `timedelta` and `bytes`. A list stays a list, a struct is a `dict`, and a map is a
+list of pairs. For many rows use `to_arrow()` or `to_polars()`: here every value becomes an object of
+its own, which takes more time and memory.
+
+Python's times have no nanoseconds, so a time that has some is an error. Cast the column to
+microseconds first, as in `.cast(qe.Type.timestamp("us"))`, or use Arrow.
 
 ## Runtimes, sessions and limits
 
@@ -107,20 +166,66 @@ Importing `quixote` does not start any worker threads. The first top-level call
 or `qe.Session()` creates one shared default `Runtime` sized to your machine
 (and container cgroup limits on Linux):
 
-- `cpu_threads`: available process CPUs
+- `cpu_threads`: the hardware threads that the process may use, which are two for each core on
+  many machines. It is the most that queries can use, and [a query can take
+  fewer](#how-many-threads-a-query-takes)
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
   query reads has a thread of its own, so no other query needs the thread of one that waits
-- `memory_limit`: 80% of available RAM
+- `memory_limit`: 80% of the memory of the machine, or of the container if that is less. How
+  much of it is free at the moment does not matter. In a container below 480 MiB it is less,
+  because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits, so a fifth query waits for one of
-  the first four. Lower it to run more at the same time
+  all of it while they run, also while a stream waits. A query that is alone can get up to half
+
+**A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
+that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of
+`runtime.memory_limit`, as long as no other query waits and a quarter stays free for the next one.
+The machine must also have enough free memory for three other processes with a query each, so
+beside large programs a query stays at its quarter. A stream stays at a quarter, and so does a query that
+reads from your own code. `result.profile.memory_limit` says what a query had in the end.
+
+A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a session, or
+`query.collect(memory_limit="2 GiB")` for one query. To go back to an exact quarter, pass
+`query_memory_limit=runtime.memory_limit // 4`.
+
+With these defaults, three or four large queries reserve all the memory that queries can
+have. The next query waits until one of them ends, even if it only looks up one row. If
+small queries run beside large ones, give the large ones a session with a lower limit:
+
+```python
+limit = qe.default_runtime().memory_limit // 16
+reports = qe.Session(query_memory_limit=limit)
+```
+
+Four large queries then reserve only a quarter of the memory. A query that needs more than
+its limit fails, or [writes to disk](#disk-spilling) if the runtime has a `spill_directory`.
+
+### How many threads a query takes
+
+All queries of a runtime share its `cpu_threads`. With 32 cores or fewer, a query takes all of
+them. On a larger machine, one query leaves some idle, and is faster for it:
+
+- **It takes at most one thread for each core.** With a second thread on each core, most queries
+  were slower there when we measured it. Several queries at once still use all threads.
+- **A small query takes fewer, but at least 32.** Each thread has to be woken and its groups have to
+  be merged at the end, so a query of a tenth of a second is slower with 192 threads than with 32.
+  Quixote estimates the work of a query over Parquet files or tables before it runs. If it cannot
+  know the work, for a stream for example, it takes one thread for each core.
+
+Only the cores that the process may use count, for example after `taskset` or in a container. A
+query that writes a file takes all threads, as it takes much work to encode the rows.
+
+The [profile](profiling.md) and `EXPLAIN ANALYZE` say how many threads a query took. To set the number
+yourself, pass `max_contexts` to `collect()`: it counts exactly.
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.
 Use `with qe.Session() as session:` when you want an isolated SQL catalog that
 still shares the default runtime's thread pools and memory limit. Use
 `qe.default_runtime()`, `qe.default_session()`, `qe.set_default_session()` and
-`qe.close_default_session()` to inspect, swap or reset the default session.
+`qe.close_default_session()` to inspect, swap or reset the default session. The limits that
+apply are in `runtime.cpu_threads`, `runtime.io_threads`, `runtime.memory_limit`,
+`runtime.kept_memory_limit` and `session.query_memory_limit`.
 
 For resource-bounded or multi-tenant embedding, create an explicit `Runtime`
 and `Session`. Results remain readable after both close:
@@ -151,14 +256,17 @@ such limit.
 
 ## Memory between queries
 
-On Linux a runtime keeps some memory that its queries have freed, so that the
-next query need not ask the system for it. Queries that follow each other
-closely then run faster, above all with many threads. By default the runtime
-keeps up to a quarter of its `memory_limit` and at most 8 GiB. With a
-`memory_limit` below 8 GiB it keeps none.
+On Linux with memory pages of 4 KiB, the usual size, a runtime keeps some memory
+that its queries have freed, so that the next query need not ask the system for
+it. Queries that follow each other closely then run faster, above all with many
+threads. By default the runtime keeps up to a quarter of its `memory_limit` and
+at most 8 GiB.
 
 The memory goes back to the system when a query or its result needs the room,
-after about two seconds without use, and when the runtime closes. The runtime
+after about two seconds without use, and when the runtime closes. While queries
+go on, what none of them has needed for about ten seconds goes back. If the
+machine or its container has little memory left, the runtime keeps at most as
+much as is still free there, so that other programs get their share. It
 only keeps what still fits within `memory_limit` beside the memory that queries
 use and results hold, and no query fails or spills to disk because of it.
 `runtime.stats()["kept_bytes"]` shows how much is kept now. Pass
@@ -168,11 +276,26 @@ use and results hold, and no query fails or spills to disk because of it.
 runtime = qe.Runtime(kept_memory_limit=0)
 ```
 
+Two values cost more than they seem to:
+
+- **A small limit makes queries slower than none.** Keep at least 32 MiB for each
+  thread. With 1 MiB for all of them, queries take more than half as long again.
+- **With zero, each query gets its memory from the system again.** That makes short
+  queries slower: a join of 30 ms can take twice as long. Use zero if the memory
+  matters more, such as for a process that runs few queries beside others. While
+  queries run, the runtime still uses up to 4 MiB for each thread again.
+
+In both cases the C library can keep small pieces of memory, in our tests up to
+250 MiB with 64 threads.
+
 The runtime reserves addresses for this memory, far more than it can ever use:
 16 TiB with 64 threads and a `memory_limit` of 64 GiB, and never more than 32 TiB.
 No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
 column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
-instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
+instead (`RSS` or `RES`).
+If the program crashes, neither these addresses nor the rows in them are in its
+core dump on Linux. Small blocks of query data and the data of your own program
+still can be, so treat a dump as if it had your rows.
 
 ## Match rows by time
 
@@ -192,6 +315,38 @@ To aggregate all rows around a time instead of taking one, use `window_join`:
 --8<-- "examples/window_join.py"
 ```
 
+The range can also begin or end at a time that the row has itself, such as when an order was opened:
+
+```python
+--8<-- "examples/window_ends.py"
+```
+
+An aggregate there reads the rows of the other side only. To compare each of them with the left row itself, join the pairs with a condition and group them:
+
+```python
+--8<-- "examples/rows_in_a_range.py"
+```
+
+A quote or a level holds until the next one comes. `valid_at_start=True` also takes the one that was still valid when the range begins:
+
+```python
+--8<-- "examples/valid_at_start.py"
+```
+
+`time_mean()` counts each value for as long as it holds:
+
+```python
+--8<-- "examples/mean_over_time.py"
+```
+
+`fill_gaps` adds the rows that are missing between the times of a series:
+
+```python
+--8<-- "examples/fill_gaps.py"
+```
+
+See [missing rows of a series](semantics.md#missing-rows-of-a-series) for the rules.
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.
@@ -205,11 +360,33 @@ Use `qe.col("amount").lag(default=0)` to read the preceding sale in the
 same region. Pass `frame=qe.rows_between(-2, 0)` to total each sale with the two
 before it, or `frame=qe.range_between(-timedelta(days=7), 0)` to total the last
 week of a date key. See [window functions](semantics.md#window-functions) for
-all frames. Chain another `window()` to change the partition, ordering or frame.
+all frames. `ewm_mean(span=20)` averages with weights that fall with age. Chain another `window()` to change the partition, ordering or frame.
+
+A frame by distance also takes later rows with the same key. In a backtest, a trade
+would then see others of the same moment that come after it. Pass
+`exclude="following"` to stop at the current row:
+
+```python
+--8<-- "examples/trailing_price.py"
+```
+
+## Give a calculation a name
+
+An expression can put several aggregates together, such as `(price * size).sum() / size.sum()`.
+A Python function that returns it gives the calculation a name. It then works in `agg()`, in `select()`
+without keys, in `window()` and in `window_join()`:
+
+```python
+--8<-- "examples/named_calculation.py"
+```
+
+Outside of the aggregates you can use constants. `agg()` also takes the keys of the grouping there,
+`window()` the columns of the row, and `window_join()` those of the left row.
+See [Aggregates in one expression](semantics.md#aggregates-in-one-expression).
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
+Pass `spill_directory` to `Runtime` to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 
@@ -221,8 +398,8 @@ in `actual`.
 ## Count distinct values
 
 Use `distinct()` to keep one copy of each row. Use `count_distinct()` to count
-different non-null values in a group. Omit the keys in `group_by().agg(...)`
-to count across the whole input.
+different non-null values in a group. To count across the whole input, use it
+in `select(...)`, or omit the keys in `group_by().agg(...)`.
 
 ```python
 --8<-- "examples/distinct_suppliers.py"
@@ -236,11 +413,13 @@ otherwise fails with the memory limit error.
 
 ## Nested Arrow columns
 
-Use `qe.col("order").struct_field("items")` to select a struct field.
-List expressions support `list_length()`, `list_element(index)` and
-`list_contains(value)`, and `slice(first, last)` returns some of the elements. Build a struct with ordered keyword arguments, such as
-`qe.struct_(id=qe.col("id"), items=qe.col("items"))`, and a list of values in each
-row with `qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
+Use `qe.col("order").struct_field("items")` to select a struct field. List
+expressions support `list_length()` and `list_contains(value)`. `items[0]` is the
+first element of a list and `items[0:2]` a list of the first two, as in Python:
+see [positions in a list](semantics.md#positions-in-a-list). Build a struct with
+ordered keyword arguments, such as `qe.struct_(id=qe.col("id"),
+items=qe.col("items"))`, and a list of values in each row with
+`qe.list_(qe.col("low"), qe.col("high"))`. `qe.list_()` is an empty list of
 int32; cast it to another list type.
 
 Inspect child descriptors through `type.fields`, `list_type.value_field` and

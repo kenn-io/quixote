@@ -248,6 +248,7 @@ struct RegexProgram {
   size_t num_slots = 2;
   bool anchored_begin = false;
   std::string anchored_prefix;
+  MatchBeginning beginning;
   std::optional<unsigned char> first_byte;
   // The bytes that can begin a match. Unset if a match can be empty.
   std::optional<std::array<bool, 256>> first_bytes;
@@ -791,13 +792,47 @@ Preferred MatchPreferred(const RegexProgram& program, std::string_view text,
 constexpr size_t stride = 128;
 }
 
+namespace {
+// The text of an instruction that takes one certain character.
+std::optional<std::string> OnlyText(const RegexProgram& program, const Inst& inst) {
+  if (inst.code != Code::Consume) return {};
+  const auto& ranges = program.symbols[inst.arg].ranges;
+  if (ranges.size() != 1 || ranges[0].lo != ranges[0].hi) return {};
+  char bytes[4];
+  return std::string(bytes, EncodeUtf8(static_cast<uint32_t>(ranges[0].lo), bytes));
+}
+
+// Follows the program from the beginning of the text for as long as it has only one way to go.
+MatchBeginning FindBeginning(const RegexProgram& program) {
+  MatchBeginning result;
+  const auto next = [&](int pc) {
+    while (program.code[pc].code == Code::Save) pc = program.code[pc].out;
+    return pc;
+  };
+  int pc = next(program.start);
+  if (program.code[pc].code != Code::Begin || program.code[pc].arg) return result;  // With an argument, it is the beginning of any line.
+  for (;;) {
+    pc = next(program.code[pc].out);
+    const auto text = OnlyText(program, program.code[pc]);
+    if (!text) break;
+    result.text += *text;
+  }
+  const auto& end = program.code[pc];
+  result.whole = end.code == Code::End && !end.arg && program.code[next(end.out)].code == Code::Accept;
+  return result;
+}
+}
+
 std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
                                                  std::optional<std::string_view> replacement, int decoded_first) {
   auto program = std::make_shared<RegexProgram>();
   program->blocks_from = Utf8BlocksAreFast() ? decoded_first + 1 : 0;
   Compiler(pattern, *program).Run(replacement);
+  program->beginning = FindBeginning(*program);
   return program;
 }
+
+const MatchBeginning& BeginningOf(const RegexProgram& program) { return program.beginning; }
 
 std::optional<PlainPattern> AsPlainText(const RegexProgram& program) {
   PlainPattern result;
@@ -810,11 +845,9 @@ std::optional<PlainPattern> AsPlainText(const RegexProgram& program) {
     } else if (inst.code == Code::End && !inst.arg) {
       result.end = true;
     } else {
-      if (inst.code != Code::Consume || result.end) return {};
-      const auto& ranges = program.symbols[inst.arg].ranges;
-      if (ranges.size() != 1 || ranges[0].lo != ranges[0].hi) return {};
-      char bytes[4];
-      result.text.append(bytes, EncodeUtf8(static_cast<uint32_t>(ranges[0].lo), bytes));
+      const auto text = OnlyText(program, inst);
+      if (!text || result.end) return {};
+      result.text += *text;
     }
   }
   if (result.begin && result.end) return {};
@@ -1252,7 +1285,7 @@ RegexStates* RegexTable::Get(size_t bytes) {
   uint64_t room;
   {
     std::lock_guard lock(state.ledger->mutex);
-    room = state.reservation - state.used;
+    room = state.reservation - state.Used();
   }
   const auto allowance = std::min<uint64_t>(room / 32, 512 << 10);
   if (allowance < RegexStates::Bytes(*program_)) return nullptr;

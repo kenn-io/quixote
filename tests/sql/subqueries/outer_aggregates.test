@@ -1,0 +1,42 @@
+# Which aggregates of the outer query a subquery may not read. The template outer_aggregates.py has those that it may.
+statement ok
+CREATE TABLE t (id BIGINT, g BIGINT, h VARCHAR, v BIGINT)
+
+statement ok
+CREATE TABLE u (g BIGINT, h VARCHAR, v BIGINT)
+
+statement ok
+CREATE TABLE st AS SELECT {'a': 1, 'b': 2} AS s, 1 AS v
+
+foreach query "SELECT t.h FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.v > sum(t.v))" "SELECT t.id FROM t WHERE EXISTS (SELECT max(t.v) FROM u WHERE u.g = t.g)" "SELECT t.h FROM t, LATERAL (SELECT sum(t.v) AS s FROM u) l"
+
+statement error NotImplemented
+${query}
+----
+belongs to the outer query
+
+endloop
+
+statement error Invalid
+SELECT t.h FROM t GROUP BY t.h HAVING (SELECT count(*) FILTER (WHERE max(u.v) > 3) FROM u) > 1
+----
+not allowed in FILTER
+
+foreach query "SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE u.v = t.v)" "SELECT t.id, (SELECT count(*) FROM u WHERE u.v > sum(t.v)) FROM t"
+
+statement error Invalid
+${query}
+----
+must appear in the GROUP BY clause
+
+endloop
+
+statement error Invalid
+SELECT s.a FROM st GROUP BY s.a HAVING EXISTS (SELECT 1 FROM u WHERE u.v = s.b)
+----
+'s.b' must appear in the GROUP BY clause
+
+statement error Invalid
+SELECT t.h FROM t GROUP BY t.h HAVING EXISTS (SELECT 1 FROM u WHERE sum(u.v) > 3)
+----
+'sum' is not allowed here

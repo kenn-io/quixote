@@ -1,0 +1,39 @@
+# count_if() is 0 where no row has a true condition, like count(*) FILTER.
+statement ok
+CREATE TABLE t (g INTEGER, i INTEGER, b BOOLEAN)
+
+statement ok
+INSERT INTO t VALUES (1, -1, true), (1, 6, false), (1, NULL, NULL), (2, -128, true), (2, 127, true), (3, NULL, NULL), (NULL, 5, false)
+
+foreach where "false" "g = 3"
+
+# DuckDB returns NULL if every condition is NULL.
+skipif duckdb
+query
+SELECT count_if(b) AS n, count(*) FILTER (WHERE b) AS m FROM t WHERE ${where}
+----
+n int64  m int64
+0        0
+
+endloop
+
+# Groups 2 and 3 have no group two after them, and the NULL group matches none.
+# DuckDB returns NULL for group 2.
+skipif duckdb
+query
+SELECT DISTINCT g, (SELECT count_if(o.i > 5) FROM t o WHERE o.g = t.g + 1) AS n FROM t ORDER BY g
+----
+g int32  n int64
+1        1
+2        0
+3        0
+NULL     0
+
+# A count of pairs is a BIGINT, as every count.
+# DuckDB has a UINTEGER here.
+skipif duckdb
+query
+SELECT regr_count(i, g) AS n FROM t
+----
+n int64
+4

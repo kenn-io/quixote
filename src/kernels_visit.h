@@ -176,7 +176,7 @@ std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint
 // What went wrong when `expr` itself failed and its operands did not.
 std::string FailureMessage(const BoundExpr& expr);
 // Reports the failure of `expr` on `row`, named for the operator inside it that
-// failed. A failed row carries only a flag, so this evaluates the row again,
+// failed, and with its place. A failed row carries only a flag, so this evaluates the row again,
 // operand by operand, down to the deepest operator that fails.
 [[noreturn]] void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                                uint64_t begin, uint64_t count, uint64_t row);
@@ -204,9 +204,12 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
     auto consume = [&](auto get) {
       VisitBinaryValidity(left, right, [&](auto valid) { fn(get, valid); });
     };
+    if (expr.can_overflow)
+      if (const auto row = FindOverflow(expr, left, right, count, selection, nullptr))
+        ThrowFailure(scratch, expr, batch, begin, count, *row);
     if (expr.left->type.id() == TypeId::Decimal128) VisitDecimalBinary(expr, left, right, errors, consume);
     else VisitIntegerBinary(expr, left, right, consume);
   }
-  if (errors.failed) throw EngineError(ErrorCode::Invalid, FailureMessage(expr));
+  if (errors.failed) ThrowAt(expr.place, ErrorCode::Invalid, FailureMessage(expr));
 }
 }  // namespace quixote::detail

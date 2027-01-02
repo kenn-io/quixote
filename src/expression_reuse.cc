@@ -9,7 +9,7 @@
 
 namespace quixote::detail {
 namespace {
-bool IsLeaf(const BoundExpr& e) { return e.op == Op::Column || e.op == Op::Literal || e.op == Op::TypedNull; }
+bool IsLeaf(const BoundExpr& e) { return IsLeaf(e.op); }
 
 // The work of one operator, without its operands. A plain addition or comparison of whole numbers
 // is one tight loop, and its consumer often takes it into its own. Reading such a result back from
@@ -69,7 +69,9 @@ class Numbering {
   static bool SameOperator(const BoundExpr& a, const BoundExpr& b) {
     return a.op == b.op && a.type == b.type && a.nullable == b.nullable && a.column == b.column &&
            a.value == b.value && a.decimal == b.decimal && a.text == b.text && a.length == b.length &&
-           (a.membership == b.membership || (a.membership && b.membership && *a.membership == *b.membership));
+           (a.membership == b.membership || (a.membership && b.membership && *a.membership == *b.membership)) &&
+           // For a cast, those of the parts follow from the types.
+           (a.op != Op::ListApply || std::ranges::equal(a.part_casts, b.part_casts, [](const auto& x, const auto& y) { return BoundExprEqual(x, y); }));
   }
   // Of all values, or lists that differ in one value would all be compared with each other. The copies of an
   // expression share a list, which can be very long, so it is read once.
@@ -88,9 +90,34 @@ class Numbering {
   std::unordered_map<size_t, uint32_t> by_hash_;
   std::unordered_map<const InList*, uint64_t> list_hashes_;
 };
+
+bool IsWorthKeeping(const Numbering::Kind& kind) {
+  return !IsLeaf(*kind.node) && kind.work >= kWorthKeeping && !kind.node->type.is_nested() && !MakesSeries(*kind.node);
+}
+
+// Most stages have so few operators that none can stand there twice. This looks at no more than two of them.
+bool CanRepeat(const BoundPlan& plan) {
+  size_t operators = 0;
+  const auto count = [&](const auto& self, const auto& e) -> void {
+    if (!e || operators > 1 || IsLeaf(*e)) return;
+    ++operators;
+    self(self, e->left);
+    self(self, e->right);
+    self(self, e->otherwise);
+    for (const auto& field : e->fields) self(self, field);
+  };
+  for (const auto& key : plan.keys) count(count, key);
+  for (const auto& value : plan.values) {
+    if (plan.aggregate) count(count, value->left);
+    else count(count, value);
+  }
+  for (const auto& predicate : plan.predicates) count(count, predicate);
+  return operators > 1;
+}
 }  // namespace
 
 std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) {
+  if (!CanRepeat(plan)) return {};
   Numbering numbering;
   std::vector<uint32_t> outputs, predicates;
   std::vector<std::shared_ptr<const BoundExpr>> roots;
@@ -109,6 +136,19 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
   std::unordered_map<uint32_t, uint32_t> kept;  // From numbers to ids.
   std::vector<uint64_t> readers(kinds.size());
   std::vector<uint32_t> reached;
+  // The parts of the predicates, what the outputs read, and what they can take from a predicate. Of such a part they
+  // need no smaller ones.
+  std::vector<bool> tested(kinds.size()), needed(kinds.size()), carried(kinds.size());
+  for (const auto root : predicates) tested[root] = true;
+  for (const auto root : outputs) needed[root] = true;
+  for (size_t n = kinds.size(); n-- > 0;) {
+    const auto& kind = kinds[n];
+    carried[n] = tested[n] && needed[n] && IsWorthKeeping(kind);
+    kind.ForEachPart([&](uint32_t part) {
+      if (tested[n]) tested[part] = true;
+      if (needed[n] && !carried[n]) needed[part] = true;
+    });
+  }
   const auto count = [&](std::span<const uint32_t> of) {
     const auto reach = [&](uint32_t n) { if (!std::exchange(readers[n], 1)) reached.push_back(n); };
     for (const auto root : of) reach(root);
@@ -122,7 +162,7 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
       const auto& kind = kinds[n];
       const auto reads = std::exchange(readers[n], 0);
       if (IsLeaf(*kind.node)) continue;
-      const bool keep = reads > 1 && kind.work >= kWorthKeeping && !kind.node->type.is_nested() && !MakesSeries(*kind.node);
+      const bool keep = carried[n] || (reads > 1 && IsWorthKeeping(kind));
       if (keep)
         found.emplace_back(kept.try_emplace(n, static_cast<uint32_t>(kept.size())).first->second,
                            static_cast<uint32_t>(std::min<uint64_t>(reads, kNone)));
@@ -145,6 +185,8 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
   for (const auto& [node, n] : numbering.numbers)
     if (const auto id = kept.find(n); id != kept.end()) result->ids_.emplace(node, id->second);
   result->count_ = kept.size();
+  result->carried_.resize(kept.size());
+  for (const auto& [n, id] : kept) result->carried_[id] = carried[n];
   result->alive_ = std::move(roots);
   return result;
 }
@@ -160,7 +202,7 @@ void KeptResults::Attach(KernelScratch& scratch, const RepeatedParts& parts, std
                          const std::shared_ptr<BudgetState>& budget, size_t contexts) {
   const auto most = KeptResultBytes(budget->limit, contexts);
   const auto list = CheckedSize(parts.size(), sizeof(Entry));
-  if (list > most / 4 || budget->used.load(std::memory_order_relaxed) > budget->limit / 2) return;
+  if (list > most / 4 || budget->Used() > budget->limit / 2) return;
   scratch.reuse.reset(new KeptResults(parts, resource, budget, most - list));
 }
 
@@ -169,25 +211,56 @@ void KeptResults::Begin(const RepeatedParts::Reads& reads, const Rows& rows) {
   for (const auto& [id, times] : reads) entries_[id].left = times;
   reads_ = &reads;
   rows_ = rows;
+  if (!carries_) return;
+  if (&reads != &parts_.outputs()) {
+    // The outputs are one more reader.
+    for (const auto& [id, times] : reads) entries_[id].left += parts_.Carried(id);
+  } else if (rows.begin == carried_rows_.begin && rows.count == carried_rows_.count && rows.narrow_decimals == carried_rows_.narrow_decimals) {
+    for (const auto& [id, times] : reads) if (auto& entry = entries_[id]; entry.carried) {
+      entry.held = entry.carried;
+      entry.result = entry.carried_result;
+    }
+  }
+}
+
+void KeptResults::DropCarried() noexcept {
+  if (!std::exchange(carries_, false)) return;
+  for (auto& entry : entries_) entry.carried.reset();
+  DropIfLarge();
+}
+
+void KeptResults::DropIfLarge() noexcept {
+  uint64_t bytes = 0;
+  for (const auto& held : pool_) bytes += held->bytes;
+  if (bytes > most_bytes_ / 4) DropUnused();
 }
 
 void KeptResults::End() noexcept {
   if (!reads_) return;
-  for (const auto& [id, times] : *std::exchange(reads_, nullptr)) {
-    entries_[id].held.reset();
-    entries_[id].left = 0;
+  const auto& reads = *std::exchange(reads_, nullptr);
+  const bool carry = carries_ && &reads != &parts_.outputs();
+  for (const auto& [id, times] : reads) {
+    auto& entry = entries_[id];
+    if (carry && entry.held) {
+      entry.carried = std::move(entry.held);
+      entry.carried_result = entry.result;
+      carried_rows_ = rows_;
+    }
+    entry.held.reset();
+    entry.left = 0;
   }
 }
 
 void KeptResults::Trim(KernelScratch& scratch) noexcept {
   for (auto& slot : scratch.slots) slot.keeps.reset();
-  uint64_t bytes = 0;
-  for (const auto& held : pool_) bytes += held->bytes;
-  if (bytes > most_bytes_ / 4) pool_.clear();
+  DropIfLarge();
 }
 
 void KeptResults::Release() {
-  for (auto& entry : entries_) entry.held.reset();
+  for (auto& entry : entries_) {
+    entry.held.reset();
+    entry.carried.reset();
+  }
   DropUnused();
 }
 

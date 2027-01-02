@@ -19,8 +19,8 @@ namespace quixote::detail {
 // Nothing is computed that would not be computed otherwise, and a kept result carries the errors of
 // its rows as any other does. So every row and every error stay the same.
 //
-// A filter and the outputs of its stage share nothing, because the outputs see only the rows that
-// pass the filter.
+// The outputs of a stage see only the rows that pass its filter. What a predicate has computed for these and others
+// serves them too. See KeptResults::SameColumns.
 class RepeatedParts {
  public:
   // Nothing if no part repeats that is worth keeping.
@@ -38,7 +38,9 @@ class RepeatedParts {
   size_t size() const noexcept { return count_; }
   // The keys and values of the plan.
   const Reads& outputs() const noexcept { return outputs_; }
-  // Nothing if no part repeats inside this predicate of the plan.
+  // Whether the part is in a predicate and in the outputs.
+  bool Carried(uint32_t id) const { return carried_[id]; }
+  // Nothing if no part repeats inside this predicate of the plan, or is in the outputs as well.
   const Reads* Predicate(const BoundExpr& e) const {
     const auto known = predicates_.find(&e);
     return known == predicates_.end() ? nullptr : &known->second;
@@ -48,6 +50,7 @@ class RepeatedParts {
   std::unordered_map<const BoundExpr*, uint32_t> ids_;
   Reads outputs_;
   std::unordered_map<const BoundExpr*, Reads> predicates_;
+  std::vector<bool> carried_;
   size_t count_ = 0;
   // An address stands for its expression only while that lives.
   std::vector<std::shared_ptr<const BoundExpr>> alive_;
@@ -128,6 +131,21 @@ class KeptResults {
     return Read(scratch, entry);
   }
 
+  // While it lives, the filter of the stage and its outputs are evaluated for the same columns. So what a predicate
+  // computes stays for the outputs. All their rows have come to each predicate.
+  class SameColumns {
+   public:
+    explicit SameColumns(KernelScratch& scratch, bool same = true) : scratch_(scratch) {
+      if (same && scratch.reuse) scratch.reuse->carries_ = true;
+    }
+    // A step can have given up the scratch since.
+    ~SameColumns() { if (scratch_.reuse) scratch_.reuse->DropCarried(); }
+    SameColumns(const SameColumns&) = delete;
+    SameColumns& operator=(const SameColumns&) = delete;
+
+   private:
+    KernelScratch& scratch_;
+  };
   void Begin(const RepeatedParts::Reads& reads, const Rows& rows);
   // Afterwards every part is computed anew.
   void End() noexcept;
@@ -147,13 +165,18 @@ class KeptResults {
     std::shared_ptr<Held> held;
     Vector result;
     uint32_t left = 0;  // Reads to come.
+    std::shared_ptr<Held> carried;  // From a predicate to the outputs, with its result for `carried_rows_`.
+    Vector carried_result;
   };
+  void DropCarried() noexcept;
+  // Buffers stay for the next batch only if they are small beside the limit.
+  void DropIfLarge() noexcept;
   static constexpr size_t kMostResults = 256;  // Every new one looks through all.
   // Lets the next evaluation write into the buffers of a result that is no longer used.
   void LendBuffers(KernelScratch& scratch);
   bool Keep(KernelScratch& scratch, size_t first, Entry& entry);
   // Whether the rest of the query uses so much that this should add nothing.
-  bool MemoryIsShort() const noexcept { return budget_->used.load(std::memory_order_relaxed) > budget_->limit / 2; }
+  bool MemoryIsShort() const noexcept { return budget_->Used() > budget_->limit / 2; }
   std::shared_ptr<Held>* Unused() {
     const auto held = std::ranges::find_if(pool_, [](const auto& h) { return h.use_count() == 1; });
     return held == pool_.end() ? nullptr : &*held;
@@ -170,7 +193,8 @@ class KeptResults {
   std::pmr::vector<Entry> entries_;
   std::pmr::vector<std::shared_ptr<Held>> pool_;
   const RepeatedParts::Reads* reads_ = nullptr;  // Nothing outside a ReuseScope.
-  Rows rows_{0, 0, {}, false};
+  Rows rows_{0, 0, {}, false}, carried_rows_{0, 0, {}, false};
+  bool carries_ = false;
   const uint32_t* some_ = nullptr;
 };
 
@@ -179,8 +203,13 @@ class ReuseScope {
  public:
   ReuseScope(KernelScratch& scratch, const RepeatedParts::Reads* reads, uint64_t begin, uint64_t count,
              const Selection& selection, bool narrow_decimals = false)
-      : scratch_(scratch), results_(scratch.reuse && reads && !reads->empty() ? scratch.reuse.get() : nullptr) {
+      : scratch_(scratch), reads_(reads), results_(scratch.reuse && reads && !reads->empty() ? scratch.reuse.get() : nullptr) {
     if (results_) results_->Begin(*reads, {begin, count, selection, narrow_decimals});
+  }
+  // From here on, the expressions are evaluated for these rows instead, as after a search for runs that has read
+  // the keys. What was kept before is gone.
+  void MoveTo(uint64_t begin, uint64_t count, const Selection& selection) {
+    if (results_) results_->Begin(*reads_, {begin, count, selection, false});
   }
   ~ReuseScope() {
     if (!results_) return;
@@ -199,6 +228,7 @@ class ReuseScope {
 
  private:
   KernelScratch& scratch_;
+  const RepeatedParts::Reads* const reads_;
   KeptResults* const results_;
 };
 }  // namespace quixote::detail

@@ -1,0 +1,13 @@
+# Operators on whole numbers. A number that is written in SQL is a BIGINT, so the result has room.
+# tests/sql_templates/integers.py has all operators with all types.
+statement ok
+CREATE TABLE n AS SELECT i::TINYINT AS tiny, (200 + i)::UTINYINT AS small, (i * 1000)::INTEGER AS large FROM (VALUES (-128), (5)) AS t(i)
+
+# In DuckDB such a number has the type of the other side, if it fits.
+skipif duckdb
+query rowsort
+SELECT small << 5 AS a, large >> 32 AS b, tiny * 1000 AS c, tiny % 300 AS d, tiny & 511 AS e, tiny // -1 AS f FROM n
+----
+a int64  b int64  c int64  d int64  e int64  f int64
+2304     -1       -128000  -128     384      128
+6560     0        5000     5        5        -5

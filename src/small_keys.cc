@@ -88,15 +88,6 @@ Range RangeOf(const SmallKeys::Digit& digit) {
   return 2 * repeats * rows >= places.size() * places.size();
 }
 
-// Whether something takes little of the memory that a query has left. Only then a table is made, or the lists for new
-// places. A query must not fail because of them, where the groups themselves would still fit.
-bool TakesLittle(const KernelScratch& scratch, uint64_t numbers) {
-  if (!scratch.query) return true;
-  const auto& memory = *scratch.query->budget()->state();
-  const auto left = memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed));
-  return numbers * sizeof(uint32_t) <= left / 64;
-}
-
 // Computes the place of each row in `ids`, and makes a table that has all of them. False if the keys take too many
 // values. A key that cannot be computed also only means that the caller goes another way, which finds the same fault.
 bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
@@ -203,6 +194,11 @@ bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   return true;
 }
 }  // namespace
+
+bool TakesLittle(const KernelScratch& scratch, uint64_t numbers) {
+  if (!scratch.query) return true;
+  return numbers * sizeof(uint32_t) <= scratch.query->budget()->state()->Room() / 64;
+}
 
 bool MapSmallKeys(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
                   uint64_t count, Selection selection, GroupState& groups, LookUpRows look_up) {

@@ -1,0 +1,34 @@
+# Fields of a struct outside or inside of a subquery.
+
+statement ok
+CREATE TABLE t (p BIGINT, v BIGINT, payload STRUCT(v BIGINT))
+
+statement count 2
+INSERT INTO t VALUES (1, 100, {'v': 3}), (2, 100, {'v': 5})
+
+statement ok
+CREATE TABLE si (k BIGINT, t STRUCT(v BIGINT))
+
+statement count 1
+INSERT INTO si VALUES (1, {'v': 3})
+
+# t.v is the field of the column t inside, and not the column of the table t outside.
+query
+SELECT p FROM t WHERE EXISTS (SELECT 1 FROM si WHERE si.k = p AND t.v < p + 10)
+----
+p int64
+1
+
+query
+SELECT (SELECT struct_pack(x := payload.v, n := count(*)) FROM si WHERE si.k = p) AS s FROM t ORDER BY p
+----
+s struct<x: int64, n: int64>
+{x: 3, n: 1}
+{x: 5, n: 0}
+
+query
+SELECT p, (SELECT count(*) + payload.v FROM si WHERE si.k = p) AS r FROM t ORDER BY p
+----
+p int64  r int64
+1        4
+2        5

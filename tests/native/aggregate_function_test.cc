@@ -155,6 +155,7 @@ struct Fixture {
     static const Table input = Input();
     session.RegisterTable("t", input);
     session.RegisterTable("none", Table::FromBatches(kInput, {}));
+    session.Execute("CREATE TABLE p AS SELECT id, struct_pack(x := x, g := g) AS s FROM t");
     session.RegisterAggregate("acme_sum", Summing(host));
   }
   ~Fixture() { detail::host_group_settings = {}; }
@@ -201,6 +202,8 @@ void SameAsSum() {
       {"SELECT g % 3, id % 2, @(x) FROM t GROUP BY ROLLUP (g % 3, id % 2)"},
       {"SELECT g % 3, id % 2, @(x), grouping(g % 3) FROM t GROUP BY GROUPING SETS ((1), (2), ())"},
       {"SELECT @(x) FROM t"},
+      {"SELECT s.g, @(s.x), max(s.x) FROM p GROUP BY s.g"},
+      {"SELECT v.s.g, @(w.s.x) FILTER (WHERE v.s.x > 0), count(v.s.x) FROM p v JOIN p w ON v.id = w.id GROUP BY v.s.g"},
       {"SELECT @(x), count(*) FROM t WHERE x > 10000"},
       {"SELECT @(x), count(*), max(g) FROM none"},
       {"SELECT g, @(x) FROM none GROUP BY g"},
@@ -310,6 +313,8 @@ void FewRowsKeepAllThreads() {
   };
   CHECK(contexts("sum(x)") == 1);
   CHECK(contexts("acme_sum(x)") == 4);
+  // Its result can have more columns than any step before.
+  CHECK(contexts("acme_sum(x) AS a, acme_sum(x + 1) AS b, acme_sum(x + 2) AS c, acme_sum(x + 3) AS d") == 4);
   detail::RowsPerContext() = in_tests;
 }
 
@@ -373,6 +378,26 @@ void PlacesGoOnInTheNextBatch() {
           CHECK(run("SELECT k[1] AS k, a, b, c, s FROM (SELECT " + slow + " AS k, " + kept + also + slow + ") AS v") == expected);
         }
   }
+}
+
+// Reads a result of the host with another function of the host, like the estimate of a sketch.
+struct Negate : FunctionEvaluator {
+  Batch Evaluate(const Batch& arguments) override {
+    auto values = Values(Table::FromBatches(arguments.schema(), {arguments}));
+    for (auto& value : values) if (value) value = -*value;
+    return FixtureBatch(kResult, {values});
+  }
+  void RequestCancel() noexcept override {}
+};
+void ScalarFunctionsReadResults() {
+  Fixture f;
+  f.session.RegisterFunction("acme_negate", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Negate>(); }});
+  for (const std::string rest : {" FROM t", " FROM t GROUP BY g", " FROM t GROUP BY g HAVING acme_sum(x) > 100",
+                                 " FROM t GROUP BY ROLLUP (g)", " FROM none"}) {
+    CHECK(Read(f.Run("SELECT acme_negate(acme_sum(x)) + count(*)" + rest), false) ==
+          Read(f.Run("SELECT -sum(x) + count(*)" + rest), false));
+  }
+  f.CheckEmpty();
 }
 
 struct HostError : std::runtime_error {
@@ -672,16 +697,21 @@ void ALimitWaitsForTheLastThread() {
 
 void MemoryLimit() {
   Fixture f(1 << 20);
-  f.session.RegisterAggregate("acme_big", Aggregate<std::pmr::vector<char>>{
-      .arguments = {Type::Int64},
-      .result = Type::Int64,
-      .create = [](const AggregateRequest& request) { return std::pmr::vector<char>(4000, request.memory); },
-      .update = [](const Batch&, AggregateStates<std::pmr::vector<char>>) {},
-      .merge = [](auto, auto) {},
-      .finish = [](AggregateStates<const std::pmr::vector<char>> states) {
-        return FixtureBatch(kResult, {Cells(states.size(), 1)});
-      },
-  });
+  const auto keeps = [](size_t bytes, const Type& argument) {
+    return Aggregate<std::pmr::vector<char>>{
+        .arguments = {argument},
+        .result = Type::Int64,
+        .create = [bytes](const AggregateRequest& request) { return std::pmr::vector<char>(bytes, request.memory); },
+        .update = [](const Batch&, AggregateStates<std::pmr::vector<char>>) {},
+        .merge = [](auto, auto) {},
+        .finish = [](AggregateStates<const std::pmr::vector<char>> states) {
+          return FixtureBatch(kResult, {Cells(states.size(), 1)});
+        },
+    };
+  };
+  f.session.RegisterAggregate("acme_big", keeps(4000, Type::Int64));
+  f.session.RegisterAggregate("acme_big_text", keeps(4000, Type::Utf8));
+  f.session.RegisterAggregate("acme_small_text", keeps(4, Type::Utf8));
   // There is room for one state of this size, but not for a few.
   struct Large { char bytes[300000]; };
   f.session.RegisterAggregate("acme_large", Aggregate<Large>{
@@ -696,7 +726,15 @@ void MemoryLimit() {
   // Ten groups fit, and six thousand do not.
   CHECK(f.Run("SELECT id % 10, acme_big(x) FROM t GROUP BY 1").num_rows() == 10);
   const auto error = ErrorOf([&] { (void)f.Run("SELECT id, acme_big(x) FROM t GROUP BY id"); }, ErrorCode::ResourceLimit);
-  CHECK(Has(error, "an aggregate function of the host ('acme_big') cannot use temporary files"));
+  CHECK(Has(error, "; a GROUP BY with an aggregate function of the host ('acme_big') cannot use temporary files"));
+  // The same if something else asks for the last bytes, here for one long text, which fits beside small states but not beside
+  // large ones. If it is too long for both, the small states are not the reason.
+  const auto text = [&](const std::string& name, int letters) {
+    return f.Run("SELECT " + name + "(repeat('x', CASE id WHEN 5999 THEN " + std::to_string(letters) + " ELSE 1 END)) FROM t GROUP BY id % 200", 1);
+  };
+  CHECK(text("acme_big_text", 1).num_rows() == 200 && text("acme_small_text", 400'000).num_rows() == 200);
+  CHECK(Has(ErrorOf([&] { (void)text("acme_big_text", 400'000); }, ErrorCode::ResourceLimit), "('acme_big_text') cannot use temporary files"));
+  CHECK(!Has(ErrorOf([&] { (void)text("acme_small_text", 2'000'000); }, ErrorCode::ResourceLimit), "temporary files"));
   CHECK(f.runtime->stats().working_live_bytes == 0);
 }
 
@@ -843,6 +881,8 @@ void Names() {
   CHECK(Has(ErrorOf([&] { add("sum"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("abs"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("a b"); }, ErrorCode::Invalid), "letters, digits and underscores"));
+  CHECK(Has(ErrorOf([&] { scalar("list_max"); }, ErrorCode::Invalid), "built-in function with that name"));
+  scalar("list_median");  // The error for this name tells another way, but there is no such function.
   scalar("acme_f");
   CHECK(Has(ErrorOf([&] { add("ACME_F"); }, ErrorCode::Invalid), "a scalar function with that name"));
   CHECK(Has(ErrorOf([&] { scalar("Acme_Sum"); }, ErrorCode::Invalid), "an aggregate function with that name"));
@@ -889,7 +929,8 @@ int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> tests[]{
       {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged},
       {"FewRowsKeepAllThreads", FewRowsKeepAllThreads},
-      {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
+      {"FilteredRowsStayAway", FilteredRowsStayAway},
+      {"ScalarFunctionsReadResults", ScalarFunctionsReadResults}, {"ErrorsOfTheHost", ErrorsOfTheHost},
       {"PlacesGoOnInTheNextBatch", PlacesGoOnInTheNextBatch},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
       {"CancelBeforeTheMerge", CancelBeforeTheMerge}, {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},

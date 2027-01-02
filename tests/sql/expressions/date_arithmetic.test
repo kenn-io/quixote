@@ -1,0 +1,150 @@
+# The difference of two dates is a number of days. A date plus or minus an integer is a date.
+
+statement ok
+CREATE TABLE t (a DATE, b DATE, n INTEGER, big BIGINT)
+
+statement count 4
+INSERT INTO t VALUES ('2024-03-01', '2024-02-01', 3, 1), (NULL, '2020-01-01', 4, NULL), ('1999-12-31', NULL, NULL, 36525), ('1970-01-01', '2262-04-11', -400, -1)
+
+query nosort
+SELECT a - b AS a, a - DATE '2024-01-01' AS b, DATE '2024-01-01' - b AS c, (a - b) * 2 + n AS d FROM t
+----
+a int64  b int64  c int64  d int64
+29       60       -31      61
+NULL     NULL     1461     NULL
+NULL     -8767    NULL     NULL
+-106751  -19723   -87028   -213902
+
+query nosort
+SELECT a - n AS a, a + n AS b, n + a AS c, a - 1 AS d, a + 7 AS e FROM t
+----
+a date32    b date32    c date32    d date32    e date32
+2024-02-27  2024-03-04  2024-03-04  2024-02-29  2024-03-08
+NULL        NULL        NULL        NULL        NULL
+NULL        NULL        NULL        1999-12-30  2000-01-07
+1971-02-05  1968-11-27  1968-11-27  1969-12-31  1970-01-08
+
+# DuckDB takes only 32 bits of days here.
+skipif duckdb
+query nosort
+SELECT a + big AS a, a - big AS b FROM t
+----
+a date32    b date32
+2024-03-02  2024-02-29
+NULL        NULL
+2099-12-31  1899-12-30
+1969-12-31  1970-01-02
+
+query nosort
+SELECT NULL - a AS a, a - NULL AS b, a + NULL AS c, NULL + a AS d FROM t
+----
+a int64  b date32  c date32  d date32
+NULL     NULL      NULL      NULL
+NULL     NULL      NULL      NULL
+NULL     NULL      NULL      NULL
+NULL     NULL      NULL      NULL
+
+# Only a length of time can be added to a timestamp, so NULL is one, and the timestamp keeps its unit and its zone.
+query
+SELECT ts + NULL AS a, NULL + ts AS b, ts::TIMESTAMP_NS + NULL AS c, tz + NULL AS d, NULL + tz AS e, ts + NULL + INTERVAL 1 DAY AS f, ts + NULL - ts AS g, coalesce(ts + NULL, ts) AS h FROM (VALUES (TIMESTAMP '2024-01-01 10:00:00', TIMESTAMPTZ '2024-01-01 10:00:00+00')) v(ts, tz)
+----
+a timestamp(us)  b timestamp(us)  c timestamp(ns)  d timestamp(us, UTC)  e timestamp(us, UTC)  f timestamp(us)  g duration(us)  h timestamp(us)
+NULL             NULL             NULL             NULL                  NULL                  NULL             NULL            2024-01-01 10:00:00
+
+# DuckDB gives microseconds here.
+skipif duckdb
+query
+SELECT TIMESTAMP_S '2024-01-01' + NULL AS a, NULL + TIMESTAMP_MS '2024-01-01' AS b
+----
+a timestamp(s)  b timestamp(ms)
+NULL            NULL
+
+query
+SELECT avg(a - b) AS a, min(a + 1) AS b, max(b - a) AS c FROM t
+----
+a float64  b date32    c int64
+-53361.0   1970-01-02  106751
+
+query
+SELECT a FROM t WHERE a - b > 20 ORDER BY a
+----
+a date32
+2024-03-01
+
+query
+SELECT a - b AS r, count(*) AS n FROM t GROUP BY 1 ORDER BY 1 NULLS LAST
+----
+r int64  n int64
+-106751  1
+29       1
+NULL     2
+
+# An integer minus a date has no meaning.
+statement error Type
+SELECT n - a FROM t
+----
+incompatible SQL types: int32 and date32
+
+statement error Invalid
+SELECT TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '9223372036854775807' SECOND
+----
+overflow
+
+# A time stamp with an offset is one in UTC.
+query
+SELECT TIMESTAMP WITH TIME ZONE '2023-05-15 13:45:30+00' AS a, TIMESTAMP WITH TIME ZONE '2023-05-15 13:45:30.12345+00' AS b,
+       TIMESTAMP WITH TIME ZONE '2023-05-15 13:45:30+05:30' AS c, TIMESTAMP WITH TIME ZONE '2023-05-15 13:45:30-0700' AS d,
+       TIMESTAMP WITH TIME ZONE '2023-05-15 13:45:30Z' AS e
+----
+a timestamp(us, UTC)    b timestamp(us, UTC)          c timestamp(us, UTC)    d timestamp(us, UTC)    e timestamp(us, UTC)
+2023-05-15 13:45:30+00  2023-05-15 13:45:30.12345+00  2023-05-15 08:15:30+00  2023-05-15 20:45:30+00  2023-05-15 13:45:30+00
+
+# A DATE is midnight, also before 1970 and beyond what a timestamp in microseconds can hold.
+query
+SELECT d, hour(d)::BIGINT AS h, extract(minute FROM d)::BIGINT AS m, date_part('second', d)::BIGINT AS s, extract(millisecond FROM d) AS ms, microsecond(d) AS us
+FROM (VALUES (DATE '2024-05-05'), (DATE '1969-12-31'), (DATE '1970-01-01' + 2147483646), (NULL)) v(d) ORDER BY d
+----
+d date32       h int64  m int64  s int64  ms int64  us int64
+1969-12-31     0        0        0        0         0
+2024-05-05     0        0        0        0         0
+5881580-07-10  0        0        0        0         0
+NULL           NULL     NULL     NULL     NULL      NULL
+
+# Milliseconds and microseconds count from the last minute.
+query
+SELECT hour(TIME '13:45:07.5')::BIGINT AS h, date_part('minutes', TIME '13:45:07.5')::BIGINT AS m, extract(second FROM TIME '00:00:12.9')::BIGINT AS s,
+       millisecond(TIMESTAMP '1969-12-31 23:59:12.345678') AS ms, extract(microseconds FROM TIMESTAMP '2024-01-10 13:45:12.345678') AS us,
+       hour(NULL::TIME)::BIGINT AS a, extract(microsecond FROM NULL::TIMESTAMP)::BIGINT AS b
+----
+h int64  m int64  s int64  ms int64  us int64  a int64  b int64
+13       45       12       12345     12345678  NULL     NULL
+
+statement error Type
+SELECT extract(day FROM TIME '13:45:07')
+----
+day requires a date
+
+# A text is read as a timestamp. DuckDB asks for a type.
+skipif duckdb
+query
+SELECT microsecond('2024-01-10 13:45:12.345678') AS us
+----
+us int64
+12345678
+
+statement error Type
+SELECT millisecond(5)
+----
+millisecond requires a DATE or TIMESTAMP
+
+# DuckDB gives a TIMESTAMP.
+skipif duckdb
+query
+SELECT d, date_trunc('hour', d) AS h, date_trunc('minutes', d) AS m, date_trunc('second', d) = d AS s
+FROM (VALUES (DATE '2024-05-05'), (DATE '1969-12-31'), (DATE '1970-01-01' + 2147483646), (NULL)) v(d) ORDER BY d
+----
+d date32       h date32       m date32       s boolean
+1969-12-31     1969-12-31     1969-12-31     true
+2024-05-05     2024-05-05     2024-05-05     true
+5881580-07-10  5881580-07-10  5881580-07-10  true
+NULL           NULL           NULL           NULL

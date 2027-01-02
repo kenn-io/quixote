@@ -26,6 +26,7 @@
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "quixote/error.h"
 
@@ -1723,7 +1724,7 @@ void NullableReadPayloadBudget() {
       // An all-present RLE run can borrow the PLAIN input for a full read.
       // Legacy packed levels and a sparse selection both materialize values.
       const bool borrowed = std::endian::native == std::endian::little && !selected && !has_null && mode != 1;
-      CHECK(budget->state()->used == (borrowed ? 0 : count * 8 + (has_null ? (count + 7) / 8 : 0)));
+      CHECK(budget->state()->Used() == (borrowed ? 0 : count * 8 + (has_null ? (count + 7) / 8 : 0)));
       for (uint32_t i = 0; i < count; ++i) {
         const auto row = selected ? selection[i] : i;
         int64_t actual; std::memcpy(&actual, column.values.data() + i * 8, 8);
@@ -1960,42 +1961,42 @@ void FooterInterpretation() {
 }
 
 int main() {
-  DictionaryDecodeReadBoundary();
-  SuspendedDecoderOwnership();
-  ZstdFrameTransitions();
-  CompressedPageYieldsToShortQuery();
-  InitialScanAdmission();
-  ZstdDecodeBudget();
-  CompressedPageLeases();
-  SelectedPlainStringBudget();
-  NullableReadPayloadBudget();
-  CachedReads();
-  NonminimalPageHeader();
-  DeltaIntegerPages();
-  DeltaDefinitionCount();
-  ColumnProjection();
-  DateMetadata();
-  DecimalMetadata();
-  DecimalPages();
-  StreamBackpressure();
-  FooterInterpretation();
-  CancelBeforePageBody();
-  BatchedPageInput();
-  QueuedReadBuffers();
+  RUN(DictionaryDecodeReadBoundary());
+  RUN(SuspendedDecoderOwnership());
+  RUN(ZstdFrameTransitions());
+  RUN(CompressedPageYieldsToShortQuery());
+  RUN(InitialScanAdmission());
+  RUN(ZstdDecodeBudget());
+  RUN(CompressedPageLeases());
+  RUN(SelectedPlainStringBudget());
+  RUN(NullableReadPayloadBudget());
+  RUN(CachedReads());
+  RUN(NonminimalPageHeader());
+  RUN(DeltaIntegerPages());
+  RUN(DeltaDefinitionCount());
+  RUN(ColumnProjection());
+  RUN(DateMetadata());
+  RUN(DecimalMetadata());
+  RUN(DecimalPages());
+  RUN(StreamBackpressure());
+  RUN(FooterInterpretation());
+  RUN(CancelBeforePageBody());
+  RUN(BatchedPageInput());
+  RUN(QueuedReadBuffers());
 #if defined(__APPLE__)
-  CoalescedColumns();
+  RUN(CoalescedColumns());
 #endif
-  BoundedPageInput();
+  RUN(BoundedPageInput());
   for (int64_t group_rows : {131072, 32768}) {
-    WideProjectionRetainsOutput(false, group_rows);
-    WideProjectionRetainsOutput(true, group_rows);
+    RUN(WideProjectionRetainsOutput(false, group_rows));
+    RUN(WideProjectionRetainsOutput(true, group_rows));
   }
-  SparseHydrationBudget();
-  BorrowedRequiredPages();
-  MalformedFlatPages();
-  RepeatedDictionaryIds();
-  FlatLevelFraming();
-  PageFramingBoundaries();
+  RUN(SparseHydrationBudget());
+  RUN(BorrowedRequiredPages());
+  RUN(MalformedFlatPages());
+  RUN(RepeatedDictionaryIds());
+  RUN(FlatLevelFraming());
+  RUN(PageFramingBoundaries());
   auto output = arrow::io::BufferOutputStream::Create().ValueOrDie();
   auto schema = std::static_pointer_cast<parquet::schema::GroupNode>(
       parquet::schema::GroupNode::Make("schema", parquet::Repetition::REQUIRED, {

@@ -1,7 +1,7 @@
 """Draw benchmark charts from the summary that publish_benchmarks.py checks.
 
 Each function returns one SVG. An engine keeps its color in every chart, and an earlier
-release of Quixote has a paler one. The tables next to the charts on our pages hold every value.
+release of Quixote or a development build of another engine has a paler one. The tables next to the charts on our pages hold every value.
 """
 from __future__ import annotations
 
@@ -30,13 +30,14 @@ PALE = 0.45
 
 
 def _engine(name: str) -> tuple[str, bool]:
-    """`Quixote SQL 0.5.1` is an earlier release of `Quixote SQL`."""
-    engine = re.sub(r" \d[\d.]*$", "", name)
+    """The engine of a row, and whether the row is paler: `Quixote SQL 0.5.1` is an earlier release of `Quixote SQL`."""
+    engine = re.sub(r" (\d[\d.]*|development build)$", "", name)
     return engine, engine != name
 
 
 class _Svg:
-    def __init__(self, mode: str, title: str, subtitle: str, height: float, footer: str):
+    def __init__(self, mode: str, title: str, subtitle: str, height: float, footer: str, large: bool = False):
+        """A `large` chart has one message and few numbers, for the top of a page."""
         self.ink, self.mode = INK[mode], mode
         notes = textwrap.wrap(footer, 125)
         height += 14 * (len(notes) - 1)
@@ -44,8 +45,8 @@ class _Svg:
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height:.0f}" width="{WIDTH}" height="{height:.0f}" '
             f'role="img" aria-label="{html.escape(title)}" font-family="{html.escape(FONT)}">',
             f'  <rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1:.0f}" rx="12" fill="{self.ink["card"]}" stroke="{self.ink["line"]}"/>']
-        self.text(24, 32, title, size=15, weight=650)
-        self.text(24, 50, subtitle, color="subtle")
+        self.text(24, 36 if large else 32, title, size=19 if large else 15, weight=650)
+        self.text(24, 59 if large else 50, subtitle, color="subtle", size=14.5 if large else 11.5)
         for i, note in enumerate(notes):
             self.text(24, height - 14 * (len(notes) - i), note, color="subtle", size=10.5)
 
@@ -53,8 +54,8 @@ class _Svg:
         self.lines.append(f'  <text x="{x:.1f}" y="{y:.1f}" font-size="{size}" font-weight="{weight}" text-anchor="{anchor}" '
                           f'fill="{self.ink[color]}" stroke="{self.ink["card"]}" stroke-width="4" paint-order="stroke">{html.escape(value)}</text>')
 
-    def rule(self, x1: float, y1: float, x2: float, y2: float) -> None:
-        self.lines.append(f'  <path d="M{x1:.1f} {y1:.1f}L{x2:.1f} {y2:.1f}" stroke="{self.ink["line"]}"/>')
+    def rule(self, x1: float, y1: float, x2: float, y2: float, color: str = "line") -> None:
+        self.lines.append(f'  <path d="M{x1:.1f} {y1:.1f}L{x2:.1f} {y2:.1f}" stroke="{self.ink[color]}"/>')
 
     def bar(self, path: str, name: str, opacity: float = 1) -> None:
         engine, earlier = _engine(name)
@@ -92,16 +93,18 @@ def _ticks(largest: float) -> list[float]:
     return [round(i * step, 6) for i in range(math.ceil(largest / step * 1.02) + 1)]
 
 
-def _bar(x: float, y: float, width: float, height: float) -> str:
-    """A bar to the right with a rounded end."""
+def _bar(x: float, y: float, width: float, height: float, way: int = 1) -> str:
+    """A bar with a rounded end, to the right or, with -1, to the left."""
     r = min(4.0, width, height / 2)
-    return (f"M{x:.1f} {y:.1f}H{x + width - r:.1f}a{r:.1f} {r:.1f} 0 0 1 {r:.1f} {r:.1f}V{y + height - r:.1f}"
-            f"a{r:.1f} {r:.1f} 0 0 1 {-r:.1f} {r:.1f}H{x:.1f}Z")
+    return (f"M{x:.1f} {y:.1f}H{x + way * (width - r):.1f}a{r:.1f} {r:.1f} 0 0 {int(way > 0)} {way * r:.1f} {r:.1f}V{y + height - r:.1f}"
+            f"a{r:.1f} {r:.1f} 0 0 {int(way > 0)} {-way * r:.1f} {r:.1f}H{x:.1f}Z")
 
 
 def totals(title: str, subtitle: str, footer: str, groups: list[tuple[str, list[tuple[str, str, float]]]], mode: str) -> str:
     """Horizontal bars at one thread count, with the V1 and V2 files of an engine side by side."""
-    left, right, thick = 176, WIDTH - 84, 14
+    # A letter takes about 6.3 of 12 points. The files of a bar stand between the name and the bar.
+    longest = max(len(engine) for _, rows in groups for engine, *_ in rows)
+    left, right, thick = max(176, round(24 + 6.3 * longest + 36)), WIDTH - 84, 14
     ticks = _ticks(max(seconds for _, rows in groups for *_, seconds in rows))
     places, y = [], 72
     for name, rows in groups:
@@ -132,6 +135,82 @@ def totals(title: str, subtitle: str, footer: str, groups: list[tuple[str, list[
         width = seconds / ticks[-1] * (right - left)
         svg.bar(_bar(left, top, width, thick), engine)
         svg.text(left + width + 7, top + 11, f"{seconds:.2f} s" if seconds < 100 else f"{seconds:.0f} s", color="muted")
+    return svg.done()
+
+
+def overview(title: str, subtitle: str, footer: str, groups: list[tuple[str, list[tuple[str, str, float]]]], mode: str) -> str:
+    """The totals of two or three suites beside each other, with one line for each engine. Each suite has its own scale, and every bar its time."""
+    names = list(dict.fromkeys(engine for _, rows in groups for engine, *_ in rows))
+    left = 24 + 7.6 * max(map(len, names)) + 34
+    place = (WIDTH - 16 - left) / len(groups)
+    svg = _Svg(mode, title, subtitle, 108 + 50 * len(names) + 26, footer, large=True)
+    for i, name in enumerate(names):
+        svg.text(24, 131 + 50 * i, name, size=15, weight=650 if name.startswith("Quixote") else 400)
+    for g, (suite, rows) in enumerate(groups):
+        start = left + g * place
+        times = {(engine, files): seconds for engine, files, seconds in rows}
+        svg.text(start, 92, suite, color="muted", size=14.5, weight=650)
+        for i, name in enumerate(names):
+            top = 108 + 50 * i
+            if not any(engine == name for engine, _ in times):
+                svg.text(start, top + 23, "not measured", color="subtle", size=14)
+            for j, files in enumerate(("v1", "v2")):
+                if (seconds := times.get((name, files))) is not None:
+                    width = seconds / max(times.values()) * (place - 86)
+                    svg.text(start - 8, top + 19 * j + 13, files.upper(), color="subtle", size=12, anchor="end")
+                    svg.bar(_bar(start, top + 19 * j, width, 17), name)
+                    svg.text(start + width + 7, top + 19 * j + 13.5, f"{seconds:.1f} s", size=14)
+    return svg.done()
+
+
+def against(title: str, subtitle: str, footer: str, rows: list[tuple[str, str, tuple[float, float] | None]], names: tuple[str, str], mode: str) -> str:
+    """Two engines at several places: on whose side a bar is, that engine is faster, and it says how much less time that one takes.
+
+    A row is a group, a name, and the seconds of the two engines, or none if they take about as long. Groups have a gap between them.
+    """
+    middle, places, y = 450, [], 106
+    for i, row in enumerate(rows):
+        y += 10 if i and row[0] != rows[i - 1][0] else 0
+        places.append(y)
+        y += 36
+    scale = 160 / max(1 - min(times) / max(times) for *_, times in rows if times)
+    svg = _Svg(mode, title, subtitle, y + 34, footer, large=True)
+    for name, side, anchor in ((names[1], -10, "end"), (names[0], 10, "start")):
+        svg.text(middle + side, 92, f"{name} is faster", color="muted", size=14.5, weight=650, anchor=anchor)
+    for (_, label, times), top in zip(rows, places):
+        svg.text(24, top + 16, label, size=15)
+        if times is None:
+            svg.text(middle + 12, top + 16, "about the same", color="muted", size=14.5)
+            continue
+        way, saved = 1 if times[0] < times[1] else -1, 1 - min(times) / max(times)
+        svg.bar(_bar(middle + way, top, max(1.0, saved * scale), 22, way), names[0] if way > 0 else names[1])
+        svg.text(middle + way * (saved * scale + 11), top + 16, f"{saved:.0%} less time", size=14.5, anchor="start" if way > 0 else "end")
+    svg.rule(middle, 100, middle, y - 8, "subtle")
+    return svg.done()
+
+
+def runner_up(title: str, subtitle: str, footer: str, rows: list[tuple[str, str, str, list[tuple[float, str, float]]]], ours: str, mode: str) -> str:
+    """Our time as a part of the time of the next fastest engine, which each cell names. One column for each set of files.
+
+    A row is a group, a name, a second line, and for each set of files our seconds, the other engine and its seconds.
+    """
+    track, columns = 186, (178, 468)
+    places, y = [], 108
+    for i, row in enumerate(rows):
+        y += 8 if i and row[0] != rows[i - 1][0] else 0
+        places.append(y)
+        y += 50
+    svg = _Svg(mode, title, subtitle, y + 30, footer, large=True)
+    for x, files in zip(columns, ("V1 files", "V2 files")):
+        svg.text(x, 92, files, color="muted", size=14.5, weight=650)
+    for (_, name, below, cells), top in zip(rows, places):
+        svg.text(24, top + 14, name, size=15)
+        svg.text(24, top + 33, below, color="subtle", size=13.5)
+        for x, (seconds, other, theirs) in zip(columns, cells):
+            svg.lines.append(f'  <path d="{_bar(x, top, track, 18)}" fill="{svg.ink["subtle"]}" opacity="0.3"/>')
+            svg.bar(_bar(x, top, track * seconds / theirs, 18), ours)
+            svg.text(x + track + 8, top + 14, f"{seconds / theirs - 1:.0%}".replace("-", "\u2212"), size=14.5, weight=650)
+            svg.text(x, top + 33, f"{seconds:.1f} s, {other} {theirs:.1f} s", color="subtle", size=13.5)
     return svg.done()
 
 

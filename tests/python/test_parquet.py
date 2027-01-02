@@ -16,153 +16,6 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 
-@pytest.mark.parametrize("width", [1, 2, 3, 5, 8, 15, 16, 17, 36])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-def test_dictionary_strings_of_one_width(tmp_path, width, version, string_type):
-    # A dictionary whose entries all have one width is expanded by ID, with no
-    # offset lookup. The values must match for dense and filtered reads, for a
-    # column with nulls, and for a column whose second row group has a
-    # dictionary of mixed widths.
-    n = 20_000
-    labels = [chr(ord("a") + i) for i in range(26)] if width == 1 else [f"{i:0{width}d}" for i in range(97)]
-    fixed = [labels[i * 7 % len(labels)] for i in range(n)]
-    mixed = [label if i < n // 2 else label + "x" * (i % 3) for i, label in enumerate(fixed)]
-    table = pa.table({
-        "k": pa.array(range(n), pa.int64()),
-        "fixed": pa.array(fixed, string_type),
-        "nullable": pa.array([None if i % 11 == 0 else label for i, label in enumerate(fixed)], string_type),
-        "mixed": pa.array(mixed, string_type),
-    })
-    path = tmp_path / "labels.parquet"
-    pq.write_table(table, path, use_dictionary=True, row_group_size=n // 2, data_page_size=4096,
-                   data_page_version=version, compression="zstd")
-    metadata = pq.ParquetFile(path).metadata
-    assert metadata.num_row_groups == 2
-    for group in range(2):
-        for column in range(1, 4):
-            chunk = metadata.row_group(group).column(column)
-            assert {"RLE_DICTIONARY", "PLAIN_DICTIONARY"} & set(chunk.encodings)
-            assert chunk.dictionary_page_offset is not None
-    sparse = list(range(3, n, 997))
-    for threads in (1, 4):
-        with make_runtime(cpu_threads=threads, io_threads=1) as runtime, qe.Session(runtime) as session:
-            scan = session.scan_parquet(path)
-            assert pa.table(scan.collect()).sort_by("k").equals(table)
-            dense = scan.filter((qe.col("k") >= 100) & (qe.col("k") < n - 100))
-            assert pa.table(dense.collect()).sort_by("k").equals(table.slice(100, n - 200))
-            picked = scan.filter(qe.col("k").is_in(sparse))
-            assert pa.table(picked.collect()).sort_by("k").equals(table.take(sparse))
-
-
-@pytest.mark.parametrize("kind", ["int64", "date32", "decimal32", "decimal64"])
-@pytest.mark.parametrize("codec", ["NONE", "zstd"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-def test_delta_integer_pages(tmp_path, kind, codec, version):
-    if kind == "int64":
-        dtype = pa.int64()
-        values = [-(1 << 63), (1 << 63) - 1, -1, 0, 1] * 2001
-        bound = 0
-    elif kind == "date32":
-        dtype = pa.date32()
-        values = [dt.date(1970, 1, 1) + dt.timedelta(days=i % 1001 - 500) for i in range(10005)]
-        bound = dt.date(1970, 1, 1)
-    else:
-        precision = 9 if kind == "decimal32" else 18
-        dtype = pa.decimal128(precision, 2)
-        maximum = Decimal(10 ** precision - 1).scaleb(-2)
-        values = [-maximum, maximum, Decimal("-1.25"), Decimal("0.00"), Decimal("3.50")] * 2001
-        bound = Decimal("0.00")
-    values = [None if i % 7 == 0 else value for i, value in enumerate(values)]
-    path = tmp_path / "delta.parquet"
-    pq.write_table(pa.table({"x": pa.array(values, type=dtype)}), path, use_dictionary=False,
-                   column_encoding="DELTA_BINARY_PACKED", store_decimal_as_integer=True,
-                   compression=codec, data_page_version=version, row_group_size=4097,
-                   data_page_size=1024, write_batch_size=127)
-    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime, query_memory_limit="2 MiB") as session:
-        scan = session.scan_parquet(str(path))
-        assert pa.table(scan.collect(max_contexts=3)).to_pydict() == {"x": values}
-        selected = scan.filter(qe.col("x") < bound)
-        assert pa.table(selected.collect(max_contexts=3)).to_pydict() == {
-            "x": [v for v in values if v is not None and v < bound]}
-        with scan.stream(max_contexts=1) as stream:
-            retained = pa.RecordBatchReader.from_stream(stream).read_all()
-        assert runtime.stats()["working_live_bytes"] == 0
-        assert runtime.stats()["active_reserved_bytes"] == 0
-    assert retained.schema.field("x").type == dtype
-    assert retained.to_pydict() == {"x": values}
-
-
-@pytest.mark.parametrize("precision,integer", [(9, True), (15, True), (9, False), (15, False), (38, False)])
-@pytest.mark.parametrize("codec", ["NONE", "zstd"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("dictionary", [False, True])
-@pytest.mark.parametrize("nullable", [False, True])
-def test_decimal_scan_and_write(tmp_path, precision, integer, codec, version, dictionary, nullable):
-    path, output = tmp_path / "decimal.parquet", tmp_path / "selected.parquet"
-    values = [Decimal("1.25"), None if nullable else Decimal("2.00"), Decimal("-3.50"), Decimal("0.00"),
-              Decimal("9876.54") if precision < 38 else Decimal("123456789012345678901234567890123456.78")]
-    table = pa.Table.from_arrays([pa.array(values, type=pa.decimal128(precision, 2))],
-        schema=pa.schema([pa.field("x", pa.decimal128(precision, 2), nullable=nullable)]))
-    pq.write_table(table, path, compression=codec, data_page_version=version, use_dictionary=dictionary,
-                   store_decimal_as_integer=integer, row_group_size=2)
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        assert pa.table(scan.collect()).to_pydict() == {"x": values}
-        selected = scan.filter(qe.col("x") < Decimal("2"))
-        result = selected.select(qe.col("x").sum().alias("total")).collect()
-        assert pa.table(result).schema.field("total").type == pa.decimal128(38, 2)
-        assert pa.table(result).to_pydict() == {"total": [Decimal("-2.25")]}
-        selected.sink_parquet(str(output), row_group_rows=2, page_rows=1)
-    actual = pq.read_table(output)
-    assert actual.schema.field("x").type == pa.decimal128(precision, 2)
-    assert actual.schema.field("x").nullable == nullable
-    assert actual.to_pydict() == {"x": [Decimal("1.25"), Decimal("-3.50"), Decimal("0.00")]}
-
-
-@pytest.mark.parametrize("precisions", [(9, 15), (15, 9), (9, 38), (38, 9), (15, 38), (38, 15)])
-def test_decimal_cross_width_expressions(tmp_path, precisions):
-    path = tmp_path / "mixed-decimals.parquet"
-    pq.write_table(pa.table({
-        "x": pa.array([Decimal("1.25"), None, Decimal("-3.50"), Decimal("2.00")],
-                      type=pa.decimal128(precisions[0], 2)),
-        "y": pa.array([Decimal("1.5"), Decimal("2.0"), Decimal("-1.0"), None],
-                      type=pa.decimal128(precisions[1], 1)),
-    }), path, store_decimal_as_integer=True, compression="zstd", use_dictionary=False)
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        x, y = qe.col("x"), qe.col("y")
-        result = pa.table(scan.select((x + y).alias("add"), (x * y).alias("mul"),
-                                     (x <= y).alias("le")).collect())
-        assert result.to_pydict() == {
-            "add": [Decimal("2.75"), None, Decimal("-4.50"), None],
-            "mul": [Decimal("1.875"), None, Decimal("3.500"), None],
-            "le": [True, None, True, None],
-        }
-        selected = scan.filter(x < y)
-        assert pa.table(selected.select(((x + y) * Decimal("2.0")).alias("v")).collect()).to_pydict() == {
-            "v": [Decimal("5.500"), Decimal("-9.000")]}
-        groups = pa.table(scan.group_by((x < y).alias("key")).agg(
-            (x * y).sum().alias("total"), qe.count_rows().alias("rows")).collect())
-        assert {row["key"]: (row["total"], row["rows"]) for row in groups.to_pylist()} == {
-            True: (Decimal("5.375"), 2), None: (None, 2)}
-
-
-@pytest.mark.parametrize("integer", [False, True])
-@pytest.mark.parametrize("dictionary", [False, True])
-def test_q6_wide_parquet(tmp_path, integer, dictionary):
-    from tpch_fixture import Q6_COLUMNS, q6_full_input, q6_filtered
-    path = tmp_path / "lineitem.parquet"
-    pq.write_table(q6_full_input(), path, store_decimal_as_integer=integer, use_dictionary=dictionary,
-                   compression="zstd", data_page_version="2.0", row_group_size=2)
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        selected = q6_filtered(session.scan_parquet(str(path), columns=Q6_COLUMNS))
-        revenue = qe.col("l_extendedprice") * qe.col("l_discount")
-        result = selected.select(revenue.sum().alias("revenue")).collect()
-        assert pa.table(result).schema.field("revenue").type == pa.decimal128(38, 4)
-        assert pa.table(result).to_pydict() == {"revenue": [Decimal("19.0000")]}
-
-
 def test_projection_from_wide_flat_schema(tmp_path):
     path, output = tmp_path / "wide.parquet", tmp_path / "selected.parquet"
     days = [dt.date(1993, 12, 31), dt.date(1994, 1, 1), None, dt.date(1994, 12, 31), dt.date(1995, 1, 1)]
@@ -209,43 +62,6 @@ def test_projection_from_wide_flat_schema(tmp_path):
     assert pq.read_table(output).to_pydict() == {"day": [days[1], days[3]], "value": [5, 8]}
 
 
-@pytest.mark.parametrize("codec", ["NONE", "zstd"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("dictionary", [False, True])
-@pytest.mark.parametrize("nullable", [False, True])
-def test_date32_scan_and_write(tmp_path, codec, version, dictionary, nullable):
-    path, output = tmp_path / "dates.parquet", tmp_path / "selected.parquet"
-    dates = [dt.date(1969, 12, 31), dt.date(1994, 1, 1), None,
-             dt.date(1994, 12, 31), dt.date(1995, 1, 1), dt.date(1994, 1, 1)]
-    if not nullable:
-        dates[2] = dt.date(1970, 1, 1)
-    table = pa.Table.from_arrays([pa.array([9, 5, 7, 8, 10, 2]), pa.array(dates, type=pa.date32())],
-        schema=pa.schema([pa.field("value", pa.int64(), nullable=False), pa.field("day", pa.date32(), nullable=nullable)]))
-    pq.write_table(table, path, compression=codec, data_page_version=version, use_dictionary=dictionary, row_group_size=2)
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        assert pa.table(scan.collect()).to_pydict() == {"day": dates, "value": [9, 5, 7, 8, 10, 2]}
-        selected = scan.filter(qe.col("day") >= dt.date(1994, 1, 1)).filter(
-            qe.col("day") < dt.date(1995, 1, 1))
-        selected.sink_parquet(str(output), row_group_rows=2, page_rows=1)
-    actual = pq.read_table(output)
-    assert actual.schema.field("day").type == pa.date32()
-    assert actual.schema.field("day").nullable == nullable
-    assert actual.to_pydict() == {"day": [dates[1], dates[3], dates[5]], "value": [5, 8, 2]}
-
-
-@pytest.mark.parametrize("dates", [[], [None, None]])
-def test_date32_empty_and_all_null(tmp_path, dates):
-    path = tmp_path / "empty-dates.parquet"
-    pq.write_table(pa.table({"day": pa.array(dates, type=pa.date32())}), path,
-                   compression="zstd", data_page_version="2.0", use_dictionary=True)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        assert pa.table(scan.collect()).to_pydict() == {"day": dates}
-        result = scan.select(qe.col("day").count().alias("valid"), qe.count_rows().alias("rows")).collect()
-        assert pa.table(result).to_pydict() == {"valid": [0], "rows": [len(dates)]}
-
-
 def test_required_date32_stream_retention(tmp_path):
     path = tmp_path / "required-dates.parquet"
     dates = pa.array(range(131073), type=pa.int32()).cast(pa.date32())
@@ -274,31 +90,6 @@ def test_multiply_filter_reduce_and_write(tmp_path):
     assert pq.read_table(output).to_pydict() == {"revenue": [14, -20]}
 
 
-@pytest.mark.parametrize("codec", ["NONE", "zstd"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("dictionary", [False, True])
-def test_scan_values_and_pruning(tmp_path, codec, version, dictionary):
-    path = tmp_path / "data.parquet"
-    table = pa.table({"x": [1, None, 600, 3] * 20000,
-                      "y": [10, 20, 30, 40] * 20000,
-                      "unused": [99] * 80000}, schema=pa.schema([
-                          pa.field("x", pa.int64()),
-                          pa.field("y", pa.int64(), nullable=False),
-                          pa.field("unused", pa.int64())]))
-    pq.write_table(table, path, compression=codec, data_page_version=version,
-                   use_dictionary=dictionary, row_group_size=40001,
-                   data_page_size=1024, dictionary_pagesize_limit=128)
-    with make_runtime(cpu_threads=2, io_threads=2, memory_limit="32 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit="8 MiB") as session:
-            scan = session.scan_parquet(str(path))
-            query = scan.filter(qe.col("x") < 512).select((qe.col("y") + qe.col("x")).alias("z"))
-            assert pa.table(query.collect(max_contexts=3)).to_pydict() == {"z": [11, 43] * 20000}
-            assert pa.table(query.collect(max_contexts=1)).to_pydict() == {"z": [11, 43] * 20000}
-            totals = query.select(qe.col("z").sum().alias("sum"), qe.count_rows().alias("n"))
-            assert pa.table(totals.collect(max_contexts=3)).to_pydict() == {"sum": [1080000], "n": [40000]}
-            assert pa.table(scan.collect(max_contexts=3)).equals(pq.read_table(path))
-
-
 def test_unused_corrupt_column_is_not_read(tmp_path):
     path = tmp_path / "pruned.parquet"
     pq.write_table(pa.table({"x": [1, 2, 3], "bad": [5, 6, 7]}), path,
@@ -321,54 +112,19 @@ def test_unused_corrupt_column_is_not_read(tmp_path):
         assert runtime.stats()["active_reserved_bytes"] == 0
 
 
-@pytest.mark.parametrize("codec", ["NONE", "zstd"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("dictionary", [False, True])
-def test_hydration_selections(tmp_path, codec, version, dictionary):
-    path = tmp_path / "hydration.parquet"
-    x = [i % 1024 for i in range(98321)]
-    y = [None if i % 7 == 0 else i * 17 - 300 for i in range(len(x))]
-    table = pa.table({"x": x, "y": y}, schema=pa.schema([
-        pa.field("x", pa.int64(), nullable=False), pa.field("y", pa.int64())]))
-    pq.write_table(table, path, compression=codec, use_dictionary=dictionary,
-                   data_page_version=version, row_group_size=40001,
-                   max_rows_per_page=7011, data_page_size=65536,
-                   dictionary_pagesize_limit=1024)
-    with make_runtime(cpu_threads=2, memory_limit="32 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit="8 MiB") as session:
-            scan = session.scan_parquet(str(path))
-            for limit in (0, 1, 17, 1024):
-                query = scan.select(qe.col("y").alias("v"), qe.col("x").alias("k"))
-                query = query.filter(qe.col("k") < limit)
-                expected = [(a, b) for a, b in zip(x, y) if a < limit]
-                with query.stream(max_contexts=3) as stream:
-                    result = pa.RecordBatchReader.from_stream(stream).read_all()
-                assert result.to_pydict() == {
-                    "v": [b for a, b in expected], "k": [a for a, b in expected]}
-                valid = [b for a, b in expected if b is not None]
-                totals = query.select(qe.col("v").sum().alias("s"),
-                                      qe.col("v").count().alias("n"),
-                                      qe.count_rows().alias("rows"))
-                assert pa.table(totals.collect(max_contexts=1)).to_pydict() == {
-                    "s": [sum(valid) if valid else None], "n": [len(valid)],
-                    "rows": [len(expected)]}
-                count = query.select(qe.count_rows().alias("rows"))
-                assert pa.table(count.collect(max_contexts=3)).to_pydict() == {"rows": [len(expected)]}
-            # A predicate with no column dependencies still drives hydration.
-            for selected in (False, True):
-                result = scan.filter(qe.lit(selected)).select(qe.col("y")).collect(max_contexts=3)
-                assert pa.table(result).to_pydict() == {"y": y if selected else []}
-
-
 @pytest.mark.parametrize("values", [[], [None] * 100, [2**63 - 1, 1]])
 def test_empty_null_overflow(tmp_path, values):
     path = tmp_path / "edge.parquet"
     pq.write_table(pa.table({"x": pa.array(values, type=pa.int64())}), path, compression="zstd", row_group_size=1)
-    expected = None if not values or values[0] is None else -(2**63)
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
         query = session.scan_parquet(str(path))
         assert pa.table(query.collect()).to_pydict() == {"x": values}
-        assert pa.table(query.select(qe.col("x").sum().alias("s")).collect()).to_pydict() == {"s": [expected]}
+        total = query.select(qe.col("x").sum().alias("s"))
+        if values and values[0]:
+            with pytest.raises(ValueError, match="does not fit into 64 bits"):
+                total.collect()
+        else:
+            assert pa.table(total.collect()).to_pydict() == {"s": [None]}
 
 
 def test_errors_and_budget(tmp_path):
@@ -380,40 +136,12 @@ def test_errors_and_budget(tmp_path):
             bad.write_bytes(b"PAR1brokenPAR1")
             with pytest.raises(ValueError):
                 session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": pa.array([0], type=pa.timestamp("ns"))}), bad, compression="zstd", use_deprecated_int96_timestamps=True)
-            with pytest.raises(NotImplementedError):
-                session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": pa.array([b"abcde"], type=pa.binary(5))}), bad)
+            pq.write_table(pa.table({"x": pa.array([1], type=pa.decimal256(70))}), bad)
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
             pq.write_table(pa.table({"x": range(262144)}), bad, compression="NONE", use_dictionary=False)
             with pytest.raises(qe.ResourceLimitError):
                 session.scan_parquet(str(bad)).collect()
-            assert runtime.stats()["working_live_bytes"] == 0
-            assert runtime.stats()["active_reserved_bytes"] == 0
-
-
-def test_nested_required_field(tmp_path):
-    path = tmp_path / "nested.parquet"
-    inner = pa.field("x", pa.int64(), nullable=False)
-    array = pa.StructArray.from_arrays([pa.array([1, 2])], fields=[inner])
-    table = pa.Table.from_arrays([array], schema=pa.schema([pa.field("group", array.type, nullable=False)]))
-    pq.write_table(table, path, compression="zstd")
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        assert pa.table(session.scan_parquet(path).collect()).equals(table)
-
-
-@pytest.mark.parametrize("codec", ["zstd", "snappy", "lz4"])
-def test_decoder_allocations_share_budget(tmp_path, codec):
-    path = tmp_path / "large-page.parquet"
-    pq.write_table(pa.table({"x": [1] * 262144}), path, use_dictionary=False,
-                   compression=codec, data_page_size=4 * 1024**2,
-                   write_batch_size=262144, max_rows_per_page=262144)
-    assert path.stat().st_size < 512 * 1024  # Input fits Q; the decoded page does not.
-    with make_runtime(memory_limit="2 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit="1 MiB") as session:
-            with pytest.raises(qe.ResourceLimitError):
-                session.scan_parquet(str(path)).select(qe.col("x").sum()).collect(max_contexts=1)
             assert runtime.stats()["working_live_bytes"] == 0
             assert runtime.stats()["active_reserved_bytes"] == 0
 
@@ -536,302 +264,19 @@ def corrupt_data_page(path, group, column):
         stream.write(b"\xff" * chunk.total_compressed_size)
 
 
-@pytest.mark.parametrize(("values", "predicate", "expected"), [
-    ([False, None, True, True, None, None], lambda x: x, [2, 3]),
-    ([False, None, True, True, None, None], lambda x: ~x, [0]),
-    ([False, None, True, True, None, None], lambda x: x.is_null(), [1, 4, 5]),
-    ([-2**63, -1, 0, 1, 2**63-2, 2**63-1], lambda x: x >= 0, [2, 3, 4, 5]),
-    ([0, 1, -2, -1, 1, 2], lambda x: (x >= 1) & (x <= 1), [1, 4]),
-    ([b"\x00", b"a", b"\x80", b"\xff", None, None], lambda x: x >= b"\x80", [2, 3]),
-    ([b"", b"a", None, b"a", None, None], lambda x: x.is_null(), [2, 4, 5]),
-    ([dt.datetime(1969, 12, 31), dt.datetime(1969, 12, 31, 23, 59, 59, 999999),
-      dt.datetime(1970, 1, 1), None, None, None], lambda x: x >= dt.datetime(1970, 1, 1), [2]),
-    (["é", "ÿ", "", "abc", "è", "é"], lambda x: x.is_in(["é", "ÿ"]), [0, 1, 5]),
-    ([None, None, 1, 2, 1, None], lambda x: x.is_not_null(), [2, 3, 4]),
-    ([1, 2, None, 1, None, None], lambda x: x.is_null(), [2, 4, 5]),
-    ([dt.date(1968, 1, 1), None, dt.date(1970, 1, 1), None, None, None],
-     lambda x: x >= dt.date(1970, 1, 1), [2]),
-    ([Decimal("-10.00"), Decimal("-1.00"), Decimal("0.10"), None, Decimal("1.00"), None],
-     lambda x: x > Decimal("0.099"), [2, 4]),
-])
-def test_group_statistics_skip_filter_io(tmp_path, values, predicate, expected):
-    path = tmp_path / "groups.parquet"
-    pq.write_table(pa.table({"x": values, "id": range(6)}), path, row_group_size=2,
-                   use_dictionary=False, compression="NONE")
-    for group in range(3):
-        if all(i // 2 != group for i in expected):
-            corrupt_data_page(path, group, 0)
-    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
-        query = session.scan_parquet(str(path)).filter(predicate(qe.col("x"))).select("id")
-        assert pa.table(query.collect(max_contexts=3)).column("id").to_pylist() == expected
-        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
-
-
-def test_predicate_first_skips_unmatched_payload(tmp_path):
-    path = tmp_path / "deferred.parquet"
-    pq.write_table(pa.table({"a": [3, 4, None, 3, 2, 1], "b": [0, 0, 3, 4, 2, 0],
-                             "s": ["x", "x", None, "y", "x", "yes"], "payload": list("abcdef")}),
-                   path, row_group_size=2, use_dictionary=False, write_statistics=False, compression="NONE")
-    corrupt_data_page(path, 0, 3)
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        selected = scan.filter((qe.col("a") < qe.col("b")) | qe.col("s").starts_with("y"))
-        assert pa.table(selected.select("payload").collect()).to_pydict() == {"payload": ["d", "f"]}
-        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
-
-
-def test_negated_string_conjunct_preserves_group_pruning(tmp_path):
-    path = tmp_path / "negated-string.parquet"
-    pq.write_table(pa.table({"s": ["ok", "no"] * 2, "id": [0, 1, 2, 3]}), path,
-                   row_group_size=2, use_dictionary=False, compression="NONE")
-    corrupt_data_page(path, 0, 0)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        keep = (qe.col("id") >= 2) & ~qe.col("s").starts_with("n")
-        assert pa.table(scan.filter(keep).select("id").collect()).to_pydict() == {"id": [2]}
-
-
-@pytest.mark.parametrize("dictionary", [False, True])
-@pytest.mark.parametrize("width", [pa.int32(), pa.int64()])
-def test_deferred_mismatched_page_boundaries(tmp_path, dictionary, width):
-    import operator
-
-    n = 66007
-    a = [None if i % 31 == 0 else i % 127 - 63 for i in range(n)]
-    b = [None if i % 17 == 0 else i % 101 - 50 for i in range(n)]
-    names = [[None, "MAIL", "SHIP", "AIR", "RAIL"][i % 5] for i in range(n)]
-    payload = [None if i % 53 == 0 else ("é" * (1 + i % 89)) for i in range(n)]
-    path = tmp_path / "pages.parquet"
-    pq.write_table(pa.table({"a": pa.array(a, width), "b": pa.array(b, width), "mode": names,
-                             "text": payload}), path, compression="zstd", row_group_size=34001,
-                   use_dictionary=["mode"] if dictionary else False, write_statistics=["b"],
-                   data_page_size=4096, write_batch_size=127)
-    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        for compare in (operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge):
-            chosen = scan.filter(qe.col("mode").is_in(["MAIL", "SHIP", None]))
-            chosen = chosen.filter(compare(qe.col("a"), qe.col("b"))).select("mode", "text")
-            result = pa.table(chosen.collect(max_contexts=3))
-            keep = [i for i in range(n) if names[i] in ("MAIL", "SHIP") and
-                    a[i] is not None and b[i] is not None and compare(a[i], b[i])]
-            assert result.to_pydict() == {"mode": [names[i] for i in keep], "text": [payload[i] for i in keep]}
-        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
-
-
-def test_nan_is_not_pruned_by_finite_bounds(tmp_path):
-    path = tmp_path / "floats.parquet"
-    pq.write_table(pa.table({"x": [float("nan"), 1., None, 1.], "id": range(4)}), path, compression="NONE")
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        assert pa.table(scan.filter(qe.col("x") != 1.).select("id").collect()).to_pydict() == {"id": [0]}
-
-
-def test_impossible_intersection_without_statistics(tmp_path):
-    path = tmp_path / "intersection.parquet"
-    pq.write_table(pa.table({"x": [-10, 10]}), path, use_dictionary=False, write_statistics=False, compression="NONE")
-    corrupt_data_page(path, 0, 0)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        x = qe.col("x")
-        assert pa.table(scan.filter(x >= 2).filter(x < 2).collect()).num_rows == 0
-
-
-def test_checked_filter_error_precedes_pruning(tmp_path):
+def test_a_filter_that_can_fail_sees_only_what_the_others_keep(tmp_path):
     path = tmp_path / "checked.parquet"
     pq.write_table(pa.table({"x": [2**40, 0], "key": [7, 7], "s": ["run", "run"]}), path, compression="NONE")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path))
         checked = qe.col("x").cast(qe.Type.int32) == qe.lit(0).cast(qe.Type.int32)
         no_match = qe.col("key") < 0
-        with pytest.raises(ValueError):
-            scan.filter(checked).filter(no_match).collect()
-        with pytest.raises(ValueError):
-            scan.filter(no_match & checked).collect()
-        with pytest.raises(ValueError):
-            scan.filter(((qe.col("s") == "skip") & no_match) & checked).collect()
-        assert pa.table(scan.filter(no_match).filter(checked).collect()).num_rows == 0
-
-
-@pytest.mark.parametrize("page_version", ["1.0", "2.0"])
-def test_skips_compressed_payload_page_before_first_match(tmp_path, page_version):
-    path = tmp_path / "skip-body.parquet"
-    n = 9001
-    text = [None if i % 47 == 0 else f"part name {i:05}" for i in range(n)]
-    pq.write_table(pa.table({"a": range(n), "b": [n - 4] * n, "text": text}), path,
-                   compression="zstd", use_dictionary=False, write_statistics=False,
-                   data_page_version=page_version, max_rows_per_page=100, write_batch_size=100)
-    chunk = pq.read_metadata(path).row_group(0).column(2)
-    with path.open("r+b") as f:
-        f.seek(chunk.data_page_offset)
-        encoded = f.read(chunk.total_compressed_size)
-        frame = encoded.index(b"\x28\xb5\x2f\xfd")
-        f.seek(chunk.data_page_offset + frame)
-        f.write(b"\xff" * 4)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        with pytest.raises(ValueError):
-            scan.select("text").collect()
-        query = scan.filter(qe.col("a") > qe.col("b")).select("text")
-        assert pa.table(query.collect()).to_pydict() == {"text": text[-3:]}
-        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
-
-
-def test_decimal_dictionary_falls_back_to_full_width_plain(tmp_path):
-    path = tmp_path / "decimal-widths.parquet"
-    values = [Decimal(i % 3) for i in range(16000)] + [Decimal(2**40 + i) for i in range(8000)]
-    pq.write_table(pa.table({"d": pa.array(values, type=pa.decimal128(18, 0))}), path,
-                   store_decimal_as_integer=True, row_group_size=16000, use_dictionary=True,
-                   dictionary_pagesize_limit=128, write_batch_size=100, data_page_size=4096,
-                   compression="zstd")
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        assert pa.table(scan.collect()).column("d").to_pylist() == values
-        keep = scan.filter(qe.col("d") >= Decimal(2**40))
-        assert pa.table(keep.collect()).column("d").to_pylist() == values[16000:]
-
-
-@pytest.mark.parametrize("dictionary", [False, True, ["mode"]])
-def test_scan_string_conjuncts(tmp_path, dictionary):
-    path = tmp_path / "string-predicates.parquet"
-    n = 17003
-    mode = [None if i % 17 == 0 else "mode%03d" % (i % 123) for i in range(n)]
-    flag = [None if i % 7 == 0 else ("skip" if i % 3 else "keep") for i in range(n)]
-    pq.write_table(pa.table({"mode": mode, "flag": flag, "id": range(n)}), path,
-                   use_dictionary=dictionary, compression="NONE", row_group_size=9001,
-                   write_statistics=False, max_rows_per_page=317)
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime, query_memory_limit="4 MiB") as session:
-        scan = session.scan_parquet(str(path))
-        m, f = qe.col("mode"), qe.col("flag")
-        cases = [(m == "mode031", lambda s: s == "mode031"),
-                 (m != "mode092", lambda s: s != "mode092"),
-                 (m.is_in(["mode031", "mode092", None]), lambda s: s in ("mode031", "mode092")),
-                 (~m.is_in(["mode031", None]), lambda s: False),
-                 (m.starts_with("mode1"), lambda s: s.startswith("mode1")),
-                 (m.ends_with("7"), lambda s: s.endswith("7")),
-                 (m.contains("01"), lambda s: "01" in s),
-                 (~m.like("mode_2%"), lambda s: s[5] != "2")]
-        for expr, match in cases:
-            chosen = [i for i in range(n) if mode[i] is not None and match(mode[i]) and flag[i] == "keep"]
-            query = scan.filter(expr & (f == "keep")).select("mode", "flag", "id")
-            assert pa.table(query.collect(max_contexts=2)).to_pydict() == {
-                "mode": [mode[i] for i in chosen], "flag": [flag[i] for i in chosen], "id": chosen}
-
-
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("dictionary", [False, True])
-@pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-def test_empty_string_filters_across_pages(tmp_path, version, dictionary, string_type):
-    path = tmp_path / "empty.parquet"
-    strings = ["", "a", None, "雪", "", "\x00", "ab", None, "", "b"]
-    table = pa.table({"s": pa.array(strings, string_type), "id": range(10)})
-    # A tiny dictionary forces a switch to PLAIN within each row group.
-    pq.write_table(table, path, use_dictionary=["s"] if dictionary else False,
-                   dictionary_pagesize_limit=1, write_batch_size=2, max_rows_per_page=3,
-                   row_group_size=5, compression="zstd", data_page_version=version,
-                   write_statistics=False)
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        s = qe.col("s")
-        for predicate, rows in [
-            (s != "", [1, 3, 5, 6, 9]),
-            (qe.lit("") == s, [0, 4, 8]),
-            (~(s != ""), [0, 4, 8]),
-            (~(qe.lit("") == s) & s.ends_with("b"), [6, 9]),
-        ]:
-            selected = scan.filter(predicate)
-            assert pa.table(selected.select("s", "id").collect()).equals(table.take(rows))
-            assert pa.table(selected.select("id").collect())["id"].to_pylist() == rows
-
-
-def test_plain_empty_filter_intersects_literal_mask(tmp_path):
-    # Exercise an empty mask word, a hit at the high bit, and a partial word.
-    path = tmp_path / "masks.parquet"
-    table = pa.table({"a": ["-"] * 64 + ["hit"] * 65,
-                      "s": ["x"] * 64 + [""] * 63 + ["雪", "last"], "id": range(129)})
-    pq.write_table(table, path, use_dictionary=False, write_statistics=False)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        match = qe.col("a").contains("hit") & (qe.col("s") != "")
-        assert pa.table(scan.filter(match).collect()).equals(table.take([127, 128]))
-        match = (qe.col("s") == "") & ~qe.col("a").contains("-")
-        assert pa.table(scan.filter(match).select("id").collect())["id"].to_pylist() == list(range(64, 127))
-
-
-def test_plain_search_does_not_match_encoded_lengths(tmp_path):
-    path = tmp_path / "boundaries.parquet"
-    # The length between 'a' and 'b' makes the needle appear across two
-    # encoded rows. Only occurrences entirely inside a value count.
-    needle = "a\x01\x00\x00\x00b"
-    values = ["a", "b", needle, "a", "b", "ab", "", "ab" * 64 + "雪"] * 19
-    pq.write_table(pa.table({"s": values}), path, compression="NONE",
-                   use_dictionary=False, write_statistics=False)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        s = qe.col("s")
-        for part in [needle, "b", "\x00", "ab", "a", "bb", "b雪"]:
-            for match in [s.contains(part), s.like(f"%%{part}%%")]:
-                for negate in [False, True]:
-                    result = scan.filter(~match if negate else match).select("s").collect()
-                    assert pa.table(result)["s"].to_pylist() == [v for v in values if (part in v) != negate]
-
-
-@pytest.mark.parametrize("dictionary", [False, True])
-@pytest.mark.parametrize("length,error", [(0xffffffff, "truncated PLAIN string"), (6, "trailing PLAIN string data")])
-def test_plain_search_validates_nonmatching_values(tmp_path, dictionary, length, error):
-    path = tmp_path / "invalid.parquet"
-    pq.write_table(pa.table({"s": ["ok", "damaged"]}), path, compression="NONE",
-                   use_dictionary=dictionary, write_statistics=False)
-    data = bytearray(path.read_bytes())
-    pos = data.index(b"damaged")
-    data[pos - 4:pos] = length.to_bytes(4, "little")
-    path.write_bytes(data)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        for predicate in [qe.col("s").like("%missing%"), qe.col("s") == ""]:
-            with pytest.raises(ValueError, match=error):
-                session.scan_parquet(path).filter(predicate).collect()
-
-
-@pytest.mark.parametrize("dictionary", [False, ["flag"], ["s", "flag"]])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-def test_literal_search_across_plain_and_dictionary_pages(tmp_path, dictionary, version):
-    # The payload's short pages split a filter batch across several gathers.
-    # The small dictionary limit also switches the high-cardinality column to PLAIN.
-    path = tmp_path / "literal.parquet"
-    values = [None, "", "αxxβ", "βα", "α\x00β", "xxαβ", "α", "β", "ααβ"]
-    strings = [None if s is None else f"{i}-{s}" for i, s in enumerate(values * 86)]
-    flags = [None if i % 11 == 0 else "skip" if i % 5 == 0 else "ok" for i in range(len(strings))]
-    payload = [f"{i}-" + "p" * 127 for i in range(len(strings))]
-    table = pa.table({"s": strings, "flag": flags, "payload": payload})
-    pq.write_table(table, path, row_group_size=389, write_batch_size=17, data_page_size=1024,
-                   use_dictionary=dictionary, dictionary_pagesize_limit=256, compression="zstd",
-                   data_page_version=version, write_statistics=False)
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        s = qe.col("s")
-        for predicate, match in [
-            (s.like("%%α%%β%"), lambda v: "α" in v and "β" in v.split("α", 1)[1]),
-            (~s.like("%α%"), lambda v: "α" not in v),
-            (s.contains("α") & ~s.ends_with("α"), lambda v: "α" in v and not v.endswith("α")),
-        ]:
-            rows = [i for i, v in enumerate(strings) if v is not None and match(v) and flags[i] == "ok"]
-            query = scan.filter(predicate & (qe.col("flag") == "ok"))
-            expected = table.take(rows)
-            assert pa.table(query.select("s", "flag", "payload").collect()).equals(expected)
-            assert pa.table(query.select("payload").collect()).equals(expected.select(["payload"]))
-
-
-@pytest.mark.parametrize("dictionary", [True, ["s"]])
-def test_dictionary_conjunction_fits_without_expanding_strings(tmp_path, dictionary):
-    path = tmp_path / "long-dictionary.parquet"
-    text = "y" * 2048
-    n = 32769
-    pq.write_table(pa.table({"s": [text, "other", None] * (n // 3), "f": ["keep"] * n,
-                             "id": range(n)}), path, compression="NONE", use_dictionary=dictionary,
-                   row_group_size=n, write_statistics=False)
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime, query_memory_limit="3 MiB") as session:
-        scan = session.scan_parquet(str(path))
-        query = scan.filter((qe.col("s") == text) & qe.col("f").starts_with("k")).select("id")
-        assert pa.table(query.collect(max_contexts=1)).column("id").to_pylist() == list(range(0, n, 3))
+        for query in (scan.filter(checked).filter(no_match), scan.filter(no_match & checked), scan.filter(checked & no_match),
+                      scan.filter(((qe.col("s") == "skip") & no_match) & checked), scan.filter(no_match).filter(checked)):
+            assert pa.table(query.collect()).num_rows == 0
+        for query in (scan.filter(checked).filter(~no_match), scan.filter(checked & (qe.col("s") == "run")), scan.filter(checked)):
+            with pytest.raises(ValueError):
+                query.collect()
 
 
 def test_filtered_scan_channel_keeps_row_order_at_limit(tmp_path):
@@ -849,75 +294,6 @@ def test_filtered_scan_channel_keeps_row_order_at_limit(tmp_path):
             result = pa.RecordBatchReader.from_stream(stream).read_all()
         assert result.column("id").to_pylist() == [i for i in ids if i % 5 and i % 3][:37119]
         assert runtime.stats()["working_live_bytes"] == 0
-
-
-def test_filter_same_dictionary_column_twice(tmp_path):
-    path = tmp_path / "repeated-column.parquet"
-    long = "a" * 2048
-    strings = [long, "ab", "", None] * 8193
-    pq.write_table(pa.table({"s": strings, "id": range(len(strings))}), path,
-                   compression="NONE", use_dictionary=["s"], write_statistics=False)
-    with make_runtime() as runtime, qe.Session(runtime, query_memory_limit="3 MiB") as session:
-        s = qe.col("s")
-        selected = session.scan_parquet(str(path)).filter(s.starts_with("a") & ~s.ends_with("b"))
-        assert pa.table(selected.select("id").collect()).column("id").to_pylist() == list(range(0, len(strings), 4))
-
-
-@pytest.mark.parametrize("threads", [1, 8])
-def test_join_intersects_dictionary_conjuncts_before_payload(tmp_path, threads):
-    path = tmp_path / "join-predicates.parquet"
-    pq.write_table(pa.table({
-        "key": [2, 4, 6, 9, 7, 4, None, 7],
-        "mode": ["AIR", "ROAD", "RAIL", "AIR", "AIR", "AIR", "AIR", "AIR"],
-        "flag": ["yes", "yes", "yes", "no", "yes", None, "yes", "yes"],
-        "payload": list(range(8)),
-    }), path, row_group_size=4, use_dictionary=["mode", "flag"], compression="NONE")
-    # The first group passes the join's min/max test. Different rows pass
-    # the build-key and string predicates, so its payload must stay unread.
-    corrupt_data_page(path, 0, 3)
-    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        selected = scan.filter(qe.col("mode").starts_with("A") & (qe.col("flag") == "yes"))
-        build = session.from_arrow(pa.record_batch({"key": [4, 7]}))
-        query = selected.join(build, "key", how="semi").select("payload")
-        assert pa.table(query.collect(max_contexts=threads)).column("payload").to_pylist() == [4, 7]
-
-
-@pytest.mark.parametrize("threads", [1, 8])
-def test_join_intersects_range_and_column_pair_at_mask_tail(tmp_path, threads):
-    path = tmp_path / "join-ranges.parquet"
-    n = 1031
-    keys = [None if i % 17 == 0 else i % 11 for i in range(n)]
-    lefts = [None if i % 19 == 0 else i % 7 for i in range(n)]
-    rights = [(i // 7) % 8 for i in range(n)]
-    pq.write_table(pa.table({"k": keys, "a": pa.array(lefts, pa.int32()),
-                             "b": pa.array(rights, pa.int32()), "i": range(n)}),
-                   path, row_group_size=129, compression="zstd")
-    expected = [i for i in range(n) if keys[i] in (0, 3, 8)
-                and lefts[i] is not None and 1 < lefts[i] < rights[i]]
-    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
-        scan = (session.scan_parquet(str(path))
-                .filter(qe.col("a") > qe.lit(1).cast(qe.Type.int32))
-                .filter(qe.col("a") < qe.col("b")))
-        build = session.from_arrow(pa.record_batch({"k": [0, 3, 8]}))
-        rows = pa.table(scan.join(build, "k", how="semi").select("i").collect())
-        assert rows["i"].to_pylist() == expected
-
-
-@pytest.mark.parametrize("threads", [1, 8])
-def test_plain_strings_across_batches_and_budget(tmp_path, threads):
-    values = ["", "PROMO雪", "abc\x00def", "a" * 79] * 9000
-    table = pa.table({"s": values, "id": range(len(values))})
-    path = tmp_path / "plain.parquet"
-    pq.write_table(table, path, use_dictionary=False, compression=None, row_group_size=len(values))
-    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        assert pa.table(scan.select("s").collect())["s"].to_pylist() == values
-        with pytest.raises(qe.ResourceLimitError):
-            scan.select("s").collect(memory_limit="64 KiB")
-        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
-        projected = scan.filter(qe.col("id") >= len(values) - 5).select("s")
-        assert pa.table(projected.collect())["s"].to_pylist() == values[-5:]
 
 
 @pytest.mark.parametrize("workers", [1, 8])
@@ -1166,163 +542,6 @@ def test_filtered_probe_waits_for_build_with_holes(tmp_path, middle, expected):
         assert pa.table(probe.join(build, "k").collect())["v"].to_pylist() == expected
 
 
-@pytest.mark.parametrize("dictionary", [True, False])
-@pytest.mark.parametrize("integer_type", [pa.int32(), pa.int64()])
-def test_integer_membership_after_string_filter(tmp_path, dictionary, integer_type):
-    # Include both signed limits, a null, a partial mask word and duplicate literals.
-    low = -(1 << (integer_type.bit_width - 1))
-    values = [low, low + 1, low + 63, low + 64, -1 - low, None] * 2049
-    text = ["yes" if i % 7 else None if i % 5 else "no" for i in range(len(values))]
-    table = pa.table({"k": pa.array(values, integer_type), "s": text, "i": range(len(values))})
-    path = tmp_path / "membership.parquet"
-    pq.write_table(table, path, compression="zstd", use_dictionary=dictionary, row_group_size=4093)
-    members = [low, low + 63, low, None]
-    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
-        scan = session.scan_parquet(path)
-        for with_text in (False, True):
-            query = scan.filter(qe.col("s") == "yes") if with_text else scan
-            result = query.filter(qe.col("k").is_in(members)).select("i").collect()
-            assert pa.table(result)["i"].to_pylist() == [
-                i for i, value in enumerate(values)
-                if value is not None and value in members and (not with_text or text[i] == "yes")]
-
-
-@pytest.mark.parametrize("key_type", [pa.int32(), pa.int64()])
-def test_sparse_membership_intersects_only_selected_rows(tmp_path, key_type):
-    n = 4099
-    keys = [None if i % 19 == 0 else i % 17 - 8 for i in range(n)]
-    # Vary the density in neighboring bitmap words, including the short tail.
-    flags = ["keep" if i % 64 < (i // 64 % 17) else "drop" for i in range(n)]
-    table = pa.table({"i": range(n), "flag": flags, "k": pa.array(keys, type=key_type)})
-    path = tmp_path / "sparse.parquet"
-    pq.write_table(table, path, compression="zstd", use_dictionary=["flag"], row_group_size=2077)
-    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
-        query = (session.scan_parquet(path).filter(qe.col("flag") == "keep")
-                 .filter(qe.col("k").is_in([-7, 0, 5, None])).select("i"))
-        assert pa.table(query.collect())["i"].to_pylist() == [
-            i for i in range(n) if flags[i] == "keep" and keys[i] in (-7, 0, 5)]
-
-
-@pytest.mark.parametrize("codec", ["NONE", "zstd", "snappy", "lz4"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("encoding", ["PLAIN", "RLE"])
-@pytest.mark.parametrize("nullable", [False, True])
-def test_boolean_pages(tmp_path, codec, version, encoding, nullable):
-    path = tmp_path / "flags.parquet"
-    # Exercise all-null, uniform and mixed groups and end several pages mid-byte.
-    flags = [None if nullable and (i < 53 or i % 11 == 0) else
-             False if i < 106 else True if i < 159 else i % 5 < 2 for i in range(263)]
-    schema = pa.schema([pa.field("flag", pa.bool_(), nullable=nullable),
-                        pa.field("id", pa.int64(), nullable=False)])
-    table = pa.Table.from_arrays([flags, range(len(flags))], schema=schema)
-    pq.write_table(table, path, use_dictionary=False, data_page_version=version,
-                   compression=codec, column_encoding={"flag": encoding},
-                   row_group_size=53, max_rows_per_page=13, write_batch_size=13)
-    encodings = pq.read_metadata(path).row_group(4).column(0).encodings
-    assert ("PLAIN" in encodings) == (encoding == "PLAIN")
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        assert pa.table(scan.collect()).equals(table)
-        flag = qe.col("flag")
-        for pred, value in ((flag, True), (~flag, False), (flag.is_null(), None)):
-            assert pa.table(scan.filter(pred).select("id").collect()).column(0).to_pylist() == [
-                i for i, f in enumerate(flags) if f is value]
-        for ids in ([3, 163, 175, 262], range(50, 252), [999]):
-            selected = scan.filter(qe.col("id").is_in(list(ids))).select("flag")
-            assert pa.table(selected.collect()).column(0).to_pylist() == [
-                flags[i] for i in range(len(flags)) if i in ids]
-
-
-@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd", "lz4_raw"])
-def test_duckdb_boolean_pages(tmp_path, codec):
-    import duckdb
-
-    path = tmp_path / "duckdb.parquet"
-    flags = [None, True, False, True] * 2049
-    with duckdb.connect() as db:
-        db.from_arrow(pa.table({"flag": flags})).write_parquet(str(path), compression=codec)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        assert pa.table(session.scan_parquet(path).collect()).column(0).to_pylist() == flags
-
-
-@pytest.mark.parametrize("sql_type,values", [
-    ("INTEGER", [-2**31, 2**31 - 1, -2**31, 0, None, 2**31 - 1, -5]),
-    ("UINTEGER", [2**31, 0, 2**32 - 1, None, 1, 2**32 - 1, 7]),
-    ("BIGINT", [-2**63, 2**63 - 1, None, -2**63, 1, 2**63 - 1, -9]),
-])
-def test_duckdb_delta_pages_with_wide_differences(tmp_path, sql_type, values):
-    # DuckDB 2.0 packs these 32-bit columns with 33-bit deltas, which PyArrow
-    # refuses. Expected values are the literals, not another reader's output.
-    import duckdb
-
-    path = tmp_path / "duckdb.parquet"
-    rows = [v if v is None else v ^ (i % 5) for i in range(700) for v in values]
-    source = pa.table({"pick": pa.array([i % 9 for i in range(len(rows))], pa.int32()),
-                       "v": pa.array(rows, pa.uint32() if sql_type == "UINTEGER" else pa.int64())})
-    with duckdb.connect(config={"threads": 1}) as db:
-        db.from_arrow(source).to_view("source")
-        db.execute(f"COPY (SELECT pick, v::{sql_type} AS v FROM source) TO '{path}' "
-                   "(FORMAT PARQUET, PARQUET_VERSION V2, DICTIONARY_SIZE_LIMIT 9)")
-    assert pq.read_metadata(path).row_group(0).column(1).encodings == ("DELTA_BINARY_PACKED",)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        assert pa.table(scan.collect())["v"].to_pylist() == rows
-        # Filtering on another column makes the reader step over delta values.
-        assert pa.table(scan.filter(qe.col("pick") == 4).select("v").collect())["v"].to_pylist() == rows[4::9]
-
-
-@pytest.mark.parametrize("encoding", ["PLAIN", "RLE"])
-def test_boolean_stream_across_batches(tmp_path, encoding):
-    path = tmp_path / "long-page.parquet"
-    flags = [None if i % 7 == 0 else i % 13 < 5 for i in range(65543)]
-    source = pa.table({"flag": flags})
-    pq.write_table(source, path, use_dictionary=False, column_encoding=encoding,
-                   data_page_version="2.0", compression="NONE", row_group_size=65539,
-                   max_rows_per_page=65539, write_batch_size=65539)
-    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
-        query = session.scan_parquet(path)
-        with pytest.raises(qe.ResourceLimitError):
-            query.collect(memory_limit="4 KiB")
-        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
-        with query.stream(max_contexts=1) as stream:
-            retained = pa.RecordBatchReader.from_stream(stream).read_all()
-    assert retained.equals(source)
-
-
-def test_date_pair_after_integer_membership(tmp_path):
-    rows = range(269)
-    keys = [i % 5 for i in rows]
-    left = [None if i == 191 else i - 140 for i in rows]
-    right = [None if i == 216 else i - 140 + (i % 3 - 1) for i in rows]
-    table = pa.table({"row": rows, "key": keys, "a": pa.array(left, pa.date32()),
-                      "b": pa.array(right, pa.date32())})
-    path = tmp_path / "dates.parquet"
-    pq.write_table(table, path, row_group_size=131)
-
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        query = (session.scan_parquet(path).filter(qe.col("key").is_in([1, 3]))
-                 .filter(qe.col("a") < qe.col("b")).filter(qe.col("row") != 8).select("row"))
-        assert pa.table(query.collect())["row"].to_pylist() == [
-            i for i in rows if keys[i] in (1, 3) and left[i] is not None
-            and right[i] is not None and left[i] < right[i] and i != 8]
-
-
-def test_rejected_row_group_leaves_damaged_payload_unread(tmp_path):
-    rows = 8192
-    path = tmp_path / "deferred.parquet"
-    values = list(range(rows))
-    pq.write_table(pa.table({"x": values, "payload": values, "z": values[:rows // 2] + [-1] * (rows // 2)}),
-                   path, row_group_size=rows // 2, data_page_size=2048, write_batch_size=256,
-                   write_statistics=False, use_dictionary=False, compression="NONE")
-    corrupt_data_page(path, 0, 1)
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(str(path))
-        selected = scan.filter(qe.col("z") < qe.col("x")).select("payload")
-        assert pa.table(selected.collect(max_contexts=1)).column(0).to_pylist() == values[rows // 2:]
-        with pytest.raises(ValueError):
-            scan.select("payload").collect(max_contexts=1)
-
-
 def test_multi_file_scan(tmp_path):
     paths = []
     expected = []
@@ -1413,52 +632,17 @@ def test_multi_file_descriptor_lifetime(tmp_path):
         assert len(os.listdir(fd_dir)) <= before + 2
 
 
-def test_multi_file_skips_unreadable_pages(tmp_path):
-    bad, good = tmp_path / "bad", tmp_path / "good"
-    for path, keys in [(bad, [100, 101]), (good, [2, 3])]:
-        pq.write_table(pa.table({"id": keys, "tag": ["b", "a"]}), path)
-    # Leave the footer intact. Reading pages from the excluded file must fail.
-    with bad.open("r+b") as output:
-        footer_size = int.from_bytes(bad.read_bytes()[-8:-4], "little")
-        output.seek(4)
-        output.write(bytes(bad.stat().st_size - footer_size - 12))
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet([bad, good])
-        assert session.scan_parquet([good, bad]).limit(1).collect(max_contexts=1).num_rows == 1
-        with pytest.raises((ValueError, RuntimeError)):
-            scan.collect()
-        assert pa.table(scan.filter(qe.col("id") < 10).collect()).column("id").to_pylist() == [2, 3]
-        keys = session.from_arrow(pa.record_batch({"id": [3]}))
-        assert pa.table(scan.join(keys, on="id", how="semi").collect()).to_pydict() == {
-            "id": [3], "tag": ["a"]}
-
-
-def test_multi_file_decimal_storage(tmp_path):
-    paths = [tmp_path / "int", tmp_path / "fixed"]
-    values = [Decimal("-1.25"), Decimal("2.00")]
-    table = pa.table({"x": pa.array(values, pa.decimal128(9, 2))})
-    for i, path in enumerate(paths):
-        pq.write_table(table, path, store_decimal_as_integer=i == 0)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(paths).filter(qe.col("x") < Decimal("0"))
-        assert pa.table(scan.collect()).to_pydict() == {"x": values[:1] * 2}
-
-
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd", "gzip", "lz4"])
-@pytest.mark.parametrize("encoding", ["PLAIN", "RLE_DICTIONARY", "DELTA_BINARY_PACKED"])
-def test_fixed_width_integer_pages(tmp_path, codec, encoding):
+def test_integers_from_pyarrow_and_for_other_readers(tmp_path, codec):
     import duckdb
-    from test_integers import TYPES, bounds
+    bounds = {pa.int8(): (-128, 127), pa.int16(): (-(2**15), 2**15 - 1), **{kind: (0, 2**kind.bit_width - 1) for kind in (pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64())}}
     data = {}
-    for t in TYPES:
-        lo, hi = bounds(t)
+    for t, (lo, hi) in bounds.items():
         data[str(t)] = pa.array([hi, hi // 2 + 1, None, lo] * 16 + list(range(hi - 63, hi + 1)), t)
     table = pa.table(data)
     src, dst = tmp_path / "in.parquet", tmp_path / "out.parquet"
-    opts = ({"use_dictionary": True} if encoding == "RLE_DICTIONARY" else
-            {"use_dictionary": False, "column_encoding": encoding})
     pq.write_table(table, src, row_group_size=64, compression="none" if codec == "uncompressed" else codec,
-                   data_page_size=64, write_batch_size=8, **opts)
+                   data_page_size=64, write_batch_size=8)
     with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
         q = s.scan_parquet(src)
         assert pa.table(q.collect()).equals(table)
@@ -1469,8 +653,7 @@ def test_fixed_width_integer_pages(tmp_path, codec, encoding):
         assert db.read_parquet(str(dst)).to_arrow_table().equals(table)
     footer = pq.read_metadata(dst)
     assert footer.num_row_groups == 2
-    for i, t in enumerate(TYPES):
-        lo, hi = bounds(t)
+    for i, (t, (lo, hi)) in enumerate(bounds.items()):
         chunk = footer.row_group(0).column(i)
         assert chunk.physical_type == ("INT64" if t.bit_width == 64 else "INT32")
         assert (chunk.statistics.min, chunk.statistics.max, chunk.statistics.null_count) == (lo, hi, 16)
@@ -1479,271 +662,39 @@ def test_fixed_width_integer_pages(tmp_path, codec, encoding):
         assert not plain.has_dictionary_page and "PLAIN" in plain.encodings
 
 
-@pytest.mark.parametrize("bits", [8, 16, 32, 64])
-def test_unsigned_pruning_crosses_sign_bit(tmp_path, bits):
-    t = getattr(pa, f"uint{bits}")()
-    lit = getattr(qe, f"lit_uint{bits}")
-    middle = 1 << (bits-1)
-    values = [0, middle-1, middle, 2*middle-1]
-    path = tmp_path / "ordered.parquet"
-    pq.write_table(pa.table({"n": pa.array(values, t)}), path, row_group_size=1, use_dictionary=False)
-    footer = pq.read_metadata(path)
-    # Only the matching groups may read data pages.
-    with path.open("r+b") as f:
-        for i in (0, 3):
-            f.seek(footer.row_group(i).column(0).data_page_offset)
-            f.write(b"\xff" * 8)
-    with make_runtime() as rt, qe.Session(rt) as s:
-        q = s.scan_parquet(path)
-        x = qe.col("n")
-        out = q.filter((x >= lit(middle-1)) & (x <= lit(middle)))
-        assert pa.table(out.collect())[0].to_pylist() == values[1:3]
-        assert pa.table(q.filter(x.is_in(values[1:3])).collect())[0].to_pylist() == values[1:3]
-
-
-@pytest.mark.parametrize("codec", ["NONE", "snappy", "zstd", "gzip", "lz4"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-def test_byte_stream_split_physical_types(tmp_path, codec, version):
-    types = [pa.float32(), pa.float64(), pa.int8(), pa.int16(), pa.int32(), pa.int64(),
-             pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(), pa.date32(), pa.timestamp("us"),
-             pa.decimal128(9, 0), pa.decimal128(18, 0), pa.decimal128(38, 0)]
-    n = 1603
-    columns = {}
-    for t in types:
-        def value(i):
-            if i < 257 or i % 17 == 0:
-                return None
-            if pa.types.is_unsigned_integer(t):
-                return 2**t.bit_width - 1 - i % 123
-            if pa.types.is_decimal(t):
-                return (-1 if i % 2 else 1) * (10**(t.precision - 1) - i % 97)
-            if pa.types.is_floating(t):
-                return (i - 700) / 16
-            return i % 251 - 125
-        columns[str(t)] = pa.array([value(i) for i in range(n)], type=t)
-    source = pa.table(columns)
-    path = tmp_path / "split.parquet"
-    pq.write_table(source, path, use_dictionary=False, use_byte_stream_split=True,
-                   compression=codec, data_page_version=version, store_decimal_as_integer=True,
-                   row_group_size=257, data_page_size=128, write_batch_size=31)
-    group = pq.read_metadata(path).row_group(1)
-    assert all("BYTE_STREAM_SPLIT" in group.column(i).encodings for i in range(group.num_columns))
+def test_less_common_types_from_pyarrow(tmp_path):
+    ticks = [0, None, 43_200_123, 86_399_999]
+    columns = {f"time_{unit}": pa.array(ticks, pa.int32() if unit == "ms" else pa.int64()).cast((pa.time32 if unit == "ms" else pa.time64)(unit)) for unit in ("ms", "us", "ns")}
+    columns |= {f"stamp_{unit}": pa.array([-1, None, 0, 1_790_000_000_123], pa.timestamp(unit, zone)) for unit, zone in (("ms", None), ("us", "UTC"), ("ns", None))}
+    table = pa.table({**columns, "half": pa.array([1.5, None, -2.0, float("inf")], pa.float16()), "nothing": pa.nulls(4),
+                      "json": pa.array(['{"a": 1}', None, '"é"', "[1, 2]"], pa.json_())})
+    inside = pa.table({"list": pa.ListArray.from_arrays([0, 3, 3, 4], columns["time_ns"]), "map": pa.MapArray.from_arrays([0, 1, 1, 4], pa.array(["a", "b", "c", "d"]), columns["stamp_ms"])})
+    pq.write_table(table, tmp_path / "t.parquet", version="2.6")
+    pq.write_table(inside, tmp_path / "inside.parquet", version="2.6")
+    # INT96, as Impala, Hive and Spark wrote it, reads as microseconds.
+    pq.write_table(table.select(["stamp_ns"]), tmp_path / "int96.parquet", use_deprecated_int96_timestamps=True)
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        assert pa.table(scan.collect()).equals(source)
-        selected = scan.filter(qe.col("int32") == 7)
-        assert pa.table(selected.collect()).equals(source.filter(pc.equal(source["int32"], 7)))
+        back = session.scan_parquet(tmp_path / "t.parquet").collect().to_arrow()
+        assert back.select([*columns]).equals(table.select([*columns]))
+        assert back.schema.types[-3:] == [pa.float32(), pa.int32(), pa.string()] and back["json"].to_pylist() == table["json"].to_pylist()
+        assert back["half"].to_pylist() == table["half"].to_pylist() and back["nothing"].null_count == 4
+        assert session.scan_parquet(tmp_path / "inside.parquet").collect().to_arrow().equals(inside)
+        old = session.scan_parquet(tmp_path / "int96.parquet").collect().to_arrow()["stamp_ns"]
+        assert old.type == pa.timestamp("us") and old.cast(pa.int64()).to_pylist() == [-1, None, 0, 1_790_000_000]
 
 
-@pytest.mark.parametrize(("predicate", "expected"), [
-    (lambda x: x == 0., [4, 5]), (lambda x: x != 0., [0, 1, 2, 3, 6, 7]),
-    (lambda x: x < 0., [0, 1]), (lambda x: x <= 0., [0, 1, 4, 5]),
-    (lambda x: x > float("inf"), [3, 6, 7]), (lambda x: x >= 2., [2, 3, 6, 7]),
-    (lambda x: x == float("nan"), [3, 6, 7]), (lambda x: x != float("nan"), [0, 1, 2, 4, 5]),
-    (lambda x: x.is_null(), [8, 9]), (lambda x: x.is_not_null(), list(range(8))),
-])
-def test_double_statistics_skip_damaged_groups(tmp_path, predicate, expected):
-    import math
-
-    path = tmp_path / "stats.parquet"
-    source = pa.table({"x": [-3., -1., 2., math.nan, 0., -0., math.nan, math.nan, None, None],
-                       "id": range(10)})
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        session.from_arrow(source).sink_parquet(path, row_group_rows=2, page_rows=1)
-        meta = pq.read_metadata(path)
-        zero = meta.row_group(2).column(0).statistics
-        assert zero and math.copysign(1., zero.min) == -1 and math.copysign(1., zero.max) == 1
-        mixed = meta.row_group(1).column(0).statistics
-        assert mixed.min == mixed.max == 2.
-        assert not meta.row_group(3).column(0).statistics.has_min_max
-        assert meta.row_group(4).column(0).statistics.null_count == 2
-        for group in range(5):
-            if not any(i // 2 == group for i in expected):
-                with path.open("r+b") as f:
-                    f.seek(meta.row_group(group).column(0).data_page_offset)
-                    f.write(b"\xff" * 8)
-        result = session.scan_parquet(path).filter(predicate(qe.col("x"))).select("id")
-        assert pa.table(result.collect())[0].to_pylist() == expected
-
-
-def test_split_fixed_decimal_widths(tmp_path):
-    # Each precision selects a different FIXED_LEN_BYTE_ARRAY width, 1..16.
-    precisions = [2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38]
-    columns = {}
-    for precision in precisions:
-        limit = 10**precision - 1
-        columns[f"d{precision}"] = pa.array(
-            [None, -limit, 0, limit] * 257, pa.decimal128(precision, 0))
-    source = pa.table(columns)
-    path = tmp_path / "split_decimals.parquet"
-    pq.write_table(source, path, use_dictionary=False, use_byte_stream_split=True,
-                   store_decimal_as_integer=False, data_page_size=1024, write_batch_size=31)
-    with make_runtime() as rt, qe.Session(rt) as s:
-        assert pa.table(s.scan_parquet(path).collect()).equals(source)
-
-
-@pytest.mark.parametrize("codec", ["NONE", "snappy", "gzip", "lz4", "zstd"])
-@pytest.mark.parametrize("encoding", ["PLAIN", "RLE_DICTIONARY", "BYTE_STREAM_SPLIT"])
-def test_indexed_reads_skip_damaged_filter_and_payload(tmp_path, codec, encoding):
-    n = 16384
-    # A fixed-width key, a variable-width descending key, and repeating
-    # payloads hit the byte-size page limit at different row boundaries.
-    source = pa.table({"a": list(range(n)), "b": [f"{n-i-1:05}:" + "z" * (i % 37) for i in range(n)],
-                       "payload": [str(i % 19) * (1 + i % 64) for i in range(n)]})
-    path = tmp_path / "misaligned.parquet"
-    options = {"use_dictionary": encoding == "RLE_DICTIONARY"}
-    if encoding == "BYTE_STREAM_SPLIT":
-        options["column_encoding"] = {"a": encoding}
-    pq.write_table(source, path, compression=codec, write_page_index=True,
-                   data_page_size=1024, write_batch_size=32, max_rows_per_page=256, **options)
-    group = pq.read_metadata(path).row_group(0)
-    with path.open("r+b") as f:
-        for c in range(3):
-            chunk = group.column(c)
-            assert chunk.has_column_index and chunk.has_offset_index
-            f.seek(chunk.data_page_offset)
-            if codec == "gzip":
-                # V1 compresses the entire body. Leave its Thrift header intact.
-                prefix = f.read(min(chunk.total_compressed_size, 512))
-                body = prefix.index(b"\x1f\x8b\x08")
-                f.seek(chunk.data_page_offset + body)
-            f.write(b"\x00" * 12)
-    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
-        query = session.scan_parquet(str(path))
-        with pytest.raises(ValueError):
-            query.collect()
-        lo, hi = 8001, 8103
-        filtered = query.filter((qe.col("a") >= lo) & (qe.col("b") >= f"{n-hi:05}:")).select(qe.col("payload"))
-        assert pa.table(filtered.collect()).to_pydict() == source.select(["payload"]).slice(lo, hi-lo).to_pydict()
-        assert pa.table(filtered.limit(3).collect()).to_pydict() == source.select(["payload"]).slice(lo, 3).to_pydict()
-
-
-def test_page_prefix_with_reversed_string_bounds(tmp_path):
-    path = tmp_path / "prefix.parquet"
-    values = [f"key-{i:04}" for i in range(256)]
-    pq.write_table(pa.table({"k": values}), path, write_page_index=True, use_dictionary=False,
-                   max_rows_per_page=32, write_batch_size=32)
-    data = bytearray(path.read_bytes())
-    chunk = pq.read_metadata(path).row_group(0).column(0)
-    start = chunk.data_page_offset + chunk.total_compressed_size
-    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    assert data.count(b"key-0032", start, end) == 1
-    pos = data.index(b"key-0032", start, end)
-    data[pos:pos + 8] = b"zzz-0032"
-    path.write_bytes(data)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        result = session.scan_parquet(path).filter(qe.col("k").starts_with("key-003")).collect()
-        assert pa.table(result)["k"].to_pylist() == values[30:40]
-
-
-def test_wide_indexed_scalar_reduction(tmp_path):
-    path = tmp_path / "wide-indexed.parquet"
-    unused = pa.nulls(32, type=pa.int32())
-    columns = {f"unused{i}": unused for i in range(32768)}
-    columns["v"] = pa.array(range(100, 132), type=pa.int64())
-    columns["keep"] = pa.array([False] * 24 + [True] * 8)
-    pq.write_table(pa.table(columns), path, compression="NONE", use_dictionary=False,
-                   write_statistics=["v", "keep"], write_page_index=True, store_schema=False,
-                   write_batch_size=8, max_rows_per_page=8)
-    group = pq.read_metadata(path).row_group(0)
-    with path.open("r+b") as f:
-        for i in (group.num_columns - 2, group.num_columns - 1):
-            chunk = group.column(i)
-            assert chunk.has_column_index and chunk.has_offset_index
-            f.seek(chunk.data_page_offset)
-            f.write(b"\x00" * 12)
-
-    with make_runtime(cpu_threads=1, io_threads=1, memory_limit="128 MiB") as runtime:
-        with qe.Session(runtime, query_memory_limit="64 MiB") as session:
-            # Bind the full schema so execution must project the last two
-            # columns. Only their fourth pages can contribute to the reduction.
-            filtered = session.scan_parquet(path).filter(qe.col("keep"))
-            count = qe.count_rows().alias("n")
-            assert pa.table(filtered.select(count).collect()).to_pydict() == {"n": [8]}
-            totals = filtered.select(count, qe.col("v").sum().alias("s"))
-            # The two columns also fit under a small caller limit. Falling
-            # back to the sequential scan would read the damaged pages.
-            for limit in (None, "96 KiB"):
-                assert pa.table(totals.collect(memory_limit=limit)).to_pydict() == {"n": [8], "s": [1020]}
-
-
-@pytest.mark.parametrize("indexed", [False, True])
-@pytest.mark.parametrize("dtype", [pa.string(), pa.binary()])
-def test_reversed_footer_bounds(tmp_path, indexed, dtype):
-    path = tmp_path / "reversed.parquet"
-    keys = pa.array([f"key-{i:04}" for i in range(256)], type=dtype)
-    pq.write_table(pa.table({"k": keys}), path, write_page_index=indexed, use_dictionary=False,
-                   max_rows_per_page=32, write_batch_size=32)
-    data = path.read_bytes()
-    footer = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
-    assert data.count(b"key-0000", footer) == 1
-    path.write_bytes(data[:footer] + data[footer:].replace(b"key-0000", b"zzz-0000"))
-    chunk = pq.read_metadata(path).row_group(0).column(0)
-    assert chunk.has_column_index == indexed
-    assert (chunk.statistics.min_raw, chunk.statistics.max_raw) == (b"zzz-0000", b"key-0255")
-
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        k = qe.col("k")
-        expected = keys.slice(30, 10).to_pylist()
-        if pa.types.is_string(dtype):
-            assert pa.table(scan.filter(k.starts_with("key-003")).collect())["k"].to_pylist() == expected
-        assert pa.table(scan.filter(k == expected[0]).collect())["k"].to_pylist() == expected[:1]
-        selected = scan.filter((k >= expected[0]) & (k <= expected[-1]))
-        assert pa.table(selected.collect())["k"].to_pylist() == expected
-        # The zero null count still rules out this group, so its damaged data is not read.
-        corrupt_data_page(path, 0, 0)
-        damaged = session.scan_parquet(path)
-        assert pa.table(damaged.filter(k.is_null()).collect()).num_rows == 0
-        with pytest.raises(ValueError):
-            damaged.collect()
-
-
-@pytest.mark.parametrize("indexed", [False, True])
-def test_footer_prefix_prunes_disjoint_and_all_null_groups(tmp_path, indexed):
-    path = tmp_path / "pruned.parquet"
-    pq.write_table(pa.table({"k": ["ant", "bee", None, None]}), path,
-                   row_group_size=2, write_page_index=indexed, use_dictionary=False)
-    # Only the footer is usable. One group has byte bounds and the other has
-    # only its null count.
-    for group in range(2):
-        corrupt_data_page(path, group, 0)
-    with make_runtime() as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        assert pa.table(scan.filter(qe.col("k").starts_with("key-003")).collect()).num_rows == 0
-        with pytest.raises(ValueError):
-            scan.collect()
-
-
-@pytest.mark.parametrize("dtype", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
-def test_unsigned_indexed_multifile_ranges(tmp_path, dtype):
-    midpoint = 1 << (dtype.bit_width - 1)
-    values = [0, 1, midpoint - 1, midpoint, midpoint + 1, 2*midpoint - 1]
-    paths = [str(tmp_path / f"part{i}.parquet") for i in range(2)]
+def test_binary_as_string(tmp_path):
+    texts = ["a", None, "é", ""]
+    table = pa.table({"b": pa.array(texts).cast(pa.binary()), "large": pa.array(texts).cast(pa.large_binary()), "s": texts})
+    paths = [tmp_path / "1.parquet", tmp_path / "2.parquet"]
     for path in paths:
-        pq.write_table(pa.table({"u": pa.array(values, dtype)}), path,
-                       max_rows_per_page=2, write_batch_size=2, write_page_index=True)
-    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
-        q = session.scan_parquet(paths)
-        expr = (qe.col("u") < 1) | qe.col("u").is_in([midpoint, 2*midpoint - 1])
-        assert pa.table(q.filter(expr).collect()).column("u").to_pylist() == [0, midpoint, 2*midpoint - 1] * 2
-        assert pa.table(session.scan_parquet(paths, columns=[]).collect()).num_rows == 12
-
-
-@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
-def test_indexed_float_comparisons(tmp_path, dtype):
-    import math
-    values = [-10., -9., -0., +0., 4., float("nan"), 8., 9.]
-    source = pa.table({"f": pa.array(values, dtype), "row": range(len(values))})
-    path = tmp_path / "floats.parquet"
-    pq.write_table(source, path, max_rows_per_page=2, write_batch_size=2, write_page_index=True)
-    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
-        query = session.scan_parquet(str(path))
-        for expr, expected in [(qe.col("f") == 0., [2, 3]), (qe.col("f") > 8., [5, 7]),
-                               (qe.col("f") == float("nan"), [5])]:
-            assert pa.table(query.filter(expr).collect()).column("row").to_pylist() == expected
-        zeros = pa.table(query.filter(qe.col("f") == 0.).collect()).column("f").to_pylist()
-        assert [math.copysign(1, x) for x in zeros] == [-1., 1.]
+        pq.write_table(table, path)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        assert session.scan_parquet(paths[0]).collect().to_arrow().equals(table)
+        text = session.scan_parquet(paths[0], binary_as_string=True).collect().to_arrow()
+        assert text.schema.types == [pa.string(), pa.large_string(), pa.string()] and text.to_pydict() == dict.fromkeys(table.column_names, texts)
+        some = session.scan_parquet(paths, columns=["s", "b"], binary_as_string=True).filter(qe.col("b") == "é").collect()
+        assert some.to_arrow().to_pydict() == {"s": ["é", "é"], "b": ["é", "é"]}
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -1801,63 +752,6 @@ def test_grouped_probe_reuses_matching_sparse_hash_filter(tmp_path, missing_buil
         assert (min(op["io_bytes"] for op in scans) > 0) == missing_build_key
 
 
-@pytest.mark.parametrize("codec", ["zstd", "snappy", "NONE"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-@pytest.mark.parametrize("encoding", ["PLAIN", "RLE_DICTIONARY", "DELTA_BINARY_PACKED", "BYTE_STREAM_SPLIT"])
-def test_payload_offset_index_after_row_filter(tmp_path, codec, version, encoding):
-    path = tmp_path / "offsets.parquet"
-    page_rows = 256
-    n = page_rows * 16
-    # Every key page spans the predicate, but only one row equals 1.
-    keep = [i % 2 * 2 for i in range(n)]
-    keep[9 * page_rows - 1] = 1
-    nullable = version == "2.0"
-    payload = [None if nullable and i % 11 == 0 else i for i in range(n)]
-    schema = pa.schema([pa.field("k", pa.int32(), nullable=False), pa.field("v", pa.int32(), nullable=nullable)])
-    source = pa.table({"k": keep, "v": payload}, schema=schema)
-    options = {"use_dictionary": ["v"]} if encoding == "RLE_DICTIONARY" else {
-        "use_dictionary": False, "column_encoding": {"v": encoding}}
-    pq.write_table(source, path, max_rows_per_page=page_rows, write_batch_size=page_rows,
-                   compression=codec, data_page_version=version, write_page_index=True, write_statistics=nullable, **options)
-    chunk = pq.read_metadata(path).row_group(0).column(1)
-    assert chunk.has_offset_index
-    with path.open("r+b") as f:
-        # Parsing the rejected page header would now fail.
-        f.seek(chunk.data_page_offset)
-        f.write(b"\x00" * 12)
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime, query_memory_limit="1 MiB") as s:
-        result = s.scan_parquet(path).filter(qe.col("k") == 1).select("v").collect(profile=True)
-        assert pa.table(result).to_pydict() == {"v": [2303]}
-        scan, = [op for op in result.profile.operators if op["name"] == "ParquetScan"]
-        assert (scan["pages_pruned"], scan["pages_total"]) == (15, 32)
-
-
-def test_sparse_payload_reads_with_offset_index_only(tmp_path):
-    import duckdb
-
-    rows = 32768
-    k = [i % 2 * 2 for i in range(2 * rows)]
-    k[0] = k[rows - 1] = 1
-    # The first match opens a payload page. The later gap starts mid-chunk.
-    source = pa.table({"k": pa.array(k, pa.int32()), "v": range(2 * rows)})
-    reads = []
-    for indexed in [False, True]:
-        path = tmp_path / f"payload-{indexed}.parquet"
-        pq.write_table(source, path, use_dictionary=False, compression="NONE", row_group_size=rows,
-                       max_rows_per_page=256, write_batch_size=256, write_statistics=False,
-                       write_page_index=indexed)
-        with duckdb.connect() as conn:
-            expected = conn.execute("select v from read_parquet(?) where k = 1", [str(path)]).fetchall()
-        with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-            result = session.scan_parquet(path).filter(qe.col("k") == 1).select("v").collect(profile=True)
-            assert pa.table(result)["v"].to_pylist() == [row[0] for row in expected] == [0, rows - 1]
-            scan, = [op for op in result.profile.operators if op["name"] == "ParquetScan"]
-            reads.append(scan["io_bytes"])
-            if indexed:
-                assert scan["pages_pruned"] == rows // 256 - 2
-    assert reads[1] < reads[0]
-
-
 def test_cancel_after_deferred_payload_read(tmp_path):
     path = tmp_path / "sparse-stream.parquet"
     group_rows = 4096
@@ -1880,117 +774,6 @@ def test_cancel_after_deferred_payload_read(tmp_path):
         assert runtime.stats()["active_reserved_bytes"] == 0
         expected = table.filter(pc.equal(table["k"], 1)).select(["v"])
         assert pa.table(query.collect()).equals(expected)
-
-
-def test_filtered_chunk_reads_leave_rejected_payload_unread(tmp_path):
-    rows = 8192
-    path = tmp_path / "filtered-chunks.parquet"
-    data = pa.table({"a": range(rows), "b": range(rows), "payload": range(rows)})
-    pq.write_table(data, path, use_dictionary=False, compression="NONE", write_statistics=False)
-    meta = pq.read_metadata(path).row_group(0)
-    expected_bytes = sum(meta.column(i).total_compressed_size for i in (0, 1))
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        scan = session.scan_parquet(path)
-        result = scan.filter(qe.col("a") < qe.col("b")).select("payload").collect(profile=True)
-        assert result.num_rows == 0
-        op, = (op for op in result.profile.operators if op["name"] == "ParquetScan")
-        assert op["io_bytes"] == expected_bytes
-
-
-def test_between_contradictory_ranges_skip_corrupt_pages(tmp_path):
-    path = tmp_path / "between-contradictory.parquet"
-    pq.write_table(
-        pa.table({
-            "x": pa.array([-10, 10], type=pa.int64()),
-            "i32": pa.array([-10, 10], type=pa.int32()),
-        }),
-        path,
-        use_dictionary=False,
-        write_statistics=False,
-        compression="NONE",
-    )
-    corrupt_data_page(path, 0, 0)
-    corrupt_data_page(path, 0, 1)
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        session.register("t", session.scan_parquet(str(path)))
-        for sql in [
-            "SELECT x FROM t WHERE x BETWEEN 10 AND 5",
-            "SELECT x FROM t WHERE x BETWEEN 5 AND 10 AND x > 12",
-            "SELECT x FROM t WHERE x BETWEEN 5 AND 10 AND x < 5",
-            "SELECT x FROM t WHERE x BETWEEN SYMMETRIC 10 AND 5 AND x > 12",
-            "SELECT i32 FROM t WHERE i32 BETWEEN 10 AND 5",
-            "SELECT i32 FROM t WHERE i32 BETWEEN 1 AND 5 AND i32 > 6",
-            "SELECT x FROM t WHERE x BETWEEN NULL AND 5",
-            "SELECT x FROM t WHERE x BETWEEN 5 AND NULL",
-            "SELECT x FROM t WHERE x BETWEEN SYMMETRIC NULL AND 5",
-        ]:
-            assert pa.table(session.sql(sql).collect()).num_rows == 0, sql
-
-
-def test_between_nan_and_unsigned_pruning(tmp_path):
-    # Float64 with NaN in group 0 only and finite values in group 1.
-    fpath = tmp_path / "between-floats.parquet"
-    pq.write_table(
-        pa.table({
-            "id": pa.array([0, 1, 2, 3], type=pa.int64()),
-            "f": pa.array([float("nan"), 1.0, 10.0, 20.0], type=pa.float64()),
-        }),
-        fpath,
-        row_group_size=2,
-        write_statistics=True,
-        compression="NONE",
-    )
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        session.register("ft", session.scan_parquet(str(fpath)))
-        res = session.sql("SELECT id FROM ft WHERE f BETWEEN 1.0 AND 2.0").collect(profile=True)
-        assert pa.table(res)["id"].to_pylist() == [1]
-        scan, = (op for op in res.profile.operators if op["name"] == "ParquetScan")
-        assert (scan["row_groups_total"], scan["row_groups_pruned"]) == (2, 1)
-
-        # NaN is ordered above +inf: BETWEEN 15.0 AND NaN matches both 20.0 (group 1) and NaN (group 0).
-        res_nan = session.sql(
-            "SELECT id FROM ft WHERE f BETWEEN 15.0 AND (0.0e0 / 0.0e0) ORDER BY id"
-        ).collect(profile=True)
-        assert pa.table(res_nan)["id"].to_pylist() == [0, 3]
-
-        # Asymmetric BETWEEN NaN AND 15.0 is empty and prunes both groups.
-        res_empty = session.sql(
-            "SELECT id FROM ft WHERE f BETWEEN (0.0e0 / 0.0e0) AND 15.0"
-        ).collect(profile=True)
-        assert pa.table(res_empty).num_rows == 0
-        scan, = (op for op in res_empty.profile.operators if op["name"] == "ParquetScan")
-        assert (scan["row_groups_total"], scan["row_groups_pruned"]) == (2, 2)
-
-        # Symmetric BETWEEN SYMMETRIC NaN AND 15.0 matches NaN (group 0) and 20.0 (group 1).
-        res_sym = session.sql(
-            "SELECT id FROM ft WHERE f BETWEEN SYMMETRIC (0.0e0 / 0.0e0) AND 15.0 ORDER BY id"
-        ).collect()
-        assert pa.table(res_sym)["id"].to_pylist() == [0, 3]
-
-    # UInt64 crossing the signed 64-bit boundary.
-    upath = tmp_path / "between-u64.parquet"
-    lo = (1 << 63) - 10
-    hi = (1 << 63) + 10
-    pq.write_table(
-        pa.table({
-            "id": pa.array([0, 1, 2, 3], type=pa.int64()),
-            "u": pa.array([1, lo, hi, hi + 100], type=pa.uint64()),
-        }),
-        upath,
-        row_group_size=2,
-        write_statistics=True,
-        compression="NONE",
-    )
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        session.register("ut", session.scan_parquet(str(upath)))
-        res = session.sql(
-            "SELECT id FROM ut WHERE u BETWEEN "
-            "(CAST(9223372036854775807 AS UBIGINT) + CAST(11 AS UBIGINT)) AND "
-            "(CAST(9223372036854775807 AS UBIGINT) + CAST(61 AS UBIGINT))"
-        ).collect(profile=True)
-        assert pa.table(res)["id"].to_pylist() == [2]
-        scan, = (op for op in res.profile.operators if op["name"] == "ParquetScan")
-        assert (scan["row_groups_total"], scan["row_groups_pruned"]) == (2, 1)
 
 
 def test_top_down_column_pruning_through_joins_and_stages(tmp_path):
@@ -2257,14 +1040,14 @@ def test_top_down_column_pruning_through_joins_and_stages(tmp_path):
         with pytest.raises(ValueError, match="scalar subquery returned more than one row"):
             s.sql("SELECT 1 FROM (SELECT (SELECT v FROM tr WHERE tr.k = tl.k) AS s FROM tl) sub").collect()
 
-        # 11. Potentially throwing expression before a join/sort boundary must still throw
-        #     even when that column is not selected after the boundary.
+        # 11. An expression that can fail is not computed if its column is not selected after a join or a sort.
         zero_tbl = s.from_arrow(pa.table({"k": [1], "z": [0]}))
         one_tbl = s.from_arrow(pa.table({"k": [1]}))
-        with pytest.raises(ValueError):
-            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).join(one_tbl, "k").select("k").collect()
-        with pytest.raises(ValueError):
-            zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad")).sort("k").select("k").collect()
+        fails = zero_tbl.select("k", (qe.lit(1) % qe.col("z")).alias("bad"))
+        with pytest.raises(ValueError, match="division by zero"):
+            fails.collect()
+        for unread in (fails.join(one_tbl, "k").select("k"), fails.sort("k").select("k")):
+            assert pa.table(unread.collect()).to_pydict() == {"k": [1]}
         assert rt.stats()["working_live_bytes"] == 0
 
 

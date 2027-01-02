@@ -1,0 +1,38 @@
+# Parts of a query that several others read. Each is computed once, and its rows wait in memory or on disk for all readers.
+
+statement ok
+CREATE TABLE t (i BIGINT)
+
+# Each INSERT makes a batch of its own.
+foreach n 1 2 3 4
+
+statement count 2
+INSERT INTO t VALUES (${n}), (${n} + 4)
+
+endloop
+
+statement ok
+CREATE TABLE f AS SELECT * FROM (VALUES (1), (2), (3)) AS v(i)
+
+# Three parts, each of them read twice. Their readers wait for each other.
+query
+WITH p AS (SELECT i, count(*) OVER () AS c FROM t), q AS (SELECT i, row_number() OVER () AS r FROM t), z AS (SELECT i, max(i) OVER () AS m FROM t)
+SELECT count(*) AS n, max(x.c) AS c, max(u.r) AS r, max(a.m) AS m
+FROM p x JOIN p y ON x.i = y.i JOIN q u ON u.i = x.i JOIN q v ON v.i = u.i JOIN z a ON a.i = v.i JOIN z b ON b.i = a.i
+----
+n int64  c int64  r int64  m int64
+8        8        8        8
+
+query
+WITH part AS (SELECT row_number() OVER () AS x FROM t), few AS (SELECT row_number() OVER () AS n FROM f)
+SELECT count(*) AS n, max(a.x) AS most FROM part a JOIN part b ON a.x = b.x JOIN few c ON c.n < 2 AND a.x > 0 JOIN few d ON d.n < 2 AND a.x > 0
+----
+n int64  most int64
+8        8
+
+query
+WITH part AS (SELECT i, max(i) OVER () AS s FROM t) SELECT a.i, a.s, b.s AS more FROM part a JOIN part b ON a.i = b.i WHERE a.i % 3 = 0 ORDER BY a.i
+----
+i int64  s int64  more int64
+3        8        8
+6        8        8

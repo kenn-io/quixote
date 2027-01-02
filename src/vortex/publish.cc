@@ -5,29 +5,29 @@
 
 #include <cerrno>
 #include <cstdlib>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
+#include "file_error.h"
 #include "quixote/error.h"
 
 namespace quixote::detail::vortex {
 namespace {
 constexpr const char* kStagedFileName = "data.vortex";
 
-[[noreturn]] void Fail(const std::string& what, const std::string& path) {
-  throw EngineError(ErrorCode::IO, what + " '" + path + "': " + std::strerror(errno));
+[[noreturn]] void Fail(const std::string& path, int error = errno) {
+  throw FileError({error, std::generic_category()}, path);
 }
 std::string MakeStageDir(const std::string& target, bool overwrite) {
   if (target.empty() || target.find('\0') != std::string::npos)
     throw EngineError(ErrorCode::Invalid, "invalid Vortex output path");
   struct stat info;
   if (!overwrite && ::stat(target.c_str(), &info) == 0)
-    throw EngineError(ErrorCode::IO, "Vortex output already exists: '" + target + "'");
+    throw FileError(std::errc::file_exists, "Vortex output already exists", target);
   std::string dir = target + ".quixote-XXXXXX";
-  if (!::mkdtemp(dir.data())) Fail("create Vortex staging directory for", target);
+  if (!::mkdtemp(dir.data())) Fail(target);
   return dir;
 }
 }  // namespace
@@ -40,7 +40,7 @@ TemporaryPath TemporaryPath::OpenStaged(const std::string& target, bool overwrit
     throw EngineError(ErrorCode::Invalid, "invalid Vortex output path");
   struct stat info;
   if (!overwrite && ::stat(target.c_str(), &info) == 0)
-    throw EngineError(ErrorCode::IO, "Vortex output already exists: '" + target + "'");
+    throw FileError(std::errc::file_exists, "Vortex output already exists", target);
   return TemporaryPath(target, overwrite, std::move(stage_dir));
 }
 
@@ -62,18 +62,16 @@ TemporaryPath::TemporaryPath(const std::string& target, bool overwrite, std::str
   };
   dir_fd_ = ::open(stage_dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
   if (dir_fd_ < 0) {
-    const int err = errno;
+    const int error = errno;
     cleanup_ctor();
-    errno = err;
-    Fail("open Vortex staging directory for", target_);
+    Fail(target_, error);
   }
   const uid_t euid = ::geteuid();
   struct stat dir_st{};
   if (::fstat(dir_fd_, &dir_st) != 0) {
-    const int err = errno;
+    const int error = errno;
     cleanup_ctor();
-    errno = err;
-    Fail("inspect Vortex staging directory for", target_);
+    Fail(target_, error);
   }
   if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != euid || (dir_st.st_mode & 0777) != 0700) {
     cleanup_ctor();
@@ -82,18 +80,16 @@ TemporaryPath::TemporaryPath(const std::string& target, bool overwrite, std::str
   owned_dir = true;
   file_fd_ = ::openat(dir_fd_, kStagedFileName, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (file_fd_ < 0) {
-    const int err = errno;
+    const int error = errno;
     cleanup_ctor();
-    errno = err;
-    Fail("create Vortex temporary file for", target_);
+    Fail(target_, error);
   }
   created_file = true;
   struct stat file_st{};
   if (::fstat(file_fd_, &file_st) != 0) {
-    const int err = errno;
+    const int error = errno;
     cleanup_ctor();
-    errno = err;
-    Fail("inspect Vortex temporary file for", target_);
+    Fail(target_, error);
   }
   if (!S_ISREG(file_st.st_mode) || file_st.st_uid != euid || (file_st.st_mode & 0777) != 0600) {
     cleanup_ctor();
@@ -126,21 +122,21 @@ void TemporaryPath::Publish() {
   if (file_fd_ >= 0) ::close(std::exchange(file_fd_, -1));
   const uid_t euid = ::geteuid();
   struct stat dir_st{};
-  if (::fstat(dir_fd_, &dir_st) != 0) Fail("inspect Vortex staging directory for", target_);
+  if (::fstat(dir_fd_, &dir_st) != 0) Fail(target_);
   if (!S_ISDIR(dir_st.st_mode) || dir_st.st_uid != euid || (dir_st.st_mode & 0777) != 0700)
     throw EngineError(ErrorCode::IO, "Vortex staging directory permissions changed for '" + target_ + "'");
   struct stat file_st{};
   if (::fstatat(dir_fd_, kStagedFileName, &file_st, AT_SYMLINK_NOFOLLOW) != 0)
-    Fail("inspect Vortex temporary file for", target_);
+    Fail(target_);
   if (!S_ISREG(file_st.st_mode) || file_st.st_uid != euid || (file_st.st_mode & 0777) != 0600 ||
       file_st.st_dev != stage_dev_ || file_st.st_ino != stage_ino_) {
     throw EngineError(ErrorCode::IO, "Vortex temporary file changed before publication for '" + target_ + "'");
   }
   if (overwrite_) {
-    if (::renameat(dir_fd_, kStagedFileName, AT_FDCWD, target_.c_str())) Fail("publish Vortex file", target_);
+    if (::renameat(dir_fd_, kStagedFileName, AT_FDCWD, target_.c_str())) Fail(target_);
   } else {
-    if (::linkat(dir_fd_, kStagedFileName, AT_FDCWD, target_.c_str(), 0)) Fail("publish Vortex file", target_);
-    if (::unlinkat(dir_fd_, kStagedFileName, 0)) Fail("remove Vortex temporary file for", target_);
+    if (::linkat(dir_fd_, kStagedFileName, AT_FDCWD, target_.c_str(), 0)) Fail(target_);
+    if (::unlinkat(dir_fd_, kStagedFileName, 0)) Fail(target_);
   }
   ::close(std::exchange(dir_fd_, -1));
   ::rmdir(stage_dir_.c_str());

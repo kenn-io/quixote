@@ -1,0 +1,322 @@
+# Casts of lists, structs and maps. Each value is read from all rows, from the rows behind the first one, and from two that are not
+# next to each other.
+
+statement ok
+CREATE TABLE n (i BIGINT, l BIGINT[], ls VARCHAR[], ll INTEGER[][], st STRUCT(a BIGINT, b VARCHAR), lst STRUCT(a BIGINT, b VARCHAR)[],
+                m MAP(VARCHAR, BIGINT), mx MAP(VARCHAR, BIGINT))
+
+statement count 4
+INSERT INTO n VALUES
+  (1, [1, 200], ['1', 'x'], [[1], [2, 3]], {'a': 1, 'b': 'x'}, [{'a': 1, 'b': '5'}], MAP {'1': 1}, MAP {'1': 1}),
+  (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (3, [], [], [NULL, []], {'a': NULL, 'b': '7'}, [NULL, {'a': 2, 'b': NULL}], MAP {}, MAP {}),
+  (4, [NULL, 3], ['7'], [[4]], {'a': 300, 'b': '8'}, [], MAP {'2': 500, '3': NULL}, MAP {'x': 5})
+
+# The numbers in a list.
+query
+SELECT i, l::INTEGER[] AS a, l::BIGINT[] AS b, l::DOUBLE[] AS c, l::VARCHAR[] AS d, l::DECIMAL(5,1)[] AS e, TRY_CAST(l AS TINYINT[]) AS f,
+       l::VARCHAR[]::DOUBLE[] AS g FROM n ORDER BY i
+----
+i int64  a list<item: int32>  b list<item: int64>  c list<item: float64>  d list<item: utf8>  e list<item: decimal128(5, 1)>  f list<item: int8>  g list<item: float64>
+1        [1, 200]             [1, 200]             [1.0, 200.0]           ["1", "200"]        [1.0, 200.0]                    [1, NULL]           [1.0, 200.0]
+2        NULL                 NULL                 NULL                   NULL                NULL                            NULL                NULL
+3        []                   []                   []                     []                  []                              []                  []
+4        [NULL, 3]            [NULL, 3]            [NULL, 3.0]            [NULL, "3"]         [NULL, 3.0]                     [NULL, 3]           [NULL, 3.0]
+
+query
+SELECT i, l::INTEGER[] AS a, l::BIGINT[] AS b, l::DOUBLE[] AS c, l::VARCHAR[] AS d, l::DECIMAL(5,1)[] AS e, TRY_CAST(l AS TINYINT[]) AS f,
+       l::VARCHAR[]::DOUBLE[] AS g FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a list<item: int32>  b list<item: int64>  c list<item: float64>  d list<item: utf8>  e list<item: decimal128(5, 1)>  f list<item: int8>  g list<item: float64>
+2        NULL                 NULL                 NULL                   NULL                NULL                            NULL                NULL
+3        []                   []                   []                     []                  []                              []                  []
+4        [NULL, 3]            [NULL, 3]            [NULL, 3.0]            [NULL, "3"]         [NULL, 3.0]                     [NULL, 3]           [NULL, 3.0]
+
+query
+SELECT i, l::INTEGER[] AS a, l::BIGINT[] AS b, l::DOUBLE[] AS c, l::VARCHAR[] AS d, l::DECIMAL(5,1)[] AS e, TRY_CAST(l AS TINYINT[]) AS f,
+       l::VARCHAR[]::DOUBLE[] AS g FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a list<item: int32>  b list<item: int64>  c list<item: float64>  d list<item: utf8>  e list<item: decimal128(5, 1)>  f list<item: int8>  g list<item: float64>
+1        [1, 200]             [1, 200]             [1.0, 200.0]           ["1", "200"]        [1.0, 200.0]                    [1, NULL]           [1.0, 200.0]
+3        []                   []                   []                     []                  []                              []                  []
+
+# The texts in a list.
+query
+SELECT i, ls::BLOB[] AS a, TRY_CAST(ls AS INTEGER[]) AS b FROM n ORDER BY i
+----
+i int64  a list<item: binary>  b list<item: int32>
+1        [0x31, 0x78]          [1, NULL]
+2        NULL                  NULL
+3        []                    []
+4        [0x37]                [7]
+
+query
+SELECT i, ls::BLOB[] AS a, TRY_CAST(ls AS INTEGER[]) AS b FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a list<item: binary>  b list<item: int32>
+2        NULL                  NULL
+3        []                    []
+4        [0x37]                [7]
+
+query
+SELECT i, ls::BLOB[] AS a, TRY_CAST(ls AS INTEGER[]) AS b FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a list<item: binary>  b list<item: int32>
+1        [0x31, 0x78]          [1, NULL]
+3        []                    []
+
+# Lists of lists.
+query
+SELECT i, ll::BIGINT[][] AS a, ll::VARCHAR[][] AS b FROM n ORDER BY i
+----
+i int64  a list<item: list<item: int64>>  b list<item: list<item: utf8>>
+1        [[1], [2, 3]]                    [["1"], ["2", "3"]]
+2        NULL                             NULL
+3        [NULL, []]                       [NULL, []]
+4        [[4]]                            [["4"]]
+
+query
+SELECT i, ll::BIGINT[][] AS a, ll::VARCHAR[][] AS b FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a list<item: list<item: int64>>  b list<item: list<item: utf8>>
+2        NULL                             NULL
+3        [NULL, []]                       [NULL, []]
+4        [[4]]                            [["4"]]
+
+query
+SELECT i, ll::BIGINT[][] AS a, ll::VARCHAR[][] AS b FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a list<item: list<item: int64>>  b list<item: list<item: utf8>>
+1        [[1], [2, 3]]                    [["1"], ["2", "3"]]
+3        [NULL, []]                       [NULL, []]
+
+# The fields of a struct. They can change their order, be new or be left out, and SQL takes A for a.
+query
+SELECT i, st::STRUCT(a BIGINT, b VARCHAR) AS a, st::STRUCT(b VARCHAR, a DOUBLE) AS b, st::STRUCT(A INTEGER, c DATE) AS c,
+       TRY_CAST(st AS STRUCT(a TINYINT, b INTEGER)) AS d FROM n ORDER BY i
+----
+i int64  a struct<a: int64, b: utf8>  b struct<b: utf8, a: float64>  c struct<A: int32, c: date32>  d struct<a: int8, b: int32>
+1        {a: 1, b: "x"}               {b: "x", a: 1.0}               {A: 1, c: NULL}                {a: 1, b: NULL}
+2        NULL                         NULL                           NULL                           NULL
+3        {a: NULL, b: "7"}            {b: "7", a: NULL}              {A: NULL, c: NULL}             {a: NULL, b: 7}
+4        {a: 300, b: "8"}             {b: "8", a: 300.0}             {A: 300, c: NULL}              {a: NULL, b: 8}
+
+query
+SELECT i, st::STRUCT(a BIGINT, b VARCHAR) AS a, st::STRUCT(b VARCHAR, a DOUBLE) AS b, st::STRUCT(A INTEGER, c DATE) AS c,
+       TRY_CAST(st AS STRUCT(a TINYINT, b INTEGER)) AS d FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a struct<a: int64, b: utf8>  b struct<b: utf8, a: float64>  c struct<A: int32, c: date32>  d struct<a: int8, b: int32>
+2        NULL                         NULL                           NULL                           NULL
+3        {a: NULL, b: "7"}            {b: "7", a: NULL}              {A: NULL, c: NULL}             {a: NULL, b: 7}
+4        {a: 300, b: "8"}             {b: "8", a: 300.0}             {A: 300, c: NULL}              {a: NULL, b: 8}
+
+query
+SELECT i, st::STRUCT(a BIGINT, b VARCHAR) AS a, st::STRUCT(b VARCHAR, a DOUBLE) AS b, st::STRUCT(A INTEGER, c DATE) AS c,
+       TRY_CAST(st AS STRUCT(a TINYINT, b INTEGER)) AS d FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a struct<a: int64, b: utf8>  b struct<b: utf8, a: float64>  c struct<A: int32, c: date32>  d struct<a: int8, b: int32>
+1        {a: 1, b: "x"}               {b: "x", a: 1.0}               {A: 1, c: NULL}                {a: 1, b: NULL}
+3        {a: NULL, b: "7"}            {b: "7", a: NULL}              {A: NULL, c: NULL}             {a: NULL, b: 7}
+
+# Structs in a list.
+query
+SELECT i, lst::STRUCT(b INTEGER, a VARCHAR)[] AS a, lst::STRUCT(z INTEGER[], a SMALLINT)[] AS b FROM n ORDER BY i
+----
+i int64  a list<item: struct<b: int32, a: utf8>>  b list<item: struct<z: list<item: int32>, a: int16>>
+1        [{b: 5, a: "1"}]                         [{z: NULL, a: 1}]
+2        NULL                                     NULL
+3        [NULL, {b: NULL, a: "2"}]                [NULL, {z: NULL, a: 2}]
+4        []                                       []
+
+query
+SELECT i, lst::STRUCT(b INTEGER, a VARCHAR)[] AS a, lst::STRUCT(z INTEGER[], a SMALLINT)[] AS b FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a list<item: struct<b: int32, a: utf8>>  b list<item: struct<z: list<item: int32>, a: int16>>
+2        NULL                                     NULL
+3        [NULL, {b: NULL, a: "2"}]                [NULL, {z: NULL, a: 2}]
+4        []                                       []
+
+query
+SELECT i, lst::STRUCT(b INTEGER, a VARCHAR)[] AS a, lst::STRUCT(z INTEGER[], a SMALLINT)[] AS b FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a list<item: struct<b: int32, a: utf8>>  b list<item: struct<z: list<item: int32>, a: int16>>
+1        [{b: 5, a: "1"}]                         [{z: NULL, a: 1}]
+3        [NULL, {b: NULL, a: "2"}]                [NULL, {z: NULL, a: 2}]
+
+# The keys and the values of a map.
+query
+SELECT i, m::MAP(INTEGER, DOUBLE) AS a, TRY_CAST(m AS MAP(INTEGER, TINYINT)) AS b FROM n ORDER BY i
+----
+i int64  a map<int32, float64>  b map<int32, int8>
+1        {1 = 1.0}              {1 = 1}
+2        NULL                   NULL
+3        {}                     {}
+4        {2 = 500.0, 3 = NULL}  {2 = NULL, 3 = NULL}
+
+query
+SELECT i, m::MAP(INTEGER, DOUBLE) AS a, TRY_CAST(m AS MAP(INTEGER, TINYINT)) AS b FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a map<int32, float64>  b map<int32, int8>
+2        NULL                   NULL
+3        {}                     {}
+4        {2 = 500.0, 3 = NULL}  {2 = NULL, 3 = NULL}
+
+query
+SELECT i, m::MAP(INTEGER, DOUBLE) AS a, TRY_CAST(m AS MAP(INTEGER, TINYINT)) AS b FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a map<int32, float64>  b map<int32, int8>
+1        {1 = 1.0}              {1 = 1}
+3        {}                     {}
+
+# A key that cannot be converted makes the whole map NULL.
+query
+SELECT i, TRY_CAST(mx AS MAP(INTEGER, BIGINT)) AS a FROM n ORDER BY i
+----
+i int64  a map<int32, int64>
+1        {1 = 1}
+2        NULL
+3        {}
+4        NULL
+
+query
+SELECT i, TRY_CAST(mx AS MAP(INTEGER, BIGINT)) AS a FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a map<int32, int64>
+2        NULL
+3        {}
+4        NULL
+
+query
+SELECT i, TRY_CAST(mx AS MAP(INTEGER, BIGINT)) AS a FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a map<int32, int64>
+1        {1 = 1}
+3        {}
+
+# Values that are not columns: from a CASE.
+query
+SELECT i, (CASE WHEN i <> 2 THEN l END)::VARCHAR[] AS a, (CASE WHEN i > 2 THEN st END)::STRUCT(b VARCHAR, a VARCHAR) AS b,
+       (CASE WHEN i > 3 THEN m END)::MAP(INTEGER, VARCHAR) AS c FROM n ORDER BY i
+----
+i int64  a list<item: utf8>  b struct<b: utf8, a: utf8>  c map<int32, utf8>
+1        ["1", "200"]        NULL                        NULL
+2        NULL                NULL                        NULL
+3        []                  {b: "7", a: NULL}           NULL
+4        [NULL, "3"]         {b: "8", a: "300"}          {2 = "500", 3 = NULL}
+
+query
+SELECT i, (CASE WHEN i <> 2 THEN l END)::VARCHAR[] AS a, (CASE WHEN i > 2 THEN st END)::STRUCT(b VARCHAR, a VARCHAR) AS b,
+       (CASE WHEN i > 3 THEN m END)::MAP(INTEGER, VARCHAR) AS c FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a list<item: utf8>  b struct<b: utf8, a: utf8>  c map<int32, utf8>
+2        NULL                NULL                        NULL
+3        []                  {b: "7", a: NULL}           NULL
+4        [NULL, "3"]         {b: "8", a: "300"}          {2 = "500", 3 = NULL}
+
+query
+SELECT i, (CASE WHEN i <> 2 THEN l END)::VARCHAR[] AS a, (CASE WHEN i > 2 THEN st END)::STRUCT(b VARCHAR, a VARCHAR) AS b,
+       (CASE WHEN i > 3 THEN m END)::MAP(INTEGER, VARCHAR) AS c FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a list<item: utf8>  b struct<b: utf8, a: utf8>  c map<int32, utf8>
+1        ["1", "200"]        NULL                        NULL
+3        []                  {b: "7", a: NULL}           NULL
+
+# Values that are not columns: from another function.
+query
+SELECT i, struct_pack(p := l, q := i)::STRUCT(q VARCHAR, p DOUBLE[]) AS a,
+       struct_pack(p := NULL, q := struct_pack(r := i, s := NULL))::STRUCT(p DATE, q STRUCT(s DATE[], r VARCHAR), t BLOB) AS b,
+       map_keys(m)::INTEGER[] AS c, map_values(m::MAP(INTEGER, VARCHAR))::DOUBLE[] AS d, coalesce(l::DOUBLE[], NULL) AS e FROM n ORDER BY i
+----
+i int64  a struct<q: utf8, p: list<item: float64>>  b struct<p: date32, q: struct<s: list<item: date32>, r: utf8>, t: binary>  c list<item: int32>  d list<item: float64>  e list<item: float64>
+1        {q: "1", p: [1.0, 200.0]}                  {p: NULL, q: {s: NULL, r: "1"}, t: NULL}  [1]                  [1.0]                  [1.0, 200.0]
+2        {q: "2", p: NULL}                          {p: NULL, q: {s: NULL, r: "2"}, t: NULL}  NULL                 NULL                   NULL
+3        {q: "3", p: []}                            {p: NULL, q: {s: NULL, r: "3"}, t: NULL}  []                   []                     []
+4        {q: "4", p: [NULL, 3.0]}                   {p: NULL, q: {s: NULL, r: "4"}, t: NULL}  [2, 3]               [500.0, NULL]          [NULL, 3.0]
+
+query
+SELECT i, struct_pack(p := l, q := i)::STRUCT(q VARCHAR, p DOUBLE[]) AS a,
+       struct_pack(p := NULL, q := struct_pack(r := i, s := NULL))::STRUCT(p DATE, q STRUCT(s DATE[], r VARCHAR), t BLOB) AS b,
+       map_keys(m)::INTEGER[] AS c, map_values(m::MAP(INTEGER, VARCHAR))::DOUBLE[] AS d, coalesce(l::DOUBLE[], NULL) AS e
+FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a struct<q: utf8, p: list<item: float64>>  b struct<p: date32, q: struct<s: list<item: date32>, r: utf8>, t: binary>  c list<item: int32>  d list<item: float64>  e list<item: float64>
+2        {q: "2", p: NULL}                          {p: NULL, q: {s: NULL, r: "2"}, t: NULL}  NULL                 NULL                   NULL
+3        {q: "3", p: []}                            {p: NULL, q: {s: NULL, r: "3"}, t: NULL}  []                   []                     []
+4        {q: "4", p: [NULL, 3.0]}                   {p: NULL, q: {s: NULL, r: "4"}, t: NULL}  [2, 3]               [500.0, NULL]          [NULL, 3.0]
+
+query
+SELECT i, struct_pack(p := l, q := i)::STRUCT(q VARCHAR, p DOUBLE[]) AS a,
+       struct_pack(p := NULL, q := struct_pack(r := i, s := NULL))::STRUCT(p DATE, q STRUCT(s DATE[], r VARCHAR), t BLOB) AS b,
+       map_keys(m)::INTEGER[] AS c, map_values(m::MAP(INTEGER, VARCHAR))::DOUBLE[] AS d, coalesce(l::DOUBLE[], NULL) AS e
+FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a struct<q: utf8, p: list<item: float64>>  b struct<p: date32, q: struct<s: list<item: date32>, r: utf8>, t: binary>  c list<item: int32>  d list<item: float64>  e list<item: float64>
+1        {q: "1", p: [1.0, 200.0]}                  {p: NULL, q: {s: NULL, r: "1"}, t: NULL}  [1]                  [1.0]                  [1.0, 200.0]
+3        {q: "3", p: []}                            {p: NULL, q: {s: NULL, r: "3"}, t: NULL}  []                   []                     []
+
+# What reads a value after its cast.
+query
+SELECT i, (l::VARCHAR[])[1] AS a, len(l::VARCHAR[]) AS b, list_contains(l::VARCHAR[], '200') AS c, l::VARCHAR[] IS NULL AS d,
+       struct_pack(p := l::VARCHAR[], q := i) AS e, l::INTEGER[] = l::INTEGER[] AS f, struct_extract(st::STRUCT(z VARCHAR, a VARCHAR), 'a') AS g
+FROM n ORDER BY i
+----
+i int64  a utf8  b int64  c boolean  d boolean  e struct<p: list<item: utf8>, q: int64>  f boolean  g utf8
+1        1       2        true       false      {p: ["1", "200"], q: 1}                  true       1
+2        NULL    NULL     NULL       true       {p: NULL, q: 2}                          NULL       NULL
+3        NULL    0        false      false      {p: [], q: 3}                            true       NULL
+4        NULL    2        false      false      {p: [NULL, "3"], q: 4}                   true       300
+
+query
+SELECT i, (l::VARCHAR[])[1] AS a, len(l::VARCHAR[]) AS b, list_contains(l::VARCHAR[], '200') AS c, l::VARCHAR[] IS NULL AS d,
+       struct_pack(p := l::VARCHAR[], q := i) AS e, l::INTEGER[] = l::INTEGER[] AS f, struct_extract(st::STRUCT(z VARCHAR, a VARCHAR), 'a') AS g
+FROM n WHERE i <> 1 ORDER BY i
+----
+i int64  a utf8  b int64  c boolean  d boolean  e struct<p: list<item: utf8>, q: int64>  f boolean  g utf8
+2        NULL    NULL     NULL       true       {p: NULL, q: 2}                          NULL       NULL
+3        NULL    0        false      false      {p: [], q: 3}                            true       NULL
+4        NULL    2        false      false      {p: [NULL, "3"], q: 4}                   true       300
+
+query
+SELECT i, (l::VARCHAR[])[1] AS a, len(l::VARCHAR[]) AS b, list_contains(l::VARCHAR[], '200') AS c, l::VARCHAR[] IS NULL AS d,
+       struct_pack(p := l::VARCHAR[], q := i) AS e, l::INTEGER[] = l::INTEGER[] AS f, struct_extract(st::STRUCT(z VARCHAR, a VARCHAR), 'a') AS g
+FROM n WHERE i IN (1, 3) ORDER BY i
+----
+i int64  a utf8  b int64  c boolean  d boolean  e struct<p: list<item: utf8>, q: int64>  f boolean  g utf8
+1        1       2        true       false      {p: ["1", "200"], q: 1}                  true       1
+3        NULL    0        false      false      {p: [], q: 3}                            true       NULL
+
+# Casts beside an aggregate, a window and a condition.
+query
+SELECT i % 2 AS k, list(i ORDER BY i)::VARCHAR[] AS l FROM n GROUP BY k ORDER BY k
+----
+k int64  l list<item: utf8>
+0        ["2", "4"]
+1        ["1", "3"]
+
+query
+SELECT list(l::DOUBLE[] ORDER BY i) AS x, any_value(l::VARCHAR[] ORDER BY i) AS y FROM n
+----
+x list<item: list<item: float64>>      y list<item: utf8>
+[[1.0, 200.0], NULL, [], [NULL, 3.0]]  ["1", "200"]
+
+query
+SELECT arg_min(st::STRUCT(b VARCHAR, a VARCHAR), i) AS x FROM n
+----
+x struct<b: utf8, a: utf8>
+{b: "x", a: "1"}
+
+query
+SELECT i, first_value(l::INTEGER[]) OVER (ORDER BY i DESC) AS x FROM n WHERE i > 2 ORDER BY i
+----
+i int64  x list<item: int32>
+3        [NULL, 3]
+4        [NULL, 3]
+
+query
+SELECT CASE WHEN i = 4 THEN l::TINYINT[] END AS x FROM n ORDER BY i
+----
+x list<item: int8>
+NULL
+NULL
+NULL
+[NULL, 3]

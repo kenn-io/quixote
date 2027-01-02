@@ -7,7 +7,8 @@ generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:54:24Z" }
 
 # Vortex file support
 
-Status: proposed 2026-12-05. Implementation and research project.
+Status: the scan and the writer exist as [an optional component](../vortex.md) that
+the packages do not have. The text below is the proposal of 5 December 2026.
 
 ## Why
 

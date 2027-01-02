@@ -1,0 +1,175 @@
+# Comparisons of decimals, of literals in quotes, and with NULL.
+
+# These two differ only behind the digits that a floating point number has.
+statement ok
+CREATE TABLE dec AS SELECT 9007199254740993::DECIMAL(38,0) AS a, 9007199254740992.0::DECIMAL(38,1) AS b
+
+query
+SELECT a = b AS eq, a IS NOT DISTINCT FROM b AS same, a BETWEEN b AND b AS between, a IN (b, b + 0) AS inside FROM dec
+----
+eq boolean  same boolean  between boolean  inside boolean
+false       false         false            false
+
+query
+SELECT 1::DECIMAL(38,0) IS NOT DISTINCT FROM 1::DECIMAL(38,1) AS r
+----
+r boolean
+true
+
+# A literal in quotes takes the type of the other side and rounds to it. Only BETWEEN looks for a wider type.
+query
+SELECT 0::DECIMAL(4,0) = '-0.1' AS a, 0::DECIMAL(4,0) IN ('-0.1') AS b, 0::DECIMAL(4,0) = '0.9' AS c, 1::DECIMAL(4,0) = '0.9' AS d
+----
+a boolean  b boolean  c boolean  d boolean
+true       true       false      true
+
+query
+SELECT 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' AS a, 0::DECIMAL(38,0) BETWEEN -1::DECIMAL(38,1) AND '-0.1' AS b,
+       '-0.1' BETWEEN 0::DECIMAL(4,0) AND 1::DOUBLE AS c
+----
+a boolean  b boolean  c boolean
+false      false      false
+
+# IN compares with one type for the whole list, in whatever order it stands.
+query
+SELECT 1::DECIMAL(38,0) IN (1::DECIMAL(38,1), 2::DOUBLE) AS a, 1::DECIMAL(38,0) IN (2::DOUBLE, 1::DECIMAL(38,1)) AS b
+----
+a boolean  b boolean
+true       true
+
+query
+SELECT '2024-01-01' IN (NULL, DATE '2024-01-01') AS a, '2024-01-01' IN (DATE '2024-01-01', NULL) AS b,
+       '2024-01-02' IN (NULL, DATE '2024-01-01') AS c, '1.50' IN (NULL, DECIMAL '1.5') AS d
+----
+a boolean  b boolean  c boolean  d boolean
+true       true       NULL       true
+
+statement ok
+CREATE TABLE bad (x VARCHAR, a INTEGER, b INTEGER)
+
+statement count 1
+INSERT INTO bad VALUES ('bad', NULL, NULL)
+
+# Where one side is NULL, nobody computes the other one, which would fail here. DuckDB does, and fails.
+skipif duckdb
+query
+SELECT NULL::BIGINT IN (CAST(x AS BIGINT), 0) AS a, CAST(NULL AS BIGINT) BETWEEN CAST(x AS BIGINT) AND 1 AS b,
+       CAST(x AS INTEGER) IN (NULL, NULL) AS c, CAST(x AS INTEGER) NOT IN (NULL) AS d FROM bad
+----
+a boolean  b boolean  c boolean  d boolean
+NULL       NULL       NULL       NULL
+
+# The same with columns. DuckDB fails here, too.
+skipif duckdb
+query
+SELECT CAST(x AS INTEGER) IN (a, b) AS a, CAST(x AS INTEGER) = a OR CAST(x AS INTEGER) = b AS b FROM bad
+----
+a boolean  b boolean
+NULL       NULL
+
+# A side that fails does not count if the other one decides.
+query rowsort
+SELECT i FROM range(3) AS t(i) WHERE i >= 0 OR i % 0 = 0
+----
+i int64
+0
+1
+2
+
+# CASE compares with =, for which NULL is no match. IS DISTINCT FROM takes NULL as a value.
+query nosort
+SELECT x, CASE x WHEN 0 THEN 2 WHEN NULL THEN 5 WHEN 1 THEN 1 ELSE 3 END AS a, CASE abs(x) - 1 WHEN 0 THEN 'one' WHEN 6 THEN 'seven' END AS b,
+       x IS DISTINCT FROM 1 AS c, x IS NOT DISTINCT FROM NULL AS d
+FROM (VALUES (0), (1), (NULL), (-7)) AS t(x)
+----
+x int64  a int64  b utf8  c boolean  d boolean
+0        2        NULL    true       false
+1        1        one     false      false
+NULL     3        NULL    true       true
+-7       3        seven   true       false
+
+query
+SELECT 'Ä' ILIKE 'ä' AS a, 'abc' ILIKE 'A_C' AS b, 'abc' ILIKE 'a.c' AS c
+----
+a boolean  b boolean  c boolean
+true       true       false
+
+# The sign for Kelvin is a k, with and without ESCAPE.
+query
+SELECT 'K' ILIKE 'k' AS a, 'K' ILIKE 'k' ESCAPE '!' AS b
+----
+a boolean  b boolean
+true       true
+
+# false is less than true.
+statement ok
+CREATE TABLE answers (id INTEGER, a BOOLEAN, b BOOLEAN)
+
+statement count 9
+INSERT INTO answers VALUES (1, false, false), (2, false, true), (3, false, NULL), (4, true, false), (5, true, true), (6, true, NULL), (7, NULL, false), (8, NULL, true), (9, NULL, NULL)
+
+query
+SELECT id, a < b AS lt, a <= b AS le, a > b AS gt, a >= b AS ge, a < true AS no, a >= true AS yes, false < b AS b, (id > 3) <= a AS computed FROM answers ORDER BY id
+----
+id int32  lt boolean  le boolean  gt boolean  ge boolean  no boolean  yes boolean  b boolean  computed boolean
+1         false       true        false       true        true        false        false      true
+2         true        true        false       false       true        false        true       true
+3         NULL        NULL        NULL        NULL        true        false        NULL       true
+4         false       false       true        true        false       true         false      true
+5         false       true        false       true        false       true         true       true
+6         NULL        NULL        NULL        NULL        false       true         NULL       true
+7         NULL        NULL        NULL        NULL        NULL        NULL         false      NULL
+8         NULL        NULL        NULL        NULL        NULL        NULL         true       NULL
+9         NULL        NULL        NULL        NULL        NULL        NULL         NULL       NULL
+
+query
+SELECT id FROM answers WHERE a < true OR b > false ORDER BY id
+----
+id int32
+1
+2
+3
+5
+8
+
+# IS UNKNOWN is IS NULL, for values of every type.
+query
+SELECT id, a IS UNKNOWN AS a, b IS NOT UNKNOWN AS b, a < b IS UNKNOWN AS of_both, NOT a IS UNKNOWN AS neither, NULLIF(id, 2) IS UNKNOWN AS number FROM answers WHERE (a = b) IS NOT UNKNOWN OR a IS UNKNOWN ORDER BY id
+----
+id int32  a boolean  b boolean  of_both boolean  neither boolean  number boolean
+1         false      true       false            true             false
+2         false      true       false            true             true
+4         false      true       false            true             false
+5         false      true       false            true             false
+7         true       true       true             false            false
+8         true       true       true             false            false
+9         true       false      true             false            false
+
+statement error Invalid
+SELECT a IS MAYBE FROM answers
+----
+expected NULL, UNKNOWN, TRUE, FALSE, or DISTINCT FROM after IS
+
+query
+SELECT x.id, y.id AS other FROM answers x JOIN answers y ON x.a < y.b AND x.id > y.id ORDER BY ALL
+----
+id int32  other int32
+3         2
+
+query
+SELECT b, max(a) > false AS any_true, count(*) FILTER (WHERE a <= b) AS n FROM answers GROUP BY b HAVING min(a) < true ORDER BY b
+----
+b boolean  any_true boolean  n int64
+false      true              1
+true       true              2
+NULL       true              0
+
+# The larger of the two bounds can be the first one. An integer beside a decimal keeps all of its digits. DuckDB does not know SYMMETRIC.
+skipif duckdb
+query
+SELECT b, 5 BETWEEN SYMMETRIC 9.5 AND b AS v, 1 BETWEEN SYMMETRIC 10 AND 2.5 AS w FROM (VALUES (1), (1000), (NULL)) AS t(b) ORDER BY b
+----
+b int64  v boolean  w boolean
+1        true       false
+1000     false      false
+NULL     NULL       false

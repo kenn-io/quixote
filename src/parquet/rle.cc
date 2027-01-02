@@ -146,9 +146,25 @@ void RleDecoder::Reset(std::span<const uint8_t> data, unsigned width) {
   width_ = width;
   remaining_ = tail_begin_ = tail_end_ = 0;
   packed_ = nullptr;
+  short_ = false;
+}
+
+// Impala 1.2 rounds the length of the last packed run up to a whole group, but leaves the bytes out that no value needs. The
+// run then counts as many values as have all of their bits. So a page that lacks one is still an error.
+void RleDecoder::LastOfShortRun() {
+  const auto values = static_cast<uint32_t>(input_.size() * 8 / width_);
+  if (!values) Invalid("truncated Parquet packed run");
+  std::array<uint8_t, 32> group{};  // The unpackers read all bytes of a group, which has up to 32.
+  std::ranges::copy(input_, group.begin());
+  UnpackGroups(group.data(), tail_.data(), 1, width_);
+  tail_begin_ = 0;
+  tail_end_ = remaining_ = values;
+  input_ = {};
+  short_ = false;
 }
 
 void RleDecoder::NextRun() {
+  if (short_) return LastOfShortRun();
   uint32_t header = 0;
   for (unsigned shift = 0;; shift += 7) {
     if (input_.empty()) Invalid("truncated Parquet RLE header");
@@ -162,8 +178,15 @@ void RleDecoder::NextRun() {
   if (header & 1) {
     if (count > uint32_t(INT32_MAX) / 8) Invalid("Parquet packed run is too long");
     const auto bytes = uint64_t(count) * width_;
-    if (bytes > input_.size()) Invalid("truncated Parquet packed run");
     packed_ = input_.data();
+    if (bytes > input_.size()) {
+      const auto groups = input_.size() / width_;
+      input_ = input_.subspan(groups * width_);
+      short_ = !input_.empty();
+      if (!groups) return LastOfShortRun();
+      remaining_ = static_cast<uint32_t>(groups * 8);
+      return;
+    }
     input_ = input_.subspan(bytes);
     remaining_ = count * 8;
   } else {
@@ -256,4 +279,43 @@ void RleDecoder::Decode(std::span<T> out) {
 }
 void RleDecoder::Read(std::span<uint32_t> out) { Decode(out); }
 void RleDecoder::Read(std::span<int16_t> out) { Decode(out); }
+
+unsigned DefinitionLevels::BitsOf(int16_t highest) { return std::bit_width(static_cast<unsigned>(highest)); }
+
+void DefinitionLevels::Reset(std::span<const uint8_t> data, int16_t highest) {
+  levels_.Reset(data, BitsOf(highest));
+  packed_ = {};
+  highest_ = highest;
+}
+
+void DefinitionLevels::ResetPacked(std::span<const uint8_t> data, int16_t highest) {
+  packed_ = data;
+  bit_ = 0;
+  highest_ = highest;
+}
+
+uint32_t DefinitionLevels::Read(std::span<int16_t> out) {
+  if (packed_.data()) {
+    const auto bits = BitsOf(static_cast<int16_t>(highest_));
+    if (out.size() > (packed_.size() * 8 - bit_) / bits) Invalid("truncated Parquet packed levels");
+    for (auto& level : out) {
+      level = 0;
+      for (unsigned i = 0; i < bits; ++i, ++bit_) level = static_cast<int16_t>(level * 2 + ((packed_[bit_ / 8] >> (7 - bit_ % 8)) & 1));
+    }
+  } else levels_.Read(out);
+  uint32_t values = 0;
+  if (highest_ == 1) {
+    for (const auto level : out) values += level;
+    return values;
+  }
+  const auto highest = static_cast<int16_t>(highest_);
+  bool above = false;
+  for (auto& level : out) {
+    above |= level > highest;
+    level = level == highest;
+    values += level;
+  }
+  if (above) Invalid("Parquet level exceeds its schema");
+  return values;
+}
 }  // namespace quixote::detail::parquet_scan

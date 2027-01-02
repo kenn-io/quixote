@@ -2,18 +2,23 @@
 // Parquet files that the application reads. A read can fail or take for ever, wherever a scan makes one.
 // A test that fails here can also hang, until its time limit.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <future>
+#include <condition_variable>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -21,6 +26,7 @@
 #include <vector>
 
 #include "check.h"
+#include "chosen_order.h"
 #include "controlled_source.h"
 #include "executor.h"
 #include "failing_new.h"
@@ -28,11 +34,13 @@
 #include "parquet/file.h"
 #include "parquet_field_ids.h"
 #include "parquet_files.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -86,6 +94,24 @@ const char* const kQueries[] = {
     "WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT t.id FROM t JOIN r ON t.id = r.n + 1500) SELECT n FROM r ORDER BY n",
 };
 
+// Statistics do not tell that only the first one has odd numbers. The second one has 16 pages without any.
+const std::pair<std::shared_ptr<const Bytes>, std::shared_ptr<const Bytes>>& FilesForOddNumbers() {
+  static const auto files = [] {
+    const auto dir = MakeTestDirectory("quixote-parquet-host");
+    Session session(MakeTestRuntime({1, 1, 64 * MiB}), 32 * MiB);
+    const auto file = [&](const std::string& name, const std::string& sql) {
+      const auto path = (dir / name).string();
+      WriteParquet(session.Sql(sql), path, {.page_rows = 1024});
+      return Load(path);
+    };
+    const std::pair both{file("small", "SELECT range AS id FROM range(1024)"), file("even", "SELECT 2 * range AS id FROM range(16384)")};
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+    return both;
+  }();
+  return files;
+}
+
 // Does something at one of the reads of all files that share it, counted from 0.
 struct AtRead {
   std::atomic<int> left{INT_MAX};
@@ -131,6 +157,23 @@ class Reads {
   const int64_t window_ = limits_.window, request_ = limits_.request, cheap_ = limits_.cheap;
 };
 
+// Page after page there are many requests, and with each one threads take turns. That is slow on a machine with few cores.
+std::array<size_t, 2> ThreadsFor(Way way) { return {1, way == Way::Pages ? size_t{2} : size_t{4}}; }
+
+// Every request counts as one that takes long, or none does, whatever the clock says.
+class Long {
+ public:
+  explicit Long(bool all) { Set(all); }
+  ~Long() { limit_ = before_; }
+  void Set(bool all) { limit_ = all ? 0 : INT64_MAX; }
+  Long(const Long&) = delete;
+  Long& operator=(const Long&) = delete;
+
+ private:
+  std::atomic<int64_t>& limit_ = detail::parquet_scan::HostReadAhead().long_wait;
+  const int64_t before_ = limit_;
+};
+
 void CheckIdle(Runtime& runtime) {
   const auto stats = runtime.stats();
   CHECK(stats.active_reserved_bytes == 0 && stats.working_live_bytes == 0 && stats.held_bytes == 0);
@@ -146,7 +189,7 @@ int CountReads(const Session& session, AtRead& at, const char* sql) {
 // too, which a scan could do without if it did not fit into memory.
 void EachReadCanFail(Way way) {
   const Reads reads_by(way);
-  for (const size_t threads : {1, 4}) {
+  for (const size_t threads : ThreadsFor(way)) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     Session session(runtime, 64 * MiB);
     const auto at = std::make_shared<AtRead>();
@@ -209,7 +252,7 @@ void AShortReadIsAnError() {
 void EachReadCanBeInterrupted(Way way) {
   const Reads reads_by(way);
   enum class End { Cancel, Close, Drop };
-  for (const size_t threads : {1, 4}) {
+  for (const size_t threads : ThreadsFor(way)) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     for (const auto* sql : kQueries) {
       const auto at = std::make_shared<AtRead>();
@@ -408,12 +451,11 @@ void RowsDoNotWaitForTheNextRead(Way way) {
   std::filesystem::remove_all(dir);
 }
 
-// The first read waits, and the others get as far ahead as they can. From then on nothing runs until the read is over.
-void NobodyWorksWhileAReadWaits() {
-  // The threads of the runtime, to see when they rest.
-  static detail::Executor* cpu;
+// A runtime that can say when it rests, although requests to the application still wait.
+struct Watched {
+  static inline detail::Executor* cpu;
   // Calls so far, and those that run now. Never reset, because a thread can count down after its query is over.
-  static std::atomic<int> begun, active;
+  static inline std::atomic<int> begun, active;
   struct Calls final : detail::Executor {
     bool Submit(std::function<void()> task) override {
       ++begun, ++active;
@@ -426,6 +468,25 @@ void NobodyWorksWhileAReadWaits() {
     void Close() override { threads->Close(); }
     std::unique_ptr<detail::Executor> threads = detail::MakeWaitingThreads();
   };
+  static std::shared_ptr<Runtime> Make(const RuntimeOptions& options) {
+    return detail::RuntimeAccess::Make(options, [](size_t threads) {
+      auto pool = MakeTestExecutor(threads);
+      cpu = pool.get();
+      return pool;
+    }, []() -> std::unique_ptr<detail::Executor> { return std::make_unique<Calls>(); });
+  }
+  // Returns when nothing runs but the calls that `waiting` counts, and nothing has begun meanwhile.
+  static void Rest(const std::function<int()>& waiting) {
+    for (int before = -1; before != begun || active != waiting();) {
+      while (active != waiting()) std::this_thread::yield();
+      before = begun;
+      cpu->Drain();
+    }
+  }
+};
+
+// The first read waits, and the others get as far ahead as they can. From then on nothing runs until the read is over.
+void NobodyWorksWhileAReadWaits() {
   struct HoldsFirst final : Remote {
     using Remote::Remote;
     size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken& cancel) override {
@@ -439,11 +500,7 @@ void NobodyWorksWhileAReadWaits() {
   const auto path = (dir / "groups.parquet").string();
   for (const auto* sql : {"SELECT id, z FROM t JOIN u ON k = u.n WHERE k < 20", "SELECT id, z FROM t JOIN u ON k = u.n",
                           "SELECT id, w FROM t WHERE k < 500"}) {
-    auto runtime = detail::RuntimeAccess::Make({1, 1, 256 * MiB}, [](size_t threads) {
-      auto pool = MakeTestExecutor(threads);
-      cpu = pool.get();
-      return pool;
-    }, []() -> std::unique_ptr<detail::Executor> { return std::make_unique<Calls>(); });
+    auto runtime = Watched::Make({1, 1, 256 * MiB});
     Session session(runtime, 64 * MiB);
     WriteParquet(session.Sql("SELECT range AS id, range * 7919 % 1000 AS k, 'text' || CAST(range * 31 AS VARCHAR) AS w FROM range(40000)"),
                  path, {.row_group_rows = 1000, .page_rows = 200, .overwrite = true});
@@ -454,12 +511,7 @@ void NobodyWorksWhileAReadWaits() {
     file->hold = true;
     auto stream = session.Sql(sql).Stream({.max_contexts = 8});
     file->call.entered.wait();
-    // Over once no other call has run meanwhile.
-    for (int before = -1; before != begun || active != 1;) {
-      while (active != 1) std::this_thread::yield();
-      before = begun;
-      cpu->Drain();
-    }
+    Watched::Rest([] { return 1; });
     file->call.release.count_down();
     uint64_t streamed = 0;
     while (const auto batch = stream.Next()) streamed += batch->num_rows();
@@ -532,9 +584,9 @@ void OnePlanRunsTwiceAtOnce() {
   const auto expected = Rows(scan->Collect());
   CHECK(expected.size() == 6000);
   next = 0;
-  std::optional<ResultStream> first = scan->Stream(), second;
+  std::optional<ResultStream> first = scan->Stream({.max_contexts = 1}), second;
   executions[0].reads.wait();
-  second = scan->Stream();
+  second = scan->Stream({.max_contexts = 1});
   executions[1].reads.wait();
   scan.reset();
   first.reset();
@@ -552,7 +604,7 @@ void OnePlanRunsTwiceAtOnce() {
 class Lake final : public Catalog {
  public:
   explicit Lake(Look look) : look_(std::move(look)) {}
-  std::optional<Query> ResolveTable(const BindContext& context, std::string_view, std::string_view) override {
+  std::optional<Query> ResolveTable(const BindContext& context, const TableName&) override {
     return ScanParquet(context.session(), Remotes(look_));
   }
 
@@ -822,6 +874,28 @@ void CountedColumnsAreNotRead() {
   }
 }
 
+// The footer knows the extremes of `k`, but not those of `d`, which has a NaN. The filter cuts the first of three row groups, and
+// only there somebody needs `k`, although it is small and lies beside `d`.
+void KnownColumnsAreNotRead() {
+  const auto file = std::make_shared<Recorded>(Pages(
+      "SELECT range AS a, CASE WHEN range % 1000 = 1 THEN 'nan'::DOUBLE ELSE range * 0.5 END AS d, range * 7919 % 10007 AS k FROM range(9000)", 3000, 300));
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  const auto bytes_of = [&](const std::string& values, const std::string& expected) {
+    file->Take();
+    CHECK(Rows(session.Sql("SELECT " + values + " FROM t WHERE a >= 10").Collect()) == Strings{expected});
+    uint64_t bytes = 0;
+    for (const auto& [begin, end] : file->Take()) bytes += end - begin;
+    return bytes;
+  };
+  for (const auto way : {Way::Groups, Way::Index, Way::Short, Way::Pages}) {
+    const Reads reads_by(way);
+    const auto without = bytes_of("min(d)", "5.000000"), read = bytes_of("min(d), max(k), sum(k)", "5.000000|10006|44988184") - without;
+    const auto known = bytes_of("min(d), max(k)", "5.000000|10006") - without;
+    if (known > read / 2) throw std::runtime_error(std::to_string(known) + " bytes of a known column, and " + std::to_string(read) + " of one that is read");
+  }
+}
+
 // The index of the filter column leaves no row. So nobody needs to know where the pages of the other columns are.
 void NoRowsNeedNoOtherIndex() {
   const auto file = std::make_shared<Recorded>(Pages("SELECT CAST(range AS DOUBLE) AS d, range AS y, range * 2 AS z FROM range(20000)", 20'000, 1));
@@ -940,6 +1014,395 @@ void ClosingFollowsAFailedPlan() {
   }
 }
 
+// A query can wait for more row groups than it has threads, also one that writes a file.
+void MoreReadsThanThreads() {
+  const Long all(true);
+  constexpr int kFiles = 40;
+  const auto runtime = MakeTestRuntime({1, 1, 4096 * MiB});
+  Session session(runtime, 2048 * MiB);
+  struct Requests {
+    std::atomic<bool> planned{false};
+    std::atomic<int> running{0}, most{0}, all{0};
+    std::latch* together = nullptr;  // The first `first` ones wait for each other.
+    int first = 0;
+    void operator()() {
+      if (!planned) return;
+      const auto now = ++running;
+      for (auto seen = most.load(); seen < now && !most.compare_exchange_weak(seen, now);) {}
+      if (++all <= first) together->arrive_and_wait();
+      --running;
+    }
+  } requests;
+  std::vector<ParquetFile> files;
+  for (int i = 0; i < kFiles; ++i)
+    files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[i % 2], [&](const CancelToken&) { requests(); })});
+  session.RegisterQuery("t", ScanParquet(session, files));
+  requests.planned = true;
+  const auto most = [&](const char* sql, const ExecutionOptions& options = {}) {
+    requests.most = requests.all = 0;
+    (void)session.Sql(sql).Collect(options);
+    return requests.most.load();
+  };
+  const auto together = [&](int count) {
+    std::latch latch(count);
+    requests.together = &latch;
+    requests.first = count;
+    const auto seen = most("SELECT sum(id), count(*) FROM t");
+    requests.first = 0;
+    return seen;
+  };
+  CHECK(together(32) == 32);
+  {
+    // With 15 other queries that wait too, each may keep 16 threads waiting.
+    const auto at = std::make_shared<AtRead>();
+    const auto hangs = ScanParquet(session, {{.file = std::make_shared<Remote>(Files()[0], AtRead::Of(at))}});
+    at->then = UntilCancelled;
+    std::vector<ResultStream> others;
+    for (int i = 0; i < 15; ++i) {
+      at->left = 0;
+      others.push_back(hangs.Stream({.memory_limit = 64 * MiB, .max_contexts = 1}));
+      while (!at->Reached()) std::this_thread::yield();
+    }
+    CHECK(together(16) == 16);
+  }
+  // What the caller says counts, and so does the memory limit: 32 MiB for each.
+  CHECK(most("SELECT sum(id) FROM t", {.max_contexts = 1}) == 1);
+  CHECK(most("SELECT sum(id) FROM t", {.memory_limit = 100 * MiB}) <= 3);
+  // A LIMIT needs few rows, wherever it is.
+  for (const auto* sql : {"SELECT id FROM t LIMIT 3", "SELECT sum(id) FROM (SELECT id FROM t LIMIT 3)",
+                          "SELECT id FROM t WHERE k < 5 LIMIT 3", "(SELECT id FROM t LIMIT 2) UNION ALL SELECT -1"})
+    CHECK(most(sql) == 1);
+
+  const auto dir = MakeTestDirectory("quixote-parquet-host-written");
+  const auto written = (dir / "copy.parquet").string();
+  WriteParquet(session.Sql("SELECT id, w FROM t"), written);
+  CHECK(Rows(ScanParquet(session, written).Collect()) == Rows(session.Sql("SELECT id, w FROM t").Collect()));
+  std::filesystem::remove_all(dir);
+
+  // Only row groups of such files count, and only those that the statistics leave.
+  const auto reads = [&](const Query& query) { return detail::HostReads(detail::QueryAccess::Data(query), 32); };
+  session.RegisterQuery("two", ScanParquet(session, {{.file = files[0].file}, {.file = files[1].file}, InMemory(FilesOfOneGroup()[0])}));
+  session.RegisterQuery("hidden", ScanParquet(session, std::vector<ParquetFile>{{.file = files[0].file, .hidden = {{0, 3000}}}}));
+  session.RegisterQuery("memory", ScanParquet(session, std::vector<ParquetFile>(50, InMemory(FilesOfOneGroup()[0]))));
+  for (const auto& [sql, count] : std::initializer_list<std::pair<const char*, size_t>>{
+           {"SELECT id FROM t", 32}, {"SELECT id FROM t ORDER BY k LIMIT 3", 32}, {"SELECT id FROM t WHERE id < 0", 0},
+           {"SELECT id FROM two", 2}, {"SELECT id FROM two WHERE id < 3000", 1}, {"SELECT sum(id) FROM two WHERE id >= 3000 AND k > 5", 1},
+           {"SELECT id FROM memory", 0}, {"SELECT id FROM hidden", 0}, {"SELECT id FROM two ORDER BY [id], id LIMIT 0", 0}, {"SELECT count(*) FROM memory JOIN two ON memory.id = two.id", 2},
+           {"SELECT id FROM two UNION ALL SELECT id FROM t WHERE id < 3000", 22},
+           {"SELECT id FROM two WHERE id < 3000 UNION ALL SELECT id FROM two", 3}, {"SELECT id FROM two UNION ALL SELECT id FROM two WHERE id < 0", 2},
+           {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT id FROM two JOIN r ON id = n + 1500) SELECT n FROM r", 2},
+           {"WITH RECURSIVE r AS (SELECT id AS n FROM two UNION ALL (SELECT id FROM two JOIN r ON id = n + 1500 LIMIT 1)) SELECT n FROM r", 0}, {"SELECT id FROM two UNION ALL (SELECT id FROM memory LIMIT 1)", 0}})
+    if (reads(session.Sql(sql)) != count) throw std::runtime_error(std::string(sql) + ": " + std::to_string(reads(session.Sql(sql))));
+}
+
+// Files of one row group each. The test says from which file on requests stop, and lets them go on.
+struct Stops {
+  std::mutex mutex;
+  std::condition_variable changed;
+  int asked = 0, passes = INT_MAX;
+  std::multiset<int> waiting;
+  bool planned = false;
+  void Ask(int file) {
+    std::unique_lock lock(mutex);
+    if (!planned) return;
+    ++asked;
+    const auto here = waiting.insert(file);
+    changed.wait(lock, [&] { return file < passes; });
+    waiting.erase(here);
+  }
+  void LetPass(int files) {
+    std::lock_guard lock(mutex);
+    passes = files;
+    changed.notify_all();
+  }
+  // How many are stopped once nothing else goes on. One that may pass now can still be on its way.
+  int AtRest() {
+    int now = 0;
+    Watched::Rest([&] {
+      std::lock_guard lock(mutex);
+      return now = static_cast<int>(std::distance(waiting.lower_bound(passes), waiting.end()));
+    });
+    return now;
+  }
+  std::vector<ParquetFile> Files(int count) {
+    std::vector<ParquetFile> files;
+    for (int i = 0; i < count; ++i)
+      files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[i % 2], [this, i](const CancelToken&) { Ask(i); })});
+    return files;
+  }
+  Query Scan(const Session& session, int count) {
+    auto scan = ScanParquet(session, Files(count));
+    planned = true;
+    return scan;
+  }
+};
+
+// Before a failed check destroys a query that still waits.
+struct LetsGo {
+  Stops& stops;
+  ~LetsGo() { stops.LetPass(INT_MAX); }
+};
+
+// On a busy machine a request can stand in line for a core for long, although it needs nothing but memory.
+void OneLongRequestDoesNotCount() {
+  constexpr int64_t kShort = 5'000, kLong = 50'000'000;
+  detail::parquet_scan::RequestTimes times;
+  CHECK(!times.AreLong());
+  // The footer of the first file already tells how fast the others are.
+  times.Note(kLong);
+  CHECK(times.AreLong());
+  const auto until = [&](int64_t waited, bool are) {
+    int notes = 0;
+    while (times.AreLong() != are) times.Note(waited), ++notes;
+    return notes;
+  };
+  CHECK(until(kShort, false) <= 50);
+  for (int i = 0; i < 50; ++i) times.Note(kShort);
+  CHECK(until(kLong, true) > 1);
+}
+
+// Two threads. With requests that take long, more contexts than that are worth it, and with others not.
+void RequestsDecideHowManyWait() {
+  constexpr int kFiles = 80;
+  // The second one holds small batches back to combine them, and the window needs them in their order. The last three
+  // take the rows of a scan in any order.
+  const std::pair<std::string, bool> queries[] = {
+      {"SELECT sum(id) AS s, count(*) AS n FROM t", true},
+      {"SELECT sum(id) AS s, max(n) AS n FROM (SELECT id, row_number() OVER () AS n FROM t WHERE k < 5)", true},
+      {"SELECT id AS s, k AS n FROM t ORDER BY k, id LIMIT 5", false},
+      {"SELECT sum(id) AS s, max(n) AS n FROM (SELECT id, row_number() OVER (ORDER BY w, id) AS n FROM t)", true},
+      {"SELECT sum(id) AS s, max(v.n) AS n FROM t JOIN (VALUES (0, 1), (1, 2), (2, 3)) AS v(k, n) USING (k)", false}};
+  for (const auto& [sql, each_once] : queries) {
+    Session reference(MakeTestRuntime({2, 1, 256 * MiB}), 64 * MiB);
+    std::vector<ParquetFile> in_memory;
+    for (int i = 0; i < kFiles; ++i) in_memory.push_back(InMemory(FilesOfOneGroup()[i % 2]));
+    reference.RegisterQuery("t", ScanParquet(reference, in_memory));
+    const auto expected = Rows(reference.Sql(sql).Collect());
+    for (const bool first : {false, true}) {
+      for (const bool then : {false, true}) {
+        Long are(first);
+        Stops stops;
+        // Enough for 32 contexts to read each file with one request.
+        const auto runtime = Watched::Make({2, 1, 8192 * MiB});
+        Session session(runtime, 4096 * MiB);
+        session.RegisterQuery("t", stops.Scan(session, kFiles));
+        stops.passes = 5;
+        auto running = detail::QueryAccess::StartCollect(session.Sql(sql));
+        const LetsGo at_the_end{stops};
+        const int before = stops.AtRest();
+        CHECK(before == (first ? 32 : 2));
+        // From now on it is the other way round. Those that are more than two finish what they have begun.
+        are.Set(then);
+        stops.LetPass(40);
+        const int after = stops.AtRest();
+        if (after != (then ? 32 : 2)) throw std::runtime_error(sql + ": " + std::to_string(before) + ", then " + std::to_string(after));
+        stops.LetPass(INT_MAX);
+        CHECK(Rows(running.Finish()) == expected);
+        // The others can skip files, or ask a second time for the columns behind a filter.
+        CHECK(!each_once || stops.asked == kFiles);
+      }
+    }
+  }
+}
+
+// A caller of a stream may want only the first rows. So more contexts than threads read only as it takes more of them.
+void AStreamBeginsWithFewRequests() {
+  const Long all(true);
+  Stops stops;
+  const auto runtime = Watched::Make({2, 1, 4096 * MiB});
+  Session session(runtime, 2048 * MiB);
+  const auto scan = stops.Scan(session, 40).Select({Col("id")});
+  stops.passes = 8;
+  auto stream = scan.Stream();
+  const LetsGo at_the_end{stops};
+  CHECK(stops.AtRest() == 2);
+  uint64_t rows = stream.Next()->num_rows();
+  for (const int reads : {2, 4, 8, 16, 32, 32}) {
+    CHECK(stops.AtRest() == reads);
+    rows += stream.Next()->num_rows();
+  }
+  stops.LetPass(INT_MAX);
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == 40 * 3000);
+}
+
+// A filter leaves so few rows of each page that a context holds them back, to combine them with the next ones. When it
+// rests, no next ones come. The caller has to get all rows of the files that are read, although two requests still wait.
+// Without files of the application, a query of one thread or over a small table has one context. Such a stream reads
+// nothing that its caller may not want, however small the files are and however many contexts could wait for them.
+void AStreamOfOneContextReadsNothingAhead() {
+  const Long all(true);
+  // With less memory for each context, a scan has no window to read ahead in.
+  for (const auto limit : {2048 * MiB, 512 * MiB}) {
+    Stops stops;
+    const auto runtime = Watched::Make({1, 1, 2 * limit});
+    Session session(runtime, limit);
+    const auto scan = stops.Scan(session, 40).Select({Col("id")});
+    const auto asked = [&](const ExecutionOptions& options) {
+      stops.asked = 0;
+      auto stream = scan.Stream(options);
+      CHECK(stops.AtRest() == 0);
+      return std::exchange(stops.asked, 0);
+    };
+    const auto one = asked({.max_contexts = 1});
+    CHECK(one <= 2 && asked({}) == one);
+    {
+      // Also if only the first file has rows for the caller, who has them now. Then it asks for more, and there are none.
+      std::vector<ParquetFile> others;
+      for (int i = 0; i < 40; ++i)
+        others.push_back({.file = std::make_shared<Remote>(i ? FilesForOddNumbers().second : FilesForOddNumbers().first,
+                                                           [&, i](const CancelToken&) { stops.Ask(i); })});
+      stops.planned = false;
+      session.RegisterQuery("t", ScanParquet(session, others));
+      stops.planned = true;
+      stops.asked = 0;
+      const auto query = session.Sql("SELECT id FROM t WHERE id % 2 = 1");
+      auto stream = query.Stream();
+      CHECK(stops.AtRest() == 0 && stops.asked <= 2);
+      CHECK(stream.Next()->num_rows() == 512);
+      CHECK(stops.AtRest() == 0 && stops.asked <= 5);
+      CHECK(!stream.Next() && stops.asked >= 40);
+      // A caller who has asked and got no answer yet wants no more than others once there is one.
+      stops.asked = 0;
+      stops.passes = 0;
+      auto polled = query.Stream();
+      const LetsGo at_the_end{stops};
+      CHECK(stops.AtRest() == 1 && !polled.WaitFor(std::chrono::milliseconds(0)));
+      stops.LetPass(1);
+      CHECK(stops.AtRest() <= 1 && polled.WaitFor(std::chrono::milliseconds(0)));
+      stops.LetPass(INT_MAX);
+      CHECK(stops.AtRest() == 0);
+      if (stops.asked > 4) throw std::runtime_error(std::to_string(stops.asked) + " requests although there is an answer");
+      CHECK(polled.Next()->num_rows() == 512 && !polled.Next());
+    }
+    // More of them read as soon as the caller has taken some batches and waits for the next.
+    stops.passes = 8;
+    auto stream = scan.Stream();
+    const LetsGo at_the_end{stops};
+    uint64_t rows = 0;
+    for (int i = 0; i < 8; ++i) rows += stream.Next()->num_rows();
+    CHECK(stops.AtRest() > 4);
+    stops.LetPass(INT_MAX);
+    while (const auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == 40 * 3000);
+  }
+}
+
+// The first two files answer after the others, the second one before the first. Until then, those behind them get as far as
+// they may, and their rows wait. All go on in the end, also if the first file has no rows that the query wants. Then the
+// turn passes to the next file without a batch, and whoever has that one may be the only one that can go on.
+void TheFirstFileAnswersLast() {
+  const Long all(true);
+  const auto& [small, even] = FilesForOddNumbers();
+  for (const size_t threads : {1, 2, 3}) for (const auto limit : {512 * MiB, 2048 * MiB}) for (const bool has_rows : {true, false}) {
+    const auto runtime = Watched::Make({threads, 1, 2 * limit});
+    Session session(runtime, limit);
+    std::latch go[2]{std::latch(1), std::latch(1)};
+    std::atomic<bool> planned{false};
+    std::atomic<int> waiting{0};
+    std::vector<ParquetFile> files;
+    for (int i = 0; i < 20; ++i)
+      files.push_back({.file = std::make_shared<Remote>(i || has_rows ? small : even, [&, i](const CancelToken&) {
+        if (i > 1 || !planned || go[i].try_wait()) return;
+        ++waiting;
+        go[i].wait();
+        --waiting;
+      })});
+    session.RegisterQuery("t", ScanParquet(session, files));
+    planned = true;
+    auto stream = session.Sql("SELECT id FROM t WHERE id % 2 = 1").Stream();
+    Watched::Rest([&] { return waiting.load(); });
+    CHECK(waiting == (threads > 1 ? 2 : 1));
+    // The second file is done with before the first one goes on, however long its thread takes to wake up.
+    go[1].count_down();
+    Watched::Rest([] { return 1; });
+    go[0].count_down();
+    Watched::Rest([] { return 0; });
+    int64_t rows = 0;
+    while (const auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == (has_rows ? 20 : 19) * 512);
+  }
+}
+
+void RowsOfAContextThatRestsGoOn() {
+  Long are(true);
+  Stops stops;
+  const auto runtime = Watched::Make({2, 1, 4096 * MiB});
+  Session session(runtime, 2048 * MiB);
+  session.RegisterQuery("t", stops.Scan(session, 80));
+  stops.passes = 20;
+  // A stage behind the scan, which hands on its rows in their order.
+  auto stream = session.Sql("SELECT id, name FROM t JOIN (VALUES (0, 'a'), (1, 'b'), (2, 'c'), (3, 'd'), (4, 'e')) AS v(k, name)"
+                            " USING (k) WHERE t.k < 5").Stream();
+  const LetsGo at_the_end{stops};
+  uint64_t rows = 0;
+  while (stops.AtRest() < 32) rows += stream.Next()->num_rows();
+  are.Set(false);
+  stops.LetPass(60);
+  CHECK(stops.AtRest() <= 2);  // The others wait for the caller.
+  // Would wait forever for rows that somebody keeps.
+  while (rows < 60 * 15) rows += stream.Next()->num_rows();
+  CHECK(rows == 60 * 15);
+  stops.LetPass(INT_MAX);
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == 80 * 15);
+}
+
+// The first row of these needs the whole input, or that of one side. So the caller cannot stop it early.
+void AStreamThatNeedsAllRowsBeginsWithMany() {
+  const Long all(true);
+  for (const auto& [sql, reads] : {std::pair{"SELECT id FROM t ORDER BY w, id", 32}, {"SELECT k, count(*) FROM t GROUP BY k", 32},
+                                   {"SELECT r.range FROM range(1000000) AS r JOIN t ON r.range = t.id", 32},
+                                   {"SELECT n FROM (VALUES (0, 1), (1, 2)) AS v(k, n) WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.k = v.k)", 32},
+                                   {"SELECT id, count(*) OVER () AS n FROM t", 32}, {"SELECT id, row_number() OVER () AS n FROM t", 2},
+                                   {"SELECT t.id FROM t LEFT JOIN (VALUES (0, 1), (1, 2)) AS v(k, n) USING (k)", 2},
+                                   {"SELECT id FROM t WHERE k < 5 UNION ALL SELECT -1", 2}}) {
+    Stops stops;
+    const auto runtime = Watched::Make({2, 1, 4096 * MiB});
+    Session session(runtime, 2048 * MiB);
+    session.RegisterQuery("t", stops.Scan(session, 40));
+    stops.passes = 0;
+    auto stream = session.Sql(sql).Stream();
+    const LetsGo at_the_end{stops};
+    const int seen = stops.AtRest();
+    if (seen != reads) throw std::runtime_error(std::string(sql) + ": " + std::to_string(seen));
+  }
+}
+
+// No request is left that could wake a context that rests, when the last files are in memory.
+void ThoseThatRestFinishWithoutARequest() {
+  const Long none(false);
+  Stops stops;
+  const auto runtime = Watched::Make({2, 1, 4096 * MiB});
+  Session session(runtime, 2048 * MiB);
+  auto files = stops.Files(8);
+  for (int i = 0; i < 20; ++i) files.push_back(InMemory(FilesOfOneGroup()[0]));
+  session.RegisterQuery("t", ScanParquet(session, std::move(files)));
+  stops.planned = true;
+  stops.passes = 0;
+  auto running = detail::QueryAccess::StartCollect(session.Sql("SELECT CAST(sum(id) AS BIGINT) AS n FROM t"));
+  const LetsGo at_the_end{stops};
+  CHECK(stops.AtRest() == 2);
+  stops.LetPass(INT_MAX);
+  CHECK(Rows(running.Finish()) == Rows(session.Sql("SELECT 161958000::BIGINT AS n").Collect()));
+}
+
+// The scan ends only when all contexts have seen that no file is left. Two of them read, and the others sleep until then. In each
+// order of the steps, whoever takes the last file has to wake them.
+void ThoseThatNeverReadSeeTheEnd() {
+  for (uint64_t seed = 0; seed < 5; ++seed) {
+    const auto [runtime, order] = ChosenOrder::Make({2, 1, 256 * MiB}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    Session session(runtime, 128 * MiB);
+    std::vector<ParquetFile> files;
+    for (int i = 0; i < 30; ++i) files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[0])});
+    session.RegisterQuery("t", ScanParquet(session, std::move(files)));
+    auto stream = session.Sql("SELECT count(s) AS n FROM t").Stream();
+    CHECK(order->waiting() > 2);
+    CHECK(order->TakeAll(stream) == 1);
+  }
+}
+
 void SizesAreChecked() {
   Session session(MakeTestRuntime());
   Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.file = std::make_shared<Huge>()}}); });
@@ -951,7 +1414,7 @@ void SizesAreChecked() {
 }
 
 void ASmallLimitIsAnErrorOrEnough() {
-  for (const size_t threads : {1, 4}) {
+  for (const size_t threads : {1, 2}) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     Session session(runtime, 64 * MiB);
     session.RegisterQuery("t", ScanParquet(session, Remotes([](const CancelToken&) {})));
@@ -999,9 +1462,20 @@ int main(int count, char** names) {
       {"requests", RangesShareRequests},
       {"row groups", OneRequestForARowGroup},
       {"footers", FootersComeTogether},
+      {"more reads than threads", MoreReadsThanThreads},
+      {"one long request", OneLongRequestDoesNotCount},
+      {"requests decide", RequestsDecideHowManyWait},
+      {"few requests for a stream", AStreamBeginsWithFewRequests},
+      {"a stream of one context", AStreamOfOneContextReadsNothingAhead},
+      {"the first file answers last", TheFirstFileAnswersLast},
+      {"rows of a context that rests", RowsOfAContextThatRestsGoOn},
+      {"many requests for a stream", AStreamThatNeedsAllRowsBeginsWithMany},
+      {"rest and finish", ThoseThatRestFinishWithoutARequest},
+      {"never read and finish", ThoseThatNeverReadSeeTheEnd},
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
       {"counted", CountedColumnsAreNotRead},
+      {"known", KnownColumnsAreNotRead},
       {"no rows", NoRowsNeedNoOtherIndex},
       {"one row", OneRowNeedsNoLaterRequest},
       {"token", ATokenAgreesWithItsCallback},

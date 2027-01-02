@@ -4,6 +4,7 @@
 // query, and their release function can wait for what the query does next. So these always go last.
 #include "array_fixture.h"
 #include "check.h"
+#include "end_if_stuck.h"
 #include "join.h"
 #include "pipeline.h"
 #include "query.h"
@@ -11,8 +12,11 @@
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "shared_subplan.h"
+#include "test_platform.h"
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <memory_resource>
@@ -212,6 +216,57 @@ void NobodyGoesOnWithAHalfBuiltTable() {
   CHECK(failed > 0);
 }
 
+// The query ends right before a step of a join that is on disk, once before each step. A step that takes in rows stops
+// then where it is, and nobody may go on with what it leaves behind: keys that lie outside the range that the join knows.
+// With them it wrote before the beginning of its table, here so far before it that it always failed. That takes one key in
+// all rows, so that the table has a slot for each key of the range, and no NULLs.
+void NobodyGoesOnWithAHalfBuiltTableFromDisk() {
+  const auto directory = MakeTestDirectory("quixote-join-end");
+  constexpr int64_t key = int64_t{1} << 40, rows = 500, batches = 16;
+  for (int last = 0;; ++last) {
+    const auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory});
+    Session session(runtime, 256 << 10);
+    const auto table = [&](const Schema& schema) {
+      return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, std::vector<std::vector<Cell>>(schema.fields.size()))}));
+    };
+    const auto plan = QueryAccess::Data(table(kLeft).Join(table(kRight), {"k"}, {"id"})).input->join;
+    const auto right = Channel(), output = Channel();
+    int64_t unread = batches;
+    int step = 0;
+    const auto query = RuntimeAccess::Start(session, [&, join = MakeJoinPipeline(plan, Channel(FixtureBatch(kLeft, {{key + 1}})), right, output,
+                                                                                std::make_shared<std::atomic<bool>>(false), 1, nullptr)](
+                                                         QueryState& state, size_t index) {
+      if (std::lock_guard lock(right->mutex); !right->batch) {
+        if (unread-- > 0) {
+          const std::vector<int64_t> keys(rows, key);
+          const Column column(Buffer::Copy(state.budget(), std::as_bytes(std::span(keys))));
+          right->PushBatch(MakeBatch(state.budget(), kRight, rows, std::array{column, column}));
+        } else {
+          right->finished = true;
+        }
+      }
+      const bool ends = step++ == last;
+      if (ends) state.Cancel();
+      join(state, index);
+      if (ends) return InvokeResult::Cancelled;
+      std::lock_guard lock(output->mutex);
+      while (output->TakeBatch()) {}
+      if (output->finished) return InvokeResult::Finished;
+      // It may wait for a read or a write, which wakes this context.
+      return state.HasOutstandingIO(index) ? InvokeResult::Waiting : InvokeResult::Ready;
+    }, {}, [&] { output->Fail(); }, 1);
+    bool cancelled = false;
+    try { query->Wait(); }
+    catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; CHECK(cancelled); }
+    CHECK(runtime->stats().active_reserved_bytes == 0);
+    if (!cancelled) {
+      CHECK(runtime->stats().total_spilled_bytes > 0);
+      break;
+    }
+  }
+  std::filesystem::remove(directory);
+}
+
 // Who keeps the memory of the build rows: only the join, the join more than once, or somebody else as well.
 enum class Kept { Once, Twice, Elsewhere };
 
@@ -300,9 +355,11 @@ void AddsUpAllStages() {
 }
 
 int main() {
+  const EndIfStuck watch(std::chrono::seconds(30));
   SaysWhatOnlyItHolds();
   AddsUpAllStages();
   NobodyGoesOnWithAHalfBuiltTable();
+  NobodyGoesOnWithAHalfBuiltTableFromDisk();
   TheNextStageBeginsIfThereIsMemoryForBoth();
   NobodyWaitsForTheLock();
   AnErrorMeanwhileLeavesNothingBehind();

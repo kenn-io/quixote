@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "check.h"
+#include "run_test.h"
 #include "failing_new.h"
 #include "quixote/bind_context.h"
 #include "cancel_token.h"
@@ -191,17 +192,17 @@ void AStandardTokenCanFollow() {
 
 int main() {
   try {
-    CallbacksRunOnce();
-    ADecisionRunsNoCallback();
-    AnEndedTokenStaysAsItIs();
-    TokensWithoutASourceStayQuiet();
-    TakenBackCallbacksDoNotRun();
-    TakingBackWaitsForARunningCallback();
-    CallbacksLetGoOfWhatTheyOwn();
-    ALateCallbackNeedsNoMemory();
-    ACallbackCanTakeItselfBack();
-    ExceptionsAreIgnored();
-    AStandardTokenCanFollow();
+    RUN(CallbacksRunOnce());
+    RUN(ADecisionRunsNoCallback());
+    RUN(AnEndedTokenStaysAsItIs());
+    RUN(TokensWithoutASourceStayQuiet());
+    RUN(TakenBackCallbacksDoNotRun());
+    RUN(TakingBackWaitsForARunningCallback());
+    RUN(CallbacksLetGoOfWhatTheyOwn());
+    RUN(ALateCallbackNeedsNoMemory());
+    RUN(ACallbackCanTakeItselfBack());
+    RUN(ExceptionsAreIgnored());
+    RUN(AStandardTokenCanFollow());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

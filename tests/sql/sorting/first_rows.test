@@ -1,0 +1,96 @@
+# The first rows by a text, a number, or both, with a limit that is small enough for a heap in each thread.
+
+statement ok
+CREATE TABLE t AS SELECT range AS id, range * 104729 % 5000 AS t, CASE WHEN range % 17 = 0 THEN '' ELSE 'phrase-' || lpad((range * 7919 % 10000)::VARCHAR, 5, '0') || CASE WHEN range % 5 = 0 THEN '-é' ELSE '-a' END END AS s FROM range(0, 40000)
+
+query
+SELECT t, s, id FROM t WHERE s <> '' ORDER BY t, id LIMIT 10
+----
+t int64  s utf8          id int64
+0        phrase-05000-é  5000
+0        phrase-00000-é  10000
+0        phrase-05000-é  15000
+0        phrase-00000-é  20000
+0        phrase-05000-é  25000
+0        phrase-00000-é  30000
+0        phrase-05000-é  35000
+1        phrase-02111-a  369
+1        phrase-07111-a  5369
+1        phrase-02111-a  10369
+
+query
+SELECT t, s, id FROM t WHERE s <> '' ORDER BY s, id LIMIT 10
+----
+t int64  s utf8          id int64
+0        phrase-00000-é  10000
+0        phrase-00000-é  20000
+0        phrase-00000-é  30000
+3991     phrase-00001-a  7679
+3991     phrase-00001-a  17679
+3991     phrase-00001-a  27679
+3991     phrase-00001-a  37679
+2982     phrase-00002-a  5358
+2982     phrase-00002-a  15358
+2982     phrase-00002-a  25358
+
+query
+SELECT t, s, id FROM t WHERE s <> '' ORDER BY t, s, id LIMIT 10
+----
+t int64  s utf8          id int64
+0        phrase-00000-é  10000
+0        phrase-00000-é  20000
+0        phrase-00000-é  30000
+0        phrase-05000-é  5000
+0        phrase-05000-é  15000
+0        phrase-05000-é  25000
+0        phrase-05000-é  35000
+1        phrase-02111-a  369
+1        phrase-02111-a  10369
+1        phrase-02111-a  20369
+
+query
+SELECT t, s, id FROM t WHERE s <> '' ORDER BY t DESC, s DESC, id LIMIT 10
+----
+t int64  s utf8          id int64
+4999     phrase-07889-a  9631
+4999     phrase-07889-a  19631
+4999     phrase-07889-a  39631
+4999     phrase-02889-a  4631
+4999     phrase-02889-a  14631
+4999     phrase-02889-a  24631
+4999     phrase-02889-a  34631
+4998     phrase-05778-a  9262
+4998     phrase-05778-a  19262
+4998     phrase-05778-a  29262
+
+# Ties in a wide row.
+statement ok
+CREATE TABLE wide AS SELECT nr, ts, phrase, nr + 0 AS v0, nr + 100 AS v1, nr + 200 AS v2, nr + 300 AS v3, nr + 400 AS v4, nr + 500 AS v5, nr + 600 AS v6, nr + 700 AS v7, nr + 800 AS v8, nr + 900 AS v9, nr + 1000 AS v10, nr + 1100 AS v11
+FROM (VALUES (0, 3, 'a'), (1, 2, 'b'), (2, 1, NULL), (3, 3, ''), (4, 1, 'z'), (5, 1, 'z'), (6, 1, 'a'), (7, 2, NULL), (8, 1, 'z'), (9, 1, 'z')) AS v(nr, ts, phrase)
+
+query
+SELECT * FROM wide ORDER BY ts, phrase DESC NULLS FIRST, nr LIMIT 3 OFFSET 1
+----
+nr int64  ts int64  phrase utf8  v0 int64  v1 int64  v2 int64  v3 int64  v4 int64  v5 int64  v6 int64  v7 int64  v8 int64  v9 int64  v10 int64  v11 int64
+4         1         z            4         104       204       304       404       504       604       704       804       904       1004       1104
+5         1         z            5         105       205       305       405       505       605       705       805       905       1005       1105
+8         1         z            8         108       208       308       408       508       608       708       808       908       1008       1108
+
+query
+SELECT * FROM wide ORDER BY phrase DESC NULLS FIRST, ts, nr LIMIT 3 OFFSET 1
+----
+nr int64  ts int64  phrase utf8  v0 int64  v1 int64  v2 int64  v3 int64  v4 int64  v5 int64  v6 int64  v7 int64  v8 int64  v9 int64  v10 int64  v11 int64
+7         2         NULL         7         107       207       307       407       507       607       707       807       907       1007       1107
+4         1         z            4         104       204       304       404       504       604       704       804       904       1004       1104
+5         1         z            5         105       205       305       405       505       605       705       805       905       1005       1105
+
+# Long texts with many ties, which come from an expression.
+statement ok
+CREATE TABLE long AS SELECT range AS id, substr('DECAABACDFAA', range::INTEGER + 1, 1) || repeat('X', 4096) AS s FROM range(0, 12)
+
+query
+SELECT left(lower(s), 3) AS k, length(lower(s)) AS n, id FROM long ORDER BY lower(s), id LIMIT 2 OFFSET 1
+----
+k utf8  n int64  id int64
+axx     4097     4
+axx     4097     6

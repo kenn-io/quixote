@@ -2,18 +2,22 @@
 
 Independent Arrow-compatible C++20 query engine with a lean Python API.
 The approved contracts are in [docs/design/engine.md](docs/design/engine.md).
-The active goal is [docs/development-goal.md](docs/development-goal.md).
-Read the relevant experiment's notes before repeating it. Measurements and
+Read the relevant experiment's notes before repeating it. Those of the studies up to
+December 2026, with their recipes and patches, are in
+[the last commit that has them](https://github.com/kenn-io/quixote/tree/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments).
+Measurements and
 rejected attempts up to December 25, 2026 are in
 [an old log](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md),
 each for the commit it names. Later ones are in the text of their pull requests.
 
-`0.5.1` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
-Linux and macOS, a SQL frontend and an ADBC 1.1 driver. Open priorities are
-tracked as `agent-ready` GitHub issues, led by SQL query planning and scaling
-past 32 cores. Keep the Python, C++, SQL and ADBC APIs, installed-artifact
-checks and the short user guide in `docs/user/` current. Research checkpoints do
-not replace delivery.
+`0.9.0` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
+Linux and macOS, a SQL frontend, the experimental language Sancho and an ADBC
+1.1 driver. What is left to do is in the GitHub issues, and there is no other plan.
+Begin with those labeled
+[`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready):
+each says what is wrong, how it was measured and what counts as done. Keep the
+Python, C++, SQL and ADBC APIs, installed-artifact checks and the short user guide
+in `docs/user/` current. Research checkpoints do not replace delivery.
 
 ## Git and review
 
@@ -26,6 +30,10 @@ not replace delivery.
   when there is a strong reason to hold the PR back). Do not ask again for these
   routine steps. Keep the PR focused on the user-visible outcome, evidence and
   remaining risks.
+- When the work of an issue is on `main`, try what the issue asks for, with its own
+  examples, on a build of `main`. If it works, close the issue with a comment that says
+  what works, what was left out, and where the documentation explains it. If something
+  is missing, the issue stays open.
 - Do not push directly to `main` or merge a PR without an explicit user request.
   Publication, tags, deployment and visibility changes also need authorization.
 - Do not amend commits, rewrite history or force-push unless explicitly asked.
@@ -46,11 +54,10 @@ same. Do not advance `generated.at` on edits (set it only when adding a new
 page, since `kennlint` still requires the field). Leave the release bundle
 README source and the hashed numeric Parquet fixture unchanged.
 
-Stage new and edited pages, then run `scripts/check-frontmatter.sh` from the
-repository root with Bash and Go 1.27.5. It checks the frontmatter format of
-staged Markdown without building the engine. To run it as a local pre-commit
-hook, call `scripts/check-frontmatter.sh || exit 1` from your existing shell
-hook.
+Stage new and edited pages, then run `mise run check-frontmatter`. It checks the
+frontmatter format of staged Markdown without building the engine. To run it as
+a local pre-commit hook, call `mise run check-frontmatter || exit 1` from your
+existing shell hook.
 
 ## Working rules
 
@@ -67,9 +74,12 @@ hook.
   a release is written from the merged changes when the release is prepared;
   entries added by PRs open at the same time conflict with one another. The
   release bundle refuses a version without a section.
+- Test what a SQL statement answers in `tests/sql`, as [its page](tests/sql/README.md)
+  says. `tests/python` is for what a Python program relies on, and `tests/native`
+  for what the rows of an answer cannot show.
 - Do not add to the end of a file that other open PRs add to. Put new tests in
   the test file for their area, or in a new one such as
-  `tests/python/test_sql_<area>.py`. Add an enumerator, a function or a line of
+  `tests/sql/<area>/<behavior>.test`. Add an enumerator, a function or a line of
   documentation beside the related ones, not after the last. Twenty-four SQL
   PRs open at once all conflicted in one test file, one paragraph and one enum.
 - Commit completed, verified work on its feature branch under the Git policy
@@ -89,7 +99,7 @@ hook.
   scripts/workspace.py check` from the owning checkout. The build budget is
   80 GiB, with at least 50 GiB filesystem headroom; stop and reclaim storage
   when either check fails. Development presets enforce this at configure/build.
-  Disposable GitHub Actions jobs use an 8 GiB build budget, 4 GiB minimum
+  Disposable GitHub Actions jobs use a 16 GiB build budget, 4 GiB minimum
   headroom and 2 GiB ccache, selected by `GITHUB_ACTIONS=true`; their disks are
   smaller than the development hosts. Do not use this mode for local research.
 - Reuse `build/dev`, `build/asan-gcc` and one current experiment workspace.
@@ -141,11 +151,11 @@ hook.
 
 ## Internal design
 
-- Reuse Acero's batched SwissTable lookup algorithms for the next grouping
-  implementation. Do not build another custom hash table. The fingerprint
-  experiment is test-only; keep the original production lookup until an
-  Acero-derived replacement passes correctness and whole-query measurements
-  on Linux and Apple Silicon. See `docs/design/group-index.md`.
+- Groupings have four hash tables, each for the case where it is the fastest.
+  `docs/design/group-index.md` says which and why. Another one for a case of its
+  own is welcome if whole queries on Linux and Apple Silicon gain from it. Do not
+  replace the linear lookup of the contexts for every grouping: two attempts
+  slowed common queries down.
 - Only query/interchange APIs are public. Private Parquet, scheduling, Buffer,
   Column and Batch interfaces may change freely. Arrow C Data/C Stream lifetimes
   and query semantics are contracts; Arrow's object model and conventions are not.
@@ -199,12 +209,14 @@ hook.
 - Before optimizing a profiled function, verify which branch the measured input
   reaches. Full/empty mask words bypass sparse compaction; function-level sample
   weights alone do not identify an inner loop's cost.
-- Qualify Linux CPU profiles with the `allocation_cost` recipes: matching ELF
+- Qualify Linux CPU profiles with the
+  [`allocation_cost` recipes](https://github.com/kenn-io/quixote/tree/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/allocation_cost): matching ELF
   symbols, per-thread timers and real worker registration. The old process
   timer failed CPU/sample balance across equal workers. Do not use its weights
   as a reliable cost split; preserve unprofiled performance evidence separately.
-- Follow the goal's two independent seven-block series and original Acero/page
-  controls. Keep adverse results; reduced task/allocation counts alone are not
+- For a formal acceptance series, follow
+  [the maintainer rules](docs/maintainer-qualification.md#formal-acceptance-series).
+  Keep adverse results; reduced task/allocation counts alone are not
   gains. Separate observer perturbation, CPU samples and blocked wall time.
   Check actual arrival spacing as well as nominal deadlines. Launch lag can
   dominate scheduled tails; use joint query components instead of subtracting
@@ -238,6 +250,16 @@ hook.
   draw charts from a checkout of it at `build/benchmark-data`.
 - Prioritize measured throughput, CPU use, memory and latency. Code size is a
   diagnostic, not an independent acceptance gate.
+- Real work counts more than TPC-H. A change that makes ClickBench, the NYC taxi
+  trips or other real data faster may cost TPC-H 1 to 2%. Give the loss and the
+  gain in the pull request. If the PR smoke reports a regression (3% in total, or
+  8% and 100 ms in one query), ask the maintainer.
+- Never hack a benchmark. The engine does not recognize the queries, names or data
+  of one, and an entry uses no setting that a user would not get by default or from
+  the guide. If a change helps only one benchmark query, show the same gain on other
+  data first.
+- Look for slow and missing parts on real data sets of different kinds, and not
+  only in the benchmarks.
 
 ## Maintainer research and release qualification
 

@@ -1,0 +1,188 @@
+# Subqueries that read the row outside, where a shortcut of the planner would change the answer.
+
+statement ok
+CREATE TABLE o (k BIGINT, val BIGINT)
+
+statement count 2
+INSERT INTO o VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE TABLE i (k BIGINT, j BIGINT, v BIGINT, val BIGINT)
+
+statement count 1
+INSERT INTO i VALUES (1, 1, 7, 5)
+
+# An aggregate without GROUP BY has one row for every key outside, also for one without a match.
+query
+SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k) ORDER BY k
+----
+k int64
+1
+2
+
+query
+SELECT k FROM o WHERE NOT EXISTS (SELECT count(*) FROM i WHERE i.k = o.k)
+----
+k int64
+
+# HAVING without GROUP BY makes one group for each key, also for one that is absent.
+query
+SELECT k, (SELECT 1 FROM i WHERE i.k = o.k HAVING FALSE) AS r FROM o ORDER BY k
+----
+k int64  r int64
+1        NULL
+2        NULL
+
+query
+SELECT k, (SELECT 1 FROM i WHERE i.k = o.k HAVING count(*) = 0) AS r FROM o ORDER BY k
+----
+k int64  r int64
+1        NULL
+2        1
+
+# So does an aggregate that is only in ORDER BY.
+query
+SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k ORDER BY count(*)) ORDER BY k
+----
+k int64
+1
+2
+
+query
+SELECT k, (SELECT 1 FROM i WHERE i.k = o.k ORDER BY count(*)) AS r FROM o ORDER BY k
+----
+k int64  r int64
+1        1
+2        1
+
+query
+SELECT k FROM o WHERE 1 IN (SELECT 1 FROM i WHERE i.k = o.k ORDER BY count(*)) ORDER BY k
+----
+k int64
+1
+2
+
+# EXISTS does not look at the select list, also if it has a window or a subquery, but ORDER BY can use its names.
+query
+SELECT k FROM o WHERE EXISTS (SELECT k AS a FROM i ORDER BY a) ORDER BY k
+----
+k int64
+1
+2
+
+query
+SELECT k FROM o WHERE EXISTS (SELECT row_number() OVER () FROM i WHERE i.k = o.k) ORDER BY k
+----
+k int64
+1
+
+query
+SELECT k FROM o WHERE EXISTS (SELECT (SELECT 1) FROM i WHERE i.k = o.k) ORDER BY k
+----
+k int64
+1
+
+query
+SELECT k FROM o WHERE EXISTS (SELECT count(*) AS n FROM i WHERE i.k = o.k ORDER BY n + 1) ORDER BY k
+----
+k int64
+1
+2
+
+# A name belongs to the table inside if that has it.
+query
+SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.j = o.k AND val < o.val) ORDER BY k
+----
+k int64
+1
+
+# A column from outside beside an aggregate is a constant of the subquery.
+# The sum is a HUGEINT in DuckDB.
+skipif duckdb
+query
+SELECT k, (SELECT sum(i.v) * o.val FROM i WHERE i.k = o.k) AS r FROM o ORDER BY k
+----
+k int64  r int64
+1        70
+2        NULL
+
+# Two equal rows are one row after DISTINCT.
+statement ok
+CREATE TABLE twice AS SELECT * FROM (VALUES (1, 7), (1, 7)) AS v(k, v)
+
+query
+SELECT k, (SELECT DISTINCT v FROM twice WHERE twice.k = o.k) AS r FROM o ORDER BY k
+----
+k int64  r int64
+1        7
+2        NULL
+
+# Key 2 has two rows inside. The other condition removes it before anybody counts them.
+statement ok
+CREATE TABLE several AS SELECT * FROM (VALUES (1, 1), (2, 6), (2, 7)) AS v(k, v)
+
+query
+SELECT o.k FROM o LEFT JOIN (VALUES (1)) j(k) ON o.k = j.k WHERE j.k = 1 AND (SELECT v FROM several WHERE several.k = o.k) = 1
+----
+k int64
+1
+
+# The names inside of a subquery have to exist, also in EXISTS.
+statement error Invalid
+SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k AND missing_column)
+----
+missing_column
+
+statement error Invalid
+SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k ORDER BY sum(missing))
+----
+missing
+
+statement error Invalid
+SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k ORDER BY missing)
+----
+missing
+
+statement error Invalid
+SELECT k FROM o WHERE EXISTS (SELECT missing FROM i WHERE i.k = o.k)
+----
+missing
+
+statement error Invalid
+SELECT k FROM o WHERE 1 IN (SELECT count(*) FROM i WHERE i.k = o.k ORDER BY missing)
+----
+missing
+
+statement error Invalid
+SELECT k FROM o WHERE EXISTS (SELECT i.k FROM i WHERE i.k = o.k ORDER BY 2)
+----
+ORDER BY position 2 is out of range
+
+# A column inside needs a group if there is an aggregate or HAVING.
+statement error Invalid
+SELECT k, (SELECT val FROM i WHERE i.k = o.k HAVING TRUE) AS r FROM o
+----
+unknown column: val
+
+statement error Invalid
+SELECT k FROM o WHERE EXISTS (SELECT val, count(*) FROM i WHERE i.k = o.k)
+----
+column 'val' must appear in the GROUP BY clause or be used in an aggregate function
+
+# Two tables inside have this column, so it is not the one outside.
+statement error Invalid
+SELECT o.k, (SELECT val FROM i a CROSS JOIN i b WHERE a.k = o.k HAVING TRUE) AS r FROM o
+----
+ambiguous column reference: val
+
+# An outer column that is no key, as a text and as bytes. Arrow has two types for each, with short and with long offsets.
+statement ok
+CREATE TABLE texts AS SELECT * FROM (VALUES (1::BIGINT, 'x', 'x'::BLOB), (2, NULL, NULL), (3, '', ''::BLOB)) AS v(id, s, b)
+
+query
+SELECT id, (SELECT count(*) FROM i WHERE i.v < 40 AND t.s IS NOT NULL) AS a, (SELECT count(*) FROM i WHERE i.v < 40 AND t.b IS NOT NULL) AS b FROM texts t ORDER BY id
+----
+id int64  a int64  b int64
+1         1        1
+2         0        0
+3         1        1

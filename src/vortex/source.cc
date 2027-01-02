@@ -25,22 +25,8 @@ std::vector<FileSource::Column> ColumnsFromDtype(const SessionHandle& session, c
   for (int64_t i = 0; i < arrow.value.n_children; ++i) {
     ArrowSchema* child = arrow.value.children[i];
     FileSource::Column column{child->name ? child->name : ""};
-    // A one-column struct that borrows the child. Its release only marks it
-    // released; the child stays owned by `arrow`.
-    ArrowSchema probe{};
-    probe.format = "+s";
-    probe.name = "";
-    probe.n_children = 1;
-    probe.children = &child;
-    probe.release = [](ArrowSchema* self) { self->release = nullptr; };
     try {
-      if (!interop::NeedsNormalize(&probe)) {
-        column.field = interop::ReadSchema(&probe).fields.at(0);
-      } else {
-        interop::Owned<ArrowSchema> normalized;
-        interop::NormalizeSchema(&probe, &normalized.value);
-        column.field = interop::ReadSchema(&normalized.value).fields.at(0);
-      }
+      column.field = interop::ReadColumn(child);
     } catch (const EngineError& e) {
       column.code = e.code();
       column.error = "Vortex file " + Quoted(path) + " column " + column.name + ": " + e.what();

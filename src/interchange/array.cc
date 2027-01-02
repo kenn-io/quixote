@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
+#include "foreign.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -47,16 +49,17 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }
 }  // namespace
 
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<const void>* kept) {
-  if (NeedsNormalize(schema)) {
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<void>* kept, bool check, bool cut, uint64_t most_bytes) {
+  // The first also checks that all of the schema is there.
+  if (NeedsNormalize(schema) || (cut && std::any_of(schema->children, schema->children + schema->n_children, [](const auto* c) { return c->n_children != 0; }))) {
     // Convert columns the engine stores in another layout; the caller keeps its
     // array if import fails.
     Owned<ArrowSchema> normalized_schema;
     NormalizeSchema(schema, &normalized_schema.value);
     ArrowArray normalized{};
-    NormalizeArray(schema, &normalized_schema.value, array, &normalized);
+    NormalizeArray(schema, &normalized_schema.value, array, &normalized, {.max_bytes = most_bytes, .cut = cut});
     try {
-      auto batch = ReadArray(&normalized_schema.value, &normalized, kept);
+      auto batch = ReadArray(&normalized_schema.value, &normalized, kept, check);
       return batch;
     } catch (...) {
       RestoreNormalized(&normalized, array);
@@ -90,6 +93,8 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<co
   // the entire selected string range with memcpy before taking ownership.
   Check(ArrowArrayViewSetArrayMinimal(&view.value, array, &error), error);
   if (root && array->buffers[0]) {
+    const uint64_t root_end = static_cast<uint64_t>(array->offset) + static_cast<uint64_t>(array->length);
+    (void)CheckedSize(root_end / 8 + (root_end % 8 != 0));
     const auto* bits = static_cast<const uint8_t*>(array->buffers[0]);
     for (int64_t i = 0; i < array->length; ++i) {
       if (!bits::GetBit(bits, array->offset + i)) {
@@ -119,7 +124,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<co
     column.offset = rows ? child->offset + skip : 0;
     column.offset_width = type.offset_width();
     const uint64_t end = column.offset + rows;
-    const auto bitmap_bytes = end / 8 + (end % 8 != 0);
+    const auto bitmap_bytes = CheckedSize(end / 8 + (end % 8 != 0));
     // Some producers (DuckDB) send a bitmap also without nulls. Every query would have to read it.
     if (child->null_count != 0) column.validity = import(child->buffers[0], bitmap_bytes);
     // An empty byte array has no referenced bytes, even if its first offset
@@ -131,7 +136,13 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<co
       if (type.has_byte_offsets()) {
         auto last = StringOffset(column, end);
         if (last < 0) throw EngineError(ErrorCode::Invalid, "negative byte end offset");
-        column.values = import(child->buffers[2], last);
+        // Nothing says how long the values are but the last offset of the array. These rows can end before it.
+        if (const auto whole = static_cast<uint64_t>(child->offset + child->length); whole != end) {
+          (void)CheckedSize(whole + 1, column.offset_width);
+          const auto limit = column.offset_width == 8 ? foreign::Load<int64_t>(child->buffers[1], whole) : foreign::Load<int32_t>(child->buffers[1], whole);
+          if (last > limit) throw EngineError(ErrorCode::Invalid, "text offsets exceed the end of their array");
+        }
+        column.values = import(child->buffers[2], CheckedSize(static_cast<uint64_t>(last)));
       }
     }
     if (type.is_nested()) {
@@ -160,7 +171,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<co
   for (std::size_t i = 0; i < native_schema.fields.size(); ++i)
     columns.push_back(read(read, native_schema.fields[i].type, root ? array->children[i] : array,
                            root ? array->offset : 0, array->length));
-  auto batch = MakeBatch(budget, native_schema, array->length, columns);
+  auto batch = (check ? MakeBatch : MakeUncheckedBatch)(budget, native_schema, array->length, columns);
   // All fallible validation/allocation precedes the ownership move.
   owner->array.value = *array;
   array->release = nullptr;
@@ -214,9 +225,15 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
 
 namespace quixote {
 Batch ImportArray(ArrowSchema* schema, ArrowArray* array) {
-  auto batch = detail::interop::ReadArray(schema, array);
-  detail::interop::Release(schema);
-  return batch;
+  using namespace detail::interop;
+  try {
+    auto batch = ReadArray(schema, array);
+    Release(schema);
+    return batch;
+  } catch (const EngineError& error) {
+    if (error.code() == ErrorCode::NotImplemented) (void)ReadSchema(schema);  // Its error names the column.
+    throw;
+  }
 }
 void ExportArray(const Batch& batch, ArrowSchema* schema, ArrowArray* array) {
   using namespace detail::interop;

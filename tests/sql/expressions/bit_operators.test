@@ -1,0 +1,6 @@
+# A shift to the left reaches the last bit that keeps the sign. `& | ~ xor` keep the narrow type.
+query
+SELECT 1::BIGINT << 62 AS a, 1::UBIGINT << 63::UBIGINT AS b, 1::TINYINT << 6::TINYINT AS c, 5::TINYINT & 1::TINYINT AS d, xor(5::TINYINT, NULL) AS e, ~5::TINYINT AS f, 5::INTEGER | 1::SMALLINT AS g, 2::BIGINT ^ 2 AS h
+----
+a int64              b uint64             c int8  d int8  e int8  f int8  g int32  h float64
+4611686018427387904  9223372036854775808  64      1       NULL    -6      5        4.0

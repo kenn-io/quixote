@@ -1,0 +1,112 @@
+# A DATE64 counts milliseconds, but it is a date: a cast gives whole days, as Arrow requires.
+statement ok
+CREATE TABLE moments (i INTEGER, t TIMESTAMP, s TIMESTAMP_S, n TIMESTAMP_NS, z TIMESTAMPTZ)
+
+statement count 5
+INSERT INTO moments VALUES
+  (0, '2024-03-01 12:34:56.789', '2024-03-01 12:34:56', '2024-03-01 23:59:59.999999999', '2024-03-01 23:30:00'),
+  (1, '1970-01-01 00:00:00', '1970-01-01 00:00:00', '1970-01-01 00:00:00.000000001', '1970-01-01 00:00:00'),
+  (2, '1969-12-31 23:59:59.999999', '1969-12-31 23:59:59', '1969-12-31 23:59:59.999999999', '1969-12-31 00:00:01'),
+  (3, '1969-12-30 00:00:00', '1969-12-30 00:00:01', '1969-12-30 12:00:00', '1969-12-30 00:00:00'),
+  (4, NULL, NULL, NULL, NULL)
+
+# The milliseconds show whether there is a time of day in it. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT i, t::DATE64 AS a, t::DATE64::BIGINT AS ta, s::DATE64::BIGINT AS sa, n::DATE64::BIGINT AS na, z::DATE64::BIGINT AS za FROM moments ORDER BY i
+----
+i int32  a date64    ta int64       sa int64       na int64       za int64
+0        2024-03-01  1709251200000  1709251200000  1709251200000  1709251200000
+1        1970-01-01  0              0              0              0
+2        1969-12-31  -86400000      -86400000      -86400000      -86400000
+3        1969-12-30  -172800000     -172800000     -172800000     -172800000
+4        NULL        NULL           NULL           NULL           NULL
+
+# DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT count(*) AS n FROM moments WHERE t::DATE64 = t::DATE AND t::DATE64::TIMESTAMP = date_trunc('day', t)
+----
+n int64
+4
+
+# From a number of milliseconds too. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT x, x::DATE64::BIGINT AS a, TRY_CAST(x AS DATE64)::BIGINT AS b FROM (VALUES (-86400001), (-1), (0), (86399999), (86400000)) AS v(x) ORDER BY x
+----
+x int64    a int64     b int64
+-86400001  -172800000  -172800000
+-1         -86400000   -86400000
+0          0           0
+86399999   0           0
+86400000   86400000    86400000
+
+# DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT [TIMESTAMP '2024-03-01 12:00:00']::DATE64[] AS days, '2024-03-01'::DATE64::BIGINT AS text, DATE '2024-03-01'::DATE64::BIGINT AS day
+----
+days list<item: date64>  text int64     day int64
+[2024-03-01]             1709251200000  1709251200000
+
+# The start of the first day would be before the first number.
+statement error Invalid
+SELECT (-9223372036854775807)::DATE64
+----
+a value does not fit date64
+
+# DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT TRY_CAST(-9223372036854775807 AS DATE64) AS none
+----
+none date64
+NULL
+
+# The day of the last seconds has a number of milliseconds, though the seconds have none. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT s::TIMESTAMP_S::DATE64::BIGINT AS day, TRY_CAST((s + 86400)::TIMESTAMP_S AS DATE64) AS next FROM (VALUES (9223372036854776)) AS v(s)
+----
+day int64            next date64
+9223372036828800000  NULL
+
+# Days are added in milliseconds. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT i, t::DATE64 + 1 AS next, t::DATE64 - i AS before, (t::DATE64 + 60)::BIGINT AS ms, t::DATE64 + INTERVAL 1 MONTH AS moment, t::DATE64 - DATE '1970-01-01' AS days, date_trunc('month', t::DATE64) AS month, year(t::DATE64) AS y FROM moments ORDER BY i
+----
+i int32  next date64  before date64  ms int64       moment date64  days int64  month date64  y int64
+0        2024-03-02   2024-03-01     1714435200000  2024-04-01     19783       2024-03-01    2024
+1        1970-01-02   1969-12-31     5184000000     1970-02-01     0           1970-01-01    1970
+2        1970-01-01   1969-12-29     5097600000     1970-01-31     -1          1969-12-01    1969
+3        1969-12-31   1969-12-27     5011200000     1970-01-30     -2          1969-12-01    1969
+4        NULL         NULL           NULL           NULL           NULL        NULL          NULL
+
+statement error Invalid
+SELECT 9223372036828800000::DATE64 + i FROM moments WHERE i = 1
+----
+overflow
+
+# As a key, in an order and in windows. DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT d, count(*) AS n, min(i) AS i, max(d) AS most FROM (SELECT i, t::DATE64 AS d FROM moments UNION ALL SELECT 9, '1969-12-31'::DATE64) AS q GROUP BY d ORDER BY d DESC NULLS LAST LIMIT 3
+----
+d date64    n int64  i int64  most date64
+2024-03-01  1        0        2024-03-01
+1970-01-01  1        1        1970-01-01
+1969-12-31  2        2        1969-12-31
+
+# DuckDB has no DATE64.
+skipif duckdb
+query
+SELECT i, lag(d) OVER (ORDER BY i) AS before, max(d) OVER (ORDER BY i DESC) AS most, d IN (DATE '1969-12-31', NULL) AS found, coalesce(d, DATE '2000-01-01') AS some, d > DATE '1970-01-01' AS late FROM (SELECT i, t::DATE64 AS d FROM moments) AS q ORDER BY i
+----
+i int32  before date64  most date64  found boolean  some date64  late boolean
+0        NULL           2024-03-01   NULL           2024-03-01   true
+1        2024-03-01     1970-01-01   NULL           1970-01-01   false
+2        1970-01-01     1969-12-31   true           1969-12-31   false
+3        1969-12-31     1969-12-30   NULL           1969-12-30   false
+4        1969-12-30     NULL         NULL           2000-01-01   NULL

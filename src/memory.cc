@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -21,6 +22,7 @@
 #include <pthread.h>
 #endif
 
+#include "host_defaults.h"
 #include "large_pages.h"
 #include "quixote/error.h"
 
@@ -87,8 +89,12 @@ void ExportLocked(BudgetState& state, uint64_t bytes) {
 
 uint64_t CurrentForkEpoch() noexcept {
 #ifndef _WIN32
-  static const bool registered = (pthread_atfork(nullptr, nullptr, OnForkChild), true);
-  (void)registered;
+  // Two threads can both come first. Then a fork counts twice, which does no harm.
+  static constinit std::atomic<bool> registered{false};
+  if (!registered.load(std::memory_order_acquire)) {
+    (void)pthread_atfork(nullptr, nullptr, OnForkChild);
+    registered.store(true, std::memory_order_release);
+  }
   return g_fork_epoch.load(std::memory_order_relaxed);
 #else
   return 0;
@@ -98,12 +104,27 @@ uint64_t CurrentForkEpoch() noexcept {
 MemoryStats MemoryLedger::stats() const {
   std::lock_guard lock(mutex);
   auto result = counters;
-  result.working_live_bytes = working_live.load(std::memory_order_relaxed);
+  result.working_live_bytes = Working();
   result.peak_working_bytes = std::max(result.working_live_bytes, peak_working.load(std::memory_order_relaxed));
   result.metadata_logical_bytes = metadata_logical.load(std::memory_order_relaxed);
   result.held_bytes = held.load(std::memory_order_relaxed);
   result.kept_bytes = pages ? pages->kept() : 0;
   return result;
+}
+
+uint64_t MemoryLedger::Working() const {
+  std::lock_guard lock(budgets_mutex_);
+  uint64_t bytes = 0;
+  for (const auto* budget : budgets_) bytes += budget->Used();
+  return bytes;
+}
+void MemoryLedger::Register(const BudgetState* budget) {
+  std::lock_guard lock(budgets_mutex_);
+  budgets_.push_back(budget);
+}
+void MemoryLedger::Unregister(const BudgetState* budget) noexcept {
+  std::lock_guard lock(budgets_mutex_);
+  std::erase(budgets_, budget);
 }
 
 void MemoryLedger::ReserveSpill(uint64_t bytes, bool optional) {
@@ -135,7 +156,7 @@ void MemoryLedger::ReleaseSpill(uint64_t bytes, ProfileSlot* op) noexcept {
 }
 
 void MemoryLedger::NotifyRelease() noexcept {
-  if (IsForkedChildChecked()) return;
+  if (IsForkedChild()) return;
   if (auto listener = observer.lock()) listener->MemoryChanged();
 }
 
@@ -177,7 +198,7 @@ ProfileLease::ProfileLease(const ProfileLease& other) : ledger_(other.ledger_), 
       auto& stats = ledger_->counters;
       stats.peak_held_bytes = std::max(stats.peak_held_bytes, Add(ledger_->held, bytes_));
     }
-    ledger_->MakeRoom(ledger_->working_live.load(std::memory_order_seq_cst));
+    ledger_->MakeRoom(ledger_->working_announced.load(std::memory_order_seq_cst));
   }
 }
 
@@ -225,16 +246,86 @@ void ProfileLease::Export(uint64_t retained) {
     }
     bytes_ = retained;
   }
-  ledger_->MakeRoom(ledger_->working_live.load(std::memory_order_seq_cst));
+  ledger_->MakeRoom(ledger_->working_announced.load(std::memory_order_seq_cst));
   working_.reset();
 }
 
+// False in a forked child. It does not have the thread that this one would wait for.
+bool BudgetState::WaitForOthers() const noexcept {
+  if (ledger->IsForkedChild()) return false;
+  std::this_thread::yield();
+  return true;
+}
+
+uint64_t BudgetState::Used() const noexcept {
+  for (;;) {
+    const auto changes = grant_changes_.load(std::memory_order_acquire);
+    const auto granted = reservation.load(std::memory_order_acquire);
+    const auto left = remaining.load(std::memory_order_seq_cst);
+    // A claim that overdraws puts its bytes back in the next moment.
+    if (left <= granted && !(changes & 1) && grant_changes_.load(std::memory_order_acquire) == changes) return granted - left;
+    if (!WaitForOthers()) return 0;
+  }
+}
+
+// Not less than what is in use, and nothing any more when the query is closed and has given all back. In between it can be
+// about twice as much. With many threads the memory in use goes up and down all the time, and this must not follow.
+bool BudgetState::AnnouncedFits() const noexcept {
+  const bool closed = !active.load(std::memory_order_seq_cst);  // Before `used`, see Announce.
+  const auto told = ReadAnnounced().own, used = Used();
+  if (closed) return told == used && (used || !registered.load(std::memory_order_relaxed));
+  return told >= used && told - used <= used + kSpareSteps * Step(used);
+}
+
+// When this returns, what the caller claimed is announced, and stays so while it is held. Whoever claims or releases changes
+// `remaining` first and looks at `announced` after that, while this looks at them the other way round. So one of the two
+// sees the other, and each thread takes care of its own bytes.
+void BudgetState::Announce() noexcept {
+  // A forked child has no other queries, and `budgets_mutex_` can be locked for ever there.
+  while (!ledger->IsForkedChild() && !AnnouncedFits()) {
+    auto version = announcements.load(std::memory_order_seq_cst);
+    if ((version & 1) || !announcements.compare_exchange_strong(version, version + 1, std::memory_order_seq_cst)) {
+      std::this_thread::yield();
+      continue;
+    }
+    // The others wait until `announcements` is even again. So this must do nothing that can take long.
+    // In this order: a claim that succeeds has looked whether the query is open after it took its bytes. So `used` has them.
+    const bool closed = !active.load(std::memory_order_seq_cst);
+    const auto used = Used();
+    const auto target = closed ? used : std::max(used, std::min(reservation.load(std::memory_order_relaxed), used + Step(used)));
+    ledger->working_announced.fetch_add(target - announced.load(std::memory_order_relaxed), std::memory_order_seq_cst);
+    announced.store(target, std::memory_order_seq_cst);
+    announcements.store(version + 2, std::memory_order_seq_cst);
+    if (closed && !used && registered.exchange(false, std::memory_order_seq_cst)) ledger->Unregister(this);
+    return;
+  }
+}
+
+// Only two numbers that did not change in between fit together. It is not enough that `announced` is the same again. This
+// waits for a change that is under way, because that can have begun before the caller claimed, and then does not contain
+// the claim.
+BudgetState::Announced BudgetState::ReadAnnounced() const noexcept {
+  for (;;) {
+    const auto version = announcements.load(std::memory_order_seq_cst);
+    const auto own = announced.load(std::memory_order_seq_cst), all = ledger->working_announced.load(std::memory_order_seq_cst);
+    if (!(version & 1) && announcements.load(std::memory_order_seq_cst) == version) return {own, all - own};
+    if (!WaitForOthers()) return {own, 0};
+  }
+}
+
 uint64_t BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
-  // Whoever sees these bytes gone from here also sees them among the held or the kept ones.
-  const auto working = ledger->working_live.fetch_sub(bytes, std::memory_order_acq_rel) - bytes;
-  used.fetch_sub(bytes, std::memory_order_relaxed);
-  remaining.fetch_add(bytes, std::memory_order_release);
-  return working;
+  const auto changes = grant_changes_.load(std::memory_order_seq_cst);
+  const auto left = remaining.fetch_add(bytes, std::memory_order_seq_cst) + bytes;
+  const auto granted = reservation.load(std::memory_order_seq_cst);
+  // As in Used(), but without another look at `remaining`, which all threads want, unless the grant changes or a claim
+  // fails right now.
+  const bool fit = left <= granted && !(changes & 1) && grant_changes_.load(std::memory_order_seq_cst) == changes;
+  const auto used = fit ? granted - left : Used();
+  const auto told = ReadAnnounced();
+  if (told.own - used <= used + kSpareSteps * Step(used) && (used || active.load(std::memory_order_seq_cst)))
+    return told.others + used;
+  Announce();
+  return ReadAnnounced().others + used;
 }
 
 BudgetState::Exact::Exact(BudgetState& state) noexcept : state_(state) {
@@ -263,22 +354,28 @@ uint64_t BudgetState::Available() noexcept {
 std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
   if (!active.load(std::memory_order_acquire))
     throw EngineError(ErrorCode::Invalid, "query budget is closed");
+  const bool is_awaited = !optional && spare_readings;
+  if (is_awaited) asked_while_reading.fetch_add(1, std::memory_order_relaxed);
   // With many threads a compare-and-swap loop on `remaining` retries without
   // bound, because every other claim and release invalidates it. Subtract
   // once instead. A subtraction that overdraws wraps far above any real
   // balance until it is undone, so a claim that reads such a value, or too
   // few bytes, settles under the ledger mutex.
   bool claimed = false;
+  const auto used_after = [&](uint64_t before) { return reservation.load(std::memory_order_relaxed) - (before - bytes); };
   if (bytes <= kLargestFastClaim) {
     claiming.fetch_add(1, std::memory_order_seq_cst);
-    if (!settling.load(std::memory_order_seq_cst)) {
-      const auto before = remaining.fetch_sub(bytes, std::memory_order_acq_rel);
+    // Others can take a claim that fails for memory in use, until it has put the bytes back. So one that cannot fit does
+    // not begin.
+    if (!settling.load(std::memory_order_seq_cst) && bytes <= remaining.load(std::memory_order_relaxed)) {
+      const auto before = remaining.fetch_sub(bytes, std::memory_order_seq_cst);
       claimed = bytes <= before && before <= kLargestBalance;
-      if (!claimed) remaining.fetch_add(bytes, std::memory_order_acq_rel);
+      if (claimed) usage = used_after(before);  // The grant cannot change meanwhile.
+      else remaining.fetch_add(bytes, std::memory_order_acq_rel);
     }
     claiming.fetch_sub(1, std::memory_order_seq_cst);
   }
-  for (bool last = optional; !claimed; last = true) {
+  for (bool last = optional; !claimed;) {
     // Grant changes hold the same mutex, so the public limit can be told
     // apart from an underestimated prepared bound.
     std::unique_lock lock(ledger->mutex);
@@ -286,39 +383,90 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     const auto free = remaining.load(std::memory_order_acquire);
     if (bytes > free) {
       if (optional) return std::nullopt;
+      const uint64_t seen = limit;
+      const bool beyond_limit = bytes - free > seen - reservation;
+      exact.reset();
+      lock.unlock();
+      if (AskForMore(seen, true)) continue;
+      // Another thread can hold the mutex of the spare memory, and wait until this one has read.
+      if (is_awaited) throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded while it read spare memory");
       if (!last) {
-        exact.reset();
-        lock.unlock();
+        last = true;
         std::lock_guard spare_lock(spare_mutex_);
         for (const auto& spare : spare_) spare.give_back(spare.owner);
         continue;
       }
-      if (bytes - free > limit - reservation)
-        throw EngineError(ErrorCode::ResourceLimit,
-                          "query working memory limit exceeded (limit=" + std::to_string(limit) +
-                          " bytes; pass a larger memory_limit or use stream())");
+      if (beyond_limit) {
+        auto message = "query working memory limit exceeded (limit=" + std::to_string(seen) +
+                       " bytes; pass a larger memory_limit or use stream())";
+        std::lock_guard reasons_lock(spare_mutex_);
+        for (const auto& reason : reasons_)
+          if (const auto text = reason.reason(reason.owner, seen); !text.empty()) message += "; " + text;
+        throw EngineError(ErrorCode::ResourceLimit, message);
+      }
       throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
     }
-    remaining.fetch_sub(bytes, std::memory_order_acq_rel);
+    usage = used_after(remaining.fetch_sub(bytes, std::memory_order_seq_cst));
     claimed = true;
   }
-  uint64_t working;
-  try {
-    if (!active.load(std::memory_order_acquire))
-      throw EngineError(ErrorCode::Invalid, "query budget is closed");
-    // Every admitted query's reservation fits within uint64_t without overflow,
-    // so claimed working bytes cannot wrap on the fast path; use a single
-    // atomic fetch_add instead of a CAS retry loop across all workers.
-    working = bytes <= kLargestFastClaim
-        ? ledger->working_live.fetch_add(bytes, std::memory_order_acq_rel) + bytes
-        : Add(ledger->working_live, bytes, std::memory_order_acq_rel);
-    RecordPeak(ledger->peak_working, working);
-  } catch (...) {
-    remaining.fetch_add(bytes, std::memory_order_release);
-    throw;
+  if (!active.load(std::memory_order_seq_cst)) {
+    ReleaseWorking(bytes);
+    throw EngineError(ErrorCode::Invalid, "query budget is closed");
   }
-  usage = used.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+  auto told = ReadAnnounced();
+  if (told.own < usage) {
+    Announce();
+    told = ReadAnnounced();
+  }
+  // Each thread makes room for the memory of its own query exactly, and for what the others have announced.
+  const auto working = told.others + usage;
+  RecordPeak(ledger->peak_working, working);
   return working;
+}
+
+bool BudgetState::AskForMore(uint64_t seen, bool or_fail) noexcept {
+  if (limit.load(std::memory_order_acquire) > seen) return true;  // Another thread has asked meanwhile.
+  if (seen >= most) return false;
+  // Who got nothing goes to disk, and then asks with every batch.
+  constexpr uint32_t kAskAgain = 256;
+  if (!or_fail && refused_.load(std::memory_order_relaxed) && refused_.fetch_add(1, std::memory_order_relaxed) % kAskAgain) return false;
+  const bool more = TakeStep(seen);
+  refused_.store(!more, std::memory_order_relaxed);
+  return more;
+}
+
+bool BudgetState::TakeStep(uint64_t seen) noexcept {
+  if (ledger->IsForkedChild()) return false;
+  const auto all = ledger->memory_limit, step = std::min(std::max<uint64_t>(1, all / 16), most - seen);
+  // What queries here have reserved and do not use yet is free for the system, but it is still to come. The same goes for other
+  // processes, and nobody can see that. By default four queries have 80 % of the machine, so there has to be a quarter for three.
+  constexpr uint64_t kOthers = 3;
+  const auto available = AvailableMemory();
+  if (!available) return false;
+  const auto working = ledger->Working();
+  std::unique_lock lock(ledger->mutex);
+  if (limit.load(std::memory_order_relaxed) > seen) return true;
+  const auto held = ledger->held.load(std::memory_order_relaxed), reserved = ledger->counters.active_reserved_bytes;
+  if (!active || ledger->waiting.load(std::memory_order_relaxed) || held + reserved + step + all / 4 > all) return false;
+  const auto kept = ledger->pages ? ledger->pages->kept() : 0, to_come = reserved - std::min(reserved, working);
+  if (*available + kept < to_come + step + kOthers * (all / 4)) {
+    // If not even what is still to come would fit, others need what is only kept for later queries.
+    lock.unlock();
+    if (kept && *available < to_come) ledger->pages->MakeRoom(UINT64_MAX);
+    return false;
+  }
+  Exact exact(*this);
+  if (reservation.load(std::memory_order_relaxed) < seen) return false;  // It has shown that it needs less than its limit.
+  grant_changes_.fetch_add(1, std::memory_order_seq_cst);
+  reservation.fetch_add(step, std::memory_order_seq_cst);
+  remaining.fetch_add(step, std::memory_order_seq_cst);
+  grant_changes_.fetch_add(1, std::memory_order_seq_cst);
+  auto& counters = ledger->counters;
+  counters.active_reserved_bytes += step;
+  counters.peak_reserved_bytes = std::max(counters.peak_reserved_bytes, counters.active_reserved_bytes);
+  limit.fetch_add(step, std::memory_order_release);
+  Grew();
+  return true;
 }
 
 void BudgetState::AddSpare(void* owner, void (*give_back)(void* owner) noexcept) {
@@ -330,6 +478,15 @@ void BudgetState::RemoveSpare(void* owner) noexcept {
   std::erase_if(spare_, [&](const Spare& spare) { return spare.owner == owner; });
 }
 
+void BudgetState::AddReason(const void* owner, std::string (*reason)(const void* owner, uint64_t limit)) {
+  std::lock_guard lock(spare_mutex_);
+  reasons_.push_back({owner, reason});
+}
+void BudgetState::RemoveReason(const void* owner) noexcept {
+  std::lock_guard lock(spare_mutex_);
+  std::erase_if(reasons_, [&](const Reason& reason) { return reason.owner == owner; });
+}
+
 std::optional<uint64_t> BudgetState::Reserve(uint64_t bytes, bool optional) {
   uint64_t usage;
   return Claim(bytes, optional, usage);
@@ -337,8 +494,8 @@ std::optional<uint64_t> BudgetState::Reserve(uint64_t bytes, bool optional) {
 
 namespace {
 struct ProfiledBudgetState final : BudgetState {
-  ProfiledBudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t grant, QueryProfiler& profile)
-      : BudgetState(std::move(ledger), limit, grant), profile(profile) {
+  ProfiledBudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t grant, uint64_t most, QueryProfiler& profile)
+      : BudgetState(std::move(ledger), limit, grant, most), profile(profile) {
     metadata.Resize(sizeof(ProfiledBudgetState));
   }
   std::optional<uint64_t> Reserve(uint64_t bytes, bool optional) override {
@@ -353,26 +510,34 @@ struct ProfiledBudgetState final : BudgetState {
     }
     return working;
   }
+  void Grew() noexcept override { profile.Grew(limit); }
   QueryProfiler& profile;
 };
 }  // namespace
 
-BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation)
-    : ledger(std::move(ledger)), limit(limit), remaining(reservation), reservation(reservation),
-      metadata(this->ledger, sizeof(BudgetState)) {}
+BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation, uint64_t most)
+    : ledger(std::move(ledger)), limit(limit), most(most), remaining(reservation), reservation(reservation),
+      metadata(this->ledger, sizeof(BudgetState)) {
+  this->ledger->Register(this);
+}
+BudgetState::~BudgetState() { if (registered && !ledger->IsForkedChild()) ledger->Unregister(this); }
 
 QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
-    std::optional<uint64_t> reservation, QueryProfiler* profiler) {
+    std::optional<uint64_t> reservation, QueryProfiler* profiler, uint64_t most, bool if_it_fits) {
   const auto grant = reservation.value_or(limit);
   if (!ledger || limit == 0 || grant == 0 || grant > limit) {
     throw EngineError(ErrorCode::Invalid, "query budget and ledger must be valid");
   }
   if (profiler) {
-    state_ = std::make_shared<ProfiledBudgetState>(std::move(ledger), limit, grant, *profiler);
+    state_ = std::make_shared<ProfiledBudgetState>(std::move(ledger), limit, grant, most, *profiler);
     profiler->peak_reserved = grant;
-  } else state_ = std::make_shared<BudgetState>(std::move(ledger), limit, grant);
+  } else state_ = std::make_shared<BudgetState>(std::move(ledger), limit, grant, most);
   std::lock_guard lock(state_->ledger->mutex);
   auto& counters = state_->ledger->counters;
+  if (if_it_fits && Add(state_->ledger->held.load(std::memory_order_relaxed), Add(counters.active_reserved_bytes, grant)) > state_->ledger->memory_limit) {
+    state_->active = false;
+    return;
+  }
   counters.active_reserved_bytes = Add(counters.active_reserved_bytes, grant);
   counters.peak_reserved_bytes = std::max(counters.peak_reserved_bytes, counters.active_reserved_bytes);
 }
@@ -385,21 +550,24 @@ bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
   BudgetState::Exact exact(*state_);
   // Only releases change the balance now, and they only raise it.
   auto unused = state_->remaining.load(std::memory_order_relaxed);
-  do {
-    if (additional_bytes >= unused) return false;
-  } while (!state_->remaining.compare_exchange_weak(unused, additional_bytes, std::memory_order_acq_rel));
+  if (additional_bytes >= unused) return false;
+  state_->grant_changes_.fetch_add(1, std::memory_order_seq_cst);
+  while (!state_->remaining.compare_exchange_weak(unused, additional_bytes, std::memory_order_seq_cst)) {}
+  state_->reservation.fetch_sub(unused - additional_bytes, std::memory_order_seq_cst);
+  state_->grant_changes_.fetch_add(1, std::memory_order_seq_cst);
   state_->ledger->counters.active_reserved_bytes -= unused - additional_bytes;
-  state_->reservation -= unused - additional_bytes;
   return true;
 }
 
 void QueryBudget::Close() noexcept {
   if (state_->ledger->IsForkedChild()) return;
-  std::lock_guard lock(state_->ledger->mutex);
-  if (state_->active) {
+  {
+    std::lock_guard lock(state_->ledger->mutex);
+    if (!state_->active) return;
     state_->ledger->counters.active_reserved_bytes -= state_->reservation;
     state_->active = false;
   }
+  state_->Announce();
 }
 
 std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {
@@ -407,11 +575,8 @@ std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {
   return {std::shared_ptr<void>{}, std::pmr::new_delete_resource()};
 }
 
-std::size_t CheckedSize(std::size_t count, std::size_t width) {
-  if (width != 0 && count > std::numeric_limits<std::size_t>::max() / width) {
-    throw EngineError(ErrorCode::ResourceLimit, "allocation size overflow");
-  }
-  return count * width;
+[[noreturn]] void ThrowSizeOverflow() {
+  throw EngineError(ErrorCode::ResourceLimit, "allocation size overflow");
 }
 
 namespace {
@@ -440,11 +605,13 @@ uintptr_t NextLargePage(const void* data) noexcept {
 }
 
 bool SystemGivesLargePagesOnRequest() noexcept {
-  static const bool on_request = [] {
-    char text[64];
-    const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
-    return enabled.empty() || LargePagesOnRequest(enabled);
-  }();
+  // Two threads may both ask the system at first. See MadeOnce() for why none waits for the other.
+  static constinit std::atomic<int> known{-1};
+  if (const int on_request = known.load(std::memory_order_relaxed); on_request >= 0) return on_request;
+  char text[64];
+  const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
+  const bool on_request = enabled.empty() || LargePagesOnRequest(enabled);
+  known.store(on_request, std::memory_order_relaxed);
   return on_request;
 }
 #endif
@@ -482,6 +649,26 @@ void ForgetLargePages([[maybe_unused]] void* ptr) noexcept {
 #endif
 }
 
+// Before the C++ allocator gets a request for a small block. glibc enlarges the heap of a thread only by the block
+// that does not fit any more, and each such step stops all other threads that touch new memory at that moment.
+// A grouping can ask for 1 GB in small blocks, and with 192 threads the first one of a process spent more than half
+// of its time in these steps. A larger block that goes back at once enlarges the heap for many blocks in one step.
+// Nobody writes to it, so its pages take no memory before blocks use them, and the budget counts those blocks. The
+// setting for larger heaps, M_TOP_PAD, is not for a library to change: it holds for the whole process.
+void EnlargeHeapInLargeSteps([[maybe_unused]] std::size_t bytes) noexcept {
+#if defined(__GLIBC__)
+  constexpr std::size_t kStep = std::size_t{1} << 20;
+  thread_local constinit std::size_t left = 0;  // Of the last step, if no request found a freed block.
+  if (bytes <= left) {
+    left -= bytes;
+    return;
+  }
+  void* volatile block = std::malloc(kStep);  // The compiler may drop the pair without volatile.
+  std::free(block);
+  left = kStep / 2;  // Blocks that no budget counts come from the same heap.
+#endif
+}
+
 // The query's budget has granted the bytes, which took the runtime to `working` bytes. Kept
 // memory then makes room. That is also necessary for a block that comes from kept memory: another thread may
 // be making room at this moment and take what this one has used for what went back.
@@ -498,6 +685,8 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
     }
   }
   ledger.MakeRoom(working);
+  // The page heap has raised the limits beyond which glibc would map this step on its own and return it.
+  if (pages && plain && !PageHeap::Serves(bytes, alignment)) EnlargeHeapInLargeSteps(bytes);
   auto* ptr = upstream.allocate(bytes, alignment);
   if (array && plain) PreferLargePages(ptr, bytes);
   return ptr;
@@ -541,7 +730,19 @@ BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
   if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
 }
 
-void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
+void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) { return Take(bytes, alignment, false); }
+
+void* BudgetResource::TryAllocate(std::size_t bytes, std::size_t alignment) {
+  try {
+    return Take(bytes, alignment, true);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  } catch (const EngineError&) {  // The query is over.
+    return nullptr;
+  }
+}
+
+void* BudgetResource::Take(std::size_t bytes, std::size_t alignment, bool optional) {
   CheckAlignment(alignment);
   for (;;) {
     allocating_.fetch_add(1, std::memory_order_seq_cst);
@@ -555,7 +756,8 @@ void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
     std::atomic<uint32_t>& count;
     ~Leave() { count.fetch_sub(1, std::memory_order_seq_cst); }
   } leave{allocating_};
-  const auto working = state_->Reserve(bytes);
+  const auto working = state_->Reserve(bytes, optional);
+  if (!working) return nullptr;
   live_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   try {
     return AllocateClaimed(*state_->ledger, *working, *upstream_, bytes, alignment, true);
@@ -585,7 +787,7 @@ void BudgetResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t ali
     if (exported_) {
       std::lock_guard ledger_lock(state_->ledger->mutex);
       state_->ledger->held.fetch_sub(bytes, std::memory_order_seq_cst);
-      working = state_->ledger->working_live.load(std::memory_order_seq_cst);
+      working = state_->ledger->working_announced.load(std::memory_order_seq_cst);
     } else working = state_->ReleaseWorking(bytes);
     live_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
     notify = exported_;
@@ -676,7 +878,7 @@ class Allocation {
       std::lock_guard lock(ledger_->mutex);
       if (exported_) ledger_->held.fetch_sub(size, std::memory_order_seq_cst);
       else ledger_->counters.imported_logical_bytes -= size;
-      working = ledger_->working_live.load(std::memory_order_seq_cst);
+      working = ledger_->working_announced.load(std::memory_order_seq_cst);
     }
     if (kept) ledger_->MakeRoom(working);
     if (exported_) ledger_->NotifyRelease();
@@ -717,6 +919,8 @@ Buffer::Storage Buffer::storage() const noexcept {
   if (!owner_) return {};
   return {owner_->origin, owner_->data, owner_->size};
 }
+
+bool Buffer::FromApplication() const noexcept { return owner_ && owner_->from_application; }
 
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
   if (!owner_ || owner_->ledger_ == target) return {nullptr, 0};

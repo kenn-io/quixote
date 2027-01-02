@@ -1,0 +1,131 @@
+# INSERT converts values as a cast does, and appends rows in their order.
+
+statement ok
+CREATE TABLE t (idx INTEGER, day DATE, amount DECIMAL(10,2), label VARCHAR, n BIGINT NOT NULL)
+
+statement count 1
+INSERT INTO t (idx, day, amount, label, n) VALUES (1, '2024-01-31', 1.25, 'a', 10)
+
+# A column that is not in the list is NULL.
+statement count 1
+INSERT INTO t (n, idx) VALUES (11, 2)
+
+statement count 2
+INSERT INTO t VALUES (3, NULL, 3, NULL, 12), (4, DATE '2020-02-02', NULL, 'd', 13)
+
+statement count 1
+INSERT INTO t SELECT idx + 10, day, amount, label, n FROM t WHERE idx = 1
+
+query nosort
+SELECT * FROM t
+----
+idx int32  day date32  amount decimal128(10, 2)  label utf8  n int64
+1          2024-01-31  1.25                      a           10
+2          NULL        NULL                      NULL        11
+3          NULL        3.00                      NULL        12
+4          2020-02-02  NULL                      d           13
+11         2024-01-31  1.25                      a           10
+
+# Columns of CREATE TABLE AS from literals are never NULL. INSERT appends to them as well.
+statement ok
+CREATE TABLE derived AS SELECT 1 AS x
+
+statement count 1
+INSERT INTO derived VALUES (2)
+
+# Several statements at once.
+statement ok
+CREATE TABLE many (x FLOAT); INSERT INTO many VALUES (1), (2.5); UPDATE many SET x = 3 WHERE x = 1
+
+query
+SELECT x FROM many ORDER BY x
+----
+x float32
+2.5
+3.0
+
+# A temporary table hides another one with its name.
+statement ok
+CREATE TEMP TABLE derived (x BIGINT)
+
+statement count 1
+INSERT INTO derived VALUES (7)
+
+query
+SELECT x FROM derived
+----
+x int64
+7
+
+# In DuckDB main.derived is the temporary table, too.
+skipif duckdb
+query
+SELECT x FROM main.derived ORDER BY x
+----
+x int64
+1
+2
+
+# DuckDB has time zones only with microseconds.
+skipif duckdb
+statement ok
+CREATE TABLE tz (t TIMESTAMP(3) WITH TIME ZONE)
+
+# DuckDB does not have this table.
+skipif duckdb
+statement count 1
+INSERT INTO tz VALUES (TIMESTAMP WITH TIME ZONE '2023-05-15 13:45:30+00')
+
+# DuckDB does not have this table.
+skipif duckdb
+query
+SELECT t FROM tz
+----
+t timestamp(ms, UTC)
+2023-05-15 13:45:30+00
+
+# A query ends its own work before its values become those of the column. So UNION compares 1.1 with 1.2, and the texts as they are.
+statement ok
+CREATE TABLE whole (n INTEGER, d DATE)
+
+statement count 2
+INSERT INTO whole (n) SELECT 1.1 UNION SELECT 1.2
+
+statement count 2
+INSERT INTO whole (d) SELECT '2024-01-05' UNION SELECT ' 2024-01-05 '
+
+statement count 1
+INSERT INTO whole (d) ((SELECT '2024-01-04'))
+
+statement count 1
+INSERT INTO whole (d) VALUES ('2024-01-03'), (NULL) LIMIT 1
+
+query rowsort
+SELECT * FROM whole
+----
+n int32  d date32
+1        NULL
+1        NULL
+NULL     2024-01-03
+NULL     2024-01-04
+NULL     2024-01-05
+NULL     2024-01-05
+
+# VALUES take the type of the column, unless an order comes first: as numbers, 2 is less than 10.
+statement ok
+CREATE TABLE words (s VARCHAR)
+
+statement count 1
+INSERT INTO words VALUES (2), (10) ORDER BY 1 LIMIT 1
+
+statement count 1
+INSERT INTO words (VALUES (2), (10) ORDER BY 1 LIMIT 1)
+
+# For DuckDB they are texts there too, and '10' comes before '2'.
+skipif duckdb
+query nosort
+SELECT s FROM words
+----
+s utf8
+2
+2

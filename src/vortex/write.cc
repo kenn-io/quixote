@@ -38,7 +38,7 @@ class Writer final : public QuerySink {
   Writer(const Schema& schema, const std::string& path, bool overwrite, std::function<bool()> cancel_check)
       : output_(path, overwrite),
         session_(SharedSession({})),
-        sink_(*session_, output_.path(), schema),
+        sink_(*session_, output_.path(), schema, output_.target()),
         cancel_check_(std::move(cancel_check)) {}
 
   void Bind(std::shared_ptr<QueryBudget> budget) {

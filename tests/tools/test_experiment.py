@@ -86,7 +86,7 @@ def test_prepared_measurements_run_without_rearchiving(experiment):
 
 def test_check_reserves_storage_before_launch(experiment):
     work, _, paths = experiment
-    budget = (8 if os.environ.get('GITHUB_ACTIONS') == 'true' else 80) * 1024 ** 3
+    budget = (16 if os.environ.get('GITHUB_ACTIONS') == 'true' else 80) * 1024 ** 3
     plan = work / 'reserved.toml'
     plan.write_text(f'''[[check]]
 name="capture"

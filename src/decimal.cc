@@ -109,6 +109,65 @@ double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept {
   return ReadDigits(coefficient, scale, std::strtod);
 }
 
+namespace {
+// The magnitude of a number times 10^scale, from its bits. False if it is greater than `limit`.
+bool ScaleExactly(double magnitude, int scale, bool round, UInt128 limit, UInt128& digits) noexcept {
+  const auto bits = std::bit_cast<uint64_t>(magnitude), exponent = bits >> 52;
+  const uint64_t mantissa = exponent ? (bits & ((uint64_t{1} << 52) - 1)) | uint64_t{1} << 52 : bits;
+  // The number is mantissa * 5^scale / 2^drop. That product has up to 142 bits, and `high` holds those above the
+  // lowest 64.
+  const int drop = 1075 - static_cast<int>(std::max<uint64_t>(exponent, 1)) - scale;
+  const auto fives = static_cast<UInt128>(DecimalPower(scale) >> scale);
+  const UInt128 least = static_cast<UInt128>(mantissa) * static_cast<uint64_t>(fives);
+  const UInt128 high = static_cast<UInt128>(mantissa) * static_cast<uint64_t>(fives >> 64) + (least >> 64);
+  const auto low = static_cast<uint64_t>(least);
+  bool half = false;  // the highest bit that is dropped
+  if (drop > 142) {
+    digits = 0;
+  } else if (drop > 64) {
+    digits = high >> (drop - 64);
+    half = (high >> (drop - 65)) & 1;
+  } else if (drop > 0) {
+    if (high >> (63 + drop)) return false;
+    digits = (high << (64 - drop)) | (drop < 64 ? low >> drop : 0);
+    half = (low >> (drop - 1)) & 1;
+  } else {
+    if (high >> 63) return false;
+    digits = (high << 64) | low;
+    if (-drop > 126 || digits > limit >> -drop) return false;
+    digits <<= -drop;
+  }
+  digits += round && half;
+  return digits <= limit;
+}
+}  // namespace
+
+bool FloatToDecimal(double number, Type to, bool round, Int128& result) noexcept {
+  if (!std::isfinite(number)) return false;
+  const double magnitude = std::fabs(number);
+  // The DOUBLE 1e38 is a little less than 10^38. It still does not fit DECIMAL(38, 0) in SQL, as in DuckDB.
+  if (round && magnitude >= decimal_power_pairs[to.precision() - to.scale()].high) return false;
+  const auto limit = static_cast<UInt128>(DecimalPower(to.precision())) - 1;
+  UInt128 digits = 0;
+  bool exact = !round || to.scale() > 22;  // A DOUBLE does not hold a greater power of ten.
+  if (!exact) {
+    // The product is rounded once. That cannot move it past a half, but onto one. A number that is written with up to 15
+    // digits then counts as a half: 0.015 is a little less, and becomes 0.02 as in DuckDB.
+    const double power = decimal_power_pairs[to.scale()].high, product = magnitude * power;
+    exact = product >= 0x1p52;  // There are no halves between such numbers.
+    if (!exact) {
+      const double twice = product * 2;
+      const auto halves = static_cast<uint64_t>(twice);
+      const bool half = (halves & 1) && static_cast<double>(halves) == twice;
+      exact = half && !(product < 1e14 && product / power == magnitude);
+      digits = (halves + 1) >> 1;
+    }
+  }
+  if (exact ? !ScaleExactly(magnitude, to.scale(), round, limit, digits) : digits > limit) return false;
+  result = number < 0 ? -static_cast<Int128>(digits) : static_cast<Int128>(digits);
+  return true;
+}
+
 double DecimalSum::Average(uint64_t count, int scale) const noexcept {
   const auto narrow = std::bit_cast<Int128>(low);
   DoublePair sum;
@@ -133,10 +192,22 @@ double DecimalSum::Average(uint64_t count, int scale) const noexcept {
   return quotient + Rest(sum, divisor, quotient) / units;
 }
 
+int64_t DecimalSum::WholeAverage(uint64_t count) const noexcept {
+  const auto sum = std::bit_cast<Int128>(low);  // Fewer than 2^64 numbers of 64 bits.
+  const auto rows = static_cast<Int128>(count);
+  const auto whole = sum / rows, rest = sum % rows, twice = 2 * (rest < 0 ? -rest : rest);
+  const bool away = twice > rows || (twice == rows && whole % 2 != 0);
+  return static_cast<int64_t>(whole + (away ? (sum < 0 ? -1 : 1) : 0));
+}
+
 bool DecimalSum::Get(Type type, Int128& value) const noexcept {
   const auto sign = low >> 127;
   if (high != (sign ? ~UInt128{0} : 0)) return false;
   value = std::bit_cast<Int128>(low);
+  if (const auto bits = type.integer_bits()) {
+    const auto half = Int128{1} << (bits - 1);
+    return type.is_unsigned_integer() ? value >= 0 && value < 2 * half : value >= -half && value < half;
+  }
   return FitsDecimal(value, type);
 }
 }  // namespace quixote::detail

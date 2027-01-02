@@ -2,6 +2,7 @@
 #include "quixote/parquet.h"
 #include "quixote/error.h"
 #include "array_fixture.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "parquet/file.h"
 #include "parquet/file_metadata.h"
@@ -271,6 +272,52 @@ void SettledRowRanges(const std::filesystem::path& root) {
     // The pages of x in the row groups that a filter cuts, and no others.
     CHECK(first > none && second > none && all == first + second - none);
   }
+}
+
+// A condition on a column with long runs of equal values leaves rows in one place. Then a row group is divided into more parts than there
+// are threads for it, because most parts have nothing to do. Else more parts would only repeat work.
+void RowsInOnePlace() {
+  constexpr int64_t kRows = 200'000, kThreads = 4;
+  Session session(MakeTestRuntime({kThreads, 2, 256 << 20}), 128 << 20);
+  const auto directory = MakeTestDirectory("quixote-rows-in-one-place"), path = directory / "t.parquet";
+  WriteParquet(session.Sql("SELECT range // 20000 AS zone, range * range % 100003 % 10 AS mixed, range AS v FROM range(200000)"), path.string(),
+               {.row_group_rows = kRows, .page_rows = 5'000});
+  const auto plan = MakeScan(OpenFile(path.string()), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 1000);
+  const auto run = [&](const Query& query, auto passes) {
+    const auto result = query.Select({CountRows().Alias("n"), Col("v").Sum().Alias("s")}).Collect({.max_contexts = kThreads, .profile = true});
+    int64_t rows = 0, sum = 0;
+    for (int64_t v = 0; v < kRows; ++v) if (passes(v / 20'000, v * v % 100'003 % 10)) { ++rows; sum += v; }
+    CHECK(Values(result) == std::vector{Cell(rows)} && Values(result, 1) == std::vector{Cell(sum)});
+    return std::ranges::count(result.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name);
+  };
+  const auto scan = QueryAccess::Make(session, std::make_shared<Input>(plan));
+  const auto number = [](int64_t value) { return Lit(value); };
+  CHECK(run(scan.Filter(Col("zone").Equal(number(3))), [](auto zone, auto) { return zone == 3; }) > kThreads);
+  CHECK(run(scan.Filter(Col("v").GreaterEqual(number(0))).Filter(Col("zone").Less(number(2))), [](auto zone, auto) { return zone < 2; }) > kThreads);
+  CHECK(run(scan.Filter(Col("mixed").Equal(number(3))), [](auto, auto mixed) { return mixed == 3; }) == kThreads);
+  // All rows pass the condition on the column with the runs.
+  CHECK(run(scan.Filter(Col("zone").Less(number(10))), [](auto, auto) { return true; }) == kThreads);
+  CHECK(run(scan.Filter(Col("zone").Less(number(10))).Filter(Col("mixed").Less(number(5))), [](auto, auto mixed) { return mixed < 5; }) == kThreads);
+  CHECK(run(scan, [](auto, auto) { return true; }) == kThreads);
+  // Two threads have nothing to gain from more parts.
+  const auto with_two = scan.Filter(Col("zone").Equal(number(3))).Select({Col("v").Sum().Alias("s")}).Collect({.max_contexts = 2, .profile = true});
+  CHECK(std::ranges::count(with_two.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name) == 2);
+  // Two row groups with the zones 0 to 9 and 10 to 19. The keys of a join rule out the second one, and in the first they take all rows
+  // or those of one zone.
+  const auto two_groups = (directory / "two.parquet").string();
+  WriteParquet(session.Sql("SELECT range // 20000 AS zone, range AS v FROM range(400000)"), two_groups, {.row_group_rows = kRows, .page_rows = 5'000});
+  session.RegisterQuery("two", QueryAccess::Make(session, std::make_shared<Input>(MakeScan(
+      OpenFile(two_groups), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 1000))));
+  for (const auto& [name, keys] : {std::pair<const char*, std::vector<Cell>>{"ten", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}, {"one", {3}}}) {
+    const Schema schema{{{"z", Type::Int64, false, {}}}, {}};
+    session.RegisterTable(name, Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
+    const auto result = session.Sql(std::string("SELECT CAST(sum(v) AS BIGINT) AS s FROM two JOIN ") + name + " ON zone = z").Collect({.max_contexts = kThreads, .profile = true});
+    const int64_t first = keys.size() == 1 ? 60'000 : 0, last = keys.size() == 1 ? 80'000 : kRows;
+    CHECK(Values(result) == std::vector{Cell((first + last - 1) * (last - first) / 2)});
+    const auto parts = std::ranges::count(result.profile()->spans, "ParquetScan.RowRange", &TraceSpan::name);
+    CHECK(keys.size() == 1 ? parts > kThreads : parts == kThreads);
+  }
+  std::filesystem::remove_all(directory);
 }
 
 void ParallelRowRanges(const std::filesystem::path& root) {
@@ -642,7 +689,6 @@ void FilteredReadPairs() {
 
 // Two present INT32 words, 127 and -2, around a null. Exercise exact
 // stream lengths even when the error is a whole word rather than one byte.
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 // One context groups 12 MiB of texts with a limit of 32 MiB. It may keep them in memory if what
 // the scan can hold fits beside them. The pages of a number column in a later file do not.
 void LargeTextGroupingLeavesRoomForPages() {
@@ -690,7 +736,6 @@ void LargeTextGroupingLeavesRoomForPages() {
   }
   LargestTextBatch().store(previous);
 }
-#endif
 
 void SplitPageLengths() {
   namespace format = parquet_format;
@@ -1178,21 +1223,20 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
-  DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet");
-  FusedDecimalProfile();
-  SparseIntegerJoinPayloads();
-  SparseBuildPrunesInteriorPages();
-  ParallelRowRanges(root);
-  SettledRowRanges(root);
-  IndexedPageReads();
-  FilteredReadPairs();
-  RepeatedLeafAcrossPages();
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  LargeTextGroupingLeavesRoomForPages();
-#endif
-  SplitPageLengths();
-  BlockCodecRoundtrip();
-  CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");
+  RUN(DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet"));
+  RUN(FusedDecimalProfile());
+  RUN(SparseIntegerJoinPayloads());
+  RUN(SparseBuildPrunesInteriorPages());
+  RUN(ParallelRowRanges(root));
+  RUN(SettledRowRanges(root));
+  RUN(RowsInOnePlace());
+  RUN(IndexedPageReads());
+  RUN(FilteredReadPairs());
+  RUN(RepeatedLeafAcrossPages());
+  RUN(LargeTextGroupingLeavesRoomForPages());
+  RUN(SplitPageLengths());
+  RUN(BlockCodecRoundtrip());
+  RUN(CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet"));
   std::ifstream cases(root / "cases.txt");
   CHECK(cases.good());
   std::string name, outcome;
@@ -1235,7 +1279,7 @@ int main(int argc, char** argv) {
             column.push_back(cell == "null" ? Cell{} : Cell{std::stoll(cell)});
           }
         }
-        if (name == "arrow-v2-zstd") CancelBetweenColumnReads(path, expected);
+        if (name == "arrow-v2-zstd") RUN(CancelBetweenColumnReads(path, expected));
         auto query = ScanParquet(session, path);
         auto collected = query.Collect({{}, 1});
         for (std::size_t c = 0; c < names.size(); ++c) CHECK(Values(collected, c) == expected[c]);

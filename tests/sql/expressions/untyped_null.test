@@ -1,0 +1,32 @@
+# A NULL without a type takes that of the values beside it.
+
+foreach nulls "SELECT NULL" "(SELECT NULL LIMIT 1)" "VALUES (NULL)"
+
+query nosort
+SELECT DATE '2024-01-01' AS d UNION ALL ${nulls}
+----
+d date32
+2024-01-01
+NULL
+
+endloop
+
+query nosort
+SELECT 'a' AS c UNION ALL SELECT NULL
+----
+c utf8
+a
+NULL
+
+query nosort
+WITH a(x) AS (VALUES (NULL)) SELECT DATE '2024-01-01' AS d UNION ALL SELECT x FROM a
+----
+d date32
+2024-01-01
+NULL
+
+query
+SELECT NULL BETWEEN NULL AND DATE '2000-01-01' AS r
+----
+r boolean
+NULL

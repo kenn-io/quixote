@@ -1,0 +1,48 @@
+# Functions whose types or limits went wrong once.
+
+# The sum of a window over REAL is REAL after the cast. Nothing else reads x.
+query rowsort
+SELECT CAST(sum(x) OVER () AS REAL) AS s FROM (VALUES (16777216::REAL), (1::REAL)) t(x)
+----
+s float32
+16777216.0
+16777216.0
+
+query
+SELECT CAST(year(DATE '2024-05-01') AS INTEGER) AS y, coalesce(42) AS c
+----
+y int32  c int64
+2024     42
+
+query
+SELECT count(DISTINCT x) AS n FROM (VALUES (1), (1), (2)) t(x)
+----
+n int64
+2
+
+statement error Invalid
+SELECT round(1.25e0, 4294967296)
+----
+out of range
+
+query
+SELECT concat_ws(',', 'a0', 'a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'a10', 'a11', 'a12', 'a13', 'a14', 'a15', 'a16', 'a17', 'a18', 'a19', 'a20', 'a21', 'a22', 'a23', 'a24') AS s
+----
+s utf8
+a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24
+
+# The third argument of lag and lead stands in where there is no row. The type is that of the column.
+query
+SELECT lag(x, 1, 0) OVER (ORDER BY x) AS a, lead(x, 1, -1) OVER (ORDER BY x) AS b, lag(x, 1, NULL) OVER (ORDER BY x) AS c
+FROM (VALUES (10::INTEGER), (20::INTEGER)) t(x) ORDER BY x
+----
+a int32  b int32  c int32
+0        20       NULL
+10       -1       10
+
+# DuckDB can do this.
+skipif duckdb
+statement error NotImplemented
+SELECT first(DISTINCT v ORDER BY v) FROM (VALUES (1)) t(v)
+----
+first(DISTINCT ...) is not supported

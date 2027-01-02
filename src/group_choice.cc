@@ -105,7 +105,7 @@ bool GroupChoice::CanSkip(const BoundExpr& e) {
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull:
       return true;
-    // Integer arithmetic wraps at the lane width, and division gives a float.
+    // An integer that overflows in a group that is dropped needs no error, and division gives a float.
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide:
       return (e.type.integer_bits() || e.type.is_floating()) && operands();
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::And: case Op::Or: case Op::Not:
@@ -117,7 +117,7 @@ bool GroupChoice::CanSkip(const BoundExpr& e) {
     case Op::Quarter: case Op::Week: case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear:
       return e.type.id() != TypeId::Decimal128 && operands();
     default:
-      return IsNonThrowingScanExpr(e) && operands();
+      return IsNonThrowingScanExpr(e, Overflow::MayHide) && operands();
   }
 }
 

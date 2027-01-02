@@ -3,6 +3,7 @@
 #include "group_keys.h"
 #include "memory.h"
 #include "check.h"
+#include "run_test.h"
 #include <array>
 #include <numeric>
 #include <optional>
@@ -476,19 +477,19 @@ void EarlyFilterBitmapAndSlots() {
 }
 
 int main() {
-  EarlyFilterBitmapAndSlots();
-  BatchesOfNewAndKnownKeys();
-  InsertionStartsWhereTheSearchEnded();
-  KeysDifferInOnePlace();
+  RUN(EarlyFilterBitmapAndSlots());
+  RUN(BatchesOfNewAndKnownKeys());
+  RUN(InsertionStartsWhereTheSearchEnded());
+  RUN(KeysDifferInOnePlace());
   for (const bool one_call : {false, true}) {
     Keys::one_call = one_call;
-    DuplicatesNullsAndStampCollisions();
-    MixedRetriesAcrossGrowth();
-    LargerStepsKeepTheGroups();
-    LargerStepsKeepToTheirShare();
-    EqualNewKeysAcrossALargerStep();
-    MixedHomeBlocksAfterOverflow();
-    OverflowWrapAndCompactIdGrowth();
-    AllocationAndCallbackFailuresUnwind();
+    RUN(DuplicatesNullsAndStampCollisions());
+    RUN(MixedRetriesAcrossGrowth());
+    RUN(LargerStepsKeepTheGroups());
+    RUN(LargerStepsKeepToTheirShare());
+    RUN(EqualNewKeysAcrossALargerStep());
+    RUN(MixedHomeBlocksAfterOverflow());
+    RUN(OverflowWrapAndCompactIdGrowth());
+    RUN(AllocationAndCallbackFailuresUnwind());
   }
 }

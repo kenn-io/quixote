@@ -1,0 +1,187 @@
+# Searches in lists: errors, and answers that DuckDB does not have. The others come from tests/sql_templates/list_search.py.
+
+statement ok
+CREATE TABLE t (id INTEGER, i INTEGER, l INTEGER[], texts VARCHAR[], s VARCHAR)
+
+statement ok
+INSERT INTO t VALUES (1, 1, [3, 1, 2], ['a'], 'b'), (3, 5, [NULL], [NULL], ''), (4, NULL, [1, NULL], ['a'], NULL), (5, 3, [], [], 'b'), (6, 9, NULL, NULL, 'b')
+
+# A NULL is found in a list, and is never equal to a value.
+query
+SELECT list_position(l, i) AS a, i = ANY(l) AS b, len(l) AS c FROM t ORDER BY id
+----
+a int64  b boolean  c int64
+2        true       3
+NULL     NULL       1
+2        NULL       2
+NULL     false      0
+NULL     false      NULL
+
+# These also run over lists with 64-bit offsets, see `quixote-arrow` in the README.
+query
+SELECT id, s = ANY(texts) AS a, s < ALL(texts) AS b, 'a' IN texts AS c, list_position(texts, 'a')::BIGINT AS p, i >= ANY(l) AS d, i + 0.5 > ANY(l) AS e FROM t ORDER BY id
+----
+id int32  a boolean  b boolean  c boolean  p int64  d boolean  e boolean
+1         false      false      true       1        true       true
+3         NULL       NULL       false      NULL     NULL       NULL
+4         NULL       NULL       true       1        NULL       NULL
+5         false      true       false      NULL     false      false
+6         false      true       NULL       NULL     false      false
+
+query
+SELECT id FROM t WHERE i = ANY(l) OR s <> ALL(texts) ORDER BY id
+----
+id int32
+1
+5
+6
+
+query
+SELECT t.id, u.i FROM t JOIN (SELECT DISTINCT i FROM t) AS u ON u.i IN t.l ORDER BY t.id, u.i
+----
+id int32  i int32
+1         1
+1         3
+4         1
+
+# Beside a number, true is 1 and false is 0. Another number was changed to true before the search once.
+statement ok
+CREATE TABLE marks AS SELECT v, [true, NULL] AS l, MAP {true: 'yes', false: 'no'} AS m FROM (VALUES (-2), (0), (1), (2), (NULL)) AS r(v)
+
+query
+SELECT v, list_contains(l, v) AS a, v IN [true, false] AS b, list_contains(l, 2) AS c, 1 IN l AS d, m[v] AS e, m[-1] AS f, m[0] AS g, list_contains(CASE WHEN v > 0 THEN l END, 2) AS h FROM marks ORDER BY v
+----
+v int64  a boolean  b boolean  c boolean  d boolean  e utf8  f utf8  g utf8  h boolean
+-2       false      false      false      true       NULL    NULL    no      NULL
+0        false      true       false      true       no      NULL    no      NULL
+1        true       true       false      true       yes     NULL    no      false
+2        false      false      false      true       NULL    NULL    no      false
+NULL     NULL       NULL       false      true       NULL    NULL    no      NULL
+
+# DuckDB does not compare a BOOLEAN in a list with a fraction.
+skipif duckdb
+query
+SELECT v, list_contains(l, v::DOUBLE) AS a, list_contains(l, 0.5) AS b, list_contains(l, 1.0) AS c, list_contains(l, v / 2) AS d, list_contains(l, 'nan'::DOUBLE) AS e, m[0.5] AS f, m[v::DECIMAL(4, 1)] AS g FROM marks ORDER BY v
+----
+v int64  a boolean  b boolean  c boolean  d boolean  e boolean  f utf8  g utf8
+-2       false      false      true       false      false      NULL    NULL
+0        false      false      true       false      false      NULL    no
+1        true       false      true       false      false      NULL    yes
+2        false      false      true       true       false      NULL    NULL
+NULL     NULL       false      true       NULL       false      NULL    NULL
+
+# An error in the number counts only where there are elements. DuckDB fails, and has no search for a DOUBLE.
+skipif duckdb
+query
+SELECT v, list_contains([]::BOOLEAN[], 1 // (v - v)) AS a, list_contains(CASE WHEN v > 9 THEN l END, 1 // (v - v)) AS b, (CASE WHEN v > 9 THEN m END)[1 // (v - v)] AS c,
+  d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[d[v]]]]]]]]]]]]]]]]]]]]]]]]]]]]]] AS e
+FROM (SELECT v, l, m, MAP {true: 0.0::DOUBLE, false: 1} AS d FROM marks) AS r WHERE v IS NOT NULL ORDER BY v
+----
+v int64  a boolean  b boolean  c utf8  e float64
+-2       false      NULL       NULL    NULL
+0        false      NULL       NULL    0.0
+1        false      NULL       NULL    1.0
+2        false      NULL       NULL    NULL
+
+statement error Invalid
+SELECT list_contains(l, 1 // (v - v)) AS a FROM marks
+----
+division
+
+# These have no common type in 38 digits. DuckDB rounds 1.5 to 2 and finds it at place 1, and cannot compare the others.
+skipif duckdb
+query
+SELECT list_position([1.5::DECIMAL(38,1), 2], 2::DECIMAL(38,0)) AS a, list_position([99999999999999999999999999999999999999::DECIMAL(38,0)], 0.1::DECIMAL(38,30)) AS b,
+  0.1::DECIMAL(38,30) < ALL([99999999999999999999999999999999999999::DECIMAL(38,0)]) AS c, 2::DECIMAL(38,0) = ANY([1.5::DECIMAL(38,1)]) AS d,
+  list_contains([1.5::DECIMAL(38,1)], 2::DECIMAL(38,0)) AS e
+----
+a int64  b int64  c boolean  d boolean  e boolean
+2        NULL     true       false      false
+
+foreach function len array_length cardinality
+
+query
+SELECT ${function}(NULL)::BIGINT AS a, ${function}(CASE WHEN id > 2 THEN NULL END)::BIGINT AS b, ${function}(CASE WHEN 1 // (id - 3) = 1 THEN NULL END)::BIGINT AS c FROM t WHERE id = 4
+----
+a int64  b int64  c int64
+NULL     NULL     NULL
+
+# The condition is computed, although the result is NULL anyway. DuckDB leaves it out.
+skipif duckdb
+statement error Invalid
+SELECT ${function}(CASE WHEN 1 // (id - 3) = 1 THEN NULL END) AS c FROM t WHERE id < 5
+----
+division
+
+endloop
+
+# DuckDB does not have this name.
+skipif duckdb
+query
+SELECT list_length(NULL)::BIGINT AS a, list_length(l)::BIGINT AS b FROM t WHERE id = 4
+----
+a int64  b int64
+NULL     2
+
+# An error in the value counts only where a list has elements. DuckDB fails.
+skipif duckdb
+query
+SELECT id, (10 // (id - id)) = ANY(l) AS a, list_position(l, 10 // (id - id))::BIGINT AS p FROM t WHERE id IN (5, 6) ORDER BY id
+----
+id int32  a boolean  p int64
+5         false      NULL
+6         false      NULL
+
+foreach value "(1 // (id - id)) = ANY(l)" "list_position(l, 1 // (id - id))" "1 < ALL([1 // (id - id)])" "i IN [1 // (id - id)]"
+
+statement error Invalid
+SELECT ${value} AS x FROM t WHERE id = 1
+----
+division
+
+endloop
+
+statement error Type
+SELECT i IN id FROM t
+----
+IN requires values in parentheses, a subquery or a list, got int32
+
+statement error Type
+SELECT i = ANY(id) FROM t
+----
+require a subquery or a list, got int32
+
+statement error Type
+SELECT i = ANY(texts) FROM t
+----
+incompatible SQL types
+
+statement error Type
+SELECT i < ALL(['a', s]) FROM t
+----
+incompatible SQL types
+
+statement error Type
+SELECT list_position(i, 1) FROM t
+----
+list_position requires a list
+
+statement error Type
+SELECT cardinality(s) FROM t
+----
+cardinality requires a list or map
+
+statement error Invalid
+SELECT list_position(l) FROM t
+----
+requires 2 arguments
+
+statement error Invalid
+SELECT i = ANY() FROM t
+----
+unexpected
+
+statement error Invalid
+SELECT i = ANY(l, l) FROM t
+----
+take a subquery or one list

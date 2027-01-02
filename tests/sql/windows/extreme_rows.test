@@ -1,0 +1,46 @@
+# Which row arg_min and arg_max answer with, along a window as in a group.
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 10, 1, true), (2, NULL, 9, true), (3, 30, 5, true), (4, 40, 7, false), (5, NULL, 0, false), (6, 60, NULL, true)) AS v(i, x, k, f)
+
+# A row without a value plays no part, also if its key is the greatest. So a FILTER that leaves a row out and a NULL in x mean the same.
+query
+SELECT i, arg_max(x, k) OVER w AS greatest, arg_max(x, k) FILTER (WHERE f) OVER w AS of_some, arg_min(x, k) FILTER (WHERE k > 1) OVER w AS least, arg_max(x, k) FILTER (WHERE x IS NULL) OVER w AS none
+FROM t WINDOW w AS (ORDER BY i ROWS 2 PRECEDING) ORDER BY i
+----
+i int64  greatest int64  of_some int64  least int64  none int64
+1        10              10             NULL         NULL
+2        10              10             NULL         NULL
+3        30              30             30           NULL
+4        40              30             30           NULL
+5        40              30             30           NULL
+6        40              NULL           40           NULL
+
+query
+SELECT arg_max(x, k) AS greatest, arg_max(x, k) FILTER (WHERE f) AS of_some, arg_min(x, k) FILTER (WHERE k > 1) AS least, arg_max(x, k) FILTER (WHERE x IS NULL) AS none FROM t
+----
+greatest int64  of_some int64  least int64  none int64
+40              30             30           NULL
+
+query
+SELECT DISTINCT arg_max(x, k) OVER () AS greatest, arg_max(x, k) FILTER (WHERE f) OVER () AS of_some, arg_min(x, k) FILTER (WHERE k > 1) OVER () AS least, arg_max(x, k) FILTER (WHERE x IS NULL) OVER () AS none FROM t
+----
+greatest int64  of_some int64  least int64  none int64
+40              30             30           NULL
+
+foreach key "[k, i]" "{'k': k}" "MAP([k], [i])"
+
+# DuckDB orders lists, structs and maps.
+skipif duckdb
+statement error Type
+SELECT arg_min(x, ${key}) OVER (ORDER BY i) FROM t WHERE k IS NOT NULL
+----
+nested sort keys are unsupported
+
+# DuckDB orders lists, structs and maps.
+skipif duckdb
+statement error Type
+SELECT arg_min(x, ${key}) FROM t WHERE k IS NOT NULL
+----
+nested sort keys are unsupported
+
+endloop

@@ -1,0 +1,64 @@
+# list() of structs, lists and maps, whose bytes go straight into the text of their group.
+statement ok
+CREATE TABLE lines AS
+SELECT * FROM (VALUES
+  (1, 'a', 3, {'item': 'tea', 'n': 2, 'tags': ['x', NULL], 'at': {'shop': 'north', 'on': DATE '2026-01-02'}}),
+  (2, 'a', 1, NULL),
+  (3, 'a', 2, {'item': NULL, 'n': NULL, 'tags': NULL, 'at': NULL}),
+  (4, 'b', 1, {'item': '', 'n': 0, 'tags': [], 'at': {'shop': NULL, 'on': NULL}}),
+  (5, 'b', 1, {'item': '', 'n': 0, 'tags': [], 'at': {'shop': NULL, 'on': NULL}}),
+  (6, NULL, 5, {'item': 'a longer name for an item', 'n': 7, 'tags': ['y'], 'at': {'shop': 'south', 'on': NULL}})) AS v(id, k, place, line)
+
+query
+SELECT k, list(line ORDER BY id) AS lines, list(line ORDER BY place DESC, id) FILTER (WHERE line IS NOT NULL) AS there FROM lines GROUP BY k ORDER BY k
+----
+k utf8  lines list<item: struct<item: utf8, n: int64, tags: list<item: utf8>, at: struct<shop: utf8, on: date32>>>  there list<item: struct<item: utf8, n: int64, tags: list<item: utf8>, at: struct<shop: utf8, on: date32>>>
+a       [{item: "tea", n: 2, tags: ["x", NULL], at: {shop: "north", on: 2026-01-02}}, NULL, {item: NULL, n: NULL, tags: NULL, at: NULL}]  [{item: "tea", n: 2, tags: ["x", NULL], at: {shop: "north", on: 2026-01-02}}, {item: NULL, n: NULL, tags: NULL, at: NULL}]
+b       [{item: "", n: 0, tags: [], at: {shop: NULL, on: NULL}}, {item: "", n: 0, tags: [], at: {shop: NULL, on: NULL}}]  [{item: "", n: 0, tags: [], at: {shop: NULL, on: NULL}}, {item: "", n: 0, tags: [], at: {shop: NULL, on: NULL}}]
+NULL    [{item: "a longer name for an item", n: 7, tags: ["y"], at: {shop: "south", on: NULL}}]  [{item: "a longer name for an item", n: 7, tags: ["y"], at: {shop: "south", on: NULL}}]
+
+query
+SELECT k, list(line.tags ORDER BY id) AS tags, list([place, id] ORDER BY id DESC) AS pairs, list(MAP {coalesce(k, '-'): line.n} ORDER BY id) AS maps FROM lines GROUP BY k ORDER BY k
+----
+k utf8  tags list<item: list<item: utf8>>  pairs list<item: list<item: int64>>  maps list<item: map<utf8, int64>>
+a       [["x", NULL], NULL, NULL]          [[2, 3], [1, 2], [3, 1]]             [{"a" = 2}, {"a" = NULL}, {"a" = NULL}]
+b       [[], []]                           [[1, 5], [1, 4]]                     [{"b" = 0}, {"b" = 0}]
+NULL    [["y"]]                            [[5, 6]]                             [{"-" = 7}]
+
+query
+SELECT k, list(line.at ORDER BY id) AS at, list({'p': place, 'l': line.at.shop} ORDER BY id) AS made, first(line ORDER BY place) AS first, any_value(line.tags ORDER BY id) AS tags FROM lines GROUP BY k ORDER BY k
+----
+k utf8  at list<item: struct<shop: utf8, on: date32>>     made list<item: struct<p: int64, l: utf8>>              first struct<item: utf8, n: int64, tags: list<item: utf8>, at: struct<shop: utf8, on: date32>>  tags list<item: utf8>
+a       [{shop: "north", on: 2026-01-02}, NULL, NULL]     [{p: 3, l: "north"}, {p: 1, l: NULL}, {p: 2, l: NULL}]  NULL                                                    ["x", NULL]
+b       [{shop: NULL, on: NULL}, {shop: NULL, on: NULL}]  [{p: 1, l: NULL}, {p: 1, l: NULL}]                      {item: "", n: 0, tags: [], at: {shop: NULL, on: NULL}}  []
+NULL    [{shop: "south", on: NULL}]                       [{p: 5, l: "south"}]                                    {item: "a longer name for an item", n: 7, tags: ["y"], at: {shop: "south", on: NULL}}  ["y"]
+
+query
+SELECT list(line ORDER BY id)[4:5] AS lines, len(list(line)) AS n, list(line ORDER BY id) FILTER (WHERE id > 9) AS none FROM lines
+----
+lines list<item: struct<item: utf8, n: int64, tags: list<item: utf8>, at: struct<shop: utf8, on: date32>>>  n int64  none list<item: struct<item: utf8, n: int64, tags: list<item: utf8>, at: struct<shop: utf8, on: date32>>>
+[{item: "", n: 0, tags: [], at: {shop: NULL, on: NULL}}, {item: "", n: 0, tags: [], at: {shop: NULL, on: NULL}}]  6        NULL
+
+query
+SELECT k, list(DISTINCT line.n ORDER BY line.n) AS n, string_agg(DISTINCT line.item, '|' ORDER BY line.item) AS items, len(list_distinct(list(line.tags))) AS tags FROM lines GROUP BY k ORDER BY k
+----
+k utf8  n list<item: int64>  items utf8                 tags int64
+a       [2, NULL]            tea                        1
+b       [0]                  ""                         1
+NULL    [7]                  a longer name for an item  1
+
+# Many groups, some of them large. The fields of the structs are what plain lists of them have.
+query
+SELECT count(*) AS groups, count(*) FILTER (WHERE [x.a FOR x IN l] IS DISTINCT FROM a OR [x.b FOR x IN l] IS DISTINCT FROM b OR [x.c[1] FOR x IN l] IS DISTINCT FROM a) AS wrong, max(len(l)) AS most
+FROM (SELECT k, list({'a': a, 'b': b, 'c': [a, a + 1]} ORDER BY i) AS l, list(a ORDER BY i) AS a, list(b ORDER BY i) AS b
+      FROM (SELECT i, CASE WHEN i % 10 = 0 THEN 'all' ELSE 'key ' || (i // 7) END AS k, nullif(i % 11, 3) AS a, nullif('text ' || (i % 13), 'text 5') AS b FROM range(20000) AS r(i)) s GROUP BY k) g
+----
+groups int64  wrong int64  most int64
+2859          0            2000
+
+query
+SELECT count(*) AS groups, sum(len(l))::BIGINT AS n, sum(len(string_split(s, ',')))::BIGINT AS texts, max(len(l)) AS most
+FROM (SELECT k, list(DISTINCT v) AS l, string_agg(DISTINCT v::VARCHAR, ',') AS s FROM (SELECT CASE WHEN i % 10 = 0 THEN 'all' ELSE 'key ' || (i // 7) END AS k, i % 500 // 3 AS v FROM range(20000) AS r(i)) s GROUP BY k) g
+----
+groups int64  n int64  texts int64  most int64
+2859          8446     8446         50

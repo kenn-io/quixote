@@ -11,6 +11,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 #if defined(__linux__)
 #include <fstream>
@@ -26,6 +27,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
+#include "host_defaults.h"
 #include "keeps_memory.h"
 #include "large_pages.h"
 #include "memory.h"
@@ -33,6 +35,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "runtime.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 #if defined(QUIXOTE_ADDRESS_SANITIZER)
@@ -62,7 +65,11 @@ std::byte* Take(PageHeap& heap, std::size_t bytes, bool fresh) {
 std::shared_ptr<Runtime> MakeKeepingRuntime(const RuntimeOptions& options) {
   auto runtime = MakeTestRuntime(options);
   const auto ledger = RuntimeAccess::Ledger(RuntimeAccess::Bind(Session(runtime, options.memory_limit)));
-  if (ledger->pages) ledger->pages = PageHeap::Make(Manual(ledger->pages->cap(), options.memory_limit, options.cpu_threads));
+  if (ledger->pages) {
+    auto manual = Manual(ledger->pages->cap(), options.memory_limit, options.cpu_threads);
+    manual.always = true;
+    ledger->pages = PageHeap::Make(manual);
+  }
   return runtime;
 }
 MemoryStats Idle(const Runtime& runtime) {
@@ -134,6 +141,31 @@ void TouchedMemoryIsSeen() {
 }
 #endif
 
+#if defined(__linux__)
+// How much the kernel would write if this process crashed now: each mapping of its own with a page in use, in full, unless it
+// has the flag "dd".
+uint64_t BytesOfADump() {
+  std::ifstream maps("/proc/self/smaps");
+  uint64_t all = 0, size = 0, used = 0;
+  for (std::string line; std::getline(maps, line);) {
+    if (line.starts_with("Size:")) size = std::stoull(line.substr(5)) << 10;
+    if (line.starts_with("Anonymous:")) used = std::stoull(line.substr(10));
+    if (line.starts_with("VmFlags:") && used && (line + ' ').find(" dd ") == std::string::npos) all += size;
+  }
+  CHECK(all);
+  return all;
+}
+
+// The heap has 4 GiB of addresses here, and uses a block. A crash must not write all of them.
+void ACrashLeavesTheAddressesOut() {
+  const auto before = BytesOfADump();
+  auto heap = PageHeap::Make(Manual(64 * MiB));
+  auto* const block = Take(*heap, kBlock, true);
+  CHECK(BytesOfADump() < before + (uint64_t{1} << 30));
+  heap->Free(block, kBlock);
+}
+#endif
+
 // Three neighbours that are freed in any order serve one request of their joined size.
 void FreedNeighboursServeALargerRequest() {
   auto heap = PageHeap::Make(Manual(64 * MiB));
@@ -192,6 +224,58 @@ void KeepsNoMoreThanItsCap() {
   auto* const late = Take(*heap, kBlock, true);
   heap->Free(late, kBlock);
   CHECK(heap->kept() == 0);
+}
+
+PageHeap::Options NothingBetweenQueries(std::size_t threads = 1) {
+  auto options = Manual(0, 1 << 30, threads);
+  options.always = true;
+  return options;
+}
+
+// With a limit of zero, a query can use again what it has freed, up to a small amount. When the last one ends, all of that goes back.
+void ZeroKeepsNothingBetweenQueries() {
+  CHECK(!PageHeap::Make(Manual(0)));
+  constexpr auto most = PageHeap::kWhileQueriesRun;
+  auto heap = PageHeap::Make(NothingBetweenQueries());
+  CHECK(heap && heap->cap() == 0);
+  auto* const block = Take(*heap, kBlock, true);
+  heap->Free(block, kBlock);
+  CHECK(heap->kept() == 0);
+  heap->QueryBegins(), heap->QueryBegins();
+  CHECK(Take(*heap, kBlock, true) == block);  // The same addresses, with new pages.
+  heap->Free(block, kBlock);
+  CHECK(heap->kept() == kStride && Take(*heap, kBlock, false) == block);
+  auto* const large = Take(*heap, 2 * most, true);
+  heap->Free(block, kBlock), heap->Free(large, 2 * most);
+  CHECK(heap->kept() > 0 && heap->kept() <= most);
+  heap->QueryEnds();
+  CHECK(heap->kept() > 0);
+  auto* const result = Take(*heap, kBlock, false);
+  heap->QueryEnds();
+  CHECK(heap->kept() == 0);
+  heap->Free(result, kBlock);  // It goes back too, although no query ends after it.
+  CHECK(heap->kept() == 0);
+}
+
+// Queries that end at the same time leave nothing either, whichever of them is the last.
+void TheLastQueryLeavesNothing() {
+  constexpr std::size_t threads = 4;
+  auto heap = PageHeap::Make(NothingBetweenQueries(threads));
+  for (int round = 0; round < 200; ++round) {
+    std::vector<std::jthread> queries;
+    for (std::size_t i = 0; i < threads; ++i)
+      queries.emplace_back([&] {
+        for (int query = 0; query < 3; ++query) {
+          heap->QueryBegins();
+          const auto block = heap->Allocate(Span(3));
+          CHECK(block.data);
+          heap->Free(block.data, Span(3));
+          heap->QueryEnds();
+        }
+      });
+    queries.clear();
+    CHECK(heap->kept() == 0);
+  }
 }
 
 // Close() comes while other threads free their blocks. Each block goes back, whether Close()
@@ -292,6 +376,100 @@ void IdleMemoryGoesBack() {
   Take(*heap, kBlock, true);
 }
 
+// A large query leaves 64 blocks, and small ones after it need one or two at a time. What they never need goes back while they run.
+void WhatNobodyNeedsGoesBack() {
+  auto heap = PageHeap::Make(Manual(64 * MiB));
+  const auto use = [&](std::size_t blocks) {
+    std::vector<std::byte*> taken;
+    for (std::size_t i = 0; i < blocks; ++i) taken.push_back(static_cast<std::byte*>(heap->Allocate(kBlock).data));
+    for (auto* block : taken) heap->Free(block, kBlock);
+  };
+  constexpr unsigned ticks = PageHeap::kSpareTicks;
+  use(64);
+  for (unsigned i = 0; i < ticks; ++i) {
+    CHECK(!heap->Tick() && heap->kept() == 64 * kStride);
+    use(1);
+  }
+  // Two were needed at some time during the last ticks, and later only one.
+  use(2);
+  CHECK(!heap->Tick() && heap->kept() == 2 * kStride);
+  for (unsigned i = 0; i < 3 * ticks; ++i) {
+    use(1);
+    CHECK(!heap->Tick() && heap->kept() == (i < ticks - 1 ? 2 : 1) * kStride);
+  }
+  // If nothing runs after a large query, everything goes back sooner.
+  use(32);
+  for (int i = 0; i < 4; ++i) CHECK(!heap->Tick() && heap->kept() == 32 * kStride);
+  CHECK(heap->Tick() && heap->kept() == 0);
+}
+
+// What a thread needs stays in its own part, also if another part has far more that nobody needs.
+void EachPartKeepsWhatItsThreadNeeds() {
+  auto heap = PageHeap::Make(Manual(64 * MiB, 1 << 30, 128));
+  heap->Free(Take(*heap, Span(100), true), Span(100));
+  std::jthread([&] {
+    heap->Free(Take(*heap, Span(3), true), Span(3));
+    for (unsigned i = 0; i <= PageHeap::kSpareTicks; ++i) {
+      heap->Free(Take(*heap, Span(2), false), Span(2));
+      CHECK(!heap->Tick());
+    }
+  }).join();
+  CHECK(heap->kept() == 2 * kStride);
+}
+
+// A system with so much memory for the kept blocks of a heap and for others.
+struct Machine {
+  Machine(PageHeap& of, uint64_t bytes) {
+    heap = &of, memory = bytes, asked = 0;
+    AvailableMemoryForTests() = []() noexcept { return ++asked, std::optional(memory - std::min<uint64_t>(memory, heap->kept())); };
+  }
+  ~Machine() { AvailableMemoryForTests() = nullptr; }
+  static inline PageHeap* heap;
+  static inline std::atomic<uint64_t> memory, asked;
+};
+
+// No more is kept than the system has free, whether it runs short between two ticks or while a query frees much.
+void KeptMemoryYieldsToTheSystem() {
+  constexpr std::size_t large = 32 * MiB, guards = 6 * kGuard;
+  auto heap = PageHeap::Make(Manual(256 * MiB));
+  Machine machine(*heap, 512 * MiB);
+  std::vector<std::byte*> blocks;
+  for (int i = 0; i < 6; ++i) {
+    const auto block = heap->Allocate(large);  // Nobody writes to it, so the system gives no memory for it.
+    CHECK(block.data && block.fresh);
+    blocks.push_back(static_cast<std::byte*>(block.data));
+  }
+  for (int i = 0; i < 4; ++i) heap->Free(blocks[i], large);
+  CHECK(heap->kept() >= 4 * large && !heap->Tick() && heap->kept() >= 4 * large);  // As much is free as is kept, and more.
+  machine.memory = 100 * MiB;
+  CHECK(!heap->Tick() && heap->kept() <= 2 * large + guards && heap->kept() >= 48 * MiB);
+  for (int i = 0; i < 4 && heap->kept() > 50 * MiB + PageHeap::kPage; ++i) heap->Tick();
+  CHECK(heap->kept() >= 50 * MiB && heap->kept() <= 50 * MiB + PageHeap::kPage);  // Half of what the two have together.
+  // Without a tick: it asks after 64 MiB at the latest, and not for each block.
+  machine.memory = 60 * MiB, machine.asked = 0;
+  for (int i = 4; i < 6; ++i) heap->Free(blocks[i], large);
+  CHECK(machine.asked == 1 && heap->kept() <= 80 * MiB + guards);
+  for (int i = 0; i < 30; ++i) heap->Free(static_cast<std::byte*>(heap->Allocate(kBlock).data), kBlock);
+  CHECK(machine.asked == 1);
+  // With much room it asks again only after half of that has been freed: here about 1 GB.
+  machine.memory = 2048 * MiB;
+  CHECK(!heap->Tick() && machine.asked == 2);
+  const auto free = [&](int times) { for (int i = 0; i < times; ++i) heap->Free(static_cast<std::byte*>(heap->Allocate(large).data), large); };
+  free(25);
+  CHECK(machine.asked == 2);
+  free(10);
+  CHECK(machine.asked == 3);
+  // And as often as before once there is little.
+  machine.memory = 100 * MiB;
+  heap->Tick(), machine.asked = 0;
+  free(4);
+  CHECK(machine.asked == 2);
+  // If the system does not say how much it has, nothing changes.
+  const auto before = heap->kept();
+  AvailableMemoryForTests() = []() noexcept { return std::optional<uint64_t>(); };
+  CHECK(!heap->Tick() && heap->kept() == before);
+}
+
 // The heap's own thread does the same without a call.
 void IdleThreadGivesMemoryBack() {
   auto options = Manual(64 * MiB);
@@ -320,7 +498,7 @@ void SanitizerSeesFreedAndForeignBytes() {
 #else
   CHECK(PageHeap::DefaultCap(uint64_t{64} << 30) == uint64_t{8} << 30);
   CHECK(PageHeap::DefaultCap(uint64_t{16} << 30) == uint64_t{4} << 30);
-  CHECK(PageHeap::DefaultCap((uint64_t{8} << 30) - 1) == 0);
+  CHECK(PageHeap::DefaultCap(512 * MiB) == 128 * MiB);
 #endif
 }
 
@@ -405,6 +583,36 @@ void KeptMemoryMakesRoomForAQuery() {
   }
 }
 
+#if defined(__GLIBC__) && !defined(QUIXOTE_ADDRESS_SANITIZER)
+// The end of the mapped addresses around `data`.
+uintptr_t EndOfMapping(const void* data) {
+  std::ifstream maps("/proc/self/maps");
+  for (std::string line; std::getline(maps, line);) {
+    const auto from = std::stoull(line, nullptr, 16), to = std::stoull(line.substr(line.find('-') + 1), nullptr, 16);
+    if (from <= reinterpret_cast<uintptr_t>(data) && reinterpret_cast<uintptr_t>(data) < to) return to;
+  }
+  throw std::runtime_error("no such address");
+}
+
+// Each time the heap of a thread grows, all threads that touch new memory wait. By itself glibc takes a step for
+// nearly every one of these blocks.
+void SmallBlocksEnlargeTheHeapInFewSteps() {
+  auto runtime = MakeKeepingRuntime({.cpu_threads = 1, .io_threads = 1, .memory_limit = 64 * MiB, .kept_memory_limit = 16 * MiB});
+  Session session(runtime, 64 * MiB);
+  std::size_t steps = 0;
+  Start(session, 64 * MiB, [&](const auto& budget) {
+    std::vector<MutableBuffer> blocks;
+    uintptr_t end = 0;
+    while (blocks.size() < 256) {
+      blocks.push_back(MutableBuffer::Allocate(budget, 32 << 10));
+      const auto now = EndOfMapping(blocks.back().data());
+      if (std::exchange(end, now) != now) ++steps;
+    }
+  })->Wait();
+  CHECK(steps <= 20);
+}
+#endif
+
 // Kept memory that lies in small pieces between results serves no large request. The new pages
 // that such a request needs fit in all the same.
 void KeptPiecesMakeRoomForNewPages() {
@@ -443,6 +651,28 @@ void KeptMemoryMakesRoomForResults() {
   CHECK(stats.held_bytes == 30 * MiB && stats.kept_bytes && stats.held_bytes + stats.kept_bytes <= limit);
   result = {};
   CHECK(runtime->stats().held_bytes == 0);
+}
+
+// A query that wants more than its quarter asks how much memory the machine has left. If that is less than what queries here are
+// still promised, what is only kept for later ones goes back.
+void KeptMemoryMakesRoomForOtherProcesses() {
+  constexpr uint64_t limit = 256 * MiB, quarter = limit / 4;
+  static std::atomic<uint64_t> left;
+  const auto runtime = MakeKeepingRuntime({.cpu_threads = 1, .io_threads = 1, .memory_limit = limit, .kept_memory_limit = 32 * MiB});
+  const auto ledger = RuntimeAccess::Ledger(RuntimeAccess::Bind(Session(runtime, quarter)));
+  struct Machine {
+    Machine() { AvailableMemoryForTests() = []() noexcept { return std::optional(left.load()); }; }
+    ~Machine() { AvailableMemoryForTests() = nullptr; }
+  } const machine;
+  const auto kept = [&](uint64_t bytes) {
+    const auto budget = std::make_shared<QueryBudget>(ledger, quarter, std::nullopt, nullptr, limit / 2);
+    { const auto used = MutableBuffer::Allocate(budget, 20 * MiB); }
+    CHECK(runtime->stats().kept_bytes >= 20 * MiB);
+    left = bytes;
+    CHECK(!budget->state()->AskForMore(quarter, true));
+    return runtime->stats().kept_bytes;
+  };
+  CHECK(kept(quarter) >= 20 * MiB && kept(quarter - MiB) == 0);
 }
 
 // Kept pages never take the sum above the limit when blocks are freed either: whole pages are more
@@ -696,33 +926,45 @@ int main() {
       CHECK(!PageHeap::Make(Manual(64 * MiB)));
       return 0;
     }
-    CloseEndsTheThread();  // First, while no thread of another test can disturb the count.
-    FreedNeighboursServeALargerRequest();
-    SmallRequestsStayWithTheirThread();
-    KeepsNoMoreThanItsCap();
-    ClosedHeapKeepsNothingThatIsFreedMeanwhile();
-    MakingRoomWaitsForOtherThreads();
-    ReleasedPagesLeaveTheProcess();
-#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
-    AddressesForgetThatTheyAskedForLargePages();
-    TouchedMemoryIsSeen();
+    RUN(CloseEndsTheThread());  // First, while no thread of another test can disturb the count.
+#if defined(__GLIBC__) && !defined(QUIXOTE_ADDRESS_SANITIZER)
+    RUN(SmallBlocksEnlargeTheHeapInFewSteps());  // Before a test leaves a large heap behind, which a new thread takes over.
 #endif
-    IdleMemoryGoesBack();
-    IdleThreadGivesMemoryBack();
-    SanitizerSeesFreedAndForeignBytes();
-    ConcurrentBlocksDoNotOverlap();
-    KeptMemoryMakesRoomForAQuery();
-    KeptPiecesMakeRoomForNewPages();
-    KeptMemoryMakesRoomForResults();
-    FreedMemoryStaysWithinTheLimit();
-    ConcurrentRequestsStayWithinTheLimit();
-    ConcurrentQueriesGetTheirWholeBudgets();
-    RuntimesKeepTheirOwnMemory();
-    SpillsAndFailsAsWithoutKeptMemory();
+    RUN(FreedNeighboursServeALargerRequest());
+    RUN(SmallRequestsStayWithTheirThread());
+    RUN(KeepsNoMoreThanItsCap());
+    RUN(ZeroKeepsNothingBetweenQueries());
+    RUN(TheLastQueryLeavesNothing());
+    RUN(ClosedHeapKeepsNothingThatIsFreedMeanwhile());
+    RUN(MakingRoomWaitsForOtherThreads());
+    RUN(ReleasedPagesLeaveTheProcess());
+#if defined(__linux__)
+    RUN(ACrashLeavesTheAddressesOut());
+#endif
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+    RUN(AddressesForgetThatTheyAskedForLargePages());
+    RUN(TouchedMemoryIsSeen());
+#endif
+    RUN(IdleMemoryGoesBack());
+    RUN(WhatNobodyNeedsGoesBack());
+    RUN(EachPartKeepsWhatItsThreadNeeds());
+    RUN(KeptMemoryYieldsToTheSystem());
+    RUN(IdleThreadGivesMemoryBack());
+    RUN(SanitizerSeesFreedAndForeignBytes());
+    RUN(ConcurrentBlocksDoNotOverlap());
+    RUN(KeptMemoryMakesRoomForAQuery());
+    RUN(KeptPiecesMakeRoomForNewPages());
+    RUN(KeptMemoryMakesRoomForResults());
+    RUN(KeptMemoryMakesRoomForOtherProcesses());
+    RUN(FreedMemoryStaysWithinTheLimit());
+    RUN(ConcurrentRequestsStayWithinTheLimit());
+    RUN(ConcurrentQueriesGetTheirWholeBudgets());
+    RUN(RuntimesKeepTheirOwnMemory());
+    RUN(SpillsAndFailsAsWithoutKeptMemory());
 #ifndef _WIN32
-    ForkedChildCanFreeResults();
-    ForkedChildTakesNoLock();
-    RunsWithoutAddressSpace();
+    RUN(ForkedChildCanFreeResults());
+    RUN(ForkedChildTakesNoLock());
+    RUN(RunsWithoutAddressSpace());
 #endif
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

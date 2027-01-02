@@ -1,0 +1,75 @@
+# Which table or view a name means, in statements that make, replace or drop one.
+
+statement ok
+CREATE TABLE t AS SELECT 1 AS x
+
+# A catalog or a schema that does not exist is an error, and changes nothing.
+foreach name absent.main.t absent_schema.t
+
+statement error Invalid
+DROP TABLE ${name}
+----
+unknown
+
+endloop
+
+statement error Invalid
+CREATE TABLE absent.main.u AS SELECT 1
+----
+unknown
+
+query
+SELECT * FROM t
+----
+x int64
+1
+
+# DuckDB calls its own catalog memory.
+skipif duckdb
+statement ok
+DROP TABLE quixote.main.t
+
+statement error Invalid
+SELECT * FROM quixote.main.t
+----
+unknown table or view: main.t
+
+# A view reads the table that was there, and not a WITH of the query around it.
+statement ok
+CREATE TABLE base AS SELECT 1 AS x
+
+statement ok
+CREATE VIEW v AS SELECT * FROM base
+
+query
+WITH base AS (SELECT 2 AS x) SELECT * FROM v
+----
+x int64
+1
+
+# DROP takes the object that a query would see, here the temporary table.
+statement ok
+CREATE TEMP TABLE v AS SELECT 2 AS x
+
+statement error Invalid
+DROP VIEW v
+----
+not a view
+
+# In DuckDB main.v is the temporary table, too.
+skipif duckdb
+query
+SELECT (SELECT x FROM main.v) AS main, (SELECT x FROM v) AS visible
+----
+main int64  visible int64
+1           2
+
+# With its schema, DROP takes the one that is named. The view is visible again.
+statement ok
+DROP TABLE temp.v
+
+query
+SELECT x FROM v
+----
+x int64
+1

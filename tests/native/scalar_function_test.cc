@@ -141,6 +141,7 @@ struct Fixture {
   Fixture() {
     session.RegisterTable("t", rows);
     session.Execute("CREATE TABLE m AS SELECT * FROM t");
+    session.Execute("CREATE TABLE p AS SELECT id, struct_pack(x := x, g := g) AS s FROM t");
     session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64, open()});
   }
   OpenEvaluator open() {
@@ -184,6 +185,9 @@ const std::vector<Accepted> kAccepted{
     {"SELECT a.s, b.id FROM (SELECT id, @(x) AS s FROM t) a FULL JOIN t b ON a.id = b.g AND a.s > 1 WHERE a.id > 1", kEveryX},
     {"SELECT @(x) FROM t UNION ALL SELECT @(x) FROM t WHERE id = 1", {{}, -5, -5, -2, 0, 3, 3}},
     {"SELECT @(CAST(2 AS BIGINT)) FROM t WHERE id < 3", {2, 2}},
+    // The part of a LATERAL subquery that reads nothing of the other row runs once, also if a condition above asks for the result.
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT b.x AS s FROM t b WHERE b.id < a.id UNION ALL SELECT @(CAST(-1 AS BIGINT)) FROM t b WHERE b.id < 3) l WHERE l.s = 1", {-1, -1}},
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < 3) l WHERE l.s = 1", {-1, -1}},
     {"SELECT @(CAST(-7 AS BIGINT))", {-7}},
     // Inside expressions, aggregates and window functions.
     {"SELECT id, @(x) + 1 > 3 OR id = 1 FROM t", kEveryX},
@@ -195,10 +199,40 @@ const std::vector<Accepted> kAccepted{
     {"SELECT g, avg(@(x)) FROM t GROUP BY g", kEveryX},
     {"SELECT sum(@(x)) + sum(x) FILTER (WHERE id > 3) FROM t", kEveryX},
     {"SELECT id, sum(@(x)) OVER (ORDER BY id) FROM t", kEveryX},
+    // Fields of a struct, for the call and beside it, which come from below other steps.
+    {"SELECT s.g, @(s.x) FROM p", kEveryX},
+    {"SELECT id, s.g, n FROM (SELECT *, @(s.x) AS n FROM p) v WHERE n > 1 OR s.x IS NULL", kEveryX},
+    {"SELECT v.s.g, @(v.s.x) + w.s.g FROM (SELECT * FROM p ORDER BY id LIMIT 6) v JOIN p w ON v.id = w.id", kEveryX},
     // A call inside a call sees the results of the inner one. Equal calls run once.
     {"SELECT @(@(x) - 4) FROM t", {{}, {}, -5, -4, -2, -2, -1, -1, 0, 1, 3, 3}},
     {"SELECT @(x) * @(x) - @(t.x) FROM t", kEveryX},
     {"SELECT @(x), @(-x) FROM t", {{}, {}, -5, -3, -3, -2, 0, 0, 2, 3, 3, 5}},
+    // A call of an aggregate runs after the grouping, once for each group that HAVING leaves.
+    {"SELECT g, @(sum(x)) FROM t GROUP BY g", {-2, 1}},
+    {"SELECT @(min(x)) FROM t", {-5}},
+    {"SELECT @(sum(x)) FROM t WHERE id > 9", {{}}},
+    {"SELECT @(sum(x) - g) + g FROM t GROUP BY g", {-3, -1}},
+    {"SELECT @(min(x)), @(min(x)) + 1 FROM t", {-5}},
+    {"SELECT g, @(min(x)) AS s FROM t GROUP BY g HAVING min(x) < -3 ORDER BY s", {-5}, true},
+    {"SELECT g, @(min(x)) FROM t GROUP BY g ORDER BY @(min(x))", {-5, -2}, true},
+    {"SELECT @(count(*)), rank() OVER (ORDER BY g) FROM t GROUP BY g", {3, 3}},
+    {"SELECT g, @(sum(x)) AS s FROM t GROUP BY g ORDER BY s + 1", {-2, 1}, true},
+    {"SELECT g, @(sum(x + (SELECT 0))) AS s FROM t GROUP BY g ORDER BY s + 1", {-2, 1}, true},
+    {"SELECT @(sum(x + (SELECT 0))) AS s, CASE WHEN g = 1 THEN s END FROM t GROUP BY g", {-2, 1}},
+    {"SELECT (SELECT 1) AS n, @(max(n)) AS s, rank() OVER (PARTITION BY s ORDER BY CASE WHEN n = 1 THEN s END) FROM t GROUP BY n", {1}},
+    // Aggregates and calls that differ only in the case of a field name are two.
+    {"SELECT @(length(typeof({'a': max(x)}::STRUCT(a INT))) + CAST(typeof({'a': max(x)}::STRUCT(a INT)) = 'STRUCT(a INTEGER)' AS INTEGER)) AS lower, "
+     "@(length(typeof({'a': max(x)}::STRUCT(A INT))) + CAST(typeof({'a': max(x)}::STRUCT(A INT)) = 'STRUCT(a INTEGER)' AS INTEGER)) AS upper FROM t", {17, 18}},
+    {"SELECT (SELECT 1) AS n, @(count(*) FILTER (WHERE typeof({'a': n}::STRUCT(a INT)) = 'STRUCT(a INTEGER)')) AS lower, "
+     "@(count(*) FILTER (WHERE typeof({'a': n}::STRUCT(A INT)) = 'STRUCT(a INTEGER)')) AS upper FROM t", {0, 6}},
+    {"SELECT DISTINCT ON (s % 2) g, @(min(x)) AS s FROM t GROUP BY g ORDER BY s, g", {-5, -2}, true},
+    {"SELECT g, @(sum(x)) AS s, row_number() OVER (ORDER BY s) AS n FROM t GROUP BY g QUALIFY n = 2", {-2, 1}},
+    {"SELECT DISTINCT @(count(*)) FROM t GROUP BY g", {3, 3}},
+    {"SELECT g % 2, id % 2, @(sum(x)) FROM t GROUP BY ROLLUP (g % 2, id % 2)", {-5, -2, -2, -1, 1, 3, 3}},
+    {"SELECT @(@(min(x)) - 4) FROM t GROUP BY g", {-5, -2, -2, 1}},
+    {"SELECT @(max(x)), (SELECT max(id) FROM t) FROM t GROUP BY g", {3, 3}},
+    // The aggregate can take a call that runs for each row.
+    {"SELECT @(sum(@(x))) FROM t", {{}, -5, -2, 0, 3, 3, 13}},
     // Other clauses reach the call through its alias or position, and the item can use
     // an earlier alias.
     {"SELECT @(x) AS s, count(*) FROM t GROUP BY s", kEveryX},
@@ -261,6 +295,13 @@ void APlainLimitSendsOnlyItsRows() {
   CHECK(f.host.TakeSeen().size() == 3);
   CHECK(f.Run("SELECT acme_abs(x) FROM t LIMIT 1").size() == 1);
   CHECK(f.host.TakeSeen().size() == 1);
+  CHECK(f.Run("SELECT acme_abs(min(x)) FROM t GROUP BY g LIMIT 1").size() == 1);
+  CHECK(f.host.TakeSeen().size() == 1);
+  // Nothing runs with LIMIT 0, also no subquery that would fail or call the host.
+  CHECK(f.Run("SELECT acme_abs(x), (SELECT id FROM t) FROM t LIMIT 0").empty());
+  CHECK(f.Run("SELECT acme_abs(min(x)), (SELECT id FROM t) FROM t GROUP BY g LIMIT 0").empty());
+  CHECK(f.Run("SELECT acme_abs(min(x)), (SELECT acme_abs(max(id)) FROM t) FROM t GROUP BY g LIMIT 0").empty());
+  CHECK(f.host.TakeSeen().empty());
   CHECK(f.Run("SELECT acme_abs(x) FROM t LIMIT 2 OFFSET 1") == f.Run("SELECT abs(x) FROM t LIMIT 2 OFFSET 1"));
   // DISTINCT needs more input than it returns, so the LIMIT must stay above it.
   CHECK(f.Run("SELECT DISTINCT acme_abs(x) FROM t LIMIT 5").size() == 5);
@@ -268,6 +309,8 @@ void APlainLimitSendsOnlyItsRows() {
   // So does unnest, or it returns more than its input.
   CHECK(f.Run("SELECT acme_abs(x), unnest([1, 2, 3]) FROM t LIMIT 4").size() == 4);
   CHECK(f.Run("SELECT acme_abs(x), unnest(CASE WHEN id > 3 THEN [id] ELSE [] END) FROM t LIMIT 1").size() == 1);
+  CHECK(f.Run("SELECT acme_abs(min(x)), unnest([1, 2, 3]) FROM t LIMIT 1").size() == 1);
+  CHECK(f.Run("SELECT acme_abs(min(x)), unnest([1, 2, 3]) FROM t GROUP BY g LIMIT 4").size() == 4);
   CHECK(f.Run("SELECT count(acme_abs(x)) FROM t LIMIT 1") == Rows{{5}});
 }
 
@@ -347,6 +390,9 @@ void ArgumentsConvertAsElsewhereInSql() {
   rejects("SELECT acme_abs()", "requires 1 argument");
   rejects("SELECT acme_abs(1, 2)", "requires 1 argument");
   rejects("SELECT acme_abs(DISTINCT 1)", "plain arguments");
+  rejects("SELECT acme_abs(1) FILTER (WHERE true)", "plain arguments");
+  rejects("SELECT acme_abs(1 ORDER BY 1)", "which is not an aggregate");
+  rejects("SELECT acme_abs(1) WITHIN GROUP (ORDER BY 1)", "WITHIN GROUP is not supported");
   rejects("SELECT acme_abs(1) OVER ()", "OVER");
 }
 
@@ -448,10 +494,10 @@ void ListsOfAGroupReachTheHost() {
               "string_agg(b, '' ORDER BY id) AS s FROM b GROUP BY g)") == (Rows{{1, 1}, {2, 1}, {3, 1}, {4, 1}}));
   detail::host_call_rows = 32768;
 
-  const auto error = Fails([&] { f.session.Sql("SELECT acme_sum(list(x)) FROM t"); });
-  CHECK(Has(error.what(), "compute it in a subquery in FROM"));
   const auto rows = Fails([&] { f.session.Sql("SELECT acme_sum([unnest([x])]) FROM t"); });
   CHECK(Has(rows.what(), "cannot contain unnest; compute it in a subquery in FROM"));
+  // In one SELECT too.
+  CHECK(f.Run("SELECT g, acme_sum(list(x)) FROM t GROUP BY g") == f.Run("SELECT g, sum(x) FROM t GROUP BY g"));
 }
 
 void BatchesStaySmall() {
@@ -787,7 +833,7 @@ void AStepFreesBatchesWithoutItsLocks() {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
     const auto input = session.FromTable(Table::FromBatches(kStepInput, {FixtureBatch(kStepInput, {{1, 2}})}));
-    std::optional<Batch> given = session.Sql("SELECT x + 1 AS x FROM t", {{"t", input}}).Collect().batches().front();
+    std::optional<Batch> given = FirstBatch(session.Sql("SELECT x + 1 AS x FROM t", {{"t", input}}).Collect());
     std::latch ready{1}, go{1}, over{1};
     std::counting_semaphore<2> occupied{0};
     std::thread::id freed;
@@ -1176,6 +1222,10 @@ const std::vector<Refused> kRefused{
     {"SELECT count(*) FROM t GROUP BY @(x)", "GROUP BY"},
     {"SELECT count(*), max(@(x)) FROM t GROUP BY @(x) + 1", "GROUP BY"},
     {"SELECT g FROM t GROUP BY g HAVING max(@(x)) > 3", "HAVING"},
+    {"SELECT g FROM t GROUP BY g HAVING @(max(x)) > 2", "HAVING"},
+    {"SELECT @(max(x)) AS s FROM t GROUP BY g HAVING s > 2", "HAVING"},
+    {"SELECT g FROM t GROUP BY g ORDER BY @(max(x))", "ORDER BY"},
+    {"SELECT rank() OVER (ORDER BY @(max(x))) FROM t GROUP BY g", "OVER"},
     {"SELECT id FROM t QUALIFY row_number() OVER (ORDER BY id) = @(x)", "QUALIFY"},
     {"SELECT id FROM t ORDER BY @(x)", "ORDER BY"},
     {"SELECT id, @(x) FROM t ORDER BY @(x) + id, id", "ORDER BY"},
@@ -1193,7 +1243,7 @@ const std::vector<Refused> kRefused{
     {"MERGE INTO m USING (t JOIN t b ON t.id = @(b.x)) ON m.id = t.id WHEN MATCHED THEN DO NOTHING", "ON"},
     {"MERGE INTO m USING t ON m.id = t.id WHEN MATCHED AND @(t.x) > 2 THEN DELETE", "WHEN"},
     // Arguments that do not exist yet right after FROM and WHERE.
-    {"SELECT @(max(x)) FROM t", "aggregate"},
+    {"SELECT @(max(x) + row_number() OVER (ORDER BY g)) FROM t GROUP BY g", "window"},
     {"SELECT @(row_number() OVER (ORDER BY id)) FROM t", "window"},
     {"SELECT @((SELECT max(x) FROM t))", "subquery"},
     {"SELECT id, @(x + (SELECT max(x) FROM t)) FROM t", "subquery"},
@@ -1203,6 +1253,9 @@ const std::vector<Refused> kRefused{
     {"SELECT (SELECT max(b.id + @(a.x)) FROM t b) FROM t a", "correlated"},
     {"SELECT id FROM t a WHERE id IN (SELECT @(b.x) FROM t b WHERE b.g = a.g)", "correlated"},
     {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(b.x) AS s FROM t b WHERE b.id = a.id) l", "correlated"},
+    // Also if the call reads no column, and a condition above asks for its result.
+    {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < a.id) l WHERE l.s = 1", "correlated"},
+    {"SELECT a.id, l.s FROM t a LEFT JOIN LATERAL (SELECT @(CAST(-1 AS BIGINT)) AS s FROM t b WHERE b.id < a.id) l ON l.s = 2", "correlated"},
     // Clauses of such a subquery that Quixote checks but never evaluates.
     {"SELECT id FROM t a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM t b WHERE b.id = a.id)", "correlated"},
     {"SELECT (SELECT b.x AS s FROM t b WHERE b.id = a.id ORDER BY @(s)) FROM t a", "correlated"},
@@ -1216,6 +1269,7 @@ const std::vector<Refused> kRefused{
     {"SELECT ifnull(x, @(id)) FROM t", "every row"},
     {"SELECT nvl(x, @(id)) FROM t", "every row"},
     {"SELECT if(id > 3, @(x), g) FROM t", "every row"},
+    {"SELECT if(g > 1, @(max(x)), g) FROM t GROUP BY g", "every row"},
     {"SELECT iff(id > 3, g, @(x)) FROM t", "every row"},
     {"SELECT sum(@(x)) FILTER (WHERE id > 3) FROM t", "every row"},
     {"SELECT sum(@(x)) FILTER (WHERE id > 3) OVER (ORDER BY id) FROM t", "every row"},
@@ -1226,10 +1280,28 @@ const std::vector<Refused> kRefused{
     {"SELECT @(x) AS x, count(*) FROM t GROUP BY x", "GROUP BY"},
     {"SELECT @(CAST(-1 AS BIGINT)), count(*) FROM t", "constant"},
     {"SELECT @(CAST(-1 AS BIGINT)), count(*) FROM t GROUP BY ALL", "constant"},
+    // It gets its arguments for each row, before there are elements.
+    {"SELECT [@(e) FOR e IN [x, 1]] FROM t", "a function of the host inside of the lambda"},
+    {"SELECT [e FOR e IN [x, 1] IF @(e + x) > 1] FROM t", "a function of the host inside of the lambda"},
     // A stored view would outlive the function.
     {"CREATE VIEW v AS SELECT @(x) AS s FROM m", "persistent view"},
     {"CREATE VIEW v AS SELECT id FROM m a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM m b WHERE b.id = a.id)", "persistent view"},
 };
+// Statements that are wrong with any function fail for the same reason with one of the host.
+void MistakesAreNamed() {
+  struct Mistake { const char *sql, *reason; };
+  ForEach(std::vector<Mistake>{
+              {"SELECT g, @(sum(x) + x) FROM t GROUP BY g", "x"},
+              {"SELECT g AS x, @(min(x)) AS s FROM t GROUP BY g ORDER BY x + 1", "x"},
+              {"SELECT @(sum(x)) AS s FROM t GROUP BY s", "GROUP BY"},
+          }, [](const Mistake& c) {
+    Fixture f;
+    (void)Fails([&] { f.session.Execute(Builtin(c.sql)); });
+    const std::string message = Fails([&] { f.session.Execute(Hosted(c.sql)); }).what();
+    if (!Has(message, c.reason) || Has(message, "correlated")) throw std::runtime_error(message);
+  });
+}
+
 void OtherUsesAreRefusedWhilePlanning() {
   ForEach(kRefused, [](const Refused& c) {
     Fixture f;
@@ -1291,6 +1363,7 @@ int main() {
       {"accepted calls", AcceptedCallsSeeEachRowOnce},   {"plain limit", APlainLimitSendsOnlyItsRows},
       {"no rows", NoRowsMeansNoCall},                    {"planning", PlanningNeverCallsTheHost},
       {"writes", StatementsCanStoreResults},             {"refused calls", OtherUsesAreRefusedWhilePlanning},
+      {"mistakes", MistakesAreNamed},
       {"names", NamesAreChecked},                        {"sessions", FunctionsBelongToOneSession},
       {"parameters", AStatementCanHaveParameters},       {"conversions", ArgumentsConvertAsElsewhereInSql},
       {"lists", ListsOfAGroupReachTheHost},

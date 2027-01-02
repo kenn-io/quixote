@@ -1,0 +1,190 @@
+# range and generate_series as functions that make a list.
+
+statement ok
+CREATE TABLE steps AS SELECT * FROM (VALUES
+  (1, 2, 5, 1), (2, 5, 2, 1), (3, 4, 4, 1), (4, 1, 10, 3), (5, 10, 1, -4), (6, 1, 4, 0), (7, 4, 4, 0), (8, 1, NULL, 1), (9, NULL, 4, 0), (10, 1, 4, NULL),
+  (11, 9223372036854775806, 9223372036854775807, 9223372036854775807), (12, 9223372036854775807, 9223372036854775807, 1),
+  (13, -9223372036854775808, -9223372036854775806, 1), (14, 9223372036854775807, -9223372036854775808, -9223372036854775807)) AS t(i, start, stop, step)
+
+query
+SELECT i, range(start, stop, step) AS half_open, generate_series(start, stop, step) AS closed, len(range(start, stop, step)) AS n FROM steps ORDER BY i
+----
+i int64  half_open list<item: int64>                     closed list<item: int64>                        n int64
+1        [2, 3, 4]                                       [2, 3, 4, 5]                                    3
+2        []                                              []                                              0
+3        []                                              [4]                                             0
+4        [1, 4, 7]                                       [1, 4, 7, 10]                                   3
+5        [10, 6, 2]                                      [10, 6, 2]                                      3
+6        []                                              []                                              0
+7        []                                              []                                              0
+8        NULL                                            NULL                                            NULL
+9        NULL                                            NULL                                            NULL
+10       NULL                                            NULL                                            NULL
+11       [9223372036854775806]                           [9223372036854775806]                           1
+12       []                                              [9223372036854775807]                           0
+13       [-9223372036854775808, -9223372036854775807]    [-9223372036854775808, -9223372036854775807, -9223372036854775806]  2
+14       [9223372036854775807, 0, -9223372036854775807]  [9223372036854775807, 0, -9223372036854775807]  3
+
+query
+SELECT i, range(stop) AS one, generate_series(stop) AS closed, range(start, stop) AS two, generate_series(start, stop) AS both FROM steps WHERE i IN (1, 2, 3, 8, 9) ORDER BY i
+----
+i int64  one list<item: int64>  closed list<item: int64>  two list<item: int64>  both list<item: int64>
+1        [0, 1, 2, 3, 4]        [0, 1, 2, 3, 4, 5]        [2, 3, 4]              [2, 3, 4, 5]
+2        [0, 1]                 [0, 1, 2]                 []                     []
+3        [0, 1, 2, 3]           [0, 1, 2, 3, 4]           []                     [4]
+8        NULL                   NULL                      NULL                   NULL
+9        [0, 1, 2, 3]           [0, 1, 2, 3, 4]           NULL                   NULL
+
+query
+SELECT range(0) AS a, range(-3) AS b, range(NULL) AS c, range(1, 10, 3) AS d, generate_series(10, 1, -4) AS e, range(1, 5, NULL) AS f, range(TRY_CAST('x' AS BIGINT)) AS g
+----
+a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>  e list<item: int64>  f list<item: int64>  g list<item: int64>
+[]                   []                   NULL                 [1, 4, 7]            [10, 6, 2]           NULL                 NULL
+
+query
+SELECT range('3') AS a, generate_series(2, '7', 2) AS b
+----
+a list<item: int64>  b list<item: int64>
+[0, 1, 2]            [2, 4, 6]
+
+# Nothing says that this step is an INTERVAL.
+query
+SELECT range(DATE '2024-01-01', DATE '2024-01-03', NULL) AS a
+----
+a list<item: timestamp(us)>
+NULL
+
+# With integers of several types, below and inside of other expressions. One value is far too large for a list.
+statement ok
+CREATE TABLE t AS SELECT id, a, b::INTEGER AS b, c::TINYINT AS c, n, DATE '2024-01-31' + 9 * id::INTEGER AS d, make_timestamp(2024, 5, 31, id, 30, 0) AS s
+FROM (VALUES (0, -2, 3, -1, 0), (1, 3, -2, -2, 2), (2, 4, 1, NULL, 3), (3, NULL, 0, 1, 1099511627776), (4, 1, NULL, 1, NULL)) AS v(id, a, b, c, n)
+
+query
+SELECT id, range(a, b, c) AS abc, generate_series(b, a, 2) AS ba, range(3)[id] AS element, range(5)[2:3] AS slice, range(a) || range(b) AS joined,
+       {'r': range(a), 'l': [range(b), [1]]} AS packed, range(row_number() OVER (ORDER BY id DESC) - 3) AS numbered
+FROM t ORDER BY id
+----
+id int64  abc list<item: int64>  ba list<item: int64>  element int64  slice list<item: int64>  joined list<item: int64>  packed struct<r: list<item: int64>, l: list<item: list<item: int64>>>  numbered list<item: int64>
+0         []                     []                    NULL           [1, 2]                   [0, 1, 2]                 {r: [], l: [[0, 1, 2], [1]]}      [0, 1]
+1         [3, 1, -1]             [-2, 0, 2]            0              [1, 2]                   [0, 1, 2]                 {r: [0, 1, 2], l: [[], [1]]}      [0]
+2         NULL                   [1, 3]                1              [1, 2]                   [0, 1, 2, 3, 0]           {r: [0, 1, 2, 3], l: [[0], [1]]}  []
+3         NULL                   NULL                  2              [1, 2]                   NULL                      {r: NULL, l: [[], [1]]}           []
+4         NULL                   NULL                  NULL           [1, 2]                   NULL                      {r: [0], l: [NULL, [1]]}          []
+
+query
+SELECT range(c) AS r, count(*) AS n, max(range(a)) AS largest, range(min(id), max(id), 2) AS bounds FROM t GROUP BY range(c) ORDER BY r
+----
+r list<item: int64>  n int64  largest list<item: int64>  bounds list<item: int64>
+[]                   2        [0, 1, 2]                  [0]
+[0]                  2        [0]                        [3]
+NULL                 1        [0, 1, 2, 3]               []
+
+query
+SELECT t.id, u.x, (SELECT sum(y)::BIGINT FROM unnest(range(1000)) AS v(y)) AS total FROM t LEFT JOIN unnest(generate_series(1, t.a)) AS u(x) ON true
+WHERE t.id IN range(1, 4) OR list_contains(generate_series(0, 20, 5), t.id) ORDER BY t.id, u.x NULLS LAST
+----
+id int64  x int64  total int64
+0         NULL     499500
+1         1        499500
+1         2        499500
+1         3        499500
+2         1        499500
+2         2        499500
+2         3        499500
+2         4        499500
+3         NULL     499500
+
+# A condition protects the row that would need more memory than there is. DuckDB computes the lists of all rows.
+skipif duckdb
+query
+SELECT id, CASE WHEN n < 9 THEN range(n) END AS a, CASE WHEN n > 9 THEN NULL WHEN n = 3 THEN [3] WHEN n = 2 THEN range(n, 4) ELSE range(n) END AS b,
+       CASE n WHEN 3 THEN range(n) WHEN 2 THEN generate_series(1, n) END AS c, coalesce(CASE WHEN id > 2 THEN [1] END, range(n)) AS d,
+       CASE WHEN n < 9 THEN {'r': [range(n)]} END AS e, [CASE WHEN n < 9 THEN len(range(n)) END, 0] AS f, n < 9 AND len(range(n)) > 2 AS g, n > 9 OR len(range(n)) > 2 AS h
+FROM t ORDER BY id
+----
+id int64  a list<item: int64>  b list<item: int64>  c list<item: int64>  d list<item: int64>  e struct<r: list<item: list<item: int64>>>  f list<item: int64>  g boolean  h boolean
+0         []                   []                   NULL                 []                   {r: [[]]}                                   [0, 0]               false      false
+1         [0, 1]               [2, 3]               [1, 2]               [0, 1]               {r: [[0, 1]]}                               [2, 0]               false      false
+2         [0, 1, 2]            [3]                  [0, 1, 2]            [0, 1, 2]            {r: [[0, 1, 2]]}                            [3, 0]               true       true
+3         NULL                 NULL                 NULL                 [1]                  NULL                                        [NULL, 0]            false      true
+4         NULL                 NULL                 NULL                 [1]                  NULL                                        [NULL, 0]            NULL       NULL
+
+query
+SELECT id, range(n) AS r FROM t WHERE n < 9 AND len(range(n)) > 1 ORDER BY id
+----
+id int64  r list<item: int64>
+1         [0, 1]
+2         [0, 1, 2]
+
+# Dates give timestamps. A month has as many days as it has.
+query
+SELECT id, range(d, DATE '2024-04-29', INTERVAL 1 MONTH) AS months, generate_series(s, d + 70, INTERVAL '-1 month') AS back, range(d, d + 1, INTERVAL 11 HOURS) AS hours,
+       generate_series(d, '2024-03-02', '1 month 2 days') AS mixed, range(d, s, INTERVAL 0 DAY) AS never, range(d, NULL, INTERVAL 1 DAY) AS unknown
+FROM t WHERE id < 2 ORDER BY id
+----
+id int64  months list<item: timestamp(us)>  back list<item: timestamp(us)>              hours list<item: timestamp(us)>  mixed list<item: timestamp(us)>             never list<item: timestamp(us)>  unknown list<item: timestamp(us)>
+0         [2024-01-31 00:00:00, 2024-02-29 00:00:00, 2024-03-29 00:00:00]  [2024-05-31 00:30:00, 2024-04-30 00:30:00]  [2024-01-31 00:00:00, 2024-01-31 11:00:00, 2024-01-31 22:00:00]  [2024-01-31 00:00:00, 2024-03-02 00:00:00]  []                               NULL
+1         [2024-02-09 00:00:00, 2024-03-09 00:00:00, 2024-04-09 00:00:00]  [2024-05-31 01:30:00, 2024-04-30 01:30:00]  [2024-02-09 00:00:00, 2024-02-09 11:00:00, 2024-02-09 22:00:00]  [2024-02-09 00:00:00]                       []                               NULL
+
+query
+SELECT generate_series(TIMESTAMPTZ '2024-01-31 10:00+02', TIMESTAMPTZ '2024-03-30 10:00+00', INTERVAL 1 MONTH) AS zone, generate_series(DATE '2024-02-01', DATE '2024-01-02', -INTERVAL 2 WEEKS) AS weeks
+----
+zone list<item: timestamp(us, UTC)>  weeks list<item: timestamp(us)>
+[2024-01-31 08:00:00+00, 2024-02-29 08:00:00+00, 2024-03-29 08:00:00+00]  [2024-02-01 00:00:00, 2024-01-18 00:00:00, 2024-01-04 00:00:00]
+
+foreach arguments "" "1, 2, 3, 4"
+
+statement error Invalid
+SELECT range(${arguments}) FROM t
+----
+requires a stop, or a start
+
+endloop
+
+foreach arguments 2.6 1::DOUBLE true [1] s::VARCHAR
+
+statement error Type
+SELECT range(${arguments}) FROM t
+----
+requires integers
+
+endloop
+
+statement error Invalid
+SELECT range(CAST(CASE WHEN id = 3 THEN 'x' ELSE '1' END AS BIGINT)) FROM t
+----
+a string cannot be converted to int64
+
+statement error Invalid
+SELECT range('a')
+----
+'a' cannot be converted to int64
+
+statement error Invalid
+SELECT range(d) FROM t
+----
+of dates requires a start, a stop and a step
+
+foreach step 1 c
+
+statement error NotImplemented
+SELECT range(d, s, ${step}) FROM t
+----
+requires a constant INTERVAL
+
+endloop
+
+statement error Type
+SELECT range(1, 5, INTERVAL 1 DAY)
+----
+requires dates or timestamps with an INTERVAL, got int64
+
+statement error NotImplemented
+SELECT range(d, s, INTERVAL '1 month -1 day') FROM t
+----
+both forward and back
+
+statement error Invalid
+SELECT range(d, s, INTERVAL '99999999999 months') FROM t
+----
+out of range

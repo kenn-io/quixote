@@ -1,5 +1,4 @@
-"""Binary set operations over Arrow arrays and one-shot streams."""
-from decimal import Decimal
+"""Binary set operations over Arrow arrays and one-shot streams. The answers of SQL are in tests/sql_templates/set_operations.py."""
 from threading import Event
 
 import duckdb
@@ -28,50 +27,11 @@ def check_sql(db, left, right, result, name, keep_duplicates):
 
 
 @pytest.mark.parametrize(("name", "keep"), MODES)
-@pytest.mark.parametrize("workers", [1, 4])
-def test_set_ops_all_types(name, keep, workers):
-    # Change each component on its own, so ignoring any key produces a false match.
-    types = [pa.bool_(), pa.int8(), pa.int16(), pa.int32(), pa.int64(), pa.uint8(), pa.uint16(),
-             pa.uint32(), pa.uint64(), pa.float32(), pa.float64(), pa.binary(), pa.string(),
-             pa.date32(), pa.timestamp("us"), pa.timestamp("us", tz="UTC"), pa.decimal128(38, 2)]
-    a = [True, -128, -32768, -(2**31), -(2**63), 255, 65535, 2**32-1, 2**64-1,
-         -0., float("nan"), b"a\0b", "a\0雪", -100, -17, 123, Decimal("18446744073709551616.00")]
-    b = [False, 127, 32767, 2**31-1, 2**63-1, 0, 1, 2, 2**63, float("nan"), 0.,
-         b"a\0c", "a\0é", 2, 1, -1, Decimal("0.00")]
-    types.extend([pa.date64(), pa.large_string(), pa.large_binary()])
-    a.extend([-86400000, "left", b"\0"])
-    b.extend([86400000, "right", b"\xff"])
-    matches = [a[:i] + [v] + a[i+1:] for i, v in enumerate(b)]
-    nulls = [None] * len(types)
-    lrows = [a, a, a, nulls, nulls, b, *matches]
-    rrows = [a, a, nulls, b, b, *matches[::2]]
-    left_schema = pa.schema([pa.field(str(i), t, metadata={"side": "left"}) for i, t in enumerate(types)],
-                            metadata={"table": "left"})
-    right_schema = pa.schema([(f"r{i}", t) for i, t in enumerate(types)])
-    left = pa.record_batch([pa.array(c, t) for c, t in zip(zip(*lrows), types)], schema=left_schema)
-    right = pa.record_batch([pa.array([0. if x == 0. else x for x in c] if pa.types.is_floating(t) else c, t)
-                             for c, t in zip(zip(*rrows), types)], schema=right_schema)
-    with make_runtime(cpu_threads=workers) as rt, qe.Session(rt) as s, duckdb.connect() as db:
-        q = operation(s.from_arrow(left), s.from_arrow(right), name, keep)
-        explain = q.explain().lower().replace(" ", "")
-        assert name.rstrip("_") + ("all" if keep else "") in explain
-        assert explain.count("table") == 2
-        with q.stream() as stream:
-            result = pa.RecordBatchReader.from_stream(stream).read_all()
-        assert result.schema.equals(left_schema, check_metadata=True)
-        check_sql(db, left, right, result, name, keep)
-
-
-@pytest.mark.parametrize(("name", "keep"), MODES)
-def test_shared_empty_disjoint_and_zero_columns(name, keep):
+def test_shared_streams_and_zero_columns(name, keep):
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s, duckdb.connect() as db:
         left = pa.record_batch({"v": [1, 1, 1, 2, None] * 14_000})  # work for several threads
         def query(batch):
             return s.from_arrow(pa.RecordBatchReader.from_batches(batch.schema, [batch]))
-
-        empty = left.slice(0, 0)
-        for l, r in [(left, empty), (empty, left), (empty, empty), (left, pa.record_batch({"v": [3]}))]:
-            check_sql(db, l, r, pa.table(operation(query(l), query(r), name, keep).collect()), name, keep)
 
         shared = query(left)
         check_sql(db, left, left, pa.table(operation(shared, shared, name, keep).collect()), name, keep)

@@ -15,6 +15,7 @@
 #include "check.h"
 #include "memory.h"
 #include "runtime.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "quixote/error.h"
 
@@ -495,17 +496,17 @@ void SerialStartReleasesContextsOnWake() {
 
 int main() {
   try {
-    for (auto mode : {Mode::BeforeAccept, Mode::Reject, Mode::Throw, Mode::ForeignThrow}) Cancellation(mode);
-    EarlyCompletion();
-    HandoverLeavesTheHookToOthers();
+    for (auto mode : {Mode::BeforeAccept, Mode::Reject, Mode::Throw, Mode::ForeignThrow}) RUN(Cancellation(mode));
+    RUN(EarlyCompletion());
+    RUN(HandoverLeavesTheHookToOthers());
     for (auto mode : {Mode::Reject, Mode::Throw})
-      for (const bool io_busy : {false, true}) CleanupThatCannotBeHandedOverIsNotLost(mode, io_busy);
-    IndependentStartDuringSubmit();
-    ReadyWorkerProgressDuringExternalSubmit();
-    FinishOutputDoesNotDispatchDuringDrain();
-    CompletedQueryDoesNotWaitForForeignSubmit();
-    AHookComesBeforeAClaimedContext();
-    SerialStartReleasesContextsOnWake();
+      for (const bool io_busy : {false, true}) RUN(CleanupThatCannotBeHandedOverIsNotLost(mode, io_busy));
+    RUN(IndependentStartDuringSubmit());
+    RUN(ReadyWorkerProgressDuringExternalSubmit());
+    RUN(FinishOutputDoesNotDispatchDuringDrain());
+    RUN(CompletedQueryDoesNotWaitForForeignSubmit());
+    RUN(AHookComesBeforeAClaimedContext());
+    RUN(SerialStartReleasesContextsOnWake());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

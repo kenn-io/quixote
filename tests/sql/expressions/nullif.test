@@ -1,0 +1,27 @@
+# nullif(a, b) is a, or NULL where a = b. It has the type of a, also where the comparison needs another one.
+# DuckDB takes 10 and 1 as INTEGER.
+skipif duckdb
+query
+SELECT nullif(10, 2.5) AS a, nullif(10, 2.5)::VARCHAR AS b, nullif(2.5, 10) AS c, nullif(1, 1.0) AS d, nullif(NULL, 1) AS e
+----
+a int64  b utf8  c decimal128(2, 1)  d int64  e int64
+10       10      2.5                 NULL     NULL
+
+# The lower 64 bits of the large number are 1, like the first one.
+query
+SELECT nullif(d, 184467440737095516.17) AS a, nullif(d, w) AS b, nullif(w, 184467440737095516.17) AS c, nullif(w, 0.01) AS e
+FROM (VALUES (0.01::DECIMAL(9, 2), 0.01::DECIMAL(20, 2)), (5::DECIMAL(9, 2), 184467440737095516.17)) v(d, w) ORDER BY d
+----
+a decimal128(9, 2)  b decimal128(9, 2)  c decimal128(20, 2)  e decimal128(20, 2)
+0.01                NULL                0.01                 NULL
+5.00                5.00                NULL                 184467440737095516.17
+
+# Nanoseconds do not reach the year 9999, so no timestamp is equal to it. DuckDB fails at the conversion.
+skipif duckdb
+query
+SELECT nullif(t, DATE '9999-12-31') = t AS a, nullif(t, DATE '2024-01-01') IS NULL AS b
+FROM (VALUES (TIMESTAMP_NS '2024-01-01 00:00:00'), (TIMESTAMP_NS '2024-01-02 12:00:00')) v(t) ORDER BY t
+----
+a boolean  b boolean
+true       true
+true       false

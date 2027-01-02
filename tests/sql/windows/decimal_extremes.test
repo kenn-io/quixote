@@ -1,0 +1,27 @@
+# The smallest and the largest decimal so far are kept from one batch to the next, whatever width the numbers of a batch have.
+
+statement ok
+CREATE TABLE d (x DECIMAL(12,3))
+
+statement ok
+INSERT INTO d VALUES (999999999.999), (1.000), (NULL), (-999999999.999), (-2.500)
+
+query rowsort
+SELECT min(x) OVER () AS a, max(x) OVER () AS b FROM d
+----
+a decimal128(12, 3)  b decimal128(12, 3)
+-999999999.999       999999999.999
+-999999999.999       999999999.999
+-999999999.999       999999999.999
+-999999999.999       999999999.999
+-999999999.999       999999999.999
+
+query rowsort
+SELECT x, max(x) OVER (ORDER BY x NULLS FIRST ROWS UNBOUNDED PRECEDING) AS so_far FROM d
+----
+x decimal128(12, 3)  so_far decimal128(12, 3)
+-2.500               -2.500
+-999999999.999       -999999999.999
+1.000                1.000
+999999999.999        999999999.999
+NULL                 NULL

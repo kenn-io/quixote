@@ -3,8 +3,12 @@
 // that decodes their lengths, and text that is not valid UTF-8.
 #include "check.h"
 #include "parquet/column.h"
+#include "parquet_pages.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime_factory.h"
 #include "test_platform.h"
 #include "utf8.h"
 #include <algorithm>
@@ -133,9 +137,103 @@ std::string Decode(const std::vector<uint8_t>& bytes, uint32_t rows, Path path, 
 }
 constexpr auto paths = {Path::Read, Path::Select, Path::SelectNothing, Path::Lengths, Path::SelectLengths,
                         Path::Filter, Path::FilterProject, Path::FilterLengths};
+
+// Every way for text to leave a scan. Each query needs the string in row kBad.
+constexpr size_t kRows = 1500, kBad = 1081;
+const std::pair<const char*, const char*> kUses[] = {
+    {"result", "SELECT name FROM t"},
+    {"filter on it", "SELECT name FROM t WHERE name LIKE '%stra%'"},
+    {"filter on another", "SELECT name FROM t WHERE i > 1000"},
+    {"searched after another", "SELECT name FROM t WHERE word LIKE '%31%' AND name NOT LIKE '%absent%'"},
+    {"group key", "SELECT name, count(*) FROM t GROUP BY name"},
+    {"two group keys", "SELECT name, few, count(*) FROM t GROUP BY name, few"},
+    {"distinct", "SELECT count(DISTINCT name) FROM t"},
+    {"group value", "SELECT few, min(name), max(name) FROM t GROUP BY few"},
+    {"join key", "SELECT count(*) FROM t JOIN other ON t.name = other.word"},
+    {"join build key", "SELECT count(*) FROM other JOIN t ON t.name = other.word"},
+    {"join payload", "SELECT name FROM t JOIN numbers ON t.i = numbers.n"},
+    {"gathered for a join", "SELECT max(name) FROM t JOIN numbers ON t.i = numbers.n WHERE few = 1"},
+    {"sort key", "SELECT i FROM t ORDER BY name, i"},
+    {"sort payload", "SELECT name FROM t ORDER BY near"},
+    {"top-k key", "SELECT i FROM t ORDER BY name LIMIT 5"},
+    {"top-k, fetched late", "SELECT name FROM t ORDER BY near LIMIT 3"},
+    {"top-k with a filter", "SELECT name FROM t WHERE few = 1 ORDER BY near LIMIT 3"},
+    {"top-k with a filter on it", "SELECT name FROM t WHERE name LIKE '%stra%' ORDER BY near LIMIT 3"},
+    {"top-k of many", "SELECT name, i FROM t ORDER BY near LIMIT 500"},
+    {"window key", "SELECT i, row_number() OVER (PARTITION BY name ORDER BY i) FROM t"},
+    {"union", "SELECT name FROM t UNION SELECT word FROM other"},
+    {"characters", "SELECT sum(length(name)) FROM t"},
+    {"changed", "SELECT upper(name) FROM t"},
+    {"built", "SELECT name || '!' FROM t"},
+    {"cut", "SELECT substr(name, 2, 3) FROM t"},
+    {"replaced", "SELECT regexp_replace(name, 'a', 'b') FROM t"},
+    {"compared after a change", "SELECT count(*) FROM t WHERE lower(name) = 'a'"},
+    {"aggregated", "SELECT string_agg(name, ',' ORDER BY i) FROM t"},
+    {"conditional", "SELECT CASE WHEN few = 1 THEN name ELSE 'x' END FROM t"},
+};
+
+void DamagedTextNeverLeavesTheScan(test::Coding coding, bool version_2, bool nulls, bool large) {
+  using namespace quixote::test;
+  // A few long values and many that are not ASCII. Lengths go past 128, whose first byte is no ASCII character.
+  const auto text = [](size_t i) {
+    std::string out = std::to_string(i % 700) + " straße ";
+    for (size_t n = 0; n < i % 5; ++n) out += "жизнь ";
+    return out + std::string(i % 150, 'x');
+  };
+  std::vector<std::optional<std::string>> names, words, others;
+  std::vector<int64_t> i, distance, few;
+  for (size_t row = 0; row < kRows; ++row) {
+    names.push_back(nulls && row % 7 == 0 ? std::nullopt : std::optional(text(row)));
+    words.emplace_back("word " + std::to_string(row % 50));
+    i.push_back(static_cast<int64_t>(row));
+    distance.push_back(std::abs(static_cast<int64_t>(row) - static_cast<int64_t>(kBad)));
+    few.push_back(row % 125 == kBad % 125);
+  }
+  for (size_t row = 0; row < 700; row += 3) others.emplace_back(text(row));
+  const auto table = [&] {
+    std::vector columns{Texts("name", names, coding, nulls), Integers("i", i), Integers("near", distance), Integers("few", few), Texts("word", words, Coding::Dictionary)};
+    Schema schema;
+    for (const auto& column : columns)
+      schema.fields.push_back({column.type.name, column.type.type == format::Type::INT64 ? Type::Int64 : large ? Type::LargeUtf8() : Type::Utf8, nulls && schema.fields.empty(), {}});
+    // Small pages, and four row groups for several threads to share.
+    return MakeFile(columns, {.group_rows = 400, .page_rows = 60, .version_2 = version_2, .arrow = schema});
+  };
+  const auto good = table();
+  *names[kBad] += '\xff';
+  const auto bad = table();
+  names[kBad]->pop_back();
+  for (const size_t threads : {1, 4}) {
+    const auto runtime = MakeTestRuntime({.cpu_threads = threads, .io_threads = 1});
+    Session session(runtime);
+    const auto set = [&](const char* name, const std::shared_ptr<const Bytes>& file) { session.RegisterQuery(name, ScanParquet(session, {InMemory(file, name)})); };
+    session.RegisterTable("other", ScanParquet(session, {InMemory(MakeFile({Texts("word", others, Coding::Plain)}))}).Collect());
+    session.RegisterTable("numbers", ScanParquet(session, {InMemory(MakeFile({Integers("n", i)}))}).Collect());
+    set("t", good);
+    for (const auto& [use, sql] : kUses) (void)session.Sql(sql).Collect();
+    std::vector<std::string> expected;
+    for (const auto& name : names) expected.push_back(name.value_or("null"));
+    CHECK(Rows(session.Sql(kUses[0].second).Collect()) == expected);
+    CHECK(session.Sql(kUses[0].second).schema().fields[0].type == (large ? Type::LargeUtf8() : Type::Utf8));
+    set("t", bad);
+    for (const auto& [use, sql] : kUses) {
+      std::string error = "none";
+      try { (void)session.Sql(sql).Collect(); }
+      catch (const EngineError& e) { error = e.what(); }
+      if (error.find("column \"name\" has a string that is not valid UTF-8, in file \"t\"") != error.npos) continue;
+      std::fprintf(stderr, "%s, %zu threads: %s\n", use, threads, error.c_str());
+      CHECK(false);
+    }
+    CHECK(runtime->stats().working_live_bytes == 0);
+  }
+}
 }
 
 int main() {
+  // Each pair of these conditions is there with each coding.
+  for (const auto coding : {test::Coding::Dictionary, test::Coding::Plain, test::Coding::DeltaLength, test::Coding::DeltaBytes})
+    for (const auto& [version_2, nulls] : {std::pair{false, false}, {false, true}, {true, false}, {true, true}})
+      RUN(DamagedTextNeverLeavesTheScan(coding, version_2, nulls, version_2 != nulls));
+
   const auto good = StringPage(4, {2, 0, 3, 1}, "abcdef");
   CHECK(Decode(good, 4, Path::Read) == "ab||cde|f");
   CHECK(Decode(good, 4, Path::Select) == "|cde|f");

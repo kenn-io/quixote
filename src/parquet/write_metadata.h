@@ -24,6 +24,16 @@ class ByteBuffer {
   ByteBuffer(ByteBuffer&& other) noexcept
       : resource_(other.resource_), data_(std::exchange(other.data_, nullptr)),
         size_(std::exchange(other.size_, 0)), capacity_(std::exchange(other.capacity_, 0)) {}
+  ByteBuffer& operator=(ByteBuffer&& other) noexcept {
+    if (this != &other) {
+      if (data_) resource_->deallocate(data_, capacity_, alignof(std::byte));
+      resource_ = other.resource_;
+      data_ = std::exchange(other.data_, nullptr);
+      size_ = std::exchange(other.size_, 0);
+      capacity_ = std::exchange(other.capacity_, 0);
+    }
+    return *this;
+  }
   ~ByteBuffer() {
     if (data_) resource_->deallocate(data_, capacity_, alignof(std::byte));
   }
@@ -86,7 +96,11 @@ struct ColumnSummary {
   int64_t nan_count = 0;
   int32_t locations_size = 0, bounds_size = 0;
   int64_t level_count = 0;
+  int32_t coded_pages = 0;  // How many data pages there are, if all of them have the numbers of dictionary entries.
+  int32_t bloom_length = 0;
 };
+// For rows that are much longer than the others of their row group. Otherwise a page never gets so large.
+[[noreturn]] void PageTooLarge();
 void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int32_t encoded_size);
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,
     int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding, int32_t repetitions = 0, int32_t row_count = -1);
@@ -97,7 +111,7 @@ void AppendIndexes(ByteBuffer&, Type, std::span<const PageSummary>, std::string_
 // `field_ids` are those of the options.
 void AppendFooter(ByteBuffer&, const Schema&, ParquetCompression,
     std::span<const int64_t> rows, std::span<const ColumnSummary> columns, std::string_view bounds = {},
-    int64_t index_offset = 0, std::span<const std::vector<int32_t>> field_ids = {});
+    int64_t index_offset = 0, std::span<const std::vector<int32_t>> field_ids = {}, int64_t bloom_offset = 0);
 // Throws if the options have IDs that do not fit the schema.
 void CheckFieldIds(const Schema&, std::span<const std::vector<int32_t>> field_ids);
 // What the footer of these row groups says about each column of the file.

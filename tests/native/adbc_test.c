@@ -12,6 +12,17 @@
 
 #include "quixote/adbc.h"
 
+#if defined(__SANITIZE_ADDRESS__)
+#define ADDRESS_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ADDRESS_SANITIZER 1
+#endif
+#endif
+#ifndef ADDRESS_SANITIZER
+#define ADDRESS_SANITIZER 0
+#endif
+
 #define CHECK(cond)                                                       \
   do {                                                                    \
     if (!(cond)) {                                                        \
@@ -479,6 +490,80 @@ static void BindingAndIngestRules(struct AdbcConnection* conn) {
   OK(driver.StatementRelease(&stmt, &ok_error));
 }
 
+static int BrokenNext(struct ArrowArrayStream* s, struct ArrowArray* out) { (void)s; (void)out; return EIO; }
+
+/* If the data of an ingest cannot be bound, the statement has the query again that it had before. The cursor of the
+   Python driver manager relies on that: it sends the text of a query only if it is not the last one. */
+static void FailedBindingGivesBackTheQuery(struct AdbcConnection* conn) {
+  struct AdbcStatement stmt = {0};
+  struct AdbcError error = ADBC_ERROR_INIT;
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  struct ArrowArrayStream stream;
+  const int64_t kept[2] = {1, 2}, rows[2] = {30, 40};
+  int64_t affected = -1, sum = 0;
+  CHECK(Update(conn, "CREATE TABLE kept_log (v BIGINT)", NULL) == ADBC_STATUS_OK);
+  MakeInt64Batch("v", kept, 2, &schema, &array);
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  for (int whole = 0; whole < 2; ++whole) {
+    OK(driver.StatementSetSqlQuery(&stmt, "INSERT INTO kept_log VALUES (?)", &ok_error));
+    OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+    OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_REPLACE, &ok_error));
+    if (whole) {
+      /* A column alone is no batch. The caller keeps it. */
+      MakeInt64Batch("v", rows, 2, &schema, &array);
+      CHECK(driver.StatementBind(&stmt, array.children[0], schema.children[0], &error) == ADBC_STATUS_INVALID_ARGUMENT);
+      array.release(&array);
+      schema.release(&schema);
+    } else {
+      struct ArrowArrayStream broken = {CancellingSchema, BrokenNext, CancellingError, CancellingRelease, NULL};
+      CHECK(driver.StatementBindStream(&stmt, &broken, &error) == ADBC_STATUS_IO);
+    }
+    error.release(&error);
+    MakeInt64Batch("p", rows, 2, &schema, &array);
+    OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+    OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+    CHECK(affected == 2);
+  }
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM kept", &sum) == 2 && sum == 3);
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM kept_log", &sum) == 4 && sum == 140);
+
+  /* The same for a query. It does not get the data that was bound for the ingest. */
+  OK(driver.StatementSetSqlQuery(&stmt, "SELECT v FROM kept", &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  MakeInt64Batch("v", rows, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  struct ArrowArrayStream again = {CancellingSchema, BrokenNext, CancellingError, CancellingRelease, NULL};
+  CHECK(driver.StatementBindStream(&stmt, &again, &error) == ADBC_STATUS_IO);
+  error.release(&error);
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  CHECK(ReadInt64Sum(&stream, &sum) == 2 && sum == 3);
+
+  /* An ingest that has no data and is asked for rows. */
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  CHECK(ReadInt64Sum(&stream, &sum) == 2 && sum == 3);
+
+  /* Once an ingest was executed, the statement is an ingest, whether it failed or not. */
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "kept", &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_CREATE, &ok_error));
+  MakeInt64Batch("v", rows, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  CHECK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &error) == ADBC_STATUS_ALREADY_EXISTS);
+  error.release(&error);
+  struct ArrowArrayStream third = {CancellingSchema, BrokenNext, CancellingError, CancellingRelease, NULL};
+  CHECK(driver.StatementBindStream(&stmt, &third, &error) == ADBC_STATUS_IO);
+  error.release(&error);
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_APPEND, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  CHECK(affected == 2);
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM kept", &sum) == 4 && sum == 73);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+}
+
 /* Runs `sql` with one bound row taken from a struct batch over values[0..length). */
 static int64_t BoundQuery(struct AdbcConnection* conn, const char* sql, const int64_t* values, int64_t length,
                           int64_t offset, const uint8_t* struct_validity) {
@@ -679,14 +764,58 @@ static void ReplacedDataReleasesOutsideLocks(struct AdbcConnection* conn) {
   CHECK(reentered);
 }
 
-static void ReleaseOrder(struct AdbcDatabase* db, struct AdbcConnection* conn) {
-  struct AdbcStatement stmt = {0};
-  OK(driver.StatementNew(conn, &stmt, &ok_error));
+/* What a statement answers whose connection has been released. */
+static void CheckClosed(AdbcStatusCode status, struct AdbcError* error) {
+  CHECK(status != ADBC_STATUS_OK && error->message && strstr(error->message, "closed"));
+  error->release(error);
+}
+
+/* A connection can be released before its statements, and then the database. The driver manager forgets the driver at the
+   first release of a connection, whatever that returns, and frees something else at a second one. */
+static void ReleaseOrder(struct AdbcDatabase* open_db) {
+  struct AdbcDatabase db = {0};
+  struct AdbcConnection conn = {0};
+  struct AdbcStatement reading = {0}, idle = {0};
+  struct ArrowSchema schema = {0};
+  const int64_t values[] = {1, 2};
+  struct ArrowArrayStream stream = {0};
+  struct ArrowArray batch = {0};
   struct AdbcError error = ADBC_ERROR_INIT;
-  CHECK(driver.ConnectionRelease(conn, &error) == ADBC_STATUS_INVALID_STATE);
+  OK(driver.DatabaseNew(&db, &ok_error));
+  OK(driver.DatabaseInit(&db, &ok_error));
+  OK(driver.ConnectionNew(&conn, &ok_error));
+  OK(driver.ConnectionInit(&conn, &db, &ok_error));
+  OK(driver.StatementNew(&conn, &idle, &ok_error));
+  OK(driver.StatementNew(&conn, &reading, &ok_error));
+  OK(driver.StatementSetSqlQuery(&reading, "SELECT range AS x FROM range(1000000)", &ok_error));
+  OK(driver.StatementExecuteQuery(&reading, &stream, NULL, &ok_error));
+  CHECK(stream.get_next(&stream, &batch) == 0 && batch.release);
+  batch.release(&batch);
+  CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_INVALID_STATE);
   error.release(&error);
-  OK(driver.StatementRelease(&stmt, &ok_error));
-  CHECK(driver.DatabaseRelease(db, &error) == ADBC_STATUS_INVALID_STATE);
+  OK(driver.ConnectionRelease(&conn, &ok_error));
+  CHECK(!conn.private_data);
+  OK(driver.StatementSetSqlQuery(&idle, "SELECT ? + 1", &ok_error));
+  OK(driver.StatementPrepare(&idle, &ok_error)); /* only parses */
+  CheckClosed(driver.StatementGetParameterSchema(&idle, &schema, &error), &error);
+  CheckClosed(driver.StatementExecuteSchema(&idle, &schema, &error), &error);
+  OK(driver.StatementSetSqlQuery(&idle, "SELECT 1", &ok_error));
+  CheckClosed(driver.StatementExecuteQuery(&idle, NULL, NULL, &error), &error);
+  /* An ingest asks the catalog of the session. */
+  OK(driver.StatementSetOption(&idle, ADBC_INGEST_OPTION_TARGET_TABLE, "late", &ok_error));
+  MakeInt64Batch("v", values, 2, &schema, &batch);
+  OK(driver.StatementBind(&idle, &batch, &schema, &ok_error));
+  CheckClosed(driver.StatementExecuteQuery(&idle, NULL, NULL, &error), &error);
+  CHECK(driver.StatementCancel(&idle, &error) == ADBC_STATUS_INVALID_STATE); /* nothing to cancel */
+  error.release(&error);
+  (void)driver.StatementCancel(&reading, &error); /* the release may have ended its query already */
+  if (error.release) error.release(&error);
+  OK(driver.DatabaseRelease(&db, &ok_error));
+  OK(driver.StatementRelease(&idle, &ok_error));
+  OK(driver.StatementRelease(&reading, &ok_error));
+  stream.release(&stream);
+  /* That has not touched another database. */
+  CHECK(driver.DatabaseRelease(open_db, &error) == ADBC_STATUS_INVALID_STATE);
   error.release(&error);
 }
 
@@ -1112,10 +1241,10 @@ static void DatabaseOptionsAndHostDefaults(void) {
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.memory_limit", &mem, &ok_error));
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.query_memory_limit", &qmem, &ok_error));
   CHECK(cpu == 2 && io == 2 && mem == 67108864 && qmem == 16777216);
-  /* A small database keeps no memory between queries, and zero turns that off for any. */
+  /* By default a database keeps a quarter of its limit between queries. The address sanitizer turns that off, and so does zero. */
   int64_t kept = -1;
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.kept_memory_limit", &kept, &ok_error));
-  CHECK(kept == 0);
+  CHECK(kept == (SystemKeepsMemory() && !ADDRESS_SANITIZER ? 16777216 : 0));
   OK(driver.DatabaseRelease(&custom, &ok_error));
   const char* limits[] = {"0", "1048576"};
   for (int i = 0; i < 2; ++i) {
@@ -1180,6 +1309,7 @@ int main(void) {
   ReExecuteInvalidatesOnlyTheOldStream(&conn);
   CancelIsOwnedByOneStatement(&conn);
   BindingAndIngestRules(&conn);
+  FailedBindingGivesBackTheQuery(&conn);
   SlicedParameters(&conn);
   FinishedWorkIsNotCancellable(&conn);
   ExplainAnalyzeIsOwnedByItsStatement(&conn);
@@ -1187,7 +1317,7 @@ int main(void) {
   ReplacedDataReleasesOutsideLocks(&conn);
   InvalidUnalignedAndExtensionParams(&conn);
   SharedDatabaseCatalog(&db);
-  ReleaseOrder(&db, &conn);
+  ReleaseOrder(&db);
 
   OK(driver.ConnectionRelease(&conn, &ok_error));
   OK(driver.DatabaseRelease(&db, &ok_error));

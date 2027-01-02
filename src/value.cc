@@ -9,7 +9,7 @@
 
 namespace quixote {
 namespace {
-bool IsTemporal(const Type& type) { return type.is_date() || type.is_time() || type.id() == TypeId::Timestamp; }
+bool IsTemporal(const Type& type) { return type.is_date() || type.has_unit(); }
 }  // namespace
 
 Value Value::Null(Type type) {
@@ -20,7 +20,7 @@ Value Value::Null(Type type) {
 
 Value Value::FromNumber(Type type, bool temporal, bool negative, uint64_t bits) {
   if (temporal ? !IsTemporal(type) : !type.integer_bits())
-    throw EngineError(ErrorCode::Type, (temporal ? "not a date, time or timestamp type: " : "not an integer type: ") + type.ToString());
+    throw EngineError(ErrorCode::Type, (temporal ? "not a type of dates, times or lengths of time: " : "not an integer type: ") + type.ToString());
   const auto width = detail::ValueBitWidth(type);
   const auto value = static_cast<int64_t>(bits);
   const bool fits = type.is_unsigned_integer() ? !negative && (width == 64 || bits >> width == 0)
@@ -47,7 +47,7 @@ void Value::Reject(const char* wanted) const {
 }
 
 int64_t Value::as_int64() const {
-  if (null_ || !(type_.integer_bits() || IsTemporal(type_))) Reject("an integer, date or time");
+  if (null_ || !(type_.integer_bits() || IsTemporal(type_))) Reject("an integer, a date, a time or a length of time");
   if (type_ == Type::UInt64 && bits_ < 0)
     throw EngineError(ErrorCode::Invalid, ToString() + " does not fit a signed 64-bit integer");
   return bits_;
@@ -71,7 +71,7 @@ bool Value::as_bool() const {
   return bits_ != 0;
 }
 
-std::string_view Value::as_string() const {
+std::string_view Value::as_string() const& {
   if (null_ || !type_.has_byte_offsets()) Reject("text or binary");
   return text_;
 }

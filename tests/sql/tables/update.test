@@ -1,0 +1,42 @@
+# UPDATE and DELETE. tests/sql_templates/table_changes.py has more of them, and random ones.
+
+# A column that takes no NULL.
+statement ok
+CREATE TABLE strict (k INTEGER NOT NULL, v INTEGER)
+
+statement count 2
+INSERT INTO strict VALUES (1, NULL), (2, 5)
+
+statement error Invalid
+UPDATE strict SET k = v
+----
+UPDATE strict: non-nullable field contains nulls
+
+statement count 1
+UPDATE strict SET k = v WHERE v IS NOT NULL
+
+query nosort
+SELECT * FROM strict
+----
+k int32  v int32
+1        NULL
+5        5
+
+# Columns with names like our own.
+statement ok
+CREATE TABLE odd (__qx_row INTEGER, __qx_place INTEGER, __qx_value0 INTEGER)
+
+statement count 2
+INSERT INTO odd VALUES (1, 2, 3), (4, 5, 6)
+
+statement count 1
+UPDATE odd SET __qx_row = __qx_value0, __qx_value0 = __qx_place WHERE __qx_place = 5
+
+statement count 1
+DELETE FROM odd WHERE __qx_row = 1
+
+query nosort
+SELECT * FROM odd
+----
+__qx_row int32  __qx_place int32  __qx_value0 int32
+6               5                 5

@@ -93,7 +93,10 @@ class PartitionedKeys {
         for (uint32_t i = 0; next && i < n; ++i) {
           auto& chain = part.chains[s.groups[i]];
           const auto row = rows.entries[i].row;
-          if (chain.last != kNone) next[chain.last] = row;
+          if (chain.last != kNone) {
+            next[chain.last] = row;
+            part.has_duplicates = true;
+          }
           chain.last = row;
         }
         at += n;
@@ -101,14 +104,15 @@ class PartitionedKeys {
     }
   }
 
-  void BeginMerge(SwissTable& table, RawArray<Chain>& chains) {
+  // See SwissTable::init_for_merge.
+  void BeginMerge(SwissTable& table, RawArray<Chain>& chains, uint64_t most_bytes) {
     entries_.Release();
     uint32_t groups = 0;
     for (auto& part : parts_) {
       part.first_group = groups;
       groups += part.table.num_inserted();
     }
-    table.init_for_merge(groups, bits_);
+    table.init_for_merge(groups, bits_, most_bytes);
     chains.resize_uninitialized(groups);
   }
   void Merge(size_t index, SwissTable& table, RawArray<Chain>& chains) {
@@ -121,6 +125,10 @@ class PartitionedKeys {
   void FinishMerge(SwissTable& table) {
     for (const auto& part : parts_) table.insert_overflow(part.overflow);
     Release();
+  }
+
+  bool HasDuplicates() const {
+    return std::ranges::any_of(parts_, [](const Part& p) { return p.has_duplicates; });
   }
 
   // Frees all memory, also in the middle of the work.
@@ -140,6 +148,7 @@ class PartitionedKeys {
     std::pmr::vector<Chain> chains;
     std::pmr::vector<SwissTable::Overflow> overflow;
     uint32_t first_group = 0;
+    bool has_duplicates = false;
   };
   uint32_t Begins(size_t range) const { return range ? ranges_[range - 1] : 0; }
   size_t PartOf(uint32_t hash) const { return hash >> (32 - bits_); }

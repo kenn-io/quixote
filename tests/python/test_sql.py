@@ -89,8 +89,10 @@ def test_temp_views_can_read_registered_queries(session):
 
 
 def test_sql_rejects_ddl_and_reports_position(session):
-    with pytest.raises(ValueError, match="Session::Execute"):
+    with pytest.raises(ValueError, match=r"to execute\(\)"):
         session.sql("CREATE VIEW v AS SELECT 1")
+    with pytest.raises(ValueError, match=r"Pass EXPLAIN ANALYZE to execute\(\)"):
+        session.sql("EXPLAIN ANALYZE SELECT 1")
     with pytest.raises(ValueError, match="line 2"):
         session.sql("SELECT 1,\n  FROM")
     with pytest.raises(NotImplementedError):
@@ -230,7 +232,8 @@ def test_sql_parquet_glob_deep_tree_and_permission_errors(session, tmp_path):
         pq.write_table(pa.table({"v": [20]}), private_dir / "b.parquet")
         private_dir.chmod(0o000)
         try:
-            with pytest.raises(OSError, match="failed to read Parquet directory"):
+            with pytest.raises(OSError, match="Permission denied") as error:
                 session.sql(f"SELECT sum(v) AS s FROM '{perm_root / '**' / '*.parquet'}'")
+            assert error.value.filename == str(private_dir)
         finally:
             private_dir.chmod(0o755)

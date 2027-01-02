@@ -48,6 +48,15 @@ def main():
         assert all(util.find_spec(name) is None for name in ["pyarrow", "polars"])
         python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
+        run(*python, ROOT / "examples/rows.py")
+        # The commands that the installer has made beside this Python. Both are the same one.
+        command, second = (Path(sys.executable).with_name(name + (".exe" if sys.platform == "win32" else "")) for name in ("quixote", "quixote-engine"))
+        for arguments, code, answer in ((["--format", "jsonl", "SELECT 1 AS a"], 0, '{"a": 1}\n'), (["SELECT a"], 1, ""), (["--no-such-option"], 2, "")):
+            for name in (command, second):
+                result = subprocess.run([name, *arguments], capture_output=True, text=True)
+                assert (result.returncode, result.stdout) == (code, answer) and bool(result.stderr) == bool(code), result
+        if sys.platform == "linux":
+            run(*python, ROOT / "tests/wheel/start_code.py")
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
             forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",
@@ -67,15 +76,39 @@ def main():
         ninja = shutil.which("ninja") or str(
             Path(sys.executable).parent / ("ninja.exe" if sys.platform == "win32" else "ninja")
         )
-        run("cmake", "-S", ROOT, "-B", build, "-DBUILD_TESTING=ON",
+        abi = f"cp{sys.version_info[0]}{sys.version_info[1]}"
+        # The program is the same for each Python, so it is built and tried once.
+        with_program = abi == manifest["FULL_SUITE_ABI"]
+        run("cmake", "-S", ROOT, "-B", build, "-DBUILD_TESTING=ON", f"-DQUIXOTE_BUILD_COMMAND={'ON' if with_program else 'OFF'}",
             f"-DPython_EXECUTABLE={Path(sys.executable).as_posix()}",
             f"-DCMAKE_MAKE_PROGRAM={Path(ninja).as_posix()}")
-        run("cmake", "--build", build, "--target", "_quixote_test", "-j4")
+        run("cmake", "--build", build, "--target", "_quixote_test", "sqltest", "adbc_dlopen_test", "-j4")
+        if with_program:
+            ending = ".exe" if sys.platform == "win32" else ""
+            run("cmake", "--build", build, "--target", "quixote_command", "command_test", "-j4")
+            for program in (build / f"quixote{ending}", command):
+                run(build / f"command_test{ending}", program)
+            if args.artifacts:
+                # Only a program that has passed gets out of here. command_archive.py packs it, as another user than that of a container.
+                folder = args.artifacts / "command"
+                folder.mkdir(exist_ok=True)
+                folder.chmod(0o775)
+                shutil.copy2(build / f"quixote{ending}", folder)
+        import quixote.adbc
+        run(build / ("adbc_dlopen_test.exe" if sys.platform == "win32" else "adbc_dlopen_test"), quixote.adbc.driver_path())  # Without Python.
         shutil.copytree(ROOT / "tests/python", "tests/python")
         shutil.copytree(ROOT / "tests/fixtures", "tests/fixtures")
+        shutil.copytree(ROOT / "tests/sql_templates", "tests/sql_templates")  # Some tests run the queries of a template.
+        shutil.copytree(ROOT / "examples/sancho", "examples/sancho")  # And one the programs of the guide.
+        shutil.copytree(ROOT / "examples/front_page", "examples/front_page")
+        shutil.copytree(ROOT / "examples/command", "examples/command")
         os.environ["QUIXOTE_TEST_EXTENSION_DIR"] = str(build)
         os.environ["QUIXOTE_TEST_PARQUET"] = "1"
-        run(*python, "-m", "pytest", "tests/python", "-q", "--junitxml=checks.xml")
+        tests = (["tests/python"] if abi == manifest["FULL_SUITE_ABI"] else
+                 [f"tests/python/{name}.py" for name in manifest["BINDING_TESTS"]])
+        run(*python, "-m", "pytest", *tests, "-q", "--junitxml=checks.xml")
+        for engine in ("quixote", "quixote-parquet"):
+            run(*python, ROOT / "scripts/check_sql_tests.py", engine, build / ("sqltest.exe" if sys.platform == "win32" else "sqltest"), ROOT / "tests/sql")
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
         run(*python, ROOT / "examples/sql.py")
@@ -85,10 +118,16 @@ def main():
         run(*python, ROOT / "examples/sql_merge.py")
         run(*python, ROOT / "examples/sql_window_frames.py")
         run(*python, ROOT / "examples/asof_join.py")
+        run(*python, ROOT / "examples/fill_gaps.py")
         run(*python, ROOT / "examples/window_join.py")
+        run(*python, ROOT / "examples/valid_at_start.py")
+        run(*python, ROOT / "examples/mean_over_time.py")
+        run(*python, ROOT / "examples/trailing_price.py")
+        run(*python, ROOT / "examples/named_calculation.py")
+        run(*python, ROOT / "examples/sql_asof_join.py")
         run(*python, ROOT / "examples/sql_recursive.py")
         platform_name = {"linux": "linux", "darwin": "darwin", "win32": "windows"}[sys.platform]
-        counts = manifest["validate_checks"]("checks.xml", platform=platform_name)
+        counts = manifest["validate_checks"]("checks.xml", platform=platform_name, abi=abi)
         import pyarrow
         import pyarrow.parquet
         if sys.platform == "win32":

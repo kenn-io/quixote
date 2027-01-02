@@ -1,0 +1,54 @@
+# A whole number that needs more than 64 bits is a DECIMAL of as many digits. The smallest BIGINT is still a BIGINT.
+# DuckDB takes each of them as a HUGEINT.
+skipif duckdb
+query
+SELECT 9223372036854775807 AS a, 9223372036854775808 AS b, -9223372036854775808 AS c, -9223372036854775809 AS d, 0000000000000000000000001 AS e
+----
+a int64              b decimal128(19, 0)  c int64               d decimal128(19, 0)   e int64
+9223372036854775807  9223372036854775808  -9223372036854775808  -9223372036854775809  1
+
+statement ok
+CREATE TABLE ids (u UBIGINT, d DECIMAL(38, 0))
+
+statement count 2
+INSERT INTO ids VALUES (18446744073709551615, 99999999999999999999999999999999999999), (1, 18446744073709551616)
+
+# DuckDB fails here, because the sum of two UBIGINT has to be one.
+skipif duckdb
+query
+SELECT u + 18446744073709551615 AS s FROM ids ORDER BY u
+----
+s decimal128(21, 0)
+18446744073709551616
+36893488147419103230
+
+statement count 1
+UPDATE ids SET d = 7 WHERE u = 18446744073709551615
+
+query
+SELECT d FROM ids WHERE u >= 9223372036854775808 OR d = 18446744073709551616 ORDER BY d
+----
+d decimal128(38, 0)
+7
+18446744073709551616
+
+query
+SELECT u FROM ids JOIN (VALUES (18446744073709551615), (0)) v(x) ON u = x
+----
+u uint64
+18446744073709551615
+
+statement error Invalid
+INSERT INTO ids VALUES (18446744073709551616, 0)
+----
+does not fit
+
+statement error Invalid
+SELECT u FROM ids LIMIT 18446744073709551616
+----
+LIMIT
+
+statement error Invalid
+SELECT round(1.5, 18446744073709551616)
+----
+invalid integer literal

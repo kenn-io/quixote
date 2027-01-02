@@ -1,0 +1,12 @@
+input trades
+  sym : text
+  price : float
+  size : int
+
+table result: each row of trades
+  keep all
+  dollars = round(price * size)
+  half    = round(price * 2) / 2
+  dozens  = floor(size / 12)
+  rest    = mod(size, 12)
+  growth  = round(ln(price / 180), 4)

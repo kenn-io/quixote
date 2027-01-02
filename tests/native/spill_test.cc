@@ -17,6 +17,8 @@
 #include <iostream>
 #include <string_view>
 #include <vector>
+#include "run_test.h"
+#include "show_row.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -106,7 +108,7 @@ void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
   rows.Append(initial.EncodePartials(budget, schema_out, position, 3, 1024));
   rows.Finish();
   auto input = FixtureBatch(schema, {{4, {}, 0, 0, INT64_MIN, 0}, {5, 0, 0, 0, 0, {}},
-                                     {9, 3, -10, 2, INT64_MAX, {}}}, 3, true);
+                                     {9, 3, -10, 2, INT64_MAX - 1, {}}}, 3, true);
   const std::array<uint32_t, 4> selected{0, 2, 3, 4};
   rows.Append(Columns(input), 1, 5, selected);
   rows.Append(Columns(input), 0, 0, {});
@@ -143,13 +145,12 @@ void CheckNumericPartitions(const std::shared_ptr<MemoryLedger>& ledger) {
   std::sort(actual.begin(), actual.end());
   const std::vector<std::vector<Cell>> expected{
       {{}, 0, 2, 2, -4, std::bit_cast<int64_t>(-2.0)},
-      {INT64_MIN, 0, 2, 2, INT64_MIN, std::bit_cast<int64_t>(0x1p62)},
+      {INT64_MIN, 0, 2, 2, INT64_MAX, std::bit_cast<int64_t>(0x1p62)},
       {0, {}, 3, 0, {}, {}},
       {0, 0, 1, 1, 2, std::bit_cast<int64_t>(2.0)}};
   CHECK(actual == expected);
 }
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 std::vector<std::vector<Cell>> SortedRows(const Table& table) {
   std::vector<std::vector<Cell>> rows(table.num_rows());
   for (size_t c = 0; c < table.schema().fields.size(); ++c) {
@@ -390,6 +391,69 @@ void CheckLargeLimitWithoutDisk() {
   }
 }
 
+// How many times a sort has looked for the best rows, and whether it went on with a heap.
+std::pair<size_t, bool> CutsAndHeap(const Table& result) {
+  const auto count = [&](std::string_view name) { return size_t(std::ranges::count(result.profile()->spans, name, &TraceSpan::name)); };
+  return {count("Sort.Cut"), count("TopK.Order") > 0};
+}
+
+// The query makes 20,000 rows of 16 bytes and may take 256 KiB, without a directory. The best 1,500 rows fit. So the sort drops
+// the others each time that it has many, on all threads. A heap of single rows would give the same, but for millions of rows
+// that takes a hundred times as long.
+void CheckLargeLimitCutsRows() {
+  SmallLimits limits;
+  sort_step_rows.cut = 1000;
+  constexpr int64_t kRows = 20'000, kLimit = 1500;
+  const std::vector<std::function<Cell(int64_t)>> shapes{
+      [](int64_t i) { return i * 7919 % kRows; }, [](int64_t i) { return i; }, [](int64_t i) { return -i; },
+      // Most of these only differ in their place, so the sort has to look at it too.
+      [](int64_t i) { return i % 3; }, [](int64_t) { return 1; }, [](int64_t i) { return i % 5 ? Cell(i % 400) : std::nullopt; }};
+  for (const auto& k : shapes) for (const size_t contexts : {1, 4}) for (const bool descending : {false, true}) {
+    std::vector<std::pair<Cell, int64_t>> expected;
+    for (int64_t i = 0; i < kRows; ++i) expected.emplace_back(k(i), i);
+    std::ranges::stable_sort(expected, [&](const Cell& a, const Cell& b) { return !b ? a.has_value() : a && (descending ? *a > *b : *a < *b); },
+                             &std::pair<Cell, int64_t>::first);
+    std::vector<Batch> batches;
+    const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+    for (int64_t first = 0; first < kRows; first += 400) {
+      std::vector<Cell> keys, ids;
+      for (int64_t i = first; i < first + 400; ++i) keys.push_back(k(i)), ids.push_back(i);
+      batches.push_back(FixtureBatch(schema, {keys, ids}));
+    }
+    auto runtime = Runtime::Make({contexts, 1, 32 << 20});
+    Session session(runtime, 256 << 10);
+    const auto result = session.FromTable(Table::FromBatches(schema, batches))
+        .Select({Col("k").Add(Lit(int64_t{0})).Alias("k"), Col("id").Add(Lit(int64_t{0})).Alias("id")})
+        .Sort({{"k", descending}}).Limit(kLimit).Collect({.max_contexts = contexts, .profile = true});
+    const auto keys = Values(result, 0), ids = Values(result, 1);
+    CHECK(ids.size() == kLimit);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(keys[i] == expected[i].first && ids[i] == expected[i].second);
+    const auto [cuts, heap] = CutsAndHeap(result);
+    CHECK(cuts && !heap);
+  }
+}
+
+// Each row has 2 KiB of text in a table, which is not part of the query, and a key of 80 bytes that the query makes. In each batch
+// some rows are among the best 300, and there is no room to copy their texts. So to leave out the others frees nothing. The sort
+// finds that out once and not with every further batch.
+void CheckACutThatFreesNothing() {
+  SmallLimits limits;
+  sort_step_rows.cut = 1000, sort_step_rows.output = 16;
+  constexpr int64_t kRows = 4096;
+  auto runtime = Runtime::Make({1, 1, 64 << 20});
+  Session session(runtime, 600 << 10);
+  const auto text = [](const char* column, int64_t length) { return Col(column).Cast(Type::Utf8).LPad(Lit(length), LitUtf8("0")); };
+  const auto table = NumberedRows(session, kRows, 64, [](int64_t i) { return i * 1237 % kRows; })
+      .Select({Col("k"), text("id", 2048).Alias("s")}).Collect({.memory_limit = 32 << 20});
+  const auto result = session.FromTable(table).Select({text("k", 80).Alias("key"), Col("s")}).Sort({{"key"}}).Limit(300)
+      .Select({Col("key").Cast(Type::Int64).Alias("k"), Col("s").Length().Alias("n")}).Collect({.max_contexts = 1, .profile = true});
+  const auto keys = Values(result, 0);
+  CHECK(keys.size() == 300);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+  const auto [cuts, heap] = CutsAndHeap(result);
+  CHECK(heap && cuts && cuts < 10);
+}
+
 // Rows that are in order already need no second buffer, so their index of 64 KiB fits. The output of 600 rows takes 10 KB, and
 // so does an index of only these rows. Neither fits beside the index of all rows, so the sort starts again with a heap.
 void CheckLargeLimitOfRowsInOrder() {
@@ -458,6 +522,38 @@ void CheckLargeKeyOfTheBound() {
       .Collect({.max_contexts = 1}), 0);
   CHECK(keys.size() == 50);
   for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+}
+
+// There is no room to order all rows, so the sort drops most of them after the input has ended. The bound is a row with a second key
+// of 32 KiB again, and it has to go before the output of 200 KiB.
+void CheckLargeKeyOfTheLastBound() {
+  SmallLimits limits;
+  sort_step_rows.cut = 1000;
+  constexpr int64_t kRows = 8192, kBatch = 512, kLimit = 50;
+  const auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  const Schema schema{{{"k", Type::Int64}, {"t", Type::Utf8}, {"s", Type::Utf8}}};
+  const std::string text(32 << 10, 'x');
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < kRows; first += kBatch) {
+    std::vector<Cell> keys;
+    for (int64_t i = 0; i < kBatch; ++i) keys.push_back(first + i * 5 % kBatch);
+    const auto texts = [&](int64_t from, int64_t to, size_t length) {
+      return MakeStrings(storage, kBatch, 4, [&, from, to, length](size_t i) {
+        return StringValue(std::string_view(text).substr(0, *keys[i] >= from && *keys[i] < to ? length : 1));
+      });
+    };
+    batches.push_back(MakeBatch(storage, schema, kBatch, std::array{Columns(FixtureBatch(Schema{{schema.fields[0]}}, {keys}))[0],
+                                                                    texts(kLimit, 200, 32 << 10), texts(0, kLimit, 4 << 10)}));
+  }
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 242 << 10);
+  const auto result = session.FromTable(Table::FromBatches(schema, batches)).Sort({{"k"}, {"t"}}).Limit(kLimit)
+      .Select({Col("k"), Col("s")}).Collect({.max_contexts = 1, .profile = true});
+  const auto keys = Values(result, 0);
+  CHECK(keys.size() == kLimit);
+  for (size_t i = 0; i < keys.size(); ++i) CHECK(keys[i] == int64_t(i));
+  const auto [cuts, heap] = CutsAndHeap(result);
+  CHECK(cuts && !heap);
 }
 
 // The query computes a text, which is long for the rows that can win and empty for all others. So a copy of these rows frees
@@ -637,14 +733,14 @@ void CheckGroupsThatStay(const std::filesystem::path& directory) {
   // The bytes of the keys.
   check(8, 7100 << 10, [&](const Query& input) {
     return input.GroupBy({Col("k").Cast(wide).Alias("k"), v.Cast(wide).Alias("l")}, {v.Sum().Alias("s"), w.Sum().Alias("a")})
-        .Sort({{"s", true}}).Limit(10).Select({Col("s")});
+        .Sort({{"s", true}}).Limit(10).Select({Col("s"), Col("a")});
   });
   // The moments of variances. At this limit they would just fit.
   check(8, 12000 << 10, [&](const Query& input) {
     return input.GroupBy({Col("k")}, {v.Sum().Alias("s"), v.VarSamp().Alias("a"), v.VarPop().Alias("b"), v.StddevSamp().Alias("c"),
                                       v.StddevPop().Alias("d"), w.VarSamp().Alias("e"), w.VarPop().Alias("f"),
                                       w.StddevSamp().Alias("g"), w.StddevPop().Alias("h")})
-        .Sort({{"s", true}}).Limit(10).Select({Col("s")});
+        .Sort({{"s", true}}).Limit(10).Select({Col("s"), Col("a"), Col("b"), Col("c"), Col("d"), Col("e"), Col("f"), Col("g"), Col("h")});
   });
 }
 
@@ -752,6 +848,54 @@ void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory
     CHECK(SortedRows(actual) == expected);
     CHECK(rt->stats().spilled_bytes == 0 && rt->stats().working_live_bytes == 0 &&
           rt->stats().active_reserved_bytes == 0);
+    CHECK(std::filesystem::is_empty(directory));
+  }
+}
+
+// Two contexts group texts that need more than the memory limit. With 32 MiB for each context both write their groups to
+// disk. With less, or if a text is too long for a frame, one of them writes all groups.
+void CheckTextGroupsOfAllContexts(const std::filesystem::path& directory) {
+  const Schema schema{{{"s", Type::Utf8}, {"v", Type::Int64}}};
+  constexpr size_t kRows = 480'000, kBatch = 8'000, kGroups = kRows / 2;
+  // The number of the group with a long text decides when it comes: in the first batch, or after groups are on disk.
+  struct Case { uint64_t limit; size_t long_text, long_group; bool parallel; };
+  for (const auto& [limit, long_text, long_group, parallel] :
+       {Case{64 << 20, 0, 0, true}, Case{63 << 20, 0, 0, false}, Case{64 << 20, 300 << 10, 7, false},
+        Case{64 << 20, 300 << 10, kGroups - 1, true}}) {
+    auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 512 << 20);
+    std::vector<Batch> batches;
+    for (size_t first = 0; first < kRows; first += kBatch) {
+      std::vector<std::string> texts;
+      std::vector<Cell> values;
+      for (size_t i = first; i < first + kBatch; ++i) {
+        const auto id = std::to_string(i % kGroups);
+        texts.push_back(std::string(i % kGroups == long_group && long_text ? long_text : 90, 'x') + id);
+        values.push_back(int64_t(i % kGroups));
+      }
+      const std::array columns{MakeStrings(storage, kBatch, 4, [&](size_t i) -> StringValue { return texts[i]; }),
+                               Columns(FixtureBatch(Schema{{schema.fields[1]}}, {values}))[0]};
+      batches.push_back(MakeBatch(storage, schema, kBatch, columns));
+    }
+    auto runtime = Runtime::Make({2, 2, 128 << 20, directory, 64 << 20});
+    Session session(runtime, limit);
+    const auto before = ParallelSpillFrames().load();
+    {
+      const auto result = session.FromTable(Table::FromBatches(schema, std::move(batches)))
+          .GroupBy({Col("s")}, {CountRows().Alias("n"), Col("v").Sum().Alias("sum")})
+          .Select({Col("sum"), Col("n"), Col("s").ByteLength().Alias("bytes")}).Collect({.max_contexts = 2});
+      const auto sums = Values(result, 0), counts = Values(result, 1), bytes = Values(result, 2);
+      CHECK(sums.size() == kGroups);
+      std::vector<bool> seen(kGroups);
+      for (size_t row = 0; row < kGroups; ++row) {
+        const auto id = static_cast<size_t>(*sums[row] / 2);
+        CHECK(id < kGroups && !seen[id] && *sums[row] % 2 == 0 && counts[row] == 2);
+        CHECK(bytes[row] == static_cast<int64_t>((id == long_group && long_text ? long_text : 90) + std::to_string(id).size()));
+        seen[id] = true;
+      }
+    }
+    CHECK(runtime->stats().total_spilled_bytes > 0);
+    CHECK((ParallelSpillFrames().load() > before) == parallel);
+    CHECK(runtime->stats().spilled_bytes == 0 && runtime->stats().working_live_bytes == 0);
     CHECK(std::filesystem::is_empty(directory));
   }
 }
@@ -946,9 +1090,7 @@ void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
     CHECK(std::filesystem::is_empty(directory));
   }
 }
-#endif
 
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 // One context may fill most of its limit with groups by strings if they go to a
 // top-K. These tables pass the quarter of the limit at which any other grouping
 // by strings goes to disk. Every query must finish within its limit.
@@ -1084,7 +1226,6 @@ void CheckLargeTable(const std::filesystem::path& directory, size_t half) {
   }
   CHECK(std::filesystem::is_empty(directory));
 }
-#endif
 
 void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
@@ -1099,7 +1240,7 @@ void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   // frames, first with a short total and then with a full accumulator.
   for (const auto& input : {
            FixtureBatch(schema, {{{}, 0, INT64_MIN, 0}, {0, {}, 7, 0}, {1, {}, 1, -3}}, 2, true),
-           FixtureBatch(schema, {{INT64_MIN, {}, 0}, {7, 0, {}}, {INT64_MAX, -2, {}}})}) {
+           FixtureBatch(schema, {{INT64_MIN, {}, 0}, {7, 0, {}}, {INT64_MAX - 1, -2, {}}})}) {
     GroupState groups(&resource, plan, &resource);
     AccumulateGroups(scratch, plan, Columns(input), 0, input.num_rows(), {}, groups);
     size_t pos = 0;
@@ -1111,11 +1252,10 @@ void CheckGroupReplay(const std::shared_ptr<MemoryLedger>& ledger) {
   }
   SpillFile file(std::move(output));
   CHECK(file.rows() == 7);
-  // The integer sum wraps, but the average divides the wide total.
   // Values reads a floating-point column as its bits.
   const std::vector<std::vector<Cell>> expected{
       {{}, 0, 2, -1, std::bit_cast<int64_t>(-0.5)},
-      {INT64_MIN, 7, 2, INT64_MIN, std::bit_cast<int64_t>(0x1p62)},
+      {INT64_MIN, 7, 2, INT64_MAX, std::bit_cast<int64_t>(0x1p62)},
       {0, {}, 2, {}, {}},
       {0, 0, 1, -3, std::bit_cast<int64_t>(-3.0)}};
   // A tight allowance leaves the table to grow as keys arrive.
@@ -1189,6 +1329,60 @@ void CheckMoveAssignment(const std::shared_ptr<MemoryLedger>& ledger, const std:
     CHECK(std::memcmp(Columns(*output)[0].values.data(), expected.data(), sizeof(expected)) == 0);
   }
   CHECK(ledger->stats().spilled_bytes == 0);
+}
+// A query writes to free memory. So that works even if the rest of the query has taken all of it.
+void CheckWriteWithoutMemory(const std::shared_ptr<MemoryLedger>& ledger) {
+  const auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  const Schema schema{{{"number", Type::Int64}, {"text", Type::Utf8}}};
+  std::vector<int64_t> numbers;
+  std::vector<int32_t> ends{0};
+  std::string text;
+  for (int64_t i = 0; i < 100; ++i) {
+    numbers.push_back(i * i);
+    text += std::to_string(i);
+    ends.push_back(int32_t(text.size()));
+  }
+  const std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(numbers)))},
+                           Column{Buffer::Copy(budget, std::as_bytes(std::span(text))), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(ends))), 4}};
+  const auto batch = MakeBatch(budget, schema, numbers.size(), columns);
+  SpillFile file(ledger);
+  {
+    const auto rest = MutableBuffer::Allocate(budget, budget->state()->Available());
+    SpillWriter::Write(file, batch, budget);
+    SpillWriter::Write(file, batch, budget);
+  }
+  SpillReader reader;
+  for (int frame = 0; frame < 2; ++frame) {
+    const auto read = reader.Next(file, schema, budget);
+    RowSums wrote, got;
+    wrote.Add(batch);
+    if (read) got.Add(*read);
+    CHECK(got.rows == wrote.rows && got.ordered == wrote.ordered);
+  }
+  CHECK(!reader.Next(file, schema, budget));
+}
+// Threads that write to one file take turns. After a failure of one, the others fail too, and any of them can be the first to
+// say so. All have to give the reason.
+void CheckReasonOfALostFile(const std::shared_ptr<MemoryLedger>& ledger, const std::shared_ptr<QueryBudget>& budget) {
+  const Schema schema{{{"value", Type::Int64}}};
+  const std::array<int64_t, 2> values{7, 8};
+  const std::array columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(values)))}};
+  const auto batch = MakeBatch(budget, schema, values.size(), columns);
+  const auto failure = [&](SpillFile& file) {
+    try { SpillWriter::Write(file, batch, budget); }
+    catch (const EngineError& error) { return error.code() == ErrorCode::ResourceLimit ? std::string(error.what()) : ""; }
+    return std::string();
+  };
+  SpillFile file(ledger);
+  const auto most = std::exchange(ledger->max_spill_bytes, 1);
+  const auto reason = failure(file);
+  ledger->max_spill_bytes = most;
+  CHECK(!reason.empty());
+  CHECK(failure(file) == reason);
+  auto moved = std::move(file);
+  CHECK(failure(moved) == reason);
+  moved = SpillFile(ledger);
+  CHECK(failure(moved).empty() && moved.rows() == 2);
 }
 // One call returns the consecutive frames that cover the target, in order.
 void CheckFrameBatches(const std::shared_ptr<MemoryLedger>& ledger) {
@@ -1273,42 +1467,44 @@ int main(int argc, char** argv) {
     auto name = path.string();
     CHECK(mkdtemp(name.data()));
     ledger->spill = std::make_shared<SpillDirectory>(name);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (argc == 3 && argv[1] == std::string_view("large-table")) {
-      CheckLargeTable(name, argv[2] == std::string_view("1"));
+      RUN(CheckLargeTable(name, argv[2] == std::string_view("1")));
       CHECK(std::filesystem::remove(name));
       return 0;
     }
-#endif
     CHECK(argc == 1);
     auto budget = std::make_shared<QueryBudget>(ledger, 64 * 1024);
-    CheckFixedWidths(ledger, budget);
-    CheckMoveAssignment(ledger, budget);
-    CheckNarrowOperands(ledger);
-    CheckLargeAveragePartials(ledger);
-    CheckNumericPartitions(ledger);
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    CheckBufferedReplay(name);
-    CheckPartitionTopK(name);
-    CheckMemoryOfLargeLimit(name);
-    CheckBoundWithoutOtherColumns();
-    CheckLargeLimitWithLittleMemory(name);
-    CheckLargeLimitChoosesHeapFirst();
-    CheckLargeLimitWithoutDisk();
-    CheckLargeLimitOfRowsInOrder();
-    CheckLargeLimitLeavesRoomForOutput();
-    CheckLargeKeyOfTheBound();
-    CheckLargeLimitWithUnevenTexts();
-    CheckLargeLimitOfManyBatches();
-    CheckLargeLimitOfSmallBatches();
-    CheckNumericPartitionDiskTransitions(name);
-    CheckRowsThatWait(name);
-    CheckGroupsThatStay(name);
-    CheckPrepareMergeHeadroomSpill(name);
-#endif
-    CheckGroupReplay(ledger);
+    RUN(CheckFixedWidths(ledger, budget));
+    RUN(CheckMoveAssignment(ledger, budget));
+    RUN(CheckWriteWithoutMemory(ledger));
+    RUN(CheckReasonOfALostFile(ledger, budget));
+    RUN(CheckNarrowOperands(ledger));
+    RUN(CheckLargeAveragePartials(ledger));
+    RUN(CheckNumericPartitions(ledger));
+    RUN(CheckBufferedReplay(name));
+    RUN(CheckPartitionTopK(name));
+    RUN(CheckMemoryOfLargeLimit(name));
+    RUN(CheckBoundWithoutOtherColumns());
+    RUN(CheckLargeLimitWithLittleMemory(name));
+    RUN(CheckLargeLimitChoosesHeapFirst());
+    RUN(CheckLargeLimitWithoutDisk());
+    RUN(CheckLargeLimitOfRowsInOrder());
+    RUN(CheckLargeLimitLeavesRoomForOutput());
+    RUN(CheckLargeKeyOfTheBound());
+    RUN(CheckLargeKeyOfTheLastBound());
+    RUN(CheckLargeLimitWithUnevenTexts());
+    RUN(CheckLargeLimitOfManyBatches());
+    RUN(CheckLargeLimitOfSmallBatches());
+    RUN(CheckLargeLimitCutsRows());
+    RUN(CheckACutThatFreesNothing());
+    RUN(CheckNumericPartitionDiskTransitions(name));
+    RUN(CheckRowsThatWait(name));
+    RUN(CheckGroupsThatStay(name));
+    RUN(CheckTextGroupsOfAllContexts(name));
+    RUN(CheckPrepareMergeHeadroomSpill(name));
+    RUN(CheckGroupReplay(ledger));
     CHECK(ledger->stats().spilled_bytes == 0 && ledger->stats().working_live_bytes == 0);
-    CheckFrameBatches(ledger);
+    RUN(CheckFrameBatches(ledger));
     Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary()}}};
     const std::array bits{std::byte{0xa6}, std::byte{0x01}};
     auto flags = Buffer::Copy(budget, bits);

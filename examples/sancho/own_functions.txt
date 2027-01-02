@@ -1,0 +1,4 @@
+sym   fair                largest_step
+text  float?              float?
+AAPL  180.61666666666667  1.0
+MSFT  420.6666666666667   0.5

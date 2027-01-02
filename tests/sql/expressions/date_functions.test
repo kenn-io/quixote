@@ -1,0 +1,80 @@
+# A text can be the format or the date, whichever has a percent sign or is a constant.
+query
+SELECT strftime('%Y' || '-%m', d) AS a, strftime(d, '%Y' || '-%m') AS b, strftime(lower('X'), d) AS c, strftime('Year', d) AS e FROM (VALUES (DATE '2024-01-31')) v(d)
+----
+a utf8   b utf8   c utf8  e utf8
+2024-01  2024-01  x       Year
+
+statement error Invalid
+SELECT strftime('%d', '%Y')
+----
+timestamp
+
+statement error Type
+SELECT strftime(s, '%Y') FROM (VALUES ('2024-01-31')) v(s)
+----
+strftime
+
+statement error Type
+SELECT strftime('%Y', 5)
+----
+strftime
+
+# A NULL of a condition that fails is no reason to leave out the condition. DuckDB gives NULL for a division by zero.
+skipif duckdb
+statement error Invalid
+SELECT strftime(DATE '2024-01-31', CASE WHEN 1 % 0 = 1 THEN NULL END)
+----
+division by zero
+
+# The format decides the type: nanoseconds for %n, and a time zone for %z.
+query
+SELECT strptime('2024-03-05 7:08', '%Y-%m-%d %H:%M') AS a, strptime('1 +00', '%d %z') AS b, strptime('1.5', '%S.%n') AS c
+----
+a timestamp(us)      b timestamp(us, UTC)    c timestamp(ns)
+2024-03-05 07:08:00  1900-01-01 00:00:00+00  1900-01-01 00:00:01.5
+
+# 5,000 times %c would be hundreds of thousands of pieces.
+# DuckDB writes them all.
+skipif duckdb
+statement error Invalid
+SELECT strftime(TIMESTAMP '2020-06-15 13:14:15', repeat('%c', 5000))
+----
+time format is too long
+
+# DuckDB rounds to the nearest millisecond, which can be the next one. Other conversions here go down.
+skipif duckdb
+query
+SELECT epoch_ms(TIMESTAMP '1969-12-31 23:59:59.999999') AS a, epoch_ms(TIMESTAMP '1970-01-01 00:00:00.0015') AS b, epoch_ms(TIMESTAMP '1970-01-01 00:00:00.001499') AS c
+----
+a int64  b int64  c int64
+-1       1        1
+
+query
+SELECT TIMESTAMP '2024-01-31' + INTERVAL '1h30m' later
+----
+later timestamp(us)
+2024-01-31 01:30:00
+
+# A date plus an interval without hours is a date. DuckDB makes it a TIMESTAMP.
+skipif duckdb
+query
+SELECT DATE '2024-01-31' + INTERVAL '1 year 2 months' AS a, DATE '2024-01-31' + INTERVAL '1 day 0 hours' AS b, DATE '2020-06-15' + INTERVAL '  1 week 2 days  ' AS c, DATE '2020-06-15' + INTERVAL '2 months 3 days AGO' AS d
+----
+a date32    b timestamp(us)      c date32    d date32
+2025-03-31  2024-02-01 00:00:00  2020-06-24  2020-04-12
+
+# Each argument is planned once. Else this would not end.
+query
+SELECT epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(epoch_ms(
+  TIMESTAMP '2024-01-02 03:04:05')))))))))))))))))))) AS a
+----
+a timestamp(us)
+2024-01-02 03:04:05
+
+# The names of the functions stay names of columns.
+query
+SELECT strftime, make_date, last_day, dayname, date_add, epoch_ms, time_bucket, datepart FROM (VALUES (0::BIGINT, 1, 2, 3, 4, 5, 6, 7)) v(strftime, make_date, last_day, dayname, date_add, epoch_ms, time_bucket, datepart)
+----
+strftime int64  make_date int64  last_day int64  dayname int64  date_add int64  epoch_ms int64  time_bucket int64  datepart int64
+0               1                2               3              4               5               6                  7

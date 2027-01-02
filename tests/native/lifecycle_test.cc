@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "run_test.h"
 #include "runtime_factory.h"
 #include <atomic>
 #include <iostream>
@@ -742,28 +743,28 @@ void FullSinkLeavesCpuAvailableAndCloseKeepsDeliveredOutput() {
 
 int main() {
   try {
-    WorkerCannotConsumeAnExternalCollection();
-    NestedCollectionRejectsBeforeWaiting();
-    WorkerDropsAStreamItStarted();
-    WorkerDestroysTheSessionOfItsSource();
-    WorkerDestroysTheRuntime();
-    WorkerDropsTheStreamOfAnException();
-    WorkerDropsTheStreamOfASecondException();
-    DroppedSessionFreesItsTablesUnderALock();
-    DroppedSessionCancelsBeforeItFreesItsFunctions();
-    TwoThreadsDropTheSameQuery();
-    CallerDestroysTheSessionOfAQuery();
-    RequestCancelDropsItsOwnStream();
-    CancelOfADroppedStreamDoesNotWaitForTheHost();
-    CancelOfADroppedStreamDoesNotWaitForADestructor();
-    CancelOfADroppedStreamDoesNotQueueBehindAHook();
-    CallerDropsTheStreamOfAnException();
-    PublishingDropsTheStreamOfACancel();
-    RequestCancelMayNotWait();
-    CancellationReadinessWaitsForSettlement(false);
-    CancellationReadinessWaitsForSettlement(true);
-    FailureWinsBeforeLaterCancellation();
-    FullSinkLeavesCpuAvailableAndCloseKeepsDeliveredOutput();
+    RUN(WorkerCannotConsumeAnExternalCollection());
+    RUN(NestedCollectionRejectsBeforeWaiting());
+    RUN(WorkerDropsAStreamItStarted());
+    RUN(WorkerDestroysTheSessionOfItsSource());
+    RUN(WorkerDestroysTheRuntime());
+    RUN(WorkerDropsTheStreamOfAnException());
+    RUN(WorkerDropsTheStreamOfASecondException());
+    RUN(DroppedSessionFreesItsTablesUnderALock());
+    RUN(DroppedSessionCancelsBeforeItFreesItsFunctions());
+    RUN(TwoThreadsDropTheSameQuery());
+    RUN(CallerDestroysTheSessionOfAQuery());
+    RUN(RequestCancelDropsItsOwnStream());
+    RUN(CancelOfADroppedStreamDoesNotWaitForTheHost());
+    RUN(CancelOfADroppedStreamDoesNotWaitForADestructor());
+    RUN(CancelOfADroppedStreamDoesNotQueueBehindAHook());
+    RUN(CallerDropsTheStreamOfAnException());
+    RUN(PublishingDropsTheStreamOfACancel());
+    RUN(RequestCancelMayNotWait());
+    RUN(CancellationReadinessWaitsForSettlement(false));
+    RUN(CancellationReadinessWaitsForSettlement(true));
+    RUN(FailureWinsBeforeLaterCancellation());
+    RUN(FullSinkLeavesCpuAvailableAndCloseKeepsDeliveredOutput());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

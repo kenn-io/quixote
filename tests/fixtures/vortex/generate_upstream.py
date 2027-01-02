@@ -2,9 +2,10 @@
 
 Run from the repository root with the pinned upstream release:
 
-    uv run --no-project --with vortex-data==0.93.0 --with pyarrow \
+    uv run --locked --only-group vortex \
         python -I tests/fixtures/vortex/generate_upstream.py tests/fixtures/vortex
 """
+import decimal
 import datetime
 import sys
 from pathlib import Path
@@ -25,14 +26,20 @@ def sample() -> pa.Table:
     })
 
 
-def unsupported() -> pa.Table:
-    # Quixote has no fixed-size list type.
+def fixed_size_list() -> pa.Table:
     pairs = pa.array([[i, -i] for i in range(10)], pa.list_(pa.int32(), 2))
     return pa.table({"id": pa.array(range(10), pa.int64()), "pair": pairs})
 
 
+def unsupported() -> pa.Table:
+    # Quixote has no decimals of 256 bits.
+    wide = pa.array([decimal.Decimal(i) for i in range(10)], pa.decimal256(50, 2))
+    return pa.table({"id": pa.array(range(10), pa.int64()), "wide": wide})
+
+
 def main(out: Path) -> None:
     vortex.io.write(vortex.array(sample()), str(out / "upstream_sample.vortex"))
+    vortex.io.write(vortex.array(fixed_size_list()), str(out / "upstream_fixed_size_list.vortex"))
     vortex.io.write(vortex.array(unsupported()), str(out / "upstream_unsupported.vortex"))
 
 

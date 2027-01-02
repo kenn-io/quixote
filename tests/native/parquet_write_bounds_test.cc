@@ -12,9 +12,11 @@
 #include "utf8_check.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <filesystem>
 #include <memory>
 #include <memory_resource>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -181,6 +183,26 @@ void JoinOnEmptyText() {
   // The eight empty names match each other, and every other name itself.
   CHECK(Values(result) == (std::vector<Cell>{8 * 8 + 56}));
 }
+
+// From the first pages, the writer guesses how many different values a column has. Two pages have room for these 12,000. With such
+// seeds, more of the last values of a page are new than is usual, and that must not look as if there were no end to them.
+void DictionaryOfManyValues() {
+  const auto dir = MakeTestDirectory("quixote-many-values");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  const auto path = (dir / "values.parquet").string();
+  const Schema schema{{{"x", Type::Float64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 128 << 20);
+  for (const uint64_t seed : {30, 317, 571}) {
+    std::mt19937_64 random(seed);
+    std::vector<Cell> values;
+    for (int r = 0; r < 131'072; ++r) values.push_back(std::bit_cast<int64_t>(static_cast<double>(random() % 12'000) / 7));
+    WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})})), path,
+                 {.compression = ParquetCompression::Uncompressed, .overwrite = true});
+    // 96,000 bytes for the dictionary and 14 bits for each row. The values take a million bytes.
+    CHECK(std::filesystem::file_size(path) < 340'000);
+  }
+}
 }
 
 int main() {
@@ -188,4 +210,5 @@ int main() {
   BoundsOutliveTheirGroups();
   ThreadsShareOnlyGroupsThatAreRead();
   JoinOnEmptyText();
+  DictionaryOfManyValues();
 }

@@ -24,39 +24,30 @@ The wheel workflow selects Xcode 26.3 explicitly for SDK and wheel qualification
 The macOS 15 runner's default Xcode 16.4 lacks `std::jthread`, which the native
 tests use. The compiler version and macOS deployment target are separate settings.
 
-CMake uses ccache when it is on `PATH` or installed as `prefix/ccache/ccache`.
+CMake uses ccache when it is on `PATH`.
 The launcher caps the shared host cache at 8 GiB and hashes compiler contents.
 Use the same launcher for research configurations; do not create a cache per
-experiment. Check actual hits with `prefix/ccache/ccache --show-stats` after a
-rebuild. Optimization flags and debug paths are unchanged. C++ module scanning
-is disabled by default: the project has no modules, and GCC's scan flags bypass
+experiment. Check actual hits with `ccache --show-stats` after a rebuild.
+Optimization flags and debug paths are unchanged. C++ module scanning is
+disabled by default: the project has no modules, and GCC's scan flags bypass
 the cache. The standalone consumer fixture sets this explicitly because it
 does not inherit development settings from the installed SDK.
 
-For a local Linux x86-64 installation of the qualified ccache 4.14.2 binary:
+[mise](https://mise.jdx.dev) installs CMake, Ninja, ccache and, on Linux, mold.
+`mise.lock` holds their versions and hashes, and CI uses the same ones.
+`MISE_DATA_DIR` keeps them in this checkout:
 
 ```sh
-mkdir -p prefix/ccache
-curl -fL https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-linux-x86_64-glibc.tar.xz -o prefix/ccache/ccache.tar.xz
-printf '%s  %s\n' bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160 prefix/ccache/ccache.tar.xz | sha256sum --check
-tar -xJf prefix/ccache/ccache.tar.xz -C prefix/ccache --strip-components=1
-export PATH="$PWD/prefix/ccache:$PATH"
+export MISE_DATA_DIR="$PWD/prefix/mise"
+mise trust
+mise install
+eval "$(mise env)"
 ```
 
-On macOS use the upstream Darwin universal binary in the same local layout.
 The compiler cache is a development tool, not a library or wheel dependency.
+Linux development presets use mold with GCC/Clang.
 
-Linux development presets use mold with GCC/Clang. Install the pinned upstream
-[mold 3.0.0 binary](https://github.com/rui314/mold/releases/tag/v3.0.0) locally:
-
-```sh
-mkdir -p prefix/mold
-curl -fL https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz -o prefix/mold-3.0.0-x86_64-linux.tar.gz
-printf '%s  %s\n' 6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 prefix/mold-3.0.0-x86_64-linux.tar.gz | sha256sum --check
-tar -xzf prefix/mold-3.0.0-x86_64-linux.tar.gz -C prefix/mold --strip-components=1
-```
-
-CMake finds `ld.mold` on `PATH` or in `prefix/mold/bin` and passes its directory
+CMake finds `ld.mold` on `PATH` and passes its directory
 to the compiler driver at link time. Verify the actual linker with
 `readelf -p .comment build/dev/error_test`. An explicit `CMAKE_LINKER_TYPE`
 overrides this development default. macOS keeps its native linker, and normal
@@ -69,19 +60,41 @@ programs together take 13 GB. For a debugger configure with
 `-DQUIXOTE_LINK_DEBUG_INFO=ON`; only the programs link again.
 
 ```sh
-uv python install --install-dir prefix/python --no-bin 3.14.4
+uv python install --install-dir prefix/python --no-bin
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv sync --managed-python --locked --no-install-project --group dev --group interop
+uv run --no-sync python scripts/workspace.py check
 cmake --preset dev
 cmake --build --preset dev
 ctest --preset dev --output-on-failure
 uv pip install --no-build-isolation --no-deps -e .
-QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest -n 4 --dist loadfile --max-worker-restart 0
 ```
+
+The build also has the program `quixote`, which runs SQL from a shell: see `build/dev/quixote --help`. It
+reads Parquet files only if the build has Parquet, as with the preset `parquet`.
+
+`-n 4` runs the tests in four processes, and `--dist loadfile` keeps those of a file in one
+of them. Without `--max-worker-restart 0`, a file that crashes is started again up to 16
+times. Leave all three out to stop in a debugger.
+
+The `check` stops you before a build that the disk has no room for. See
+[workspace upkeep](#workspace-upkeep) for the limits and how to make room.
+
+Test what a SQL statement answers in [tests/sql](../tests/sql/README.md), which needs neither
+Python nor C++. `build/dev/sqltest FILE` runs one file, and `FILE:LINE` one query.
+
+In a native program with several tests, call each as `RUN(Test())` from
+`tests/support/run_test.h`. It writes the name first, so the output of a program that crashes or
+runs out of time ends with the test that did.
 
 After a change to how the SQL planner looks up names, also run
 `uv run --no-sync python scripts/compare_name_lookup.py`. It compares about 260,000
 statements with DuckDB in one or two minutes, and fails if Quixote gives an answer that
 DuckDB does not give. The normal tests run one in a hundred of them.
+
+After a change to groupings, to joins, or to how threads read a table in memory, also run the
+[random tests](../tests/random/README.md) of that part for some minutes. They compare tables and
+statements that nobody has thought of with a second way to the same answer.
 
 The lock includes build dependencies and optional Arrow/Polars test consumers.
 The package itself has no Python runtime dependencies. Native configuration uses
@@ -157,7 +170,7 @@ Build a local wheel using the locked environment and installed CMake/Ninja:
 
 ```sh
 uv build --wheel --no-build-isolation --python .venv/bin/python
-uv venv build/wheel-check --python 3.14.4
+uv venv build/wheel-check
 uv pip install --python build/wheel-check/bin/python --no-deps dist/quixote_engine-*.whl
 uv run --no-project --python build/wheel-check/bin/python python -I -c 'import quixote; print(quixote.__version__)'
 ```
@@ -168,6 +181,13 @@ The development build additionally provides `_quixote_test` for real PMR failure
 and Python producer tests; it is not installed in the wheel. The wheel tag
 describes the local OS/CPython ABI. These builds do not establish manylinux,
 abi3, universal macOS binaries or support for older macOS releases.
+
+The Linux wheels of a release have their functions in another order than this
+build. `scripts/build_wheels.py` sets `QUIXOTE_START_TOGETHER=ON`. Then
+`scripts/link_start_first.py` links `_native` twice and runs a few queries in
+between, with a breakpoint on each function. The second link puts the functions
+that ran side by side. So the first start after a boot, or in a new container,
+reads less of the library from the disk.
 
 Install native artifacts into a local prefix and use `find_package(Quixote
 CONFIG REQUIRED)` with `Quixote::core` or `Quixote::interchange`. The package
@@ -200,22 +220,16 @@ Native CTest continues to use the ordinary sanitizer preset.
 
 Windows builds use clang-cl with the MSVC runtime, because MSVC has no 128-bit
 integer type. Install the Visual Studio 2022 Build Tools (C++ workload and
-Windows SDK), then keep LLVM 23.1.6, ccache 4.14.2, CMake and Ninja in
-`prefix/`. From PowerShell in the checkout, on x86-64:
+Windows SDK). mise installs LLVM, ccache, CMake and Ninja. From PowerShell in the
+checkout, on x86-64:
 
 ```powershell
-New-Item -ItemType Directory -Force prefix\llvm, prefix\ccache | Out-Null
-curl.exe -fL -o prefix\llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.6/clang+llvm-23.1.6-x86_64-pc-windows-msvc.tar.xz
-(Get-FileHash -Algorithm SHA256 prefix\llvm.tar.xz).Hash  # 16AF05919CF36958DFB4DDAA4FC4D9D4FF577F5DAEB76BC112EA49CD8CED82B2
-tar -xf prefix\llvm.tar.xz -C prefix\llvm --strip-components=1
-curl.exe -fL -o prefix\ccache\ccache.zip https://github.com/ccache/ccache/releases/download/v4.14.2/ccache-4.14.2-windows-x86_64.zip
-(Get-FileHash -Algorithm SHA256 prefix\ccache\ccache.zip).Hash  # 6993CE645E53192CEC592EE23186200B574AC4C59097ECDE8D9CFD681B47AE84
-tar -xf prefix\ccache\ccache.zip -C prefix\ccache --strip-components=1
-uv venv prefix\tools
-uv pip install --python prefix\tools cmake==4.4.5 ninja==1.13.2
-$env:PATH = "$PWD\prefix\llvm\bin;$PWD\prefix\ccache;$PWD\prefix\tools\Scripts;$env:PATH"
+$env:MISE_DATA_DIR = "$PWD\prefix\mise"
+mise trust
+mise install
+mise env -s pwsh | Out-String | Invoke-Expression
 $env:UV_PYTHON_INSTALL_DIR = "$PWD\prefix\python"
-uv python install --no-bin 3.14.4
+uv python install --no-bin
 uv sync --managed-python --locked --no-install-project --group dev --group interop
 cmake --preset windows
 cmake --build --preset windows
@@ -225,12 +239,9 @@ $env:QUIXOTE_TEST_PARQUET = "1"; $env:QUIXOTE_TEST_EXTENSION_DIR = "$PWD\build\w
 uv run --no-sync pytest tests/python
 ```
 
-On ARM64 hosts use the `aarch64-pc-windows-msvc` LLVM archive (SHA-256
-`fa5a25df6a1405fdfb9942f4d5cc73bfc3b8b31cfd43ee2fbd43bd2e3168be01`), the
-`windows-aarch64` ccache archive
-(`47ea5a0ed661bea53962d8fb8ee9a1769092d979a6f7c73d3081499b3305b2ab`) and
-`cpython-3.14.4-windows-aarch64-none`; uv otherwise installs the emulated x64
-interpreter, which cannot load an ARM64 extension. pyarrow publishes no Windows
+On ARM64 hosts mise picks the ARM64 archives of LLVM and ccache. Install Python with
+`uv python install --no-bin "cpython-$(Get-Content .python-version)-windows-aarch64-none"`;
+uv otherwise installs the emulated x64 interpreter, which cannot load an ARM64 extension. pyarrow publishes no Windows
 ARM64 wheels, so sync without `--group interop` there; the Python tests that use
 pyarrow run on x86-64. The `Windows` workflow builds and runs the native, Python
 and ADBC validation tests on x86-64.
@@ -240,6 +251,10 @@ Platform differences the build handles:
 - `cmake/msvc_int128_packing.h` is included first in every C++ source. MSVC's
   headers pack standard-library types to 8 bytes, which would place `__int128`
   members of `std::optional` and similar types where clang's aligned loads fault.
+- The wheel and the `windows` preset link the C++ runtime statically
+  (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`). Its DLLs come only with the Visual C++
+  Redistributable, and without them `import quixote` fails. The C runtime stays the one of
+  Windows. `scripts/windows_wheels.py` refuses a wheel that needs other DLLs.
 - Core links compiler-rt's builtins library for 128-bit division and
   conversions; the SDK installs a copy as `quixote_builtins.lib`.
 - Test executables reserve an 8 MiB stack, as Linux gives its main thread. With
@@ -278,6 +293,24 @@ On macOS, install Xcode and select it with `xcode-select`. The runner takes a
 separate whole-process Time Profiler recording, including Python startup, and
 writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
 
+To measure how fast files are read, keep them on a disk, with their pages in
+memory. A file system in memory (tmpfs) is no replacement: Linux cannot say there
+which pages are in memory, so the scan reads in another way, and that took up to
+twice as long.
+
+## See what makes the library large
+
+On Linux, `scripts/code_size.py` adds up the machine code of a build by part of the engine, by source file and by
+function with all its instances. With a second build it shows the largest changes first:
+
+```sh
+cmake --build --preset dev --target quixote_adbc_shared
+uv run --no-sync python scripts/code_size.py build/dev
+```
+
+Files that only some queries need are compiled for size. Their list, `quixote_compiled_for_size` in `CMakeLists.txt`, says
+what belongs there.
+
 ## Optional Arrow adapter and full installation check
 
 Point the Arrow preset at the application SDK; the preset keeps Python disabled:
@@ -288,6 +321,14 @@ cmake --preset arrow
 cmake --build --preset arrow
 ctest --preset arrow --output-on-failure
 uv run --no-sync python scripts/qualify_install.py --arrow-prefix "$QUIXOTE_ARROW_PREFIX"
+```
+
+Without an SDK, the adapter and the tests that compare with Arrow's own Parquet library can take the
+libraries inside of PyArrow. CI does it like this for each pull request:
+
+```sh
+cmake --preset parquet -DQUIXOTE_TEST_ARROW_REFERENCE=ON -DQUIXOTE_BUILD_ARROW_ADAPTER=ON \
+  -DArrow_DIR="$PWD/tests/qualification/pyarrow" -DParquet_DIR="$PWD/tests/qualification/pyarrow"
 ```
 
 The qualification command creates a fresh `build/qualify-install-*` directory and
@@ -305,8 +346,8 @@ inside the budgeted build directory. Qualification uses explicit
 `-O2 -g0 -DNDEBUG` native SDK flags and strips debug sections from consumer/module
 links. This keeps fresh CMake configurations from restoring large template debug
 data; profiling builds retain their separately selected symbols and flags.
-Optional components reset between configurations. The harness verifies an archive of native
-test executables before the next configuration replaces them. After freezing
+Optional components reset between configurations. Before the next configuration replaces the native
+tests, the harness records each of them with the SHA-256 and size of its program. After freezing
 completed artifacts, a reused work directory may contain only `sdk-build` and
 `wheel-build` caches. `--native-only` reruns native packages and consumers without
 rebuilding wheels. It installs and relocates native
@@ -403,11 +444,12 @@ application selection is always the explicit API argument.
 
 ## Optional Parquet reader and writer
 
-The Parquet component builds its private PIC static Zstandard 1.5.7 codec from
-vendored sources. No system package, external codec prefix or download is needed.
-Its upstream archive and file hashes are in `third_party/provenance.json`.
-Apple consumers force-load the hidden codec archive so a host's earlier dylib
-cannot satisfy those calls; Linux uses ordinary static linking.
+The Parquet component builds two private PIC static codecs from vendored sources:
+Zstandard 1.6.0, and the Brotli decoder. No system package, external codec prefix
+or download is needed. Their upstream archives and file hashes are in
+`third_party/provenance.json`. Apple consumers force-load the hidden Zstandard
+archive so a host's earlier dylib cannot satisfy those calls; Linux uses ordinary
+static linking.
 
 ```sh
 cmake --preset dev -DQUIXOTE_BUILD_PARQUET=ON
@@ -422,9 +464,10 @@ checks do not require those libraries. The production component and default
 wheel do not discover or link an Arrow SDK.
 
 Installed C++ consumers request the `parquet` component and link
-`Quixote::parquet`; the exported package carries the private static codec archive.
+`Quixote::parquet`; the exported package carries both private static codec archives,
+`libquixote_zstd.a` and `libquixote_brotli.a`, and CMake links them.
 Thrift's compact-protocol/memory-transport subset is compiled under a private
-namespace. No Thrift, Boost or Zstd package installation is required. Core-only
+namespace. No Thrift, Boost, Zstd or Brotli package installation is required. Core-only
 consumers do not load Parquet components; shared TBB remains optional.
 
 Normal `uv build` wheels now include Parquet. PyArrow and Polars are optional
@@ -511,32 +554,36 @@ The release group pins cibuildwheel 4.4.0. Build candidates from an sdist:
 uv sync --inexact --group release --no-install-project
 uv build --sdist --out-dir build/release/sdist
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.5.1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.9.0.tar.gz \
   --only cp311-manylinux_x86_64 --output-dir build/release/wheels
 ```
 
 The Linux runner mounts the existing local ccache/mold tools and shared compiler
-cache into the digest-pinned manylinux image. The cache stays capped at 8 GiB;
-four compilation jobs and baseline x86-64 flags are explicit. The host root is
+cache into the digest-pinned manylinux image of its own processor, x86-64 or
+aarch64. The cache stays capped at 8 GiB; four compilation jobs and the flags of
+the oldest processor (`x86-64`, `armv8-a`) are explicit. The host root is
 not mounted. Container cache writes use the host's group and a writable group
 mask. Each repaired wheel runs `tests/wheel/run.py` outside the source checkout.
 It checks bare Parquet/value/lifetimes before installing locked test consumers,
-then runs the complete runtime suite with PyArrow and Polars. The private native
+then runs the runtime suite with PyArrow and Polars: all of it on the oldest
+Python, and on the others only `BINDING_TESTS` in `scripts/wheel_manifest.py`.
+Add a test file there if its result can depend on the version of Python. All wheels
+of a platform hold the same engine, and the manifest refuses them otherwise. The private native
 test fixture reuses the wheel's build cache, selecting the test environment's
 Ninja after uv removes the isolated build environment. Receipts identify the
 installed module and actual Arrow libraries. The loader audit records the
 interpreter baseline before importing Quixote; Python itself can load Zstd.
 Omit `--only` to run all five Linux cells. The runner does not upload artifacts.
 
-The configuration selects CPython 3.11–3.15 for Linux x86-64 and native macOS
-arm64. On a native Apple machine, the same entry point uses uv and the locked
+The configuration selects CPython 3.11–3.15 for Linux x86-64, Linux aarch64 and
+native macOS arm64. On a native Apple machine, the same entry point uses uv and the locked
 delocate dependency. Supply local interpreters explicitly; no system framework
 Python installation is needed. For one runtime:
 
 ```sh
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python install --no-bin 3.11
 uv run --no-sync python scripts/build_wheels.py \
-  --sdist build/release/sdist/quixote_engine-0.5.1.tar.gz \
+  --sdist build/release/sdist/quixote_engine-0.9.0.tar.gz \
   --only cp311-macosx_arm64 --output-dir build/release/wheels \
   --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
 ```
@@ -564,7 +611,10 @@ For final candidate identity, qualification and eventual publication, follow
 The [CI workflow](../.github/workflows/ci.yml) runs on every pull request and
 every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
-the ADBC validation suite.
+the ADBC validation suite. The native tests also run on the optional TBB executor,
+with the oldest oneTBB that it accepts. The Python module of this job is built
+without TBB, like the wheels. A second job compiles the library with GCC on an ARM
+machine, and runs nothing.
 
 The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
 under GCC's ASan and UBSan through the recipe runner. A pull request that
@@ -572,20 +622,31 @@ changes engine code runs `tests/qualification/sanitize-inputs.toml`, the suites
 that read outside data. Pushes to `main`, manual runs and pull requests labeled
 `run-sanitizers` run `tests/qualification/standalone.toml`, which must list every
 registered native test. Add a new test executable to that file, and to the first
-one if it reads bytes Quixote did not write. The label does nothing on a pull
+one if it reads bytes Quixote did not write. The full recipe runs in three jobs
+side by side, each with every third line of the file (`--part 1/3`), and the
+check `sanitizers` says whether all jobs passed. The label does nothing on a pull
 request that changes no engine code. Start the workflow by hand there.
 
-The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one sdist,
-then four repaired/tested cells on each of Linux, macOS, and Windows plus Linux
-and macOS standalone SDKs. A final job runs `scripts/wheel_manifest.py` to reject
-missing/extra cells, wrong source identities, failed receipts, changed module
-payloads and inconsistent metadata/tags/notices. Source, candidate and manifest
-artifacts are retained for seven days. There is no PyPI upload step. Both
-`wheels.yml` and the [Windows workflow](../.github/workflows/windows.yml) run
-automatically on pushes to `main` and manual dispatch; on pull requests they are
-opt-in via the `run-wheels` and `run-windows` labels (`run-wheels` enables both).
+The [Vortex workflow](../.github/workflows/vortex.yml) builds the optional Vortex
+scan and writer once a night, by hand, and for pull requests that change their own
+files. It runs the native and Python tests of Vortex and the example of the guide. A
+change of the engine alone does not start it, so start it by hand if you expect an
+effect on that scan. It takes the pins from `cmake/Vortex.cmake`.
 
-Disposable GitHub Actions jobs select an 8 GiB build budget, 4 GiB minimum free
+The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one
+sdist, then one repaired and tested wheel for each supported version of Python
+on each of Linux x86-64, Linux aarch64, macOS, and Windows (`EXPECTED_CELLS` in
+`scripts/wheel_manifest.py`), plus Linux and macOS standalone SDKs. Each platform
+has a machine of its own, and nothing is emulated. A final job
+runs `scripts/wheel_manifest.py` to reject missing/extra cells, wrong source
+identities, failed receipts, changed module payloads and inconsistent
+metadata/tags/notices. Source, candidate and manifest artifacts are retained for
+seven days. There is no PyPI upload step. Both `wheels.yml` and the [Windows
+workflow](../.github/workflows/windows.yml) run automatically on pushes to
+`main` and manual dispatch; on pull requests they are opt-in via the
+`run-wheels` and `run-windows` labels (`run-wheels` enables both).
+
+Disposable GitHub Actions jobs select a 16 GiB build budget, 4 GiB minimum free
 space and 2 GiB ccache through `GITHUB_ACTIONS=true`, including inside the Linux
 build container. These limits fit the smaller hosted disks. Developer/research
 hosts keep the 80/50/8 GiB policy below; do not enable CI mode for local research.

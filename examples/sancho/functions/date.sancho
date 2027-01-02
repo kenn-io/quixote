@@ -1,0 +1,9 @@
+let NY = "America/New_York"
+
+input readings
+  series place : text
+  time   ts : instant
+
+table result: each row of readings where place == "roof"
+  ny_day = date(ts, NY)
+  plain  = date(ny_day)

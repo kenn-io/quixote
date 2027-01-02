@@ -3,8 +3,10 @@
 
 #include <atomic>
 #include "cancel_token.h"
+#include "file_error.h"
 #include "host_aggregate.h"
 #include "host_function.h"
+#include "made_once.h"
 #include "table_function.h"
 #include "nested.h"
 #include "quixote/error.h"
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <iterator>
+#include <unordered_set>
 
 namespace quixote::detail {
 
@@ -27,10 +30,27 @@ std::string FoldAscii(std::string_view text) {
 
 namespace {
 const DatabaseCatalog::Version& EmptyVersion() {
-  static const DatabaseCatalog::Version empty = std::make_shared<const DatabaseCatalog::Entries>();
-  return empty;
+  return MadeOnce([] { return DatabaseCatalog::Version(std::make_shared<const DatabaseCatalog::Entries>()); });
 }
 }  // namespace
+
+std::vector<std::string> ResolvePrimaryKey(std::string_view table, const Schema& schema, const std::vector<std::string>& columns) {
+  if (columns.empty()) throw EngineError(ErrorCode::Invalid, "a primary key needs at least one column");
+  std::vector<std::string> resolved;
+  for (const auto& column : columns) {
+    const auto folded = FoldAscii(column);
+    const auto matches = [&](const Field& f) { return FoldAscii(f.name) == folded; };
+    const auto field = std::ranges::find_if(schema.fields, matches);
+    if (field == schema.fields.end())
+      throw EngineError(ErrorCode::Invalid, "primary key column not found in " + std::string(table) + ": " + column);
+    if (std::ranges::count_if(schema.fields, matches) > 1)
+      throw EngineError(ErrorCode::Invalid, "primary key column is ambiguous in " + std::string(table) + ": " + column);
+    if (std::ranges::find(resolved, field->name) != resolved.end())
+      throw EngineError(ErrorCode::Invalid, "primary key column listed twice: " + column);
+    resolved.push_back(field->name);
+  }
+  return resolved;
+}
 
 DatabaseCatalog::DatabaseCatalog(std::string default_catalog, std::string default_schema)
     : default_catalog_(std::move(default_catalog)), default_schema_(std::move(default_schema)),
@@ -52,13 +72,6 @@ std::optional<StoredCatalogObject> DatabaseCatalog::Find(const Version& version,
   return it->second;
 }
 
-std::vector<CatalogEntry> DatabaseCatalog::List(const Version& version) const {
-  std::vector<CatalogEntry> out;
-  out.reserve(version->size());
-  for (const auto& [_, obj] : *version) out.push_back({obj.catalog, obj.schema, obj.name, obj.kind(), obj.table_schema()});
-  return out;
-}
-
 DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::string name, SharedCatalogPayload payload,
                                                   bool replace) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table or view name must be nonempty");
@@ -73,37 +86,27 @@ DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::strin
 }
 
 DatabaseCatalog::Version DatabaseCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
-                                                            const std::vector<std::string>& columns) {
+                                                            const std::vector<std::string>& columns,
+                                                            const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (it->second.kind() == CatalogObjectKind::View)
     throw EngineError(ErrorCode::Invalid, "a view cannot have a declared primary key: " + std::string(name));
-  if (columns.empty()) throw EngineError(ErrorCode::Invalid, "a primary key needs at least one column");
-  const auto& fields = it->second.table_schema().fields;
-  std::vector<std::string> resolved;
-  for (const auto& column : columns) {
-    const auto folded = FoldAscii(column);
-    const auto matches = [&](const Field& f) { return FoldAscii(f.name) == folded; };
-    const auto field = std::ranges::find_if(fields, matches);
-    if (field == fields.end())
-      throw EngineError(ErrorCode::Invalid, "primary key column not found in " + std::string(name) + ": " + column);
-    if (std::ranges::count_if(fields, matches) > 1)
-      throw EngineError(ErrorCode::Invalid, "primary key column is ambiguous in " + std::string(name) + ": " + column);
-    if (std::ranges::find(resolved, field->name) != resolved.end())
-      throw EngineError(ErrorCode::Invalid, "primary key column listed twice: " + column);
-    resolved.push_back(field->name);
-  }
+  auto resolved = ResolvePrimaryKey(name, it->second.table_schema(), columns);
   auto next = std::make_shared<Entries>(*entries_);
   next->at(key).primary_key = std::move(resolved);
   return std::exchange(entries_, std::move(next));
 }
 
 DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::string_view name,
-                                                 std::optional<CatalogObjectKind> expected_kind) {
+                                                 std::optional<CatalogObjectKind> expected_kind,
+                                                 const std::function<bool()>& cancelled) {
   const auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) ThrowCancelled();
   auto it = entries_->find(key);
   if (it == entries_->end()) return nullptr;
   if (expected_kind && it->second.kind() != *expected_kind) {
@@ -117,25 +120,22 @@ DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::s
 }
 
 DatabaseCatalog::Version DatabaseCatalog::With(const Version& base, std::string schema, std::string name,
-                                               const SharedCatalogPayload& payload) const {
+                                               const SharedCatalogPayload& payload,
+                                               std::vector<std::string> primary_key) const {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table or view name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto next = std::make_shared<Entries>(*base);
   auto key = MakeKey(schema, name);
-  next->insert_or_assign(std::move(key), StoredCatalogObject{default_catalog_, std::move(schema), std::move(name), payload});
+  StoredCatalogObject object{default_catalog_, std::move(schema), std::move(name), payload};
+  object.primary_key = std::move(primary_key);
+  next->insert_or_assign(std::move(key), std::move(object));
   return next;
 }
 
-DatabaseCatalog::Version DatabaseCatalog::Without(const Version& base, std::string_view name,
-                                                  std::optional<CatalogObjectKind> expected_kind) const {
+DatabaseCatalog::Version DatabaseCatalog::Without(const Version& base, std::string_view name) const {
   const auto key = MakeKey(default_schema_, name);
   auto it = base->find(key);
   if (it == base->end()) return base;
-  if (expected_kind && it->second.kind() != *expected_kind) {
-    throw EngineError(ErrorCode::Invalid,
-        std::string("catalog object ") + std::string(name) + " is not a " +
-        (*expected_kind == CatalogObjectKind::View ? "view" : "table"));
-  }
   auto next = std::make_shared<Entries>(*base);
   next->erase(key);
   return next;
@@ -198,7 +198,9 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
+  if (existing->unread) return IngestStatus::SchemaMismatch;
   if (appended && appended->version == it->second.version) return publish(appended->table);
+  if (existing->scan) return IngestStatus::SchemaMismatch;
   const auto& added = rows ? *rows : data;
   if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;
   return publish(WithBatches(existing->table, existing->table.batches().size(), added.batches()));
@@ -298,10 +300,6 @@ std::optional<StoredCatalogObject> DatabaseCatalog::Lookup(std::string_view sche
   return Find(Current(), schema, name);
 }
 
-std::vector<CatalogEntry> DatabaseCatalog::List() const { return List(Current()); }
-
-void DatabaseCatalog::Clear() { (void)TakeAll(); }
-
 std::optional<StoredCatalogObject> CatalogSnapshot::FindTemp(std::string_view name) const {
   return temp_catalog->Find(temp, temp_catalog->default_schema(), name);
 }
@@ -310,26 +308,23 @@ std::optional<StoredCatalogObject> CatalogSnapshot::FindMain(std::string_view sc
   return main_catalog->Find(main, schema, name);
 }
 
-std::vector<CatalogEntry> CatalogSnapshot::List() const {
-  auto out = main_catalog->List(main);
-  auto temps = temp_catalog->List(temp);
-  out.insert(out.end(), std::make_move_iterator(temps.begin()), std::make_move_iterator(temps.end()));
-  return out;
-}
-
 SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database, std::shared_ptr<MemoryLedger> ledger)
     : database(std::move(shared_database)),
       temp(std::make_shared<DatabaseCatalog>("quixote", "temp")),
       owns_database_(!database), ledger_(std::move(ledger)) {
   if (owns_database_) database = std::make_shared<DatabaseCatalog>("quixote", "main");
+  if (ledger_ && ledger_->memory_limit) most_kept_bytes = std::min(most_kept_bytes, ledger_->memory_limit / 8);
 }
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
+  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}};
   return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
 }
 
-std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const {
+std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const { return detail::FindHost(hosts, catalog); }
+
+std::shared_ptr<Catalog> FindHost(const std::shared_ptr<const HostCatalogs>& hosts, std::string_view catalog) {
   if (!hosts) return {};
   const auto found = hosts->find(FoldAscii(catalog));
   return found == hosts->end() ? nullptr : found->second;
@@ -364,7 +359,8 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
 
 DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
                                                     Table data, DatabaseCatalog::IngestMode mode,
-                                                    const std::function<bool()>& cancelled) {
+                                                    const std::function<bool()>& cancelled,
+                                                    const std::function<Table(const RegisteredScan&)>& materialize_scan) {
   using Mode = DatabaseCatalog::IngestMode;
   const bool appends = mode == Mode::Append || mode == Mode::CreateAppend;
   for (;;) {
@@ -375,12 +371,27 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
     std::optional<Table> rows;
     if (columns && *columns != data.schema() && SameColumns(*columns, data.schema())) rows = WithSchema(data, *columns);
     std::optional<DatabaseCatalog::Appended> appended;
-    if (const auto& added = rows ? *rows : data; ledger_ && columns && *columns == added.schema()) {
-      try {
-        if (auto joined = AppendRows(ledger_, table->table, added))
-          appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
-      } catch (const EngineError& error) {
-        if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+    if (const auto& added = rows ? *rows : data; columns && *columns == added.schema() && !table->unread) {
+      if (table->scan) {
+        if (!materialize_scan) return DatabaseCatalog::IngestStatus::SchemaMismatch;
+        const Table base = materialize_scan(*table->scan);
+        try {
+          if (ledger_) {
+            if (auto joined = AppendRows(ledger_, base, added))
+              appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+          }
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
+        if (!appended)
+          appended = DatabaseCatalog::Appended{stored->version, WithBatches(base, base.batches().size(), added.batches())};
+      } else if (ledger_) {
+        try {
+          if (auto joined = AppendRows(ledger_, table->table, added))
+            appended = DatabaseCatalog::Appended{stored->version, std::move(*joined)};
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+        }
       }
     }
     if (cancelled && cancelled()) return DatabaseCatalog::IngestStatus::Cancelled;
@@ -408,7 +419,10 @@ DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, 
   return target.RewriteTable(schema, name, expected_version, std::move(replacement), cancelled, &retired);
 }
 
-void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload) {
+void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload,
+                              const std::vector<std::string>& primary_key) {
+  std::vector<std::string> key;
+  if (!primary_key.empty()) key = ResolvePrimaryKey(name, SchemaOf(payload), primary_key);
   DatabaseCatalog::Version previous_temp, previous_main;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
@@ -416,11 +430,11 @@ void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPay
   DatabaseCatalog::Version next_temp, next_main;
   if (temporary) {
     // A shared main schema belongs to other sessions too; there the temporary name shadows it.
-    next_main = owns_database_ ? database->Without(database->entries_, name, std::nullopt) : database->entries_;
-    next_temp = temp->With(temp->entries_, temp->default_schema(), std::move(name), payload);
+    next_main = owns_database_ ? database->Without(database->entries_, name) : database->entries_;
+    next_temp = temp->With(temp->entries_, temp->default_schema(), std::move(name), payload, std::move(key));
   } else {
-    next_temp = temp->Without(temp->entries_, name, std::nullopt);
-    next_main = database->With(database->entries_, database->default_schema(), std::move(name), payload);
+    next_temp = temp->Without(temp->entries_, name);
+    next_main = database->With(database->entries_, database->default_schema(), std::move(name), payload, std::move(key));
   }
   previous_temp = std::exchange(temp->entries_, std::move(next_temp));
   previous_main = std::exchange(database->entries_, std::move(next_main));
@@ -434,8 +448,8 @@ bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name,
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
-  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)
-                      : database->Remove(database->default_schema(), name, kind);
+  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind, cancelled)
+                      : database->Remove(database->default_schema(), name, kind, cancelled);
   return previous != nullptr;
 }
 
@@ -455,8 +469,10 @@ bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
-  if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
-  if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);
+  if (folded.empty() || folded == "temp")
+    previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns, cancelled);
+  if (!previous && folded != "temp")
+    previous = database->DeclarePrimaryKey(database->default_schema(), name, columns, cancelled);
   return previous != nullptr;
 }
 
@@ -534,13 +550,16 @@ bool SessionCatalog::UnregisterTableFunction(std::string_view name) { return Rem
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
-  std::unique_ptr<OpenedFilesMap> opened;
+  std::unique_ptr<KeptFiles> kept;
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
   std::lock_guard lock(admission_);
   closed_ = true;
-  opened = TakeOpened();
+  {
+    std::lock_guard kept_lock(kept_mutex_);
+    kept = std::move(kept_);
+  }
   hosts.swap(hosts_);
   functions.swap(functions_);
   table_functions.swap(table_functions_);
@@ -560,29 +579,63 @@ void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks
   format_hooks_[std::move(format)] = std::move(hooks);
 }
 
-void SessionCatalog::LeaveOpened(std::string format, std::vector<std::string> paths,
-                                 std::shared_ptr<const OpenedFiles> files) {
-  std::pair key(std::move(format), std::move(paths));
-  std::shared_ptr<const OpenedFiles> replaced;  // Released after the lock.
-  std::scoped_lock lock(admission_, opened_mutex_);
-  if (closed_) return;
-  if (!opened_) opened_ = std::make_unique<OpenedFilesMap>();
-  if (const auto it = opened_->find(key); it != opened_->end()) {
-    replaced = std::move(it->second);
-    opened_bytes_ -= replaced->bytes();
-    opened_->erase(it);
+std::shared_ptr<const OpenedFiles> SessionCatalog::FindOpened(const std::string& format, const std::vector<std::string>& paths,
+                                                              const FileScanOptions& options) {
+  std::list<KeptFiles::Entry> dropped;
+  std::lock_guard lock(kept_mutex_);
+  if (!kept_) return {};
+  std::shared_ptr<const OpenedFiles> files;
+  if (const auto found = kept_->places.find(std::tie(format, paths, options)); found != kept_->places.end()) {
+    kept_->entries.splice(kept_->entries.begin(), kept_->entries, found->second);
+    files = found->second->files;
   }
-  if (!files || files->bytes() > kMostOpenedBytes - opened_bytes_) return;
-  const auto bytes = files->bytes();
-  opened_->emplace(std::move(key), std::move(files));
-  opened_bytes_ += bytes;
+  DropOldest(dropped);  // Statements can have made any of them grow since the last time.
+  return files;
 }
 
-std::unique_ptr<OpenedFilesMap> SessionCatalog::TakeOpened() noexcept {
-  std::lock_guard lock(opened_mutex_);
-  opened_bytes_ = 0;
-  return std::move(opened_);
+void SessionCatalog::KeepOpened(std::string format, std::vector<std::string> paths, const FileScanOptions& options,
+                                std::shared_ptr<const OpenedFiles> files) {
+  KeptFiles::Key key{std::move(format), std::move(paths), options};
+  std::list<KeptFiles::Entry> dropped;
+  std::scoped_lock lock(admission_, kept_mutex_);
+  if (closed_) return;
+  if (!kept_) kept_ = std::make_unique<KeptFiles>();
+  auto& [entries, places, bytes] = *kept_;
+  if (const auto old = places.find(key); old != places.end()) Drop(old->second, dropped);
+  if (files && files->held->bytes() <= most_kept_bytes) {
+    entries.push_front({std::move(files), {}});
+    try {
+      entries.front().place = places.emplace(std::move(key), entries.begin()).first;
+    } catch (...) {
+      entries.pop_front();
+      throw;
+    }
+    entries.front().files->held->Join(bytes);
+  }
+  DropOldest(dropped);
 }
+
+void SessionCatalog::DropOpened(const std::string& format, const std::vector<std::string>& paths, const FileScanOptions& options,
+                                const OpenedFiles& files) noexcept {
+  std::list<KeptFiles::Entry> dropped;
+  std::lock_guard lock(kept_mutex_);
+  if (!kept_) return;
+  const auto found = kept_->places.find(std::tie(format, paths, options));
+  if (found != kept_->places.end() && found->second->files.get() == &files) Drop(found->second, dropped);
+}
+
+void SessionCatalog::Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept {
+  entry->files->held->Leave();
+  kept_->places.erase(entry->place);
+  dropped.splice(dropped.end(), kept_->entries, entry);
+}
+
+void SessionCatalog::DropOldest(std::list<KeptFiles::Entry>& dropped) noexcept {
+  while (!kept_->entries.empty() && kept_->bytes->load(std::memory_order_relaxed) > static_cast<int64_t>(most_kept_bytes))
+    Drop(std::prev(kept_->entries.end()), dropped);
+}
+
+bool KnownFileFormat(std::string_view format) { return format == "parquet" || format == "vortex"; }
 
 std::string FileFormatLabel(std::string_view format) {
   std::string label(format);
@@ -669,66 +722,88 @@ bool IsNotFoundError(const std::error_code& ec) {
   return ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory;
 }
 
-void CheckFsStatus(const std::filesystem::path& p, const std::error_code& ec, bool allow_not_found,
-                   const std::string& label) {
-  if (!ec) return;
-  if (allow_not_found && IsNotFoundError(ec)) return;
-  throw EngineError(ErrorCode::IO, "failed to access " + label + " path '" + PathText(p) + "': " + ec.message());
+// Nothing there is not an error.
+void CheckFsStatus(const std::filesystem::path& p, const std::error_code& ec) {
+  if (ec && !IsNotFoundError(ec)) throw FileError(ec, PathText(p));
 }
 
 void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const std::vector<std::string>& segs,
-              bool strip_dot, const std::string& label, std::vector<std::string>& out) {
+              bool strip_dot, const std::function<void()>& check_cancel, std::vector<std::string>& out,
+              size_t* visited_dirs) {
   struct GlobFrame {
     std::filesystem::path dir;
     size_t seg_idx = 0;
   };
+  struct VisitKey {
+    std::string dir;
+    size_t seg_idx;
+    bool operator==(const VisitKey&) const = default;
+  };
+  struct VisitHash {
+    size_t operator()(const VisitKey& k) const noexcept {
+      return std::hash<std::string>{}(k.dir) ^ (std::hash<size_t>{}(k.seg_idx) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+
+  size_t steps = 0;
+  auto step = [&] {
+    ++steps;
+    if (check_cancel && (steps == 1 || (steps & 255) == 0)) check_cancel();
+  };
+
+  std::unordered_set<std::string> seen_matches;
+  auto add_match = [&](std::string matched) {
+    if (seen_matches.insert(matched).second) out.push_back(std::move(matched));
+  };
+
+  std::unordered_set<VisitKey, VisitHash> visited;
   std::vector<GlobFrame> stack;
-  stack.push_back({start_dir, start_seg});
+  auto push = [&](std::filesystem::path dir, size_t seg_idx) {
+    while (seg_idx + 1 < segs.size() && segs[seg_idx] == "**" && segs[seg_idx + 1] == "**") ++seg_idx;
+    if (visited.insert({PathText(dir), seg_idx}).second) stack.push_back({std::move(dir), seg_idx});
+  };
+  push(start_dir, start_seg);
 
   while (!stack.empty()) {
     GlobFrame frame = std::move(stack.back());
     stack.pop_back();
-    size_t seg_idx = frame.seg_idx;
+    const size_t seg_idx = frame.seg_idx;
     if (seg_idx >= segs.size()) continue;
+    step();
 
     if (segs[seg_idx] == "**") {
-      while (seg_idx + 1 < segs.size() && segs[seg_idx + 1] == "**") ++seg_idx;
       const bool terminal = (seg_idx + 1 == segs.size());
-      if (!terminal) stack.push_back({frame.dir, seg_idx + 1});
+      if (!terminal) push(frame.dir, seg_idx + 1);
 
       std::error_code ec;
+      if (visited_dirs) ++*visited_dirs;
       auto it = std::filesystem::directory_iterator(frame.dir, ec);
-      if (ec) {
-        throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
-                                             "': " + ec.message());
-      }
+      if (ec) throw FileError(ec, PathText(frame.dir));
       for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        step();
         const auto entry_path = it->path();
         std::error_code sym_ec;
         const auto sym_st = std::filesystem::symlink_status(entry_path, sym_ec);
-        CheckFsStatus(entry_path, sym_ec, true, label);
+        CheckFsStatus(entry_path, sym_ec);
         if (sym_ec) continue;
         if (std::filesystem::is_symlink(sym_st)) {
           if (terminal) {
             std::error_code target_ec;
             const auto target_st = std::filesystem::status(entry_path, target_ec);
-            CheckFsStatus(entry_path, target_ec, true, label);
+            CheckFsStatus(entry_path, target_ec);
             if (!target_ec && std::filesystem::is_regular_file(target_st)) {
-              out.push_back(FormatGlobPath(entry_path, strip_dot));
+              add_match(FormatGlobPath(entry_path, strip_dot));
             }
           }
           continue;  // Never descend into symlinked directories on **
         }
         if (std::filesystem::is_directory(sym_st)) {
-          stack.push_back({entry_path, seg_idx});
+          push(entry_path, seg_idx);
         } else if (terminal && std::filesystem::is_regular_file(sym_st)) {
-          out.push_back(FormatGlobPath(entry_path, strip_dot));
+          add_match(FormatGlobPath(entry_path, strip_dot));
         }
       }
-      if (ec) {
-        throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
-                                             "': " + ec.message());
-      }
+      if (ec) throw FileError(ec, PathText(frame.dir));
       continue;
     }
 
@@ -738,72 +813,73 @@ void WalkGlob(const std::filesystem::path& start_dir, size_t start_seg, const st
       const auto child = frame.dir / PathFromText(seg);
       std::error_code st_ec;
       const auto st = std::filesystem::status(child, st_ec);
-      CheckFsStatus(child, st_ec, true, label);
+      CheckFsStatus(child, st_ec);
       if (st_ec) continue;
       if (last) {
-        if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(child, strip_dot));
+        if (std::filesystem::is_regular_file(st)) add_match(FormatGlobPath(child, strip_dot));
       } else if (std::filesystem::is_directory(st)) {
-        stack.push_back({child, seg_idx + 1});
+        push(child, seg_idx + 1);
       }
       continue;
     }
 
     std::error_code ec;
+    if (visited_dirs) ++*visited_dirs;
     auto it = std::filesystem::directory_iterator(frame.dir, ec);
-    if (ec) {
-      throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
-                                           "': " + ec.message());
-    }
+    if (ec) throw FileError(ec, PathText(frame.dir));
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      step();
       const auto entry_path = it->path();
       const std::string name = PathText(entry_path.filename());
       if (!GlobSegmentMatch(seg, name)) continue;
       std::error_code st_ec;
       const auto st = std::filesystem::status(entry_path, st_ec);
-      CheckFsStatus(entry_path, st_ec, true, label);
+      CheckFsStatus(entry_path, st_ec);
       if (st_ec) continue;
       if (last) {
-        if (std::filesystem::is_regular_file(st)) out.push_back(FormatGlobPath(entry_path, strip_dot));
+        if (std::filesystem::is_regular_file(st)) add_match(FormatGlobPath(entry_path, strip_dot));
       } else if (std::filesystem::is_directory(st)) {
-        stack.push_back({entry_path, seg_idx + 1});
+        push(entry_path, seg_idx + 1);
       }
     }
-    if (ec) {
-      throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + PathText(frame.dir) +
-                                           "': " + ec.message());
-    }
+    if (ec) throw FileError(ec, PathText(frame.dir));
   }
 }
 
 }  // namespace
 
-std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format) {
+std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format,
+                                                       const std::function<void()>& check_cancel,
+                                                       size_t* visited_dirs) {
   const auto label = FileFormatLabel(format);
   const auto extension = "." + std::string(format);
   if (path.empty()) throw EngineError(ErrorCode::Invalid, label + " path cannot be empty");
   if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, label + " path contains null byte");
+  if (check_cancel) check_cancel();
   std::error_code ec;
   const auto p = PathFromText(path);
   const auto p_st = std::filesystem::status(p, ec);
-  if (ec && !IsNotFoundError(ec)) {
-    throw EngineError(ErrorCode::IO, "failed to access " + label + " path '" + path + "': " + ec.message());
-  }
+  CheckFsStatus(p, ec);
   if (!ec && std::filesystem::is_directory(p_st)) {
     std::vector<std::string> files;
+    size_t entries = 0;
+    if (visited_dirs) ++*visited_dirs;
     auto it = std::filesystem::directory_iterator(p, ec);
-    if (ec) throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + path + "': " + ec.message());
+    if (ec) throw FileError(ec, path);
     for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+      ++entries;
+      if (check_cancel && (entries & 255) == 0) check_cancel();
       const auto entry_path = it->path();
       std::error_code entry_ec;
       const auto entry_st = std::filesystem::status(entry_path, entry_ec);
-      CheckFsStatus(entry_path, entry_ec, true, label);
+      CheckFsStatus(entry_path, entry_ec);
       if (!entry_ec && std::filesystem::is_regular_file(entry_st) && entry_path.extension() == extension) {
         files.push_back(PathText(entry_path));
       }
     }
-    if (ec) throw EngineError(ErrorCode::IO, "failed to read " + label + " directory '" + path + "': " + ec.message());
+    if (ec) throw FileError(ec, path);
     if (files.empty())
-      throw EngineError(ErrorCode::Invalid, label + " directory contains no " + extension + " files: " + path);
+      throw FileError(std::errc::no_such_file_or_directory, label + " directory contains no " + extension + " files", path);
     std::sort(files.begin(), files.end());
     return files;
   }
@@ -825,15 +901,13 @@ std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, 
   std::vector<std::string> matches;
   std::error_code start_ec;
   const auto start_st = std::filesystem::status(start_dir, start_ec);
-  CheckFsStatus(start_dir, start_ec, true, label);
+  CheckFsStatus(start_dir, start_ec);
   if (!start_ec && std::filesystem::is_directory(start_st)) {
-    WalkGlob(start_dir, first_glob, segs, strip_dot, label, matches);
+    WalkGlob(start_dir, first_glob, segs, strip_dot, check_cancel, matches, visited_dirs);
   }
   std::sort(matches.begin(), matches.end());
-  matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
-  if (matches.empty()) {
-    throw EngineError(ErrorCode::IO, "no files matched " + label + " pattern: " + path);
-  }
+  if (matches.empty())
+    throw FileError(std::errc::no_such_file_or_directory, "no files matched " + label + " pattern", path);
   return matches;
 }
 

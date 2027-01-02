@@ -31,6 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.tpch.audited import make_audited_context
+from benchmarks.tpch.generate import write_tables_and_answers
+
 BUILD_RELEASE_FLAGS = "-O2 -g0 -DNDEBUG"
 
 TPCH_TABLES = (
@@ -123,10 +126,6 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def _sql_string_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 def _runtime_prefix(explicit: Path | None = None) -> Path | None:
     if explicit is not None:
         return explicit.resolve()
@@ -195,84 +194,16 @@ def _generate_scale(
     memory_limit: str | None,
     runtime_dir: Path | None = None,
 ) -> dict:
-    import duckdb
-
     scale = Decimal(scale_text)
     if scale <= 0:
         raise ValueError(f"scale must be positive: {scale_text}")
 
-    tables_dir = output_dir / "tables"
-    golden_dir = output_dir / "golden"
-    tables_dir.mkdir(parents=True, exist_ok=True)
-    golden_dir.mkdir(parents=True, exist_ok=True)
-
-    row_group_size = 8192 if scale <= Decimal("0.01") else 65536
-    table_info: dict[str, dict] = {}
-    query_info: dict[str, dict] = {}
-
-    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-", dir=output_dir) as scratch_str:
-        scratch = Path(scratch_str)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-", dir=output_dir) as scratch:
         # Keep DuckDB strictly single-threaded across dbgen, Parquet table writes,
         # and golden reference queries so every generated file is byte-deterministic.
-        config = _duckdb_config(scratch, memory_limit, runtime_dir)
-        with duckdb.connect(":memory:", config=config) as con:
-            _load_tpch_extension(con)
-            con.execute("CALL dbgen(sf=?)", [float(scale)])
-            for table in TPCH_TABLES:
-                out_file = tables_dir / f"{table}.parquet"
-                con.execute(
-                    f"COPY {table} TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {row_group_size})",
-                    [str(out_file)],
-                )
-                rows = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-                schema = [[r[0], r[1]] for r in con.execute(f"DESCRIBE {table}").fetchall()]
-                table_info[table] = {
-                    "file": f"tables/{table}.parquet",
-                    "rows": rows,
-                    "bytes": out_file.stat().st_size,
-                    "sha256": _sha256_file(out_file),
-                    "schema": schema,
-                }
-            queries = dict(
-                con.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall()
-            )
-            duckdb_engine = con.execute("SELECT * FROM pragma_version()").fetchall()
-
-        with duckdb.connect(":memory:", config=config) as pq_con:
-            for table in TPCH_TABLES:
-                parquet_lit = _sql_string_literal((tables_dir / f"{table}.parquet").as_posix())
-                pq_con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({parquet_lit})")
-
-            for qid in range(1, 23):
-                sql = queries[qid]
-                golden_file = golden_dir / f"q{qid:02d}.parquet"
-                pq_con.execute(
-                    f"COPY ({sql.strip().rstrip(';')}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)",
-                    [str(golden_file)],
-                )
-                golden_lit = _sql_string_literal(golden_file.as_posix())
-                rel = pq_con.sql(f"SELECT * FROM read_parquet({golden_lit})")
-                rows = pq_con.execute(
-                    f"SELECT count(*) FROM read_parquet({golden_lit})"
-                ).fetchone()[0]
-                schema = [[col, str(t)] for col, t in zip(rel.columns, rel.types)]
-                query_info[f"Q{qid:02d}"] = {
-                    "query_id": qid,
-                    "file": f"golden/q{qid:02d}.parquet",
-                    "rows": rows,
-                    "bytes": golden_file.stat().st_size,
-                    "sha256": _sha256_file(golden_file),
-                    "schema": schema,
-                }
-
-    dataset = {
-        "scale": str(scale),
-        "row_group_size": row_group_size,
-        "duckdb_package": duckdb.__version__,
-        "duckdb_engine": duckdb_engine,
-        "tables": table_info,
-        "queries": query_info,
-    }
+        config = _duckdb_config(Path(scratch), memory_limit, runtime_dir)
+        dataset = write_tables_and_answers(output_dir, scale, config, _load_tpch_extension)
     (output_dir / "dataset.json").write_text(
         json.dumps(dataset, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -413,112 +344,6 @@ def _memory_limits_for(slot: str, scale_text: str) -> tuple[str, str]:
     return MEMORY_LIMITS.get(slot, ("16 GiB", "8 GiB"))
 
 
-def _make_audited_context(qe, inner_session, allowed_paths: set[Path]):
-    allowed = frozenset(allowed_paths)
-    queries_by_token: dict[object, object] = {}
-    grouped_by_token: dict[object, object] = {}
-    scanned_paths: list[Path] = []
-
-    def _wrap_query(q):
-        token = object()
-        queries_by_token[token] = q
-        return _TrackedQuery(token)
-
-    def _wrap_grouped(g):
-        token = object()
-        grouped_by_token[token] = g
-        return _TrackedGroupedQuery(token)
-
-    class _TrackedGroupedQuery:
-        __slots__ = ("_tok",)
-
-        def __init__(self, tok: object) -> None:
-            object.__setattr__(self, "_tok", tok)
-
-        def __setattr__(self, name: str, value: object) -> None:
-            raise AttributeError("_TrackedGroupedQuery is immutable")
-
-        def agg(self, *expressions):
-            return _wrap_query(grouped_by_token[self._tok].agg(*expressions))
-
-    class _TrackedQuery:
-        __slots__ = ("_tok",)
-
-        def __init__(self, tok: object) -> None:
-            object.__setattr__(self, "_tok", tok)
-
-        def __setattr__(self, name: str, value: object) -> None:
-            raise AttributeError("_TrackedQuery is immutable")
-
-        @property
-        def schema(self):
-            return queries_by_token[self._tok].schema
-
-        def filter(self, predicate):
-            return _wrap_query(queries_by_token[self._tok].filter(predicate))
-
-        def select(self, *expressions):
-            return _wrap_query(queries_by_token[self._tok].select(*expressions))
-
-        def group_by(self, *keys):
-            return _wrap_grouped(queries_by_token[self._tok].group_by(*keys))
-
-        def limit(self, n: int):
-            return _wrap_query(queries_by_token[self._tok].limit(n))
-
-        def sort(self, *by, descending=False, nulls_first=False):
-            return _wrap_query(
-                queries_by_token[self._tok].sort(
-                    *by, descending=descending, nulls_first=nulls_first
-                )
-            )
-
-        def join(self, other, *args, **kwargs):
-            if not isinstance(other, _TrackedQuery) or other._tok not in queries_by_token:
-                raise PermissionError(
-                    "join right-hand query must originate from the same audited session"
-                )
-            return _wrap_query(
-                queries_by_token[self._tok].join(queries_by_token[other._tok], *args, **kwargs)
-            )
-
-        def explain(self) -> str:
-            return queries_by_token[self._tok].explain()
-
-    class _AuditedSession:
-        __slots__ = ()
-
-        def __setattr__(self, name: str, value: object) -> None:
-            raise AttributeError("_AuditedSession is immutable")
-
-        def scan_parquet(self, path: str | Path, *, columns=None):
-            resolved = Path(path).resolve()
-            if resolved not in allowed:
-                raise PermissionError(
-                    f"disallowed scan path {resolved}; expected verified TPC-H table"
-                )
-            scanned_paths.append(resolved)
-            return _wrap_query(inner_session.scan_parquet(resolved, columns=columns))
-
-        def from_arrow(self, *_args, **_kwargs):
-            raise PermissionError("session.from_arrow() is forbidden in TPC-H benchmarks")
-
-    def resolve_query(handle: object):
-        if not isinstance(handle, _TrackedQuery) or handle._tok not in queries_by_token:
-            raise PermissionError(
-                "query builder must return a query constructed from audited scan_parquet()"
-            )
-        if not scanned_paths or any(p not in allowed for p in scanned_paths):
-            raise PermissionError("query builder did not scan verified input tables exclusively")
-        native = queries_by_token[handle._tok]
-        plan_text = native.explain()
-        if "stream ->" in plan_text or "table ->" in plan_text:
-            raise PermissionError(f"query plan contains non-Parquet source: {plan_text!r}")
-        return native
-
-    return _AuditedSession(), resolve_query
-
-
 @contextlib.contextmanager
 def _runtime_session(
     qe,
@@ -564,7 +389,7 @@ def _execute_query(
         memory_limit=memory_limit,
         query_memory_limit=query_memory_limit,
     ) as (runtime, session):
-        audited, resolve_query = _make_audited_context(qe, session, allowed_paths)
+        audited, resolve_query = make_audited_context(session, allowed_paths)
         t0 = time.perf_counter()
         handle = builder(audited, tables_dir)
         inner = resolve_query(handle)
@@ -711,7 +536,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         dataset = json.loads((slot_dir / "dataset.json").read_text(encoding="utf-8"))
         _verify_scale_corpus(slot_dir, dataset)
         tables_dir = slot_dir / "tables"
-        memory_limit, query_memory_limit = _memory_limits_for(slot, str(dataset["scale"]))
+        default_limits = _memory_limits_for(slot, str(dataset["scale"]))
+        memory_limit = args.memory_limit or default_limits[0]
+        query_memory_limit = args.query_memory_limit or default_limits[1]
 
         goldens = {}
         allowed_by_query: dict[int, set[Path]] = {}
@@ -834,6 +661,8 @@ def main(argv: list[str] | None = None) -> None:
     run_parser.add_argument("--iterations", type=int, default=3)
     run_parser.add_argument("--threads", type=int, default=0)
     run_parser.add_argument("--io-threads", type=int, default=2)
+    run_parser.add_argument("--memory-limit", default="", help="Runtime limit for every scale (default: by scale)")
+    run_parser.add_argument("--query-memory-limit", default="", help="Query limit for every scale (default: by scale)")
     run_parser.set_defaults(func=cmd_run)
 
     args = parser.parse_args(argv)

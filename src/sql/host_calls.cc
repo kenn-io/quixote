@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Calls of functions that the host computes (Session::RegisterFunction). Each call in a SELECT
-// list becomes a plan step of its own, right after FROM and WHERE, that adds a column to the
-// rows. The SELECT list then reads that column, so nothing that moves, copies or folds an
-// expression ever meets the call. Calls anywhere else are refused.
+// list becomes a plan step of its own that adds a column to the rows, right after FROM and
+// WHERE, or after the grouping and HAVING if the call takes an aggregate. The SELECT list then
+// reads that column, so nothing that moves, copies or folds an expression ever meets the call.
+// Calls anywhere else are refused.
 #include <algorithm>
 #include <utility>
 
@@ -120,6 +121,7 @@ void RefuseInFrom(const PlannerState& st, const TableRefAst& ref) {
   detail::CheckStack(ref.nesting);
   if (ref.on) RefuseHostCalls(st, *ref.on, "ON");
   for (const auto& arg : ref.func_args) RefuseHostCalls(st, arg, "a table function");
+  for (const auto& value : ref.at) RefuseHostCalls(st, value, "AT");
   if (ref.left) RefuseInFrom(st, *ref.left);
   if (ref.right) RefuseInFrom(st, *ref.right);
 }
@@ -144,15 +146,16 @@ void RefuseHostCallsOutsideItems(const PlannerState& st, const SelectAst& sel) {
   for (const auto& item : sel.items) RefuseInWindows(st, item.expr);
 }
 
-bool HostCalls::In(const ExprAst& ast) const {
-  detail::CheckStack(ast.nesting);
-  bool found = FindHostFunction(st_, ast) != nullptr;
-  ForEachPart(ast, [&](const ExprAst& part) { found = found || In(part); });
+bool HasHostCall(const PlannerState& st, const ExprAst& expr) {
+  if (!st.catalog.functions) return false;
+  detail::CheckStack(expr.nesting);
+  bool found = FindHostFunction(st, expr) != nullptr;
+  ForEachPart(expr, [&](const ExprAst& part) { found = found || HasHostCall(st, part); });
   return found;
 }
 
 bool HostCalls::In(const std::vector<SelectItemAst>& items) const {
-  return st_.catalog.functions && std::ranges::any_of(items, [&](const auto& item) { return In(item.expr); });
+  return std::ranges::any_of(items, [&](const auto& item) { return HasHostCall(st_, item.expr); });
 }
 
 void HostCalls::Take(std::vector<SelectItemAst>& items) {
@@ -169,6 +172,11 @@ void HostCalls::Take(std::vector<SelectItemAst>& items) {
 void HostCalls::Replace(ExprAst& ast, bool needed) {
   detail::CheckStack(ast.nesting);
   if (const auto function = FindHostFunction(st_, ast)) {
+    if (!groups_ && std::ranges::any_of(ast.args, ContainsAggregate)) {
+      // The aggregates in its arguments can take calls that run for each row.
+      for (auto& arg : ast.args) Replace(arg, true);
+      return;
+    }
     ast = AddColumn(function, ast, needed);
     return;
   }
@@ -180,7 +188,7 @@ void HostCalls::Replace(ExprAst& ast, bool needed) {
     ast.window = std::move(window);
   }
   for (size_t i = 0; i < ast.args.size(); ++i) Replace(ast.args[i], needed && AlwaysEvaluates(ast, i));
-  if (ast.filter && In(*ast.filter)) {
+  if (ast.filter && HasHostCall(st_, *ast.filter)) {
     auto filter = std::make_shared<ExprAst>(*ast.filter);
     Replace(*filter, needed);
     ast.filter = std::move(filter);
@@ -254,8 +262,8 @@ ExprAst HostCalls::OrderKey(ExprAst expr, const std::vector<SelectItemAst>& item
     ResolveAliases(written, written_, rel_.columns);
     if (const auto* item = Repeated(written, items)) return *item;
   }
-  ResolveAliases(expr, items, rel_.columns);
   RefuseHostCalls(st_, expr, "ORDER BY");
+  ResolveAliases(expr, items, rel_.columns);  // An alias can stand for a call that waits for the grouping.
   return expr;
 }
 
@@ -278,7 +286,7 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   const std::map<std::string, Query> tables;
   const std::vector<BoundParam> params;
   const detail::ActiveStatement active(session);
-  StatementState statement(active);
+  StatementState statement(active, nullptr);
   PlannerState st{session, statement, tables, params};
   st.catalog.functions = nullptr;
   st.catalog.aggregates = nullptr;
@@ -288,7 +296,8 @@ void CheckFunctionName(const Session& session, const std::string& name) {
                            "* FROM " + name + "(NULL)"}) {
     st.unknown_function = false;
     try {
-      (void)PlanQuery(st, std::get<QueryAst>(ParseStatement("SELECT " + call).body));
+      const auto parsed = ParseStatement("SELECT " + call);
+      (void)PlanQuery(st, std::get<QueryAst>(parsed.body));
     } catch (const EngineError&) {
       // Not callable like this, unless the planner found no such function.
     }

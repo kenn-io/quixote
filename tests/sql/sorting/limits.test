@@ -1,0 +1,171 @@
+# LIMIT and OFFSET without ORDER BY. Quixote keeps the order of a table and of the parts of a UNION ALL, as DuckDB does.
+
+statement ok
+CREATE TABLE first_3 AS SELECT range AS x FROM range(0, 3)
+
+statement ok
+CREATE TABLE second_3 AS SELECT range + 3 AS x FROM range(0, 3)
+
+query nosort
+SELECT x FROM (SELECT * FROM first_3 UNION ALL SELECT * FROM second_3) LIMIT 3 OFFSET 2
+----
+x int64
+2
+3
+4
+
+query nosort
+SELECT x FROM (SELECT * FROM first_3 UNION ALL SELECT * FROM second_3) LIMIT 10 OFFSET 4
+----
+x int64
+4
+5
+
+query nosort
+SELECT x FROM (SELECT * FROM first_3 UNION ALL SELECT * FROM second_3) LIMIT 0 OFFSET 3
+----
+x int64
+
+query nosort
+SELECT x FROM (SELECT * FROM first_3 UNION ALL SELECT * FROM second_3) LIMIT 3 OFFSET 6
+----
+x int64
+
+query nosort
+SELECT x FROM (SELECT * FROM first_3 UNION ALL SELECT * FROM second_3) LIMIT 1 OFFSET 9223372036854775807
+----
+x int64
+
+query nosort
+SELECT x FROM (SELECT * FROM first_3 UNION ALL SELECT * FROM second_3) LIMIT 9223372036854775807 OFFSET 4
+----
+x int64
+4
+5
+
+statement ok
+CREATE TABLE first_40000 AS SELECT range AS x FROM range(0, 40000)
+
+statement ok
+CREATE TABLE second_40000 AS SELECT range + 40000 AS x FROM range(0, 40000)
+
+query nosort
+SELECT x FROM (SELECT * FROM first_40000 UNION ALL SELECT * FROM second_40000) LIMIT 3 OFFSET 39999
+----
+x int64
+39999
+40000
+40001
+
+query nosort
+SELECT x FROM (SELECT * FROM first_40000 UNION ALL SELECT * FROM second_40000) LIMIT 10 OFFSET 40001
+----
+x int64
+40001
+40002
+40003
+40004
+40005
+40006
+40007
+40008
+40009
+40010
+
+query nosort
+SELECT x FROM (SELECT * FROM first_40000 UNION ALL SELECT * FROM second_40000) LIMIT 0 OFFSET 40000
+----
+x int64
+
+query nosort
+SELECT x FROM (SELECT * FROM first_40000 UNION ALL SELECT * FROM second_40000) LIMIT 3 OFFSET 80000
+----
+x int64
+
+query nosort
+SELECT x FROM (SELECT * FROM first_40000 UNION ALL SELECT * FROM second_40000) LIMIT 1 OFFSET 9223372036854775807
+----
+x int64
+
+query nosort
+SELECT x FROM (SELECT * FROM first_40000 UNION ALL SELECT * FROM second_40000) LIMIT 9223372036854775807 OFFSET 79998
+----
+x int64
+79998
+79999
+
+statement ok
+CREATE TABLE many AS SELECT range AS x FROM range(0, 100003)
+
+query nosort
+SELECT x FROM (SELECT x FROM many LIMIT 5) WHERE x >= 3
+----
+x int64
+3
+4
+
+query nosort
+SELECT x FROM many WHERE x >= 3 LIMIT 5
+----
+x int64
+3
+4
+5
+6
+7
+
+query
+SELECT sum(x)::BIGINT AS total FROM (SELECT x FROM many LIMIT 5)
+----
+total int64
+10
+
+query
+SELECT count(*) AS n, min(x) AS a, max(x) AS b FROM (SELECT x FROM (SELECT x FROM many LIMIT 32769) LIMIT 32770)
+----
+n int64  a int64  b int64
+32769    0        32768
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1, 2), (1, 3), (2, 4)) AS v(k, v)
+
+query
+SELECT k, count(*) AS n FROM (SELECT * FROM t LIMIT 2) GROUP BY k
+----
+k int64  n int64
+1        2
+
+query
+SELECT sum(v)::BIGINT AS s, count(*) AS n FROM (SELECT * FROM t LIMIT 0)
+----
+s int64  n int64
+NULL     0
+
+query
+SELECT * FROM (SELECT sum(v)::BIGINT AS s FROM t) LIMIT 0
+----
+s int64
+
+# The second number does not fit after 1 is added. Whoever asks for one row does not get to it.
+statement ok
+CREATE TABLE d (d DECIMAL(38,0))
+
+statement ok
+INSERT INTO d VALUES (0), (99999999999999999999999999999999999999)
+
+query
+SELECT d + 1 AS e FROM (SELECT d FROM d LIMIT 1)
+----
+e decimal128(38, 0)
+1
+
+query
+SELECT d + 1 AS e FROM d LIMIT 1
+----
+e decimal128(38, 0)
+1
+
+statement error Invalid
+SELECT d + 1 AS e FROM d LIMIT 2
+----
+overflow

@@ -45,6 +45,7 @@ std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, const E
     if (!constant) return std::nullopt;
     return detail::ExprAccess::Get(*constant).value;
   } catch (const EngineError& e) {
+    if (NamesPlace(e)) throw;
     Fail(pos, fn + ": " + e.what(), e.code());
   }
 }
@@ -54,12 +55,6 @@ uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t 
   const auto rows = detail::SeriesLength(start, stop, step, with_stop);
   if (rows > INT64_MAX) Fail(pos, fn + " has too many rows");
   return rows;
-}
-
-// Whether an argument is INTERVAL ..., which has no value of its own.
-bool IsInterval(const ExprAst& arg) {
-  return arg.kind == ExprKind::Interval ||
-         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
 }
 
 // The step of a series of dates, or nullopt for NULL: an interval, or text with one, which a
@@ -72,10 +67,7 @@ std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& f
   if (st.inferred_params && st.params.empty() && v.has_param) return std::nullopt;
   const auto constant = FoldConstant(st.session, std::move(v.expr), Type::Utf8);
   if (!constant) return std::nullopt;
-  ExprAst text;
-  text.kind = ExprKind::String;
-  text.pos = arg.pos;
-  text.text = detail::ExprAccess::Get(*constant).name;
+  auto text = Node(ExprKind::String, arg.pos, detail::ExprAccess::Get(*constant).name);
   return ReadInterval(text, fn);
 }
 
@@ -141,12 +133,11 @@ BoundVal CalendarList(PlannerState& st, const std::string& fn, const std::vector
   return {detail::ExprAccess::Series(std::move(first.expr), std::move(last.expr), interval ? Lit(step.micros) : LitNull(Type::Int64), step.months, with_stop),
           Type::List(type), false, nullptr, {}, has_param};
 }
-}  // namespace
 
-std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
-                                       GroupEnv* group_env, std::vector<WindowBinding>* windows) {
+// The list that range(...) or generate_series(...) gives for each row.
+BoundVal SeriesList(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                    std::vector<WindowBinding>* windows) {
   const bool with_stop = fn == "generate_series";
-  if (!with_stop && fn != "range") return std::nullopt;
   const auto& args = ast.args;
   if (args.empty() || args.size() > 3) Fail(ast.pos, fn + " requires a stop, or a start, a stop and an optional step");
   const bool by_interval = args.size() == 3 && IsInterval(args[2]);
@@ -166,8 +157,18 @@ std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& fn, 
   }
   if (ends.size() == 1) ends.insert(ends.begin(), Lit(int64_t{0}));
   if (ends.size() == 2) ends.push_back(Lit(int64_t{1}));
-  return BoundVal{detail::ExprAccess::Series(std::move(ends[0]), std::move(ends[1]), std::move(ends[2]), 0, with_stop), Type::List(Type::Int64), false,
-                  nullptr, {}, has_param};
+  return {detail::ExprAccess::Series(std::move(ends[0]), std::move(ends[1]), std::move(ends[2]), 0, with_stop), Type::List(Type::Int64), false,
+          nullptr, {}, has_param};
+}
+}  // namespace
+
+std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& name, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                                       GroupEnv* group_env, std::vector<WindowBinding>* windows) {
+  if (name == "range" || name == "generate_series") return SeriesList(st, name, ast, cols, group_env, windows);
+  if (name != "__range" && name != "__generate_series") return std::nullopt;
+  auto list = SeriesList(st, name.substr(2), ast, cols, group_env, windows);
+  list.expr = detail::ExprAccess::WithStrictStep(list.expr);
+  return list;
 }
 
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {

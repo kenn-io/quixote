@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -11,16 +12,20 @@
 #include <string_view>
 #include <vector>
 
+#include "quixote/error.h"
 #include "quixote/export.h"
 #include "quixote/memory.h"
+#include "quixote/value.h"
 
 namespace quixote {
 class Table;
 class Query;
+class Session;
 class BatchSource;
 class AggregateFunction;
 class BindContext;
 class Catalog;
+struct TableName;
 class Type;
 struct ScalarFunction;
 struct ScanRequest;
@@ -30,6 +35,7 @@ struct ExecutionOptions;
 struct CatalogEntry;
 struct SqlExecutionResult;
 namespace detail {
+class DatabaseCatalog;
 struct RuntimeState;
 struct SessionState;
 struct RuntimeAccess;
@@ -37,23 +43,27 @@ struct CatalogAccess;
 }
 struct RuntimeOptions {
   std::size_t cpu_threads = 1;
-  // For local files, spilling and an OutputFile. Sources, functions and files that the application reads can wait for as
-  // long as they like, so each of their calls has another thread, which starts when it is needed.
+  // For local files, spilling and an OutputFile. Sources, scalar functions and files that the application reads can wait
+  // for as long as they like, so each of their calls has another thread, which starts when it is needed. The functions of
+  // an aggregate run on the CPU threads and must not wait.
   std::size_t io_threads = 1;
   uint64_t memory_limit = 512 * 1024 * 1024;
   std::filesystem::path spill_directory{};
   uint64_t max_spill_bytes = 0;
   // The most memory to keep between queries, instead of giving it back to the
-  // system at once. Zero keeps none. By default a quarter of memory_limit and
-  // at most 8 GiB, or none if memory_limit is below 8 GiB. It goes back when a
-  // query or its result needs the room, and after about two seconds without use.
+  // system at once. Zero keeps none once the last query has ended, and up to
+  // 4 MiB for each CPU thread while queries run. By default a quarter of
+  // memory_limit and at most 8 GiB. It goes back when a query or its result needs the room, and
+  // after about two seconds without use. While queries go on, what none of them
+  // has needed for about ten seconds goes back.
   // Only what fits within memory_limit beside used and held memory is kept.
   // Linux with 4 KiB pages only so far. Elsewhere nothing is kept.
   std::optional<uint64_t> kept_memory_limit{};
 
   // Host-aware defaults: all available process CPUs (respecting affinity and
   // cgroup limits), min(cpu_threads, 8) I/O threads, and 80% of physical/cgroup
-  // memory (falling back to 512 MiB if host memory cannot be detected).
+  // memory (falling back to 512 MiB if host memory cannot be detected). In a
+  // cgroup, it leaves at least 96 MiB, or half of it if that is less.
   QUIXOTE_EXPORT static RuntimeOptions HostDefaults();
   QUIXOTE_EXPORT static std::size_t DefaultIoThreads(std::size_t cpu_threads) noexcept;
   QUIXOTE_EXPORT static uint64_t DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept;
@@ -81,6 +91,28 @@ class QUIXOTE_EXPORT Runtime {
   std::shared_ptr<detail::RuntimeState> state_;
 };
 
+// EXPERIMENTAL: this can still change. An in-memory database whose ordinary tables and views
+// are shared across sessions opened from it on the same runtime.
+class QUIXOTE_EXPORT Database {
+ public:
+  static std::shared_ptr<Database> Make(std::shared_ptr<Runtime> runtime);
+  ~Database();
+  Database(const Database&) = delete;
+  Database& operator=(const Database&) = delete;
+
+  // Opens a session against this database's shared `main` schema.
+  // Ordinary tables and views (including RegisterTable, RegisterParquet, and
+  // RegisterVortex) are shared across sessions; temporary objects, registered
+  // queries, host functions, external catalogs, file-format SQL hooks, and
+  // Cancel()/Close() belong to one session. Sessions can outlive this handle.
+  std::unique_ptr<Session> Connect(uint64_t query_memory_limit = 128 * 1024 * 1024) const;
+
+ private:
+  Database(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::DatabaseCatalog> catalog);
+  std::shared_ptr<Runtime> runtime_;
+  std::shared_ptr<detail::DatabaseCatalog> catalog_;
+};
+
 // EXPERIMENTAL: this can still change. What a host can say about a table that it reads itself.
 struct SourceOptions {
   // About how many rows the table has, before any filter. It helps to put joins in a good order.
@@ -93,6 +125,29 @@ struct SourceOptions {
   // This shows the source values of another table: with one key, the key itself. So the application should
   // decide about it, not a library that provides the source.
   bool allow_join_bounds = false;
+};
+
+// EXPERIMENTAL: this can still change. Something in a program in Sancho that has to be written differently.
+struct SanchoMistake {
+  // One of three: Invalid, Type for a column or a parameter whose data do not fit the type in the program, and NotImplemented for
+  // what the language has and Quixote has not yet.
+  ErrorCode kind = ErrorCode::Invalid;
+  // The words that are wrong: from the first character to the one before the end. Lines and columns count from 1, and columns count
+  // characters. Both places are the same if something is missing there.
+  std::size_t line = 1, column = 1, end_line = 1, end_column = 1;
+  // Of the files that the program uses, the one that has these words, or nothing for the program itself.
+  std::optional<std::string> file{};
+  std::string message{};
+  std::string hint{};  // What to write instead, or empty.
+  // Where the program uses a function, a definition or a measure of its own.
+  struct Use {
+    std::string function;
+    std::size_t line = 1, column = 1, end_line = 1, end_column = 1;
+    std::optional<std::string> file{};
+  };
+  // If the words stand in the body of one of these: where that is used. If this is in the body of another one, then where that one is
+  // used, and so on up to a table.
+  std::vector<Use> uses{};
 };
 
 class QUIXOTE_EXPORT Session {
@@ -131,8 +186,7 @@ class QUIXOTE_EXPORT Session {
   void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);
   // The same with a function in the place of Catalog::ResolveTable.
   void RegisterCatalog(std::string name,
-                       std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
-                                                          std::string_view table)> resolve);
+                       std::function<std::optional<Query>(const BindContext& context, const TableName& name)> resolve);
   // Returns whether there was such a catalog. Queries already planned keep working, and
   // a statement that runs meanwhile can still call the function.
   bool UnregisterCatalog(std::string_view name);
@@ -173,8 +227,30 @@ class QUIXOTE_EXPORT Session {
   std::vector<CatalogEntry> ListTables() const;
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
+  // EXPERIMENTAL: this and the language can still change. The last table of a program in Sancho, a language for time
+  // series and tables. Its inputs are tables that SQL finds by the same names. `params` has the values of its parameters by
+  // name. One fits if the type in the program has the same value: 3 is a float, too, and 0.1 is no int. A value is never read
+  // as text of the program. `files` has the texts of the files that the program uses, `use bars from "library/bars.sancho"`, under
+  // these names. They are only names: Quixote opens no file.
+  Query Sancho(std::string_view program, const std::map<std::string, Value>& params = {}, const std::map<std::string, Query>& tables = {},
+               const std::map<std::string, std::string>& files = {}) const;
+  // EXPERIMENTAL: the mistakes for which Sancho() would refuse a program, or nothing if it would not. For now it gives only
+  // the first one. All other errors are thrown, as Sancho() does.
+  std::vector<SanchoMistake> CheckSancho(std::string_view program, const std::map<std::string, Value>& params = {},
+                                         const std::map<std::string, Query>& tables = {}, const std::map<std::string, std::string>& files = {}) const;
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables = {});
   SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables,
+                             ExecutionOptions options);
+  // The same for one statement with parameters: a value for each `?` in their order, or for `$1`, `$2` and so on. A
+  // value is never read as SQL. It has the type that it says, like a column.
+  Query Sql(std::string_view statement, const std::vector<Value>& params, const std::map<std::string, Query>& tables = {}) const;
+  SqlExecutionResult Execute(std::string_view statement, const std::vector<Value>& params, const std::map<std::string, Query>& tables = {});
+  SqlExecutionResult Execute(std::string_view statement, const std::vector<Value>& params, const std::map<std::string, Query>& tables,
+                             ExecutionOptions options);
+  // For values in braces.
+  Query Sql(std::string_view statement, std::initializer_list<Value> params, const std::map<std::string, Query>& tables = {}) const;
+  SqlExecutionResult Execute(std::string_view statement, std::initializer_list<Value> params, const std::map<std::string, Query>& tables = {});
+  SqlExecutionResult Execute(std::string_view statement, std::initializer_list<Value> params, const std::map<std::string, Query>& tables,
                              ExecutionOptions options);
  private:
   friend struct detail::RuntimeAccess;

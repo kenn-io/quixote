@@ -66,8 +66,12 @@ class ErrorSlot {
   ~ErrorSlot();
   vx_error** out() noexcept;
   void Check(std::string_view operation, ErrorCode code);
+  // The same for reading or writing `path`, as a FileError. Vortex does not pass on the number that the system gave.
+  void CheckFile(std::string_view operation, const std::string& path);
 
  private:
+  // The text of the error and whether it is a panic. There has to be one.
+  std::pair<std::string, bool> Take(std::string_view operation);
   vx_error* error_ = nullptr;
 };
 

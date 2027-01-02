@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 738" width="760" height="738" role="img" aria-label="Warm session: ClickBench, total of 43 queries" font-family="-apple-system, BlinkMacSystemFont, &#x27;Inter&#x27;, &#x27;Segoe UI&#x27;, Roboto, Helvetica, Arial, sans-serif">
+  <rect x="0.5" y="0.5" width="759" height="737" rx="12" fill="#111114" stroke="#27272a"/>
+  <text x="24.0" y="32.0" font-size="15" font-weight="650" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Warm session: ClickBench, total of 43 queries</text>
+  <text x="24.0" y="50.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">Total of all queries, lower is better</text>
+  <text x="24.0" y="682.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">Medians of all runs. Laptop, ClickBench: Quixote SQL 0.7.2, DuckDB 2.0.1, DuckDB development build 2.1.0.dev2612211253,</text>
+  <text x="24.0" y="696.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">ClickHouse local 26.12.11.7, DataFusion 56.0.0. Mini-PC, ClickBench: Quixote SQL 0.8.0, DuckDB 2.0.1, DuckDB development</text>
+  <text x="24.0" y="710.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">build 2.1.0.dev2612211253, ClickHouse local 26.12.11.7, DataFusion 56.0.0. Server, ClickBench: Quixote SQL 0.8.0, DuckDB</text>
+  <text x="24.0" y="724.0" font-size="10.5" font-weight="400" text-anchor="start" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">2.0.1, DuckDB development build 2.1.0.dev2612211253, ClickHouse local 26.12.11.7, DataFusion 56.0.0.</text>
+  <path d="M211.0 72.0L211.0 642.0" stroke="#27272a"/>
+  <text x="211.0" y="658.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">0 s</text>
+  <path d="M304.0 72.0L304.0 642.0" stroke="#27272a"/>
+  <text x="304.0" y="658.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">10 s</text>
+  <path d="M397.0 72.0L397.0 642.0" stroke="#27272a"/>
+  <text x="397.0" y="658.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">20 s</text>
+  <path d="M490.0 72.0L490.0 642.0" stroke="#27272a"/>
+  <text x="490.0" y="658.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">30 s</text>
+  <path d="M583.0 72.0L583.0 642.0" stroke="#27272a"/>
+  <text x="583.0" y="658.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">40 s</text>
+  <path d="M676.0 72.0L676.0 642.0" stroke="#27272a"/>
+  <text x="676.0" y="658.0" font-size="10.5" font-weight="400" text-anchor="middle" fill="#a1a1aa" stroke="#111114" stroke-width="4" paint-order="stroke">50 s</text>
+  <text x="24.0" y="88.0" font-size="11.5" font-weight="650" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">AMD EPYC 7763, 64 threads</text>
+  <text x="24.0" y="109.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Quixote SQL</text>
+  <text x="201.0" y="109.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 98.0H251.3a4.0 4.0 0 0 1 4.0 4.0V108.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#338ced"/>
+  <text x="262.3" y="109.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">4.76 s</text>
+  <text x="201.0" y="125.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 114.0H259.0a4.0 4.0 0 0 1 4.0 4.0V124.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#338ced"/>
+  <text x="270.0" y="125.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">5.59 s</text>
+  <text x="24.0" y="147.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DuckDB</text>
+  <text x="201.0" y="147.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 136.0H291.9a4.0 4.0 0 0 1 4.0 4.0V146.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624"/>
+  <text x="302.9" y="147.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">9.13 s</text>
+  <text x="201.0" y="163.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 152.0H297.2a4.0 4.0 0 0 1 4.0 4.0V162.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624"/>
+  <text x="308.2" y="163.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">9.70 s</text>
+  <text x="24.0" y="185.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DuckDB development build</text>
+  <text x="201.0" y="185.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 174.0H285.0a4.0 4.0 0 0 1 4.0 4.0V184.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624" opacity="0.45"/>
+  <text x="296.0" y="185.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">8.39 s</text>
+  <text x="201.0" y="201.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 190.0H288.5a4.0 4.0 0 0 1 4.0 4.0V200.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624" opacity="0.45"/>
+  <text x="299.5" y="201.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">8.76 s</text>
+  <text x="24.0" y="223.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">ClickHouse local</text>
+  <text x="201.0" y="223.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 212.0H263.7a4.0 4.0 0 0 1 4.0 4.0V222.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#d28e05"/>
+  <text x="274.7" y="223.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">6.09 s</text>
+  <text x="201.0" y="239.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 228.0H269.9a4.0 4.0 0 0 1 4.0 4.0V238.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#d28e05"/>
+  <text x="280.9" y="239.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">6.77 s</text>
+  <text x="24.0" y="261.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DataFusion</text>
+  <text x="201.0" y="261.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 250.0H307.6a4.0 4.0 0 0 1 4.0 4.0V260.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e24d8b"/>
+  <text x="318.6" y="261.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">10.82 s</text>
+  <text x="201.0" y="277.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 266.0H308.4a4.0 4.0 0 0 1 4.0 4.0V276.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e24d8b"/>
+  <text x="319.4" y="277.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">10.91 s</text>
+  <text x="24.0" y="310.0" font-size="11.5" font-weight="650" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">AMD Ryzen AI 9 HX 370, 12 threads</text>
+  <text x="24.0" y="331.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Quixote SQL</text>
+  <text x="201.0" y="331.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 320.0H366.1a4.0 4.0 0 0 1 4.0 4.0V330.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#338ced"/>
+  <text x="377.1" y="331.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">17.11 s</text>
+  <text x="201.0" y="347.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 336.0H397.0a4.0 4.0 0 0 1 4.0 4.0V346.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#338ced"/>
+  <text x="408.0" y="347.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">20.43 s</text>
+  <text x="24.0" y="369.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DuckDB</text>
+  <text x="201.0" y="369.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 358.0H476.8a4.0 4.0 0 0 1 4.0 4.0V368.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624"/>
+  <text x="487.8" y="369.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">29.01 s</text>
+  <text x="201.0" y="385.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 374.0H481.7a4.0 4.0 0 0 1 4.0 4.0V384.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624"/>
+  <text x="492.7" y="385.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">29.54 s</text>
+  <text x="24.0" y="407.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DuckDB development build</text>
+  <text x="201.0" y="407.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 396.0H453.9a4.0 4.0 0 0 1 4.0 4.0V406.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624" opacity="0.45"/>
+  <text x="464.9" y="407.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">26.55 s</text>
+  <text x="24.0" y="429.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">ClickHouse local</text>
+  <text x="201.0" y="429.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 418.0H410.7a4.0 4.0 0 0 1 4.0 4.0V428.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#d28e05"/>
+  <text x="421.7" y="429.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">21.90 s</text>
+  <text x="201.0" y="445.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 434.0H426.4a4.0 4.0 0 0 1 4.0 4.0V444.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#d28e05"/>
+  <text x="437.4" y="445.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">23.59 s</text>
+  <text x="24.0" y="467.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DataFusion</text>
+  <text x="201.0" y="467.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 456.0H606.7a4.0 4.0 0 0 1 4.0 4.0V466.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e24d8b"/>
+  <text x="617.7" y="467.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">42.98 s</text>
+  <text x="24.0" y="500.0" font-size="11.5" font-weight="650" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">Apple M5 Max, 18 threads</text>
+  <text x="24.0" y="521.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">Quixote SQL</text>
+  <text x="201.0" y="521.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 510.0H264.8a4.0 4.0 0 0 1 4.0 4.0V520.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#338ced"/>
+  <text x="275.8" y="521.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">6.21 s</text>
+  <text x="201.0" y="537.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v2</text>
+  <path d="M211.0 526.0H261.5a4.0 4.0 0 0 1 4.0 4.0V536.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#338ced"/>
+  <text x="272.5" y="537.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">5.87 s</text>
+  <text x="24.0" y="559.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DuckDB</text>
+  <text x="201.0" y="559.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 548.0H301.0a4.0 4.0 0 0 1 4.0 4.0V558.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624"/>
+  <text x="312.0" y="559.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">10.11 s</text>
+  <text x="24.0" y="581.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DuckDB development build</text>
+  <text x="201.0" y="581.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 570.0H296.1a4.0 4.0 0 0 1 4.0 4.0V580.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e76624" opacity="0.45"/>
+  <text x="307.1" y="581.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">9.58 s</text>
+  <text x="24.0" y="603.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">ClickHouse local</text>
+  <text x="201.0" y="603.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 592.0H257.6a4.0 4.0 0 0 1 4.0 4.0V602.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#d28e05"/>
+  <text x="268.6" y="603.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">5.44 s</text>
+  <text x="24.0" y="625.0" font-size="12" font-weight="400" text-anchor="start" fill="#fafafa" stroke="#111114" stroke-width="4" paint-order="stroke">DataFusion</text>
+  <text x="201.0" y="625.0" font-size="11" font-weight="400" text-anchor="end" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">v1</text>
+  <path d="M211.0 614.0H289.1a4.0 4.0 0 0 1 4.0 4.0V624.0a4.0 4.0 0 0 1 -4.0 4.0H211.0Z" fill="#e24d8b"/>
+  <text x="300.1" y="625.0" font-size="11.5" font-weight="400" text-anchor="start" fill="#d4d4d8" stroke="#111114" stroke-width="4" paint-order="stroke">8.83 s</text>
+</svg>

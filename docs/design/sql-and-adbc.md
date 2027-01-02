@@ -27,7 +27,7 @@ Quixote keeps its static PIC library split. Core execution stays free of
 | Arrow interchange | `Quixote::interchange` | `Quixote::core`, private nanoarrow 0.9.0 | Arrow C Data and C Stream import/export |
 | ADBC 1.1 static | `Quixote::adbc` | `Quixote::interchange`, optional `Quixote::parquet` | ADBC 1.1 C driver implementation (`QuixoteAdbcDriverInit`) |
 | ADBC 1.1 shared | `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`) | `Quixote::adbc`, optional `Quixote::parquet` | Dynamically loadable ADBC driver exporting only `AdbcDriverInit` and `QuixoteAdbcDriverInit`, with zero `libarrow` or `libpython` dependency |
-| Python package | `quixote._native`, `quixote.adbc` | `Quixote::interchange`, `Quixote::parquet`, bundled `libquixote_adbc` | `session.sql`, `session.execute`, `session.register`, `quixote.adbc.driver_path()`, `quixote.adbc.connect()` |
+| Python package | `quixote._native`, `quixote.adbc` | `Quixote::interchange`, `Quixote::parquet`, `Quixote::adbc` | `session.sql`, `session.execute`, `session.register`, `quixote.adbc.driver_path()`, `quixote.adbc.connect()` |
 
 Core SQL does not link `Quixote::parquet`. Instead, `Session` holds an optional
 `ParquetSqlHooks` callback struct (scan single/multiple paths and write Parquet).
@@ -139,10 +139,39 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   `catalog.schema.table` whose catalog is not the session's own goes to `ResolveTable`,
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
-  `Query`. `StatementState::host_tables` is shared by every planner state of a statement.
-  Looking up a name that the thread is already looking up is an error, as a cyclic
-  view is. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
-  catalogs, so it never asks one.
+  `Query`. Every planner state of a statement shares the answers. Looking up a name that
+  the thread is already looking up is an error, as a cyclic view is, unless a lookup has
+  put another catalog with transactions in its place. `Catalog::BeginStatement` can return
+  an object for the statement that answers instead, so that all tables come from one
+  snapshot. `StatementReads` has these objects and their answers until the last planning
+  ends, and with them the registered catalogs and the time of the statement. A
+  statement that the host plans to find an answer uses those of the statement around it,
+  which it finds through `ActiveStatement::Reads`. A version in `AT (...)` is part of
+  the key of an answer, like the arguments of a table function. A list of tables
+  (`ListTables`, ADBC `GetObjects`) plans views without host catalogs, so it never asks
+  one.
+- **Writes to a host's table** (`HostWrite`): `INSERT` into a name of a host catalog asks
+  `CatalogTransaction::ResolveWriteTarget` once, however often the statement is planned. From
+  that answer on, one `Commit` or `Rollback` follows; the destructor rolls back, so a
+  statement that is only planned does too. The object keeps the transaction, while those
+  of the other catalogs end with the planning. Such a statement never shares the
+  transaction or the time of a statement around it, because it ends its own
+  (`StatementState::ReadAlone`). The thread of the caller reads the query as a stream and
+  gives each batch to the one writer. A stream says that it has ended only when all tasks
+  of the query have, so an error behind a `LIMIT` still prevents the commit. While the
+  thread is in the host, nobody looks at the query. So the cancel hook of the query, which
+  also runs when it fails, cancels the token of the writer. An exception of the host ends
+  the query through `QueryAccess::End`, which throws the query's own error if that came
+  first. The query may be over when the host refuses its last batch, so the exception is
+  kept apart and thrown after that. `CREATE TABLE` and `DROP TABLE` stage their change in the
+  same object and share its one commit. `CREATE TABLE AS` is an `INSERT` into a table that is
+  only staged. Its query is planned once. When the host has said what it has made of the
+  columns, a projection on top of that plan casts the rows to its types. `UPDATE` and `DELETE`
+  read `WriteTarget::rows`, plan their conditions and values as for a table of the session
+  (`PlanChangedRows`), and select the columns of the host that say which row it is, without looking
+  at them. The host cannot collect another query of the runtime while it takes rows
+  (`RuntimeAccess::GiveRows`), since the first one keeps its memory until then. From `Commit` on,
+  an error stays as it is, even if the statement was cancelled.
 - **Active statements** (`ActiveStatement`): the runtime lists each statement from
   before it is parsed until it ends, so that a cancel finds it while it is planned and
   has no query yet. `Session::Cancel()`, both `Close()` and the shutdown at the end of a
@@ -170,7 +199,8 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   (`BoundPlan::call`) on top of FROM and WHERE. The item then reads the step's column, so
   the call is never folded, pushed down, copied or pruned as an expression. Every other
   place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
-  can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
+  can skip. A call that takes an aggregate gets its step after the grouping and HAVING, by the same
+  rules. `CheckFunctionName` plans `name()` to find out whether a name is built in.
 - **Host aggregates** (`Session::RegisterAggregate`): the parser marks calls of registered names, so
   every rule for aggregates in a statement holds for them. A `GROUP BY` with such a call is a plan step
   of its own (`src/host_aggregate.cc`), and no rewrite moves across it. The ordinary grouping has many
@@ -179,16 +209,17 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   groups than threads, each thread merges one part of them from all sources, and a state that only one
   thread has goes over as it is. With fewer groups, threads merge the states of a group two at a time.
   States stay in memory, so at the memory limit the query ends.
-- **Host table functions** (`Session::RegisterTableFunction`): kept in the same snapshot, in
-  a map of their own. `table_functions.cc` puts the arguments of a call in `FROM`, by position
-  or by name, into the order of the declaration and evaluates them to literals of the declared
-  types. Nothing stands for an argument that the call leaves out, which is not the same as NULL.
-  `CallTableFunction` asks the host for a `Query`. It
-  shares `StatementState::host_tables` with host catalogs, by the function's name and the
-  exact values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
-  when the planner plans a part of the statement twice, and a call that is already running
-  on the thread is an error. If a parameter has no value yet, the planner records the declared type and stops
-  at the call as it does at `read_parquet(?)`: the host never sees an invented value.
+- **Host table functions** (`Session::RegisterTableFunction`): kept in the same
+  snapshot, in a map of their own. `table_functions.cc` puts the arguments of a call in
+  `FROM`, by position or by name, into the order of the declaration and evaluates them to
+  literals of the declared types. Nothing stands for an argument that the call leaves
+  out, which is not the same as NULL. `CallTableFunction` asks the host for a `Query`. It
+  is kept in `StatementState::host_tables`, by the function's name and the exact
+  values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
+  when the planner plans a part of the statement twice, and a call that is already
+  running on the thread is an error. If a parameter has no value yet, the planner records
+  the declared type and stops at the call as it does at `read_parquet(?)`: the host never
+  sees an invented value.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -216,7 +247,7 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterQuery(std::string name, Query query);`
   - `bool Unregister(std::string_view name);`
   - `void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);`
-  - `void RegisterCatalog(std::string name, <function (BindContext, schema, table) -> optional<Query>>);`
+  - `void RegisterCatalog(std::string name, <function (BindContext, TableName) -> optional<Query>>);`
   - `bool UnregisterCatalog(std::string_view name);`
   - `void RegisterFunction(std::string name, ScalarFunction function);`
   - `bool UnregisterFunction(std::string_view name);`
@@ -333,6 +364,12 @@ Parquet helpers in `include/quixote/parquet.h`:
     inner join, whose tables join the inner region around it. `OutcomesWithNulls`
     decides this from a list of operators that are null for a null operand.
     Anything else, such as `coalesce` or `CASE`, counts as possibly true.
+  - A `LEFT` or `RIGHT JOIN` becomes an anti join if `WHERE` leaves only the rows without
+    a match, as in `A LEFT JOIN B ON A.k = B.k WHERE B.k IS NULL`. The columns of the
+    other side are then typed `NULL`s above it. In a row with a match, a column is not
+    `NULL` if its input has no `NULL` there, or if `ON` is not true for one. The join
+    stays as it is if that could hide an error: of `ON`, of the other side, or of the
+    condition that decides and those before it. This does not apply to `FULL` and `ASOF`.
   - A conjunct that can fail only goes below the join when it would have seen each
     row of that side above it: the join keeps them all, and no earlier conjunct
     stays above. In the same way, the `ON` of a join that `WHERE` changed to another
@@ -358,6 +395,12 @@ Parquet helpers in `include/quixote/parquet.h`:
   to cancellation, and a range of probe rows covers about a million pairs, so a few
   probe rows still use every worker. The build input stays in memory and fails the
   query over its budget. It does not spill.
+- `a IS NOT DISTINCT FROM b` between two columns becomes two keys (`KeysWithNulls`):
+  the column with a value in the place of `NULL`, and whether it is `NULL`. If one of
+  the columns is never `NULL`, it is `a = b`. This is only done where no `=` connects
+  the two inputs, also through other tables, or a subquery with the query around it.
+  Beside a selective `=`, testing the condition on the few pairs that it finds was up
+  to five times faster than looking up two more keys.
 - If the filter of such a join only compares numbers, dates and times, and cannot
   fail, nothing is copied before the filter has kept a pair (`src/pair_filter.h`).
   One row of a side at a time becomes constants in a copy of the filter, which then
@@ -457,6 +500,8 @@ correlated subquery is not checked for the rows they remove.
     - The domain joins the subquery's `FROM` as one more table. `PlanSelectQuery`
       adds the domain's keys (`DomainRows`) to `GROUP BY` and `DISTINCT`. `LIMIT`
       and `OFFSET` become a filter on `row_number()` for each domain row.
+      `LIMIT 1` becomes a grouping with `first()` if the planner expects at least 100
+      rows for each domain row. That keeps one row for each of them and not all pairs.
     - An aggregate without `GROUP BY` is grouped by the domain, then joined to the
       domain again, so a combination without input still has its row and `COUNT` is
       0 there. `HAVING` and the `SELECT` list come after that join.
@@ -500,9 +545,22 @@ correlated subquery is not checked for the rows they remove.
     For `LATERAL` the outer rows are the tables to the left. In
     `t, LATERAL (...) l LEFT JOIN x`, the comma binds last: `l` is planned for `t`,
     joins `x`, and the result joins `t`. A condition that only reads the left tables
-    applies before the subquery is planned for them. The names of both sides are
-    known only afterwards, so `PlanLateralJoin` then checks it, and plans again
-    without it if it meant something else.
+    applies before the subquery is planned for them. One that only reads plain
+    columns of the subquery moves into its `WHERE` (`src/sql/lateral_conditions.cc`),
+    unless it can fail, or the subquery has a `LIMIT`, a window or a total. A column
+    can also be a constant, or one of the left tables that the subquery passes on. It
+    cannot be a calculation, which the subquery would do also for rows that its
+    comparison with the left tables drops. The names of both sides are known only
+    afterwards, so `PlanLateralJoin` then checks both, and plans again without them
+    if a name meant something else. A condition that
+    compares the subquery with the left tables stays above the join. In the subquery
+    it would add a column to the domain, which can then have far more rows.
+
+    A subquery that reads nothing of the left tables needs no domain. It joins them
+    as a derived table does, and `OrderWithOthers` in `src/sql/planner.cc` lets the
+    tables behind it join in the same order. It does not if a condition of these
+    joins can fail, which could then see a row that it does not see in the written
+    order, or for more than eight tables.
 
     `PlannerState::subquery_facts` keeps that answer, and the column names of the
     `FROM` of every subquery, for the rest of the statement. The names decide how a
@@ -554,8 +612,13 @@ correlated subquery is not checked for the rows they remove.
   - `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`): exports ONLY
     `AdbcDriverInit` and `QuixoteAdbcDriverInit` (all internal dispatch
     functions stay hidden so loading beside a driver manager or a second ADBC
-    driver cannot interpose `Adbc*` symbols!). Installed under both the
-    `Development` and `Python` CMake components.
+    driver cannot interpose `Adbc*` symbols!). Installed under the `Development`
+    CMake component. The Python module `_native` is the driver as well: it
+    exports the same two entry points, and a program without Python can load it,
+    so the package holds the engine once. For that its references to Python are
+    weak on Linux and macOS. Windows has no weak references, so there they are
+    pointers of our own, which the module fills when it is loaded into a process
+    that has Python (`python/bindings/python_names.cc`).
 
 ### 4.2 ABI version negotiation, error handling, and cancellation
 
@@ -579,9 +642,12 @@ correlated subquery is not checked for the rows they remove.
   - `AdbcDatabase` owns `Runtime` + thread-safe `DatabaseCatalog` + live
     connection counter. `DatabaseRelease` fails with `ADBC_STATUS_INVALID_STATE`
     if live connections remain.
-  - `AdbcConnection` owns `Session` + temp catalog + live statement counter.
-    `ConnectionRelease` fails with `ADBC_STATUS_INVALID_STATE` if live
-    statements remain; otherwise cancels and closes `Session`.
+  - `AdbcConnection` owns `Session` + temp catalog. `ConnectionRelease` cancels
+    and closes `Session`, also if live statements remain, and never refuses:
+    the driver manager forgets the driver after that call, whatever it returns,
+    and a second release would free our object as one of its own. The statements
+    share the connection's state until the last one is released, and calls that
+    need the session fail with "closed".
   - `AdbcStatement` owns a per-execution token (`execution_id` + cancel hook
     published before execution starts so queued admission is cancellable too!).
     Per ADBC spec:
@@ -636,18 +702,17 @@ correlated subquery is not checked for the rows they remove.
 - Keep `pyproject.toml` `dependencies = []`; add `adbc-driver-manager` to the
   `interop` dependency group (and lock in `uv.lock`).
 - `python/quixote/adbc.py`:
-  - `driver_path() -> pathlib.Path` returning the bundled `libquixote_adbc.{so,dylib}`,
-    installed beside the compiled `_native` extension (also for editable installs).
+  - `driver_path() -> pathlib.Path` returning the compiled `_native` extension.
   - `connect(*, db_kwargs=None, conn_kwargs=None)` wrapping
     `adbc_driver_manager.dbapi.connect(..., autocommit=True)`; autocommit is the
     only mode. Low-level access uses `adbc_driver_manager.AdbcDatabase` with
     `driver_path()` directly.
 - Qualification updates (`tests/wheel/run.py`, `scripts/wheel_manifest.py`,
   `tests/consumer/CMakeLists.txt`):
-  - Bare wheel check audits `libquixote_adbc` exported symbols and loaded
+  - Bare wheel check audits the driver's exported symbols and loaded
     libraries (no `libarrow`, `libparquet`, `libzstd`, `libthrift`, `libpython`)
     and verifies a standalone C11 process can `dlopen` the repaired wheel's
-    `libquixote_adbc` directly.
+    driver directly.
   - Relocated C++ SDK consumers verify core-only SQL, Parquet SQL, static ADBC
     with Parquet off/on, and dynamic ADBC loading.
 

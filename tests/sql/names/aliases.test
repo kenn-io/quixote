@@ -1,0 +1,89 @@
+# Names of outputs, as far as DuckDB has others. The rest is in tests/sql_templates/names.py.
+
+statement ok
+CREATE TABLE u (k BIGINT, w BIGINT)
+
+statement ok
+INSERT INTO u VALUES (1, 100), (2, 200), (2, 201), (5, 500)
+
+# An expression without an alias is named after its text. DuckDB puts it into parentheses.
+skipif duckdb
+query
+SELECT k AS a, a + 1, a FROM u ORDER BY w LIMIT 1
+----
+a int64  a + 1 int64  a_1 int64
+1        2            1
+
+statement ok
+CREATE TEMP VIEW unnamed AS SELECT k, abs(w) + 1234567 FROM u
+
+statement ok
+CREATE TEMP VIEW nested AS SELECT a.k, a.k * 1000000 + 7 FROM unnamed a JOIN unnamed b ON a.k = b.k
+
+# The text belongs to the view. DuckDB puts it into parentheses.
+skipif duckdb
+query
+SELECT * FROM unnamed a JOIN unnamed b ON a.k = b.k WHERE a.k = 1
+----
+k int64  abs(w) + 1234567 int64  k_1 int64  abs(w) + 1234567_1 int64
+1        1234667                 1          1234667
+
+# The same with a view of a view. DuckDB puts the text into parentheses.
+skipif duckdb
+query
+SELECT * FROM nested a JOIN nested b ON a.k = b.k WHERE a.k = 1
+----
+k int64  a.k * 1000000 + 7 int64  k_1 int64  a.k * 1000000 + 7_1 int64
+1        1000007                  1          1000007
+
+# DuckDB takes the first one.
+skipif duckdb
+statement error Invalid
+SELECT k, w AS x, k AS x FROM u ORDER BY x
+----
+outputs 2 and 3
+
+# DuckDB takes the first one.
+skipif duckdb
+statement error Invalid
+SELECT DISTINCT ON (x) k AS x, w AS x FROM u
+----
+outputs 1 and 2
+
+# DuckDB reserves the word ALL.
+skipif duckdb
+query
+SELECT 1 AS one, all.w FROM u AS all ORDER BY 1, all.w DESC LIMIT 1
+----
+one int64  w int64
+1          500
+
+# DuckDB reserves the word ALL.
+skipif duckdb
+query
+SELECT * FROM (VALUES (1, 9), (2, 8)) z(a, "all") ORDER BY all * -1
+----
+a int64  all int64
+1        9
+2        8
+
+# DuckDB does not support this yet.
+skipif duckdb
+query
+SELECT (SELECT max(w) FROM u) AS m, m + 1 AS n, m * 2 AS o
+----
+m int64  n int64  o int64
+500      501      1000
+
+# The planner makes up a column __one if there is no FROM. DuckDB does not take an alias in this place at all.
+skipif duckdb
+query
+SELECT EXISTS (SELECT 42 AS __one FROM u HAVING sum(__one) > 1) AS x
+----
+x boolean
+true
+
+statement error Invalid
+SELECT EXISTS (SELECT 1 FROM u WHERE __one = 0)
+----
+unknown column: __one

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "stack_guard.h"
 
-#include <cstdint>
 #include <vector>
 
 #include "quixote/error.h"
@@ -44,8 +43,11 @@ Stack ThisStack() noexcept {
 }
 }  // namespace
 
+constinit thread_local uintptr_t stack_reserve_end = UINTPTR_MAX;
+
 size_t StackLeft() noexcept {
   thread_local const Stack stack = ThisStack();
+  stack_reserve_end = stack.high ? stack.low + kStackReserve : 0;
   const auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
   return here >= stack.low && here < stack.high ? here - stack.low : SIZE_MAX;
 }

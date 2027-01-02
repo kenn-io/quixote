@@ -1,0 +1,12 @@
+input items
+  order_id : int
+  product : text
+  qty : int
+
+input orders
+  key id : int
+  day : date
+
+table result: each row of items
+  keep product, qty
+  day = orders[order_id].day

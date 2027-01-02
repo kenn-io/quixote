@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Functions of the host in FROM (Session::RegisterTableFunction). The planner evaluates the
 // arguments of a call, which are constants, and asks the host for a query with their values.
+// The version in FROM t AT (VERSION => 3) is such a constant too.
 #include "table_function.h"
 
 #include <algorithm>
@@ -85,7 +86,8 @@ Digits DigitsOf(std::string_view number) {
   return out.digits.empty() ? Digits{} : out;
 }
 
-// The value of a literal or a typed NULL.
+}  // namespace
+
 Value ValueOf(const Expr& literal) {
   const auto& node = detail::ExprAccess::Get(literal);
   if (node.op == detail::Op::TypedNull) return Value::Null(node.type);
@@ -93,11 +95,13 @@ Value ValueOf(const Expr& literal) {
   return detail::ValueAccess::Make(node.type, node.value, node.type.has_byte_offsets() ? node.name : std::string());
 }
 
+namespace {
 // A constant as a literal, or as a typed NULL.
 Expr Evaluate(const PlannerState& st, const std::string& what, const BoundVal& value, Position pos) {
   try {
     return FoldConstant(st.session, value.expr, value.type).value_or(LitNull(value.type));
   } catch (const EngineError& error) {
+    if (NamesPlace(error)) throw;
     Fail(pos, what + ": " + error.what(), error.code());
   }
 }
@@ -118,7 +122,7 @@ std::optional<Value> Convert(PlannerState& st, const BoundVal& value, const Type
   } catch (const EngineError& error) {
     // Another number would need another type, and not a CAST.
     if (number) Fail(pos, takes + "and " + value.type.ToString() + " " + ValueOf(value.expr).ToString() + " is out of its range");
-    if (std::string_view(error.what()).starts_with("SQL error")) throw;  // has the position already
+    if (NamesPlace(error)) throw;
     Fail(pos, error.what(), error.code());
   }
   if (!converted) return Value::Null(type);
@@ -270,5 +274,39 @@ std::optional<detail::TableFunctionArguments> ArgumentsOfCall(PlannerState& st, 
   }
   if (!all_known) return std::nullopt;
   return values;
+}
+
+std::optional<TableVersion> VersionOf(PlannerState& st, const TableRefAst& ref) {
+  if (ref.at.empty()) return {};
+  const auto& ast = ref.at.front();
+  const auto pos = ast.pos;
+  const std::string what = ref.at_time ? "AT (TIMESTAMP => ...)" : "AT (VERSION => ...)";
+  if (!IsStandaloneExpr(ast, true))
+    Fail(pos, what + " requires a constant, not a column, a subquery, an aggregate or a window function", ErrorCode::NotImplemented);
+  const auto refs_before = st.param_refs_seen;
+  auto value = BindExpr(st, ast, {});
+  if (st.param_refs_seen != refs_before) Fail(pos, what + " needs a value for each parameter of the statement in it");
+  const auto refuse = [&](const std::string& got) {
+    Fail(pos, what + (ref.at_time ? " takes a timestamp or a date, not " : " takes a whole number or a text, not ") + got, ErrorCode::Type);
+  };
+  if (value.is_untyped_null) refuse("NULL");
+  if (value.type.is_nested()) refuse(value.type.ToString());
+  value.expr = Evaluate(st, what, value, pos);
+  const auto given = ValueOf(value.expr);
+  if (given.is_null()) refuse("NULL");
+  if (ref.at_time) {
+    const bool has_zone = value.type.id() == TypeId::Timestamp;
+    if (!has_zone && !value.type.is_date() && !IsQuotedStringLiteral(value)) refuse(value.type.ToString());
+    const auto type = Type::Timestamp(TimeUnit::Micro, has_zone ? std::string(value.type.timezone()) : "");
+    const auto time = Convert(st, value, type, what + " takes " + type.ToString() + ", ", pos);
+    if (!time && has_zone) refuse(given.ToString() + ", which has more digits than microseconds");
+    if (!time) refuse("'" + given.ToString() + "'; write TIMESTAMP '...' with its time zone");
+    return TableVersion(*time);
+  }
+  if (value.type.is_text()) return TableVersion(Value::Utf8(given.as_string()));
+  if (!IsNumeric(value.type) || value.type.is_floating()) refuse(value.type.ToString());
+  const auto number = Convert(st, value, Type::Int64, what + " takes a whole number, ", pos);
+  if (!number) refuse(given.ToString());
+  return TableVersion(*number);
 }
 }  // namespace quixote::sql

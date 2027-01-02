@@ -2,18 +2,23 @@
 type: Reference
 title: "Experiments"
 description: "Run, trace, profile, archive, and replay benchmark experiments with TOML recipes."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:39:34Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:39:34Z" }
 ---
 
 # Experiments
 
 Run benchmark experiments with `uv run --no-sync python scripts/experiment.py`.
-Recipes are tracked TOML files, while host paths and loader settings live in
-ignored local TOML files. Start from
-[paths.example.toml](../benchmarks/experiments/paths.example.toml). The runner
-supports Linux and macOS and uses only Python's standard library. Frozen files
-retain their bytes at each selected path, including hard-linked files from uv
-environments, so restoration does not depend on original inodes.
+Recipes are TOML files, while host paths and loader settings live in ignored
+local TOML files. The runner supports Linux and macOS and uses only Python's
+standard library. Frozen files retain their bytes at each selected path,
+including hard-linked files from uv environments, so restoration does not
+depend on original inodes.
+
+The recipes, patches and notes of the studies up to December 2026 are no longer
+in the tree. Read them, and their
+[example of a paths file](https://github.com/kenn-io/quixote/blob/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/paths.example.toml),
+in [the last commit that has them](https://github.com/kenn-io/quixote/tree/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments).
+In the commands below, `recipe.toml` stands for the recipe of your study.
 
 | Tool | Purpose |
 | --- | --- |
@@ -45,25 +50,18 @@ To replay observed positional reads, export their offsets and lengths with
 `scripts/io_trace.py build/experiment/reads --requests build/experiment/requests.tsv`
 through uv. Export preserves duplicates and order within each thread's file,
 while order across threads is unknown. It rejects malformed captures, failed or
-short reads, and existing output files. The
-[bounded ring-read probe](../benchmarks/experiments/uring_reads/README.md) uses
-this format to qualify actual Linux read completions before engine integration.
+short reads, and existing output files.
 
-The [Linux CPU attribution workflow](../benchmarks/experiments/allocation_cost/README.md)
+The [Linux CPU attribution workflow](https://github.com/kenn-io/quixote/blob/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/allocation_cost/README.md)
 qualifies per-thread sampling and matching runtime symbols. Its busy/sleeping
 calibration catches process-timer worker bias, and a profiling-only preload
 registers workers without changing the engine image. Keep raw profiles and exact
 library bytes, and separate sampled CPU from blocked wall time and performance
 acceptance.
 
-The [byte-transfer control](../benchmarks/experiments/read_copy/README.md) compares
-ordinary reads with copies into the same query buffers. Both enabled modes hold
-an unbudgeted fixture snapshot, so it measures a mechanism and cannot establish
-a production memory improvement. Preserve its original and matched comparisons.
-
-Use these tools for recurring work. Keep experiment commands in tracked TOML
-recipes and host paths in ignored configuration. Extend the owning tool when an
-analysis would otherwise require another local driver.
+Use these tools for recurring work. Keep experiment commands in TOML recipes and
+host paths in ignored configuration. Extend the owning tool when an analysis
+would otherwise require another local driver.
 
 ### Host paths and locking
 
@@ -88,16 +86,8 @@ The installed owning probe separates `QUIXOTE_SOURCE` (benchmark frontend) from
 `QUIXOTE_ENGINE_SOURCE` (private headers matching the SDK). Set both when
 relinking an unchanged frontend against a newer engine. Its trace wrapper
 creates private execution objects, and public header compatibility does not
-qualify their layout. The
-[alpha regression recipes](../benchmarks/experiments/alpha_regression/README.md)
-pin the matching private pipeline header and run full CLI checks, including the
-trace path, before timing. Preserve older source trees and control images.
-
-The [stop-poll recipe](../benchmarks/experiments/stop-poll.toml) captures the
-current Parquet cancellation diagnostic. It requires the original recorded
-compile and link commands, source overlay, and qualified archives, recovered
-from the experiment's evidence when needed. It is a sidecar experiment example,
-not an independent build of the engine.
+qualify their layout. Run the full CLI checks, including the trace path, before
+timing. Preserve older source trees and control images.
 
 ## Build and check
 
@@ -120,10 +110,10 @@ Use separate recipes and records for native and sanitizer qualification.
 
 ```sh
 uv run --no-sync python scripts/experiment.py build \
-  benchmarks/experiments/stop-poll.toml --paths build/experiment/paths.toml \
+  recipe.toml --paths build/experiment/paths.toml \
   --output build/experiment/build-log
 uv run --no-sync python scripts/experiment.py check \
-  benchmarks/experiments/stop-poll.toml --paths build/experiment/paths.toml \
+  recipe.toml --paths build/experiment/paths.toml \
   --output build/experiment/check-log
 ```
 
@@ -142,7 +132,7 @@ For build followed by check, use one qualification command:
 
 ```sh
 uv run --no-sync python scripts/experiment.py qualify \
-  benchmarks/experiments/context_projection/qualify.toml \
+  recipe.toml \
   --paths build/experiment/paths.toml --output build/experiment/qualification
 ```
 
@@ -158,17 +148,17 @@ For a full sanitizer suite, use `ctest` instead of linking all targets at once:
 
 ```sh
 uv run --no-sync python scripts/experiment.py ctest \
-  benchmarks/experiments/read_continuation/all-sanitize.toml \
+  tests/qualification/standalone.toml \
   --paths build/experiment/paths.toml --output build/experiment/sanitizers
 ```
 
 `[ctest]` declares `directory`, a `build` argv prefix to which each target is
 appended, and `reserve_bytes` for link headroom. `[ctest.targets]` maps each
 target to its registered test names and must cover the real CTest registry
-exactly once. A focused suite may set `ctest.include_regex`, in which case its
-map must cover exactly the tests selected by CTest's `-R` filter. As with other
-recipe strings, escape a literal dollar sign as `$$`. `[ctest.environment]`
-applies to test launches.
+exactly once. `sql/*` stands for all tests that begin with `sql/`. A focused
+suite may set `ctest.include_regex`, in which case its map must cover exactly
+the tests selected by CTest's `-R` filter. As with other recipe strings, escape
+a literal dollar sign as `$$`. `[ctest.environment]` applies to test launches.
 
 Before each target, the runner checks source pins and storage, then builds,
 checks, freezes, and prunes that executable before starting the next. The output
@@ -198,13 +188,6 @@ making them recoverable.
 The host's top-level `prefix` applies to measurement launches. Build/check
 commands use their explicit argv, including any required placement arguments.
 
-The [tool check recipe](../benchmarks/experiments/tool-check.toml) runs the full
-tooling suite, including the incremental native wheel-build regression. Its
-host configuration must put uv, ccache, CMake and Ninja on
-`[environment].PATH`. Use a separate tooling paths file when these settings
-differ from a recorded measurement's environment; replay requires the original
-measurement settings.
-
 ## Measure and replay
 
 For independent measurement orderings, pass `--seed INTEGER` to `run` and the
@@ -213,9 +196,7 @@ same value to `summarize`. The effective seed and exact order are recorded in
 existing screen, pass `--blocks INTEGER` to `run` and the same value to
 `summarize` or `report`. The effective block count is recorded in the plan;
 replay rejects a mismatched count. Work, images and validation stay in the
-recipe. The [memory acceptance recipe](../benchmarks/experiments/memory-acceptance.toml)
-uses seven blocks and retains Acero CPU counts five through eight alongside both
-Quixote executors. Use two distinct seeds and retain both complete series.
+recipe. Use two distinct seeds and retain both complete series.
 
 ### Recipe structure and inputs
 
@@ -239,15 +220,6 @@ of directory depth. Use `$$` for a literal dollar sign.
 `build`, `check`, and each `qualify` phase also verify `[inputs]` before running
 commands. Declare immutable inputs rather than outputs the build will replace.
 A changed or missing pinned file stops the phase before any command runs.
-
-The [memory engine screen](../benchmarks/experiments/memory-engines.toml) compares
-the preserved Acero memory image with committed and candidate Quixote images
-under plain and TBB executors. Set `paths.memory_control` to the qualified
-original and retain its image identity and dependency records. Replay checks the
-actual command and environment as well as the output and image identity. The
-[control-only recipe](../benchmarks/experiments/memory-controls.toml) checks
-whether the current probe's Acero path differs from that preserved control. Keep
-both results. A slower relink is not a replacement baseline.
 
 ### Held-byte and counter overrides
 
@@ -287,9 +259,8 @@ thread IDs, monotonic counters, and outer timestamps are checked on measurement
 and replay. Reports retain joint components for the three slowest calls per
 block plus separate marginal p99 values. The outer observation window includes
 read overhead, shown as padding. Unassigned time remains signed and does not
-uniquely identify blocking. Qualify counters and observer cost using the
-[writer caller diagnostic](../benchmarks/experiments/writer_compose/README.md)
-before interpreting them. This observation does not replace pure timing gates.
+uniquely identify blocking. Qualify counters and observer cost before
+interpreting them. This observation does not replace pure timing gates.
 
 Replay binds the measurement contract, including argument lists, expected work,
 and wall and CPU counter selection, to its recorded plan. Changing control and
@@ -300,10 +271,10 @@ is rejected.
 
 ```sh
 uv run --no-sync python scripts/experiment.py run \
-  benchmarks/experiments/stop-poll.toml --paths build/experiment/paths.toml \
+  recipe.toml --paths build/experiment/paths.toml \
   --output build/experiment/runs
 uv run --no-sync python scripts/experiment.py summarize \
-  benchmarks/experiments/stop-poll.toml --paths build/experiment/paths.toml \
+  recipe.toml --paths build/experiment/paths.toml \
   --runs build/experiment/runs
 ```
 
@@ -336,7 +307,7 @@ For a matrix with several variants, use one report command:
 
 ```sh
 uv run --no-sync python scripts/experiment.py report \
-  benchmarks/experiments/stop-poll.toml --paths build/experiment/paths.toml \
+  recipe.toml --paths build/experiment/paths.toml \
   --runs build/experiment/runs --output build/experiment/report
 ```
 
@@ -364,23 +335,13 @@ Reports leave the recorded measurements unchanged and refuse to overwrite an
 existing output directory. Use this command instead of writing local scripts
 to assemble comparisons or extract tables from JSON.
 
-The [working-set study](../benchmarks/experiments/working-set-scaling.toml) compares
-one and five workers within each engine at two input sizes, keeping total input
-rows fixed. Set `paths.probe` to the selected mask image and `paths.memory_control`
-to the preserved original Acero image. Default replay compares `mask_5` with
-`mask_1`; use `--baseline acero_1 --candidate acero_5` for Acero. CPU counts differ
-intentionally here: the output measures scaling, not performance at equal
-resources. Smaller inputs also increase query construction/completion frequency;
-this study alone does not isolate memory-bandwidth costs.
-
 On another host, copy this runner, `scripts/workspace.py` and the recipe, supply
 that host's paths, and invoke through its uv installation. SSH is transport;
 the runner contains no hostnames, SSH setup or platform-specific path inference.
 
 ## Scheduler tracing
 
-The staged [read-handoff experiment](../benchmarks/experiments/read_handoff/README.md)
-adds `read_handoff` counts to replay, including query-only captures. It reports
+Replay adds `read_handoff` counts, including for query-only captures. It reports
 simultaneous eligibility blockers and the first blocker in check order; those
 counts must not be added together. Successful borrowing, fallback submission
 attempts and errors are separate. Use the captured source identity to interpret
@@ -392,14 +353,6 @@ each caller's query budget. The JSON `runtime_mib` reports the applied limit,
 or 0 for Acero, which rejects a nondefault runtime limit. A query budget larger
 than the runtime limit fails admission. Leave room for retained scalar results:
 caller-held storage can make a later query fail even after active work drains.
-
-Use [pressure.toml](../benchmarks/experiments/admission_pressure/pressure.toml)
-for the added Parquet resource-pressure diagnostic. It preserves the original
-1 GiB case and compares a 129 MiB runtime with 128 MiB long-query budgets.
-Verify pressure with actual queue/admit events rather than workload names.
-[trace.toml](../benchmarks/experiments/admission_pressure/trace.toml) separately
-compares normal images, instrumentation disabled, and full task recording at
-both limits. Its observer costs are diagnostics, not unprofiled performance.
 
 Configure an existing native build with `-DQUIXOTE_TASK_TRACE=ON` to instrument
 the runtime and the real plain/TBB executors. Normal builds compile every hook
@@ -416,20 +369,17 @@ in this mode.
 
 The probe records issue, scheduled request, cancel begin/return, observed
 completion and output-release times. It validates completed results, checks a
-different session after every cohort and reuses the cancelled session. The
-[cancellation screen](../benchmarks/experiments/query_cancellation/screen.toml)
-reports latency and outcome counts. Process wall/CPU include caller creation,
-retries and validation; cancelled work varies between runs. Host configuration
-supplies `cancel_normal_probe`, its SHA256 and `cancel_zstd_fixture`.
+different session after every cohort and reuses the cancelled session. Process
+wall/CPU include caller creation, retries and validation; cancelled work varies
+between runs.
 
-The [trace calibration](../benchmarks/experiments/query_cancellation/trace.toml)
-compares normal images, compiled instrumentation disabled, and full task
-recording. It also needs `cancel_traced_probe` and its SHA256. Replay joins each
-request to its caller and query generation, distinguishing logical query drain,
-the final owned worker marker and caller observation. Query-only captures leave
-worker measurements unavailable. An active I/O invocation does not establish
-that the thread was blocked in a storage syscall. The owned worker marker
-excludes oneTBB's subsequent internal scheduler instructions.
+Compare normal images, compiled instrumentation disabled, and full task
+recording. For cancelled queries, replay joins each request to its caller and
+query generation, distinguishing logical query drain, the final owned worker
+marker and caller observation. Query-only captures leave worker measurements
+unavailable. An active I/O invocation does not establish that the thread was
+blocked in a storage syscall. The owned worker marker excludes oneTBB's
+subsequent internal scheduler instructions.
 
 Set `QUIXOTE_TASK_TRACE_DIR` to an existing absolute directory when running
 `query_probe`. The probe preallocates and touches an eight-million-event buffer
@@ -470,14 +420,7 @@ These counts describe dispatch transitions independently of elapsed durations.
 ### Initialization, codec, and query-only scopes
 
 Trace-enabled builds mark shared initialization in the finite collector and
-generic pipeline, including the generic pipeline's initialization mutex. The
-historical context-projection snapshot also marks its real `call_once`. Its
-[trace recipe](../benchmarks/experiments/context_projection/trace.toml) builds
-the instrumented probe, measures observer cost, and replays both executors. Set
-`trace_production` to the exact uninstrumented image of the same operator and
-`runs` to the measurement directory. Run the recipe's `build`, `run`, then
-`check` phases, and compare `disabled` and `tracing` with `production` using
-`summarize`.
+generic pipeline, including the generic pipeline's initialization mutex.
 
 Replay reports `initialization` distributions and individual
 `initialization_scopes`, linked to query and task IDs and short callers. `owner`
@@ -499,15 +442,10 @@ an older image do not identify its execution stage.
 The analyzer rejects partial scopes, conflicting owners, changed thread
 ownership, and CPU samples outside their parent worker scope. Warm invocations
 skip these initialization events and CPU clock reads. All hooks and their state
-compile out when tracing is disabled. The current
-[generic initialization recipe](../benchmarks/experiments/cancel_phases/generic-init-green.toml)
-checks real scalar queries under plain and TBB executors, query-only capture,
-overflow, and clock accounting. Keep observer comparisons separate from
+compile out when tracing is disabled. Keep observer comparisons separate from
 performance acceptance.
 
-The [codec trace recipe](../benchmarks/experiments/zstd_execution/block-trace.toml)
-also checks two real decodes and an exception through the private Zstd reader.
-New captures declare `zstd_scopes` coverage in their metadata. Replay reports
+Captures declare `zstd_scopes` coverage in their metadata. Replay reports
 each scope with query, task, and thread IDs and absolute monotonic boundaries. A
 scope covers one decoder advance, including workspace setup when needed,
 decompression, and size and error validation. A suspended page has repeated
@@ -544,32 +482,22 @@ Set `QUIXOTE_TASK_TRACE_DETAIL=queries` for query-only recording. It omits task
 events and worker or initialization CPU clock reads while retaining caller CPU,
 admission, publication, handoff, and return. Unobserved task and initialization
 measurements are null or absent. `query_phases` retains individual intervals,
-and `query_us` groups them by long and short caller. The
-[collection handoff workflow](../benchmarks/experiments/context_handoff/README.md)
-also marks runtime-mutex acquisition during table export, with its end mark
-inside the guard before unlock. Partial export scopes invalidate a capture.
-Measure absent, disabled, and recording modes for the same operator before using
-these intervals to explain an unrecorded result.
+and `query_us` groups them by long and short caller. The trace also marks
+runtime-mutex acquisition during table export, with its end mark inside the
+guard before unlock. Partial export scopes invalidate a capture. Measure absent,
+disabled, and recording modes for the same operator before using these intervals
+to explain an unrecorded result.
 
-Use [task-trace.toml](../benchmarks/experiments/task-trace.toml) to measure the
-production image against the instrumented image with collection disabled and
-enabled. Supply `native_build` and the preserved production image
-`$work/phase-before-trace-query_probe` in the host's current experiment workspace.
-Keep these diagnostic runs separate from performance acceptance. Buffer memory,
-recording atomics and extra task captures can change the workload; qualify their
-effect before attributing an unprofiled regression.
-Trace-mode process peak RSS includes recorder storage and export sorting;
-use uninstrumented runs for engine memory comparisons.
-
-After freezing the captures and instrumented image, run `build` then `check`
-with [trace-restore.toml](../benchmarks/experiments/trace-restore.toml). It disables
-task tracing, rebuilds only the probe and its dependency closure, and runs the
-probe suite. This avoids relinking pruned qualification executables just to
-return the shared configuration to normal instrumentation.
+Measure the production image against the instrumented image with collection
+disabled and enabled. Keep these diagnostic runs separate from performance
+acceptance. Buffer memory, recording atomics and extra task captures can change
+the workload; qualify their effect before attributing an unprofiled regression.
+Trace-mode process peak RSS includes recorder storage and export sorting; use
+uninstrumented runs for engine memory comparisons.
 
 ## Native caller scheduling on macOS
 
-The [caller-state recipe](../benchmarks/experiments/caller-state.toml) records
+The [caller-state recipe](https://github.com/kenn-io/quixote/blob/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/caller-state.toml) records
 an uninstrumented probe with Xcode's System Trace, exports native system calls
 and thread states, and joins them to the benchmark's short callers. It preserves
 the exact executable beside the recording. Set `iterations` in the host paths
@@ -578,7 +506,7 @@ fixed when comparing busy and quiescent runs.
 
 ```sh
 uv run --no-sync python scripts/experiment.py check \
-  benchmarks/experiments/caller-state.toml --paths build/experiment/paths.toml \
+  caller-state.toml --paths build/experiment/paths.toml \
   --output build/experiment/caller-state
 uv run --no-sync python scripts/caller_trace.py build/experiment/caller-state
 ```
@@ -599,7 +527,7 @@ The analyzer targets this benchmark's future-deadline callers and macOS
 `BSC_semwait_signal` sleep path; it is not a general thread scheduler profiler.
 Native IDs and timestamps add benchmark bookkeeping even with task tracing off.
 
-For collection phases, use the [writer-state diagnostic](../benchmarks/experiments/writer_wait/README.md).
+For collection phases, use the [writer-state diagnostic](https://github.com/kenn-io/quixote/blob/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/writer_wait/README.md).
 Its traced benchmark brackets one `getrusage` syscall per short caller before
 sleep. `caller_trace.py DIRECTORY --queries QUERY_REPORT.json` joins the validated
 query report to native state intervals using the intersection of those clock
@@ -610,7 +538,7 @@ does not identify a mutex owner or establish an unprofiled latency cause.
 
 ## Native CPU profiles
 
-Use the [CPU-profile recipe](../benchmarks/experiments/cpu-profile-apple.toml)
+Use the [CPU-profile recipe](https://github.com/kenn-io/quixote/blob/5de82e242744310161cf0e729e93358dddb3fadc/benchmarks/experiments/cpu-profile-apple.toml)
 for macOS Time Profiler captures. Set `probe`, `fixture`, `sdk`, `uv`, `python`,
 `work`, `engine`, `input`, `mode`, `rows` and `iterations` in the host paths file.
 Stage `scripts/cpu_profile.py` and `scripts/caller_trace.py` in `$work/tools`.
@@ -621,7 +549,7 @@ CPU total. Keep it separate from unprofiled measurements.
 
 ```sh
 uv run --no-sync python scripts/experiment.py check \
-  benchmarks/experiments/cpu-profile-apple.toml --paths build/experiment/paths.toml \
+  cpu-profile-apple.toml --paths build/experiment/paths.toml \
   --output build/experiment/cpu-profile
 uv run --no-sync python scripts/cpu_profile.py \
   build/experiment/cpu-profile/toc.xml \
@@ -647,53 +575,6 @@ Linux captures use the qualified gperftools library and `query_probe --profile`
 with the existing `pprof` executable. Preserve the preload, sampling frequency,
 exact probe and loaded libraries in the recipe and evidence. Compare sampled
 time with measured process CPU before treating sample weights as CPU accounting.
-
-## Compact predicate masks
-
-The [experimental kernels](../benchmarks/experiments/masked_projection/masked_projection.h)
-store one predicate bit per row and materialize required int64 addition into
-exact-sized output, with one dense loop for adjacent full mask words.
-The default build links this code into two test executables;
-the engine continues to use its existing selection path. Native and portable
-controls check mask bits, ordering, offsets, bounds and wrapping arithmetic.
-The portable control disables vector comparisons/adds; library bit-count
-lowering can still use processor instructions.
-
-```sh
-cmake --build --preset dev --target masked_projection_test masked_projection_portable_test
-ctest --preset dev --no-tests=error -R '^masked_projection'
-```
-
-For whole-query investigation, stage a preserved source snapshot containing
-the component, then use its [integration recipe](../benchmarks/experiments/masked_projection/integration.toml)
-with the existing experiment paths and qualified SDK build. The recipe applies
-`pipeline.patch` once and retains the 32K-row morsel. It adds one-worker plain/TBB
-collect/retained-stream guards under a 200 KiB working limit. The source snapshot
-must include the component and remain separate from the default checkout.
-The [projection screen](../benchmarks/experiments/projection-screen.toml) then
-compares its probe with the exact `$work/committed-root-query_probe` image.
-
-Judge changes with matched whole-query measurements, including workloads where
-the new path is inactive. A lower working-memory requirement does not establish
-lower retained output or RSS. The source remains experimental. The 8K-row
-variant loses parallel throughput and increases retained metadata, so strict
-replay rejects its unequal retained bytes. Keep its raw diagnostic evidence.
-
-The [AVX2 selector probe](../benchmarks/experiments/masked_projection/select_probe.cc)
-measures preallocated mask construction at 16 KiB, 512 KiB and 32 MiB input sizes.
-The [control qualification](../benchmarks/experiments/masked_projection/select-control.toml)
-uses the preserved original `$work/select-control-avx2.cc`; the
-[candidate qualification](../benchmarks/experiments/masked_projection/select-candidate.toml)
-applies its patch once to the SDK snapshot and checks native/portable guarded
-kernels with fatal sanitizers. Both use the existing compiler and bounded ccache.
-The [paired recipe](../benchmarks/experiments/masked_projection/select-screen.toml)
-checks exact counts and mask words on clustered and periodic scattered input,
-for equality and signed less-than. Its results cover a single worker's kernel;
-query throughput, allocations and scheduling require whole-query qualification.
-Run `select-query.toml` once with the unchanged parent probe still present to
-preserve that matched control before relinking. Its isolated three-way screen
-retains the original fixed image too. `select-restore.toml` checks restored source
-and probe bytes as well as guarded kernels and public query behavior.
 
 ## Preserve and reclaim
 

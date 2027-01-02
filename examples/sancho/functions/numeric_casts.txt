@@ -1,0 +1,4 @@
+sym   ts                   as_int  as_flt  as_dec         parsed
+text  instant              int     float   decimal(9, 2)  int?
+MSFT  2026-03-02 14:30:15  420     50.0    420.25         42
+MSFT  2026-03-02 14:35:30  421     250.0   420.75         42

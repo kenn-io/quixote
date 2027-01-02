@@ -3,6 +3,7 @@
 // RegisterVortex, alongside unchanged Parquet SQL support.
 #include "quixote/sql.h"
 #include "quixote/vortex.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
 #include <algorithm>
@@ -317,18 +318,18 @@ int main() {
   Session session(runtime, 64 << 20);
   EnableVortexSql(session);
   TempDir dir;
-  ReadVortexFileAndList(session, dir);
-  DenseGroups(session, dir);
-  SelectiveFilters(session, dir);
-  DeferredStringSearch(session, dir);
-  DeferredSearchCandidatesWithByteLengths(session, dir);
-  ReadVortexDirectorySorted(session, dir);
-  CopyFormatVortexRoundTrip(session, dir);
-  RegisterVortexTable(session, dir);
-  NotEnabledMessage(runtime, dir);
-  PathWithSpacesAndUnicode(session, dir);
-  JoinAfterGroupedMembership(session, dir);
-  SqlLateTopK(session, dir);
-  SqlDecimalsAndStringsMatchTable(session, dir);
+  RUN(ReadVortexFileAndList(session, dir));
+  RUN(DenseGroups(session, dir));
+  RUN(SelectiveFilters(session, dir));
+  RUN(DeferredStringSearch(session, dir));
+  RUN(DeferredSearchCandidatesWithByteLengths(session, dir));
+  RUN(ReadVortexDirectorySorted(session, dir));
+  RUN(CopyFormatVortexRoundTrip(session, dir));
+  RUN(RegisterVortexTable(session, dir));
+  RUN(NotEnabledMessage(runtime, dir));
+  RUN(PathWithSpacesAndUnicode(session, dir));
+  RUN(JoinAfterGroupedMembership(session, dir));
+  RUN(SqlLateTopK(session, dir));
+  RUN(SqlDecimalsAndStringsMatchTable(session, dir));
   std::cout << "vortex sql tests passed\n";
 }

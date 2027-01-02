@@ -1,0 +1,404 @@
+# A file can have millions of rows with large structs, of which a query needs one number. So the engine reads a field alone where it can.
+# That must not show in the answer: a field is NULL if it is, and also if a struct around it is.
+statement ok
+CREATE TABLE visits AS
+SELECT * FROM (VALUES
+  (1, {'size': 40, 'note': 'corner', 'at': {'x': 1.5, 'tags': ['a', 'b']}}),
+  (2, {'size': 42, 'note': NULL, 'at': {'x': NULL, 'tags': []}}),
+  (3, {'size': NULL, 'note': 'closed', 'at': NULL}),
+  (4, NULL),
+  (5, {'size': 42, 'note': 'corner', 'at': {'x': -2.5, 'tags': NULL}}),
+  (6, {'size': 7, 'note': '', 'at': {'x': 0.5, 'tags': [NULL, 'c']}}),
+  (7, {'size': 40, 'note': 'corner', 'at': {'x': 1.5, 'tags': ['a', 'b']}})) AS v(id, shop)
+
+query
+SELECT id, shop.size, shop.note, shop.at.x, shop.at.tags FROM visits ORDER BY id
+----
+id int64  size int64  note utf8  x decimal128(2, 1)  tags list<item: utf8>
+1         40          corner     1.5                 ["a", "b"]
+2         42          NULL       NULL                []
+3         NULL        closed     NULL                NULL
+4         NULL        NULL       NULL                NULL
+5         42          corner     -2.5                NULL
+6         7           ""         0.5                 [NULL, "c"]
+7         40          corner     1.5                 ["a", "b"]
+
+query
+SELECT count(*) AS rows, count(shop) AS shops, count(shop.size) AS sizes, count(shop.at) AS places, count(shop.at.x) AS x, sum(shop.size)::BIGINT AS s, min(shop.at.x) AS low, max(shop.note) AS note FROM visits
+----
+rows int64  shops int64  sizes int64  places int64  x int64  s int64  low decimal128(2, 1)  note utf8
+7           6            5            5             4        171      -2.5                  corner
+
+query
+SELECT id, shop.at.x AS x FROM visits WHERE shop.size = 42 ORDER BY id
+----
+id int64  x decimal128(2, 1)
+2         NULL
+5         -2.5
+
+# A condition on a field, and the whole struct as well.
+query
+SELECT * FROM visits WHERE shop.at.x > 0 AND id > 1 ORDER BY id
+----
+id int64  shop struct<size: int64, note: utf8, at: struct<x: decimal128(2, 1), tags: list<item: utf8>>>
+6         {size: 7, note: "", at: {x: 0.5, tags: [NULL, "c"]}}
+7         {size: 40, note: "corner", at: {x: 1.5, tags: ["a", "b"]}}
+
+query
+SELECT shop, shop.size AS size, shop.at AS place, shop.at.x AS x FROM visits WHERE shop.note = 'corner' OR shop.at.x = 0.5 ORDER BY id
+----
+shop struct<size: int64, note: utf8, at: struct<x: decimal128(2, 1), tags: list<item: utf8>>>  size int64  place struct<x: decimal128(2, 1), tags: list<item: utf8>>  x decimal128(2, 1)
+{size: 40, note: "corner", at: {x: 1.5, tags: ["a", "b"]}}  40          {x: 1.5, tags: ["a", "b"]}                                 1.5
+{size: 42, note: "corner", at: {x: -2.5, tags: NULL}}       42          {x: -2.5, tags: NULL}                                      -2.5
+{size: 7, note: "", at: {x: 0.5, tags: [NULL, "c"]}}        7           {x: 0.5, tags: [NULL, "c"]}                                0.5
+{size: 40, note: "corner", at: {x: 1.5, tags: ["a", "b"]}}  40          {x: 1.5, tags: ["a", "b"]}                                 1.5
+
+# NULL can come from the field or from either struct.
+query
+SELECT id FROM visits WHERE shop.at.x IS NULL ORDER BY id
+----
+id int64
+2
+3
+4
+
+query
+SELECT id FROM visits WHERE shop.at IS NULL ORDER BY id
+----
+id int64
+3
+4
+
+query
+SELECT id FROM visits WHERE shop IS NULL
+----
+id int64
+4
+
+query
+SELECT id FROM visits WHERE shop.size IS NOT NULL AND shop.at.tags IS NULL
+----
+id int64
+5
+
+query
+SELECT shop.note AS note, count(*) AS n, sum(shop.at.x) AS x FROM visits GROUP BY shop.note ORDER BY note NULLS FIRST
+----
+note utf8  n int64  x decimal128(38, 1)
+NULL       2        NULL
+""         1        0.5
+closed     1        NULL
+corner     3        0.5
+
+query
+SELECT shop.at AS place, count(*) AS n FROM visits GROUP BY shop.at HAVING count(*) > 1 ORDER BY shop.at IS NULL
+----
+place struct<x: decimal128(2, 1), tags: list<item: utf8>>  n int64
+{x: 1.5, tags: ["a", "b"]}                                 2
+NULL                                                       2
+
+query
+SELECT id FROM visits ORDER BY shop.at.x DESC NULLS LAST, id LIMIT 3
+----
+id int64
+1
+7
+6
+
+query
+SELECT * FROM visits ORDER BY shop.size DESC NULLS LAST, id LIMIT 2
+----
+id int64  shop struct<size: int64, note: utf8, at: struct<x: decimal128(2, 1), tags: list<item: utf8>>>
+2         {size: 42, note: NULL, at: {x: NULL, tags: []}}
+5         {size: 42, note: "corner", at: {x: -2.5, tags: NULL}}
+
+# Keys of a join, and fields that only the step above a join, a window or a UNION ALL asks for.
+query
+SELECT v.id, s.name, v.shop.at.x AS x FROM visits v JOIN (VALUES (42, 'large'), (7, 'small')) AS s(size, name) ON v.shop.size = s.size ORDER BY v.id
+----
+id int64  name utf8  x decimal128(2, 1)
+2         large      NULL
+5         large      -2.5
+6         small      0.5
+
+query
+SELECT id, shop.size AS size, n FROM (SELECT *, row_number() OVER (PARTITION BY shop.note ORDER BY id) AS n FROM visits) w WHERE shop.note = 'corner' ORDER BY id
+----
+id int64  size int64  n int64
+1         40          1
+5         42          2
+7         40          3
+
+query
+SELECT shop.size AS size, count(*) AS n FROM (SELECT * FROM visits WHERE id < 4 UNION ALL SELECT * FROM visits WHERE shop.at.x > 0) u WHERE shop.size = 40 GROUP BY ALL
+----
+size int64  n int64
+40          3
+
+query
+SELECT id, (SELECT count(*) FROM visits i WHERE i.shop.size = o.shop.size) AS same FROM visits o ORDER BY id
+----
+id int64  same int64
+1         2
+2         2
+3         0
+4         0
+5         2
+6         1
+7         2
+
+query
+WITH large AS (SELECT * FROM visits WHERE shop.size > 10) SELECT a.id, b.id AS other FROM large a JOIN large b ON a.shop.at.x = b.shop.at.x AND a.id < b.id
+----
+id int64  other int64
+1         7
+
+# A field of a struct that a join adds as NULL, or that one branch of a UNION ALL does not have.
+query
+SELECT a.id, b.shop.size AS size, b.shop.at.x AS x, b.shop IS NULL AS missing FROM visits a LEFT JOIN visits b ON a.id = b.id + 3 ORDER BY a.id
+----
+id int64  size int64  x decimal128(2, 1)  missing boolean
+1         NULL        NULL                true
+2         NULL        NULL                true
+3         NULL        NULL                true
+4         40          1.5                 false
+5         42          NULL                false
+6         NULL        NULL                false
+7         NULL        NULL                true
+
+query
+SELECT a.shop.size AS a, b.shop.size AS b FROM (SELECT * FROM visits WHERE id < 3) a FULL JOIN (SELECT * FROM visits WHERE id > 1) b ON a.id = b.id AND a.shop.size = b.shop.size ORDER BY b.id NULLS FIRST
+----
+a int64  b int64
+40       NULL
+42       42
+NULL     NULL
+NULL     NULL
+NULL     42
+NULL     7
+NULL     40
+
+query
+SELECT id, shop.note AS note, shop.at.tags AS tags FROM (SELECT * FROM visits WHERE id > 5 UNION ALL SELECT 8, NULL UNION ALL SELECT id + 10, shop FROM visits WHERE id < 2) u ORDER BY id
+----
+id int64  note utf8  tags list<item: utf8>
+6         ""         [NULL, "c"]
+7         corner     ["a", "b"]
+8         NULL       NULL
+11        corner     ["a", "b"]
+
+# Steps that make or compare whole structs.
+query
+SELECT shop.size AS size, shop.at.x AS x FROM (SELECT DISTINCT shop FROM visits) d ORDER BY size NULLS LAST, x NULLS LAST
+----
+size int64  x decimal128(2, 1)
+7           0.5
+40          1.5
+42          -2.5
+42          NULL
+NULL        NULL
+NULL        NULL
+
+query
+SELECT v.pair.a.size AS size, v.pair.b AS b FROM (SELECT {'a': shop, 'b': id} AS pair FROM visits ORDER BY id LIMIT 2) v ORDER BY b
+----
+size int64  b int64
+40          1
+42          2
+
+query
+SELECT m.last.note AS note, m.last.at.x AS x FROM (SELECT arg_max(shop, id) AS last FROM visits) m
+----
+note utf8  x decimal128(2, 1)
+corner     1.5
+
+# Two readers of one part, each with other fields, and a sort by one that is not in the answer.
+query
+WITH v AS (SELECT *, row_number() OVER (ORDER BY id DESC) AS n FROM visits) SELECT a.id, a.shop.size AS size, b.shop.note AS note, b.n FROM v a JOIN v b ON a.id = b.id + 1 ORDER BY b.shop.at.x NULLS LAST, a.id
+----
+id int64  size int64  note utf8  n int64
+6         7           corner     3
+7         40          ""         2
+2         42          corner     7
+3         NULL        NULL       6
+4         NULL        closed     5
+5         42          NULL       4
+
+query
+SELECT v.id, v.shop.size AS size, u.e FROM (SELECT * FROM visits ORDER BY id LIMIT 2) v, unnest([v.shop.size, v.id]) AS u(e) ORDER BY v.id, u.e
+----
+id int64  size int64  e int64
+1         40          1
+1         40          40
+2         42          2
+2         42          42
+
+# The same field in several places, one of which can fail for other rows.
+query
+SELECT CASE WHEN shop.size <> 7 THEN 100 // (shop.size - 7) END AS q, coalesce(shop.size, -1) AS size FROM visits ORDER BY id
+----
+q int64  size int64
+3        40
+2        42
+NULL     -1
+NULL     -1
+2        42
+NULL     7
+3        40
+
+# Fields of the structs in a list or a map stay where they are.
+statement ok
+CREATE TABLE baskets AS
+SELECT * FROM (VALUES
+  (1, [{'n': 1, 'w': 'a'}, {'n': NULL, 'w': 'b'}], {'inner': MAP {'k': {'n': 5}}, 'all': [{'n': 9}]}),
+  (2, NULL, {'inner': NULL, 'all': [{'n': 3}, NULL]}),
+  (3, [NULL], NULL)) AS v(id, items, more)
+
+query
+SELECT id, items[1].n AS n, items[1].w AS w, more.inner['k'].n AS k, more.all[1].n AS first, more.all[2].n AS second FROM baskets ORDER BY id
+----
+id int64  n int64  w utf8  k int64  first int64  second int64
+1         1        a       5        9            NULL
+2         NULL     NULL    NULL     3            NULL
+3         NULL     NULL    NULL     NULL         NULL
+
+query
+SELECT id FROM baskets WHERE more.all[1].n = 3
+----
+id int64
+2
+
+query
+SELECT b.id, u.v.n AS n FROM baskets b, unnest(b.more.all) AS u(v) ORDER BY b.id, n NULLS LAST
+----
+id int64  n int64
+1         9
+2         3
+2         NULL
+
+# Window functions that read a field. Their argument is a column of the step below that the result does not have.
+query
+SELECT id, lag(shop.size) OVER (ORDER BY id) AS before, lead(shop.size, 2, -1) OVER (ORDER BY id) AS after, first_value(shop.note) OVER (ORDER BY id) AS first, nth_value(shop.size, 2) OVER (ORDER BY id) AS second, sum(shop.size) OVER (ORDER BY id)::BIGINT AS total FROM visits ORDER BY id
+----
+id int64  before int64  after int64  first utf8  second int64  total int64
+1         NULL          NULL         corner      NULL          40
+2         40            NULL         corner      42            82
+3         42            42           corner      42            82
+4         NULL          7            corner      42            82
+5         NULL          40           corner      42            124
+6         42            -1           corner      42            131
+7         7             -1           corner      42            171
+
+query
+SELECT id, lag(shop.size) OVER (PARTITION BY shop.note ORDER BY id DESC) AS a, max(shop.size) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS b, count(shop.at.x) OVER (PARTITION BY shop.size) AS c, rank() OVER (ORDER BY shop.size NULLS LAST) AS d,
+       last_value(shop.at.tags) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS e, avg(shop.at.x) OVER (ORDER BY id ROWS 2 PRECEDING) AS f FROM visits ORDER BY id
+----
+id int64  a int64  b int64  c int64  d int64  e list<item: utf8>  f float64
+1         42       42       2        2        []                  1.5
+2         NULL     42       1        4        NULL                1.5
+3         NULL     42       0        6        NULL                1.5
+4         NULL     42       0        6        NULL                NULL
+5         40       42       1        4        [NULL, "c"]         -2.5
+6         NULL     42       1        1        ["a", "b"]          -1.0
+7         NULL     40       2        2        ["a", "b"]          -0.16666666666666666
+
+query
+SELECT id, before, shop.note FROM (SELECT *, lag(shop.size) OVER (ORDER BY id) AS before FROM visits) w WHERE before = 42 OR shop.size = 7 ORDER BY id
+----
+id int64  before int64  note utf8
+3         42            closed
+6         42            ""
+
+query
+SELECT a.id, lag(b.shop.size) OVER (PARTITION BY a.shop.note ORDER BY a.id, b.id) AS before, sum(a.shop.size) OVER (ORDER BY a.id, b.id ROWS 1 PRECEDING)::BIGINT AS s FROM visits a LEFT JOIN visits b ON a.shop.size = b.shop.size ORDER BY a.id, b.id
+----
+id int64  before int64  s int64
+1         NULL          40
+1         40            80
+2         NULL          82
+2         42            84
+3         NULL          42
+4         42            NULL
+5         40            42
+5         42            84
+6         NULL          49
+7         42            47
+7         40            80
+
+# Whether a struct in a struct in a struct is there, with and without a value of the others.
+statement ok
+CREATE TABLE deep AS
+SELECT * FROM (VALUES
+  (1, {'a': 4, 'w': {'b': 'x', 'w': {'x': 1.5, 'l': [1], 'z': 'p'}}}),
+  (2, {'a': 5, 'w': {'b': 'y', 'w': NULL}}),
+  (3, {'a': NULL, 'w': NULL}),
+  (4, NULL),
+  (5, {'a': 2, 'w': {'b': NULL, 'w': {'x': NULL, 'l': NULL, 'z': NULL}}})) AS v(id, s)
+
+query
+SELECT count(*) AS n FROM deep WHERE s.w.w IS NOT NULL
+----
+n int64
+2
+
+query
+SELECT id, s.w.b AS b, s.w.w IS NULL AS none FROM deep WHERE s.w.w IS NOT NULL OR s.a > 3 ORDER BY id
+----
+id int64  b utf8  none boolean
+1         x       false
+2         y       true
+5         NULL    false
+
+query
+SELECT count(s.w.w.x) AS x, count(s.w.w) AS w, count(*) AS n FROM deep WHERE s.w.w IS NOT NULL AND s.a > 3
+----
+x int64  w int64  n int64
+1        1        1
+
+query
+SELECT count(*) AS n, count(q.w.w) AS w FROM (SELECT s AS q, id FROM deep ORDER BY id LIMIT 4) v WHERE q.w IS NOT NULL
+----
+n int64  w int64
+2        1
+
+# Aggregates with a condition or an order of their own, quantiles, and the first row of each group.
+query
+SELECT shop.note AS note, max(shop.size) FILTER (WHERE shop.at.x > 0) AS m, string_agg(shop.size::VARCHAR, '-' ORDER BY shop.at.x DESC NULLS LAST, id) AS sizes, first(shop.at.x ORDER BY id DESC) AS last_x, arg_max(shop.size, id) AS newest, median(shop.size) AS middle, quantile_disc(shop.at.x, 0.5) AS x
+FROM (SELECT * FROM visits UNION ALL SELECT id + 7, shop FROM visits) v GROUP BY shop.note ORDER BY shop.note NULLS LAST
+----
+note utf8  m int64  sizes utf8         last_x decimal128(2, 1)  newest int64  middle float64  x decimal128(2, 1)
+""         7        7-7                0.5                      7             7.0             0.5
+closed     NULL     NULL               NULL                     NULL          NULL            NULL
+corner     40       40-40-40-40-42-42  1.5                      40            40.0            1.5
+NULL       NULL     42-42              NULL                     42            42.0            NULL
+
+query
+SELECT DISTINCT ON (shop.size) shop.size AS size, id, shop.note AS note FROM (SELECT * FROM visits ORDER BY id LIMIT 6) v ORDER BY shop.size, shop.at.x DESC NULLS LAST, id
+----
+size int64  id int64  note utf8
+7           6         ""
+40          1         corner
+42          5         corner
+NULL        3         closed
+
+# One struct under two names, whose field each of them gives.
+query
+SELECT v.id, v.a.size AS x, v.b.size AS y, w.shop.note AS note FROM (SELECT id, shop AS a, shop AS b FROM visits WHERE id < 4 UNION ALL SELECT id, shop, shop FROM visits WHERE id > 5) v LEFT JOIN visits w ON v.id = w.id AND v.a.size + v.b.size < 85 ORDER BY v.id
+----
+id int64  x int64  y int64  note utf8
+1         40       40       corner
+2         42       42       NULL
+3         NULL     NULL     NULL
+6         7        7        ""
+7         40       40       corner
+
+query
+SELECT v.id, v.a.size AS x, v.b.size AS y, v.e, w.shop.note AS note FROM (SELECT * FROM (SELECT id, shop AS a, shop AS b, unnest([1, 2]) AS e FROM (SELECT * FROM visits UNION ALL SELECT * FROM visits WHERE id = 1) u) t ORDER BY id DESC, e LIMIT 5) v
+  LEFT JOIN visits w ON v.id = w.id AND v.a.size = v.b.size ORDER BY v.id, v.e
+----
+id int64  x int64  y int64  e int64  note utf8
+5         42       42       1        corner
+6         7        7        1        ""
+6         7        7        2        ""
+7         40       40       1        corner
+7         40       40       2        corner

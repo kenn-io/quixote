@@ -1,0 +1,1057 @@
+# Daily prices count from the end of their day: the closing price of 1 November 2024 is known when that day has ended in New York.
+statement ok
+CREATE TABLE daily AS SELECT * FROM (VALUES
+  ('A', DATE '2024-10-31', 10.0::DOUBLE), ('A', DATE '2024-11-01', 11.0), ('A', DATE '2024-11-03', 13.0), ('A', DATE '2024-11-04', 14.0), ('B', DATE '2024-11-01', 21.0)) AS t(sym, day, close)
+
+# The clocks went back on 3 November at 06:00Z, so that day has 25 hours and ends at 05:00Z.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES
+  (1::BIGINT, 'A', TIMESTAMPTZ '2024-11-01 13:30:00Z', 10.5::DOUBLE),  -- in the morning of the 1st
+  (2, 'A', TIMESTAMPTZ '2024-11-02 03:59:59.999999Z', 11.5),           -- the last moment of the 1st
+  (3, 'A', TIMESTAMPTZ '2024-11-02 04:00:00Z', 11.6),                  -- the first moment of the 2nd
+  (4, 'A', TIMESTAMPTZ '2024-11-04 04:59:59Z', 12.5),                  -- still the 3rd, in its 25th hour
+  (5, 'A', TIMESTAMPTZ '2024-11-04 05:00:00Z', 13.5),                  -- the 4th
+  (6, 'B', TIMESTAMPTZ '2024-11-01 13:30:00Z', 20.5), (7, 'B', TIMESTAMPTZ '2024-12-24 13:30:00Z', 25.0)) AS t(id, sym, ts, price)
+
+# The close of the day before, or of the last day that has one. A trade never sees the close of its own day.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  let before_today = last(daily of sym before date(ts, "America/New_York"))
+  keep id
+  day   = before_today.day
+  close = before_today.close
+  keep only id, day, close
+----
+id int64  day date32?  close float64?
+1         2024-10-31   10.0
+2         2024-10-31   10.0
+3         2024-11-01   11.0
+4         2024-11-01   11.0
+5         2024-11-03   13.0
+6         NULL         NULL
+7         2024-11-01   21.0
+
+query
+SELECT t.id, max(d.day) AS day, arg_max(d.close, d.day) AS close FROM trades AS t LEFT JOIN daily AS d ON t.sym = d.sym AND (t.ts AT TIME ZONE 'America/New_York')::DATE > d.day GROUP BY t.id ORDER BY t.id
+----
+id int64  day date32  close float64
+1         2024-10-31  10.0
+2         2024-10-31  10.0
+3         2024-11-01  11.0
+4         2024-11-01  11.0
+5         2024-11-03  13.0
+6         NULL        NULL
+7         2024-11-01  21.0
+
+# The same, said by when a row is known: at the end of its day.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  close = last(daily of sym known by ts).close
+  keep only id, close
+----
+id int64  close float64?
+1         10.0
+2         10.0
+3         11.0
+4         11.0
+5         13.0
+6         NULL
+7         21.0
+
+query
+SELECT t.id, arg_max(d.close, d.day) AS close FROM trades AS t LEFT JOIN daily AS d ON t.sym = d.sym AND t.ts >= (d.day + INTERVAL 1 DAY)::TIMESTAMP AT TIME ZONE 'America/New_York' GROUP BY t.id ORDER BY t.id
+----
+id int64  close float64
+1         10.0
+2         10.0
+3         11.0
+4         11.0
+5         13.0
+6         NULL
+7         21.0
+
+# Published two hours after the day: then the first trade of the 2nd does not have the close of the 1st.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+  known day + 2 h
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  close = last(daily of sym known by ts).close
+  keep only id, close
+----
+id int64  close float64?
+1         10.0
+2         10.0
+3         10.0
+4         11.0
+5         11.0
+6         NULL
+7         21.0
+
+query
+SELECT t.id, arg_max(d.close, d.day) AS close FROM trades AS t LEFT JOIN daily AS d ON t.sym = d.sym AND t.ts >= (d.day + INTERVAL 1 DAY)::TIMESTAMP AT TIME ZONE 'America/New_York' + INTERVAL 2 HOUR GROUP BY t.id ORDER BY t.id
+----
+id int64  close float64
+1         10.0
+2         10.0
+3         10.0
+4         11.0
+5         11.0
+6         NULL
+7         21.0
+
+# Days made of trades, and the day before of each.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table days: each group of trades by sym, day = date(ts, "America/New_York")
+  high = max(price)
+
+table result: each row of trades
+  keep id
+  high_before = last(days of sym before date(ts, "America/New_York")).high
+  keep only id, high_before
+----
+id int64  high_before float64?
+1         NULL
+2         NULL
+3         11.5
+4         11.6
+5         12.5
+6         NULL
+7         20.5
+
+query
+SELECT t.id, arg_max(d.high, d.day) AS high_before FROM trades AS t LEFT JOIN (SELECT sym, (ts AT TIME ZONE 'America/New_York')::DATE AS day, max(price) AS high FROM trades GROUP BY ALL) AS d ON t.sym = d.sym AND (t.ts AT TIME ZONE 'America/New_York')::DATE > d.day GROUP BY t.id ORDER BY t.id
+----
+id int64  high_before float64
+1         NULL
+2         NULL
+3         11.5
+4         11.6
+5         12.5
+6         NULL
+7         20.5
+
+# The close of the same day is known only when the day has ended.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  close = last(daily of sym through date(ts, "America/New_York")).close
+----
+line 11, column 11: 'close' is not known yet when its row is (at ts): it uses rows of 'daily' that can become known up to 25 h after this row
+    write `last(daily of sym before date(ts, "America/New_York"))`, or write `hindsight close = …` if that is meant
+
+# A day without a place has no end, so nobody knows when its row is there.
+program error Invalid
+input daily
+  series sym : text
+  time day : date
+  close : float
+
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  close = last(daily of sym before date(ts, "America/New_York")).close
+----
+line 3, column 14: nobody knows when this day has ended without its place
+    write for example `time day : date in "America/New_York"`
+
+# The day in Tokyo is another one.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  close = last(daily of sym before date(ts, "Asia/Tokyo")).close
+----
+line 11, column 36: 'daily.day' is a day in America/New_York, and this is one in Asia/Tokyo
+    a day begins and ends elsewhere at another time
+
+# In St. John's the clocks once went back from 00:01 to 23:01, so that the 28th of October 2006 came back after the 29th had begun.
+statement ok
+CREATE TABLE north AS SELECT * FROM (VALUES ('A', DATE '2006-10-27', 27.0::DOUBLE), ('A', DATE '2006-10-28', 28.0), ('A', DATE '2006-10-29', 29.0)) AS t(sym, day, close)
+
+statement ok
+CREATE TABLE ships AS SELECT * FROM (VALUES
+  (1::BIGINT, 'A', TIMESTAMPTZ '2006-10-29 02:29:59Z'),  -- 23:59:59 on the 28th
+  (2, 'A', TIMESTAMPTZ '2006-10-29 02:30:30Z'),          -- 00:00:30 on the 29th, for the first time
+  (3, 'A', TIMESTAMPTZ '2006-10-29 02:31:30Z'),          -- 23:01:30 on the 28th again
+  (4, 'A', TIMESTAMPTZ '2006-10-29 03:30:00Z'),          -- 00:00 on the 29th, for the second time
+  (5, 'A', TIMESTAMPTZ '2006-10-30 03:30:00Z')) AS t(id, sym, ts)
+
+program error Invalid
+input north
+  series sym : text
+  time day : date in "America/St_Johns"
+  close : float
+
+input ships
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of ships
+  close = last(north of sym before date(ts, "America/St_Johns")).close
+----
+line 12, column 11: 'close' is not known yet when its row is (at ts): it uses rows of 'north' that can become known up to 2 h after this row
+    a day in America/St_Johns can come back for 2 h after it seemed over: write `known by ts`
+
+# What is known two hours after the row is.
+program
+input north
+  series sym : text
+  time day : date in "America/St_Johns"
+  close : float
+
+input ships
+  key id : int
+  series sym : text
+  time ts : instant
+  known ts + 2 h
+
+table result: each row of ships
+  keep id
+  day   = date(ts, "America/St_Johns")
+  close = last(north of sym before date(ts, "America/St_Johns")).close
+  keep only id, day, close
+----
+id int64  day date32  close float64?
+1         2006-10-28  27.0
+2         2006-10-29  28.0
+3         2006-10-28  27.0
+4         2006-10-29  28.0
+5         2006-10-30  29.0
+
+# By the moment itself: the 28th has ended only when it does not come back.
+program
+input north
+  series sym : text
+  time day : date in "America/St_Johns"
+  close : float
+
+input ships
+  key id : int
+  series sym : text
+  time ts : instant
+
+table result: each row of ships
+  keep id
+  close  = last(north of sym known by ts).close
+  earlier = last(north of sym before 2006-10-29 known by ts).close
+  keep only id, close, earlier
+----
+id int64  close float64?  earlier float64?
+1         27.0            27.0
+2         27.0            27.0
+3         27.0            27.0
+4         28.0            28.0
+5         29.0            28.0
+
+# Weeks and months of days: they are known when their last day has ended. Trade 5 comes at that moment of the week before.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table weeks: each group of daily by sym, week = floor(day, 1 week)
+  most = max(close)
+
+table months: each group of trades by sym, month = floor(ts, 1 month, "America/New_York")
+  n = count()
+
+table result: each row of trades
+  keep id
+  week  = last(weeks of sym known by ts).most
+  month = last(months of sym known by ts).n
+  start = last(daily of sym before floor(date(ts, "America/New_York"), 1 month)).close
+  exact = last(daily of sym at date(ts, "America/New_York") - 1 day).close
+  keep only id, week, month, start, exact
+----
+id int64  week float64?  month int64?  start float64?  exact float64?
+1         NULL           NULL          10.0            10.0
+2         NULL           NULL          10.0            10.0
+3         NULL           NULL          10.0            11.0
+4         NULL           NULL          10.0            NULL
+5         13.0           NULL          10.0            13.0
+6         NULL           NULL          NULL            NULL
+7         21.0           1             21.0            NULL
+
+# Along the days.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+table result: each row of daily
+  keep close
+  former = prior(close)
+  mean_2 = mean(last 2 rows of close)
+  most   = max(history of close)
+  since  = day - prior(day)
+----
+sym utf8  day date32  close float64  former float64?  mean_2 float64?  most float64  since int64?
+A         2024-10-31  10.0           NULL             NULL             10.0          NULL
+A         2024-11-01  11.0           10.0             10.5             11.0          1
+A         2024-11-03  13.0           11.0             12.0             13.0          2
+A         2024-11-04  14.0           13.0             13.5             14.0          1
+B         2024-11-01  21.0           NULL             NULL             21.0          NULL
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+table result: each row of daily
+  m = mean(last 48 h of close)
+----
+line 7, column 12: 'day' is a day, and days are not all of one length
+    count rows, as in `last 5 rows of`
+
+# A year counts as one day at least.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+table result: each row of daily
+  x = last(daily of sym through day - 1 year + 372 days).close
+----
+line 7, column 7: 'x' is not known yet when its row is (at day): it uses rows of 'daily' that can become known up to 9300 h after this row
+
+# And 29 days taken away, too.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = last(trades of sym through midnight(date(ts, "America/New_York") - 29 days, "America/New_York") + 725 h).price
+----
+line 8, column 7: 'x' is not known yet when its row is (at ts): it uses rows of 'trades' that can become known up to 725 h after this row
+
+# A day can have 23 hours, so -1 of them is not a day of 25 hours back. Nothing makes a number of days that is below 0.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = last(daily of sym before date(ts, "America/New_York") + -1 day).close
+----
+line 13, column 63: a minus is for numbers, and this is period
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = last(daily of sym before date(ts, "America/New_York") - -1 * 1 day).close
+----
+line 13, column 66: int * period has no meaning
+
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = last(daily of sym before date(ts, "America/New_York") + -1 * 1 day).close
+----
+line 13, column 66: int * period has no meaning
+
+program error Invalid
+parameter n : int = -1
+
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = last(daily of sym before date(ts, "America/New_York") + n * 1 day).close
+----
+line 15, column 65: int * period has no meaning
+
+# The beginning of a day in another place has no bound: these are two zones.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  x = last(trades of sym before midnight(date(ts, "Asia/Tokyo"), "America/Los_Angeles")).price
+----
+line 8, column 42: this is a day in Asia/Tokyo, and not in America/Los_Angeles
+    `date(d)` is d without its time zone
+
+# A date without a place has no end, whatever it was made from.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  series sym : text
+  time ts : instant
+
+table result: each row of trades
+  close = last(daily of sym before least(date(ts, "America/New_York") - 1 day, 2099-01-01)).close
+----
+line 11, column 11: 'close' is not known yet when its row is (at ts): the rows of 'daily' have no end in time that can be compared with this row
+
+# The first day of a week is known, and what the week will have is not.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  series sym : text
+  time ts : instant
+
+table weeks: each group of daily by sym, week = floor(day, 1 week)
+  most = max(close)
+
+table result: each row of trades
+  most = last(weeks of sym before date(ts, "America/New_York")).most
+----
+line 14, column 10: 'most' is not known yet when its row is (at ts): it uses rows of 'weeks' that can become known up to 150 h after this row
+    a row of 'weeks' is known at the end of its week: write `known by ts` at the end of the cut
+
+# The closing price at four in the afternoon is not there in the morning.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  close = last(trades of sym through instant(date(ts, "America/New_York"), 16:00, "America/New_York")).price
+----
+line 9, column 11: 'close' is not known yet when its row is (at ts): it uses rows of 'trades' that can become known up to 25 h after this row
+    write `last(trades of sym through ts)`, or write `hindsight close = …` if that is meant
+
+# With `known by ts` it is the last price up to half past nine that is there by then.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  close = last(trades of sym through instant(date(ts, "America/New_York"), 09:30, "America/New_York") known by ts).id
+  keep only id, close
+----
+id int64  close int64?
+1         1
+2         1
+3         3
+4         3
+5         5
+6         6
+7         7
+
+# The beginning of the next day has not come.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  next = last(trades of sym before midnight(date(ts, "America/New_York") + 1 day, "America/New_York")).price
+----
+line 9, column 10: 'next' is not known yet when its row is (at ts): it uses rows of 'trades' that can become known up to 50 h after this row
+    write `last(trades of sym through ts)`, or write `hindsight next = …` if that is meant
+
+# The beginning of this one has. So these are the trades before today.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  earlier = last(trades of sym before midnight(date(ts, "America/New_York"), "America/New_York")).id
+  same    = last(trades of sym before floor(ts, 1 day, "America/New_York")).id
+  keep only id, earlier, same
+----
+id int64  earlier int64?  same int64?
+1         NULL            NULL
+2         NULL            NULL
+3         2               2
+4         3               3
+5         4               4
+6         NULL            NULL
+7         6               6
+
+# A month is no number of days, so nothing is said of a day so much later.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  x = last(daily of sym before date(ts, "America/New_York") + 1 month).close
+----
+line 14, column 7: 'x' is not known yet when its row is (at ts): the rows of 'daily' have no end in time that can be compared with this row
+    write `last(daily of sym before date(ts, "America/New_York"))`, or write `hindsight x = …` if that is meant
+
+# The day of a row that was found is as late as the cut that found it.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  let last_one = last(daily of sym through date(ts, "America/New_York") known by ts)
+  again = last(daily of sym through last_one.day).close
+----
+line 15, column 11: 'again' is not known yet when its row is (at ts): it uses rows of 'daily' that can become known up to 25 h after this row
+    write `last(daily of sym before date(ts, "America/New_York"))`, or write `hindsight again = …` if that is meant
+
+# A day that lost its place has no end either.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  close = last(daily of sym before date(date(ts, "America/New_York"))).close
+----
+line 14, column 11: 'close' is not known yet when its row is (at ts): the rows of 'daily' have no end in time that can be compared with this row
+    write `last(daily of sym before date(ts, "America/New_York"))`, or write `hindsight close = …` if that is meant
+
+# The same for a week of trades. The longest one has 169 hours, and the rule takes each day for as long as the longest one.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table weeks: each group of trades by sym, week = floor(ts, 1 week, "America/New_York")
+  n = count()
+
+table result: each row of trades
+  keep id
+  n = last(weeks of sym through ts).n
+----
+line 12, column 7: 'n' is not known yet when its row is (at ts): it uses rows of 'weeks' that can become known up to 175 h after this row
+    a row of 'weeks' is known at the end of its week: write `known by ts` at the end of the cut, or write `hindsight n = …` if that is meant
+
+# The case of the letters in the name of a zone does not matter: these are the same weeks, and they are known at the same time.
+program
+input daily
+  series sym : text
+  time day : date in "america/new_york"
+
+input trades
+  series sym : text
+  time ts : instant
+
+table by_day: each group of daily by sym, week = floor(day, 1 week)
+  days = count()
+
+table result: each group of trades by sym, week = floor(ts, 1 week, "AMERICA/New_York")
+  trades = count()
+  days  = by_day[sym, date(week, "America/New_York")].days
+  known = last(by_day of sym known by midnight(date(week, "America/New_York") + 1 week, "America/New_York")).days
+----
+sym utf8  week timestamp(ns, UTC)  trades int64  days int64?  known int64?
+A         2024-10-28 04:00:00+00   4             3            3
+A         2024-11-04 05:00:00+00   1             1            1
+B         2024-10-28 04:00:00+00   1             1            1
+B         2024-12-23 05:00:00+00   1             NULL         1
+
+# One row by its key. The day before is over.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table days: each group of trades by sym, day = date(ts, "America/New_York")
+  close = last(price)
+
+table result: each row of trades
+  keep id
+  close = days[sym, date(ts, "America/New_York") - 1 day].close
+  keep only id, close
+----
+id int64  close float64?
+1         NULL
+2         NULL
+3         11.5
+4         11.6
+5         12.5
+6         NULL
+7         NULL
+
+# The day itself is not.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table days: each group of trades by sym, day = date(ts, "America/New_York")
+  close = last(price)
+
+table result: each row of trades
+  keep id
+  close = days[sym, date(ts, "America/New_York")].close
+----
+line 12, column 11: 'close' is not known yet when its row is (at ts): it uses rows of 'days' that can become known up to 25 h after this row
+    write `days[sym, day] before date(ts, "America/New_York")`, or write `hindsight close = …` if that is meant
+
+# Only if it is known by then, and that is never so for the day of a trade.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table days: each group of trades by sym, day = date(ts, "America/New_York")
+  close = last(price)
+
+table result: each row of trades
+  keep id
+  let today = days[sym, date(ts, "America/New_York")] known by ts
+  close = today.close
+  keep only id, close
+----
+id int64  close float64?
+1         NULL
+2         NULL
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+7         NULL
+
+# Totals over the days that have ended.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each row of trades
+  keep id
+  let days  = daily of sym before date(ts, "America/New_York")
+  let there = daily of sym known by ts
+  n    = count(days)
+  high = max(there.close)
+  keep only id, n, high
+----
+id int64  n int64  high float64?
+1         1        10.0
+2         1        10.0
+3         2        11.0
+4         2        11.0
+5         3        13.0
+6         0        NULL
+7         1        21.0
+
+# The rows of one day are all there when it has ended, so the largest of them is known then.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+table highest: each row of daily
+  keep day, close
+  sort by close down
+  first 1 row for each day
+  keep only sym, day, close
+----
+sym utf8  day date32  close float64
+B         2024-11-01  21.0
+A         2024-11-04  14.0
+A         2024-11-03  13.0
+A         2024-10-31  10.0
+
+query
+SELECT arg_max(sym, close) AS sym, day, max(close) AS close FROM daily GROUP BY day ORDER BY close DESC
+----
+sym utf8  day date32  close float64
+B         2024-11-01  21.0
+A         2024-11-04  14.0
+A         2024-11-03  13.0
+A         2024-10-31  10.0
+
+# Days made of moments have an order too. `prior` is the day before of the same symbol that has trades.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym, day = date(ts, "America/New_York")
+  low  = min(price)
+  than = low - prior(low)
+----
+sym utf8  day date32  low float64  than float64?
+A         2024-11-01  10.5         NULL
+A         2024-11-02  11.6         1.0999999999999996
+A         2024-11-03  12.5         0.9000000000000004
+A         2024-11-04  13.5         1.0
+B         2024-11-01  20.5         NULL
+B         2024-12-24  25.0         4.5
+
+# In Tokyo it is tomorrow already, while the day in New York still goes on. So a day that lost its place is no time of the groups.
+program error NotImplemented
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table days: each group of trades by sym, day = date(date(ts, "America/New_York"))
+  low = min(price)
+
+table result: each row of trades
+  low = last(days of sym before date(ts, "Asia/Tokyo")).low
+----
+line 11, column 14: a lookup into a table without a time is not supported yet
+    a group key made from the time puts them in order, such as `day = date(ts, "America/New_York")`
+
+program error NotImplemented
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table weeks: each group of daily by sym, week = date(floor(day, 1 week))
+  most = max(close)
+
+table result: each row of trades
+  most = last(weeks of sym known by ts).most
+----
+line 16, column 15: a lookup into a table without a time is not supported yet
+    a group key made from the time puts them in order, such as `week = floor(day, 1 week)`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym, time day = date(date(ts, "America/New_York"))
+  low = min(price)
+----
+line 7, column 49: nobody knows when this day has ended without its place
+    write for example `time day = date(…, "America/New_York")`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table result: each group of trades by sym, day = date(date(ts, "America/New_York"))
+  low  = min(price)
+  than = low - prior(low)
+----
+line 9, column 16: the rows of 'result' have no order
+    `prior` needs one: a group key made from the time puts them in order, such as `day = date(ts, "America/New_York")`
+
+# The key of a row is no way around it.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table days: each group of trades by sym, day = date(date(ts, "America/New_York"))
+  low = min(price)
+
+table result: each row of trades
+  low = days[sym, date(ts, "Asia/Tokyo") - 1 day].low
+----
+line 11, column 3: 'low' is not known yet when its row is (at ts): 'days' is complete only at the end of the data
+    write `hindsight low = …` if that is meant
+
+# The longest delay is 292 years. A week can reach into the next month, and if its days make the delay longer than that, the program is refused. It must not
+# come out short, or a trade would see a month that still goes on.
+program error Invalid
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+  known day + 2562000 h
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table weeks: each group of daily by sym, week = floor(day, 1 week)
+  most = max(close)
+
+table months: each group of weeks by sym, month = floor(week, 1 month)
+  most = max(most)
+
+table result: each row of trades
+  most = last(months of sym through date(ts, "America/New_York")).most
+----
+line 16, column 43: a group would be known more than 292 years after its beginning
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table bars: each group of trades by sym, bar = floor(ts, 2562000 h)
+  high = max(price)
+
+table weeks: each group of bars by sym, week = floor(bar, 1 week, "America/New_York")
+  high = max(high)
+
+table months: each group of weeks by sym, month = floor(week, 1 month, "America/New_York")
+  high = max(high)
+----
+line 13, column 43: a group would be known more than 292 years after its beginning
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table bars: each group of trades by sym, bar = floor(ts, 2562000 h)
+  high = max(price)
+
+table days: each group of bars by sym, day = date(bar, "America/New_York")
+  high = max(high)
+
+table weeks: each group of days by sym, week = floor(day, 1 week)
+  high = max(high)
+
+table years: each group of weeks by sym, year = floor(week, 1 year)
+  high = max(high)
+----
+line 16, column 42: a group would be known more than 292 years after its beginning
+
+# This still fits, and nobody knows such a month.
+program
+input daily
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+  known day + 2561000 h
+
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+
+table weeks: each group of daily by sym, week = floor(day, 1 week)
+  most = max(close)
+
+table months: each group of weeks by sym, month = floor(week, 1 month)
+  most = max(most)
+
+table result: each row of trades
+  keep id
+  most = last(months of sym known by ts).most
+  keep only id, most
+----
+id int64  most float64?
+1         NULL
+2         NULL
+3         NULL
+4         NULL
+5         NULL
+6         NULL
+7         NULL
+
+# A trade without a time often has the time 0. It finds nothing, and is no error for the others. Then the delay of a table goes back to
+# a moment before all days that a time zone is known for.
+statement ok
+CREATE TABLE prices AS SELECT * FROM (VALUES ('A', DATE '1970-01-01', 0.5::DOUBLE), ('A', DATE '2024-01-31', 1.0), ('A', DATE '2024-02-29', 2.0)) AS t(sym, day, close)
+
+statement ok
+CREATE TABLE orders AS SELECT * FROM (VALUES (1::BIGINT, 'A', TIMESTAMPTZ '1970-01-01 00:00:00Z'), (2, 'A', TIMESTAMPTZ '1970-01-20 15:00:00Z'), (3, 'A', TIMESTAMPTZ '2024-03-10 16:00:00Z')) AS t(id, sym, ts)
+
+program
+input prices
+  series sym : text
+  time day : date in "America/New_York"
+  close : float
+  known day + 2 h
+
+input orders
+  key id : int
+  series sym : text
+  time ts : instant
+
+table monthly: each group of prices by sym, month = floor(day, 1 month)
+  total = sum(close)
+
+table result: each row of orders
+  keep id
+  close = last(prices of sym known by ts).close
+  month = last(monthly of sym known by ts).total
+  keep only id, close, month
+----
+id int64  close float64?  month float64?
+1         NULL            NULL
+2         0.5             NULL
+3         2.0             2.0

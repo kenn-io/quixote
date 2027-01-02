@@ -25,36 +25,37 @@ def table(text=pa.string()):
     })
 
 
-@pytest.mark.parametrize("text", [pa.string(), pa.large_string()], ids=str)
-def test_views_of_the_input(session, text):
-    out = pa.table(session.from_arrow(table(text)).select(
-        s.trim("x").alias("both"), s.ltrim(c).alias("left"), s.rtrim(qe.lit("x")).alias("right"),
-        s.slice(2, -2).alias("inner"), s.slice(-2).alias("tail"), s.slice(i, i).alias("one"),
-        s.substr(-2, 1).alias("near_end"), s.substr(i, 2).alias("from_i"), s.substr(2).alias("rest"),
-    ).collect())
-    assert set(out.schema.types) == {text}
-    assert out.to_pydict() == {
-        "both": ["hello", "hi", "日本語日", "éaé", "", None],
-        "left": ["ello", "hixx", "本語日", "aé", "", None],
-        "right": ["hello", "xxhi", "日本語日", "éaé", "", None],
-        "inner": ["ell", "xhix", "本語", "a", "", None],
-        "tail": ["lo", "xx", "語日", "aé", "", None],
-        "one": ["e", "x", "", "é", "", None],
-        "near_end": ["l", "x", "語", "a", "", None],
-        "from_i": ["el", "xx", "日", "éa", "", None],
-        "rest": ["ello", "xhixx", "本語日", "aé", "", None],
-    }
+def test_views_of_the_input(session, subtests):
+    for text in [pa.string(), pa.large_string()]:
+        with subtests.test(text=str(text)):
+            out = pa.table(session.from_arrow(table(text)).select(
+                s.trim("x").alias("both"), s.ltrim(c).alias("left"), s.rtrim(qe.lit("x")).alias("right"),
+                s[1:-1].alias("inner"), s[-2:].alias("tail"), s[i:i + 1].alias("one"),
+                s.substr(-2, 1).alias("near_end"), s.substr(i, 2).alias("from_i"), s.substr(2).alias("rest"),
+            ).collect())
+            assert set(out.schema.types) == {text}
+            assert out.to_pydict() == {
+                "both": ["hello", "hi", "日本語日", "éaé", "", None],
+                "left": ["ello", "hixx", "本語日", "aé", "", None],
+                "right": ["hello", "xxhi", "日本語日", "éaé", "", None],
+                "inner": ["ell", "xhix", "本語", "a", "", None],
+                "tail": ["lo", "xx", "語日", "aé", "", None],
+                "one": ["l", "x", "日", "a", "", None],
+                "near_end": ["l", "x", "語", "a", "", None],
+                "from_i": ["el", "xx", "日", "éa", "", None],
+                "rest": ["ello", "xhixx", "本語日", "aé", "", None],
+            }
 
 
 def test_null_and_unsigned_bounds(session):
-    out = pa.table(session.from_arrow(table()).select(s.slice(1, n).alias("x"), s.substr(1, n).alias("y")).collect())
+    out = pa.table(session.from_arrow(table()).select(s[:n].alias("x"), s.substr(1, n).alias("y")).collect())
     assert out["x"].to_pylist() == out["y"].to_pylist() == ["hel", "x", "日本", None, "", None]
 
 
 def test_extreme_positions(session):
     low, high = -(2**63), 2**63 - 1
     out = pa.table(session.from_arrow(pa.table({"s": ["héllo"], "low": [low], "high": [high]})).select(
-        s.slice(low, high).alias("all"), s.slice(high, high).alias("none"), s.slice(qe.col("low"), 2).alias("two"),
+        s[low:high].alias("all"), s[high:high].alias("none"), s[qe.col("low"):2].alias("two"),
         s.substr(low).alias("whole"), s.substr(qe.col("low")).alias("from_low"), s.substr(low, high).alias("before"), s.substr(2, high).alias("rest"),
         s.substr(qe.col("high"), qe.col("low")).alias("back"), s.substr(qe.lit(2), qe.col("low")).alias("first"),
     ).collect()).to_pylist()
@@ -83,30 +84,31 @@ def test_built_text_is_copied_out_of_reused_buffers(session):
     rows = 20_000
     batch = pa.table({"s": [f"xx{k}é{k % 7}xx" for k in range(rows)]})
     out = pa.table(session.from_arrow(batch).select(
-        s.concat("x").trim("x").slice(-3).upper().alias("a"), s.trim("x").md5().hex().slice(1, 4).alias("b"),
+        s.concat("x").trim("x")[-3:].upper().alias("a"), s.trim("x").md5().hex()[:4].alias("b"),
         # A view of built text stays readable while a sibling builds its own.
-        s.concat("x").trim("x").concat(s.upper()).alias("c"), s.md5().slice(1, 8).concat(s.trim("x").hex()).alias("d"),
-        s.concat("!").slice(3, 5).concat(s.concat("?").substr(-2)).alias("e"),
+        s.concat("x").trim("x").concat(s.upper()).alias("c"), s.md5()[:8].concat(s.trim("x").hex()).alias("d"),
+        s.concat("!")[2:5].concat(s.concat("?").substr(-2)).alias("e"),
     ).collect())
     whole = batch["s"].to_pylist()
-    assert out["c"].to_pylist() == [v.strip("x") + v.replace("x", "X") for v in whole]
+    assert out["c"].to_pylist() == [v.strip("x") + v.upper() for v in whole]
     assert out["d"].to_pylist() == [hashlib.md5(v.encode()).hexdigest()[:8] + v.strip("x").encode().hex().upper() for v in whole]
     assert out["e"].to_pylist() == [(v + "!")[2:5] + (v + "?")[-2:] for v in whole]
-    assert out["a"].to_pylist() == [f"xx{k}é{k % 7}"[-3:] for k in range(rows)]
+    assert out["a"].to_pylist() == [f"xx{k}É{k % 7}"[-3:] for k in range(rows)]
     assert out["b"].to_pylist() == [
         hashlib.md5(f"{k}é{k % 7}".encode()).hexdigest().encode().hex().upper()[:4] for k in range(rows)]
 
 
-@pytest.mark.parametrize("build, error", [
-    (lambda: qe.col("i").trim("x"), TypeError),
-    (lambda: s.trim(qe.col("i")), TypeError),
-    (lambda: s.slice(s, 2), TypeError),
-    (lambda: s.substr(1.5), TypeError),
-    (lambda: qe.col("d").hex(), TypeError),
-    (lambda: qe.col("i").md5(), TypeError),
-    (lambda: s.substr(1, -1), ValueError),
-])
-def test_text_expression_errors(session, build, error):
-    batch = table().append_column("d", pa.array([1.5] * len(S)))
-    with pytest.raises(error):
-        session.from_arrow(batch).select(build().alias("x")).collect()
+def test_text_expression_errors(session, subtests):
+    for build, error in [
+        (lambda: qe.col("i").trim("x"), TypeError),
+        (lambda: s.trim(qe.col("i")), TypeError),
+        (lambda: s[s:2], TypeError),
+        (lambda: s.substr(1.5), TypeError),
+        (lambda: qe.col("d").hex(), TypeError),
+        (lambda: qe.col("i").md5(), TypeError),
+        (lambda: s.substr(1, -1), ValueError),
+    ]:
+        with subtests.test(build=str(build), error=str(error)):
+            batch = table().append_column("d", pa.array([1.5] * len(S)))
+            with pytest.raises(error):
+                session.from_arrow(batch).select(build().alias("x")).collect()

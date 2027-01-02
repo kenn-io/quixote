@@ -1,0 +1,52 @@
+# INSERT and CREATE TABLE that fail change nothing.
+
+statement ok
+CREATE TABLE t (idx INTEGER, n BIGINT NOT NULL)
+
+statement error Invalid
+INSERT INTO t (idx, n) VALUES (1, NULL)
+----
+non-nullable
+
+statement error Invalid
+INSERT INTO t (idx) VALUES (1, 2)
+----
+1 target columns but its query returns 2
+
+statement error Invalid
+INSERT INTO t (idx, idx, n) VALUES (1, 1, 1)
+----
+listed twice
+
+statement error Invalid
+INSERT INTO t (nope, n) VALUES (1, 1)
+----
+unknown column
+
+statement error Invalid
+INSERT INTO missing VALUES (1)
+----
+does not exist
+
+query
+SELECT count(*) AS n FROM t
+----
+n int64
+0
+
+statement error Invalid
+CREATE TABLE bad (a INT, A INT)
+----
+duplicate column
+
+# DuckDB has primary keys here.
+skipif duckdb
+statement error NotImplemented
+CREATE TABLE bad (a INT PRIMARY KEY)
+----
+unsupported column constraint
+
+statement error Invalid
+CREATE TABLE bad (t TIMESTAMP(10))
+----
+precision must be 0 to 9

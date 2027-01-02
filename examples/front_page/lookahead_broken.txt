@@ -1,0 +1,2 @@
+Sancho error at line 12, column 10: 'high' is not known yet when its row is (at ts): it uses rows of 'bars' that can become known up to 5 min after this row
+    a row of 'bars' is known 5 min after its time: write `known by ts` at the end of the cut, or write `hindsight high = …` if that is meant

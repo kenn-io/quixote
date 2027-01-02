@@ -3,9 +3,11 @@
 #include "profile.h"
 #include "text_hash.h"
 #include "utf8.h"
+#include "file_error.h"
 #include "path_text.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -29,9 +31,17 @@ namespace {
 [[noreturn]] void WinError(const char* action, DWORD error = GetLastError()) {
   throw EngineError(ErrorCode::IO, std::string("spill ") + action + ": " + win32::ErrorText(error));
 }
+[[noreturn]] void DirectoryError(const char* action, const std::filesystem::path& directory, DWORD error) {
+  const std::error_code code(static_cast<int>(error), std::system_category());
+  throw FileError(code, std::string("spill ") + action + ": " + code.message(), PathText(directory));
+}
 HANDLE Native(SpillHandle file) { return reinterpret_cast<HANDLE>(file); }
 bool IsFull(DWORD error) { return error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL; }
 #else
+[[noreturn]] void DirectoryError(const char* action, const std::filesystem::path& directory, int error = errno) {
+  const std::error_code code(error, std::generic_category());
+  throw FileError(code, std::string("spill ") + action + ": " + code.message(), PathText(directory));
+}
 bool IsFull(int error) { return error == ENOSPC || error == EDQUOT; }
 #endif
 
@@ -72,7 +82,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
     throw EngineError(ErrorCode::Invalid, "spill directory contains a null character");
   std::error_code error;
   path_ = std::filesystem::absolute(path, error);
-  if (error) throw EngineError(ErrorCode::IO, "spill create directory: " + error.message());
+  if (error) DirectoryError("create directory", path, error.value());
   std::filesystem::path prefix = path_.root_path();
   for (const auto& part : path_.relative_path()) {
     prefix /= part;
@@ -81,7 +91,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
     if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) LinkError(prefix, path_);
   }
   std::filesystem::create_directories(path_, error);
-  if (error) throw EngineError(ErrorCode::IO, "spill create directory: " + error.message());
+  if (error) DirectoryError("create directory", path_, error.value());
   CloseHandle(Native(Create()));  // Check the same create operation used by queries.
 }
 SpillDirectory::~SpillDirectory() = default;
@@ -98,7 +108,7 @@ SpillHandle SpillDirectory::Create(bool* full) const {
     if (file == INVALID_HANDLE_VALUE) {
       const auto error = GetLastError();
       if (full) *full = IsFull(error);
-      if (error != ERROR_FILE_EXISTS) WinError("create", error);
+      if (error != ERROR_FILE_EXISTS) DirectoryError("create", path_, error);
       continue;
     }
     // A POSIX-style delete removes the name when the handle that requests it closes,
@@ -114,12 +124,12 @@ SpillHandle SpillDirectory::Create(bool* full) const {
   }
 }
 #else
-SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
+SpillDirectory::SpillDirectory(const std::filesystem::path& path) : path_(path) {
   if (path.native().find(char(0)) != std::string::npos)
     throw EngineError(ErrorCode::Invalid, "spill directory contains a null character");
   constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
   fd_ = open(path.is_absolute() ? "/" : ".", flags);
-  if (fd_ < 0) IoError("open directory");
+  if (fd_ < 0) DirectoryError("open directory", path);
   try {
     auto prefix = path.root_path();
     for (const auto& part : path.relative_path()) {
@@ -127,14 +137,14 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
       prefix /= part;
       int child = openat(fd_, part.c_str(), flags);
       if (child < 0 && errno == ENOENT) {
-        if (mkdirat(fd_, part.c_str(), 0700) < 0 && errno != EEXIST) IoError("create directory");
+        if (mkdirat(fd_, part.c_str(), 0700) < 0 && errno != EEXIST) DirectoryError("create directory", prefix);
         child = openat(fd_, part.c_str(), flags);
       }
       if (child < 0) {
-        const auto error = std::error_code(errno, std::generic_category());
+        const int error = errno;
         struct stat status;
         if (!fstatat(fd_, part.c_str(), &status, AT_SYMLINK_NOFOLLOW) && S_ISLNK(status.st_mode)) LinkError(prefix, path);
-        throw EngineError(ErrorCode::IO, "spill open directory: " + PathText(prefix) + ": " + error.message());
+        DirectoryError("open directory", prefix, error);
       }
       close(fd_);
       fd_ = child;
@@ -157,7 +167,7 @@ int SpillDirectory::Create(bool* full) const {
     if (fd < 0) {
       if (errno == EEXIST || errno == EINTR) continue;
       if (full) *full = IsFull(errno);
-      IoError("create");
+      DirectoryError("create", path_);
     }
     while (unlinkat(fd_, name, 0) < 0) {
       if (errno == EINTR) continue;
@@ -185,7 +195,7 @@ std::optional<SpillFile> SpillFile::TryCreate(const std::shared_ptr<MemoryLedger
 }
 SpillFile::SpillFile(SpillFile&& other) noexcept
     : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_),
-      size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)) {}
+      size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)), failure_(std::move(other.failure_)) {}
 SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
   if (this == &other) return *this;
   Discard();
@@ -194,6 +204,7 @@ SpillFile& SpillFile::operator=(SpillFile&& other) noexcept {
   profile_ = other.profile_;
   size_ = std::exchange(other.size_, 0);
   rows_ = std::exchange(other.rows_, 0);
+  failure_ = std::move(other.failure_);
   return *this;
 }
 SpillFile::~SpillFile() { Discard(); }
@@ -211,12 +222,12 @@ void SpillFile::Discard() noexcept {
 
 void SpillFile::Truncate(uint64_t size, uint64_t rows) {
   if (fd_ < 0 || size >= size_) return;
-#if defined(_WIN32)  // Each write says where it goes.
+#if defined(_WIN32)
   FILE_END_OF_FILE_INFO end;
   end.EndOfFile.QuadPart = static_cast<LONGLONG>(size);
   if (!SetFileInformationByHandle(Native(fd_), FileEndOfFileInfo, &end, sizeof(end))) WinError("truncate");
 #else
-  if (ftruncate(fd_, size) < 0 || lseek(fd_, size, SEEK_SET) < 0) IoError("truncate");
+  if (ftruncate(fd_, size) < 0) IoError("truncate");
 #endif
   ledger_->ReleaseSpill(size_ - size, profile_);
   size_ = size;
@@ -225,36 +236,55 @@ void SpillFile::Truncate(uint64_t size, uint64_t rows) {
 
 void SpillFile::Append(std::span<const std::byte> bytes) {
   if (bytes.empty()) return;
+  no_room_ = true;
+  ledger_->ReserveSpill(bytes.size(), optional_);
+  no_room_ = false;
+  size_ += WriteAt(size_, bytes, [&](bool full) { no_room_ = full; }, [&](uint64_t written) { size_ += written; });
+}
+
+uint64_t SpillFile::AppendShared(std::span<const std::byte> bytes, uint64_t rows) {
+  ledger_->ReserveSpill(bytes.size(), false);
+  std::atomic_ref size(size_);
+  const auto offset = size.fetch_add(bytes.size(), std::memory_order_relaxed);
+  // The file gives back what its size says.
+  WriteAt(offset, bytes, [](bool) {}, [&](uint64_t written) { size.fetch_sub(bytes.size() - written, std::memory_order_relaxed); });
+  std::atomic_ref(rows_).fetch_add(rows, std::memory_order_relaxed);
+  return offset;
+}
+
+// Writes bytes whose place on the disk is reserved. If that fails, it says whether the disk is full and how many are written.
+template <class Full, class Failed>
+uint64_t SpillFile::WriteAt(uint64_t offset, std::span<const std::byte> bytes, const Full& full, const Failed& failed) {
   ProfileScope io(profile_, nullptr, ProfilePhase::Spill);
   const auto reserved = bytes.size();
-  no_room_ = true;
-  ledger_->ReserveSpill(reserved, optional_);
-  no_room_ = false;
   while (!bytes.empty()) {
 #if defined(_WIN32)
     DWORD n = 0;
-    if (!win32::TransferAt(true, Native(fd_), size_, const_cast<std::byte*>(bytes.data()),
+    if (!win32::TransferAt(true, Native(fd_), offset, const_cast<std::byte*>(bytes.data()),
                            win32::Chunk(bytes.size()), &n) || !n) {
       const auto error = GetLastError();
       ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
-      no_room_ = IsFull(error);
+      failed(reserved - bytes.size());
+      full(IsFull(error));
       WinError("write", error);
     }
 #else
-    const auto n = write(fd_, bytes.data(), bytes.size());
+    const auto n = pwrite(fd_, bytes.data(), bytes.size(), off_t(offset));
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
-      no_room_ = n < 0 && IsFull(errno);
       const auto error = errno;
       ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
+      failed(reserved - bytes.size());
+      full(n < 0 && IsFull(error));
       errno = error;
       IoError("write");
     }
 #endif
-    size_ += n;
+    offset += n;
     bytes = bytes.subspan(n);
   }
   ledger_->FinishWrite(reserved, reserved, profile_);
+  return reserved;
 }
 
 void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
@@ -288,9 +318,11 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
 }
 
 void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) try {
+  if (file.failure_) std::rethrow_exception(file.failure_);
   WriteFrame(file, batch, budget);
 } catch (...) {
   file.Discard();
+  file.failure_ = std::current_exception();
   throw;
 }
 
@@ -310,24 +342,10 @@ bool SpillWriter::TryWrite(SpillFile& file, const Batch& batch, const std::share
   }
 }
 
-void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
-  FrameHash hash;
-  auto staging = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
-  size_t used = 0;
-  auto flush = [&] {
-    file.Append({staging.data(), used});
-    used = 0;
-  };
-  auto put = [&](std::span<const std::byte> bytes) {
-    hash.AddField(bytes);
-    if (bytes.empty()) return;
-    if (bytes.size() > staging.size() - used) flush();
-    if (bytes.size() >= staging.size()) file.Append(bytes);
-    else {
-      std::memcpy(staging.data() + used, bytes.data(), bytes.size());
-      used += bytes.size();
-    }
-  };
+namespace {
+// Calls `put` with the bytes of each field of a frame, one after the other. The checksum comes after them.
+template <class Put>
+void EachField(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, Put& put) {
   auto word = [&](uint64_t value) { put(std::as_bytes(std::span(&value, 1))); };
   const auto rows = batch.num_rows();
   word(magic);
@@ -335,7 +353,7 @@ void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::sha
   word(Columns(batch).size());
   auto buffer = [&](std::span<const std::byte> bytes) { word(bytes.size()); put(bytes); };
   auto bitmap = [&](const Buffer& source, uint64_t offset, uint64_t rows) {
-    const auto n = rows / 8 + (rows % 8 != 0);
+    const std::size_t n = CheckedSize(rows / 8 + (rows % 8 != 0));
     if (!source.size() || !n) { word(0); return; }
     auto bytes = std::span(source.data(), source.size()).subspan(offset / 8);
     const auto shift = offset % 8;
@@ -349,6 +367,8 @@ void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::sha
     buffer({packed.data(), n});
   };
   auto write = [&](auto& self, const Column& column, const Type& type, uint64_t skip, uint64_t rows) -> void {
+    if (Dictionary(column))
+      throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be spilled");
     const auto offset = column.offset + skip;
     word(column.value_width);
     bitmap(column.validity, offset, rows);
@@ -386,17 +406,91 @@ void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::sha
   };
   for (size_t c = 0; c < Columns(batch).size(); ++c)
     write(write, Columns(batch)[c], batch.schema().fields[c].type, 0, rows);
+}
+
+void HasWritten(const SpillFile& file, const std::shared_ptr<QueryBudget>& budget) {
+  if (file.keeps_others) return;
+  // Not before: there may be no room for a frame that the query can do without.
+  if (auto& on_disk = budget->state()->on_disk; !on_disk.load(std::memory_order_relaxed)) on_disk.store(true, std::memory_order_relaxed);
+}
+}  // namespace
+
+void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
+  FrameHash hash;
+  // Collects what is too short for a write of its own. A query writes to free memory, so this must not fail if other
+  // steps have taken all of it. Then a few bytes on the stack do.
+  std::array<std::byte, 512> few;
+  MutableBuffer more;
+  std::span<std::byte> staging = few;
+  try {
+    more = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
+    staging = {more.data(), more.size()};
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+  size_t used = 0;
+  auto flush = [&] {
+    file.Append({staging.data(), used});
+    used = 0;
+  };
+  auto put = [&](std::span<const std::byte> bytes) {
+    hash.AddField(bytes);
+    if (bytes.empty()) return;
+    if (bytes.size() > staging.size() - used) flush();
+    if (bytes.size() >= staging.size()) file.Append(bytes);
+    else {
+      std::memcpy(staging.data() + used, bytes.data(), bytes.size());
+      used += bytes.size();
+    }
+  };
+  EachField(batch, budget, put);
   const auto checksum = hash.value;
   put(std::as_bytes(std::span(&checksum, 1)));
   flush();
-  file.rows_ += rows;
+  file.rows_ += batch.num_rows();
+  HasWritten(file, budget);
+}
+
+std::span<const std::byte> SpillWriter::Encode(const Batch& batch, const std::shared_ptr<QueryBudget>& budget, MutableBuffer& into) {
+  uint64_t size = sizeof(uint64_t);
+  auto count = [&](std::span<const std::byte> bytes) {
+    if (bytes.size() > std::numeric_limits<uint64_t>::max() - size)
+      throw EngineError(ErrorCode::ResourceLimit, "spill frame exceeds size limit");
+    size += bytes.size();
+  };
+  EachField(batch, budget, count);
+  const std::size_t exact = CheckedSize(size);
+  if (into.size() < exact) {
+    into = {};
+    // The next frames are about as long.
+    const std::size_t extra = exact / 16;
+    const std::size_t grown = exact <= std::numeric_limits<std::size_t>::max() - extra ? exact + extra : exact;
+    into = MutableBuffer::Allocate(budget, grown);
+  }
+  FrameHash hash;
+  auto* to = into.data();
+  auto put = [&](std::span<const std::byte> bytes) {
+    hash.AddField(bytes);
+    if (!bytes.empty()) std::memcpy(to, bytes.data(), bytes.size());
+    to += bytes.size();
+  };
+  EachField(batch, budget, put);
+  std::memcpy(to, &hash.value, sizeof(hash.value));
+  return {into.data(), exact};
+}
+
+uint64_t SpillWriter::WriteEncoded(SpillFile& file, std::span<const std::byte> frame, uint64_t rows, const std::shared_ptr<QueryBudget>& budget) {
+  const auto offset = file.AppendShared(frame, rows);
+  HasWritten(file, budget);
+  return offset;
 }
 
 // One staged read can hold several small frames; consecutive frames share it.
 struct SpillReader::Staging {
-  Staging(const SpillFile& file, uint64_t offset, const std::shared_ptr<QueryBudget>& budget)
-      : capacity(std::min<uint64_t>({16 * 1024, file.size() - offset, budget->state()->limit / 32 + 1})),
+  Staging(const SpillFile& file, uint64_t offset, const std::shared_ptr<QueryBudget>& budget, bool more)
+      : more(more), capacity(std::min<uint64_t>({16 * 1024, file.size() - offset, budget->state()->limit / 32 + 1})),
         bytes(MutableBuffer::Allocate(budget, capacity)), buffered_end(offset) {}
+  bool more;  // Whether the frames after this one are wanted, too.
   uint64_t capacity;
   MutableBuffer bytes;
   uint64_t buffered_end;
@@ -406,14 +500,20 @@ struct SpillReader::Staging {
 std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& schema,
                                        const std::shared_ptr<QueryBudget>& budget) {
   if (offset_ == file.size()) return {};
-  Staging staging(file, offset_, budget);
-  return Read(file, schema, budget, staging);
+  Staging staging(file, offset_, budget, false);
+  const auto begin = offset_;
+  try {
+    return Read(file, schema, budget, staging);
+  } catch (...) {
+    offset_ = begin;  // The caller can try again once there is memory.
+    throw;
+  }
 }
 
 void SpillReader::Next(const SpillFile& file, const Schema& schema, const std::shared_ptr<QueryBudget>& budget,
                        uint64_t target, std::pmr::vector<Batch>& frames) {
   if (offset_ == file.size()) return;
-  Staging staging(file, offset_, budget);
+  Staging staging(file, offset_, budget, true);
   const auto begin = offset_;
   const auto first = frames.size();
   while (offset_ != file.size() && (frames.size() == first || offset_ - begin < target)) {
@@ -436,27 +536,32 @@ std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& sche
   auto& staging = stage.bytes;
   auto& buffered_end = stage.buffered_end;
   auto& buffered_size = stage.buffered_size;
-  auto take = [&](std::span<std::byte> bytes) {
+  auto take = [&](std::span<std::byte> bytes, bool ahead = true) {
     if (bytes.empty()) return;
     if (bytes.size() > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill frame");
-    if (bytes.size() > buffered_end - offset_ && bytes.size() < capacity) {
-      buffered_size = std::min<uint64_t>(capacity, file.size() - offset_);
-      file.Read(offset_, {staging.data(), buffered_size});
-      buffered_end = offset_ + buffered_size;
-    }
-    if (bytes.size() <= buffered_end - offset_) {
-      std::memcpy(bytes.data(), staging.data() + buffered_size - (buffered_end - offset_), bytes.size());
-    } else {
-      file.Read(offset_, bytes);
-      buffered_size = 0;
-      buffered_end = offset_ + bytes.size();
+    // What is staged first, and only the rest from the file.
+    for (auto rest = bytes; !rest.empty();) {
+      if (const auto staged = std::min<uint64_t>(rest.size(), buffered_end - offset_)) {
+        std::memcpy(rest.data(), staging.data() + buffered_size - (buffered_end - offset_), staged);
+        rest = rest.subspan(staged);
+        offset_ += staged;
+      } else if (ahead && rest.size() < capacity) {
+        buffered_size = std::min<uint64_t>(capacity, file.size() - offset_);
+        file.Read(offset_, {staging.data(), buffered_size});
+        buffered_end = offset_ + buffered_size;
+      } else {
+        file.Read(offset_, rest);
+        offset_ += rest.size();
+        buffered_size = 0;
+        buffered_end = offset_;
+        rest = {};
+      }
     }
     hash.AddField(bytes);
-    offset_ += bytes.size();
   };
-  auto word = [&] {
+  auto word = [&](bool ahead = true) {
     uint64_t value;
-    take(std::as_writable_bytes(std::span(&value, 1)));
+    take(std::as_writable_bytes(std::span(&value, 1)), ahead);
     return value;
   };
   if (word() != magic) throw EngineError(ErrorCode::IO, "invalid spill frame");
@@ -466,8 +571,9 @@ std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& sche
     const auto size = word();
     if (size > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill buffer");
     if (!size) return Buffer{};
-    auto data = MutableBuffer::Allocate(budget, size);
-    take({data.data(), size});
+    const std::size_t bytes = CheckedSize(size);
+    auto data = MutableBuffer::Allocate(budget, bytes);
+    take({data.data(), bytes});
     return std::move(data).Freeze();
   };
   BudgetResource resource(budget);
@@ -494,7 +600,8 @@ std::optional<Batch> SpillReader::Read(const SpillFile& file, const Schema& sche
   };
   for (const auto& field : schema.fields) columns.push_back(read(read, field, rows));
   const auto checksum = hash.value;
-  if (word() != checksum) throw EngineError(ErrorCode::IO, "spill checksum mismatch");
+  // The last word of the frame.
+  if (word(stage.more) != checksum) throw EngineError(ErrorCode::IO, "spill checksum mismatch");
   return MakeSinkBatch(budget, schema, rows, columns);
 }
 }  // namespace quixote::detail

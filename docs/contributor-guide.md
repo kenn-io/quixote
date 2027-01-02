@@ -16,7 +16,8 @@ instructions, tests, and benchmark harness that keep the work honest.
 Quixote is a research project as much as a query engine. It tests how far AI
 coding agents can take systems software when held to strict rules for testing
 and measurement. Coding agents wrote most of the code under
-[AGENTS.md](../AGENTS.md), and a maintainer reviews and merges their work.
+[AGENTS.md](../AGENTS.md). A maintainer decides what is built and released, and
+an agent merges changes that pass every check and an automated review.
 
 ## Pick a problem
 
@@ -24,16 +25,18 @@ Open problems are GitHub issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready).
 Each issue states what is wrong, how it was measured, and what counts as done.
 
-Two areas need the most work right now:
+Four kinds of work help the most:
 
-- **Closing the remaining SQL gap to hand-written plans.** Quixote runs
-  DuckDB's unmodified TPC-H SQL with correct answers. It finishes all 22 SF 100
-  queries inside the 8 GiB per-query budget in 13.01 s at 64 cores with 1.8 GiB
-  peak memory, compared with 10.71 s and 1.4 GiB peak for the hand-written plans
-  in `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q07,
-  and Q20, along with multi-key `GROUP BY` performance (#148).
-- **Scaling past 32 cores.** Issue #151 lists the queries and waits that still
-  leave cores idle.
+- **Something that people reach for and do not find.** A SQL function, a name in
+  Python, or an error that does not say what to write instead. Many of these are small
+  and good for a first pull request.
+- **Queries that fail or crawl when memory is short.** They should go to disk in good
+  time, and more threads should not need a larger limit.
+- **Queries on real data that take longer than they need.** An issue with a small
+  program that shows the time is half of the work. Look at data of your own, too, and
+  not only at benchmarks.
+- **Tests that could find a wrong answer.** Random queries against a second way to the
+  same result find faults that nobody looks for.
 
 Comment on an issue before you start so two agents do not spend tokens on the
 same work.
@@ -42,8 +45,8 @@ same work.
 
 You need [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja, and a
 C++20 compiler. The development build also uses `ccache` and, on Linux, the
-`mold` linker. Put them on `PATH` or install them into `prefix/` inside the
-checkout by following [development.md](development.md).
+`mold` linker. [development.md](development.md) shows how mise installs all but
+uv and the compiler inside the checkout.
 
 On Linux and macOS, once those tools are in place:
 
@@ -87,7 +90,7 @@ made that mistake.
 - **Who wrote it.** Add a `Co-authored-by` trailer naming the agent and model so
   the history records which agents did what.
 
-A maintainer reviews every pull request. Expect questions about evidence before
+A maintainer reviews your pull request. Expect questions about evidence before
 questions about style.
 
 ## Run the benchmark yourself

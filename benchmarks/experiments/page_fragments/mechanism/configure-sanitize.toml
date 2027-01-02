@@ -1,4 +1,0 @@
-[[build]]
-name = "configure-page-mechanism"
-cwd = "$repo"
-argv = ["$cmake", "-S", "$repo/benchmarks/experiments/page_fragments/mechanism", "-B", "$work/page-mechanism-sanitize", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS_RELEASE=-O0 -g0 -DNDEBUG -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer", "-DCMAKE_CXX_COMPILER=$san_cxx", "-DCMAKE_CXX_COMPILER_LAUNCHER=$ccache;max_size=8GiB;compiler_check=content", "-DCMAKE_EXE_LINKER_FLAGS=$san_link_flags -fsanitize=address,undefined", "-DQUIXOTE_REPO=$repo", "-DQUIXOTE_SOURCE=$source", "-DQUIXOTE_ARCHIVES=$work/asan", "-DQUIXOTE_FIXTURE=$fixture", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]

@@ -56,6 +56,26 @@ def test_values_of_many_rows(cursor, columns, values, rows):
     assert error is None and len(got) == N
 
 
+def test_files_with_columns_in_another_order(cursor, tmp_path):
+    import pyarrow.parquet as pq
+
+    def written(name, columns):
+        pq.write_table(pa.table(columns), tmp_path / name)
+        return str(tmp_path / name)
+
+    first = written("first.parquet", {"a": [1], "b": [2]})
+    query = "SELECT * FROM read_parquet(?)"
+    for other in ({"b": [44], "a": [55]}, {"B": [44], "A": [55]}, {"a": [55], "b": [44]}):
+        paths = pa.table({"path": [first, written("other.parquet", other), first]})
+        cursor.execute(query, paths)
+        assert cursor.fetch_arrow_table().to_pylist() == [{"a": 1, "b": 2}, {"a": 55, "b": 44}, {"a": 1, "b": 2}]
+        assert cursor.adbc_execute_schema(query, paths).names == ["a", "b"]
+    for other, text in (({"x": [7], "b": [8]}, "row 2 .* there is no 'a'"), ({"a": [7], "b": [8], "c": [9]}, "row 2 .* 3 and not 2"),
+                        ({"b": [8], "a": ["seven"]}, "type")):
+        with pytest.raises(adbc.Error, match=text):
+            cursor.execute(query, pa.table({"path": [first, written("other.parquet", other)]}))
+
+
 def test_parameters_and_columns_in_another_order(cursor):
     got, error = both_ways(cursor, "a BIGINT, b VARCHAR, c BIGINT", "INSERT INTO t (c, b) VALUES ($2, $1)", [(f"row {k}", k) for k in range(N)])
     assert error is None

@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <new>
@@ -19,13 +20,14 @@
 // program starts has 512 KiB.
 namespace quixote::detail {
 
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#if !defined(__OPTIMIZE__) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define QUIXOTE_LARGE_FRAMES 1
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
 #define QUIXOTE_LARGE_FRAMES 1
 #endif
 #endif
+// Sanitizers put more on the stack, and so does a compiler that does not optimize.
 #ifdef QUIXOTE_LARGE_FRAMES
 inline constexpr size_t kFrameScale = 4;
 #else
@@ -43,9 +45,20 @@ inline constexpr size_t kStackPerLevel = kFrameScale * 640;
 size_t StackLeft() noexcept;
 [[noreturn]] void ThrowStackDepth();
 
-// Throws when the stack is nearly used up. `levels` is the depth of the tree that remains.
+// Where the reserve of the calling thread's stack begins. A frame above it has room, or is on a stack the system does
+// not know. No frame is above it before the thread has asked for its stack the first time.
+extern constinit thread_local uintptr_t stack_reserve_end;
+
+// Whether the stack is nearly used up. `levels` is the depth of the tree that remains. Planning asks this hundreds of
+// times for a small statement, so usually it is one comparison.
+inline bool StackIsLow(size_t levels = 0) noexcept {
+  const auto here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+  if (here >= stack_reserve_end && here - stack_reserve_end >= levels * kStackPerLevel) [[likely]] return false;
+  return StackLeft() < kStackReserve + levels * kStackPerLevel;
+}
+// Throws when it is.
 inline void CheckStack(size_t levels = 0) {
-  if (StackLeft() < kStackReserve + levels * kStackPerLevel) ThrowStackDepth();
+  if (StackIsLow(levels)) [[unlikely]] ThrowStackDepth();
 }
 
 // Returns run(). If that fails, calls failed(), which can throw another error, and then throws the first one
@@ -97,8 +110,12 @@ class TreePtr : public std::shared_ptr<T> {
   TreePtr& operator=(const TreePtr&) = default;
   TreePtr& operator=(TreePtr&&) noexcept = default;
   ~TreePtr() {
-    if (this->get()) ReleaseTree(std::move(*this));
+    if (this->get()) Release();
   }
+
+ private:
+  // Apart from the destructor, which is inlined then. Most links of a syntax tree are null.
+  [[gnu::noinline]] void Release() noexcept { ReleaseTree(std::move(*this)); }
 };
 }  // namespace quixote::detail
 

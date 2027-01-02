@@ -1,0 +1,157 @@
+# If one side of a join has one row or a few, most rows of the other side have no partner. The join passes over these many at a time, 64 or 1,024
+# of them. So here the partners are the first and the last rows of such blocks, and all kinds of joins and keys have some.
+statement ok
+CREATE TABLE a AS SELECT i AS id, CASE WHEN i % 100 <> 50 THEN i * 7 % 3000 END AS k, (i * 7 % 3000)::INTEGER AS n, 'k' || (i * 7 % 3000) AS t,
+  DATE '2026-01-01' + (i * 7 % 3000)::INTEGER AS day, i % 4 AS m, (i % 4)::INTEGER AS o FROM range(3000) AS r(i)
+
+# One row meets each of these in turn. The row 1050 has NULL as its key.
+query
+SELECT 0 AS id, (SELECT sum(a.id) FROM a JOIN (SELECT k FROM a WHERE id = 0) b USING (k))::BIGINT AS x
+UNION ALL SELECT 63, (SELECT sum(a.id) FROM a JOIN (SELECT k FROM a WHERE id = 63) b USING (k))::BIGINT
+UNION ALL SELECT 64, (SELECT sum(a.id) FROM a JOIN (SELECT k FROM a WHERE id = 64) b USING (k))::BIGINT
+UNION ALL SELECT 1023, (SELECT sum(a.id) FROM a JOIN (SELECT k FROM a WHERE id = 1023) b USING (k))::BIGINT
+UNION ALL SELECT 1024, (SELECT sum(a.id) FROM a JOIN (SELECT k FROM a WHERE id = 1024) b USING (k))::BIGINT
+UNION ALL SELECT 1050, (SELECT sum(a.id) FROM a JOIN (SELECT k FROM a WHERE id = 1050) b USING (k))::BIGINT
+UNION ALL SELECT 2999, (SELECT sum(a.id) FROM a JOIN (SELECT k FROM a WHERE id = 2999) b USING (k))::BIGINT ORDER BY id
+----
+id int64  x int64
+0         0
+63        63
+64        64
+1023      1023
+1024      1024
+1050      NULL
+2999      2999
+
+# Keys of other types, and an integer whose partner has the other width.
+query
+SELECT (SELECT sum(id) FROM a JOIN (SELECT n FROM a WHERE id = 64) b USING (n))::BIGINT AS narrow, (SELECT sum(id) FROM a JOIN (SELECT t FROM a WHERE id = 64) b USING (t))::BIGINT AS text,
+  (SELECT sum(id) FROM a JOIN (SELECT day FROM a WHERE id = 64) b USING (day))::BIGINT AS day, (SELECT sum(id) FROM a JOIN (SELECT k AS w FROM a WHERE id = 64) b ON n = w)::BIGINT AS wide,
+  (SELECT sum(id) FROM a JOIN (SELECT n AS w FROM a WHERE id = 64) b ON k = w)::BIGINT AS both
+----
+narrow int64  text int64  day int64  wide int64  both int64
+64            64          64         64          64
+
+# No 32-bit integer is as large or as small as these keys, but the lowest 32 bits of the first are those of 5.
+query
+SELECT count(*) AS n FROM a JOIN (VALUES (4294967301)) AS b(w) ON n = w
+----
+n int64
+0
+
+query
+SELECT count(*) AS n FROM a JOIN (VALUES (-9223372036854775808), (-9223372036854775807)) AS b(w) ON n = w
+----
+n int64
+0
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS x FROM a JOIN (SELECT 2147483640 + i AS w FROM range(20) AS r(i) UNION ALL SELECT 5) b ON n = w
+----
+n int64  x int64
+1        1715
+
+# Rows without gaps, with gaps, far apart, twice each, and none.
+query
+SELECT 'without gaps' AS keys, count(*) AS n, sum(id)::BIGINT AS x FROM a JOIN (SELECT 100 + i AS k FROM range(70) AS r(i)) b USING (k)
+UNION ALL SELECT 'with gaps', count(*), sum(id)::BIGINT FROM a JOIN (SELECT 100 + i * 3 AS k FROM range(70) AS r(i)) b USING (k)
+UNION ALL SELECT 'far apart', count(*), sum(id)::BIGINT FROM a JOIN (SELECT 100 + i * 1000000007 AS k FROM range(-9, 9) AS r(i)) b USING (k)
+UNION ALL SELECT 'twice', count(*), sum(id)::BIGINT FROM a JOIN (SELECT 100 + i // 2 AS k FROM range(6) AS r(i)) b USING (k)
+UNION ALL SELECT 'none', count(*), sum(id)::BIGINT FROM a JOIN (SELECT 100 + i AS k FROM range(0) AS r(i)) b USING (k) ORDER BY keys
+----
+keys utf8     n int64  x int64
+far apart     1        1300
+none          0        NULL
+twice         6        8658
+with gaps     69       90285
+without gaps  69       90895
+
+# Many rows meet the one row.
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS x, sum(w)::BIGINT AS w FROM a JOIN (VALUES (3, 10)) AS b(m, w) USING (m)
+----
+n int64  x int64  w int64
+750      1125750  7500
+
+# Two keys, of which the first one has a partner in every fourth row.
+query
+SELECT id, k, m, w FROM a JOIN (SELECT id % 4 AS m, k, id AS w FROM a WHERE id = 1023) b USING (m, k)
+----
+id int64  k int64  m int64  w int64
+1023      1161     3        1023
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS x FROM a JOIN (SELECT i AS m, i * 7 AS k FROM range(4) AS r(i)) b USING (m, k)
+----
+n int64  x int64
+4        6
+
+# The other kinds of joins keep the rows without a partner of one side or both.
+query
+SELECT count(*) AS n, sum(a.id)::BIGINT AS x, count(b.w) AS found, max(b.w) AS w FROM a LEFT JOIN (SELECT k, id AS w FROM a WHERE id = 1024) b USING (k)
+----
+n int64  x int64  found int64  w int64
+3000     4498500  1            1024
+
+query
+SELECT count(*) AS n, sum(a.id)::BIGINT AS x, sum(b.w)::BIGINT AS w FROM a RIGHT JOIN (SELECT k, id AS w FROM a WHERE id IN (1024, 1050) UNION ALL SELECT -7, 1) b USING (k)
+----
+n int64  x int64  w int64
+3        1024     2075
+
+query
+SELECT count(*) AS n, sum(a.id)::BIGINT AS x, sum(b.w)::BIGINT AS w FROM a FULL JOIN (SELECT k, id AS w FROM a WHERE id IN (1024, 1050) UNION ALL SELECT -7, 1) b USING (k)
+----
+n int64  x int64  w int64
+3002     4498500  2075
+
+query
+SELECT id FROM a WHERE k IN (SELECT k FROM a WHERE id IN (0, 1023, 1024, 1050, 2999)) ORDER BY id
+----
+id int64
+0
+1023
+1024
+2999
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS x FROM a WHERE NOT EXISTS (SELECT 1 FROM (SELECT k FROM a WHERE id IN (1023, 1050)) b WHERE b.k = a.k)
+----
+n int64  x int64
+2999     4497477
+
+query
+SELECT w FROM (SELECT k, id AS w FROM a WHERE id IN (63, 1024, 1050) UNION ALL SELECT -7, -1) b WHERE EXISTS (SELECT 1 FROM a WHERE a.k = b.k) ORDER BY w
+----
+w int64
+63
+1024
+
+query
+SELECT w FROM (SELECT k, id AS w FROM a WHERE id IN (63, 1024, 1050) UNION ALL SELECT -7, -1) b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.k = b.k) ORDER BY w
+----
+w int64
+-1
+1050
+
+# With a further condition that some of the partners do not meet.
+query
+SELECT a.id, w FROM a JOIN (SELECT k, id AS w FROM a WHERE id IN (0, 63, 64, 1023, 1024, 2999)) b ON a.k = b.k AND a.m + w % 3 <> 3 ORDER BY w
+----
+id int64  w int64
+0         0
+64        64
+1024      1024
+2999      2999
+
+query
+SELECT count(*) AS n, count(w) AS found, sum(a.id)::BIGINT AS x, sum(w)::BIGINT AS w FROM a LEFT JOIN (SELECT k, id AS w FROM a WHERE id IN (0, 63, 64, 1023, 1024, 2999)) b ON a.k = b.k AND a.m + w % 3 <> 3
+----
+n int64  found int64  x int64  w int64
+3000     4            4498500  4087
+
+query
+SELECT count(*) AS n, sum(id)::BIGINT AS x FROM a WHERE NOT EXISTS (SELECT 1 FROM (SELECT k, id AS w FROM a WHERE id IN (0, 63, 64, 1023, 1024, 2999)) b WHERE b.k = a.k AND a.m + w % 3 <> 3)
+----
+n int64  x int64
+2996     4494413

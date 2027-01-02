@@ -16,8 +16,8 @@ namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
                               Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList, kMap,
-                              kTime32, kTime64 };
-// Resolution of Timestamp and time-of-day values. Microseconds is the default.
+                              kTime32, kTime64, kDuration };
+// Resolution of Timestamp, time-of-day and Duration values. Microseconds is the default.
 enum class TimeUnit : uint8_t { Micro = 0, Milli = 1, Second = 2, Nano = 3 };
 struct Field;
 namespace detail {
@@ -101,10 +101,18 @@ class QUIXOTE_EXPORT Type {
                 static_cast<uint8_t>(unit));
   }
   constexpr bool is_time() const { return id_ == TypeId::kTime32 || id_ == TypeId::kTime64; }
-  // Unit of a Timestamp or time-of-day type.
+  // A length of time, such as the difference of two Timestamps: a signed count of `unit`. A day of it always has 24 hours, and it has no
+  // months. SQL calls it INTERVAL.
+  static constexpr Type Duration(TimeUnit unit) { return Type(TypeId::kDuration, static_cast<uint8_t>(unit)); }
+  constexpr bool is_duration() const { return id_ == TypeId::kDuration; }
+  // Whether the values are counts of unit(): of a Timestamp, a time-of-day type or a Duration.
+  constexpr bool has_unit() const { return id_ == TypeId::Timestamp || is_time() || is_duration(); }
   constexpr TimeUnit unit() const { return static_cast<TimeUnit>(precision_); }
   // Timestamp zone: empty when naive.
-  std::string_view timezone() const;
+  // It lives as long as this Type. Everything here that returns a view is like that, so it cannot be called on a temporary.
+  // What returns a reference makes a copy then.
+  std::string_view timezone() const&;
+  std::string_view timezone() const&& = delete;
   constexpr bool is_unsigned_integer() const { return id_ >= TypeId::UInt8 && id_ <= TypeId::UInt64; }
   constexpr int integer_bits() const {
     switch (id_) {
@@ -133,22 +141,26 @@ class QUIXOTE_EXPORT Type {
   bool is_nested() const { return id_ == TypeId::kStruct || has_list_offsets(); }
   static Type Map(Field key, Field item, bool keys_sorted = false);
   static Type Map(Type key, Type item, bool keys_sorted = false);
-  const Field& key_field() const;
-  const Field& item_field() const;
+  const Field& key_field() const&;
+  Field key_field() const&&;
+  const Field& item_field() const&;
+  Field item_field() const&&;
   bool keys_sorted() const { return keys_sorted_; }
   static Type Struct(std::vector<Field> fields);
   static Type List(Field item);
   static Type List(Type item);
   static Type LargeList(Field item);
   static Type LargeList(Type item);
-  std::span<const Field> fields() const;
-  const Field& value_field() const;
+  std::span<const Field> fields() const&;
+  std::span<const Field> fields() const&& = delete;
+  const Field& value_field() const&;
+  Field value_field() const&&;
   std::string ToString() const;
  private:
   constexpr Type(TypeId id, uint8_t precision = 0, int8_t scale = 0, bool utc = false)
       : id_(id), precision_(precision), scale_(scale), utc_(utc) {}
   TypeId id_ = TypeId::Int64;
-  uint8_t precision_ = 0;  // decimal precision, or the TimeUnit of temporal types
+  uint8_t precision_ = 0;  // decimal precision, or the TimeUnit of a type with a unit
   int8_t scale_ = 0;
   // A zoned Timestamp. Zones other than UTC keep their name in fields_.
   bool utc_ = false;
@@ -208,7 +220,8 @@ class QUIXOTE_EXPORT Batch {
   // fields: it is ScanRequest::Project(registered).
   static Batch WithoutColumns(Schema schema, uint64_t rows);
   uint64_t num_rows() const noexcept;
-  const Schema& schema() const noexcept;
+  const Schema& schema() const& noexcept;
+  Schema schema() const&& { return schema(); }
  private:
   friend struct detail::BatchAccess;
   explicit Batch(std::shared_ptr<const detail::BatchData> data);
@@ -221,9 +234,11 @@ class QUIXOTE_EXPORT Table {
   Table& operator=(const Table&) = default;
   static Table FromBatches(Schema schema, std::vector<Batch> batches);
   uint64_t num_rows() const noexcept;
-  const Schema& schema() const noexcept;
+  const Schema& schema() const& noexcept;
+  Schema schema() const&& { return schema(); }
   std::optional<QueryProfile> profile() const;
-  std::span<const Batch> batches() const noexcept;
+  std::span<const Batch> batches() const& noexcept;
+  std::span<const Batch> batches() const&& = delete;
  private:
   friend struct detail::TableAccess;
   explicit Table(std::shared_ptr<const detail::TableData> data);

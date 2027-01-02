@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "file_error.h"
 #include "profile.h"
 #include "write_file.h"
 #include "write_metadata.h"
@@ -17,7 +18,13 @@
 #else
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
+#if defined(__APPLE__)
+#include <sys/acl.h>
+#elif defined(__linux__)
+#include <sys/xattr.h>
+#endif
 #endif
 
 namespace quixote::detail::parquet_write {
@@ -26,10 +33,21 @@ namespace {
   const int error = errno;
   throw EngineError(ErrorCode::IO, std::string(action) + ": " + std::strerror(error));
 }
+// Both name the file that was asked for, also if the error is about the temporary one beside it.
 #if defined(_WIN32)
-[[noreturn]] void WinError(const char* action, DWORD error = GetLastError()) {
-  throw EngineError(ErrorCode::IO, std::string(action) + ": " + win32::ErrorText(error));
+[[noreturn]] void FileFailed(const std::string& path, DWORD error = GetLastError()) {
+  throw FileError({static_cast<int>(error), std::system_category()}, path);
 }
+#else
+[[noreturn]] void FileFailed(const std::string& path, int error = errno) {
+  throw FileError({error, std::generic_category()}, path);
+}
+#endif
+[[noreturn]] void NoProgress(const std::string& path) {
+  throw FileError(std::errc::io_error, "Parquet write made no progress", path);
+}
+
+#if defined(_WIN32)
 
 class LocalWriteFile final : public WriteFile {
  public:
@@ -49,8 +67,8 @@ class LocalWriteFile final : public WriteFile {
       CheckCancelled();
       DWORD written = 0;
       if (!::WriteFile(file_, bytes.data(), win32::Chunk(bytes.size()), &written, nullptr))
-        WinError("write Parquet file");
-      if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+        FileFailed(path_);
+      if (!written) NoProgress(path_);
       io.bytes += written;
       bytes = bytes.subspan(written);
     }
@@ -63,17 +81,17 @@ class LocalWriteFile final : public WriteFile {
     const auto target = win32::Widen(path_);
     const DWORD renamed = Rename(target);
     const auto file = std::exchange(file_, INVALID_HANDLE_VALUE);
-    if (!CloseHandle(file)) WinError("close Parquet file");
+    if (!CloseHandle(file)) FileFailed(path_);
     if (renamed == ERROR_SUCCESS) {
       temporary_.clear();
       return;
     }
     if (renamed != ERROR_INVALID_PARAMETER && renamed != ERROR_NOT_SUPPORTED && renamed != ERROR_INVALID_FUNCTION)
-      WinError("publish Parquet file", renamed);
+      FileFailed(path_, renamed);
     // Volumes without POSIX renames. Without MOVEFILE_REPLACE_EXISTING the move fails if
     // the path exists, as link() does.
     if (!MoveFileExW(temporary_.c_str(), target.c_str(), overwrite_ ? MOVEFILE_REPLACE_EXISTING : 0))
-      WinError("publish Parquet file");
+      FileFailed(path_);
     temporary_.clear();
   }
   void RequestCancel() noexcept override { cancelled_ = true; }
@@ -109,7 +127,7 @@ class LocalWriteFile final : public WriteFile {
         temporary_ = std::move(name);
         return;
       }
-      if (GetLastError() != ERROR_FILE_EXISTS) WinError("create Parquet temporary file");
+      if (GetLastError() != ERROR_FILE_EXISTS) FileFailed(path_);
     }
   }
   std::string path_;
@@ -120,6 +138,38 @@ class LocalWriteFile final : public WriteFile {
   std::function<bool()> cancel_check_;
 };
 #else
+template <class Call>
+int Retry(Call call) {
+  int result;
+  do result = call();
+  while (result < 0 && errno == EINTR);
+  return result;
+}
+bool IsUnsupported(int error) {
+  return error == EPERM || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS || error == EINVAL;
+}
+// Also true if nobody knows. The permissions alone do not say then who may read the file.
+bool HasAcl([[maybe_unused]] int file) {
+#if defined(__APPLE__)
+  const auto acl = ::acl_get_fd_np(file, ACL_TYPE_EXTENDED);
+  if (acl) ::acl_free(acl);
+  return acl || (errno != ENOENT && errno != ENOTSUP && errno != EOPNOTSUPP);
+#elif defined(__linux__)
+  return Retry([&] { return static_cast<int>(::fgetxattr(file, "system.posix_acl_access", nullptr, 0)); }) >= 0 ||
+         (errno != ENODATA && errno != ENOTSUP);
+#else
+  return false;
+#endif
+}
+// Fails if there is a file with the new name. Not every file system can do this.
+bool RenameToNew(const std::string& from, const std::string& to) {
+#if defined(__APPLE__)
+  return ::renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
+#else
+  return ::renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0;
+#endif
+}
+
 class LocalWriteFile final : public WriteFile {
  public:
   LocalWriteFile(std::string path, bool overwrite, std::function<bool()> cancel_check)
@@ -137,8 +187,8 @@ class LocalWriteFile final : public WriteFile {
     while (!bytes.empty()) {
       CheckCancelled();
       const auto written = ::write(fd_, bytes.data(), bytes.size());
-      if (written < 0) { if (errno == EINTR) continue; IOError("write Parquet file"); }
-      if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+      if (written < 0) { if (errno == EINTR) continue; FileFailed(path_); }
+      if (!written) NoProgress(path_);
       io.bytes += written;
       bytes = bytes.subspan(written);
     }
@@ -161,8 +211,8 @@ class LocalWriteFile final : public WriteFile {
       while (first < n) {
         CheckCancelled();
         const auto written = ::writev(fd_, vectors.data() + first, static_cast<int>(n - first));
-        if (written < 0) { if (errno == EINTR) continue; IOError("write Parquet file"); }
-        if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+        if (written < 0) { if (errno == EINTR) continue; FileFailed(path_); }
+        if (!written) NoProgress(path_);
         io.bytes += written;
         auto consumed = static_cast<size_t>(written);
         while (first < n && consumed >= vectors[first].iov_len) consumed -= vectors[first++].iov_len;
@@ -180,13 +230,20 @@ class LocalWriteFile final : public WriteFile {
     Open();
     finished_ = true;
     const auto fd = fd_; fd_ = -1;
-    if (::close(fd)) IOError("close Parquet file");
+    if (::close(fd)) FileFailed(path_);
     CheckCancelled();
     if (overwrite_) {
-      if (::rename(temporary_.c_str(), path_.c_str())) IOError("publish Parquet file");
+      if (::rename(temporary_.c_str(), path_.c_str())) FileFailed(path_);
+    } else if (::link(temporary_.c_str(), path_.c_str()) == 0) {
+      if (::unlink(temporary_.c_str())) FileFailed(temporary_);
     } else {
-      if (::link(temporary_.c_str(), path_.c_str())) IOError("publish Parquet file");
-      if (::unlink(temporary_.c_str())) IOError("remove Parquet temporary file");
+      // Not every file system has hard links.
+      if (!IsUnsupported(errno)) FileFailed(path_);
+      if (!RenameToNew(temporary_, path_)) {
+        if (!IsUnsupported(errno)) FileFailed(path_);
+        throw FileError(std::errc::operation_not_supported,
+                        "this file system cannot name a file without the risk of replacing another one; only a write with overwrite=True works here", path_);
+      }
     }
     temporary_.clear();
   }
@@ -200,10 +257,53 @@ class LocalWriteFile final : public WriteFile {
     CheckCancelled();
     if (finished_) throw EngineError(ErrorCode::Internal, "Parquet output is already finished");
     if (fd_ >= 0) return;
-    temporary_ = path_ + ".quixote-XXXXXX";
-    fd_ = ::mkstemp(temporary_.data());
-    if (fd_ < 0) { temporary_.clear(); IOError("create Parquet temporary file"); }
-    if (::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0) IOError("configure Parquet output descriptor");
+    // Only its owner could read a file of mkstemp(). A new file gets the usual permissions of the user, and one that replaces
+    // another keeps those of the old one.
+    struct stat old;
+    bool replaces = overwrite_ && Retry([&] { return ::stat(path_.c_str(), &old); }) == 0;
+    // A link that leads nowhere is replaced as well. So is one into a folder that this user may not enter. Nobody knows who may
+    // read the file there, so only its owner may read the new one.
+    if (overwrite_ && !replaces && errno != ENOENT && errno != ELOOP) {
+      const int error = errno;
+      if (Retry([&] { return ::lstat(path_.c_str(), &old); }) || !S_ISLNK(old.st_mode)) FileFailed(path_, error);
+      old.st_mode = S_IFLNK | 0600;
+      replaces = true;
+    }
+    static std::atomic<uint64_t> counter{};
+    int error = 0;
+    do {
+      auto number = (counter.fetch_add(1, std::memory_order_relaxed) << 32 ^ static_cast<uint64_t>(::getpid())) * 0x9e3779b97f4a7c15 >> 16;
+      auto name = path_ + ".quixote-";
+      for (int i = 0; i < 6; ++i, number /= 36) name += "0123456789abcdefghijklmnopqrstuvwxyz"[number % 36];
+      fd_ = ::open(name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, replaces ? 0600 : 0666);
+      error = errno;
+      // Only now is it ours, and may be deleted.
+      if (fd_ >= 0) temporary_ = std::move(name);
+    } while (fd_ < 0 && error == EEXIST);
+    if (fd_ < 0) FileFailed(path_, error);
+    if (replaces) KeepPermissions(old);
+  }
+  // Nobody may read the new file who could not read the old one. So only its owner may, unless the permissions of the old one say
+  // everything, and are those of the same file even if another writer replaces it meanwhile.
+  void KeepPermissions(struct stat old) {
+    bool plain = false;
+    if (S_ISREG(old.st_mode)) {  // It could have an effect to open a pipe or a device.
+      const int file = Retry([&] { return ::open(path_.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); });
+      if (file >= 0) {
+        plain = !Retry([&] { return ::fstat(file, &old); }) && S_ISREG(old.st_mode) && !HasAcl(file) && !HasAcl(fd_);
+        ::close(file);
+      }
+    }
+    auto mode = old.st_mode & (plain ? 0777 : 0700);
+    struct stat now;
+    if (Retry([&] { return ::fstat(fd_, &now); })) FileFailed(path_);
+    if (now.st_gid != old.st_gid && Retry([&] { return ::fchown(fd_, static_cast<uid_t>(-1), old.st_gid); })) {
+      // The members of the old group are among the others now. So these get only what both had.
+      const auto both = mode >> 3 & mode & 07;
+      mode = (mode & 0700) | both << 3 | both;
+    }
+    // Where a file system has the same permissions for all files, there is nothing to change.
+    if ((now.st_mode & 0777) != mode && Retry([&] { return ::fchmod(fd_, mode); })) FileFailed(path_);
   }
   std::string path_, temporary_;
   bool overwrite_, finished_ = false;

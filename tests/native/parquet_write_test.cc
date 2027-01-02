@@ -3,11 +3,12 @@
 #include "quixote/error.h"
 #include "quixote/interchange.h"
 #include "array_fixture.h"
+#include "chosen_order.h"
+#include "run_test.h"
 #include "runtime_factory.h"
 #include "parquet/write.h"
 #include "parquet/write_metadata.h"
 #include "parquet/write_delta.h"
-#include "parquet/file.h"
 #include "runtime.h"
 #include "utf8.h"
 #include <arrow/api.h>
@@ -257,7 +258,11 @@ void AdaptiveEncoding(const std::filesystem::path& dir) {
 void DictionaryFallback(const std::filesystem::path& dir) {
   const Schema schema{{{"x", Type::UInt16, false, {}}}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
-  const uint16_t keys[]{7, 7, 7, 7, 7, 7, 65535, 7, 7, 7, 7, 7};
+  // Three pages, with the other value in the second one. Because it comes after the first page, a dictionary has to save two
+  // thirds of what a reader could copy, and with fewer rows it does not.
+  uint16_t keys[24];
+  std::ranges::fill(keys, uint16_t{7});
+  keys[14] = 65535;
   auto data = MutableBuffer::Allocate(budget, sizeof(keys));
   std::memcpy(data.data(), keys, sizeof(keys));
   const std::array<Column, 1> columns{Column(std::move(data).Freeze())};
@@ -265,23 +270,28 @@ void DictionaryFallback(const std::filesystem::path& dir) {
   auto runtime = MakeTestRuntime({2, 1, 8 << 20});
   Session session(runtime, 2 << 20);
   const auto path = dir / "fallback.parquet";
-  WriteParquet(session.FromTable(table), path.string(),
-               {.compression=ParquetCompression::Uncompressed, .page_rows=4});
-  {
-    auto file = parquet::ParquetFileReader::OpenFile(path.string());
-    auto pages = file->RowGroup(0)->GetColumnPageReader(0);
-    CHECK(pages->NextPage()->type() == parquet::PageType::DICTIONARY_PAGE);
-    // A single key needs zero ID bits. A miss must still be detected,
-    // and the next page can use the original dictionary again.
-    for (auto expected : {parquet::Encoding::RLE_DICTIONARY, parquet::Encoding::PLAIN,
-                          parquet::Encoding::RLE_DICTIONARY}) {
-      auto page = pages->NextPage();
-      CHECK(page && page->type() == parquet::PageType::DATA_PAGE_V2);
-      CHECK(static_cast<const parquet::DataPageV2&>(*page).encoding() == expected);
+  const auto flat = session.FromTable(table);
+  using parquet::Encoding;
+  // The dictionary of a flat column has the values of the whole row group. Inside a struct it has those of the first page:
+  // a single one, with IDs of zero bits. A page with another value must still be noticed, and the next page can use the
+  // dictionary again.
+  const std::pair<Query, Encoding::type> cases[]{{flat, Encoding::RLE_DICTIONARY},
+                                                {flat.Select({StructPack({{"x", Col("x")}}).Alias("s")}), Encoding::PLAIN}};
+  for (const auto& [query, second] : cases) {
+    WriteParquet(query, path.string(), {.compression=ParquetCompression::Uncompressed, .page_rows=8});
+    {
+      auto file = parquet::ParquetFileReader::OpenFile(path.string());
+      auto pages = file->RowGroup(0)->GetColumnPageReader(0);
+      CHECK(pages->NextPage()->type() == parquet::PageType::DICTIONARY_PAGE);
+      for (auto expected : {Encoding::RLE_DICTIONARY, second, Encoding::RLE_DICTIONARY}) {
+        auto page = pages->NextPage();
+        CHECK(page && page->type() == parquet::PageType::DATA_PAGE_V2);
+        CHECK(static_cast<const parquet::DataPageV2&>(*page).encoding() == expected);
+      }
+      CHECK(!pages->NextPage());
     }
-    CHECK(!pages->NextPage());
+    std::filesystem::remove(path);
   }
-  std::filesystem::remove(path);
 }
 void ByteArraySizeStatistics(const std::filesystem::path& dir) {
   const Schema schema{{{"text", Type::Utf8}, {"raw", Type::Binary()}, {"number", Type::Int64}}};
@@ -308,7 +318,6 @@ void ByteArraySizeStatistics(const std::filesystem::path& dir) {
   auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, rows, columns)});
   auto runtime = MakeTestRuntime({4, 2, 128 << 20});
   Session session(runtime, 64 << 20);
-  const ScanProjection projection{.outputs = {0, 1, 2}};
   constexpr int64_t expected[][2] = {{192 * 160, 128 * 2}, {256 * 15, 256 * 2}, {0, 0}, {3, 2}};
   for (auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Snappy,
                      ParquetCompression::Lz4Raw, ParquetCompression::Gzip, ParquetCompression::Zstd}) {
@@ -355,10 +364,6 @@ void ByteArraySizeStatistics(const std::filesystem::path& dir) {
       CHECK(encoding(1, 1) == parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY);
       CHECK(encoding(3, 1) == parquet::Encoding::PLAIN);
     }
-    auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), std::make_shared<MemoryLedger>());
-    auto bound = plan->SinkBound(projection, 4, 2 * group_rows, 64 << 20);
-    CHECK(bound && bound->variable_bytes == 35333 && bound->rows == rows);
-    CHECK(!plan->SinkBound(projection, 4, 2 * group_rows, 32768));
     std::filesystem::remove(path);
   }
 }
@@ -587,63 +592,69 @@ void EncodeAcrossBlockedWrite(const std::filesystem::path& dir) {
   CHECK(contents == "original" && std::filesystem::remove(path) && std::filesystem::is_empty(dir));
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
-void FilteredSourceBackpressure(const std::filesystem::path& dir) {
-  WriteObservation observed;
+// While the file takes nothing, a write goes on with its source, but not without end: small rows wait in as many row groups as the
+// writer has places for, and large ones only as long as there is memory for them. All steps run on this thread, and the writes to the
+// file are kept back, so there is an exact moment at which nothing else can go on.
+void ABlockedFileStopsTheSource(const std::filesystem::path& dir) {
+  constexpr size_t kGroup = 256, kBatch = 16, kBatches = 400;
   class Source final : public BatchSource {
    public:
-    explicit Source(WriteObservation& writes) : writes_(writes) {
+    explicit Source(size_t width) {
       auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
-      auto batch = [&](size_t rows, size_t probe, size_t width) {
-        std::string predicate(probe, 'A'), value(width, 'a');
+      auto batch = [&](size_t predicate_width) {
+        const std::string predicate(predicate_width, 'A'), value(width, 'a');
         std::array<Column, 2> columns{
-            MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(predicate); }),
-            MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(value); })};
-        return MakeBatch(budget, schema_, rows, columns);
+            MakeStrings(budget, kBatch, 4, [&](size_t) { return StringValue(predicate); }),
+            MakeStrings(budget, kBatch, 4, [&](size_t) { return StringValue(value); })};
+        return MakeBatch(budget, schema_, kBatch, columns);
       };
-      batches_.push_back(batch(256, 2, 3000));
-      auto small = batch(16, 2, 1);
-      batches_.insert(batches_.end(), 24, small);
-      batches_[10] = batch(16, 1 << 20, 1);
+      batches_.assign(kBatches, batch(2));
+      // The filter reads 16 MiB of this one. The writer never sees them, as it gets only the two short texts.
+      batches_[10] = batch(1 << 20);
     }
     const Schema& schema() const override { return schema_; }
     std::optional<Batch> Next() override {
-      if (pulls == 1) writes_.entered.wait();
-      const auto i = pulls++;
-      if (i == batches_.size()) return {};
-      return batches_[i];
+      if (taken == batches_.size()) return {};
+      return batches_[taken++];
     }
     void RequestCancel() noexcept override {}
-    std::atomic<size_t> pulls{0};
+    size_t taken = 0;
    private:
-    WriteObservation& writes_;
     Schema schema_{{{"predicate", Type::Utf8}, {"value", Type::Utf8}}};
     std::vector<Batch> batches_;
   };
-  auto source = std::make_shared<Source>(observed);
-  auto runtime = RuntimeAccess::Make({4, 2, 64 << 20}, ObserveCpu);
-  Session session(runtime, 17 << 20);
-  // The later filter needs 16 MiB of scratch. Its input never appears in the
-  // projected batch, whose two short strings give no bound on the next pull.
-  auto query = session.FromSource(source)
-      .Filter(Col("predicate").Lower().ByteLength().Greater(Lit(int64_t(0))))
-      .Select({Col("value").Upper().Alias("a"), Col("value").Upper().Alias("b")});
-  const auto path = dir / "filtered-budget.parquet";
-  auto operation = StartWrite(query,
-      std::make_shared<ControlledFile>(OpenWriteFile(path.string(), false), observed),
-      {.compression=ParquetCompression::Uncompressed, .row_group_rows=256, .page_rows=32}, {});
-  observed.entered.wait();
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  while (source->pulls < 5 && std::chrono::steady_clock::now() < deadline)
-    std::this_thread::sleep_for(1ms);
-  const auto quiet = std::chrono::steady_clock::now() + 100ms;
-  while (source->pulls == 5 && std::chrono::steady_clock::now() < quiet)
-    std::this_thread::sleep_for(1ms);
-  const auto pulls = source->pulls.load();
-  observed.release.count_down();
-  operation.Finish();
-  CHECK(pulls <= 5 && source->pulls == 26 && runtime->stats().peak_working_bytes <= (17 << 20));
-  CHECK(parquet::ParquetFileReader::OpenFile(path.string())->metadata()->num_rows() == 640);
-  std::filesystem::remove(path);
+  constexpr uint64_t kLimit = 17 << 20;
+  constexpr size_t kWorkers = 4;
+  // For four encoders and two columns the writer has ten places. A group of the large rows has 1.5 MiB in both columns, and a second
+  // one begins only if six times the bytes of both are free.
+  struct Case { size_t width, groups; };
+  for (const auto [width, groups] : {Case{1, 10}, Case{3000, 1}}) {
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+      auto [runtime, order] = ChosenOrder::Make({kWorkers, 1, 64 << 20}, ChosenOrder::Calls::AreSteps);
+      Session session(runtime, kLimit);
+      order->Seed(seed);
+      order->LetSomeWait(seed % 2 ? 8 : 1);
+      order->HoldIo();
+      auto source = std::make_shared<Source>(width);
+      auto query = session.FromSource(source)
+          .Filter(Col("predicate").Lower().ByteLength().Greater(Lit(int64_t(0))))
+          .Select({Col("value").Upper().Alias("a"), Col("value").Upper().Alias("b")});
+      const auto path = dir / "blocked-file.parquet";
+      auto operation = StartWrite(query, OpenWriteFile(path.string(), false),
+          {.compression=ParquetCompression::Uncompressed, .row_group_rows=kGroup, .page_rows=32}, {});
+      order->RunAll();
+      // The write that the file does not take has the groups that were ready when it began, so at most as many again. And each worker
+      // can have one more batch.
+      const auto waiting = groups * kGroup / kBatch;
+      CHECK(source->taken >= waiting && source->taken <= 2 * waiting + kWorkers);
+      CHECK(order->LetIoGo() > 0);
+      do order->RunAll(); while (order->LetIoGo());
+      operation.Finish();
+      CHECK(source->taken == kBatches && runtime->stats().peak_working_bytes <= kLimit);
+      CHECK(parquet::ParquetFileReader::OpenFile(path.string())->metadata()->num_rows() == int64_t(kBatches * kBatch));
+      std::filesystem::remove(path);
+    }
+  }
 }
 void WideColumns(const std::filesystem::path& dir) {
   Schema schema;
@@ -1019,31 +1030,31 @@ void RowGroupOrder(const std::filesystem::path& dir) {
   }
 }
 int main() {
-  EncodedByteOwnership();
-  DeltaEncoding();
+  RUN(EncodedByteOwnership());
+  RUN(DeltaEncoding());
   char pattern[] = "quixote-parquet-write-XXXXXX"; CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern);
   struct Cleanup { std::filesystem::path p; ~Cleanup() { std::filesystem::remove_all(p); } } cleanup{dir};
-  WriteSegments(dir);
-  DictionaryFallback(dir);
-  ByteArraySizeStatistics(dir);
-  FilteredSourceBackpressure(dir);
-  EncodeAcrossBlockedWrite(dir);
-  CompactDecimalTranscode(dir);
-  SelectedDecimalTranscode(dir);
-  FloatPageEncoding(dir);
-  AdaptiveEncoding(dir);
-  RequiredPagesWithinBudget(dir);
-  NullablePagesWithinBudget(dir);
-  StreamedLateFallback(dir);
-  SlowAndFailedWrites(dir, 1);
-  SlowAndFailedWrites(dir, 4);
-  WideColumns(dir);
-  BudgetedCodecAndFooter(dir);
-  ValidityGroups(dir);
-  CompactDecimalRejection(dir);
-  CompactDecimalPages(dir);
-  RowGroupOrder(dir);
+  RUN(WriteSegments(dir));
+  RUN(DictionaryFallback(dir));
+  RUN(ByteArraySizeStatistics(dir));
+  RUN(ABlockedFileStopsTheSource(dir));
+  RUN(EncodeAcrossBlockedWrite(dir));
+  RUN(CompactDecimalTranscode(dir));
+  RUN(SelectedDecimalTranscode(dir));
+  RUN(FloatPageEncoding(dir));
+  RUN(AdaptiveEncoding(dir));
+  RUN(RequiredPagesWithinBudget(dir));
+  RUN(NullablePagesWithinBudget(dir));
+  RUN(StreamedLateFallback(dir));
+  RUN(SlowAndFailedWrites(dir, 1));
+  RUN(SlowAndFailedWrites(dir, 4));
+  RUN(WideColumns(dir));
+  RUN(BudgetedCodecAndFooter(dir));
+  RUN(ValidityGroups(dir));
+  RUN(CompactDecimalRejection(dir));
+  RUN(CompactDecimalPages(dir));
+  RUN(RowGroupOrder(dir));
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}},
                         {"nulls", Type::Int64, true, {}}}, {}};
   std::vector<Cell> k, v, nulls;

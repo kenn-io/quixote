@@ -552,7 +552,7 @@ struct FakePositionScan : ScanPlan {
     auto* owner = root ? root.get() : this;
     if (positions) {
       ++owner->phase2_opens;
-      owner->phase2_open_used_bytes = budget->state()->used.load(std::memory_order_relaxed);
+      owner->phase2_open_used_bytes = budget->state()->Used();
       owner->phase2_positions_cap_bytes = positions->capacity() * sizeof(uint64_t);
       if (cfg->fail_phase2_open) throw EngineError(ErrorCode::IO, "phase2 open failure");
     } else {

@@ -1,0 +1,4 @@
+sym   all_trades  large  prices
+text  int         int    int
+AAPL  4           2      3
+MSFT  2           1      2

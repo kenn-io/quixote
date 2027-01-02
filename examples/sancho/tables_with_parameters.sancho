@@ -1,0 +1,24 @@
+input trades
+  series sym : text
+  time   ts : instant
+  price : float
+  size : int
+
+input quotes
+  series sym : text
+  time   ts : instant
+  bid : float
+  ask : float
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  high = max(value)
+  close = last(value)
+  define change = close - open
+
+table hours = bars(trades, 1 h)
+table spreads = bars(quotes, 1 h, value: ask - bid)
+
+table result: each row of hours
+  keep open, close, change
+  widest_spread = spreads[sym, start].high

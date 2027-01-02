@@ -13,7 +13,8 @@ them and the admission limit. `Session::Cancel` stops that session's current que
 `Session::Close` also rejects new work for that session. `Runtime::Close` stops
 all sessions and drains all executors. Close is idempotent. Blocking waits and
 close calls belong on external threads. Calling them on this runtime's workers
-raises `Invalid`.
+raises `Invalid`, and so does a call inside `TableWriter::Insert`, whose query
+keeps its memory until the call returns.
 
 ## Admission
 
@@ -48,6 +49,13 @@ its steps run in an unlucky order. A test of a change to the wakes therefore
 chooses the order itself: with `tests/support/chosen_order.h` no thread runs on
 its own, and a query that has no step left before it has finished is an error.
 See `tests/native/stage_wakes_test.cc`.
+
+On a busy machine, the other contexts can be done with everything before the one
+that has woken them goes on. So a step that shares out work and wakes the others
+looks again afterwards at what is left. With `tests/support/stands_at_wakes.h`, a
+context stands still after some of its wakes until the others have gone as far as
+they can. `sqltest --stress` and `tests/native/stands_at_wakes_test.cc` do that for
+all stages.
 
 Invocation descriptors, I/O descriptors, and reusable scratch use budgeted PMR
 storage. All context descriptors must fit before any invocation starts. A
@@ -112,6 +120,21 @@ the kernel input. Context-owned column descriptors last until that context's
 next slice, while delivered batches retain immutable buffers independently.
 Predicate and payload CPU phases share the same invocation and do not block on
 another worker.
+
+A context that finds nothing to do looks for a wake for 20 µs before its thread goes
+to sleep. A sleeping thread takes longer to get up than many steps of a query last, so
+a query with many small steps would mostly wait for its own threads. The look ends at
+once if another context, another query or any other work could use the thread. It does
+not begin while the context waits for its own I/O. `LookTime` in `src/runtime.h` holds
+the time, and a test can change it.
+
+With more than 16 CPU threads, only four look at the same time (`kMostLook`), and the others
+sleep at once. All that look go for the next batch. If a query gets one batch at a time,
+such as from a single source, 30 or 60 threads at the same lock cost more than the look gains.
+
+For the same reason, a step that only one context can do should go to the first one
+that comes. If it belongs to a fixed one, such as context zero, all others can wait for
+a thread that sleeps, although one of them is awake.
 
 ## Starting the threads
 

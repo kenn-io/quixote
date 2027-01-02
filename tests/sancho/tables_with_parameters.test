@@ -1,0 +1,1234 @@
+# A table with parameters is written out for each use. `definitions.test` has the same data.
+statement ok
+CREATE TABLE trades AS SELECT * FROM (VALUES (1, 'A', TIMESTAMPTZ '2026-01-05 14:35:00+00', 11.0::DOUBLE, 1::BIGINT, NULL::DOUBLE), (2, 'A', TIMESTAMPTZ '2026-01-05 14:36:00+00', 12.0, 2, 0.5), (3, 'B', TIMESTAMPTZ '2026-01-05 14:36:00+00', 5.0, 3, NULL), (4, 'A', TIMESTAMPTZ '2026-01-05 14:50:00+00', 13.0, 4, 1.5), (5, 'A', TIMESTAMPTZ '2026-01-05 15:01:00+00', 20.0, 1, NULL)) AS t(id, sym, ts, price, size, fee)
+
+statement ok
+CREATE TABLE quotes AS SELECT * FROM (VALUES ('A', TIMESTAMPTZ '2026-01-05 14:31:00+00', 10.0::DOUBLE, 12.0::DOUBLE), ('A', TIMESTAMPTZ '2026-01-05 14:36:00+00', 14.0, 15.0), ('A', TIMESTAMPTZ '2026-01-05 14:49:00+00', 20.0, 22.0)) AS t(sym, ts, bid, ask)
+
+# The same table from trades and from quotes. A default is a column of the table that is given.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table halves = bars(trades, 30 min)
+
+table result: each row of halves
+  keep all
+  let both = open + close
+  sum_of_both = both
+----
+sym utf8  start timestamp(ns, UTC)  open float64  close float64  sum_of_both float64
+A  2026-01-05 14:30:00+00  11.0  13.0  24.0
+A  2026-01-05 15:00:00+00  20.0  20.0  40.0
+B  2026-01-05 14:30:00+00  5.0  5.0  10.0
+
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table spreads = bars(quotes, 15 min, value: ask - bid)
+
+table result: each row of spreads
+  keep all
+  move = change
+  keep only start, open, close, move
+----
+start timestamp(ns, UTC)  open float64  close float64  move float64
+2026-01-05 14:30:00+00  2.0  1.0  -1.0
+2026-01-05 14:45:00+00  2.0  2.0  0.0
+
+# What is given means the columns of the given table, whatever the lines of the pattern are called. A line above has its name in the pattern.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table marked(T, value, price): each row of T
+  bid = 1
+  let ask = 1e2
+  y = value + bid
+  z = price + ask
+
+table result = marked(quotes, ask - bid, price: bid)
+----
+sym utf8  ts timestamp(ns, UTC)  bid int64  y float64  z float64
+A  2026-01-05 14:31:00+00  1  3.0  110.0
+A  2026-01-05 14:36:00+00  1  2.0  114.0
+A  2026-01-05 14:49:00+00  1  3.0  120.0
+
+# Two tables, a number of rows, and a value that looks along the rows. `limit` stands below the pattern for one use and above it for none.
+program
+let limit = 12
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table looked(T, Q, n, move): each row of T
+  let q = last(Q of sym through ts)
+  bid = q.bid
+  middle = q.mid
+  high = max(last up to n rows of price)
+  moved = move
+  over = T.price > limit
+  keep only id, bid, middle, high, moved, over
+
+table result = looked(trades, quotes, 2, move: price - prior(price))
+----
+id int64  bid float64?  middle float64?  high float64  moved float64?  over boolean
+1  10.0  11.0  11.0  NULL  false
+2  14.0  14.5  12.0  1.0  false
+4  20.0  21.0  13.0  1.0  true
+5  20.0  21.0  20.0  7.0  true
+3  NULL  NULL  5.0  NULL  false
+
+# An `otherwise` that one use needs and another does not. The definition of the pattern looks into the table that is made.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table totals(T, value): each group of T by sym, start = floor(ts, 30 min)
+  total = sum(value otherwise 0)
+  define former = last(totals of sym before start).total
+  define grown = totals.total - former
+
+table fees = totals(trades, fee)
+table sizes = totals(trades, size)
+
+table result: each row of sizes
+  keep total, grown
+  fee = fees[sym, start].total
+----
+sym utf8  start timestamp(ns, UTC)  total int64  grown int64?  fee float64?
+A  2026-01-05 14:30:00+00  7  NULL  2.0
+A  2026-01-05 15:00:00+00  1  -6  0.0
+B  2026-01-05 14:30:00+00  3  NULL  0.0
+
+# An aggregate or a measure can be given to a table of groups, and a function can stand in both texts.
+program
+function per(a, b) = a / b
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+  measure vwap = per(sum(price * size), sum(size))
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table by_sym(T, what, count_): each group of T by sym
+  y = what
+  n = per(count_, 2)
+
+table result = by_sym(trades, vwap, count(where size > 1))
+----
+sym utf8  y float64?  n float64
+A  13.375  1.0
+B  5.0  0.5
+
+# A table that only a default reads, and a row that is called like the table that is given.
+program
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, Q, v = last(Q of sym through ts).bid): each row of T
+  y = v
+  n = count(quotes as trades through ts where trades.sym == sym and trades.bid > 10)
+  keep only id, y, n
+
+table result = f(trades, quotes)
+----
+id int64  y float64?  n int64
+1  10.0  0
+2  14.0  1
+4  20.0  2
+5  20.0  2
+3  NULL  0
+
+# Whoever reads the pattern does not know the columns of the table that is given.
+program error Invalid
+let bid = 100
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table large(T): each row of T
+  y = bid + 1
+
+table result = large(quotes)
+----
+line 18, column 7: 'bid' is a value above and also a column of 'quotes'
+    in `large`, used in line 20, column 16
+    write `T.bid` for the column, or choose another name for the value
+
+program error Invalid
+let bid = 100
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table large(T): each row of T
+  keep all
+  define y = bid + 1
+
+table result = large(quotes)
+----
+line 19, column 14: 'bid' is a value above and also a column of 'result'
+    in `large`, used in line 21, column 16
+    choose another name for the value
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table large(T): each row of T
+  y = later + 1
+
+let later = 3
+table result = large(quotes)
+----
+line 17, column 7: there is no 'later' here
+    in `large`, used in line 20, column 16
+    a value with this name stands below `large`, which knows only what is above it: move it up, or make it a parameter
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define whole = last(trades of sym through ts)
+
+table whole: one group of trades
+  size = count()
+
+table f(T): each row of T
+  hindsight y = whole.size
+
+table result = f(quotes)
+----
+line 20, column 17: 'whole' is a table above and also defined in 'quotes'
+    in `f`, used in line 22, column 16
+    choose another name for the table, or give the row a name with `let`
+
+# A mistake in the pattern names the line there and the use, and one in what is given only that.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(quotes, 1 h)
+----
+line 16, column 30: there is no 'price' in 'quotes' above
+    in `bars`, used in line 21, column 16
+    quotes has sym, ts, bid, ask, and defined: mid. This is a default, so write for example `value: …` where `bars` is used
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(trades, 1 h, sym + 1)
+----
+line 21, column 38: `+` is for numbers, and one side is text
+    texts are joined by `concat(a, b)`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, v): each row of T
+  y = v + 1
+
+table result = f(trades, sym)
+----
+line 17, column 9: `+` is for numbers, and one side is text
+    in `f`, used in line 19, column 16
+    texts are joined by `concat(a, b)`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, v): each row of T
+  bid = 1.5
+  define d = v
+
+table result = f(quotes, bid * 2)
+----
+line 18, column 14: 'v' is made from columns of the source here, and a definition knows only those of its own table
+    in `f`, used in line 20, column 16
+    make a column of it first, as in `amount = v`, and write that
+
+# Something has to need a mark or an `otherwise`.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, v): each row of T
+  y = v otherwise 0
+
+table a = f(trades, size)
+table result = f(trades, price)
+----
+line 17, column 9: no table that is made with `f` needs this `otherwise`
+    the value before it is never missing: leave it out
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, v): each row of T
+  hindsight y = v
+
+table result = f(trades, size)
+----
+line 17, column 13: no table that is made with `f` needs this `hindsight`
+    leave out the mark
+
+# A table that is made has a name of its own.
+program error NotImplemented
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result: each row of bars(trades, 1 min)
+  x = close
+----
+line 21, column 27: a table with parameters that has no name of its own here is not supported yet
+    write a line such as `table made = bars(…)` above, and `made` here
+
+program error NotImplemented
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result: each row of trades
+  x = last(bars of sym through ts).close
+----
+line 22, column 12: a table with parameters that has no name of its own here is not supported yet
+    write a line such as `table made = bars(…)` above, and `made` here
+
+# What a use has to give.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(trades)
+----
+line 21, column 16: `bars` needs a value for 'width'
+    write `bars(T, width, value)`, with a table or a value for each
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(trades, 1 min, price, size)
+----
+line 21, column 43: `bars` has only 3 parameters
+    write `bars(T, width, value)`, with a table or a value for each
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(trades, 1 min, valu: price)
+----
+line 21, column 36: `bars` has no parameter 'valu'
+    write `bars(T, width, value)`, with a table or a value for each
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(trades, 1 min, width: 2 min)
+----
+line 21, column 36: 'width' is given twice
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(T: trades, 1 min)
+----
+line 21, column 32: an argument without a name stands behind one that has a name
+    write its name too, as in `width: 1 min`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(price, 1 min)
+----
+line 21, column 21: 'T' of `bars` stands for a table, and there is no table 'price' above
+    write the name of one that stands above
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(trades, 1 min, trades of sym)
+----
+line 21, column 36: these are rows of a table, and 'value' of `bars` stands for a value
+    give the table, and choose its rows in `bars`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+hindsight table result = bars(trades, 1 min)
+----
+line 21, column 1: this mark stands where the table has its lines
+    write `hindsight table bars(…): …`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+table result = bars(trades, 1 min)
+  x = 1
+----
+line 22, column 3: 'result' has its lines in `bars`
+    for more of them make a table below: `table more: each row of result`, and `keep all`
+
+program error Invalid
+function bars(x) = x
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table result = bars(trades)
+----
+line 17, column 16: 'bars' is a function, and gives a value and no table
+    a table is made as in `table minutes = bars(trades, 1 min)`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table result = bars(trades, 1 min)
+----
+line 16, column 16: there is no table 'bars' with parameters above
+    it is made as in `table bars(T, width): each group of T by sym, start = floor(ts, width)`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table result = trades
+----
+line 16, column 16: 'trades' is a table and has no parameters
+    write `table result: each row of trades`, and `keep all` below it
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table bars(T, width, value = price): each group of T by sym, start = floor(ts, width)
+  open = first(value)
+  close = last(value)
+  define change = close - open
+
+----
+line 1, column 1: the program makes no table
+    write one with `bars`, as in `table made = bars(…)`
+
+# What a pattern has to be.
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(): each row of trades
+  y = 1
+----
+line 16, column 9: `f` has no parameters
+    a table without any has no brackets: `table f: …`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, n): each row of T
+  y = price
+
+table result = f(trades, 3)
+----
+line 16, column 12: the table `f` does not use its parameter 'n'
+    leave it out, or write it into the table
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, T): each row of T
+  y = 1
+----
+line 16, column 12: 'T' is there twice
+    choose another name for one of them
+
+program error Invalid
+let n = 1
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, n): each row of T
+  y = n
+----
+line 17, column 12: 'n' has a value above
+    choose another name for the parameter
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(trades): each row of trades
+  y = 1
+----
+line 16, column 9: there is a table 'trades' above
+    choose another name for the parameter
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, n = 1, m): each row of T
+  y = n + m
+----
+line 16, column 19: 'm' has no default, and one before it has
+    put those with a default last
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, n : int): each row of T
+  y = n
+----
+line 16, column 14: a parameter of a table has no type
+    what it is comes from where the table is made
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a): each row of T
+  y = a
+  z = a.price
+----
+line 18, column 7: 'a' stands for a table here, and for a value in line 17
+    use two parameters
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a): each row of T
+  a = 1
+----
+line 17, column 3: 'a' is a parameter of `f`
+    choose another name
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a): each row of T
+  keep a
+----
+line 17, column 8: 'a' is a parameter, and here stands the name of a column
+    give its value a name first, as in `amount = a`, and write that
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a): each group of T by a
+  y = 1
+----
+line 16, column 35: 'a' is a parameter, and a group key has a name of its own
+    write for example `by group = a`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a): each row of T
+  y = a(where size > 1)
+----
+line 17, column 7: 'a' is a parameter and no function
+    for a measure of the table write `T.a(where …)`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a): each row of T
+  y = count(trades as a where a.size > 1)
+----
+line 17, column 13: 'a' is a parameter of `f`
+    choose another name
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a, b = a): each row of T
+  y = a + b
+----
+line 16, column 19: 'a' is a parameter, and the default of another one cannot use it
+    for the column of the table write `T.a`
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a = count(trades as T where T.size > 1)): each row of T
+  y = a
+----
+line 16, column 22: 'T' is a parameter of `f`
+    choose another name
+
+program error Invalid
+input trades
+  key id : int
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  fee : float?
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  define mid = (bid + ask) / 2
+
+table f(T, a): each row of T
+  y = trades.price + a
+
+table result = f(trades, 1)
+----
+line 17, column 7: 'trades' is a table with many rows
+    in `f`, used in line 19, column 16
+    write for example `last(trades of sym through ts).price`

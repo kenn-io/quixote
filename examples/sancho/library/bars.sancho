@@ -1,0 +1,6 @@
+use vwap from "library/prices.sancho"
+
+table bars(T, width): each group of T by sym, start = floor(ts, width)
+  close  = last(price)
+  vwap   = vwap(price, size)
+  shares = sum(size)

@@ -33,6 +33,7 @@ class RawArray {
   T* data() noexcept { return data_; }
   const T* data() const noexcept { return data_; }
   size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return capacity_; }
   bool empty() const noexcept { return size_ == 0; }
   T* begin() noexcept { return data_; }
   T* end() noexcept { return data_ + size_; }
@@ -66,6 +67,11 @@ class RawArray {
     if (n > capacity_) reserve(capacity_ ? std::max(n, capacity_ * 2) : n);
     size_ = n;
     if (n > old) std::fill_n(data_ + old, n - old, value);
+  }
+  void append(const T* values, size_t count) {
+    if (size_ + count > capacity_) reserve(std::max(size_ + count, capacity_ * 2));
+    if (count) std::memcpy(data_ + size_, values, count * sizeof(T));
+    size_ += count;
   }
   void push_back(T value) {
     if (size_ == capacity_) reserve(capacity_ ? capacity_ * 2 : 64);

@@ -1,0 +1,154 @@
+# Casts of lists, structs and maps that fail.
+
+statement ok
+CREATE TABLE n (i BIGINT, l BIGINT[], ls VARCHAR[], ll INTEGER[][], st STRUCT(a BIGINT, b VARCHAR), lst STRUCT(a BIGINT, b VARCHAR)[],
+                m MAP(VARCHAR, BIGINT), mx MAP(VARCHAR, BIGINT))
+
+statement count 4
+INSERT INTO n VALUES
+  (1, [1, 200], ['1', 'x'], [[1], [2, 3]], {'a': 1, 'b': 'x'}, [{'a': 1, 'b': '5'}], MAP {'1': 1}, MAP {'1': 1}),
+  (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (3, [], [], [NULL, []], {'a': NULL, 'b': '7'}, [NULL, {'a': 2, 'b': NULL}], MAP {}, MAP {}),
+  (4, [NULL, 3], ['7'], [[4]], {'a': 300, 'b': '8'}, [], MAP {'2': 500, '3': NULL}, MAP {'x': 5})
+
+statement error Invalid
+SELECT l::TINYINT[] FROM n
+----
+a value does not fit int8
+
+statement error Invalid
+SELECT ls::INTEGER[] FROM n
+----
+a string cannot be converted to int32
+
+statement error Invalid
+SELECT l::TINYINT[]::VARCHAR[] FROM n
+----
+a value does not fit int8
+
+statement error Invalid
+SELECT st::STRUCT(a TINYINT) FROM n
+----
+a value does not fit int8
+
+statement error Invalid
+SELECT st::STRUCT(a TINYINT)::STRUCT(a DOUBLE) FROM n
+----
+a value does not fit int8
+
+statement error Invalid
+SELECT mx::MAP(INTEGER, BIGINT) FROM n
+----
+a string cannot be converted to int32
+
+# An error in a field that the cast leaves out is still one.
+statement error Invalid
+SELECT struct_pack(a := i, b := CAST('x' AS INTEGER))::STRUCT(a BIGINT) FROM n
+----
+a string cannot be converted to int32
+
+statement error Invalid
+SELECT struct_pack(a := i, b := 10 // (i - 1))::STRUCT(a BIGINT) FROM n
+----
+division by zero
+
+statement error Type
+SELECT struct_pack(a := i, b := l::INTEGER)::STRUCT(a BIGINT) FROM n
+----
+cannot cast list<item: int64> to int32
+
+# Types without a cast between them.
+statement error Type
+SELECT lst::STRUCT(a DATE)[] FROM n
+----
+cannot cast int64 to date32
+
+statement error Type
+SELECT l::INTEGER[][] FROM n
+----
+cannot cast int64 to list<item: int32>
+
+statement error Type
+SELECT ll::INTEGER[] FROM n
+----
+cannot cast list<item: int32> to int32
+
+statement error Type
+SELECT l::INTEGER FROM n
+----
+cannot cast list<item: int64> to int32
+
+statement error Type
+SELECT i::INTEGER[] FROM n
+----
+cannot cast int64 to list<item: int32>
+
+statement error Type
+SELECT m::INTEGER[] FROM n
+----
+cannot cast map<utf8, int64> to list<item: int32>
+
+statement error Type
+SELECT st::STRUCT(x INTEGER) FROM n
+----
+they have no field in common
+
+# A value that failed on its way to the cast keeps its error, which TRY_CAST does not hide either. The last row has no such value.
+foreach cast CAST TRY_CAST
+
+statement error Invalid
+SELECT ${cast}(CASE WHEN i < 3 THEN struct_pack(a := 10 // (i - 1)) END AS STRUCT(a DOUBLE)) AS x FROM n
+----
+division by zero
+
+query
+SELECT ${cast}(CASE WHEN i < 3 THEN struct_pack(a := 10 // (i - 1)) END AS STRUCT(a DOUBLE)) AS x FROM n WHERE i = 4
+----
+x struct<a: float64>
+NULL
+
+statement error Invalid
+SELECT ${cast}(CASE WHEN i < 3 THEN struct_pack(a := 10 // (i - 1), b := l) END AS STRUCT(b VARCHAR[], c DATE)) AS x FROM n
+----
+division by zero
+
+query
+SELECT ${cast}(CASE WHEN i < 3 THEN struct_pack(a := 10 // (i - 1), b := l) END AS STRUCT(b VARCHAR[], c DATE)) AS x FROM n WHERE i = 4
+----
+x struct<b: list<item: utf8>, c: date32>
+NULL
+
+statement error Invalid
+SELECT ${cast}(CASE i WHEN 1 THEN struct_pack(a := 10 // (i - 1)) ELSE NULL END AS STRUCT(a DOUBLE)) AS x FROM n
+----
+division by zero
+
+query
+SELECT ${cast}(CASE i WHEN 1 THEN struct_pack(a := 10 // (i - 1)) ELSE NULL END AS STRUCT(a DOUBLE)) AS x FROM n WHERE i = 4
+----
+x struct<a: float64>
+NULL
+
+statement error Invalid
+SELECT ${cast}(coalesce(CASE WHEN i = 1 THEN struct_pack(a := 10 // (i - 1)) END, struct_pack(a := i)) AS STRUCT(a VARCHAR)) AS x FROM n
+----
+division by zero
+
+query
+SELECT ${cast}(coalesce(CASE WHEN i = 1 THEN struct_pack(a := 10 // (i - 1)) END, struct_pack(a := i)) AS STRUCT(a VARCHAR)) AS x FROM n WHERE i = 4
+----
+x struct<a: utf8>
+{a: "4"}
+
+statement error Invalid
+SELECT ${cast}(CASE WHEN i < 5 THEN ls::INTEGER[] END AS DOUBLE[]) AS x FROM n
+----
+a string cannot be converted to int32
+
+query
+SELECT ${cast}(CASE WHEN i < 5 THEN ls::INTEGER[] END AS DOUBLE[]) AS x FROM n WHERE i = 4
+----
+x list<item: float64>
+[7.0]
+
+endloop

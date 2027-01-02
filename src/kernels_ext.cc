@@ -40,31 +40,6 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
 
 double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
 
-namespace {
-
-bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
-  const auto exponent = (bits >> 23) & 255;
-  if (exponent == 255) return false;
-  const auto mantissa = (bits & 0x7fffff) + (exponent ? 1u << 23 : 0);
-  if (!mantissa) { result = 0; return true; }
-  // Scale the exact binary fraction by 5^scale and a power of two. The
-  // 24-bit significand times 5^38 fits in 113 bits on both supported hosts.
-  UInt128 magnitude = mantissa * static_cast<UInt128>(DecimalPower(to.scale()) >> to.scale());
-  int shift = static_cast<int>(exponent ? exponent : 1) - 150 + to.scale();
-  const UInt128 limit = DecimalPower(to.precision()) - 1;
-  if (shift >= 0) {
-    if (shift >= 128 || magnitude > (limit >> shift)) return false;
-    magnitude <<= shift;
-  } else {
-    magnitude = shift <= -128 ? 0 : magnitude >> -shift;
-    if (magnitude > limit) return false;
-  }
-  result = static_cast<Int128>(magnitude);
-  if (bits >> 31) result = -result;
-  return true;
-}
-}  // namespace
-
 bool GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends, uint64_t most) {
   ends[0] = 0;
   for (size_t i = 0; i < selection.size(); ++i) {
@@ -114,6 +89,18 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     result = ticks;
     return to.id() != TypeId::kTime32 || (ticks >= INT32_MIN && ticks <= INT32_MAX);
   }
+  if ((from.is_duration() || from.is_time()) && to.is_duration()) {
+    int64_t ticks;
+    const auto part = TicksPerSecond(from.unit()) / TicksPerSecond(to.unit());
+    if (part > 1) ticks = static_cast<int64_t>(input) / part;  // toward zero, so that a length and its negative stay equally long
+    else if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), to.unit(), ticks)) return false;
+    result = ticks;
+    return true;
+  }
+  if (from.is_duration() && to == kSecondsToCompare) {
+    result = input * (TicksPerSecond(TimeUnit::Nano) / TicksPerSecond(from.unit()));
+    return true;
+  }
   if (from == Type::Date32 && to.id() == TypeId::Timestamp) {
     int64_t ticks;
     if (__builtin_mul_overflow(static_cast<int64_t>(input), 86400LL * TicksPerSecond(to.unit()), &ticks)) return false;
@@ -137,24 +124,21 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
   }
   if (from == Type::Date64() || to == Type::Date64()) {
     constexpr int64_t day_ms = 86400000;
-    result = input;
-    if (from == Type::Date32) result *= day_ms;
+    const auto value = static_cast<int64_t>(input);
     if (to == Type::Date32) {
-      result = input / day_ms - (input % day_ms < 0);
+      result = FloorQuotient(value, day_ms);
       return result >= INT32_MIN && result <= INT32_MAX;
     }
-    int64_t ticks;
-    if (from.id() == TypeId::Timestamp) {
-      // Seconds to milliseconds can overflow; finer units floor.
-      if (!ConvertTicks(static_cast<int64_t>(input), from.unit(), TimeUnit::Milli, ticks)) return false;
-      result = ticks;
-    }
     if (to.id() == TypeId::Timestamp) {
-      if (result < INT64_MIN || result > INT64_MAX ||
-          !ConvertTicks(static_cast<int64_t>(result), TimeUnit::Milli, to.unit(), ticks))
-        return false;
+      int64_t ticks;
+      if (!ConvertTicks(value, TimeUnit::Milli, to.unit(), ticks)) return false;
       result = ticks;
+      return true;
     }
+    if (to != Type::Date64()) { result = value; return true; }
+    // A date has whole days, also one that counts milliseconds. A time in seconds can be too late for these and its day not.
+    const int64_t ticks_per_day = from == Type::Date32 ? 1 : from.id() == TypeId::Timestamp ? 86400LL * TicksPerSecond(from.unit()) : day_ms;
+    result = Int128(FloorQuotient(value, ticks_per_day)) * day_ms;
     return result >= INT64_MIN && result <= INT64_MAX;
   }
   if (to == Type::Float32) {
@@ -176,18 +160,11 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
   }
-  if (!round && from == Type::Float32 && to.id() == TypeId::Decimal128)
-    return Float32ToDecimal(static_cast<uint32_t>(input), to, result);
   if (from.is_floating()) {
+    const double x = FloatValue(input, from);
+    if (!std::isfinite(x)) return false;
+    if (to.id() == TypeId::Decimal128) return FloatToDecimal(x, to, round, result);
     if (round) {
-      const double x = FloatValue(input, from);
-      if (!std::isfinite(x)) return false;
-      if (to.id() == TypeId::Decimal128) {
-        const double v = std::round(x * static_cast<double>(DecimalPower(to.scale())));
-        if (!std::isfinite(v) || std::fabs(v) >= static_cast<double>(DecimalPower(to.precision()))) return false;
-        result = static_cast<Int128>(v);
-        return FitsDecimal(result, to);
-      }
       const double r = RoundHalfToEven(x);
       if (to == Type::UInt64) {
         if (r < 0.0 || r >= std::ldexp(1.0, 64)) return false;
@@ -198,9 +175,8 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
       result = static_cast<int64_t>(r);
       return to.integer_bits() ? FitsInteger(result, to) : true;
     }
-    auto v = std::trunc(static_cast<long double>(Number(input, from)) * DecimalPower(to.scale()));
-    if (!std::isfinite(v) || v < -std::ldexp(1.L, 127) || v >= std::ldexp(1.L, 127)) return false;
-    result = static_cast<Int128>(v);
+    if (std::fabs(x) >= 0x1p127) return false;
+    result = static_cast<Int128>(x);
   } else if (from.scale() > to.scale()) {
     const auto divisor = DecimalPower(from.scale() - to.scale());
     result = input / divisor;
@@ -328,6 +304,20 @@ bool ExtendedOp(const BoundExpr& e) {
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
+  if (e.op == Op::Divide && e.value == kAverageOfSum) {
+    const int scale = e.left->type.id() == TypeId::Decimal128 ? e.left->type.scale() : 0;
+    for (uint64_t j = 0; j < (selected ? selected->size() : count); ++j) {
+      const auto i = selected ? (*selected)[j] : j;
+      const bool valid = IsValid(left, i) && IsValid(right, i);
+      if (validity) bits::SetBitTo(validity, i, valid);
+      if (!valid) continue;
+      DecimalSum sum;
+      sum.Add(ReadLane(left, i));
+      const auto rows = static_cast<uint64_t>(ReadLane(right, i));
+      out.values[i] = e.type == Type::Int64 ? sum.WholeAverage(rows) : std::bit_cast<int64_t>(sum.Average(rows, scale));
+    }
+    return;
+  }
   if (EvaluateNumbers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
   auto type = e.left->type;
   if (e.op == Op::Cast && e.type == Type::Float64 && type.id() == TypeId::Decimal128) {
@@ -354,8 +344,8 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     Int128 v = 0;
     bool ok = true;
     if (e.op == Op::Cast) {
-      ok = ConvertNumeric(a, type, e.type, v, (e.value & 1) != 0);
-      if (!ok && (e.value & 2)) {
+      ok = ConvertNumeric(a, type, e.type, v, !(e.value & kCastTruncates));
+      if (!ok && (e.value & kCastTries)) {
         ok = true;
         v = 0;
         if (validity) bits::SetBitTo(validity, i, false);
@@ -377,7 +367,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
         const double y = FloatValue(b, type);
         if (y == 0.0) ok = false;
         else v = std::bit_cast<int64_t>(FloatValue(a, type) / y);
-      } else if (b == 0 || (!type.is_unsigned_integer() && a == IntegerMinimum(type) && b == -1)) {
+      } else if (b == 0 || (b == -1 && type.integer_bits() && a == IntegerMinimum(type))) {
         ok = false;
       } else {
         v = a / b;
@@ -417,6 +407,11 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
       const uint64_t low = static_cast<uint64_t>(word) & mask;
       v = low;
       if (!type.is_unsigned_integer() && (low >> (width - 1))) v -= Int128{1} << width;
+      if (e.can_overflow) {
+        Int128 exact;
+        ok = !(e.op == Op::Multiply ? __builtin_mul_overflow(a, b, &exact) : e.op == Op::Add ? __builtin_add_overflow(a, b, &exact)
+               : e.op == Op::Subtract ? __builtin_sub_overflow(a, b, &exact) : __builtin_sub_overflow(Int128{0}, a, &exact)) && exact == v;
+      }
     }
     if (!ok) {
       failed = true;
@@ -431,11 +426,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
 void MergeCollected(const BoundExpr& e, Accumulator& state, AggregateStorage& storage, std::string_view bytes,
                     uint64_t count) {
   if (!count) return;
-  if (!state.count) {
-    state.sum = storage.strings.size();
-    storage.strings.emplace_back();
-  }
-  MergeStored(e, bytes, storage.strings[state.sum]);
+  MergeStored(e, bytes, CollectedBytes(state, storage));
   state.count += count;
 }
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
@@ -452,12 +443,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   if (StoresBytes(e.op)) {
     if (!Collects(v, row)) return;
-    // Count the value last: growing the storage can exceed the budget.
-    if (!a.count) {
-      a.sum = aggregate_storage.strings.size();
-      aggregate_storage.strings.emplace_back();
-    }
-    AddToStored(e, v, row, aggregate_storage.strings[a.sum]);
+    AddToStored(e, v, row, CollectedBytes(a, aggregate_storage));
     ++a.count;
     return;
   }
@@ -558,6 +544,7 @@ void AccumulateMoments(const Type& type, const Vector& v, uint64_t rows, Selecti
 }  // namespace
 
 bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  if (e.op == Op::Collect) return CollectNumbers(e.left->type, v, rows, selection, to);
   if (e.op == Op::CoMoments) return AddPairs(e, v, rows, selection, to), true;
   if (IsVariance(e.op)) return AccumulateMoments(e.left->type, v, rows, selection, to), true;
   // By value, here and below: the loops write to memory that a compiler cannot tell from what is behind a reference.
@@ -584,7 +571,7 @@ bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selecti
     });
     return true;
   }
-  if (!type.integer_bits() && !type.is_floating() && !type.is_date() && !type.is_time() && type.id() != TypeId::Timestamp)
+  if (!type.integer_bits() && !type.is_floating() && !type.is_date() && !type.has_unit())
     return false;
   const auto each = [&](auto add) {
     static constexpr std::array<uint32_t, kLaneBlock> kFirst{};
@@ -679,6 +666,11 @@ Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum
   if (e.left->type.is_floating()) return std::bit_cast<int64_t>(std::bit_cast<double>(a.sum) / a.count);
   DecimalSum sum;
   if (!wide) sum.Add(AverageTotal(a, *storage, e.left->type));
+  if (e.type == Type::Int64) return (wide ? *wide : sum).WholeAverage(a.count);
   return std::bit_cast<int64_t>((wide ? *wide : sum).Average(a.count, e.left->type.scale()));
+}
+
+void ThrowSumOverflow(const Place& sum) {
+  ThrowAt(sum, ErrorCode::Invalid, kIntegerSumOverflow);
 }
 }  // namespace quixote::detail

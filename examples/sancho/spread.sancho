@@ -1,0 +1,11 @@
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+
+table result: each group of trades by sym
+  middle = median(price)
+  large  = quantile(size, 0.9)
+  spread = round(std(price), 3)
+  moves  = round(corr(price, size), 3)

@@ -1,0 +1,94 @@
+# These are valid numbers, and DuckDB refuses them: an exponent far below zero, and as many digits after the point as there are.
+skipif duckdb
+query
+SELECT TRY_CAST('1000000000000000000000000000000000000000000000000000000000000e-60' AS DECIMAL(4,1)) AS a, TRY_CAST('1e-2' AS DECIMAL(38,38)) AS b, TRY_CAST('1e-32768' AS DECIMAL(4,1)) AS c,
+  TRY_CAST('1e-32769' AS DECIMAL(4,1)) AS d, TRY_CAST('0.99999999999999999999999999999999999999' AS DECIMAL(38,38)) AS e
+----
+a decimal128(4, 1)  b decimal128(38, 38)                      c decimal128(4, 1)  d decimal128(4, 1)  e decimal128(38, 38)
+1.0                 0.01000000000000000000000000000000000000  0.0                 NULL                0.99999999999999999999999999999999999999
+
+# Rounding up adds a digit, which no longer fits.
+query
+SELECT TRY_CAST('0.999999999999999999999999999999999999995' AS DECIMAL(38,38)) AS a, TRY_CAST('99999999999999999999999999999999999999.4' AS DECIMAL(38,0)) AS b, TRY_CAST('99999999999999999999999999999999999999.5' AS DECIMAL(38,0)) AS c
+----
+a decimal128(38, 38)  b decimal128(38, 0)                     c decimal128(38, 0)
+NULL                  99999999999999999999999999999999999999  NULL
+
+# Separators between digits belong to numbers of a statement and not to data. DuckDB takes them in data too.
+skipif duckdb
+query
+SELECT TRY_CAST(s AS DECIMAL(10,2)) AS d FROM (VALUES ('1_000')) v(s)
+----
+d decimal128(10, 2)
+NULL
+
+# DuckDB drops the zero, but only when every digit is behind the point. PostgreSQL never does.
+skipif duckdb
+query
+SELECT CAST(CAST('0.125' AS DECIMAL(3,3)) AS VARCHAR) AS s
+----
+s utf8
+0.125
+
+# Only a row that is read can fail.
+query
+SELECT CAST(s AS DECIMAL(4,1)) AS d FROM (VALUES ('1.5', 1), ('oops', 2)) v(s, k) WHERE k = 1
+----
+d decimal128(4, 1)
+1.5
+
+query
+SELECT CASE WHEN k = 1 THEN CAST(s AS DECIMAL(4,1)) END AS d FROM (VALUES ('1.5', 1), ('oops', 2)) v(s, k) ORDER BY k
+----
+d decimal128(4, 1)
+1.5
+NULL
+
+query
+SELECT CAST(s AS DECIMAL(4,2)) AS d, count(*) AS n FROM (VALUES ('1.50', 'yes'), ('1.5', 'no'), ('2', 'yes')) v(s, b) WHERE b::BOOLEAN OR CAST(s AS DECIMAL(4,2)) = 1.5 GROUP BY 1 ORDER BY 1
+----
+d decimal128(4, 2)  n int64
+1.50                2
+2.00                1
+
+# The shortest digits that read as the same number.
+query
+SELECT CAST('9007199254740991.0' AS DOUBLE)::VARCHAR AS a, CAST('0.30000000000000004' AS DOUBLE)::VARCHAR AS b, CAST('1.7976931348623157e308' AS DOUBLE)::VARCHAR AS c, DATE '2024-01-02'::VARCHAR AS d
+----
+a utf8              b utf8               c utf8                   d utf8
+9007199254740991.0  0.30000000000000004  1.7976931348623157e+308  2024-01-02
+
+# A FLOAT is the nearest one to all digits of a decimal. The first number is just in the middle between 1 and the next FLOAT and takes the even
+# one, the second is above it, by less than a DOUBLE can tell.
+query
+SELECT d, d::REAL AS single, d::VARCHAR::REAL AS from_text, d::DOUBLE::REAL AS twice, (-d)::REAL AS negative FROM (VALUES (1.0000000596046447753906250000000000000), (1.0000000596046447753906250000000000001), (1.0000000596046447753906249999999999999), (NULL)) v(d)
+ORDER BY d NULLS LAST
+----
+d decimal128(38, 37)                     single float32  from_text float32  twice float32  negative float32
+1.0000000596046447753906249999999999999  1.0             1.0                1.0            -1.0
+1.0000000596046447753906250000000000000  1.0             1.0                1.0            -1.0
+1.0000000596046447753906250000000000001  1.0000001       1.0000001          1.0            -1.0000001
+NULL                                     NULL            NULL               NULL           NULL
+
+query
+SELECT 9999999999999999999999999999999999999.9::REAL AS most, (-9999999999999999999999999999999999999.9)::REAL AS least, 0.00000000000000000000000000000000000001::REAL AS small
+----
+most float32  least float32  small float32
+1e+37         -1e+37         1e-38
+
+# And a decimal has the digits of the FLOAT itself, rounded to its scale. DuckDB multiplies as a DOUBLE.
+skipif duckdb
+query
+SELECT x, x::DECIMAL(38,30) AS wide, x::DECIMAL(9,2) AS narrow FROM (VALUES (1.25::REAL), (-19.75::REAL), (0.1::REAL), (0::REAL), (NULL::REAL)) v(x) ORDER BY x NULLS LAST
+----
+x float32  wide decimal128(38, 30)             narrow decimal128(9, 2)
+-19.75     -19.750000000000000000000000000000  -19.75
+0.0        0.000000000000000000000000000000    0.00
+0.1        0.100000001490116119384765625000    0.10
+1.25       1.250000000000000000000000000000    1.25
+NULL       NULL                                NULL
+
+statement error Invalid
+SELECT 1e300::DOUBLE::REAL
+----
+a value does not fit float32

@@ -18,6 +18,7 @@
 #include "parquet_compare.h"
 #include "parquet_field_ids.h"
 #include "parquet_files.h"
+#include "parquet/column.h"
 #include "parquet_plain_page.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -255,6 +256,106 @@ void DamageDoesNotPass(const std::filesystem::path& fixtures) {
   }
 }
 
+// The same file with these INT96 as its last column. Each has the nanoseconds of a day and the number of that day.
+std::shared_ptr<const Bytes> WithInt96(const Bytes& file, const std::vector<std::pair<int64_t, int32_t>>& values) {
+  std::string bytes;
+  for (const auto& [nanos, day] : values)
+    bytes.append(reinterpret_cast<const char*>(&nanos), 8).append(reinterpret_cast<const char*>(&day), 4);
+  detail::parquet_format::SchemaElement type;
+  type.__set_type(detail::parquet_format::Type::INT96);
+  // Nobody may use bounds of this type. These are wrong.
+  return WithLastColumn(file, type, bytes, bytes.substr(0, 12), bytes.substr(0, 12));
+}
+
+// INT96 says neither the unit nor the zone of its timestamps. The table does.
+void TheTableDecidesAboutInt96() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  constexpr int32_t k1970 = 2'440'588, kFirst = 1'721'426, kLast = 5'373'484;  // The others are 0001-01-01 and 9999-12-31.
+  const auto file = InMemory(WithInt96(*Load(folder.Write(session, "SELECT range AS id, 0 AS t FROM range(1, 5)")),
+      {{1'999, k1970}, {1'000'000, kFirst}, {86'399'999'999'999, kLast}, {1'000, k1970}}), "old.parquet");
+  const auto table = [&](const Type& type) {
+    session.RegisterQuery("t", ScanParquet(session, {file}, {.columns = {{.name = "id", .type = Type::Int64}, {.name = "t", .type = type}}}));
+  };
+  using Lines = std::vector<std::string>;
+  const std::string texts = "SELECT id, CAST(t AS VARCHAR) FROM t ORDER BY id";
+  table(Type::Timestamp(TimeUnit::Micro));
+  CHECK(Ask(session, texts) == (Lines{"1|1970-01-01 00:00:00.000001", "2|0001-01-01 00:00:00.001", "3|9999-12-31 23:59:59.999999", "4|1970-01-01 00:00:00.000001"}));
+  CHECK(Ask(session, "SELECT count(*), sum(id) FROM t WHERE t < TIMESTAMP '1960-01-01' OR t > TIMESTAMP '2500-01-01'") == Lines{"2|5"});
+  CHECK(Ask(session, "SELECT count(*), sum(id) FROM t WHERE t = TIMESTAMP '1970-01-01 00:00:00.000001'") == Lines{"2|5"});
+  CHECK(Ask(session, "SELECT CAST(min(t) AS VARCHAR), CAST(max(t) AS VARCHAR) FROM t") == Lines{"0001-01-01 00:00:00.001|9999-12-31 23:59:59.999999"});
+  table(Type::Timestamp(TimeUnit::Micro, "UTC"));
+  CHECK(Ask(session, texts + " LIMIT 1") == Lines{"1|1970-01-01 00:00:00.000001+00"});
+  table(Type::Timestamp(TimeUnit::Milli));
+  CHECK(Ask(session, texts + " LIMIT 2") == (Lines{"1|1970-01-01 00:00:00", "2|0001-01-01 00:00:00.001"}));
+  table(Type::Timestamp(TimeUnit::Nano));
+  CHECK(Ask(session, "SELECT sum(id) FROM t") == Lines{"10"});
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)session.Sql(texts).Collect(); }), "\"t\" has an INT96 timestamp outside of the range of its type timestamp(ns)"));
+  for (const auto& type : {Type(Type::Int64), Type(Type::Date32), Type::Time(TimeUnit::Nano)})
+    CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(type); }), "is timestamp(us)"));
+}
+
+// A UUID is text, unless a table wants its 16 bytes.
+void TheTableDecidesAboutUuids() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  namespace format = quixote::detail::parquet_format;
+  format::SchemaElement type;
+  type.__set_type(format::Type::FIXED_LEN_BYTE_ARRAY);
+  type.__set_type_length(16);
+  format::LogicalType logical;
+  logical.__set_UUID({});
+  type.__set_logicalType(logical);
+  std::string bytes;
+  for (int i = 0; i < 48; ++i) bytes += static_cast<char>(i * 5);
+  const auto file = InMemory(WithLastColumn(*Load(folder.Write(session, "SELECT range AS id, 0 AS u FROM range(0, 3)")), type, bytes, bytes.substr(0, 16), bytes.substr(32)));
+  const auto table = [&](const Type& wanted) {
+    session.RegisterQuery("t", ScanParquet(session, {file}, {.columns = {{.name = "id", .type = Type::Int64}, {.name = "u", .type = wanted}}}));
+  };
+  const auto pruned = [&](const std::string& condition) {
+    const auto result = session.Sql("SELECT count(*) FROM t WHERE " + condition).Collect({.profile = true});
+    const auto profile = *result.profile();
+    for (const auto& op : profile.operators) if (op.name == "ParquetScan") return op.row_groups_pruned == 1;
+    return false;
+  };
+  using Lines = std::vector<std::string>;
+  table(Type::Utf8);
+  CHECK(Ask(session, "SELECT u FROM t ORDER BY id") == (Lines{"00050a0f-1419-1e23-282d-32373c41464b", "50555a5f-6469-6e73-787d-82878c91969b", "a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb"}));
+  CHECK(Ask(session, "SELECT id FROM t WHERE u > '50555a5f-6469-6e73-787d-82878c91969b'") == Lines{"2"});
+  CHECK(pruned("u > 'a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb'") && !pruned("u = 'a0a5aaaf-b4b9-bec3-c8cd-d2d7dce1e6eb'"));
+  table(Type::Binary());
+  CHECK(Ask(session, "SELECT hex(u) FROM t ORDER BY id LIMIT 1") == Lines{"00050A0F14191E23282D32373C41464B"});
+  CHECK(Ask(session, "SELECT id FROM t WHERE u = X'50555a5f64696e73787d82878c91969b'") == Lines{"1"});
+  CHECK(pruned("u > X'a0a5aaafb4b9bec3c8cdd2d7dce1e6eb'") && !pruned("u = X'a0a5aaafb4b9bec3c8cdd2d7dce1e6eb'"));
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { table(Type::Int64); }), "is utf8"));
+}
+
+// The texts of three UUIDs take 120 bytes with their lengths, and the UUIDs only 48.
+void APageCanGetTooLarge() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  namespace format = quixote::detail::parquet_format;
+  format::SchemaElement type;
+  type.__set_type(format::Type::FIXED_LEN_BYTE_ARRAY);
+  type.__set_type_length(16);
+  format::LogicalType logical;
+  logical.__set_UUID({});
+  type.__set_logicalType(logical);
+  const auto old = Load(folder.Write(session, "SELECT range AS id, 0 AS u FROM range(0, 3)"));
+  const std::string bytes = std::string(16, '\x01') + std::string(16, '\x02') + std::string(16, '\x03');
+  auto& largest = quixote::detail::parquet_scan::LargestConvertedPage();
+  const auto usual = largest.load();
+  for (const bool dictionary : {false, true}) {
+    session.RegisterQuery("t", ScanParquet(session, {InMemory(WithLastColumn(*old, type, bytes, bytes.substr(0, 16), bytes.substr(32), dictionary))}));
+    largest = 119;
+    for (const char* query : {"SELECT u FROM t", "SELECT count(*) FROM t WHERE u > '02'", "SELECT sum(length(u)) FROM t"})
+      CHECK(Has(Fails(ErrorCode::ResourceLimit, [&] { (void)session.Sql(query).Collect(); }), "too large to convert"));
+    largest = 120;
+    CHECK(Ask(session, "SELECT id FROM t WHERE u = '02020202-0202-0202-0202-020202020202'") == std::vector<std::string>{"1"});
+    largest = usual;
+  }
+}
+
 // FLOAT16 reads as FLOAT, and a table can have DOUBLE by now.
 void HalfFloats() {
   Folder folder;
@@ -315,6 +416,9 @@ int main(int argc, char** argv) {
       {"every way", AColumnCanChangeInEveryWay},
       {"large page", ALargePageIsWidenedInPlace},
       {"damage", [&] { DamageDoesNotPass(fixtures); }},
+      {"int96", TheTableDecidesAboutInt96},
+      {"uuids", TheTableDecidesAboutUuids},
+      {"too large", APageCanGetTooLarge},
       {"half floats", HalfFloats},
       {"other types", OtherTypesAreErrors},
   };

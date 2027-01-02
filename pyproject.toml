@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "quixote-engine"
-version = "0.5.1"
+version = "0.9.0"
 description = "Query Arrow data and Parquet files from Python or C++"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,6 +30,11 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 
+[project.scripts]
+quixote = "quixote._command:main"
+# The same under the name of the package, because `uvx NAME` runs the command NAME of the package NAME.
+quixote-engine = "quixote._command:main"
+
 [project.urls]
 Homepage = "https://quixote.sh/"
 Documentation = "https://quixote.sh/"
@@ -41,14 +46,22 @@ dev = [
     "nanobind==3.1.0",
     "scikit-build-core==1.1.1",
     "pytest==9.1.1",
+    "pytest-xdist==3.9.0",
     "ty==0.0.100",
 ]
 # Windows has no system time zone database for zoneinfo, which pyarrow and duckdb use.
-interop = ["pyarrow==26.0.0", "polars==2.0.0", "duckdb==2.0.1", "adbc-driver-manager==1.13.0",
+interop = ["pyarrow==26.0.1", "polars==2.0.0", "duckdb==2.0.1", "adbc-driver-manager==1.13.0",
            "tzdata==2026.6; sys_platform == 'win32'"]
 release = ["cibuildwheel==4.4.0", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
 wheel-test = [{include-group = "dev"}, {include-group = "interop"}, "ninja==1.13.2"]
-docs = ["zensical==0.1.1"]
+docs = ["zensical==0.1.1", "quixote-sancho-lexer"]
+# For tests/fixtures/vortex, whose files this version of vortex-data wrote.
+vortex = ["pyarrow==26.0.1", "vortex-data==0.93.0"]
+# For scripts/release/candidate.sh, which looks at the packages as PyPI does.
+release-check = ["readme-renderer[md]==46.0", "twine==7.0.0"]
+
+[tool.uv.sources]
+quixote-sancho-lexer = { path = "docs/sancho-lexer", editable = true }
 
 [tool.scikit-build]
 minimum-version = "1.1.1"
@@ -63,21 +76,21 @@ sdist.include = [
   "/CMakeLists.txt", "/CMakePresets.json", "/README.md", "/LICENSE", "/NOTICE",
   "/pyproject.toml", "/uv.lock", "/.python-version", "/cmake/**", "/include/**",
   "/src/**", "/python/**", "/third_party/**", "/tests/**", "/examples/**",
-  "/benchmarks/group_index_probe.cc",
   "/scripts/workspace.py", "/scripts/qualify_install.py", "/scripts/build_wheels.py",
+  "/scripts/check_sql_tests.py",
+  "/scripts/link_start_first.py",
   "/scripts/loaded_libraries.py",
   "/scripts/macos_wheels.py",
   "/scripts/windows_wheels.py",
-  "/scripts/wheel_manifest.py",
+  "/scripts/wheel_manifest.py", "/scripts/command_archive.py",
   "/scripts/release_bundle.py", "/docs/release-bundle.md",
-  "/zensical.toml", "/docs/user/**",
+  "/zensical.toml", "/docs/user/**", "/docs/sancho-lexer/**",
 ]
 sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]
 
 [tool.scikit-build.cmake.define]
 QUIXOTE_BUILD_PYTHON = true
 QUIXOTE_BUILD_PARQUET = true
-QUIXOTE_EXPERIMENTAL_ACERO_GROUPING = false
 BUILD_TESTING = false
 
 [[tool.scikit-build.overrides]]
@@ -93,21 +106,24 @@ cmake.args = ["-G", "Ninja"]
 cmake.define.CMAKE_C_COMPILER = "clang-cl"
 cmake.define.CMAKE_CXX_COMPILER = "clang-cl"
 cmake.define.CMAKE_LINKER_TYPE = "LLD"
+# Neither Windows nor Python brings msvcp140.dll, so the C++ runtime goes into the wheel.
+cmake.define.CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python", "tests/tools"]
 
 [tool.cibuildwheel]
-build = "cp3{11,12,13,14,15}-{manylinux_x86_64,macosx_arm64}"
+build = "cp3{11,12,13,14,15}-{manylinux_x86_64,manylinux_aarch64,macosx_arm64}"
 build-frontend = "uv"
 test-command = "python -I {project}/tests/wheel/run.py --wheel {wheel}"
 config-settings = { "build-dir" = "{project}/build/wheel/portable", "cmake.args" = "--fresh" }
 
 [tool.cibuildwheel.linux]
-archs = ["x86_64"]
-manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64@sha256:0f9ea13290d1f6b5c77cffbade29e127b0b1905a240afa4d79a18f5276c1a08d"
+archs = ["native"]
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_28_x86_64:2026.12.09-1@sha256:0f9ea13290d1f6b5c77cffbade29e127b0b1905a240afa4d79a18f5276c1a08d"
+manylinux-aarch64-image = "quay.io/pypa/manylinux_2_28_aarch64:2026.12.09-1@sha256:dfe4867a17a887bb249f5a293a001e063c4a2a28b063b1a3a6d72f479cada460"
 container-engine = { name = "docker", disable-host-mount = true }
-repair-wheel-command = "auditwheel repair --plat manylinux_2_28_x86_64 -w {dest_dir} {wheel}"
+repair-wheel-command = "auditwheel repair --plat manylinux_2_28_$(uname -m) -w {dest_dir} {wheel}"
 
 [tool.cibuildwheel.macos]
 archs = ["arm64"]
