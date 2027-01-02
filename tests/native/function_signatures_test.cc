@@ -4,6 +4,7 @@
 // closed-session handling, and Database::Connect() isolation.
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -400,11 +401,39 @@ void TestSignatureAccuracy() {
   has_sig("quantile_cont", FunctionKind::Aggregate, {"interval", "numeric"}, "interval");
   has_sig("percentile_cont", FunctionKind::Aggregate, {"numeric"}, "interval");
 
-  // date_add(date, integer) -> date alongside date_add(temporal, interval) -> temporal.
+  // date_add lowers to addition: temporal +/- interval/integer (both orders), duration addition, and numeric addition.
   expect_type("SELECT date_add(DATE '2026-01-01', 3)", Type::Date32);
+  expect_type("SELECT date_add(3, DATE '2026-01-01')", Type::Date32);
   expect_type("SELECT date_add(DATE '2026-01-01', INTERVAL '1 day')", Type::Date32);
+  expect_type("SELECT date_add(INTERVAL '1 day', DATE '2026-01-01')", Type::Date32);
+  expect_type("SELECT date_add(INTERVAL '2 seconds', INTERVAL '3 seconds')", dur_us);
+  expect_type("SELECT date_add(1, 2.5)", Type::Decimal128(3, 1));
+  expect_type("SELECT date_add(1, CAST(2.5 AS DOUBLE))", Type::Float64);
   has_sig("date_add", FunctionKind::Scalar, {"temporal", "integer"}, "temporal");
+  has_sig("date_add", FunctionKind::Scalar, {"integer", "temporal"}, "temporal");
   has_sig("date_add", FunctionKind::Scalar, {"temporal", "interval"}, "temporal");
+  has_sig("date_add", FunctionKind::Scalar, {"interval", "temporal"}, "temporal");
+  has_sig("date_add", FunctionKind::Scalar, {"interval", "interval"}, "interval");
+  has_sig("date_add", FunctionKind::Scalar, {"numeric", "numeric"}, "numeric");
+
+  // Standalone fixed-duration constructors accept fractional numbers; calendar constructors require integers.
+  expect_type("SELECT to_seconds(1.5)", dur_us);
+  expect_type("SELECT to_days(1.5)", dur_us);
+  expect_type("SELECT to_weeks(1.5)", dur_us);
+  expect_type("SELECT DATE '2026-01-01' + to_months(2)", Type::Date32);
+  expect_fail("SELECT to_months(1.5)");
+  expect_fail("SELECT DATE '2026-01-01' + to_months(1.5)");
+  for (std::string_view fn : {"to_weeks", "to_days", "to_hours", "to_minutes", "to_seconds", "to_milliseconds",
+                              "to_microseconds"}) {
+    has_sig(fn, FunctionKind::Scalar, {"numeric"}, "interval");
+  }
+  for (std::string_view fn : {"to_years", "to_quarters", "to_months"}) {
+    has_sig(fn, FunctionKind::Scalar, {"integer"}, "interval");
+  }
+
+  // Require both flagged list_zip forms to be advertised as returning a list.
+  has_sig("list_zip", FunctionKind::Scalar, {"list", "boolean"}, "list");
+  has_sig("list_zip", FunctionKind::Scalar, {"list", "list", "boolean"}, "list");
 
   // struct_field / struct_extract on map with text keys.
   expect_type("SELECT struct_extract(map(['a'], [1]), 'a')", Type::Int64);
@@ -478,6 +507,38 @@ void TestMemoryAccountingAndUtf8Validation() {
     }
     CHECK(resource_limited);
     CHECK(tight_rt->stats().held_bytes == 0);
+  }
+  {
+    // Filtered multi-batch scan and zero-column count under a small memory limit must stay within budget.
+    auto small_rt = MakeTestRuntime({1, 1, 256 * 1024});
+    Session small(small_rt, 256 * 1024);
+    const size_t builtin_count = small.ListFunctions().size();
+    ScalarFunction fn;
+    fn.arguments = {Type::Int64};
+    fn.result = Type::Int64;
+    fn.open = [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> { return {}; };
+    for (int i = 0; i < 2500; ++i) {
+      char name[32];
+      std::snprintf(name, sizeof(name), "batch_fn_%04d", i);
+      fn.metadata.description = std::string("desc_") + name;
+      small.RegisterFunction(name, fn);
+    }
+    {
+      const auto cnt = Utf8Rows(small.Sql("SELECT CAST(count(*) AS VARCHAR) FROM quixote_functions()").Collect());
+      CHECK(cnt.size() == 1 && cnt[0] == std::to_string(builtin_count + 2500));
+    }
+    CHECK(small_rt->stats().held_bytes == 0);
+    {
+      const auto filtered = small.Sql(
+          "SELECT function_name, description FROM quixote_functions() "
+          "WHERE function_name LIKE 'batch_fn_%00' ORDER BY function_name").Collect();
+      const auto rows = Utf8Rows(filtered);
+      CHECK(rows.size() == 25);
+      CHECK(!rows.empty() && rows[0] == "batch_fn_0000|desc_batch_fn_0000");
+      CHECK(rows.size() == 25 && rows[24] == "batch_fn_2400|desc_batch_fn_2400");
+      CHECK(small_rt->stats().imported_logical_bytes == 0);
+    }
+    CHECK(small_rt->stats().held_bytes == 0);
   }
   {
     auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});

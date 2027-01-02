@@ -67,7 +67,11 @@ S|date_part,datepart,extract|unit:t,value:d|n
 S|date_part,datepart,extract|unit:t,value:v|n
 S|date_trunc|unit:t,value:d|d
 S|date_add|value:d,delta:v|d
+S|date_add|delta:v,value:d|d
 S|date_add|value:d,days:i|d
+S|date_add|days:i,value:d|d
+S|date_add|a:v,b:v|v
+S|date_add|a:n,b:n|n
 S|date_add_days|value:d,days:i|d
 S|date_diff_days|end_date:d,start_date:d|I
 S|date_diff,datediff|unit:t,start:d,end:d|I
@@ -86,7 +90,8 @@ S|time_bucket|width:v,value:d,origin:d?|d
 S|time_bucket|width:v,value:d,offset:v|d
 S|time_bucket|width:v,value:d,timezone:t|d
 S|timezone|zone:t,value:d|d
-S|to_years,to_quarters,to_months,to_weeks,to_days,to_hours,to_minutes,to_seconds,to_milliseconds,to_microseconds|count:i|v
+S|to_years,to_quarters,to_months|count:i|v
+S|to_weeks,to_days,to_hours,to_minutes,to_seconds,to_milliseconds,to_microseconds|count:n|v
 S|length,char_length,character_length|value:t|I
 S|length,char_length,character_length|value:l|I
 S|octet_length,byte_length,strlen,bit_length|value:t|I
@@ -420,16 +425,24 @@ Schema FunctionsSchema() {
   return schema;
 }
 
+struct RowSlice {
+  size_t begin = 0;
+  size_t count = 0;
+  std::span<const uint32_t> selection;
+  size_t size() const { return count; }
+  size_t operator[](size_t i) const { return begin + (selection.empty() ? i : selection[i]); }
+};
+
 detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& budget,
                                    const Schema& schema, const std::vector<FunctionInfo>& funcs,
-                                   std::span<const size_t> rows, size_t col) {
+                                   const RowSlice& rows, size_t col) {
   const size_t n = rows.size();
   constexpr size_t kMaxInt32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
   if (col == 3 || col == 4 || col == 9) {
     size_t total = 0;
     size_t data_bytes = 0;
-    for (size_t r : rows) {
-      const auto& f = funcs[r];
+    for (size_t i = 0; i < n; ++i) {
+      const auto& f = funcs[rows[i]];
       if (col == 9) {
         total += f.examples.size();
         for (const auto& ex : f.examples) data_bytes += ex.size();
@@ -471,7 +484,7 @@ detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& b
   }
   if (col == 5) {
     size_t total = 0;
-    for (size_t r : rows) total += funcs[r].parameters.size();
+    for (size_t i = 0; i < n; ++i) total += funcs[rows[i]].parameters.size();
     if (total > kMaxInt32)
       throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
     auto list_offsets = detail::MutableBuffer::Allocate(budget, (n + 1) * sizeof(int32_t));
@@ -513,22 +526,24 @@ class FunctionsScanState final : public detail::ScanState {
         contexts_(contexts) {}
 
   detail::ScanResult Next(detail::QueryState&, size_t index, uint64_t max_rows, detail::ScanWork&) override {
+    constexpr uint64_t kMaxBatchRows = 1024;
+    auto& c = contexts_[index];
+    c.first.clear();
+    c.out.clear();
     size_t begin = next_row_.load(std::memory_order_relaxed);
     size_t count = 0;
+    const uint64_t batch_cap = std::min<uint64_t>(max_rows, kMaxBatchRows);
     for (;;) {
       if (begin >= funcs_.size()) return {detail::ScanStatus::Finished, {}, 0, 0};
-      count = static_cast<size_t>(std::min<uint64_t>(max_rows, funcs_.size() - begin));
+      count = static_cast<size_t>(std::min<uint64_t>(batch_cap, funcs_.size() - begin));
       if (next_row_.compare_exchange_weak(begin, begin + count, std::memory_order_relaxed)) break;
     }
-    auto& c = contexts_[index];
     c.begin = begin;
     c.rows = count;
-    c.indices.resize(count);
-    for (size_t i = 0; i < count; ++i) c.indices[i] = begin + i;
     const auto& cols = filtering_ ? filters_ : outputs_;
-    c.first.clear();
+    const RowSlice slice{begin, count, {}};
     c.first.reserve(cols.size());
-    for (size_t col : cols) c.first.push_back(BuildFunctionColumn(budget_, schema_, funcs_, c.indices, col));
+    for (size_t col : cols) c.first.push_back(BuildFunctionColumn(budget_, schema_, funcs_, slice, col));
     return {detail::ScanStatus::Ready, c.first, count, begin};
   }
 
@@ -537,7 +552,8 @@ class FunctionsScanState final : public detail::ScanState {
     if (!filtering_) return std::span<const detail::Column>(c.first);
     c.out.clear();
     c.out.reserve(outputs_.size());
-    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, c.indices, col));
+    const RowSlice slice{c.begin, c.rows, {}};
+    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, slice, col));
     return std::span<const detail::Column>(c.out);
   }
 
@@ -547,18 +563,16 @@ class FunctionsScanState final : public detail::ScanState {
       c.out.assign(outputs_.size(), detail::Column{});
       return {c.out, true};
     }
-    c.selected.resize(selection.size());
-    for (size_t i = 0; i < selection.size(); ++i) c.selected[i] = c.begin + selection[i];
     c.out.clear();
     c.out.reserve(outputs_.size());
-    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, c.selected, col));
+    const RowSlice slice{c.begin, selection.size(), selection};
+    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, slice, col));
     return {c.out, true};
   }
 
  private:
   struct alignas(64) Context {
     size_t begin = 0, rows = 0;
-    std::vector<size_t> indices, selected;
     std::vector<detail::Column> first, out;
   };
   const Schema& schema_;
