@@ -142,6 +142,8 @@ A `SELECT` that finds nothing keeps its own columns and has no rows.
 You can keep many cursors open and read them in any order, also in a program with one thread:
 
 ```python
+import quixote.adbc
+
 connection = quixote.adbc.connect()
 cursors = []
 for number in range(12):
