@@ -326,7 +326,7 @@ struct ReadAheadLimits {
   std::atomic<uint64_t> ahead_bytes{16 << 20};
   // A query with less memory for each context needs all of it to get by. So it reads ahead only for the caller, and the branches of a
   // union and the parts of a row group wait for each other.
-  std::atomic<uint64_t> query_bytes{OfDefaultLimit(64 << 20)};
+  std::atomic<uint64_t> query_bytes{64 << 20};
   // A row group that several contexts share has parts of 65,536 rows, or smaller ones if each of them still has
   // this many bytes in the file, without compression. With 2 MiB, queries over long strings were as fast but took
   // up to a quarter more CPU time.

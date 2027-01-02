@@ -119,13 +119,9 @@ class MetadataCharge {
 };
 
 // How much of the runtime's memory a query gets at most that is alone and of which nobody has set the limit, in sixteenths. It
-// begins with a little less than four. With eight, a second and a third one still find a quarter beside it. More would bring a query
-// that is alone little, and several processes on one machine come too near to what it has.
+// begins with four. With eight, a second and a third one still find a quarter beside it. More would bring a query that is alone
+// little, and several processes on one machine come too near to what it has.
 constexpr uint64_t kMostSixteenths = 8;
-// From so much memory for each thread on, or for a whole query, the engine does some things in another way. These numbers were measured
-// when a query had a quarter of the runtime's memory by default. Now it has 15/64, and round settings, such as 2 GiB with 8 threads, have to
-// stay on the same side.
-constexpr uint64_t OfDefaultLimit(uint64_t bytes_of_a_quarter) { return bytes_of_a_quarter / 16 * 15; }
 
 // How much spare memory this thread is reading, see BudgetState::AddSpare, if whoever takes that back has to wait for it. Until it
 // is zero again, the thread must not ask for memory, except with TryAllocate. It would wait for itself if nothing is left.
@@ -170,7 +166,7 @@ struct BudgetState {
   std::shared_ptr<MemoryLedger> ledger;
   // It can rise while the query runs, but never falls, so whoever has found that something fits can rely on that.
   std::atomic<uint64_t> limit;
-  // How far. A query of which nobody has set the limit begins with nearly a quarter of the runtime's memory, and can get more once it
+  // How far. A query of which nobody has set the limit begins with a quarter of the runtime's memory, and can get more once it
   // would have to go to disk or to fail. See AskForMore.
   const uint64_t most;
   // A stream can stay open for ever and keep what it uses. So it only gets more if its rows do not stand in the way of others: besides the

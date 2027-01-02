@@ -1796,7 +1796,7 @@ class PartitionWindows : public WindowRanges {
   // use an eighth of the limit there.
   static bool Fits(uint64_t limit, bool spill, size_t contexts, uint64_t range_bytes) {
     const auto share = limit / contexts;
-    return share >= OfDefaultLimit(64 << 20) && !(spill && range_bytes > share / 8);
+    return share >= (64U << 20) && !(spill && range_bytes > share / 8);
   }
 
   InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) override {

@@ -45,7 +45,7 @@ def test_runtime_host_defaults_and_derived_io_threads():
 def test_session_defaults_and_shared_default_runtime():
     with qe.Runtime(cpu_threads=1, io_threads=1, memory_limit="64 MiB") as rt:
         with qe.Session(rt) as s:
-            assert s.query_memory_limit == 15 * MiB
+            assert s.query_memory_limit == 16 * MiB
             assert s.runtime.memory_limit == 64 * MiB
             assert "query_memory_limit=" in repr(s)
             out = s.sql("SELECT 42 AS answer").to_arrow()
@@ -57,7 +57,7 @@ def test_session_defaults_and_shared_default_runtime():
 
     # Session() attaches to the shared default Runtime with an isolated catalog.
     with qe.Session() as s1, qe.Session() as s2:
-        assert s1.query_memory_limit == s1.runtime.memory_limit // 64 * 15
+        assert s1.query_memory_limit == s1.runtime.memory_limit // 4
         s1.register("only_in_s1", pa.table({"x": [1, 2, 3]}))
         assert "only_in_s1" in s1.tables()
         assert "only_in_s1" not in s2.tables()
@@ -74,7 +74,7 @@ def test_session_defaults_and_shared_default_runtime():
 
 def test_default_quarter_ratio_allows_nested_collect_during_open_stream():
     with qe.Runtime(cpu_threads=1, io_threads=1, memory_limit="8 MiB") as rt, qe.Session(rt) as session:
-        assert session.query_memory_limit == 8 * MiB // 64 * 15
+        assert session.query_memory_limit == 2 * MiB
         chunks = [pa.record_batch({"x": pa.array(range(i * 32_768, (i + 1) * 32_768), type=pa.int64())})
                   for i in range(8)]
         reader = pa.RecordBatchReader.from_batches(chunks[0].schema, chunks)
@@ -235,10 +235,10 @@ with qe.Session() as isolated:
 # Explicit query_memory_limit takes precedence over the env var.
 with qe.Session(query_memory_limit="2 MiB") as overridden:
     assert overridden.query_memory_limit == 2 * 1024 * 1024
-# An explicit Runtime derives its own query budget, 15/64, without reading the env var.
+# An explicit Runtime derives its own 1/4 query budget without reading the env var.
 with qe.Runtime(cpu_threads=1, io_threads=1, memory_limit="16 MiB") as explicit_rt:
     with qe.Session(explicit_rt) as explicit_s:
-        assert explicit_s.query_memory_limit == 16 * 1024 * 1024 // 64 * 15
+        assert explicit_s.query_memory_limit == 4 * 1024 * 1024
 assert qe.sql("SELECT 5 AS n").to_arrow().to_pydict() == {"n": [5]}
 print("ENV_OK")
 """
@@ -377,7 +377,7 @@ def test_adbc_uses_host_defaults_and_exposes_options():
         assert db.get_option_int("quixote.cpu_threads") == expected_cpu
         assert db.get_option_int("quixote.io_threads") == expected_io
         assert db.get_option_int("quixote.memory_limit") == expected_mem
-        assert db.get_option_int("quixote.query_memory_limit") == expected_mem // 64 * 15
+        assert db.get_option_int("quixote.query_memory_limit") == expected_mem // 4
         assert db.get_option("quixote.cpu_threads") == str(expected_cpu)
 
     with adbc_driver_manager.AdbcDatabase(
@@ -388,4 +388,4 @@ def test_adbc_uses_host_defaults_and_exposes_options():
         assert db.get_option_int("quixote.cpu_threads") == 2
         assert db.get_option_int("quixote.io_threads") == 2
         assert db.get_option_int("quixote.memory_limit") == 64 * MiB
-        assert db.get_option_int("quixote.query_memory_limit") == 15 * MiB
+        assert db.get_option_int("quixote.query_memory_limit") == 16 * MiB

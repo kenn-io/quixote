@@ -71,8 +71,8 @@ using BatchPoll = std::variant<BatchPending, Batch, BatchEnd>;
 // BatchPending{}; the query parks without holding a thread until `wake.Wake()` is called.
 //
 // Memory: while waiting on BatchPending{}, the query keeps its memory reservation. By
-// default a query reserves nearly a quarter of the runtime's memory, so four idle
-// waiting queries block every other query that needs more than a small part of it. Set
+// default a query reserves a quarter of the runtime's memory, so four or five idle
+// waiting queries block every other query (including `SELECT 1`). Set
 // ExecutionOptions::memory_limit low (or use a small session limit) when many poll
 // queries may wait at the same time.
 class QUIXOTE_EXPORT PollBatchSource {

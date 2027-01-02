@@ -1212,7 +1212,7 @@ static void DatabaseOptionsAndHostDefaults(void) {
   CHECK(cpu >= 1);
   CHECK(io == (cpu > 8 ? 8 : cpu));
   CHECK(mem > 0);
-  CHECK(qmem == (mem >= 64 ? mem / 64 * 15 : 1));
+  CHECK(qmem == (mem >= 4 ? mem / 4 : 1));
 
   char buf[64] = {0};
   size_t len = sizeof(buf);
@@ -1240,7 +1240,7 @@ static void DatabaseOptionsAndHostDefaults(void) {
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.io_threads", &io, &ok_error));
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.memory_limit", &mem, &ok_error));
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.query_memory_limit", &qmem, &ok_error));
-  CHECK(cpu == 2 && io == 2 && mem == 67108864 && qmem == 15728640);
+  CHECK(cpu == 2 && io == 2 && mem == 67108864 && qmem == 16777216);
   /* By default a database keeps a quarter of its limit between queries. The address sanitizer turns that off, and so does zero. */
   int64_t kept = -1;
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.kept_memory_limit", &kept, &ok_error));

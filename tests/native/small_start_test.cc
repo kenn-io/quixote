@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "runtime_factory.h"
 #include "show_row.h"
 #include "small_start.h"
+#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -39,11 +41,12 @@ const std::string kSomeRows = "SELECT v + 1 AS a FROM large WHERE v < 100000";  
 const std::string kLong = "SELECT sum(range % 7) AS s FROM range(1000000000000)";  // Nobody waits for its end.
 const std::string kGroups = "SELECT v % 50000 AS g, count(*) AS n FROM large GROUP BY g";  // takes some MiB
 
-// A query with one context and, for a stream, a reader. With `small`, it may begin with a small part.
+// A query with one context and, for a stream, a reader. With `small`, it may begin with a small part. A `usual` one is like those whose
+// limit nobody has set, so it could get more.
 std::shared_ptr<QueryState> Start(Session& session, Invocation invoke, uint64_t bytes, bool stream, std::shared_ptr<SmallBeginning> small = nullptr,
-                                  const CancelToken& cancel = {}) {
-  return RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invoke), bytes, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, stream, {}, true,
-                              cancel, std::move(small));
+                                  const CancelToken& cancel = {}, bool usual = false) {
+  return RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invoke), bytes, {}, 1, {}, false, {}, SIZE_MAX, nullptr,
+                              usual ? bytes + 1 : 0, stream, {}, true, cancel, std::move(small));
 }
 InvokeResult Waits(QueryState&, size_t) { return InvokeResult::Waiting; }
 
@@ -392,7 +395,7 @@ class Crowd {
   ~Crowd() { while (!all_.empty()) End(0); }
 
   // The query uses `uses` of its `bytes` once it has them. Somebody waits for the first rows of a stream.
-  void Add(uint64_t bytes, uint64_t uses, bool stream, bool tries) {
+  void Add(uint64_t bytes, uint64_t uses, bool stream, bool tries, bool usual) {
     auto& one = *all_.emplace_back(std::make_unique<One>());
     one.stream = stream;
     one.query = Start(*session_, [&one, uses](QueryState& query, size_t) {
@@ -401,7 +404,7 @@ class Crowd {
       one.served = true;
       one.had = query.budget()->state()->reservation.load();
       return InvokeResult::Waiting;
-    }, bytes, stream, tries && may_try_ ? std::make_shared<Tries>() : nullptr, one.source.token());
+    }, bytes, stream, tries && may_try_ ? std::make_shared<Tries>() : nullptr, one.source.token(), usual);
     if (stream) one.query->BeginRead();
     Settle();
   }
@@ -483,9 +486,9 @@ void SmallPartsDelayNobody(uint32_t seed) {
       constexpr auto kUnit = Crowd::kUnit;
       const uint64_t bytes = (random() % 3 ? kAll / 8 * (1 + random() % 7) : kMiB * (2 + random() % 250)) + (random() % 3 ? 0 : random() % 32 * kUnit);
       const auto uses = bytes / 8 / kUnit * (random() % 8) * kUnit + (kUnit >> 4);
-      const bool stream = random() % 2, tries = random() % 3;
-      history += (stream ? "\nstream " : "\nquery ") + std::to_string(bytes) + " uses " + std::to_string(uses) + (tries ? " tries" : "");
-      for (auto* crowd : {&with, &without}) crowd->Add(bytes, uses, stream, tries);
+      const bool stream = random() % 2, tries = random() % 3, usual = seed % 3 && random() % 4;
+      history += (stream ? "\nstream " : "\nquery ") + std::to_string(bytes) + " uses " + std::to_string(uses) + (tries ? " tries" : "") + (usual ? " usual" : "");
+      for (auto* crowd : {&with, &without}) crowd->Add(bytes, uses, stream, tries, usual);
     } else if (random() % 2) {
       history += "\nread " + std::to_string(place);
       for (auto* crowd : {&with, &without}) crowd->Read(place);
@@ -524,6 +527,70 @@ struct StepByStep {
   std::optional<Session> session;
   std::shared_ptr<QueryState> large;
 };
+
+// Queries whose limit nobody has set leave a sixteenth of the memory free while one of them runs that ends by itself. So small ones find
+// room beside them, however many come. Nobody else has to: if a limit has been set, or if only streams are there, four quarters fit.
+void TheUsualOnesLeaveRoom() {
+  constexpr uint64_t quarter = kAll / 4;
+  enum class Are { Usual, UsualStreams, AStreamAndUsual, Set };
+  for (const auto are : {Are::Usual, Are::UsualStreams, Are::AStreamAndUsual, Are::Set}) {
+    const auto [runtime, order] = ChosenOrder::Make({2, 1, kAll});
+    Session session(runtime, quarter);
+    std::vector<std::shared_ptr<QueryState>> four;
+    for (int i = 0; i < 4; ++i) {
+      const bool stream = are == Are::UsualStreams || (are == Are::AStreamAndUsual && !i);
+      four.push_back(Start(session, Waits, quarter, stream, nullptr, {}, are != Are::Set));
+      if (stream) four.back()->BeginRead();  // Else it would lend its memory.
+      if (i < 3) order->RunAll();
+    }
+    order->RunAll();
+    const auto reserved = [&, runtime = runtime] { return runtime->stats().active_reserved_bytes; };
+    const bool leave_room = are == Are::Usual || are == Are::AStreamAndUsual;
+    const auto before = reserved();
+    auto lookup = QueryAccess::StartCollect(session.Sql("SELECT 1 AS one"));
+    order->RunAll();
+    const bool runs_beside = lookup.WaitFor(0ms);
+    four[1]->Cancel();  // What this one had goes to the fourth one, or to the lookup until that is over.
+    order->RunAll();
+    const bool good = lookup.WaitFor(0ms) && lookup.Finish().num_rows() == 1;
+    order->RunAll();
+    const auto after = reserved();
+    for (auto& query : four) query->Cancel();
+    order->RunAll();
+    CHECK(good);
+    if (before != (leave_room ? 3 : 4) * quarter || runs_beside != leave_room || after != 3 * quarter)
+      throw std::runtime_error("case " + std::to_string(static_cast<int>(are)) + ": " + std::to_string(before / kMiB) + " MiB, then " + std::to_string(after / kMiB) +
+                               (runs_beside ? ", and the lookup ran beside them" : ", and the lookup waited"));
+  }
+}
+
+// None of four queries has less memory than a quarter, also if they come together and each needs nearly all of it. So none fails that would
+// run alone, whether the program holds some rows or not.
+void FourThatNeedNearlyAQuarter() {
+  constexpr uint64_t all = 128 * kMiB;
+  const std::string sql =
+      "SELECT count(*) AS n FROM (SELECT range * 7919 % 718750 AS k, min(range) AS m, max(range) AS x FROM range(718750) GROUP BY 1) WHERE m + x > -1";
+  struct Directory {
+    ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    const std::filesystem::path path = MakeTestDirectory("quixote-small-start");
+  } directory;
+  for (const bool disk : {false, true}) for (const bool holds : {false, true}) {
+    RuntimeOptions options{.cpu_threads = 4, .io_threads = 1, .memory_limit = all};
+    if (disk) options.spill_directory = directory.path;
+    const auto runtime = MakeTestRuntime(options);
+    Session session(runtime, RuntimeOptions::DefaultQueryMemoryLimit(all));
+    RuntimeAccess::LetQueriesGrow(session);
+    std::optional<Table> held;
+    if (holds) held = session.Sql("SELECT range AS x FROM range(1000)").Collect();
+    std::vector<Collection> four;
+    for (int i = 0; i < 4; ++i) four.push_back(QueryAccess::StartCollect(session.Sql(sql)));
+    for (auto& query : four) CHECK(query.Finish().num_rows() == 1);  // Throws if it had too little.
+    if (disk) continue;
+    bool needs_it = false;
+    try { (void)session.Sql(sql).Collect({.memory_limit = all / 64 * 15}); } catch (const EngineError& error) { needs_it = error.code() == ErrorCode::ResourceLimit; }
+    CHECK(needs_it);
+  }
+}
 
 // Two streams have lent their memory and want it back, and there is enough for one. It goes to the one that got its memory first, and not to
 // the one that began first with a small part.
@@ -1035,6 +1102,8 @@ int main(int argc, char** argv) {
     RUN(AYoungerOneDoesNotOvertake());
     RUN(AnOlderOneThatTriesIsNotInTheWay());
     RUN(AStreamGetsItsMemoryBack());
+    RUN(TheUsualOnesLeaveRoom());
+    RUN(FourThatNeedNearlyAQuarter());
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(NobodyStopsForAFewBytes());
     RUN(ThoseThatTryGetAQuarterOfTheThreads());

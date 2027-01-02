@@ -1834,7 +1834,7 @@ void HostDefaultsAndCgroupParsing() {
   CHECK(RuntimeOptions::DefaultQueryMemoryLimit(0) == 1);
   CHECK(RuntimeOptions::DefaultQueryMemoryLimit(3) == 1);
   CHECK(RuntimeOptions::DefaultQueryMemoryLimit(4) == 1);
-  CHECK(RuntimeOptions::DefaultQueryMemoryLimit(512 * MiB) == 120 * MiB);
+  CHECK(RuntimeOptions::DefaultQueryMemoryLimit(512 * MiB) == 128 * MiB);
 
   const auto host = RuntimeOptions::HostDefaults();
   CHECK(host.cpu_threads >= 1);

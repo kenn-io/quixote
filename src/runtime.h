@@ -370,6 +370,7 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   bool has_to_stop_ = false;  // While it tries: somebody needs its small part.
   bool goes_on_ = false;      // See GoOnWithTheWhole().
   bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
+  bool counts_as_usual_ = false;  // In RuntimeState::usual_running.
 };
 
 struct SessionBinding {

@@ -2637,7 +2637,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   if (no_rows)
     next_ticket_ = plan.metadata.groups.size();
   else if (contexts > 1 && !selected_.empty() && !nested_selected_ &&
-           !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= OfDefaultLimit(8 << 20))
+           !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= (8U << 20))
     PlanRanges(contexts, keys, projection);
   if (auto* op = ProfileScope::Current()) {
     ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());

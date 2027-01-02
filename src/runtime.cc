@@ -218,8 +218,7 @@ struct RuntimeState : MemoryObserver {
     }
     query->registry_position_ = queries.insert(queries.end(), query);
     ++queued, ++unseen;
-    wants_least = std::min(wants_least, query->reservation_);
-    limit_most = std::max(limit_most, query->limit_);
+    WantsLocked(*query);
     if (query->small_bytes_) ++may_try, small_part = query->small_bytes_;
     if (ledger->pages) ledger->pages->QueryBegins();
   }
@@ -397,11 +396,16 @@ struct RuntimeState : MemoryObserver {
     query.admission_ended_ = false;
     CloseLocked(query);
     ++queued;
-    wants_least = std::min(wants_least, query.reservation_);
-    limit_most = std::max(limit_most, query.limit_);
+    WantsLocked(query);
     query.gave_back_ = true;
     WaitsLocked(query, query.waits_since_);
     RefreshCpu(query);
+  }
+  // For CanSomebodyBegin(): what those want that wait.
+  void WantsLocked(const QueryState& query) noexcept {
+    auto& least = IsUsual(query) ? usual_wants_least : wants_least;
+    least = std::min(least, query.reservation_);
+    limit_most = std::max(limit_most, query.limit_);
   }
   void EndAgainLocked(QueryState& query) noexcept {
     if (!std::exchange(query.begins_again_, false)) return;
@@ -598,6 +602,26 @@ struct RuntimeState : MemoryObserver {
     query.budget_->StopSmall();
     TellSmallLocked(query);
   }
+  // A query whose limit nobody has set wants a quarter of the memory. Four of these would take all that there is, and the small ones would
+  // wait again. So they leave a sixteenth free: three run side by side, and the fourth waits, or tries with a small part. It has to wait for
+  // that only while one of them runs that ends by itself, which is no stream. And none of them calls code of the application, see
+  // MostMemory(). So nobody waits here for somebody who waits for him. If a limit has been set, as many run as fit.
+  bool IsUsual(const QueryState& query) const noexcept { return query.most_ > query.limit_ && query.reservation_ > options.memory_limit / kSmallShare; }
+  uint64_t LeavesLocked(const QueryState& query) const noexcept { return usual_running && IsUsual(query) ? options.memory_limit / kSmallShare : 0; }
+  void HasAllLocked(QueryState& query) noexcept {
+    if (IsUsual(query) && !query.has_reader_ && !std::exchange(query.counts_as_usual_, true)) ++usual_running;
+  }
+  // Whether a query may have all of its memory now, `bytes` more beside the `taken` ones, as far as it has to leave some. What small parts
+  // take of that room does not count, so this does not depend on them. Streams can lend some of theirs for it, and then less is taken.
+  bool LeavesEnoughLocked(const QueryState& query, uint64_t bytes, uint64_t& taken, OpenLook& look) noexcept {
+    const auto leaves = LeavesLocked(query), others = small_bytes - (query.begun_small_ ? query.small_bytes_ : 0);
+    if (!leaves) return true;
+    const auto before = ledger->commitments().reserved;
+    if (!FindMemoryLocked(query, Plus(bytes, leaves), taken - std::min(taken, others), query.has_reader_, look)) return false;
+    taken -= before - std::min(before, ledger->commitments().reserved);
+    return true;
+  }
+
   // A small part is never the only thing in the way of anybody: a query that waits for `bytes` beside the `taken` ones, one that tries
   // itself and wants the rest, or a stream that wants back what it has lent. If it would be, those that try stop and begin again at their
   // place in the queue, the youngest first and no more of them than it takes. So nobody waits for longer than if they had waited themselves.
@@ -710,15 +734,15 @@ struct RuntimeState : MemoryObserver {
     lock ? PumpTasksLocked(*lock) : PumpTasks();
   }
 
-  // All small parts together are one part less than what four queries with the usual limit leave. Programs nearly always hold some results,
+  // All small parts together are one part less than what queries with the usual limit leave, see LeavesLocked(). Programs nearly always hold some results,
   // and if the next large query lacked just their bytes, a small one would have to stop each time a large one begins, and wait behind all of
   // those.
   bool IsSmallPartLeft(uint64_t bytes) const noexcept {
     const auto most = options.memory_limit / kSmallShare;
     return begin_small_with || Plus(small_bytes, bytes) <= std::max(bytes, most - std::min(most, bytes));
   }
-  // A small part of the memory for a query that does not find the whole. All of these together are a little less than what four queries with
-  // the usual limit leave. And the older query with the largest limit, `wants_most`, whether it waits or may have to begin again, still fits
+  // A small part of the memory for a query that does not find the whole. All of these together are a little less than what queries with the
+  // usual limit leave. And the older query with the largest limit, `wants_most`, whether it waits or may have to begin again, still fits
   // beside them and what callers hold, once all others have ended. So however many small ones come, it gets its turn.
   //
   // The rows of a small stream can stay for ever. So it begins only if there is room for that one, or for a stream that has to get back what
@@ -757,7 +781,8 @@ struct RuntimeState : MemoryObserver {
     const auto all = options.memory_limit;
     auto free = all - std::min(all, Plus(Plus(promised.held, promised.reserved), missing));
     const bool may_begin_small = may_try && IsSmallPartLeft(small_part);
-    const auto enough = [&] { return wants_least <= Plus(free, small_bytes) || (may_begin_small && small_part <= free); };
+    const auto least = std::min(wants_least, Plus(usual_wants_least, usual_running ? all / kSmallShare : 0));
+    const auto enough = [&] { return least <= Plus(free, small_bytes) || (may_begin_small && small_part <= free); };
     if (limit_most > all - std::min(all, promised.held) || enough()) return true;
     EachOpen([&](const QueryState& open) { return free = Plus(free, Unused(open)), !enough(); });
     return enough();
@@ -791,7 +816,12 @@ struct RuntimeState : MemoryObserver {
     uint64_t wants_most = 0;
     const bool all = time_passes.exchange(false, std::memory_order_relaxed);
     if (!all && !CanSomebodyBegin(promised, missing)) return NewOnesWait(look);
-    uint64_t least = UINT64_MAX, most = 0;
+    // The same as in WantsLocked(), anew.
+    uint64_t least = UINT64_MAX, usual_least = UINT64_MAX, most = 0;
+    const auto wants = [&](const QueryState& query) {
+      auto& of_these = IsUsual(query) ? usual_least : least;
+      of_these = std::min(of_these, query.reservation_), most = std::max(most, query.limit_);
+    };
     bool has_begun = false;
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission && !query->begins_again_ && !query->begun_small_) continue;
@@ -809,9 +839,11 @@ struct RuntimeState : MemoryObserver {
           // When its turn comes, it gets the whole, at the same moment as if it had waited. Then it begins again or, if all its contexts
           // run already, goes on. It can be a large one, and a few threads are slow. Nothing is lost that it would have had otherwise.
           const auto rest = query->small_state_->given_back.load(std::memory_order_relaxed);
-          if (query->limit_ <= held_free && !begin_small_with &&
-              FindMemoryLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look) && query->budget_->TakeRest()) {
+          auto taken = Plus(Plus(held, reserved), missing);
+          const bool may = query->limit_ <= held_free && LeavesEnoughLocked(*query, rest, taken, look);
+          if (may && !begin_small_with && FindMemoryLocked(*query, rest, taken, query->has_reader_, look) && query->budget_->TakeRest()) {
             EndSmallLocked(*query);
+            HasAllLocked(*query);
             // Streams get back what they have lent in the order in which they got their memory. This one has it from now on.
             if (query->is_open_) CloseLocked(*query), OpenLocked(*query);
             TellSmallLocked(*query);
@@ -820,9 +852,8 @@ struct RuntimeState : MemoryObserver {
             has_begun = true;
           } else {
             wants_most = std::max(wants_most, query->limit_);
-            least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
-            if (query->limit_ <= held_free && StopSmallLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look))
-              return NewOnesWait(look);
+            wants(*query);
+            if (may && StopSmallLocked(*query, rest, taken, query->has_reader_, look)) return NewOnesWait(look);
           }
           continue;
         }
@@ -837,10 +868,12 @@ struct RuntimeState : MemoryObserver {
         }
         // A stream can stay for ever, so those that have begun before it must be able to go on beside it. Every other query ends.
         const auto needed = query->begins_again_ ? query->budget_->state()->given_back.load(std::memory_order_relaxed) : query->reservation_;
-        const bool fits = (!query->small_bytes_ || query->begins_again_ || !begin_small_with) &&
-                          FindMemoryLocked(*query, needed, Plus(Plus(held, reserved), missing), query->has_reader_, look);
+        auto taken = Plus(Plus(held, reserved), missing);
+        const bool may = (!query->small_bytes_ || query->begins_again_ || !begin_small_with) && LeavesEnoughLocked(*query, needed, taken, look);
+        const bool fits = may && FindMemoryLocked(*query, needed, taken, query->has_reader_, look);
         if (query->begins_again_ && fits && query->budget_->TakeRest()) {
           EndAgainLocked(*query);
+          HasAllLocked(*query);
           EndAdmissionLocked(*query);
           if (query->has_reader_) OpenLocked(*query);
           query->gave_back_ = false;
@@ -852,15 +885,14 @@ struct RuntimeState : MemoryObserver {
           has_begun = true;
           continue;
         }
-        if (!fits && (query->begins_again_ || !begin_small_with) &&
-            StopSmallLocked(*query, needed, Plus(Plus(held, reserved), missing), query->has_reader_, look)) {
+        if (may && !fits && (query->begins_again_ || !begin_small_with) && StopSmallLocked(*query, needed, taken, query->has_reader_, look)) {
           WaitsLocked(*query, look.Time());
           return NewOnesWait(look);
         }
         const bool small = !fits && !query->begins_again_ && FindSmallPartLocked(*query, promised, wants_most, look);
         if (query->begins_again_ || (!fits && !small)) {
           wants_most = std::max(wants_most, query->limit_);
-          least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
+          wants(*query);
           KeepWaitingLocked(*query, look);
           continue;
         }
@@ -871,7 +903,7 @@ struct RuntimeState : MemoryObserver {
         promised = ledger->commitments();
         if (!query->budget_->state()->active) {  // Meanwhile a query that runs has got more.
           query->budget_.reset();
-          least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
+          wants(*query);
           WaitsLocked(*query, look.Time());
           continue;
         }
@@ -885,9 +917,10 @@ struct RuntimeState : MemoryObserver {
           ledger->trying.store(++small_starts, std::memory_order_relaxed);
           small_bytes += query->small_bytes_;
           wants_most = std::max(wants_most, query->limit_);
-          least = std::min(least, query->reservation_), most = std::max(most, query->limit_);
+          wants(*query);
           wrapped = query->small_start_->Begin(query->prepared_, query->small_bytes_);
         }
+        if (!small) HasAllLocked(*query);
         const auto& invoke = small ? wrapped : query->prepared_;
         const bool serial = small || query->serial_start_;  // The first context makes the small pipeline.
         if (query->profiler) query->profiler->Admit(query->budget_);
@@ -927,7 +960,7 @@ struct RuntimeState : MemoryObserver {
         FailLocked(*query, std::current_exception());
       }
     }
-    wants_least = least, limit_most = most, unseen = 0;
+    wants_least = least, usual_wants_least = usual_least, limit_most = most, unseen = 0;
   }
 
   struct NextCpuTask {
@@ -1544,6 +1577,7 @@ struct RuntimeState : MemoryObserver {
       {
         std::lock_guard lock(mutex);
         if (cleanup->budget_) cleanup->budget_->Close();
+        usual_running -= std::exchange(cleanup->counts_as_usual_, false);  // Not before its memory is free, or a younger one could slip in.
         cleanup->budget_.reset();
       }
       // Drop query-owned metadata and references before waking waiters so
@@ -1955,7 +1989,8 @@ struct RuntimeState : MemoryObserver {
   std::atomic<uint64_t> begin_small_with{0};  // See RuntimeAccess::BeginSmallWith().
   // The least memory that one of them wants, and the largest limit. The one that it was can have gone since. Then the next look at all of
   // them comes sooner than it has to, and finds out the new numbers. See CanSomebodyBegin().
-  uint64_t wants_least = UINT64_MAX, limit_most = 0;
+  uint64_t wants_least = UINT64_MAX, usual_wants_least = UINT64_MAX, limit_most = 0;
+  std::size_t usual_running = 0;  // See HasAllLocked().
   std::size_t may_try = 0;  // How many of those that have not begun may do so with a small part,
   uint64_t small_part = 0;  // and how much that is.
   std::size_t unseen = 0;  // How many have come since AdmitLocked() was here.

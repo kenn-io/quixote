@@ -818,11 +818,16 @@ result.
   So the request can end, and does not wait for its caller.
 - One that tries still wants its whole reservation, so no budget grows meanwhile.
 - Those that try get a quarter of the CPU threads first, and beyond that what nobody else wants (`RuntimeState::NextWithWork`). Up to 15
-  of them can run beside four large requests. With the same turns for each, the large ones would take three times as long.
+  of them can run beside three large requests. With the same turns for each, the large ones would take three times as long.
 - A request whose estimated work (`src/query_work.h`) is more than half a second of one thread does not try, but waits at once. Large
   groupings and joins nearly always need their whole reservation, and trying in vain cost them a tenth more processor time. The estimate
   is made only then, so a request that finds its memory free does not pay for it. One whose work nobody knows tries.
-- All small parts together are at most R/16 less one of them. Four requests with the default Q leave R/16, and so the next one of these still
+- **Requests with the default Q leave R/16 free for small parts** while one of them runs that ends by itself (`RuntimeState::LeavesLocked`).
+  So three of them run side by side and the fourth waits, or tries. Otherwise four of them would take all of R, and small ones would wait
+  again. They had to wait like that before too, if callers held anything at all. This cannot keep anybody waiting for ever: whoever waits
+  for this waits for a request that is no stream and calls no application code. With a Q that somebody has set, as many run as fit.
+  A little less than R/4 for each would let four run, but then a query that needs nearly all of a quarter would fail or go to disk.
+- All small parts together are at most R/16 less one of them. So the next large one still
   fits beside what callers hold, up to one small part. Otherwise a small one would have to stop for a few bytes each time a large one
   begins, and then wait behind all large ones. And a request begins with one only if the largest limit of an older request still fits
   beside them once all others have ended. So small starts never keep a large request waiting. The rows of a small stream can stay for
@@ -1224,8 +1229,8 @@ available process and cgroup CPUs, `clamp(cpu_threads, 1, 8)` I/O threads, and
 80% of host or cgroup memory. `Session(runtime=None, *, query_memory_limit=None)`
 holds a shared reference to the supplied runtime, or to the lazily created
 default runtime when omitted. When `query_memory_limit` is omitted, it defaults
-to 15/64 of `runtime.memory_limit`. That keeps a nested `collect()` admissible alongside an open
-`stream()`, and leaves a sixteenth for [small starts](#resource-limits-and-completion) beside four large queries.
+to `runtime.memory_limit // 4`, matching the 4:1 ratio that keeps a nested
+`collect()` admissible alongside an open `stream()`.
 `collect(memory_limit=...)` and `stream(memory_limit=...)` override it per
 execution. Multiple sessions can share one runtime. For streams, these limits bound working capacity and admission. Caller-retained
 batches may exceed them. `collect()` must fit its whole output within its

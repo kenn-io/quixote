@@ -743,9 +743,7 @@ std::size_t RuntimeOptions::DefaultIoThreads(std::size_t cpu_threads) noexcept {
 }
 
 uint64_t RuntimeOptions::DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept {
-  // A little less than a quarter. So beside four large queries there is still room for what the application holds, and for small
-  // queries to begin with: see SmallStart.
-  return std::max<uint64_t>(1, runtime_memory_limit / 64 * 15);
+  return std::max<uint64_t>(1, runtime_memory_limit / 4);
 }
 
 uint64_t RuntimeOptions::DefaultKeptMemoryLimit(uint64_t runtime_memory_limit) noexcept {

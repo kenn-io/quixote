@@ -593,7 +593,7 @@ PreparedPipeline MakeUnnestPipeline(std::shared_ptr<Input> input, std::shared_pt
   // Batches of the usual size only where every context has room for them. Each can have one in the
   // making, one that waits in the window, and one that the consumer reads.
   const auto share = limit / contexts;
-  const auto rows = share >= OfDefaultLimit(64 << 20) ? unnest_rows : std::min<uint32_t>(unnest_rows, 4096);
+  const auto rows = share >= (64U << 20) ? unnest_rows : std::min<uint32_t>(unnest_rows, 4096);
   const auto bytes = std::clamp<uint64_t>(share / 8, 64U << 10, 8U << 20);
   auto* op = output->op;
   return {[=, lazy = std::make_shared<Lazy>()](QueryState& query, size_t index) {
