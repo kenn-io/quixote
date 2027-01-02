@@ -31,3 +31,11 @@ g int64  a utf8          b utf8          n int64
 3        ""              NULL            10
 4        NULL            NULL            0
 5        é               NULL            10
+
+# These two differ in the last letter alone, and each group has both.
+query
+SELECT i // 30 AS g, min(t) AS a, max(t) AS b, count(t) AS n FROM t WHERE i % 6 < 2 GROUP BY g ORDER BY g
+----
+g int64  a utf8          b utf8          n int64
+0        common start a  common start b  10
+1        common start a  common start b  10

@@ -583,24 +583,32 @@ void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Co
 
 
 namespace {
-// The ranks of the entries of `column`, or null if `rows` more rows are not yet enough for that or if it would take much of the memory that is left.
+// The ranks of the entries of `column`, or null if `rows` more rows are not yet enough for that, if it would take much of the memory that is left, or if
+// an entry that no row has leads out of the texts.
 const EntryRanks* RanksOf(const KernelScratch& kernels, GroupScratch& scratch, size_t place, const Column& column, size_t rows) {
   constexpr uint64_t kWorthIt = 4;  // So many rows for each entry. Then the sort takes less than these rows did.
   const auto entries = column.children->length;
-  if (entries >= EntryRanks::kNull) return nullptr;
+  if (!entries || entries >= EntryRanks::kNull) return nullptr;
   auto& all = scratch.ranks;
-  while (all.size() <= place) all.emplace_back(all.get_allocator().resource());
-  auto& known = all[place];
+  auto at = std::ranges::find(all, place, &EntryRanks::place);
+  if (at == all.end()) {
+    if (!HasMemoryTo([&] { all.emplace_back(all.get_allocator().resource(), place); })) return nullptr;
+    at = all.end() - 1;
+  }
+  auto& known = *at;
   if (known.dictionary.owner_before(column.children) || column.children.owner_before(known.dictionary)) {
     known.dictionary = column.children;
     known.rows = 0;
+    known.given_up = false;
     known.of_entry.clear();
   }
-  known.rows += rows;
   if (!known.of_entry.empty()) return &known;
-  if (known.rows < kWorthIt * entries || !TakesLittle(kernels, 5 * entries)) return nullptr;
+  known.rows += rows;
+  if (known.given_up || known.rows < kWorthIt * entries) return nullptr;
+  known.given_up = true;
+  if (!TakesLittle(kernels, 5 * entries) || !EntriesAreValid(*column.children)) return nullptr;
   const auto& texts = *Dictionary(column);
-  const bool sorted = HasMemoryTo([&] {
+  known.given_up = !HasMemoryTo([&] {
     struct Entry { uint64_t start; uint16_t number; };  // Most texts differ in the first eight bytes.
     std::pmr::vector<Entry> order(all.get_allocator().resource());
     order.reserve(entries);
@@ -622,7 +630,7 @@ const EntryRanks* RanksOf(const KernelScratch& kernels, GroupScratch& scratch, s
     }
     known.of_entry = std::move(ranks);
   });
-  return sorted ? &known : nullptr;
+  return known.given_up ? nullptr : &known;
 }
 
 // MIN or MAX of a text column whose rows are numbers of dictionary entries. To read and compare the text of each row goes all over the dictionary.

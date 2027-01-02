@@ -77,9 +77,11 @@ struct EntryStrings {
 // The entries of a dictionary in the order of their texts, for MIN and MAX of a column whose rows are numbers of them.
 struct EntryRanks {
   static constexpr uint16_t kNull = UINT16_MAX;
-  explicit EntryRanks(std::pmr::memory_resource* r) : of_entry(r), entry_of(r) {}
+  EntryRanks(std::pmr::memory_resource* r, size_t place) : place(place), of_entry(r), entry_of(r) {}
+  size_t place;  // Of the column in the input.
   std::weak_ptr<const NestedColumns> dictionary;
   uint64_t rows = 0;  // That have asked for it so far. It takes many to make up for the sort.
+  bool given_up = false;  // There was no memory for it, or nobody can read all entries.
   std::pmr::vector<uint16_t> of_entry, entry_of;  // Empty before that.
 };
 
@@ -100,7 +102,7 @@ struct GroupScratch {
   }
   std::pmr::vector<ShortTexts> short_texts;  // Of each key, if it comes as plain text.
   SmallKeys small_keys;
-  std::pmr::vector<EntryRanks> ranks;  // Of each column of the input, as far as MIN or MAX reads one with a dictionary.
+  std::pmr::vector<EntryRanks> ranks;  // Of each column with a dictionary that MIN or MAX reads.
   struct BestRank { uint32_t rank, rows; };
   std::pmr::vector<BestRank> best_ranks;  // Of each group in a batch.
   RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
