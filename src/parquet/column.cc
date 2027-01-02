@@ -1318,9 +1318,11 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
     valid_bits = validity.data();
     std::memset(valid_bits, 0, validity.size());
   }
-  // To read all rows and to leave some out takes less time than to look for the value of each row, unless most rows are left out.
-  if (has_nulls && !delta_active_ && selection.size() >= count / kReadAllRows) {
-    auto all = MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
+  // To read all rows and to leave some out takes less time than to look for the value of each row, unless most rows are left out. It
+  // needs memory for all of them, which a query with little left can do without.
+  const auto all_bytes = std::size_t(count) * sizeof(Word);
+  if (has_nulls && !delta_active_ && selection.size() >= count / kReadAllRows && all_bytes <= budget_->state()->Room() / 8) {
+    auto all = MutableBuffer::Allocate(budget_, all_bytes);
     auto* const rows = reinterpret_cast<Word*>(all.data());
     ReadValues(rows, present);
     SpreadValues(rows, present, levels);
