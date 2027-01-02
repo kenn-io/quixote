@@ -66,11 +66,12 @@ void SharedDescriptor::MakeRoom() {
 }
 
 int SharedDescriptor::Open(const std::function<int()>& open) {
-  for (int tries = 0;; ++tries) {
+  for (int tries = 0, in_vain = 0;; ++tries) {
     const int fd = open(), error = errno;
     if (fd >= 0 || (error != EMFILE && error != ENFILE)) return errno = error, fd;
-    // If there is nothing to close, somebody else can have done it since. So only the second time says that no try helps.
-    if ((!CloseIdle(SIZE_MAX, true) && tries) || tries == 16) return errno = error, -1;
+    // If there is nothing to close, somebody else can have done it since. So only twice in a row says that no try helps.
+    in_vain = CloseIdle(SIZE_MAX, true) ? 0 : in_vain + 1;
+    if (in_vain == 2 || tries == 16) return errno = error, -1;
   }
 }
 

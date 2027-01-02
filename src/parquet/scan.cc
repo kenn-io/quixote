@@ -697,13 +697,15 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
     const auto at = open.files.find(file->path());
     if (at != open.files.end() && at->second.file.expired()) open.files.erase(at);
   });
+  // Before others get it: an old plan may not hand on a file that is another one by now, with the end of the old one to compare it with.
+  (void)check(mine);
   std::shared_ptr<LocalFile> other;
   {
     std::lock_guard lock(open.mutex);
     other = open.Find(part.path, mine->version());  // Somebody can have been faster.
     if (!other) open.files[part.path] = {mine->version(), mine};
   }
-  return check(other ? std::move(other) : mine);
+  return other ? check(std::move(other)) : mine;
 #endif
 }
 
