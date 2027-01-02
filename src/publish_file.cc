@@ -31,11 +31,13 @@ bool HasAcl([[maybe_unused]] int file) {
 #endif
 }
 // Fails if there is a file with the new name. Not every file system can do this.
-bool RenameToNew(int folder, const std::string& from, const std::string& to) {
+bool RenameToNew([[maybe_unused]] int folder, [[maybe_unused]] const std::string& from, [[maybe_unused]] const std::string& to) {
 #if defined(__APPLE__)
   return ::renameatx_np(folder, from.c_str(), AT_FDCWD, to.c_str(), RENAME_EXCL) == 0;
-#else
+#elif defined(__linux__)
   return ::renameat2(folder, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0;
+#else  // Such as WebAssembly, which has the core of the SDK, too.
+  return errno = ENOSYS, false;
 #endif
 }
 }  // namespace

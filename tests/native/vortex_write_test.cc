@@ -519,16 +519,17 @@ void PermissionsOfThePublishedFile(const Session& session) {
   const auto path = dir.File("new.vortex"), link = dir.File("link.vortex");
   WriteVortex(Ids(session, 16), path);
   CHECK(mode(path) == 0640);
+  uint64_t rows = 30;
   for (const int old : {0600, 0644, 0444}) {
     ::chmod(path.c_str(), old);
-    WriteVortex(Ids(session, 32), path, {.overwrite = true});
-    CHECK(mode(path) == old && CountRows(ScanVortex(session, path)) == 32);
+    WriteVortex(Ids(session, ++rows), path, {.overwrite = true});
+    CHECK(mode(path) == old && CountRows(ScanVortex(session, path)) == rows);
   }
   // A link is replaced itself, and nobody gets more than the file behind it allowed.
   ::chmod(path.c_str(), 0600);
   std::filesystem::create_symlink(path, link);
   WriteVortex(Ids(session, 8), link, {.overwrite = true});
-  CHECK(!std::filesystem::is_symlink(link) && mode(link) == 0600 && CountRows(ScanVortex(session, path)) == 32);
+  CHECK(!std::filesystem::is_symlink(link) && mode(link) == 0600 && CountRows(ScanVortex(session, path)) == rows);
   ::umask(before);
 }
 }  // namespace
