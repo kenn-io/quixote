@@ -2834,14 +2834,15 @@ void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& 
   }
 }
 
-// A file has at most one group per partial. For numeric groups this bound
-// includes every payload array, so a replay can avoid copying the growing
+// A file has at most one group per partial. Where no group stores bytes, this
+// bound includes every payload array, so a replay can avoid copying the growing
 // table without spending more than its share of the replay window.
 void GroupState::ReserveReplay(uint64_t rows, uint64_t bytes) {
-  if (!rows || rows > UINT32_MAX || !ShortPartialBytes(plan) ||
+  if (!rows || rows > UINT32_MAX ||
+      std::ranges::any_of(plan.values, [](const auto& e) { return StoresBytes(e->op) || e->type.has_byte_offsets() || e->type.is_nested(); }) ||
       std::ranges::any_of(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); })) return;
   const size_t row_bytes = key_count_ * (sizeof(int64_t) + sizeof(uint8_t)) +
-      aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum);
+      aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum) + StoredNumbers() * sizeof(aggregate_storage.numbers[0]);
   const auto slots = std::bit_ceil(rows * 2);  // Grow keeps the table at most half full.
   if (slots > bytes / sizeof(uint32_t)) return;
   bytes -= slots * sizeof(uint32_t);
@@ -2852,6 +2853,7 @@ void GroupState::ReserveReplay(uint64_t rows, uint64_t bytes) {
   valid_.reserve(rows * key_count_);
   accumulators_.reserve(rows * aggregate_count_);
   decimal_sums_.reserve(rows * decimal_count_);
+  aggregate_storage.numbers.reserve(rows * StoredNumbers());
 }
 
 void GroupState::Reserve(size_t groups) {

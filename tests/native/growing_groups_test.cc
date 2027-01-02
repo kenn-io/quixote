@@ -566,13 +566,18 @@ struct Rows {
 // the order of the rows, so they are no exception. Here they need no rounding.
 void AllContextsMergeWhatComesFromDisk() {
   auto& most = NumericPartitionHooks().most_replays;
-  // 600,000 groups with three numbers each, and 300,000 with one narrow number.
-  for (const auto& [values, groups] : {std::pair{"min(v) + sum(CAST(v AS DOUBLE)) + max(v)", 600'000}, std::pair{"max(CAST(v % 30000 AS SMALLINT))", 300'000}}) {
+  auto& retries = NumericPartitionHooks().replay_retries;
+  struct Case { const char* values; int groups; uint64_t limit; };
+  constexpr const char* five = "min(v) + sum(CAST(v AS DOUBLE)) + max(v) + min(-v) + max(v % 1000)";
+  // The first one needs more files than usual. In the second one each file has a few more groups than 2 to the power of 14, so a table that doubles would
+  // take nearly twice what it needs. The last one has narrow files.
+  for (const auto& [values, groups, limit] : {Case{five, 540'000, 24 << 20}, Case{five, 272'000, 16 << 20}, Case{"max(CAST(v % 30000 AS SMALLINT))", 300'000, 16 << 20}}) {
     Rows rows(4, false, groups);
     const auto sql = "SELECT CAST(sum(n) AS BIGINT), count(*), CAST(sum(s) AS BIGINT) FROM (SELECT count(*) AS n, " + std::string(values) + " AS s FROM t GROUP BY u)";
-    most = ParallelSpillFrames() = 0;
-    if (!rows.WrittenBy(sql, 16 << 20) || most != 4 || !ParallelSpillFrames())
-      throw std::runtime_error(std::string(values) + ": " + std::to_string(most) + " contexts have merged at the same time, and others than the first have written " + std::to_string(ParallelSpillFrames()) + " times");
+    most = retries = ParallelSpillFrames() = 0;
+    if (!rows.WrittenBy(sql, limit) || most != 4 || retries || !ParallelSpillFrames())
+      throw std::runtime_error(std::to_string(groups) + " groups of " + values + ": " + std::to_string(most) + " contexts have merged at the same time, " + std::to_string(retries) +
+                               " times from the beginning, and others than the first have written " + std::to_string(ParallelSpillFrames()) + " times");
   }
   // One context adds them in the order of the rows, also from disk. So each sum has the same bits as in memory.
   Rows one(1, false, 200'000);
