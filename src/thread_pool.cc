@@ -90,10 +90,13 @@ class ThreadPool final : public Executor {
     // into the injection queue, which holds the pool's entire queued capacity.
     if (!IsWorker() || !locals_[worker_index_].Push(task)) injection_.Push(task);
     // Publish after Push completes so a waking thread sees the queued task
-    // without locking queues under park_mutex_. Signed accounting handles an
+    // without locking queues under the park mutex. Signed accounting handles an
     // active worker stealing the task before this increment runs.
     if (available_.fetch_add(1, std::memory_order_seq_cst) >= 0 && parked_.load(std::memory_order_seq_cst)) {
-      std::lock_guard lock(park_->mutex);
+      // The empty block is necessary. A worker tests available_ under this lock and keeps it until it sleeps. So whoever has had the
+      // lock after the increment knows that the worker has seen it or is asleep, and the wake cannot come between the two. But the
+      // woken worker needs the lock first, and a query that starts wakes many. So the lock is free again before the wake.
+      { std::lock_guard lock(park_->mutex); }
       park_->ready.notify_one();
     }
     return true;
