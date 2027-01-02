@@ -276,6 +276,31 @@ void AllJoinInOnceThereAreSets() {
   CHECK(waited > 3);
 }
 
+// If one key has most rows, nobody can say how many pairs are still to come, and with little memory a single context groups. It has to find
+// out by itself whether the keys are few. Without sets the pairs need more than this limit.
+void OneAloneFindsItToo() {
+  const Small small;
+  ReadAheadSettings().step_rows = 5 * kBatchRows;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  for (const auto& [keys, few] : {std::pair{7, true}, std::pair{37, true}, std::pair{6'000, false}}) {
+    const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT CASE WHEN r % 4 > 0 THEN 'none' ELSE 'phone ' || r % " + std::to_string(keys) + " END AS text, r * 7919 % 50000 * 1000003 AS v FROM (SELECT range AS r FROM range(60000)) AS q").Collect());
+    for (uint64_t seed = 0; seed < 4; ++seed) {
+      const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, few ? 3 << 20 : 12 << 20);
+      session.RegisterTable("rows", rows);
+      auto query = QueryAccess::StartCollect(session.Sql("SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text"), {.profile = true});
+      order->RunAll();
+      const auto result = query.Finish();
+      order->RunAll();
+      if (CountsPairs(result) != few) throw std::runtime_error(std::to_string(keys) + " keys, seed " + std::to_string(seed));
+      Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+      one.RegisterTable("rows", rows);
+      CHECK(Lines(result) == Lines(one.Sql("SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text").Collect()));
+    }
+  }
+}
+
 // Whenever all threads sleep, one more wake must find nothing to do. With little memory most contexts wait for a place first.
 void NobodyIsForgotten() {
   const Small small;
@@ -378,6 +403,7 @@ int main() try {
   RUN(KeysThatLieTogetherAreMany());
   RUN(TheSetsGiveTheirPairsBack());
   RUN(AllJoinInOnceThereAreSets());
+  RUN(OneAloneFindsItToo());
   RUN(NobodyIsForgotten());
   RUN(AnEndInTheMiddle());
   RUN(RealThreads());

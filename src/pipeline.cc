@@ -5168,7 +5168,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!group.state || group.state->size() <= std::max(group.pairs_seen, enough)) return false;
     // A bit for each pair is faster.
     if (group.state->DistinctWords()) return false;
-    const auto pairs = group.state->size();
+    const auto pairs = group.state->size(), before = group.pairs_seen / 2;
     group.pairs_seen = 2 * pairs;
     const auto keys = prefix_->keys.size();
     // The next pairs of one context already show whether the keys change.
@@ -5176,11 +5176,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       keys_apart_.store(true, std::memory_order_relaxed);
       return false;
     }
-    auto sample = PairCounts::Sample(*group.state, 0, pairs, keys, resource_.get());
+    // With little memory nobody else may group at first. Then it compares what it has found since the last look with what it had then.
+    const bool alone = before && GroupsAlone();
+    auto sample = PairCounts::Sample(*group.state, alone ? before : 0, pairs, keys, resource_.get());
     std::shared_ptr<const PairCounts::KeySample> other;
     {
       std::lock_guard lock(key_sample_mutex_);
-      if (key_sample_context_ != index) other = key_sample_;
+      if (key_sample_context_ != index || alone) other = key_sample_;
       if (!other) {
         key_sample_ = std::allocate_shared<const PairCounts::KeySample>(ResourceAllocator<PairCounts::KeySample>(resource_), std::move(sample));
         key_sample_context_ = index;
@@ -5190,6 +5192,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto together = PairCounts::Compare(sample, *other);
     if (together.apart) keys_apart_.store(true, std::memory_order_relaxed);
     return counts_pairs_ && !keys_apart_.load(std::memory_order_relaxed) && PairCounts::AreFew(together.keys, pairs, input_rows_known_ ? input_rows_ : 0);
+  }
+  bool GroupsAlone() {
+    std::lock_guard lock(mutex_);
+    return may_group_ == 1;
   }
   // Returns whether others that waited for a place among those that group can go on now. Here nobody needs a table of pairs.
   bool StartPairCounts() {
