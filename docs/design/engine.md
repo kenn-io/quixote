@@ -759,8 +759,9 @@ enough. So a stream alone keeps its reservation.
 - A stream takes the whole back before a context of it runs again. Finished batches are delivered without
   that. It waits for active queries and comes before queued ones.
 - A new stream must leave room for the largest amount that one idle stream has to take back, unless the two
-  can never fit together. So a stream that has begun can go on, whatever was started after it. Queries
-  that end by themselves need not leave that room.
+  can never fit together. So a stream can go on, whatever was started after it, unless several of them begin
+  with little and keep much later. To count what they may keep later would admit no more of them than
+  without this. Queries that end by themselves need not leave that room.
 - If all other reservations belong to idle streams and the whole is still not free, the stream goes on with what
   is there. An allocation beyond that takes more as soon as it is free, or fails with `ResourceLimit`.
 - The thread that waits cannot read at the same time. So streams that it has read last are idle at once, and
