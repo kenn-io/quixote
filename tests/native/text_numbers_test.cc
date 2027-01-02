@@ -209,28 +209,29 @@ void NeverTooMany() {
   CHECK(ledger->leftovers.bytes() > 1600000);
 }
 
-// A query needs no more memory to make numbers than it needs without. With so little it makes none, or fewer.
-void MadeInLittleMemory() {
-  const auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
+// With little memory a query makes no numbers. And where it finds some, it needs no more memory than without.
+void LittleMemory() {
+  const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
   const Session maker(runtime, uint64_t{1} << 28);
-  const auto all = Rows(maker, 40000);
-  auto options = RuntimeOptions{2, 1, uint64_t{1} << 30};
-  options.kept_memory_limit = 0;
-  const auto keeps_nothing = MakeTestRuntime(options);
-  for (const std::string query : {"SELECT many, long, count(*) AS n FROM t GROUP BY many, long", "SELECT count(DISTINCT many) AS a, count(DISTINCT alone) AS b FROM t"}) {
-    const auto works = [&](const std::shared_ptr<Runtime>& where, uint64_t limit) {
-      for (int turn = 0; turn < 5; ++turn) {
-        Session session(where, limit);
-        session.RegisterTable("t", Shifted(maker, all));
-        try { (void)session.Sql(query).Collect(); }
-        catch (const EngineError& error) { if (error.code() != ErrorCode::ResourceLimit) throw; return false; }
-      }
-      return true;
-    };
-    uint64_t limit = 1 << 20;
-    while (!works(keeps_nothing, limit)) limit += limit / 8;
-    limit += limit / 8;
-    if (!works(runtime, limit)) throw std::runtime_error("with " + std::to_string(limit) + " bytes this works only without numbers: " + query);
+  const auto with = Rows(maker, 40000), without = Rows(maker, 40000);
+  const auto run = [&](const Table& table, const std::string& query, uint64_t limit) {
+    Session session(runtime, limit);
+    session.RegisterTable("t", table);
+    try { (void)session.Sql(query).Collect(); }
+    catch (const EngineError& error) { if (error.code() != ErrorCode::ResourceLimit) throw; return false; }
+    return true;
+  };
+  const std::string two = "SELECT many, long, count(*) AS n FROM t GROUP BY many, long";
+  CHECK(run(without, two, 15 << 20) && !Numbered(without, kMany) && run(with, two, 16 << 20) && Numbered(with, kMany) == with.batches().size());
+  // A thread notes the new texts of a batch until all have a number. Here these are too many for 16 MiB, but not for more.
+  const auto new_texts = maker.Sql("SELECT 'text ' || i // 2 % 6000 AS s FROM range(60000) t(i)").Collect();
+  const std::string one = "SELECT s, count(*) AS n FROM t GROUP BY s";
+  CHECK(run(new_texts, one, 16 << 20) && !Numbered(new_texts, 0) && run(new_texts, one, 256 << 20) && Numbered(new_texts, 0) == new_texts.batches().size());
+  for (const auto& query : {two, std::string("SELECT count(DISTINCT many) AS a, count(DISTINCT long) AS b FROM t"), std::string("SELECT max(long) AS a, min(many) AS b FROM t")}) {
+    uint64_t limit = 64 << 10;
+    while (!run(without, query, limit)) limit += limit / 8;
+    CHECK(!Numbered(without, kMany));
+    if (!run(with, query, limit)) throw std::runtime_error("with " + std::to_string(limit) + " bytes this works only without numbers: " + query);
   }
 }
 
@@ -376,7 +377,7 @@ int main() {
     RUN(GoneWithTheTable());
     RUN(GivenBack());
     RUN(NeverTooMany());
-    RUN(MadeInLittleMemory());
+    RUN(LittleMemory());
     RUN(NoneIsKept());
     RUN(TwoRuntimes());
     RUN(OneNumberForEachText());

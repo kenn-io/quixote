@@ -696,7 +696,8 @@ A table that came without dictionaries gets numbers from its queries (`text_numb
 The first one that is faster with them makes them for each batch that it reads: it groups
 by the text, joins on it or counts its different values, and it has no filter. It takes
 about as long as without them, because its own next step has the numbers at once. They
-stay beside the batch, and later queries of any session read them. All batches of a
+stay beside the batch, and later queries of any session read them. With less than 16 MiB
+for each thread a query makes none, because it could need that memory itself. All batches of a
 column share one dictionary. It only grows, so a thread that knows how many texts there
 are reads them without a lock. If more than half of the texts of a batch are new, the
 column gets no numbers.

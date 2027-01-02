@@ -194,7 +194,7 @@ ColumnNumbers::ColumnNumbers(const Table& table, size_t column, const std::share
       table_rows_(table.num_rows()), contexts_(contexts), makers_(contexts) {}
 
 std::unique_ptr<ColumnNumbers> ColumnNumbers::Of(const Table& table, size_t column, const std::shared_ptr<QueryBudget>& budget, size_t contexts, bool may_make) {
-  constexpr uint64_t kFewestRows = 8192;
+  constexpr uint64_t kFewestRows = 8192, kLeastForThread = 16 << 20;  // With less memory, a query may need what this takes.
   if (table.num_rows() < kFewestRows || !table.schema().fields[column].type.has_byte_offsets()) return {};
   const auto batches = table.batches();
   // The first one says whether the texts repeat.
@@ -210,7 +210,7 @@ std::unique_ptr<ColumnNumbers> ColumnNumbers::Of(const Table& table, size_t colu
     numbers->are_there_ = true;
     numbers->texts_ = reading.texts();
   }
-  if (may_make && numbers->FitsInMemory(kFewestRows)) {
+  if (may_make && budget->state()->limit / contexts >= kLeastForThread) {
     if (!numbers->texts_) numbers->texts_ = std::make_shared<NumberedTexts>(budget->state()->ledger, table.num_rows());
     numbers->makes_ = true;
   }
@@ -340,7 +340,11 @@ std::optional<Column> ColumnNumbers::Read(const Batch& batch, size_t context) {
 
 std::optional<Column> ColumnNumbers::TryRead(const Batch& batch, size_t context) {
   const auto rows = batch.num_rows();
-  if (!rows || !FitsInMemory(rows)) return {};
+  if (!rows) return {};
+  if (!FitsInMemory(rows)) {
+    makers_[context].reset();
+    return {};
+  }
   const bool makes = makes_.load(std::memory_order_relaxed);
   auto* const piece = makes ? &PieceOf(batch, column_) : FindPieceOf(batch, column_);
   if (!piece) return {};
