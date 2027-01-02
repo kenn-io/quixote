@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // When a grouping makes its partitions before a context holds as many groups as its limit.
+#include "grouping.h"
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
@@ -485,6 +486,7 @@ void TwoGroupingsShareTheMemory() {
 }  // namespace
 
 int main() try {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   FewRowsShowHowManyGroupsCome();
   AllContextsTogetherCountTheGroups();
   GroupsThatRepeatStayInTheirTable();

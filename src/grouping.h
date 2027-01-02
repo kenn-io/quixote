@@ -153,6 +153,8 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> serial_headroom_spills{0};
   std::atomic<size_t> parallel_headroom_spills{0};
   std::atomic<size_t> tables{0};  // How many contexts had groups, in the last merge.
+  // All contexts begin a table, however little memory there is. For tests that say which of them gets which rows.
+  std::atomic<bool> all_begin{false};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
 // Counts the frames of groups that other contexts than the first one have written to disk.

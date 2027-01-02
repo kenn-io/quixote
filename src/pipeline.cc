@@ -1268,11 +1268,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // With little memory not all contexts group at once. Each has a table of its own, and if the keys are not in order, each table gets
   // most groups. So one begins. After a step it shows how often keys repeat, and that tells how large the tables become. If there is room
-  // for twice as many tables, as many others join, and so on. At the end of the input nobody waits. Sets of
-  // distinct values ask for their room themselves. All of this is under the lock.
+  // for twice as many tables, as many others join, and so on. At the end of the input nobody waits. Sets of distinct values ask for
+  // their room themselves. All of this is under the lock.
   bool WithFewTables() const { return may_group_ < groups_.size(); }
   void BeginWithFewTables() {
-    if (groups_.size() < 2 || groups_.size() >= UINT16_MAX || has_distinct_) return;
+    if (groups_.size() < 2 || groups_.size() >= UINT16_MAX || has_distinct_ || PrepareMergeHooks().all_begin.load(std::memory_order_relaxed)) return;
     // A step can start a group with each row. Later ones can bring several times as many, and a table that is full has to move.
     const auto rows = ReadAheadSettings().step_rows.load(std::memory_order_relaxed);
     // A text has 32 bytes here, and an entry in a pool and a place in the lookup of that.
@@ -1291,6 +1291,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // After a step of a context that had so many rows: how many keys there are, going by how many rows had a group already.
   void ExpectTable(size_t index, uint64_t rows) {
     auto& group = groups_[index];
+    // After its groups went to disk or to partitions, the table begins again.
+    if (!group.state || group.state->size() < group.table_groups) group.grouped_rows = 0;
     group.grouped_rows += rows;
     if (!group.state || !group.state->size()) return;
     const auto groups = static_cast<double>(group.state->size());
@@ -1337,7 +1339,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // With little memory the partitions begin early. But to group rows in them takes several times as long as in tables that hold few
   // groups. So they wait as long as enough tables fit, or one if it is that small.
   bool FewTablesPay() const {
-    if (may_group_ == UINT16_MAX) return false;
+    if (may_group_ == UINT16_MAX || PartitionedGroupingActivationGroups().load(std::memory_order_relaxed)) return false;
     const auto keys = std::ranges::max_element(groups_, {}, &GroupContext::keys)->keys;
     return TablesFit(keys <= 32768 ? 1 : std::max<size_t>(2, groups_.size() / 4));
   }
@@ -2395,7 +2397,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (WithFewTables() && LetMoreGroup()) wake_all = true;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-      if ((!scan_ && OthersMayWait()) || (eof_ && !active_)) wake_all = true;
+      // Nobody waits for the next batch of a table, except for those without a table of groups, and they would only look and sleep again.
+      if ((!scan_ && OthersMayWait() && !(input_->table && WithFewTables())) || (eof_ && !active_)) wake_all = true;
       else if (!scan_) owes_wake = true;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() && !distinct_ && !spillable &&
