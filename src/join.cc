@@ -4224,6 +4224,8 @@ class GraceJoin {
       }
       if (!batch) probe_eof_ = true;
       else if (batch->num_rows()) staged_.push_back(std::move(*batch));
+      // Only one more context has work here. The stages before this one can have news for others at the same moment, such as the turn of their
+      // rows. This reaches them because whoever has rows or a part of a file does not rest: see the end of a turn in MakePipeline.
       q.WakeBusyAnd(1);
       return InvokeResult::Ready;
     }
