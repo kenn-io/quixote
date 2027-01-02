@@ -1012,6 +1012,25 @@ void GroupState::CountPackedPrefixes(std::span<uint64_t> tuples, size_t tuple_wi
   }
 }
 
+int64_t GroupState::FindOrAdd(const GroupState& other, size_t id) {
+  const auto valid = other.Valid(id);
+  scratch.keys.assign(other.Key(id).begin(), other.Key(id).end());
+  uint64_t hash = 0;
+  for (size_t c = 0; c < key_count_; ++c) {
+    auto& key = scratch.keys[c];
+    if (valid[c] && InternedGroupKey(plan.keys[c]->type)) key = other.KeyDictionary(c) ? strings.Intern(other.KeyText(c, key)) : strings.Intern(other.strings, static_cast<size_t>(key));
+    hash = HashGroupKey(hash, key, valid[c]);
+  }
+  return FindOrInsert(scratch.keys, valid, hash);
+}
+
+void GroupState::TakeTexts(GroupState& other) {
+  strings = std::move(other.strings);
+  if (!other.HasKeyDictionaries()) return;
+  key_dictionaries_ = other.key_dictionaries_;
+  key_dictionaries_.resize(std::min(key_dictionaries_.size(), key_count_));
+}
+
 void GroupState::CountPrefixes(const GroupState& distinct, size_t begin, size_t end) {
   const auto counted = CountedKey(plan);
   for (size_t id = begin; id < end; ++id) {
@@ -2504,6 +2523,12 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
     return MakeSinkBatch(budget, frame_schema, rows.size(), {&column, 1});
   };
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
+}
+
+void GroupState::ReadKeys(size_t id, std::span<int64_t> keys, std::span<uint8_t> valid) const {
+  if (id >= hashes_.size()) return PackedLayout(key_count_).Decode(packed_rows_[id - hashes_.size()], keys, valid);
+  std::ranges::copy(Key(id), keys.begin());
+  std::ranges::copy(Valid(id), valid.begin());
 }
 
 uint64_t GroupState::RadixKeyHash(size_t id, size_t first_keys) const {

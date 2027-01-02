@@ -790,6 +790,25 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
   }
 }
 
+std::pair<size_t, size_t> DistinctState::ChooseParts(size_t contexts, std::optional<DistinctParts::Kind> kind, size_t row_bytes,
+                                                     uint64_t expected_rows, size_t cache_bytes, uint64_t headroom) {
+  const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts * 4), 16, 128);
+  // The more partitions, the more likely the rows of each fit into a cache.
+  const size_t max_p = kind ? std::max(usual_p, PartitionsThatFit(expected_rows, *kind, cache_bytes)) : usual_p;
+  for (size_t p = max_p; p >= 16; p >>= 1) {
+    for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
+      // A block that is not full yet keeps its texts too, and every context has one for each partition.
+      if (chunk == 256 && kind == DistinctParts::Kind::Text) continue;
+      const uint64_t staging = static_cast<uint64_t>(contexts) * p * chunk * row_bytes;
+      const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
+      // More than usual are only for speed, so these and the rows that wait in them may take just a small share of the memory.
+      const uint64_t waiting = static_cast<uint64_t>(p) * kPassRows * row_bytes;
+      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 : (staging + per_part) * 3)) return {p, chunk};
+    }
+  }
+  return {0, 0};
+}
+
 void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   auto& op = operands_[d];
   if (op.partitioned.load(std::memory_order_acquire) || contexts_ < 2) return;
@@ -803,28 +822,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
     std::lock_guard bguard(bstate.ledger->mutex);
     headroom = bstate.Room();
   }
-  const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
-  // The more partitions, the more likely the rows of each fit into a cache.
-  const size_t max_p = op.layout.kind ? std::max(usual_p, PartitionsThatFit(expected_rows, *op.layout.kind, cache_bytes_)) : usual_p;
-  size_t chosen_p = 0;
-  size_t chosen_chunk = 0;
-  for (size_t p = max_p; p >= 16; p >>= 1) {
-    for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
-      // A block that is not full yet keeps its texts too, and every context has one for each partition.
-      if (chunk == 256 && op.layout.kind == DistinctParts::Kind::Text) continue;
-      const uint64_t staging = static_cast<uint64_t>(contexts_) * p * chunk * row_bytes;
-      const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
-      // Each operand makes its own, often at the same time. More than usual are only for speed, so these and the rows that
-      // wait in them may take just a small share of the memory.
-      const uint64_t waiting = static_cast<uint64_t>(p) * kPassRows * row_bytes;
-      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 32 : (staging + per_part) * 3) * operands_.size()) {
-        chosen_p = p;
-        chosen_chunk = chunk;
-        break;
-      }
-    }
-    if (chosen_p) break;
-  }
+  const auto [chosen_p, chosen_chunk] = ChooseParts(contexts_, op.layout.kind, row_bytes, expected_rows, cache_bytes_, headroom / operands_.size());
   if (!chosen_p) return;
 
   if (op.layout.kind) {
@@ -1000,8 +998,6 @@ bool DistinctState::FlushWorkerLocalToPartitions(size_t worker, size_t d, bool a
   return true;
 }
 
-namespace {
-// The values of a tile as 64-bit lanes, equal ones with the same bits. Under a NULL there can be anything.
 void ReadLanes(const Type& type, const Vector& values, size_t count, Selection selection, int64_t* out) {
   const auto read = [&](auto get) {
     if (selection) for (size_t r = 0; r < count; ++r) out[r] = get((*selection)[r]);
@@ -1019,7 +1015,6 @@ void ReadLanes(const Type& type, const Vector& values, size_t count, Selection s
     read([&](uint64_t row) { return IsValid(values, row) ? Lane64(ReadLane(values, row), type) : 0; });
   }
 }
-}  // namespace
 
 std::span<const uint32_t> DistinctState::RowsWithoutValue(size_t worker, std::span<const Column> input, uint64_t begin, uint64_t count,
                                                           Selection selection) {

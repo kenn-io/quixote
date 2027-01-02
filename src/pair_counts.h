@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <memory_resource>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "distinct_parts.h"
+#include "grouping.h"
+
+namespace quixote::detail {
+// Counts the different x for each key of a count(DISTINCT x), if there are few keys and x is a number. Else that takes two steps: the
+// first one groups by the keys and x, which writes the keys down for every pair. Here each key gets a number, whatever it is made of,
+// and the pairs of that and x go to the sets of DistinctParts.
+//
+// Each context looks up the keys of its rows in a table of its own, which is in the cache because they are few. Only for a key that is
+// new there it asks for the number. The tables with these are divided by a hash of the key, so that contexts seldom wait for each other.
+class PairCounts {
+ public:
+  // `pairs` is the first of the two steps, and `count` counts its groups by all keys but the last one, which is x.
+  static bool Takes(const BoundPlan& pairs, const BoundPlan& count);
+  // Whether that pays, going by these groups of the first step: if each of their keys has 64 of `rows` at least, and if a table of the
+  // keys fits into the cache of a context. `rows` is zero if nobody knows it.
+  static bool FewKeys(const GroupState& pairs, size_t keys, uint64_t rows, std::pmr::memory_resource* memory);
+
+  PairCounts(std::pmr::memory_resource* resource, std::shared_ptr<QueryBudget> budget, const BoundPlan& pairs, const BoundPlan& count,
+             size_t contexts, size_t partitions, size_t block_rows);
+
+  // A context first hands over the groups of the first step that it has made so far. Then it adds its rows here.
+  bool HasTaken(size_t context) const { return contexts_[context].taken; }
+  void Take(size_t context, GroupContext& from);
+  void Add(size_t context, KernelScratch& scratch, std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection);
+
+  // After the input, any context that comes does a part of the work. Each part of `Flush` is for one context, which may not come any
+  // more. Nothing if none is left. They return whether that was the last one.
+  std::optional<bool> Flush(std::span<GroupContext> groups);
+  std::optional<bool> Count(size_t context, size_t max_rows);
+  bool Flushed() const { return flushed_.load(std::memory_order_acquire); }
+  bool Counted() const { return counted_.load(std::memory_order_acquire) == parts_.partitions(); }
+  // After all of that: groups for all keys with their counts, in one context or in several.
+  void Finish(std::pmr::vector<GroupContext>& to);
+
+ private:
+  struct alignas(64) Context {
+    explicit Context(std::pmr::memory_resource* r) : numbers(r), lanes(r), keys_of_rows(r), counts(r), missing(r) {}
+    GroupContext keys;
+    std::pmr::vector<int64_t> numbers;  // Of each group of `keys`.
+    std::pmr::vector<int64_t> lanes, keys_of_rows;
+    std::pmr::vector<int64_t> counts;
+    std::pmr::vector<uint8_t> missing;  // The numbers of keys that have a row without x, if that counts, too.
+    size_t part = SIZE_MAX;             // That it counts now.
+    DistinctParts::Progress progress;
+    bool taken = false;
+  };
+  static constexpr size_t kTileRows = 1024;
+  static constexpr size_t kOwnCounts = 32768;  // With higher numbers all contexts add to the same counts.
+  static constexpr uint64_t kMostKeys = 16384, kRowsEach = 64;
+  // Numbers the keys behind those that have a number.
+  void Number(const GroupState& keys, std::pmr::vector<int64_t>& numbers);
+  void Miss(Context& c, int64_t number);
+
+  std::pmr::memory_resource* resource_;
+  const size_t keys_;
+  const BoundPlan& count_;
+  const BoundPlan plan_;       // By the keys alone, over the input rows,
+  const BoundPlan plain_;      // and the same without an aggregate.
+  const std::shared_ptr<const BoundExpr> x_;
+  const bool counts_missing_;
+  DistinctParts parts_;
+  // Each key once. Its number is its group in one of these tables, times their number, plus the place of the table.
+  struct alignas(64) Numbers { std::mutex mutex; };
+  static constexpr size_t kTables = 64;
+  std::array<Numbers, kTables> locks_;
+  std::pmr::vector<GroupContext> tables_;
+  size_t keys_found_ = 0, end_ = 0;  // How many there are in the end, and what is larger than all numbers.
+  std::pmr::deque<Context> contexts_;
+  std::pmr::vector<std::atomic<int64_t>> shared_;
+  alignas(64) std::atomic<size_t> next_flush_{0};
+  std::atomic<size_t> flushes_{0}, next_part_{0}, counted_{0};
+  std::atomic<bool> flushed_{false};
+};
+}  // namespace quixote::detail

@@ -23,6 +23,7 @@
 #include "group_choice.h"
 #include "distinct_group.h"
 #include "distinct_steps.h"
+#include "pair_counts.h"
 #include "filter_pushdown.h"
 #include "radix_group.h"
 #include "spill.h"
@@ -879,6 +880,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         !has_distinct_ && partition_limit_ > RadixGroupState::kTightActivateGroups &&
         !PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
       census_.emplace(resource_.get(), RadixGroupState::UsualLimit(contexts), partition_limit_);
+    counts_pairs_ = prefix_ && !budget_->state()->ledger->spill && groups_.size() > 1 && PairCounts::Takes(*plan_, *prefix_);
     repeated_ = RepeatedParts::Find(InputPlan());
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     if ((!groups_.empty() || has_distinct_) && budget_->state()->ledger->spill) {
@@ -1516,6 +1518,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (result == InvokeResult::Ready) remaining = 0;
         return result;
       }
+      if (!finished_ && eof_ && !active_ && pair_counts_active_.load(std::memory_order_acquire)) {
+        const auto result = CountPairsStep(query, index, lock);
+        if (result == InvokeResult::Ready) remaining = 0;
+        return result;
+      }
       if (!finished_ && eof_ && !active_ && radix_active_.load(std::memory_order_acquire)) {
         const auto result = RadixFinalizeStep(query, index, lock);
         if (result == InvokeResult::Ready) remaining = 0;
@@ -1964,6 +1971,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
               ProfileScope kept(output_->op, "GroupBy.RadixOwn", ProfilePhase::Build);
               AccumulateGroups(local.scratch, *plan_, columns, begin, count, own_rows, *own.state);
             }
+          } else if (pair_counts_active_.load(std::memory_order_acquire)) {
+            ProfileScope build(output_->op, "GroupBy.Pairs", ProfilePhase::Build);
+            auto& pairs = *pair_counts_;
+            if (!pairs.HasTaken(index)) pairs.Take(index, groups_[index]);
+            pairs.Add(index, local.scratch, columns, begin, count, selection);
           } else {
           auto& group = *groups_[index].state;
           const char* phase = "GroupBy.Build";
@@ -2080,7 +2092,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
-    const bool many_groups = census_ && !reduced && CountGroups(index, rows_added);
+    const bool few_keys = counts_pairs_ && !reduced && HasFewKeys(index);
+    const bool many_groups = census_ && !reduced && !few_keys && CountGroups(index, rows_added);
     const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows)
                                  : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
@@ -2151,7 +2164,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A context that puts its bitmap aside for the disk does so without this
       // lock. It has had the bitmap since an earlier batch, so `bitmap` says so
       // until it has the lock again. Then it sets `spilled`, which is for good.
-      if (!groups_.empty() && !radix_ &&
+      if (few_keys && !radix_ && !eof_) StartPairCounts();
+      if (!groups_.empty() && !radix_ && !pair_counts_ &&
           (!spillable || (!spill_->spilled && spill_->numeric.empty() && spill_->phase == GroupSpill::Phase::Input)) &&
           // The partitions group rows by the stored plan, which shows a distinct aggregate
           // as its plain reduction, so a plan with distinct aggregates keeps its contexts.
@@ -4799,6 +4813,54 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
+  // Whether the pairs of this context have so few keys that PairCounts is the faster way. Once it has so many of them, and not with every
+  // batch. Call it without the lock.
+  bool HasFewKeys(size_t index) {
+    if (pair_counts_active_.load(std::memory_order_relaxed) || radix_active_.load(std::memory_order_relaxed)) return false;
+    auto& group = groups_[index];
+    if (!group.state || group.state->size() <= std::max(group.pairs_seen, DistinctState::SmallSetRows().load(std::memory_order_relaxed))) return false;
+    // A bit for each pair is faster.
+    static const bool trial = std::getenv("QX_OFF");
+    if (group.state->DistinctWords() || trial) return false;
+    group.pairs_seen = 4 * group.state->size();
+    return PairCounts::FewKeys(*group.state, prefix_->keys.size(), input_rows_known_ ? input_rows_ : 0, resource_.get());
+  }
+  void StartPairCounts() {
+    if (pair_counts_ || std::ranges::any_of(groups_, [](const GroupContext& context) { return context.bitmap; })) return;
+    const auto [partitions, rows] = DistinctState::ChooseParts(groups_.size(), DistinctParts::Kind::Pair, DistinctParts::RowBytes(DistinctParts::Kind::Pair),
+                                                               input_rows_known_ ? input_rows_ : 0, ThreadCacheBytes(), GroupHeadroom());
+    if (!partitions) return;
+    pair_counts_ = std::allocate_shared<PairCounts>(ResourceAllocator<PairCounts>(resource_), resource_.get(), budget_, *plan_, *prefix_,
+                                                    groups_.size(), partitions, rows);
+    pair_counts_active_.store(true, std::memory_order_release);
+  }
+  // One bounded step after the input. First every context hands over what it has, and then they count the partitions. Called with the lock,
+  // while no context has a batch.
+  InvokeResult CountPairsStep(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    const auto pairs = pair_counts_;
+    ProfileScope phase(output_->op, "GroupBy.CountPairs", ProfilePhase::Build);
+    lock.unlock();
+    const auto last = pairs->Flushed() ? pairs->Count(index, StepAfterInput()) : pairs->Flush(groups_);
+    if (!last) return InvokeResult::Waiting;
+    if (!*last) return InvokeResult::Ready;
+    if (pairs->Counted()) {
+      // All others wait, or look and find nothing.
+      lock.lock();
+      pairs->Finish(groups_);
+      for (size_t i = groups_.size(); i-- > 0;)
+        if (groups_[i].state && groups_[i].state->size()) group_slices_.push_back({i, 0, groups_[i].state->size()});
+      CountUnpublished();
+      output_->keys_once.store(true, std::memory_order_relaxed);
+      pair_counts_active_.store(false, std::memory_order_release);
+      pair_counts_.reset();
+      merge_target_ = 0;
+      merged_ = parallel_output_ = true;
+      lock.unlock();
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
   // Hands the partitions to the output. On the context that has finished the last one, while all others wait.
   void PublishPartitions(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     auto* const radix = radix_.get();
@@ -6532,6 +6594,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
+  // Takes the place of the groups if they have few keys, see HasFewKeys.
+  std::shared_ptr<PairCounts> pair_counts_;
+  std::atomic<bool> pair_counts_active_{false};
+  bool counts_pairs_ = false;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
   const GroupTopK* GroupLimit() const { return std::get_if<GroupTopK>(&pruning_); }
   const GroupPage* Page() const { return std::get_if<GroupPage>(&pruning_); }
