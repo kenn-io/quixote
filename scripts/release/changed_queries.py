@@ -38,12 +38,18 @@ COLUMNS = {
     "nation": ["n_nationkey", "n_name", "n_regionkey"],
     "region": ["r_regionkey", "r_name"],
 }
+ROWS_IN_A_GROUP = 65_536  # Of Parquet files, as in those of the generator.
+# With NULL in a key, these ask for something else than the other ways of their question.
+OTHERWISE_WITH_NULLS = {
+    ("no partner", "NOT IN"), ("the last order of each customer", "arg_max"), ("the last order of each customer", "join with max"),
+    ("the last order of each customer", "NOT EXISTS"), ("above the average", "window"),
+}
 WORSE = 1.3
 LEAST_MS = 3
 
 
 def questions() -> dict[str, dict[str, str]]:
-    """For each question the ways to ask it. All of them have the same answer, unless a key can be NULL."""
+    """For each question the ways to ask it. All of them have the same answer, but for OTHERWISE_WITH_NULLS."""
     lines = "SELECT count(*) AS n, sum(l_extendedprice) AS s FROM "
     early = "o_orderdate < DATE '1992-06-01'"
     five = "l_orderkey = o_orderkey AND o_custkey = c_custkey AND c_nationkey = n_nationkey AND n_regionkey = r_regionkey AND r_name = 'ASIA'"
@@ -185,7 +191,7 @@ def make(source: pathlib.Path, folder: pathlib.Path) -> None:
         form, name = job
         table = changed(tables[name], form)
         # A dictionary tells how many different keys there are. Not all writers make one for a column with many values.
-        pq.write_table(table, folder / form / f"{name}.parquet", compression="zstd", use_dictionary=[c for c in table.column_names if c not in KEYS])
+        pq.write_table(table, folder / form / f"{name}.parquet", compression="zstd", row_group_size=ROWS_IN_A_GROUP, use_dictionary=[c for c in table.column_names if c not in KEYS])
 
     tables = {name: pq.read_table(source / f"{name}.parquet", columns=columns) for name, columns in COLUMNS.items()}
     for form in FORMS:
@@ -230,13 +236,17 @@ def slower(old: list, new: list) -> bool:
     return now[0] > max(WORSE * before[0], before[0] + LEAST_MS) and now[1] > WORSE * before[1]
 
 
-def wrong(answers: dict[str, list], alike: bool) -> list[str]:
-    """What is wrong with the answers of one release: a way of asking with several ones, or ways that do not agree although they ask the same."""
-    out = [f"{way}: not the same answer in each run" for way, found in answers.items() if any(answer != found[0] for answer in found)]
-    firsts = {way: found[0] for way, found in answers.items() if found}
-    if alike and len({json.dumps(answer) for answer in firsts.values()}) > 1:
-        out.append("these ways do not agree: " + "; ".join(f"{way} {str(answer)[:60]}" for way, answer in firsts.items()))
-    return out
+def unsteady(answers: dict[str, list]) -> list[str]:
+    """The ways of asking that did not have the same answer in each run."""
+    return [f"{way}: not the same answer in each run" for way, found in answers.items() if any(answer != found[0] for answer in found)]
+
+
+def disagreement(answers: dict[str, list], apart: set[str]) -> list[str]:
+    """What the ways of one question say, if they do not agree. Those in `apart` ask for something else, and one without an answer says nothing."""
+    firsts = {way: found[0] for way, found in answers.items() if found and way not in apart}
+    if len({json.dumps(answer) for answer in firsts.values()}) < 2:
+        return []
+    return ["these ways do not agree: " + "; ".join(f"{way} {str(answer)[:60]}" for way, answer in firsts.items())]
 
 
 class Releases:
@@ -267,35 +277,48 @@ class Releases:
 
 def compare(pythons: tuple[str, str], folder: pathlib.Path, form: str, threads: int) -> tuple[list[str], list[str], list[float], int]:
     """All questions over the tables in one form: the names of the releases, what is wrong, how long the new one takes against the old one, and what only it can do."""
+    found: list[str] = []
+    slow: list[tuple[str, str, str]] = []
+    times: list[tuple] = []
+    seen: dict[tuple[str, str], tuple[list, list]] = {}
+    new_only = 0
+
+    def look(releases: Releases, question: str, way: str, sql: str) -> tuple[bool, bool]:
+        """Asks both releases and notes what is wrong with their answers, also against those of an earlier look. Whether only the new one can do it, and whether it is slower."""
+        runs, errors = releases.ask(sql)
+        answers = seen.setdefault((question, way), ([], []))
+        for side, more in zip(answers, runs):
+            side.extend(run[2] for run in more)
+        if errors[1]:
+            found.append(f"REFUSED  {form}: {question}, {way}: {errors[1]}")
+        elif not errors[0]:
+            times.append(tuple([min(run[i] for run in side) for i in (0, 1)] for side in runs))
+            if answers[0][0] != answers[1][0]:
+                found.append(f"WRONG    {form}: {question}, {way}: {str(answers[0][0])[:80]} and {str(answers[1][0])[:80]}")
+        return bool(errors[0]) and not errors[1], not any(errors) and slower(*runs)
+
     releases = Releases(pythons, folder, threads)
-    found, ratios, new_only, again = [], [], 0, []
     for question, ways in questions().items():
-        answers: tuple[dict, dict] = ({}, {})
         for way, sql in ways.items():
-            (old, new), errors = releases.ask(sql)
-            for side, runs in zip(answers, (old, new)):
-                side[way] = [run[2] for run in runs]
-            if errors[1]:
-                found.append(f"REFUSED  {form}: {question}, {way}: {errors[1]}")
-            elif errors[0]:
-                new_only += 1
-            else:
-                ratios.append(min(run[0] for run in new) / min(run[0] for run in old))
-                if old[0][2] != new[0][2]:
-                    found.append(f"WRONG    {form}: {question}, {way}: {str(old[0][2])[:80]} and {str(new[0][2])[:80]}")
-                if slower(old, new):
-                    again.append((question, way, sql))
-        found += [f"WRONG    {form}: {question}, {says}" for says in wrong(answers[1], form != "1 % NULLs")]
+            is_new, is_slower = look(releases, question, way, sql)
+            new_only += is_new
+            if is_slower:
+                slow.append((question, way, sql))
     releases.close()
-    if again:  # A process can have bad luck with where its memory lies, and keeps it.
+    ratios = [now[0] / before[0] for before, now in times]
+    if slow:  # A process can have bad luck with where its memory lies, and keeps it.
         second = Releases(pythons, folder, threads)
-        for question, way, sql in again:
-            (old, new), errors = second.ask(sql)
-            if not any(errors) and slower(old, new):
-                before, now = ([min(run[i] for run in runs) for i in (0, 1)] for runs in (old, new))
+        for question, way, sql in slow:
+            if look(second, question, way, sql)[1]:
+                before, now = times[-1]
                 found.append(f"slower   {form}: {question}, {way}: {before[0]:.0f} and {now[0]:.0f} ms, {before[1] / 1000:.2f} and {now[1] / 1000:.2f} s of CPU time")
         second.close()
-    return releases.names, found, ratios, new_only
+    for question, ways in questions().items():
+        apart = {way for other, way in OTHERWISE_WITH_NULLS if other == question} if form == "1 % NULLs" else set()
+        for at, name in enumerate(releases.names):
+            answers = {way: seen[question, way][at] for way in ways}
+            found += [f"WRONG    {form}: {question}, {name}, {says}" for says in unsteady(answers) + disagreement(answers, apart)]
+    return releases.names, list(dict.fromkeys(found)), ratios, new_only
 
 
 def main() -> int:

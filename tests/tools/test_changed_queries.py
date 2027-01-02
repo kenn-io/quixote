@@ -30,15 +30,56 @@ def test_when_a_query_is_slower(old, new, says):
 
 def test_ways_of_asking_that_do_not_agree():
     answers = {"IN": [[["7"]], [["7"]]], "EXISTS": [[["8"]], [["8"]]], "= ANY": []}
-    found = changed_queries.wrong(answers, alike=True)
+    found = changed_queries.disagreement(answers, set())
     assert len(found) == 1 and "IN" in found[0] and "EXISTS" in found[0] and "ANY" not in found[0]
-    # With NULL in a key, NOT IN and NOT EXISTS ask for different things.
-    assert changed_queries.wrong(answers, alike=False) == []
+    # NOT IN asks for something else than the others if a key can be NULL. They are still compared with each other.
+    assert changed_queries.disagreement(answers, {"EXISTS"}) == []
+    assert changed_queries.disagreement({**answers, "JOIN": [[["9"]]]}, {"EXISTS"}) != []
 
 
 def test_an_answer_that_changes_from_run_to_run():
-    found = changed_queries.wrong({"IN": [[["7"]], [["8"]]], "EXISTS": [[["7"]], [["7"]]]}, alike=False)
+    found = changed_queries.unsteady({"IN": [[["7"]], [["8"]], [["7"]]], "EXISTS": [[["7"]], [["7"]]]})
     assert len(found) == 1 and found[0].startswith("IN")
+
+
+class Played:
+    """Two releases that say what a test wants. The first process gives the first list, and the one for a second look the next."""
+
+    processes: list = []
+    names = ["0.1", "0.2"]
+
+    def __init__(self, *_):
+        self.answers = Played.processes.pop(0)
+
+    def ask(self, sql):
+        return self.answers[sql]
+
+    def close(self):
+        pass
+
+
+def same(answer, ms=100):
+    return [(ms, ms, answer)] * 3
+
+
+@pytest.mark.parametrize(("first", "second", "says"), [
+    # Slower in both looks.
+    (((same("7"), same("7", 200)), [None, None]), ((same("7"), same("7", 200)), [None, None]), ["slower"]),
+    (((same("7"), same("7", 200)), [None, None]), ((same("7"), same("7", 101)), [None, None]), []),
+    # What goes wrong in the second look counts as well.
+    (((same("7"), same("7", 200)), [None, None]), ((same("7"), []), [None, "MemoryError: no room"]), ["REFUSED"]),
+    (((same("7"), same("7", 200)), [None, None]), ((same("7"), same("8", 101)), [None, None]), ["WRONG"]),
+    # An old release whose answer changes has no right one to compare with.
+    ((([(100, 100, "7"), (100, 100, "8"), (100, 100, "7")], same("7")), [None, None]), None, ["WRONG"]),
+    # It may not know the query at all.
+    ((([], same("7")), ["ValueError: unknown function", None]), None, []),
+])
+def test_what_both_looks_say(monkeypatch, tmp_path, first, second, says):
+    monkeypatch.setattr(changed_queries, "questions", lambda: {"a question": {"IN": "Q"}})
+    monkeypatch.setattr(changed_queries, "Releases", Played)
+    Played.processes = [{"Q": first}, {"Q": second}]
+    _, found, _, _ = changed_queries.compare(("old", "new"), tmp_path, "as they are", 8)
+    assert [line.split()[0] for line in found] == says
 
 
 def test_the_same_number_in_different_types_is_the_same_answer():
