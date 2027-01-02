@@ -549,6 +549,8 @@ class GroupState {
   struct CountReader {
     explicit CountReader(const GroupState& group) : group(group), counts(group.resource_) {}
     uint64_t Get(size_t offset);
+    // All the memory that Get can ask for.
+    void Reserve() { if (group.dense_counts_.size() > 1) counts.reserve(kBlockKeys); }
     const GroupState& group;
     CountBlock counts;
     size_t cached = SIZE_MAX;

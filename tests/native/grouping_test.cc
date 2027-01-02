@@ -4183,39 +4183,41 @@ void CountsStayWithoutMemoryForATable() {
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
   BudgetResource resource(budget);
-  // One of the 1,000 groups is that of NULL.
-  std::vector<Cell> keys;
-  for (int64_t i = 0; i < 3000; ++i) keys.push_back(i % 1000 == 7 ? Cell{} : Cell{i % 1000});
-  const auto input = FixtureBatch(schema, {keys});
-  const auto column = Columns(input)[0];
-  size_t failures = 0;
-  for (size_t fail_at = 1;; ++fail_at) {
-    FailingResource failing(&resource);
-    GroupState groups(&failing, plan, &resource);
-    CHECK(groups.AccumulateDense({&column, 1}, 0, input.num_rows(), {}, 1 << 20, 64));
-    const auto words = groups.DistinctWords();
-    CHECK(words && groups.size() == 1000);
-    failing.allocations = 0;
-    failing.fail_at = fail_at;
-    bool failed = false;
-    try { groups.MaterializeDistinct(); }
-    catch (const EngineError&) { failed = true; }
-    failing.fail_at = SIZE_MAX;
-    if (failed) {
-      ++failures;
-      CHECK(groups.DistinctWords() == words && groups.size() == 1000);
-      groups.MaterializeDistinct();
+  // With 400, the keys lie in several blocks of counters, each of which has a list of the keys that came again.
+  for (const int64_t step : {1, 400}) {
+    // One to four rows for each of 1,000 groups, and one of these is that of NULL.
+    std::vector<Cell> keys;
+    std::map<Cell, uint64_t> expected;
+    for (int64_t i = 0; i < 4000; ++i)
+      if (const auto group = i % 1000; i / 1000 <= group % 4) ++expected[keys.emplace_back(group == 7 ? Cell{} : Cell{group * step})];
+    const auto input = FixtureBatch(schema, {keys});
+    const auto column = Columns(input)[0];
+    size_t failures = 0;
+    for (size_t fail_at = 1;; ++fail_at) {
+      FailingResource failing(&resource);
+      GroupState groups(&failing, plan, &resource);
+      CHECK(groups.AccumulateDense({&column, 1}, 0, input.num_rows(), {}, 8 << 20, 64));
+      const auto words = groups.DistinctWords();
+      CHECK(words && groups.size() == 1000);
+      failing.allocations = 0;
+      failing.fail_at = fail_at;
+      bool failed = false;
+      try { groups.MaterializeDistinct(); }
+      catch (const EngineError&) { failed = true; }
+      failing.fail_at = SIZE_MAX;
+      if (failed) {
+        ++failures;
+        CHECK(groups.DistinctWords() == words && groups.size() == 1000);
+        groups.MaterializeDistinct();
+      }
+      CHECK(!groups.DistinctWords() && groups.size() == 1000);
+      std::map<Cell, uint64_t> counts;
+      for (size_t id = 0; id < groups.size(); ++id) counts[groups.Valid(id)[0] ? Cell{groups.Key(id)[0]} : Cell{}] = groups.accumulators()[id].count;
+      CHECK(counts == expected);
+      if (!failed) break;
     }
-    CHECK(!groups.DistinctWords() && groups.size() == 1000);
-    size_t nulls = 0;
-    for (size_t id = 0; id < groups.size(); ++id) {
-      nulls += !groups.Valid(id)[0];
-      CHECK(groups.accumulators()[id].count == 3);
-    }
-    CHECK(nulls == 1);
-    if (!failed) break;
+    CHECK(failures > 0);
   }
-  CHECK(failures > 0);
 }
 
 // A context that runs out of memory while it adds groups to a partition can

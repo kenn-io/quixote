@@ -1286,6 +1286,7 @@ void GroupState::MaterializeDistinct() {
   // Without a lookup they would pass for keys in order, and NULL is not in any.
   std::pmr::vector<uint32_t> slots(null_group_ ? std::bit_ceil(2 * (groups + 1)) : 0, resource_);
   CountReader reader(*this);
+  reader.Reserve();
   VisitDistinct(distinct_bits_, distinct_base_, [&](int64_t value) {
     keys_.push_back(value);
     hashes_.push_back(HashNumericGroupKey(value, true));
