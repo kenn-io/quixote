@@ -1789,8 +1789,7 @@ class Plan final : public ScanPlan {
   // The row group of a sample that stands for the `step` ones from this one on. Not always the first of them: those of each file can
   // come in the same order, for example by time. It can be behind the last one.
   static size_t Sampled(size_t from, size_t step) {
-    constexpr uint32_t kSpread = 2654435769;  // 2^32 by the golden ratio, so that the places are all over the steps
-    return from + static_cast<size_t>(uint64_t{static_cast<uint32_t>(from / step) * kSpread} * step >> 32);
+    return from + static_cast<size_t>((BloomHashAvalanche(from / step) >> 32) * step >> 32);
   }
   // Which row groups can have a row for the predicates, and have any at all. It looks at one of each `step`.
   std::vector<bool> Survivors(std::span<const std::shared_ptr<const BoundExpr>> predicates, size_t step = 1) const {
