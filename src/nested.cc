@@ -791,7 +791,18 @@ void CompareStoredSides(const BoundExpr& expr, const StoredSide& a, const Stored
   }
   const uint64_t a_off = a.offset, b_off = b.offset, a_step = a.step, b_step = b.step;
   if (!a.validity && !b.validity) {
-    ForRows(count, selection, [&](uint64_t row) { dst[row] = compare(a_off + a_step * row, b_off + b_step * row); });
+    const auto run = [&](auto&& cmp) {
+      if (selection) {
+        for (const uint64_t row : *selection) dst[row] = cmp(a_off + a_step * row, b_off + b_step * row);
+      } else {
+        uint64_t x = a_off, y = b_off;
+        for (uint64_t row = 0; row < count; ++row, x += a_step, y += b_step) dst[row] = cmp(x, y);
+      }
+    };
+    if (expr.op == Op::Equal) run([&](uint64_t x, uint64_t y) { return order.Equal(x, y); });
+    else if (expr.op == Op::NotEqual) run([&](uint64_t x, uint64_t y) { return !order.Equal(x, y); });
+    else if (expr.op == Op::Less) run([&](uint64_t x, uint64_t y) { return order.Compare(x, y) < 0; });
+    else run([&](uint64_t x, uint64_t y) { return order.Compare(x, y) <= 0; });
     return;
   }
   out.validity.assign((count + 7) / 8, 0);
@@ -861,12 +872,23 @@ struct SimpleCaseMatcher {
 
   // Returns the winning THEN arm index (0..arms-1), or -1 for ELSE; sets `failed` on an arm/operand error.
   int Match(uint64_t row, StopCheck& stop, bool& failed) const {
-    auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
-    const bool op_err = !op_const && error(op_vec);
+    const bool op_err = !op_const && op_vec.errors && bits::GetBit(op_vec.errors, row);
     const bool op_null = !op_err && !(op_const ? op_side.valid(row) : IsValid(op_vec, row));
-    const auto& op_type = expr.left->type;
     const size_t arms = when_sides.size();
     for (size_t k = 0; k < arms; ++k) {
+      if (!when_sides[k].is_stored()) return MatchFallback(row, k, op_err, op_null, stop, failed);
+      if (op_null || !when_sides[k].valid(row)) continue;
+      if (op_err) { failed = true; return -1; }
+      if (orders[k]->Equal(op_side.row_at(row), when_sides[k].row_at(row))) return static_cast<int>(k);
+    }
+    return -1;
+  }
+
+  [[gnu::noinline]] int MatchFallback(uint64_t row, size_t start_k, bool op_err, bool op_null,
+                                      StopCheck& stop, bool& failed) const {
+    const auto& op_type = expr.left->type;
+    const size_t arms = when_sides.size();
+    for (size_t k = start_k; k < arms; ++k) {
       if (when_sides[k].is_stored()) {
         if (op_null || !when_sides[k].valid(row)) continue;
         if (op_err) { failed = true; return -1; }
@@ -874,7 +896,7 @@ struct SimpleCaseMatcher {
         continue;
       }
       const auto& w = vecs[2 * k];
-      const bool w_err = error(w);
+      const bool w_err = w.errors && bits::GetBit(w.errors, row);
       const bool w_null = !w_err && !IsValid(w, row);
       if (op_null || w_null) continue;
       if (op_err || w_err) { failed = true; return -1; }
@@ -1563,7 +1585,9 @@ Vector EvaluateNestedSimpleCase(KernelScratch& scratch, size_t slot, const Bound
   if (decimal || matcher.any_errors) out.errors.assign((count + 7) / 8, 0);
 
   StopCheck stop(scratch.query, "comparison of nested values cancelled");
-  ForRows(count, selection, [&](uint64_t row) {
+  const auto rows = selection ? selection->size() : count;
+  for (size_t j = 0; j < rows; ++j) {
+    const uint64_t row = selection ? (*selection)[j] : j;
     bool failed = false;
     const int arm = matcher.Match(row, stop, failed);
     const Vector& winner = arm >= 0 ? matcher.vecs[2 * arm + 1] : matcher.else_vec;
@@ -1589,7 +1613,7 @@ Vector EvaluateNestedSimpleCase(KernelScratch& scratch, size_t slot, const Bound
       result.errors = out.errors.data();
     }
     if (result.validity) bits::SetBitTo(out.validity.data(), row, valid || failed);
-  });
+  }
   return result;
 }
 }  // namespace quixote::detail
