@@ -1824,10 +1824,9 @@ bool ColumnReader::NumbersTakeLess(uint32_t count, size_t rows, double text_of_r
 // The same for rows whose numbers are known. Under a null is UINT32_MAX.
 bool ColumnReader::NumbersTakeLess(uint32_t count, std::span<const uint32_t> numbers) const {
   if (numbers.empty()) return false;
-  const auto sample = numbers.first(std::min<size_t>(numbers.size(), kSampledRows));
   uint64_t bytes = 0;
-  for (const auto number : sample) if (number != UINT32_MAX) bytes += EntryBytes(number);
-  return NumbersTakeLess(count, numbers.size(), static_cast<double>(bytes) / static_cast<double>(sample.size()));
+  for (const auto number : numbers) if (number != UINT32_MAX) bytes += EntryBytes(number);
+  return NumbersTakeLess(count, numbers.size(), static_cast<double>(bytes) / static_cast<double>(numbers.size()));
 }
 
 bool ColumnReader::PaysCoded(uint32_t count, size_t rows) {
