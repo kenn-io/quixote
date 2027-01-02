@@ -22,6 +22,7 @@
 #include "grouping.h"
 #include "group_choice.h"
 #include "distinct_group.h"
+#include "entry_values.h"
 #include "distinct_steps.h"
 #include "filter_pushdown.h"
 #include "radix_group.h"
@@ -6913,6 +6914,7 @@ static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& pla
 
 // What the stage reads from its scan. The plan gets the numbers that its columns have there.
 static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const OutputState& output, bool joined) {
+  ConditionsOnTexts(scan, plan);
   SplitScanConjunctions(plan);
   auto* cutoff = output.cutoff.get();
   // The scan reads an integer key for the rows it can drop. A text key only

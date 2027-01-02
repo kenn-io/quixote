@@ -257,6 +257,15 @@ struct FieldPath {
   auto operator<=>(const FieldPath&) const = default;
 };
 
+// A value that a scan computes from the texts of one column: see ScanPlan::WithEntryValues.
+struct EntryValue {
+  size_t column;                              // of the scan, with the texts
+  std::shared_ptr<const BoundExpr> value;     // reads them as its column 0
+  std::shared_ptr<const BoundExpr> original;  // the same over the columns of the scan
+  // A value that is a text has at most about `times` as many bytes as the text that it is made of, and `bytes` more.
+  double times = 1, bytes = 0;
+};
+
 // What a query reads of a nested value: all of it, or only some fields of the structs in it. Of a list it always knows the number of
 // elements, and of each value whether it is NULL.
 struct Parts {
@@ -332,6 +341,9 @@ class ScanPlan {
   // Whether the texts of a column come as the numbers of dictionary entries to a step that takes these. Then a row with such a text costs
   // little to hand on.
   virtual bool ComesAsNumbers(size_t /*column*/) const { return false; }
+  // Whether these dictionaries have at most one entry for four rows, so that it is less work to compute something for each entry than for each row.
+  // With more entries it took up to 1.25 times the instructions. To find out can take a call of the application.
+  virtual bool HasFewEntries(size_t /*column*/) const { return false; }
   // Nothing if metadata does not tell.
   virtual std::optional<ScanCosts> CostsOf(std::span<const size_t> /*columns*/) const { return {}; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.
@@ -385,6 +397,11 @@ class ScanPlan {
   // rest of its struct, and test it like any other column. A field that is itself nested comes as its struct with nothing else
   // in it. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithFields(std::span<const FieldPath>) const { return {}; }
+  // The same scan with one more column for each of these values, behind its own ones. Where the texts come as the numbers of dictionary entries,
+  // it computes a value once for each entry, and a value that is a text comes as such a number again. Null if the scan cannot do that.
+  virtual std::shared_ptr<ScanPlan> WithEntryValues(std::span<const EntryValue>) const { return {}; }
+  // Those of this scan, in the order of their columns. These are the last ones of the schema.
+  virtual std::span<const EntryValue> EntryValues() const { return {}; }
   // The same scan with fewer fields in its nested columns, which have the types from Narrowed(). `parts` has one entry for each
   // column. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithParts(std::span<const Parts> /*parts*/) const { return {}; }

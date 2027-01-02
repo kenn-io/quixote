@@ -98,7 +98,7 @@ endif()
 # compiled for size. A file belongs here if simple queries never reach it, and if it has no loop over rows and uses no inline
 # function of ours that such loops elsewhere use. The linker keeps only one copy of that for all, and it could be the slow one.
 set(quixote_compiled_for_size
-  src/composed_reductions.cc src/struct_fields.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
+  src/composed_reductions.cc src/struct_fields.cc src/entry_values.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
   src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
   src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
   src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
@@ -1296,6 +1296,12 @@ if(BUILD_TESTING)
   target_link_libraries(small_batches_test PRIVATE Quixote::interchange)
   add_test(NAME small_batches COMMAND small_batches_test)
   set_tests_properties(small_batches PROPERTIES LABELS interchange TIMEOUT 60)
+  add_executable(entry_values_test tests/native/entry_values_test.cc)
+  target_include_directories(entry_values_test PRIVATE src tests/support third_party/nanoarrow/include)
+  target_compile_definitions(entry_values_test PRIVATE NANOARROW_DLL=)
+  target_link_libraries(entry_values_test PRIVATE Quixote::interchange)
+  add_test(NAME entry_values COMMAND entry_values_test)
+  set_tests_properties(entry_values PROPERTIES LABELS interchange TIMEOUT 60)
   add_executable(dictionary_rows_test tests/native/dictionary_rows_test.cc)
   target_include_directories(dictionary_rows_test PRIVATE src tests/support third_party/nanoarrow/include)
   target_compile_definitions(dictionary_rows_test PRIVATE NANOARROW_DLL=)
