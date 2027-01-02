@@ -626,6 +626,65 @@ void CheckWideProductPrefix() {
 }
 #endif
 
+// A NULL in one operand or in both is one in the result, whatever number stands in its place. All others have to be right, and one
+// that is too large still fails.
+void CheckDecimalNulls() {
+  using quixote::Type;
+  GuardPage left_bits, right_bits;  // To read a byte behind the last bit is a fault.
+  const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(19, 0), true});
+  BoundExpr expr{Op::Multiply, Type::Decimal128(38, 0), true};
+  expr.left = expr.right = operand;
+  KernelScratch::Slot slot(std::pmr::get_default_resource());
+  constexpr size_t most = 150;
+  for (const size_t rows : {size_t{1}, size_t{31}, size_t{64}, size_t{67}, most}) {
+    for (unsigned offset = 0; offset < 9; ++offset) {
+      const unsigned other = (offset * 5 + 2) % 9;
+      std::array<int64_t, most + 9> a;
+      std::array<int32_t, most + 9> b;
+      const auto bytes = [&](unsigned skip) { return (skip + rows + 7) / 8; };
+      auto* const a_bits = reinterpret_cast<uint8_t*>(left_bits.end - bytes(offset));
+      auto* const b_bits = reinterpret_cast<uint8_t*>(right_bits.end - bytes(other));
+      const auto a_valid = [](size_t i) { return i % 11 != 3; };
+      const auto b_valid = [](size_t i) { return i % 7 != 5; };
+      for (size_t i = 0; i < offset + rows; ++i) bits::SetBitTo(a_bits, i, i >= offset && a_valid(i - offset));
+      for (size_t i = 0; i < other + rows; ++i) bits::SetBitTo(b_bits, i, i >= other && b_valid(i - other));
+      for (size_t i = 0; i < rows; ++i) {
+        // Some products need more than 32 bits of the first number, so both ways to multiply have their turn.
+        a[offset + i] = a_valid(i) ? (i % 2 ? -1 : 1) * (i / 32 % 2 ? int64_t{1} << 40 : 9000) - int64_t(i) : INT64_MIN;
+        b[other + i] = b_valid(i) ? int32_t(i % 13) - 6 : INT32_MAX;
+      }
+      for (const auto op : {Op::Add, Op::Subtract, Op::Multiply}) {
+        expr.op = op;
+        for (const int nulls : {1, 2, 3}) {
+          const Vector left{Vector::Decimal64, reinterpret_cast<const std::byte*>(a.data()), a_bits, offset};
+          const Vector right{Vector::Decimal32, reinterpret_cast<const std::byte*>(b.data()), b_bits, other};
+          const Vector three{.kind = Vector::DecimalScalar, .decimal = 3};
+          const auto check = [&](const Vector& x, const Vector& y) {
+            CHECK(TryDecimal64(expr, x, y, rows, slot));
+            for (size_t i = 0; i < rows; ++i) {
+              const bool valid = (&x == &three || a_valid(i)) && (&y == &three || b_valid(i));
+              CHECK(bits::GetBit(slot.validity.data(), i) == valid);
+              if (!valid) continue;
+              const int64_t m = &x == &three ? 3 : a[offset + i], n = &y == &three ? 3 : b[other + i];
+              CHECK(slot.values[i] == (op == Op::Add ? m + n : op == Op::Subtract ? m - n : m * n));
+            }
+          };
+          if (nulls == 1) check(left, three);
+          else if (nulls == 2) check(three, right);
+          else check(left, right);
+        }
+      }
+      // The same numbers fail if they are no NULL.
+      bits::SetBitTo(a_bits, offset + rows - 1, true);
+      bits::SetBitTo(b_bits, other + rows - 1, true);
+      a[offset + rows - 1] = INT64_MIN;
+      b[other + rows - 1] = INT32_MAX;
+      CHECK(!TryDecimal64(expr, {Vector::Decimal64, reinterpret_cast<const std::byte*>(a.data()), a_bits, offset},
+                          {Vector::Decimal32, reinterpret_cast<const std::byte*>(b.data()), b_bits, other}, rows, slot));
+    }
+  }
+}
+
 void CheckDecimalBlockBoundaries() {
   using quixote::Type;
   const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(38, 0), false});
@@ -655,6 +714,7 @@ void CheckDecimalBlockBoundaries() {
 
 int main() {
   RUN(CheckDecimalProducts());
+  RUN(CheckDecimalNulls());
   RUN(CheckDecimalBlockBoundaries());
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   RUN(CheckWideProductPrefix());
