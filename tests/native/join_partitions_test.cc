@@ -253,6 +253,28 @@ void AnIndexOfSeveralTasksGoesBack(const std::filesystem::path& dir) {
   CHECK(asked >= 64);  // Two to read each partition, and two for its index.
 }
 
+// A sum keeps no rows, so the join can have half of the memory. A sort above it needs the memory for itself. If the join took as much then,
+// the sort would write many small runs, and a query that has just enough memory would fail when it merges them.
+void OtherStepsKeepTheirMemory(const std::filesystem::path& dir) {
+  const OnDisk on_disk;
+  Session source(MakeTestRuntime({1, 1, 1 << 30}), 512 << 20);
+  const auto left = source.Sql("SELECT range * 7919 % 60000 AS k, range AS i FROM range(60000)").Collect(), right = source.Sql("SELECT range * 104729 % 60000 AS k, range AS n FROM range(60000)").Collect();
+  const auto [runtime, order] = ChosenOrder::Make({8, 2, 1 << 30, dir / "spill"});
+  Session session(runtime, 8 << 20);
+  session.RegisterTable("a", left);
+  session.RegisterTable("b", right);
+  const auto most = [&](const std::string& sql) {
+    lanes = 0;
+    order->Seed(1);
+    Joins::Take(*order, session.Sql(sql).Stream());
+    return lanes.load();
+  };
+  // Each partition takes about 270 KiB.
+  const auto sum = most("SELECT count(*) AS c, sum(a.i) AS s, sum(b.n) AS t FROM a JOIN b ON a.k = b.k"), sort = most("SELECT a.i, b.n FROM a JOIN b ON a.k = b.k ORDER BY b.n");
+  std::cout << "  " << sum << " partitions at once below a sum, " << sort << " below a sort" << std::endl;
+  CHECK(sum >= 6 && sort && sort <= 3);
+}
+
 // The caller can cancel at any time. Then the query ends, and nothing stays: no memory and no file.
 void CanceledInTheMiddle(Joins& joins) {
   const OnDisk on_disk;
@@ -296,5 +318,6 @@ int main() {
   RUN(APartitionGoesBack(joins));
   RUN(OthersMakeRoomForABatch(joins));
   RUN(AnIndexOfSeveralTasksGoesBack(dir));
+  RUN(OtherStepsKeepTheirMemory(dir));
   RUN(CanceledInTheMiddle(joins));
 }

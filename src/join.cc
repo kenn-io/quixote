@@ -3983,7 +3983,8 @@ class GraceJoin {
   static constexpr size_t kPartitions = 16;
   static constexpr uint32_t kEmitRows = 4 * kPairs;
   static constexpr size_t kFramesAhead = 2;      // in each of several partitions that the join works on
-  static constexpr uint64_t kShareOfLanes = 2;  // These take half of what others leave.
+  // What these leave for the next steps, at least. With less memory than that, they take an eighth of it. See NextFits().
+  static constexpr uint64_t kLeftForOthers = 64 << 20;
   // If so many contexts wait for room for a batch, the next step is slower than the join. Then nobody takes more rows. Otherwise all contexts
   // would have a batch in the end, and get up for each place that becomes free.
   static constexpr size_t kMostBlocked = 4;
@@ -4375,7 +4376,7 @@ class GraceJoin {
         return InvokeResult::Ready;
       }
     }
-    return OpenLane(q, hand);
+    return OpenLane(q, hand, out);
   }
 
   // Whether to read more probe rows of a partition. That goes on while there is memory, or if nobody has any.
@@ -4393,7 +4394,7 @@ class GraceJoin {
     return part.build->size() + part.build_rows * BuildStore::kIndexRow + part.build_frames * plan_.right.plan->schema.fields.size() * 2 * sizeof(Column);
   }
   // Whether the partition that comes next can go beside those at work.
-  bool NextFits() {
+  bool NextFits(const OutputState& out) {
     if (!side_by_side_ || starved_ || blocked_ >= kMostBlocked) return false;
     // Without rows on one side, nothing comes out of an inner join.
     while (plan_.type == JoinType::Inner && !parts_.empty() && !parts_.back().null_keys && !(parts_.back().build && parts_.back().probe)) parts_.pop_back();
@@ -4403,12 +4404,16 @@ class GraceJoin {
     if (HasRange() && part.keys.RowsOfAKey() >= RangeSearch::kMany) return false;
     uint64_t all = Need(part), there = 0;
     for (const auto& lane : lanes_) all += lane->need, there += lane->ready ? lane->need : 0;
-    return all <= (budget_->state()->Room() + there) / kShareOfLanes;
+    // A sum keeps no rows. Other steps do, and a sort that has little memory meanwhile writes many small runs, which it has to merge later.
+    const auto free = budget_->state()->Room() + there;
+    const auto next = out.taker.lock();
+    const auto share = next && next->Ready() ? free : std::max(free / 8, free - std::min(free, kLeftForOthers));
+    return all <= std::min(free / 2, share);
   }
 
   // Takes one more partition.
-  std::optional<InvokeResult> OpenLane(QueryState& q, Hand& hand) {
-    if (!NextFits()) return lanes_.empty() ? std::nullopt : std::optional(Idle());
+  std::optional<InvokeResult> OpenLane(QueryState& q, Hand& hand, const OutputState& out) {
+    if (!NextFits(out)) return lanes_.empty() ? std::nullopt : std::optional(Idle());
     auto& part = parts_.back();
     const auto need = Need(part);
     hand.lane = std::allocate_shared<Lane>(ResourceAllocator<Lane>(resource_), std::move(part), need, active_, r_);
@@ -4417,7 +4422,7 @@ class GraceJoin {
     hand.loads = true;
     ++hand.lane->users;
     if (steps_.lanes) steps_.lanes->store(std::max(steps_.lanes->load(), lanes_.size()));
-    if (NextFits()) q.WakeForWork(1);
+    if (NextFits(out)) q.WakeForWork(1);
     return InvokeResult::Ready;
   }
 
