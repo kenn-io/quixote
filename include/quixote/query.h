@@ -59,12 +59,19 @@ struct CallRequest {
   // there is an evaluator, so watching one of the two is enough.
   CancelToken cancel = {};
 };
+// EXPERIMENTAL: this can still change. Optional documentation a host attaches
+// to a registered function for Session::ListFunctions() and quixote_functions().
+struct FunctionMetadata {
+  std::optional<std::string> description{};
+  std::vector<std::string> examples{};
+};
 // What Session::RegisterFunction registers.
 struct ScalarFunction {
   std::vector<Type> arguments;
   Type result;
   // Returns a new evaluator each time. May wait, for example to connect.
   std::function<std::shared_ptr<FunctionEvaluator>(const CallRequest& request)> open;
+  FunctionMetadata metadata{};
 };
 // What one execution needs from a table registered with
 // Session::FromSource(schema, open).

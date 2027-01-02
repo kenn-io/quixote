@@ -6,6 +6,7 @@
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
+#include "sql/functions_catalog.h"
 #include "host_aggregate.h"
 #include "host_function.h"
 #include "table_function.h"
@@ -1938,6 +1939,12 @@ std::vector<CatalogEntry> Session::ListTables() const {
   append(snapshot.main, false);
   append(snapshot.temp, true);
   return out;
+}
+
+std::vector<FunctionInfo> Session::ListFunctions() const {
+  detail::RuntimeAccess::CheckOpen(*this);
+  state_->catalog->CheckOpen();
+  return sql::ListFunctions(state_->catalog->Snapshot());
 }
 
 Schema Session::GetTableSchema(std::string_view name) const {

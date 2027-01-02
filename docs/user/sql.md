@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-25T17:01:05Z" }
 ---
 
 # SQL
@@ -179,6 +179,9 @@ fills their columns, exists only in Python and C++.
 A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
 To give the columns of a table other names, write them after an alias:
 `FROM main.sales AS s(day, amount)`.
+
+Use `SELECT * FROM quixote_functions()` to inspect the signatures of all built-in SQL
+functions and any host functions registered on the session.
 
 ## Scripts, views and tables
 

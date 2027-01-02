@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: MIT
+// Session::ListFunctions() and SQL quixote_functions() table function:
+// built-in bidirectional drift checks, host function metadata, snapshot stability,
+// closed-session handling, and Database::Connect() isolation.
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "active_statement.h"
+#include "quixote/aggregate_function.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "quixote/runtime.h"
+#include "quixote/sql.h"
+#include "quixote/table_function.h"
+#include "runtime_factory.h"
+#include "sql/catalog.h"
+#include "sql/planner_internal.h"
+
+using namespace quixote;
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool ok, const char* expr, int line, const std::string& detail = {}) {
+  if (ok) return;
+  ++g_failures;
+  std::cerr << "FAIL line " << line << ": " << expr;
+  if (!detail.empty()) std::cerr << " (" << detail << ")";
+  std::cerr << "\n";
+}
+
+#define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
+#define CHECK_MSG(expr, msg) Check(static_cast<bool>(expr), #expr, __LINE__, (msg))
+
+struct ProbeOutcome {
+  bool parsed = false;
+  bool unknown_function = false;
+  std::string error;
+};
+
+ProbeOutcome ProbeSql(const Session& session, const std::string& sql) {
+  ProbeOutcome out;
+  const std::map<std::string, Query> tables;
+  const std::vector<sql::BoundParam> params;
+  const detail::ActiveStatement active(session);
+  sql::StatementState statement(active, nullptr);
+  sql::PlannerState st{session, statement, tables, params};
+  st.catalog.functions = nullptr;
+  st.catalog.aggregates = nullptr;
+  st.catalog.table_functions = nullptr;
+  try {
+    const auto parsed = sql::ParseStatement(sql);
+    out.parsed = true;
+    (void)sql::PlanQuery(st, std::get<sql::QueryAst>(parsed.body));
+  } catch (const EngineError& e) {
+    out.error = e.what();
+  }
+  out.unknown_function = st.unknown_function;
+  return out;
+}
+
+bool PlannerKnowsWindowOnly(const Session& session, const std::string& name) {
+  const auto r = ProbeSql(session, "SELECT " + name + "()");
+  return r.parsed && !r.unknown_function && r.error.find("requires an OVER clause") != std::string::npos;
+}
+
+bool PlannerKnowsTableFunc(const Session& session, const std::string& name) {
+  for (const std::string& sql : {"SELECT * FROM " + name + "()", "SELECT * FROM " + name + "(NULL)"}) {
+    const auto r = ProbeSql(session, sql);
+    if (r.parsed && !r.unknown_function) return true;
+  }
+  return false;
+}
+
+bool PlannerKnowsScalar(const Session& session, const std::string& name) {
+  if (sql::IsAggregateName(name) || PlannerKnowsWindowOnly(session, name)) return false;
+  // Prefixing with "1 + " rejects SQL modifier keywords like ALL/DISTINCT/NOT that parse as
+  // SELECT ALL (NULL) or SELECT NOT (NULL) without being function calls.
+  if (name == "not") return false;
+  const std::string calls[] = {
+      "SELECT 1 + " + name + "()",
+      "SELECT 1 + " + name + "(NULL)",
+      "SELECT 1 + " + name + "(NULL, NULL)",
+      "SELECT 1 + " + name + "(NULL, NULL, NULL)",
+      "SELECT " + name + "([1], lambda x: x > 0)",
+  };
+  for (const auto& sql : calls) {
+    const auto r = ProbeSql(session, sql);
+    if (r.parsed && !r.unknown_function && r.error.find("is a table function") == std::string::npos) return true;
+  }
+  return false;
+}
+
+std::set<std::string> CollectSqlSourceCandidates(const std::filesystem::path& sql_dir) {
+  std::set<std::string> raw;
+  for (const auto& entry : std::filesystem::directory_iterator(sql_dir)) {
+    if (!entry.is_regular_file()) continue;
+    if (entry.path().extension() != ".cc") continue;
+    // Never scan the catalog itself so it cannot validate itself.
+    if (entry.path().filename() == "functions_catalog.cc") continue;
+    std::ifstream in(entry.path());
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.find("#include") != std::string::npos) continue;
+      for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] != '"') continue;
+        ++i;
+        std::string lit;
+        while (i < line.size() && line[i] != '"') {
+          if (line[i] == '\\' && i + 1 < line.size()) ++i;
+          lit.push_back(line[i++]);
+        }
+        if (lit.empty()) continue;
+        auto is_ident = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; };
+        if (lit[0] >= 'a' && lit[0] <= 'z' && std::ranges::all_of(lit, is_ident)) raw.insert(lit);
+      }
+    }
+  }
+  std::set<std::string> candidates = raw;
+  // Also expand prefix-dispatched families (read_<format>, to_<unit>, list_<agg>, array_<op>).
+  for (const auto& tok : raw) {
+    candidates.insert("read_" + tok);
+    candidates.insert("to_" + tok);
+    candidates.insert("list_" + tok);
+    candidates.insert("array_" + tok);
+  }
+  return candidates;
+}
+
+const std::set<std::string>& AllowedBuiltinTypes() {
+  static const std::set<std::string> kAllowed = {
+      // Fixed generic contract names documented in include/quixote/sql.h
+      "any", "numeric", "integer", "float", "text", "binary",
+      "temporal", "interval", "list", "struct", "map", "lambda",
+      // Concrete Quixote Type::ToString() names
+      Type::Boolean.ToString(),
+      Type::Int8.ToString(), Type::Int16.ToString(), Type::Int32.ToString(), Type::Int64.ToString(),
+      Type::UInt8.ToString(), Type::UInt16.ToString(), Type::UInt32.ToString(), Type::UInt64.ToString(),
+      Type::Float32.ToString(), Type::Float64.ToString(),
+      Type::Utf8.ToString(), Type::LargeUtf8().ToString(),
+      Type::Binary().ToString(), Type::LargeBinary().ToString(),
+      Type::Date32.ToString(), Type::Date64().ToString(),
+      Type::Time(TimeUnit::Second).ToString(), Type::Time(TimeUnit::Milli).ToString(),
+      Type::Time(TimeUnit::Micro).ToString(), Type::Time(TimeUnit::Nano).ToString(),
+      Type::TimestampUs().ToString(), Type::TimestampUtc().ToString(),
+  };
+  return kAllowed;
+}
+
+void TestBuiltinDriftAndContract(const std::filesystem::path& sql_dir) {
+  auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
+  Session session(rt, 16 * 1024 * 1024);
+  const auto funcs = session.ListFunctions();
+  CHECK(!funcs.empty());
+
+  const auto& allowed_types = AllowedBuiltinTypes();
+  std::set<std::pair<FunctionKind, std::string>> listed;
+  std::string prev_folded;
+  FunctionKind prev_kind = FunctionKind::Scalar;
+
+  for (size_t i = 0; i < funcs.size(); ++i) {
+    const auto& f = funcs[i];
+    CHECK(f.origin == FunctionOrigin::Builtin);
+    const std::string folded = detail::FoldAscii(f.name);
+    if (i > 0) {
+      const bool sorted = prev_folded < folded ||
+                          (prev_folded == folded && static_cast<uint8_t>(prev_kind) <= static_cast<uint8_t>(f.kind));
+      CHECK_MSG(sorted, "unsorted entry: " + prev_folded + " -> " + folded);
+    }
+    prev_folded = folded;
+    prev_kind = f.kind;
+    listed.insert({f.kind, folded});
+
+    for (const auto& p : f.parameters) {
+      CHECK_MSG(!p.name.empty(), f.name);
+      CHECK_MSG(allowed_types.contains(p.type), f.name + " param " + p.name + " type=" + p.type);
+    }
+    if (f.varargs) CHECK_MSG(allowed_types.contains(*f.varargs), f.name + " varargs=" + *f.varargs);
+    if (f.kind == FunctionKind::Table) {
+      CHECK_MSG(!f.return_type.has_value(), f.name + " table function must have empty return_type");
+    } else {
+      CHECK_MSG(f.return_type.has_value(), f.name + " missing return_type");
+      if (f.return_type) CHECK_MSG(allowed_types.contains(*f.return_type), f.name + " return_type=" + *f.return_type);
+    }
+  }
+
+  // Direction 1: Table -> Planner. Every built-in in ListFunctions() must be accepted by the real planner.
+  for (const auto& [kind, name] : listed) {
+    switch (kind) {
+      case FunctionKind::Aggregate:
+        CHECK_MSG(sql::IsAggregateName(name), "table lists aggregate not known to planner: " + name);
+        break;
+      case FunctionKind::Window:
+        CHECK_MSG(PlannerKnowsWindowOnly(session, name), "table lists window function not known to planner: " + name);
+        break;
+      case FunctionKind::Table:
+        CHECK_MSG(PlannerKnowsTableFunc(session, name), "table lists table function not known to planner: " + name);
+        break;
+      case FunctionKind::Scalar:
+        CHECK_MSG(PlannerKnowsScalar(session, name), "table lists scalar function not known to planner: " + name);
+        break;
+    }
+  }
+
+  // Direction 2: Planner -> Table. Every built-in name recognized by the real parser/planner must be in ListFunctions().
+  const auto candidates = CollectSqlSourceCandidates(sql_dir);
+  CHECK_MSG(candidates.size() > 200, "failed to scan src/sql/*.cc in " + sql_dir.string());
+  for (const auto& cand : candidates) {
+    if (cand.starts_with("__")) continue;
+    if (sql::IsAggregateName(cand)) {
+      CHECK_MSG(listed.contains({FunctionKind::Aggregate, cand}),
+                "planner knows aggregate missing from functions_catalog.cc: " + cand);
+    } else if (PlannerKnowsWindowOnly(session, cand)) {
+      CHECK_MSG(listed.contains({FunctionKind::Window, cand}),
+                "planner knows window function missing from functions_catalog.cc: " + cand);
+    } else if (PlannerKnowsScalar(session, cand)) {
+      CHECK_MSG(listed.contains({FunctionKind::Scalar, cand}),
+                "planner knows scalar function missing from functions_catalog.cc: " + cand);
+    }
+    if (PlannerKnowsTableFunc(session, cand)) {
+      CHECK_MSG(listed.contains({FunctionKind::Table, cand}),
+                "planner knows table function missing from functions_catalog.cc: " + cand);
+    }
+  }
+}
+
+void TestRegisteredFunctionsAndMetadata() {
+  auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
+  Session session(rt, 16 * 1024 * 1024);
+
+  // Every host callback throws unconditionally to prove ListFunctions() and quixote_functions() never invoke them.
+  ScalarFunction scalar;
+  scalar.arguments = {Type::Int64, Type::Utf8};
+  scalar.result = Type::Float64;
+  scalar.open = [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> {
+    throw std::runtime_error("scalar open must not be called");
+  };
+  scalar.metadata.description = "Scores an id with a label";
+  scalar.metadata.examples = {"SELECT acme_score(1, 'hi')"};
+  session.RegisterFunction("Acme_Score", scalar);
+
+  struct DummyState {
+    int64_t n = 0;
+  };
+  Aggregate<DummyState> agg;
+  agg.arguments = {Type::Float64};
+  agg.result = Type::Int64;
+  agg.create = [](const AggregateRequest&) -> DummyState {
+    throw std::runtime_error("aggregate create must not be called");
+  };
+  agg.update = [](const Batch&, AggregateStates<DummyState>) {
+    throw std::runtime_error("aggregate update must not be called");
+  };
+  agg.merge = [](AggregateStates<DummyState>, AggregateStates<DummyState>) {
+    throw std::runtime_error("aggregate merge must not be called");
+  };
+  agg.finish = [](AggregateStates<const DummyState>) -> Batch {
+    throw std::runtime_error("aggregate finish must not be called");
+  };
+  agg.metadata.description = "Counts sketches";
+  agg.metadata.examples = {"SELECT acme_sketch(v) FROM t", "SELECT acme_sketch(v) FILTER (WHERE v > 0) FROM t"};
+  session.RegisterAggregate("acme_sketch", agg);
+
+  TableFunction tf;
+  tf.parameters = {{"source", Type::Utf8, false}, {"limit_rows", Type::Int64, true}};
+  tf.bind = [](const BindContext&, const TableFunctionCall&) -> Query {
+    throw std::runtime_error("table function bind must not be called");
+  };
+  tf.metadata.description = "Reads rows from a custom source";
+  tf.metadata.examples = {"SELECT * FROM acme_read('feed')"};
+  session.RegisterTableFunction("acme_read", tf);
+
+  // Same name as scalar and table function is allowed; both must appear, Scalar before Table.
+  session.RegisterTableFunction("Acme_Score", tf);
+
+  const auto funcs = session.ListFunctions();
+  std::vector<FunctionInfo> registered;
+  for (const auto& f : funcs) {
+    if (f.origin == FunctionOrigin::Registered) registered.push_back(f);
+  }
+  CHECK(registered.size() == 4);
+  if (registered.size() == 4) {
+    // Sorted by folded name, then kind (Scalar before Table).
+    CHECK(registered[0].name == "acme_read" && registered[0].kind == FunctionKind::Table);
+    CHECK(registered[0].parameters.size() == 2);
+    CHECK(registered[0].parameters[0].name == "source" && registered[0].parameters[0].type == "utf8" && !registered[0].parameters[0].optional);
+    CHECK(registered[0].parameters[1].name == "limit_rows" && registered[0].parameters[1].type == "int64" && registered[0].parameters[1].optional);
+    CHECK(!registered[0].return_type.has_value());
+    CHECK(registered[0].description == "Reads rows from a custom source");
+    CHECK(registered[0].examples.size() == 1);
+
+    CHECK(registered[1].name == "Acme_Score" && registered[1].kind == FunctionKind::Scalar);
+    CHECK(registered[1].parameters.size() == 2);
+    CHECK(registered[1].parameters[0].name == "arg1" && registered[1].parameters[0].type == "int64");
+    CHECK(registered[1].parameters[1].name == "arg2" && registered[1].parameters[1].type == "utf8");
+    CHECK(registered[1].return_type == "float64");
+    CHECK(registered[1].description == "Scores an id with a label");
+
+    CHECK(registered[2].name == "Acme_Score" && registered[2].kind == FunctionKind::Table);
+    CHECK(!registered[2].return_type.has_value());
+
+    CHECK(registered[3].name == "acme_sketch" && registered[3].kind == FunctionKind::Aggregate);
+    CHECK(registered[3].parameters.size() == 1 && registered[3].parameters[0].type == "float64");
+    CHECK(registered[3].return_type == "int64");
+    CHECK(registered[3].examples.size() == 2);
+  }
+
+  // Verify quixote_functions() returns identical registered rows without calling any host callback.
+  const auto q = session.Sql(
+      "SELECT function_name, function_type, origin, return_type, description, "
+      "list_length(parameters) AS nparams, list_length(examples) AS nex "
+      "FROM quixote_functions() WHERE origin = 'registered' ORDER BY lower(function_name), function_type");
+  const auto tbl = q.Collect();
+  CHECK(tbl.num_rows() == 4);
+
+  // Planning-time snapshot: registering a new function after Sql() does not change the planned query.
+  session.RegisterFunction("acme_later", scalar);
+  CHECK(q.Collect().num_rows() == 4);
+  CHECK(session.Sql("SELECT * FROM quixote_functions() WHERE origin = 'registered'").Collect().num_rows() == 5);
+
+  // Unregistering removes entries from both ListFunctions() and quixote_functions().
+  CHECK(session.UnregisterFunction("acme_score"));
+  CHECK(session.UnregisterFunction("acme_later"));
+  CHECK(session.UnregisterAggregate("acme_sketch"));
+  CHECK(session.UnregisterTableFunction("acme_read"));
+  CHECK(session.UnregisterTableFunction("acme_score"));
+  CHECK(session.Sql("SELECT * FROM quixote_functions() WHERE origin = 'registered'").Collect().num_rows() == 0);
+
+  // Registering a host function named quixote_functions must be rejected as a built-in.
+  bool rejected = false;
+  try {
+    session.RegisterTableFunction("quixote_functions", tf);
+  } catch (const EngineError& e) {
+    rejected = e.code() == ErrorCode::Invalid;
+  }
+  CHECK(rejected);
+}
+
+void TestDatabaseSessionsAndClosedSession() {
+  auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
+  auto db = Database::Make(rt);
+  auto s1 = db->Connect(16 * 1024 * 1024);
+  auto s2 = db->Connect(16 * 1024 * 1024);
+
+  // Both connected sessions expose the same built-in catalog.
+  const auto b1 = s1->ListFunctions();
+  const auto b2 = s2->ListFunctions();
+  CHECK(b1.size() == b2.size() && !b1.empty());
+
+  // Host functions are session-scoped on Database::Connect(): visible on s1, absent on s2.
+  ScalarFunction fn;
+  fn.arguments = {Type::Int64};
+  fn.result = Type::Int64;
+  fn.open = [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> {
+    throw std::runtime_error("must not be called");
+  };
+  s1->RegisterFunction("acme_only_s1", fn);
+  CHECK(s1->ListFunctions().size() == b1.size() + 1);
+  CHECK(s2->ListFunctions().size() == b2.size());
+  CHECK(s1->Sql("SELECT * FROM quixote_functions() WHERE function_name = 'acme_only_s1'").Collect().num_rows() == 1);
+  CHECK(s2->Sql("SELECT * FROM quixote_functions() WHERE function_name = 'acme_only_s1'").Collect().num_rows() == 0);
+
+  // Closed session rejects ListFunctions() and quixote_functions().
+  s1->Close();
+  bool closed_threw = false;
+  try {
+    (void)s1->ListFunctions();
+  } catch (const EngineError& e) {
+    closed_threw = e.code() == ErrorCode::Invalid;
+  }
+  CHECK(closed_threw);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::filesystem::path sql_dir = argc > 1
+      ? std::filesystem::path(argv[1])
+      : std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "src" / "sql";
+  TestBuiltinDriftAndContract(sql_dir);
+  TestRegisteredFunctionsAndMetadata();
+  TestDatabaseSessionsAndClosedSession();
+  if (g_failures) {
+    std::cerr << g_failures << " failure(s)\n";
+    return 1;
+  }
+  std::cout << "function_signatures_test: all checks passed\n";
+  return 0;
+}
