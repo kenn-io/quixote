@@ -2,7 +2,9 @@
 // The first query that is faster with numbers for the texts of a table makes them, and later ones use them. The answers have to be those for the
 // same texts without numbers, and nobody may need more memory, or wait longer, because the numbers are there.
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,7 @@
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "text_hash.h"
 #include "text_numbers.h"
 #include "utf8.h"
 
@@ -260,6 +263,80 @@ void TwoRuntimes() {
   CHECK(Numbered(table, kMany) == table.batches().size() && LedgerOf(second)->leftovers.bytes());
 }
 
+// The parts that threads share, without a query around them. All threads add the same texts, each in an order of its own.
+void OneNumberForEachText() {
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  constexpr size_t kThreads = 4, kTexts = 3000, kStep = 50;
+  std::vector<std::string> texts;
+  for (size_t i = 0; i < kTexts; ++i) texts.push_back("text " + std::to_string(i));
+  const auto known = std::make_shared<detail::NumberedTexts>(ledger, 1 << 20);
+  std::vector<std::vector<uint32_t>> numbers(kThreads, std::vector<uint32_t>(kTexts));
+  std::atomic<bool> complete{true};
+  std::vector<std::thread> threads;
+  for (size_t thread = 0; thread < kThreads; ++thread)
+    threads.emplace_back([&, thread] {
+      const std::array<size_t, kThreads> factors{1, 7, 1009, 2999};
+      for (size_t begin = 0; begin < kTexts; begin += kStep) {
+        std::vector<size_t> which;
+        std::vector<detail::NumberedTexts::New> step;
+        for (size_t i = begin; i < begin + kStep; ++i) {
+          which.push_back(i * factors[thread] % kTexts);
+          step.push_back({texts[which.back()], detail::HashText64(texts[which.back()])});
+        }
+        std::vector<uint32_t> found(kStep);
+        if (known->Add(step, found.data()) != detail::NumberedTexts::Added::All) complete = false;
+        for (size_t i = 0; i < kStep; ++i) numbers[thread][which[i]] = found[i];
+      }
+    });
+  for (auto& thread : threads) thread.join();
+  CHECK(complete && known->known().texts == kTexts);
+  for (const auto& other : numbers) CHECK(other == numbers.front());
+  auto sorted = numbers.front();
+  std::ranges::sort(sorted);
+  for (size_t i = 0; i < kTexts; ++i) CHECK(sorted[i] == i);
+}
+
+// One thread makes the numbers of a piece again and again, two read them, and one takes the memory back.
+void PiecesComeAndGo() {
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  constexpr uint64_t kRowsOfPiece = 500;
+  std::vector<uint32_t> numbers(kRowsOfPiece);
+  for (uint32_t row = 0; row < kRowsOfPiece; ++row) numbers[row] = row * 7 % 256;
+  detail::NumberedPiece piece;
+  std::atomic<uint64_t> made{0}, read{0}, returned{0};
+  std::atomic<bool> wrong{false}, done{false};
+  std::vector<std::thread> threads;
+  threads.emplace_back([&] {
+    while (!done) {
+      if (piece.Begin()) piece.Keep(std::make_shared<detail::NumberedTexts>(ledger, 1000), numbers.data(), kRowsOfPiece, 255), ++made;
+      std::this_thread::yield();
+    }
+  });
+  for (int reader = 0; reader < 2; ++reader)
+    threads.emplace_back([&] {
+      while (!done) {
+        if (const detail::NumberedPiece::Reading reading(piece); reading) {
+          for (uint64_t row = 0; row < kRowsOfPiece; ++row) wrong = wrong || reading.numbers()[row] != std::byte(numbers[row]);
+          ++read;
+        }
+        std::this_thread::yield();
+      }
+    });
+  threads.emplace_back([&] {
+    while (!done) {
+      ledger->leftovers.GiveBack();
+      if (!piece.IsThere()) ++returned;
+      std::this_thread::yield();
+    }
+  });
+  while (made < 200 || read < 200 || returned < 200) std::this_thread::yield();
+  done = true;
+  for (auto& thread : threads) thread.join();
+  CHECK(!wrong);
+  ledger->leftovers.GiveBack();
+  CHECK(!piece.IsThere() && !ledger->leftovers.bytes());
+}
+
 // Queries make and read the numbers of one table at the same time, while others take the memory back again and again.
 void AtTheSameTime() {
   const auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
@@ -302,6 +379,8 @@ int main() {
     RUN(MadeInLittleMemory());
     RUN(NoneIsKept());
     RUN(TwoRuntimes());
+    RUN(OneNumberForEachText());
+    RUN(PiecesComeAndGo());
     RUN(AtTheSameTime());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
