@@ -131,6 +131,16 @@ bool NeverHolds(const BoundExpr& e) {
 }
 }  // namespace
 
+bool IsPlainNumber(const Type& type) {
+  return (type.integer_bits() && !type.is_unsigned_integer()) || type.is_date() || type.id() == TypeId::Timestamp;
+}
+
+ExprPtr NumberOrNull(const Type& type, std::optional<Int128> number) {
+  if (!number) return Null(type);
+  const auto most = (Int128{1} << (ValueBitWidth(type) - 1)) - 1;
+  return std::make_shared<BoundExpr>(BoundExpr{Op::Literal, type, false, 0, static_cast<int64_t>(std::clamp(*number, -most - 1, most))});
+}
+
 void OnlyRow::Set(const Schema& schema, std::span<const Column> columns) {
   for (auto& [column, value] : values_) value = Constant(schema.fields[column].type, columns[column]);
 }

@@ -501,6 +501,11 @@ std::atomic<uint64_t>& LargestConvertedPage() {
   return bytes;
 }
 
+std::atomic<std::atomic<uint64_t>*>& TextLengthsRead() {
+  static constinit std::atomic<std::atomic<uint64_t>*> count{nullptr};
+  return count;
+}
+
 void ColumnReader::FinishPage(Page page) {
   const bool dictionary = page.type == format::PageType::DICTIONARY_PAGE;
   const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
@@ -1941,6 +1946,7 @@ uint64_t ColumnReader::MostTextBytes(uint32_t rows) {
 uint64_t ColumnReader::NextTextBytes(uint32_t rows) {
   if (!MostTextBytes(rows)) return 0;
   auto left = CountPresent(rows);
+  if (auto* count = TextLengthsRead().load(std::memory_order_relaxed)) count->fetch_add(left, std::memory_order_relaxed);
   uint64_t bytes = 0;
   std::array<uint32_t, 256> block;
   if (dictionary_indices_) {

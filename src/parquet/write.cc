@@ -1490,6 +1490,7 @@ uint64_t FixedPayloadWidth(Type type) {
 
 // Grow geometrically only when `out` cannot hold `extra` more elements or bytes, so callers
 // can reserve ahead of non-throwing appends without triggering O(N^2) exact-size copies.
+// The old place and the new one are there at once. If there is no memory for twice as much, an eighth more has to do.
 template <class Container>
 void ReserveMore(Container& out, size_t extra) {
   const size_t size = out.size();
@@ -1500,7 +1501,13 @@ void ReserveMore(Container& out, size_t extra) {
     throw EngineError(ErrorCode::ResourceLimit, "Parquet writer metadata exceeds capacity limit");
   const size_t need = size + extra;
   const size_t doubled = cap <= max_cap / 2 ? cap * 2 : max_cap;
-  out.reserve(std::max(need, doubled));
+  const size_t little = std::max(need, cap + std::min(cap / 8, max_cap - cap));
+  if (little < doubled) try {
+    return out.reserve(doubled);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+  out.reserve(little);
 }
 
 class Writer final : public QuerySink {
@@ -1696,6 +1703,8 @@ class Writer final : public QuerySink {
           bounds_.append(found->chunk_bound_bytes);
           chunk->indexes = std::move(indexes);
         } else {
+          ReserveMore(bounds_, found->chunk_bound_bytes.size());
+          ReserveMore(summaries_, 1);
           bounds_.append(found->chunk_bound_bytes);
           chunk = TakeChunk(*found, false);
           AppendIndexes(chunk->indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
@@ -2000,9 +2009,15 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          std::function<void(QueryBudget&)> before_step,
                          std::shared_ptr<std::pmr::memory_resource> upstream) {
   const auto& schema = QueryAccess::OutputSchema(query);
-  if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
-      options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
-      options.page_rows > INT32_MAX / 17 ||
+  const auto check = [](const char* name, uint32_t rows, uint32_t most) {
+    if (!rows || rows > most) throw EngineError(ErrorCode::Invalid, std::string(name) + " must be between 1 and " + std::to_string(most));
+  };
+  check("row_group_rows", options.row_group_rows, INT32_MAX);
+  check("page_rows", options.page_rows, INT32_MAX / 17);
+  if (options.page_rows > options.row_group_rows)
+    throw EngineError(ErrorCode::Invalid, "a row group of " + std::to_string(options.row_group_rows) + " rows (row_group_rows) cannot hold a page of " +
+                                              std::to_string(options.page_rows) + " (page_rows); set page_rows to at most " + std::to_string(options.row_group_rows));
+  if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX ||
       (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Snappy &&
        options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Gzip &&
        options.compression != ParquetCompression::Uncompressed))
