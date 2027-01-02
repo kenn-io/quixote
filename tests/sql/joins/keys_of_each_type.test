@@ -37,12 +37,12 @@ SELECT (SELECT count(*) FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)) A
 with_one int64  without int64
 32              68
 
-# With a second key that tells half of them apart, and keys in order without a gap.
+# With a second key of another type that only half of the even rows have in common, and keys in order without a gap.
 query
-SELECT (SELECT count(*) FROM l JOIN r ON l.k = r.k AND l.i % 2 = r.i % 2 AND l.i % 2 = 0) AS two, (SELECT count(*) FROM l JOIN (SELECT k FROM l WHERE i BETWEEN 10 AND 30) AS s ON l.k = s.k) AS in_order
+SELECT (SELECT count(*) FROM l JOIN r ON l.k = r.k AND (l.i % 2)::DECIMAL(9,1) = (r.i % 4)::DECIMAL(9,1) AND l.i % 2 = 0) AS two, (SELECT count(*) FROM l JOIN (SELECT k FROM l WHERE i BETWEEN 10 AND 30) AS s ON l.k = s.k) AS in_order
 ----
 two int64  in_order int64
-22         21
+11         21
 
 endloop
 
