@@ -753,7 +753,10 @@ void SpillEmitsBuildRowsInOrder(JoinType type) {
   for (int64_t i = 0; i < rows + 30; i += 3) keys.push_back(i);
   const auto probe_batch = FixtureBatch(schema, {keys, keys});
   std::vector<Cell> single;
-  for (std::size_t contexts : {1, 8}) {
+  struct Restore { ~Restore() { detail::join_replay_steps.side_by_side = true; } } restore;
+  // With partitions side by side the order is another one each time.
+  for (const auto& [contexts, side_by_side] : {std::pair{std::size_t{1}, false}, {8, false}, {8, true}}) {
+    detail::join_replay_steps.side_by_side = side_by_side;
     auto runtime = MakeTestRuntime({contexts, 2, 128 << 20, std::filesystem::canonical(directory)});
     Session session(runtime, 16 << 20);
     auto build = session.FromTable(Table::FromBatches(schema, batches));
@@ -771,7 +774,7 @@ void SpillEmitsBuildRowsInOrder(JoinType type) {
     std::ranges::sort(emitted);
     CHECK(emitted == kept);
     if (contexts == 1) single = ids;
-    CHECK(ids == single);
+    CHECK(side_by_side || ids == single);
     const auto stats = runtime->stats();
     CHECK(stats.total_spilled_bytes && !stats.spilled_bytes && stats.peak_working_bytes <= (16 << 20));
   }

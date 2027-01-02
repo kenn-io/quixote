@@ -41,7 +41,7 @@ struct Case {
   bool disk = true;
   bool shares = false;   // Each batch has one row, or not more bytes than its share of the limit.
   bool kept = false;     // The next step keeps all batches. The join must not read its files much more often then.
-  bool ordered = false;  // The rows come in the same order from any number of threads.
+  bool ordered = false;  // The rows come in the same order from any number of threads, if a join on disk does one partition after the other.
   uint64_t peak = 0;     // of the memory
   std::vector<std::string> rows = {};  // The right rows in SQL for each type, if the same join with much memory would copy them in the same way.
 };
@@ -166,19 +166,21 @@ void Check(const Case& test) {
     }
     std::optional<uint64_t> order;
     if (!test.rows.empty()) order = expected.ordered;
-    for (const auto workers : test.workers) {
-      const auto name = test.name + ", join " + std::to_string(static_cast<int>(type)) + ", " + std::to_string(workers) + " workers: ";
+    for (const auto workers : test.workers) for (const bool side_by_side : {false, true}) {
+      if (side_by_side && (!test.disk || workers < 3)) continue;
+      const auto name = test.name + ", join " + std::to_string(static_cast<int>(type)) + ", " + std::to_string(workers) + " workers" + (side_by_side ? ", partitions side by side: " : ": ");
       const auto check = [&](bool good, const std::string& what) { if (!good) throw std::runtime_error(name + what); };
       RuntimeOptions options{workers, 4, 1ull << 30};
       if (test.disk) options.spill_directory = directory.path;
       Result result;
       const detail::JoinsGoToDisk always(test.disk);
+      detail::join_replay_steps.side_by_side = side_by_side;
       try { result = Run(test, type, options, test.limit); }
       catch (const EngineError& error) { check(false, error.what()); }
       const auto& stats = result.stats;
       check(result.rows.SameRows(expected), "other rows");
       if (!order) order = result.rows.ordered;
-      check(!test.ordered || result.rows.ordered == *order, "another order");
+      check(!test.ordered || side_by_side || result.rows.ordered == *order, "another order");
       check((stats.total_spilled_bytes > 0) == test.disk, test.disk ? "nothing went to disk" : "something went to disk");
       check(!stats.working_live_bytes && !stats.spilled_bytes && std::filesystem::is_empty(directory.path), "something stays");
       check(!test.peak || stats.peak_working_bytes < test.peak, "it took " + std::to_string(stats.peak_working_bytes) + " bytes");

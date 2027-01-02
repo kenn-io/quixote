@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT
+// A join on disk works on several of its partitions at once if they fit. Each test has the same rows as the join in memory. What can go wrong
+// depends on who is first, so the steps run in an order that the test chooses.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "chosen_order.h"
+#include "join.h"
+#include "query.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "show_row.h"
+#include "test_platform.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+constexpr uint64_t kMemory = 2 << 20;  // So little that each partition has several blocks of rows on disk.
+std::atomic<size_t> lanes;
+
+// The context that makes the batch number `at` stands still with it until none of the others can go on.
+struct Stands {
+  static inline ChosenOrder* order = nullptr;
+  static inline size_t at = SIZE_MAX, made = 0;
+  static void Here() { if (made++ == at) order->RunOthers(); }
+};
+// The step number `at` that puts rows of a partition into memory finds none for them.
+struct Fails {
+  static inline size_t at = SIZE_MAX, asked = 0;
+  static bool Now() { return asked++ == at; }
+};
+
+// As long as it lives, all joins of this thread go to disk, and work on several partitions.
+struct OnDisk {
+  OnDisk() {
+    join_replay_steps = {.context_bytes = 1, .rows = 64, .always = true, .lanes = &lanes, .part_fails = Fails::Now, .batch_waits = Stands::Here};
+    Stands::at = Fails::at = SIZE_MAX;
+    lanes = 0;
+  }
+  ~OnDisk() { join_replay_steps = {}; }
+};
+
+struct Joins {
+  explicit Joins(std::filesystem::path path) : dir(std::move(path)), source(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20) {
+    // Each key has a few rows on both sides, and some have them on one side only. Some rows have no key.
+    Table("a", "SELECT range AS i, CASE WHEN range % 37 > 0 THEN range * 7919 % 1100 END AS k, 'left ' || range AS s FROM range(2400)");
+    Table("b", "SELECT range AS n, CASE WHEN range % 41 > 0 THEN range * 104729 % 1300 END AS k, 'right ' || range AS u FROM range(2000)");
+  }
+  void Table(const std::string& name, const std::string& sql) {
+    tables.emplace_back(name, source.Sql(sql).Collect());
+    source.RegisterTable(name, tables.back().second);
+  }
+  std::pair<std::shared_ptr<Runtime>, ChosenOrder*> Start(size_t contexts) const { return ChosenOrder::Make({contexts, 2, 256 << 20, dir / "spill"}); }
+  void AddTo(Session& session) const { for (const auto& [name, table] : tables) session.RegisterTable(name, table); }
+  // All rows, sorted, since a join on disk has an order of its own.
+  static std::vector<std::string> Sorted(std::vector<std::string> rows) { return std::ranges::sort(rows), rows; }
+  std::vector<std::string> InMemory(const std::string& sql) {
+    std::vector<std::string> rows;
+    const auto table = source.Sql(sql).Collect();
+    for (const auto& batch : table.batches()) for (uint64_t i = 0; i < batch.num_rows(); ++i) rows.push_back(ShowRow(batch, i));
+    return Sorted(std::move(rows));
+  }
+  static std::vector<std::string> Take(ChosenOrder& order, ResultStream stream) {
+    std::vector<std::string> rows;
+    for (;;) {
+      order.RunAll();
+      CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+      const auto batch = stream.Next();
+      if (!batch) break;
+      for (uint64_t i = 0; i < batch->num_rows(); ++i) rows.push_back(ShowRow(*batch, i));
+    }
+    order.RunAll();
+    return Sorted(std::move(rows));
+  }
+  const std::filesystem::path dir;
+  Session source;
+  std::vector<std::pair<std::string, quixote::Table>> tables;
+};
+
+const std::vector<std::string> kJoins{
+    "SELECT a.i, a.s, b.n, b.u FROM a JOIN b ON a.k = b.k",
+    "SELECT a.i, a.s, b.n FROM a JOIN b ON a.k = b.k AND a.i % 3 = b.n % 3",
+    "SELECT a.i, a.s, b.n, b.u FROM a LEFT JOIN b ON a.k = b.k",
+    "SELECT a.i, a.s, b.n FROM a LEFT JOIN b ON a.k = b.k AND a.i > b.n",
+    "SELECT a.i, b.n, b.u FROM a RIGHT JOIN b ON a.k = b.k AND a.i > b.n",
+    "SELECT a.i, a.s, b.n, b.u FROM a FULL JOIN b ON a.k = b.k AND a.i % 2 = b.n % 2",
+    "SELECT i, s FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.k = b.k)",
+    "SELECT i, s FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.k = b.k AND b.n > a.i)",
+    "SELECT n, u FROM b WHERE EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.i > 1200)",
+    "SELECT n, u FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND a.i > 1200)",
+    "SELECT s, count(*) AS c, sum(n) AS t FROM (SELECT a.s, b.n FROM a JOIN b ON a.k = b.k) AS j GROUP BY s",
+    "SELECT count(*) AS c, sum(i) AS i, sum(n) AS n FROM (SELECT a.i, b.n FROM a LEFT JOIN b ON a.k = b.k) AS j",
+    "SELECT j.i, j.n, c.n AS m FROM (SELECT a.i, a.k, b.n FROM a JOIN b ON a.k = b.k) AS j JOIN b AS c ON j.n = c.n"};
+
+// A partition stays at work as long as somebody has a batch of it. If it ended before, the others could end the join while the last rows of a
+// context still wait to go out, and these would be lost. Here each batch of the join waits for all others once.
+void NoBatchIsLate(Joins& joins) {
+  const OnDisk on_disk;
+  for (const auto& sql : kJoins) {
+    const auto want = joins.InMemory(sql);
+    const auto [runtime, order] = joins.Start(4);
+    Stands::order = order;
+    Session session(runtime, kMemory);
+    joins.AddTo(session);
+    Stands::at = SIZE_MAX, Stands::made = 0;
+    CHECK(Joins::Take(*order, session.Sql(sql).Stream()) == want);
+    // Those at the end matter most.
+    const auto made = Stands::made;
+    if (made < 16) throw std::runtime_error(std::to_string(made) + " batches: " + sql);
+    for (size_t i = 0; i < made; i += i + 24 < made ? made / 12 + 1 : 1) {
+      order->Seed(i);
+      Stands::at = i, Stands::made = 0;
+      if (Joins::Take(*order, session.Sql(sql).Stream()) != want) throw std::runtime_error("batch " + std::to_string(i) + " of " + std::to_string(made) + ": " + sql);
+    }
+    Stands::at = SIZE_MAX;
+  }
+  CHECK(lanes >= 3);
+}
+
+// Whoever calls the join takes rows only when all threads sleep. Then one more wake must find nothing to do.
+void NobodySleepsBesideWork(Joins& joins) {
+  const OnDisk on_disk;
+  for (const auto& sql : kJoins) {
+    const auto rows = joins.InMemory(sql).size();
+    for (const size_t contexts : {3, 7, 16}) {
+      const auto [runtime, order] = joins.Start(contexts);
+      const uint64_t memory = contexts << 20;
+      Session session(runtime, memory);
+      joins.AddTo(session);
+      for (uint64_t seed = 0; seed < 4; ++seed) {
+        order->Seed(seed);
+        try { CHECK(order->RunForASlowCaller(session, session.Sql(sql), memory) == rows); }
+        catch (const std::exception& error) { throw std::runtime_error(sql + ", " + std::to_string(contexts) + " contexts, seed " + std::to_string(seed) + ": " + error.what()); }
+      }
+    }
+  }
+}
+
+// If there is no memory for a partition after all, it goes back, and the join goes on with one partition after the other. No row may be lost
+// then or come twice, and the query does not fail.
+void APartitionGoesBack(Joins& joins) {
+  const OnDisk on_disk;
+  for (const auto& sql : kJoins) {
+    const auto want = joins.InMemory(sql);
+    const auto [runtime, order] = joins.Start(5);
+    Session session(runtime, kMemory);
+    joins.AddTo(session);
+    Fails::at = SIZE_MAX, Fails::asked = 0;
+    CHECK(Joins::Take(*order, session.Sql(sql).Stream()) == want);
+    const auto asked = Fails::asked;
+    CHECK(asked >= 16);
+    for (size_t i = 0; i < asked; i += 1 + asked / 16) {
+      order->Seed(i);
+      Fails::at = i, Fails::asked = 0;
+      if (Joins::Take(*order, session.Sql(sql).Stream()) != want) throw std::runtime_error("step " + std::to_string(i) + " of " + std::to_string(asked) + ": " + sql);
+    }
+    Fails::at = SIZE_MAX;
+  }
+}
+
+// The caller can cancel at any time. Then the query ends, and nothing stays: no memory and no file.
+void CanceledInTheMiddle(Joins& joins) {
+  const OnDisk on_disk;
+  for (const auto& sql : {kJoins[0], kJoins[5], kJoins[10]}) {
+    const auto [runtime, order] = joins.Start(6);
+    Session session(runtime, kMemory);
+    joins.AddTo(session);
+    const auto before = runtime->stats();
+    size_t canceled = 0;
+    for (size_t steps = 5;; steps += 1 + steps / 6) {
+      order->Seed(steps);
+      auto stream = session.Sql(sql).Stream();
+      const auto cancel = QueryAccess::CancelHandle(stream);
+      bool ended = false;
+      for (size_t left = steps; left && !ended;) {
+        const auto ran = order->RunSteps(left);
+        left -= ran;
+        if (left && ran) continue;
+        if (left) ended = !stream.WaitFor(std::chrono::milliseconds(0)) || !stream.Next();
+      }
+      if (ended) break;
+      cancel();
+      order->RunAll();
+      ++canceled;
+    }
+    CHECK(canceled > 10);
+    const auto after = runtime->stats();
+    CHECK(after.working_live_bytes == before.working_live_bytes && after.active_reserved_bytes == before.active_reserved_bytes && after.spilled_bytes == 0);
+  }
+}
+}  // namespace
+
+int main() {
+  const auto dir = MakeTestDirectory("quixote-join-partitions");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); } } cleanup{dir};
+  std::filesystem::create_directory(dir / "spill");
+  Joins joins(dir);
+  RUN(NoBatchIsLate(joins));
+  RUN(NobodySleepsBesideWork(joins));
+  RUN(APartitionGoesBack(joins));
+  RUN(CanceledInTheMiddle(joins));
+}

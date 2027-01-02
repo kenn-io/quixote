@@ -3,6 +3,7 @@
 // rows of others must go out without delay.
 #include "check.h"
 #include "chosen_order.h"
+#include "grouping.h"
 #include "join.h"
 #include "parquet/file.h"
 #include "pipeline.h"
@@ -200,14 +201,25 @@ void ScansInOrderAroundAJoinOnDisk(const std::filesystem::path& dir) {
     CHECK(runtime->stats().total_spilled_bytes);
   }
 }
-// Most blocks are small here, and a step above takes the rows. So 16 contexts do not need many more steps than 4.
+// Most blocks are small here, and a step above takes the rows. So 16 contexts do not need many more steps than 4. They need up to 1.5 times
+// as many. When each range of a block woke all contexts, that was 2.6 to 5.4 times.
 void FewLookAtSmallBlocksOfAJoin(const std::filesystem::path& dir) {
   JoinsOnDisk joins(1024);
+  // With so little memory only some contexts would group, and these never rest: nobody else can take the next rows for them. This test is
+  // about the join. So all of them group.
+  struct AllGroup {
+    AllGroup() { PrepareMergeHooks().all_begin = true; }
+    ~AllGroup() { PrepareMergeHooks().all_begin = false; }
+  } const all;
   const auto left = joins.Make("SELECT range AS i, range * 7919 % 3001 AS k, 'text ' || range AS s FROM range(6000)");
   const auto right = joins.Make("SELECT range AS n, range * 104729 % 4001 AS k, 'other ' || range AS u FROM range(4000)");
   const std::string joined = "SELECT a.i, a.s, b.n, b.u FROM a JOIN b ON a.k = b.k";
-  for (const std::string& sql : {"SELECT s, count(*) AS c, sum(n) AS t FROM (" + joined + ") AS j GROUP BY s", joined + " ORDER BY b.u, a.i", std::string("SELECT s, count(n) AS c FROM (SELECT a.s, b.n FROM a LEFT JOIN b ON a.k = b.k AND b.n > 3000) AS j GROUP BY s"),
+  // Without the sum at the end, the join works on one partition after the other. The steps above get rows from few contexts then, and have as
+  // many parts to merge, whatever the number of contexts is.
+  const std::string sums = "SELECT count(*) AS c, sum(n) AS t FROM (" + joined + ") AS j";
+  for (const std::string& sql : {sums, "SELECT s, count(*) AS c, sum(n) AS t FROM (" + joined + ") AS j GROUP BY s", joined + " ORDER BY b.u, a.i", std::string("SELECT s, count(n) AS c FROM (SELECT a.s, b.n FROM a LEFT JOIN b ON a.k = b.k AND b.n > 3000) AS j GROUP BY s"),
                                  "SELECT count(*) AS c FROM (" + joined + ") AS j JOIN b ON j.i = b.n"}) {
+    join_replay_steps.side_by_side = sql == sums;
     size_t steps[2]{};
     for (const bool many : {false, true}) {
       const auto [runtime, order] = ChosenOrder::Make({many ? size_t{16} : size_t{4}, 1, 64 << 20, dir / "spill"});

@@ -1011,6 +1011,8 @@ struct RuntimeState : MemoryObserver {
     const auto could_run = [&](const ExecutionContext& context) { return waits(context) && !context.io_pending && !context.io_running; };
     if (whom == QueryState::Whom::BusyOrOne && std::ranges::none_of(*query.contexts_, [&](const auto& context) { return could_run(context) && !context.rests; }))
       if (const auto one = std::ranges::find_if(*query.contexts_, could_run); one != query.contexts_->end()) one->rests = false;
+    const bool enough_rest = whom == QueryState::Whom::Free &&
+        std::cmp_greater_equal(std::ranges::count_if(*query.contexts_, [&](const auto& context) { return could_run(context) && context.rests; }), more);
     for (auto& context : *query.contexts_) {
       const auto place = index++;
       if (!waits(context)) continue;
@@ -1018,8 +1020,9 @@ struct RuntimeState : MemoryObserver {
         first_parked = std::min(first_parked, place);
         break;
       }
+      const bool stays = enough_rest && !context.rests;
       if (whom != QueryState::Whom::All && context.rests && more && could_run(context)) --more, context.rests = false;
-      if (whom != QueryState::Whom::All && context.rests) {
+      if (stays || (whom != QueryState::Whom::All && context.rests)) {
         first_parked = std::min(first_parked, place);
         continue;
       }
