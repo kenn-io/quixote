@@ -308,7 +308,7 @@ void Sorts(Chosen& chosen, const std::filesystem::path& disk) {
       const uint64_t rows = by == By::Codes ? 2400 : 600;
       for (const auto row_limit : {std::optional<uint64_t>{}, std::optional<uint64_t>{110}, std::optional<uint64_t>{rows * 5 / 8}}) {
         for (unsigned other = 0; other < 8; ++other, ++number) {
-          if (all ? number % parts != part : number / 8 * 3 % 8 != other || number / 8 % 2) continue;  // Every second one, each in one way.
+          if (all ? number % parts != part : number / 16 * 3 % 8 != other || number / 8 % 2) continue;  // Every second one, each in one way.
           const Sort sort{shape, by, row_limit, (other & 1) != 0, other & 2 ? size_t{3} : size_t{1}, (other & 4) == 0};
           const auto fits = sort.Least(disk, true), works = sort.Least(disk, false);
           const auto before = tally;
@@ -377,10 +377,10 @@ void RareCases(Chosen& chosen, const std::filesystem::path& disk) {
   // Once rows have gone out it cannot begin again. But it can ask once more, for a batch of rows or for the next block of a run. Only if
   // the memory never comes back, the query ends in the error.
   const Shape short_batches{"short batches", std::vector<int64_t>(200, 60)};
-  const struct { By by; size_t contexts; uint64_t kib; } merges[]{{By::Codes, 4, 400}, {By::Numbers, 1, 200}, {By::TextKeys, 1, 300}};
-  for (const auto& [by, contexts, kib] : merges) {
+  const struct { By by; size_t contexts; uint64_t kib; bool collect; } merges[]{{By::Codes, 4, 400, false}, {By::Numbers, 1, 200, false}, {By::TextKeys, 1, 300, false}, {By::Numbers, 1, 350, true}};
+  for (const auto& [by, contexts, kib, collect] : merges) {
     if (all && number++ % parts != part) continue;
-    const Sort sort{short_batches, by, {}, false, contexts, false};
+    const Sort sort{short_batches, by, {}, collect, contexts, false};
     const auto divided_before = MergeParts::Divided().load();
     const auto usual = sort.Run(kib << 10, disk);
     CHECK(!usual.failed && usual.written && MergeParts::Divided() == divided_before);
@@ -389,6 +389,17 @@ void RareCases(Chosen& chosen, const std::filesystem::path& disk) {
     CHECK(once.failed * 5 < once.runs);  // It was more than a third.
     const auto late = usual.asked * 9 / 10;  // While rows go out.
     CHECK(!sort.Run(kib << 10, disk, {late, 3}).failed && sort.Run(kib << 10, disk, {late, SIZE_MAX}).failed);
+    // The list of the batches of a table grows while rows go out. These are so few requests that a sample misses them. Something else can ask
+    // for as many bytes, but before that. So it is the last request of such a size.
+    size_t grown = 0;
+    if (collect) for (const size_t places : {31, 63}) {
+      Refused list{.bytes = places * sizeof(Batch), .most = places * sizeof(Batch)};
+      list.first = sort.Run(kib << 10, disk, list).asked, list.times = 1;
+      if (!list.first) continue;
+      ++grown;
+      CHECK(!sort.Run(kib << 10, disk, list).failed);
+    }
+    CHECK(!collect || grown);
     tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
   }
   // Batches without rows make no difference, also if the sort takes several at once. It must not note them.
