@@ -25,7 +25,7 @@ one in time. With little memory, queries use all their threads in most cases whe
   cancel. That needed a part that several readers share, such as `WITH … AS MATERIALIZED`, and a limit that ran out at one certain moment (#1703).
 - **Fewer errors.** A query that failed because a number or a time did not fit can have an answer now, if a join does not need that row and no longer reads
   it (#1605, #1617, #1709). No answer changes by that.
-- **Some queries hold more memory than before,** because all threads work: a copy of a Parquet file, and sorts of tables in very many tiny pieces. A
+- **Some things hold more memory than before:** a copy of a Parquet file, sorts of tables in very many tiny pieces, and tables made from Parquet files. A
   session also keeps up to 64 MiB for the files that it has read. [The last section](#disappoint-0100) has the numbers.
 
 ### The program `quixote` { #command-0100 }
@@ -100,8 +100,9 @@ Each change was measured against the code right before it, mostly on workstation
   [@chicagobuss](https://github.com/chicagobuss) found and measured this, thank you (#1673). If the files of a folder have different columns, the first
   query is planned in 23 to 63 % less time (#1711).
 - **Files that are sorted by the column of the filter** take up to 40 % less time with many threads (#1675).
-- **`LIKE 'abc%z'`** skips the parts of a file that cannot have a match, as `LIKE 'abc%'` does: an example takes 2.7 and not 13.9 ms (#1730). The report is
-  by [@chicagobuss](https://github.com/chicagobuss), too.
+- **`LIKE 'abc%z'`** skips the parts of a file that cannot have a match, as `LIKE 'abc%'` does: an example takes 2.7 and not 13.9 ms (#1730). So do `LIKE …
+  ESCAPE` and regular expressions that begin with `^`, as in `regexp_matches(key, '^evt_049_')` (#1736). The report is by
+  [@chicagobuss](https://github.com/chicagobuss), too.
 - **On a Mac,** files that pandas wrote take up to 13 % less time if they are in memory, and a query over 1,000 small files 20 to 27 % less (#1732).
 - **The first start after a boot,** or in a new container, takes 11 to 16 % less time with the packages for Linux. They read half as much of the library
   from the disk (#1699). On a machine with 64 cores, each start is a millisecond faster (#1663).
@@ -115,6 +116,7 @@ Each change was measured against the code right before it, mostly on workstation
 | | 0.8.0 | Before | Now | |
 |---|---:|---:|---:|---|
 | `SELECT upper(d)` over a table with categories, 16 threads, 256 MiB | 6 ms | 62 ms | 6 ms | #1672 |
+| `SELECT *` over the same | 0.2 ms | 9 to 23 ms | 2.5 ms | #1672 |
 | `LEFT JOIN u ON upper(t.d) = u.k`, the same | 24 ms | 76 ms | 15 ms | #1696 |
 | `UNION ALL` of `d` and `upper(d)`, grouped, the same | 20 ms | 94 ms | 23 ms | #1696 |
 | A sort above `EXISTS` on a category, 32 threads, 6 MiB | 27 ms | 2,780 ms | 85 ms | #1682 |
@@ -149,6 +151,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
   columns, and up to about 1 GiB for 1 GiB of texts (#1667).
 - **A sort or join of a table in very many small pieces** copies them into larger ones, and can hold up to twice the memory for it. It does so only if the
   copies fit into a quarter of what the query may take (#1598).
+- **Tables made from Parquet files or from categories take up to a tenth more memory,** because they keep the numbers of their texts: 247 and not 227 MiB
+  in an example (#1633).
 - **A caller who takes the rows of a stream slowly** leaves more of them waiting: up to 60 of 256 MiB with 16 threads, and not 29 (#1672).
 - **Large groupings by text on disk** take more processor time, 7.5 and not 6.3 seconds in the example above. And one very long text among millions of
   short ones needs a little more memory: with 2 threads and 128 MiB, it may take 37 % of the limit and not 44 % (#1662).
@@ -167,8 +171,10 @@ Each row is from one pull request. "Before" is the code right before it, which h
   repairing this (#1040).
 - **A sort that also computes a text from a category,** as in `SELECT upper(d), i FROM t ORDER BY i` over a registered table, takes about 1.5 times as long
   as in 0.8.0: 45 and not 30 ms for a million rows with 8 threads. In 0.9.0 it was twice as long as in 0.8.0.
-- **These points from the [notes of 0.9.0](#disappoint-090) are still as they were:** `SELECT *` of a registered table with categories writes the texts out
-  for each query, and a `GROUP BY` of a text computed from a category can take up to a third longer with one to four threads (#1256).
+- **Two points from the [notes of 0.9.0](#disappoint-090) are left.** `SELECT *` of a registered table with categories writes the texts out for each query:
+  a million rows with 16 threads take 2.5 ms, and 0.2 in 0.8.0. And a `GROUP BY` of a text computed from a category takes up to a third longer than in
+  0.8.0 with one to four threads (#1256).
+- **With 8 to 32 threads, a few groupings and joins that compute from a category** need a limit of 4 to 9 MiB, where 0.8.0 managed with 2 to 3.
 
 ## 0.9.0
 
