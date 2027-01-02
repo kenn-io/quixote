@@ -971,7 +971,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Of the first `team` contexts, those that sleep.
-  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX, QueryState::Whom whom = QueryState::Whom::All) noexcept {
+  void WakeLocked(QueryState& query, std::size_t team = SIZE_MAX, QueryState::Whom whom = QueryState::Whom::All, std::size_t more = 0) noexcept {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
     std::size_t index = 0, first_parked = SIZE_MAX;
     const auto waits = [](const ExecutionContext& context) { return context.phase == ExecutionContext::Phase::Waiting; };
@@ -986,6 +986,7 @@ struct RuntimeState : MemoryObserver {
         first_parked = std::min(first_parked, place);
         break;
       }
+      if (whom != QueryState::Whom::All && context.rests && more && could_run(context)) --more, context.rests = false;
       if (whom != QueryState::Whom::All && context.rests) {
         first_parked = std::min(first_parked, place);
         continue;
@@ -1536,14 +1537,14 @@ void QueryState::WakeTeam(std::size_t size) noexcept {
   if (has_cpu_ready_.load(std::memory_order_acquire) || (active && active != reinterpret_cast<uintptr_t>(this))) runtime_->PumpTasks();
 }
 
-void QueryState::WakeWaiting(Whom whom) noexcept {
+void QueryState::WakeWaiting(Whom whom, std::size_t more) noexcept {
   if (team_here && team_here->query_ == this) WakeTeam(team_here->size_);
-  else WakeAll(whom);
+  else WakeAll(whom, more);
   // The query can have ended by now.
   if (after_wake) after_wake();
 }
 
-void QueryState::WakeAll(Whom whom) noexcept {
+void QueryState::WakeAll(Whom whom, std::size_t more) noexcept {
   auto state = wake_state_.load();
   while (!(state & 1)) {
     if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
@@ -1556,7 +1557,7 @@ void QueryState::WakeAll(Whom whom) noexcept {
   }
   std::unique_lock lock(runtime_->mutex);
   wake_state_.fetch_add(2);
-  runtime_->WakeLocked(*this, SIZE_MAX, whom);
+  runtime_->WakeLocked(*this, SIZE_MAX, whom, more);
   runtime_->PumpTasksLocked(lock);
 }
 

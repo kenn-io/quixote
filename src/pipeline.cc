@@ -780,6 +780,8 @@ struct GroupOutput {
 // Set by a step that did not wake the others, because nothing that they can wait for has changed. The loop over the stages takes
 // it, see MakePipeline. And see OweWake().
 thread_local bool owes_wake = false;
+// Set by a step that waits and has rows that nobody else can take on. Then the context does not rest, see QueryState::WakeBusy.
+thread_local bool has_own_rows = false;
 
 // The text columns of which `plan` can do with the numbers of dictionary entries, if it reads rows with so many `columns`. Its conditions
 // get the same columns, so they have to do with the numbers, too. `accepted` is OutputState::accepts_coded_text.
@@ -1657,6 +1659,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (slot == SIZE_MAX || full) {
           ordered_waiting_ = true;
           if (output_->batch) return output_->BlockProducer();
+          has_own_rows = HasOwnRows(index);
           return InvokeResult::Waiting;
         }
       }
@@ -1668,7 +1671,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        resumes = keeps_rows ? texts_->own[index].count > 0 : !locals_[index].apart.empty();
+        resumes = HasOwnRows(index);
         if (!resumes) work = Acquire<spillable>(query, index, remaining, wake_after_lock);
         else if (!keeps_rows) work = NextApart(locals_[index]);
         if (resumes && keeps_rows ? !TakeOwnRows(index) : !work) {
@@ -1679,6 +1682,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             ordered_waiting_ = true;
             return output_->BlockProducer();
           }
+          has_own_rows = resumes;
           return texts_ && std::exchange(texts_->output_blocked, false) ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
         }
         if (keeps_rows) {
@@ -2098,7 +2102,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (spillable && collects_numbers_ && groups_[index].state && spill_->memory.size() >= GroupHeadroom() / 6)
       if ((collected = groups_[index].state->RoomForCollected(CollectedWidth() * spill_->input_rows, spill_->input_rows)))
         collected->more += groups_[index].key_storage->NextBlock();
-    bool wake_all = false;
+    bool wake_all = false, wake_one = false;
     {
       StateLock lock(*this);
       if (spillable && collects_numbers_) spill_->collected[index] = collected;
@@ -2252,7 +2256,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (locals_[index].apart.empty()) --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-      if ((!scan_ && OthersMayWait()) || (eof_ && !active_)) wake_all = true;
+      if (eof_ && !active_) wake_all = true;
+      else if (!scan_ && OthersMayWait()) wake_one = true;
       else if (!scan_) owes_wake = true;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() && !distinct_ && !spillable &&
@@ -2267,6 +2272,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     if (wake_all) query.Wake();
+    else if (wake_one) query.WakeBusyAnd(1);
     else if (turn_moved) query.WakeBusy();
     return InvokeResult::Ready;
   }
@@ -3718,6 +3724,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   // Whether each context keeps the rows that it has taken from a table, until it has made batches of all of them.
   bool KeepsRows() const { return texts_ && !texts_->own.empty(); }
+  // Whether the context has taken rows that nobody else can take on. Called with mutex_ held, before the input has ended.
+  bool HasOwnRows(size_t index) const { return KeepsRows() ? texts_->own[index].count > 0 : !locals_[index].apart.empty(); }
 
   // How many of the next rows of a table an aggregate takes. Called with mutex_ held.
   uint64_t RowsInShare(size_t index, const Batch& input, uint64_t begin, uint64_t count) {
@@ -8703,6 +8711,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       stages.push_back({Timed(channel->op, [open](QueryState& query, size_t) { return open->Invoke(query); }), channel, begin});
       stages.back().parts = std::move(open);
     } else {
+      for (auto& branch : branches) branch.channel->union_above = stages.size();
       if (any_order) channel->ordered_output = false;
       stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     }
@@ -9074,10 +9083,12 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     OutputState* deferred_wake = nullptr;
     size_t blocked_hop_consumer = SIZE_MAX;
     bool asked_for_room = false;  // whether somebody waited for room when that stage was asked
+    bool is_blocked = false, own_rows = false;
+    uint64_t resting = 0, waiting = 0;  // The stages that have said so, as bits. With more than 64 of them nobody rests.
     const auto go_up_to = [&](size_t stage) { while (!visits.empty() && stage >= visits.back().end) visits.pop_back(); };
     auto flush_deferred = [&] {
       if (deferred_wake) {
-        if (deferred_wake->has_batch.load(std::memory_order_acquire)) query.Wake();
+        if (deferred_wake->has_batch.load(std::memory_order_acquire)) query.WakeBusyAnd(1);
         deferred_wake = nullptr;
       }
     };
@@ -9131,6 +9142,11 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         const UseOfRows use(query, stage);
         return invoke(query, visits.empty() ? index : visits.back().seat);
       }();
+      if (result == InvokeResult::Resting || result == InvokeResult::Waiting) {
+        (result == InvokeResult::Resting && i < 64 ? resting : waiting) |= i < 64 ? uint64_t{1} << i : ~uint64_t{0};
+        result = InvokeResult::Waiting;
+      }
+      own_rows |= std::exchange(has_own_rows, false);
       flush_deferred();
       owes |= TakeOwedWake();
       if (stage.producer) result = stage.producer->Publish(query, result);
@@ -9152,7 +9168,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const bool will_hop = result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
           hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
           !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index);
-      if (stage_done || (published && !will_hop)) query.Wake();
+      if (stage_done) query.Wake();
+      else if (published && !will_hop) query.WakeBusyAnd(1);
       if (will_hop) {
         ++hops;
         deferred_wake = stage.output.get();
@@ -9167,6 +9184,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (query.IsTerminal()) return InvokeResult::Cancelled;
       const bool blocked = result == InvokeResult::OutputBlocked;
       if (blocked && !visits.empty()) visits.back().blocked = true;
+      is_blocked |= blocked;
       if (stage.output->consumer != SIZE_MAX && stage.output->has_batch.load(std::memory_order_acquire) &&
           !query.HasOutstandingIO(index)) {
         const bool asked = stage.output->consumer == blocked_hop_consumer;
@@ -9207,7 +9225,13 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (stage.parts && result == InvokeResult::Waiting) visits.push_back({&stage, i, i, index, true, false});
     }
     flush_deferred();
-    return InvokeResult::Waiting;
+    if (!resting || is_blocked || own_rows) return InvokeResult::Waiting;
+    // The stages that take the rows of a resting one only wait for these. Any other can wait for the turn of its rows, or have a part of a
+    // file that nobody else reads. WakeBusy() has to reach those.
+    const auto above = [&](size_t stage) { const auto& rows = *(*stages)[stage].output; return std::min(rows.consumer, rows.union_above); };
+    for (auto left = resting; left; left &= left - 1)
+      for (auto up = above(std::countr_zero(left)); up < 64; up = above(up)) waiting &= ~(uint64_t{1} << up);
+    return waiting ? InvokeResult::Waiting : InvokeResult::Resting;
   };
   return {[turn = std::move(turn), owes = false](QueryState& query, std::size_t index) mutable {
     bool passes = false;
@@ -9219,7 +9243,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     if (owes && (!back || RunsAStep())) {
       owes = false;
       if (back) owes_wake = true;
-      else if (passes || result == InvokeResult::Ready) query.Wake();
+      else if (passes || result == InvokeResult::Ready) query.WakeBusyAnd(1);
     }
     return result;
   }, limit, false, std::move(cancel)};
