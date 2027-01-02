@@ -1156,7 +1156,8 @@ void Texts() {
   few.Add("x", Type::Float64, [](size_t r) { return R(static_cast<double>(r)); });
   few.Add("n", Type::Int64, [](size_t) { return null; });
   CHECK(Values(few.Query("SELECT max(length(x::VARCHAR)) FROM t", 40 << 10)) == std::vector<Cell>{5});
-  CHECK(Values(few.Query("SELECT count(n::VARCHAR) FROM t", 10 << 10)) == std::vector<Cell>{0});
+  // Room for the longest number in each row would take 10 KiB more.
+  CHECK(Values(few.Query("SELECT count(n::VARCHAR) FROM t", 12 << 10)) == std::vector<Cell>{0});
   const auto empty = "SELECT count(*) FROM t WHERE strftime('1970-01-01'::DATE + k, '" + repeat("%Z", 4096) + "') = ''";
   CHECK(Values(few.Query(empty, 1 << 20)) == std::vector<Cell>{512});
 }

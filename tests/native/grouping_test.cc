@@ -1231,34 +1231,90 @@ void DenseCountsNeedEnoughGroups() {
   }
 }
 
-// The arrays have no place for a NULL key, which is a group of its own beside zero.
-void DenseCountsNeverTakeANullKey() {
+// The arrays have no place for NULL. Its group lies beside them and goes wherever they go: into the arrays of another
+// context, into a hash table, to disk and into the result.
+void DenseCountsKeepNullBesideThem() {
   using namespace quixote::detail;
-  const Schema schema{{{"k", Type::Int64, true}}};
-  for (const bool count : {false, true}) {
-    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{});
-    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  const Schema schema{{{"k", Type::Int64, true}, {"v", Type::Int64, true}}};
+  using Counts = std::map<std::optional<int64_t>, int64_t>;
+  for (const size_t contexts : {1, 64}) for (const int aggregates : {0, 1, 2}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, aggregates == 0 ? std::vector<Expr>{} :
+        std::vector<Expr>{aggregates == 1 ? CountRows() : Col("v").Count()});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
     BudgetResource resource(budget);
     KernelScratch scratch(&resource);
-    GroupState groups(&resource, plan, &resource);
-    const auto add = [&](const std::vector<Cell>& keys) {
-      const auto batch = FixtureBatch(schema, {keys});
-      auto column = Columns(batch)[0];
-      if (std::ranges::none_of(keys, [](const Cell& key) { return !key; })) column.validity = {};
-      if (groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, 8 << 20, 1)) return true;
-      AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
+    Counts expected;
+    // Each `nulls`th key is NULL, and so is each third value. Returns whether the arrays took the rows.
+    const auto add = [&](GroupState& to, int64_t rows, int64_t step, int64_t nulls, bool every_other_row = false) {
+      std::vector<Cell> keys, values;
+      std::vector<uint32_t> chosen;
+      for (int64_t i = 0; i < rows; ++i) {
+        keys.push_back(nulls && i % nulls == nulls - 1 ? Cell{} : Cell{i * 607 % rows * step});
+        values.push_back(i % 3 == 2 ? Cell{} : Cell{1});
+        if (every_other_row && i % 2) continue;
+        chosen.push_back(static_cast<uint32_t>(i));
+        expected[keys.back()] += aggregates == 2 && i % 3 == 2 ? 0 : 1;
+      }
+      const auto batch = FixtureBatch(schema, {std::move(keys), std::move(values)});
+      const Selection selection = every_other_row ? Selection(chosen) : Selection{};
+      if (to.AccumulateDense(Columns(batch), 0, rows, selection, 16 << 20, contexts)) return true;
+      AccumulateGroups(scratch, plan, Columns(batch), 0, rows, selection, to);
       return false;
     };
-    // The one with the NULL is smaller than the first, which has too few groups for its range.
-    CHECK(!add({280'000, 5, 270'000}));
-    CHECK(!add({{}, 0}));
-    std::vector<Cell> many;
-    for (int64_t i = 0; i < 1200; ++i) many.push_back(i * 233);
-    CHECK(!add(many));
-    CHECK(groups.size() == 3 + 2 + 1199 && !groups.DistinctWords());
-    const auto rows = SortedRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())}));
-    CHECK(std::ranges::count_if(rows, [](const auto& row) { return !row[0]; }) == 1);
-    if (count) CHECK(std::ranges::find(rows, std::vector<Cell>{0, 2}) != rows.end());
+    const auto states = [&] {
+      expected.clear();
+      std::vector<std::unique_ptr<GroupState>> all;
+      for (int i = 0; i < 4; ++i) all.push_back(std::make_unique<GroupState>(&resource, plan, &resource));
+      auto& wide = *all[0];
+      CHECK(add(wide, 6007, 40, 100) && add(wide, 3001, 40, 0) && add(wide, 50, 1, 1) && add(wide, 3001, 40, 5, true));
+      // Only NULLs need no arrays, and do not keep them from coming later.
+      CHECK(!add(*all[1], 50, 1, 1) && !add(*all[1], 60, 1, 1, true) && all[1]->size() == 1);
+      CHECK(add(*all[1], 3001, 7, 50) && all[1]->DistinctWords());
+      CHECK(!add(*all[2], 70, 1, 1));
+      CHECK(add(*all[3], 3001, 7, 0));
+      return all;
+    };
+    const auto check = [&](const std::vector<Batch>& batches) {
+      Rows rows;
+      for (const auto& [key, count] : expected) rows.push_back(aggregates ? std::vector<Cell>{key, count} : std::vector<Cell>{key});
+      CHECK(SortedRows(Table::FromBatches(plan.schema, batches)) == rows);
+    };
+    {
+      const auto all = states();
+      auto& target = *all[0];
+      const auto merge = [](GroupState& to, const GroupState& from) {
+        CHECK(to.CoversDistinct(from));
+        to.MergeDistinctWords(from, 0, 100);
+        to.MergeDistinctWords(from, 100, to.DistinctWords() - 100);
+      };
+      // The first one of these has each key of the other, but no NULL before.
+      CHECK(all[3]->size() == 3001);
+      merge(*all[3], *all[1]);
+      CHECK(all[3]->size() == 3002 && all[3]->DistinctRows(0, all[3]->DistinctWords()) == 3002);
+      merge(target, *all[3]);
+      CHECK(target.FitsDense(*all[2]));
+      target.AddToDense(*all[2]);
+      const auto words = target.DistinctWords();
+      CHECK(target.size() == expected.size() && target.DistinctRows(0, 9) + target.DistinctRows(9, words - 9) == target.size());
+      check({target.EmitDistinct(budget, 0, 9), target.EmitDistinct(budget, 9, words - 9)});
+    }
+    {
+      const auto all = states();
+      for (const auto& state : all) state->MaterializeDistinct();
+      for (size_t i = 1; i < all.size(); ++i) all[0]->Merge(*all[i], 0, all[i]->size());
+      CHECK(!add(*all[0], 50, 3, 7));
+      check({ReduceGroups(budget, &resource, plan, *all[0], 0, all[0]->size())});
+    }
+    {
+      const auto all = states();
+      GroupState read(&resource, plan, &resource), aside(&resource, plan, &resource);
+      all[0]->PutAside(aside);
+      CHECK(!all[0]->size());
+      for (const auto* state : {&aside, all[1].get(), all[2].get(), all[3].get()})
+        for (size_t position = 0; position < state->SpillExtent();)
+          read.MergePartials(state->EncodePartials(budget, GroupState::SpillSchema(plan), position, 5000, 1 << 16));
+      check({ReduceGroups(budget, &resource, plan, read, 0, read.size())});
+    }
   }
 }
 
@@ -1320,8 +1376,7 @@ void DenseCountsTakeAHashTable() {
     keys.validity = {};
     CHECK(dense.AccumulateDense({&keys, 1}, 0, batch.num_rows(), {}, 8 << 20, contexts));
     // The array starts at zero and has 2^18 places.
-    for (const std::vector<Cell>& outside : {std::vector<Cell>{5000, {}}, {-1}, {1 << 18}})
-      CHECK(!dense.FitsDense(*hashed(outside, 1)));
+    for (const int64_t outside : {-1, 1 << 18}) CHECK(!dense.FitsDense(*hashed({5000, outside}, 1)));
     const auto few = hashed({5001, 262143, 0}, 65535);
     CHECK(dense.FitsDense(*few));
     dense.AddToDense(*few);
@@ -2136,7 +2191,7 @@ void IdleMergeContextSleeps() {
   Session session(runtime, 24 << 20);
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   std::vector<Cell> keys;
-  for (int64_t i = 0; i < 32768; ++i) keys.push_back(i);
+  for (int64_t i = 0; i < 32768; ++i) keys.push_back(i << 20);  // Too far apart for arrays.
   auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
   auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
   auto output = std::make_shared<OutputState>();
@@ -4128,38 +4183,45 @@ class FailingResource final : public std::pmr::memory_resource {
 // they are.
 void CountsStayWithoutMemoryForATable() {
   using namespace quixote::detail;
-  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
   const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
   BudgetResource resource(budget);
-  std::vector<Cell> keys;
-  for (int64_t i = 0; i < 3000; ++i) keys.push_back(i % 1000);
-  const auto input = FixtureBatch(schema, {keys});
-  auto column = Columns(input)[0];
-  column.validity = {};
-  size_t failures = 0;
-  for (size_t fail_at = 1;; ++fail_at) {
-    FailingResource failing(&resource);
-    GroupState groups(&failing, plan, &resource);
-    CHECK(groups.AccumulateDense({&column, 1}, 0, input.num_rows(), {}, 1 << 20, 64));
-    const auto words = groups.DistinctWords();
-    CHECK(words && groups.size() == 1000);
-    failing.allocations = 0;
-    failing.fail_at = fail_at;
-    bool failed = false;
-    try { groups.MaterializeDistinct(); }
-    catch (const EngineError&) { failed = true; }
-    failing.fail_at = SIZE_MAX;
-    if (failed) {
-      ++failures;
-      CHECK(groups.DistinctWords() == words && groups.size() == 1000);
-      groups.MaterializeDistinct();
+  // With 400, the keys lie in several blocks of counters, each of which has a list of the keys that came again.
+  for (const int64_t step : {1, 400}) {
+    // One to four rows for each of 1,000 groups, and one of these is that of NULL.
+    std::vector<Cell> keys;
+    std::map<Cell, uint64_t> expected;
+    for (int64_t i = 0; i < 4000; ++i)
+      if (const auto group = i % 1000; i / 1000 <= group % 4) ++expected[keys.emplace_back(group == 7 ? Cell{} : Cell{group * step})];
+    const auto input = FixtureBatch(schema, {keys});
+    const auto column = Columns(input)[0];
+    size_t failures = 0;
+    for (size_t fail_at = 1;; ++fail_at) {
+      FailingResource failing(&resource);
+      GroupState groups(&failing, plan, &resource);
+      CHECK(groups.AccumulateDense({&column, 1}, 0, input.num_rows(), {}, 8 << 20, 64));
+      const auto words = groups.DistinctWords();
+      CHECK(words && groups.size() == 1000);
+      failing.allocations = 0;
+      failing.fail_at = fail_at;
+      bool failed = false;
+      try { groups.MaterializeDistinct(); }
+      catch (const EngineError&) { failed = true; }
+      failing.fail_at = SIZE_MAX;
+      if (failed) {
+        ++failures;
+        CHECK(groups.DistinctWords() == words && groups.size() == 1000);
+        groups.MaterializeDistinct();
+      }
+      CHECK(!groups.DistinctWords() && groups.size() == 1000);
+      std::map<Cell, uint64_t> counts;
+      for (size_t id = 0; id < groups.size(); ++id) counts[groups.Valid(id)[0] ? Cell{groups.Key(id)[0]} : Cell{}] = groups.accumulators()[id].count;
+      CHECK(counts == expected);
+      if (!failed) break;
     }
-    CHECK(!groups.DistinctWords() && groups.size() == 1000);
-    for (size_t id = 0; id < groups.size(); ++id) CHECK(groups.Valid(id)[0] && groups.accumulators()[id].count == 3);
-    if (!failed) break;
+    CHECK(failures > 0);
   }
-  CHECK(failures > 0);
 }
 
 // A context that runs out of memory while it adds groups to a partition can
@@ -5558,7 +5620,7 @@ int main(int argc, char** argv) {
     RUN(DenseCountsGrowWithTheRange());
     RUN(DenseCountsStayNarrow());
     RUN(DenseCountsNeedEnoughGroups());
-    RUN(DenseCountsNeverTakeANullKey());
+    RUN(DenseCountsKeepNullBesideThem());
     RUN(DenseCountsNeverTakeALargeCount());
     RUN(DenseCountsTakeAHashTable());
     RUN(DenseCountsListTheRowsOfAHashTable());
