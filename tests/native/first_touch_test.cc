@@ -17,18 +17,19 @@ std::vector<size_t> Offsets(size_t step, size_t bytes) {
 void TouchesEachPage() {
   CHECK(FirstTouch::Steps(1) == 2);
   CHECK(Offsets(0, 1) == std::vector<size_t>{0});
-  CHECK(Offsets(1, 1) == std::vector<size_t>{0});
+  CHECK(Offsets(1, 1).empty());
 
-  // One byte more than 4 MiB: a page in each of three large ones, then the page of the last byte, then what is before it.
+  // One byte more than 4 MiB: a page in each of three large ones, then what is left of each block from the end.
   constexpr size_t kBytes = (size_t{4} << 20) + 1;
   CHECK(FirstTouch::Steps(kBytes) == 3 + 65);
   CHECK(Offsets(0, kBytes) == std::vector<size_t>{0});
   CHECK(Offsets(1, kBytes) == std::vector<size_t>{2097152});
   CHECK(Offsets(2, kBytes) == std::vector<size_t>{4194304});
-  CHECK(Offsets(3, kBytes) == std::vector<size_t>{4194304});
+  CHECK(Offsets(3, kBytes).empty());  // The last block has only the page of the last byte.
   CHECK(Offsets(4, kBytes).front() == 4194304 - 65536);
+  CHECK(Offsets(67, kBytes).front() == 4096);
   std::vector<int> visits(1025);
-  for (size_t step = 3; step < 68; ++step)
+  for (size_t step = 0; step < 68; ++step)
     for (const auto offset : Offsets(step, kBytes)) {
       CHECK(offset % 4096 == 0);
       ++visits.at(offset / 4096);

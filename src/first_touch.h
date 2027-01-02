@@ -33,7 +33,7 @@ class FirstTouch {
       });
   }
 
-  // First one page in each 2 MiB, as the system may give all of these at once. Then all pages in blocks, the last
+  // First one page in each 2 MiB, as the system may give all of these at once. Then the others in blocks, the last
   // block first.
   static constexpr size_t Steps(size_t bytes) noexcept { return Parts(bytes, kLargePage) + Parts(bytes, kBlock); }
   template <class Visit>
@@ -41,7 +41,8 @@ class FirstTouch {
     const auto large = Parts(bytes, kLargePage);
     if (step < large) return visit(step * kLargePage);
     const auto block = (Steps(bytes) - 1 - step) * kBlock;
-    for (auto offset = block; offset < std::min(block + kBlock, bytes); offset += kPage) visit(offset);
+    for (auto offset = block; offset < std::min(block + kBlock, bytes); offset += kPage)
+      if (offset % kLargePage) visit(offset);
   }
 
  private:
