@@ -17,8 +17,6 @@ namespace quixote::detail {
 std::shared_ptr<const BoundExpr> OnColumn(std::shared_ptr<const BoundExpr> condition);
 // Whether that works for a comparison of this value with a constant that is not too far away.
 bool ConvertsColumn(const BoundExpr& value);
-// The least and the greatest value that a column has, or nothing if that is not known for sure.
-using ColumnBounds = std::function<std::optional<std::pair<int64_t, int64_t>>(size_t column)>;
 // The same for each comparison in a condition that can fail, if the conversion cannot fail for any value between the bounds:
 // second * 1000 of a BIGINT that has the seconds of a year.
 std::shared_ptr<const BoundExpr> OnColumn(const std::shared_ptr<const BoundExpr>& condition, const ColumnBounds& bounds);

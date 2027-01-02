@@ -63,6 +63,7 @@ struct JoinInputs {
   Position pos{};
   bool was_full = false;  // written as FULL JOIN; WHERE needs fewer of its rows
   bool asof = false;
+  bool unmatched = false;  // Of a LEFT or RIGHT JOIN only the rows without a match are left, see LeavesUnmatched.
   std::optional<Query> joined;
   // The columns as the join made them. PlanUnnestJoin gives those of the relation other names and another order.
   std::vector<ColumnRef> columns;
@@ -1555,7 +1556,13 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
   if (source.asof) return PlanAsofJoin(st, std::move(source));
   Relation left = source.inputs[0], right = source.inputs[1];
   const struct { JoinType join_type; Position pos; } ref{*source.type, source.pos};
+  const auto executed = !source.unmatched ? ref.join_type : ref.join_type == JoinType::Left ? JoinType::LeftAnti : JoinType::RightAnti;
+  // A column of a side in the rows of the join, by itself or in another expression.
+  const auto value = [&](const ColumnRef& c, bool of_right) {
+    return source.unmatched && of_right == (ref.join_type == JoinType::Left) ? LitNull(c.type) : Col(c.physical);
+  };
   const auto remember = [&](Relation out) {
+    if (source.unmatched) return out;  // Further conditions stay above it.
     source.joined = out.query;
     source.columns = out.columns;
     out.inputs = std::make_shared<const JoinInputs>(std::move(source));
@@ -1602,9 +1609,9 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
     }
     left.query = left.query.Select(std::move(lproj));
     right.query = right.query.Select(std::move(rproj));
-    Query joined = KeepLeft(st, left.query, right.query, ref.join_type)
-        ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type))
-        : left.query.Join(right.query, lkeys, rkeys, ref.join_type);
+    Query joined = KeepLeft(st, left.query, right.query, executed)
+        ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(executed))
+        : left.query.Join(right.query, lkeys, rkeys, executed);
     if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
       // Semi and anti joins output only the left input; there is no merged key.
       std::vector<Expr> left_only;
@@ -1625,8 +1632,13 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
       const auto& lc = left.columns[up.l_idx];
       const auto& rc = right.columns[up.r_idx];
       std::string merged_p = source.columns.empty() ? st.FreshCol("__c") : source.columns[out_cols.size()].physical;
-      Expr l_cast = lc.untyped_null ? RewriteUntypedNullExpr(BareNullOf(lc), up.common) : SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
-      Expr r_cast = rc.untyped_null ? RewriteUntypedNullExpr(BareNullOf(rc), up.common) : SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
+      const auto converted = [&](const ColumnRef& c, bool of_right) {
+        auto column = value(c, of_right);
+        if (!c.untyped_null) return SqlCast(std::move(column), c.type, up.common, ref.pos);
+        // An anti join has no column of the other side.
+        return detail::ExprAccess::Get(column).op == detail::Op::TypedNull ? LitNull(up.common) : RewriteUntypedNullExpr(BareNullOf(c), up.common);
+      };
+      Expr l_cast = converted(lc, false), r_cast = converted(rc, true);
       const bool merged_untyped = lc.untyped_null && rc.untyped_null;
       std::vector<size_t> merged_params;
       if (merged_untyped) {
@@ -1650,14 +1662,14 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
       auto c = left.columns[i];
       if (left_nulls) c.nullable = true;
       if (l_used.count(i)) c.hidden = true;
-      out_proj.push_back(Col(c.physical));
+      out_proj.push_back(value(c, false).Alias(c.physical));
       out_cols.push_back(std::move(c));
     }
     for (size_t i = 0; i < right.columns.size(); ++i) {
       auto c = right.columns[i];
       if (right_nulls) c.nullable = true;
       if (r_used.count(i)) c.hidden = true;
-      out_proj.push_back(Col(c.physical));
+      out_proj.push_back(value(c, true).Alias(c.physical));
       out_cols.push_back(std::move(c));
     }
     return remember({joined.Select(std::move(out_proj)), std::move(out_cols)});
@@ -1733,7 +1745,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
   std::optional<Expr> res_expr;
   if (!res_terms.empty()) res_expr = FoldBalanced(std::move(res_terms), &Expr::And);
   if (eqs.empty() && !res_expr) res_expr = Lit(true);
-  const auto type = eqs.empty() && ref.join_type == JoinType::Inner ? JoinType::Cross : ref.join_type;
+  const auto type = eqs.empty() && ref.join_type == JoinType::Inner ? JoinType::Cross : executed;
 
   // Without keys, the order matters even more: the input kept in memory cannot spill. And then nothing drops a row before the join tests it, so a
   // RIGHT JOIN is as free as one of all pairs.
@@ -1749,9 +1761,9 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
   }
   std::vector<Expr> clean;
   clean.reserve(combined.size());
-  for (const auto& c : combined) clean.push_back(Col(c.physical));
+  for (size_t i = 0; i < combined.size(); ++i) clean.push_back(value(combined[i], i >= left.columns.size()).Alias(combined[i].physical));
   Relation out{joined.Select(std::move(clean)), std::move(combined)};
-  if (!st.inferred_params && plain_keys && !res_expr &&
+  if (!st.inferred_params && plain_keys && !res_expr && !source.unmatched &&
       (ref.join_type == JoinType::Left || ref.join_type == JoinType::Right)) {
     if (ref.join_type == JoinType::Right) {
       std::swap(left, right);
@@ -1808,20 +1820,20 @@ void CollectColumns(const detail::ExprNode& node, std::set<std::string>& names) 
   for (const auto& field : node.fields) CollectColumns(*field.second, names);
 }
 
-// What an expression can be in a row where the columns in `nulls` are null. For one that is not Boolean,
-// `yes` and `no` both stand for any value. Whatever is not known here can be anything.
+// What an expression can be in a row where the columns in `nulls` are null, and those in `values` are not. For one that is not
+// Boolean, `yes` and `no` both stand for any value. Whatever is not known here can be anything.
 struct Outcomes {
   bool yes = true, no = true, null = true;
 };
-Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string>& nulls) {
+Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string>& nulls, const std::set<std::string>& values = {}) {
   detail::CheckStack();
   using detail::Op;
   constexpr Outcomes kNull{false, false, true};
-  const auto of = [&](const auto& operand) { return operand ? OutcomesWithNulls(*operand, nulls) : Outcomes{}; };
+  const auto of = [&](const auto& operand) { return operand ? OutcomesWithNulls(*operand, nulls, values) : Outcomes{}; };
   const auto is_null = [](const Outcomes& o) { return !o.yes && !o.no; };
   const auto left = of(e.left), right = of(e.right);
   switch (e.op) {
-    case Op::Column: return nulls.contains(e.name) ? kNull : Outcomes{};
+    case Op::Column: return nulls.contains(e.name) ? kNull : Outcomes{true, true, !values.contains(e.name)};
     case Op::TypedNull: return kNull;
     case Op::Literal: return e.type == Type::Boolean ? Outcomes{e.value != 0, e.value == 0, false} : Outcomes{true, true, false};
     case Op::Alias: return left;
@@ -1889,6 +1901,33 @@ void KeepNames(std::vector<ColumnRef>& columns, const std::vector<ColumnRef>& kn
     if (const auto at = place(c); at < known.size()) take(c, known[at]);
 }
 
+// Whether `conditions`, which stay above an outer join, leave only those of its rows that have no match, as in
+// `a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL`. An anti join gives these without making a row for each match first. `other` is the side whose
+// columns are null in them. In a row with a match, a column of it is not null if it has no nulls at all, or if ON would not be true for a null.
+// Nobody may miss an error then: of ON, which no longer sees each pair, of the other side, whose columns nobody reads any more, and of a
+// condition that a row with a match would have met.
+bool LeavesUnmatched(PlannerState& st, const Relation& rel, const JoinInputs& source, size_t other, std::span<const Expr> conditions) {
+  std::set<std::string> reads, values;
+  for (const auto& c : conditions) CollectColumns(detail::ExprAccess::Get(c), reads);
+  std::vector<Expr> on;
+  for (const auto& c : source.on) on.push_back(BindCondition(st, c, rel.columns));
+  const auto& input = source.inputs[other];
+  for (const auto& c : input.columns)
+    if (reads.contains(c.physical) &&
+        (detail::QueryAccess::HasNoNulls(input.query, c.physical) ||
+         std::ranges::any_of(on, [&](const Expr& e) { return !OutcomesWithNulls(detail::ExprAccess::Get(e), {c.physical}).yes; })))
+      values.insert(c.physical);
+  for (const auto& name : source.using_columns) {
+    const auto *key = ResolveColumn(input.columns, "", name, source.pos), *partner = ResolveColumn(source.inputs[1 - other].columns, "", name, source.pos);
+    if (key->type != partner->type) return false;  // One of the two is cast, and that can fail.
+    values.insert(key->physical);
+  }
+  const auto safe = [&](const Expr& e) { return IsNonThrowingBound(rel.columns, e, detail::Overflow::MayHide); };
+  // Each condition sees the rows that those before it leave. So those after the one that decides have never seen a match.
+  const auto decides = std::ranges::find_if(conditions, [&](const Expr& e) { return !OutcomesWithNulls(detail::ExprAccess::Get(e), {}, values).yes; });
+  return decides != conditions.end() && std::all_of(conditions.begin(), decides + 1, safe) && std::ranges::all_of(on, safe) && !CanFailInside(input.query);
+}
+
 // A condition goes below the join `rel` where that gives the same rows and no new error. Those in `later`
 // still have to hold further up, so they only tell which rows the join need not keep. An outer join
 // that keeps none becomes inner joins, which hold the conditions themselves.
@@ -1939,6 +1978,7 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     }
   }
 
+  std::vector<Expr> bound_above;
   for (size_t i = 0; i < preds.size(); ++i) {
     std::set<std::string> reads;
     CollectColumns(detail::ExprAccess::Get(bound[i]), reads);
@@ -1959,6 +1999,7 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     const size_t side = fits(0) || (opens && safe) ? 0 : fits(1) ? 1 : 2;
     if (side == 2) {
       above.push_back(std::move(preds[i]));
+      bound_above.push_back(bound[i]);
       continue;
     }
     ForEachColumn(preds[i], [&](ExprAst& c) {
@@ -1967,6 +2008,16 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
     below[side].push_back(std::move(preds[i]));
   }
 
+  if (const size_t other = keeps[0] ? 1 : 0; keeps[0] != keeps[1] && !source.asof && LeavesUnmatched(st, rel, source, other, bound_above)) {
+    source.unmatched = true;
+    // `b.k IS NULL` holds for all of these rows. One that can fail has to be tested all the same.
+    std::vector<ExprAst> open;
+    for (size_t i = 0; i < above.size(); ++i) {
+      const auto now = OutcomesWithNulls(detail::ExprAccess::Get(bound_above[i]), columns[other]);
+      if (now.no || now.null || !IsNonThrowingBound(rel.columns, bound_above[i], detail::Overflow::MayHide)) open.push_back(std::move(above[i]));
+    }
+    above = std::move(open);
+  }
   if (opens) {
     // The same as if the query had JOIN here, so the tables of both sides can be joined in any order.
     JoinInputs inner;

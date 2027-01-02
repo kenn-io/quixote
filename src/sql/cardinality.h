@@ -33,6 +33,8 @@ struct QueryStats {
   // The least and the greatest value of an output column, if it comes from a file and holds whole numbers or dates.
   // Filters are left out here too. Only known if the plan filters and selects columns, and does nothing else.
   std::vector<std::optional<std::pair<double, double>>> col_range;
+  // Of a table in memory: how many rows that stand together have the same value on average, such as the lines of an order. Known like the range.
+  std::vector<std::optional<double>> col_run;
   // About how many different values an output column has at most, as far as somebody has counted or knows its bounds: as many as there are
   // rows if it has many. Nobody knows it of computed values. See NdvOfKeys for what it says about a join.
   std::vector<std::optional<double>> col_most;

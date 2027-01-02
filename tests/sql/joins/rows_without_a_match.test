@@ -1,0 +1,244 @@
+# LEFT JOIN ... WHERE key IS NULL keeps the rows that have no match. The columns of the other side are NULL of their own type in them.
+# Which of these statements are planned as an anti join is in tests/native/join_plans_test.cc.
+
+statement ok
+CREATE TABLE a AS SELECT * FROM (VALUES (1::BIGINT, 1::BIGINT), (2, 0), (3, NULL), (4, 7), (4, 7), (NULL, 2)) AS v(k, x)
+
+statement ok
+CREATE TABLE b AS SELECT * FROM (VALUES (1::BIGINT, 0::BIGINT, 'p', 1.5), (1, 3, 'q', NULL), (2, NULL, 'r', 2.5), (NULL, 3, 's', 3.5), (5, 5, NULL, 4.5)) AS v(k, y, t, d)
+
+query
+SELECT * FROM a LEFT JOIN b AS b(other, y, t, d) ON a.k = other WHERE other IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  x int64  other int64  y int64  t utf8  d decimal128(2, 1)
+3        NULL     NULL         NULL     NULL    NULL
+4        7        NULL         NULL     NULL    NULL
+4        7        NULL         NULL     NULL    NULL
+NULL     2        NULL         NULL     NULL    NULL
+
+query
+SELECT * FROM b AS b(other, y, t, d) RIGHT JOIN a ON a.k = other WHERE other IS NULL ORDER BY a.k NULLS LAST
+----
+other int64  y int64  t utf8  d decimal128(2, 1)  k int64  x int64
+NULL         NULL     NULL    NULL                3        NULL
+NULL         NULL     NULL    NULL                4        7
+NULL         NULL     NULL    NULL                4        7
+NULL         NULL     NULL    NULL                NULL     2
+
+query
+SELECT a.k, coalesce(b.y, 9) AS y, b.y + a.x AS s, b.t || 'x' AS t, b.t IS NULL AS no_text, typeof(b.t) AS type, CASE WHEN b.d > 1 THEN 1 ELSE 2 END AS c
+FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL AND a.x > 2 ORDER BY 1
+----
+k int64  y int64  s int64  t utf8  no_text boolean  type utf8  c int64
+4        9        NULL     NULL    true             VARCHAR    2
+4        9        NULL     NULL    true             VARCHAR    2
+
+query
+SELECT count(*) AS n, count(b.y) AS y, count(a.x) AS x, sum(b.y)::BIGINT AS s, max(b.t) AS t, min(b.d) AS d FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL
+----
+n int64  y int64  x int64  s int64  t utf8  d decimal128(2, 1)
+4        0        3        NULL     NULL    NULL
+
+query
+SELECT b.k, b.t, count(*) AS n FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL GROUP BY b.k, b.t
+----
+k int64  t utf8  n int64
+NULL     NULL    4
+
+# The key that USING merges is that of the side whose rows all stay.
+query
+SELECT *, b.k AS other FROM a LEFT JOIN b USING (k) WHERE b.k IS NULL ORDER BY k NULLS LAST
+----
+k int64  x int64  y int64  t utf8  d decimal128(2, 1)  other int64
+3        NULL     NULL     NULL    NULL                NULL
+4        7        NULL     NULL    NULL                NULL
+4        7        NULL     NULL    NULL                NULL
+NULL     2        NULL     NULL    NULL                NULL
+
+query
+SELECT k, x, y FROM b RIGHT JOIN a USING (k) WHERE b.k IS NULL ORDER BY k NULLS LAST
+----
+k int64  x int64  y int64
+3        NULL     NULL
+4        7        NULL
+4        7        NULL
+NULL     2        NULL
+
+# A row of b that the other part of ON leaves out is no match.
+query
+SELECT a.k, a.x, b.y FROM a LEFT JOIN b ON a.k = b.k AND b.y > 0 WHERE b.y IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  x int64  y int64
+2        0        NULL
+3        NULL     NULL
+4        7        NULL
+4        7        NULL
+NULL     2        NULL
+
+query
+SELECT a.k, a.x, b.y FROM a LEFT JOIN b ON a.k = b.k AND a.x > 0 WHERE b.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  x int64  y int64
+2        0        NULL
+3        NULL     NULL
+4        7        NULL
+4        7        NULL
+NULL     2        NULL
+
+query
+SELECT a.k, a.x, b.y FROM a LEFT JOIN b ON a.x < b.y WHERE b.y IS NULL ORDER BY a.k
+----
+k int64  x int64  y int64
+3        NULL     NULL
+4        7        NULL
+4        7        NULL
+
+query
+SELECT a.k, a.x FROM a LEFT JOIN b ON (a.k = b.k AND b.y = 0) OR (a.k = b.k AND b.y IS NULL) WHERE b.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  x int64
+3        NULL
+4        7
+4        7
+NULL     2
+
+# With a match, y can be NULL. So both kinds of rows stay.
+query
+SELECT a.k, a.x, b.k AS other, b.t FROM a LEFT JOIN b ON a.k = b.k WHERE b.y IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  x int64  other int64  t utf8
+2        0        2            r
+3        NULL     NULL         NULL
+4        7        NULL         NULL
+4        7        NULL         NULL
+NULL     2        NULL         NULL
+
+# NULL has a match here, and its k is NULL.
+query
+SELECT a.k, b.k AS other, b.t FROM a LEFT JOIN b ON a.k IS NOT DISTINCT FROM b.k WHERE b.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  other int64  t utf8
+3        NULL         NULL
+4        NULL         NULL
+4        NULL         NULL
+NULL     NULL         s
+
+query
+SELECT a.k, a.x, b.k AS other, b.y FROM a LEFT JOIN b ON a.k = b.k OR a.x + 1 = b.y WHERE b.k IS NULL ORDER BY a.k NULLS LAST, b.y
+----
+k int64  x int64  other int64  y int64
+3        NULL     NULL         NULL
+4        7        NULL         NULL
+4        7        NULL         NULL
+NULL     2        NULL         3
+
+# FULL JOIN also has the rows of b without a match, and one of them has no key.
+query
+SELECT a.k, a.x, b.k AS other, b.y FROM a FULL JOIN b ON a.k = b.k WHERE b.k IS NULL ORDER BY a.k NULLS LAST, a.x, b.y
+----
+k int64  x int64  other int64  y int64
+3        NULL     NULL         NULL
+4        7        NULL         NULL
+4        7        NULL         NULL
+NULL     2        NULL         NULL
+NULL     NULL     NULL         3
+
+query
+SELECT a.k, a.x, b.k AS other, b.y FROM a FULL JOIN b ON a.k = b.k WHERE b.k IS NULL AND a.x > 0 ORDER BY a.k NULLS LAST
+----
+k int64  x int64  other int64  y int64
+4        7        NULL         NULL
+4        7        NULL         NULL
+NULL     2        NULL         NULL
+
+statement ok
+CREATE VIEW seen AS SELECT k, y, t FROM b
+
+query
+SELECT a.k, v.t FROM a LEFT JOIN seen v ON a.k = v.k WHERE v.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  t utf8
+3        NULL
+4        NULL
+4        NULL
+NULL     NULL
+
+query
+WITH w AS (SELECT a.k, a.x, b.t FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL) SELECT w.k, w.t, u.x FROM w JOIN w u ON w.k = u.k ORDER BY 1
+----
+k int64  t utf8  x int64
+3        NULL    NULL
+4        NULL    7
+4        NULL    7
+4        NULL    7
+4        NULL    7
+
+# The columns that are NULL now belong to further joins.
+query
+SELECT a.k, b.k AS b, c.k AS c, d.k AS d FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN b c ON b.k = c.k LEFT JOIN b d ON a.k + 1 = d.k WHERE b.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  b int64  c int64  d int64
+3        NULL     NULL     NULL
+4        NULL     NULL     5
+4        NULL     NULL     5
+NULL     NULL     NULL     NULL
+
+query
+SELECT a.k, c.k AS c FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN b c ON a.k + 1 = c.k WHERE b.k IS NULL AND c.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  c int64
+3        NULL
+NULL     NULL
+
+query
+SELECT a.k, c.t FROM a LEFT JOIN b ON a.k = b.k, b c WHERE b.k IS NULL AND c.k = a.k - 2 ORDER BY 1, 2
+----
+k int64  t utf8
+3        p
+3        q
+4        r
+4        r
+
+query
+SELECT a.k, b.l, b.s FROM a LEFT JOIN (SELECT k, [y, k] AS l, {'t': t} AS s FROM b) b ON a.k = b.k WHERE b.k IS NULL AND a.k = 3
+----
+k int64  l list<item: int64>  s struct<t: utf8>
+3        NULL                 NULL
+
+# An error that a row with a match causes stays one.
+statement error Invalid
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND 10 // b.y > 1 WHERE b.k IS NULL
+----
+division by zero
+
+# DuckDB does not compute y, because it is NULL in all rows that stay.
+skipif duckdb
+statement error Invalid
+SELECT a.k, b.y FROM a LEFT JOIN (SELECT k, 10 // y AS y FROM b) b ON a.k = b.k WHERE b.k IS NULL
+----
+division by zero
+
+# The condition that leaves no row with a match can itself fail for one. A comparison with NULL decides nothing, so the division counts.
+skipif duckdb
+statement error Invalid
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE (b.y = NULL AND 10 // b.y = 2) OR b.k IS NULL
+----
+division by zero
+
+# The rows of a that are left have no key of b any more, and a later join compares that and not the key of a.
+query
+SELECT a.k, c.x FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN a c ON b.k = c.k WHERE b.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  x int64
+3        NULL
+4        NULL
+4        NULL
+NULL     NULL
+
+# No row without a match has x = 0. DuckDB divides by that of another one.
+skipif duckdb
+query
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL AND 10 // a.x > 1 ORDER BY 1
+----
+k int64
+NULL
