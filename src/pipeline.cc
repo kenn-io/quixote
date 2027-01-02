@@ -1145,6 +1145,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // Nobody needs more rows of the scan. Interrupts what the application reads for it.
   void StopScan() noexcept { if (scan_) scan_->RequestCancel(); }
   void CancelPoll() noexcept {
+    if (!input_->poll_source) return;
     std::shared_ptr<PollLease> lease;
     {
       std::lock_guard lock(mutex_);
@@ -3511,6 +3512,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       bound = true;
       return true;
     }
+    if (poll.failed) return false;
     if (poll.ended) {
       eof_ = true;
       return true;
@@ -3535,13 +3537,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       polled = input_->poll_source->PollNext(PollLease::MakeWake(lease));
     } catch (const EngineError& e) {
       lease->state.store(PollLease::kDone, std::memory_order_release);
+      const bool cancelled_stop = e.code() == ErrorCode::Cancelled && output_->stopped;
       {
         StateLock lock(*this);
         poll_->lease.reset();
         poll_->active = false;
-        if (e.code() == ErrorCode::Cancelled && output_->stopped) poll_->ended = true;
+        if (cancelled_stop) poll_->ended = true;
+        else poll_->failed = true;
       }
-      if (e.code() == ErrorCode::Cancelled && output_->stopped) {
+      if (cancelled_stop) {
         query.Wake();
         return InvokeResult::Ready;
       }
@@ -3551,6 +3555,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       StateLock lock(*this);
       poll_->lease.reset();
       poll_->active = false;
+      poll_->failed = true;
       throw;
     }
 
@@ -3561,6 +3566,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           StateLock lock(*this);
           poll_->lease.reset();
           poll_->active = false;
+          poll_->failed = true;
         }
         throw EngineError(ErrorCode::Type, "source batch schema changed");
       }
@@ -3571,6 +3577,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         StateLock lock(*this);
         poll_->lease.reset();
         poll_->active = false;
+        poll_->failed = true;
         throw;
       }
       {
@@ -3631,6 +3638,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       StateLock lock(*this);
       poll_->lease.reset();
       poll_->active = false;
+      if (expected == PollLease::kAbandonedEarly) poll_->failed = true;
     }
     if (expected == PollLease::kAbandonedEarly) {
       throw EngineError(ErrorCode::Invalid, "poll source returned pending without keeping or waking SourceWake");
@@ -6911,7 +6919,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   struct PollState {
     std::optional<Batch> batch;
     std::shared_ptr<PollLease> lease;
-    bool active = false, ended = false;
+    bool active = false, ended = false, failed = false;
   };
   std::shared_ptr<PollState> poll_;
   std::size_t table_index_ = 0, active_ = 0;

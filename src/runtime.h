@@ -102,6 +102,7 @@ struct PollLease {
   static SourceWake MakeWake(std::shared_ptr<PollLease> lease) noexcept;
   std::weak_ptr<QueryState> query;
   std::atomic<uint8_t> state{kInPoll};
+  std::atomic<bool> woken{false};
 };
 
 // Retires a PollLease on stage stop or cancellation. If the lease was in kWaiting,

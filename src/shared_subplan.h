@@ -37,7 +37,7 @@ struct SourceReplay {
   std::shared_ptr<PollLease> poll_lease_;
   uint64_t offset_ = 0;
   size_t begin_ = 0;
-  bool reading_ = false, eof_ = false;
+  bool reading_ = false, eof_ = false, poll_failed_ = false;
   std::atomic<bool> claimed_{false}, cancelled_{false};
 };
 

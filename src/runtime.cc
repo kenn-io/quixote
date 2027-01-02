@@ -1775,6 +1775,9 @@ void QueryState::EndExternalWaitAndWake() noexcept {
   if (after_wake) after_wake();
 }
 
+// RuntimeState::queries holds a shared_ptr<QueryState> until RunCleanup has cleared all
+// query teardown state (contexts, prepared pipeline, cancel hook, session) on an engine worker
+// thread, so even if a caller's temporary lock() outlives Phase::Done, no teardown runs here.
 void QueryState::FailFromExternalWait(std::exception_ptr error) noexcept {
   if (IsForkedChild()) return;
   {
@@ -2158,11 +2161,14 @@ SourceWake& SourceWake::operator=(SourceWake&& other) noexcept {
   lease_ = std::move(other.lease_);
   return *this;
 }
-SourceWake::operator bool() const noexcept { return lease_ != nullptr; }
+SourceWake::operator bool() const noexcept {
+  return lease_ != nullptr && !lease_->woken.load(std::memory_order_acquire);
+}
 
 void SourceWake::Wake() noexcept {
-  auto lease = std::move(lease_);
+  const auto& lease = lease_;
   if (!lease) return;
+  lease->woken.store(true, std::memory_order_release);
   uint8_t s = lease->state.load(std::memory_order_acquire);
   for (;;) {
     if (s == detail::PollLease::kInPoll) {
@@ -2196,8 +2202,14 @@ SourceWake::~SourceWake() {
       if (lease->state.compare_exchange_weak(s, detail::PollLease::kAbandoned,
                                              std::memory_order_acq_rel, std::memory_order_acquire)) {
         if (auto q = lease->query.lock()) {
-          q->FailFromExternalWait(std::make_exception_ptr(
-              EngineError(ErrorCode::Invalid, "poll source dropped SourceWake without waking")));
+          std::exception_ptr err;
+          try {
+            err = std::make_exception_ptr(
+                EngineError(ErrorCode::Invalid, "poll source dropped SourceWake without waking"));
+          } catch (...) {
+            err = std::current_exception();
+          }
+          q->FailFromExternalWait(std::move(err));
         }
         return;
       }

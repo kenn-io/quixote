@@ -11,6 +11,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -160,6 +161,7 @@ class ScriptedPollSource final : public PollBatchSource {
   }
 
   bool Cancelled() const { return cancelled_.load(std::memory_order_acquire); }
+  bool WakeDroppedOnCancel() const { return wake_dropped_on_cancel_.load(std::memory_order_acquire); }
   std::thread::id CancelThread() const {
     std::lock_guard lock(mu_);
     return cancel_thread_;
@@ -210,7 +212,10 @@ class ScriptedPollSource final : public PollBatchSource {
       std::lock_guard lock(mu_);
       cancel_thread_ = std::this_thread::get_id();
       cancelled_.store(true, std::memory_order_release);
-      if (drop_wake_on_cancel) dropped = std::move(wake_);
+      if (drop_wake_on_cancel) {
+        if (static_cast<bool>(wake_)) wake_dropped_on_cancel_.store(true, std::memory_order_release);
+        dropped = std::move(wake_);
+      }
       cv_.notify_all();
     }
     // dropped runs ~SourceWake() outside mu_.
@@ -235,6 +240,7 @@ class ScriptedPollSource final : public PollBatchSource {
   SourceWake wake_;
   std::vector<SourceWake> saved_done_wakes_;
   std::atomic<bool> cancelled_{false};
+  std::atomic<bool> wake_dropped_on_cancel_{false};
   std::atomic<int> polls_{0};
   std::thread::id cancel_thread_{};
 };
@@ -464,13 +470,40 @@ void TestCancelLimitAndAbandon() {
     CHECK(src->Cancelled());
   }
   {
-    auto idle_src = std::make_shared<ScriptedPollSource>(Int64Schema());
-    idle_src->drop_wake_on_cancel = true;
-    auto fast_tbl = session.Sql("SELECT CAST(42 AS BIGINT) AS x").Collect();
-    auto q = session.FromTable(fast_tbl).UnionAll(session.FromSource(idle_src)).Limit(1);
-    auto tbl = q.Collect();
+    // Stage 0 reads parked_src ({42}, then immediately polls again and parks on BatchPending{}).
+    // Stage 2 runs wait_parked_3c(x) on a waiting thread, blocking until parked_src holds a live
+    // SourceWake, then satisfies LIMIT 1. Stopping stage 0 must retire its PollLease before
+    // RequestCancel drops that live SourceWake without Wake().
+    struct WaitUntilParkedEval final : public FunctionEvaluator {
+      WaitUntilParkedEval(std::shared_ptr<ScriptedPollSource> target, Batch result)
+          : target_(std::move(target)), result_(std::move(result)) {}
+      Batch Evaluate(const Batch&) override {
+        target_->WaitUntilParked();
+        return result_;
+      }
+      void RequestCancel() noexcept override {}
+      std::shared_ptr<ScriptedPollSource> target_;
+      Batch result_;
+    };
+    Session sub_session(rt, 16ULL << 20);
+    auto parked_src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    parked_src->drop_wake_on_cancel = true;
+    const auto batch42 = MakeInt64Batch(sub_session, {42});
+    parked_src->PushBatch(batch42);
+    auto empty_tbl = sub_session.Sql("SELECT CAST(1 AS BIGINT) AS x WHERE false").Collect();
+    sub_session.RegisterFunction("wait_parked_3c",
+                                 ScalarFunction{{Type::Int64}, Type::Int64, [parked_src, batch42](const CallRequest&) {
+                                   return std::make_shared<WaitUntilParkedEval>(parked_src, batch42);
+                                 }});
+    auto tbl = sub_session
+                   .Sql("SELECT x FROM (SELECT x, wait_parked_3c(x) AS gate FROM parked_limit_src) t WHERE gate > 0 LIMIT 1",
+                        {{"parked_limit_src", sub_session.FromSource(parked_src).UnionAll(sub_session.FromTable(empty_tbl))}})
+                   .Collect();
     CHECK(tbl.num_rows() == 1);
     CHECK(SingleInt64(tbl) == 42);
+    CHECK(parked_src->Cancelled());
+    CHECK(parked_src->WakeDroppedOnCancel());
+    sub_session.Close();
   }
 
   // 3d: Abandoned SourceWake while parked fails on an engine worker thread, NEVER on the host thread!
@@ -629,6 +662,36 @@ void TestChosenOrderStateMachine() {
     order->RunToEnd(*state);
     CHECK(output->table.has_value());
     if (output->table) CHECK(SingleInt64(*output->table) == 12);
+  }
+
+  // Point D2: StartPublish must stay pending while BeginExternalWait() is active and run once after release.
+  {
+    order->Seed(150);
+    std::atomic<bool> started{false};
+    std::atomic<bool> release_wait{false};
+    std::atomic<int> published{0};
+    const auto state = detail::RuntimeAccess::Start(
+        session,
+        [&](detail::QueryState& qs, size_t idx) -> detail::InvokeResult {
+          if (idx == 0 && !started.exchange(true)) {
+            CHECK(qs.BeginExternalWait());
+            qs.StartPublish(0, [&] { published.fetch_add(1, std::memory_order_relaxed); });
+            return detail::InvokeResult::Waiting;
+          }
+          if (release_wait.load(std::memory_order_acquire)) return detail::InvokeResult::Finished;
+          return detail::InvokeResult::Waiting;
+        },
+        64ULL << 20, {}, 2);
+    order->RunAll();
+    CHECK(started.load());
+    CHECK(published.load() == 0);
+    CHECK(!state->WaitFor(std::chrono::milliseconds(0)));
+    order->OneMoreWake(*state);
+    CHECK(published.load() == 0);
+    release_wait.store(true, std::memory_order_release);
+    state->EndExternalWaitAndWake();
+    order->RunToEnd(*state);
+    CHECK(published.load() == 1);
   }
 
   // Point E: Step-by-step interleaved wake right when PollNext parks (before all sibling contexts sleep).
@@ -910,6 +973,75 @@ void TestReservationAndWakeContracts() {
   }
 }
 
+void TestConcurrentWakeAndNoRepollAfterFailure() {
+  auto rt = MakeTestRuntime({4, 1, 64ULL << 20});
+  {
+    Session session(rt, 16ULL << 20);
+    const auto good_batch = MakeInt64Batch(session, {10});
+    const auto wrong_schema_batch = MakeInt64Batch(session, {10}, "y");
+
+    // 1. Concurrent Wake() and operator bool() calls on the same SourceWake from multiple threads.
+    for (int iter = 0; iter < 10; ++iter) {
+      auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+      auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
+      src->WaitUntilParked();
+      auto wake = src->TakeWake();
+      CHECK(static_cast<bool>(wake));
+      src->PushBatch(good_batch);
+      src->PushEnd();
+
+      constexpr int kThreads = 8;
+      std::latch ready(kThreads);
+      std::vector<std::thread> threads;
+      threads.reserve(kThreads);
+      for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+          ready.arrive_and_wait();
+          (void)static_cast<bool>(wake);
+          wake.Wake();
+          (void)static_cast<bool>(wake);
+        });
+      }
+      for (auto& th : threads) th.join();
+      CHECK(!static_cast<bool>(wake));
+      CHECK(SingleInt64FromStream(stream) == 10);
+    }
+
+    // 2. Multi-context direct Pipeline and shared SourceReplay must never re-poll after a failure.
+    ExecutionOptions multi;
+    multi.max_contexts = 4;
+    for (int mode = 0; mode < 3; ++mode) {
+      for (bool shared : {false, true}) {
+        auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+        if (mode == 0) {
+          src->PushError("boom");
+          src->PushBatch(good_batch);
+        } else if (mode == 1) {
+          src->PushBatch(wrong_schema_batch);
+          src->PushBatch(good_batch);
+        } else {
+          src->drop_wake_synchronously_on_pending = true;
+        }
+        auto base = session.FromSource(src);
+        auto q = shared ? base.UnionAll(base) : base.Filter(Col("x").Greater(Lit(int64_t{0})));
+        bool failed = false;
+        try {
+          (void)q.Collect(multi);
+        } catch (const EngineError& e) {
+          if (mode == 0) failed = e.code() == ErrorCode::IO;
+          else if (mode == 1) failed = e.code() == ErrorCode::Type;
+          else failed = e.code() == ErrorCode::Invalid;
+        }
+        CHECK(failed);
+        CHECK_MSG(src->PollCount() == 1,
+                  "PollNext called more than once after failure (mode=" + std::to_string(mode) +
+                      ", shared=" + std::to_string(shared) + ", polls=" + std::to_string(src->PollCount()) + ")");
+      }
+    }
+  }
+  CHECK(rt->stats().held_bytes == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -919,6 +1051,7 @@ int main() {
   TestChosenOrderStateMachine();
   TestConcurrentStress();
   TestReservationAndWakeContracts();
+  TestConcurrentWakeAndNoRepollAfterFailure();
   if (g_failures) {
     std::cerr << g_failures << " failure(s)\n";
     return 1;

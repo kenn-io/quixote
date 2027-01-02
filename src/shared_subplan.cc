@@ -190,12 +190,14 @@ bool SourceReplay::Stopped() const {
 }
 
 void SourceReplay::Cancel(Input& input) {
-  std::shared_ptr<PollLease> lease;
-  {
-    std::lock_guard lock(mutex_);
-    lease = poll_lease_;
+  if (input.poll_source) {
+    std::shared_ptr<PollLease> lease;
+    {
+      std::lock_guard lock(mutex_);
+      lease = poll_lease_;
+    }
+    RetirePollLease(lease);
   }
-  RetirePollLease(lease);
   if (claimed_ && !cancelled_.exchange(true)) input.CancelSource();
 }
 
@@ -264,7 +266,7 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
   }
   if (eof_) return true;
   if (input->poll_source) {
-    if (reading_) return false;
+    if (poll_failed_ || reading_) return false;
     if (poll_lease_ && poll_lease_->state.load(std::memory_order_acquire) != PollLease::kWoken) return false;
     reading_ = true;
     poll_lease_ = std::make_shared<PollLease>(query.WeakSelf());
@@ -311,13 +313,15 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
   } catch (const EngineError& error) {
     lease->state.store(PollLease::kDone, std::memory_order_release);
     const bool stopped = Stopped();
+    const bool cancelled_stop = error.code() == ErrorCode::Cancelled && stopped;
     {
       std::lock_guard guard(mutex_);
       poll_lease_.reset();
       reading_ = false;
-      if (error.code() == ErrorCode::Cancelled && stopped) eof_ = true;
+      if (cancelled_stop) eof_ = true;
+      else poll_failed_ = true;
     }
-    if (error.code() == ErrorCode::Cancelled && stopped) {
+    if (cancelled_stop) {
       query.Wake();
       return InvokeResult::Ready;
     }
@@ -327,6 +331,7 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
     std::lock_guard guard(mutex_);
     poll_lease_.reset();
     reading_ = false;
+    poll_failed_ = true;
     throw;
   }
 
@@ -337,6 +342,7 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
         std::lock_guard guard(mutex_);
         poll_lease_.reset();
         reading_ = false;
+        poll_failed_ = true;
       }
       throw EngineError(ErrorCode::Type, "source batch schema changed");
     }
@@ -347,6 +353,7 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
       std::lock_guard guard(mutex_);
       poll_lease_.reset();
       reading_ = false;
+      poll_failed_ = true;
       throw;
     }
     {
@@ -410,6 +417,7 @@ InvokeResult SourceReplay::RunPoll(QueryState& query, const std::shared_ptr<Inpu
     std::lock_guard guard(mutex_);
     poll_lease_.reset();
     reading_ = false;
+    if (expected == PollLease::kAbandonedEarly) poll_failed_ = true;
   }
   if (expected == PollLease::kAbandonedEarly) {
     throw EngineError(ErrorCode::Invalid, "poll source returned pending without keeping or waking SourceWake");
