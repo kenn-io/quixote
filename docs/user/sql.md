@@ -349,14 +349,14 @@ any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the
 - `list_has_any(l, m)`, or `l && m`, says whether two lists share a value. `list_has_all(l, m)`, or `l @> m` and `m <@ l`, says
   whether `l` has all values of `m`. `list_intersect(l, m)` gives the values that both have, in the order of `l`. A NULL
   in a list counts for nothing here.
-- `list_inner_product(a, b)` (also `list_dot_product`), `list_negative_inner_product(a, b)` (also `list_negative_dot_product`),
-  `list_cosine_similarity(a, b)`, `list_cosine_distance(a, b)`, `list_distance(a, b)` (Euclidean) and `list_norm(a)` (L2 norm)
-  score numeric lists, each with an `array_*` alias (Quixote accepts ordinary `LIST` values for `array_*`, and `list_norm` is
-  an addition not in DuckDB). `FLOAT[]` inputs return `FLOAT` (including alongside integer, decimal, empty or NULL literals);
-  `DOUBLE[]` or integer/decimal inputs return `DOUBLE`. A NULL list returns NULL (including two untyped NULLs, which return
-  `NULL::DOUBLE`); unequal lengths or a NULL element inside a non-NULL list raise an error. Empty lists return `0` (`-0` for
-  negative inner product) except `list_cosine_similarity` and `list_cosine_distance`, which return NULL; a zero vector gives
-  `NaN` for both cosine functions.
+- To rank rows by similarity or distance to a vector, score numeric lists with `list_cosine_similarity(a, b)`,
+  for example `SELECT id, list_cosine_similarity(embedding, [0.6, 0.8, 0.0]) AS score FROM docs ORDER BY score DESC NULLS LAST LIMIT 4`.
+  The vector functions are `list_cosine_similarity`, `list_cosine_distance`, `list_distance` (Euclidean),
+  `list_inner_product` (also `list_dot_product`), `list_negative_inner_product` (also `list_negative_dot_product`)
+  and `list_norm` (L2 norm, a Quixote addition). Each also has an `array_*` alias that accepts ordinary lists.
+  `FLOAT[]` inputs return `FLOAT` (unless paired with `DOUBLE[]`); other numeric lists return `DOUBLE`.
+  A NULL list returns NULL, while unequal lengths or a NULL element raise an error.
+  Empty lists give `0` (`-0` for negative inner product), except the cosine functions, which return NULL for empty lists and `NaN` for a zero vector.
 - `list_zip(l, m)` makes structs of the first elements, the second ones and so on, with the fields `element1` and `element2`.
   Where a list is too short there is NULL. `list_zip(l, m, true)` stops at the end of the shortest list.
 - `l || m` joins two lists and is NULL if one of them is. `list_concat(l, m, ...)` takes any number, and a

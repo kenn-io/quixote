@@ -254,17 +254,63 @@ void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
   s.RegisterTable("docs", Table::FromBatches(docs_schema, std::move(batches)));
 
   std::string lit = "[";
+  std::string param_list = "[";
+  std::vector<Value> f32_params;
+  std::vector<Value> f64_params;
+  f32_params.reserve(kDim);
+  f64_params.reserve(kDim);
   for (size_t d = 0; d < kDim; ++d) {
-    if (d) lit += ",";
+    if (d) {
+      lit += ",";
+      param_list += ",";
+    }
+    const float val = (d % 2 == 0) ? 0.5f : -0.25f;
     lit += (d % 2 == 0) ? "0.5" : "-0.25";
+    param_list += "$" + std::to_string(d + 1);
+    f32_params.push_back(Value::Float32(val));
+    f64_params.push_back(Value::Float64(static_cast<double>(val)));
   }
   lit += "]";
+  param_list += "]";
 
   const auto top = s.Sql(
       "SELECT id, list_cosine_similarity(v, " + lit + ") AS score "
       "FROM docs ORDER BY score DESC NULLS LAST, id LIMIT 10")
                        .Collect({.memory_limit = 8ULL << 20});
   CHECK(top.num_rows() == 10);
+  const auto want_scores = ReadDoubles(top, 1);
+
+  // Parameterized query vector lists (both FLOAT and CAST(DOUBLE[] AS FLOAT[])) also stay on the single-eval path.
+  const auto top_p32 = s.Sql(
+      "SELECT id, list_cosine_similarity(v, " + param_list + ") AS score "
+      "FROM docs ORDER BY score DESC NULLS LAST, id LIMIT 10",
+      f32_params)
+                           .Collect({.memory_limit = 8ULL << 20});
+  CHECK(ReadDoubles(top_p32, 1) == want_scores);
+
+  const auto top_p64 = s.Sql(
+      "SELECT id, list_cosine_similarity(v, CAST(" + param_list + " AS FLOAT[])) AS score "
+      "FROM docs ORDER BY score DESC NULLS LAST, id LIMIT 10",
+      f64_params)
+                           .Collect({.memory_limit = 8ULL << 20});
+  CHECK(ReadDoubles(top_p64, 1) == want_scores);
+
+  // Typed NULL list parameter stays FLOAT and returns NULL for every row.
+  const auto null_param = s.Sql(
+      "SELECT list_cosine_similarity(v, $1) AS score FROM docs WHERE id = 7",
+      {Value::Null(Type::List(Type::Float32))})
+                              .Collect();
+  CHECK(null_param.num_rows() == 1);
+  CHECK(null_param.schema().fields[0].type == Type::Float32);
+  CHECK(detail::Columns(null_param.batches()[0])[0].validity.data() != nullptr);
+
+  // Scalar subquery query vector returns exact self-similarity 1.0 for id = 7.
+  const auto subq = s.Sql(
+      "SELECT id, list_cosine_similarity(v, (SELECT v FROM docs WHERE id = 7)) AS score "
+      "FROM docs WHERE id = 7")
+                        .Collect();
+  CHECK(subq.num_rows() == 1);
+  CHECK(ReadDoubles(subq, 1)[0] == 1.0);
 }
 
 void TestCancellationOnEveryOp() {
