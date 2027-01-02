@@ -2511,6 +2511,7 @@ void DistinctState::ResetAfterSpill() {
     for (auto& wo : ws.ops) {
       wo.local.reset();
       wo.local_rows = 0;
+      wo.next_look = 0;
       wo.staging.clear();
       wo.local_flushed = false;
       wo.dictionary = 0;
