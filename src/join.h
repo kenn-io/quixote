@@ -65,10 +65,13 @@ struct JoinPlan {
     return keeps_order && (type == JoinType::Inner || type == JoinType::Left || type == JoinType::LeftSemi || type == JoinType::LeftAnti);
   }
 };
+// What each thread of a join needs for its rows. A query with a join does not take more threads than its limit has room for, see
+// ThreadsWithRoom(). If the caller wants more, one of them does most of the work of a join that went to disk.
+inline constexpr uint64_t kJoinThreadBytes = 2 << 20;
 // When several contexts match the rows of a join that went to disk: from this much memory for each of them on, and how many left rows
 // one of them takes at first. A join takes the numbers of the thread that submits it. Tests can lower them for small inputs.
 struct JoinReplaySteps {
-  uint64_t context_bytes = 2 << 20;
+  uint64_t context_bytes = kJoinThreadBytes;
   uint32_t rows = 1024;
   bool always = false;  // For tests: with a directory, each join goes to disk, also if it would fit.
   std::atomic<size_t>* together = nullptr;  // Counts how often a context takes rows while those before them are not out yet.
