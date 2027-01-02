@@ -5,6 +5,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #include "parquet_field_ids.h"
 #include "parquet_pages.h"
@@ -297,6 +302,77 @@ void MultiFileUnreadNullability() {
             "WHERE table_name = 'req_req' ORDER BY ordinal_position",
             {"i|int64|YES", "x|FIXED_LEN_BYTE_ARRAY(32) with the annotation DECIMAL (cannot be read)|NO", "s|utf8|YES"});
 }
+
+void ViewAndTableShareInformationSchemaMetadata() {
+  Tables tables;
+  // Replace `t` with a readable file so both `t` and a `SELECT *` view over `t` can bind cleanly.
+  Save(tables.dir / "t", *Made(Numbers("x", {1, 2, 3})));
+  tables.session.Execute("CREATE VIEW a_view AS SELECT * FROM t");
+  tables.session.Execute("CREATE VIEW z_view AS SELECT * FROM t");
+  // Now replace `t` so `x` changes type from int64 to utf8; both views (before and after `t`
+  // in catalog order) must agree with `t` in the same information_schema.columns query.
+  Save(tables.dir / "t", *Made(Texts("x", {"p", "q", "r"}, Coding::Plain, true)));
+  const Lines expected = {
+      "a_view|i|int64", "a_view|x|utf8", "a_view|s|utf8",
+      "t|i|int64", "t|x|utf8", "t|s|utf8",
+      "z_view|i|int64", "z_view|x|utf8", "z_view|s|utf8",
+  };
+  tables.Is("SELECT table_name, column_name, data_type FROM information_schema.columns "
+            "WHERE table_name IN ('a_view', 't', 'z_view') "
+            "ORDER BY table_name, ordinal_position",
+            expected);
+  // Also verify agreement when the same statement reads `t` directly alongside information_schema.columns.
+  tables.Is("SELECT c.table_name, c.column_name, c.data_type "
+            "FROM information_schema.columns c "
+            "WHERE c.table_name IN ('a_view', 't', 'z_view') "
+            "  AND EXISTS (SELECT 1 FROM t WHERE t.x = 'p') "
+            "ORDER BY c.table_name, c.ordinal_position",
+            expected);
+}
+
+void ManyRegisteredParquetFilesBoundOpenHandles() {
+  Tables tables;
+  const auto initial_file = Made(Numbers("x", {1, 2, 3}));
+  const auto updated_file = Made(Texts("x", {"u", "v", "w"}, Coding::Plain, true));
+  constexpr int kFiles = 40;
+  for (int i = 0; i < kFiles; ++i) {
+    const std::string name = "many_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+    Save(tables.dir / name, *initial_file);
+    RegisterParquet(tables.session, name, {(tables.dir / name).string()});
+  }
+  for (int i = 0; i < kFiles; ++i) {
+    const std::string name = "many_" + std::string(i < 10 ? "0" : "") + std::to_string(i);
+    Save(tables.dir / name, *updated_file);
+  }
+#if !defined(_WIN32)
+  struct NofileGuard {
+    bool active = false;
+    rlimit saved{};
+    ~NofileGuard() {
+      if (active) ::setrlimit(RLIMIT_NOFILE, &saved);
+    }
+  } guard;
+  rlimit cur{};
+  if (::getrlimit(RLIMIT_NOFILE, &cur) == 0) {
+    int probe = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int max_fd = probe >= 0 ? probe : 16;
+    if (probe >= 0) ::close(probe);
+    const rlim_t tight = static_cast<rlim_t>(max_fd + 16);
+    if (tight < cur.rlim_cur && tight <= cur.rlim_max) {
+      rlimit next = cur;
+      next.rlim_cur = tight;
+      if (::setrlimit(RLIMIT_NOFILE, &next) == 0) {
+        guard.saved = cur;
+        guard.active = true;
+      }
+    }
+  }
+#endif
+  // All 40 replaced files must be inspected as utf8 without exhausting file handles.
+  tables.Is("SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name LIKE 'many_%' AND column_name = 'x' AND data_type = 'utf8'",
+            {std::to_string(kFiles)});
+}
 }  // namespace
 
 int main() {
@@ -312,4 +388,6 @@ int main() {
   RUN(AllFilesHaveTheSameColumns());
   RUN(ARegisteredFileThatChanges());
   RUN(MultiFileUnreadNullability());
+  RUN(ViewAndTableShareInformationSchemaMetadata());
+  RUN(ManyRegisteredParquetFilesBoundOpenHandles());
 }

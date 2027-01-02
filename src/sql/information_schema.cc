@@ -64,14 +64,16 @@ void ForEachLocalObject(const detail::CatalogSnapshot& snapshot, bool include_te
 
 Schema ListedViewSchema(const Session& session, const detail::ActiveStatement& active,
                         const detail::CatalogSnapshot& snapshot,
-                        const detail::StoredCatalogObject& obj, bool is_temp) {
+                        const detail::StoredCatalogObject& obj, bool is_temp,
+                        const ListedViewResolver& resolve_view) {
   active.Check();
   auto listed = snapshot;
   listed.hosts = nullptr;
   listed.only_listed = true;
   listed.table_functions = nullptr;
   try {
-    return ResolveCatalogObjectSchema(session, active, std::move(listed), obj, is_temp);
+    return resolve_view ? resolve_view(std::move(listed), obj, is_temp)
+                        : ResolveCatalogObjectSchema(session, active, std::move(listed), obj, is_temp);
   } catch (const EngineError& error) {
     if (error.code() == ErrorCode::Cancelled) throw;
     // Keep the stored creation-time schema if a view's dependency was dropped,
@@ -222,7 +224,8 @@ Table BuildTables(const detail::CatalogSnapshot& snapshot, bool include_temp) {
 
 Table BuildColumns(const Session& session, const detail::ActiveStatement& active,
                    const detail::CatalogSnapshot& snapshot, bool include_temp,
-                   const FileScanOpener& open_file) {
+                   const FileMetadataInspector& inspect_file,
+                   const ListedViewResolver& resolve_view) {
   Schema schema{{
       {"table_catalog", Type::Utf8, false, {}},
       {"table_schema", Type::Utf8, false, {}},
@@ -292,19 +295,19 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
     std::shared_ptr<const detail::UnreadColumns> owned_unread;
     const detail::UnreadColumns* unread = nullptr;
     if (obj.kind() == CatalogObjectKind::View) {
-      obj_schema = ListedViewSchema(session, active, snapshot, obj, is_temp);
+      obj_schema = ListedViewSchema(session, active, snapshot, obj, is_temp, resolve_view);
     } else if (const auto* file = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
-      std::shared_ptr<detail::ScanPlan> opened;
-      if (open_file) {
+      std::optional<InspectedFileMetadata> inspected;
+      if (inspect_file) {
         try {
-          opened = open_file(file->format, file->paths);
+          inspected = inspect_file(file->format, file->paths);
         } catch (const EngineError& error) {
           if (error.code() == ErrorCode::Cancelled) throw;
         }
       }
-      if (opened) {
-        obj_schema = opened->schema();
-        owned_unread = opened->unread();
+      if (inspected) {
+        obj_schema = std::move(inspected->schema);
+        owned_unread = std::move(inspected->unread);
         unread = owned_unread.get();
       } else {
         obj_schema = obj.table_schema();
@@ -537,10 +540,11 @@ std::optional<Table> BuildInformationSchemaTable(const Session& session,
                                                  const detail::CatalogSnapshot& snapshot,
                                                  std::string_view folded_name,
                                                  bool include_temp,
-                                                 const FileScanOpener& open_file) {
+                                                 const FileMetadataInspector& inspect_file,
+                                                 const ListedViewResolver& resolve_view) {
   if (folded_name == "schemata") return BuildSchemata(snapshot, include_temp);
   if (folded_name == "tables") return BuildTables(snapshot, include_temp);
-  if (folded_name == "columns") return BuildColumns(session, active, snapshot, include_temp, open_file);
+  if (folded_name == "columns") return BuildColumns(session, active, snapshot, include_temp, inspect_file, resolve_view);
   if (folded_name == "views") return BuildViews(snapshot, include_temp);
   if (folded_name == "table_constraints") return BuildTableConstraints(snapshot, include_temp);
   if (folded_name == "key_column_usage") return BuildKeyColumnUsage(snapshot, include_temp);
