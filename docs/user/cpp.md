@@ -212,7 +212,7 @@ See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, also those of windows, hash joins, as-of joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them. A query can have hundreds of these files open. If they take more than a quarter of what the process may open, further ones share a single large file on Linux and macOS, and its space can come back to the disk later.
 
 ## Nested Arrow columns
 
@@ -388,6 +388,32 @@ they return. Starting a query and releasing a batch never do. Code that Quixote 
 such as `Next()` or a release callback, may call `Session::Cancel()` too. Quixote then
 calls `RequestCancel()` on another thread, or after your code has returned, so do not wait
 for it there.
+
+### Wait without holding a thread (experimental)
+
+If many queries wait on external readiness at once, `Session::FromSource(std::shared_ptr<PollBatchSource>)`
+lets a single-use source park without occupying a waiting thread. `PollNext(SourceWake)`
+runs on an engine worker thread without holding any engine lock and must not block: return
+a `Batch`, `BatchEnd{}`, or keep `wake` and return `BatchPending{}` until `wake.Wake()` is
+called from any thread.
+
+```cpp
+--8<-- "examples/cpp/poll_source.cc"
+```
+
+The program prints `total=42`.
+
+- **Wake tokens.** After `Wake()`, the token is empty (`!wake`) and another `Wake()` does
+  nothing. Dropping `wake` without calling `Wake()` is allowed after returning a `Batch` or
+  `BatchEnd{}`, or after `RequestCancel()`; dropping a live token after `BatchPending{}`
+  fails the query on an engine worker thread, never on the caller's thread.
+- **Single use.** Like `BatchSource`, each `PollBatchSource` can be executed once; a second
+  execution fails with `ErrorCode::Invalid`.
+- **Memory while waiting.** While parked on `BatchPending{}`, the query keeps its memory
+  reservation. By default a query reserves a quarter of the runtime's memory, so four or
+  five idle waiting queries block every other query (even `SELECT 1`). Set
+  `ExecutionOptions::memory_limit` low (or use a small session limit) when many poll
+  queries may wait at the same time.
 
 ## Look up tables on demand
 

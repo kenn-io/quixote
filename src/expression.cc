@@ -2718,12 +2718,13 @@ BoundPlan BindInput(const Schema& schema) {
   return plan;
 }
 
+bool IsWholeColumn(const BoundExpr& value) { return value.op == Op::EncodeKey || value.op == Op::DecodeKey || value.op == Op::SeriesParts; }
+
 // Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
-// values here. Making or reading a key, and the parts of a series, are the whole value of a column and go into no other
-// expression.
+// values here.
 static bool NeedsStage(const BoundPlan& input) {
   return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
-         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey || value->op == Op::SeriesParts; });
+         std::ranges::any_of(input.values, [](const auto& value) { return IsWholeColumn(*value); });
 }
 
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates) {
@@ -3011,6 +3012,7 @@ bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
        e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
+       !((e.op == Op::Concat || e.op == Op::ConcatWs) && (overflow == Overflow::MayHide || overflow == Overflow::AllMayHide)) &&
        (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
   return fails || (e.left && CanFailOnAnyRow(*e.left, overflow)) || (e.right && CanFailOnAnyRow(*e.right, overflow)) ||
          (e.otherwise && CanFailOnAnyRow(*e.otherwise, overflow)) ||

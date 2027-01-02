@@ -84,6 +84,8 @@ class DistinctParts {
   // What a context takes at most with so many more rows, beside its lookup. If they are texts, these have so many bytes, and none is much
   // longer than those before.
   uint64_t GrowthBytes(size_t context, size_t rows, uint64_t text_bytes = 0) const;
+  // Of the block that the context begins for its next texts once the last one is full, or after so many others.
+  size_t NextTextBlockBytes(size_t context, size_t others = 0) const;
   // The rows of all blocks. While a context adds some, this can miss a few.
   uint64_t RowCount() const;
   // Calls `visit(Rows)` for all of them, in which a row can come more than once. No context adds any then.
@@ -127,6 +129,8 @@ class DistinctParts {
     }
     return false;
   }
+  // Whether a context makes a pass now. For tests.
+  bool AnyIsBusy() const;
   // Instead: all rows, one block after the other, to write them to disk. No context adds any then. A row can come twice if there is
   // no memory for a lookup.
   std::optional<Rows> NextToSpill();
@@ -205,6 +209,8 @@ class DistinctParts {
   void Free(TextBlock* block);
   void Leave(TextBlock* block);
   void LeaveTexts(Block& block);
+  void TakeTextsAlong(Block& block);
+  uint64_t UnkeptTextBytes() const;
   size_t Share(size_t part) const;
   bool IsDue(size_t part, size_t waiting);
   bool TextsPileUp(size_t part, size_t waiting) const;

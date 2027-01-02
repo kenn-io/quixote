@@ -745,9 +745,10 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
   if (!parsed) {
-    parsed = std::make_shared<const StatementAst>(
-        ParseStatement(std::make_shared<const SqlText>(v.sql, obj.name), NamesOf(st.catalog.aggregates)));
-    st.statement.texts->Add(parsed->text);
+    auto view = ParseStatement(std::make_shared<const SqlText>(v.sql, obj.name), NamesOf(st.catalog.aggregates));
+    st.statement.texts->Add(view.text);
+    if (auto limited = WithLimits(st.statement, st.session, view, {})) view = std::move(*limited);
+    parsed = std::make_shared<const StatementAst>(std::move(view));
   }
   if (!std::holds_alternative<QueryAst>(parsed->body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
@@ -1588,17 +1589,15 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   JoinByKeysWithNulls(multi, leaves);
 
   // Check once whether any multi-leaf join predicate can throw (syntactically or via
-  // implicit binding casts); if so, keep FROM-order joins and skip OR/IN pushdown so
-  // extracted filters cannot discard rows before a throwing join condition executes.
-  const bool has_throwing_multi =
-      !st.inferred_params && HasThrowingMultiLeafPred(st, multi, leaves);
+  // implicit binding casts); if so, keep FROM-order joins and skip IN pushdown.
+  const auto freedom = st.inferred_params ? JoinFreedom::None : FreedomOf(st, multi, subquery_preds, leaves);
 
-  // Apply sound per-leaf OR factors only when every multi-leaf predicate (both the OR
-  // disjunction and all other join conditions) is guaranteed non-throwing and the target
-  // leaf has no potentially throwing computations that the new filter would run ahead of.
-  if (!st.inferred_params && !has_throwing_multi) {
+  // Apply sound per-leaf OR factors only when the target leaf has no potentially throwing
+  // computations that the new filter would run ahead of. It does not matter whether another part
+  // of the OR can fail: the factors drop a row only if each arm is false for it without that part.
+  if (freedom != JoinFreedom::None) {
     std::vector<std::vector<ExprAst>> factors(leaves.size()), further(leaves.size());
-    PassConditionsToGroups(preds, multi, leaves, further);
+    if (freedom == JoinFreedom::All) PassConditionsToGroups(preds, multi, leaves, further);
     for (const auto& pi : multi) {
       if (pi.synthetic_key_only || pi.ast.kind != ExprKind::Binary || pi.ast.text != "or") continue;
       auto leaf_filters = ExtractOrLeafFilters(st, pi.ast, leaves);
@@ -1637,7 +1636,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     bool deferred_prior_subquery = false;
     for (const auto& p : subquery_preds) {
       const auto& outer_names = p.subquery && p.subquery->on_scope ? p.subquery->on_scope->join : all_leaf_cols;
-      if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
+      if (freedom == JoinFreedom::All && !deferred_prior_subquery &&
           p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
           p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0])) {
         std::set<size_t> deps;
@@ -1664,7 +1663,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   // Pass 3: cost-based DPccp join ordering and tree materialization (keep original
   // connected FROM order during parameter inference or when a multi-leaf predicate can throw).
   return OrderAndExecuteInnerJoins(st, std::move(leaves), std::move(multi), leftover_preds,
-                                   has_throwing_multi || st.inferred_params != nullptr);
+                                   freedom != JoinFreedom::All);
 }
 
 // Restrict join rewrites to scans of plain columns with non-throwing
@@ -2886,10 +2885,16 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
   return names;
 }
 
+// A key that was computed for PARTITION BY, and its column.
+struct ComputedKey {
+  const ExprAst* written;
+  std::string physical;
+};
+
 // Adds the windows from `start` on to `rel`. Functions over the same partitions and order share a
 // sort, whatever their frames are. So do totals of whole partitions, or of all rows, with functions
-// that order them.
-void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
+// that order them. Computed keys stay in `rel`, for other windows and for the output.
+void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, std::vector<ComputedKey>& computed, size_t start = 0) {
   struct Function {
     const WindowBinding* binding;
     bool whole = false;  // Has no order of its own, and takes the whole partition in that of others.
@@ -2935,13 +2940,21 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     for (const auto& c : rel.columns) pre_proj.push_back(Col(c.physical));
     bool added_temp = false;
 
+    std::vector<ColumnRef> kept;
     for (const auto& pe : keys.partition_by) {
+      if (const auto known = std::ranges::find_if(computed, [&](const auto& key) { return AstStructurallyEqual(*key.written, pe, &rel.columns); });
+          known != computed.end()) {
+        part_names.push_back(known->physical);
+        continue;
+      }
       auto bv = BindExpr(st, pe, rel.columns);
       if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
         part_names.push_back(detail::ExprAccess::Get(bv.expr).name);
       } else {
         std::string tmp = st.FreshCol("__wp");
+        computed.push_back({&pe, tmp});
+        kept.push_back({"", "", tmp, tmp, tmp, bv.type, true, true, false, bv.whole});
         pre_proj.push_back(std::move(bv.expr).Alias(tmp));
         part_names.push_back(std::move(tmp));
         added_temp = true;
@@ -2963,6 +2976,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       order_keys.push_back({std::move(col_name), oe.descending, oe.nulls_first});
     }
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
+    rel.columns.insert(rel.columns.end(), kept.begin(), kept.end());
 
     // Without partitions one function that needs a single thread would keep the others there too.
     // Those of each kind get a window, which costs one more sort. A function that only runs on ranges
@@ -4876,6 +4890,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   // Materialize window functions used inside IN / ANY / ALL probes before mark lowering binds them,
   // recording them in `windows` so later clauses reuse the same columns instead of recomputing.
   std::vector<WindowBinding> windows;
+  std::vector<ComputedKey> partition_keys;
   size_t materialized_windows = 0;
   auto materialize_probe_windows = [&](auto& self, ExprAst& ast, bool in_probe) -> void {
     detail::CheckStack(ast.nesting);
@@ -4890,7 +4905,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     if (in_probe && ast.kind == ExprKind::Call && ast.window) {
       auto bv = BindExpr(st, ast, rel.columns, nullptr, &windows);
       if (windows.size() > materialized_windows) {
-        ApplyWindowStages(st, rel, windows, materialized_windows);
+        ApplyWindowStages(st, rel, windows, partition_keys, materialized_windows);
         materialized_windows = windows.size();
       }
       std::string phys;
@@ -5139,7 +5154,12 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   }
 
   order_scope.reset();
-  ApplyWindowStages(st, rel, windows, materialized_windows);
+  ApplyWindowStages(st, rel, windows, partition_keys, materialized_windows);
+  // A condition on SELECT date_trunc('day', t) AS day, ... OVER (PARTITION BY date_trunc('day', t)) has to be one on the key. Then it can go
+  // below the window, see PushFiltersBelowGroupings.
+  for (size_t i = 0; i < items.size() && !partition_keys.empty(); ++i)
+    for (const auto& key : partition_keys)
+      if (AstStructurallyEqual(items[i].expr, *key.written, &rel.columns)) proj_exprs[i] = Col(key.physical).Alias(out_names[i]);
   if (!qualify_computed.empty()) {
     std::vector<Expr> qproj;
     qproj.reserve(rel.columns.size() + qualify_computed.size());
@@ -5981,24 +6001,64 @@ static HostAggregateNames HostAggregatesOf(const Session& session) {
   return NamesOf(detail::CatalogAccess::Get(session)->Aggregates());
 }
 
-// The statement with a number in the place of each parameter after LIMIT, OFFSET and FETCH. Nothing if it has none of
-// these. Everything that looks at a limit then finds it as if it were written there.
-static std::optional<StatementAst> WithLimits(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
-  if (stmt.limit_params.empty()) return {};
-  LimitValues limits(stmt.param_count);
-  for (const auto& [index, pos, clause] : stmt.limit_params) {
-    const auto place = static_cast<size_t>(index) - 1;
-    if (place >= params.size()) Fail(pos, "unbound SQL parameter $" + std::to_string(index));
-    const auto& param = params[place];
-    if (param.is_null) continue;
-    const auto refuse = [&, index = index, pos = pos, clause = clause](const std::string& given, ErrorCode code) {
-      Fail(pos, "parameter $" + std::to_string(index) + " after " + clause + " must be a whole number from 0 on, not " + given, code);
-    };
-    if (!param.type.integer_bits()) refuse("a value of type " + param.type.ToString(), ErrorCode::Type);
-    if (!param.type.is_unsigned_integer() && param.int_val < 0) refuse(std::to_string(param.int_val), ErrorCode::Invalid);
-    limits[place] = param.type.is_unsigned_integer() ? param.uint_val : static_cast<uint64_t>(param.int_val);
-  }
-  return ParseAgain(stmt, HostAggregatesOf(session), limits);
+// The value is needed before the rest is planned, so the expression may read nothing.
+static void RequireConstantLimit(const ExprAst& ast, const char* clause) {
+  detail::CheckStack(ast.nesting);
+  if (ast.subquery) Fail(ast.pos, "a subquery after " + std::string(clause) + " is not supported", ErrorCode::NotImplemented);
+  const auto name = detail::FoldAscii(ast.text);
+  if (ast.kind == ExprKind::Column && name != "current_date" && name != "current_timestamp" && name != "localtimestamp")
+    Fail(ast.pos, std::string(clause) + " cannot read a column: " + ast.text);
+  for (const auto& arg : ast.args) RequireConstantLimit(arg, clause);
+}
+
+static BoundVal BindLimit(PlannerState& st, const OpenLimit& limit) {
+  RequireConstantLimit(*limit.value, limit.clause);
+  RefuseHostCalls(st, *limit.value, limit.clause);
+  return BindExpr(st, *limit.value, {}, nullptr, nullptr, Type::Int64);
+}
+
+// Nothing for NULL.
+static std::optional<uint64_t> ValueOfLimit(PlannerState& st, const OpenLimit& limit) {
+  const auto& ast = *limit.value;
+  const auto unknown_before = st.param_refs_seen;
+  auto bound = BindLimit(st, limit);
+  if (detail::ExprAccess::Get(bound.expr).op == detail::Op::TypedNull) return {};
+  // What is in a NULL can still fail: [NULL][1 % 0].
+  if (bound.is_untyped_null) bound.expr = RewriteUntypedNullExpr(std::move(bound.expr), bound.type = Type::Int64);
+  const auto refuse = [&](const std::string& given, ErrorCode code) {
+    Fail(ast.pos, (ast.kind == ExprKind::Param ? "parameter $" + std::to_string(ast.param_index) : std::string("the number")) + " after " + limit.clause +
+                      " must be a whole number from 0 on, not " + given, code);
+  };
+  // A parameter without a value yet says nothing about the number.
+  const bool computed = st.param_refs_seen == unknown_before && !bound.type.is_nested();
+  const auto value = computed ? FoldConstant(st.session, bound.expr, bound.type) : std::nullopt;
+  if (computed && !value) return {};  // NULL, of any type
+  if (!bound.type.integer_bits()) refuse("a value of type " + bound.type.ToString(), ErrorCode::Type);
+  if (!computed) return {};
+  const auto number = detail::ExprAccess::Get(*value).value;
+  if (!bound.type.is_unsigned_integer() && number < 0) refuse(std::to_string(number), ErrorCode::Invalid);
+  return static_cast<uint64_t>(number);
+}
+
+std::optional<StatementAst> WithLimits(StatementState& statement, const Session& session, const StatementAst& stmt,
+                                       const std::vector<BoundParam>& params) {
+  if (stmt.open_limits.empty()) return {};
+  const std::map<std::string, Query> no_tables;
+  PlannerState st{session, statement, no_tables, params};
+  LimitValues limits;
+  for (const auto& limit : stmt.open_limits) limits.push_back(ValueOfLimit(st, limit));
+  return ParseAgain(stmt, NamesOf(statement.catalog.aggregates), limits);
+}
+
+// Before there is a state to plan with. An expression can have now() in it, so the rest of the statement has to get the same `time_us`.
+// Inside of another statement it has the time of that one anyway, unless it writes to a host: see ReadAlone().
+static std::optional<StatementAst> WithLimits(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
+                                              const std::vector<BoundParam>& params, std::optional<int64_t>& time_us) {
+  if (stmt.open_limits.empty()) return {};
+  const bool inside = active.Reads() != nullptr;
+  StatementState statement(active, &stmt, time_us);
+  if (!inside) time_us = statement.time_us;
+  return WithLimits(statement, session, stmt, params);
 }
 
 namespace {
@@ -6048,7 +6108,7 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver,
                     std::optional<int64_t> statement_time_us) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    const auto limited = WithLimits(session, stmt, params);
+    const auto limited = WithLimits(statement, session, stmt, params, statement_time_us);
     return PlanAs(statement, session, limited ? *limited : stmt, tables, params, resolver, statement_time_us);
   });
 }
@@ -6140,8 +6200,9 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
     // One for the types and the plan: a reader that the caller has can be opened once.
     const auto cached = CachedResolver(resolver);
     const auto bound = BindValues(statement, session, parsed, tables, cached, params);
-    const auto limited = WithLimits(session, parsed, bound);
-    return PlanAs(statement, session, limited ? *limited : parsed, tables, bound, cached, std::nullopt);
+    std::optional<int64_t> time_us;
+    const auto limited = WithLimits(statement, session, parsed, bound, time_us);
+    return PlanAs(statement, session, limited ? *limited : parsed, tables, bound, cached, time_us);
   });
 }
 
@@ -6531,9 +6592,9 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
 
 static Query PlanExplainedAs(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
                              const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
-                             const TableResolver& resolver) {
+                             const TableResolver& resolver, std::optional<int64_t> time_us) {
   const auto cached = CachedResolver(resolver);
-  StatementState statement(active, &stmt);
+  StatementState statement(active, &stmt, time_us);
   PlannerState st{session, statement, tables, params};
   st.table_resolver = cached ? &cached : nullptr;
   return PlanQuery(st, *std::get<ExplainAst>(stmt.body).query).query;
@@ -6545,8 +6606,9 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver) {
   if (!std::holds_alternative<ExplainAst>(stmt.body)) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    const auto limited = WithLimits(session, stmt, params);
-    return PlanExplainedAs(statement, session, limited ? *limited : stmt, tables, params, resolver);
+    std::optional<int64_t> time_us;
+    const auto limited = WithLimits(statement, session, stmt, params, time_us);
+    return PlanExplainedAs(statement, session, limited ? *limited : stmt, tables, params, resolver, time_us);
   });
 }
 
@@ -6719,7 +6781,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     return {collect(q, options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
-    Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver);
+    Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver, statement_time_us);
     if (!ex->analyze) {
       check_cancelled();
       return {MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit)}}), -1};
@@ -6953,7 +7015,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
   bool error_stands = false;
   return detail::WithCleanup([&] {
-    const auto limited = WithLimits(session, stmt, params);
+    const auto limited = WithLimits(statement, session, stmt, params, statement_time_us);
     auto result = ExecuteAs(statement, session, limited ? *limited : stmt, tables, options, params, stopped, resolver,
                             statement_time_us, error_stands);
     // One that writes has decided when it published.
@@ -7250,6 +7312,8 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
   // Not in the handler: this walks the whole statement again, and on Windows the stack is free only after it.
   try {
     if (unbound) CollectUnboundStatementConstraints(st, stmt);
+    if (params.empty() && !(stopped && *stopped))
+      for (const auto& limit : stmt.open_limits) if (limit.value->kind != ExprKind::Param) (void)BindLimit(st, limit);
   } catch (const EngineError& error) {
     stop(error);
   }
@@ -7330,11 +7394,13 @@ FoundTypes FindTypes(StatementState& statement, const Session& session, const St
       inferred[i] = pass1.defaults[i];
     }
   }
-  for (const auto& limit : stmt.limit_params)
-    if (const size_t i = static_cast<size_t>(limit.index) - 1; !inferred[i]) {
+  for (const auto& limit : stmt.open_limits) {
+    if (limit.value->kind != ExprKind::Param) continue;
+    if (const size_t i = static_cast<size_t>(limit.value->param_index) - 1; !inferred[i]) {
       inferred[i] = Type::Int64;
       found.certain[i] = true;
     }
+  }
   return found;
 }
 
@@ -7345,7 +7411,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
   // With bound values, validate with them; otherwise infer parameter types from their uses.
   if (!params.empty()) {
-    const auto limited = WithLimits(session, stmt, params);
+    const auto limited = WithLimits(statement, session, stmt, params);
     (void)RunInferencePass(statement, session, limited ? *limited : stmt, tables, params, Type::Int32, known_params, resolver);
     return std::vector<std::optional<Type>>(stmt.param_count);
   }
@@ -7457,7 +7523,9 @@ std::vector<std::optional<Type>> PlanForTypes(
 void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
   detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
     StatementState statement(active, &stmt);
-    auto types = PlanForTypesAs(statement, session, stmt, {}, params, nullptr);
+    // Without parameters, the limits are known. One can be wrong, and a query in brackets that has one is a query of its own.
+    const auto limited = stmt.param_count == 0 ? WithLimits(statement, session, stmt, params) : std::nullopt;
+    auto types = PlanForTypesAs(statement, session, limited ? *limited : stmt, {}, params, nullptr);
     if (!params.empty() || stmt.param_count == 0) return types;
     std::vector<BoundParam> typed_nulls(stmt.param_count);
     for (size_t i = 0; i < types.size(); ++i) {

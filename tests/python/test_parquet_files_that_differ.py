@@ -29,10 +29,11 @@ VALUES = {
     pa.duration("s"): [-1, 0, None, 10**9], pa.duration("ms"): [-1500, 7, None, 10**12], pa.duration("us"): [-1500, 7, None, 10**15], pa.duration("ns"): [-1500, 7, None, 10**18],
     pa.time32("ms"): [0, 1, None, 86_399_999], pa.time64("us"): [0, 1, None, 86_399_999_999], pa.time64("ns"): [0, 1, None, 86_399_999_999_999],
     pa.decimal128(5, 2): [Decimal("-1.25"), 0, None, Decimal("999.99")], pa.decimal128(12, 2): [Decimal("-1.25"), 0, None, Decimal("9999999999.99")], pa.decimal128(12, 3): [Decimal("0.125"), None],
+    pa.decimal128(9, 0): [-(10**9 - 1), 7, None, 10**9 - 1], pa.decimal128(27, 4): [Decimal("-99999999999999999999999.9999"), 7, None, Decimal("0.0001")], pa.decimal128(38, 0): [-(10**38 - 1), 7, None, 10**38 - 1],
     pa.string(): ["", "a", None], pa.large_string(): ["", "b", None], pa.binary(): [b"", b"\xff", None], pa.bool_(): [True, None, False],
 }
 FORMS = {
-    "dictionary": {}, "plain": {"use_dictionary": False}, "delta": {"use_dictionary": False, "column_encoding": "DELTA_BINARY_PACKED"},
+    "dictionary": {}, "plain": {"use_dictionary": False}, "delta": {"use_dictionary": False, "column_encoding": "DELTA_BINARY_PACKED", "store_decimal_as_integer": True},
     "split": {"use_dictionary": False, "column_encoding": "BYTE_STREAM_SPLIT", "data_page_version": "2.0"},
 }
 
@@ -81,8 +82,9 @@ def test_every_pair_of_types(session, tmp_path, form):
         array = pa.array(values, kind)
         options = FORMS[form]
         encoding = options.get("column_encoding")
-        physical = pa.types.is_integer(kind) or pa.types.is_temporal(kind)
-        if encoding and not (physical if encoding.startswith("DELTA") else physical or pa.types.is_floating(kind)):
+        decimal = pa.types.is_decimal(kind)
+        physical = pa.types.is_integer(kind) or pa.types.is_temporal(kind) or (decimal and kind.precision <= 18)
+        if encoding and not (physical if encoding.startswith("DELTA") else physical or decimal or pa.types.is_floating(kind)):
             options = {"use_dictionary": False}
         writes[kind] = tmp_path / f"{number}.parquet"
         pq.write_table(pa.table({"x": array, "n": [number] * len(array)}), writes[kind], row_group_size=2, **options)
@@ -100,8 +102,8 @@ def test_every_pair_of_types(session, tmp_path, form):
             got = rows(session.scan_parquet(paths, columns=["x"], union_by_name=True)).column("x")
         except ValueError as error:
             assert "cannot read the column 'x' of these Parquet files together" in str(error) and str(paths[0]) in str(error) and str(paths[1]) in str(error)
-            # Decimals become other ones only with the same scale here, and no integer does.
-            assert expected is None or pa.types.is_decimal(expected.type) or pa.types.is_decimal(one) or pa.types.is_decimal(other), (one, other, expected.type)
+            # Few decimals are exactly a DOUBLE.
+            assert expected is None or (pa.types.is_floating(expected.type) and (pa.types.is_decimal(one) or pa.types.is_decimal(other))), (one, other, expected.type)
             continue
         joined += 1
         same = got.type == expected.type or {got.type, expected.type} == {pa.string(), pa.large_string()}
@@ -112,24 +114,41 @@ def test_every_pair_of_types(session, tmp_path, form):
                 continue
             for operator in ("<", "=", ">="):
                 literal = f"'{value}'" if isinstance(value, (str, float)) else str(value)
-                query = f"SELECT x FROM {{}} WHERE x {operator} CAST({literal} AS {'DOUBLE' if pa.types.is_floating(got.type) else 'VARCHAR' if isinstance(value, str) else 'DECIMAL(38, 3)'})"
+                query = f"SELECT x FROM {{}} WHERE x {operator} CAST({literal} AS {'DOUBLE' if pa.types.is_floating(got.type) else 'VARCHAR' if isinstance(value, str) else f'DECIMAL(38, {got.type.scale if pa.types.is_decimal(got.type) else 0})'})"
                 found = rows(session.sql(query.format(read(paths, union_by_name="true")))).column("x")
                 wanted = [x for x in got.to_pylist() if x is not None and {"<": x < value, "=": x == value, ">=": x >= value}[operator]]
                 assert sorted(found.to_pylist()) == sorted(wanted), (one, other, operator, value)
-    # Numbers but for UINT64 beside a type with a sign, dates beside timestamps, timestamps, times, lengths of time, also beside BIGINT,
-    # and decimals and texts.
-    assert joined == (10 * 9 - 2 * 4) + 2 * 5 + 5 * 4 + 3 * 2 + 4 * 3 + 2 * 4 + 2 + 2
+    # Numbers, but for the decimals beside the two floating-point types and for the pairs that need more than 38 digits, dates beside
+    # timestamps, timestamps, times, lengths of time, also beside BIGINT, and texts.
+    assert joined == (16 * 15 - 2 * 6 * 2 - 2 * 4) + 2 * 5 + 5 * 4 + 3 * 2 + 4 * 3 + 2 * 4 + 2
 
 
 @pytest.mark.parametrize("kinds", [(pa.int64(), pa.uint64(), pa.float64()), (pa.uint64(), pa.int8(), pa.float32()), (pa.int8(), pa.uint8(), pa.uint32()), (pa.date32(), times("ns"), pa.timestamp("ms", "UTC")),
                                    (pa.duration("s"), pa.duration("ns"), pa.duration("ms")), (pa.duration("ms"), pa.int64(), pa.duration("ms")), (pa.nulls(1).type, pa.duration("us"), pa.duration("s")),
-                                   (pa.nulls(1).type, pa.int16(), pa.float32()), (pa.string(), pa.nulls(1).type, pa.large_string())], ids=str)
+                                   (pa.nulls(1).type, pa.int16(), pa.float32()), (pa.int32(), pa.uint32(), pa.decimal128(9, 2)), (pa.int64(), pa.uint64(), pa.decimal128(3, 1)), (pa.string(), pa.nulls(1).type, pa.large_string())], ids=str)
 def test_the_order_of_the_files_does_not_matter(session, tmp_path, kinds):
     paths = [tmp_path / f"{i}.parquet" for i in range(3)]
     for i, (path, kind) in enumerate(zip(paths, kinds)):
         pq.write_table(pa.table({"i": [i], "x": pa.nulls(1) if pa.types.is_null(kind) else pa.array(["7" if pa.types.is_large_string(kind) or pa.types.is_string(kind) else 7], kind)}), path)
     answers = {str((result.schema.field("x").type, sorted(zip(result["i"].to_pylist(), ticks(result["x"]))))) for order in itertools.permutations(paths) for result in [rows(session.scan_parquet(list(order), union_by_name=True))]}
     assert len(answers) == 1, answers
+
+
+@pytest.mark.parametrize("integers", [False, True], ids=["bytes", "integers"])
+def test_row_groups_of_decimals_and_integers_are_left_out(session, tmp_path, integers):
+    """The bounds of each file are those of the common type, whatever bytes the file has for them."""
+    paths = [str(tmp_path / f"{name}.parquet") for name in ("i", "u", "small", "large")]
+    columns = [pa.array(range(0, 1000), pa.int64()), pa.array([2**64 - 1 - i for i in range(1000)], pa.uint64()), pa.array([Decimal(i) / 100 for i in range(1000)], pa.decimal128(9, 2)), pa.array(range(10**30, 10**30 + 1000), pa.decimal128(34, 0))]
+    for path, column in zip(paths, columns):
+        pq.write_table(pa.table({"x": column}), path, row_group_size=100, store_decimal_as_integer=integers)
+    source = read(paths, union_by_name="true")
+    assert rows(session.sql(f"SELECT x FROM {source} LIMIT 0")).schema.field("x").type == pa.decimal128(36, 2)
+    for condition, count, groups in (("x = 250", 1, 1), ("x = 2.5", 1, 2), ("x = 2.5 OR x = 250", 2, 3), ("x > 18446744073709551600 AND x < 18446744073709551616", 15, 1), (f"x >= {10**30 + 950}", 50, 1), ("x BETWEEN 9.95 AND 10.5", 6, 2)):
+        result = session.sql(f"SELECT x FROM {source} WHERE {condition}").collect(profile=True)
+        scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+        assert (pa.table(result).num_rows, scan["row_groups_total"] - scan["row_groups_pruned"]) == (count, groups), condition
+    ends = rows(session.sql(f"SELECT min(x) AS low, max(x) AS high, count(x) AS n FROM {source}")).to_pylist()
+    assert ends == [{"low": Decimal("0.00"), "high": Decimal(10**30 + 999), "n": 4000}]
 
 
 def test_lengths_of_time(session, tmp_path):

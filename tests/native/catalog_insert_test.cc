@@ -460,15 +460,17 @@ void StatementsInsideOfCalls() {
 
 // An INSERT that a lookup runs has a time of its own too, as it has a moment of its own for its tables.
 void AnInsertInALookupHasItsOwnTime() {
-  Fixture f;
-  const std::string now = "date_diff('microsecond', TIMESTAMP '2020-01-01', now()::TIMESTAMP)";
-  f.store->on_read = [&](const BindContext&) {
-    const auto before = std::chrono::system_clock::now();
-    while (std::chrono::system_clock::now() - before < std::chrono::microseconds(2)) std::this_thread::yield();
-    f.session.Execute("INSERT INTO store.s.log SELECT " + now);
-  };
-  const auto around = Values(*f.session.Execute("SELECT " + now + " FROM store.s.view").table, 0).at(0);
-  CHECK(f.Column(0, "log").size() == 1 && f.Column(0, "log").at(0) > around);
+  for (const std::string limit : {"", " LIMIT 1 + 0"}) {  // An expression there is computed before the rest is planned.
+    Fixture f;
+    const std::string now = "date_diff('microsecond', TIMESTAMP '2020-01-01', now()::TIMESTAMP)";
+    f.store->on_read = [&](const BindContext&) {
+      const auto before = std::chrono::system_clock::now();
+      while (std::chrono::system_clock::now() - before < std::chrono::microseconds(2)) std::this_thread::yield();
+      f.session.Execute("INSERT INTO store.s.log SELECT " + now + limit);
+    };
+    const auto around = Values(*f.session.Execute("SELECT " + now + " FROM store.s.view").table, 0).at(0);
+    CHECK(f.Column(0, "log").size() == 1 && f.Column(0, "log").at(0) > around);
+  }
 }
 
 // What a call of the writer or the transaction reads is not from the moment of a lookup around the INSERT, which is older.

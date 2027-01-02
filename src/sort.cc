@@ -776,7 +776,7 @@ class SharedSources {
 template <class Rows>
 Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                  const Schema& schema, std::span<const Batch> batches,
-                 const Rows& rows, bool preserve_narrow_decimals, const SourceList* sources = nullptr);
+                 const Rows& rows, bool preserve_narrow_decimals, const SourceList* sources = nullptr, bool keeps_numbers = false);
 
 // Whether all of these bits are set. A column can have a null mask although nothing in it is null.
 bool AllBitsSet(const uint8_t* bits, uint64_t begin, uint64_t count) {
@@ -2892,8 +2892,9 @@ class SortState {
       last.rows = batch;
       return;
     }
+    // Texts that came as numbers stay numbers. Written out, they can take many times as much, and memory is short.
     const auto gather = [&](const auto& list) {
-      return GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1), std::span<const SortRow>(list), true);
+      return GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1), std::span<const SortRow>(list), true, nullptr, true);
     };
     auto kept = gather(first);
     last.rows = gather(others);
@@ -5892,15 +5893,39 @@ std::optional<Column> TryGatherStrings(const std::shared_ptr<QueryBudget>& budge
   }
 }
 
+// Of a column with the numbers of dictionary entries, those of some rows. They keep the dictionary.
+template <class Rows>
+Column GatherNumbers(const std::shared_ptr<QueryBudget>& budget, const Column& column, const Rows& rows) {
+  auto numbers = MutableBuffer::Allocate(budget, CheckedSize(rows.size(), sizeof(uint32_t)));
+  MutableBuffer validity;
+  if (column.validity.size()) {
+    validity = MutableBuffer::Allocate(budget, (rows.size() + 7) / 8);
+    std::fill_n(validity.data(), validity.size(), std::byte{});
+  }
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto row = rows[i].row;
+    const auto number = Load<uint32_t>(column, row);  // Under a null it can be any.
+    std::memcpy(numbers.data() + i * sizeof(number), &number, sizeof(number));
+    if (validity.size() && Valid(column, row)) validity.data()[i / 8] |= std::byte(1 << (i % 8));
+  }
+  Column gathered(std::move(numbers).Freeze(), std::move(validity).Freeze());
+  gathered.children = column.children;
+  return gathered;
+}
+
 template <class Rows>
 Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                  const Schema& schema, std::span<const Batch> batches,
-                 const Rows& rows, bool preserve_narrow_decimals, const SourceList* sources) {
+                 const Rows& rows, bool preserve_narrow_decimals, const SourceList* sources, bool keeps_numbers) {
   const auto count = rows.size();
   std::pmr::vector<Column> columns(resource);
   columns.reserve(schema.fields.size());
   for (std::size_t c = 0; c < schema.fields.size(); ++c) {
     const auto& field = schema.fields[c];
+    if (keeps_numbers && batches.size() == 1 && Dictionary(Columns(batches.front())[c])) {
+      columns.push_back(GatherNumbers(budget, Columns(batches.front())[c], rows));
+      continue;
+    }
     if (field.type.is_nested()) {
       columns.push_back(PackCells(budget, field.type, count, [&](size_t i) {
         const auto& row = rows[i];

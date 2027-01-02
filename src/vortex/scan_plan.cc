@@ -649,20 +649,24 @@ class State final : public ScanState {
     const auto matches = CompactMasks(rows, reinterpret_cast<std::byte*>(selection.data()),
         [&](uint64_t row, unsigned lanes) {
           uint64_t mask = UINT64_MAX >> (64 - lanes);
-          if (work.any_key) return mask;
-          for (const auto& key : keys_) {
+          auto before = lanes;
+          for (size_t k = 0; k < keys_.size() && mask; ++k) {
+            if (work.Rests(k)) continue;
+            const auto& key = keys_[k];
             const auto& column = c.slice[c.pushed ? key.pushed_position : key.position];
             const auto offset = column.offset + row;
             mask &= key.filter->Mask(column.values.data() + offset * key.lanes.width, key.lanes, lanes);
             if (column.validity.size())
               mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
-            if (!mask) break;
+            const auto after = static_cast<unsigned>(std::popcount(mask));
+            if (k < work.key_trials.size()) work.key_trials[k].tested += before, work.key_trials[k].left_out += before - after;
+            before = after;
           }
           return mask;
         });
-    if (work.any_key) return std::span<const uint32_t>(selection).first(matches);
-    work.keys_tested += rows, work.keys_left_out += rows - matches;
-    if (auto* scan = work.scan_profile) {
+    const bool tested = work.TestsKeys();
+    for (auto& trial : work.key_trials) trial.rest -= std::min(trial.rest, rows);
+    if (auto* scan = work.scan_profile; scan && tested) {
       ProfileSlot::Add(scan->op.runtime_filter_rows_in, rows);
       ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, rows - matches);
     }

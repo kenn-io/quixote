@@ -5,6 +5,12 @@
 #include "pipeline.h"
 
 namespace quixote::detail {
+// When a scan stops to test keys. Tests set less.
+struct KeyTrialLimits {
+  std::atomic<uint64_t> rows{1 << 15};
+};
+KeyTrialLimits& KeyTrials();
+
 // Per execution. The join writes filters before opening the left stage gate.
 struct JoinKeyFilter {
   size_t key, source_column;
@@ -13,11 +19,28 @@ struct JoinKeyFilter {
 struct JoinFilters {
   std::shared_ptr<const ScanPlan> scan;
   std::vector<JoinKeyFilter> keys;
-  // If the join tests the keys of all rows itself, a thread stops to use them after this many rows of which nearly all passed.
-  std::optional<uint64_t> trial_rows = {};
+  // If the join compares the keys of all rows itself, a thread looks after so many rows if at least one in `worth` had none of the keys.
+  // If not, it does without the filter for a while. Nothing if the scan has to test every row, because nobody does after it.
+  std::optional<uint64_t> trial_rows = KeyTrials().rows.load();
+  uint64_t worth = 32;
   TreePtr<const JoinFilters> downstream;
   // Only a build scan that can prove full coverage has a separate probe gate.
   std::shared_ptr<std::atomic<bool>> probe_gate;
+};
+
+// The keys of a join that are texts and that a scan on its left side gives. Once the join has all right rows in memory, it says of each
+// what a left row with a partner has to pass. The scan leaves out what the statistics of a file exclude, and tests no rows with it.
+// Exactly one join writes each condition, the one that has made the key, and it does so before the scan opens. It can only read `above`,
+// since two joins can end their right sides at the same time. So nobody needs a lock: only a join by a single number has a `probe_gate`
+// that lets a scan begin earlier, and a scan below several joins waits for all of them.
+struct JoinTextKeys {
+  struct Key {
+    size_t key, source_column;
+    Type type;
+    std::shared_ptr<const BoundExpr> condition{};  // On `source_column`.
+  };
+  std::vector<Key> keys;
+  TreePtr<const JoinTextKeys> above;  // Of the join that reads the result of this one.
 };
 
 // The keys of a join whose smallest and largest value the source of a host's table gets.
