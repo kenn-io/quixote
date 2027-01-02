@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "grouping.h"
 #include "batches_source.h"
 #include "check.h"
 #include "chosen_order.h"
@@ -311,6 +312,7 @@ void FourProcessesDoNotTakeTooMuch() {
 }  // namespace
 
 int main() {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     RUN(ItGetsMoreBeforeItGoesToDisk());
     RUN(ItGetsMoreBeforeItFails());

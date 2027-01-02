@@ -122,6 +122,8 @@ Do not rely on it for anything else, even where it works:
 - a condition beside one that reads another table or has a subquery
 - what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
+- a date or time plus an interval that leaves its type, such as one past the year 294,247 in microseconds
+  or 2262 in nanoseconds. If a join drops that row, there can be an error or none
 - a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
   `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
