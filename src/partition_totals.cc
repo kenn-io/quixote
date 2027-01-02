@@ -154,13 +154,14 @@ class Totals final : public PartitionTotals {
       kept.groups.resize(rows);
       for (uint64_t begin = 0, count; begin < rows; begin += count) {
         if (phase_.load(std::memory_order_relaxed) != Phase::Group) return false;  // Another context has seen that it does not pay.
-        count = std::min(own.rows ? kStep : TotalsLimits().sample.load(std::memory_order_relaxed), rows - begin);
+        const auto sample = TotalsLimits().sample.load(std::memory_order_relaxed);
+        count = std::min(own.rows < sample ? sample - own.rows : kStep, rows - begin);
         const auto failing = TotalsLimits().failing_row.load(std::memory_order_relaxed);
         if (failing && failing > kept.place + begin && failing <= kept.place + begin + count) return false;
         AccumulateGroups(own.scratch, groups_, columns, begin, count, {}, own.groups);
         std::copy_n(own.groups.scratch.ids.begin(), count, kept.groups.begin() + begin);
         own.rows += count;
-        if (TooMany(own, count)) return false;
+        if (TooMany(own, own.rows == sample)) return false;
       }
       // Not before it has the batch: while nobody is at work, another context can look at this list to put everything together.
       if (!context.kept) context.kept.emplace(&*context.resource);
@@ -179,19 +180,17 @@ class Totals final : public PartitionTotals {
   // while a sort would have all threads. And with more of them than fit into the cache, each row waits for its group. For
   // 4.5 million rows in random order on a Threadripper PRO 5995WX, both ways took the same time for about 250,000 numbers with one
   // thread, 62,000 with 8, 31,000 with 16 and 18,000 with 32, and for about as many texts.
-  bool TooMany(const Grouping& own, uint64_t added) const {
+  bool TooMany(const Grouping& own, bool looks_ahead) const {
     const auto& limits = TotalsLimits();
     const auto found = own.groups.size();
     const uint64_t contexts = contexts_.size();
     uint64_t most = limits.partitions.load(std::memory_order_relaxed);
-    if (!most) {
-      most = std::min<uint64_t>(250'000, 500'000 / contexts);
-      // With more rows the sort takes longer, and the groups do not.
-      most = std::max(most, own.rows / contexts);
-    }
+    if (!most) most = std::min<uint64_t>(250'000, 500'000 / contexts);
+    // With more rows the sort takes longer, and the groups do not. In these measurements a context had eight rows or more for each partition.
+    if (const auto each = limits.rows_for_each.load(std::memory_order_relaxed)) most = std::max(most, own.rows / std::max(contexts, each));
     // Look ahead after the first rows, when little work is lost. Later the groups have to be twice as many, because by then
     // most of the work for them is done, and that for the sort is not.
-    if (own.rows == added && added >= limits.sample.load(std::memory_order_relaxed)) return Expected(found, added) > static_cast<double>(most);
+    if (looks_ahead) return Expected(found, own.rows) > static_cast<double>(most);
     return found / 2 >= most;
   }
 
@@ -333,6 +332,11 @@ class Totals final : public PartitionTotals {
       output_->Notify();
       piece.batch.reset();
       given_ += piece.last;
+      // Nobody makes a piece any more, and the next stages need the memory.
+      if (given_ == order_->size()) {
+        results_.reset();
+        for (auto& context : contexts_) context.numbers.reset();
+      }
     }
     return {InvokeResult::Finished, batches};
   }

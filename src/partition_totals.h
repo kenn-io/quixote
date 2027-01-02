@@ -11,7 +11,9 @@ struct PartitionTotalsLimits {
   // The most partitions that a context may expect after its first rows. Later it may find up to twice as many. Zero for a
   // number that depends on the contexts.
   std::atomic<size_t> partitions{0};
-  // How many rows these first ones are. With fewer in the first batch, there is no such look ahead.
+  // With more rows there may be more, if a context has at least so many of them for each. Zero if their number does not matter.
+  std::atomic<uint64_t> rows_for_each{8};
+  // How many rows these first ones are, in as many batches as it takes.
   std::atomic<uint64_t> sample{4096};
   // For tests: with this row of the input, counted from one, memory gets short, or with the largest number when all rows are
   // grouped. Zero if it never does.

@@ -97,15 +97,15 @@ def test_each_type_of_key(key, threads):
 def test_dictionaries_of_the_application(threads):
     """The texts of such columns stay numbers of their entries on the way. They are keys here, are compared, and go on to the caller."""
     texts = ["", "b", "a text of more than twelve bytes", None, "a"]
-    names = [texts[i * 7 % 5] for i in range(5 * N)]
-    rows = pa.Table.from_batches(pa.table({"row": range(5 * N), "odd": [i * 7 % 5 % 2 for i in range(5 * N)], "name": pa.array(names).dictionary_encode()}).to_batches(max_chunksize=500))
+    places = [[0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4][i * 7 % 15] for i in range(5 * N)]  # No two texts have as many rows.
+    names, odds = [texts[place] for place in places], [place % 2 for place in places]
+    rows = pa.Table.from_batches(pa.table({"row": range(5 * N), "odd": odds, "name": pa.array(names).dictionary_encode()}).to_batches(max_chunksize=500))
     with make_runtime(cpu_threads=threads) as rt, qe.Session(rt) as session:
         session.register("t", rows)
         both = session.sql("SELECT *, max(name) OVER (PARTITION BY odd) AS most, min(name) OVER (PARTITION BY odd) AS least, count(*) OVER (PARTITION BY name) AS n FROM t")
         number = session.sql("SELECT * FROM t").window(qe.count_rows().alias("n"), partition_by="name")
         ends = session.sql("SELECT * FROM t").window(qe.col("name").max().alias("most"), qe.col("name").min().alias("least"), partition_by="odd")
-        odds = [i * 7 % 5 % 2 for i in range(5 * N)]
-        wanted = {"name": names, "n": [N] * (5 * N), "most": ["b" if odd else "a text of more than twelve bytes" for odd in odds], "least": ["b" if odd else "" for odd in odds]}
+        wanted = {"name": names, "n": [N // 3 * (place + 1) for place in places], "most": ["b" if odd else "a text of more than twelve bytes" for odd in odds], "least": ["b" if odd else "" for odd in odds]}
         for query, asked in ((both, ["name", "most", "least", "n"]), (number, ["name", "n"]), (ends, ["name", "most", "least"])):
             result = query.collect(profile=True)
             assert not sum(op["rows_in"] for op in result.profile.operators if op["name"] == "Sort")

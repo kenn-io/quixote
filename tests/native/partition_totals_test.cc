@@ -31,17 +31,18 @@ constexpr int64_t kBatches = 12, kRows = 50;  // In each batch.
 
 // Sets the limits for one query.
 struct Limits {
-  explicit Limits(size_t partitions, uint64_t failing_row = 0, uint64_t sample = 4096) { Set(partitions, failing_row, sample); }
-  ~Limits() { Set(0, 0, 4096); }
+  explicit Limits(size_t partitions, uint64_t failing_row = 0, uint64_t sample = 4096, uint64_t rows_for_each = 0) { Set(partitions, failing_row, sample, rows_for_each); }
+  ~Limits() { Set(0, 0, 4096, 8); }
   Limits(const Limits&) = delete;
   Limits& operator=(const Limits&) = delete;
 
  private:
-  static void Set(size_t partitions, uint64_t failing_row, uint64_t sample) {
+  static void Set(size_t partitions, uint64_t failing_row, uint64_t sample, uint64_t rows_for_each) {
     auto& limits = detail::TotalsLimits();
     limits.partitions = partitions;
     limits.failing_row = failing_row;
     limits.sample = sample;
+    limits.rows_for_each = rows_for_each;
   }
 };
 
@@ -202,23 +203,43 @@ void MemoryGetsShort() {
   });
 }
 
-// The first rows tell about how many partitions there are.
-void FirstRowsTell() {
-  const auto table = [](int64_t rows, int64_t partitions) {
+// Rows 0, 1, 2 and so on, in batches of `batch_rows`, each with the partition that partition(row) says.
+template <class Partition>
+Table Rows(int64_t rows, int64_t batch_rows, const Partition& partition) {
+  std::vector<Batch> batches;
+  for (int64_t begin = 0; begin < rows; begin += batch_rows) {
     std::vector<std::vector<Cell>> columns(3);
-    for (int64_t i = 0; i < rows; ++i) for (size_t c = 0; c < 3; ++c) columns[c].push_back(c == 1 ? i * 7919 % partitions : i);
-    return Table::FromBatches(kSchema, {FixtureBatch(kSchema, columns)});
-  };
+    for (int64_t i = begin; i < std::min(rows, begin + batch_rows); ++i) for (size_t c = 0; c < 3; ++c) columns[c].push_back(c == 1 ? partition(i) : i);
+    batches.push_back(FixtureBatch(kSchema, columns));
+  }
+  return Table::FromBatches(kSchema, std::move(batches));
+}
+
+// The first rows tell about how many partitions there are, also if they come in several batches.
+void FirstRowsTell() {
   Steps steps({1, 1, 64 << 20});
-  // All rows have a partition of their own, half of them are repeated, and there are few. The stage may find 60.
-  for (const auto& [partitions, sorted] : {std::pair<int64_t, uint64_t>{50, 50}, {40, 50}, {10, 0}}) {
-    const auto input = table(50, partitions);
-    const auto expected = Expected(input);
-    for (const uint64_t sample : {uint64_t{50}, uint64_t{51}}) {
-      const Limits limits(60, 0, sample);
-      const auto answer = Ask(steps, input);
-      CHECK(answer == expected && answer.sorted == (sample == 50 ? sorted : 0));
+  // All rows have a partition of their own, some partitions are repeated, and there are few. The stage may find 60. The sample ends in a batch.
+  for (const auto& [partitions, sorted] : {std::pair<int64_t, uint64_t>{70, 70}, {40, 70}, {10, 0}})
+    for (const int64_t batch_rows : {70, 20, 7}) {
+      const auto input = Rows(70, batch_rows, [&](int64_t row) { return row * 7919 % partitions; });
+      const auto expected = Expected(input);
+      for (const uint64_t sample : {uint64_t{50}, uint64_t{71}}) {
+        const Limits limits(60, 0, sample);
+        const auto answer = Ask(steps, input);
+        CHECK(answer == expected && answer.sorted == (sample == 50 ? sorted : 0));
+      }
     }
+}
+
+// Many rows may have more partitions, but not if each has only a few of them. The first rows tell nothing here.
+void FewRowsForEachPartition() {
+  Steps steps({1, 1, 64 << 20});
+  for (const auto& [rows_in_each, sorted] : {std::pair<int64_t, uint64_t>{1, 400}, {2, 400}, {16, 0}}) {
+    const auto input = Rows(400, 50, [&](int64_t row) { return row / rows_in_each; });
+    const auto expected = Expected(input);
+    const Limits limits(5, 0, UINT64_MAX, 8);
+    const auto answer = Ask(steps, input);
+    CHECK(answer == expected && answer.sorted == sorted);
   }
 }
 
@@ -289,7 +310,7 @@ void LongTextsForASlowCaller() {
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"groups", GroupsAreNotSorted}, {"partitions", TooManyPartitions}, {"memory", MemoryGetsShort},
-      {"first rows", FirstRowsTell}, {"no rows", NoRows}, {"limit", NobodyWantsTheRest}, {"long texts", LongTextsForASlowCaller},
+      {"first rows", FirstRowsTell}, {"few rows for each", FewRowsForEachPartition}, {"no rows", NoRows}, {"limit", NobodyWantsTheRest}, {"long texts", LongTextsForASlowCaller},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
