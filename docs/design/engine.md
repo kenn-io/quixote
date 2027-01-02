@@ -814,8 +814,9 @@ machine, and less than a half if other programs use much memory. What a query us
 because a stage that has decided to stay in memory cannot always go to disk later. That is
 why a query that runs code of the application gets no more: the code can start another query and wait for it.
 A stream can stay open for ever, but an idle one returns what it does not use. It can still use all of
-it, so it gets up to 7/16. Two more queries with R/4 each then fit beside it, and R/16 is left for what
-callers hold. Whatever is chosen when the pipeline is prepared goes by the first budget.
+it, so it gets up to 7/16, and each step must leave R/4 for the next query, R/16 for what callers hold,
+and all that idle streams have lent. So however streams grow, a further query finds its R/4, and an idle stream gets
+back what it was promised. Whatever is chosen when the pipeline is prepared goes by the first budget.
 
 Track compressed input, decoded pages, scratch, blocking-operator state, queued
 output and prepared writer pages separately. Spilling comes later.

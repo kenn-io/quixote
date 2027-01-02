@@ -459,6 +459,7 @@ uint64_t BudgetState::TakeBackLocked(uint64_t most) noexcept {
   if (bytes) {
     RaiseLocked(bytes);
     given_back.fetch_sub(bytes, std::memory_order_relaxed);
+    ledger->lent_bytes -= bytes;
   }
   return bytes;
 }
@@ -492,7 +493,8 @@ bool BudgetState::TakeStep(uint64_t seen) noexcept {
   std::unique_lock lock(ledger->mutex);
   if (limit.load(std::memory_order_relaxed) > seen) return true;
   const auto held = ledger->held.load(std::memory_order_relaxed), reserved = ledger->counters.active_reserved_bytes;
-  if (!active || ledger->waiting.load(std::memory_order_relaxed) || held + reserved + step + all / 4 > all) return false;
+  const auto for_others = all / 4 + (may_stay_open ? all / 16 + ledger->lent_bytes : 0);
+  if (!active || ledger->waiting.load(std::memory_order_relaxed) || held + reserved + step + for_others > all) return false;
   const auto kept = ledger->pages ? ledger->pages->kept() : 0, to_come = reserved - std::min(reserved, working);
   if (*available + kept < to_come + step + kOthers * (all / 4)) {
     // If not even what is still to come would fit, others need what is only kept for later queries.
@@ -605,6 +607,7 @@ void QueryBudget::GiveBack(uint64_t additional_bytes) noexcept {
   std::lock_guard lock(ledger.mutex);
   const auto now = state_->reservation.load(std::memory_order_relaxed);
   state_->given_back.fetch_add(before - now, std::memory_order_relaxed);
+  ledger.lent_bytes += before - now;
   state_->EndIdleLocked();
   state_->idle_ = true;
   state_->idle_bytes_ = now;
@@ -629,6 +632,7 @@ void QueryBudget::Close() noexcept {
     std::lock_guard lock(state_->ledger->mutex);
     if (!state_->active) return;
     state_->EndIdleLocked();
+    state_->ledger->lent_bytes -= state_->given_back.exchange(0, std::memory_order_relaxed);
     state_->ledger->counters.active_reserved_bytes -= state_->reservation;
     state_->active = false;
   }
