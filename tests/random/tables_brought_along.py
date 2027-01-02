@@ -227,33 +227,34 @@ def main() -> int:
             registered.register("t", table)
             for _ in range(turn.pick([3, 8, 15])):
                 statement = make_statement(turn, kinds, n)
-                expected = outcome(lambda: registered.sql(statement).collect())
                 way = turn.pick(["once", "once", "once", "at the same time", "from_arrow", "left early"])
                 about = f"{way}, {threads} threads, limit {limit}, {how}"
-                if way == "once":
-                    compare(trial, statement, about, expected, outcome(lambda: session.sql(statement, tables={"t": table}).collect(memory_limit=limit)))
-                elif way == "at the same time":
-                    query = refusal = None
-                    try:
-                        query = session.sql(statement, tables={"t": table})
-                    except Exception as error:
-                        refusal = error
-                    if query is None:
-                        compare(trial, statement, about, expected, refusal)
-                        continue
-                    with ThreadPoolExecutor(3) as pool:
-                        for got in pool.map(lambda _: outcome(query.collect), range(3)):
-                            compare(trial, statement, about, expected, got)
-                else:
-                    columns = ["id", *turn.random.sample(list(kinds), turn.random.randint(1, len(kinds)))]
-                    query = session.from_arrow(table).select(*columns)
-                    if way == "from_arrow":  # Without a condition the rows keep their order.
-                        expected = outcome(lambda: registered.sql(f"SELECT {', '.join(columns)} FROM t ORDER BY id").collect())
-                        compare(trial, f"from_arrow(t).select({columns})", about, expected, outcome(query.collect))
-                    else:  # What the other threads have read has to be given back.
-                        with query.stream() as stream:
-                            next(iter(stream), None)
-                        trial.counts["left early"] += 1
+                with trial.watched(statement, about):
+                    expected = outcome(lambda: registered.sql(statement).collect())
+                    if way == "once":
+                        compare(trial, statement, about, expected, outcome(lambda: session.sql(statement, tables={"t": table}).collect(memory_limit=limit)))
+                    elif way == "at the same time":
+                        query = refusal = None
+                        try:
+                            query = session.sql(statement, tables={"t": table})
+                        except Exception as error:
+                            refusal = error
+                        if query is None:
+                            compare(trial, statement, about, expected, refusal)
+                            continue
+                        with ThreadPoolExecutor(3) as pool:
+                            for got in pool.map(lambda _: outcome(query.collect), range(3)):
+                                compare(trial, statement, about, expected, got)
+                    else:
+                        columns = ["id", *turn.random.sample(list(kinds), turn.random.randint(1, len(kinds)))]
+                        query = session.from_arrow(table).select(*columns)
+                        if way == "from_arrow":  # Without a condition the rows keep their order.
+                            expected = outcome(lambda: registered.sql(f"SELECT {', '.join(columns)} FROM t ORDER BY id").collect())
+                            compare(trial, f"from_arrow(t).select({columns})", about, expected, outcome(query.collect))
+                        else:  # What the other threads have read has to be given back.
+                            with query.stream() as stream:
+                                next(iter(stream), None)
+                            trial.counts["left early"] += 1
             if left := runtime.stats()["working_live_bytes"]:
                 trial.report("MEMORY STAYS IN USE", "after all statements of this turn", how, 0, left)
     return trial.finish()

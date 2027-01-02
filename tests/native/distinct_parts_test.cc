@@ -163,6 +163,24 @@ void FindsEachRowOnce() {
     }
 }
 
+// Of these rows a third repeats. For short texts a pass would save little memory, and the end looks at all rows in any case. So they all wait, except in
+// the partition that tells how many repeat. Long texts take more, so they do not wait, and short ones do not if each comes four times.
+void FewShortRepeatsWaitForTheEnd() {
+  struct Case { size_t length, different; bool wait; };
+  for (const auto& [length, different, wait] : {Case{20, 20'000, true}, Case{600, 20'000, false}, Case{20, 7'500, false}}) {
+    const Input input{"repeats", Kind::Text, 30'000, [&](size_t i) {
+                        const auto bytes = std::string(length, 'x') + std::to_string(i * 7919 % different);
+                        return Row{{}, 0, bytes, HashText(bytes)};
+                      }};
+    Counted memory;
+    auto parts = Make(input, memory, Budget());
+    for (size_t begin = 0; begin < input.rows; begin += input.batch) Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
+    CHECK(wait ? parts.RowCount() > input.rows / 20 * 19 : parts.RowCount() < input.rows / 10 * 9);
+    for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+    Finish(input, parts);
+  }
+}
+
 // Rows that repeat must not pile up. At most about as many wait as there are different ones, and those that start a pass.
 void RepeatsDoNotPileUp() {
   for (const auto& input : Inputs()) {
@@ -184,6 +202,7 @@ void RepeatsDoNotPileUp() {
     if (input.name == std::string("all different")) CHECK(!passes);
     if (input.name == std::string("late repeats")) CHECK(passes);
   }
+  FewShortRepeatsWaitForTheEnd();
 }
 
 // The system can stop a thread in the middle of a pass. The others go on, and what comes for its partition must not hold the texts of all partitions.
@@ -433,6 +452,25 @@ void FreesAllAfterAnError() {
   }
 }
 
+// The block that a context begins next for its texts is as large as it says: small ones at first.
+void SaysHowLargeTheNextBlockIs() {
+  Counted memory;
+  DistinctParts parts(&memory, Budget(), Kind::Text, false, 1, 8, kDistinctBlockRows, 1 << 20);
+  const std::vector<Row> text{{{}, 0, std::string(40'000, 'x'), 0}};  // All go to the first partition, whose rows fit in one block.
+  CHECK(parts.NextTextBlockBytes(0) == 64 << 10);
+  Add(parts, Kind::Text, 0, text);
+  size_t blocks = 0, last = 0;
+  for (size_t i = 1; i < kDistinctBlockRows; ++i) {
+    const size_t said = parts.NextTextBlockBytes(0), before = memory.live;
+    Add(parts, Kind::Text, 0, text);
+    if (memory.live == before) continue;
+    CHECK(memory.live == before + said);
+    last = said;
+    ++blocks;
+  }
+  CHECK(blocks > 16 && last == 1 << 20);
+}
+
 // The same for texts of which only one or a few fit into a block. What stays empty there can be as much as the texts.
 void SaysWhatLongTextsTake() {
   for (const size_t length : {60'000, 200'000, 600'000}) {
@@ -482,7 +520,7 @@ int main() {
       void (*run)();
     };
     for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"few numbers of many rows", FewNumbersOfManyRows}, Test{"texts do not pile up", TextsDoNotPileUp}, Test{"each text is worth a pass", EachTextIsWorthAPass}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
-                                    Test{"without room", WithoutRoomRowsWait}, Test{"without room for texts", WithoutRoomTextsStay}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}, Test{"growth of long texts", SaysWhatLongTextsTake}}) {
+                                    Test{"without room", WithoutRoomRowsWait}, Test{"without room for texts", WithoutRoomTextsStay}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}, Test{"the next block of texts", SaysHowLargeTheNextBlockIs}, Test{"growth of long texts", SaysWhatLongTextsTake}}) {
       std::cerr << name << "\n";
       run();
     }

@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "plan_work.h"
 #include "plans.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -163,7 +164,10 @@ void OrderOfJoins(const std::shared_ptr<Runtime>& runtime) {
       "CREATE TABLE ones AS SELECT 1::BIGINT AS one, range AS id, 10 + range AS ten_more FROM range(20)"});
   const std::string four = " FROM days, sales, items, shops WHERE days.day = sales.day AND sales.item = items.item AND sales.shop = shops.shop AND days.day = 3";
   for (const std::string condition : {"code <> zip", "substring(code, 1, 2) <> substring(zip, 1, 2)", "left(code, 2) <> right(zip, 2)", "most <= 0.5 * price", "pack + size > 1",
-                                      "rate <= 0.5e0 * price", "(pack + size) % 3 > 0"}) {
+                                      "rate <= 0.5e0 * price", "(pack + size) % 3 > 0",
+                                      // These fail only where no data is, such as for a text of 2 GiB.
+                                      "upper(code) <> lower(zip)", "code || zip <> 'x'", "concat_ws('-', code, zip) <> 'x'", "length(code || zip) > 1", "replace(code, zip, '') <> 'x'",
+                                      "CAST(pack AS VARCHAR) <> zip", "round(price, 1) <> most"}) {
     // In the order of the FROM clause, the first join would keep all sales in its hash table.
     int64_t rows = 0;
     for (const auto ok : Values(session.Sql("SELECT " + condition + " AS ok" + four).Collect())) rows += ok.value_or(0);
@@ -192,6 +196,46 @@ void OrderOfJoins(const std::shared_ptr<Runtime>& runtime) {
   const auto profile = *session.Sql("SELECT count(*) AS n FROM items, shops WHERE items.item = shops.shop AND"
                                     " ((left(items.code, 1) = '1' AND shops.size = 1) OR (left(items.code, 1) = '1' AND shops.size = 2))").Collect({.profile = true}).profile();
   for (const auto& op : profile.operators) CHECK(!(op.name == "Filter" && op.rows_in == 12) && !(op.name == "HashJoin" && op.rows_in > 12 + 7));
+}
+
+// The plain parts of an OR over two tables filter both, whatever else its arms ask for. Without that, the join gets all rows.
+void AnOrFiltersBothTables(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE parts AS SELECT range AS part, range % 10 AS brand, 'b' || (range % 3) AS box FROM range(100)",
+                "CREATE TABLE sales AS SELECT range % 100 AS part, range % 7 AS mode, 'note' || (range % 5) AS note, DATE '2024-01-01' + (range % 50)::INTEGER AS day, (range % 30)::DECIMAL(12, 2) AS price,"
+                " range % 9 AS units FROM range(1000)"});
+  for (const std::string condition : {
+           "upper(note) = 'NOTE1'", "lower(note) = 'note1'", "length(note) = 5", "replace(note, 'n', 'm') <> 'x'", "note || 'x' <> 'x'", "concat(note, 'x') <> 'x'", "note || box <> 'x'", "reverse(note) <> 'x'",
+           "trim(note) <> ''", "lpad(note, 9, ' ') <> 'x'", "regexp_replace(note, 'n', 'm') <> 'x'", "regexp_matches(note, '^n')", "CAST(units AS VARCHAR) <> 'x'", "CAST(day AS VARCHAR) <> 'x'",
+           "day + INTERVAL 30 DAY > DATE '2024-02-01'", "day - DATE '2024-01-01' > 1", "date_trunc('month', day) = DATE '2024-01-01'", "extract(year FROM day) = 2024", "round(price, 0) > 1", "abs(units) > 1",
+           "sqrt(units) >= 0", "units + brand > 1", "coalesce(note, 'x') <> 'x'", "CASE WHEN units > 1 THEN 1 ELSE 2 END > 0",
+           // Some rows make these fail. They only get fewer rows to fail on.
+           "10 // units > 0", "CAST(right(note, 1) AS INTEGER) >= 0"}) {
+    const std::string from = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE ";
+    for (const std::string where : {"(brand = 1 AND mode = 2 AND units <> 0 AND " + condition + ") OR (mode = 3 AND brand = 4 AND units <> 0)",
+                                    "(units <> 0 AND brand = 4 AND mode = 3) OR (" + condition + " AND units <> 0 AND mode = 2 AND brand = 1)"})
+      Check(session, {{.sql = from + where, .shown = {{"table -> filter", 2}}}});
+  }
+  // A part that makes a text for each row is left out alone, and not with the rest of its arm.
+  Check(session, {{.sql = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE (brand = 1 AND mode = 2 AND left(note, 2) = 'no') OR (brand = 4 AND mode = 3 AND substring(note, 1, 1) = 'n')",
+                   .shown = {{"table -> filter", 2}}}});
+  // An arm that says nothing plain of a table lets all of its rows through.
+  Check(session, {{.sql = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE (brand = 1 AND upper(note) = 'NOTE1') OR (mode = 3 AND brand = 4)", .shown = {{"table -> filter", 1}}}});
+}
+
+// Whether an integer can overflow is asked about the whole query. Asked for each of many conditions, that took seconds for 400, and the
+// limit for the work of planning refused 800.
+void ManyConditionsThatComputeTexts(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  constexpr int kMany = 100;
+  const auto columns = Join(Times(kMany, [](int i) { return "'x' AS s" + std::to_string(i); }), ", ");
+  for (const std::string table : {"a", "b"}) Run(session, {"CREATE TABLE " + table + " AS SELECT 1 AS k, " + columns});
+  Run(session, {"CREATE TABLE c AS SELECT 1 AS k"});
+  const auto sql = "SELECT count(*) AS n FROM a, b, c WHERE a.k = b.k AND b.k = c.k AND " +
+                   Join(Times(kMany, [](int i) { return Fill("upper(a.s{i}) = upper(b.s{i})", {{"i", std::to_string(i)}}); }), " AND ");
+  const auto usual = std::exchange(detail::max_plan_work, 4000);
+  Check(session, {{.sql = sql, .rows = Strings{"1"}}});
+  detail::max_plan_work = usual;
 }
 
 // A lookup takes longer in a large table than in a small one. So of two joins that leave about as many rows, that with the small table
@@ -622,6 +666,8 @@ int main() {
   RUN(ConditionsAboveOuterJoins(runtime));
   RUN(RowsWithoutAMatch(runtime));
   RUN(OrderOfJoins(runtime));
+  RUN(AnOrFiltersBothTables(runtime));
+  RUN(ManyConditionsThatComputeTexts(runtime));
   RUN(LookupsInASmallTableComeFirst(runtime));
   RUN(KeysOfUnions(runtime, dir.generic_string()));
   RUN(SubqueriesReadOnce(runtime));

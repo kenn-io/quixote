@@ -6,8 +6,10 @@
 #include "made_once.h"
 #include "text_hash.h"
 #include "group_probe.h"
+#include "simd_filter.h"
 #include "string_ops_view.h"
 #include "kernels_visit.h"
+#include "simd_filter.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -334,11 +336,12 @@ constexpr size_t kKeySample = 1024;
 }
 }  // namespace
 
-// Whether each group of the hash table has a place in arrays with 16 bits for a count. NULL has none, and a larger count
-// would take memory beyond the arrays, which AccumulateDense does not count.
+// Whether 16 bits are enough for the count of each group of the hash table but NULL. A larger count would take memory
+// beyond the arrays, which AccumulateDense does not count.
 bool GroupState::FitsCounters() const {
-  return std::ranges::find(valid_, uint8_t{0}) == valid_.end() &&
-      std::ranges::all_of(accumulators_, [](const Accumulator& a) { return a.count <= UINT16_MAX; });
+  for (size_t id = 0; id < accumulators_.size(); ++id)
+    if (valid_[id] && accumulators_[id].count > UINT16_MAX) return false;
+  return true;
 }
 
 void GroupState::StartDense(size_t words, bool blocks) {
@@ -401,16 +404,23 @@ void GroupState::WidenDense(int64_t base, size_t words, bool blocks) {
 
 bool GroupState::FitsDense(const GroupState& hashed) const {
   assert(!distinct_bits_.empty() && hashed.packed_rows_.empty() && !hashed.appended_);
-  return hashed.distinct_bits_.empty() &&
-      std::ranges::all_of(hashed.valid_, [](uint8_t valid) { return valid != 0; }) &&
-      std::ranges::all_of(hashed.keys_, [&](int64_t key) {
-        return key >= distinct_base_ && (uint64_t(key) - uint64_t(distinct_base_)) / 64 < distinct_bits_.size();
-      });
+  if (!hashed.distinct_bits_.empty()) return false;
+  for (size_t id = 0; id < hashed.keys_.size(); ++id) {
+    const auto key = hashed.keys_[id];
+    if (hashed.valid_[id] && (key < distinct_base_ || (uint64_t(key) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size()))
+      return false;
+  }
+  return true;
 }
 
 void GroupState::AddToDense(const GroupState& hashed) {
   const bool blocks = dense_counts_.size() > 1;
   for (size_t id = 0; id < hashed.keys_.size(); ++id) {
+    if (!hashed.valid_[id]) {
+      null_group_ = true;
+      if (aggregate_count_) null_count_ += hashed.accumulators_[id].count;
+      continue;
+    }
     const auto offset = uint64_t(hashed.keys_[id]) - uint64_t(distinct_base_);
     auto& word = distinct_bits_[offset / 64];
     const auto bit = uint64_t{1} << (offset % 64);
@@ -503,7 +513,7 @@ template <class Read>
   }
   // The keys of the hash table are only read if the arrays have a chance without them.
   if (!enough()) return refuse(needed);
-  for (const auto key : keys_) extend(key);
+  for (size_t id = 0; id < keys_.size(); ++id) if (valid_[id]) extend(keys_[id]);
   if (!enough()) return refuse(needed);
   if (size() && !FitsCounters()) {
     refused_rows_ = 0;
@@ -537,17 +547,17 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
                                  Selection selection, uint64_t byte_limit, size_t contexts, uint64_t input_rows,
                                  std::optional<uint64_t> wider_limit) {
   if (key_count_ != 1 || aggregate_count_ > 1) return false;
-  const auto rows = selection ? selection->size() : count;
+  auto rows = selection ? selection->size() : count;
   // The arrays were refused, for the few groups in the range of their keys or for want of memory. So the first batches
   // started a hash table. Enough groups or a batch twice as large decide again. To move a group takes less time than it
   // took to find it.
-  if (size() && distinct_bits_.empty() && (!refused_rows_ || (size() <= refused_groups_ && rows / 2 <= refused_rows_)))
+  if (size() && distinct_bits_.empty() && !HasOnlyNull() &&
+      (!refused_rows_ || (size() <= refused_groups_ && rows / 2 <= refused_rows_)))
     return false;
   const auto& expr = *plan.keys[0];
   if (expr.op != Op::Column || (expr.type != Type::Int32 && expr.type != Type::Date32 &&
       expr.type != Type::Int64)) return false;
   const auto& key = input[expr.column];
-  if (key.validity.size()) return false;
   const Column* operand = nullptr;
   if (aggregate_count_) {
     const auto& agg = *plan.values[0];
@@ -555,6 +565,40 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
     else if (agg.op != Op::CountRows) return false;
   }
   if (!rows) return true;
+  // The rows without a key are one group, which is counted here. The arrays get the others.
+  uint64_t null_rows = 0, null_count = 0;
+  if (key.validity.size()) {
+    const auto has = [](const Column& column, uint64_t at) {
+      return !column.validity.size() || bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + at);
+    };
+    auto& with_key = scratch.rows_with_key;
+    with_key.resize(rows);
+    size_t found = 0;
+    if (selection) {
+      for (const auto row : *selection) {
+        with_key[found] = row;
+        found += has(key, begin + row);
+      }
+    } else {
+      const auto* valid = reinterpret_cast<const uint8_t*>(key.validity.data());
+      found = CompactMasks(count, reinterpret_cast<std::byte*>(with_key.data()), [&](uint64_t row, unsigned n) {
+        return ValidityMask(valid, key.offset + begin + row, n) & (UINT64_MAX >> (64 - n));
+      });
+    }
+    null_rows = null_count = rows - found;
+    if (null_rows && !found && distinct_bits_.empty()) return false;
+    if (null_rows && operand && operand->validity.size()) {
+      null_count = 0;
+      const auto add = [&](size_t row) { null_count += !has(key, begin + row) && has(*operand, begin + row); };
+      if (selection) std::ranges::for_each(*selection, add);
+      else for (size_t row = 0; row < count; ++row) add(row);
+    }
+    if (null_rows) {
+      with_key.resize(found);
+      selection = with_key;
+      rows = found;
+    }
+  }
   const IntegerKeyLanes lanes{key.values.data(), nullptr, key.offset + begin, 0};
   auto map = [&]<class T, bool selected>() {
     auto row = [&](size_t i) { if constexpr (selected) return size_t((*selection)[i]); else return i; };
@@ -637,7 +681,13 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
   auto visit = [&]<class T>() {
     return selection ? map.template operator()<T, true>() : map.template operator()<T, false>();
   };
-  return expr.type == Type::Int64 ? visit.template operator()<int64_t>() : visit.template operator()<int32_t>();
+  if (rows && !(expr.type == Type::Int64 ? visit.template operator()<int64_t>() : visit.template operator()<int32_t>()))
+    return false;
+  if (null_rows) {
+    null_group_ = true;
+    null_count_ += null_count;
+  }
+  return true;
 }
 
 // Keep a bounded cache of dictionary IDs. Verify the bytes on every hit:
@@ -1178,6 +1228,10 @@ void GroupState::MergeCountBlock(const GroupState& other, size_t begin, size_t w
 }
 
 size_t GroupState::MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries) {
+  if (!begin && count && other.null_group_) {
+    null_group_ = true;
+    null_count_ += other.null_count_;
+  }
   const auto before = WordsBefore(other);
   const auto end = std::min(begin + count, before + other.distinct_bits_.size());
   begin = std::max(begin, before);
@@ -1218,16 +1272,22 @@ void GroupState::PutAside(GroupState& empty) {
   empty.count_carries_.swap(count_carries_);
   empty.distinct_base_ = distinct_base_;
   empty.distinct_count_ = std::exchange(distinct_count_, 0);
+  empty.null_group_ = std::exchange(null_group_, false);
+  empty.null_count_ = std::exchange(null_count_, 0);
 }
 
 void GroupState::MaterializeDistinct() {
   if (distinct_bits_.empty()) return;
+  const auto groups = size();
   // Without the memory for all of it, nothing changes.
-  valid_.reserve(distinct_count_);
-  keys_.reserve(distinct_count_);
-  hashes_.reserve(distinct_count_);
-  if (!dense_counts_.empty()) accumulators_.reserve(distinct_count_);
+  valid_.reserve(groups);
+  keys_.reserve(groups);
+  hashes_.reserve(groups);
+  if (!dense_counts_.empty()) accumulators_.reserve(groups);
+  // Without a lookup they would pass for keys in order, and NULL is not in any.
+  std::pmr::vector<uint32_t> slots(null_group_ ? std::bit_ceil(2 * (groups + 1)) : 0, resource_);
   CountReader reader(*this);
+  reader.Reserve();
   VisitDistinct(distinct_bits_, distinct_base_, [&](int64_t value) {
     keys_.push_back(value);
     hashes_.push_back(HashNumericGroupKey(value, true));
@@ -1237,14 +1297,23 @@ void GroupState::MaterializeDistinct() {
   std::pmr::vector<CountBlock>(resource_).swap(dense_counts_);
   count_carries_.clear();
   valid_.resize(distinct_count_, 1);
+  if (null_group_) {
+    keys_.push_back(0);
+    valid_.push_back(0);
+    hashes_.push_back(HashNumericGroupKey(0, false));
+    if (aggregate_count_) accumulators_.push_back({.count = null_count_});
+    Index(slots);
+    slots.swap(slots_);
+  }
   std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
-  distinct_count_ = 0;
+  distinct_count_ = null_count_ = 0;
+  null_group_ = false;
 }
 
 size_t GroupState::DistinctRows(size_t begin, size_t words) const {
   size_t rows = 0;
   for (auto word : std::span(distinct_bits_).subspan(begin, words)) rows += std::popcount(word);
-  return rows;
+  return rows + (!begin && words && null_group_);
 }
 
 Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_t begin, size_t count,
@@ -1256,6 +1325,16 @@ Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_
   MutableBuffer counts;
   if (aggregate_count_) counts = MutableBuffer::Allocate(budget, rows * sizeof(uint64_t));
   size_t offset = 0, index = 0;
+  MutableBuffer validity;
+  if (null_group_ && !begin && count) {
+    validity = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+    std::memset(validity.data(), 0xff, validity.size());
+    validity.data()[0] = std::byte{0xfe};
+    std::memset(values.data(), 0, width);
+    if (aggregate_count_) std::memcpy(counts.data(), &null_count_, sizeof(null_count_));
+    offset = width;
+    index = 1;
+  }
   CountReader reader(*this);
   VisitDistinct(words, static_cast<int64_t>(uint64_t(distinct_base_) + begin * 64), [&](int64_t value) {
     if (width == 8) std::memcpy(values.data() + offset, &value, 8);
@@ -1269,9 +1348,17 @@ Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_
     }
     offset += width;
   });
-  Column columns[2]{{std::move(values).Freeze(), {}}, {}};
+  Column columns[2]{{std::move(values).Freeze(), validity.size() ? std::move(validity).Freeze() : Buffer{}}, {}};
   if (aggregate_count_) columns[1].values = std::move(counts).Freeze();
   return MakeBatch(budget, plan.schema, rows, {columns, 1 + aggregate_count_});
+}
+
+void GroupState::Index(std::pmr::vector<uint32_t>& slots) const {
+  for (size_t id = 0; id < hashes_.size(); ++id) {
+    auto slot = hashes_[id] & (slots.size() - 1);
+    while (slots[slot]) slot = (slot + 1) & (slots.size() - 1);
+    slots[slot] = static_cast<uint32_t>(id + 1);
+  }
 }
 
 void GroupState::Grow() {
@@ -1289,7 +1376,7 @@ void GroupState::Grow() {
   if (unindexed_) {
     for (const auto slot : slots_) if (slot) reindex(slot - 1);
   } else {
-    for (size_t id = 0; id < hashes_.size(); ++id) reindex(id);
+    Index(slots);
   }
   slots_.swap(slots);
 }
@@ -1566,21 +1653,28 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
         ++counts[id];
       }
     };
-    auto visit = [&]<class T>() {
+    auto visit = [&]<class T, bool nullable>() {
       if constexpr (sizeof(T) <= 8) {
         // A block has at most 512 rows. Ten low bits hold its count,
         // leaving a signed 54-bit sum. Check the actual 64-bit inputs
         // before publishing anything; large values use the wide loop below.
-        if (!v.validity && ids.size() <= 512) {
+        if (ids.size() <= 512) {
           std::array<std::array<uint64_t, small_groups>, 4> partials{};
+          std::array<uint64_t, 512 / 64> valid;
+          if constexpr (nullable)
+            for (size_t i = 0; i < ids.size(); i += 64)
+              valid[i / 64] = ValidityMask(v.validity, v.offset + i, static_cast<unsigned>(std::min<size_t>(64, ids.size() - i)));
           const auto* data = v.values + v.offset * sizeof(T);
           uint64_t range = 0;
           auto add = [&](size_t i, size_t stripe) {
             T value;
             std::memcpy(&value, data + i * sizeof(T), sizeof(T));
             const auto bits = static_cast<uint64_t>(value);
-            if constexpr (sizeof(T) == 8) range |= bits + (uint64_t{1} << 44);
-            partials[stripe][ids[i]] += (bits << 10) | 1;
+            // All ones, or zero for a NULL, which adds nothing then. Any number can stand in its place.
+            uint64_t kept = UINT64_MAX;
+            if constexpr (nullable) kept = -(valid[i / 64] >> (i % 64) & 1);
+            if constexpr (sizeof(T) == 8) range |= (bits + (uint64_t{1} << 44)) & kept;
+            partials[stripe][ids[i]] += ((bits << 10) | 1) & kept;
           };
           size_t i = 0;
           for (; i + 4 <= ids.size(); i += 4) {
@@ -1602,12 +1696,15 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
           }
         }
       }
-      if (v.validity) accumulate.template operator()<T, true>();
-      else accumulate.template operator()<T, false>();
+      accumulate.template operator()<T, nullable>();
     };
-    if (v.kind == Vector::Decimal128) visit.template operator()<Int128>();
-    else if (v.kind == Vector::Decimal64) visit.template operator()<int64_t>();
-    else visit.template operator()<int32_t>();
+    auto visit_lanes = [&]<bool nullable>() {
+      if (v.kind == Vector::Decimal128) visit.template operator()<Int128, nullable>();
+      else if (v.kind == Vector::Decimal64) visit.template operator()<int64_t, nullable>();
+      else visit.template operator()<int32_t, nullable>();
+    };
+    if (v.validity) visit_lanes.template operator()<true>();
+    else visit_lanes.template operator()<false>();
     for (size_t id = 0; id < size(); ++id) {
       auto& count = accumulators_[id * aggregates + aggregate].count;
       if (counts[id] > UINT64_MAX - count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
@@ -2352,7 +2449,7 @@ const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
 }
 
 size_t GroupState::SpillExtent() const {
-  if (!distinct_bits_.empty()) return distinct_bits_.size() * 64;
+  if (!distinct_bits_.empty()) return distinct_bits_.size() * 64 + null_group_;
   return size();
 }
 
@@ -2369,10 +2466,13 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
     std::array<int64_t, 4> decoded;
     std::array<uint8_t, 4> presence;
     if (!distinct_bits_.empty()) {
-      if (!(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) return 0;
-      decoded[0] = static_cast<int64_t>(uint64_t(distinct_base_) + row);
+      const bool is_null = row == distinct_bits_.size() * 64;
+      if (!is_null && !(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) return 0;
+      decoded[0] = is_null ? 0 : static_cast<int64_t>(uint64_t(distinct_base_) + row);
+      presence[0] = !is_null;
       keys = std::span(decoded).first(1);
-      if (!dense_counts_.empty()) dense.count = reader.Get(row);
+      valid = std::span(presence).first(1);
+      if (!dense_counts_.empty()) dense.count = is_null ? null_count_ : reader.Get(row);
     } else if (compact_sums_) {
       keys = Key(row);
     } else if (!partition_indexed_ && row >= hashes_.size()) {
@@ -3228,7 +3328,8 @@ void GroupState::Reset() {
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);
   std::pmr::vector<CountBlock>(resource_).swap(dense_counts_);
   count_carries_.clear();
-  distinct_count_ = 0;
+  distinct_count_ = null_count_ = 0;
+  null_group_ = false;
   refused_rows_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;

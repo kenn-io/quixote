@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <latch>
@@ -34,7 +35,7 @@ using namespace quixote;
 
 namespace {
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
 
 void Check(bool ok, const char* expr, int line, const std::string& detail = {}) {
   if (ok) return;
@@ -43,6 +44,29 @@ void Check(bool ok, const char* expr, int line, const std::string& detail = {}) 
   if (!detail.empty()) std::cerr << " (" << detail << ")";
   std::cerr << "\n";
 }
+
+// An error that nobody catches ends the process without a word on Windows.
+template<class Body>
+void SayWhyItFails(Body&& body) {
+  try {
+    body();
+  } catch (const std::exception& error) {
+    ++g_failures;
+    std::cerr << "FAIL: " << error.what() << std::endl;
+  }
+}
+
+class Thread {
+ public:
+  template<class Body>
+  explicit Thread(Body body) : thread_([body = std::move(body)]() mutable { SayWhyItFails(body); }) {}
+  Thread(Thread&&) = default;
+  ~Thread() { if (thread_.joinable()) thread_.join(); }  // Also if the test ends with an error.
+  void join() { thread_.join(); }
+
+ private:
+  std::thread thread_;
+};
 
 #define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
 #define CHECK_MSG(expr, msg) Check(static_cast<bool>(expr), #expr, __LINE__, (msg))
@@ -512,7 +536,7 @@ void TestCancelLimitAndAbandon() {
     auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
     src->WaitUntilParked();
     std::thread::id host_drop_thread{};
-    std::thread host_dropper([&] {
+    Thread host_dropper([&] {
       host_drop_thread = std::this_thread::get_id();
       auto abandoned = src->TakeWake();
       // Destroy `abandoned` here on the host thread without calling Wake().
@@ -808,7 +832,7 @@ void TestConcurrentStress() {
     for (int iter = 0; iter < 32; ++iter) {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
       auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
-      std::thread feeder([&] {
+      Thread feeder([&] {
         src->PushBatch(b1);
         src->PushBatch(b2);
         src->PushEnd();
@@ -822,12 +846,12 @@ void TestConcurrentStress() {
     for (int iter = 0; iter < 32; ++iter) {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
       auto stream = session.FromSource(src).GroupBy({}, {Col("x").Sum()}).Stream();
-      std::thread waker([&] {
+      Thread waker([&] {
         src->PushBatch(b1);
         src->PushBatch(b2);
         src->PushEnd();
       });
-      std::thread canceller([&] {
+      Thread canceller([&] {
         detail::QueryAccess::CancelHandle(stream)();
       });
       try {
@@ -844,8 +868,8 @@ void TestConcurrentStress() {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
       auto stream = session.FromSource(src).Stream();
       src->WaitUntilParked();
-      std::thread abandoner([&] { auto w = src->TakeWake(); });
-      std::thread canceller([&] { detail::QueryAccess::CancelHandle(stream)(); });
+      Thread abandoner([&] { auto w = src->TakeWake(); });
+      Thread canceller([&] { detail::QueryAccess::CancelHandle(stream)(); });
       try {
         while (stream.Next()) {}
       } catch (const EngineError& e) {
@@ -860,7 +884,7 @@ void TestConcurrentStress() {
       auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
       auto q = session.FromSource(src);
       auto stream = q.UnionAll(q).GroupBy({}, {Col("x").Sum()}).Stream();
-      std::thread feeder([&] {
+      Thread feeder([&] {
         src->WaitUntilParked();
         src->PushBatch(b1);
         src->PushBatch(b2);
@@ -1023,7 +1047,7 @@ void TestConcurrentWakeAndNoRepollAfterFailure() {
 
       constexpr int kThreads = 8;
       std::latch ready(kThreads);
-      std::vector<std::thread> threads;
+      std::vector<Thread> threads;
       threads.reserve(kThreads);
       for (int t = 0; t < kThreads; ++t) {
         threads.emplace_back([&] {
@@ -1107,9 +1131,10 @@ void TestGroupedLimitStopsParkedPollWait() {
   {
     auto [rt, order] = ChosenOrder::Make({4, 1, 256ULL << 20}, ChosenOrder::Calls::AreSteps);
     Session session(rt, 64ULL << 20);
-    order->RunByItself(*rt);
-    auto b1 = MakeInt64Batch(session, {1, 2});
-    order->Rest();
+    // From a runtime of its own, so that only this thread takes steps here, and a seed always gives the same order.
+    auto helper_rt = MakeTestRuntime({1, 1, 32ULL << 20});
+    Session helper(helper_rt, 16ULL << 20);
+    const auto b1 = MakeInt64Batch(helper, {1, 2});
 
     for (bool two_stage : {false, true}) {
       for (uint64_t seed = 0; seed < 8; ++seed) {
@@ -1133,7 +1158,7 @@ void TestGroupedLimitStopsParkedPollWait() {
                                       : invoke(qs, idx);
               if (output->complete.load(std::memory_order_acquire)) {
                 if (!publish_started.exchange(true, std::memory_order_acq_rel)) {
-                  qs.StartPublish(0, [&] {
+                  qs.StartPublish(idx, [&] {  // Each context only for itself.
                     published.fetch_add(1, std::memory_order_release);
                     qs.Wake();
                   });
@@ -1177,7 +1202,7 @@ void TestGroupedLimitStopsParkedPollWait() {
       exec.max_contexts = 4;
 
       std::optional<Table> result;
-      std::thread runner([&] { result = q.Collect(exec); });
+      Thread runner([&] { result = q.Collect(exec); });
       src->WaitUntilParked();
       CHECK(src->HasWake());
       src->PushBatch(b2);
@@ -1192,18 +1217,24 @@ void TestGroupedLimitStopsParkedPollWait() {
   }
 }
 
+void Run(const char* name, void (*test)()) {
+  std::cout << name << std::endl;  // If the process ends within it, one sees where.
+  SayWhyItFails(test);
+}
+#define RUN(test) Run(#test, &test)
+
 }  // namespace
 
 int main() {
-  TestIssueSumExample();
-  TestThousandIdleWaitingQueries();
-  TestCancelLimitAndAbandon();
-  TestChosenOrderStateMachine();
-  TestConcurrentStress();
-  TestReservationAndWakeContracts();
-  TestConcurrentWakeAndNoRepollAfterFailure();
-  TestPollSourceContextReduction();
-  TestGroupedLimitStopsParkedPollWait();
+  RUN(TestIssueSumExample);
+  RUN(TestThousandIdleWaitingQueries);
+  RUN(TestCancelLimitAndAbandon);
+  RUN(TestChosenOrderStateMachine);
+  RUN(TestConcurrentStress);
+  RUN(TestReservationAndWakeContracts);
+  RUN(TestConcurrentWakeAndNoRepollAfterFailure);
+  RUN(TestPollSourceContextReduction);
+  RUN(TestGroupedLimitStopsParkedPollWait);
   if (g_failures) {
     std::cerr << g_failures << " failure(s)\n";
     return 1;

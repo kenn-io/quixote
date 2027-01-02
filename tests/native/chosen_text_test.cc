@@ -17,6 +17,7 @@
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
+#include "range_selection.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "string_ops_view.h"
@@ -203,11 +204,80 @@ void AnErrorInTheCondition() {
   }
   std::filesystem::remove_all(dir);
 }
+// In CASE and FILTER. The dictionary of a file has to be checked once, and then its rows are compared by their numbers.
+void TextsOfAFileAreLookedUp() {
+  const auto dir = MakeTestDirectory("quixote-texts-of-a-file");
+  const auto path = (dir / "texts.parquet").string();
+  Session session(MakeTestRuntime({2, 1, 128 << 20}), 64 << 20);
+  const auto rows = RandomRows(3000, 12, 5);
+  WriteParquet(InMemory(session, rows), path);
+  session.RegisterQuery("file", ScanParquet(session, path));
+  int64_t sum = 0, count = 0;
+  for (const auto& row : rows) if (row.s == "text 7") sum += row.x.value_or(0), ++count;
+  CHECK(count > 100);
+  for (const std::string sql : {"SELECT sum(x) FILTER (WHERE s = 'text 7')::BIGINT AS a, count(*) FILTER (WHERE s = 'text 7') AS n FROM file",
+                                "SELECT sum(CASE WHEN s = 'text 7' THEN x END)::BIGINT AS a, count(CASE WHEN s = 'text 7' THEN 1 END) AS n FROM file",
+                                "SELECT sum(a)::BIGINT AS a, sum(n)::BIGINT AS n FROM (SELECT id % 3 AS k, sum(x) FILTER (WHERE s = 'text 7') AS a, count(*) FILTER (WHERE s = 'text 7') AS n FROM file GROUP BY k) AS g"}) {
+    const auto before = detail::TextsLookedUp().load();
+    const auto got = Lines(session.Sql(sql).Collect());
+    if (got != std::vector{std::to_string(sum) + "|" + std::to_string(count) + "|"}) throw std::runtime_error(sql + ": " + got.at(0));
+    if (detail::TextsLookedUp().load() == before) throw std::runtime_error(sql + ": each row was compared by its text");
+  }
+  std::filesystem::remove_all(dir);
+}
+// The same for a table in memory that is grouped by the text of the condition. Each query gets a new table, as its dictionary is checked only once.
+void TextsOfATableAreLookedUp() {
+  const auto dir = MakeTestDirectory("quixote-texts-of-a-table");
+  const auto path = (dir / "texts.parquet").string();
+  Session session(MakeTestRuntime({2, 1, 128 << 20}), 64 << 20);
+  const auto rows = RandomRows(3000, 12, 5);
+  WriteParquet(InMemory(session, rows), path);
+  session.RegisterQuery("file", ScanParquet(session, path));
+  for (const auto& [from, text] : std::vector<std::pair<std::string, std::string>>{{"file WHERE s IS NOT NULL", "text 7"}, {"file", ""}}) {
+    session.Execute("CREATE OR REPLACE TABLE stored AS SELECT * FROM " + from);
+    std::map<Text, int64_t> groups;
+    for (const auto& row : rows) if (row.s && *row.s != text) ++groups[row.s];
+    std::vector<std::string> want;
+    for (const auto& [s, n] : groups) want.push_back(Show(s) + std::to_string(n) + "|");
+    const auto before = detail::TextsLookedUp().load();
+    CHECK(Lines(session.Sql("SELECT s, count(*) AS n FROM stored WHERE s <> '" + text + "' GROUP BY s ORDER BY s").Collect()) == want);
+    if (detail::TextsLookedUp().load() == before) throw std::runtime_error("'" + text + "': each row was compared by its text");
+  }
+  std::filesystem::remove_all(dir);
+}
+// If a condition or an earlier arm of a CASE leaves a few rows, they are compared sooner than all entries of the dictionary. So nobody looks there.
+void FewRowsAreComparedByTheirTexts() {
+  const auto dir = MakeTestDirectory("quixote-few-rows");
+  const auto path = (dir / "texts.parquet").string();
+  Session session(MakeTestRuntime({1, 1, 128 << 20}), 64 << 20);
+  const auto rows = RandomRows(3000, 150, 5);
+  WriteParquet(InMemory(session, rows), path);
+  session.RegisterQuery("file", ScanParquet(session, path));
+  const auto ask = [&](const std::string& sql, const auto& counts) {
+    session.Execute("CREATE OR REPLACE TABLE stored AS SELECT * FROM file");
+    const auto want = std::ranges::count_if(rows, counts);
+    const auto before = detail::TextsLookedUp().load();
+    if (const auto got = Lines(session.Sql(sql).Collect()); got != std::vector{std::to_string(want) + "|"}) throw std::runtime_error(sql + ": " + got.at(0));
+    return detail::TextsLookedUp().load() != before;
+  };
+  const auto text = *std::ranges::find_if(rows, [](const Row& r) { return r.id % 100 == 0 && r.s && r.s->starts_with("text"); })->s;
+  const auto is = [&](const Row& r) { return r.s == text; };
+  const std::string one = "count(CASE WHEN s = '" + text + "' THEN 1 END) AS n FROM stored";
+  const auto two = [&](const std::string& first) { return "SELECT sum(CASE WHEN " + first + " THEN 0 WHEN s = '" + text + "' THEN 1 ELSE 0 END)::BIGINT AS n FROM stored"; };
+  CHECK(ask("SELECT " + one, is));
+  CHECK(!ask("SELECT " + one + " WHERE id % 100 = 0", [&](const Row& r) { return is(r) && r.id % 100 == 0; }));
+  CHECK(ask(two("id < 100"), [&](const Row& r) { return is(r) && r.id >= 100; }));
+  CHECK(!ask(two("id >= 30"), [&](const Row& r) { return is(r) && r.id < 30; }));
+  std::filesystem::remove_all(dir);
+}
 }  // namespace
 
 int main() {
   RUN(TheAnswersAreRight());
   RUN(RejectedTextsStayBehind());
   RUN(NumbersAreHandedOn());
+  RUN(TextsOfAFileAreLookedUp());
+  RUN(TextsOfATableAreLookedUp());
+  RUN(FewRowsAreComparedByTheirTexts());
   RUN(AnErrorInTheCondition());
 }

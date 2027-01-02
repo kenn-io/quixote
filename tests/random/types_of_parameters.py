@@ -138,9 +138,10 @@ def check_known_types(trial: Trial, turn: Turn, cursor) -> None:
         expected = in_words([shape.arrow() for shape in shapes])
         values = [LEAVES[shape.kind].value if shape.kind in LEAVES and turn.chance(0.7) else None for shape in shapes]
         try:
-            announced = in_words(cursor.adbc_prepare(statement).types)
-            cursor.execute(statement, values)
-            cursor.fetchall()
+            with trial.watched(statement, f"with {values}"):
+                announced = in_words(cursor.adbc_prepare(statement).types)
+                cursor.execute(statement, values)
+                cursor.fetchall()
         except Exception as error:
             trial.report("REFUSED", statement, f"with {values}", expected, error)
             continue
@@ -251,8 +252,12 @@ def check_against(trial: Trial, turn: Turn, cursor, other: subprocess.Popen) -> 
     statements = [statement for _ in range(STATEMENTS) if "?" in (statement := turn.pick(writers).statement())]
     statements = [repeat_parameters(turn, statement) if turn.chance(0.5) else statement for statement in statements]
     print(json.dumps(statements), file=other.stdin, flush=True)
-    here = list(answers(cursor, statements))
-    there = json.loads(other.stdout.readline())
+    here = []
+    for statement in statements:
+        with trial.watched(statement, "here"):
+            here += answers(cursor, [statement])
+    with trial.watched("; ".join(statements), "one of these in the other version"):
+        there = json.loads(other.stdout.readline())
     for statement, (types, error), (types_there, error_there) in zip(statements, here, there, strict=True):
         if error and not error_there:
             trial.report("RAN BEFORE", statement, f"the types were {types_there} and are {types}", "an answer, as in the other version", error)

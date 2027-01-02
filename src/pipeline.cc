@@ -554,9 +554,6 @@ struct GroupSpill {
   size_t distinct_flush_op = 0;
   size_t distinct_replay_op = 0;
   std::optional<DistinctTable> distinct_table;
-  // The frame of a set that the last read returned. The replay of groups reads several frames
-  // a task into `frames`; a set is read one frame at a time.
-  std::optional<Batch> distinct_frame;
   // A replayed set's reductions by group, and the groups of it that are being written out
   // as partials. A group's partial has a slot for every aggregate of the plan, so the
   // groups are taken `distinct_summary_step` at a time: that many fit the budget.
@@ -828,7 +825,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         output_(std::move(output)), collect_(collect), rows_stay_(collect || output_->rows_stay), pruning_(group_output.pruning),
         prefix_(group_output.prefix), contexts_(contexts),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
-        join_filters_(filters), runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
+        join_filters_(filters), runtime_filters_(resource_.get()), key_worth_(resource_.get()), payload_filters_(resource_.get()),
         filtered_(input_->scan &&
                   (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
                    input_->scan->HidesRows())),
@@ -994,6 +991,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             AllSampledGroupsOverlap(*input_->scan, binding.source_column, filter)) continue;
         projection.filtering = true;
         runtime_filters_.push_back({size_t(pos - projection.filters.begin()), &filter});
+        key_worth_.push_back({group->trial_rows, group->worth});
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
     }
@@ -2018,7 +2016,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
         const auto chosen = choice_ ? choice_->ScanFilters() : std::span<const ScanKeyFilter>{};
         scan_work.runtime_filters = chosen.empty() ? runtime_filters_ : chosen;
-        scan_work.any_key = TestsInVain(local);
+        scan_work.key_trials = KeyTrialsOf(local);
         scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
         scan_work.filter_plan = plan_.get();
         scan_work.scratch = &local.scratch;
@@ -2035,7 +2033,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                       : NextScanned(query, index, remaining, scan_work);
       if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)
         CountInput(index, next.rows - next.hidden, next.status == ScanStatus::Skipped);
-      local.CountKeys(scan_work);
+      JudgeKeys(local);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -2963,7 +2961,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::optional<ProfileScope> work_phase;
     if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
       scan_work.runtime_filters = runtime_filters_;
-      scan_work.any_key = TestsInVain(local);
+      scan_work.key_trials = KeyTrialsOf(local);
       scan_work.fused_reduction = false;
       scan_work.filter_plan = plan_.get();
       scan_work.scratch = &local.scratch;
@@ -2979,7 +2977,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       scan->Input(next.rows - next.hidden);
       if (output_->filter_op) scan->Output(next.rows - next.hidden);
     }
-    local.CountKeys(scan_work);
+    JudgeKeys(local);
     if (next.status == ScanStatus::Skipped) {
       if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
       remaining -= std::min(remaining, next.rows);
@@ -3134,13 +3132,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   struct Local {
     explicit Local(std::pmr::memory_resource* resource)
-        : scratch(resource), selection(resource), payload_rows(resource), accumulators(resource), decimals(resource),
+        : scratch(resource), selection(resource), payload_rows(resource), key_trials(resource), accumulators(resource), decimals(resource),
           collection_blocks(resource) {}
     KernelScratch scratch;
     std::pmr::vector<uint32_t> selection, payload_rows;
     double filter_bytes = 0;  // The texts that a scan built to test a row of its last filter batch.
-    uint64_t keys_tested = 0, keys_left_out = 0;  // See ScanWork.
-    void CountKeys(ScanWork& work) { keys_tested += std::exchange(work.keys_tested, 0), keys_left_out += std::exchange(work.keys_left_out, 0); }
+    std::pmr::vector<KeyTrial> key_trials;
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
     std::pmr::vector<std::pmr::vector<std::pmr::string>> collection_blocks;
@@ -3192,9 +3189,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return true;
     });
   }
-  // Whether nearly all rows of a scan pass the filters of a join that can do without them.
-  bool TestsInVain(const Local& local) const {
-    return join_filters_ && join_filters_->trial_rows && local.keys_tested >= *join_filters_->trial_rows && local.keys_left_out < local.keys_tested / 8;
+  // What this context knows of the filters by key, if a join can do without one of them.
+  std::span<KeyTrial> KeyTrialsOf(Local& local) const {
+    if (std::ranges::none_of(key_worth_, [](const auto& key) { return key.trial_rows.has_value(); })) return {};
+    if (local.key_trials.empty()) local.key_trials.resize(key_worth_.size());
+    return local.key_trials;
+  }
+  // Decides after enough rows if a filter is worth its time. If not, many more rows pass without a test. Later ones are tested again, because
+  // the keys can lie in another order there.
+  void JudgeKeys(Local& local) const {
+    constexpr uint64_t kRest = 16;
+    for (size_t k = 0; k < local.key_trials.size(); ++k) {
+      auto& trial = local.key_trials[k];
+      const auto& key = key_worth_[k];
+      if (!key.trial_rows || !trial.tested || trial.tested < *key.trial_rows) continue;
+      trial = {.rest = trial.left_out * key.worth < trial.tested ? kRest * std::max<uint64_t>(*key.trial_rows, 1) : 0};
+    }
   }
   // Whether the next step takes small batches as one, and there is memory for it.
   bool GathersRows() const {
@@ -6427,16 +6437,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       spill.phase = Phase::DistinctConsume;
       ProfileScope read(output_->op, "GroupBy.Spill");
-      query.StartIO(0, [&spill, d, bytes = spill.splitting ? SplitReadBytes() : 0, budget = budget_] {
+      NumericPartitionHooks().set_reads.fetch_add(1, std::memory_order_relaxed);
+      // As many bytes as one frame had before it was divided. Each way to an I/O thread and back wakes two threads, and the pieces can be small.
+      query.StartIO(0, [&spill, d, bytes = spill.splitting ? SplitReadBytes() : SerialFlushFrameBytes(), budget = budget_] {
         // Keep the file through reduction. A set can fit even when the
         // running totals of its groups need another split.
         const auto& file = spill.distinct_runs[d].back().file;
-        if (bytes) {
-          spill.reader.Next(*file, spill.frame_schema, budget, bytes, spill.frames);
-          std::ranges::reverse(spill.frames);
-        } else {
-          spill.distinct_frame = spill.reader.Next(*file, spill.frame_schema, budget);
-        }
+        spill.reader.Next(*file, spill.frame_schema, budget, bytes, spill.frames);
+        std::ranges::reverse(spill.frames);
       });
       return InvokeResult::Ready;
     }
@@ -6445,7 +6453,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const size_t d = spill.distinct_replay_op;
       auto& runs = spill.distinct_runs[d];
       const unsigned level = runs.back().level;
-      auto frame = std::exchange(spill.distinct_frame, std::nullopt);
+      std::optional<Batch> frame;  // None at the end of the file.
       if (spill.splitting && spill.frames.size() > 1) {
         ProfileScope split_frames(output_->op, "GroupBy.Spill");
         if (spill.WriteTogether(query, budget_, spill.distinct_files[d], spill.frames, level, resource_.get())) {
@@ -6499,10 +6507,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         split = true;
       }
 
-      spill.phase = Phase::DistinctRead;
+      spill.phase = spill.frames.empty() ? Phase::DistinctRead : Phase::DistinctConsume;
       if (split) {
         if (level >= 16)
           throw EngineError(ErrorCode::ResourceLimit, "distinct partition exceeds working memory");
+        spill.frames.clear();
+        spill.phase = Phase::DistinctRead;
         spill.distinct_table.reset();
         reducer.summary.reset();
         reducer.next = 0;
@@ -7126,6 +7136,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   size_t scan_columns_ = 0;  // How many columns its Next returns.
   const std::shared_ptr<const JoinFilters> join_filters_;  // Has the filters of the next two.
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
+  struct KeyWorth { std::optional<uint64_t> trial_rows; uint64_t worth; };  // of JoinFilters
+  std::pmr::vector<KeyWorth> key_worth_;  // One for each of `runtime_filters_` that is of a join.
   std::pmr::vector<PayloadFilter> payload_filters_;
   // Slots per context for a filtered scan that feeds another stage.
   static constexpr std::size_t kScanAhead = 16;
@@ -7344,6 +7356,7 @@ static ScanProjection ProjectScan(const ScanPlan& scan, BoundPlan& plan, const O
   projection.filtering |= selects_rows;
   projection.accepts_coded_text = output.accepts_coded_text;
   projection.gathers_text = output.gathers_text;
+  projection.sorts_all = output.sorts_all && !plan.aggregate && plan.keys.empty();  // Otherwise the sort has the groups, not the rows.
   scan.ProjectByteLengths(plan, projection);
   scan.ProjectCodedText(plan, projection);
   ProjectCounts(plan, projection);
@@ -9380,6 +9393,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       bool waits = false;
       if (right_filters) {
         right_filters->trial_rows = FewRows().trial;
+        right_filters->worth = 8;
         const auto time = FindProbeKey(join->right, join->asof->right_time);
         left_first->Fill(right_filters, time && time->input->scan == right_filters->scan ? std::optional(time->column) : std::nullopt);
         stages[right_begin].build_gates.push_back(left_first->gate());
@@ -9459,6 +9473,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         destination->accepts_coded_text = text_masks.coded;
         destination->counted_text = text_masks.counted;
         destination->gathers_text = TextsToGather(stage->schema, **next);
+        // A limit can be a step of its own behind the sort.
+        const auto limit = std::next(next);
+        destination->sorts_all = !destination->gathers_text.empty() && !(*next)->row_limit && (limit == plans.rend() || !FusesTopK(**next, **limit));
         destination->keeps_numbers = !(*next)->order.empty() || (*next)->aggregate;
       }
       // The batches of a scan carry their places, and need not wait for each other.

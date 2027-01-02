@@ -124,6 +124,7 @@ void SameTextInBothForms() {
       total += int64_t(rows.size());
     }
     Reading coded(chunk, total, total), text(chunk, total, 0);
+    if (seed % 2) coded.reader.AllowCoded(total, true);
     const NestedColumns* dictionary = nullptr;
     for (int64_t row = 0; row < total;) {
       coded.Prepare();
@@ -136,10 +137,10 @@ void SameTextInBothForms() {
       const auto expected = all ? text.reader.Read(count, text.levels) : text.reader.ReadSelected(count, some, text.levels, text.indices);
       auto found = coded.reader.ReadCoded(count, selection, coded.levels, coded.indices);
       if (found) {
-        // All batches of a chunk refer to one dictionary.
-        CHECK(Dictionary(*found) && (!dictionary || dictionary == found->children.get()));
-        dictionary = found->children.get();
-        ++coded_batches;
+        // All batches of a chunk refer to one dictionary. For rows that stay, the reader can also have found that their texts take less.
+        CHECK(Dictionary(*found) ? !dictionary || dictionary == found->children.get() : seed % 2);
+        if (Dictionary(*found)) dictionary = found->children.get();
+        ++(Dictionary(*found) ? coded_batches : text_batches);
       } else {
         // Nothing was read, so the text is still there.
         found = all ? coded.reader.Read(count, coded.levels) : coded.reader.ReadSelected(count, some, coded.levels, coded.indices);
@@ -185,6 +186,31 @@ void TextWhereEntriesDoNotRepeat() {
   };
   CHECK(coded(200, 200) && !coded(199, 200) && !coded(200, 199) && coded(400, 100) && !coded(400, 0) && !coded(0, 200));
 }
+
+// If the rows stay, the dictionary does too. Then its bytes and four for each row may not be more than the texts and their offsets.
+void TextWhereNumbersTakeMore() {
+  const auto coded = [](const std::vector<std::string>& entries, bool stay, int64_t part_rows = 200) {
+    std::vector<std::optional<uint32_t>> rows;
+    for (uint32_t i = 0; i < 200; ++i) rows.push_back(i % 4);
+    auto chunk = Page(Entries, uint32_t(entries.size()), Plain, Texts(entries));
+    const auto page = DataPage(rows, 3, nullptr);
+    chunk.insert(chunk.end(), page.begin(), page.end());
+    Reading reading(chunk, 200, part_rows);
+    reading.reader.AllowCoded(part_rows, stay);
+    reading.Prepare();
+    const auto found = reading.reader.ReadCoded(200, {}, reading.levels, reading.indices);
+    return found && Dictionary(*found);
+  };
+  // 200 rows with texts of one byte take 1,000 bytes, and the numbers 800 beside a dictionary of 24.
+  const std::vector<std::string> letters{"a", "b", "c", "d"};
+  CHECK(coded(letters, true) && coded({"", "", "", ""}, false) && !coded({"", "", "", ""}, true));
+  // An entry that no row here has counts with all of its bytes. In a larger part that is less for each row.
+  auto one_long = letters;
+  one_long.push_back(std::string(172, 'x'));
+  CHECK(coded(one_long, true));
+  one_long.back() += 'x';
+  CHECK(!coded(one_long, true) && coded(one_long, false) && coded(one_long, true, 400));
+}
 }  // namespace
 
 int main() {
@@ -192,6 +218,7 @@ int main() {
     SameTextInBothForms();
     NumbersOutsideOfTheDictionaryAreRefused();
     TextWhereEntriesDoNotRepeat();
+    TextWhereNumbersTakeMore();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

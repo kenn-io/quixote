@@ -194,7 +194,7 @@ void CheckCompoundMask() {
       .Not().Or(Col("y").IsNull());
   const auto plan = BindFilter(BindInput(schema), expr);
   PredicateMask predicate;
-  CHECK(predicate.Bind(*plan.predicates[0], Columns(input), 1));
+  CHECK(predicate.Bind(*plan.predicates[0], Columns(input), 1, 69));
   CHECK(predicate.Mask(0, 0) == 0);
   CHECK(predicate.Mask(0, 64) == UINT64_C(0x7ffffffffffffffa));
   CHECK(predicate.Mask(64, 5) == 0b11010);
@@ -226,13 +226,51 @@ void CheckMaskOfOpenRows() {
                            x_.IsNull().Or(is(1)).Not(), s_.IsIn({texts[0], texts[2], texts[5]}).Or(x_.IsIn({int64_t{1}, int64_t{2}}))}) {
     const auto plan = BindFilter(BindInput(schema), expr);
     PredicateMask predicate;
-    CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, 1));
+    CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, 1, 69));
     for (const unsigned count : {1u, 17u, 63u, 64u}) {
       const auto all = predicate.Mask(3, count);
       CHECK(all <= UINT64_MAX >> (64 - count));
       for (const uint64_t open : {UINT64_C(0), UINT64_C(1), UINT64_C(0x8000000000000000), UINT64_C(0x0101010101010101), UINT64_C(0xfffffffffffffffe), UINT64_C(0x5a5a5a5a5a5a5a5a)})
         CHECK(predicate.Mask(3, count, open) == (all & open));
     }
+  }
+}
+
+// A text is looked up once among the entries of a dictionary, and the rows are compared by their numbers. Nobody has checked the dictionary of a file
+// before. So this must leave it alone where it would read what is not there, or where the few rows are compared sooner than all entries.
+void CheckTextsByNumber() {
+  using namespace quixote;
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 24);
+  const auto import = [&]<class T>(const std::vector<T>& values) {
+    const auto kept = std::make_shared<std::vector<T>>(values);
+    return Buffer::Import(ledger, kept, std::as_bytes(std::span(*kept)));
+  };
+  const std::string all = "airmailair";
+  struct Case { const char* what; std::vector<int32_t> offsets; std::vector<uint32_t> numbers; std::string text; uint64_t want; bool looks; };
+  std::vector<Case> cases{{"a text", {0, 3, 7, 7}, {0, 1, 2, 1, 0}, "mail", 0b01010, true}, {"the empty text", {0, 3, 7, 7}, {0, 1, 2, 1, 0}, "", 0b00100, true},
+                          {"a text that is not there", {0, 3, 7, 7}, {0, 1, 2, 1, 0}, "rail", 0, true}, {"two entries with one text", {0, 3, 7, 10}, {0, 1, 2}, "air", 0b101, true},
+                          {"an unused entry behind the texts", {0, 3, 7, 1000}, {0, 1, 1}, "mail", 0b110, false}, {"an unused entry that ends before it begins", {0, 3, -5, 7}, {0, 0}, "air", 0b11, false},
+                          {"many entries for few rows", std::vector<int32_t>(1001, 3), {0, 1, 2}, "air", 0b001, false}};
+  cases.back().offsets[0] = 0;
+  for (const auto& [what, offsets, numbers, text, want, looks] : cases) {
+    Column column(import(numbers), {}, 0);
+    column.children = NestedColumns::MakeDictionary(budget, Type::Utf8, offsets.size() - 1, Column(import(std::vector<char>(all.begin(), all.end())), {}, 0, 0, import(offsets), 4));
+    const auto plan = BindFilter(BindInput({{{"s", Type::Utf8}}}), Col("s").Equal(LitUtf8(text)));
+    PredicateMask predicate;
+    const auto before = TextsLookedUp().load();
+    const std::vector<Column> columns{column};
+    if (!predicate.Bind(*plan.predicates[0], columns, 0, numbers.size()) || predicate.Mask(0, static_cast<unsigned>(numbers.size())) != want || (TextsLookedUp().load() != before) != looks)
+      throw std::runtime_error(what);
+  }
+  // Every row is NULL. Then a dictionary can come without entries, and without the offset where the first would begin.
+  Column nothing(import(std::vector<uint32_t>{7, 7, 7}), import(std::vector<std::byte>{std::byte{0}}), 0);
+  nothing.children = NestedColumns::MakeDictionary(budget, Type::Utf8, 0, Column({}, {}, 0, 0, {}, 4));
+  const std::vector<Column> columns{nothing};
+  for (const auto& expr : {Col("s").Equal(LitUtf8("")), Col("s").Equal(LitUtf8("air")).Not()}) {
+    const auto plan = BindFilter(BindInput({{{"s", Type::Utf8}}}), expr);
+    PredicateMask predicate;
+    CHECK(predicate.Bind(*plan.predicates[0], columns, 0, 3) && predicate.Mask(0, 3) == 0);
   }
 }
 
@@ -283,7 +321,7 @@ void CheckTextRanges() {
     const auto check = [&](const Expr& expr, const auto& holds) {
       const auto plan = BindFilter(BindInput(schema), expr);
       PredicateMask predicate;
-      CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, begin_row));
+      CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, begin_row, rows - skipped));
       for (size_t first = 0; first < rows - skipped; first += 61) {
         const auto count = static_cast<unsigned>(std::min<size_t>(61, rows - skipped - first));
         uint64_t want = 0;
@@ -626,6 +664,65 @@ void CheckWideProductPrefix() {
 }
 #endif
 
+// A NULL in one operand or in both is one in the result, whatever number stands in its place. All others have to be right, and one
+// that is too large still fails.
+void CheckDecimalNulls() {
+  using quixote::Type;
+  GuardPage left_bits, right_bits;  // To read a byte behind the last bit is a fault.
+  const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(19, 0), true});
+  BoundExpr expr{Op::Multiply, Type::Decimal128(38, 0), true};
+  expr.left = expr.right = operand;
+  KernelScratch::Slot slot(std::pmr::get_default_resource());
+  constexpr size_t most = 150;
+  for (const size_t rows : {size_t{1}, size_t{31}, size_t{64}, size_t{67}, most}) {
+    for (unsigned offset = 0; offset < 9; ++offset) {
+      const unsigned other = (offset * 5 + 2) % 9;
+      std::array<int64_t, most + 9> a;
+      std::array<int32_t, most + 9> b;
+      const auto bytes = [&](unsigned skip) { return (skip + rows + 7) / 8; };
+      auto* const a_bits = reinterpret_cast<uint8_t*>(left_bits.end - bytes(offset));
+      auto* const b_bits = reinterpret_cast<uint8_t*>(right_bits.end - bytes(other));
+      const auto a_valid = [](size_t i) { return i % 11 != 3; };
+      const auto b_valid = [](size_t i) { return i % 7 != 5; };
+      for (size_t i = 0; i < offset + rows; ++i) bits::SetBitTo(a_bits, i, i >= offset && a_valid(i - offset));
+      for (size_t i = 0; i < other + rows; ++i) bits::SetBitTo(b_bits, i, i >= other && b_valid(i - other));
+      for (size_t i = 0; i < rows; ++i) {
+        // Some products need more than 32 bits of the first number, so both ways to multiply have their turn.
+        a[offset + i] = a_valid(i) ? (i % 2 ? -1 : 1) * (i / 32 % 2 ? int64_t{1} << 40 : 9000) - int64_t(i) : INT64_MIN;
+        b[other + i] = b_valid(i) ? int32_t(i % 13) - 6 : INT32_MAX;
+      }
+      for (const auto op : {Op::Add, Op::Subtract, Op::Multiply}) {
+        expr.op = op;
+        for (const int nulls : {1, 2, 3}) {
+          const Vector left{Vector::Decimal64, reinterpret_cast<const std::byte*>(a.data()), a_bits, offset};
+          const Vector right{Vector::Decimal32, reinterpret_cast<const std::byte*>(b.data()), b_bits, other};
+          const Vector three{.kind = Vector::DecimalScalar, .decimal = 3};
+          const auto check = [&](const Vector& x, const Vector& y) {
+            CHECK(TryDecimal64(expr, x, y, rows, slot));
+            for (size_t i = 0; i < rows; ++i) {
+              const bool valid = (&x == &three || a_valid(i)) && (&y == &three || b_valid(i));
+              CHECK(bits::GetBit(slot.validity.data(), i) == valid);
+              if (!valid) continue;
+              const int64_t m = &x == &three ? 3 : a[offset + i], n = &y == &three ? 3 : b[other + i];
+              CHECK(slot.values[i] == (op == Op::Add ? m + n : op == Op::Subtract ? m - n : m * n));
+            }
+          };
+          if (nulls == 1) check(left, three);
+          else if (nulls == 2) check(three, right);
+          else check(left, right);
+        }
+      }
+      // The same numbers fail if they are no NULL.
+      bits::SetBitTo(a_bits, offset + rows - 1, true);
+      bits::SetBitTo(b_bits, other + rows - 1, true);
+      a[offset + rows - 1] = INT64_MIN;
+      b[other + rows - 1] = INT32_MAX;
+      CHECK(!TryDecimal64(expr, {Vector::Decimal64, reinterpret_cast<const std::byte*>(a.data()), a_bits, offset},
+                          {Vector::Decimal32, reinterpret_cast<const std::byte*>(b.data()), b_bits, other}, rows, slot));
+    }
+  }
+}
+
 void CheckDecimalBlockBoundaries() {
   using quixote::Type;
   const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(38, 0), false});
@@ -655,6 +752,7 @@ void CheckDecimalBlockBoundaries() {
 
 int main() {
   RUN(CheckDecimalProducts());
+  RUN(CheckDecimalNulls());
   RUN(CheckDecimalBlockBoundaries());
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
   RUN(CheckWideProductPrefix());
@@ -675,6 +773,7 @@ int main() {
   CheckFilters<int64_t>();
   RUN(CheckCompoundMask());
   RUN(CheckMaskOfOpenRows());
+  RUN(CheckTextsByNumber());
   RUN(CheckTextRanges());
   RUN(CheckCompaction());
   CheckPairMasks<int32_t>();

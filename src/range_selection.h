@@ -4,6 +4,7 @@
 #include "expression.h"
 #include "simd_filter.h"
 #include <array>
+#include <atomic>
 
 namespace quixote::detail {
 // A bounded prefix of simple predicates can be evaluated directly on scan storage.
@@ -20,7 +21,8 @@ std::optional<IntegerRange> BindIntegerRange(const BoundExpr&, std::span<const C
 // rows, so a checked operand always sees its original input on fallback.
 class PredicateMask {
  public:
-  bool Bind(const BoundExpr&, std::span<const Column>, uint64_t begin);
+  // `count` rows will be asked for. Whether it pays to look a text up in a dictionary depends on that.
+  bool Bind(const BoundExpr&, std::span<const Column>, uint64_t begin, uint64_t count);
   // The rows of up to 64 for which it is true. Only those in `open` are asked for: it can leave out what others need.
   uint64_t Mask(size_t row, unsigned count, uint64_t open = UINT64_MAX) const noexcept;
 
@@ -48,5 +50,7 @@ class PredicateMask {
   size_t size_;
   uint64_t begin_;
 };
+// How often a text was looked up in a dictionary, so that the rows are compared by the number of its entry. For tests.
+std::atomic<uint64_t>& TextsLookedUp();
 FilterRanges BindRanges(const BoundPlan&, std::span<const Column>, uint64_t begin);
 }

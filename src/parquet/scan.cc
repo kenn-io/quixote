@@ -12,9 +12,11 @@
 #include "column.h"
 #include "common_columns.h"
 #include "compression.h"
+#include "made_once.h"
 #include "made_up_column.h"
 #include "kernels_output.h"
 #include "nested_reader.h"
+#include "open_files.h"
 #include "utf8.h"
 #include "file_metadata.h"
 #include "bloom_filter.h"
@@ -39,6 +41,8 @@
 #include <cstring>
 #include <chrono>
 #include <deque>
+#include <map>
+#include <mutex>
 #include <unordered_set>
 #if defined(__APPLE__)
 #include <numeric>
@@ -172,15 +176,23 @@ class LocalFile final : public VectoredFile {
 
   // Without `wait`, it fails or goes on where opening would wait, such as for the writer of a named pipe.
   explicit LocalFile(const std::string& path, bool wait = true) : path_(path) {
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK));
-    if (fd_ < 0) IOError(path);
-    struct stat stat;
-    if (::fstat(fd_, &stat) < 0) {
-      const auto error = errno; ::close(fd_); IOError(path, error);
-    }
-    size_ = stat.st_size;
-    version_ = Describe(stat);
-    regular_ = S_ISREG(stat.st_mode);
+    fd_ = Open(path, wait, version_, regular_);
+    size_ = version_.size;
+  }
+  // From here on many threads and queries can read it, and it can be closed while nobody does.
+  void Share() {
+    shared_.emplace(fd_, [this] {
+      LocalFile again(path_, false);
+      CheckAgain(again);
+      return std::exchange(again.fd_, -1);
+    });
+    fd_ = -1;  // Only now, so that somebody closes it if that fails.
+  }
+  // The end of the file as a plan knows it, for CheckAgain(). The file does not keep it: it belongs to the query, which has it while it reads.
+  void Knows(const std::shared_ptr<const FooterColumns>& footer) {
+    std::lock_guard lock(footers_mutex_);
+    std::erase_if(footers_, [](const auto& known) { return known.expired(); });
+    if (std::ranges::none_of(footers_, [&](const auto& known) { return !known.owner_before(footer) && !footer.owner_before(known); })) footers_.push_back(footer);
   }
   bool SameFile(const LocalFile& other) const {
     return regular_ && other.regular_ && version_.device == other.version_.device &&
@@ -188,7 +200,7 @@ class LocalFile final : public VectoredFile {
   }
   bool Unchanged() const {
     struct stat stat;
-    return ::fstat(fd_, &stat) == 0 && Describe(stat).changed == version_.changed;
+    return ::fstat(Fd(*this), &stat) == 0 && Describe(stat).changed == version_.changed;
   }
   // A file that changed less than two seconds before `now` could change again without a new
   // time, because some file systems count in steps. Some have no time of change of their own.
@@ -202,15 +214,18 @@ class LocalFile final : public VectoredFile {
   }
   bool SameContent() const override {
     struct stat stat;
-    if (::fstat(fd_, &stat) < 0) return false;
-    const auto current = Describe(stat);
-    return current.size == version_.size && current.written == version_.written;
+    // A compute thread asks this, which does not open a file.
+    const Fd fd(*this, false);
+    if ((fd >= 0 ? ::fstat(fd, &stat) : ::stat(path_.c_str(), &stat)) < 0) return false;
+    auto current = Describe(stat);
+    current.changed = version_.changed;
+    return current == version_;
   }
   ~LocalFile() override {
 #if defined(__APPLE__)
     if (auto* map = map_.load(std::memory_order_relaxed); map && map != MAP_FAILED) ::munmap(map, size_);
 #endif
-    ::close(fd_);
+    if (fd_ >= 0) ::close(fd_);
   }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return path_; }
@@ -220,14 +235,20 @@ class LocalFile final : public VectoredFile {
   void Prepare(int64_t offset, int64_t bytes) const noexcept override {
     // One call on Linux reads no more than the read-ahead of the disk, which is often 128 KiB.
     constexpr int64_t step = 128 << 10;
-    for (int64_t size; bytes > 0; offset += size, bytes -= size) {
-      size = std::min(step, bytes);
+    try {
+      const Fd fd(*this, false);
+      if (fd < 0) return;
+      for (int64_t size; bytes > 0; offset += size, bytes -= size) {
+        size = std::min(step, bytes);
 #if defined(__APPLE__)
-      radvisory range{offset, static_cast<int>(size)};
-      (void)::fcntl(fd_, F_RDADVISE, &range);
+        radvisory range{offset, static_cast<int>(size)};
+        (void)::fcntl(fd, F_RDADVISE, &range);
 #else
-      (void)::posix_fadvise(fd_, offset, size, POSIX_FADV_WILLNEED);
+        (void)::posix_fadvise(fd, offset, size, POSIX_FADV_WILLNEED);
 #endif
+      }
+    } catch (...) {
+      // The read that follows says it.
     }
   }
 #else
@@ -261,8 +282,10 @@ class LocalFile final : public VectoredFile {
   std::size_t ReadAvailable(int64_t offset, std::span<std::byte> bytes) const override {
 #if defined(__linux__)
     iovec range{bytes.data(), bytes.size()};
+    const Fd fd(*this, false);
+    if (fd < 0) return 0;  // An I/O thread opens it again.
     ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-    const auto got = ::preadv2(fd_, &range, 1, offset, RWF_NOWAIT);
+    const auto got = ::preadv2(fd, &range, 1, offset, RWF_NOWAIT);
     if (got < 0) {
       if (errno == EAGAIN || errno == EINTR || errno == EOPNOTSUPP) return 0;
       IOError(path_);
@@ -276,10 +299,12 @@ class LocalFile final : public VectoredFile {
     // than to read it. All others are for the I/O threads, which copy while the rest decodes. With all reads here, a query with 4 threads
     // took up to a third longer, and with the first look at each column here, an I/O thread does not widen that to the whole column.
     if (bytes.size() > kSmallRead) return 0;
+    const Fd fd(*this, false);
+    if (fd < 0) return 0;  // An I/O thread opens it again.
     bytes = bytes.first(InMemory(offset, bytes.size()));
     if (bytes.empty()) return 0;
     ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-    const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
+    const auto got = ::pread(fd, bytes.data(), bytes.size(), offset);
     if (got < 0) {
       if (errno == EINTR) return 0;
       IOError(path_);
@@ -293,7 +318,7 @@ class LocalFile final : public VectoredFile {
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
     while (!bytes.empty()) {
       ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-      const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
+      const auto got = ::pread(Fd(*this), bytes.data(), bytes.size(), offset);
       if (got < 0) { if (errno == EINTR) continue; IOError(path_); }
       if (got == 0) FileTruncated(path_);
       io.bytes = got;
@@ -309,7 +334,7 @@ class LocalFile final : public VectoredFile {
                                 {second.data(), second.size()}}};
     const auto got = [&] {
       ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
-      auto got = ::preadv(fd_, ranges.data(), ranges.size(), offset);
+      auto got = ::preadv(Fd(*this), ranges.data(), ranges.size(), offset);
       if (got > 0) io.bytes = got;
       return got;
     }();
@@ -333,8 +358,9 @@ class LocalFile final : public VectoredFile {
   // For InMemory(). A file on a network drive has none, because even a read of what is in memory can ask the server first.
   void* Map() const {
     struct statfs drive;
-    if (!regular_ || size_ <= 0 || ::fstatfs(fd_, &drive) != 0 || !(drive.f_flags & MNT_LOCAL)) return MAP_FAILED;
-    return ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
+    const Fd fd(*this);
+    if (!regular_ || size_ <= 0 || ::fstatfs(fd, &drive) != 0 || !(drive.f_flags & MNT_LOCAL)) return MAP_FAILED;
+    return ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
   }
   // How many of these bytes, from the first one on, are in memory now. macOS has no read that takes only these, but it tells it of the
   // pages of a mapping. Nobody reads through this mapping, so it does no harm if the file gets shorter. A page can go before the read
@@ -361,9 +387,34 @@ class LocalFile final : public VectoredFile {
   }
   mutable std::atomic<void*> map_{nullptr};
 #endif
+  static int Open(const std::string& path, bool wait, Version& version, bool& regular) {
+    const int fd = SharedDescriptor::Open([&] { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK)); });
+    if (fd < 0) IOError(path);
+    struct stat stat;
+    if (::fstat(fd, &stat) < 0) {
+      const auto error = errno; ::close(fd); IOError(path, error);
+    }
+    version = Describe(stat);
+    regular = S_ISREG(stat.st_mode);
+    return fd;
+  }
+  // The descriptor for one call.
+  class Fd {
+   public:
+    explicit Fd(const LocalFile& file, bool may_open = true) : fd_(file.fd_) { if (file.shared_) fd_ = use_.emplace(*file.shared_, may_open); }
+    operator int() const { return fd_; }
+
+   private:
+    std::optional<SharedDescriptor::Use> use_;
+    int fd_;
+  };
+  void CheckAgain(const LocalFile& again) const;
   Version version_;
   bool regular_;
   int fd_;
+  mutable std::mutex footers_mutex_;
+  std::vector<std::weak_ptr<const FooterColumns>> footers_;
+  std::optional<SharedDescriptor> shared_;  // In place of `fd_`.
   std::string path_;
   int64_t size_;
 };
@@ -383,6 +434,19 @@ bool Untouched(LocalFile::Version now, const LocalFile::Version& planned, std::s
 void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
   if (!Untouched(file.version(), planned, file.path()) && !footer.IsFooterOf(file)) FileChanged(file.path());
 }
+
+#if !defined(_WIN32)
+// The same after it was closed. Whoever reads has the end of the file, so at least one of these is there.
+void LocalFile::CheckAgain(const LocalFile& again) const {
+  if (Untouched(again.version_, version_, path_)) return;
+  std::shared_ptr<const FooterColumns> footer;
+  {
+    std::lock_guard lock(footers_mutex_);
+    for (const auto& known : footers_) if ((footer = known.lock())) break;
+  }
+  if (!footer || !footer->IsFooterOf(again)) FileChanged(path_);
+}
+#endif
 
 // Whether the path still leads to that file. Anything else there is not opened, and opening does not wait: a named pipe
 // would do so for its writer.
@@ -621,6 +685,52 @@ struct Partition {
   bool empty;  // No rows.
 };
 
+// The local file of a part, if it is still the one that was planned. All who read it at the same time get the same one, as they name the place of each
+// read. Each of them opens it first and lets go of that: on a network drive only an open asks the server if the file is still the same one. A named pipe
+// in its place has another version, and waiting for its writer could take forever.
+std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
+#if defined(_WIN32)
+  auto mine = std::make_shared<LocalFile>(part.path);
+  CheckFile(*mine, *part.version, *part.layout.columns);
+  return mine;
+#else
+  struct Known {
+    LocalFile::Version version;
+    std::weak_ptr<LocalFile> file;
+  };
+  struct Files {
+    std::mutex mutex;
+    // By the path, as that is how a file is opened again. Somebody who knows it by another name may not depend on this one.
+    std::map<std::string, Known, std::less<>> files;
+  };
+  auto& open = OfThisProcess<Files>();  // Before the file, whose end may not fail.
+  SharedDescriptor::MakeRoom();
+  const std::shared_ptr<LocalFile> mine(new LocalFile(part.path, false), [&open, epoch = CurrentForkEpoch()](LocalFile* file) {
+    const std::unique_ptr<LocalFile> closes_last(file);
+    if (epoch != CurrentForkEpoch()) return;
+    std::lock_guard lock(open.mutex);
+    const auto at = open.files.find(file->path());
+    if (at != open.files.end() && at->second.file.expired()) open.files.erase(at);
+  });
+  CheckFile(*mine, *part.version, *part.layout.columns);
+  // Nobody may let go of a file with the lock, as the last one to do so takes it again.
+  auto file = mine;
+  {
+    std::lock_guard lock(open.mutex);
+    auto& known = open.files[part.path];
+    auto other = known.version == mine->version() ? known.file.lock() : nullptr;
+    if (other) {
+      file.swap(other);  // `mine` keeps the other one.
+    } else {
+      mine->Share();
+      known = {mine->version(), mine};
+    }
+    file->Knows(part.layout.columns);
+  }
+  return file;
+#endif
+}
+
 // Each extra ticket starts another range in the preceding ticket's group.
 struct RangeBoundary { size_t ticket; int64_t row; };
 
@@ -636,7 +746,7 @@ struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
       : decoder(budget), columns(resource), chunks(resource), needed_all(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
   const Partition* partition = nullptr;
-  std::unique_ptr<LocalFile> opened;
+  std::shared_ptr<LocalFile> opened;
   std::optional<HostFile> host;
   std::unique_ptr<Windows> windows;  // Null if the application reads no file.
   const File* file = nullptr;
@@ -661,9 +771,7 @@ struct Context {
   void OpenForRead() {
     unverified = true;
     if (file) return;
-    // A named pipe in place of the file has another version. Waiting for its writer could take forever.
-    opened = std::make_unique<LocalFile>(partition->path, false);
-    CheckFile(*opened, *partition->version, *partition->layout.columns);
+    opened = OpenPart(*partition);
     file = vectored = opened.get();
     system_reads_ahead.reset();
   }
@@ -881,6 +989,7 @@ class State final : public ScanState {
   // Slots whose output is a string length. Empty if there are none.
   std::pmr::vector<bool> lengths_ = std::pmr::vector<bool>(&resource_);
   bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
+  bool texts_stay_ = false;  // Whether the rows with them stay until the input has ended.
   // Slots whose output can have the numbers of dictionary entries. Empty if there are none.
   std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
   bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
@@ -1055,9 +1164,12 @@ class FileQueue {
     for (const auto& file : files)
       if (!file.file) paths_.push_back(&file.path);
   }
+  ~FileQueue() { ahead_.fetch_sub(opened_ - taken_, std::memory_order_relaxed); }
+  FileQueue(const FileQueue&) = delete;
   // The next file. `footer_bytes` is a guess for its footer.
   std::unique_ptr<LocalFile> Next(size_t footer_bytes) {
     if (opened_ == taken_) Open(true);
+    else ahead_.fetch_sub(1, std::memory_order_relaxed);
     auto file = std::move(open_[taken_++ % open_.size()]);
     if (LocalFile::kCanPrepare && !prepare_ && file->size() >= 12) {  // Shorter ones are refused unread.
       std::array<std::byte, 8> last;
@@ -1081,6 +1193,16 @@ class FileQueue {
     ++opened_;
     return *place;
   }
+  // How many files the queues of this process have open ahead. Together they take no more than a fourth of what the files of all tables may, or many
+  // queries that are planned at the same time would leave nothing for those that read.
+  struct FilesAhead { std::atomic<size_t> count{0}; };
+  static size_t MostAhead() {
+#if defined(_WIN32)
+    return SIZE_MAX;
+#else
+    return SharedDescriptor::MostOpen() / 4;
+#endif
+  }
   static void Prepare(const LocalFile& file, size_t footer_bytes) noexcept {
     // The kernel reads ahead by itself in longer footers, and asking for more of them gained nothing.
     constexpr size_t most_bytes = 1 << 20;
@@ -1090,14 +1212,23 @@ class FileQueue {
     file.Prepare(from, file.size() - from);
   }
   void Fill(size_t footer_bytes) noexcept {
-    try {
-      while (opened_ - taken_ < open_.size() && opened_ < paths_.size()) Prepare(Open(false), footer_bytes);
-    } catch (...) {
-      // Next opens this file again when it is its turn, and fails then if it must. The queue holds no
-      // other file at that time. So neither the error nor a low limit on open files is another one than
-      // without the queue.
+    while (opened_ - taken_ < open_.size() && opened_ < paths_.size()) {
+      // It counts before it is open, so that several queries at once do not take too many.
+      bool may = ahead_.fetch_add(1, std::memory_order_relaxed) < MostAhead();
+      try {
+        if (may) Prepare(Open(false), footer_bytes);
+      } catch (...) {
+        // Next opens this file again when it is its turn, and fails then if it must. The queue holds no
+        // other file at that time. So neither the error nor a low limit on open files is another one than
+        // without the queue.
+        may = false;
+      }
+      if (may) continue;
+      ahead_.fetch_sub(1, std::memory_order_relaxed);
+      return;
     }
   }
+  std::atomic<size_t>& ahead_ = OfThisProcess<FilesAhead>().count;
   std::vector<const std::string*> paths_;
   size_t opened_ = 0, taken_ = 0;
   bool prepare_ = false;
@@ -1803,7 +1934,7 @@ class Plan final : public ScanPlan {
     ZstdDecoder decoder(budget);
     std::pmr::vector<int16_t> levels(&resource);
     std::pmr::vector<uint32_t> indices(&resource);
-    std::unique_ptr<LocalFile> opened;  // Of several files.
+    std::shared_ptr<LocalFile> opened;  // Of several files.
     size_t opened_index = SIZE_MAX;
     std::vector<SomeOfFile> out;
     // Several places can lie in one row group or one page, where the same rows would come again.
@@ -1839,9 +1970,8 @@ class Plan final : public ScanPlan {
         const auto& part = *bound->parts[group.file_index];
         input = part.file.get();
         if (!input && opened_index != group.file_index) {
-          opened = std::make_unique<LocalFile>(part.path, false);
+          opened = OpenPart(part);
           opened_index = group.file_index;
-          parquet_scan::CheckFile(*opened, *part.version, *part.layout.columns);
         }
         if (!input) input = opened.get();
       }
@@ -1926,12 +2056,21 @@ class Plan final : public ScanPlan {
     proj.filters = identity;
     proj.predicates = predicates;
     std::vector<bool> survives(metadata.groups.size());
+    const FooterColumns* footer = nullptr;
+    constexpr size_t kManyGroups = 8;
+    std::vector<std::shared_ptr<const BoundExpr>> some;
+    auto tested = predicates;  // In the row groups of this file.
     if (predicates.empty() || !ContradictoryRanges(proj))
       for (size_t from = 0; from < metadata.groups.size(); from += step) {
         const auto g = Sampled(from, step);
         if (g >= metadata.groups.size()) continue;
         const auto& group = metadata.groups[g];
-        survives[g] = (predicates.empty() || MayMatch(Layout(group), group, identity, predicates)) && VisibleRows(group) > 0;
+        if (group.footer != footer && !predicates.empty()) {
+          footer = group.footer;
+          tested = predicates;
+          if (footer->groups() >= kManyGroups) tested = some = ThatMayExclude(Layout(group), identity, predicates);
+        }
+        survives[g] = (tested.empty() || MayMatch(Layout(group), group, identity, tested)) && VisibleRows(group) > 0;
       }
     return survives;
   }
@@ -2034,6 +2173,10 @@ class Plan final : public ScanPlan {
     detail::ProjectByteLengths(plan, projection);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
+    // A sort keeps the dictionaries. That has to pay, and how many texts a CASE leaves is not known. So only columns as they are.
+    if (projection.sorts_all)
+      for (size_t c = 0; c < std::min<size_t>({projection.gathers_text.size(), plan.values.size(), 64}); ++c)
+        if (projection.gathers_text[c] && plan.values[c]->op == Op::Column) projection.accepts_coded_text |= uint64_t{1} << c;
     detail::ProjectCodedText(plan, projection, true);
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
@@ -2130,26 +2273,6 @@ class Plan final : public ScanPlan {
     const auto step = std::max<size_t>(1, out.total_groups / most_groups + (out.total_groups % most_groups != 0));
     out.columns.resize(ncols);
 
-    auto supports_int_bounds = [](Type t, ValueEncoding enc) {
-      if (enc.bytes == 0 || enc.bytes > 8) return false;
-      switch (t.id()) {
-        case TypeId::Int8:
-        case TypeId::Int16:
-        case TypeId::Int32:
-        case TypeId::Int64:
-        case TypeId::Date32:
-        case TypeId::kDate64:
-        case TypeId::Timestamp:
-        case TypeId::kTime32:
-        case TypeId::kTime64:
-        case TypeId::kDuration:
-        case TypeId::Decimal128:
-          return true;
-        default:
-          return false;
-      }
-    };
-
     // Several estimates go through the same columns. A sample is not worth to decode them for all row groups.
     const auto keep = [&](size_t c) {
       if (step > 1) return;
@@ -2183,17 +2306,40 @@ class Plan final : public ScanPlan {
 
     // Column bounds over the whole table (for its number of distinct values) and over the
     // surviving row groups. The row groups of one column lie side by side, so the loop takes
-    // one column after the other, and decodes each bound once for both.
-    const FileLayout& first = file ? static_cast<const FileLayout&>(metadata) : bound->parts.front()->layout;
+    // one column after the other. The footers keep the bounds as numbers for the next query.
     const auto widen = [](bool& known, int64_t& low, int64_t& high, const std::pair<int64_t, int64_t>& by) {
       low = known ? std::min(low, by.first) : by.first;
       high = known ? std::max(high, by.second) : by.second;
       known = true;
     };
+    const FileLayout& first = file ? static_cast<const FileLayout&>(metadata) : bound->parts.front()->layout;
     const bool any = std::ranges::find(survives, true) != survives.end();
+    const bool all = step == 1 && !positions && out.surviving_groups == out.total_groups;
+    // If all row groups are left, each footer says it at once.
+    const auto of_all = [&](size_t c, const Type& type, ScanColumnStats& to) {
+      bool known = true;
+      const auto add = [&](const FooterColumns& columns) {
+        const auto* kept = known ? columns.IntegersOf(c, type, false) : nullptr;
+        known = kept && kept->together != FooterColumns::Integers::Unknown;
+        if (known && kept->together == FooterColumns::Integers::Known)
+          widen(to.has_total_bounds, to.total_min_int, to.total_max_int, {kept->least, kept->greatest});
+      };
+      if (file) add(*metadata.columns);
+      else for (const auto& part : bound->parts) add(*part->layout.columns);
+      if (!known) return false;
+      std::tie(to.has_int_bounds, to.min_int, to.max_int) = std::tie(to.has_total_bounds, to.total_min_int, to.total_max_int);
+      return true;
+    };
     for (size_t c = 0; c < ncols; ++c) {
-      if (!wanted[c]) continue;
-      if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
+      const auto& type = metadata.schema.fields[c].type;
+      if (!wanted[c] || !HasIntegerBounds(type)) continue;
+      if (HasIntegerBounds(type, first.encodings[c])) keep(c);  // Others ask for its ranges too.
+      if (ScanColumnStats together; all && of_all(c, type, together)) {
+        out.columns[c] = together;
+        continue;
+      }
+      const FooterColumns* footer = nullptr;
+      const FooterColumns::Integers* kept = nullptr;
       auto dst = out.columns[c];
       bool total = true, surviving = any;  // Until the bounds of a row group are not known.
       for (size_t from = 0; from < metadata.groups.size() && (total || surviving); from += step) {
@@ -2201,12 +2347,16 @@ class Plan final : public ScanPlan {
         if (g >= metadata.groups.size()) continue;
         const auto& group = metadata.groups[g];
         if (group.rows <= 0 || (!total && !survives[g])) continue;
-        const auto& layout = Layout(group);
+        if (group.footer != footer) footer = group.footer, kept = footer->IntegersOf(c, type, step > 1);
         std::optional<std::pair<int64_t, int64_t>> bounds;
-        if (supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
+        if (kept) {
+          const auto state = kept->states[group.index];
+          if (state == FooterColumns::Integers::NoValue) continue;
+          if (state == FooterColumns::Integers::Known) bounds.emplace(kept->low[group.index], kept->high[group.index]);
+        } else if (const auto& layout = Layout(group); HasIntegerBounds(layout.schema.fields[c].type, layout.encodings[c])) {
           const auto& column = group.Column(c);
           if (column.null_count == group.rows) continue;
-          bounds = IntegerBounds(column, layout.encodings[c], metadata.schema.fields[c].type);
+          bounds = IntegerBounds(column, layout.encodings[c], type);
         }
         if (!bounds) {
           total = false;
@@ -2225,7 +2375,10 @@ class Plan final : public ScanPlan {
       for (const auto& predicate : predicates)
         VisitColumnRefs(*predicate, [&](size_t c) {
           int64_t nulls = 0;
-          for (size_t g = 0; g < metadata.groups.size(); ++g) {
+          // If all are left, the footer of a single file has the sum.
+          const auto* together = file && !hidden && all ? metadata.columns->TogetherOf(c) : nullptr;
+          if (together) nulls = together->nulls;
+          for (size_t g = 0; !together && g < metadata.groups.size(); ++g) {
             if (!survives[g]) continue;
             const auto& group = metadata.groups[g];
             auto count = group.Column(c).null_count;
@@ -2396,6 +2549,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       if (std::ranges::find(projection.coded_text, projection.outputs[i]) != projection.coded_text.end())
         coded_[output_columns_[i]] = true;
+    texts_stay_ = projection.sorts_all;
   }
   nested_selected_ = std::ranges::any_of(selected_, [&](auto c) { return plan.schema().fields[c].type.is_nested(); });
   // Keep dictionary IDs or PLAIN page offsets through selection only when
@@ -2958,12 +3112,12 @@ bool State::SeemInMemory(std::span<const size_t> unindexed) const {
   const auto looks = std::min<size_t>(unindexed.size(), 16);
   for (size_t look = 0; look < looks; ++look) try {
     const auto& group = plan_.metadata.groups[GroupAt(unindexed[look * unindexed.size() / looks])];
-    std::unique_ptr<LocalFile> opened;  // Of several local files each reader opens its own.
+    std::shared_ptr<LocalFile> opened;  // Of several local files each reader opens its own.
     const File* file = plan_.file.get();
     if (!file) {
       const auto& part = *plan_.bound->parts[group.file_index];
       if (part.file) file = part.file.get();
-      else file = (opened = std::make_unique<LocalFile>(part.path, false)).get();
+      else file = (opened = OpenPart(part)).get();
     }
     if (!file->CanReadAvailable()) return false;
     for (size_t i = 0; i < 8; ++i) {
@@ -4137,7 +4291,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   return result;
 }
 
-// Each active context holds at most one partition descriptor. Pruned groups
+// Each active context holds at most one partition. Pruned groups
 // and metadata-only projections need no page reads.
 void State::UseFile(Context& context, const RowGroup& group, const FileLayout& layout) {
   if (!plan_.file && !selected_.empty() && context.layout != &layout) {
@@ -4422,7 +4576,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       const bool decoded_filter = work.filter_plan && slot < eager_columns_ &&
           (HasEntryFilter(slot) || column_terms_.empty() || column_terms_[slot].empty());
       if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
-      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin);
+      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin, texts_stay_);
       if (work.filter_plan && slot < eager_columns_ && HasEntryFilter(slot)) {
         // During a pause the column reads as text, its own terms included.
         if (!context.entry_pauses[slot].groups) {
@@ -4605,7 +4759,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   // dictionary takes no room, and neither does one of which only the length is read.
   auto rows_with_room = [&](auto columns, uint32_t count) {
     if (std::isinf(work.room)) return count;
-    const auto reads_text = [&](const ColumnCursor& c) {
+    const auto reads_text = [&](ColumnCursor& c) {
       const size_t slot = &c - context.columns.data();
       if (deferred && slot < eager_columns_ && !c.reader.CanFilterStrings()) return true;
       // The output has numbers. If a filter leaves too few rows for that, their texts usually take less than twice the
@@ -4924,12 +5078,13 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     // A top-K without a filter keeps every row until the key is read first.
     // Somebody has to list the rows, also if they all pass: without a condition of the query that is this step.
-    const bool tests_keys = !work.runtime_filters.empty() && !(work.any_key && !work.filter_plan->predicates.empty());
+    const bool tests_keys = !work.runtime_filters.empty() && (work.TestsKeys() || work.filter_plan->predicates.empty());
     if (context.encoded_filter || tests_keys || (cutoff_ && predicates_.empty()) ||
         (deferred && integer_membership_ && string_filters_.empty())) {
       ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
     }
+    for (auto& trial : work.key_trials) trial.rest -= std::min<uint64_t>(trial.rest, count);
     if (!deferred) {
       context.row += count;
       CountFound(first_row + count, count);
@@ -5331,12 +5486,18 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
           word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
       };
       if (word && membership) intersect(membership_column_, *integer_membership_);
-      if constexpr (measure) tested += std::popcount(word);
-      for (const auto& binding : work.runtime_filters) {
-        if (!word || work.any_key) break;
-        intersect(binding.column, *binding.filter);
+      if constexpr (measure) {
+        auto rows = std::popcount(word);
+        tested += rows;
+        for (size_t k = 0; k < work.runtime_filters.size() && word; ++k) {
+          if (work.Rests(k)) continue;
+          intersect(work.runtime_filters[k].column, *work.runtime_filters[k].filter);
+          const auto left = std::popcount(word);
+          if (k < work.key_trials.size()) work.key_trials[k].tested += rows, work.key_trials[k].left_out += rows - left;
+          rows = left;
+        }
+        retained += rows;
       }
-      if constexpr (measure) retained += std::popcount(word);
       if (word && left)
         word &= PairMask(left + start * sizeof(int32_t), right + start * sizeof(int32_t),
                          sizeof(int32_t), lanes, true);
@@ -5346,15 +5507,20 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
     if constexpr (measure) {
-      work.keys_tested += tested, work.keys_left_out += tested - retained;
       if (auto* op = work.scan_profile) {
         ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
         ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
       }
     }
   };
-  if (!work.runtime_filters.empty() && !work.any_key) select.template operator()<true>();
-  else select.template operator()<false>();
+  if (work.TestsKeys()) {
+    select.template operator()<true>();
+  } else if (context.encoded_filter || !ranges.view().empty() || membership || left) {
+    select.template operator()<false>();
+  } else {
+    for (uint32_t row = 0; row < count; ++row) selection[row] = row;
+    matches = count;
+  }
   return {prefix, matches};
 }
 
