@@ -262,12 +262,13 @@ std::optional<size_t> PieceFilter::Choose(const std::shared_ptr<BudgetResource>&
 }
 
 // The join takes the columns of a table in memory as they are, and a copy of them comes on top. Each row that goes saves its place in the index
-// of the join, about 20 bytes, and its values in the columns that belong to the query. If that is less, there has to be room for all rows.
+// of the join, and its values in the columns that belong to the query. If that is less, there has to be room for all rows. A place takes 8 bytes for
+// the time, and up to about 20 with the series and the number of the row, which an index without keys over rows in their order does not need.
 bool PieceFilter::MayCopy(const QueryBudget& budget, const Schema& schema, const Batch& batch, std::span<const uint32_t> chosen) const {
-  constexpr uint64_t kIndexBytes = 20;
+  constexpr uint64_t kLeastBytes = 8, kIndexBytes = 20;
   const auto columns = Columns(batch);
   const auto rows = batch.num_rows(), gone = rows - chosen.size();
-  uint64_t borrowed = 0, copied = 0, saved = kIndexBytes * gone;
+  uint64_t borrowed = 0, copied = 0, saved = kLeastBytes * gone;
   for (size_t c = 0; c < columns.size(); ++c) {
     const auto& column = columns[c];
     const auto type = schema.fields[c].type;
