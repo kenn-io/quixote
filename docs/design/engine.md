@@ -692,6 +692,20 @@ it, the longest texts first. That is decided when the rows of a statement are al
 Until then the numbers are memory that the query gives up before anything fails
 (`BudgetState::AddSpare`). A sort writes texts only, because its rows mix dictionaries.
 
+A table that came without dictionaries gets numbers from its queries (`text_numbers.h`).
+The first one that is faster with them makes them for each batch that it reads: it groups
+by the text, joins on it or counts its different values, and it has no filter. It takes
+about as long as without them, because its own next step has the numbers at once. They
+stay beside the batch, and later queries of any session read them. All batches of a
+column share one dictionary. It only grows, so a thread that knows how many texts there
+are reads them without a lock. If more than half of the texts of a batch are new, the
+column gets no numbers.
+
+No query's budget counts these numbers, as with the pages that `PageHeap` keeps. They go
+first when used and held memory need the room (`Leftovers`), so no query waits or fails
+because of them. In a batch they take at most a quarter of its texts and offsets, and all
+together a sixteenth of the runtime's memory.
+
 Parquet page views retain their backing allocation. A refill may reclaim that
 allocation only when it has one owner, belongs to the same active query budget,
 has sufficient capacity and has never been exported. Reclamation consumes the

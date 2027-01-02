@@ -261,7 +261,14 @@ machine or its container has little memory left, the runtime keeps at most as
 much as is still free there, so that other programs get their share. It
 only keeps what still fits within `memory_limit` beside the memory that queries
 use and results hold, and no query fails or spills to disk because of it.
-`runtime.stats()["kept_bytes"]` shows how much is kept now. Pass
+
+The runtime also keeps something for tables in memory. If a query groups by a text
+column, joins on it or counts its different values, it numbers the texts, unless most of
+them are different. Later queries on the column then often take less than half the time.
+The numbers take at most a quarter of the texts, and a sixteenth of `memory_limit` for
+all tables. They go back when a query needs the room, and with the table.
+
+`runtime.stats()["kept_bytes"]` shows how much is kept now, with these numbers. Pass
 `kept_memory_limit` to change the limit, or zero to keep nothing:
 
 ```python

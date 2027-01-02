@@ -18,9 +18,7 @@
 namespace quixote::detail {
 namespace {
 constexpr uint64_t kHashBits = ~uint64_t{UINT32_MAX};
-// All that is left of earlier queries takes at most this part of the memory.
-constexpr uint64_t kPartOfMemory = 16;
-// And the numbers of a batch at most this part of its texts.
+// The numbers of a batch take at most this part of its texts.
 constexpr uint64_t kMostOfColumn = 4;
 }  // namespace
 
@@ -72,7 +70,7 @@ bool NumberedTexts::Grow(uint64_t more_bytes) {
     auto wider = std::make_shared<Store>(texts_ == texts ? std::min(most_texts_, std::max<uint32_t>(256, texts * 4)) : texts,
                                          bytes_ + more_bytes > bytes ? std::min(most_bytes_, std::max<uint64_t>(4096, (bytes_ + more_bytes) * 2)) : bytes);
     const auto takes = wider->Takes();
-    if (!ledger_->TakeLeftovers(takes, kPartOfMemory)) return false;
+    if (!ledger_->TakeLeftovers(takes)) return false;
     for (uint32_t number = 0; number < texts_; ++number) {
       const auto begin = store_->starts_[number], end = store_->starts_[number + 1];
       const std::string_view text(store_->bytes_.get() + begin, static_cast<size_t>(end - begin));
@@ -158,7 +156,7 @@ void NumberedPiece::Keep(const std::shared_ptr<NumberedTexts>& texts, const uint
   const uint8_t width = TextEntries::WidthFor(uint64_t{highest} + 1);
   const auto bytes = rows * width;
   std::unique_ptr<std::byte[]> narrow(new (std::nothrow) std::byte[bytes]);
-  if (!narrow || !texts->ledger_->TakeLeftovers(bytes, kPartOfMemory)) return GiveUp(false);
+  if (!narrow || !texts->ledger_->TakeLeftovers(bytes)) return GiveUp(false);
   const auto copy = [&]<class To>(To*) {
     for (uint64_t row = 0; row < rows; ++row) {
       const auto number = static_cast<To>(numbers[row]);
@@ -183,6 +181,12 @@ void NumberedPiece::Keep(const std::shared_ptr<NumberedTexts>& texts, const uint
   numbers_ = std::move(narrow);
   bytes_ = bytes, width_ = width, highest_ = highest;
   state_.store(kNone + 1, std::memory_order_release);
+  CountsOfNumberedPieces().made.fetch_add(1, std::memory_order_relaxed);
+}
+
+NumberedPieceCounts& CountsOfNumberedPieces() {
+  static NumberedPieceCounts counts;
+  return counts;
 }
 
 ColumnNumbers::ColumnNumbers(const Table& table, size_t column, const std::shared_ptr<QueryBudget>& budget, size_t contexts)
@@ -274,8 +278,8 @@ NumberedTexts::Added ColumnNumbers::Number(Maker& maker, const Column& texts, ui
       for (; maker.slots[at]; at = (at + 1) & mask)
         if (const auto& known = maker.fresh[maker.slots[at] - 1]; known.hash == hash && known.text == text) break;
       if (!maker.slots[at]) {
-        // Nearly all texts of the first rows are different, or half of them later on. Then numbers save nothing.
-        if (maker.fresh.size() >= (row < 2048 ? 2000 : std::max<uint64_t>(4096, row / 2 + 1024))) return NumberedTexts::Added::TooMany;
+        // If more than half of the texts are new, numbers save nothing.
+        if (maker.fresh.size() >= std::max<uint64_t>(4096, row / 2 + 1024)) return NumberedTexts::Added::TooMany;
         maker.fresh.push_back({text, hash});
         maker.slots[at] = static_cast<uint32_t>(maker.fresh.size());
         number = kFresh | (maker.slots[at] - 1);
@@ -355,6 +359,7 @@ std::optional<Column> ColumnNumbers::TryRead(const Batch& batch, size_t context)
     };
     if (reading.width() == 1) copy(uint8_t{});
     else copy(uint16_t{});
+    CountsOfNumberedPieces().read.fetch_add(1, std::memory_order_relaxed);
     return column(std::move(wide), std::move(entries));
   }
   if (!makes || !piece->Begin()) return {};

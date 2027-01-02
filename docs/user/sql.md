@@ -237,7 +237,8 @@ dictionary of their source: a Parquet file, an Arrow table with dictionaries, su
 pandas, or another table that has them. `GROUP BY`, `max` and joins on such a column are faster for it.
 The numbers take 1 to 3 bytes for each row of the column, and about a tenth of the table at most. Rows
 from `INSERT … VALUES`, from `ORDER BY` and with texts that the query computes have none, and neither have
-those of small `INSERT`s, which the table puts together.
+those of small `INSERT`s, which the table puts together. Columns without numbers can still get them, from the
+first query that groups by the column: see [memory between queries](python.md#memory-between-queries).
 
 An option of `COPY` that is unknown, repeated or has a wrong value counts as a syntax
 error: nothing in the script runs, and a file that is there already stays as it is.

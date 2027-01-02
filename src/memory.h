@@ -69,8 +69,10 @@ struct MemoryLedger {
     if (left && memory_limit && others + left > memory_limit) leftovers.GiveBack();
   }
   mutable Leftovers leftovers;
-  // Whether so many more bytes can stay, with all others at most the `part`th part of the memory. They count from then on.
-  bool TakeLeftovers(uint64_t bytes, uint64_t part) const noexcept;
+  // Set before the first query, and zero after the last one.
+  std::atomic<uint64_t> most_leftovers{UINT64_MAX};
+  // Whether so many more bytes can stay. They count from then on.
+  bool TakeLeftovers(uint64_t bytes) const noexcept;
   bool IsForkedChild() const noexcept {
     return owner_fork_epoch != CurrentForkEpoch();
   }

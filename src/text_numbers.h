@@ -117,6 +117,11 @@ class NumberedPiece {
   std::shared_ptr<NumberedTexts> texts_;
 };
 NumberedPiece& PieceOf(const Batch& batch, size_t column);
+// For how many batches queries made numbers, and how often they read some. For tests.
+struct NumberedPieceCounts {
+  std::atomic<uint64_t> made{0}, read{0};
+};
+NumberedPieceCounts& CountsOfNumberedPieces();
 // Without making room for one.
 NumberedPiece* FindPieceOf(const Batch& batch, size_t column);
 

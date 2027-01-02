@@ -114,9 +114,9 @@ void Leftovers::GiveBack() noexcept {
   for (const auto& known : owners_) known.give_back(known.owner);
 }
 
-bool MemoryLedger::TakeLeftovers(uint64_t bytes, uint64_t part) const noexcept {
+bool MemoryLedger::TakeLeftovers(uint64_t bytes) const noexcept {
   const auto all = leftovers.Take(bytes);
-  if (!memory_limit || (all <= memory_limit / part && working_announced.load(std::memory_order_seq_cst) + held.load(std::memory_order_seq_cst) + all <= memory_limit)) return true;
+  if (all <= most_leftovers.load(std::memory_order_relaxed) && (!memory_limit || working_announced.load(std::memory_order_seq_cst) + held.load(std::memory_order_seq_cst) + all <= memory_limit)) return true;
   leftovers.Return(bytes);
   return false;
 }

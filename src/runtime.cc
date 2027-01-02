@@ -1182,6 +1182,8 @@ struct RuntimeState : MemoryObserver {
     io->Close();
     waiting->Close();
     if (ledger->pages) ledger->pages->Close();
+    ledger->most_leftovers.store(0, std::memory_order_relaxed);
+    ledger->leftovers.GiveBack();
   }
 
   RuntimeOptions options;
@@ -1725,6 +1727,9 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
   state->ledger->memory_limit = options.memory_limit;
+  // The pages can take more, because they are of use to every query.
+  constexpr uint64_t kLeftoversPart = 16;
+  state->ledger->most_leftovers = std::min(options.memory_limit / kLeftoversPart, options.kept_memory_limit.value_or(UINT64_MAX));
   state->ledger->pages = detail::PageHeap::Make({
       .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
                       options.memory_limit),
