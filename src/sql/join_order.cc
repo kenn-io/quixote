@@ -197,15 +197,16 @@ JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi,
            });
   };
   auto freedom = JoinFreedom::All;
+  bool asked = false;  // It looks at the whole query, so it must not do that for each of many conditions.
   for (const auto& pi : multi) {
     if (pi.synthetic_key_only) continue;
     auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
                        Type::Boolean, pi.ast.pos);
-    if (IsNonThrowingBound(combined, pb.expr, detail::Overflow::MayHide)) continue;
-    if (freedom == JoinFreedom::All && may_overflow()) return JoinFreedom::None;
+    const auto plan = detail::BindFilter(detail::BindInput(ColumnsFor(combined, pb.expr)), pb.expr);
+    if (std::ranges::all_of(plan.predicates, [](const auto& p) { return p && detail::IsNonThrowingScanExpr(*p, detail::Overflow::MayHide); })) continue;
+    if (!std::exchange(asked, true) && may_overflow()) return JoinFreedom::None;
     // A text of upper() that takes more than 2 GiB is no reason to keep an order. A time plus an interval is one, although it fails only
     // far out, too: it mostly stands in a range of times, and the cost of another order does not know how few rows meet that.
-    const auto plan = detail::BindFilter(detail::BindInput(ColumnsFor(combined, pb.expr)), pb.expr);
     if (std::ranges::any_of(plan.predicates, [](const auto& p) { return !p || detail::CanFailOnAnyRow(*p, detail::Overflow::MayHide); }))
       freedom = JoinFreedom::Filters;
   }

@@ -2984,7 +2984,7 @@ bool CanFailOnAnyRow(const BoundExpr& e, Overflow overflow) {
   const bool fails = !e.type.has_byte_offsets() ? OperatorCanFail(e, overflow) : IsComputed(e) &&
       (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
        e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
-       !((e.op == Op::Concat || e.op == Op::ConcatWs) && overflow != Overflow::Fails && overflow != Overflow::TimesMayHide) &&
+       !((e.op == Op::Concat || e.op == Op::ConcatWs) && (overflow == Overflow::MayHide || overflow == Overflow::AllMayHide)) &&
        (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
   return fails || (e.left && CanFailOnAnyRow(*e.left, overflow)) || (e.right && CanFailOnAnyRow(*e.right, overflow)) ||
          (e.otherwise && CanFailOnAnyRow(*e.otherwise, overflow)) ||

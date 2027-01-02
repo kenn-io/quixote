@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "plan_work.h"
 #include "plans.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -220,6 +221,21 @@ void AnOrFiltersBothTables(const std::shared_ptr<Runtime>& runtime) {
                    .shown = {{"table -> filter", 2}}}});
   // An arm that says nothing plain of a table lets all of its rows through.
   Check(session, {{.sql = "SELECT count(*) AS n FROM sales JOIN parts ON sales.part = parts.part WHERE (brand = 1 AND upper(note) = 'NOTE1') OR (mode = 3 AND brand = 4)", .shown = {{"table -> filter", 1}}}});
+}
+
+// Whether an integer can overflow is asked about the whole query. Asked for each of many conditions, that took seconds for 400, and the
+// limit for the work of planning refused 800.
+void ManyConditionsThatComputeTexts(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  constexpr int kMany = 100;
+  const auto columns = Join(Times(kMany, [](int i) { return "'x' AS s" + std::to_string(i); }), ", ");
+  for (const std::string table : {"a", "b"}) Run(session, {"CREATE TABLE " + table + " AS SELECT 1 AS k, " + columns});
+  Run(session, {"CREATE TABLE c AS SELECT 1 AS k"});
+  const auto sql = "SELECT count(*) AS n FROM a, b, c WHERE a.k = b.k AND b.k = c.k AND " +
+                   Join(Times(kMany, [](int i) { return Fill("upper(a.s{i}) = upper(b.s{i})", {{"i", std::to_string(i)}}); }), " AND ");
+  const auto usual = std::exchange(detail::max_plan_work, 4000);
+  Check(session, {{.sql = sql, .rows = Strings{"1"}}});
+  detail::max_plan_work = usual;
 }
 
 // A lookup takes longer in a large table than in a small one. So of two joins that leave about as many rows, that with the small table
@@ -651,6 +667,7 @@ int main() {
   RUN(RowsWithoutAMatch(runtime));
   RUN(OrderOfJoins(runtime));
   RUN(AnOrFiltersBothTables(runtime));
+  RUN(ManyConditionsThatComputeTexts(runtime));
   RUN(LookupsInASmallTableComeFirst(runtime));
   RUN(KeysOfUnions(runtime, dir.generic_string()));
   RUN(SubqueriesReadOnce(runtime));
