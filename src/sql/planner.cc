@@ -5562,11 +5562,13 @@ std::optional<StatementAst> WithLimits(StatementState& statement, const Session&
 }
 
 // Before there is a state to plan with. An expression can have now() in it, so the rest of the statement has to get the same `time_us`.
+// Inside of another statement it has the time of that one anyway, unless it writes to a host: see ReadAlone().
 static std::optional<StatementAst> WithLimits(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
                                               const std::vector<BoundParam>& params, std::optional<int64_t>& time_us) {
   if (stmt.open_limits.empty()) return {};
+  const bool inside = active.Reads() != nullptr;
   StatementState statement(active, &stmt, time_us);
-  if (!std::ranges::all_of(stmt.open_limits, [](const OpenLimit& limit) { return limit.value->kind == ExprKind::Param; })) time_us = statement.time_us;
+  if (!inside) time_us = statement.time_us;
   return WithLimits(statement, session, stmt, params);
 }
 
