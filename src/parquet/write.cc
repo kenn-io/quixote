@@ -1489,6 +1489,7 @@ uint64_t FixedPayloadWidth(Type type) {
 
 // Grow geometrically only when `out` cannot hold `extra` more elements or bytes, so callers
 // can reserve ahead of non-throwing appends without triggering O(N^2) exact-size copies.
+// The old place and the new one are there at once. If there is no memory for twice as much, an eighth more has to do.
 template <class Container>
 void ReserveMore(Container& out, size_t extra) {
   const size_t size = out.size();
@@ -1499,7 +1500,13 @@ void ReserveMore(Container& out, size_t extra) {
     throw EngineError(ErrorCode::ResourceLimit, "Parquet writer metadata exceeds capacity limit");
   const size_t need = size + extra;
   const size_t doubled = cap <= max_cap / 2 ? cap * 2 : max_cap;
-  out.reserve(std::max(need, doubled));
+  const size_t little = std::max(need, cap + std::min(cap / 8, max_cap - cap));
+  if (little < doubled) try {
+    return out.reserve(doubled);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+  out.reserve(little);
 }
 
 class Writer final : public QuerySink {
@@ -1695,6 +1702,8 @@ class Writer final : public QuerySink {
           bounds_.append(found->chunk_bound_bytes);
           chunk->indexes = std::move(indexes);
         } else {
+          ReserveMore(bounds_, found->chunk_bound_bytes.size());
+          ReserveMore(summaries_, 1);
           bounds_.append(found->chunk_bound_bytes);
           chunk = TakeChunk(*found, false);
           AppendIndexes(chunk->indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
