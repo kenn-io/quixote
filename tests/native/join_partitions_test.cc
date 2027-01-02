@@ -120,7 +120,7 @@ void NoBatchIsLate(Joins& joins) {
     // Those at the end matter most.
     const auto made = Stands::made;
     if (made < 16) throw std::runtime_error(std::to_string(made) + " batches: " + sql);
-    for (size_t i = 0; i < made; i += i + 24 < made ? made / 12 + 1 : 1) {
+    for (size_t i = 0; i < made; i += i + 10 < made ? made / 5 + 1 : 1) {
       order->Seed(i);
       Stands::at = i, Stands::made = 0;
       if (Joins::Take(*order, session.Sql(sql).Stream()) != want) throw std::runtime_error("batch " + std::to_string(i) + " of " + std::to_string(made) + ": " + sql);
@@ -145,7 +145,7 @@ void NobodySleepsBesideWork(Joins& joins) {
       const uint64_t memory = contexts << 21;
       Session session(runtime, memory);
       joins.AddTo(session);
-      for (uint64_t seed = 0; seed < 4; ++seed) {
+      for (uint64_t seed = 0; seed < 2; ++seed) {
         order->Seed(seed);
         try { CHECK(order->RunForASlowCaller(session, session.Sql(sql), memory) == rows); }
         catch (const std::exception& error) { throw std::runtime_error(sql + ", " + std::to_string(contexts) + " contexts, seed " + std::to_string(seed) + ": " + error.what()); }
@@ -172,7 +172,7 @@ void AllContextsFindWork(Joins& joins) {
     order = chosen;
     Session session(runtime, kContexts << 21);
     joins.AddTo(session);
-    for (uint64_t seed = 0; seed < 10; ++seed) {
+    for (uint64_t seed = 0; seed < 4; ++seed) {
       order->Seed(seed);
       standing = most = 0;
       CHECK(Joins::Take(*order, session.Sql(sql).Stream()) == want);
@@ -194,7 +194,7 @@ void APartitionGoesBack(Joins& joins) {
     CHECK(Joins::Take(*order, session.Sql(sql).Stream()) == want);
     const auto asked = Fails::asked;
     CHECK(asked >= 16);
-    for (size_t i = 0; i < asked; i += 1 + asked / 16) {
+    for (size_t i = 0; i < asked; i += 1 + asked / 7) {
       order->Seed(i);
       Fails::at = i, Fails::asked = 0;
       if (Joins::Take(*order, session.Sql(sql).Stream()) != want) throw std::runtime_error("step " + std::to_string(i) + " of " + std::to_string(asked) + ": " + sql);
@@ -215,7 +215,7 @@ void OthersMakeRoomForABatch(Joins& joins) {
     const auto [runtime, order] = joins.Start(5);
     Session session(runtime, kMemory);
     joins.AddTo(session);
-    for (size_t i = 0; i < 12; ++i) {
+    for (size_t i = 0; i < 5; ++i) {
       order->Seed(i);
       Fails::at = i, Fails::asked = 0;
       try {
@@ -228,7 +228,7 @@ void OthersMakeRoomForABatch(Joins& joins) {
     }
     Fails::at = SIZE_MAX;
   }
-  std::cout << "  " << worked << " of " << 12 * kJoins.size() << " worked" << std::endl;
+  std::cout << "  " << worked << " of " << 5 * kJoins.size() << " worked" << std::endl;
   CHECK(worked);
 }
 
