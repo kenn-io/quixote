@@ -202,8 +202,10 @@ quixote.adbc.connect(db_kwargs={"quixote.query_memory_limit": str(256 * 1024 * 1
 - `catalog_name` and `db_schema_name` of an ingest stay set for the later ingests
   on that cursor. Name them each time, or use a new cursor.
 - Appended data must have the names and types of the table's columns, in the
-  same order. The table keeps its own metadata and its own rules on nulls: an
-  append fails only if there is a null in a column that allows none.
+  same order. Large strings, binaries and lists, such as those of Polars, count
+  as the same type as the ones with 32-bit offsets, and the names inside a list
+  or map do not matter. The table keeps its own types, its metadata and its rules
+  on nulls: an append fails only if there is a null in a column that allows none.
 - After loading a table, run
   `ALTER TABLE name ADD PRIMARY KEY (...) NOT ENFORCED` to
   [declare a table's primary key](sql.md#declare-a-primary-key). A later ingest

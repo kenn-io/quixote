@@ -2358,7 +2358,8 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   const auto chunk = sort_step_rows.output;
   const auto& totals = input->channel->totals;
   const auto needs = RowWindows::Find(input->schema, *plan->window, chunk, totals && totals->expected);
-  const bool eligible = (plan->window->partition_keys ? contexts > 1 : bool(needs)) && HasFlatColumns(input->schema, *plan);
+  // With one context, too, a function that needs a few rows at most gets no more of them. WindowState would keep each partition as a whole.
+  const bool eligible = (needs || (plan->window->partition_keys && contexts > 1)) && HasFlatColumns(input->schema, *plan);
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<WindowRanges> parallel;

@@ -347,28 +347,6 @@ class DictProbeCache {
   uint32_t* mutable_heads() noexcept { return heads_; }
   uint64_t* mutable_bits() noexcept { return bits_; }
 
-  static bool DictOffsetsValid(const NestedColumns& dict) noexcept {
-    if (dict.columns.empty()) return false;
-    const auto& texts = dict.columns.front();
-    const uint64_t entries = dict.length;
-    const uint8_t width = texts.offset_width;
-    if (width != 4 && width != 8) return false;
-    const uint64_t base = texts.offset;
-    if (texts.offsets.size() < (base + entries + 1) * width) return false;
-    const auto* raw = texts.offsets.data();
-    auto check = [&]<class Offset>() -> bool {
-      Offset prev = LoadOffset<Offset>(raw, base);
-      if (prev < 0) return false;
-      for (uint64_t i = 0; i < entries; ++i) {
-        const Offset next = LoadOffset<Offset>(raw, base + i + 1);
-        if (next < prev) return false;
-        prev = next;
-      }
-      return static_cast<uint64_t>(prev) <= texts.values.size();
-    };
-    return width == 8 ? check.template operator()<int64_t>() : check.template operator()<int32_t>();
-  }
-
   // Advances state from kIdle -> kBuilding once enough probe rows have arrived.
   State NoteRows(uint32_t count, const NestedColumns& dict) noexcept {
     const auto s = state_.load(std::memory_order_acquire);
@@ -387,12 +365,9 @@ class DictProbeCache {
       state_.store(kDisabled, std::memory_order_release);
       return kDisabled;
     }
-    if (!id->offsets_valid.load(std::memory_order_acquire)) {
-      if (!DictOffsetsValid(dict)) {
-        state_.store(kDisabled, std::memory_order_release);
-        return kDisabled;
-      }
-      id->offsets_valid.store(true, std::memory_order_release);
+    if (!EntriesAreValid(dict)) {
+      state_.store(kDisabled, std::memory_order_release);
+      return kDisabled;
     }
     const uint64_t bits_bytes = use_bits_ ? bit_words_ * sizeof(uint64_t) : 0;
     const uint64_t heads_bytes = !keys_only_ ? static_cast<uint64_t>(entries_) * sizeof(uint32_t) : 0;
@@ -1737,23 +1712,11 @@ class BuildStore {
     return true;
   }
 
-  // All scan filters of a join together stay within a share of the working
-  // budget. An exact bitmap rejects every row without a match, so it may take
-  // more than a filter that lets some of them through.
-  static uint64_t FilterShare(uint64_t limit) { return limit / 64; }
-  static uint64_t ExactFilterShare(uint64_t limit) { return limit / 32; }
-
   static uint64_t ExactWords(KeyRange range) { return RuntimeFilter::ExactWords(range.low, range.high); }
   static bool ExactFits(KeyRange range, uint64_t max_bytes) { return ExactWords(range) <= max_bytes / 8; }
 
-  // The bytes for one of a join's `filters` scan filters. Let large builds use
-  // an exact bitmap when its cost is proportional to the number of keys.
   static uint64_t FilterCapacity(size_t rows, KeyRange range, bool prefer_exact, size_t filters, QueryState& query) {
-    const uint64_t limit = query.budget()->state()->limit;
-    const auto useful = std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16));
-    const auto exact = std::min(ExactFilterShare(limit), useful) / filters;
-    if ((prefer_exact || RuntimeFilter::WorthExact(ExactWords(range), rows)) && ExactFits(range, exact)) return exact;
-    return std::min(FilterShare(limit), useful) / filters;
+    return RuntimeFilter::Capacity(rows, range.low, range.high, prefer_exact, filters, query.budget()->state()->limit);
   }
 
   // A sparse build can still reject many rows on a large scan. Prefer a
@@ -4334,7 +4297,7 @@ class GraceJoin {
     const uint64_t limit = budget_->state()->limit;
     if (!roomy_ || !owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
     for (;; LookAtKeys(store)) {
-      if (keys_ && !BuildStore::ExactFits(range_, BuildStore::ExactFilterShare(limit))) return false;
+      if (keys_ && !BuildStore::ExactFits(range_, RuntimeFilter::ExactShare(limit))) return false;
       if (ranged_ == staged_.size()) return true;
     }
   }

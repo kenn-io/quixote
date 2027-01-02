@@ -18,6 +18,7 @@
 #include "check.h"
 #include "chosen_order.h"
 #include "query.h"
+#include "quixote/cancel_token.h"
 #include "quixote/error.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -39,9 +40,10 @@ const std::string kLong = "SELECT sum(range % 7) AS s FROM range(1000000000000)"
 const std::string kGroups = "SELECT v % 50000 AS g, count(*) AS n FROM large GROUP BY g";  // takes some MiB
 
 // A query with one context and, for a stream, a reader. With `small`, it may begin with a small part.
-std::shared_ptr<QueryState> Start(Session& session, Invocation invoke, uint64_t bytes, bool stream, std::shared_ptr<SmallBeginning> small = nullptr) {
+std::shared_ptr<QueryState> Start(Session& session, Invocation invoke, uint64_t bytes, bool stream, std::shared_ptr<SmallBeginning> small = nullptr,
+                                  const CancelToken& cancel = {}) {
   return RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invoke), bytes, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, stream, {}, true,
-                              std::move(small));
+                              cancel, std::move(small));
 }
 InvokeResult Waits(QueryState&, size_t) { return InvokeResult::Waiting; }
 
@@ -395,7 +397,7 @@ class Crowd {
       one.served = true;
       one.had = query.budget()->state()->reservation.load();
       return InvokeResult::Waiting;
-    }, bytes, stream, tries && may_try_ ? std::make_shared<Tries>() : nullptr);
+    }, bytes, stream, tries && may_try_ ? std::make_shared<Tries>() : nullptr, one.source.token());
     if (stream) one.query->BeginRead();
     Settle();
   }
@@ -408,11 +410,12 @@ class Crowd {
     one.query->Wake();
     Settle();
   }
-  // The query ends, or nobody wants it any more.
-  void End(size_t place) {
+  // The query ends, or nobody wants it any more. With `by_token`, its token says so.
+  void End(size_t place, bool by_token = false) {
     auto& one = *all_[place];
     one.ends = true;
-    one.has_all && !one.stream ? one.query->Wake() : one.query->Cancel();  // A stream can have lent its memory, and then it does not run.
+    if (by_token) one.source.Cancel();
+    else one.has_all && !one.stream ? one.query->Wake() : one.query->Cancel();  // A stream can have lent its memory, and then it does not run.
     order_->RunAll();
     try { one.query->Wait(); } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
     all_.erase(all_.begin() + static_cast<std::ptrdiff_t>(place));
@@ -436,6 +439,7 @@ class Crowd {
     bool stream = false, has_all = false, served = false, taken = false, ends = false;
     uint64_t had = 0;
     MutableBuffer used;
+    quixote::CancelSource source;
     std::shared_ptr<QueryState> query;
   };
   // Until nobody can go on. Whoever has got rows takes them, and then others can have what the stream does not use.
@@ -484,7 +488,8 @@ void SmallPartsDelayNobody(uint32_t seed) {
     } else {
       history += "\nend " + std::to_string(place);
       a_stream_ends = without.IsStream(place);
-      for (auto* crowd : {&with, &without}) crowd->End(place);
+      const bool by_token = random() % 2;
+      for (auto* crowd : {&with, &without}) crowd->End(place, by_token);
     }
     const auto has = with.State(), expected = without.State();
     history += "   " + expected;
@@ -700,6 +705,59 @@ void AStreamThatHasToStopCannotEnd() {
   }
 }
 
+// Whoever cancels a query by its token need not wait for anybody, and neither need those behind it: it gives its small part back while it
+// tries, its place once it waits to begin again, and it can no longer be in the way of a query for which it has to stop.
+//
+// The token tells the query by a callback. With `late`, another callback comes first, and the query has to end before it is told: whoever
+// gives out memory looks at the token.
+void ATokenCancelsItWhereverItIs() {
+  enum class At { Tries, WaitsAgain, HasToStop };
+  for (const bool stream : {false, true}) for (const bool late : {false, true}) for (const auto at : {At::Tries, At::WaitsAgain, At::HasToStop}) {
+    StepByStep world(8 * kMiB);
+    const auto reserved = [&] { return world.runtime->stats().active_reserved_bytes; };
+    const auto before = reserved();
+    quixote::CancelSource source;
+    const auto query = world.session->Sql(kGroups);
+    std::optional<Collection> groups;
+    std::optional<ResultStream> rows;
+    if (stream) rows = query.Stream({.cancel = source.token()});
+    else groups = QueryAccess::StartCollect(query, {.cancel = source.token()});
+    if (at == At::WaitsAgain) world.order->RunAll();
+    else CHECK(world.order->RunSteps(1) == 1);
+    CHECK(reserved() == before + (at == At::WaitsAgain ? 0 : kMiB));
+    std::shared_ptr<QueryState> other;
+    const auto come = [&] { other = Start(*world.session, Waits, 8 * kMiB, false); };
+    if (at == At::HasToStop) {
+      come();
+      CHECK(reserved() == before + kMiB);  // It waits until the small part is free.
+    }
+    const auto has_ended = [&] {
+      world.order->RunAll();
+      return stream ? rows->WaitFor(0ms) : groups->WaitFor(0ms);
+    };
+    bool in_time = false;
+    const auto comes_first = source.token().OnCancel([&] {  // The last callback that is registered is the first to run.
+      if (!late) return;
+      if (!other) come();
+      in_time = has_ended() && reserved() == before + 8 * kMiB;
+    });
+    source.Cancel();
+    CHECK(in_time == late && has_ended());
+    if (!other) {
+      CHECK(reserved() == before);
+      come();
+    }
+    CHECK(reserved() == before + 8 * kMiB);
+    try {
+      stream ? (void)rows->Next() : (void)groups->Finish();
+      CHECK(false);
+    } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+    other->Cancel();
+    world.order->RunAll();
+    CHECK(reserved() == before);
+  }
+}
+
 // A long query can do with little memory, but only a few threads run it then. It begins for real at the same moment as if it had waited.
 void ALongOneGetsAllOfItsMemory() {
   for (const bool stream : {false, true}) {
@@ -849,6 +907,7 @@ int main(int argc, char** argv) {
     RUN(ABatchThatIsGoneIsGone());
     RUN(ResultsAreNotInTheWayOfAnOlderLimit());
     RUN(AStreamThatHasToStopCannotEnd());
+    RUN(ATokenCancelsItWhereverItIs());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());
     RUN(AnErrorComesAtOnce());

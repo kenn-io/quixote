@@ -11,6 +11,7 @@
 #include "memory.h"
 #include "executor.h"
 #include "regex_engine.h"
+#include "quixote/cancel_token.h"
 #include "quixote/runtime.h"
 
 namespace quixote {
@@ -199,6 +200,8 @@ class QueryState {
   // context that runs.
   RegexTable* TableOf(const std::shared_ptr<const RegexProgram>& program) const { return regexes_.Find(program, budget_); }
   void Cancel() noexcept;
+  // Request-only cancellation for token callbacks: never runs cancel hooks or cleanup inline.
+  void CancelAsync() noexcept;
   // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
   // running a cancel hook in the code of the host that destroys the stream.
   bool MayWait() const noexcept;
@@ -278,16 +281,21 @@ class QueryState {
   std::atomic<bool> extra_io_ready_{false};
   std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
   void QueueIO(std::size_t index, std::function<void()> body, bool publish);
+  bool IsCancelPending() const noexcept;
   std::atomic<bool> terminal_{false};
   const std::atomic<bool>* complete_ = nullptr;  // see SetComplete()
   std::atomic<bool>* failed_reads_ = nullptr;    // see ForgiveReads()
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
-  bool published_ = false;
+  std::atomic<bool> published_{false};
   bool serial_start_;
   // Whether it has begun with a small part of its memory, now or before. Set before its contexts run, and apart from what its reader writes.
   bool tried_small_ = false;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
   int64_t waits_since_ = 0;
+  bool registered_ = false;
+  bool has_cancel_callback_ = false;
+  CancelToken cancel_token_;
+  CancelCallback cancel_callback_;
   bool visible_ = true;
   bool admission_ended_ = false;
   uint64_t execution_id_ = 0;
@@ -347,6 +355,7 @@ struct RuntimeAccess {
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);
   static SessionBinding Bind(const Session& session);
   static void CheckProcess(const SessionBinding& binding);
+  static void CheckOpen(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);
   // Runs `call`, code of the host that takes rows of a query which has not ended. Until the call returns, the query
   // keeps its memory. Another query that waits for that would never begin, so CheckExternal() fails inside.
@@ -370,7 +379,7 @@ struct RuntimeAccess {
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
       const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false,
-      std::string tag = {}, bool visible = true, std::shared_ptr<SmallBeginning> small_start = {});
+      std::string tag = {}, bool visible = true, const CancelToken& cancel = {}, std::shared_ptr<SmallBeginning> small_start = {});
   // With how much of the runtime's memory a query may begin if it does not find the whole.
   static uint64_t SmallPart(const SessionBinding& binding) noexcept;
   // For tests: every query of this runtime that may begin with a small part does so, and with so many bytes, also if the whole is free.
