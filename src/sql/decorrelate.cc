@@ -1379,6 +1379,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT
     case Op::ParseBlob:
     case Op::FormatBlob:
     case Op::DecodeUtf8:
+    case Op::FormatNested:
       break;
     default:
       return false;
@@ -1826,7 +1827,9 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
       return known == type ? value : cast(value);
     }
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
-    case detail::Op::ListConcat: return detail::ExprAccess::ListConcat(child(node.left), child(node.right), node.value != 0);
+    case detail::Op::ListConcat:
+      if (!type.is_list()) return cast(CastUntyped(expr, from, untyped, ResolveUntyped(from, untyped, type), try_cast));
+      return detail::ExprAccess::ListConcat(child(node.left), child(node.right), node.value != 0);
     case detail::Op::Slice: {
       // The elements outside of the slice stay as they are. One of them may not fit the type.
       const auto known = ResolveUntyped(from, untyped, type);
@@ -2010,6 +2013,7 @@ namespace {
 // True when an untyped-null expression contains no conditions or operands that
 // could throw if discarded (e.g. bare NULL or COALESCE(NULL, NULL)).
 bool IsPureUntypedNullNode(const detail::ExprNode& node) {
+  detail::CheckStack();
   switch (node.op) {
     case detail::Op::TypedNull:
       return true;
@@ -2099,6 +2103,11 @@ bool IsPureUntypedNullExpr(const Expr& expr) {
   return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
 }
 
+Expr BareNullOf(const ColumnRef& c) {
+  if (c.plain_null) return LitNull(Type::Int32);
+  return IfElse(Col(c.physical).IsNull(), LitNull(Type::Int32), LitNull(Type::Int32));
+}
+
 // CAST, which can also do what SQL does not do on its own.
 BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
   RecordParamType(st, val, target);
@@ -2126,9 +2135,10 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
 }
 
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
-  // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one.
+  // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one. And nobody who gives a list to
+  // a function of texts means the brackets and commas that a CAST writes.
   const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
-  if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
+  if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || detail::CastWritesNested(val.type, target) || (val.type.is_text() && target.is_binary() && !literal)))
     Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
   const auto* quoted = IsQuotedStringLiteral(val) && (target.integer_bits() || target.is_floating()) ? val.literal_ast : nullptr;
   auto converted = CastTo(st, std::move(val), target, pos, false);
@@ -2150,7 +2160,7 @@ bool HasUntypedParam(const BoundVal& val) {
 
 // For an argument that nothing else gives a type: a column that is a bare NULL has one of its own, INTEGER.
 void KeepColumnType(const PlannerState& st, BoundVal& val) {
-  if (!st.inferred_params && detail::ExprAccess::Get(val.expr).op == detail::Op::Column) val.is_untyped_null = false;
+  if (!st.inferred_params && val.null_column) val.is_untyped_null = false;
 }
 
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
@@ -2991,7 +3001,11 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
 
 // The value of a constant integer expression, or nullopt for NULL.
 std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const std::string& what) {
-  const auto value = CoerceTo(st, BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64), Type::Int64, ast.pos);
+  auto given = BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64);
+  if (!given.is_untyped_null && !given.has_param && !given.type.integer_bits() && !(given.type.id() == TypeId::Decimal128 && IsWhole(given.type, given.whole)) &&
+      !IsQuotedStringLiteral(given))
+    Fail(ast.pos, what + " must be an integer, not " + given.type.ToString(), ErrorCode::Type);
+  const auto value = CoerceTo(st, std::move(given), Type::Int64, ast.pos);
   if (st.inferred_params && st.params.empty() && value.has_param) return 1;
   const auto& node = detail::ExprAccess::Get(value.expr);
   if (node.op == detail::Op::TypedNull) return std::nullopt;
@@ -3081,6 +3095,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     if (fn == "cume_dist") {
       if (!ast.args.empty()) Fail(ast.pos, "cume_dist takes no arguments");
+      // A frame changes nothing here, but what it says has to make sense.
+      if (ast.window->frame && ast.window->frame->unit != WindowFrame::Unit::Range) (void)BindWindowFrame(st, *ast.window, cols, std::nullopt);
       const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
       if (ast.window->order_by.empty()) {
         return {Col(n_phys).Divide(Col(n_phys)), Type::Float64, false, nullptr};
@@ -3277,7 +3293,7 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
       } else {
         defer_type = st.inferred_params && st.params.empty();
         if (defer_type) CollectUntypedParams(val, untyped_params);
-        val = DefaultUntypedNull(st, std::move(val), Type::Float64);
+        val = DefaultUntypedNull(st, std::move(val), Type::Int32);
       }
     }
     auto value = filtered(std::move(val));
@@ -3373,6 +3389,8 @@ FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFram
                                           order_type->id() == TypeId::Decimal128);
   const Type expected = counts || !numeric_key ? Type(Type::Int64) : *order_type;
   auto offset = BindExpr(st, *ast.offset, cols, nullptr, nullptr, expected);
+  if (counts && !offset.is_untyped_null && !offset.has_param && !IsNumeric(offset.type) && !IsQuotedStringLiteral(offset))
+    Fail(pos, "the offset of a ROWS or GROUPS frame must be a number, not " + offset.type.ToString(), ErrorCode::Type);
   if (counts || offset.is_untyped_null) offset = CoerceTo(st, std::move(offset), expected, pos);
   if (st.inferred_params && st.params.empty() && offset.has_param) return 0;
   const auto& node = detail::ExprAccess::Get(offset.expr);
@@ -3444,7 +3462,9 @@ BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type>
     return {Col(c.physical), c.type, true, nullptr, c.untyped_params, true};
   }
   // A column that is a bare NULL takes the type of what it meets, as the NULL itself does.
-  return {Col(c.physical), c.type, c.untyped_null, nullptr};
+  BoundVal value{c.untyped_null && !c.plain_null ? BareNullOf(c) : Col(c.physical), c.type, c.untyped_null, nullptr};
+  value.null_column = c.untyped_null;
+  return value;
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
@@ -3457,7 +3477,12 @@ BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, st
     }
     return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params, true};
   }
-  return {Col(gk.physical), gk.type, false, nullptr};
+  ColumnRef key;
+  key.physical = gk.physical;
+  key.type = gk.type;
+  key.untyped_null = gk.untyped_null;
+  key.whole = gk.whole;
+  return BindColumnRef(st, key, expected_type);
 }
 
 BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -3945,6 +3970,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           lists.push_back(std::move(l));
           lists.push_back(std::move(r));
           return JoinLists(st, std::move(lists), at, op, false);
+        }
+        // Two of them are neither, and the result has no type yet, as each of them. But a parameter is a text here.
+        if (l.is_untyped_null && r.is_untyped_null && !HasUntypedParam(l) && !HasUntypedParam(r)) {
+          auto null = Coalesce({std::move(l.expr), std::move(r.expr)});
+          if (expected_type) return {RewriteUntypedNullExpr(std::move(null), *expected_type), *expected_type, false, nullptr};
+          return {std::move(null), Type::Int32, true, nullptr};
         }
         l = CoerceTo(st, std::move(l), Type::Utf8, ast.pos);
         r = CoerceTo(st, std::move(r), Type::Utf8, ast.pos);
@@ -4747,7 +4778,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
         KeepColumnType(st, v);
-        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), fn == "abs" ? Type(Type::Int64) : Type(Type::Float64), ast.pos);
         if (fn == "abs") return {v.expr.Abs(), v.type, false, nullptr};
         const Type out_t = (v.type.id() == TypeId::Decimal128) ? Type::Decimal128(v.type.precision(), 0) : v.type;
         if (fn == "floor") return {v.expr.Floor(), out_t, false, nullptr};
@@ -4994,7 +5025,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto arg = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
         const auto& arg_node = detail::ExprAccess::Get(arg.expr);
         if (arg.is_untyped_null || arg_node.op == detail::Op::TypedNull)
-          return {LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
+          return {arg.is_untyped_null ? RewriteUntypedNullExpr(arg.expr, Type::Binary()) : LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
         if (arg_node.op != detail::Op::Literal || !arg.type.is_text())
           Fail(ast.pos, "from_hex requires a constant string", ErrorCode::NotImplemented);
         const auto& hex = arg_node.name;
@@ -6014,7 +6045,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // Bind post-agg expression where each aggregate resolves to its physical column in post_cols!
     // Reuse genv (its aggs vector already has the same aggregates).
     auto val_bv = BindExpr(st, post_expr_ast, post_cols, &genv);
-    const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+    const bool val_untyped = val_bv.is_untyped_null;
     std::vector<size_t> val_untyped_params;
     if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
     if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
@@ -6041,7 +6072,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
-  const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+  const bool val_untyped = val_bv.is_untyped_null;
   std::vector<size_t> val_untyped_params;
   if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
   if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
@@ -6191,7 +6222,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
       auto pb = BindExpr(st, probe_elems[j], rel.columns);
       BoundVal yb = BindColumnRef(st, inner.columns[j], std::nullopt);
       if (inner.columns[j].untyped_null) {
-        yb.expr = LitNull(inner.columns[j].type);
+        yb.expr = BareNullOf(inner.columns[j]);
         yb.is_untyped_null = true;
         yb.untyped_params = inner.columns[j].untyped_params;
       }
@@ -6421,7 +6452,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
         auto pb = BindExpr(st, probe_elems[j], rel.columns);
         BoundVal yb = BindColumnRef(st, inner.columns[j], std::nullopt);
         if (inner.columns[j].untyped_null) {
-          yb.expr = LitNull(inner.columns[j].type);
+          yb.expr = BareNullOf(inner.columns[j]);
           yb.is_untyped_null = true;
           yb.untyped_params = inner.columns[j].untyped_params;
         }
@@ -6502,7 +6533,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -6797,7 +6828,7 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -7100,7 +7131,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -7458,7 +7489,7 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
   auto pb = BindExpr(st, probe_ast, rel.columns);
   BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
   if (inner.columns[0].untyped_null) {
-    yb.expr = LitNull(inner.columns[0].type);
+    yb.expr = BareNullOf(inner.columns[0]);
     yb.is_untyped_null = true;
     yb.untyped_params = inner.columns[0].untyped_params;
   }

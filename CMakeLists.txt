@@ -103,7 +103,7 @@ set(quixote_compiled_for_size
   src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
   src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
   src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
-  src/sql/functions_catalog.cc
+  src/sql/functions_catalog.cc src/sql/information_schema.cc
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
@@ -113,7 +113,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/distinct_parts.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/one_row.cc src/build_range.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/nested_text.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/column_range.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
@@ -1534,6 +1534,11 @@ if(BUILD_TESTING)
   target_link_libraries(early_partition_test PRIVATE Quixote::core)
   add_test(NAME early_partition COMMAND early_partition_test)
   set_tests_properties(early_partition PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(own_tables_test tests/native/own_tables_test.cc)
+  target_include_directories(own_tables_test PRIVATE src tests/support)
+  target_link_libraries(own_tables_test PRIVATE Quixote::core)
+  add_test(NAME own_tables COMMAND own_tables_test)
+  set_tests_properties(own_tables PROPERTIES LABELS core TIMEOUT 20)
   add_executable(group_merge_test tests/native/group_merge_test.cc)
   target_include_directories(group_merge_test PRIVATE src tests/support)
   target_link_libraries(group_merge_test PRIVATE Quixote::core)

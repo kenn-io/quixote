@@ -97,6 +97,8 @@ struct FileCatalogEntry {
   std::string format;  // Lower-case format name, such as "parquet".
   std::vector<std::string> paths;
   Schema schema;
+  // The columns that the files had besides, or null.
+  std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
 };
 
 struct ViewCatalogEntry {
@@ -392,7 +394,8 @@ struct CatalogAccess {
   static void SetFormatHooks(Session& session, std::string format, FileFormatSqlHooks hooks);
   static void RegisterFileEntry(Session& session, std::string format, std::string name,
                                 std::vector<std::string> paths, Schema schema, bool temporary = false,
-                                const std::vector<std::string>& primary_key = {});
+                                const std::vector<std::string>& primary_key = {},
+                                std::shared_ptr<const std::vector<UnreadColumn>> unread = {});
   // Session::RegisterTable and RegisterQuery with a declared key, in one step.
   static void RegisterWithKey(Session& session, std::string name, Table table, const std::vector<std::string>& primary_key,
                               std::shared_ptr<const std::vector<UnreadColumn>> unread = {},
