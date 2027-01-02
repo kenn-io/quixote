@@ -380,7 +380,7 @@ struct RuntimeState : MemoryObserver {
   // The query has the whole of its memory now, or has given the small part back.
   void EndSmallLocked(QueryState& query) noexcept {
     if (!std::exchange(query.begun_small_, false)) return;
-    --small_starts;
+    ledger->trying.store(--small_starts, std::memory_order_relaxed);
     small_bytes -= query.small_bytes_;
   }
 
@@ -419,7 +419,7 @@ struct RuntimeState : MemoryObserver {
 
   std::shared_ptr<QueryBudget> TryReserve(uint64_t bytes) override {
     std::lock_guard lock(mutex);
-    if (closed || queued) return {};
+    if (closed || queued || small_starts) return {};
     const auto [held, reserved] = ledger->commitments();
     if (held >= options.memory_limit || reserved >= options.memory_limit - held || bytes > options.memory_limit - held - reserved) return {};
     auto budget = std::make_shared<QueryBudget>(ledger, bytes, std::nullopt, nullptr, 0, true);
@@ -453,6 +453,7 @@ struct RuntimeState : MemoryObserver {
     std::optional<uint64_t> unused;  // By all that rest, whoever reads them.
     // What all streams can keep, and the most that one of them lacks for its whole memory. See FindSmallPartLocked().
     std::optional<std::pair<uint64_t, uint64_t>> streams;
+    uint64_t kept = 0;  // What those need for whom small parts give way. No new small part begins there.
     int64_t Time() { return now ? *now : now.emplace(Now()); }
   };
   template <class Work> void EachOpen(Work&& work) const {
@@ -547,6 +548,31 @@ struct RuntimeState : MemoryObserver {
     RefreshCpu(query);
     RefreshIo(query);
   }
+  // A query that tries has to look again whether it goes on. Its contexts can be about to sleep.
+  void TellSmallLocked(QueryState& query) noexcept {
+    query.wake_state_.fetch_add(2);
+    WakeLocked(query);
+  }
+  // A small part is never the only thing in the way of anybody: a query that waits for `bytes` beside the `taken` ones, one that tries
+  // itself and wants the rest, or a stream that wants back what it has lent. If it would be, those that try stop and begin again at their place in the queue, the youngest first and no
+  // more of them than it takes. So nobody waits for longer than if they had waited themselves. Otherwise a long query with a small part
+  // could keep an older one waiting for all of its time, or even get the free memory, since it lacks less. Returns whether this is so. Until
+  // they have stopped, nobody else may take that memory. Many queries can wait, so it looks at the others only if it is so.
+  bool StopSmallLocked(const QueryState& query, uint64_t bytes, uint64_t taken, bool leaves_room, OpenLook& look) noexcept {
+    const auto free = options.memory_limit - std::min(options.memory_limit, taken);
+    const auto others = small_bytes - (query.begun_small_ ? query.small_bytes_ : 0);
+    if (!others || bytes > Plus(Plus(free, others), look.unused.value_or(0)) ||
+        !FindMemoryLocked(query, bytes, taken - std::min(taken, others), leaves_room, look)) return false;
+    for (auto other = queries.rbegin(); other != queries.rend(); ++other) {
+      if (!(*other)->begun_small_ || other->get() == &query) continue;
+      (*other)->budget_->StopSmall();
+      TellSmallLocked(**other);
+      taken -= std::min(taken, (*other)->small_bytes_);
+      if (FindMemoryLocked(query, bytes, taken, leaves_room, look)) break;
+    }
+    look.kept = Plus(look.kept, bytes);
+    return true;
+  }
   // Gives streams that want to go on what they gave back, before any new query gets memory. Returns what is still missing for that.
   // One that fits does not wait for one before it that does not: that one can wait for just this stream to end.
   [[gnu::noinline]] uint64_t ReturnMemoryLocked(OpenLook& look) noexcept {
@@ -572,6 +598,7 @@ struct RuntimeState : MemoryObserver {
         return true;
       }
       WaitsLocked(query, look.Time());
+      (void)StopSmallLocked(query, needed, Plus(ledger->commitments().reserved, missing), false, look);
       missing += needed;
       if (!first) first = &query;
       return true;
@@ -656,38 +683,18 @@ struct RuntimeState : MemoryObserver {
       const auto [keep, lacks] = *look.streams;
       if (Plus(Plus(promised.held, keep), Plus(std::max(lacks, wants_most), bytes)) > all) return false;
     }
-    return Plus(Plus(promised.held, waits_most), small) <= all && FindMemoryLocked(query, bytes, Plus(promised.held, promised.reserved), false, look);
-  }
-
-  // For a query that waits for `bytes` beside the `taken` ones. If nothing but the small parts of younger queries is in its way, `younger`
-  // in all, these stop and begin again at their place in the queue: the youngest first, and no more of them than it takes. Otherwise the
-  // free memory would go to one of them, since it lacks less than the older query, and that would wait for all of its time. Returns whether
-  // this is so. Many queries can wait, so it looks at the others only then.
-  bool StopYoungerSmallLocked(const QueryState& query, uint64_t bytes, uint64_t taken, uint64_t younger, OpenLook& look) noexcept {
-    const auto free = options.memory_limit - std::min(options.memory_limit, taken);
-    if (!younger || bytes > Plus(Plus(free, younger), look.unused.value_or(0)) ||
-        !FindMemoryLocked(query, bytes, taken - std::min(taken, younger), query.has_reader_, look)) return false;
-    auto lacks = bytes - std::min(bytes, free);
-    for (auto other = queries.rbegin(); lacks && other->get() != &query; ++other) {
-      if (!(*other)->begun_small_) continue;
-      (*other)->budget_->StopSmall();
-      WakeLocked(**other);
-      lacks -= std::min(lacks, (*other)->small_bytes_);
-    }
-    return true;
+    return Plus(Plus(promised.held, waits_most), small) <= all && FindMemoryLocked(query, bytes, Plus(Plus(promised.held, promised.reserved), look.kept), false, look);
   }
 
   void AdmitLocked() noexcept {
     OpenLook look;
-    const uint64_t missing = givers ? ReturnMemoryLocked(look) : 0;
+    // What streams want back, and then also what those need for whom small parts give way.
+    uint64_t missing = givers ? ReturnMemoryLocked(look) : 0;
     if (!queued && !small_starts) return;
     // Once for all that wait, and again after each change. If a query that runs has got more meanwhile, its budget says so.
     auto promised = ledger->commitments();
     // What the largest query before this one waits for, and the same with those that try with a small part and may have to begin again.
     uint64_t waits_most = 0, wants_most = 0;
-    // The small parts of the queries before this one, and whether those behind one that waits have to stop for it.
-    uint64_t older_parts = 0;
-    bool stops_younger = false;
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission && !query->begins_again_ && !query->begun_small_) continue;
       try {
@@ -696,16 +703,17 @@ struct RuntimeState : MemoryObserver {
         if (query->begun_small_) {
           // When its turn comes, it gets the whole and begins again with that, at the same moment as if it had waited. It can be a large
           // one, and a few threads with little memory are slow. Nothing is lost that it would have had otherwise.
-          older_parts += query->small_bytes_;
           const auto rest = query->small_state_->given_back.load(std::memory_order_relaxed);
-          if (!query->small_state_->too_small && query->limit_ <= held_free && !begin_small_with &&
+          if (query->limit_ <= held_free && !begin_small_with &&
               FindMemoryLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look) && query->budget_->TakeRest()) {
             EndSmallLocked(*query);
-            older_parts -= query->small_bytes_;
+            TellSmallLocked(*query);
             promised = ledger->commitments();
             look.streams.reset();
           } else {
             wants_most = std::max(wants_most, query->reservation_);
+            if (query->limit_ <= held_free && StopSmallLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look))
+              missing = Plus(missing, rest);
           }
           continue;
         }
@@ -734,11 +742,13 @@ struct RuntimeState : MemoryObserver {
           look.streams.reset();
           continue;
         }
-        const bool small = !fits && !query->begins_again_ && FindSmallPartLocked(*query, promised, waits_most, wants_most, look);
+        const bool others_stop = !fits && (query->begins_again_ || !begin_small_with) &&
+                                 StopSmallLocked(*query, needed, Plus(Plus(held, reserved), missing), query->has_reader_, look);
+        if (others_stop) missing = Plus(missing, needed);  // So it gets all of its memory in a moment, and need not try.
+        const bool small = !fits && !others_stop && !query->begins_again_ && FindSmallPartLocked(*query, promised, waits_most, wants_most, look);
         if (query->begins_again_ || (!fits && !small)) {
           waits_most = std::max(waits_most, query->reservation_);
           wants_most = std::max(wants_most, query->reservation_);
-          stops_younger = stops_younger || StopYoungerSmallLocked(*query, needed, Plus(Plus(held, reserved), missing), small_bytes - std::min(small_bytes, older_parts), look);  // One can have failed meanwhile.
           KeepWaitingLocked(*query, look);
           continue;
         }
@@ -759,9 +769,8 @@ struct RuntimeState : MemoryObserver {
           query->small_state_ = query->budget_->state();
           query->begun_small_ = query->tried_small_ = true;
           if (!query->waits_) query->waits_since_ = look.Time();  // If it has to begin again, it has waited from here on.
-          ++small_starts;
+          ledger->trying.store(++small_starts, std::memory_order_relaxed);
           small_bytes += query->small_bytes_;
-          older_parts += query->small_bytes_;
           wants_most = std::max(wants_most, query->reservation_);
           wrapped = query->small_start_->Begin(query->prepared_, query->small_bytes_);
         }
@@ -1703,7 +1712,7 @@ struct RuntimeState : MemoryObserver {
   std::size_t givers = 0;  // Those of them that do not have all the memory that they were promised.
   std::size_t queued = 0;  // Queries that have not begun, or that wait to begin again.
   // Queries that run with a small part of their memory, and what these parts are together. See SmallStart.
-  std::size_t small_starts = 0;
+  uint32_t small_starts = 0;  // The same as MemoryLedger::trying.
   uint64_t small_bytes = 0;
   static constexpr uint64_t kSmallShare = 16;
   std::atomic<uint64_t> begin_small_with{0};  // See RuntimeAccess::BeginSmallWith().

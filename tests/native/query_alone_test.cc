@@ -358,9 +358,19 @@ struct Processes {
 void FourProcessesDoNotTakeTooMuch() {
   const Machine machine;
   {
-    // One that is alone gets half.
+    // One that is alone gets half. But not while another query tries with a small part of its memory, since that one waits for the rest.
     Processes one(1);
-    for (one.Look(); one.Asks(0); one.Look()) one.Takes(0);
+    auto& trying = one.budgets[0]->state()->ledger->trying;
+    trying = 1;
+    const auto grow = [&] {
+      // After a refusal it asks again only now and then.
+      for (int i = 0; i < 1000; ++i, one.Look()) if (one.Asks(0)) one.Takes(0);
+    };
+    one.Look();
+    grow();
+    CHECK(one.Limit(0) == Processes::kQuarter);
+    trying = 0;
+    grow();
     CHECK(one.Limit(0) == Most(Processes::kLimit) && one.InUse() == one.Limit(0));
   }
   {

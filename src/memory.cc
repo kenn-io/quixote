@@ -509,7 +509,7 @@ bool BudgetState::TakeStep(uint64_t seen) noexcept {
   if (limit.load(std::memory_order_relaxed) > seen) return true;
   const auto held = ledger->held.load(std::memory_order_relaxed), reserved = ledger->counters.active_reserved_bytes;
   const auto for_others = all / 4 + (may_stay_open ? all / 16 + ledger->lent_bytes : 0);
-  if (!active || ledger->waiting.load(std::memory_order_relaxed) || held + reserved + step + for_others > all) return false;
+  if (!active || ledger->waiting.load(std::memory_order_relaxed) || ledger->trying.load(std::memory_order_relaxed) || held + reserved + step + for_others > all) return false;
   const auto kept = ledger->pages ? ledger->pages->kept() : 0, to_come = reserved - std::min(reserved, working);
   if (*available + kept < to_come + step + kOthers * (all / 4)) {
     // If not even what is still to come would fit, others need what is only kept for later queries.

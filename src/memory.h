@@ -83,6 +83,8 @@ struct MemoryLedger {
   uint64_t memory_limit = 0;
   // Queries that wait until there is memory for them.
   std::atomic<uint32_t> waiting{0};
+  // Queries that try with a small part of their memory. They still want the whole as soon as it is free.
+  std::atomic<uint32_t> trying{0};
   // Open results that nobody reads and that have given back what they did not use: how many, and what they still have. See
   // QueryBudget::GiveBack. Changes under the mutex.
   uint64_t idle_results = 0, idle_bytes = 0;
