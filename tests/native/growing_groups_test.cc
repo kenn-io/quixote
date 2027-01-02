@@ -333,8 +333,10 @@ void SummariesTakeWhatIsExpected() {
 // A context says what it takes with its next batch: first for a set of its own, and then for the chunks of rows that wait for
 // a partition. Here the sets of the partitions get no room, so nothing else takes any.
 void ContextsSayWhatTheyTakeNext() {
-  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
-  for (const auto& keys : {std::vector<Expr>{}, std::vector<Expr>{Col("k")}}) {
+  const std::vector<Expr> none, by_key{Col("k")};
+  const Session values(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  for (const auto& [keys, texts] : {std::pair(none, false), std::pair(by_key, false), std::pair(none, true)}) {
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"v", texts ? Type::Utf8 : Type::Int64, false, {}}}, {}};
     std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), keys, {Col("v").CountDistinct(), CountRows()}));
     while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
     CHECK(plan);
@@ -351,14 +353,16 @@ void ContextsSayWhatTheyTakeNext() {
     uint64_t asked_then = 0, live_then = 0;  // Since there are partitions.
     for (int64_t step = 0; step < 40; ++step) {
       constexpr int64_t rows = 1500;
-      std::vector<std::vector<Cell>> values(2);
-      for (int64_t i = step * rows; i < (step + 1) * rows; ++i) values[0].push_back(i % 100), values[1].push_back(i * 7919);
-      const auto batch = FixtureBatch(schema, values);
+      const auto table = values.Sql("SELECT i % 100 AS k, " + std::string(texts ? "repeat('x', 90) || (1000000000 + i * 7919)" : "i * 7919") + " AS v FROM range(" + std::to_string(step * rows) + ", " + std::to_string((step + 1) * rows) + ") t(i)").Collect();
+      const auto& batch = table.batches().front();
+      CHECK(batch.num_rows() == rows);
       const auto partitions = state.NumPartitions(0);
-      const uint64_t asked = state.OwnGrowthBytes(0, rows), before = memory.live();
+      const uint64_t asked = state.OwnGrowthBytes(0, rows, texts ? rows * 100 : 0), before = memory.live();
       memory.Mark();
       state.IngestBatch(0, scratch, Columns(batch), 0, rows, {});
       const auto took = memory.most() - before;
+      // One context gets the texts of all others in the end.
+      if (const auto work = state.WorkToFinish(); texts && !state.NumPartitions(0)) CHECK(work.tasks.front().bytes >= work.tuples * 100);
       // Nobody knows anything before the first batch, and who makes the partitions looks for room itself.
       if (!step) continue;
       if (partitions != state.NumPartitions(0)) {
@@ -543,6 +547,25 @@ void SetsThatFitStayInMemory() {
   CHECK(!rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT v % 40000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)", 72 << 20));
 }
 
+// The texts of a column, too. Here are 100,000 of 100 bytes, each three times, for two threads with 32 MiB. They need more than the quarter of it
+// that sets may have which do not say what they take.
+void TextsThatFitStayInMemory() {
+  Rows rows(2, false, 300'000);
+  const std::string count = "SELECT count(DISTINCT u), count(*), sum(v) FROM t";
+  const auto hold = [&](const std::string& text) { rows.answers.clear(), rows.stored = rows.session.Sql("SELECT v, " + text + " AS u FROM stored").Collect(); };
+  hold("repeat('x', 91) || (100000000 + v * 7919 % 100003)");
+  CHECK(!rows.WrittenBy(count, 32 << 20));
+  CHECK(rows.WrittenBy(count, 31 << 20));  // With less than 16 MiB for each thread a few long texts are too much.
+  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v % 100), count(*) FROM t", 32 << 20));
+  // Nobody knows how long a computed text is, and three times as many do not fit.
+  CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 32 << 20));
+  hold("repeat('x', 91) || (100000000 + v)");
+  CHECK(rows.WrittenBy(count, 32 << 20));
+  // At the end comes one that is so long that the others have to go to disk before it.
+  hold("CASE WHEN v < 299999 THEN repeat('x', 91) || (100000000 + v % 180000) ELSE repeat('y', 12000000) END");
+  CHECK(rows.WrittenBy(count, 32 << 20));
+}
+
 void SetsReachTheDisk(size_t threads, bool source) {
   Rows rows(threads, source, 100'000);
   size_t in_memory = 0, on_disk = 0;
@@ -704,6 +727,7 @@ int main() {
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
     RUN(SetsThatFitStayInMemory());
+    RUN(TextsThatFitStayInMemory());
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
     RUN(SetsAreWrittenOnce());

@@ -117,12 +117,16 @@ const char* DistinctParts::Write(TextBlock& block, std::string_view text) {
   return to + sizeof(length);
 }
 
+size_t DistinctParts::NextTextBlockBytes(const Context& c) {
+  const auto number = c.text ? c.text->number + 1 : 0;
+  return std::min(kFirstTextBytes << std::min<uint64_t>(number / 4, 4), kMostTextBytes);
+}
+
 const char* DistinctParts::CopyText(Context& c, std::string_view text) {
   const size_t needed = sizeof(uint32_t) + text.size();
   if (!c.text || c.text->size - c.text->used < needed) {
     const auto number = c.text ? c.text->number + 1 : 0;
-    const size_t planned = std::min(kFirstTextBytes << std::min<uint64_t>(number / 4, 4), kMostTextBytes) - sizeof(TextBlock);
-    auto* const next = NewTextBlock(std::max(needed, planned));
+    auto* const next = NewTextBlock(std::max(needed, NextTextBlockBytes(c) - sizeof(TextBlock)));
     next->number = number;
     // This context, and the texts of all blocks that it has begun can go on here.
     next->users.store(1 + c.started, std::memory_order_relaxed);
@@ -268,7 +272,7 @@ void DistinctParts::Flush(size_t context) {
   if (auto* const text = std::exchange(c.text, nullptr)) Leave(text);
 }
 
-uint64_t DistinctParts::GrowthBytes(size_t context, size_t rows) const {
+uint64_t DistinctParts::GrowthBytes(size_t context, size_t rows, uint64_t text_bytes) const {
   const auto& c = contexts_[context];
   // The hash divides the rows evenly, so each partition gets hardly more than this. Some blocks have no room for that.
   const double even = static_cast<double>(rows) / static_cast<double>(hashed_);
@@ -277,7 +281,12 @@ uint64_t DistinctParts::GrowthBytes(size_t context, size_t rows) const {
   if (c.cursors.empty()) needed += std::min(parts_.size(), rows);
   for (const auto& cursor : c.cursors) needed += cursor.end - cursor.next < share;
   const size_t slab = SlabBlocks();
-  return needed > c.free.size() ? (needed - c.free.size() + slab - 1) / slab * slab * BlockBytes() : 0;
+  uint64_t bytes = needed > c.free.size() ? (needed - c.free.size() + slab - 1) / slab * slab * BlockBytes() : 0;
+  if (kind_ == Kind::Text && rows) {
+    text_bytes += rows * sizeof(uint32_t);
+    if (!c.text || c.text->size - c.text->used < text_bytes) bytes += text_bytes + NextTextBlockBytes(c);
+  }
+  return bytes;
 }
 
 uint64_t DistinctParts::RowCount() const {
@@ -306,7 +315,11 @@ bool DistinctParts::IsDue(size_t p, size_t waiting) {
     if (kind_ == Kind::Text) round_.store(round + 1, std::memory_order_relaxed);
     return true;
   }
-  return waiting >= kept / 2 && waiting_bytes_.load(std::memory_order_relaxed) + text_bytes_.load(std::memory_order_relaxed) >= budget_->state()->Room() / 8;
+  const auto room = budget_->state()->Room(), waiting_bytes = waiting_bytes_.load(std::memory_order_relaxed);
+  if (waiting >= kept / 2) return waiting_bytes + text_bytes_.load(std::memory_order_relaxed) >= room / 8;
+  // Rows that wait have copies of their texts. To look at all that is kept once more costs far less than the disk.
+  return kind_ == Kind::Text && room_ && waiting >= kept / 8 &&
+      waiting_bytes + waiting_bytes / RowBytes(kind_) * text_length_.load(std::memory_order_relaxed) >= room / 4;
 }
 
 // One repeat for so many different rows makes a pass worth it. A pass reads only the hashes of the texts that are kept. So it takes
@@ -406,6 +419,13 @@ void DistinctParts::Keep(Context& c, Part& part) {
     };
     size_t count = 0;
     each([&](const Text& text) { bytes += sizeof(uint32_t) + text.View().size(), ++count; });
+    const auto room = room_ && bytes ? room_->Take(*budget_->state(), sizeof(TextBlock) + bytes) : std::optional<GrowthRoom::Taken>(std::in_place);
+    if (!room) {
+      // Their texts stay where they are, and all goes to disk.
+      part.kept.insert(part.kept.end(), c.pass.begin(), c.pass.end());
+      c.pass.clear();
+      return;
+    }
     if (bytes) {
       text_length_.store(bytes / count, std::memory_order_relaxed);
       part.kept_texts.reserve(part.kept_texts.size() + 1);

@@ -77,10 +77,12 @@ class DistinctParts {
   // Hands on the blocks that are not full.
   void Flush(size_t context);
 
-  // If this is set, a lookup takes its memory from there. A partition that gets none keeps its rows as they are.
+  // If this is set, a lookup takes its memory from there, and so do the texts that a partition copies. A partition that gets none keeps
+  // its rows as they are.
   void AskForRoom(GrowthRoom* room) { room_ = room; }
-  // What a context takes at most with so many more rows, beside its lookup. Not for texts.
-  uint64_t GrowthBytes(size_t context, size_t rows) const;
+  // What a context takes at most with so many more rows, beside its lookup. If they are texts, these have so many bytes, and hardly
+  // one of them is longer than a block.
+  uint64_t GrowthBytes(size_t context, size_t rows, uint64_t text_bytes = 0) const;
   // The rows of all blocks. While a context adds some, this can miss a few.
   uint64_t RowCount() const;
   // Calls `visit(Rows)` for all of them, in which a row can come more than once. No context adds any then.
@@ -194,6 +196,7 @@ class DistinctParts {
   const char* CopyText(Context& c, std::string_view text);
   static const char* Write(TextBlock& block, std::string_view text);
   TextBlock* NewTextBlock(size_t bytes);
+  static size_t NextTextBlockBytes(const Context& c);
   void Free(TextBlock* block);
   void Leave(TextBlock* block);
   void LeaveTexts(Block& block);

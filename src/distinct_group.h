@@ -320,7 +320,7 @@ class DistinctState {
   }
 
   // From now on the set of a partition grows only if so many bytes stay free, so that everything can still go to disk, as in
-  // RadixGroupState. Only for tuples of a fixed size. Call it while no context runs.
+  // RadixGroupState. Only for tuples of a fixed size, and for texts if SaysTextGrowth(). Call it while no context runs.
   void KeepFree(uint64_t bytes) {
     batches_room_.reset();
     room_.emplace(bytes);
@@ -329,6 +329,10 @@ class DistinctState {
     for (auto& op : operands_) if (op.parts) op.parts->AskForRoom(&*room_);
   }
   bool Asks() const { return asks_; }
+  // Whether the bytes of the columns tell how much the sets can take. Not if a text is computed, or has a key beside it.
+  bool SaysTextGrowth() const {
+    return std::ranges::all_of(operands_, [](const auto& op) { return op.layout.kind && (*op.layout.kind != DistinctParts::Kind::Text || op.layout.expr->op == Op::Column); });
+  }
   uint64_t KeptFree() const { return room_ ? room_->kept() : 0; }
   // Whether a set could not grow. From then on the rows wait in their queues, and all sets have to go to disk before more
   // input comes.
@@ -338,9 +342,9 @@ class DistinctState {
   // they can need with the next batches, and keeps it until the next call. If it does not fit, the sets are full. One context
   // at a time calls this.
   bool KeepRoomForNextBatches(uint64_t bytes) { return room_->Change(*budget_->state(), *batches_room_, bytes); }
-  // What this context takes with so many more rows, beside what asks: for sets of its own, and for chunks. Only for tuples of
-  // a fixed size, and only that context calls this.
-  uint64_t OwnGrowthBytes(size_t worker, size_t rows) const;
+  // What this context takes with so many more rows, beside what asks: for sets of its own, and for chunks. The texts of these rows
+  // have at most so many bytes. Only that context calls this.
+  uint64_t OwnGrowthBytes(size_t worker, size_t rows, uint64_t text_bytes = 0) const;
   // What the rest of the work takes at most, if all rows that wait are different. First each context hands on the rows it has
   // for itself, in chunks. Then come the final tasks. Each lets a set grow, and lets go of it at its end.
   struct FinalWork {
