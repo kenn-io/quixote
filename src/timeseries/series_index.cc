@@ -58,7 +58,8 @@ uint64_t FixedWord(Type type, const Column& column, uint64_t row) {
   return word;
 }
 
-// Compares keys without nulls.
+}  // namespace
+
 bool EqualKeys(const Schema& schema, std::span<const size_t> keys, std::span<const Column> columns, uint64_t row,
                std::span<const size_t> other_keys, std::span<const Column> others, uint64_t other) {
   for (size_t k = 0; k < keys.size(); ++k) {
@@ -71,7 +72,6 @@ bool EqualKeys(const Schema& schema, std::span<const size_t> keys, std::span<con
   }
   return true;
 }
-}  // namespace
 
 void CheckSeriesTypes(const Schema& schema, const SeriesColumns& columns) {
   for (const auto key : columns.keys) {
