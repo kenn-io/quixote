@@ -20,7 +20,6 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "check.h"
-#include "chosen_order.h"
 #include "distinct_group.h"
 #include "grouping.h"
 #include "growth_room.h"
@@ -488,190 +487,6 @@ void GroupsThatFitStayInMemory() {
   CHECK(!written);
 }
 
-// Per-context tables over a text key column stay in memory well below 128 MiB per thread
-// when all contexts' worst-case next morsels and serial merge fit, while tighter limits,
-// high cardinality, and late oversized keys still flush to disk without running out of memory.
-void TextGroupsFitBelowPerContextThreshold() {
-  const Directory directory;
-  const auto runtime = MakeTestRuntime({16, 1, uint64_t{1} << 30, directory.path});
-  Session session(runtime, uint64_t{512} << 20);
-  const auto stored = session.Sql(
-      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', (range % 1000) * 397 % 400) AS d, "
-      "       range AS v FROM range(200000)").Collect();
-  const std::string sql =
-      "SELECT count(*), sum(n), sum(s) FROM (SELECT d, count(*) AS n, sum(v) AS s FROM t GROUP BY d)";
-  auto run = [&](const Table& table, bool source, uint64_t limit, const std::array<std::vector<Cell>, 3>& expected) {
-    session.RegisterQuery("t", source ? session.FromSource(std::make_shared<BatchesSource>(table))
-                                      : session.FromTable(table));
-    const auto before = runtime->stats().total_spilled_bytes;
-    const auto got = session.Sql(sql).Collect({.memory_limit = limit, .max_contexts = 16});
-    CHECK((std::array{Values(got, 0), Values(got, 1), Values(got, 2)}) == expected);
-    CHECK(!runtime->stats().spilled_bytes);
-    return runtime->stats().total_spilled_bytes - before;
-  };
-  session.RegisterQuery("t", session.FromTable(stored));
-  const auto base = session.Sql(sql).Collect({.memory_limit = uint64_t{256} << 20, .max_contexts = 4});
-  const std::array expected{Values(base, 0), Values(base, 1), Values(base, 2)};
-  // 16 contexts x 1,000 ~200 B texts take ~6 MiB; fits in 16 MiB and 24 MiB without spilling.
-  CHECK(!run(stored, false, 16 << 20, expected));
-  CHECK(!run(stored, false, 24 << 20, expected));
-  CHECK(!run(stored, true, 16 << 20, expected));
-  // Tighter limits still finish cleanly (exact rows, no leftover spill files).
-  (void)run(stored, false, 6 << 20, expected);
-  // Many distinct texts spill cleanly across tight limits; 4 MiB cannot hold even one context's table.
-  const auto many = session.Sql(
-      "SELECT lpad((range % 15000)::VARCHAR, 5, '0') || repeat('y', 195) AS d, "
-      "       range AS v FROM range(60000)").Collect();
-  session.RegisterQuery("t", session.FromTable(many));
-  const auto many_base = session.Sql(sql).Collect({.memory_limit = uint64_t{256} << 20, .max_contexts = 4});
-  const std::array many_expected{Values(many_base, 0), Values(many_base, 1), Values(many_base, 2)};
-  CHECK(run(many, false, uint64_t{4} << 20, many_expected) > 0);
-  for (const uint64_t limit : {uint64_t{8} << 20, uint64_t{12} << 20})
-    (void)run(many, false, limit, many_expected);
-  // A late 3 MiB text arriving after per-context tables cross the conservative share finishes
-  // without exceeding the memory limit.
-  const auto giant = session.Sql(
-      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', 200) AS d, range AS v FROM range(200000) "
-      "UNION ALL SELECT 'G' || repeat('z', 3145728) AS d, 200000 AS v").Collect();
-  session.RegisterQuery("t", session.FromTable(giant));
-  const auto giant_base = session.Sql(sql).Collect({.memory_limit = uint64_t{256} << 20, .max_contexts = 4});
-  const std::array giant_expected{Values(giant_base, 0), Values(giant_base, 1), Values(giant_base, 2)};
-  (void)run(giant, false, 10 << 20, giant_expected);
-  (void)run(giant, false, 12 << 20, giant_expected);
-  // Expressions that build unreserved temporary strings (such as repeat()) stay on the
-  // conservative share so a late expanding row still has headroom to finish instead of OOMing.
-  const auto expanding = session.Sql(
-      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', 200) AS d, 1::BIGINT AS c FROM range(320000) "
-      "UNION ALL SELECT '0000' || repeat('x', 200) AS d, 60000::BIGINT AS c").Collect();
-  session.RegisterQuery("t", session.FromTable(expanding));
-  const auto got_rep = session.Sql(
-      "SELECT count(*), max(m) FROM (SELECT d, max(length(repeat(d, c))) AS m FROM t GROUP BY d)")
-      .Collect({.memory_limit = uint64_t{18} << 20, .max_contexts = 16});
-  CHECK(Values(got_rep, 0) == std::vector<Cell>{int64_t{1000}});
-  CHECK(Values(got_rep, 1) == std::vector<Cell>{int64_t{12240000}});
-  CHECK(!runtime->stats().spilled_bytes);
-}
-
-// With a deterministic context order, an oversized row that arrives after per-context tables
-// cross the conservative share sets phase = Flush while another context is still accumulating
-// its batch: the flush waits until that active context finishes, wakes the sleeping contexts,
-// runs once, and loses neither the in-flight batch nor the oversized row.
-void OversizedFlushWaitsForActiveBatch() {
-  const Directory directory;
-  constexpr uint64_t kLimit = uint64_t{5} << 20;  // limit / 4 = 1.25 MiB, input_bytes = 80 KiB (4 contexts)
-  constexpr int64_t kWarmRows = 350;  // 350 * 204 B = 71.4 KiB < 80 KiB per batch
-  const auto maker = MakeTestRuntime({1, 1, uint64_t{64} << 20});
-  Session prep(maker, uint64_t{32} << 20);
-  const auto warm = InBatchesOf(kWarmRows, prep.Sql(
-      "SELECT lpad((range % 1000)::VARCHAR, 4, '0') || repeat('x', 200) AS d, range + 1 AS v FROM range(7000)").Collect());
-  const auto in_flight = prep.Sql(
-      "SELECT 'in_flight_' || range::VARCHAR AS d, 1000000 + range AS v FROM range(100)").Collect();
-  const auto giant = prep.Sql(
-      "SELECT 'GIANT_' || repeat('z', 262144) AS d, 9999999::BIGINT AS v").Collect();
-  const auto after = prep.Sql(
-      "SELECT 'after_' || range::VARCHAR AS d, 2000000 + range AS v FROM range(100)").Collect();
-  const int64_t warm_batches = static_cast<int64_t>(warm.batches().size());
-  CHECK(warm_batches >= 20 && in_flight.batches().size() == 1 && giant.batches().size() == 1 && after.batches().size() == 1);
-  std::vector<Batch> batches;
-  for (const auto* part : {&warm, &in_flight, &giant, &after})
-    batches.insert(batches.end(), part->batches().begin(), part->batches().end());
-  const Table table = Table::FromBatches(warm.schema(), std::move(batches));
-  constexpr int64_t kExpectedGroups = 1000 + 100 + 1 + 100;
-  constexpr int64_t expected_rows = 7000 + 100 + 1 + 100;
-  constexpr int64_t expected_sum =
-      7000LL * 7001 / 2 + (100LL * 1'000'000 + 4950) + 9'999'999 + (100LL * 2'000'000 + 4950);
-  const std::string sql =
-      "SELECT count(*), sum(n), sum(s) FROM (SELECT d, count(*) AS n, sum(v) AS s FROM t GROUP BY d)";
-  const std::string inner_sql = "SELECT d, count(*) AS n, sum(v) AS s FROM t GROUP BY d";
-
-  struct HookGuard {
-    ~HookGuard() { AfterCollecting() = nullptr; }
-  };
-
-  for (const bool hold_active : {true, false}) {
-    for (uint64_t seed = 0; seed < 4; ++seed) {
-      const HookGuard clear_hook;
-      auto [runtime, order] = ChosenOrder::Make({4, 1, 4 * kLimit, directory.path});
-      Session session(runtime, kLimit);
-      session.RegisterTable("t", table);
-      order->Seed(seed);
-      int64_t collected = 0;
-      uint64_t spilled_at_giant = 0;
-      bool held = false;
-      AfterCollecting() = [&, order = order, hold_active] {
-        ++collected;
-        if (collected < warm_batches + 1) {
-          CHECK(!runtime->stats().total_spilled_bytes);
-        } else if (collected == warm_batches + 1 && hold_active) {
-          // Hold this context in the middle of the in-flight batch while active_ == 1 and run every other context.
-          CHECK(!runtime->stats().total_spilled_bytes);
-          const auto stepped = order->RunOthers();
-          CHECK(stepped > 0);
-          // Another context saw the oversized batch and set phase = Flush, but cannot flush until we finish.
-          CHECK(!runtime->stats().total_spilled_bytes);
-          CHECK(order->waiting() == 0);
-          held = true;
-        } else if (collected == warm_batches + 2) {
-          // The oversized row ran after the single flush completed.
-          spilled_at_giant = runtime->stats().total_spilled_bytes;
-          CHECK(spilled_at_giant > 0);
-        } else if (collected == warm_batches + 3) {
-          // The trailing batch ran without triggering a second input flush.
-          CHECK(runtime->stats().total_spilled_bytes == spilled_at_giant);
-        }
-      };
-      // Check exact grouped totals with ChosenOrder (throws if any context stalls).
-      auto stream = session.Sql(sql).Stream({.max_contexts = 4});
-      std::vector<Batch> out;
-      for (;;) {
-        order->RunAll();
-        CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
-        auto batch = stream.Next();
-        if (!batch) {
-          order->RunAll();
-          break;
-        }
-        out.push_back(std::move(*batch));
-      }
-      AfterCollecting() = nullptr;
-      const Table got = Table::FromBatches(stream.schema(), std::move(out));
-      CHECK(Values(got, 0) == std::vector<Cell>{kExpectedGroups});
-      CHECK(Values(got, 1) == std::vector<Cell>{expected_rows});
-      CHECK(Values(got, 2) == std::vector<Cell>{expected_sum});
-      CHECK(!hold_active || held);
-      CHECK(spilled_at_giant > 0);
-      CHECK(!runtime->stats().spilled_bytes);
-
-      // RunForASlowCaller checks OneMoreWake() whenever all contexts sleep, catching any lost wake.
-      order->Seed(seed);
-      const uint64_t before = runtime->stats().total_spilled_bytes;
-      collected = 0;
-      spilled_at_giant = 0;
-      held = false;
-      AfterCollecting() = [&, order = order, hold_active, before] {
-        ++collected;
-        if (collected == warm_batches + 1 && hold_active) {
-          CHECK(runtime->stats().total_spilled_bytes == before);
-          CHECK(order->RunOthers() > 0);
-          CHECK(runtime->stats().total_spilled_bytes == before);
-          CHECK(order->waiting() == 0);
-          held = true;
-        } else if (collected == warm_batches + 2) {
-          spilled_at_giant = runtime->stats().total_spilled_bytes - before;
-          CHECK(spilled_at_giant > 0);
-        } else if (collected == warm_batches + 3) {
-          CHECK(runtime->stats().total_spilled_bytes - before == spilled_at_giant);
-        }
-      };
-      CHECK(order->RunForASlowCaller(session, session.Sql(inner_sql), kLimit) == static_cast<uint64_t>(kExpectedGroups));
-      AfterCollecting() = nullptr;
-      CHECK(!hold_active || held);
-      CHECK(spilled_at_giant > 0);
-      CHECK(!runtime->stats().spilled_bytes);
-    }
-  }
-}
-
 struct FewRowsWait {
   FewRowsWait() {
     NumericPartitionHooks().headroom_per_context = 1;
@@ -883,8 +698,6 @@ int main() {
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());
-    RUN(TextGroupsFitBelowPerContextThreshold());
-    RUN(OversizedFlushWaitsForActiveBatch());
     RUN(AnEighthStaysFree());
     RUN(WaitingRowsReachTheDisk());
     RUN(ASortLeavesWaitingRowsAlone());

@@ -172,6 +172,17 @@ int main() {
   CHECK(Read(nulls, Type::Int32, 8, true, 40) == "skip 4; null 40 41 null");
   CHECK(Read(nulls, Type::Int32, 8, true, 7) == "null 7 null 9; null 40 41 null");
 
+  // Impala 1.2 leaves out the last bytes of a page if no value needs them, although its run promises whole groups of eight.
+  // Five numbers of five bits take four bytes. Three hold only four numbers.
+  const auto short_run = [&](Bytes bits) {
+    Bytes body{5, 3};
+    Append(body, bits);
+    return Chunk({entries, MakePage(0, 5, Dictionary, body)});
+  };
+  CHECK(Read(short_run({0x01, 0x84, 0x00, 0x00, 0x00}), Type::Int32, 5, false, 9) == "9 7 9 9 7");
+  CHECK(Read(short_run({0x01, 0x84, 0x00, 0x00}), Type::Int32, 5, false, 9) == "9 7 9 9 7");
+  CHECK(Read(short_run({0x01, 0x84, 0x00}), Type::Int32, 5, false, 9) == "invalid");
+
   // The same for text and the filter s = ''. Delta-length and PLAIN pages are
   // filtered in place, and the last encoding is decoded first.
   const std::vector<std::string> some{"a", "", "bc", ""};
