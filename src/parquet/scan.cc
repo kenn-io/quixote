@@ -2911,8 +2911,8 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
   if (!survivors) return;
   const auto usual = std::max<uint64_t>(1, contexts / survivors);
   auto even = usual;
-  // Behind a limit, more readers would read rows that nobody needs.
-  if (contexts > 2 && !plan_.positions && end_row_ == UINT64_MAX && wanted_rows_ == UINT64_MAX) {
+  // Behind a limit, more readers would read rows that nobody needs. And an application that reads its files itself gets no further requests.
+  if (contexts > 2 && !plan_.positions && !plan_.ReadsHostFiles() && end_row_ == UINT64_MAX && wanted_rows_ == UINT64_MAX) {
     // Two contexts decompress the page at a boundary, and each decodes the dictionaries anew. Both count twice: when they counted once or not at
     // all, text columns took up to a third more CPU time for nothing, and files with large dictionaries up to eight times as long.
     const auto paging = plan_.PagingOf(*largest, selected_);
