@@ -83,6 +83,8 @@ struct MemoryLedger {
   uint64_t memory_limit = 0;
   // Queries that wait until there is memory for them.
   std::atomic<uint32_t> waiting{0};
+  // Queries that try with a small part of their memory. They still want the whole as soon as it is free.
+  std::atomic<uint32_t> trying{0};
   // Open results that nobody reads and that have given back what they did not use: how many, and what they still have. See
   // QueryBudget::GiveBack. Changes under the mutex.
   uint64_t idle_results = 0, idle_bytes = 0;
@@ -201,6 +203,10 @@ struct BudgetState {
   std::atomic<uint64_t> reservation;
   // What it has given back of that and does not have again, see QueryBudget::GiveBack. Changes like the grant.
   std::atomic<uint64_t> given_back{0};
+  // The query has begun with a small part of its grant, and `given_back` is the rest. Once that is not enough it is `too_small`: see
+  // QueryState::BeginAgain. Whoever asks how much is free hears of the whole, so that its steps go about their work as they would with
+  // it. `begins_small` changes under the mutex of the ledger.
+  std::atomic<bool> begins_small{false}, too_small{false};
   // Odd while a thread changes `announced` and the sum of the ledger, and higher after each change.
   std::atomic<uint32_t> announcements{0};
   // What the rows take that sorts have. See SortClaims.
@@ -241,6 +247,9 @@ struct BudgetState {
   // Whether it counts in MemoryLedger::idle_results, and with how many bytes. Under that mutex.
   bool idle_ = false;
   uint64_t idle_bytes_ = 0;
+  // How much of `given_back` others can have: what it counts for in MemoryLedger::lent_bytes. A query that has begun with a small part of
+  // its memory has lent nothing.
+  uint64_t lent_ = 0;
   std::atomic<uint32_t> refused_{0};  // How often AskForMore got nothing since the last look.
   bool WaitForOthers() const noexcept;
   bool AnnouncedFits() const noexcept;
@@ -280,6 +289,14 @@ class QueryBudget {
   // fails with an error that names the open results.
   void GiveBack(uint64_t additional_bytes) noexcept;
   bool TakeBack(bool what_is_there) noexcept;
+  // For a query that begins with a small part of its memory: `rest` is what it lacks. TakeRest() gives it that, if it is free, and
+  // what the callers hold counts for that as for a query that has not begun. BeginAgain() leaves it only what it still uses, and then
+  // TakeRest() gives it the whole. EndSmall() leaves it a little beside that for good. See BudgetState::begins_small.
+  void BeginSmall(uint64_t rest) noexcept;
+  bool TakeRest() noexcept;
+  void StopSmall() noexcept { state_->too_small.store(true, std::memory_order_release); }  // As if that were not enough.
+  void BeginAgain() noexcept;
+  void EndSmall(uint64_t additional_bytes) noexcept;
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
  private:
   // With the mutex of the ledger and Exact. Returns how much less the query has now.

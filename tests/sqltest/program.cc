@@ -34,6 +34,7 @@ With a line, only the test on this line runs, after all statements before it.
                     A query below `answers with N KiB` has to answer with that, on one thread
   --threads N       threads of the engine (4)
   --memory N        only this limit, in KiB
+  --small-start N   begin each query with so many KiB, and again if it needs more
   -j N              files at a time (one for each core)
   --complete        write a patch with the answers that are still missing in a file
   --list            write the tests as JSON, one in each line, and run none
@@ -82,6 +83,7 @@ struct Command {
       else if (word == "--little-memory") little = true;
       else if (word == "--threads") threads = number();
       else if (word == "--memory") settings.memory = number();
+      else if (word == "--small-start") settings.small_start = number();
       else if (word == "--order") order = number();
       else if (word.starts_with("-")) throw Usage("no such option: " + word);
       else Add(word);
@@ -92,7 +94,7 @@ struct Command {
     if (list && (complete || std::ranges::any_of(targets, [](const Target& target) { return target.line; }))) throw Usage("--list needs whole files");
     if (little && settings.memory) throw Usage("--little-memory has its own limits");
     if (order && !settings.stress) throw Usage("--order needs --stress");
-    if (complete && (settings.stress || little || settings.memory)) throw Usage("--complete takes the answers of an ordinary run");
+    if (complete && (settings.stress || little || settings.memory || settings.small_start)) throw Usage("--complete takes the answers of an ordinary run");
     for (const std::size_t memory : little ? std::vector<std::size_t>{256, 64, 32, 16} : std::vector{settings.memory})
       for (const std::size_t count : threads ? std::vector{threads} : settings.stress ? std::vector<std::size_t>{2, 3} : std::vector<std::size_t>{4}) {
         settings.memory = memory, settings.threads = count, settings.order = order;
@@ -109,7 +111,8 @@ struct Command {
   static std::string Options(const Settings& run) {
     return std::string(run.stress ? " --stress" : "") + (run.threads != 4 ? " --threads " + std::to_string(run.threads) : "") +
            (run.order ? " --order " + std::to_string(run.order) : "") +
-           (run.memory ? " --memory " + std::to_string(run.memory) : "");
+           (run.memory ? " --memory " + std::to_string(run.memory) : "") +
+           (run.small_start ? " --small-start " + std::to_string(run.small_start) : "");
   }
 
  private:

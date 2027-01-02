@@ -196,11 +196,24 @@ stream or a cursor gets a little less than half, 7/16, because it can stay open 
 
 A limit that you set stays exact: `qe.Session(query_memory_limit="2 GiB")` for a session, or
 `query.collect(memory_limit="2 GiB")` for one query. To go back to an exact quarter, pass
-`query_memory_limit=runtime.memory_limit // 4`.
+`query_memory_limit=runtime.memory_limit // 4`. Then four queries can take all the memory, and even a
+lookup waits until one of them ends.
 
-With these defaults, three or four large queries reserve all the memory that queries can
-have. The next query waits until one of them ends, even if it only looks up one row. If
-small queries run beside large ones, give the large ones a session with a lower limit:
+**A small query does not wait for large ones.** With these defaults, three large queries run at a time,
+and a fourth one waits, so that small ones find room. A query that does not find its quarter begins with
+a small part: 1/256 of `runtime.memory_limit`, and at least 1 MiB. To look up a few rows takes no more than that. If it is not
+enough, the query begins again as soon as all of its memory is free, at its old place in the
+queue. So it never begins later than if it had waited. Small queries that begin like this take about a
+quarter of the threads while large ones run, and more if the large ones leave any. Some queries always
+wait for all of their memory:
+
+- a query that clearly has much work, such as a grouping of many millions of rows
+- a query that writes a file, an `INSERT` and a `CREATE TABLE ... AS`
+- a query that reads from your own code, such as an Arrow stream or a Python function
+- `EXPLAIN ANALYZE` and `collect(profile=True)`, because a profile shows a single run
+
+If such small queries run beside large ones, or if more than three large ones are to run at once,
+give the large ones a session with a lower limit:
 
 ```python
 limit = qe.default_runtime().memory_limit // 16

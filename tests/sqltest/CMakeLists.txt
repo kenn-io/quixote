@@ -19,6 +19,10 @@ target_compile_definitions(sqltest_test PRIVATE QUIXOTE_SQL_TESTS="${PROJECT_SOU
 add_test(NAME sqltest COMMAND sqltest_test)
 set_tests_properties(sqltest PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
 
+# All of tests/sql once more, and each query begins with so little memory that many have to begin again. See src/small_start.h.
+add_test(NAME sql_small_start COMMAND sqltest -j 4 --small-start 64 tests/sql WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_tests_properties(sql_small_start PROPERTIES LABELS sql TIMEOUT 60 PROCESSORS 4)
+
 # Each file of tests/sql is four tests: sql/NAME, sql_stress/NAME, sql_memory/NAME, and sql_stress_memory/NAME for both. One of
 # tests/sancho is sancho/NAME and so on. A new file needs nothing here.
 file(GLOB_RECURSE test_files RELATIVE "${PROJECT_SOURCE_DIR}/tests" CONFIGURE_DEPENDS

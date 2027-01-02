@@ -512,9 +512,10 @@ void TestQueriesQueuedAndStoppingStates() {
     gate_entered.wait();
 
     // Register the waiter synchronously via Stream() so it is immediately queued
-    // without polling, then release the gate and drain the waiter.
+    // without polling, then release the gate and drain the waiter. With a profile it does not begin
+    // with a small part of its memory.
     auto queued_stream =
-        waiter.Sql("SELECT 1").Stream({.memory_limit = 6ULL << 20, .tag = "queued_work"});
+        waiter.Sql("SELECT 1").Stream({.memory_limit = 6ULL << 20, .profile = true, .tag = "queued_work"});
     bool saw_queued = false;
     for (const auto& info : rt->Executions()) {
       if (info.tag == "queued_work" && info.state == ExecutionState::Queued) saw_queued = true;

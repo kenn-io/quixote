@@ -213,7 +213,8 @@ void AStreamLeavesWhatOthersHaveLent() {
   const auto expected = *rows.Run(rows.set, kGroups).sums;
   auto lender = rows.set.Sql("SELECT range AS x FROM range(3000000)").Stream({.memory_limit = large});
   uint64_t read = lender.Next()->num_rows();
-  CHECK(rows.set.Sql("SELECT 1 AS one").Collect({.memory_limit = large}).num_rows() == 1);
+  // With a profile it does not begin with a small part, so it waits until the stream gives its memory back.
+  CHECK(rows.set.Sql("SELECT 1 AS one").Collect({.memory_limit = large, .profile = true}).num_rows() == 1);
   CHECK(rows.runtime->stats().active_reserved_bytes < limit - large);
   auto stream = rows.usual.Sql(kGroups).Stream({.profile = true});
   RowSums sums;
@@ -318,8 +319,10 @@ void OthersComeAtAnyTime() {
       for (const auto& sql : {kGroups, small, small}) queries.push_back(QueryAccess::StartCollect(session.Sql(sql)));
       const auto all = runtime->stats().active_reserved_bytes;
       if (!ended) {
-        // Nobody has less than a quarter, and together they have no more than there is.
-        if (first < quarter || first > Most(limit) || all != first + std::min<uint64_t>(3, (limit - first) / quarter) * quarter || all < first + quarter)
+        // Each has a quarter if there is one for it beside the room that they all leave, see RuntimeState::LeavesLocked. One that waits for
+        // its quarter begins with a small part.
+        const auto small = RuntimeAccess::SmallPart(RuntimeAccess::Bind(session)), others = (limit - limit / 64 - first) / quarter;
+        if (first < quarter || first > Most(limit) || !others || others > 2 || all != first + others * quarter + small)
           throw std::runtime_error("after " + std::to_string(steps) + " steps one query has " + std::to_string(first / kMiB) + " MiB, and with the others it is " + std::to_string(all / kMiB));
         ++(first > quarter ? grown : not_yet);
       }
@@ -374,9 +377,19 @@ struct Processes {
 void FourProcessesDoNotTakeTooMuch() {
   const Machine machine;
   {
-    // One that is alone gets half.
+    // One that is alone gets half. But not while another query tries with a small part of its memory, since that one waits for the rest.
     Processes one(1);
-    for (one.Look(); one.Asks(0); one.Look()) one.Takes(0);
+    auto& trying = one.budgets[0]->state()->ledger->trying;
+    trying = 1;
+    const auto grow = [&] {
+      // After a refusal it asks again only now and then.
+      for (int i = 0; i < 1000; ++i, one.Look()) if (one.Asks(0)) one.Takes(0);
+    };
+    one.Look();
+    grow();
+    CHECK(one.Limit(0) == Processes::kQuarter);
+    trying = 0;
+    grow();
     CHECK(one.Limit(0) == Most(Processes::kLimit) && one.InUse() == one.Limit(0));
   }
   {

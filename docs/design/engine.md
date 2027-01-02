@@ -794,6 +794,50 @@ finalization in the bound. Uncompressed Parquet column ranges may certify scalar
 length alone cannot certify decoded pages. Grouping
 and escaping projection output need their own complete bounds.
 
+**A request that does not fit first tries with a small part.** Most small queries need far less than Q, but
+only a run can tell. So if its whole reservation is not free, a query begins with max(R/256, 1 MiB) and runs a
+pipeline of its own whose output nobody sees (`src/small_start.h`). If that comes to its end, its rows are the
+result.
+
+- An allocation beyond the small part does not wait. All contexts leave, everything that the query has is freed, and it
+  waits for its whole reservation at its old place in the queue. Then it runs the real pipeline, which was
+  prepared at submission and has not been touched. A query that waits holds nothing, so two that want all of R take turns.
+- It gets the whole reservation at the moment when it would have got it without this, also if the small pipeline
+  still runs then. If that one has as many contexts as the real one, it goes on with the whole. That is so from R/256 = 2 MiB
+  for each context on. Otherwise, and for a stream, which would have to keep all rows before the first, the real
+  one begins. So nothing is later than without a small start, and only work is lost that would not have been done yet.
+- **The rule: at any time, exactly those requests hold their whole reservation that would hold it without small parts,** apart
+  from the one step that it takes to stop. Two things make it hold. First, whoever would fit if the small parts were not there makes
+  them stop, the youngest first: a request of any age, one that tries itself, and a stream that wants back what it has lent. A stream
+  that can only get a part of that makes all of them stop. Second, until they have stopped, nobody behind that one gets any memory.
+  Who may begin with a small part is a question of its own, below. Its answer can make a request wait until it may try, but it never
+  takes memory from anybody.
+  Check each change here against this rule. `SmallPartsDelayNobody` in `tests/native/small_start_test.cc` does: it plays random
+  histories in two runtimes, one without small parts, and compares after each step who has how much.
+- Rows that are there are the caller's: they count in H from then on, in a table and in a stream, also before the caller comes for them.
+  So the request can end, and does not wait for its caller.
+- One that tries still wants its whole reservation, so no budget grows meanwhile.
+- Those that try get a quarter of the CPU threads first, and beyond that what nobody else wants (`RuntimeState::NextWithWork`). Up to 15
+  of them can run beside three large requests. With the same turns for each, the large ones would take three times as long.
+- A request whose estimated work (`src/query_work.h`) is more than half a second of one thread does not try, but waits at once. Large
+  groupings and joins nearly always need their whole reservation, and trying in vain cost them a tenth more processor time. The estimate
+  is made only then, so a request that finds its memory free does not pay for it. One whose work nobody knows tries.
+- **Requests with the default Q leave R/64 free, room for four small parts,** while one of them runs that ends by itself (`RuntimeState::LeavesLocked`).
+  So three of them run side by side and the fourth waits, or tries. Otherwise four of them would take all of R, and small ones would wait
+  again. They had to wait like that before too, if callers held anything at all. This cannot keep anybody waiting for ever: whoever waits
+  for this waits for a request that is no stream and calls no application code. With a Q that somebody has set, as many run as fit.
+  A little less than R/4 for each would let four run, but then a query that needs nearly all of a quarter would fail or go to disk.
+- All small parts together are at most R/16 less one of them. So the next large one still
+  fits beside what callers hold, up to one small part. Otherwise a small one would have to stop for a few bytes each time a large one
+  begins, and then wait behind all large ones. And a request begins with one only if the largest limit of an older request still fits
+  beside them once all others have ended. So small starts never keep a large request waiting. The rows of a small stream can stay for
+  ever. So one begins only if, beside what all streams can keep, there is room for the older request or stream that wants the most.
+  That includes requests that still try with a small part.
+- Whoever asks how much memory is free hears of the whole. Otherwise a step would go to disk, or choose a plan for little memory.
+- A query must be able to run twice. So this is not for queries that call the application, read a source that can be read only once, or
+  write their rows to a file or a stored table while they run, nor for those with a profile, which shows a single run. `UPDATE`, `DELETE`
+  and `MERGE` first collect their rows and change nothing before, so that part of them can begin like this.
+
 On a successful stream pull, atomically transfer the delivered allocation's
 charge from that query's working bytes to H. Its active reservation, Q or a
 certified prepared bound, stays in A for continued work, unless it is idle. Transfer only

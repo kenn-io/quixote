@@ -118,6 +118,14 @@ inline constinit void (*before_retire)() noexcept = nullptr;
 // Each QueryState::Wake() calls this as the last thing, if a test sets it.
 inline constinit void (*after_wake)() noexcept = nullptr;
 
+// What the contexts of a query can run first if it does not find all of its memory free. See SmallStart.
+class SmallBeginning {
+ public:
+  virtual ~SmallBeginning() = default;
+  // What they run instead of `whole`, which comes after it if `bytes` are not enough.
+  virtual Invocation Begin(Invocation whole, uint64_t bytes) = 0;
+};
+
 class QueryState : public std::enable_shared_from_this<QueryState> {
  public:
   QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
@@ -194,6 +202,17 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   // The contexts from `usual` on are only there to wait for requests to the application. A scan lets them rest while that
   // gains nothing. Comes before the query starts.
   void SetMostMemory(uint64_t bytes) noexcept { most_ = std::max(limit_, bytes); }  // See BudgetState::most. Before it starts.
+  // Of a query that has begun with a small part of its memory, see SmallStart: whether that is not enough, or whether it has the whole
+  // now. Then it stops, lets go of all that it has, and calls BeginAgain(). After that none of its contexts runs until it has the whole.
+  // It waits for that at its old place in the queue, like a query that has not begun. If it comes to its end before, it calls
+  // EndSmallStart(), and others can have all but what its rows take. That returns false if a stream has to stop for somebody: its rows
+  // could stay for ever, so it lets go of them and begins again.
+  bool MustBeginAgain() const noexcept;
+  void BeginAgain() noexcept;
+  // If it gets the whole while it tries, it goes on, because all of its contexts run already. Comes before the others begin.
+  void GoOnWithTheWhole() noexcept { goes_on_ = true; }
+  bool EndSmallStart() noexcept;
+  bool WaitsToBeginAgain() const noexcept { return gave_back_.load(std::memory_order_acquire); }
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
   // `complete` becomes true when the caller can take the whole result. If the query has one context, that does not look
   // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
@@ -294,7 +313,8 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
   std::size_t publisher_ = SIZE_MAX;  // the context whose I/O waits for all other tasks
   std::atomic<std::size_t> cpu_queued_{0};
-  enum class CpuQueue { None, Unassigned, Assigned };
+  // Trying: with a small part of its memory, see RuntimeState::NextWithWork().
+  enum class CpuQueue { None, Unassigned, Assigned, Trying };
   Phase phase_ = Phase::Admission;
   CpuQueue cpu_queue_ = CpuQueue::None;
   bool io_queued_ = false, has_runnable_cpu_ = false;
@@ -320,6 +340,8 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false, hook_on_worker_only_ = false;
   std::atomic<bool> published_{false};
   bool serial_start_;
+  // Whether it has begun with a small part of its memory, now or before. Set before its contexts run, and apart from what its reader writes.
+  bool tried_small_ = false;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
   int64_t waits_since_ = 0;
   bool registered_ = false;
@@ -343,6 +365,16 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   // The thread that took rows last, and the one that waited for this query last. At first both are the one that has started it.
   std::atomic<uintptr_t> reader_{0};
   mutable std::atomic<uintptr_t> waiter_{0};
+  // The fields above share cache lines on purpose, so these come last.
+  // With how much it may begin if its reservation is not free, or zero if it may not, and what its contexts run then.
+  uint64_t small_bytes_ = 0;
+  std::shared_ptr<SmallBeginning> small_start_;
+  std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
+  bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
+  bool has_to_stop_ = false;  // While it tries: somebody needs its small part.
+  bool goes_on_ = false;      // See GoOnWithTheWhole().
+  bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
+  bool counts_as_usual_ = false;  // In RuntimeState::usual_running.
 };
 
 struct SessionBinding {
@@ -416,7 +448,12 @@ struct RuntimeAccess {
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
       const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false,
-      std::string tag = {}, bool visible = true, const CancelToken& cancel = {});
+      std::string tag = {}, bool visible = true, const CancelToken& cancel = {}, std::shared_ptr<SmallBeginning> small_start = {});
+  // With how much of the runtime's memory a query may begin if it does not find the whole.
+  static uint64_t SmallPart(const SessionBinding& binding) noexcept;
+  // For tests: every query of this runtime that may begin with a small part does so, and with so many bytes, also if the whole is free.
+  // And none gets the whole without beginning again.
+  static void BeginSmallWith(Runtime& runtime, uint64_t bytes);
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
   // which take turns with running queries. `work` takes its tasks from a shared counter and
   // returns when none is left. It must not throw on a helper. The caller waits only for

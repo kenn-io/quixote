@@ -141,6 +141,9 @@ while queued or once released during cleanup), and the optional
 `ExecutionOptions::tag` string. When an unread open result gives unused memory back,
 `reserved_bytes` drops to what it still holds and rises again when memory is
 restored; the execution stays `Admitted` even while waiting to get its memory back.
+A query that [began with a small part of its memory](python.md#runtimes-sessions-and-limits) and
+needs more is `Queued` again until it has all of it. Its `admission_wait_ns` goes on, and it still
+has a few kilobytes reserved.
 Entries in one list are read as active queries are walked and do not represent a
 single simultaneous instant.
 

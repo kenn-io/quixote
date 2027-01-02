@@ -93,7 +93,8 @@ struct ExecutionInfo {
   uint64_t elapsed_ns = 0;
   // Wall-clock nanoseconds spent waiting for initial memory admission before starting work;
   // stops counting once admitted or once the execution stops waiting (does not include
-  // later waits by an unread stream to get returned memory back).
+  // later waits by an unread stream to get returned memory back). Goes on if a query that began with a small part
+  // of its memory needs more: it is Queued again until it has all of it.
   uint64_t admission_wait_ns = 0;
   // Current working-memory budget of this execution in bytes (may grow while running when
   // no explicit per-query limit was set).

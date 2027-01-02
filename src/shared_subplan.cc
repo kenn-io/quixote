@@ -1200,18 +1200,29 @@ size_t HostReads(const QueryData& query, size_t most) {
   return reads;
 }
 
-bool CallsApplication(const QueryData& query) {
+bool CallsApplication(const QueryData& query, bool or_its_aggregates) {
+  const auto calls = [&](const QueryData& node) {
+    const auto& input = *node.input;
+    if (input.HasSource() || input.open || (input.scan && input.scan->ReadsHostFiles())) return true;
+    for (const auto* step = node.plan.get(); step; step = step->upstream.get())
+      if (step->call || (or_its_aggregates && step->host_groups)) return true;
+    return false;
+  };
+  // Most queries are a single line of steps. Those need no list of what this has seen, and every query asks.
+  const auto* top = &query;
+  for (; !top->right && !top->IsRecursion(); top = &*top->left) {
+    if (calls(*top)) return true;
+    if (!top->left) return false;
+  }
   std::unordered_set<const QueryData*> seen;
-  std::vector<const QueryData*> left{&query};
+  std::vector<const QueryData*> left{top};
   while (!left.empty()) {
     const auto* node = left.back();
     left.pop_back();
     if (!seen.insert(node).second) continue;
-    const auto& input = *node->input;
-    if (input.HasSource() || input.open || (input.scan && input.scan->ReadsHostFiles())) return true;
-    for (const auto* step = node->plan.get(); step; step = step->upstream.get()) if (step->call) return true;
+    if (calls(*node)) return true;
     ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
-    if (node->IsRecursion()) left.push_back(input.iterate->step.get());
+    if (node->IsRecursion()) left.push_back(node->input->iterate->step.get());
   }
   return false;
 }

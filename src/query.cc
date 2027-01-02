@@ -13,6 +13,7 @@
 #include "list_unnest.h"
 #include "plan_work.h"
 #include "shared_subplan.h"
+#include "small_start.h"
 #include "some_rows.h"
 #include "sort.h"
 #include "task_trace.h"
@@ -84,6 +85,8 @@ struct StreamData {
     if (eof) return;
     query->Cancel();
     try { query->Wait(); } catch (...) {}
+    output->Fail();  // A query that was over already had nothing to cancel, and can have left rows here.
+    source.reset();
     FinishProfile();
   }
   // Whether the caller gets something now. With the lock of the output.
@@ -116,9 +119,11 @@ struct StreamData {
   bool WaitForOutput(std::unique_lock<std::mutex>& lock, std::optional<Time> end, Done done) const {
     for (;;) {
       if (!query->WaitsForMemory()) {
-        if (end) return output->changed.wait_until(lock, *end, done);
-        output->changed.wait(lock, done);
-        return true;
+        // One that has begun with a small part of its memory can have to wait for the rest. SmallStart says so here.
+        const auto waits_or_done = [&] { return done() || query->WaitsForMemory(); };
+        if (!end) output->changed.wait(lock, waits_or_done);
+        else if (!output->changed.wait_until(lock, *end, waits_or_done)) return false;
+        if (done()) return true;
       }
       // Before it waits, since a caller can come for a few milliseconds at a time.
       lock.unlock();
@@ -135,6 +140,7 @@ struct StreamData {
     };
   }
   std::shared_ptr<Runtime> runtime;
+  std::shared_ptr<const QueryData> source;  // For SmallStart, until the query is over.
   std::shared_ptr<QueryState> query;
   std::shared_ptr<OutputState> output;
   Schema schema;
@@ -555,16 +561,23 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   }
   if (options.profile) execution->StartProfile(data.binding, contexts, counts.seconds);
   auto output = execution->output;
-  auto pipeline = PrepareQuery(data, output, collect, contexts,
-                               RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
-  auto cancel = [output, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {
+  const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
+  auto pipeline = PrepareQuery(data, output, collect, contexts, limit);
+  // A profile shows one run, so a query with one waits for all of its memory. And rows for a stored table have a second output.
+  std::shared_ptr<SmallStart> small;
+  if (!stored && !options.profile && !CallsApplication(data, true)) {
+    small = std::make_shared<SmallStart>(source, output, collect, contexts, limit);
+    execution->source = source;
+  }
+  auto cancel = [output, small, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {
     output->Fail();
     if (on_stop) on_stop();
+    if (small) small->RequestCancel();
     if (sources) sources();
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, MostMemory(data, options, !collect), !collect, options.tag, true, options.cancel);
+      counts.usual, &execution->output->complete, MostMemory(data, options, !collect), !collect, options.tag, true, options.cancel, small);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -1299,6 +1312,7 @@ std::optional<Batch> ResultStream::Next() {
     } else {
       data_->query->Wait();
       data_->eof = true;
+      data_->source.reset();
       data_->FinishProfile();
     }
   } catch (...) {
@@ -1476,7 +1490,7 @@ Table Collection::Finish() {
       data_->WaitForOutput(lock, {}, [&] { return output.failed || output.table.has_value(); });
       QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_ready, data_->query.get());)
       if (!output.failed) {
-        data_->handed_over = data_->query->TransferOutput(*output.table);
+        data_->handed_over = output.handed_over + data_->query->TransferOutput(*output.table);
         result = std::move(output.table);
         output.table.reset();
       }
@@ -1490,6 +1504,7 @@ Table Collection::Finish() {
   // consumes this handle; destruction need not cancel and drain it again.
   data_->eof = true;
   data_->query->Wait();
+  data_->source.reset();
   if (!result) throw EngineError(ErrorCode::Internal, "query finished without a collected result");
   data_->FinishProfile();
   if (data_->completion) AttachProfile(*result, data_->completion->Get());

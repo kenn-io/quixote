@@ -441,10 +441,12 @@ void IdleStreamGiveBackUpdatesReservedBytesAndStaysAdmitted() {
   CHECK(before.reserved_bytes == kQueryMemory);
 
   // Starting another query on the same thread that needs memory forces the unread stream to give
-  // unused memory back immediately.
+  // unused memory back immediately. With a profile it needs all of it. Otherwise it could begin with a
+  // small part beside the stream if that one is just ending a step, and then nothing is given back.
   ExecutionOptions other_opts;
   other_opts.memory_limit = kQueryMemory;
   other_opts.max_contexts = 1;
+  other_opts.profile = true;
   CHECK(session.Sql("SELECT 1").Collect(other_opts).num_rows() == 1);
 
   const auto after_give_back = find_stream();

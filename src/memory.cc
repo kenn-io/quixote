@@ -342,6 +342,11 @@ constexpr uint64_t kLargestBalance = UINT64_MAX - (uint64_t{1} << 57);
 }  // namespace
 
 uint64_t BudgetState::Available() noexcept {
+  if (begins_small.load(std::memory_order_acquire)) {
+    std::lock_guard lock(ledger->mutex);
+    Exact exact(*this);
+    return remaining.load(std::memory_order_acquire) + (begins_small ? given_back.load(std::memory_order_relaxed) : 0);
+  }
   // Fast lock-free read: any in-flight overdraw in Claim() wraps `remaining`
   // above kLargestBalance until the subtraction is undone. Any non-wrapped
   // value is at most the settled remaining balance, so only a wrapped read
@@ -385,21 +390,29 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     const auto free = remaining.load(std::memory_order_acquire);
     if (bytes > free) {
       if (optional) return std::nullopt;
-      const uint64_t needed = bytes - free, missing = given_back.load(std::memory_order_relaxed);
+      const bool small = begins_small;
+      const uint64_t needed = bytes - free, missing = small ? 0 : given_back.load(std::memory_order_relaxed);
       if (missing && TakeBackLocked(std::max(needed, std::min(missing, ledger->memory_limit / 64))) >= needed) continue;
       const uint64_t seen = limit;
       const bool beyond_limit = needed > seen - reservation;
       const auto results = ledger->idle_results, held = ledger->idle_bytes;
       exact.reset();
       lock.unlock();
-      if (AskForMore(seen, true)) continue;
+      if (!small && AskForMore(seen, true)) continue;
       // Another thread can hold the mutex of the spare memory, and wait until this one has read.
-      if (is_awaited) throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded while it read spare memory");
+      if (is_awaited) {
+        if (small) too_small.store(true, std::memory_order_release);
+        throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded while it read spare memory");
+      }
       if (!last) {
         last = true;
         std::lock_guard spare_lock(spare_mutex_);
         for (const auto& spare : spare_) spare.give_back(spare.owner);
         continue;
+      }
+      if (small) {
+        too_small.store(true, std::memory_order_release);
+        throw EngineError(ErrorCode::ResourceLimit, "query needs more than the small part of its memory that it has begun with");
       }
       if (missing >= needed)
         throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded: this query gave memory back while nobody read its rows, and now " +
@@ -459,7 +472,9 @@ uint64_t BudgetState::TakeBackLocked(uint64_t most) noexcept {
   if (bytes) {
     RaiseLocked(bytes);
     given_back.fetch_sub(bytes, std::memory_order_relaxed);
-    ledger->lent_bytes -= bytes;
+    const auto lent = std::min(bytes, lent_);
+    lent_ -= lent;
+    ledger->lent_bytes -= lent;
   }
   return bytes;
 }
@@ -494,7 +509,7 @@ bool BudgetState::TakeStep(uint64_t seen) noexcept {
   if (limit.load(std::memory_order_relaxed) > seen) return true;
   const auto held = ledger->held.load(std::memory_order_relaxed), reserved = ledger->counters.active_reserved_bytes;
   const auto for_others = all / 4 + (may_stay_open ? all / 16 + ledger->lent_bytes : 0);
-  if (!active || ledger->waiting.load(std::memory_order_relaxed) || held + reserved + step + for_others > all) return false;
+  if (!active || ledger->waiting.load(std::memory_order_relaxed) || ledger->trying.load(std::memory_order_relaxed) || held + reserved + step + for_others > all) return false;
   const auto kept = ledger->pages ? ledger->pages->kept() : 0, to_come = reserved - std::min(reserved, working);
   if (*available + kept < to_come + step + kOthers * (all / 4)) {
     // If not even what is still to come would fit, others need what is only kept for later queries.
@@ -589,6 +604,7 @@ bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
   std::lock_guard lock(state_->ledger->mutex);
   if (!state_->active) return false;
   BudgetState::Exact exact(*state_);
+  if (state_->begins_small) return false;  // It has little, and nobody knows yet whether that is enough.
   return RestrictLocked(additional_bytes) != 0;
 }
 
@@ -604,6 +620,40 @@ uint64_t QueryBudget::RestrictLocked(uint64_t additional_bytes) noexcept {
   return unused - additional_bytes;
 }
 
+void QueryBudget::BeginSmall(uint64_t rest) noexcept {
+  state_->given_back.store(rest, std::memory_order_relaxed);
+  state_->begins_small.store(true, std::memory_order_release);
+}
+
+bool QueryBudget::TakeRest() noexcept {
+  auto& ledger = *state_->ledger;
+  std::lock_guard lock(ledger.mutex);
+  BudgetState::Exact exact(*state_);
+  const auto all = ledger.memory_limit, rest = state_->given_back.load(std::memory_order_relaxed);
+  const auto taken = ledger.held.load(std::memory_order_relaxed) + ledger.counters.active_reserved_bytes;
+  if (rest > all - std::min(all, taken)) return false;
+  state_->RaiseLocked(rest);
+  state_->given_back.store(0, std::memory_order_relaxed);
+  state_->begins_small.store(false, std::memory_order_release);
+  return true;
+}
+
+void QueryBudget::BeginAgain() noexcept {
+  std::lock_guard lock(state_->ledger->mutex);
+  BudgetState::Exact exact(*state_);
+  state_->begins_small.store(false, std::memory_order_relaxed);
+  state_->given_back.fetch_add(RestrictLocked(0), std::memory_order_relaxed);
+  state_->too_small.store(false, std::memory_order_release);
+}
+
+void QueryBudget::EndSmall(uint64_t additional_bytes) noexcept {
+  std::lock_guard lock(state_->ledger->mutex);
+  BudgetState::Exact exact(*state_);
+  state_->begins_small.store(false, std::memory_order_relaxed);
+  state_->given_back.store(0, std::memory_order_relaxed);
+  (void)RestrictLocked(additional_bytes);
+}
+
 void QueryBudget::GiveBack(uint64_t additional_bytes) noexcept {
   auto& ledger = *state_->ledger;
   std::lock_guard lock(ledger.mutex);
@@ -612,6 +662,7 @@ void QueryBudget::GiveBack(uint64_t additional_bytes) noexcept {
   const auto lent = state_->active ? RestrictLocked(additional_bytes) : 0;
   const auto now = state_->reservation.load(std::memory_order_relaxed);
   state_->given_back.fetch_add(lent, std::memory_order_relaxed);
+  state_->lent_ += lent;
   ledger.lent_bytes += lent;
   state_->EndIdleLocked();
   state_->idle_ = true;
@@ -637,7 +688,7 @@ void QueryBudget::Close() noexcept {
     std::lock_guard lock(state_->ledger->mutex);
     if (!state_->active) return;
     state_->EndIdleLocked();
-    state_->ledger->lent_bytes -= state_->given_back.exchange(0, std::memory_order_relaxed);
+    state_->ledger->lent_bytes -= std::exchange(state_->lent_, 0);
     state_->ledger->counters.active_reserved_bytes -= state_->reservation;
     state_->active = false;
   }

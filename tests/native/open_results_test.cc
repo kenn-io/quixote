@@ -150,8 +150,9 @@ void AResultThatIsReadKeepsItsMemory() {
   }
   Forward(kUntilIdle);
   CHECK(query.Finish().num_rows() == 1);
-  // It takes two of them, since each keeps a little. The others have given nothing back.
-  CHECK(full.engine.reserved() > full.engine.limit / 2 && full.engine.reserved() < 3 * full.engine.limit / 4);
+  // It takes two of them, since each keeps a little, or only one if no other has come to rest yet. Then the query begins with a small part.
+  // The others have given nothing back.
+  CHECK(full.engine.reserved() > full.engine.limit / 2 && full.engine.reserved() < 7 * full.engine.limit / 8);
   for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
 }
 
@@ -181,13 +182,15 @@ void AQueryFailsIfOnlyReadersCouldHelp() {
   Full full(Large);
   // What the sorts do not use is not quite enough for this one. It is once one of them is over.
   const auto used = full.engine.used(), limit = full.engine.limit - used + used / 16;
-  auto query = QueryAccess::StartCollect(full.engine.Numbers(1), {.memory_limit = limit});
+  auto query = QueryAccess::StartCollect(Large(full.engine), {.memory_limit = limit});
   Forward(kPatience - 1s);
   CHECK(!query.WaitFor(5ms));
   // Somebody reads, so there is hope again.
   OnAnotherThread([&] { CHECK(full.open[2].Read()); });
   Forward(kPatience - 1s);
   CHECK(!query.WaitFor(5ms));
+  // The other three have waited long enough to give memory back. A small query needs no more than that, and this one only tries it.
+  CHECK(Works(full.engine));
   Forward(1s);
   std::string message;
   try { (void)query.Finish(); } catch (const EngineError& error) {
@@ -196,11 +199,27 @@ void AQueryFailsIfOnlyReadersCouldHelp() {
   }
   CHECK(message.starts_with("4 open results hold ") && message.find("MiB of memory, and nobody has read any of them for 30 seconds") != std::string::npos);
   CHECK(message.find("the program keeps") == std::string::npos);
-  // None of them has lost anything, and when one is over, there is room.
-  CHECK(full.engine.reserved() == full.engine.limit);
+  // When one of them is over, there is room.
   CHECK(full.open[0].ReadAll() == kRows);
-  CHECK(full.engine.Numbers(1).Collect({.memory_limit = limit}).num_rows() == 1);
+  CHECK(Large(full.engine).Collect({.memory_limit = limit}).num_rows() == kRows);
   for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
+}
+
+// A query that has begun with a little memory can have to wait for more while its caller sleeps. Then the caller has to look at the time.
+void WhoSleepsHearsThatTheQueryWaits() {
+  Full full(Large);
+  Forward(kUntilIdle);
+  const auto& waiting = RuntimeAccess::Ledger(RuntimeAccess::Bind(full.engine.session))->waiting;
+  const auto many = full.engine.session.Sql("SELECT count(*) AS n FROM (SELECT range % 1000003 AS g FROM range(3000000) GROUP BY g)");
+  auto query = QueryAccess::StartCollect(many, {.memory_limit = full.engine.limit - full.engine.used() + M});
+  bool failed = false;
+  std::thread caller([&] {
+    try { (void)query.Finish(); } catch (const EngineError& error) { failed = error.code() == ErrorCode::ResourceLimit; }
+  });
+  while (!waiting) std::this_thread::yield();
+  Forward(kPatience);
+  caller.join();
+  CHECK(failed);
 }
 
 // What the program has got counts too, and only the program can let go of it.
@@ -210,7 +229,7 @@ void TheErrorNamesWhatTheProgramKeeps() {
   const auto kept = full.engine.Numbers(kRows).Collect({.memory_limit = 12 * M});
   const auto held = full.engine.runtime->stats().held_bytes;
   CHECK(held > 2 * M);
-  auto query = QueryAccess::StartCollect(full.engine.Numbers(1), {.memory_limit = full.engine.limit - held - full.engine.used() + M});
+  auto query = QueryAccess::StartCollect(Large(full.engine), {.memory_limit = full.engine.limit - held - full.engine.used() + M});
   CHECK(!query.WaitFor(5ms));
   Forward(kPatience);
   std::string message;
@@ -523,6 +542,7 @@ int main() {
   RUN(AResultThatIsReadKeepsItsMemory());
   RUN(AskingIsNotReading());
   RUN(AQueryFailsIfOnlyReadersCouldHelp());
+  RUN(WhoSleepsHearsThatTheQueryWaits());
   RUN(TheErrorNamesWhatTheProgramKeeps());
   RUN(AReaderWaitsForQueriesThatRun());
   RUN(TwoThatNeverFitTogetherTakeTurns());
