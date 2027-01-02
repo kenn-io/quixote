@@ -162,6 +162,14 @@ SELECT max(b) FROM t GROUP BY 1
 ----
 GROUP BY cannot reference an aggregate or window expression
 
+# Without anything that gives them a type, they are an INTEGER, like NULL itself. DuckDB has a type of its own for them.
+skipif duckdb
+query
+SELECT NULL AS a, NULL || NULL AS b, CASE WHEN a > 9 THEN NULL END AS c FROM t WHERE a = 1
+----
+a int32  b int32  c int32
+NULL     NULL     NULL
+
 # A column of bare NULLs is an INTEGER where nothing else gives it a type, whatever computes it. abs() makes a BIGINT of it in DuckDB.
 skipif duckdb
 query
