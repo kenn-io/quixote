@@ -245,16 +245,18 @@ uint64_t ExportBatch(const Batch& batch);
 // The first `known` batches have this schema already, as those of another table with it do.
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches, std::size_t known = 0);
-// Whether rows of `from` can be rows of `to`: the names and types are the same, also inside structs. Which fields may
-// be null, metadata, and the name for the elements of a list say nothing about that.
+// Whether rows of `from` can be rows of `to`: the names and kinds of values are the same, also inside structs. Which fields
+// may be null, metadata, whether offsets have 64 bits, and the names inside a list or map say nothing about that. Keys that
+// are sorted can be rows of a map that does not promise it, but not the other way around.
 bool SameColumns(const Schema& to, const Schema& from);
 // Programs note other Arrow types for the same column: whether offsets have 64 bits, how the items of a list are called,
 // whether the keys of a map are sorted, that a field inside is never null, or that the numbers of a BIGINT are lengths of
 // time. If only one says that, they are numbers, or with `keep_lengths` lengths. This is the type for the values of both, and
 // nothing if the types differ in anything else. It does not depend on their order.
 std::optional<Type> TypeForBoth(const Type& a, const Type& b, bool keep_lengths = false);
-// The table's leading columns under `schema`, with its names, metadata and null rules. The types must be the same but
-// for these. A null where `schema` allows none throws. No column data is copied.
+// The table's leading columns under `schema`, with its names, metadata, null rules and size of offsets. The types must be
+// the same but for these. A null where `schema` allows none throws. Only offsets of another size are made anew, and values
+// are never copied. A batch becomes several if it has more than offsets of 32 bits can count.
 Table WithSchema(const Table& table, const Schema& schema);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
 // How many bytes of its rows a stored table can lose before a statement has to add up again whether they are worth the

@@ -956,8 +956,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto& value = *distinct_plan_->operands.front().expr;
       sets_have_groups_ = distinct_->KnowsGroups() && (value.op == Op::Column || !value.nullable) &&
           std::ranges::all_of(InputPlan().values, [](const auto& e) { return IsDistinctAggregate(e->op); });
-      // For texts and wide decimals the old share stays, as nobody adds up what they take.
-      if (spill_ && contexts > 1 && !has_variable_groups_ && GrowthIsKnown()) distinct_->KeepFree(KeptFree());
+      // Texts within groups, texts that are computed and wide decimals stay below a share of the memory, as nobody adds up what they take.
+      // So do all texts with little memory. What a few long ones take would then often be more than what is free.
+      const bool texts = has_variable_groups_ && plan_->keys.empty() && distinct_->SaysTextGrowth() && budget_->state()->limit / contexts >= (16u << 20) &&
+          std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op) || e->type.has_byte_offsets() || e->type.is_nested(); });
+      if (spill_ && contexts > 1 && (texts || (!has_variable_groups_ && GrowthIsKnown()))) distinct_->KeepFree(KeptFree());
+      // Only a text that takes a slice of rows for itself can be longer than what they say.
+      if (spill_ && texts) spill_->long_key_bytes = spill_->input_bytes;
     }
     // A state that appended groups can only be merged into new states. The
     // spill, prefix-count and filtered-range paths read a context's state as
@@ -967,6 +972,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       for (auto& group : groups_) group.state->AllowAppending();
     for (const JoinFilters* group = filters.get(); group && !eof_; group = group->downstream.get()) {
       for (const auto& binding : group->keys) {
+        if (!binding.filter) continue;  // The other side has too many rows for one.
         const auto& filter = *binding.filter;
         if (filter.empty()) { eof_ = true; break; }
         if (!input_->scan->NeedsRuntimeFilter(binding.source_column, filter)) continue;
@@ -1325,39 +1331,68 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     --grouping_;
     return true;
   }
-  // After a step of a context that had so many rows: how many keys there are, going by how many rows had a group already.
+  // After a step of a context that had so many rows. If all keys are about equally frequent, the rows that had a group already tell how many
+  // keys there are. But often one key has most rows, and then the others look as if there were few of them. So that counts only if it has
+  // foretold the groups of twice as many rows. And a few repeats can be a matter of luck.
   void ExpectTable(size_t index, uint64_t rows) {
     auto& group = groups_[index];
+    if (!rows || !group.state || !group.state->size()) return;
+    constexpr uint64_t kFewRows = 1024, kFewRepeats = 16;
+    const uint64_t groups = group.state->size();
     group.grouped_rows += rows;
-    if (!group.state || !group.state->size()) return;
-    const auto groups = static_cast<double>(group.state->size());
-    // How many keys there are follows from how many rows had a group already. If these are few, it can be a matter of luck, and they can
-    // be twice as many as it seems. More tables would stay, so a few repeats say nothing.
-    const auto again = std::max(0.0, static_cast<double>(group.grouped_rows) - groups);
-    group.keys = again < 16 ? std::numeric_limits<double>::infinity() : ExpectedKeys(groups, groups + again) * (1 + 2 / std::sqrt(again));
-    group.table_groups = group.state->size();
+    group.new_share = std::min(1.0, static_cast<double>(groups - std::min(groups, group.table_groups) + 1) / static_cast<double>(rows));
+    const auto expected = ExpectedGroups(static_cast<double>(group.half_groups), static_cast<double>(group.half_rows), static_cast<double>(group.grouped_rows));
+    // What has been right can become wrong, as with rows in another order further on.
+    const bool right = group.half_rows && std::abs(static_cast<double>(groups) - expected) <= static_cast<double>(groups) / 16;
+    if (!right) group.as_expected = false;
+    if (group.grouped_rows >= 2 * group.half_rows) {
+      group.as_expected = right;
+      group.half_rows = group.grouped_rows;
+      group.half_groups = groups;
+    }
+    const auto again = group.grouped_rows - std::min(groups, group.grouped_rows);
+    group.keys = group.as_expected && group.grouped_rows >= kFewRows && again >= kFewRepeats
+        ? ExpectedKeys(static_cast<double>(groups), static_cast<double>(groups + again)) * (1 + 2 / std::sqrt(static_cast<double>(again)))
+        : std::numeric_limits<double>::infinity();
+    group.table_groups = groups;
     group.table_bytes = group.state->FilledBytes();
   }
-  // Whether so many contexts can each have a table, if they share the rows that are left. If each key comes once, more tables take no
-  // more than one. If all keys come often, each table has all of them.
-  bool TablesFit(size_t tables) const {
+  // How many groups a table gets at most, if so many contexts share the rows that are left. If each key comes once, each has a part of
+  // the groups. If all keys come often, each has all of them.
+  double GroupsInEach(size_t tables) const {
     double keys = 0;
-    uint64_t rows = 0, groups = 0, bytes = 0;
+    uint64_t rows = 0;
     for (const auto& group : groups_) {
       // The rows of one context can repeat by chance where others find new keys. So the largest number counts.
-      keys = std::max(keys, group.keys);
+      if (!std::isinf(group.keys)) keys = std::max(keys, group.keys);
       rows += group.grouped_rows;
+    }
+    // If nobody knows how many rows come, all keys can.
+    const auto each = input_rows_known_ ? static_cast<double>(std::max(rows, input_rows_)) / static_cast<double>(tables) : std::numeric_limits<double>::infinity();
+    double expected = keys ? GroupsOfKeys(keys, each) : 0;
+    // Most of the first rows start a group. So one that has just begun tells nothing new as long as it has fewer than this one.
+    const auto& longest = *std::ranges::max_element(groups_, {}, &GroupContext::grouped_rows);
+    for (const auto& group : groups_) {
+      const auto here = static_cast<double>(group.table_groups);
+      if (!here || (&group != &longest && here <= static_cast<double>(longest.table_groups) * 9 / 8)) continue;
+      if (keys && here <= GroupsOfKeys(keys, static_cast<double>(group.grouped_rows)) * 9 / 8 + 1) continue;
+      // Here the keys are not like that. But the later a row comes, the more likely its key is there already. So of the rows to come no
+      // larger share starts a group than of the last ones.
+      expected = std::max(expected, std::min(each, here + group.new_share * each));
+    }
+    return expected;
+  }
+  bool TablesFit(size_t tables) const {
+    uint64_t groups = 0, bytes = 0;
+    for (const auto& group : groups_) {
       bytes += group.table_bytes;
       groups += group.table_groups;
       tables += group.table_groups && !group.takes_part;  // One that reads no more keeps its table.
     }
     if (!groups) return false;
-    // If nobody knows how many rows come, all keys can.
-    const auto all = input_rows_known_ ? static_cast<double>(std::max(rows, input_rows_)) : std::numeric_limits<double>::infinity();
-    const auto n = static_cast<double>(tables);
     // A table that is full gets twice the room, and stands beside that until all groups have moved. And each context has arrays for
     // the rows of a step.
-    const auto needed = 4 * n * GroupsOfKeys(keys, all / n) * static_cast<double>(bytes) / static_cast<double>(groups);
+    const auto needed = 4 * static_cast<double>(tables) * GroupsInEach(tables) * static_cast<double>(bytes) / static_cast<double>(groups);
     return needed <= static_cast<double>(GroupHeadroom() + bytes);
   }
   // Whether others that wait may group now.
@@ -1382,8 +1417,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // groups. So they wait as long as enough tables fit, or one if it is that small.
   bool FewTablesPay() const {
     if (may_group_ == UINT16_MAX || PartitionedGroupingActivationGroups().load(std::memory_order_relaxed)) return false;
-    const auto keys = std::ranges::max_element(groups_, {}, &GroupContext::keys)->keys;
-    return TablesFit(keys <= 32768 ? 1 : std::max<size_t>(2, groups_.size() / 4));
+    return TablesFit(GroupsInEach(1) <= 32768 ? 1 : std::max<size_t>(2, groups_.size() / 4));
   }
 
   // Adds the new groups of this context to the census. Returns whether there are so many that the partitions should not
@@ -1959,6 +1993,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
         const auto chosen = choice_ ? choice_->ScanFilters() : std::span<const ScanKeyFilter>{};
         scan_work.runtime_filters = chosen.empty() ? runtime_filters_ : chosen;
+        scan_work.any_key = TestsInVain(local);
         scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
         scan_work.filter_plan = plan_.get();
         scan_work.scratch = &local.scratch;
@@ -1975,6 +2010,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
                                       : NextScanned(query, index, remaining, scan_work);
       if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)
         CountInput(index, next.rows - next.hidden, next.status == ScanStatus::Skipped);
+      local.CountKeys(scan_work);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -2109,7 +2145,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (scan_ && spillable) {
-      const auto n = spill_->BoundRows(columns, begin, count, selection, large_table_reserve_ && LargeInputTable());
+      auto n = spill_->BoundRows(columns, begin, count, selection, large_table_reserve_ && LargeInputTable());
+      if (LongTextWaits()) n = 0;
       if (n < (selection ? selection->size() : count)) {
         // Scan views and selection indices live until Next on this context.
         // Consume the tail after a flush without advancing the scan cursor.
@@ -2307,7 +2344,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     // Then partitions may start below, and they depend on this.
     if (!groups_.empty() && groups_[index].state && groups_[index].state->size() > GroupsForPartitions() && InOrder(*groups_[index].state)) (void)OutOfOrder();
     const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows)
-                                 : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
+                                 : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows, has_variable_groups_ ? spill_->input_bytes : 0) : 0;
     if (spillable && radix_active_.load(std::memory_order_acquire) && radix_->WorkerLocalFlushed(index) && groups_[index].state)
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     std::optional<GroupState::CollectedRoom> collected;
@@ -2900,6 +2937,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::optional<ProfileScope> work_phase;
     if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
       scan_work.runtime_filters = runtime_filters_;
+      scan_work.any_key = TestsInVain(local);
       scan_work.fused_reduction = false;
       scan_work.filter_plan = plan_.get();
       scan_work.scratch = &local.scratch;
@@ -2915,6 +2953,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       scan->Input(next.rows - next.hidden);
       if (output_->filter_op) scan->Output(next.rows - next.hidden);
     }
+    local.CountKeys(scan_work);
     if (next.status == ScanStatus::Skipped) {
       if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
       remaining -= std::min(remaining, next.rows);
@@ -3074,6 +3113,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     KernelScratch scratch;
     std::pmr::vector<uint32_t> selection, payload_rows;
     double filter_bytes = 0;  // The texts that a scan built to test a row of its last filter batch.
+    uint64_t keys_tested = 0, keys_left_out = 0;  // See ScanWork.
+    void CountKeys(ScanWork& work) { keys_tested += std::exchange(work.keys_tested, 0), keys_left_out += std::exchange(work.keys_left_out, 0); }
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
     std::pmr::vector<std::pmr::vector<std::pmr::string>> collection_blocks;
@@ -3124,6 +3165,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       seen[value->column] = true;
       return true;
     });
+  }
+  // Whether nearly all rows of a scan pass the filters of a join that can do without them.
+  bool TestsInVain(const Local& local) const {
+    return join_filters_ && join_filters_->trial_rows && local.keys_tested >= *join_filters_->trial_rows && local.keys_left_out < local.keys_tested / 8;
   }
   // Whether the next step takes small batches as one, and there is memory for it.
   bool GathersRows() const {
@@ -3746,6 +3791,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {},
                                                        large_table_reserve_ && LargeInputTable());
+    if (spillable && LongTextWaits()) count = 0;
     if (count && texts_ && plan_->aggregate) count = RowsInShare(index, *current_, position_, count);
     const bool whole = !position_ && count == current_->num_rows();
     if (unbound_ && (!whole || KeepsRows() || !GathersFreely())) {
@@ -4875,6 +4921,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return has_variable_groups_ ? used >= free / 3 : used >= free / 2;
   }
 
+  // Whether sets of texts have to go to disk before the next rows come. There was a text longer than a slice of rows may be, so nobody
+  // knows how long the next ones are. Then the sets may have only the share that leaves three quarters of the memory to one text. What stays after a
+  // write can be more than that with many counts, such as their tables of short texts. So no text waits for a write that gives nothing back.
+  bool LongTextWaits() const {
+    return distinct_ && has_variable_groups_ && distinct_->Asks() && spill_->oversized_keys.load(std::memory_order_relaxed) && distinct_->HasRows() &&
+        DistinctMemoryPressure();
+  }
+
   // Whether the sets of distinct values, and the groups beside them, have to go to disk after this batch of a context.
   // `set_growth` is what the context can take for the sets with the next one.
   bool SetsMustSpill(size_t index, uint64_t set_growth) {
@@ -4883,6 +4937,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (!groups_.empty() && groups_[index].state && groups_[index].state->size()) more = groups_[index].state->GrowthBytes(spill_->input_rows);
     spill_->next_growth[index] = more.value_or(0) + set_growth;
     if (!DistinctMemoryPressure()) return false;
+    if (LongTextWaits()) return true;
     // If the sets ask before they grow, they can have all but what stays free, and what all contexts can take without asking
     // with their next batches.
     return !more || !distinct_->Asks() || !distinct_->KeepRoomForNextBatches(spill_->GrowthToCome());
@@ -6133,6 +6188,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           ++spill.distinct_flush_op;
         }
         spill.distinct_flush_op = 0;
+        NumericPartitionHooks().set_writes.fetch_add(1, std::memory_order_relaxed);
         if (!eof_) distinct_->ResetAfterSpill();
         else distinct_.reset();
       }
@@ -7476,11 +7532,10 @@ struct ProbeKey {
   const Input* input;
   size_t column;
 };
-// Follows a probe key through projections and left-side join outputs to the scan or the host's source that
-// gives it. Removing a row early must preserve every expression that would have run on that row.
-std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
-  const JoinChild* probe = &join.left;
-  auto column = join.left_keys[key];
+// Follows a key of one side of a join through projections and left-side join outputs to the scan or the host's
+// source that gives it. Removing a row early must preserve every expression that would have run on that row.
+std::optional<ProbeKey> FindProbeKey(const JoinChild& side, size_t column) {
+  const JoinChild* probe = &side;
   for (;;) {
     const auto& plan = *probe->plan;
     if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) return {};
@@ -7504,11 +7559,11 @@ std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
     probe = &nested->left;
   }
 }
-std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
-  if (!CanFilterProbe(join.type)) return {};
+// The filters by key for the scan below one side of a join, whose rows can go if the other side does not have their keys.
+std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinChild& side, std::span<const size_t> keys) {
   std::shared_ptr<JoinFilters> filters;
-  for (size_t k = 0; k < join.left_keys.size(); ++k) {
-    const auto found = FindProbeKey(join, k);
+  for (size_t k = 0; k < keys.size(); ++k) {
+    const auto found = FindProbeKey(side, keys[k]);
     if (!found || !found->input->scan) continue;
     if (!filters) {
       filters = std::make_shared<JoinFilters>();
@@ -7522,7 +7577,7 @@ JoinBounds BindSourceBounds(const JoinPlan& join) {
   JoinBounds out;
   if (!CanFilterProbe(join.type)) return out;
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
-    const auto found = FindProbeKey(join, k);
+    const auto found = FindProbeKey(join.left, join.left_keys[k]);
     if (!found || !found->input->bounds) continue;
     // The table of a host only hears of keys that are compared as one of these.
     const auto& type = join.left.plan->values[join.left_keys[k]]->type;
@@ -9081,7 +9136,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       right->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
     }
     auto built = std::make_shared<std::atomic<bool>>(false);
-    auto probe_filters = BindRuntimeFilters(*join);
+    auto probe_filters = CanFilterProbe(join->type) ? BindRuntimeFilters(join->left, join->left_keys) : nullptr;
     if (probe_filters) probe_filters->downstream = filters;
     // A shared part does not wait for the join.
     const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
@@ -9120,9 +9175,16 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       }
     }
     const auto right_begin = stages.size();
-    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices, std::move(right_waiting));
+    const auto right_filters = left_first ? BindRuntimeFilters(join->right, join->right_keys) : nullptr;
+    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, right_filters, choices, std::move(right_waiting));
     if (left_first) {
       bool waits = false;
+      if (right_filters) {
+        right_filters->trial_rows = FewRows().trial;
+        const auto time = FindProbeKey(join->right, join->asof->right_time);
+        left_first->Fill(right_filters, time && time->input->scan == right_filters->scan ? std::optional(time->column) : std::nullopt);
+        stages[right_begin].build_gates.push_back(left_first->gate());
+      }
       for (const auto& stage : std::span(stages).subspan(right_begin)) {
         waits |= std::ranges::find(stage.build_gates, left_first->gate()) != stage.build_gates.end();
         left_first->ScanReads(stage.waits_for);
