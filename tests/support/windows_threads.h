@@ -71,8 +71,12 @@ inline std::string WindowsStacks() {
   std::string out;
   for (const auto& thread : WindowsThreads().value_or(std::vector<WindowsThread>{})) {
     if (thread.id == GetCurrentThreadId()) continue;
-    const auto handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, thread.id);
+    const auto handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, thread.id);
     if (!handle) continue;
+    if (GetProcessIdOfThread(handle) != GetCurrentProcessId()) {  // The thread has ended, and another program has its number now.
+      CloseHandle(handle);
+      continue;
+    }
     std::array<DWORD64, 64> frames;
     std::size_t count = 0;
     // While it stands still it can hold a lock of the heap. So nothing here may ask for memory.
@@ -80,15 +84,24 @@ inline std::string WindowsStacks() {
       CONTEXT context{};
       context.ContextFlags = CONTEXT_FULL;
       if (GetThreadContext(handle, &context)) {
-        while (count < frames.size() && context.Rip) {
-          frames[count++] = context.Rip;
+#if defined(_M_ARM64)
+        auto& at = context.Pc;
+#else
+        auto& at = context.Rip;
+#endif
+        while (count < frames.size() && at) {
+          frames[count++] = at;
           DWORD64 base = 0, frame = 0;
           void* data = nullptr;
-          if (const auto function = RtlLookupFunctionEntry(context.Rip, &base, nullptr)) {
-            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context, &data, &frame, nullptr);
-          } else {  // It has changed nothing on the stack, so the address to return to is on top.
-            context.Rip = *reinterpret_cast<const DWORD64*>(context.Rsp);
+          if (const auto function = RtlLookupFunctionEntry(at, &base, nullptr)) {
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, at, function, &context, &data, &frame, nullptr);
+          } else {  // It has changed nothing on the stack, so the address to return to is where the call has put it.
+#if defined(_M_ARM64)
+            at = context.Lr;
+#else
+            at = *reinterpret_cast<const DWORD64*>(context.Rsp);
             context.Rsp += sizeof(DWORD64);
+#endif
           }
         }
       }
