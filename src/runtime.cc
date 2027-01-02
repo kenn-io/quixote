@@ -1929,6 +1929,7 @@ SourceWake PollLease::MakeWake(std::shared_ptr<PollLease> lease) noexcept {
 
 void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept {
   if (!lease) return;
+  if (before_retire) before_retire();
   uint8_t s = lease->state.load(std::memory_order_acquire);
   while (s != PollLease::kDone && s != PollLease::kWoken && s != PollLease::kAbandoned) {
     if (lease->state.compare_exchange_weak(s, PollLease::kDone, std::memory_order_acq_rel,
