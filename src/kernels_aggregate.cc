@@ -294,7 +294,7 @@ bool ConditionalCount(const BoundExpr& branch, std::span<const Column> input,
   if (branch.op != Op::IfElse || !branch.left || !branch.right || !branch.otherwise) return false;
   if (branch.right->op != Op::Literal || branch.otherwise->op != Op::TypedNull) return false;
   PredicateMask predicate;
-  if (!predicate.Bind(*branch.left, input, begin, count)) return false;
+  if (!predicate.Bind(*branch.left, input, begin, selection ? selection->size() : count)) return false;
   uint64_t hits = 0;
   if (selection) {
     const auto& sel = *selection;

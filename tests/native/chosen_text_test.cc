@@ -245,6 +245,31 @@ void TextsOfATableAreLookedUp() {
   }
   std::filesystem::remove_all(dir);
 }
+// If a condition or an earlier arm of a CASE leaves a few rows, they are compared sooner than all entries of the dictionary. So nobody looks there.
+void FewRowsAreComparedByTheirTexts() {
+  const auto dir = MakeTestDirectory("quixote-few-rows");
+  const auto path = (dir / "texts.parquet").string();
+  Session session(MakeTestRuntime({1, 1, 128 << 20}), 64 << 20);
+  const auto rows = RandomRows(3000, 150, 5);
+  WriteParquet(InMemory(session, rows), path);
+  session.RegisterQuery("file", ScanParquet(session, path));
+  const auto ask = [&](const std::string& sql, const auto& counts) {
+    session.Execute("CREATE OR REPLACE TABLE stored AS SELECT * FROM file");
+    const auto want = std::ranges::count_if(rows, counts);
+    const auto before = detail::TextsLookedUp().load();
+    if (const auto got = Lines(session.Sql(sql).Collect()); got != std::vector{std::to_string(want) + "|"}) throw std::runtime_error(sql + ": " + got.at(0));
+    return detail::TextsLookedUp().load() != before;
+  };
+  const auto text = *std::ranges::find_if(rows, [](const Row& r) { return r.id % 100 == 0 && r.s && r.s->starts_with("text"); })->s;
+  const auto is = [&](const Row& r) { return r.s == text; };
+  const std::string one = "count(CASE WHEN s = '" + text + "' THEN 1 END) AS n FROM stored";
+  const auto two = [&](const std::string& first) { return "SELECT sum(CASE WHEN " + first + " THEN 0 WHEN s = '" + text + "' THEN 1 ELSE 0 END)::BIGINT AS n FROM stored"; };
+  CHECK(ask("SELECT " + one, is));
+  CHECK(!ask("SELECT " + one + " WHERE id % 100 = 0", [&](const Row& r) { return is(r) && r.id % 100 == 0; }));
+  CHECK(ask(two("id < 100"), [&](const Row& r) { return is(r) && r.id >= 100; }));
+  CHECK(!ask(two("id >= 30"), [&](const Row& r) { return is(r) && r.id < 30; }));
+  std::filesystem::remove_all(dir);
+}
 }  // namespace
 
 int main() {
@@ -253,5 +278,6 @@ int main() {
   RUN(NumbersAreHandedOn());
   RUN(TextsOfAFileAreLookedUp());
   RUN(TextsOfATableAreLookedUp());
+  RUN(FewRowsAreComparedByTheirTexts());
   RUN(AnErrorInTheCondition());
 }
