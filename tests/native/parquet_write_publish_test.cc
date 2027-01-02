@@ -47,11 +47,11 @@ bool Fails(int error) {
 }
 }  // namespace
 extern "C" {
-int link(const char* from, const char* to) { return Fails(link_fails) ? -1 : linkat(AT_FDCWD, from, AT_FDCWD, to, 0); }
+int linkat(int a, const char* from, int b, const char* to, int flags) { return Fails(link_fails) ? -1 : REAL(linkat, a, from, b, to, flags); }
 int fchown(int file, uid_t user, gid_t group) { return Fails(group_fails) ? -1 : REAL(fchown, file, user, group); }
 int fchmod(int file, mode_t mode) { return Fails(mode_fails) ? -1 : REAL(fchmod, file, mode); }
 #if defined(__APPLE__)
-int renamex_np(const char* from, const char* to, unsigned flags) { return Fails(new_name_fails) ? -1 : REAL(renamex_np, from, to, flags); }
+int renameatx_np(int a, const char* from, int b, const char* to, unsigned flags) { return Fails(new_name_fails) ? -1 : REAL(renameatx_np, a, from, b, to, flags); }
 #else
 ssize_t fgetxattr(int file, const char* name, void* value, size_t size) {
   if (before_acl) std::exchange(before_acl, {})();

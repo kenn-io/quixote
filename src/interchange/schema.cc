@@ -250,7 +250,8 @@ Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread) {
       auto type = TypeName(column);
       auto why = "cannot read the Arrow column '" + name + "'" + (column->n_children ? " of type " + type : "") + ": " + error.what();
       others.push_back({.place = static_cast<size_t>(i), .name = name, .type = std::move(type), .why = std::move(why), .is_struct = !std::strcmp(column->format, "+s"),
-                        .no_values = !std::strcmp((column->dictionary ? column->dictionary : column)->format, "n")});
+                        .no_values = !std::strcmp((column->dictionary ? column->dictionary : column)->format, "n"),
+                        .nullable = (column->flags & ARROW_FLAG_NULLABLE) != 0});
     }
   }
   if (!others.empty() && !unread) throw EngineError(ErrorCode::NotImplemented, others.front().why);
