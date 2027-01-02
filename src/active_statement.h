@@ -50,7 +50,8 @@ class ActiveStatement {
  public:
   // Comes before the text is parsed and before the snapshot of the catalog that the statement reads. Throws if
   // the session or the runtime is closed. Each statement of a script is part of `script`.
-  explicit ActiveStatement(const Session& session, const ActiveStatement* script = nullptr);
+  explicit ActiveStatement(const Session& session, const ActiveStatement* script = nullptr,
+                           const CancelToken& extra = {});
   ~ActiveStatement();
   ActiveStatement(const ActiveStatement&) = delete;
   ActiveStatement& operator=(const ActiveStatement&) = delete;
@@ -136,6 +137,7 @@ class ActiveStatement {
   CancelSource cancel_;
   const BindContext context_;
   CancelCallback with_outer_;
+  CancelCallback with_extra_;
   const ActiveStatement* const asked_by_;  // The statement whose question to the host this one helps to answer.
   mutable StatementReads* reads_ = nullptr;
   mutable bool reads_alone_ = false;

@@ -6642,12 +6642,11 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     out.profile = false;  // A statement that returns no rows has no place for one, and it would take memory beside the limit.
     return out;
   };
-  auto collect = [&](const Query& q, const ExecutionOptions& opts, bool stored = false) -> Table {
+  auto collect = [&](const Query& q, ExecutionOptions opts, bool stored = false) -> Table {
     check_cancelled();
+    opts.cancel = active.token();
     auto running = detail::QueryAccess::StartCollect(q, opts, stored);
     error_stands = true;
-    // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
-    const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) {
       running.Cancel();
       (void)running.Finish();
@@ -6686,7 +6685,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
           return detail::InvokeResult::Ready;
         }, detail::RuntimeAccess::MemoryLimit(binding, rest().memory_limit), {},
         std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})),
-        {}, false, {}, SIZE_MAX, nullptr, 0, false, options.tag);
+        {}, false, {}, SIZE_MAX, nullptr, 0, false, options.tag, true, active.token());
     // `make` can use what is on the stack of the caller, so nothing may still run after an exception.
     struct Drain {
       detail::QueryState& query;
@@ -6698,7 +6697,6 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     {
       const Drain drain{*running};
       error_stands = true;
-      const auto on_cancel = active.token().OnCancel([running] { running->Cancel(); });
       if (cancelled()) running->Cancel();
       running->Wait();
       error_stands = false;
@@ -6928,9 +6926,10 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       for (const auto& col : cp->bloom_filter_columns)
         write_options.bloom_filter_columns.push_back(schema.fields[StoredColumn(schema, col, taken, "COPY", cp->pos)].name);
     }
-    auto running = hooks.write(planned, cp->path, write_options, options, cancelled);
+    ExecutionOptions copy_opts = options;
+    copy_opts.cancel = active.token();
+    auto running = hooks.write(planned, cp->path, write_options, copy_opts, cancelled);
     error_stands = true;
-    const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
     (void)running.Finish();
     return {std::nullopt, -1};
@@ -6943,7 +6942,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
                                      const std::map<std::string, Query>& tables, const ExecutionOptions& options,
                                      const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                      const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
-  detail::ActiveStatement statement(session, script);
+  detail::ActiveStatement statement(session, script, script ? CancelToken{} : options.cancel);
   const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
   const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
@@ -6976,7 +6975,7 @@ SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const 
                                  const ExecutionOptions& options, const TableResolver& resolver, const ParamValues& params) {
   // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
   // one or between two of them counts.
-  const detail::ActiveStatement script(session);
+  const detail::ActiveStatement script(session, nullptr, options.cancel);
   const auto statements = ParseScript(text, HostAggregatesOf(session));
   if (statements.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
   if (!params.empty()) {

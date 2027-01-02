@@ -36,26 +36,31 @@ void ActiveStatements::CancelLocked(const SessionState* session, CancelledTokens
     if (!session || s->session_ == session) s->cancel_.Cancel(to_tell);
 }
 
-ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* script)
+ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* script, const CancelToken& extra)
     : all_(RuntimeAccess::Statements(session)), session_(RuntimeAccess::State(session)),
-      cancel_(OuterToken(script) ? *OuterToken(script) : CancelToken{}),
+      cancel_(OuterToken(script) ? *OuterToken(script) : extra,
+              OuterToken(script) ? extra : CancelToken{}),
       context_(session, cancel_.token()), asked_by_(asking_host) {
   // A thread that no longer exists can have held the lock below when the process forked.
   if (RuntimeAccess::IsForkedChild(session))
     throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
   (void)StatementCancelled();  // before it is needed
-  // The token counts as cancelled as soon as the outer one is. This is for its callbacks.
-  if (const auto* outer = OuterToken(script))
-    with_outer_ = outer->OnCancel([this] {
-      CancelledTokens to_tell;
-      cancel_.Cancel(to_tell);
-      to_tell.Tell();
-    });
+  // The token counts as cancelled as soon as either parent is. This is for its callbacks.
+  const auto forward = [this] {
+    CancelledTokens to_tell;
+    cancel_.Cancel(to_tell);
+    to_tell.Tell();
+  };
+  const auto* outer = OuterToken(script);
+  if (outer && CancelSource::HasSource(*outer)) with_outer_ = outer->OnCancel(forward);
+  if (CancelSource::HasSource(extra) && (!outer || !CancelSource::SameSource(*outer, extra)))
+    with_extra_ = extra.OnCancel(forward);
   std::lock_guard lock(all_.mutex_);
   // Close() cancels the outer statement and closes the session in one step. The next statement of a script says
-  // the first of these.
-  Check();
+  // the first of these. A new execution on an already-closed session reports closure before its own token.
+  if (outer && outer->cancelled()) ThrowCancelled();
   RuntimeAccess::CheckOpen(session);
+  Check();
   next_ = all_.first_;
   if (next_) next_->previous_ = this;
   all_.first_ = this;
@@ -64,8 +69,9 @@ ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* 
 
 ActiveStatement::~ActiveStatement() {
   Leave();
-  // The host can have kept a callback for longer than this. If the outer statement was cancelled and nobody has
+  // The host can have kept a callback for longer than this. If a parent token was cancelled and nobody has
   // told this one yet, nobody would after it is gone.
+  with_extra_ = {};
   with_outer_ = {};
   if (!cancelled()) return;
   CancelledTokens to_tell;
@@ -76,12 +82,15 @@ ActiveStatement::~ActiveStatement() {
 void ActiveStatement::Leave() noexcept {
   if (!listed_) return;  // Only this thread changes it.
   if (RuntimeAccess::IsForkedChild(context_.session())) return;  // see the constructor
-  std::lock_guard lock(all_.mutex_);
-  (previous_ ? previous_->next_ : all_.first_) = next_;
-  if (next_) next_->previous_ = previous_;
-  listed_ = false;
-  // Under the lock, so that nobody sees it cancelled and then not, unless the outer one is of another runtime.
-  if (!cancelled()) cancel_.End();
+  CancelledTokens to_tell;
+  {
+    std::lock_guard lock(all_.mutex_);
+    (previous_ ? previous_->next_ : all_.first_) = next_;
+    if (next_) next_->previous_ = previous_;
+    listed_ = false;
+    cancel_.End(to_tell);
+  }
+  to_tell.Tell();
 }
 
 void ActiveStatement::Finish() {
