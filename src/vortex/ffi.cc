@@ -80,37 +80,42 @@ std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> 
     std::mutex mutex;
     std::shared_ptr<const SessionHandle> current;
     std::unordered_map<std::string, FileIdentity> seen;
-    // Retired sessions stay referenced: Vortex 0.93 cannot free a session
-    // that has scanned, so releasing one would only strand its state.
-    std::vector<std::shared_ptr<const SessionHandle>> retired;
   };
   static State* const state = new State;
-  auto& [mutex, current, seen, retired] = *state;
+  auto& [mutex, current, seen] = *state;
   std::vector<std::pair<std::string, FileIdentity>> identities;
   for (const auto& path : paths)
     if (auto identity = Identify(path)) identities.emplace_back(path, *identity);
-  std::lock_guard lock(mutex);
-  bool replaced = false;
-  std::size_t unseen = 0;
-  std::unordered_set<std::string_view> batch_unseen;
-  for (const auto& [path, identity] : identities) {
-    const auto it = seen.find(path);
-    if (it != seen.end()) {
-      replaced |= !(it->second == identity);
-    } else if (batch_unseen.insert(path).second) {
-      ++unseen;
+  std::shared_ptr<const SessionHandle> retired;
+  std::shared_ptr<const SessionHandle> result;
+  {
+    std::lock_guard lock(mutex);
+    bool replaced = false;
+    std::size_t unseen = 0;
+    std::unordered_set<std::string_view> batch_unseen;
+    for (const auto& [path, identity] : identities) {
+      const auto it = seen.find(path);
+      if (it != seen.end()) {
+        replaced |= !(it->second == identity);
+      } else if (batch_unseen.insert(path).second) {
+        ++unseen;
+      }
     }
+    // Bound the paths remembered here.
+    constexpr std::size_t max_paths = 4096;
+    if (!current || replaced || (unseen > 0 && seen.size() + unseen > max_paths)) {
+      retired = std::move(current);
+      current = std::make_shared<const SessionHandle>(NewSession());
+      seen.clear();
+    }
+    for (auto& [path, identity] : identities) seen.insert_or_assign(std::move(path), identity);
+    result = current;
   }
-  // A fresh session also bounds the paths remembered here and the footers
-  // Vortex caches for them; each retired session keeps about 90 KB.
-  constexpr std::size_t max_paths = 4096;
-  if (!current || replaced || (unseen > 0 && seen.size() + unseen > max_paths)) {
-    if (current) retired.push_back(std::move(current));
-    current = std::make_shared<const SessionHandle>(NewSession());
-    seen.clear();
+  if (retired) {
+    RunVortexTasks(retired->get());
+    retired.reset();
   }
-  for (auto& [path, identity] : identities) seen.insert_or_assign(std::move(path), identity);
-  return current;
+  return result;
 }
 
 std::string LiteralPath(const std::string& path) {
@@ -134,5 +139,13 @@ SessionHandle NewSession() {
   SessionHandle session(vx_session_new());
   if (!session) throw EngineError(ErrorCode::ResourceLimit, "failed to create a Vortex session");
   return session;
+}
+
+void RunVortexTasks(const vx_session* session) noexcept {
+  if (!session) return;
+  const DtypeHandle dtype(vx_dtype_new_null());
+  ErrorSlot opened, closed;
+  if (auto* sink = vx_array_sink_open_file(session, View(std::string_view("")), dtype.get(), opened.out()))
+    vx_array_sink_close(sink, closed.out());
 }
 }  // namespace quixote::detail::vortex

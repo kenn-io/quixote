@@ -217,6 +217,7 @@ class ColumnReader {
   void AddLengths(std::span<const uint8_t> values, std::byte* to) const;
   template <class Word> void ReadValues(Word* out, int count);
   template <class Word> void CheckDecimals(const Word* values, size_t count) const;
+  template <class Word> void CheckTimes(const void* raw, size_t count) const;
   template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels,
                                          ReadBuffers& buffers);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,

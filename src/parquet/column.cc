@@ -15,6 +15,7 @@
 #endif
 #include "../task_trace.h"
 #include "decimal.h"
+#include "temporal.h"
 #include "vendor/parquet/parquet_types.h"
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
@@ -881,6 +882,26 @@ void ColumnReader::CheckDecimals(const Word* values, size_t count) const {
 }
 
 template <class Word>
+void ColumnReader::CheckTimes(const void* raw, size_t count) const {
+  if constexpr (sizeof(Word) == 4 || sizeof(Word) == 8) {
+    if (!type_.is_time() || !count) return;
+    const auto day = static_cast<uint64_t>(TicksPerDay(type_));
+    const auto* bytes = static_cast<const std::byte*>(raw);
+    bool fit = true;
+    for (size_t i = 0; i < count; ++i) {
+      Word value;
+      std::memcpy(&value, bytes + i * sizeof(Word), sizeof(Word));
+      fit &= static_cast<uint64_t>(int64_t{value}) < day;
+    }
+    if (!fit)
+      throw EngineError(ErrorCode::Invalid,
+                        "Parquet column \"" + std::string(name_) +
+                            "\" has a TIME value outside of a day (TIME values must be within a day), in file \"" +
+                            std::string(file_) + "\"");
+  }
+}
+
+template <class Word>
 void ColumnReader::ReadValues(Word* out, int count) {
   auto gather = [&](auto decode) {
     const auto* dictionary = dictionary_.data();
@@ -1203,6 +1224,7 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
   if (borrowed_ && (!nullable_ || (page_levels_ ? CanBorrow(count) : definitions_.SkipValues(count)))) {
     const auto bytes = std::size_t(count) * sizeof(Word);
     if (bytes > static_cast<std::size_t>(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
+    CheckTimes<Word>(plain_, count);
     auto values = page_.Slice(reinterpret_cast<const std::byte*>(plain_) - page_.data(), bytes);
     plain_ += bytes;
     plain_bytes_ -= bytes;
@@ -1224,6 +1246,7 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
   }
   ReadValues(decoded, present);
   CheckDecimals(decoded, present);
+  CheckTimes<Word>(decoded, present);
   if (has_nulls) SpreadValues(decoded, present, levels, valid);
   if (delta_active_ && page_left_ == count && delta_.remaining())
     Invalid("Parquet delta count disagrees with definition levels");
@@ -1349,6 +1372,7 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
       std::memcpy(valid_bits + begin / 8, &bits, (some.size() + 7) / 8);
     }
     CheckDecimals(decoded, selection.size());
+    CheckTimes<Word>(decoded, selection.size());
     page_left_ -= count;
     rows_left_ -= count;
     return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};
@@ -1451,6 +1475,7 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
     if (page_left_ == count && delta_.remaining()) Invalid("Parquet delta count disagrees with definition levels");
   }
   CheckDecimals(decoded, selection.size());
+  CheckTimes<Word>(decoded, selection.size());
   page_left_ -= count;
   rows_left_ -= count;
   return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};

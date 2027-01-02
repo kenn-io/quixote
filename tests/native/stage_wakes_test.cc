@@ -272,7 +272,7 @@ void ALongTextWaitsForMemory() {
     const auto sql = f.session.Sql("SELECT length(repeat('x', c)) AS x FROM t");
     const auto& data = QueryAccess::Data(sql);
     const auto output = std::make_shared<OutputState>();
-    auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit).invoke;
+    auto invoke = MakePipeline(data.input, data.Plan(), output, true, 2, kLimit).invoke;
     const auto ended = [&] {
       std::lock_guard lock(output->mutex);
       return output->table.has_value();
@@ -1207,7 +1207,7 @@ void LongTextsWaitForRoom() {
     const auto sql = f.session.Sql("SELECT length(repeat('x', c)) AS x FROM t WHERE c > 0");
     const auto& data = QueryAccess::Data(sql);
     const auto output = std::make_shared<OutputState>();
-    auto invoke = MakePipeline(data.input, data.plan, output, true, 2, kLimit, {}, {.spill = true}).invoke;
+    auto invoke = MakePipeline(data.input, data.Plan(), output, true, 2, kLimit, {}, {.spill = true}).invoke;
     const auto ended = [&] {
       std::lock_guard lock(output->mutex);
       return output->table.has_value();

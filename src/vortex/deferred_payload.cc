@@ -70,6 +70,10 @@ bool PredicatePositions(QueryState& query, const std::shared_ptr<BudgetState>& b
   options.row_range_end = end;
   options.ordered = true;
   auto partition = source.Scan(options);
+  if (!partition) {
+    RunVortexTasks(session.get());
+    return true;
+  }
   ErrorSlot error;
   while (partition) {
     if (query.IsTerminal()) return false;

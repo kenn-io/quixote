@@ -386,6 +386,10 @@ struct RuntimeState : MemoryObserver {
   // the host can own a stream, whose destructor takes the lock.
   void FailLocked(QueryState& query, std::exception_ptr&& error) noexcept {
     if (query.phase_ == QueryState::Phase::Done || query.phase_ == QueryState::Phase::Finalizing) return;
+    if (query.published_.load(std::memory_order_acquire)) {
+      StopLocked(query);
+      return;
+    }
     if (!query.error_) query.error_ = std::move(error);
     StopLocked(query);
     query.hook_needed_ = true;
@@ -1319,7 +1323,8 @@ struct RuntimeState : MemoryObserver {
         try { cleanup->profiler->Seal(); }
         catch (...) {
           std::lock_guard lock(mutex);
-          if (!cleanup->error_) cleanup->error_ = std::current_exception();
+          if (!cleanup->error_ && !cleanup->published_.load(std::memory_order_acquire))
+            cleanup->error_ = std::current_exception();
         }
       }
       {

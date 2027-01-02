@@ -395,7 +395,7 @@ std::size_t ThreadsWithRoom(const QueryData& query, std::size_t threads, uint64_
 }
 
 std::optional<QueryWork> EstimateWork(const QueryData& query, double enough) {
-  const auto part = Work(enough).Of(*query.input, *query.plan);
+  const auto part = Work(enough).Of(*query.input, *query.Plan());
   return part ? std::optional(QueryWork{part->seconds, part->merges}) : std::nullopt;
 }
 }  // namespace quixote::detail

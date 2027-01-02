@@ -1783,10 +1783,12 @@ class Writer final : public QuerySink {
       }
       std::unique_lock lock(mutex_);
       writing_ = false;
-      const bool wake = std::exchange(wait_for_chunk_, false) || written_;
+      const bool finished = written_;
+      const bool wake = !finished && std::exchange(wait_for_chunk_, false);
       lock.unlock();
-      // This context goes on by itself.
-      if (wake) query.Wake();
+      // Once the file is in place, end the query without scheduling work that could allocate and fail.
+      if (finished) query.FinishOutput();
+      else if (wake) query.Wake();
     };
     // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
     if (last) query.StartPublish(index, std::move(write));
@@ -2048,6 +2050,7 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
 namespace quixote {
 void WriteParquet(const Query& query, const std::string& path, ParquetWriteOptions options, ExecutionOptions execution) {
   using namespace detail::parquet_write;
+  execution.profile = false;
   std::function<bool()> cancelled;
   if (detail::CancelSource::HasSource(execution.cancel))
     cancelled = [token = execution.cancel] { return token.cancelled(); };

@@ -24,15 +24,6 @@ void CountUntilReleased(ArrowArray& array, std::shared_ptr<std::atomic<size_t>> 
     released->release = nullptr;
   };
 }
-
-// Vortex has no threads of its own. It runs its tasks while somebody waits for the result of a call, also those that drop
-// what an aborted file holds. A file that cannot be created is such a call. It takes no other work, and leaves nothing.
-void RunVortexTasks(const vx_session* session) {
-  const DtypeHandle dtype(vx_dtype_new_null());
-  ErrorSlot opened, closed;
-  if (auto* sink = vx_array_sink_open_file(session, View(std::string_view("")), dtype.get(), opened.out()))
-    vx_array_sink_close(sink, closed.out());
-}
 }  // namespace
 
 FileSink::FileSink(const SessionHandle& session, const std::string& path, const Schema& schema, const std::string& target)

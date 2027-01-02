@@ -4,12 +4,84 @@
 // retain these representations until the output rows are known.
 #include "vortex/source.h"
 
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "file_error.h"
 #include "interchange/internal.h"
 #include "vortex/arrow_filter.h"
 
 namespace quixote::detail::vortex {
+// Read-only mapping of a local Vortex file. Using vx_data_source_new_buffer
+// avoids Vortex 0.93's MultiFileSession footer cache, whose moka table retains
+// both the cached footers and the VortexSession indefinitely.
+struct MappedFile {
+  void* data = nullptr;
+  std::size_t size = 0;
+
+  MappedFile(void* ptr, std::size_t bytes) noexcept : data(ptr), size(bytes) {}
+  MappedFile(const MappedFile&) = delete;
+  MappedFile& operator=(const MappedFile&) = delete;
+  ~MappedFile() {
+    if (data && size) ::munmap(data, size);
+  }
+};
+
 namespace {
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
+
+std::shared_ptr<const MappedFile> MapFile(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) throw FileError({errno, std::generic_category()}, path);
+  struct stat info{};
+  if (::fstat(fd, &info) != 0) {
+    const int error = errno;
+    ::close(fd);
+    throw FileError({error, std::generic_category()}, path);
+  }
+  if (S_ISDIR(info.st_mode)) {
+    ::close(fd);
+    throw FileError(std::errc::is_a_directory, "open Vortex file", path);
+  }
+  if (!S_ISREG(info.st_mode)) {
+    ::close(fd);
+    throw FileError(std::errc::invalid_argument, "open Vortex file: not a regular file", path);
+  }
+  if (info.st_size < 0) {
+    ::close(fd);
+    throw FileError(std::errc::io_error, "open Vortex file: invalid file size", path);
+  }
+  const auto size = static_cast<std::size_t>(info.st_size);
+  if (size == 0) {
+    ::close(fd);
+    return std::make_shared<MappedFile>(nullptr, 0);
+  }
+  void* mapped = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  const int error = errno;
+  ::close(fd);
+  if (mapped == MAP_FAILED) throw FileError({error, std::generic_category()}, path);
+  return std::make_shared<MappedFile>(mapped, size);
+}
+
+// Keeps the file mapping alive until every Arrow buffer exported from it is
+// released, even when a caller retains a Batch past FileSource and RangeReader.
+void PinMapping(ArrowArray& array, std::shared_ptr<const MappedFile> mapping) {
+  if (!mapping || !mapping->size || !array.release) return;
+  struct Pinned {
+    ArrowArray array;
+    std::shared_ptr<const MappedFile> mapping;
+  };
+  auto* pinned = new Pinned{array, std::move(mapping)};
+  array.private_data = pinned;
+  array.release = [](ArrowArray* released) {
+    const std::unique_ptr<Pinned> inner(static_cast<Pinned*>(released->private_data));
+    interop::Release(&inner->array);
+    released->release = nullptr;
+  };
+}
 
 // Converts each column on its own, so an unsupported column fails only when it
 // is selected, and its error names it.
@@ -37,8 +109,10 @@ std::vector<FileSource::Column> ColumnsFromDtype(const SessionHandle& session, c
 }
 }  // namespace
 
-FileSource::FileSource(DataSourceHandle source, std::string path, std::vector<Column> columns, uint64_t rows)
-    : source_(std::move(source)), path_(std::move(path)), columns_(std::move(columns)), rows_(rows) {}
+FileSource::FileSource(std::shared_ptr<const MappedFile> mapping, DataSourceHandle source, std::string path,
+                       std::vector<Column> columns, uint64_t rows)
+    : mapping_(std::move(mapping)), source_(std::move(source)), path_(std::move(path)),
+      columns_(std::move(columns)), rows_(rows) {}
 
 const FileSource::Column* FileSource::Find(const std::string& name) const noexcept {
   for (const auto& column : columns_)
@@ -60,10 +134,11 @@ Schema FileSource::schema() const {
 }
 
 FileSource FileSource::Open(const SessionHandle& session, const std::string& path) {
-  const vx_view view = View(path);
-  const vx_data_source_options options{&view, 1};
+  auto mapping = MapFile(path);
+  static const unsigned char empty_placeholder = 0;
+  const void* buffer = mapping->size ? mapping->data : &empty_placeholder;
   ErrorSlot error;
-  DataSourceHandle source(vx_data_source_new(session.get(), &options, error.out()));
+  DataSourceHandle source(vx_data_source_new_buffer(session.get(), buffer, mapping->size, error.out()));
   error.Check("open Vortex file " + Quoted(path), ErrorCode::IO);
   if (!source) throw EngineError(ErrorCode::IO, "open Vortex file " + Quoted(path) + ": no data source");
   DtypeHandle dtype(vx_data_source_dtype(source.get()));
@@ -73,7 +148,7 @@ FileSource FileSource::Open(const SessionHandle& session, const std::string& pat
   vx_data_source_get_row_count(source.get(), &rows);
   if (rows.type != VX_ESTIMATE_EXACT)
     throw EngineError(ErrorCode::Invalid, "Vortex file has no exact row count: " + path);
-  return FileSource(std::move(source), path, std::move(columns), rows.estimate);
+  return FileSource(std::move(mapping), std::move(source), path, std::move(columns), rows.estimate);
 }
 
 PartitionHandle FileSource::Scan(const vx_scan_options& options) const {
@@ -92,7 +167,7 @@ PartitionHandle FileSource::Scan(const vx_scan_options& options) const {
 RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
                          std::span<const std::string> columns, uint64_t begin, uint64_t end,
                          std::optional<std::span<const uint64_t>> rows, const vx_expression* filter)
-    : path_(source.path()) {
+    : mapping_(source.mapping()), path_(source.path()) {
   if (begin > end || end > source.rows())
     throw EngineError(ErrorCode::Internal, "invalid Vortex row range for " + Quoted(path_));
   if (rows) {
@@ -122,7 +197,10 @@ RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
   // Row range [0, 0) means "no limit" to Vortex; an empty range reads nothing.
   if (begin == end) return;
   auto partition = source.Scan(options);
-  if (!partition) return;
+  if (!partition) {
+    RunVortexTasks(session.get());
+    return;
+  }
   ErrorSlot error;
   // Consumes the partition, including on failure.
   if (vx_partition_scan_arrow(session.get(), partition.release(), &stream_, error.out()) != 0)
@@ -135,13 +213,14 @@ RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
 }
 
 RangeReader::RangeReader(RangeReader&& other) noexcept
-    : path_(std::move(other.path_)), stream_(std::exchange(other.stream_, {})),
-      schema_(std::exchange(other.schema_, {})) {}
+    : mapping_(std::move(other.mapping_)), path_(std::move(other.path_)),
+      stream_(std::exchange(other.stream_, {})), schema_(std::exchange(other.schema_, {})) {}
 
 RangeReader& RangeReader::operator=(RangeReader&& other) noexcept {
   if (this != &other) {
     interop::Release(&schema_);
     interop::Release(&stream_);
+    mapping_ = std::move(other.mapping_);
     path_ = std::move(other.path_);
     stream_ = std::exchange(other.stream_, {});
     schema_ = std::exchange(other.schema_, {});
@@ -170,6 +249,7 @@ std::optional<Batch> RangeReader::Next(uint64_t max_converted_bytes, ArrowFilter
       return std::nullopt;
     }
     if (array.value.length == 0) continue;
+    PinMapping(array.value, mapping_);
     auto schema = schema_;
     if (strings) strings->Project(schema, array.value);
     if (!interop::NeedsNormalize(&schema)) return interop::ReadArray(&schema, &array.value);

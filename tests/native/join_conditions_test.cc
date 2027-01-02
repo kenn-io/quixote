@@ -182,7 +182,7 @@ void WhichStageTakesIt(const Session& session) {
     for (const auto type : {JoinType::LeftSemi, JoinType::Left}) {
       const auto query = side.Join(b, {"k"}, {"l"}, type, x);
       const auto& data = detail::QueryAccess::Data(query);
-      detail::JoinChild root{data.input, data.plan};
+      detail::JoinChild root{data.input, data.Plan()};
       std::vector<detail::SharedProducer> none;
       detail::FilterBelowJoins(root, none);
       detail::LeaveKeysOut(root, none, 1, 64 << 20);
@@ -220,7 +220,7 @@ void AlsoInRecursions(Session& session) {
   const auto join_of = [&](const Expr& condition) {
     const auto query = session.Sql("SELECT * FROM ra").Join(session.Sql("SELECT * FROM rb"), {"k"}, {"l"}, JoinType::Left, condition);
     const auto& data = detail::QueryAccess::Data(query);
-    return detail::JoinChild{data.input, data.plan};
+    return detail::JoinChild{data.input, data.Plan()};
   };
   const auto tested = [](const detail::JoinChild& part) { return part.input->join->filter.has_value(); };
   for (const auto& condition : {Col("x").Less(Lit(int64_t{10})), Col("y").Less(Lit(int64_t{35}))}) {

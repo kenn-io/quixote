@@ -2,6 +2,7 @@
 #pragma once
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include "join.h"
 
 namespace quixote::detail {
@@ -41,6 +42,19 @@ struct SourceReplay {
   std::atomic<bool> claimed_{false}, cancelled_{false};
 };
 
+// One step in a chain of deferred filters. Stores only this step's predicates and shares the
+// base stage across the chain so N chained filters use O(N) memory instead of copying all prior
+// predicates at every step.
+struct DeferredFilter {
+  std::shared_ptr<const BoundPlan> base;
+  std::vector<Expr> exprs;
+  std::vector<std::shared_ptr<const BoundExpr>> bound;
+  bool non_throwing = false;
+  bool has_predicates = false;
+  mutable std::once_flag once;
+  mutable std::shared_ptr<const BoundPlan> materialized;
+};
+
 // Keep logical parents as well as the eagerly bound, fused physical plan.
 // A unary operator only needs rebinding when its input becomes a replay.
 struct QueryData {
@@ -57,9 +71,16 @@ struct QueryData {
   // The columns that its Arrow data have besides. SQL has names for them. A query over this one has not.
   std::shared_ptr<const std::vector<UnreadColumn>> unread = {};
   std::shared_ptr<const SourceTexts> texts = JoinTexts(left ? left->texts : nullptr, right ? right->texts : nullptr);
+  std::shared_ptr<const DeferredFilter> filter = {};
   // A recursion has its seed on the left, no right side and nothing to bind.
-  bool IsRecursion() const { return left && !right && !bind; }
+  bool IsRecursion() const { return input && input->iterate && left && !right && !bind && !filter; }
+  // Stage properties that a filter does not change (schema, upstream, sort/limit/aggregate/values).
+  const BoundPlan& StageShape() const { return filter ? *filter->base : *plan; }
+  // Full bound plan, materializing a deferred filter chain once in O(chain).
+  const std::shared_ptr<const BoundPlan>& Plan() const;
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
+  static std::shared_ptr<QueryData> DeriveFilter(std::shared_ptr<const QueryData> parent,
+                                                 std::vector<Expr> predicates);
 };
 
 // Fewer rows are not worth another thread, which has to be woken for them.

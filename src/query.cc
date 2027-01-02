@@ -435,22 +435,23 @@ std::size_t InputContexts(const QueryData& data, const ExecutionOptions& options
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
   // Tests want contexts that race, also those that find nothing to do.
   const bool in_tests = RowsPerContext() != kRowsPerContext;
+  const auto& plan = *data.Plan();
   // If the rows go to a caller or a file, one thread can have the next batch ready while the other waits.
-  if (!in_tests && HasNoWorkForRows(*data.input, *data.plan)) contexts = std::min<std::size_t>(contexts, collect ? 1 : 2);
+  if (!in_tests && HasNoWorkForRows(*data.input, plan)) contexts = std::min<std::size_t>(contexts, collect ? 1 : 2);
   if (contexts == 1) return contexts;
   const auto enough = [&](uint64_t rows, uint64_t rows_per_context) {
     return std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / rows_per_context + (rows % rows_per_context != 0)));
   };
   if (data.input->table) {
-    const auto rows = MostRows(*data.plan, *data.input->table);
+    const auto rows = MostRows(plan, *data.input->table);
     return rows ? enough(*rows, RowsPerContext()) : contexts;
   }
-  if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
+  if (const auto limits = RowLimits(contexts).Of(*data.input, plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();
     if (!in_tests) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
     const auto busy = std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
     if (in_tests || busy == 1) return busy;
-    const auto arms = UnionThreads().Of(*data.input, *data.plan);
+    const auto arms = UnionThreads().Of(*data.input, plan);
     return arms && arms->changes ? std::min(busy, arms->Threads()) : busy;
   }
   return contexts;
@@ -550,7 +551,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   execution->output = std::make_shared<OutputState>();
   if (stored) execution->output->stored = std::make_shared<StoredNumbers>();
   if (!collect) {
-    execution->schema = data.plan->schema;
+    execution->schema = data.StageShape().schema;
     execution->output->may_stop = OutputState::kCaller;
   }
   if (options.profile) execution->StartProfile(data.binding, contexts, counts.seconds);
@@ -593,12 +594,12 @@ Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(da
 
 Query Query::Filter(Expr predicate) const {
   detail::CheckRepeats(std::span(&predicate, 1));
-  return Query(detail::QueryData::Derive(data_, [predicate = std::move(predicate)](const auto& plan) {
-    return detail::BindFilter(plan, predicate);
-  }));
+  std::vector<Expr> predicates;
+  predicates.push_back(std::move(predicate));
+  return Query(detail::QueryData::DeriveFilter(data_, std::move(predicates)));
 }
 Query detail::QueryAccess::Filter(const Query& query, std::vector<Expr> predicates) {
-  return Query(QueryData::Derive(query.data_, [predicates = std::move(predicates)](const auto& plan) { return BindFilter(plan, predicates); }));
+  return Query(QueryData::DeriveFilter(query.data_, std::move(predicates)));
 }
 Query Query::Select(std::vector<Expr> expressions) const {
   detail::CheckRepeats(expressions);
@@ -618,7 +619,7 @@ std::shared_ptr<const detail::QueryData> Joined(const std::shared_ptr<const deta
                                                 const std::function<std::shared_ptr<const detail::JoinPlan>(detail::JoinChild, detail::JoinChild)>& bind) {
   if (left->binding.session != right->binding.session)
     throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  auto join = bind({left->input, left->plan}, {right->input, right->plan});
+  auto join = bind({left->input, left->Plan()}, {right->input, right->Plan()});
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   return std::make_shared<detail::QueryData>(left->binding, std::move(input), std::move(plan), left, right);
@@ -766,14 +767,14 @@ Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std
                       std::move(aggregates), std::move(range), std::move(held_until)).Select(std::move(outputs));
   }
   // A step of its own, because the planner may bind the right input again on rows that it shares.
-  auto inputs = detail::BindRangeInputs(*right.data_->plan, right_keys, right_time, aggregates, range, held_until);
+  auto inputs = detail::BindRangeInputs(*right.data_->Plan(), right_keys, right_time, aggregates, range, held_until);
   const auto read = detail::QueryData::Derive(right.data_, [=](const detail::BoundPlan& plan) {
     return detail::BindRangeInputs(plan, right_keys, right_time, aggregates, range, held_until).plan;
   });
   // The results come after the columns of the left rows. The join finds the least or greatest of nested values by keys.
-  detail::NestedKeys nested(left.data_->plan->schema.fields.size());
+  detail::NestedKeys nested(left.data_->StageShape().schema.fields.size());
   nested.insert(nested.end(), inputs.nested.begin(), inputs.nested.end());
-  auto join = detail::BindWindowJoin({left.data_->input, left.data_->plan}, {read->input, read->plan}, std::move(left_keys),
+  auto join = detail::BindWindowJoin({left.data_->input, left.data_->Plan()}, {read->input, read->Plan()}, std::move(left_keys),
                                      std::move(left_time), moments[0], moments[1], std::move(inputs));
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
@@ -821,7 +822,11 @@ Query detail::QueryAccess::WithSeen(const Query& query, std::pair<uint32_t, uint
     return copy;
   };
   auto copy = std::make_shared<QueryData>(data);
-  copy->plan = note(note, *data.plan);
+  copy->plan = note(note, *data.Plan());
+  if (data.filter) {
+    copy->bind = [exprs = data.filter->exprs](const BoundPlan& plan) { return BindFilter(plan, exprs); };
+    copy->filter.reset();
+  }
   return Query(std::move(copy));
 }
 Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
@@ -849,14 +854,14 @@ std::optional<size_t> ColumnOfInput(const detail::BoundPlan& last, std::string_v
 bool detail::QueryAccess::HasNoNulls(const Query& query, std::string_view column) {
   const auto& fields = query.schema().fields;
   if (const auto field = std::ranges::find(fields, column, &Field::name); field != fields.end() && !field->nullable) return true;
-  const auto at = ColumnOfInput(*query.data_->plan, column);
+  const auto at = ColumnOfInput(query.data_->StageShape(), column);
   if (!at) return false;
   const auto& input = *query.data_->input;
   if (input.scan) return *at < input.schema.fields.size() && input.scan->HasNoNulls(*at);
   return input.table && std::ranges::all_of(input.table->batches(), [&](const auto& batch) { return !Columns(batch)[*at].validity.size(); });
 }
 detail::NoValues detail::QueryAccess::HasNoValues(const Query& query, std::string_view column) {
-  const auto at = ColumnOfInput(*query.data_->plan, column);
+  const auto at = ColumnOfInput(query.data_->StageShape(), column);
   const auto& input = *query.data_->input;
   if (!at || (!input.scan && !input.table) || *at >= input.schema.fields.size()) return NoValues::Unknown;
   if (input.scan) return input.scan->HasNoValues(*at);
@@ -932,7 +937,7 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
     }));
   }
   auto branches = std::make_shared<detail::SetPlan>(
-      JoinChild{data->input, data->plan}, JoinChild{other.data_->input, other.data_->plan}, kind);
+      JoinChild{data->input, data->Plan()}, JoinChild{other.data_->input, other.data_->Plan()}, kind);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(schema));
   auto input = std::make_shared<detail::Input>(std::move(schema), std::move(branches));
   return Query(std::make_shared<detail::QueryData>(data->binding, std::move(input), std::move(plan),
@@ -996,7 +1001,7 @@ Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(
   if (const auto* function = HostFunctionIn(*next.data_))
     throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot call host function '" + function->name + "'");
   auto kept = KeptParts(next.data_, *working);
-  auto iterate = std::make_shared<IteratePlan>(JoinChild{data->input, data->plan}, next.data_, std::move(working), distinct,
+  auto iterate = std::make_shared<IteratePlan>(JoinChild{data->input, data->Plan()}, next.data_, std::move(working), distinct,
                                                std::move(kept));
   auto input = std::make_shared<Input>(std::move(schema), std::move(iterate));
   return Query(std::make_shared<QueryData>(data->binding, std::move(input), std::move(plan), data));
@@ -1071,7 +1076,7 @@ Query Query::Sort(std::vector<SortKey> keys) const {
     return detail::BindSort(plan, keys);
   }));
 }
-const Schema& Query::schema() const& noexcept { return data_->plan->schema; }
+const Schema& Query::schema() const& noexcept { return data_->StageShape().schema; }
 
 namespace {
 // Writes a plan as text. A part with several readers stands in the text once for each of them. If parts
@@ -1080,7 +1085,7 @@ namespace {
 class PlanText {
  public:
   std::string Write(const detail::QueryData& query) {
-    const Part root{query.input.get(), query.plan.get()};
+    const Part root{query.input.get(), query.Plan().get()};
     Visit(*root.input);
     places_[root.input] = 1;
     for (const auto* input : std::views::reverse(order_)) {
@@ -1106,7 +1111,7 @@ class PlanText {
     };
     if (input.set_op) return parts(input.set_op->left, input.set_op->right);
     if (input.join) return parts(input.join->left, input.join->right);
-    if (input.iterate) return parts(input.iterate->seed, {input.iterate->step->input, input.iterate->step->plan});
+    if (input.iterate) return parts(input.iterate->seed, {input.iterate->step->input, input.iterate->step->Plan()});
     return {};
   }
   static std::string_view Name(const detail::Input& input) {
@@ -1340,7 +1345,7 @@ void QueryAccess::End(ResultStream& stream) {
   data.closed = true;
   data.FinishProfile();
 }
-const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
+const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->StageShape().schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
 const std::shared_ptr<const QueryData>& QueryAccess::Share(const Query& query) { return query.data_; }
 Query QueryAccess::Of(std::shared_ptr<const QueryData> data) { return Query(std::move(data)); }
@@ -1357,7 +1362,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     auto most = limit / 3 / overlap.preparation_bytes;
     // To wake 128 threads for a file with a few rows takes longer than to write it.
     size_t parts = 4096;
-    if (const auto rows = MostResultRows(*data.input, *data.plan, parts); rows && RowsPerContext() == kRowsPerContext)
+    if (const auto rows = MostResultRows(*data.input, *data.Plan(), parts); rows && RowsPerContext() == kRowsPerContext)
       most = std::min(most, Times(overlap.parts, std::max<uint64_t>(1, *rows / overlap.part_rows + (*rows % overlap.part_rows != 0))));
     preparations = std::max<uint64_t>(preparations, most);
   }
@@ -1398,7 +1403,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     if (sources) sources();
   };
   execution->query = RuntimeAccess::Start(data.binding,
-      [pipeline = std::move(pipeline.invoke), output, lazy, producers, preparations, schema = data.plan->schema,
+      [pipeline = std::move(pipeline.invoke), output, lazy, producers, preparations, schema = data.StageShape().schema,
        writer, factory = std::move(factory), before_step = std::move(overlap.before_step)](QueryState& state, std::size_t index) {
         if (before_step) before_step(*state.budget());
         if (index < producers) {

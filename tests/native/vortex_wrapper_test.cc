@@ -112,6 +112,46 @@ void RangeReadsExactRows(Session& s) {
   for (int64_t i = 0; i < 10000; ++i) CHECK(all[i] == Cell{i});
 }
 
+void BatchOutlivesSourceAndReader(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("pinned.vortex");
+  Write(Ids(s, 200).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("text")}), path);
+  Schema schema;
+  std::vector<Batch> batches;
+  {
+    const std::vector<std::string> paths{LiteralPath(path)};
+    const auto shared = SharedSession(paths);
+    auto source = FileSource::Open(*shared, paths[0]);
+    schema = source.schema();
+    const std::vector<std::string> cols{"id", "text"};
+    RangeReader reader(*shared, source, cols, 0, source.rows());
+    while (auto batch = reader.Next()) batches.push_back(std::move(*batch));
+  }
+  // Delete the backing file after closing the source and reader; exported Arrow buffers must
+  // still keep the read-only file mapping alive until the retained batches are dropped.
+  std::filesystem::remove(path);
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  CHECK(table.num_rows() == 200);
+  const auto ids = Int64s(table, 0);
+  const auto texts = Strings(table, 1);
+  CHECK(ids.front() == Cell{0} && ids.back() == Cell{199});
+  CHECK(texts.front() == std::optional<std::string>{"0"} && texts.back() == std::optional<std::string>{"199"});
+}
+
+void RepeatedPrunedScansAndFileReplacements(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("replaced.vortex");
+  Write(Ids(s, 500), path);
+  for (int64_t i = 0; i < 32; ++i) {
+    CHECK(CountRows(ScanVortex(s, path).Filter(Col("id").Equal(Lit(10000 + i)))) == 0);
+  }
+  for (int64_t round = 1; round <= 10; ++round) {
+    Write(Ids(s, 10).Select({Col("id").Add(Lit(round * 100)).Alias("id")}), path);
+    const auto got = Int64s(ScanVortex(s, path).Collect(), 0);
+    CHECK(got.size() == 10 && got.front() == Cell{round * 100} && got.back() == Cell{round * 100 + 9});
+  }
+}
+
 void ColumnSubsetAndZeroColumns(Session& s) {
   TempDir dir;
   const auto path = dir.File("ab.vortex");
@@ -346,6 +386,8 @@ int main(int argc, char** argv) {
   RUN(RoundTripAllTypes(session));
   RUN(LargeTypesBecomeOrdinary(session));
   RUN(RangeReadsExactRows(session));
+  RUN(BatchOutlivesSourceAndReader(session));
+  RUN(RepeatedPrunedScansAndFileReplacements(session));
   RUN(ColumnSubsetAndZeroColumns(session));
   RUN(ImportNormalizesDictionaryAndViews(session));
   RUN(ArrowDictionaryFilters());

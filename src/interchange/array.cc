@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
 #include "foreign.h"
+#include "stack_guard.h"
+#include "temporal.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
@@ -32,6 +34,60 @@ void CheckArray(const ArrowArray* array, int buffers, int64_t children, std::siz
   }
 }
 struct ArrayOwner { Owned<ArrowArray> array; };
+
+bool HasTime(const Type& type) {
+  CheckStack();
+  if (type.is_time()) return true;
+  if (!type.is_nested()) return false;
+  for (const auto& child : type.fields())
+    if (HasTime(child.type)) return true;
+  return false;
+}
+
+// Validate TIME values on ranges visible through every ancestor and non-null at the leaf.
+void ValidateTimes(const Field& f, const Column& c, uint64_t first, uint64_t count) {
+  CheckStack();
+  if (!count || !HasTime(f.type)) return;
+  const auto start = c.offset + first, end = start + count;
+  if (f.type.is_time()) {
+    const auto day = static_cast<uint64_t>(TicksPerDay(f.type));
+    const auto* raw = c.values.data();
+    const auto* bits = c.validity.size() ? reinterpret_cast<const uint8_t*>(c.validity.data()) : nullptr;
+    auto check = [&]<class Word>() {
+      bool fit = true;
+      for (auto row = start; row < end; ++row) {
+        if (bits && !bits::GetBit(bits, row)) continue;
+        Word value;
+        std::memcpy(&value, raw + row * sizeof(Word), sizeof(Word));
+        fit &= static_cast<uint64_t>(int64_t{value}) < day;
+      }
+      if (!fit) throw EngineError(ErrorCode::Invalid, "TIME values must be within a day");
+    };
+    if (f.type.id() == TypeId::kTime32) check.template operator()<int32_t>();
+    else check.template operator()<int64_t>();
+    return;
+  }
+  auto children = [&](uint64_t begin, uint64_t stop) {
+    if (!c.children || begin == stop) return;
+    if (f.type.has_list_offsets()) {
+      const auto lo = StringOffset(c, begin), hi = StringOffset(c, stop);
+      if (lo < 0 || hi < lo || static_cast<uint64_t>(hi) > c.children->length)
+        throw EngineError(ErrorCode::Invalid, "list offset exceeds child length");
+      ValidateTimes(f.type.fields().front(), c.children->columns.front(),
+                    static_cast<uint64_t>(lo), static_cast<uint64_t>(hi - lo));
+    } else {
+      for (size_t i = 0; i < f.type.fields().size(); ++i)
+        ValidateTimes(f.type.fields()[i], c.children->columns[i], begin, stop - begin);
+    }
+  };
+  uint64_t begin = start;
+  if (c.validity.size()) for (auto row = start; row < end; ++row) {
+    if (bits::GetBit(reinterpret_cast<const uint8_t*>(c.validity.data()), row)) continue;
+    children(begin, row);
+    begin = row + 1;
+  }
+  children(begin, end);
+}
 
 struct ExportedArray {
   explicit ExportedArray(Batch value) : batch(std::move(value)) {}
@@ -172,6 +228,8 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<vo
     columns.push_back(read(read, native_schema.fields[i].type, root ? array->children[i] : array,
                            root ? array->offset : 0, array->length));
   auto batch = (check ? MakeBatch : MakeUncheckedBatch)(budget, native_schema, array->length, columns);
+  for (std::size_t i = 0; i < native_schema.fields.size(); ++i)
+    ValidateTimes(native_schema.fields[i], columns[i], 0, static_cast<uint64_t>(array->length));
   // All fallible validation/allocation precedes the ownership move.
   owner->array.value = *array;
   array->release = nullptr;

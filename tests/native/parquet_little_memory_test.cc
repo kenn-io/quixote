@@ -148,7 +148,7 @@ void AnEndedScanHoldsNothing() {
   const auto& plan = *wanted.input->scan;
   const detail::ScanProjection both{.filtering = false, .outputs = {0, 1}};
   // The statistics say that all rows pass. So nobody reads the column, and all contexts share some values that stand for it.
-  const detail::ScanProjection passes{.filtering = true, .filters = {0}, .outputs = {1}, .predicates = wanted.plan->predicates};
+  const detail::ScanProjection passes{.filtering = true, .filters = {0}, .outputs = {1}, .predicates = wanted.Plan()->predicates};
   // The dictionaries and the statistics say all that is wanted of the values.
   detail::ScanProjection summary{.filtering = false, .outputs = {0, 1}, .scalar_reduction = true};
   summary.summaries.emplace(2, detail::SummaryNeed{.extremes = true, .count = true});

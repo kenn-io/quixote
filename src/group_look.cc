@@ -93,8 +93,9 @@ std::shared_ptr<Input> RowsOfPieces(const GroupLook& look, const std::vector<boo
 
 // Whether the only key is a column of which the metadata of a file say that.
 bool HasFewValues(const QueryData& rows, std::span<const Expr> keys) {
-  if (keys.size() != 1 || !rows.input->scan || rows.plan->upstream) return false;
-  const auto plan = BindSelect(*rows.plan, {keys.begin(), keys.end()});
+  const auto& full = rows.Plan();
+  if (keys.size() != 1 || !rows.input->scan || full->upstream) return false;
+  const auto plan = BindSelect(*full, {keys.begin(), keys.end()});
   return !plan.upstream && plan.values.front()->op == Op::Column && rows.input->scan->HasFewValues(plan.values.front()->column);
 }
 
@@ -172,7 +173,8 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
   if (input.scan && (input.scan->ReadsHostFiles() || (!input.scan->IsInMemory() && !input.scan->CanFetchPositions()))) return {};
   bool filtered = false;
   const BoundPlan* bottom = nullptr;
-  for (const auto* stage = rows->plan.get(); stage; stage = stage->upstream.get()) {
+  const auto& full = rows->Plan();
+  for (const auto* stage = full.get(); stage; stage = stage->upstream.get()) {
     if (stage->aggregate || stage->ExtendsRows() || stage->single_row || stage->row_limit || !stage->order.empty() ||
         stage->host_groups || stage->distinct != BoundPlan::Distinct::None) return {};
     filtered |= !stage->predicates.empty();
@@ -188,7 +190,7 @@ std::shared_ptr<const GroupLook> MakeGroupLook(std::shared_ptr<const QueryData> 
   auto look = std::make_shared<GroupLook>(rows, std::vector<Expr>(keys.begin(), keys.end()));
   look->all_rows = count;
   look->end = reads.end;
-  ChoosePieces(*look, input, reads.begins, ColumnsFor(input, BindSelect(*rows->plan, look->keys)));
+  ChoosePieces(*look, input, reads.begins, ColumnsFor(input, BindSelect(*full, look->keys)));
   if (look->begins.empty()) return {};
   look->filtered = filtered;
   return look;
@@ -207,7 +209,9 @@ std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
     columns.push_back((node.op == Op::Alias ? ExprAccess::Share(node.left) : key).Alias(name));
     keys.push_back(Col(name));
   }
-  const auto& [binding, input, plan] = std::tie(look.rows->binding, look.rows->input, look.rows->plan);
+  const auto& binding = look.rows->binding;
+  const auto& input = look.rows->input;
+  const auto& plan = look.rows->Plan();
   const auto wanted = ColumnsFor(*input, BindSelect(*plan, columns));
   const auto after = AfterReading(*plan, input->schema);
   const auto half = [&](size_t half) {
@@ -223,7 +227,9 @@ std::shared_ptr<const QueryData> LookQuery(const GroupLook& look) {
 static uint64_t CountedOfPiece(const GroupLook& look) { return std::max<uint64_t>(1, look.piece_rows / 4); }
 
 std::shared_ptr<const QueryData> CountQuery(const GroupLook& look) {
-  const auto& [binding, input, plan] = std::tie(look.rows->binding, look.rows->input, look.rows->plan);
+  const auto& binding = look.rows->binding;
+  const auto& input = look.rows->input;
+  const auto& plan = look.rows->Plan();
   const std::vector count{CountRows().Alias("rows")};
   auto rows = RowsOfPieces(look, ColumnsFor(*input, BindSelect(*plan, count)), CountedOfPiece(look));
   return QueryAccess::Share(QueryAccess::Of(std::make_shared<QueryData>(binding, std::move(rows), AfterReading(*plan, input->schema))).Select(count));
@@ -344,8 +350,9 @@ class TextSizes {
   const BoundPlan* bottom_;
 };
 std::optional<TextSizes> KeyTextBytes(const GroupLook& look) {
-  TextSizes out(*look.rows->input, *look.rows->plan);
-  for (const auto& key : look.keys) if (!out.Add(BindSelect(*look.rows->plan, {key}))) return {};
+  const auto& plan = *look.rows->Plan();
+  TextSizes out(*look.rows->input, plan);
+  for (const auto& key : look.keys) if (!out.Add(BindSelect(plan, {key}))) return {};
   return out;
 }
 

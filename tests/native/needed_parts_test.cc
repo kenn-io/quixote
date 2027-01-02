@@ -25,7 +25,7 @@ class Posts : public Directory {
   // The plan after the step.
   static JoinChild Planned(const Query& query) {
     const auto& data = QueryAccess::Data(query);
-    JoinChild root{data.input, data.plan};
+    JoinChild root{data.input, data.Plan()};
     std::vector<SharedProducer> producers;
     ReadNeededParts(root, producers);
     return root;

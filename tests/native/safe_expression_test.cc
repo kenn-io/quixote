@@ -39,7 +39,7 @@ Result Try(Session& session, const std::string& expression) {
   try {
     query = session.Sql("SELECT " + expression + " AS x FROM t");
   } catch (const EngineError&) { return {Outcome::NotPlanned, false, false}; }
-  const auto& plan = *QueryAccess::Data(*query).plan;
+  const auto& plan = *QueryAccess::Data(*query).Plan();
   const auto all = [&](Overflow overflow) {
     return !plan.upstream && plan.predicates.empty() &&
            std::ranges::all_of(plan.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, overflow); });
@@ -187,7 +187,7 @@ int main() {
   const auto staged = [&](const std::string& value) {
     const auto query = session.Sql("SELECT k, sum(CASE WHEN fits THEN x END) FROM (SELECT [a_i] AS k, a_i > 0 AS fits, " + value + " AS x FROM t) GROUP BY k");
     size_t stages = 0;
-    for (auto plan = QueryAccess::Data(query).plan; plan; plan = plan->upstream)
+    for (auto plan = QueryAccess::Data(query).Plan(); plan; plan = plan->upstream)
       stages += std::ranges::count(plan->values, Op::ByteLength, [](const auto& e) { return e->op; });
     return stages > 0;
   };

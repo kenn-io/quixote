@@ -125,8 +125,9 @@ class Writer final : public QuerySink {
     {
       std::lock_guard done(mutex_);
       published_ = true;
+      in_flight_ = false;
     }
-    Done(query);
+    query.FinishOutput();
   }
   void Done(QueryState& query) {
     {
@@ -189,6 +190,7 @@ SinkExecution StartWrite(const Query& query, const std::string& path, VortexWrit
 
 namespace quixote {
 void WriteVortex(const Query& query, const std::string& path, VortexWriteOptions options, ExecutionOptions execution) {
+  execution.profile = false;
   detail::vortex::StartWrite(query, path, options, execution).Finish();
 }
 

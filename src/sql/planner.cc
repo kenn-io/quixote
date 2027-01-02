@@ -1468,7 +1468,7 @@ void KeepRowsWhere(PlannerState& st, Relation& rel, const std::vector<ExprAst>& 
 
 // Whether a query forms groups, or makes its rows distinct.
 bool FormsGroups(const Query& query) {
-  for (const auto* plan = detail::QueryAccess::Data(query).plan.get(); plan; plan = plan->upstream.get())
+  for (const auto* plan = &detail::QueryAccess::Data(query).StageShape(); plan; plan = plan->upstream.get())
     if (plan->aggregate || plan->distinct != detail::BoundPlan::Distinct::None) return true;
   return false;
 }
@@ -1670,7 +1670,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
 // filters. A registered query can itself contain limits or reductions.
 const detail::BoundPlan* FilteredScan(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
-  const auto& plan = *data.plan;
+  const auto& plan = *data.Plan();
   if ((!data.input->table && !data.input->scan) || plan.upstream || plan.aggregate || plan.row_limit ||
       plan.ExtendsRows() || plan.single_row || !plan.order.empty() || plan.distinct != detail::BoundPlan::Distinct::None ||
       !std::ranges::all_of(plan.values, [](const auto& v) { return v->op == detail::Op::Column; }) ||
@@ -3688,7 +3688,7 @@ void ShareAggregateInput(Relation& inner, const Relation& outer) {
   if (!inner.key_join || !outer.key_join || !SameQuery(inner.query, inner.key_join->joined)) return;
   const auto& grouped = detail::QueryAccess::Data(outer.query);
   const auto& input = *outer.key_join;
-  if (!grouped.plan->aggregate || grouped.left.get() != &detail::QueryAccess::Data(input.joined) ||
+  if (!grouped.StageShape().aggregate || grouped.left.get() != &detail::QueryAccess::Data(input.joined) ||
       KeepsItsRows(input.dim)) return;
   std::map<std::string, std::string> names;
   if (!MatchKeyJoin(*inner.key_join, input, names)) return;
@@ -6997,6 +6997,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
         write_options.bloom_filter_columns.push_back(schema.fields[StoredColumn(schema, col, taken, "COPY", cp->pos)].name);
     }
     ExecutionOptions copy_opts = options;
+    copy_opts.profile = false;
     copy_opts.cancel = active.token();
     auto running = hooks.write(planned, cp->path, write_options, copy_opts, cancelled);
     error_stands = true;

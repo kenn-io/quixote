@@ -30,7 +30,7 @@ void SharedBranches(bool structs) {
   query = query.Select({structs ? Col("shop").StructField("size") : Col("shop"), Col("id")}).Limit(1);
 
   const auto& data = QueryAccess::Data(query);
-  const JoinChild old{data.input, data.plan};
+  const JoinChild old{data.input, data.Plan()};
   auto root = old;
   std::vector<SharedProducer> producers;
   ReadFieldsAlone(root, producers);
