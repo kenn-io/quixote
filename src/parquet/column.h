@@ -62,6 +62,10 @@ struct PageLevels {
   // Use the levels of a new page, and keep only the definitions of the events
   // to read a row for. Without lists around the leaf these are all events.
   virtual void Take() {}
+  // A page was passed by its header alone, which says how many rows it has.
+  virtual void Pass(int64_t /*rows*/) {}
+  bool taken = false;       // Whether there was a page since somebody has set this to false. It can have no value to read.
+  bool whole_rows = false;  // Whether the page ends where a row does. If not, nobody knows before the next one.
   std::pmr::vector<int16_t> definitions, repetitions;
   int16_t max_def, max_rep;
   int32_t Decode(const Page&, std::span<const uint8_t> bytes, bool v2);
@@ -87,7 +91,7 @@ class ColumnReader {
     page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
   }
   bool constant() const { return constant_.size() != 0; }
-  // False means codec suspension when decoding(), otherwise a pending input read.
+  // False means codec suspension when decoding(), otherwise a pending input read. With levels of its own, it stops after each page.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   // Reads nothing but the dictionary, with which the input has to begin, and says what is in it. For REAL and DOUBLE.
   FloatEntries ReadFloatEntries(PageInput& dictionary);
@@ -104,6 +108,11 @@ class ColumnReader {
     return !prefix_ && page_left_;
   }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
+  // Nobody needs the rest of the page. What is in it stays unchecked, as in a page that was passed.
+  void DropPage() {
+    rows_left_ -= std::exchange(page_left_, 0);
+    dropped_ = true;
+  }
   // The pages are not from the file, so a profile must not count them.
   void SetMadeUp() { made_up_ = true; }
   bool made_up() const { return made_up_; }
@@ -140,8 +149,8 @@ class ColumnReader {
     filter_rows_ = rows_left_;
   }
   // How long the next `rows` texts of the loaded page are together. The first is a limit that costs nothing. The second
-  // looks at each of them. Zero for other types, and for nested values: their reader decodes a row group before it
-  // gives the first row.
+  // looks at each of them. Zero for other types, and for nested values: their reader has decoded them already, and not
+  // many at a time.
   uint64_t MostTextBytes(uint32_t rows);
   uint64_t NextTextBytes(uint32_t rows);
   uint32_t DictionarySize() const { return dictionary_size_; }
@@ -227,6 +236,7 @@ class ColumnReader {
   std::shared_ptr<NestedReader> assembled_;
   int64_t nested_offset_ = 0;
   PageLevels* page_levels_ = nullptr;
+  bool dropped_ = false;
   int32_t expected_booleans_ = -1;
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,
                      std::optional<std::span<const uint32_t>> selection = {});

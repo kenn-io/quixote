@@ -303,17 +303,20 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
   if (page_.type == parquet_format::PageType::INDEX_PAGE) return true;
   if (trailing) Invalid("extra pages after declared Parquet leaf count");
   if (page_.type == parquet_format::PageType::DICTIONARY_PAGE && page_.skipped) return true;
-  // Flat data pages carry their logical row count in the header. A payload
+  // Data pages without lists carry their logical row count in the header, and of the others some do. A payload
   // page entirely before the first surviving row needs no body read, nor does
   // one whose indices all point at entries that the filter rejects.
   const bool indices = page_.type != parquet_format::PageType::DICTIONARY_PAGE &&
       (page_.encoding == parquet_format::Encoding::RLE_DICTIONARY ||
        page_.encoding == parquet_format::Encoding::PLAIN_DICTIONARY);
   skip_indices &= indices;
-  if (page_.num_values > 0 && (skip_indices || uint64_t(page_.num_values) <= skip_rows) &&
-      (page_.type == parquet_format::PageType::DATA_PAGE ||
-       (page_.type == parquet_format::PageType::DATA_PAGE_V2 && page_.num_rows == page_.num_values))) {
+  const bool v2 = page_.type == parquet_format::PageType::DATA_PAGE_V2;
+  const bool tells = v2 ? repeated_ ? page_.num_rows < page_.num_values : page_.num_rows == page_.num_values
+                        : page_.type == parquet_format::PageType::DATA_PAGE && !repeated_;
+  const auto rows = v2 ? page_.num_rows : page_.num_values;
+  if (tells && rows > 0 && (skip_indices || uint64_t(rows) <= skip_rows)) {
     page_.skipped = true;
+    page_.num_rows = rows;
     return true;
   }
   if (indices && dictionary_) {

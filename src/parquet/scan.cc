@@ -1469,19 +1469,6 @@ class Plan final : public ScanPlan {
     if (column.data_pages) return column.data_pages;
     return group.indexed && column.offset_index.valid(Layout(group).footer_start) ? column.offset_index.length / 18 : 0;
   }
-  // About what the values of a leaf take for a whole row group once they are decoded.
-  static double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column) {
-    const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
-    const auto& type = leaf.path.type;
-    const auto values = positive(column.values);
-    if (!type.has_byte_offsets()) return values * ValueBitWidth(type) / 8;
-    // A text in a dictionary is in the file only once. If the file does not tell how long they are together, this is a guess.
-    constexpr double kUsualText = 32;
-    const auto texts = column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes)
-        : leaf.encoding.fixed ? values * static_cast<double>(leaf.encoding.fixed_length())
-        : std::max(positive(column.uncompressed_bytes), values * kUsualText);
-    return values * type.offset_width() + texts;
-  }
   // What it takes to put a leaf of a nested column into lists and structs: for each of these around it, whether a row is there, and
   // where the items of a list begin. Each item of a page writes a place, and only the first of a row keeps it. And the levels of a
   // page say where each item belongs. The first number is for all of that while the leaf is read, the second one for what stays and

@@ -283,14 +283,17 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     return true;
   }
   if (assembled_) {
-    if (!assembled_->Prepare(input, decode_bytes)) return false;
-    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+    if (page_left_ || !rows_left_) return true;
+    if (!assembled_->Prepare(input, decode_bytes, skip_rows)) return false;
+    page_left_ = static_cast<int32_t>(assembled_->rows());
+    skipped_page_ = assembled_->skipped();
+    nested_offset_ = 0;
     return true;
   }
-  while (!page_left_) {
+  while (!page_left_ && !(page_levels_ && page_levels_->taken)) {
     if (page_levels_ && seen_data_) {
       // All events of a page can lack a value. Then nothing reads the page.
-      CheckPageEnd();
+      if (!dropped_) CheckPageEnd();
       if (!rows_left_) return true;
     }
     if (decoding_) {
@@ -320,7 +323,13 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     if (skipped_page_) {
       if (page.num_values > rows_left_) Invalid("Parquet page exceeds its declared row count");
       seen_data_ = true;
-      page_left_ = page.num_values;
+      if (page_levels_) {
+        rows_left_ -= page.num_values;
+        dropped_ = true;
+        page_levels_->Pass(page.num_rows);
+      } else {
+        page_left_ = page.num_values;
+      }
     } else LoadPage(std::move(page));
   }
   return true;
@@ -473,7 +482,10 @@ void ColumnReader::LoadPage(Page page) {
 // before transposing or publishing any subset of the page.
 uint32_t ColumnReader::CountPresent(uint32_t rows) const {
   if (!nullable_ || !rows) return rows;
-  if (page_levels_) return std::ranges::count(std::span(page_levels_->definitions).first(rows), page_levels_->max_def);
+  if (page_levels_) {
+    const auto& definitions = page_levels_->definitions;
+    return std::ranges::count(std::span(definitions).subspan(definitions.size() - page_left_, rows), page_levels_->max_def);
+  }
   auto levels = definitions_;
   if (levels.SkipValues(rows)) return rows;
   if (levels.SkipNulls(rows)) return 0;
@@ -652,7 +664,9 @@ void ColumnReader::FinishPage(Page page) {
   bool packed_levels = false;
   if (page_levels_) {
     levels_bytes = page_levels_->Decode(page, {data, page_.size()}, v2);
+    page_levels_->whole_rows = v2 && page.num_rows < page.num_values;  // See PageInput::SetRepeated().
     page_levels_->Take();
+    dropped_ = false;
     page_left_ = page_levels_->definitions.size();
     rows_left_ -= page.num_values - page_left_;
   } else if (nullable_) {
@@ -1021,7 +1035,7 @@ Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, Rea
     return {constant_, {}, 0, PrivateWidth()};
   }
   if (assembled_) {
-    if (count > page_left_) Invalid("invalid nested Parquet read count");
+    if (count > page_left_ || skipped_page_) Invalid("invalid nested Parquet read count");
     auto col = assembled_->column();
     col.offset += nested_offset_;
     nested_offset_ += count;
@@ -1195,7 +1209,13 @@ void ColumnReader::SkipFilterRows(uint32_t count, std::pmr::vector<int16_t>& lev
 
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
-  if (assembled_) { (void)Read(count, levels); return; }
+  if (assembled_) {
+    if (count > page_left_) Invalid("invalid nested Parquet read count");
+    nested_offset_ += count;
+    rows_left_ -= count;
+    page_left_ -= count;
+    return;
+  }
   // The end of a page of a nested column is checked, so its last values must be passed. See Prepare().
   if (CanSkipUnread(count) && !page_levels_) {
     rows_left_ -= count;

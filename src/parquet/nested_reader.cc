@@ -232,6 +232,7 @@ struct NestedReader::Assembly {
     size_t hidden_at;
     bool row_hidden = false;
     size_t events_read = 0;
+    int64_t values_passed = 0;
 
     // How many rows of the column have begun, and how many of these are all there.
     int64_t begun() const { return steps.front().end(); }
@@ -253,9 +254,14 @@ struct NestedReader::Assembly {
     void Drop(bool all) { for (auto& step : steps) step.Drop(all ? step.end() : step.from); }
     void Pass(int64_t rows) override {
       if (!closed) Invalid("a Parquet page was passed inside of a row");
-      steps.front().first += rows;  // None of its rows is here.
-      next_row += static_cast<uint64_t>(rows);
       taken = true;
+      next_row += static_cast<uint64_t>(rows);
+      // None of its rows is here. What is inside of a list goes on with the next number, since nobody knows how much of it there was.
+      for (auto& step : steps) {
+        step.first += rows;
+        if (step.is_list()) return;
+      }
+      values_passed += rows;
     }
 
     void MarkVisible() {
@@ -400,7 +406,6 @@ struct NestedReader::Assembly {
     if (range.values < rows || (!path.repetition && range.values != rows))
       Invalid("Parquet leaf count disagrees with row group");
     range.Validate(range.values, footer);
-    leaf.input.SetRepeated(path.repetition != 0);
     leaf.levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row);
     auto& levels = *leaf.levels;
     auto* values = &root;
@@ -472,6 +477,7 @@ struct NestedReader::Assembly {
     if (end < 0) ChooseEnd(leaf);
     if (end >= 0 && leaf.HasWhole(end)) {
       const auto left = levels.ValueOf(end) - leaf.position;
+      if (left > reader.PageRowsLeft()) throw EngineError(ErrorCode::Internal, "the values of a nested column are not where its rows are");
       if (left > 0) {
         passes ? Skip(leaf, left) : Read(leaf, left);
         if (leaf.position < levels.ValueOf(end)) return false;
@@ -494,10 +500,8 @@ struct NestedReader::Assembly {
     at_least = std::max(at_least, levels.begun());
     levels.Drop(passes);
     levels.taken = false;
-    if (!reader.Prepare(input, quantum, passes && levels.closed ? static_cast<uint64_t>(end - levels.begun()) : 0)) {
-      computing = reader.decoding();
-      return false;
-    }
+    if (!reader.Prepare(input, quantum, passes && levels.closed ? static_cast<uint64_t>(end - levels.begun()) : 0)) computing = reader.decoding();
+    leaf.position += std::exchange(levels.values_passed, 0);
     return false;
   }
 
@@ -523,6 +527,18 @@ struct NestedReader::Assembly {
   }
 };
 
+double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column) {
+  const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
+  const auto& type = leaf.path.type;
+  const auto values = positive(column.values);
+  if (!type.has_byte_offsets()) return values * ValueBitWidth(type) / 8;
+  // A text in a dictionary is in the file only once. If the file does not tell how long they are together, this is a guess.
+  constexpr double kUsualText = 32;
+  const auto texts = column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes)
+      : leaf.encoding.fixed ? values * static_cast<double>(leaf.encoding.fixed_length())
+      : std::max(positive(column.uncompressed_bytes), values * kUsualText);
+  return values * type.offset_width() + texts;
+}
 NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field,
                            const Type& type, int64_t rows, std::span<const NestedLeaf> leaves,
                            std::vector<ColumnRange> ranges, int64_t footer, std::string_view column, std::string_view file,
@@ -556,7 +572,10 @@ bool NestedReader::Prepare(PageInput& input, size_t& quantum, uint64_t skip_rows
   while (a.at < a.order.size()) {
     const auto index = a.order[a.at];
     auto& leaf = a.leaves[index];
-    if (!leaf.reader) a.Open(index), input.SetRepeated(a.paths[index].path.repetition != 0);
+    if (!leaf.reader) {
+      a.Open(index);
+      input.SetRepeated(a.paths[index].path.repetition != 0);
+    }
     if (!a.Advance(leaf, input, quantum)) return false;
     a.FinishLeaf(leaf);
     leaf.input = std::exchange(input, PageInput(a.budget, 0, 0));

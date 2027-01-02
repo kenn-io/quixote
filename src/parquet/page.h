@@ -92,8 +92,11 @@ class PageInput {
   // returns a large dictionary as skipped, and with its data right before the
   // first page that has indices to be read.
   void PutOffDictionary() { put_off_ = true; }
+  // For a column with lists. Its values are not its rows, and only V2 pages tell how many of these they have. But pyarrow before 12 wrote the
+  // number of values there, and let such a page end inside of a row. So the number counts only if there are fewer rows than values.
+  void SetRepeated(bool repeated) { repeated_ = repeated; }
   // Skips the body of a data page that ends within skip_rows, or whose values
-  // are dictionary indices if skip_indices is set.
+  // are dictionary indices if skip_indices is set. Its num_rows is right then.
   bool Prepare(uint64_t skip_rows = 0, bool skip_indices = false);
   Page Take();
   // A sequential chunk can contain index pages after its final leaf value.
@@ -142,7 +145,7 @@ class PageInput {
   size_t backing_bytes_ = 0;
   MutableBuffer pending_;
   Page page_;
-  bool put_off_ = false;
+  bool put_off_ = false, repeated_ = false;
   bool skips_ = false;      // Whether the last Prepare was allowed to skip pages.
   int64_t in_a_row_ = 0;    // Bytes of data pages that were read since one was skipped.
   bool skipped_ = false;    // Whether one was.
