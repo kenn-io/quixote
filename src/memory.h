@@ -118,6 +118,10 @@ class MetadataCharge {
 // begins with a little less than four. With eight, a second and a third one still find a quarter beside it. More would bring a query that is alone
 // little, and several processes on one machine come too near to what it has.
 constexpr uint64_t kMostSixteenths = 8;
+// From so much memory for each thread on, or for a whole query, the engine does some things in another way. These numbers were measured
+// when a query had a quarter of the runtime's memory by default. Now it has 15/64, and round settings, such as 2 GiB with 8 threads, have to
+// stay on the same side.
+constexpr uint64_t OfDefaultLimit(uint64_t bytes_of_a_quarter) { return bytes_of_a_quarter / 16 * 15; }
 
 // If a test sets this, every query that may begin with a small part of its memory does so, and with so many bytes, also if the whole is
 // free. And none gets the rest without beginning again. See SmallStart.

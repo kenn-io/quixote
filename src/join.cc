@@ -4059,7 +4059,7 @@ class GraceJoin {
         contexts_(budget->state()->limit / contexts >= steps.context_bytes ? contexts : 1), steps_(steps),
         filter_non_throwing_(FilterNeverThrows(plan)),
         holders_(std::max<size_t>(contexts_, std::min<size_t>(contexts, 4))), all_contexts_(contexts),
-        roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r_),
+        roomy_(budget->state()->limit / contexts >= OfDefaultLimit(4 << 20)), staged_(r_),
         buffer_(r_), flush_(r_), matches_(r_), others_(r_), emitted_(plan, r_), parts_(r_),
         left_hits_(r_), read_hits_(r_), right_hits_(r_) {
     const auto nleft = plan.left.plan->schema.fields.size();
@@ -4572,7 +4572,7 @@ class GraceJoin {
   }
 
   bool CanBufferDuringWrite() const {
-    return budget_->state()->limit >= (64 << 20) && !Pressure(buffered_bytes_);
+    return budget_->state()->limit >= OfDefaultLimit(64 << 20) && !Pressure(buffered_bytes_);
   }
 
   // Take the next slice of the input under the lock and assign its rows to
@@ -4835,12 +4835,12 @@ class GraceJoin {
     // Leave a context to go on partitioning and an I/O thread for the scans. A
     // tight budget has no room for several gathers at once.
     flush_helpers_ = 0;
-    if (budget_->state()->limit >= (64 << 20) && q.io_threads() > 2 && contexts_ > 2)
+    if (budget_->state()->limit >= OfDefaultLimit(64 << 20) && q.io_threads() > 2 && contexts_ > 2)
       flush_helpers_ = std::min<size_t>({contexts_ - 2, q.io_threads() - 2, 3});
     unwritten_ = kPartitions + 1;
     next_bucket_ = 0;
     q.StartIO(index, [this, &q] { WriteBuckets(q); });
-    if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.WakeBusyAnd(flush_helpers_ + 1);
+    if (contexts_ > 1 && budget_->state()->limit >= OfDefaultLimit(64 << 20)) q.WakeBusyAnd(flush_helpers_ + 1);
     return InvokeResult::Ready;
   }
 

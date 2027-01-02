@@ -25,7 +25,7 @@ worked and what they measured.
 
 Eligible groupings switch to hash partitions and SwissTable lookup once a context passes
 131,072 groups, fewer with more than eight contexts, or 16,384 with less
-than 64 MiB per context. A context may hold more if its groups repeat and the
+than 60 MiB per context. A context may hold more if its groups repeat and the
 table still fits its share of the last cache (`RadixGroupState::TableLimit`).
 For large inputs the contexts also count their groups together
 (`GroupCensus`), and switch as soon as there are more than that limit.

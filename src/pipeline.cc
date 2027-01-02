@@ -830,7 +830,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         filtered_(input_->scan &&
                   (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
                    input_->scan->HidesRows())),
-        few_wait_(filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))),
+        few_wait_(filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= OfDefaultLimit(4 << 20))),
         scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
                     (HasPlenty(contexts, budget_->state()->limit) || RowsCanWait() || few_wait_)),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
@@ -920,13 +920,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       BindLargeTable(projection);
       spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->long_key_bytes) &&
-          per_context >= (4u << 20) &&
+          per_context >= OfDefaultLimit(4 << 20) &&
           std::ranges::none_of(plan_->values, [](const auto& expr) {
             return expr->left && expr->left->type.is_floating();
           });
       // Smaller disk partitions can be reduced concurrently within the budget.
       // Correspondingly larger flush frames amortize each per-bucket header.
-      if (spill_->parallel_flush && per_context >= (128u << 20)) {
+      if (spill_->parallel_flush && per_context >= OfDefaultLimit(128 << 20)) {
 #if defined(__linux__)
         spill_->partitions.resize(contexts >= 32 ? GroupSpill::max_fanout : 64);
 #else
@@ -1007,7 +1007,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     if (scan_ahead_ && filtered_ && ordered_.ordered() && output_->internal_sink && !collect_ &&
-        !input_->scan->IsPositionFetch() && budget_->state()->limit / contexts >= (64u << 20) &&
+        !input_->scan->IsPositionFetch() && budget_->state()->limit / contexts >= OfDefaultLimit(64 << 20) &&
         std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
       held_ = std::make_unique<std::pmr::vector<Held>>(resource_.get());
       held_->reserve(contexts);
@@ -1217,7 +1217,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // From so many groups in a context on, the grouping makes partitions.
   size_t PartitionLimit(size_t contexts) const {
     const uint64_t memory = budget_->state()->limit;
-    if (memory / contexts < (64ULL << 20)) return RadixGroupState::kTightActivateGroups;
+    if (memory / contexts < OfDefaultLimit(64 << 20)) return RadixGroupState::kTightActivateGroups;
     const auto usual = RadixGroupState::UsualLimit(contexts);
     if (!input_rows_known_) return usual;
     // More only if groups can repeat often enough.
@@ -2950,7 +2950,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
   // Whether the next step takes small batches as one, and there is memory for it.
   bool GathersRows() const {
-    return output_->accepts_gathered && budget_->state()->limit / locals_.size() >= (64u << 20) &&
+    return output_->accepts_gathered && budget_->state()->limit / locals_.size() >= OfDefaultLimit(64 << 20) &&
            std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); });
   }
   void MakeGathered(size_t contexts) {
@@ -4581,7 +4581,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto rows = to_merge + groups_[largest].state->size();
       // Larger cache-resident sorts amortize per-partition dictionaries and
       // output batches. Keep the smaller sort buffers for tight budgets.
-      const size_t target_rows = budget_->state()->limit / groups_.size() >= (64u << 20) ? 49152 : 16384;
+      const size_t target_rows = budget_->state()->limit / groups_.size() >= OfDefaultLimit(64 << 20) ? 49152 : 16384;
       const auto partitions = std::max(std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096}),
                                        std::min<size_t>(2048, 1 + rows / target_rows));
       // The counts take a table beside that of the tuples. Without room for it the tuples go on as they are, as they can
@@ -5345,7 +5345,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // aggregates store. With texts, only from 128 MiB for each context: with less, a single long text would often find too little
   // memory free if the groups had stayed until then.
   bool GrowthIsKnown() const {
-    return (!has_variable_groups_ || (budget_->state()->limit / locals_.size() >= (128u << 20) && LongestText() &&
+    return (!has_variable_groups_ || (budget_->state()->limit / locals_.size() >= OfDefaultLimit(128 << 20) && LongestText() &&
                                       !spill_->oversized_keys.load(std::memory_order_relaxed))) &&
            std::ranges::none_of(plan_->values, [](const auto& e) { return StoresBytes(e->op) || e->type.is_nested(); });
   }
@@ -5497,7 +5497,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 
   bool CanParallelPublishReplays() const {
     return spill_->replays.size() > 1 &&
-        budget_->state()->limit / groups_.size() >= (4u << 20);
+        budget_->state()->limit / groups_.size() >= OfDefaultLimit(4 << 20);
   }
 
   size_t OutputBatchRows(const GroupState& groups, size_t begin, size_t end,
@@ -5671,7 +5671,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   size_t ParallelFlushFrameBytes() const {
     const auto free_bytes = GroupHeadroom();
     const auto per_context = budget_->state()->limit / groups_.size();
-    const uint64_t target = per_context >= (128u << 20) || spill_->long_key_bytes
+    const uint64_t target = per_context >= OfDefaultLimit(128 << 20) || spill_->long_key_bytes
         ? std::min<uint64_t>(16 << 20, per_context / 16)
         : std::min<uint64_t>(8 << 20, per_context / 64);
     const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
@@ -8127,7 +8127,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   key_scan_ch->consumer = idx_key_topk;
   key_topk_ch->consumer = sorts_rows ? idx_key_topk + 1 : idx_last;
   fetch_ch->consumer = idx_last;
-  if (contexts > 1 && limit / contexts >= (64U << 20)) {
+  if (contexts > 1 && limit / contexts >= OfDefaultLimit(64 << 20)) {
     key_scan_ch->max_buffered = std::min<size_t>(contexts, 32);
     key_scan_ch->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
     fetch_ch->max_buffered = std::min<size_t>(contexts, 32);
@@ -8887,7 +8887,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.
-    if (contexts > 1 && limit / contexts >= (64U << 20)) {
+    if (contexts > 1 && limit / contexts >= OfDefaultLimit(64 << 20)) {
       left->max_buffered = std::min<size_t>(contexts, 32);
       left->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
       right->max_buffered = std::min<size_t>(contexts, 64);
@@ -9038,13 +9038,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if ((stage->window || stage->call) && contexts > 1 && limit / contexts >= (64U << 20)) {
+      if ((stage->window || stage->call) && contexts > 1 && limit / contexts >= OfDefaultLimit(64 << 20)) {
         // Overlap sorted input with window evaluation while Sort retains its index,
         // and have the next rows ready when a call returns.
         input->channel->max_buffered = 2;
         input->channel->max_buffered_rows = 2 * 32768;
       } else if (!stage->window && !stage->call && !stage->single_row &&
-                 contexts > 1 && limit / contexts >= (64U << 20)) {
+                 contexts > 1 && limit / contexts >= OfDefaultLimit(64 << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
       }
