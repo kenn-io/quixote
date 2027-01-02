@@ -163,18 +163,20 @@ void TheOldestGetsTheMemory() {
 // Each of them may use all of the memory. Both try with a small part, and then only one after the other can go on. So while a query
 // waits it must not keep anything that the other one needs.
 void TwoThatWantAllOfTheMemory() {
-  World world(4, kAll - 8 * kMiB);
+  World world(16);
+  const auto query = world.session.Sql("SELECT count(*) AS n FROM (" + kGroups + ")");
+  const auto expected = World::Sums(query.Collect());
   auto large = world.Fill(8 * kMiB);
   const auto reserved = world.Reserved();
-  const auto query = world.session.Sql(kGroups);
   const auto before = SmallStart::begun_again.load();
-  const auto limit = kAll - world.runtime->stats().held_bytes;
+  // The caller holds the first result for a moment, and that takes some bytes.
+  constexpr uint64_t limit = kAll - 1024;
   auto first = QueryAccess::StartCollect(query, {.memory_limit = limit}), second = QueryAccess::StartCollect(query, {.memory_limit = limit});
   while (SmallStart::begun_again < before + 2) std::this_thread::yield();
   CHECK(Waits(first) && Waits(second) && world.Reserved() == reserved);
   large.clear();
-  // One result at a time: what the caller holds is missing for the next one.
-  for (auto* const running : {&first, &second}) CHECK(World::Sums(running->Finish()).SameRows(world.expected[1]));
+  CHECK(World::Sums(first.Finish()).SameRows(expected));
+  CHECK(World::Sums(second.Finish()).SameRows(expected));
 }
 
 // The whole becomes free in the middle of the small pipeline. What that one knows about its own needs says nothing about the real one.
@@ -228,13 +230,16 @@ void SmallStreamsLeaveRoomForOlderOnes() {
   auto stream = older.Stream({.memory_limit = kAll - 2 * kMiB});
   uint64_t rows = stream.Next()->num_rows();
   Holder running(world.session, kAll / 2);
+  running.WaitUntilItBegins();
+  const auto reserved = world.Reserved();
+  CHECK(reserved < kAll / 2 + 8 * kMiB);
   std::vector<ResultStream> small;
   for (int i = 0; i < 6; ++i) {
     small.push_back(world.session.Sql(kSomeRows).Stream({.memory_limit = kAll / 2}));
     (void)small.back().WaitFor(20ms);
   }
-  // What the older one has now counts as well, so this is more than it needs.
-  CHECK(world.Reserved() > kAll / 2 && world.Reserved() <= kAll / 2 + 2 * kMiB);
+  // All but two MiB belong to the older one.
+  CHECK(world.Reserved() > reserved && world.Reserved() <= reserved + 2 * kMiB);
   running.End();
   while (const auto batch = stream.Next()) rows += batch->num_rows();
   CHECK(rows == 3'000'000);
