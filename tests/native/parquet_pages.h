@@ -58,6 +58,7 @@ struct PageParts {
   std::optional<int32_t> size = {};        // Instead of that of the page before its compression.
   bool packed_levels = false;              // In version 1: with the old encoding, which has no length before the levels.
   std::string greatest = {};               // The header has statistics with these bytes, if there are any.
+  bool omits_nothing = false;              // In version 2: without a value, nothing stands for the values, not even what a codec makes of nothing.
 };
 struct PageLayout {
   size_t group_rows = SIZE_MAX, page_rows = SIZE_MAX;
@@ -314,7 +315,8 @@ inline format::PageHeader Header(format::PageType::type type, size_t bytes, size
 inline std::string DataPage(const PageParts& page, bool version_2 = false, Codec codec = Codec::UNCOMPRESSED, size_t* header_bytes = nullptr) {
   using namespace pages;
   if (version_2) {
-    const auto repetition = page.repetition.value_or(""), definition = page.definition.value_or(""), levels = repetition + definition, body = Compress(codec, page.values);
+    const auto repetition = page.repetition.value_or(""), definition = page.definition.value_or(""), levels = repetition + definition;
+    const auto body = page.omits_nothing && page.values.empty() ? "" : Compress(codec, page.values);
     auto header = Header(format::PageType::DATA_PAGE_V2, page.size ? static_cast<size_t>(*page.size) : levels.size() + page.values.size(), levels.size() + body.size());
     format::DataPageHeaderV2 data;
     data.__set_num_values(page.count);

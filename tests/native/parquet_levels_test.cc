@@ -362,9 +362,10 @@ Value AnyValue(const Field& field, Random& random) {
     for (const auto& child : field.type.fields()) parts.push_back(AnyValue(child, random));
   return Of(std::move(parts));
 }
-// With `arrow_11`, pages of version 2 as Arrow wrote them until then: they can begin inside of a row, have the number of items for that of
-// the rows, and no NULLs if it made no statistics.
-void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels, bool arrow_11 = false) {
+// What the header of a page of version 2 says. Before version 12, Arrow let such a page begin inside of a row, wrote the number of items for
+// that of the rows, and no NULLs if it made no statistics. Without statistics, parquet-java 1.15 to 1.17 wrote -1 for the NULLs.
+enum class Says { Right, Arrow11, Java };
+void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels, Says says = Says::Right) {
   for (unsigned seed = 0; seed < 25; ++seed) {
     Random random(seed);
     std::vector<Value> rows;
@@ -378,13 +379,16 @@ void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels, b
       auto& chunk = chunks.emplace_back();
       for (size_t start = 0, stop; start < events.size(); start = stop) {
         stop = std::min<size_t>(events.size(), start + std::array{0, 1, 2, 5, 40, 2000}[random() % 6]);
-        while (version_2 && !arrow_11 && stop < events.size() && events[stop].repetition) ++stop;  // A page of version 2 starts with a row.
+        while (version_2 && says != Says::Arrow11 && stop < events.size() && events[stop].repetition) ++stop;  // A page of version 2 starts with a row.
         const Events part(events.begin() + static_cast<std::ptrdiff_t>(start), events.begin() + static_cast<std::ptrdiff_t>(stop));
         const auto levels = old_levels ? LevelCoding::Old : random() % 2 ? LevelCoding::Runs : LevelCoding::Packed;
         auto page = PageOf(part, leaf, codings[random() % codings.size()], levels);
-        if (arrow_11) {
+        if (says == Says::Arrow11) {
           page.rows = page.count;
           if (seed % 2) page.nulls = 0;
+        } else if (says == Says::Java) {
+          page.nulls = -1;
+          page.omits_nothing = seed % 2;
         }
         chunk.Add(DataPage(page, version_2, codec), part.size());
       }
@@ -666,6 +670,27 @@ void WrongHeaders() {
     if (rows == 3 && nulls <= 1) CheckRead(read(page, true), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header of Arrow 11");
     else Refused(read(page, true), kIntegers, {"V2 row or null count"});
   }
+  // Nobody has counted the NULLs if it is -1, but no other number below zero says anything.
+  for (const auto& [rows, nulls] : {std::pair{2, -1}, {3, -1}, {1, -1}, {2, -2}, {2, INT32_MIN}}) {
+    auto page = right;
+    page.rows = rows, page.nulls = nulls;
+    if (rows > 1 && nulls == -1) CheckRead(read(page, true), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header of parquet-java");
+    else Refused(read(page, true), kIntegers, {nulls == -1 ? "V2 row or null count" : "invalid flat Parquet V2 page"});
+  }
+  // Nothing stands for the values, but the levels say that there are some.
+  for (const auto& type : {Type(Type::Int64), Type(Type::Boolean), Type(Type::Utf8)})
+    for (const auto& field : {Field{"v", type, true, {}}, Field{"v", type, false, {}}, ListOf(type)})
+      for (const auto codec : {Codec::UNCOMPRESSED, Codec::SNAPPY, Codec::ZSTD}) {
+        const auto value = type == Type::Utf8 ? Leaf("a") : type == Type::Boolean ? Leaf("\x01") : Number(1);
+        const auto path = LeavesOf(field)[0];
+        Events events;
+        for (int i = 0; i < 3; ++i) Shred(field, field.type.has_list_offsets() ? Of({value}) : value, path.children, events);
+        auto page = PageOf(events, path);
+        page.nulls = -1, page.values = "", page.omits_nothing = true;
+        Chunk chunk;
+        chunk.Add(DataPage(page, true, codec), 3);
+        Refused(FileOf(field, 3, {chunk}, codec), field, {"Parquet", "invalid PLAIN string count"});
+      }
   // A run of eight levels more than the page has values.
   for (const bool version_2 : {false, true}) {
     auto page = right;
@@ -692,11 +717,14 @@ int main() {
   fields.push_back({"v", Type::Struct({Field{"a", Type::Int64, true, {}}, inner, Field{"r", Type::Int64, false, {}}, always}), true, {}});
   fields.push_back({"v", Type::Struct({Field{"a", Type::Int64, false, {}}, always}), false, {}});
   fields.push_back({"v", Type::Struct({Field{"in", Type::Struct(std::vector(kinds)), true, {}}}), true, {}});
+  // Columns without any nesting, with and without NULLs.
+  for (const auto& type : {Type(Type::Int64), Type(Type::Boolean), Type(Type::Utf8)}) for (const bool nullable : {false, true}) fields.push_back({"v", type, nullable, {}});
   for (const auto& field : fields) {
     RUN(PagesThatEndAnywhere(field, false, false));
     RUN(PagesThatEndAnywhere(field, false, true));
     RUN(PagesThatEndAnywhere(field, true, false));
-    RUN(PagesThatEndAnywhere(field, true, false, true));
+    RUN(PagesThatEndAnywhere(field, true, false, Says::Arrow11));
+    RUN(PagesThatEndAnywhere(field, true, false, Says::Java));
   }
   for (const bool in_list : {false, true}) RUN(RequiredFieldsOfAnAbsentStruct(in_list));
   for (const auto& item : kItems) {
