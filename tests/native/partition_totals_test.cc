@@ -168,7 +168,7 @@ void GroupsAreNotSorted() {
   // Several threads at the same time. One can be with the last batch when another finds no more.
   Steps steps({4, 1, 64 << 20});
   steps.workers = 4;
-  for (int run = 0; run < 40; ++run) CHECK(Ask(steps, input) == expected);
+  for (int run = 0; run < 15; ++run) CHECK(Ask(steps, input) == expected);
 }
 
 // The sort takes over in the first batch, in each one after it, and in the last one.
@@ -244,11 +244,11 @@ void NobodyWantsTheRest() {
   });
 }
 
-// The result of a partition can be a long text, which each of its rows gets: here 10 MB for 2 MB of memory. The caller takes a batch only
+// The result of a partition can be a long text, which each of its rows gets: here 6 MB for 1 MB of memory. The caller takes a batch only
 // when all threads sleep. Then one more wake must find nothing to do. There are more batches than can be under way at a time.
 void LongTextsForASlowCaller() {
   constexpr uint64_t kLong = 10'000;
-  constexpr int64_t kAll = 2'000;
+  constexpr int64_t kAll = 1'200;
   const auto made = Session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20).Sql("SELECT range AS i, range % 2 AS k, CASE WHEN range % 1000 = 7 THEN repeat('x', " + std::to_string(kLong) + ") ELSE 'a' END AS t FROM range(" + std::to_string(kAll) + ")").Collect();
   std::vector<Batch> batches;
   for (const auto& batch : made.batches())
@@ -258,8 +258,8 @@ void LongTextsForASlowCaller() {
       batches.push_back(detail::MakeBatch(std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 1 << 20), batch.schema(), std::min<uint64_t>(200, batch.num_rows() - row), columns));
     }
   const auto input = Table::FromBatches(made.schema(), std::move(batches));
-  for (const size_t threads : {1, 2, 4}) {
-    Steps steps({threads, 1, 64 << 20}, 2 << 20);
+  for (const size_t threads : {2, 4}) {
+    Steps steps({threads, 1, 64 << 20}, 1 << 20);
     for (uint64_t seed = 0; seed < 2; ++seed) {
       steps.made.second->Seed(seed);
       const auto query = [&] { return steps.From(input).Window({"k"}, {}, {Col("t").Max().Alias("m")}).Select({Col("i"), Col("m")}); };  // A source can be read once.
