@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tarfile
@@ -68,6 +69,12 @@ def check_pe_objdump(output):
                 or (dll.startswith(("api-ms-win-", "ext-ms-win-")) and dll.endswith(".dll"))):
             continue
         raise ValueError(f"unexpected PE dependency: {dll}")
+    find_private_symbols = runpy.run_path(
+        str(Path(__file__).resolve().with_name("check_binary_surface.py"))
+    )["find_private_symbols"]
+    hits = find_private_symbols(output)
+    if hits:
+        raise ValueError(f"exposes or imports private Parquet/Thrift/Zstandard/Brotli symbols: {hits[0]}")
     return sorted(dlls)
 
 

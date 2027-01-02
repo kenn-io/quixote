@@ -40,7 +40,7 @@ jobs:
         run: |
           uv python install --no-bin
           uv sync --frozen --no-install-project --group release --group docs
-          uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py tests/tools/test_windows_wheels.py tests/tools/test_release_bundle.py tests/tools/test_stage_pypi_dist.py -q
+          uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py tests/tools/test_windows_wheels.py tests/tools/test_check_binary_surface.py tests/tools/test_release_bundle.py tests/tools/test_stage_pypi_dist.py -q
           uv run --no-sync python scripts/workspace.py check
           uv build --sdist --out-dir build/release/source
       - name: Build release guide from the common source

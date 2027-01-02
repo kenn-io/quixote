@@ -59,6 +59,8 @@ def test_pe_dependency_check_accepts_what_windows_has():
     (SAMPLE_OBJDUMP + "    DLL Name: VCRUNTIME140_1.dll\n", "unexpected PE dependency"),
     # A program without Python could not load the driver.
     (SAMPLE_OBJDUMP + "    DLL Name: python314.dll\n", "unexpected PE dependency: python314.dll"),
+    (SAMPLE_OBJDUMP + "Export Table:\n  [   0] ZSTD_compress\n", "private Parquet/Thrift/Zstandard/Brotli symbols"),
+    (SAMPLE_OBJDUMP + "Export Table:\n  [   0] BrotliDecoderDecompress\n", "private Parquet/Thrift/Zstandard/Brotli symbols"),
 ])
 def test_pe_dependency_check_rejects_bad_imports_or_arch(output, match):
     with pytest.raises(ValueError, match=match):
