@@ -109,7 +109,6 @@ class LocalFile final : public VectoredFile {
     return Describe(current) && current.changed == version_.changed;
   }
   static Version VersionAt(const std::string& path) { return LocalFile(path).version(); }
-  static std::unique_ptr<LocalFile> Shared(const std::string& path) { return std::make_unique<LocalFile>(path); }
   // A file that changed less than two seconds before `now` could change again without a new
   // time, because some file systems count in steps. FAT has no time of change.
   static bool Settled(const Version& version, std::chrono::system_clock::time_point now) {
@@ -179,19 +178,16 @@ class LocalFile final : public VectoredFile {
     fd_ = Open(path, wait, version_, regular_);
     size_ = version_.size;
   }
-  // For many threads and queries. Only this one can be closed while nobody reads it.
-  static std::unique_ptr<LocalFile> Shared(const std::string& path) {
+  // For many threads and queries. Only this one can be closed while nobody reads it. `check` fails unless the first file is still this one.
+  static std::unique_ptr<LocalFile> Shared(const std::string& path, std::function<void(const LocalFile&, const LocalFile&)> check) {
     SharedDescriptor::MakeRoom();
     auto file = std::make_unique<LocalFile>(path, false);
-    file->shared_.emplace(std::exchange(file->fd_, -1), [of = file.get()] {
-      Version now;
-      bool regular;
-      const int fd = Open(of->path_, false, now, regular);
-      now.changed = of->version_.changed;  // See CheckFile().
-      if (now == of->version_) return fd;
-      ::close(fd);
-      FileChanged(of->path_);
+    file->shared_.emplace(file->fd_, [of = file.get(), check = std::move(check)] {
+      LocalFile again(of->path_, false);
+      check(again, *of);
+      return std::exchange(again.fd_, -1);
     });
+    file->fd_ = -1;  // Only now, so that somebody closes it if that fails.
     return file;
   }
   bool SameFile(const LocalFile& other) const {
@@ -243,7 +239,7 @@ class LocalFile final : public VectoredFile {
         (void)::posix_fadvise(fd, offset, size, POSIX_FADV_WILLNEED);
 #endif
       }
-    } catch (const EngineError&) {
+    } catch (...) {
       // The read that follows says it.
     }
   }
@@ -380,9 +376,7 @@ class LocalFile final : public VectoredFile {
   mutable std::atomic<void*> map_{nullptr};
 #endif
   static int Open(const std::string& path, bool wait, Version& version, bool& regular) {
-    const auto open = [&] { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK)); };
-    int fd = open();
-    if (fd < 0 && SharedDescriptor::MakeRoomAfter(errno)) fd = open();
+    const int fd = SharedDescriptor::Open([&] { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK)); });
     if (fd < 0) IOError(path);
     struct stat stat;
     if (::fstat(fd, &stat) < 0) {
@@ -671,19 +665,19 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
     return file;
   };
 #if defined(_WIN32)
-  return check(LocalFile::Shared(part.path));
+  return check(std::make_shared<LocalFile>(part.path));
 #else
-  using Place = std::pair<dev_t, ino_t>;
   struct Known {
     LocalFile::Version version;
     std::weak_ptr<LocalFile> file;
   };
   struct Files {
     std::mutex mutex;
-    std::map<Place, Known> files;
+    // By the path, as that is how a file is opened again. Somebody who knows it by another name may not depend on this one.
+    std::map<std::string, Known, std::less<>> files;
     // The one with this version. Whoever gets it has to let it go without the lock, as the last one to do so takes it again.
-    std::shared_ptr<LocalFile> Find(const LocalFile::Version& version) const {
-      const auto at = files.find({version.device, version.inode});
+    std::shared_ptr<LocalFile> Find(const std::string& path, const LocalFile::Version& version) const {
+      const auto at = files.find(path);
       return at != files.end() && at->second.version == version ? at->second.file.lock() : nullptr;
     }
   };
@@ -691,22 +685,23 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
   const auto now = LocalFile::VersionAt(part.path);
   {
     std::unique_lock lock(open.mutex);
-    if (auto file = open.Find(now)) {
+    if (auto file = open.Find(part.path, now)) {
       lock.unlock();
       return check(std::move(file));
     }
   }
-  const std::shared_ptr<LocalFile> mine(LocalFile::Shared(part.path).release(), [](LocalFile* file) {
+  const auto same = [footer = part.layout.columns](const LocalFile& again, const LocalFile& before) { CheckFile(again, before.version(), *footer); };
+  const std::shared_ptr<LocalFile> mine(LocalFile::Shared(part.path, same).release(), [](LocalFile* file) {
     const std::unique_ptr<LocalFile> closes_last(file);
     std::lock_guard lock(open.mutex);
-    const auto at = open.files.find({file->version().device, file->version().inode});
+    const auto at = open.files.find(file->path());
     if (at != open.files.end() && at->second.file.expired()) open.files.erase(at);
   });
   std::shared_ptr<LocalFile> other;
   {
     std::lock_guard lock(open.mutex);
-    other = open.Find(mine->version());  // Somebody can have been faster.
-    if (!other) open.files[{mine->version().device, mine->version().inode}] = {mine->version(), mine};
+    other = open.Find(part.path, mine->version());  // Somebody can have been faster.
+    if (!other) open.files[part.path] = {mine->version(), mine};
   }
   return check(other ? std::move(other) : mine);
 #endif

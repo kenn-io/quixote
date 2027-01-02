@@ -35,8 +35,9 @@ class SharedDescriptor {
 
   // Call this before another file is opened. It closes some if the process has too many.
   static void MakeRoom();
-  // For an open that has failed with this error: whether it can try again, as the process had too many files open and some of these are closed now.
-  static bool MakeRoomAfter(int error);
+  // Calls `open`, which gives a descriptor, or -1 and sets errno. If the process has too many files open, it closes those of these that nobody reads
+  // and tries again, as long as that helps. Others may take the free numbers first.
+  static int Open(const std::function<int()>& open);
 
   // For tests: what happens between a look whether anybody reads a file and taking its descriptor.
   static inline std::function<void()> before_taking;

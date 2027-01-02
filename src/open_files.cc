@@ -13,7 +13,7 @@
 namespace quixote::detail {
 namespace {
 struct AllFiles {
-  std::mutex mutex;  // Of the next two. Nobody opens or closes a file while it holds it.
+  std::mutex mutex;  // Of the next two.
   std::vector<SharedDescriptor*> files;
   size_t hand = 0;  // Where MakeRoom() goes on.
   std::atomic<size_t> open{0};
@@ -65,23 +65,28 @@ void SharedDescriptor::MakeRoom() {
   CloseIdle(open - most + 1 + most / 16, false);
 }
 
-bool SharedDescriptor::MakeRoomAfter(int error) { return (error == EMFILE || error == ENFILE) && CloseIdle(SIZE_MAX, true) > 0; }
+int SharedDescriptor::Open(const std::function<int()>& open) {
+  for (int tries = 0;; ++tries) {
+    const int fd = open(), error = errno;
+    if (fd >= 0 || (error != EMFILE && error != ENFILE)) return errno = error, fd;
+    // If there is nothing to close, somebody else can have done it since. So only the second time says that no try helps.
+    if ((!CloseIdle(SIZE_MAX, true) && tries) || tries == 16) return errno = error, -1;
+  }
+}
 
 size_t SharedDescriptor::CloseIdle(size_t wanted, bool all_idle) {
   auto& all = All();
-  std::vector<int> idle;
-  {
-    std::lock_guard lock(all.mutex);
-    // The first time around it leaves out those that somebody has used since the last look.
-    for (size_t looks = 2 * all.files.size(); looks && wanted; --looks) {
-      const auto& file = *all.files[all.hand++ % all.files.size()];
-      if (file.recent_.exchange(false, std::memory_order_relaxed) && !all_idle) continue;
-      if (const int fd = file.TakeIfIdle(); fd >= 0) idle.push_back(fd), --wanted;
-    }
+  size_t closed = 0;
+  // Whoever comes second waits here until the files of the first one are closed, so that his next try finds the free numbers.
+  std::lock_guard lock(all.mutex);
+  // The first time around it leaves out those that somebody has used since the last look.
+  for (size_t looks = 2 * all.files.size(); looks && closed < wanted; --looks) {
+    const auto& file = *all.files[all.hand++ % all.files.size()];
+    if (file.recent_.exchange(false, std::memory_order_relaxed) && !all_idle) continue;
+    if (const int fd = file.TakeIfIdle(); fd >= 0) ::close(fd), ++closed;
   }
-  for (const int fd : idle) ::close(fd);
-  all.open.fetch_sub(idle.size(), std::memory_order_relaxed);
-  return idle.size();
+  all.open.fetch_sub(closed, std::memory_order_relaxed);
+  return closed;
 }
 
 int SharedDescriptor::TakeIfIdle() const {

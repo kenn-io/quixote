@@ -11,11 +11,13 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <thread>
 #include <vector>
 
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "batch.h"
@@ -45,6 +47,12 @@ class Room {
  private:
   rlimit before_;
 };
+
+// Closes all files that nobody reads at the moment.
+void CloseAll() {
+  bool failed = false;
+  ::close(detail::SharedDescriptor::Open([&] { return std::exchange(failed, true) ? ::dup(STDERR_FILENO) : (errno = EMFILE, -1); }));
+}
 
 constexpr int kQueries = 24;  // More than files can be open.
 constexpr uint64_t kRows = 2000;
@@ -78,6 +86,13 @@ struct Reader {
   }
 };
 
+// As the engine does it.
+int Open(const std::string& path) {
+  const int fd = detail::SharedDescriptor::Open([&] { return ::open(path.c_str(), O_RDONLY | O_CLOEXEC); });
+  if (fd < 0) throw std::runtime_error("cannot open a file");
+  return fd;
+}
+
 // Threads read twenty files of which most are closed, and others put new ones in their place meanwhile. Each read has to come from its own file.
 void AReadFindsItsFile(const std::filesystem::path& folder) {
   constexpr int kFiles = 20, kThreads = 4, kSteps = 2000;
@@ -86,13 +101,7 @@ void AReadFindsItsFile(const std::filesystem::path& folder) {
     paths.push_back((folder / ("number" + std::to_string(i))).string());
     std::ofstream(paths.back(), std::ios::binary).write(reinterpret_cast<const char*>(&i), sizeof i);
   }
-  const auto open = [&](int i) {
-    const auto once = [&] { return ::open(paths[i].c_str(), O_RDONLY | O_CLOEXEC); };
-    int fd = once();
-    if (fd < 0 && detail::SharedDescriptor::MakeRoomAfter(errno)) fd = once();
-    if (fd < 0) throw std::runtime_error("cannot open a file");
-    return fd;
-  };
+  const auto open = [&](int i) { return Open(paths[i]); };
   struct Place {
     std::mutex mutex;
     std::shared_ptr<detail::SharedDescriptor> file;
@@ -138,7 +147,7 @@ void AReaderComesWhileItsFileIsClosed(const std::filesystem::path& folder) {
   const detail::SharedDescriptor file(open(mine), [&] { return open(mine); });
   std::optional<detail::SharedDescriptor::Use> first, second;
   detail::SharedDescriptor::before_taking = [&] { (first ? second : first).emplace(file); };
-  (void)detail::SharedDescriptor::MakeRoomAfter(EMFILE);
+  CloseAll();
   detail::SharedDescriptor::before_taking = nullptr;
   if (!first) throw std::runtime_error("nobody wanted to close the file");
   if (!second) second.emplace(file);
@@ -150,13 +159,92 @@ void AReaderComesWhileItsFileIsClosed(const std::filesystem::path& folder) {
   ::close(next);
 }
 
+// The process has no number left. Two threads want to open a file, and the first one is about to close those that nobody reads. There is enough for both.
+void TwoMakeRoomAtOnce(const std::filesystem::path& folder) {
+  const auto path = (folder / "idle").string();
+  std::ofstream(path) << "idle";
+  std::vector<std::unique_ptr<detail::SharedDescriptor>> idle;
+  for (int i = 0; i < 4; ++i) idle.push_back(std::make_unique<detail::SharedDescriptor>(Open(path), [&] { return Open(path); }));
+  const Room room(0);
+  std::vector<int> others;
+  for (int fd; (fd = ::dup(STDERR_FILENO)) >= 0;) others.push_back(fd);
+  std::atomic<int> failed{0};
+  std::atomic<bool> tried{false};
+  std::jthread second;
+  const auto open = [&](std::atomic<bool>* tries) {
+    const int fd = detail::SharedDescriptor::Open([&] {
+      const int got = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+      const int error = errno;
+      if (tries) tries->store(true), tries->notify_all();
+      return errno = error, got;
+    });
+    fd < 0 ? void(++failed) : void(::close(fd));
+  };
+  detail::SharedDescriptor::before_taking = [&] {
+    if (second.joinable()) return;
+    second = std::jthread([&] { open(&tried); });
+    tried.wait(false);  // It has found no number either.
+  };
+  open(nullptr);
+  second.join();
+  detail::SharedDescriptor::before_taking = nullptr;
+  for (const int fd : others) ::close(fd);
+  if (failed) throw std::runtime_error(std::to_string(failed) + " of two could not open a file");
+}
+
+// How often this file is open.
+int TimesOpen(const std::filesystem::path& path) {
+  struct stat wanted, other;
+  ::stat(path.c_str(), &wanted);
+  int times = 0;
+  for (int fd = 0; fd < 1024; ++fd) times += ::fstat(fd, &other) == 0 && other.st_dev == wanted.st_dev && other.st_ino == wanted.st_ino;
+  return times;
+}
+
 // Many queries stand in the same two files.
 void QueriesShareTheirFiles(Session& session, const std::filesystem::path& folder) {
   const auto query = session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / "same", 7) + "')");
   const Room room(20);
   std::vector<Reader> readers;
   for (int i = 0; i < kQueries; ++i) readers.emplace_back(query), readers.back().Next();
+  const auto first = TimesOpen(folder / "same" / "0.parquet"), second = TimesOpen(folder / "same" / "1.parquet");
+  if (first > 1 || second > 1 || first + second == 0) throw std::runtime_error("the files are open " + std::to_string(first) + " and " + std::to_string(second) + " times");
   for (auto& reader : readers) reader.Finish(7);
+}
+
+// Two queries know the same files by different names. One of these names goes while the files are closed, and the other query does not need it.
+void ANameOfAnotherQueryGoes(Session& session, const std::filesystem::path& folder) {
+  (void)WriteFolder(session, folder / "named", 3);
+  std::filesystem::create_directory(folder / "alias");
+  for (const char* name : {"0.parquet", "1.parquet"}) std::filesystem::create_hard_link(folder / "named" / name, folder / "alias" / name);
+  const auto scan = [&](const char* name) { return session.Sql("SELECT * FROM read_parquet('" + (folder / name / "*.parquet").generic_string() + "')"); };
+  std::vector<Reader> readers;
+  for (const char* name : {"alias", "named"}) readers.emplace_back(scan(name)), readers.back().Next();
+  CloseAll();
+  std::filesystem::remove_all(folder / "alias");
+  readers.back().Finish(3);
+}
+
+// Somebody writes a file again in its place while it is closed: with another content, but as long as before, and with the old time. A new plan would see
+// that by the end of the file, and so does the query. New permissions alone are no reason to fail.
+void AFileIsWrittenInItsPlace(Session& session, const std::filesystem::path& folder) {
+  for (const bool other : {false, true}) {
+    const auto name = std::string(other ? "over" : "mode");
+    const auto path = folder / name / "0.parquet";
+    Reader reader(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / name, 0) + "')"));
+    reader.Next();
+    const auto before = std::filesystem::last_write_time(path);
+    CloseAll();
+    if (other) {
+      std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekp(-9, std::ios::end);  // The last byte of the metadata.
+      file.put('\x7f');
+    } else std::filesystem::permissions(path, std::filesystem::perms::owner_read);
+    std::filesystem::last_write_time(path, before);
+    std::string error;
+    try { reader.Finish(0); } catch (const EngineError& failed) { error = failed.what(); }
+    if (error.starts_with("Parquet file changed since planning") != other || (!other && !error.empty())) throw std::runtime_error(name + ": '" + error + "'");
+  }
 }
 
 // Many queries stand in two files each. No one may wait until another is done with its own, as the application could read them in any order.
@@ -174,14 +262,15 @@ void EachQueryHasItsOwnFiles(Session& session, const std::filesystem::path& fold
 void AnotherFileInItsPlaceIsNoticed(Session& session, const std::filesystem::path& folder) {
   std::vector<Query> queries;
   for (int i = 0; i < kQueries; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / ("old" + std::to_string(i)), 0) + "')"));
-  WriteFolder(session, folder / "new", 1000);
   const Room room(20);
   std::vector<Reader> readers;
   for (const auto& query : queries) readers.emplace_back(query), readers.back().Next();
   for (int i = 0; i < kQueries; ++i) {
-    const auto other = folder / ("old" + std::to_string(i)) / "other";
-    std::filesystem::copy_file(folder / "new" / "0.parquet", other);
-    std::filesystem::rename(other, folder / ("old" + std::to_string(i)) / "0.parquet");
+    // It has the same size and time, so only the look at the file itself tells.
+    const auto path = folder / ("old" + std::to_string(i)) / "0.parquet", other = path.parent_path() / "other";
+    std::filesystem::copy_file(path, other);
+    std::filesystem::last_write_time(other, std::filesystem::last_write_time(path));
+    std::filesystem::rename(other, path);
   }
   int noticed = 0;
   for (auto& reader : readers) {
@@ -206,7 +295,10 @@ int main() {
   EnableParquetSql(session);
   RUN(AReaderComesWhileItsFileIsClosed(folder));
   RUN(AReadFindsItsFile(folder));
+  RUN(TwoMakeRoomAtOnce(folder));
   RUN(QueriesShareTheirFiles(session, folder));
+  RUN(ANameOfAnotherQueryGoes(session, folder));
+  RUN(AFileIsWrittenInItsPlace(session, folder));
   RUN(EachQueryHasItsOwnFiles(session, folder));
   RUN(AnotherFileInItsPlaceIsNoticed(session, folder));
 }
