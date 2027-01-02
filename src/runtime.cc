@@ -711,7 +711,8 @@ struct RuntimeState : MemoryObserver {
     const auto missing = *lacks;
     // Once for all that wait, and again after each change. If a query that runs has got more meanwhile, its budget says so.
     auto promised = ledger->commitments();
-    // What the largest query before this one waits for, and the same with those that try with a small part and may have to begin again.
+    // The largest limit of a query before this one that waits, and the same with those that try with a small part and may have to begin again.
+    // Not what it reserves: results that callers hold count against the limit.
     uint64_t waits_most = 0, wants_most = 0;
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission && !query->begins_again_ && !query->begun_small_) continue;
@@ -731,7 +732,7 @@ struct RuntimeState : MemoryObserver {
             promised = ledger->commitments();
             look.streams.reset();
           } else {
-            wants_most = std::max(wants_most, query->reservation_);
+            wants_most = std::max(wants_most, query->limit_);
             if (query->limit_ <= held_free && StopSmallLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look)) return;
           }
           continue;
@@ -768,8 +769,8 @@ struct RuntimeState : MemoryObserver {
         }
         const bool small = !fits && !query->begins_again_ && FindSmallPartLocked(*query, promised, waits_most, wants_most, look);
         if (query->begins_again_ || (!fits && !small)) {
-          waits_most = std::max(waits_most, query->reservation_);
-          wants_most = std::max(wants_most, query->reservation_);
+          waits_most = std::max(waits_most, query->limit_);
+          wants_most = std::max(wants_most, query->limit_);
           KeepWaitingLocked(*query, look);
           continue;
         }
@@ -792,7 +793,7 @@ struct RuntimeState : MemoryObserver {
           if (!query->waits_) query->waits_since_ = look.Time();  // If it has to begin again, it has waited from here on.
           ledger->trying.store(++small_starts, std::memory_order_relaxed);
           small_bytes += query->small_bytes_;
-          wants_most = std::max(wants_most, query->reservation_);
+          wants_most = std::max(wants_most, query->limit_);
           wrapped = query->small_start_->Begin(query->prepared_, query->small_bytes_);
         }
         const auto& invoke = small ? wrapped : query->prepared_;

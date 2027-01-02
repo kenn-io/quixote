@@ -29,7 +29,7 @@ class SmallStart::Run {
       return invoke(query, context);
     }
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    if (done_.load(std::memory_order_acquire)) return context || collect_ ? InvokeResult::Finished : HandOver();
+    if (done_.load(std::memory_order_acquire)) return context || collect_ ? InvokeResult::Finished : HandOver(query);
     if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Open(query, context);
     if (std::exchange(gate_.Held(context), false)) {
       if (query.MustBeginAgain()) gate_.Close();
@@ -129,14 +129,17 @@ class SmallStart::Run {
     return InvokeResult::Ready;
   }
   // Gives the caller of a stream as many batches as there is room for. Only the first context does this.
-  InvokeResult HandOver() {
+  InvokeResult HandOver(QueryState& query) {
     std::lock_guard lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
-    // From then on only the caller has a batch, so its memory goes with it.
-    for (; !rows_.empty() && !output_->Full(); rows_.pop_front())
-      if (rows_.front().num_rows()) output_->PushBatch(std::move(rows_.front()));
-    // Like every stream, it ends when the caller has taken the last one. Until then its memory is that of the query.
-    const bool all = rows_.empty() && !output_->batch;
+    // From then on a batch is the caller's, like a table, so the query can end before the caller comes for the last one. Other streams
+    // wait for that. With many clients there would be hundreds of them, and whoever gives out memory looks at each open stream.
+    for (; !rows_.empty() && !output_->Full(); rows_.pop_front()) {
+      if (!rows_.front().num_rows()) continue;
+      query.TransferOutput(rows_.front());
+      output_->PushBatch(std::move(rows_.front()));
+    }
+    const bool all = rows_.empty();
     if (all) output_->finished = true;
     output_->Notify();
     return all ? InvokeResult::Finished : output_->BlockProducer();

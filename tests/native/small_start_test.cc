@@ -194,25 +194,6 @@ void TheOldestGetsTheMemory() {
   last.WaitUntilItBegins();
 }
 
-// Each of them may use all of the memory. Both try with a small part, and then only one after the other can go on. So while a query
-// waits it must not keep anything that the other one needs.
-void TwoThatWantAllOfTheMemory() {
-  World world(16);
-  const auto query = world.session.Sql("SELECT count(*) AS n FROM (" + kGroups + ")");
-  const auto expected = World::Sums(query.Collect());
-  auto large = world.Fill(8 * kMiB);
-  const auto reserved = world.Reserved();
-  const auto before = SmallStart::begun_again.load();
-  // The caller holds the first result for a moment, and that takes some bytes.
-  constexpr uint64_t limit = kAll - 1024;
-  auto first = QueryAccess::StartCollect(query, {.memory_limit = limit}), second = QueryAccess::StartCollect(query, {.memory_limit = limit});
-  while (SmallStart::begun_again < before + 2) std::this_thread::yield();
-  CHECK(StillWaits(first) && StillWaits(second) && world.Reserved() == reserved);
-  large.clear();
-  CHECK(World::Sums(first.Finish()).SameRows(expected));
-  CHECK(World::Sums(second.Finish()).SameRows(expected));
-}
-
 // The whole becomes free in the middle of the small pipeline. What that one knows about its own needs says nothing about the real one.
 struct LimitsItself final : SmallBeginning {
   std::atomic<bool> runs{false};
@@ -243,19 +224,6 @@ void TheSmallPipelineDoesNotDecideForTheRealOne() {
   CHECK(has == kLimit);
 }
 
-// The caller has thrown the first batch away, and does not take the others yet. Then nobody keeps the first one.
-void ABatchThatIsGoneIsGone() {
-  World world;
-  const auto large = world.Fill(8 * kMiB);
-  const auto held = world.runtime->stats().held_bytes;
-  auto stream = world.session.Sql(kSomeRows).Stream();
-  auto batch = stream.Next();
-  CHECK(batch && world.runtime->stats().held_bytes > held);
-  batch.reset();
-  CHECK(world.runtime->stats().held_bytes == held);
-  CHECK(stream.Next());
-}
-
 // A stream has lent its memory, and can want all of it back. Small results that nobody reads stay for as long as their readers like, so
 // together they must leave room for that.
 void SmallStreamsLeaveRoomForOlderOnes() {
@@ -277,26 +245,6 @@ void SmallStreamsLeaveRoomForOlderOnes() {
   running.End();
   while (const auto batch = stream.Next()) rows += batch->num_rows();
   CHECK(rows == 3'000'000);
-  for (auto& one : small) while (one.Next()) {}
-}
-
-// The same for an older query that still waits. Each of the small results takes less than 1 MiB, and all of them more than 2.
-void SmallStreamsLeaveRoomForAnOlderQuery() {
-  World world;
-  auto large = world.Fill(8 * kMiB);
-  Holder older(world.session, kAll - 2 * kMiB);
-  std::vector<ResultStream> small;
-  for (int i = 0; i < 8; ++i) {
-    small.push_back(world.session.Sql(kSomeRows).Stream());
-    if (small.back().WaitFor(200ms)) continue;
-    // With all of its memory it may overtake the older one, as always. This is only about those that have begun with a small part.
-    small.pop_back();
-    break;
-  }
-  CHECK(small.size() > 1 && !older.HasBegun());
-  large.clear();
-  CHECK(older.BeginsWithin(10s));
-  older.End();
   for (auto& one : small) while (one.Next()) {}
 }
 
@@ -607,37 +555,118 @@ void TheMemoryComesAtOnce() {
   }
 }
 
-// The rows of a result never count as free, also if the caller comes late. The query is over then, and they are the caller's.
+// The rows of a result never count as free, also if the caller comes late. As soon as they are there, they are the caller's, and when the
+// last ones are, the query is over.
 void AResultCountsBeforeTheCallerHasIt() {
   StepByStep world(8 * kMiB);
   const auto before = world.runtime->stats();
-  auto rows = QueryAccess::StartCollect(world.session->Sql(kSomeRows));
-  world.order->RunAll();
-  CHECK(rows.WaitFor(0ms));
-  const auto there = world.runtime->stats();
-  const auto table = rows.Finish();
-  CHECK(there.held_bytes - before.held_bytes == rows.HandedOver() && rows.HandedOver() >= table.num_rows() * sizeof(int64_t));
-  CHECK(there.active_reserved_bytes == before.active_reserved_bytes);
-  CHECK(world.runtime->stats().held_bytes == there.held_bytes);
-}
-
-// It is the same for the rows of a stream: as long as nobody has taken the last ones, they count as the memory of the query.
-void UnreadRowsCountUntilSomebodyTakesThem() {
+  {
+    auto rows = QueryAccess::StartCollect(world.session->Sql(kSomeRows));
+    world.order->RunAll();
+    CHECK(rows.WaitFor(0ms));
+    const auto there = world.runtime->stats();
+    const auto table = rows.Finish();
+    CHECK(there.held_bytes - before.held_bytes == rows.HandedOver() && rows.HandedOver() >= table.num_rows() * sizeof(int64_t));
+    CHECK(there.active_reserved_bytes == before.active_reserved_bytes);
+    CHECK(world.runtime->stats().held_bytes == there.held_bytes);
+  }
   for (const auto& sql : {kLookup, kSomeRows}) {
-    StepByStep world(8 * kMiB);
-    const auto before = world.runtime->stats();
     auto stream = world.session->Sql(sql).Stream();
+    uint64_t rows = 0;
     for (bool more = true; more;) {
       world.order->RunAll();
-      const auto stats = world.runtime->stats();
-      const auto reserved = stats.active_reserved_bytes - before.active_reserved_bytes;
+      const auto there = world.runtime->stats();
       const auto batch = stream.Next();
       more = batch.has_value();
-      // What is handed over was among it.
-      if (more) CHECK(reserved >= world.runtime->stats().held_bytes - stats.held_bytes && reserved >= batch->num_rows() * sizeof(int64_t));
+      rows += more ? batch->num_rows() : 0;
+      const auto taken = world.runtime->stats();
+      if (more) CHECK(taken.held_bytes == there.held_bytes && there.held_bytes - before.held_bytes >= batch->num_rows() * sizeof(int64_t));
+      // The last ones are there, and nobody has taken them.
+      if (sql == kLookup) CHECK(there.active_reserved_bytes == before.active_reserved_bytes);
     }
     world.order->RunAll();
-    CHECK(world.runtime->stats().active_reserved_bytes == before.active_reserved_bytes);
+    CHECK(rows && world.runtime->stats().active_reserved_bytes == before.active_reserved_bytes && world.runtime->stats().held_bytes == before.held_bytes);
+  }
+}
+
+// Each of them may use all of the memory. Both try with a small part, and then only one after the other can go on. So while a query
+// waits it must not keep anything that the other one needs.
+void TwoThatWantAllOfTheMemory() {
+  const std::string sql = "SELECT count(*) AS n FROM (" + kGroups + ")";
+  const auto expected = World::Sums(World().session.Sql(sql).Collect());
+  StepByStep world(8 * kMiB);
+  const auto reserved = [&] { return world.runtime->stats().active_reserved_bytes; };
+  const auto before = reserved();
+  // The caller holds the first result for a moment, and that takes some bytes.
+  constexpr uint64_t limit = kAll - 1024;
+  auto first = QueryAccess::StartCollect(world.session->Sql(sql), {.memory_limit = limit});
+  auto second = QueryAccess::StartCollect(world.session->Sql(sql), {.memory_limit = limit});
+  CHECK(reserved() == before + 2 * kMiB);
+  world.order->RunAll();
+  CHECK(!first.WaitFor(0ms) && !second.WaitFor(0ms) && reserved() == before);
+  world.End();
+  for (auto* one : {&first, &second}) {
+    world.order->RunAll();
+    CHECK(one->WaitFor(0ms) && World::Sums(one->Finish()).SameRows(expected));
+  }
+}
+
+// Small results that nobody reads leave room for an older query that still waits, too. Each of them takes less than 1 MiB, and all of them
+// more than 2.
+void SmallStreamsLeaveRoomForAnOlderQuery() {
+  StepByStep world(8 * kMiB);
+  const auto reserved = [&] { return world.runtime->stats().active_reserved_bytes; };
+  const auto older = Start(*world.session, Waits, kAll - 2 * kMiB, false);
+  const auto before = reserved();
+  std::vector<ResultStream> small;
+  for (int i = 0; i < 8; ++i) {
+    small.push_back(world.session->Sql(kSomeRows).Stream());
+    world.order->RunAll();
+  }
+  CHECK(std::ranges::count_if(small, [](auto& one) { return one.WaitFor(0ms); }) > 1 && reserved() > before);
+  world.End();
+  CHECK(reserved() >= kAll - 2 * kMiB);  // The older one has begun.
+  older->Cancel();
+  for (auto& one : small) CHECK(world.order->TakeAll(one) > 0);
+}
+
+// The caller has thrown two batches away, and does not take the others yet. Then nobody keeps the first two.
+void ABatchThatIsGoneIsGone() {
+  StepByStep world(8 * kMiB);
+  const auto held = [&] { return world.runtime->stats().held_bytes; };
+  const auto before = held();
+  auto stream = world.session->Sql(kSomeRows).Stream();
+  world.order->RunAll();
+  auto first = stream.Next();
+  world.order->RunAll();
+  const auto both = held();
+  first.reset();
+  CHECK(before < held() && held() < both);
+  auto second = stream.Next();
+  CHECK(second && held() > before);
+  second.reset();
+  CHECK(held() == before);
+  CHECK(world.order->TakeAll(stream) > 0);
+}
+
+// What the program keeps counts against the limit of a query that begins, and not only against what it reserves. So no small query begins
+// beside an older one that could then not begin any more.
+void ResultsAreNotInTheWayOfAnOlderLimit() {
+  for (const bool stream : {false, true}) {
+    StepByStep world(8 * kMiB);
+    const auto held = world.runtime->stats().held_bytes;
+    const auto older = RuntimeAccess::Start(RuntimeAccess::Bind(*world.session), Waits, kAll - held, {}, 1, 64 * kMiB);
+    std::optional<Collection> table;
+    std::optional<ResultStream> rows;
+    if (stream) rows = world.session->Sql(kLookup).Stream();
+    else table = QueryAccess::StartCollect(world.session->Sql(kLookup));
+    world.order->RunAll();
+    world.End();
+    CHECK(!older->WaitFor(0ms));  // It has not failed.
+    if (stream) CHECK(rows->Next()->num_rows() == 1);
+    else CHECK(table->Finish().num_rows() == 1);
+    older->Cancel();
+    world.order->RunAll();
   }
 }
 
@@ -802,11 +831,8 @@ int main(int argc, char** argv) {
     RUN(WhoNeedsMoreBeginsAgain());
     RUN(AnOpenSmallResultKeepsLittle());
     RUN(TheOldestGetsTheMemory());
-    RUN(TwoThatWantAllOfTheMemory());
     RUN(TheSmallPipelineDoesNotDecideForTheRealOne());
-    RUN(ABatchThatIsGoneIsGone());
     RUN(SmallStreamsLeaveRoomForOlderOnes());
-    RUN(SmallStreamsLeaveRoomForAnOlderQuery());
     RUN(StreamsCountBeforeTheyRun());
     RUN(AQueryThatStillTriesCountsToo());
     RUN(AYoungerOneDoesNotOvertake());
@@ -818,7 +844,10 @@ int main(int argc, char** argv) {
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(TheMemoryComesAtOnce());
     RUN(AResultCountsBeforeTheCallerHasIt());
-    RUN(UnreadRowsCountUntilSomebodyTakesThem());
+    RUN(TwoThatWantAllOfTheMemory());
+    RUN(SmallStreamsLeaveRoomForAnOlderQuery());
+    RUN(ABatchThatIsGoneIsGone());
+    RUN(ResultsAreNotInTheWayOfAnOlderLimit());
     RUN(AStreamThatHasToStopCannotEnd());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());
