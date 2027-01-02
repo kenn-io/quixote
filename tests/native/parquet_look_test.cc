@@ -113,6 +113,39 @@ void HowManyPass(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
   }
 }
 
+// Each part of the rows counts for as much as it has. Nearly all rows of the largest file pass, and hardly one of the others. A few do otherwise
+// in each, so the footers say nothing.
+void LargeAndSmallFiles(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
+  Session session(runtime, 256 << 20);
+  EnableParquetSql(session);
+  const auto folder = trips.folder.dir / "sizes";
+  std::filesystem::create_directory(folder);
+  int first = 0;
+  for (const int rows : {12'000, 90'000, 12'000, 6'000}) {
+    const std::string usual = rows == 90'000 ? "1.5" : "3.5", other = rows == 90'000 ? "3.5" : "1.5";
+    WriteParquet(session.Sql("SELECT i AS id, CASE WHEN i % 5000 = 4000 THEN " + other + " ELSE " + usual + " END::DOUBLE AS price FROM range(" + std::to_string(rows) + ") AS r(i)"),
+                 (folder / (std::to_string(first++) + ".parquet")).string(), {.row_group_rows = 90'000, .page_rows = 1000});
+  }
+  session.Execute("CREATE VIEW prices AS SELECT * FROM read_parquet('" + (folder / "*.parquet").generic_string() + "')");
+  const auto guess = Guess(session, "SELECT * FROM prices WHERE price < 2");
+  CHECK(guess > 0.65 * kTrips && guess < 0.9 * kTrips);
+}
+
+// Where all places lie in one packed page, there is only its beginning to see. The same rows again say nothing new, and alone they are too few.
+void OnePage(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
+  Session session(runtime, 256 << 20);
+  trips.Open(session, "one");
+  for (const uint32_t group : {120'000u, 60'000u}) {
+    const auto path = (trips.folder.dir / ("pages-of-" + std::to_string(group) + ".parquet")).string();
+    WriteParquet(session.Sql("SELECT id, total FROM trips"), path, {.compression = ParquetCompression::Zstd, .row_group_rows = group, .page_rows = group});
+    Session reader(runtime, 256 << 20);
+    RegisterParquet(reader, "page", path);
+    const std::string few = "SELECT * FROM page WHERE total < 0", none = "SELECT * FROM page WHERE total = 5.5";
+    if (group == 120'000u) CHECK(Guess(reader, few) == Guess(reader, few, false));
+    else CHECK(Guess(reader, few) < 500 && Guess(reader, none) == 3 * kTrips / 2048);
+  }
+}
+
 // The planner unpacks only the beginning of a page. What it reads there is the same for each way to pack and to write the values, with and
 // without NULLs. Texts can be longer there than in the rest of the page. Then it does not go by that place.
 void BeginningsOfPages(const std::shared_ptr<Runtime>& runtime, const Trips& trips) {
@@ -179,6 +212,21 @@ void NothingFailsWhilePlanning(const std::shared_ptr<Runtime>& runtime, const Tr
   CHECK(guess() == usual);
   std::filesystem::remove(path);
   CHECK(guess() == usual);
+  // A single file stays open, and is asked as well.
+  {
+    Session other(runtime, 256 << 20);
+    trips.Open(other, "one");
+    const auto one = other.Sql(sql);
+    const auto before = Guess(one);
+    CHECK(before < usual / 10);
+    const auto all = trips.folder.dir / "one" / "all.parquet";
+    const auto bytes = Load(all);
+    auto changed = *bytes;
+    changed[changed.size() / 2] ^= std::byte{1};
+    Save(all, std::span(changed).first(changed.size() - 1));
+    CHECK(Guess(one) == usual);
+    Save(all, *bytes);
+  }
   // Its pages are damaged, and its footer is not.
   auto damaged = *whole;
   std::fill(damaged.begin() + 4, damaged.begin() + static_cast<std::ptrdiff_t>(damaged.size() * 3 / 4), std::byte{0xa5});
@@ -272,6 +320,8 @@ int main() {
   const Trips trips;
   const FewRowsMatter guard;
   RUN(HowManyPass(runtime, trips));
+  RUN(LargeAndSmallFiles(runtime, trips));
+  RUN(OnePage(runtime, trips));
   RUN(BeginningsOfPages(runtime, trips));
   RUN(TheFewAreKept(runtime, trips));
   RUN(TheSameEachTime(runtime, trips));
@@ -280,5 +330,6 @@ int main() {
   RUN(FilesOfTheApplication(runtime, trips));
   RUN(OneLookForEach(runtime, trips));
   RUN(PlansSayIt(runtime, trips));
+  CHECK(wrong == 0);
   return 0;
 }

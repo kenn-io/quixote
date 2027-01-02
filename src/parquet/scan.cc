@@ -1778,6 +1778,7 @@ class Plan final : public ScanPlan {
   std::vector<SomeOfFile> ReadSome(const std::vector<bool>& wanted, std::span<const std::shared_ptr<const BoundExpr>> predicates, uint32_t rows,
                                    uint64_t memory) const override {
     if (positions || coverage || reuse || hidden || reads_host_files || (file && file->IsSlow())) return {};
+    CheckFile();
     const auto survives = Survivors(predicates);
     uint64_t all = 0, groups = 0;
     for (size_t g = 0; g < survives.size(); ++g)
@@ -1793,9 +1794,20 @@ class Plan final : public ScanPlan {
     std::unique_ptr<LocalFile> opened;  // Of several files.
     size_t opened_index = SIZE_MAX;
     std::vector<SomeOfFile> out;
-    std::vector<size_t> begun;  // Row groups of which the first rows were read.
+    // Several places can lie in one row group or one page, where the same rows would come again.
+    struct Begun {
+      size_t group;
+      uint64_t row;
+      size_t at;  // In `out`, if anything came of it.
+    };
+    std::vector<Begun> begun;
+    const auto again = [&](size_t g, uint64_t row) {
+      const auto one = std::ranges::find_if(begun, [&](const Begun& b) { return b.group == g && b.row == row; });
+      if (one != begun.end() && one->at < out.size()) ++out[one->at].places;
+      return one != begun.end();
+    };
     for (uint64_t bytes = 0; const auto place : order) {
-      if (!all || (out.size() >= kFewest && bytes > kMostBytes)) break;
+      if (!all) break;
       // The row in the middle of each eighth.
       uint64_t row = (2 * place + 1) * all / (2 * kPlaces);
       size_t g = 0;
@@ -1807,12 +1819,9 @@ class Plan final : public ScanPlan {
       const auto& group = metadata.groups[g];
       const auto& layout = Layout(group);
       // To the middle of a row group it goes from page to page, and each can be a read from the disk. With enough groups their first rows do.
-      if (groups >= kFewest) {
-        row = 0;
-        if (std::ranges::find(begun, g) != begun.end()) continue;
-        begun.push_back(g);
-      }
+      if (groups >= kFewest) row = 0;
       row = std::min<uint64_t>(row, std::max<int64_t>(0, group.rows - rows));
+      if (again(g, row) || (out.size() >= kFewest && bytes > kMostBytes)) continue;
       const File* input = file.get();
       if (!input) {
         const auto& part = *bound->parts[group.file_index];
@@ -1826,7 +1835,8 @@ class Plan final : public ScanPlan {
       }
       SomeOfFile some{std::vector<Column>(wanted.size()), rows};
       std::vector<std::pair<size_t, ColumnCursor>> cursors;
-      cursors.reserve(wanted.size());
+      cursors.reserve(static_cast<size_t>(std::ranges::count(wanted, true)));
+      bool whole = true;
       for (size_t c = 0; c < wanted.size(); ++c) {
         if (!wanted[c]) continue;
         const auto& field = layout.schema.fields[c];
@@ -1857,15 +1867,25 @@ class Plan final : public ScanPlan {
           if (leads && !reader.skipped()) row -= static_cast<uint64_t>(reader.StayAtPage());
           there = reader.SkipPrefix(levels, indices);
         }
+        // Now it is known where the page begins, and so whether these rows were there before.
+        if (leads) {
+          if (again(g, row)) {
+            whole = false;
+            break;
+          }
+          begun.push_back({g, row, SIZE_MAX});
+        }
         // All columns give the same rows. So the page that ends first limits them.
         some.rows = std::min(some.rows, reader.BatchSize());
       }
-      bool whole = true;
+      if (!whole) continue;
       for (auto& [c, cursor] : cursors) {
         some.columns[c] = cursor.reader.Read(some.rows, levels);
         whole = whole && cursor.reader.ReadOnlyUnpacked();
       }
-      if (whole) out.push_back(std::move(some));
+      if (!whole) continue;
+      begun.back().at = out.size();
+      out.push_back(std::move(some));
     }
     return out;
   }

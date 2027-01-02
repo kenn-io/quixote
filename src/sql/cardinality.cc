@@ -780,22 +780,24 @@ std::optional<FewRows> LookInto(const Input& input, const BoundPlan& plan, const
     detail::KernelScratch scratch(&memory);
     std::pmr::vector<uint32_t> selection(&memory);
     const auto places = input.scan->ReadSome(wanted, plan.predicates, kRowsOfPlace, MemoryOfFileLook().load(std::memory_order_relaxed));
-    double squares = 0.0, sum = 0.0;
+    double squares = 0.0, sum = 0.0, n = 0.0;
     for (const auto& place : places) {
       const auto passed = detail::SelectRows(scratch, test, place.columns, 0, place.rows, selection, nullptr).size();
       out.seen.first += place.rows;
       out.seen.second += static_cast<uint32_t>(passed);
       const double part = static_cast<double>(passed) / place.rows;
-      sum += part;
-      squares += part * part;
+      sum += place.places * part;
+      squares += place.places * part * part;
+      n += place.places;
     }
-    const double rows = out.seen.first, n = static_cast<double>(places.size());
-    if (rows < kRowsOfPlace) return {};
+    const double rows = out.seen.first;
+    // The rows of one place are neighbours, and nothing says whether the others are like them.
+    if (rows < kRowsOfPlace || places.size() < 2) return {};
     // Each place stands for the same part of the file, also if its page ends early. And if none of so many rows passes, there can still be three
     // among as many others, and that is no rare case.
     out.share = std::clamp(sum / n, 3.0 / rows, 1.0 - 3.0 / rows);
     // Without any bounds there is no better estimate that could stay.
-    if (!none_known) out.error = 2.0 * std::sqrt(std::max(0.0, squares / n - sum / n * sum / n) / n);
+    if (!none_known) out.error = 2.0 * std::sqrt(std::max(0.0, squares / n - sum / n * sum / n) / static_cast<double>(places.size()));
     noted.share = out.share, noted.error = out.error, noted.seen = out.seen;
     return out;
   } catch (const std::exception&) {

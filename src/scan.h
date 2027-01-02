@@ -395,13 +395,14 @@ class ScanPlan {
   };
   virtual std::optional<std::vector<PartOfPiece>> SomeRows(const std::vector<bool>& /*wanted*/, std::span<const uint64_t> /*begins*/,
                                                      uint64_t /*rows*/) const { return {}; }
-  // Some rows for the planner, if the metadata do not tell how many pass a condition: `rows` from each of a few places, which are spread
+  // Some rows for the planner, if the metadata do not tell how many pass a condition: `rows` from a few places, which are spread
   // over all rows that the metadata leave for these conditions. Always the same places. All of it happens on this thread and in at most
   // `memory` bytes. It takes nothing of the runtime, where all threads and all memory can belong to a query that waits for this plan. Nothing
   // if nobody knows how long a read takes. It can fail where the query does not.
   struct SomeOfFile {
     std::vector<Column> columns;  // Those that are not wanted have no values.
     uint32_t rows;
+    uint32_t places = 1;  // For how many of the places these rows stand.
   };
   virtual std::vector<SomeOfFile> ReadSome(const std::vector<bool>& /*wanted*/, std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/,
                                            uint32_t /*rows*/, uint64_t /*memory*/) const { return {}; }
