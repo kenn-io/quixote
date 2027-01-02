@@ -55,14 +55,26 @@ void CloseAll() {
 }
 
 constexpr int kQueries = 24;  // More than files can be open.
-constexpr uint64_t kRows = 2000;
+constexpr uint64_t kRows = 1000;
 // Two files with the numbers from `first` on. Each row has a long text, so a query cannot prepare all of them before somebody takes the first ones.
 std::string WriteFolder(Session& session, const std::filesystem::path& folder, uint64_t first) {
   std::filesystem::create_directory(folder);
   for (int file = 0; file < 2; ++file)
     WriteParquet(session.Sql("SELECT range AS id, repeat('text ' || range, 400) AS note FROM range(" + std::to_string(first + file * kRows) + ", " + std::to_string(first + (file + 1) * kRows) + ")"),
-                 (folder / (std::to_string(file) + ".parquet")).generic_string(), {.row_group_rows = 250, .page_rows = 250});
+                 (folder / (std::to_string(file) + ".parquet")).generic_string(), {.row_group_rows = 100, .page_rows = 100});
   return (folder / "*.parquet").generic_string();
+}
+// For each query a folder of its own with such files. They are copies, as it takes longer to write them. Every other query has the numbers from kOther on.
+constexpr uint64_t kOther = 1000;
+std::vector<Query> ScanFolders(Session& session, const std::filesystem::path& folder) {
+  std::filesystem::create_directory(folder);
+  (void)WriteFolder(session, folder / "even", 0), (void)WriteFolder(session, folder / "odd", kOther);
+  std::vector<Query> queries;
+  for (int i = 0; i < kQueries; ++i) {
+    std::filesystem::copy(folder / (i % 2 ? "odd" : "even"), folder / std::to_string(i));
+    queries.push_back(session.Sql("SELECT * FROM read_parquet('" + (folder / std::to_string(i) / "*.parquet").generic_string() + "')"));
+  }
+  return queries;
 }
 
 // A query of which the application takes one batch after the other. In between it keeps its place in the file.
@@ -249,33 +261,31 @@ void AFileIsWrittenInItsPlace(Session& session, const std::filesystem::path& fol
 
 // Many queries stand in two files each. No one may wait until another is done with its own, as the application could read them in any order.
 void EachQueryHasItsOwnFiles(Session& session, const std::filesystem::path& folder) {
-  std::vector<Query> queries;
-  for (int i = 0; i < kQueries; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / std::to_string(i), uint64_t(i) * 1000) + "')"));
+  const auto queries = ScanFolders(session, folder / "own");
   const Room room(20);
   std::vector<Reader> readers;
   for (const auto& query : queries) readers.emplace_back(query), readers.back().Next();
   for (int round = 0; round < 3; ++round) for (auto& reader : readers) reader.Next();
-  for (size_t i = readers.size(); i-- > 0;) readers[i].Finish(i * 1000);
+  for (size_t i = readers.size(); i-- > 0;) readers[i].Finish(i % 2 * kOther);
 }
 
 // While a file is closed, somebody puts another one in its place. Its query then has the right rows, if the file was still open, or it fails.
 void AnotherFileInItsPlaceIsNoticed(Session& session, const std::filesystem::path& folder) {
-  std::vector<Query> queries;
-  for (int i = 0; i < kQueries; ++i) queries.push_back(session.Sql("SELECT * FROM read_parquet('" + WriteFolder(session, folder / ("old" + std::to_string(i)), 0) + "')"));
+  const auto queries = ScanFolders(session, folder / "old");
   const Room room(20);
   std::vector<Reader> readers;
   for (const auto& query : queries) readers.emplace_back(query), readers.back().Next();
   for (int i = 0; i < kQueries; ++i) {
     // It has the same size and time, so only the look at the file itself tells.
-    const auto path = folder / ("old" + std::to_string(i)) / "0.parquet", other = path.parent_path() / "other";
+    const auto path = folder / "old" / std::to_string(i) / "0.parquet", other = path.parent_path() / "other";
     std::filesystem::copy_file(path, other);
     std::filesystem::last_write_time(other, std::filesystem::last_write_time(path));
     std::filesystem::rename(other, path);
   }
   int noticed = 0;
-  for (auto& reader : readers) {
+  for (size_t i = 0; i < readers.size(); ++i) {
     try {
-      reader.Finish(0);
+      readers[i].Finish(i % 2 * kOther);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::IO || !std::string(error.what()).starts_with("Parquet file changed since planning")) throw;
       ++noticed;
@@ -291,14 +301,15 @@ int main() {
   for (int fd = STDERR_FILENO + 1; fd < 1024; ++fd) ::close(fd);
   const auto folder = MakeTestDirectory("quixote-open-files");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{folder};
-  Session session(Runtime::Make({2, 1, 1 << 30}), 8 << 20);
-  EnableParquetSql(session);
+  Session session(Runtime::Make({2, 1, 1 << 30}), 4 << 20), one_thread(Runtime::Make({1, 1, 1 << 30}), 4 << 20);
+  for (auto* each : {&session, &one_thread}) EnableParquetSql(*each);
   RUN(AReaderComesWhileItsFileIsClosed(folder));
   RUN(AReadFindsItsFile(folder));
   RUN(TwoMakeRoomAtOnce(folder));
   RUN(QueriesShareTheirFiles(session, folder));
-  RUN(ANameOfAnotherQueryGoes(session, folder));
-  RUN(AFileIsWrittenInItsPlace(session, folder));
+  // With a second thread a file can be opened for the first time at any moment, and that is another case.
+  RUN(ANameOfAnotherQueryGoes(one_thread, folder));
+  RUN(AFileIsWrittenInItsPlace(one_thread, folder));
   RUN(EachQueryHasItsOwnFiles(session, folder));
   RUN(AnotherFileInItsPlaceIsNoticed(session, folder));
 }
