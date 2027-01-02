@@ -773,6 +773,7 @@ struct ScanProjection {
   uint64_t accepts_coded_text = 0;
   // See OutputState::gathers_text. And the physical columns of those which no other slot needs as text.
   std::vector<bool> gathers_text;
+  bool sorts_all = false;  // See OutputState::sorts_all.
   std::vector<size_t> gathered_text;
   // Those of them whose filter slots may have the numbers too, because all conditions on them can do with these.
   std::vector<size_t> coded_filters;

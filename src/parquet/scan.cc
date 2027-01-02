@@ -878,6 +878,7 @@ class State final : public ScanState {
   // Slots whose output is a string length. Empty if there are none.
   std::pmr::vector<bool> lengths_ = std::pmr::vector<bool>(&resource_);
   bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
+  bool texts_stay_ = false;  // Whether the rows with them stay until the input has ended.
   // Slots whose output can have the numbers of dictionary entries. Empty if there are none.
   std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
   bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
@@ -1914,6 +1915,9 @@ class Plan final : public ScanPlan {
     detail::ProjectByteLengths(plan, projection);
   }
   void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
+    if (projection.sorts_all)
+      for (size_t c = 0; c < std::min<size_t>(projection.gathers_text.size(), 64); ++c)
+        if (projection.gathers_text[c]) projection.accepts_coded_text |= uint64_t{1} << c;
     detail::ProjectCodedText(plan, projection, true);
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
@@ -2276,6 +2280,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       if (std::ranges::find(projection.coded_text, projection.outputs[i]) != projection.coded_text.end())
         coded_[output_columns_[i]] = true;
+    texts_stay_ = projection.sorts_all;
   }
   nested_selected_ = std::ranges::any_of(selected_, [&](auto c) { return plan.schema().fields[c].type.is_nested(); });
   // Keep dictionary IDs or PLAIN page offsets through selection only when
@@ -4273,7 +4278,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       const bool decoded_filter = work.filter_plan && slot < eager_columns_ &&
           (HasEntryFilter(slot) || column_terms_.empty() || column_terms_[slot].empty());
       if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
-      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin);
+      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin, texts_stay_);
       if (work.filter_plan && slot < eager_columns_ && HasEntryFilter(slot)) {
         // During a pause the column reads as text, its own terms included.
         if (!context.entry_pauses[slot].groups) {

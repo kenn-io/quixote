@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+// A sort gets the texts of a Parquet file as numbers of dictionary entries if it keeps all rows. The rows have to come as if it had the
+// texts, and it may not need more memory than with them.
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "check.h"
+#include "chosen_order.h"
+#include "parquet/column.h"
+#include "query.h"
+#include "quixote/parquet.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "show_row.h"
+#include "sort.h"
+#include "test_platform.h"
+#include "text_ranks.h"
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+struct Directory {
+  ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+  const std::filesystem::path path = MakeTestDirectory("quixote-sorted-texts");
+};
+
+std::vector<std::string> Rows(const Table& table) {
+  std::vector<std::string> rows;
+  for (const auto& batch : table.batches()) for (uint64_t i = 0; i < batch.num_rows(); ++i) rows.push_back(ShowRow(batch, i));
+  return rows;
+}
+
+// Texts of 300 bytes, so a number takes a hundredth of that. The sort divides its batches if it just misses its memory, and writes only the
+// last rows to disk. If it wrote the texts out for that, it would need far more than it has.
+void DividesTheNumbers(const Directory& directory) {
+  const auto path = (directory.path / "long.parquet").string();
+  const std::string sql = "SELECT s, i FROM t ORDER BY s, i";
+  std::vector<std::string> want;
+  {
+    Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+    WriteParquet(session.Sql("SELECT 'word ' || i * 31 % 60 || repeat(' and more', 33) AS s, i * 7919 % 9000 AS i FROM range(9000) AS q(i)"), path, {.row_group_rows = 1000, .page_rows = 500});
+    session.RegisterQuery("t", ScanParquet(session, path));
+    want = Rows(session.Sql(sql).Collect());
+  }
+  sort_step_rows = {.order = 700, .output = 300, .sample = 512, .free = 1 << 10, .piece = 2 << 10, .divided = 0};
+  const auto splits = SortsSplit().load();
+  bool worked = false;
+  for (uint64_t limit = 600 << 10; limit < 2 << 20; limit += 120 << 10) {
+    auto [runtime, order] = ChosenOrder::Make({4, 1, 256 << 20, directory.path / "disk"});
+    order->Seed(unsigned(limit >> 10));
+    Session session(runtime, 128 << 20);
+    session.RegisterQuery("t", ScanParquet(session, path));
+    auto stream = session.Sql(sql).Stream({.memory_limit = limit});
+    std::vector<std::string> rows;
+    try {
+      for (;;) {
+        order->RunAll();
+        CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+        const auto batch = stream.Next();
+        if (!batch) break;
+        for (uint64_t i = 0; i < batch->num_rows(); ++i) rows.push_back(ShowRow(*batch, i));
+      }
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit || worked) throw;
+      order->RunAll();
+      continue;
+    }
+    worked = true;
+    CHECK(rows == want);
+    order->RunAll();
+  }
+  sort_step_rows = {};
+  CHECK(worked && SortsSplit() > splits);
+}
+
+// Each row group has a dictionary of its own, and it stays until the sort has given out its rows. So the numbers are only for a sort that
+// keeps all rows, and only if the dictionary takes less memory with them than the texts.
+void NumbersWhereTheyTakeLess(const Directory& directory) {
+  Session session(MakeTestRuntime({1, 1, 256 << 20}), 128 << 20);
+  const auto path = (directory.path / "short.parquet").string();
+  // Ten different texts, and some that are all different.
+  WriteParquet(session.Sql("SELECT 'text ' || i % 10 AS few, 'number ' || i AS own, i * 7919 % 4000 AS i FROM range(4000) AS q(i)"), path, {.row_group_rows = 1000, .page_rows = 500});
+  session.RegisterQuery("t", ScanParquet(session, path));
+  const auto dictionaries = [&](const std::string& sql) {
+    const auto before = parquet_scan::DictionariesThatStay().load();
+    session.Sql(sql).Collect();
+    return parquet_scan::DictionariesThatStay() - before;
+  };
+  CHECK(dictionaries("SELECT few, i FROM t ORDER BY few, i") == 4);
+  CHECK(dictionaries("SELECT few, i FROM t ORDER BY i") == 4);
+  CHECK(dictionaries("SELECT row_number() OVER (PARTITION BY few ORDER BY i) AS n FROM t") == 4);
+  CHECK(dictionaries("SELECT own, i FROM t ORDER BY own, i") == 0);
+  // A few rows could keep all dictionaries.
+  CHECK(dictionaries("SELECT few, i FROM t ORDER BY few, i LIMIT 20") == 0);
+  CHECK(dictionaries("SELECT few, i FROM t ORDER BY few, i LIMIT 3000") == 0);
+  // Nothing keeps these.
+  CHECK(dictionaries("SELECT few, count(*) AS n FROM t GROUP BY few") == 0);
+}
+}  // namespace
+
+int main() {
+  const Directory directory;
+  std::filesystem::create_directory(directory.path / "disk");
+  RUN(DividesTheNumbers(directory));
+  RUN(NumbersWhereTheyTakeLess(directory));
+}
