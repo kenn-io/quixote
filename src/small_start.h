@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -27,6 +28,9 @@ class SmallStart final : public SmallBeginning {
   Invocation Begin(Invocation whole, uint64_t bytes) override;
   // Tells the small pipeline that the query is over.
   void RequestCancel();
+
+ // How many queries have begun again because a small part was not enough. For tests.
+  static inline constinit std::atomic<uint64_t> begun_again{0};
 
  private:
   class Run;

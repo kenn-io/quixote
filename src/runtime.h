@@ -311,7 +311,6 @@ class QueryState {
   std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
   bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
   bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
-  uint64_t again_bytes_ = 0;   // And has so much.
 };
 
 struct SessionBinding {

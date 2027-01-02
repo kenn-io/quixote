@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -101,7 +102,7 @@ class SmallStart::Run {
         output_->finished = true;
         output_->Notify();
       } else {
-        rows_ = std::move(table);
+        rows_.assign(table->batches().begin(), table->batches().end());
       }
       done_.store(true, std::memory_order_release);
       if (contexts_ > 1) query.Wake();
@@ -111,6 +112,7 @@ class SmallStart::Run {
     std::ranges::fill(own_, Invocation());
     Set(nullptr, {});
     query.BeginAgain();
+    begun_again.fetch_add(1, std::memory_order_relaxed);
     again_.store(true, std::memory_order_release);
     {
       // The caller can sleep already. If the query waits for memory now, the caller has to look now and then: see WaitForOutput.
@@ -124,16 +126,11 @@ class SmallStart::Run {
   InvokeResult HandOver() {
     std::lock_guard lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
-    const auto& batches = rows_->batches();
-    while (next_ < batches.size() && !output_->Full()) {
-      if (batches[next_].num_rows()) output_->PushBatch(batches[next_]);
-      ++next_;
-    }
-    const bool all = next_ == batches.size();
-    if (all) {
-      rows_.reset();  // The caller has the last one, and its memory with it.
-      output_->finished = true;
-    }
+    // From then on only the caller has a batch, so its memory goes with it.
+    for (; !rows_.empty() && !output_->Full(); rows_.pop_front())
+      if (rows_.front().num_rows()) output_->PushBatch(std::move(rows_.front()));
+    const bool all = rows_.empty();
+    if (all) output_->finished = true;
     output_->Notify();
     return all ? InvokeResult::Finished : output_->BlockProducer();
   }
@@ -162,8 +159,7 @@ class SmallStart::Run {
   std::shared_ptr<OutputState> small_output_;
   std::vector<Invocation> own_;  // Each context runs its own copy, first of the small pipeline and then of the real one.
   RoundGate gate_;
-  std::optional<Table> rows_;  // Of a stream, once it has all of them, and how many of its batches the caller has got.
-  size_t next_ = 0;
+  std::deque<Batch> rows_;  // Of a stream, once it has all of them: those that its caller has not got yet.
   std::atomic<bool> begun_{false}, done_{false}, again_{false};
   std::mutex cancel_mutex_;
   std::shared_ptr<const std::function<void()>> cancel_;

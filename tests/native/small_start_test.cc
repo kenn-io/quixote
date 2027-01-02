@@ -21,6 +21,7 @@
 #include "runtime.h"
 #include "runtime_factory.h"
 #include "show_row.h"
+#include "small_start.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -30,6 +31,7 @@ namespace {
 constexpr uint64_t kMiB = 1 << 20;
 constexpr uint64_t kAll = 256 * kMiB, kLimit = kAll / 64 * 15;  // And so 1 MiB is the small part.
 const std::string kLookup = "SELECT v FROM t WHERE k = 500";
+const std::string kSomeRows = "SELECT v + 1 AS a FROM large WHERE v < 100000";  // less than 1 MiB, in several batches
 const std::string kGroups = "SELECT v % 50000 AS g, count(*) AS n FROM large GROUP BY g";  // takes some MiB
 
 // A query that takes `bytes` and does nothing until it is told to end. It never begins with less.
@@ -158,6 +160,87 @@ void TheOldestGetsTheMemory() {
   last.WaitUntilItBegins();
 }
 
+// Each of them may use all of the memory. Both try with a small part, and then only one after the other can go on. So while a query
+// waits it must not keep anything that the other one needs.
+void TwoThatWantAllOfTheMemory() {
+  World world(4, kAll - 8 * kMiB);
+  auto large = world.Fill(8 * kMiB);
+  const auto reserved = world.Reserved();
+  const auto query = world.session.Sql(kGroups);
+  const auto before = SmallStart::begun_again.load();
+  const auto limit = kAll - world.runtime->stats().held_bytes;
+  auto first = QueryAccess::StartCollect(query, {.memory_limit = limit}), second = QueryAccess::StartCollect(query, {.memory_limit = limit});
+  while (SmallStart::begun_again < before + 2) std::this_thread::yield();
+  CHECK(Waits(first) && Waits(second) && world.Reserved() == reserved);
+  large.clear();
+  // One result at a time: what the caller holds is missing for the next one.
+  for (auto* const running : {&first, &second}) CHECK(World::Sums(running->Finish()).SameRows(world.expected[1]));
+}
+
+// The whole becomes free in the middle of the small pipeline. What that one knows about its own needs says nothing about the real one.
+struct LimitsItself final : SmallBeginning {
+  std::atomic<bool> runs{false};
+  Invocation Begin(Invocation whole, uint64_t) override {
+    return [this, whole = std::move(whole), again = false](QueryState& query, size_t context) mutable {
+      if (again) return whole(query, context);
+      runs = true;
+      while (!query.MustBeginAgain()) std::this_thread::yield();
+      query.RestrictWorkingMemory(1000);
+      query.BeginAgain();
+      again = true;
+      return InvokeResult::Ready;
+    };
+  }
+};
+void TheSmallPipelineDoesNotDecideForTheRealOne() {
+  World world;
+  auto large = world.Fill(8 * kMiB);
+  const auto small = std::make_shared<LimitsItself>();
+  std::atomic<uint64_t> has{0};
+  const auto query = RuntimeAccess::Start(RuntimeAccess::Bind(world.session), [&](QueryState& state, size_t) {
+    has = state.budget()->state()->reservation.load();
+    return InvokeResult::Finished;
+  }, kLimit, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, small);
+  while (!small->runs) std::this_thread::yield();
+  large.clear();
+  query->Wait();
+  CHECK(has == kLimit);
+}
+
+// The caller has thrown the first batch away, and does not take the others yet. Then nobody keeps the first one.
+void ABatchThatIsGoneIsGone() {
+  World world;
+  const auto large = world.Fill(8 * kMiB);
+  const auto held = world.runtime->stats().held_bytes;
+  auto stream = world.session.Sql(kSomeRows).Stream();
+  auto batch = stream.Next();
+  CHECK(batch && world.runtime->stats().held_bytes > held);
+  batch.reset();
+  CHECK(world.runtime->stats().held_bytes == held);
+  CHECK(stream.Next());
+}
+
+// A stream has lent its memory, and can want all of it back. Small results that nobody reads stay for as long as their readers like, so
+// together they must leave room for that.
+void SmallStreamsLeaveRoomForOlderOnes() {
+  World world(4, kAll - 2 * kMiB);
+  const auto older = world.session.Sql("SELECT range AS x FROM range(3000000)");
+  auto stream = older.Stream({.memory_limit = kAll - 2 * kMiB});
+  uint64_t rows = stream.Next()->num_rows();
+  Holder running(world.session, kAll / 2);
+  std::vector<ResultStream> small;
+  for (int i = 0; i < 6; ++i) {
+    small.push_back(world.session.Sql(kSomeRows).Stream({.memory_limit = kAll / 2}));
+    (void)small.back().WaitFor(20ms);
+  }
+  // What the older one has now counts as well, so this is more than it needs.
+  CHECK(world.Reserved() > kAll / 2 && world.Reserved() <= kAll / 2 + 2 * kMiB);
+  running.End();
+  while (const auto batch = stream.Next()) rows += batch->num_rows();
+  CHECK(rows == 3'000'000);
+  for (auto& one : small) while (one.Next()) {}
+}
+
 // A long query can do with little memory, but only a few threads run it then. It begins for real at the same moment as if it had waited.
 void ALongOneGetsAllOfItsMemory() {
   for (const bool stream : {false, true}) {
@@ -282,6 +365,10 @@ int main() {
     RUN(WhoNeedsMoreBeginsAgain());
     RUN(AnOpenSmallResultKeepsLittle());
     RUN(TheOldestGetsTheMemory());
+    RUN(TwoThatWantAllOfTheMemory());
+    RUN(TheSmallPipelineDoesNotDecideForTheRealOne());
+    RUN(ABatchThatIsGoneIsGone());
+    RUN(SmallStreamsLeaveRoomForOlderOnes());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());
     RUN(AnErrorComesAtOnce());
