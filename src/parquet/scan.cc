@@ -5125,7 +5125,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
     }
   }
   size_t matches = 0;
-  auto select = [&]<bool measure>(ProfileSlot* op) {
+  auto select = [&]<bool measure>() {
     uint64_t tested = 0, retained = 0;
     for (uint32_t start = 0; start < count; start += 64) {
       const auto lanes = std::min(64u, count - start);
@@ -5167,12 +5167,15 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
     if constexpr (measure) {
-      ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
-      ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
+      work.keys_tested += tested, work.keys_left_out += tested - retained;
+      if (auto* op = work.scan_profile) {
+        ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
+        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
+      }
     }
   };
-  if (auto* op = work.scan_profile; op && !work.runtime_filters.empty()) select.template operator()<true>(op);
-  else select.template operator()<false>(nullptr);
+  if (!work.runtime_filters.empty()) select.template operator()<true>();
+  else select.template operator()<false>();
   return {prefix, matches};
 }
 

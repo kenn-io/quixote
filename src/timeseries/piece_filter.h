@@ -15,8 +15,8 @@ class BudgetResource;
 class QueryBudget;
 
 // Tells which right rows of a window join or an as-of join can count for some left row. Time is cut into pieces of one length, and the
-// filter has the pieces that the range of each left row touches, each together with its series. If they touch most of the time, it has the series alone. All rows in these can count. Some others
-// pass too, and the join itself finds that out.
+// filter has the pieces that the range of each left row touches, each together with its series. All rows in these can count. Some others
+// pass too, and the join itself finds that out. If the ranges touch most of the time, the filter only has the series.
 class PieceFilter {
  public:
   // The ends of the range of a left row: columns with its times, and what is added to them. An as-of join looks for a row from one moment on.

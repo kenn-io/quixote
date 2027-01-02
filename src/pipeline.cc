@@ -1804,10 +1804,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
       auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
                                       : NextScanned(query, index, remaining, scan_work);
-      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped) {
+      if (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)
         CountInput(index, next.rows - next.hidden, next.status == ScanStatus::Skipped);
-        if (!scan_work.runtime_filters.empty()) local.CountTested(next);
-      }
+      local.CountKeys(scan_work);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -2742,7 +2741,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       scan->Input(next.rows - next.hidden);
       if (output_->filter_op) scan->Output(next.rows - next.hidden);
     }
-    if (!scan_work.runtime_filters.empty()) local.CountTested(next);
+    local.CountKeys(scan_work);
     if (next.status == ScanStatus::Skipped) {
       if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
       remaining -= std::min(remaining, next.rows);
@@ -2902,13 +2901,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     KernelScratch scratch;
     std::pmr::vector<uint32_t> selection, payload_rows;
     double filter_bytes = 0;  // The texts that a scan built to test a row of its last filter batch.
-    uint64_t tested = 0, left_out = 0;  // Rows of a scan with the filters of a join.
-    void CountTested(const ScanResult& next) {
-      if (next.status != ScanStatus::Ready && next.status != ScanStatus::Skipped) return;
-      tested += next.rows;
-      if (next.status == ScanStatus::Skipped) left_out += next.rows;
-      else if (next.selection) left_out += next.rows - next.selection->size();
-    }
+    uint64_t keys_tested = 0, keys_left_out = 0;  // See ScanWork.
+    void CountKeys(ScanWork& work) { keys_tested += std::exchange(work.keys_tested, 0), keys_left_out += std::exchange(work.keys_left_out, 0); }
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
     std::pmr::vector<std::pmr::vector<std::pmr::string>> collection_blocks;
@@ -2962,7 +2956,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
   // The filters of a join for the next rows of a scan. If it can do without them, they stop once nearly all rows passed.
   std::span<const ScanKeyFilter> JoinFiltersFor(const Local& local) const {
-    if (join_filters_ && join_filters_->trial_rows && local.tested >= *join_filters_->trial_rows && local.left_out < local.tested / 8) return {};
+    if (join_filters_ && join_filters_->trial_rows && local.keys_tested >= *join_filters_->trial_rows && local.keys_left_out < local.keys_tested / 8) return {};
     return runtime_filters_;
   }
   // Whether the next step takes small batches as one, and there is memory for it.

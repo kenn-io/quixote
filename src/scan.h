@@ -35,6 +35,7 @@ struct ScanWork {
   // The same for the entries of a dictionary, which are tested once. So a wrong guess costs little there, and what the
   // rows before them took does not count.
   double entry_room = std::numeric_limits<double>::infinity();
+  uint64_t keys_tested = 0, keys_left_out = 0;  // The scan adds the rows that it compared with `runtime_filters`, and those that had none of the keys.
   uint64_t tested_rows = 0;  // For how many rows the scan has just evaluated the predicates.
   bool cut = false;          // Whether there were more rows than fit.
   // Rows that leave unseen take no room. A call can pass so many of them, if that is more than it may take.
