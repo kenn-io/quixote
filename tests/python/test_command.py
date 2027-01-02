@@ -1,5 +1,6 @@
 """The command `quixote` of the package. tests/native/command_test.cc runs the same program in all its ways."""
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -26,6 +27,7 @@ def test_it_runs_statements_and_says_how_they_ended(tmp_path):
     assert missing.returncode == 2 and "größe.sql" in missing.stderr
 
 
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
 def test_the_examples_of_the_guide(tmp_path):
     examples = next(path for folder in Path(__file__).resolve().parents if (path := folder / "examples/command").is_dir())
     shutil.copytree(examples, tmp_path, dirs_exist_ok=True)

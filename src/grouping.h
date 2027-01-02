@@ -678,6 +678,8 @@ struct GroupContext {
   uint32_t settled = 0;
   uint32_t batches = 0;
   uint64_t input_rows = 0;
+  // The rows that this context has read since then, before any filter. All contexts count them once they are in its groups.
+  uint64_t new_read = 0;
   // For the GroupCensus: the groups that it has, the rows that this context has read
   // since, before any filter, and those that were left to group.
   size_t counted = 0;

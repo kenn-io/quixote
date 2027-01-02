@@ -1142,9 +1142,13 @@ struct BoundMetadata {
     std::vector<TableFile> table_files;
     for (size_t f = 0; f < files.size(); ++f)
       table_files.push_back(table ? TableFile{files[f].first, &inputs[f].values, inputs[f].field_ids.get(), f} : TableFile{files[f].first});
+    const auto& filename = options.filename_column;
     const auto decode = [&](std::vector<Footer> some, std::optional<std::vector<std::string>> names, const TableColumns* as,
                             bool each_whole = false) {
-      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole);
+      const bool named = !filename.empty() && !each_whole;
+      for (size_t f = 0; f < files.size(); ++f) table_files[f].path = named ? &inputs[f].path : nullptr;
+      return DecodeFooters(std::move(some), std::move(names), ledger, share, as, table_files, options.binary_as_string, each_whole,
+                           named ? filename : std::string{});
     };
     std::vector<FileMetadata> decoded;
     // The types and rules for NULL of all files. False if a column has none for all. `noted` has the same types, but lengths of time
@@ -1152,6 +1156,7 @@ struct BoundMetadata {
     const auto join = [&](const TableColumns* as) {
       data.schema = as ? as->schema() : decoded.front().schema;
       data.unread = as ? nullptr : decoded.front().unread;
+      if (as && !filename.empty()) data.schema.fields.push_back(decoded.front().schema.fields.back());
       std::vector<Type> noted;
       for (const auto& field : data.schema.fields) noted.push_back(field.type);
       for (const auto& file : decoded)
@@ -1187,6 +1192,15 @@ struct BoundMetadata {
       decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr);
       if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
       data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
+    }
+    if (!filename.empty()) {
+      const auto check = [&](const std::string& column) {
+        if (FoldAscii(column) == FoldAscii(filename))
+          throw EngineError(ErrorCode::Invalid, "the column for the names of the files cannot be '" + filename + "', because the files have a column '" +
+                                                    column + "'. Give it another name, as in filename => 'path'");
+      };
+      for (size_t c = 0; c + 1 < data.schema.fields.size(); ++c) check(data.schema.fields[c].name);
+      if (data.unread) for (const auto& column : *data.unread) check(column.name);
     }
     parts.reserve(inputs.size());
     uint64_t ordinal = 0;
@@ -5670,7 +5684,7 @@ std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shar
   if (!(table && table->by_id()) && std::ranges::any_of(files, [](const auto& f) { return f.field_ids != nullptr; }))
     throw EngineError(ErrorCode::Invalid, "ParquetFile::field_ids needs ParquetColumn::field_ids in ParquetScanOptions");
   // A single file gives the scan its schema otherwise.
-  const auto plan = files.size() > 1 || table ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table, options) :
+  const auto plan = files.size() > 1 || table || !options.filename_column.empty() ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table, options) :
       std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share, options.binary_as_string);
   plan->range_rows = range_rows;
   size_t ranges = 0;

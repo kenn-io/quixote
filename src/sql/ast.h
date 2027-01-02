@@ -233,7 +233,11 @@ struct SelectItemAst {
   std::vector<std::string> replace;
 };
 
-enum class TableRefKind : uint8_t { Table, Subquery, TableFunc, Join };
+enum class TableRefKind : uint8_t {
+  Table, Subquery,
+  Summary,  // SUMMARIZE: a row for each column of `subquery`, or of the table in `left`, which can have columns that cannot be read
+  TableFunc, Join
+};
 
 struct TableRefAst {
   TableRefKind kind = TableRefKind::Table;

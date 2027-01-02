@@ -16,12 +16,15 @@ import argparse
 import datetime as dt
 from importlib import metadata
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import quixote as qe
+import quixote.adbc
 from quixote import col
 
 argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
@@ -191,6 +194,52 @@ def results_and_tables_in_python() -> None:
     say("all texts of a dictionary, a small limit", lambda: limited("SELECT * FROM t", repeated))
 
 
+def nulls_without_a_type() -> None:
+    for query in ("SELECT NULL || NULL AS x", "SELECT min(NULL) OVER () AS x", "SELECT 7 // coalesce(abs(NULL), 3) AS x", "SELECT coalesce(NULL || NULL, 3) AS x"):
+        say(query, lambda: str(session.sql(query).collect().to_arrow()["x"].type) + " " + str(session.sql(query).collect().rows()))
+    for offset in ("1.5", "TIMESTAMP '2024-01-01'"):
+        sql(f"lag by {offset}", f"SELECT lag(i, {offset}) OVER (ORDER BY i) AS x FROM range(2) AS r(i) ORDER BY i")
+
+
+def rows_near_in_time() -> None:
+    times = [dt.datetime(2026, 1, 5, 9, minute) for minute in (1, 3, 30)]
+    trades = pa.table({"id": [1, 2, 3], "sym": ["A", "A", "B"], "ts": times})
+    quotes = pa.table({"sym": ["A", "A", "B"], "ts": [dt.datetime(2026, 1, 5, 9, minute) for minute in (0, 2, 5)], "bid": [10, 11, 20]})
+    for name, join in {
+        "": "ASOF LEFT JOIN quotes q USING (sym, ts)",
+        ", at most five minutes": "ASOF JOIN quotes q ON t.sym = q.sym AND t.ts >= q.ts AND t.ts - q.ts <= INTERVAL 5 MINUTE",
+        " RIGHT": "ASOF RIGHT JOIN quotes q USING (sym, ts)",
+        ", seconds as DOUBLE": "ASOF JOIN quotes q ON t.sym = q.sym AND epoch(t.ts) >= epoch(q.ts)",
+    }.items():
+        sql(f"ASOF JOIN{name}", f"SELECT t.id, q.bid FROM trades t {join} ORDER BY t.id", trades=trades, quotes=quotes)
+
+    instant = pa.timestamp("us", "UTC")
+    fills = pa.table({"sym": ["A"], "ts": pa.array(times[:1], instant), "size": [4_000_000_000]})
+    orders = pa.table({"sym": ["A"], "opened": pa.nulls(1, instant), "closed": pa.array(times[2:], instant)})
+    say("Sancho, an empty range after an odd row", lambda: session.sancho(
+        """input fills
+  series sym : text
+  time ts : instant
+  size : int
+
+input orders
+  sym : text
+  opened : instant?
+  closed : instant
+
+table r: each row of orders
+  let held = fills of sym valid from opened through closed
+  x = sum(held.size * held.size)
+""", tables={"fills": fills, "orders": orders}).select("x"))
+
+
+def driver_and_command() -> None:
+    say("the file of the ADBC driver", lambda: Path(quixote.adbc.driver_path()).name.split(".")[0])
+    for name in ("quixote", "quixote-engine"):
+        say(f"the command {name}", lambda: subprocess.run(
+            [Path(sys.executable).with_name(name), "--format", "jsonl", "SELECT 42 AS answer"], capture_output=True, text=True, check=True).stdout.strip())
+
+
 def arrow_data() -> None:
     sql("a column of a type we cannot read", "SELECT a FROM t", t=pa.table({"a": [1], "d": pa.array([1], pa.duration("s"))}))
     say("vectors", lambda: qe.from_arrow(pa.record_batch({"v": pa.array([[1.0, 2.0]], pa.list_(pa.float32(), 2))})))
@@ -248,6 +297,7 @@ def files(folder: Path) -> None:
     say("COPY to a name that ends in .csv", lambda: session.execute(f"COPY (SELECT 1 AS x) TO '{folder}/result.csv'"))
     for name, columns in {"a": {"id": [1], "x": ["7"], "riders": [1]}, "b": {"id": [2], "x": ["no"], "riders": [1.5]}}.items():
         pq.write_table(pa.table(columns), folder / f"{name}.parquet")
+    say("COPY with a Bloom filter", lambda: session.execute(f"COPY (SELECT range AS id FROM range(9)) TO '{folder}/bloom.out' (FORMAT PARQUET, BLOOM_FILTER_COLUMNS (id))"))
     both = " UNION ALL ".join(f"SELECT id, x::INTEGER AS n FROM '{folder}/{name}.parquet'" for name in "ab")
     sql("a cast that fails in a row left out", f"SELECT sum(n) AS n FROM ({both}) AS t WHERE id = 1")
     sql("files with two types, not read", f"SELECT sum(id) AS s FROM '{folder}/[ab].parquet'")
@@ -269,7 +319,8 @@ def files(folder: Path) -> None:
 
 
 print("quixote-engine", metadata.version("quixote-engine"))
-for part in (texts_and_times, queries, python, sancho, periods_and_odd_rows_in_sancho, results_and_tables_in_python, arrow_data):
+for part in (texts_and_times, queries, python, sancho, periods_and_odd_rows_in_sancho, results_and_tables_in_python, nulls_without_a_type, rows_near_in_time,
+             driver_and_command, arrow_data):
     part()
 with tempfile.TemporaryDirectory() as folder:
     lengths_of_time(Path(folder))
