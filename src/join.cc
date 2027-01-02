@@ -4504,7 +4504,7 @@ class GraceJoin {
     return IO(q, index, [this] {
       auto& file = splitting_build_ ? split_->build : split_->probe;
       const auto& schema = splitting_build_ ? plan_.right.plan->schema : left_schema_;
-      if (auto batch = split_reader_.Next(*file, schema, budget_)) staged_.push_back(*batch);
+      if (auto batch = NextRows(split_reader_, *file, schema)) staged_.push_back(std::move(*batch));
       else {
         file.reset();
         split_reader_ = {};
@@ -4528,6 +4528,29 @@ class GraceJoin {
     const auto free = state.Room();
     if (state.Used() < state.limit / 2) return estimate >= free / 2;
     return held + estimate >= free / 4;
+  }
+
+  // The next rows of a file. With little memory they lie in pieces of a few hundred bytes, and each task for a read takes longer than to
+  // join such a piece. So one task takes many of them, as one batch. If that does not fit, it is a single one.
+  // Not for the build side: there, the size of a piece says how closely a chunk can fill the memory. And not for rows that need much more
+  // memory than their bytes on disk once they are here, which are those without a key and those with nothing but Booleans.
+  std::optional<Batch> NextRows(SpillReader& reader, const SpillFile& file, const Schema& schema) const {
+    const auto nested = [](const Field& field) { return field.type.is_nested(); };
+    const auto one_bit = [](const Field& field) { return field.type == Type::Boolean; };
+    if (std::ranges::any_of(schema.fields, nested) || std::ranges::all_of(schema.fields, one_bit)) return reader.Next(file, schema, budget_);
+    const auto begin = reader.offset();
+    try {
+      std::pmr::vector<Batch> pieces(r_);
+      reader.Next(file, schema, budget_, std::min<uint64_t>(64 << 10, budget_->state()->limit / 32), pieces);
+      if (pieces.empty()) return {};
+      if (pieces.size() == 1) return pieces.front();
+      if (steps_.refuses && steps_.refuses()) throw EngineError(ErrorCode::ResourceLimit, "refused by a test");
+      return JoinBatches(budget_, pieces);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+    reader = SpillReader(begin);
+    return reader.Next(file, schema, budget_);
   }
 
   template<class Work> InvokeResult IO(QueryState& q, size_t index, Work work) {
@@ -4939,13 +4962,16 @@ class GraceJoin {
 
   InvokeResult ReadProbe(QueryState& q, size_t index, Partition& part) {
     return IO(q, index, [this, &part] {
-      read_frame_ = probe_reader_.Next(*part.probe, left_schema_, budget_);
+      read_frame_ = NextRows(probe_reader_, *part.probe, left_schema_);
       // The numbers in a file grow, so a limit can have enough by now.
       if (read_frame_ && order_ && Read<int64_t>(Columns(*read_frame_).back(), 0) > order_->last_number()) read_frame_.reset();
       if (!read_frame_) { probe_done_ = true; return; }
       if (!TrackMatchedLeft(plan_)) return;
       read_hits_.assign(read_frame_->num_rows(), std::byte{});
-      if (previous_hits_) previous_hits_->Read(hit_offset_, read_hits_);
+      // The pass before this one stopped behind the last row that a limit wants. Where exactly depends on how many pieces were read at once.
+      // Nobody wants the rows that it has not seen.
+      if (previous_hits_ && hit_offset_ < previous_hits_->size())
+        previous_hits_->Read(hit_offset_, std::span(read_hits_).first(std::min<uint64_t>(read_hits_.size(), previous_hits_->size() - hit_offset_)));
       hit_offset_ += read_hits_.size();
     });
   }

@@ -7235,6 +7235,7 @@ struct Stage {
   // Tells a host that computes this stage's rows that no more are needed.
   std::function<void()> cancel;
   std::vector<std::shared_ptr<std::atomic<bool>>> build_gates;
+  std::vector<WaitingConditions::Value> waits_for = {};  // Of a scan: what it tests its rows with once the gates are open.
   std::shared_ptr<SharedResult> producer;
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
@@ -8984,10 +8985,15 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     const auto right_begin = stages.size();
     AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices, std::move(right_waiting));
-    // It is no use to begin with the left rows if no scan on the right wants to know anything of them.
-    if (left_first && std::ranges::none_of(stages.begin() + static_cast<std::ptrdiff_t>(right_begin), stages.end(), [&](const Stage& stage) {
-          return std::ranges::find(stage.build_gates, left_first->gate()) != stage.build_gates.end();
-        })) left_first = nullptr;
+    if (left_first) {
+      bool waits = false;
+      for (const auto& stage : std::span(stages).subspan(right_begin)) {
+        waits |= std::ranges::find(stage.build_gates, left_first->gate()) != stage.build_gates.end();
+        left_first->ScanReads(stage.waits_for);
+      }
+      // It is no use to begin with the left rows if neither the join nor a scan on the right wants to know anything of them.
+      if (!waits && !left_first->MakesPieces()) left_first = nullptr;
+    }
     if (!left_first && !join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
     if (output->profiler) {
@@ -9109,12 +9115,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       groups.pruning = *page;
     const bool reads = (input->scan || input->table || input->HasSource()) && stage->order.empty();
     auto gates = reads ? waiting.Gates() : decltype(waiting.Gates()){};
+    auto waits_for = reads ? waiting.Read() : decltype(waiting.Read()){};
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters, std::move(groups), std::move(reader),
                                       reads ? std::exchange(waiting, {}) : WaitingConditions{});
     stages.push_back({std::move(prepared.invoke), destination, begin, input->HasSource() ? input : nullptr});
     stages.back().cancel = std::move(prepared.cancel_sources);
     stages.back().build_gates = std::move(gates);
+    stages.back().waits_for = std::move(waits_for);
     input = std::make_shared<Input>(prefix ? prefix->schema : (*it)->schema, destination);
   }
 }
