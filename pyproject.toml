@@ -77,6 +77,7 @@ sdist.include = [
   "/pyproject.toml", "/uv.lock", "/.python-version", "/cmake/**", "/include/**",
   "/src/**", "/python/**", "/third_party/**", "/tests/**", "/examples/**",
   "/scripts/workspace.py", "/scripts/qualify_install.py", "/scripts/build_wheels.py",
+  "/scripts/check_binary_surface.py",
   "/scripts/check_sql_tests.py",
   "/scripts/link_start_first.py",
   "/scripts/loaded_libraries.py",

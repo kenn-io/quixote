@@ -174,3 +174,114 @@ jobs:
             timeout --kill-after=5 600 prefix/oldest/bin/python "tests/random/$test.py" --seed "$GITHUB_RUN_NUMBER" --seconds $seconds || { echo "$test ended with $?"; failed=1; }
           done
           exit $failed
+
+  optional-packages:
+    # Runs the Python suite on the optional package builds that pull requests do not run: without Parquet, and with oneTBB both
+    # without and with Parquet. See #1278.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
+      CCACHE_MAXSIZE: 2GiB
+      CMAKE_BUILD_PARALLEL_LEVEL: "4"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.14.0"
+      - name: Restore the compiler cache of CI
+        # Same compiler and flags as ci.yml, so shared objects reuse its cache. This job saves none.
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: prefix/ccache-store
+          key: ccache-linux-ci-v2-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-linux-ci-v2-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'pyproject.toml', 'cmake/**', 'include/**', 'src/**/*.h', 'src/**/*.hpp', 'python/bindings/**/*.h', 'third_party/**/*.h', 'tests/support/**/*.h') }}-
+            ccache-linux-ci-v2-
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: 2026.12.23
+          add_shims_to_path: false
+          cache: false
+      - name: Prepare workspace-local tools
+        run: |
+          uv python install --no-bin
+          uv sync --locked --no-install-project --group dev --group interop
+          ccache --zero-stats
+      - name: Test the Python package without Parquet
+        run: |
+          uv run --no-sync python scripts/workspace.py check
+          uv pip install --no-build-isolation --no-deps --force-reinstall \
+            -C build-dir=build/no-parquet \
+            -C cmake.build-type=RelWithDebInfo \
+            -C cmake.define.CMAKE_C_COMPILER=gcc \
+            -C cmake.define.CMAKE_CXX_COMPILER=g++ \
+            -C "cmake.define.CMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C "cmake.define.CMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C cmake.define.QUIXOTE_DEVELOPER_MODE=true \
+            -C cmake.define.BUILD_TESTING=false \
+            -C cmake.define.QUIXOTE_BUILD_PARQUET=OFF \
+            -C cmake.define.QUIXOTE_BUILD_TBB=OFF \
+            -e .
+          cmake -S . -B build/no-parquet -DBUILD_TESTING=ON
+          cmake --build build/no-parquet --target _quixote_test
+          native=$(uv run --no-sync python -c 'import quixote._native as m; print(m.__file__)')
+          uv run --no-sync python scripts/check_binary_surface.py "$native"
+          QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/no-parquet" \
+            uv run --no-sync pytest tests/python -n 4 --dist loadfile --max-worker-restart 0 -q -rfEs
+      - name: Test the Python package with oneTBB and without Parquet
+        run: |
+          tbb_prefix=$(mise where github:uxlfoundation/oneTBB)
+          tbb_lib=$(dirname "$(find "$tbb_prefix/lib/intel64" -name 'libtbb.so.12' | head -n 1)")
+          test -n "$tbb_lib"
+          export LD_LIBRARY_PATH="$tbb_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          uv pip install --no-build-isolation --no-deps --force-reinstall \
+            -C build-dir=build/tbb-no-parquet \
+            -C cmake.build-type=RelWithDebInfo \
+            -C cmake.define.CMAKE_C_COMPILER=gcc \
+            -C cmake.define.CMAKE_CXX_COMPILER=g++ \
+            -C "cmake.define.CMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C "cmake.define.CMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C cmake.define.QUIXOTE_DEVELOPER_MODE=true \
+            -C cmake.define.BUILD_TESTING=false \
+            -C cmake.define.QUIXOTE_BUILD_PARQUET=OFF \
+            -C cmake.define.QUIXOTE_BUILD_TBB=ON \
+            -C "cmake.define.TBB_DIR=$tbb_prefix/lib/cmake/TBB" \
+            -e .
+          native=$(uv run --no-sync python -c 'import quixote._native as m; print(m.__file__)')
+          uv run --no-sync python scripts/check_binary_surface.py --allow-tbb "$native"
+          QUIXOTE_TEST_CPU_EXECUTOR=tbb \
+          QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/no-parquet" \
+            uv run --no-sync pytest tests/python -n 4 --dist loadfile --max-worker-restart 0 -q -rfEs
+          rm -rf build/tbb-no-parquet
+      - name: Test the Python package with oneTBB and Parquet
+        env:
+          QUIXOTE_TEST_PARQUET: "1"
+        run: |
+          tbb_prefix=$(mise where github:uxlfoundation/oneTBB)
+          tbb_lib=$(dirname "$(find "$tbb_prefix/lib/intel64" -name 'libtbb.so.12' | head -n 1)")
+          test -n "$tbb_lib"
+          export LD_LIBRARY_PATH="$tbb_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          uv pip install --no-build-isolation --no-deps --force-reinstall \
+            -C build-dir=build/tbb-parquet \
+            -C cmake.build-type=RelWithDebInfo \
+            -C cmake.define.CMAKE_C_COMPILER=gcc \
+            -C cmake.define.CMAKE_CXX_COMPILER=g++ \
+            -C "cmake.define.CMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C "cmake.define.CMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g0 -DNDEBUG" \
+            -C cmake.define.QUIXOTE_DEVELOPER_MODE=true \
+            -C cmake.define.BUILD_TESTING=false \
+            -C cmake.define.QUIXOTE_BUILD_PARQUET=ON \
+            -C cmake.define.QUIXOTE_BUILD_TBB=ON \
+            -C "cmake.define.TBB_DIR=$tbb_prefix/lib/cmake/TBB" \
+            -e .
+          native=$(uv run --no-sync python -c 'import quixote._native as m; print(m.__file__)')
+          uv run --no-sync python scripts/check_binary_surface.py --allow-tbb "$native"
+          QUIXOTE_TEST_CPU_EXECUTOR=tbb \
+          QUIXOTE_TEST_EXTENSION_DIR="$PWD/build/no-parquet" \
+            uv run --no-sync pytest tests/python -n 4 --dist loadfile --max-worker-restart 0 -q -rfEs
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats --verbose || true

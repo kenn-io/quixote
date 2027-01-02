@@ -1,6 +1,7 @@
 """The types that the ADBC driver announces for parameters that have to fit each other, or that several places know in part."""
 
 import datetime
+import os
 
 import pyarrow as pa
 import pytest
@@ -56,6 +57,7 @@ def test_a_value_and_the_list_it_is_looked_up_in(cursor):
     assert cursor.fetchall() == [(False, "78")]
 
 
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component not selected")
 def test_a_path_that_is_not_known_yet(cursor):
     """The statement cannot be planned without the file, but the other two parameters have their types."""
     assert cursor.adbc_prepare("SELECT coalesce($1, $2) AS a, upper($1) AS b FROM read_parquet($3)").types == [pa.string()] * 3

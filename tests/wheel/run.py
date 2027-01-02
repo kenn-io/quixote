@@ -57,6 +57,9 @@ def main():
                 assert (result.returncode, result.stdout) == (code, answer) and bool(result.stderr) == bool(code), result
         if sys.platform == "linux":
             run(*python, ROOT / "tests/wheel/start_code.py")
+        if sys.platform in ("linux", "darwin"):
+            verify_surface = runpy.run_path(str(ROOT / "scripts/check_binary_surface.py"))["verify_binary"]
+            verify_surface(Path(native.__file__).resolve())
         dependencies = set(loaded()) - baseline_libraries
         if sys.platform == "win32":
             forbidden = ("arrow", "parquet", "thrift", "zstd", "brotli", "snappy", "lz4", "tbb", "boost",
@@ -91,6 +94,8 @@ def main():
                 run(build / f"command_test{ending}", program)
             if sys.platform == "linux":
                 run(*python, ROOT / "tests/wheel/start_code.py", build / "quixote")
+            if sys.platform in ("linux", "darwin"):
+                verify_surface(build / "quixote")
             if args.artifacts:
                 # Only a program that has passed gets out of here. command_archive.py packs it, as another user than that of a container.
                 folder = args.artifacts / "command"
