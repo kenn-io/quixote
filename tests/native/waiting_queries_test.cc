@@ -44,12 +44,13 @@ struct World {
 // A query that takes `bytes` and does nothing until it is told to. It can leave a result, which counts as the caller's.
 class Waiter {
  public:
-  Waiter(World& world, uint64_t bytes) : bytes(bytes), world_(world), query_(RuntimeAccess::Start(RuntimeAccess::Bind(*world.session), [this](QueryState& query, size_t) {
+  // A `usual` one is like those whose limit nobody has set: it could get more.
+  Waiter(World& world, uint64_t bytes, bool usual = false) : bytes(bytes), world_(world), query_(RuntimeAccess::Start(RuntimeAccess::Bind(*world.session), [this](QueryState& query, size_t) {
     has_begun_ = true;
     ++steps_;
     if (result_ && !kept.size()) query.Export(kept = MutableBuffer::Allocate(query.budget(), result_).Freeze());
     return ends_ ? InvokeResult::Finished : InvokeResult::Waiting;
-  }, bytes, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, source_.token())) {}
+  }, bytes, {}, 1, {}, false, {}, SIZE_MAX, nullptr, usual ? bytes + 1 : 0, false, {}, true, source_.token())) {}
   ~Waiter() { End(); }
   Waiter(const Waiter&) = delete;
   bool HasBegun() const { return has_begun_; }
@@ -121,23 +122,25 @@ void BeginInTheOldOrder(uint32_t seed) {
 }
 
 // Steps of a query that runs look at nobody. A new query costs one look at itself at most, and an end one at each that can begin then.
-void StepsDoNotPayForThoseThatWait() {
+// Those with the usual limit do not wait for memory alone, since a quarter of it is free, but to leave some. See RuntimeState::LeavesLocked.
+void StepsDoNotPayForThoseThatWait(bool usual) {
   World world;
+  const size_t at_once = usual ? 3 : 4;
   std::vector<std::unique_ptr<Waiter>> all;
-  for (int i = 0; i < 4; ++i) all.push_back(std::make_unique<Waiter>(world, kAll / 4));
+  for (size_t i = 0; i < at_once; ++i) all.push_back(std::make_unique<Waiter>(world, kAll / 4, usual));
   world.Settle();
   auto before = world.Looks();
-  for (int i = 0; i < 200; ++i) all.push_back(std::make_unique<Waiter>(world, kAll / 4));
+  for (int i = 0; i < 200; ++i) all.push_back(std::make_unique<Waiter>(world, kAll / 4, usual));
   world.Settle();
-  CHECK(world.Looks() <= before + 200);
+  CHECK(!all[at_once]->HasBegun() && world.Looks() <= before + 200);
   before = world.Looks();
   for (int i = 0; i < 100; ++i) all.front()->Step();
   CHECK(all.front()->steps() > 100 && world.Looks() == before);
-  for (int i = 0; i < 50; ++i) {
-    all[static_cast<size_t>(i)]->End();
-    CHECK(all[static_cast<size_t>(i) + 4]->HasBegun());
+  for (size_t i = 0; i < 50; ++i) {
+    all[i]->End();
+    CHECK(all[i + at_once]->HasBegun());
   }
-  CHECK(!all[54]->HasBegun() && world.Looks() <= before + 100);
+  CHECK(!all[50 + at_once]->HasBegun() && world.Looks() <= before + 100);
   // The last ones go first, so that none of them begins.
   while (!all.empty()) all.pop_back();
 }
@@ -174,7 +177,8 @@ void MemoryFromOutsideCounts() {
 int main() {
   try {
     for (uint32_t seed = 0; seed < 60; ++seed) BeginInTheOldOrder(seed);
-    RUN(StepsDoNotPayForThoseThatWait());
+    RUN(StepsDoNotPayForThoseThatWait(false));
+    RUN(StepsDoNotPayForThoseThatWait(true));
     RUN(MemoryFromOutsideCounts());
   } catch (const std::exception& error) {
     std::cerr << error.what() << "\n";
