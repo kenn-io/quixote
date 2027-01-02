@@ -149,8 +149,10 @@ void NumbersInOrder(const std::shared_ptr<Runtime>& runtime) {
            {"CASE i WHEN 39970 THEN 39971 WHEN 39971 THEN 39970 ELSE i END", true},
            // But at these, among the first ones.
            {"CASE i WHEN 5 THEN 6 WHEN 6 THEN 5 ELSE i END", false}, {"CASE i WHEN 5 THEN 4 ELSE i END", false}, {"CASE WHEN i <> 5 THEN i END", false},
+           // The column has bits for NULLs. All of them say that there is a value, but a join looks for the order only without them.
+           {"CASE WHEN i >= 0 THEN i END", false},
            {"i * 7 % 40000", false}, {"39999 - i", false}, {"i + i // 50", false}, {"i // 2", false}, {"CASE WHEN i > 0 THEN i END", false}, {"CASE WHEN i < 39999 THEN i END", false}}) {
-    Run(session, {"CREATE OR REPLACE TABLE customers AS SELECT " + id + " AS id, country FROM numbers",
+    Run(session, {"CREATE OR REPLACE TABLE customers AS SELECT " + id + " AS id, i % 7 AS country FROM range(40000) AS r(i)",
                   "CREATE OR REPLACE TABLE some AS SELECT " + id + " AS customer, year FROM numbers JOIN sales ON i = customer"});
     for (const std::string from : {"customers AS c JOIN some AS s", "some AS s JOIN customers AS c"})
       Check(session, {{.sql = "SELECT sum(country) AS n FROM " + from + " ON c.id = s.customer WHERE year = 1", .built = std::vector<uint64_t>{in_order ? 40000u : 200u}}});

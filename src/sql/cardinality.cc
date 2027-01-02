@@ -742,16 +742,16 @@ struct FewRows {
   std::vector<const BoundExpr*> tried, untried;
 };
 
-// Whether these values are `first` and the numbers after it, without a NULL.
+// Whether these values are `first` and the numbers after it. A join looks for that only in a column without bits for NULLs, even if none is there.
 bool CountUp(const detail::Column& column, const Type& type, uint64_t row, uint64_t rows, uint64_t first) {
+  if (column.validity.size()) return false;
   const auto at = column.offset + row;
-  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
   const size_t width = type == Type::Int64 ? 8 : 4;
   for (uint64_t i = 0; i < rows; ++i) {
     int64_t value = 0;
     if (width == 8) std::memcpy(&value, column.values.data() + (at + i) * 8, 8);
     else { int32_t narrow; std::memcpy(&narrow, column.values.data() + (at + i) * 4, 4); value = narrow; }
-    if ((valid && !detail::bits::GetBit(valid, at + i)) || static_cast<uint64_t>(value) != first + i) return false;
+    if (static_cast<uint64_t>(value) != first + i) return false;
   }
   return true;
 }

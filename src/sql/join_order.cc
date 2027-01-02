@@ -792,11 +792,13 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     second = std::max(second, std::min(largest, leaf.base_rows));
     largest = std::max(largest, leaf.base_rows);
   }
+  bool only_order = false;
   const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
   if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
   } else if (n == 2 && many_rows && in_memory && largest >= kFarMoreRows * second) {
     // But if one is so much larger, it can have keys in order. Nothing else that the look finds counts here.
+    only_order = true;
     for (size_t i = 0; i < n; ++i)
       if (auto seen = EstimateQueryStats(leaves[i].query, compared[i], true);
           std::ranges::any_of(seen.col_neighbours, [](const auto& c) { return c && c->count_up; })) leaf_stats[i] = std::move(seen);
@@ -1086,7 +1088,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (!array) return kBuildCost;
         // No join can keep more rows than that.
         const bool in_order = neighbours.count_up && kept.rows >= kept.base_rows && kept.rows < std::numeric_limits<uint32_t>::max();
-        return in_order ? std::min(kArrayBuildCost, kInOrderCost + kFetchCost * probe_rows / kept.rows) : kArrayBuildCost;
+        if (in_order) return std::min(kArrayBuildCost, kInOrderCost + kFetchCost * probe_rows / kept.rows);
+        return only_order ? kBuildCost : kArrayBuildCost;
       };
 
       // Nine tables with one common key have 18,000 pairs to look at, so they share this list.
