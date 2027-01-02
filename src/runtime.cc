@@ -41,6 +41,7 @@ struct SessionState {
   uint64_t limit;
   bool default_limit = false;  // Nobody has set it. See BudgetState::most.
   bool closed = false;
+  std::atomic<bool> runtime_diagnostics{false};
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
 };
@@ -631,6 +632,7 @@ struct RuntimeState : MemoryObserver {
           WaitsLocked(*query, look.Time());
           continue;
         }
+        query->budget_->state()->may_stay_open = query->has_reader_;
         if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
@@ -2197,6 +2199,19 @@ std::vector<ExecutionInfo> Session::Executions() const {
 }
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
+void Session::SetRuntimeDiagnostics(bool allow) {
+  if (runtime_->state_->IsForkedChild()) {
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+  }
+  const auto lock = runtime_->state_->statements.Lock();
+  detail::RuntimeAccess::CheckOpen(*this);
+  state_->runtime_diagnostics.store(allow, std::memory_order_release);
+}
+
+bool Session::runtime_diagnostics() const noexcept {
+  return state_->runtime_diagnostics.load(std::memory_order_acquire);
+}
+
 void Session::RegisterTable(std::string name, Table table) {
   detail::CatalogAccess::RegisterWithKey(*this, std::move(name), std::move(table), {});
 }
@@ -2383,6 +2398,24 @@ Schema Session::GetTableSchema(std::string_view name) const {
 }
 
 namespace detail {
+DiagnosticsSnapshot RuntimeAccess::SnapshotDiagnostics(const SessionBinding& binding) {
+  const auto& rt = *binding.runtime->state_;
+  const auto& sess = *binding.session;
+  DiagnosticsSnapshot out;
+  out.runtime_diagnostics = sess.runtime_diagnostics.load(std::memory_order_acquire);
+  out.query_memory_limit = sess.limit;
+  if (out.runtime_diagnostics) {
+    out.cpu_threads = rt.options.cpu_threads;
+    out.io_threads = rt.options.io_threads;
+    out.memory_limit = rt.options.memory_limit;
+    out.kept_memory_limit = binding.runtime->kept_memory_limit();
+    out.spill_enabled = rt.ledger->spill != nullptr;
+    out.max_spill_bytes = rt.ledger->max_spill_bytes;
+    out.memory = rt.ledger->stats();
+  }
+  return out;
+}
+
 ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }
 const SessionState* RuntimeAccess::State(const Session& session) noexcept { return session.state_.get(); }
 bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return session.runtime_->state_->IsForkedChild(); }

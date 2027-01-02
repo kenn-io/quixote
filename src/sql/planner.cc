@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/rewrite.h"
 #include "sql/cardinality.h"
+#include "sql/diagnostics.h"
 #include "sql/functions_catalog.h"
 #include "sql/information_schema.h"
 #include "sql/interval.h"
@@ -625,7 +626,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     std::vector<BoundVal> lists;  // and other nested values, which are folded only if all others are literals
     bool literal = bound_rows.size() > 1 || !any_nested;
     for (size_t c = 0; c < ncols; ++c) {
-      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
+      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos, out_cols[c].untyped_parts)
                               : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
       if (any_nested && literal && nested(c)) lists.push_back(value);
       row.push_back(FoldConstantVal(st, std::move(value)).expr);
@@ -2435,6 +2436,7 @@ void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
   if (ref.arg_names.empty()) return;
   const auto fn = detail::FoldAscii(ref.name);
   if (fn == "read_parquet") return (void)OptionsOf(ref);
+  if (IsDiagnosticsTableFunction(fn)) Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes no arguments");
   if (fn == "quixote_functions") Fail(ref.arg_names.back().pos, "table function 'quixote_functions' takes no arguments");
   if (fn != "range" && fn != "generate_series" && fn != "unnest" && !(fn.starts_with("read_") && KnownFileFormat(fn.substr(5))))
     FailUnknownTableFunction(st, ref);
@@ -2489,6 +2491,14 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       }
       if (auto series = PlanSeries(st, ref)) return std::move(*series);
       if (IsUnnest(ref)) return PlanUnnest(st, ref, PlanFromClause(st, nullptr), false);
+      if (auto diag = MakeDiagnosticsScan(st.session, fn)) {
+        if (!ref.func_args.empty()) Fail(ref.pos, "table function '" + fn + "' takes no arguments");
+        Query q = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(std::move(diag)));
+        std::vector<ColumnRef> cols;
+        const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+        q = RenameToFresh(st, q, ref.alias.empty() ? fn : ref.alias, cols, aliases);
+        return {std::move(q), std::move(cols)};
+      }
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
       if (!KnownFileFormat(format)) FailUnknownTableFunction(st, ref);
       const auto hooks = FormatHooks(st, format, ref.pos);
@@ -3774,6 +3784,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       return reads_row && !groups;
     };
     const ExprAst* window = nullptr;
+    std::set<std::string> key_columns;
     for (const auto& it : items) {
       if (ContainsAggregate(it.expr)) continue;
       if (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr)) {
@@ -3787,22 +3798,10 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (ContainsWindow(it.expr)) {
         Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
       }
-      const ColumnRef* it_col = GroupKeyColumn(rel, it.expr);
-      bool dup = false;
-      for (const auto& existing : resolved_group_by) {
-        if (AstStructurallyEqual(existing, it.expr)) {
-          dup = true;
-          break;
-        }
-        if (it_col) {
-          const ColumnRef* ex_col = GroupKeyColumn(rel, existing);
-          if (ex_col && ex_col->physical == it_col->physical) {
-            dup = true;
-            break;
-          }
-        }
-      }
-      if (!dup) resolved_group_by.push_back(it.expr);
+      const ColumnRef* column = GroupKeyColumn(rel, it.expr);
+      const bool there = column ? !key_columns.insert(column->physical).second
+                                : std::ranges::any_of(resolved_group_by, [&](const ExprAst& key) { return AstStructurallyEqual(key, it.expr); });
+      if (!there) resolved_group_by.push_back(it.expr);
     }
     if (window && resolved_group_by.empty()) Fail(window->pos, "GROUP BY ALL cannot group on a window expression");
   }
@@ -4265,21 +4264,32 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     // Rewrite any SELECT / HAVING / ORDER BY AST nodes that match a GROUP BY key or collected aggregate
     // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
     // and window functions over aggregates completely seamless!
+    // The columns among the keys are looked up once. To compare each of them with each column of SELECT * takes long for a wide table.
+    std::map<std::vector<std::string>, const std::string*> column_keys;
+    for (const auto& gk : genv.keys)
+      if (auto path = gk.ast ? ColumnPath(*gk.ast, pre_cols) : std::vector<std::string>{}; !path.empty()) column_keys.try_emplace(std::move(path), &gk.physical);
+    // The physical column of the key that `ast` is, or null.
+    const auto key_of = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> const std::string* {
+      if (const auto path = ColumnPath(ast, pre_cols); !path.empty()) {
+        const auto found = column_keys.find(path);
+        return found == column_keys.end() ? nullptr : found->second;
+      }
+      const auto found = std::ranges::find_if(genv.keys, [&](const auto& gk) { return gk.ast && AstStructurallyEqual(ast, *gk.ast, &pre_cols); });
+      return found == genv.keys.end() ? nullptr : &found->physical;
+    };
     // s.a can also be a field of the struct s, which is a key as a whole.
     auto field_of_key = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> ExprAst {
       if (ast.qualifier.empty() || ResolveColumn(pre_cols, ast.qualifier, ast.text, ast.pos, true)) return ast;
       auto key = Node(ExprKind::Column, ast.pos, ast.qualifier);
-      for (const auto& gk : genv.keys) {
-        if (!gk.ast || !AstStructurallyEqual(key, *gk.ast, &pre_cols)) continue;
-        key.text = key.physical = gk.physical;
-        auto name = Node(ExprKind::String, ast.pos, ast.text);
-        auto field = Node(ExprKind::Call, ast.pos, "struct_field");
-        field.args.push_back(std::move(key));
-        field.args.push_back(std::move(name));
-        SetNesting(field);
-        return field;
-      }
-      return ast;
+      const auto* physical = key_of(key);
+      if (!physical) return ast;
+      key.text = key.physical = *physical;
+      auto name = Node(ExprKind::String, ast.pos, ast.text);
+      auto field = Node(ExprKind::Call, ast.pos, "struct_field");
+      field.args.push_back(std::move(key));
+      field.args.push_back(std::move(name));
+      SetNesting(field);
+      return field;
     };
     const auto column_of_group = [](const std::string& physical, const ExprAst& part) {
       auto col = Node(ExprKind::Column, part.pos);
@@ -4315,8 +4325,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     const auto rewrite_subquery = [&](const std::shared_ptr<QueryAst>& sub) {
       std::optional<Position> unclear;
       auto out = !into_subqueries ? nullptr : ReplaceOuterParts(st, sub, pre_cols, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
-        for (const auto& gk : genv.keys)
-          if (gk.ast && AstStructurallyEqual(part, *gk.ast, &pre_cols)) return column_of_group(gk.physical, part);
+        if (const auto* physical = key_of(part)) return column_of_group(*physical, part);
         if (IsGroupingCall(part)) return grouping_value(part);
         if (!IsAggregateCall(part)) return std::nullopt;
         return column_of_group(detail::ExprAccess::Get(BindExpr(st, part, pre_cols, &genv).expr).name, part);
@@ -4338,11 +4347,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         out.subquery = rewrite_subquery(ast.subquery);
         return out;
       }
-      for (const auto& gk : genv.keys) {
-        if (gk.ast && AstStructurallyEqual(ast, *gk.ast, &pre_cols)) {
-          return PhysicalColumn(gk.physical, ast.pos);
-        }
-      }
+      if (const auto* physical = key_of(ast)) return PhysicalColumn(*physical, ast.pos);
       if (ast.kind == ExprKind::Call && !ast.window) {
         if (IsGroupingCall(ast)) return grouping_value(ast);
         if (IsAggregateCall(ast)) {
@@ -4532,6 +4537,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   std::vector<std::shared_ptr<const Untyped>> open_parts;
   std::vector<std::vector<size_t>> untyped_param_lists;
   std::vector<UnnestCall> unnest_calls;
+  const bool untyped_input = std::ranges::any_of(rel.columns, [](const ColumnRef& c) { return c.untyped_null || c.untyped_parts; });
   for (const auto& it : items) {
     auto bv = [&] {
       const UnnestScope scope(st, &unnest_calls);
@@ -4541,7 +4547,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     bool untyped = bv.is_untyped_null, plain = untyped && IsPureUntypedNullExpr(bv.expr);
     std::vector<size_t> item_untyped_params;
     if (bv.is_untyped_null) CollectUntypedParams(bv, item_untyped_params);
-    if (it.expr.kind == ExprKind::Column) {
+    if (untyped_input && it.expr.kind == ExprKind::Column) {
       for (const auto& c : rel.columns) {
         if ((c.untyped_null || c.untyped_parts) && ((!it.expr.physical.empty() && c.physical == it.expr.physical) ||
                                (it.expr.physical.empty() &&
@@ -4971,8 +4977,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     const std::array<std::pair<const BoundVal*, Position>, 2> both{{{&sides[0], op.pos}, {&sides[1], op.pos}}};
     const Type target = with_parts ? *CommonResultType(both, &open)
                         : lc.untyped_null ? rc.type : rc.untyped_null ? lc.type : CommonSqlType(lc.type, rc.type, op.pos);
-    if (lc.untyped_null && !rc.untyped_null) RecordParamTypeIndices(st, lc.untyped_params, target);
-    if (rc.untyped_null && !lc.untyped_null) RecordParamTypeIndices(st, rc.untyped_params, target);
+    if (lc.untyped_null && !rc.untyped_null && !open) RecordParamTypeIndices(st, lc.untyped_params, target);
+    if (rc.untyped_null && !lc.untyped_null && !open) RecordParamTypeIndices(st, rc.untyped_params, target);
     std::vector<size_t> out_untyped_params;
     if (lc.untyped_null && rc.untyped_null) {
       for (size_t idx : lc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
@@ -4982,7 +4988,9 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     // A bare NULL arm becomes a NULL of the target type; casting its placeholder Int32
     // would fail for types such as DATE.
     const auto as_target = [&](const ColumnRef& c, BoundVal& side) {
-      if (with_parts && (c.untyped_null || c.type != target)) return CastTo(st, std::move(side), target, op.pos, false).expr;
+      if (with_parts && (c.untyped_null || c.type != target)) return CastTo(st, std::move(side), target, op.pos, false, open).expr;
+      // It can have the right type by chance: that of a parameter is a guess until something decides it.
+      if (c.untyped_parts) RecordUntypedParams(st, c.untyped_parts, target, open);
       return c.untyped_null ? RewriteUntypedNullExpr(BareNullOf(c), target) : SqlCast(Col(c.physical), c.type, target, op.pos);
     };
     lproj.push_back(as_target(lc, sides[0]).Alias(name));
@@ -6698,6 +6706,19 @@ void CollectUnboundStatementConstraints(PlannerState& st, const StatementAst& st
   }
 }
 
+// Whether a type has the lists, structs and maps of `shape`, where Int32 stands for what nobody knows.
+bool HasShape(const Type& type, const Type& shape) {
+  detail::CheckStack();
+  if (shape.is_list() && type.is_list()) return HasShape(type.value_field().type, shape.value_field().type);
+  if (shape.id() == TypeId::kMap && type.id() == TypeId::kMap)
+    return HasShape(type.key_field().type, shape.key_field().type) && HasShape(type.item_field().type, shape.item_field().type);
+  if (shape.id() == TypeId::kStruct && type.id() == TypeId::kStruct)
+    return std::ranges::all_of(shape.fields(), [&](const Field& part) {
+      return std::ranges::any_of(type.fields(), [&](const Field& field) { return detail::FoldAscii(field.name) == detail::FoldAscii(part.name) && HasShape(field.type, part.type); });
+    });
+  return shape == Type::Int32 || type == shape;
+}
+
 struct InferencePassResult {
   std::vector<std::vector<Type>> candidates;
   std::vector<std::optional<Type>> insert_types;
@@ -6802,20 +6823,19 @@ std::vector<std::optional<Type>> PlanForTypesAs(
 
   std::vector<std::optional<Type>> inferred(stmt.param_count);
   for (size_t i = 0; i < stmt.param_count; ++i) {
+    // A default that is a list, a struct or a map comes from a place that takes nothing else, and only what is in it is open. len($1) and
+    // $1::VARCHAR would take a text, and $1::VARCHAR[] a list, but it also has a place beside {'a': NULL}.
+    const Type* shape = i < pass1.defaults.size() && pass1.defaults[i] && pass1.defaults[i]->is_nested() ? &*pass1.defaults[i] : nullptr;
+    const auto fits = [&](const Type& type) { return !shape || HasShape(type, *shape); };
     // Tier 1: real type constraints (invariant under changing the placeholder type).
-    if (pass2) {
-      const auto& p2 = pass2->candidates[i];
-      for (const Type& t : pass1.candidates[i]) {
-        if (std::find(p2.begin(), p2.end(), t) != p2.end()) {
-          inferred[i] = t;
-          break;
-        }
-      }
-    } else if (!pass1.candidates[i].empty()) {
-      inferred[i] = pass1.candidates[i].front();
+    for (const Type& t : pass1.candidates[i]) {
+      if (pass2 && std::ranges::find(pass2->candidates[i], t) == pass2->candidates[i].end()) continue;
+      if (!fits(t)) continue;
+      inferred[i] = t;
+      break;
     }
     // Tier 2: INSERT destination column type.
-    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i]) {
+    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i] && fits(*pass1.insert_types[i])) {
       inferred[i] = pass1.insert_types[i];
     }
     // Tier 3: generic fallback default (e.g. IS NULL, bare SELECT item).

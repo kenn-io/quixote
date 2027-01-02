@@ -172,7 +172,7 @@ struct KeyJoin {
 // Which parts of a list, struct or map have no type of their own yet: the elements of [] and [NULL], or the
 // field of {'a': NULL}. Their type says INTEGER until another value or a CAST decides.
 struct Untyped {
-  std::vector<size_t> params;  // of a part without a type: the parameters that would take it
+  std::vector<size_t> params;  // the parameters that would take the type of this part, if it has none or if parts of it have none
   // Of a value that has such parts: those, by the name of the field, or "" for the elements of a list, or "key" and
   // "value" for those of a map.
   std::vector<std::pair<std::string, std::shared_ptr<const Untyped>>> parts;
@@ -213,7 +213,6 @@ struct CteEntry {
 };
 
 struct AggBinding {
-  std::string signature;   // of `ast`, to find it
   ExprAst ast;             // to compute equal aggregates once
   std::string physical;    // "__aggN"
   Expr agg_expr;           // pure Quixote aggregate expression (already aliased to physical)
@@ -227,6 +226,7 @@ struct AggBinding {
 
 struct WindowBinding {
   ExprAst key_ast;         // structural key for deduplicating identical window calls
+  size_t signature = 0;    // the hash of that of `key_ast`
   std::string physical;    // "__winN"
   Expr win_expr;           // pure Quixote window expression (already aliased to physical)
   Type result_type = Type::Int64;
@@ -255,6 +255,7 @@ struct GroupEnv {
   };
   std::vector<GroupKeyEntry> keys;
   std::vector<AggBinding> aggs;
+  std::unordered_multimap<std::string, size_t> places;  // in `aggs`, by the signature of each `ast`
   bool active = false;          // true when binding post-aggregate expressions (HAVING / SELECT / ORDER BY)
   bool collect_aggs = false;    // true during aggregate extraction pass
   bool allow_bare_cols = false; // false inside post-agg expressions unless matched to a group key
@@ -430,6 +431,7 @@ struct PlannerState {
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
   // column/key/aggregate flowing from one) is bound during inference, or one that is unknown.
   uint64_t param_refs_seen = 0;
+  size_t last_column = 0;  // where PhysicalIn found the one before
   // BoundVal::whole for all the parts, so far, that the value being bound can come from. None if it has none, as for a
   // literal that is made without binding its parts. Such a value is not whole unless something says so.
   std::optional<bool> whole_parts;
@@ -602,6 +604,9 @@ bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false, int64_t own_e
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
+// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
+// same. Empty for any other expression. Two expressions that have one are equal if it is the same.
+std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // A text to find an expression among many. Equal ones have the same. Others can have it too, so AstStructurallyEqual has
 // to decide on each hit.
 std::string AstSignature(const ExprAst& a);
@@ -1121,7 +1126,7 @@ std::optional<BoundVal> BindSeriesList(PlannerState& st, const std::string& name
                                        GroupEnv* group_env, std::vector<WindowBinding>* windows);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, const std::shared_ptr<const Untyped>& open = nullptr);
 BoundVal ElementOf(const BoundVal& list, Expr value);
 // The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
@@ -1138,9 +1143,14 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // `untyped` receives the parts of the result that still have no type.
 std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals,
                                      std::shared_ptr<const Untyped>* untyped = nullptr);
-BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast);
+// `open`: the parts of `target` that nothing has decided yet. They say nothing about a parameter.
+BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast, const std::shared_ptr<const Untyped>& open = nullptr);
+// The parameters among the parts without a type get the types that these have in `type`. Not those in parts that are still `open`.
+void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type, const std::shared_ptr<const Untyped>& open = nullptr);
 
 // Helper to determine the Quixote output type of a bound expression on a given column scope.
+// Those of `cols` that `expr` reads, to bind it alone. A wide table has thousands, and a query can have an expression for each. Few are all there.
+Schema ColumnsFor(const std::vector<ColumnRef>& cols, const Expr& expr);
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr);
 
 }  // namespace quixote::sql

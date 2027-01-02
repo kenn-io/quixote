@@ -1550,7 +1550,13 @@ class Plan final : public ScanPlan {
       for (const auto& [column, pages, width, text, growth, nested] : seen) {
         const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
         const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
-        const auto page = (size - dictionary) / pages + (column.codec == Codec::Uncompressed ? 0 : stored / pages);
+        const auto page = (size - dictionary) / pages;
+        // The page as it is in the file. The next read takes the same buffer if that is large enough, so the one that a dictionary
+        // came in stays for the whole row group.
+        if (column.codec != Codec::Uncompressed) {
+          const auto coded = std::min(positive(column.dictionary_bytes), stored);
+          bytes += std::min(std::max((stored - coded) / pages, coded) + PageInput::kLookahead, stored);
+        }
         if (column.codec == Codec::Zstd) zstd = static_cast<double>(ZSTD_estimateDCtxSize());
         if (column.codec == Codec::Gzip) gzip += sizeof(parquet_gzip::Decoder);
         if (column.codec == Codec::Brotli) brotli += sizeof(parquet_brotli::Decoder) + std::min(3 * size / pages, 24.0 * (1 << 20));

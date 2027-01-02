@@ -98,6 +98,7 @@ const Case kCases[] = {
     // Windows.
     {"SELECT i, a, lag(i) OVER (ORDER BY a) AS b FROM (SELECT i + 0 AS i, a + 0 AS a FROM t) AS s", 333, 2000, kStream},
     {"SELECT i, sum(a) OVER (PARTITION BY a % 50 ORDER BY i) AS s, rank() OVER (ORDER BY a // 3) AS r FROM t", 333, 4000},
+    {"SELECT i, sum(a) OVER (PARTITION BY a % 50) AS s, max(i) OVER (PARTITION BY a % 50) AS m FROM t", 333, 4000},
     // Groupings.
     {"SELECT a % 7 AS k, sum(i) AS s, count(*) AS n FROM t GROUP BY k", 60, 666},
     {"SELECT a // 2 AS k, sum(i) AS s, min(a) AS m FROM t GROUP BY k", 100, 2000},
