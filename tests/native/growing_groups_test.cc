@@ -702,6 +702,20 @@ void SetsThatRepeatNeedFewFiles() {
   if (texts_first.first <= 16 || texts_first.second != 16) throw std::runtime_error(std::to_string(texts_first.first) + " files for the long texts, and " + std::to_string(texts_first.second) + " for the numbers");
 }
 
+// Values that come in turn do not repeat before the first write, so they get many files, and what is written at once has a small piece for each. Each
+// task that reads them back takes many of these, because its way to an I/O thread and back takes longer than the piece.
+void ATaskReadsManyPiecesOfASet() {
+  Rows rows(4, false, 200'000);
+  auto& hooks = NumericPartitionHooks();
+  for (const std::string value : {"repeat('x', 100) || v % 20000", "v * 7919 % 150001"}) {
+    hooks.first_set_files = hooks.set_reads = 0;
+    constexpr uint64_t limit = 2 << 20;
+    const auto written = rows.WrittenBy("SELECT count(DISTINCT " + value + "), count(*), max(v) FROM t", limit);
+    const size_t files = hooks.first_set_files, reads = hooks.set_reads, full = written / (limit / 64);
+    CHECK(files >= 16 && reads >= full && reads <= full + 3 * files);  // At the end of a file there is less to read.
+  }
+}
+
 // The same where nobody reads the number of rows. Then the set is all that knows the groups until the input ends.
 void GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit() {
   Rows rows(16, false);
@@ -834,6 +848,7 @@ int main() {
     RUN(SetsReachTheDisk(4, true));
     RUN(SetsAreWrittenOnce());
     RUN(SetsThatRepeatNeedFewFiles());
+    RUN(ATaskReadsManyPiecesOfASet());
     RUN(SetsAreAddedUpAtAnyLimit());
     RUN(GroupsThatOnlyTheSetKnowsAreAddedUpAtAnyLimit());
     RUN(FewContextsAddUpWithLittleMemory(8, 16 << 20, 7));
