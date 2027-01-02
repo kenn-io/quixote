@@ -176,7 +176,7 @@ def parts(file):
     # Before the year 1 the weeks count backwards, as years do.
     file.compare("one", [f"{function}(DATE '0001-01-01' {shift})" for function in ("isoyear", "yearweek") for shift in ("", "- 1", "+ 6", "- 200", "- 367", "- 800", "- 1100000", "+ 3652058", "+ 3652500")] + ["epoch_us(DATE '0001-01-01')", "epoch_us(DATE '9999-12-31')"], rows="")
     file.query("SELECT isoyear(NULL) AS a, yearweek(NULL) AS b, epoch_us(NULL) AS c, epoch_ns(NULL) AS d", [f"{name} int64" for name in "abcd"], [(None, None, None, None)])
-    file.query("SELECT isoyear('2021-01-01') AS a, yearweek('2021-01-01') AS b, epoch_us('1970-01-02') AS c", ["a int64", "b int64", "c int64"], [(2020, 202053, 86400000000)])
+    file.query("SELECT isoyear('2021-01-01') AS a, yearweek('2021-01-01') AS b, epoch_us('1970-01-02') AS c, epoch_ns('1970-01-01 00:00:00.000000001') AS d", ["a int64", "b int64", "c int64", "d int64"], [(2020, 202053, 86400000000, 1)])
     file.query("SELECT extract(dow FROM NULL) AS a, extract(epoch FROM NULL) AS b, date_trunc('hour', NULL) AS c", ["a int64", "b float64", "c timestamp(us)"], [(None, None, None)])
     file.query("SELECT nr FROM t WHERE epoch(DATE '1970-01-02') = 86400.0 AND nr = 1")
     # Two ways to write one key. DuckDB wants the same one twice.

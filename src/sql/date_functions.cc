@@ -216,6 +216,8 @@ class DateFunctionBinder {
   BoundVal TicksSince1970(TimeUnit unit) {
     Arguments(1, "a timestamp");
     auto v = Argument(0, Type::TimestampUs());
+    // All digits of a quoted time count.
+    if (unit == TimeUnit::Nano && v.literal_ast && v.literal_ast->kind == ExprKind::String) v = CoerceTo(st_, std::move(v), Type::Timestamp(unit), ast_.args[0].pos);
     if (v.type.is_duration()) return InUnit(std::move(v), detail::TicksPerSecond(unit));
     if (!v.type.is_time()) v = Temporal(0, std::move(v));
     if (unit == TimeUnit::Micro) {
