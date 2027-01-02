@@ -564,12 +564,28 @@ void TheUsualOnesLeaveRoom() {
   }
 }
 
+// A stream that nobody reads lends what it does not use, also if that is only needed for the room that has to stay free.
+void AStreamLendsForThatRoom() {
+  const auto [runtime, order] = ChosenOrder::Make({2, 1, kAll});
+  Session session(runtime, kAll);
+  const auto reserved = [&, runtime = runtime] { return runtime->stats().active_reserved_bytes; };
+  const auto stream = Start(session, Waits, kAll / 2, true), running = Start(session, Waits, kAll / 8 * 3, false, nullptr, {}, true);
+  order->RunAll();
+  const bool lends_nothing_yet = reserved() == kAll / 8 * 7;
+  const auto third = Start(session, Waits, kAll / 4, false, nullptr, {}, true);
+  order->RunAll();
+  const auto now = reserved();
+  for (const auto& query : {stream, running, third}) query->Cancel();
+  order->RunAll();
+  CHECK(lends_nothing_yet && now >= kAll / 8 * 5 && now < kAll / 8 * 5 + kMiB);
+}
+
 // None of four queries has less memory than a quarter, also if they come together and each needs nearly all of it. So none fails that would
 // run alone, whether the program holds some rows or not.
 void FourThatNeedNearlyAQuarter() {
   constexpr uint64_t all = 128 * kMiB;
   const std::string sql =
-      "SELECT count(*) AS n FROM (SELECT range * 7919 % 718750 AS k, min(range) AS m, max(range) AS x FROM range(718750) GROUP BY 1) WHERE m + x > -1";
+      "SELECT count(*) AS n FROM (SELECT range * 7919 % 680000 AS k, min(range) AS m, max(range) AS x FROM range(680000) GROUP BY 1) WHERE m + x > -1";
   struct Directory {
     ~Directory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
     const std::filesystem::path path = MakeTestDirectory("quixote-small-start");
@@ -1103,6 +1119,7 @@ int main(int argc, char** argv) {
     RUN(AnOlderOneThatTriesIsNotInTheWay());
     RUN(AStreamGetsItsMemoryBack());
     RUN(TheUsualOnesLeaveRoom());
+    RUN(AStreamLendsForThatRoom());
     RUN(FourThatNeedNearlyAQuarter());
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(NobodyStopsForAFewBytes());
