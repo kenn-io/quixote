@@ -635,6 +635,33 @@ committed: mine=2/42 other=2/42
 - **The end.** Quixote does not know about your transaction. If your application ends or
   closes the session, roll back what is still open.
 
+### Let SQL and ADBC list your schemas, tables and columns
+
+This feature is experimental and can still change.
+
+By default, Quixote never asks a registered `Catalog` to list its objects: unscoped
+`SHOW TABLES`, `Session::ListTables()`, `information_schema` and ADBC `GetObjects` stay local
+so name-only and offline catalogs are never contacted unexpectedly.
+
+To let users discover your catalog, override `Catalog::SupportsListing()` to return `true`
+and override `ListSchemas`, `ListTables` and `ListColumns` on your `Catalog` (or on the
+`CatalogTransaction` returned by `BeginStatement()` so every lookup and listing in one
+statement sees the same snapshot):
+
+- **Where it runs.** `information_schema.schemata`, `information_schema.tables`,
+  `information_schema.views`, `information_schema.columns`, catalog-scoped
+  `SHOW TABLES FROM <catalog>[.<schema>]` (or `IN`), and ADBC `GetObjects` all call the same
+  methods. Unscoped `SHOW TABLES` and `Session::ListTables()` remain local.
+- **Filters and batches.** Direct `WHERE` conditions (`column = constant` or
+  `table_catalog IN (constants)` in the top-level `AND`, on a column belonging to one
+  non-nullable listing table outside `USING`/`NATURAL` joins) route only to those catalogs
+  and pass exact schema and table filters in `CatalogListFilter`. With any other condition
+  all opted-in catalogs are listed, and one that fails makes the query fail. Pass results to
+  `emit` in batches and stop when `emit` returns `false`, which lets simple `LIMIT` queries
+  end early.
+- **Metadata only.** Listing schemas and table names should not open data files or resolve row
+  sources. Honor `context.cancel()` while waiting.
+
 ### Cancel a lookup that waits
 
 `Session::Cancel()` cancels all statements and queries of the session, and so does
