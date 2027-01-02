@@ -15,8 +15,8 @@
 
 namespace quixote::detail {
 // Numbers for the texts of a table that came without a dictionary, such as an Arrow table with plain strings. TextEntries says what they save.
-// The first query that can do with numbers makes them while it reads the table, and leaves them beside the batches. It takes about as long as
-// without, because its next step is faster for it. The table does not need them, so they are Leftovers.
+// The second query that is faster with numbers for a column makes them while it reads the table, and leaves them beside the batches. So a table that is
+// read once costs nothing. The table does not need the numbers, so they are Leftovers.
 
 // The different texts of a column, each once. It only grows, so a number means the same text for good. All threads and queries add to it.
 class NumberedPiece;
@@ -50,6 +50,7 @@ class NumberedTexts {
   NumberedTexts(std::shared_ptr<MemoryLedger> ledger, uint64_t rows);
   ~NumberedTexts();
   Known known() const;
+  bool IsClosed() const;
   struct New {
     std::string_view text;
     uint64_t hash;
@@ -83,6 +84,10 @@ class NumberedPiece {
   NumberedPiece& operator=(const NumberedPiece&) = delete;
   bool IsThere() const noexcept { return state_.load(std::memory_order_acquire) > kNone; }
   bool IsHopeless() const noexcept { return state_.load(std::memory_order_relaxed) == kNever; }
+  // For the first batch of a table, which stands for the column. Whether somebody has asked this before.
+  bool IsWantedAgain() noexcept { return wanted_.load(std::memory_order_relaxed) || wanted_.exchange(true, std::memory_order_relaxed); }
+  // The texts of the column, so that queries that begin at the same time add to the same ones. `known` if there are none yet, or new ones.
+  std::shared_ptr<NumberedTexts> TextsOfColumn(std::shared_ptr<NumberedTexts> known, const std::shared_ptr<MemoryLedger>& ledger, uint64_t rows);
   // The numbers stay as long as this does.
   class Reading {
    public:
@@ -115,6 +120,8 @@ class NumberedPiece {
   size_t place_ = kNowhere;  // among those of `texts_`
   std::unique_ptr<std::byte[]> numbers_;
   std::shared_ptr<NumberedTexts> texts_;
+  std::atomic<bool> wanted_{false};
+  std::weak_ptr<NumberedTexts> of_column_;  // Under a lock of its own, which a query takes once for each column.
 };
 NumberedPiece& PieceOf(const Batch& batch, size_t column);
 // For how many batches queries made numbers, and how often they read some. For tests.
@@ -128,7 +135,8 @@ NumberedPiece* FindPieceOf(const Batch& batch, size_t column);
 // The numbers of a text column of a table, for one query.
 class ColumnNumbers {
  public:
-  // Null if there are none and the query does not make them, or if they are not worth it.
+  // Null if there are none and the query does not make them, or if they are not worth it. With `may_make` the query would be faster with them. Only
+  // the second one of these makes them.
   static std::unique_ptr<ColumnNumbers> Of(const Table& table, size_t column, const std::shared_ptr<QueryBudget>& budget, size_t contexts, bool may_make);
   bool AreThere() const noexcept { return are_there_; }
   // The column as numbers of entries: see Dictionary in utf8.h. Nothing if its texts are the better way.

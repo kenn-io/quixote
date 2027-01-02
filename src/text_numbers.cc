@@ -63,6 +63,11 @@ NumberedTexts::Known NumberedTexts::known() const {
   return {store_, texts_};
 }
 
+bool NumberedTexts::IsClosed() const {
+  std::lock_guard lock(mutex_);
+  return closed_;
+}
+
 bool NumberedTexts::Grow(uint64_t more_bytes) {
   const auto texts = store_ ? store_->most_texts_ : 0;
   const auto bytes = store_ ? store_->most_bytes_ : 0;
@@ -146,6 +151,16 @@ bool NumberedPiece::Begin() noexcept {
   auto none = kNone;
   return state_.compare_exchange_strong(none, kBusy, std::memory_order_acquire, std::memory_order_relaxed);
 }
+std::shared_ptr<NumberedTexts> NumberedPiece::TextsOfColumn(std::shared_ptr<NumberedTexts> known, const std::shared_ptr<MemoryLedger>& ledger, uint64_t rows) {
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+  auto texts = of_column_.lock();
+  if (texts && !texts->IsClosed()) return texts;
+  texts = known && !known->IsClosed() ? std::move(known) : std::make_shared<NumberedTexts>(ledger, rows);
+  of_column_ = texts;
+  return texts;
+}
+
 NumberedPiece::~NumberedPiece() {
   if (!texts_) return;
   std::lock_guard lock(texts_->mutex_);
@@ -211,8 +226,10 @@ std::unique_ptr<ColumnNumbers> ColumnNumbers::Of(const Table& table, size_t colu
     numbers->texts_ = reading.texts();
   }
   if (may_make && budget->state()->limit / contexts >= kLeastForThread) {
-    if (!numbers->texts_) numbers->texts_ = std::make_shared<NumberedTexts>(budget->state()->ledger, table.num_rows());
-    numbers->makes_ = true;
+    if (auto& piece = PieceOf(batches.front(), column); piece.IsWantedAgain()) {
+      numbers->texts_ = piece.TextsOfColumn(std::move(numbers->texts_), budget->state()->ledger, table.num_rows());
+      numbers->makes_ = true;
+    }
   }
   if (!numbers->are_there_ && !numbers->makes_) return {};
   return numbers;
