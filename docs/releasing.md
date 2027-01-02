@@ -26,8 +26,8 @@ Before freezing an alpha, record these values in its release receipt:
 | --- | --- |
 | Distribution | `quixote-engine` for the local candidate |
 | Python import | `quixote`; incompatible with the unrelated Quixote web framework |
-| Python release version | `0.10.0`; package metadata and native `__version__` agree |
-| CMake version | Numeric release base agrees with Python (`0.10.0` here; `0.1.0` for `0.1.0a1`) |
+| Python release version | `0.10.1`; package metadata and native `__version__` agree |
+| CMake version | Numeric release base agrees with Python (`0.10.1` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
 | Platforms | CPython 3.11–3.15; Linux x86-64 and aarch64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
@@ -204,6 +204,9 @@ After that commit, only documents, examples, tests and the version may change, a
 - **Counts of different values:** `distinct_counts.py OLD NEW` compares `count(DISTINCT)` with the last release over a grid of sizes, threads
   and limits. 0.10.0 had a faster way that was slower in kinds that nobody had measured. Run it before the freeze if groupings have
   changed, and name in the notes what it finds.
+- **Everyday queries:** `daily_queries.py OLD NEW` beside it does the same for more than 230 kinds of groups, sorts, conditions, joins and
+  windows, in 4,005 cases. Run it before each freeze, on 16 cores or more. It takes about 20 minutes, and 4 GB for its tables. It cannot
+  see a loss of less than about a fifth in a single case, and not what happens with little memory or several files.
 - **A release that only repairs the last one** comes from a branch of its tag, such as `release/0.10.1`, so that nothing else has to be
   tested. No workflow starts there by itself: start all five with `gh workflow run NAME --ref BRANCH`, and call `github_release.sh` with
   `QUIXOTE_RELEASE_BRANCH=<branch>`. Afterwards, bring its notes and its version to `main`.

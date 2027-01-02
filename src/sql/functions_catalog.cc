@@ -215,6 +215,7 @@ W|first_value,last_value|value:a|a
 W|nth_value|value:a,n:i|a
 T|quixote_functions||
 T|quixote_memory||
+T|quixote_queries||
 T|quixote_settings||
 T|quixote_spill||
 T|range,generate_series|stop:i|

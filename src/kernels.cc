@@ -120,9 +120,9 @@ void StringPool::InternAll(std::span<const std::string_view> texts, std::span<co
       for (size_t i = 0; i < count; ++i) places[i] = PrefetchCandidate(hashes[first + i]);
       for (size_t i = 0; i < count; ++i)
         if (places[i]) {
-          const auto* const bytes = Get(places[i] - 1).data();
-          __builtin_prefetch(bytes, 0, 1);
-          if (texts[first + i].size() > 64) __builtin_prefetch(bytes + 64, 0, 1);
+          const auto known = Get(places[i] - 1);
+          __builtin_prefetch(known.data(), 0, 1);
+          if (known.size() > 64) __builtin_prefetch(known.data() + 64, 0, 1);
         }
     }
     for (size_t i = 0; i < count; ++i) Intern(texts[first + i], hashes[first + i]);

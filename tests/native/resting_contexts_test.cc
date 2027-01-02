@@ -3,6 +3,7 @@
 // rows of others must go out without delay.
 #include "check.h"
 #include "chosen_order.h"
+#include "grouping.h"
 #include "join.h"
 #include "parquet/file.h"
 #include "pipeline.h"
@@ -200,9 +201,16 @@ void ScansInOrderAroundAJoinOnDisk(const std::filesystem::path& dir) {
     CHECK(runtime->stats().total_spilled_bytes);
   }
 }
-// Most blocks are small here, and a step above takes the rows. So 16 contexts do not need many more steps than 4.
+// Most blocks are small here, and a step above takes the rows. So 16 contexts do not need many more steps than 4. They need up to 1.5 times
+// as many. When each range of a block woke all contexts, that was 2.6 to 5.4 times.
 void FewLookAtSmallBlocksOfAJoin(const std::filesystem::path& dir) {
   JoinsOnDisk joins(1024);
+  // With so little memory only some contexts would group, and these never rest: nobody else can take the next rows for them. This test is
+  // about the join. So all of them group.
+  struct AllGroup {
+    AllGroup() { PrepareMergeHooks().all_begin = true; }
+    ~AllGroup() { PrepareMergeHooks().all_begin = false; }
+  } const all;
   const auto left = joins.Make("SELECT range AS i, range * 7919 % 3001 AS k, 'text ' || range AS s FROM range(6000)");
   const auto right = joins.Make("SELECT range AS n, range * 104729 % 4001 AS k, 'other ' || range AS u FROM range(4000)");
   const std::string joined = "SELECT a.i, a.s, b.n, b.u FROM a JOIN b ON a.k = b.k";

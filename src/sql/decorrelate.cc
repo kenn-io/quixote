@@ -74,13 +74,44 @@ static size_t Says(const Type& type) {
   return much;
 }
 
+// The field of a struct, whatever the case of its name, or null.
+const Field* FieldNamed(const Type& type, std::string_view name) {
+  if (type.id() != TypeId::kStruct) return nullptr;
+  const auto folded = detail::FoldAscii(name);
+  for (const auto& field : type.fields()) if (detail::FoldAscii(field.name) == folded) return &field;
+  return nullptr;
+}
+
+// What two places know of one type, where Int32 stands for knowing nothing: {'a': 'x', 'b': NULL} and {'a': NULL, 'b': 'y'} together say
+// that both are texts. If they disagree, or have different fields, it is the one that says more.
+static Type Together(const Type& a, const Type& b) {
+  detail::CheckStack();
+  if (a == b) return a;
+  if (a.is_list() && b.is_list()) {
+    const auto item = Together(a.value_field().type, b.value_field().type);
+    return a.id() == TypeId::kLargeList ? Type::LargeList(item) : Type::List(item);
+  }
+  if (a.id() == TypeId::kMap && b.id() == TypeId::kMap)
+    return Type::Map(Together(a.key_field().type, b.key_field().type), Together(a.item_field().type, b.item_field().type));
+  if (a.id() == TypeId::kStruct && b.id() == TypeId::kStruct && a.fields().size() == b.fields().size()) {
+    std::vector<Field> fields(a.fields().begin(), a.fields().end());
+    for (auto& field : fields) {
+      const auto* same = FieldNamed(b, field.name);
+      if (!same) return Says(b) > Says(a) ? b : a;
+      field.type = Together(field.type, same->type);
+    }
+    return Type::Struct(std::move(fields));
+  }
+  return Says(b) > Says(a) ? b : a;
+}
+
 void RecordParamIndex(PlannerState& st, size_t idx, Type target, bool is_default) {
   if (!st.inferred_params || idx >= st.inferred_params->size()) return;
   if (is_default) {
     if (st.inferred_param_defaults.size() < st.inferred_params->size())
       st.inferred_param_defaults.resize(st.inferred_params->size());
     auto& slot = st.inferred_param_defaults[idx];
-    if (!slot || Says(target) > Says(*slot)) slot = target;
+    slot = slot ? Together(*slot, target) : target;
   } else {
     auto& cands = (*st.inferred_params)[idx];
     if (std::find(cands.begin(), cands.end(), target) == cands.end()) {
@@ -106,6 +137,7 @@ void RecordParamType(PlannerState& st, const BoundVal& val, Type target) {
 }  // namespace
 
 void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target) {
+  if (val.untyped_params.size() > 1) st.types_depend = true;
   if (val.literal_ast && val.literal_ast->kind == ExprKind::Param)
     RecordParamIndex(st, static_cast<size_t>(val.literal_ast->param_index - 1), target, true);
   for (size_t idx : val.untyped_params) RecordParamIndex(st, idx, target, true);
@@ -1688,13 +1720,6 @@ struct Shaped {
   std::shared_ptr<const Untyped> untyped;
 };
 bool HasNoType(const std::shared_ptr<const Untyped>& untyped) { return untyped && untyped->parts.empty(); }
-// The field of a struct, whatever the case of its name, or null.
-const Field* FieldNamed(const Type& type, std::string_view name) {
-  if (type.id() != TypeId::kStruct) return nullptr;
-  const auto folded = detail::FoldAscii(name);
-  for (const auto& field : type.fields()) if (detail::FoldAscii(field.name) == folded) return &field;
-  return nullptr;
-}
 std::shared_ptr<const Untyped> PartOf(const std::shared_ptr<const Untyped>& untyped, std::string_view name) {
   if (untyped)
     for (const auto& [part, shape] : untyped->parts)
@@ -2269,6 +2294,7 @@ static std::shared_ptr<const Untyped> CommonUntyped(const BoundVal& a, const Bou
 // Two values that take each other's place, as in IF. Structs among them can have different fields.
 static std::pair<BoundVal, BoundVal> UnifyValues(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
+    st.types_depend = true;  // BindExpr does not see both sides of $1 IN (SELECT $2).
     const Type t = (HasUntypedParam(a) || HasUntypedParam(b)) ? PlaceholderType(st) : Type::Int32;
     return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast, {}, a.has_param},
             {RewriteUntypedNullExpr(std::move(b.expr), t), t, false, b.literal_ast, {}, b.has_param}};
@@ -2501,8 +2527,21 @@ static BoundVal MapItem(PlannerState& st, BoundVal map, BoundVal key, Position p
 
 // A list and a value, so that the elements and the value have one type in which they can be compared.
 std::pair<BoundVal, BoundVal> UnifyWithElements(PlannerState& st, BoundVal list, BoundVal value, Position pos) {
+  const bool open = list.is_untyped_null || HasNoType(PartOf(list.untyped_parts, ""));
+  if (value.is_untyped_null && open && !st.settle_elements) {
+    st.open_elements = true;
+    RecordParamDefault(st, value, Type::Int32);
+    if (list.is_untyped_null) {
+      RecordParamDefault(st, list, Type::List(Type::Int32));
+      list = {RewriteUntypedNullExpr(std::move(list.expr), Type::List(Type::Int32)), Type::List(Type::Int32), false, nullptr, {}, list.has_param};
+    } else {
+      RecordUntypedParams(st, list.untyped_parts, list.type, list.untyped_parts);
+    }
+    const Type guess = list.type.value_field().type;
+    return {std::move(list), {RewriteUntypedNullExpr(std::move(value.expr), guess), guess, false, nullptr, {}, value.has_param}};
+  }
   // The elements of NULL, [] and [NULL] have the type of the value.
-  if (list.is_untyped_null || (HasNoType(PartOf(list.untyped_parts, "")) && !value.is_untyped_null))
+  if (list.is_untyped_null || (open && !value.is_untyped_null))
     list = CoerceTo(st, std::move(list), Type::List(value.is_untyped_null ? Type::Int32 : value.type), pos);
   const Type type = list.type.value_field().type;
   BoundVal element{LitNull(type), type, false, nullptr, {}, false, PartOf(list.untyped_parts, "")};
@@ -2592,6 +2631,7 @@ static BoundVal ListOf(PlannerState& st, std::vector<BoundVal> values, std::span
   bool has_param = false;
   for (size_t i = 0; i < values.size(); ++i) {
     has_param |= values[i].has_param;
+    if (values[i].is_untyped_null && HasUntypedParam(values[i])) st.types_depend = true;
     if (!common) RecordParamDefault(st, values[i], Type::Int32);
     items.push_back(common ? CoerceTo(st, std::move(values[i]), item, at[i], item_parts).expr
                            : RewriteUntypedNullExpr(std::move(values[i].expr), item));
@@ -3584,6 +3624,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
   auto val = BindExprNode(st, ast, cols, group_env, windows, expected_type);
   if (st.inferred_params && st.params.empty() && st.param_refs_seen != refs_before) {
     val.has_param = true;
+    if (st.param_refs_seen - refs_before > 1 && ast.text != "and" && ast.text != "or" && ast.text != "not") st.types_depend = true;
   }
   val = FoldConstantVal(st, std::move(val));
   const bool declared = ast.kind == ExprKind::Cast || ast.kind == ExprKind::Decimal || ast.kind == ExprKind::Param ||
@@ -3986,6 +4027,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (st.inferred_params && st.params.empty()) {
         if (st.known_params && idx < st.known_params->size() && (*st.known_params)[idx]) {
           const auto& p = *(*st.known_params)[idx];
+          if (p.unknown) ++st.param_refs_seen;
           return {ParamToExpr(p), p.type, false, &ast, {}, true};
         }
         ++st.param_refs_seen;
@@ -5361,6 +5403,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           if (!names.insert(detail::FoldAscii(fname)).second) Fail(ast.args[i].pos, "two fields of the struct have the name '" + fname + "'");
           auto v = BindExpr(st, ast.args[i], cols, group_env, windows);
           has_param |= v.has_param;
+          if (v.is_untyped_null && HasUntypedParam(v)) st.types_depend = true;
           if (auto shape = ShapeOf(v); shape.untyped) untyped->parts.emplace_back(fname, std::move(shape.untyped));
           if (v.is_untyped_null) v = DefaultUntypedNull(st, std::move(v), Type::Int32);
           type_fields.push_back({fname, v.type, true, {}});
@@ -5383,6 +5426,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         element.whole = list.whole;
         const PlannerState::ElementScope scope(st, ast.param_index, std::move(element));
         auto value = BindExpr(st, ast.args[1], cols, group_env, windows);
+        if (value.is_untyped_null && HasUntypedParam(value)) st.types_depend = true;
         auto untyped = ShapeOf(value).untyped;
         if (value.is_untyped_null) value = DefaultUntypedNull(st, std::move(value), Type::Int32);
         bool has_param = list.has_param || value.has_param;

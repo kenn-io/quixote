@@ -185,6 +185,28 @@ void RepeatsDoNotPileUp() {
   }
 }
 
+// Texts take more than their rows. If they ask for their memory, few rows may wait once their texts take a quarter of what is free: here one of
+// 4 MiB. The 4,000 different texts take almost one, and without that rule 32,000 rows could wait for a pass, with more than twice the limit.
+void TextsDoNotPileUp() {
+  const Input input{"repeats", Kind::Text, 80'000, [](size_t i) { const auto bytes = std::string(200, 'x') + std::to_string(i * 7919 % 4'000); return Row{{}, 0, bytes, HashText(bytes)}; }, 32, 8, 1};
+  constexpr uint64_t limit = 4 << 20;
+  for (const bool asks : {true, false}) {
+    Counted memory;
+    DistinctParts parts(&memory, Budget(limit), input.kind, false, input.contexts, input.partitions, input.block_rows, 4'096);
+    GrowthRoom room(0);
+    if (asks) parts.AskForRoom(&room);
+    size_t most = 0;
+    for (size_t begin = 0; begin < input.rows; begin += input.batch) {
+      Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
+      most = std::max<size_t>(most, memory.live);
+    }
+    CHECK(asks ? most < limit : most > 2 * limit);
+    for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+    parts.AskForRoom(nullptr);
+    Finish(input, parts);
+  }
+}
+
 // The same for a long input with few different numbers. Far more rows come than may wait, so this needs one pass after the other.
 void FewNumbersOfManyRows() {
   for (const size_t pass_rows : {1, 64}) {
@@ -273,6 +295,33 @@ void WithoutRoomRowsWait() {
   }
 }
 
+// The same if there is room for the lookup, but not for the texts that a partition copies.
+void WithoutRoomTextsStay() {
+  for (const auto& input : Inputs()) {
+    if (input.name != std::string("long texts")) continue;
+    for (const bool to_disk : {false, true}) {
+      Counted memory;
+      {
+        auto parts = Make(input, memory, Budget(64 << 20));
+        GrowthRoom room((64 << 20) - (48 << 10));
+        parts.AskForRoom(&room);
+        for (size_t begin = 0; begin < input.rows; begin += input.batch) Add(parts, input.kind, begin / input.batch % input.contexts, Batch(input, begin));
+        for (size_t c = 0; c < input.contexts; ++c) parts.Flush(c);
+        size_t kept = 0;
+        for (size_t p = 0; p < parts.partitions(); ++p) kept += parts.KeptRows(p);
+        CHECK(room.Refused() && kept);
+        parts.AskForRoom(nullptr);
+        if (!to_disk) Finish(input, parts);
+        std::set<Row> found;
+        while (const auto some = to_disk ? parts.NextToSpill() : std::nullopt)
+          for (size_t i = 0; i < some->count; ++i) found.insert(At(input.kind, *some, i));
+        CHECK(!to_disk || found == Expected(input));
+      }
+      CHECK(memory.live == 0);
+    }
+  }
+}
+
 // Wherever the memory ends, all of it is free afterwards. Other contexts go on until they hear of the error.
 void FreesAllAfterAnError() {
   for (const auto& input : Inputs()) {
@@ -310,10 +359,30 @@ void FreesAllAfterAnError() {
   }
 }
 
+// The same for texts of which only one or a few fit into a block. What stays empty there can be as much as the texts.
+void SaysWhatLongTextsTake() {
+  for (const size_t length : {60'000, 200'000, 600'000}) {
+    Counted memory;
+    DistinctParts parts(&memory, Budget(), Kind::Text, false, 1, 8, 64, 4'096);
+    uint64_t said = 0, took = 0, bytes = 0;
+    for (size_t i = 0; bytes < 30 << 20; ++i) {
+      std::vector<Row> rows;
+      for (size_t j = 0; j < (4 << 20) / length; ++j) rows.push_back({{}, 0, std::string(length - 50 * (j % 7), 'x') + std::to_string(i * 1000 + j), HashNumber(i * 1000 + j)});
+      uint64_t text_bytes = 0;
+      for (const auto& row : rows) text_bytes += row.text.size();
+      const uint64_t says = parts.GrowthBytes(0, rows.size(), text_bytes), before = memory.live;
+      Add(parts, Kind::Text, 0, rows);
+      if (i) CHECK(memory.live <= before + says + (1 << 10));  // Before the first texts nobody knows how long they are.
+      if (i) said += says, took += memory.live - before;
+      bytes += text_bytes;
+    }
+    CHECK(said < 3 * took);
+  }
+}
+
 // What a context takes with its next rows is at most what it says. The rows here are too few for a pass.
 void SaysWhatItTakes() {
   for (auto input : Inputs()) {
-    if (input.kind == Kind::Text) continue;
     input.block_rows = 256;
     Counted memory;
     auto parts = Make(input, memory, Budget());
@@ -321,7 +390,9 @@ void SaysWhatItTakes() {
     for (size_t begin = 0; begin < 12 * input.batch; begin += input.batch) {
       const size_t context = begin / input.batch % input.contexts;
       const auto rows = Batch(input, begin);
-      const uint64_t said = parts.GrowthBytes(context, rows.size()), before = memory.live;
+      uint64_t text_bytes = 0;
+      for (const auto& row : rows) text_bytes += row.text.size();
+      const uint64_t said = parts.GrowthBytes(context, rows.size(), text_bytes), before = memory.live;
       Add(parts, input.kind, context, rows);
       const size_t once = begin < input.contexts * input.batch ? 20 << 10 : 1 << 10;  // For the rows it has seen, and the list of its blocks.
       CHECK(memory.live <= before + said + once);
@@ -336,8 +407,8 @@ int main() {
       const char* name;
       void (*run)();
     };
-    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"few numbers of many rows", FewNumbersOfManyRows}, Test{"each text is worth a pass", EachTextIsWorthAPass}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
-                                    Test{"without room", WithoutRoomRowsWait}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}}) {
+    for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"few numbers of many rows", FewNumbersOfManyRows}, Test{"texts do not pile up", TextsDoNotPileUp}, Test{"each text is worth a pass", EachTextIsWorthAPass}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
+                                    Test{"without room", WithoutRoomRowsWait}, Test{"without room for texts", WithoutRoomTextsStay}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}, Test{"growth of long texts", SaysWhatLongTextsTake}}) {
       std::cerr << name << "\n";
       run();
     }

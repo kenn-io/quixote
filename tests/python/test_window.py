@@ -162,7 +162,7 @@ def test_bound_parameters_as_frame_offsets():
 
 @pytest.mark.parametrize("sizes", [[70_000], [3] * 5_000 + [50_000] + [7] * 1_000, [4_095, 4_097, 40_000, 1]])
 def test_large_batches_have_the_rows_of_small_ones(sizes):
-    """Several threads hand on more rows of numbers in one batch than one thread does."""
+    """A window that gives only numbers hands on more rows in one batch than one with texts, with any number of threads."""
     keys = [key for key, size in enumerate(sizes) for _ in range(size)]
     rows = len(keys)
     order = pc.sort_indices(pc.random(rows, initializer=1))
@@ -181,4 +181,4 @@ def test_large_batches_have_the_rows_of_small_ones(sizes):
             answers.append(pa.Table.from_batches(batches).sort_by([("p", "ascending"), ("o", "ascending")]).combine_chunks())
         assert answers[0].equals(answers[1])
     # A batch with texts can take much memory, so it stays small.
-    assert most[3, 8] > 4096 and most[4, 8] > 4096 and most[5, 8] == most[4, 1] == 4096
+    assert most[3, 8] > 4096 and most[4, 8] > 4096 and most[4, 1] > 4096 and most[5, 8] == most[5, 1] == 4096

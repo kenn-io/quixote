@@ -5,6 +5,7 @@
 #include "nested_copy.h"
 #include "pair_filter.h"
 #include "build_range.h"
+#include "first_touch.h"
 #include "join_range.h"
 #include "join_lookup.h"
 #include "range_publisher.h"
@@ -1174,6 +1175,9 @@ class IntegerIndex {
     }
     if (!slots_.empty()) {
       if (slot_partitions_ > 1) {
+        // All partitions go through the same rows in the same order, and each writes the links of its own keys.
+        if (slots_need_next_) next_touch_.Share({next.data(), next.size()}, [&] { return query.IsTerminal(); });
+        if (query.IsTerminal()) return;
         const auto total = slots_.size();
         const auto s_begin = total * partition / slot_partitions_;
         const auto s_end = total * (partition + 1) / slot_partitions_;
@@ -1195,7 +1199,7 @@ class IntegerIndex {
               slot = 0;
             } else {
               const auto row = Payload(i);
-              if (slots_need_next_) next[row] = slot;
+              if (slots_need_next_) std::atomic_ref(next[row]).store(slot, std::memory_order_relaxed);
               slot = row;
             }
           }
@@ -1511,6 +1515,7 @@ class IntegerIndex {
   bool has_second_range_ = false;
   bool slots_need_next_ = false;
   size_t slot_partitions_ = 1;
+  FirstTouch next_touch_;
   KeyRange range_, second_range_;
   RawArray<int64_t> first_, second_;
   std::pmr::vector<uint32_t> payload_;
