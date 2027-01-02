@@ -448,10 +448,10 @@ class Parser {
   }
 
   // The words name tables too, but not the one a join follows.
-  bool AtAsofOrPositionalJoin() const {
-    return (AtKw("asof") || AtKw("positional")) &&
-           (AtKw("join", 1) || AtKw("inner", 1) || AtKw("left", 1) || AtKw("right", 1) || AtKw("full", 1) ||
-            AtKw("semi", 1) || AtKw("anti", 1));
+  bool AtAsofOrPositionalJoin(size_t k = 0) const {
+    return (AtKw("asof", k) || AtKw("positional", k)) &&
+           (AtKw("join", k + 1) || AtKw("inner", k + 1) || AtKw("left", k + 1) || AtKw("right", k + 1) || AtKw("full", k + 1) ||
+            AtKw("semi", k + 1) || AtKw("anti", k + 1));
   }
 
   std::string ParseOptionalTableAlias() { return AtAsofOrPositionalJoin() ? std::string{} : ParseOptionalAlias(); }
@@ -1702,7 +1702,7 @@ class Parser {
   // SUMMARIZE and a table, a file or a query, where a column or table could also have this name.
   bool AtSummarize(size_t k) const {
     if (!AtKw("summarize", k) || AtContinuation(k + 1)) return false;
-    if ((AtKw("at", k + 1) && AtKw("time", k + 2)) || (AtKw("asof", k + 1) && AtKw("join", k + 2))) return false;
+    if ((AtKw("at", k + 1) && AtKw("time", k + 2)) || AtAsofOrPositionalJoin(k + 1)) return false;
     const auto kind = Peek(k + 1).kind;
     return kind == TokKind::Ident || kind == TokKind::QuotedIdent || kind == TokKind::String || AtSym("(", k + 1);
   }

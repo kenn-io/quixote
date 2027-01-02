@@ -35,12 +35,14 @@ class Summary {
 
   // Adds a column with one value for each column of the query.
   template <class Value>
-  void Add(const std::string& name, const std::vector<const ColumnRef*>& columns, Value value) {
+  void Add(const std::string& name, const Type& type, const std::vector<const ColumnRef*>& columns, Value value) {
     std::vector<ExprAst> values;
     values.reserve(columns.size());
     for (const auto* column : columns) values.push_back(value(*column));
     SelectItemAst item;
-    item.expr = Call("unnest", {Call("list_value", std::move(values))});
+    auto list = Call("list_value", std::move(values));
+    if (columns.empty()) list = Cast(std::move(list), Type::List(type));  // Nothing else gives it a type.
+    item.expr = Call("unnest", {std::move(list)});
     item.alias = name;
     select.items.push_back(std::move(item));
   }
@@ -55,7 +57,7 @@ class Summary {
 Relation PlanSummary(PlannerState& st, Relation rows, Position pos) {
   std::vector<const ColumnRef*> columns;
   for (const auto& c : rows.columns)
-    if (!c.hidden) columns.push_back(&c);
+    if (!c.hidden && !c.second_name) columns.push_back(&c);
   // A short statement can ask for thousands of columns, and each takes a few expressions.
   constexpr size_t kTextOfAColumn = 400;
   st.plan_work.AllowText(kTextOfAColumn * columns.size());
@@ -64,20 +66,20 @@ Relation PlanSummary(PlannerState& st, Relation rows, Position pos) {
   s.select.pos = pos;
   const auto known = [](const ColumnRef& c) { return !c.unreadable; };
   const auto number = [&](const ColumnRef& c) { return known(c) && IsNumeric(c.type); };
-  s.Add("column_name", columns, [&](const ColumnRef& c) { return s.Text(c.name); });
-  s.Add("column_type", columns, [&](const ColumnRef& c) { return s.Text(c.unreadable ? c.unreadable->type + " (cannot be read)" : c.type.ToString()); });
+  s.Add("column_name", Type::Utf8, columns, [&](const ColumnRef& c) { return s.Text(c.name); });
+  s.Add("column_type", Type::Utf8, columns, [&](const ColumnRef& c) { return s.Text(c.unreadable ? c.unreadable->type + " (cannot be read)" : c.type.ToString()); });
   for (const std::string fn : {"min", "max"}) {
     // Lists, structs and maps have no text yet.
-    s.Add(fn, columns, [&](const ColumnRef& c) { return known(c) && !c.type.is_nested() ? s.Text(s.Of(fn, c)) : s.Null(Type::Utf8); });
+    s.Add(fn, Type::Utf8, columns, [&](const ColumnRef& c) { return known(c) && !c.type.is_nested() ? s.Text(s.Of(fn, c)) : s.Null(Type::Utf8); });
   }
-  s.Add("approx_unique", columns, [&](const ColumnRef& c) { return known(c) ? s.Of("count", c, true) : s.Null(Type::Int64); });
-  s.Add("avg", columns, [&](const ColumnRef& c) {
+  s.Add("approx_unique", Type::Int64, columns, [&](const ColumnRef& c) { return known(c) ? s.Of("count", c, true) : s.Null(Type::Int64); });
+  s.Add("avg", Type::Utf8, columns, [&](const ColumnRef& c) {
     return number(c) ? s.Text(s.Cast(s.Of("avg", c), Type::Float64)) : known(c) && c.type.is_duration() ? s.Text(s.Of("avg", c)) : s.Null(Type::Utf8);
   });
-  s.Add("std", columns, [&](const ColumnRef& c) { return number(c) ? s.Text(s.Of("stddev_samp", c)) : s.Null(Type::Utf8); });
-  s.Add("count", columns, [&](const ColumnRef&) { return s.Rows(); });
-  s.Add("null_percentage", columns, [&](const ColumnRef& c) {
-    const auto percent = Type::Decimal128(9, 2);
+  s.Add("std", Type::Utf8, columns, [&](const ColumnRef& c) { return number(c) ? s.Text(s.Of("stddev_samp", c)) : s.Null(Type::Utf8); });
+  s.Add("count", Type::Int64, columns, [&](const ColumnRef&) { return s.Rows(); });
+  const auto percent = Type::Decimal128(9, 2);
+  s.Add("null_percentage", percent, columns, [&](const ColumnRef& c) {
     if (!known(c)) return s.Null(percent);
     auto nulls = s.Binary("*", Node(ExprKind::Number, pos, "100"), s.Binary("-", s.Rows(), s.Of("count", c)));
     return s.Cast(s.Binary("/", std::move(nulls), s.Call("nullif", {s.Rows(), Node(ExprKind::Number, pos, "0")})), percent);

@@ -103,6 +103,26 @@ SELECT (summarize AT TIME ZONE 'UTC') AS t FROM (SELECT TIMESTAMPTZ '2026-01-01 
 t timestamp(us)
 2026-01-01 00:00:00
 
+# A column that has a second name, as the one of a table function does, is still one column. DuckDB takes only tables, files and queries here.
+skipif duckdb
+query rowsort
+SELECT column_name, "min", "max" FROM (SUMMARIZE range(3) AS r) UNION ALL SELECT column_name, "min", "max" FROM (SUMMARIZE unnest([1, 2]) AS u)
+----
+column_name utf8  min utf8  max utf8
+r                 0         2
+u                 1         2
+
+statement ok
+CREATE TABLE "summarize" AS SELECT 1 AS k, 2 AS t
+
+# In parentheses a table of this name can stand before every kind of join. DuckDB reserves the word.
+skipif duckdb
+query
+SELECT (SELECT count(*) FROM (summarize ASOF LEFT JOIN trips AS r ON summarize.k = r.id AND summarize.t >= r.id)) AS a, (SELECT count(*) FROM (summarize LEFT JOIN trips AS r ON summarize.k = r.id)) AS b
+----
+a int64  b int64
+1        1
+
 statement error Invalid
 SUMMARIZE nobody
 ----

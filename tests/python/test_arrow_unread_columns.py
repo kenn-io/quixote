@@ -105,6 +105,13 @@ def test_the_table_keeps_the_column(session):
     assert rows(session, "SELECT count(*) AS c FROM t") == [{"c": 3}]
 
 
+def test_a_summary_of_no_columns_has_the_types_of_every_summary(session):
+    session.register("nothing", pa.table({}))
+    session.register("one", pa.table({"a": [1]}))
+    empty = session.sql("SUMMARIZE nothing").collect()
+    assert empty.num_rows == 0 and [f.type for f in empty.schema.fields] == [f.type for f in session.sql("SUMMARIZE one").schema.fields]
+
+
 # An empty table of pandas or Polars of which only the names are known has such columns, and so has one without any value.
 @pytest.mark.parametrize("make", [lambda t: t, lambda t: pa.concat_tables([t, t.slice(1)]), lambda t: t.slice(1), lambda t: t.slice(0, 0), lambda t: t.to_batches()[0]],
                          ids=["table", "parts", "slice", "no rows", "batch"])
