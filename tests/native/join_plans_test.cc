@@ -143,6 +143,7 @@ void RowsWithoutAMatch(const std::shared_ptr<Runtime>& runtime) {
   // ON, a condition, a key that has to be cast, or a column of b can fail.
   for (const auto& [from, where] : std::vector<std::pair<std::string, std::string>>{
            {equal + " AND 10 // b.y > 1", "b.k IS NULL"}, {"b RIGHT JOIN a ON a.k = b.k AND 10 // b.y > 1", "b.k IS NULL"}, {"narrow AS a LEFT JOIN b USING (k)", "b.k IS NULL"}, {equal, "coalesce(10 // b.y, 5) > 1 AND b.k IS NULL"},
+           {equal, "(b.k IS NULL AND 10 // b.y > 1) OR (b.k IS NULL AND a.x = 1)"}, {"b RIGHT JOIN a ON a.k = b.k", "(10 // b.y > 1 AND b.k IS NULL) OR (b.k IS NULL AND a.x = 1)"},
            {"a LEFT JOIN (SELECT k, 10 // y AS y FROM b) AS b ON a.k = b.k", "b.k IS NULL"}, {"(SELECT k, 10 // y AS y FROM b) AS b RIGHT JOIN a ON a.k = b.k", "b.k IS NULL"},
            {"a LEFT JOIN (SELECT k FROM b WHERE 10 // y > 1) AS b ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN (SELECT k, sum(10 // y) AS y FROM b GROUP BY k) AS b ON a.k = b.k", "b.k IS NULL"},
            {"a LEFT JOIN (SELECT b.k FROM b JOIN marked m ON b.k = m.k AND 10 // b.y > 1) AS b ON a.k = b.k", "b.k IS NULL"}, {"a LEFT JOIN b ON a.k = b.y::VARCHAR::BIGINT", "b.y IS NULL"}})

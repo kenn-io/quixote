@@ -218,6 +218,23 @@ SELECT a.k, b.y FROM a LEFT JOIN (SELECT k, 10 // y AS y FROM b) b ON a.k = b.k 
 ----
 division by zero
 
+# The condition that leaves no row with a match can itself fail for one. A comparison with NULL decides nothing, so the division counts.
+skipif duckdb
+statement error Invalid
+SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE (b.y = NULL AND 10 // b.y = 2) OR b.k IS NULL
+----
+division by zero
+
+# The rows of a that are left have no key of b any more, and a later join compares that and not the key of a.
+query
+SELECT a.k, c.x FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN a c ON b.k = c.k WHERE b.k IS NULL ORDER BY a.k NULLS LAST
+----
+k int64  x int64
+3        NULL
+4        NULL
+4        NULL
+NULL     NULL
+
 # No row without a match has x = 0. DuckDB divides by that of another one.
 skipif duckdb
 query

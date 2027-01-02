@@ -1920,9 +1920,9 @@ bool LeavesUnmatched(PlannerState& st, const Relation& rel, const JoinInputs& so
     values.insert(key->physical);
   }
   const auto safe = [&](const Expr& e) { return IsNonThrowingBound(rel.columns, e, detail::Overflow::MayHide); };
-  // Each condition sees the rows that those before it leave.
+  // Each condition sees the rows that those before it leave. So those after the one that decides have never seen a match.
   const auto decides = std::ranges::find_if(conditions, [&](const Expr& e) { return !OutcomesWithNulls(detail::ExprAccess::Get(e), {}, values).yes; });
-  return decides != conditions.end() && std::all_of(conditions.begin(), decides, safe) && std::ranges::all_of(on, safe) && !CanFailInside(input.query);
+  return decides != conditions.end() && std::all_of(conditions.begin(), decides + 1, safe) && std::ranges::all_of(on, safe) && !CanFailInside(input.query);
 }
 
 // A condition goes below the join `rel` where that gives the same rows and no new error. Those in `later`
@@ -2007,10 +2007,12 @@ PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vecto
 
   if (const size_t other = keeps[0] ? 1 : 0; keeps[0] != keeps[1] && !source.asof && LeavesUnmatched(st, rel, source, other, bound_above)) {
     source.unmatched = true;
-    // `b.k IS NULL` holds for all of these rows.
+    // `b.k IS NULL` holds for all of these rows. One that can fail has to be tested all the same.
     std::vector<ExprAst> open;
-    for (size_t i = 0; i < above.size(); ++i)
-      if (const auto now = OutcomesWithNulls(detail::ExprAccess::Get(bound_above[i]), columns[other]); now.no || now.null) open.push_back(std::move(above[i]));
+    for (size_t i = 0; i < above.size(); ++i) {
+      const auto now = OutcomesWithNulls(detail::ExprAccess::Get(bound_above[i]), columns[other]);
+      if (now.no || now.null || !IsNonThrowingBound(rel.columns, bound_above[i], detail::Overflow::MayHide)) open.push_back(std::move(above[i]));
+    }
     above = std::move(open);
   }
   if (opens) {
