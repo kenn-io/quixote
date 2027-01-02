@@ -2376,6 +2376,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       radix_->KeepRoomForOwn(index, groups_[index].state->GrowthBytes(spill_->input_rows).value_or(0));
     std::optional<GroupState::CollectedRoom> collected;
     if (const auto& hold = AfterCollecting(); hold && spillable && collects_numbers_) hold();
+    if (const auto& hold = BeforeGroupStateLock(); hold && spillable && !numeric) hold();
     // Before GroupMemoryPressure asks for it, so that most contexts have done it then.
     if (spillable && collects_numbers_ && groups_[index].state && spill_->memory.size() >= GroupHeadroom() / 6)
       if ((collected = groups_[index].state->RoomForCollected(CollectedWidth() * spill_->input_rows, spill_->input_rows)))
@@ -2410,6 +2411,12 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         const bool numbers = !spill_->numeric.empty();
         // A batch that began before the partitions says nothing about them. They can still take all their first frames.
         if (numbers && numeric) spill_->next_growth[index] = next_growth;
+        if (numbers && !numeric) {
+          auto& hooks = NumericPartitionHooks();
+          hooks.pre_partition_batches.fetch_add(1, std::memory_order_relaxed);
+          hooks.pre_partition_growth.store(spill_->GrowthToCome(), std::memory_order_relaxed);
+          hooks.pre_partition_first_frames.store(spill_->numeric.front().GrowthBytes(spill_->input_rows), std::memory_order_relaxed);
+        }
         if (numbers) spill_->numeric_rows += rows_added;
         const auto short_of_memory = [&] {
           if (flush_override && (numbers || spill_->spilled || (radix_ && radix_->Deferring()))) return budget_->state()->Used() >= flush_override;
