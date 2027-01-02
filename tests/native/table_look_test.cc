@@ -163,6 +163,9 @@ void NumbersInOrder(const std::shared_ptr<Runtime>& runtime) {
   // A join has such a short way only for numbers of 32 and 64 bits.
   Run(session, {"CREATE TABLE small_numbers AS SELECT i::SMALLINT AS i, country FROM numbers WHERE i < 30000", "CREATE TABLE small_sales AS SELECT (range * 7919 % 30000)::SMALLINT AS customer FROM range(400)"});
   Check(session, {{.sql = "SELECT sum(country) AS n FROM small_sales, small_numbers WHERE i = customer", .built = std::vector<uint64_t>{400}}});
+  // Nor for numbers that became decimals.
+  Run(session, {"CREATE TABLE sales_of_decimals AS SELECT customer::DECIMAL(20, 0) AS customer FROM sales"});
+  Check(session, {{.sql = "SELECT sum(country) AS n FROM sales_of_decimals, (SELECT i::DECIMAL(20, 0) AS i, country FROM numbers) AS n WHERE i = customer", .built = std::vector<uint64_t>{400}}});
   // The planner looks at 16 rows at a time, which are in several batches here, and at some of them twice.
   Run(session, {"CREATE TABLE two_sales AS SELECT 77 + range AS customer, range AS year FROM range(2)"});
   std::vector<Batch> parts;

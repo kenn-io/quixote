@@ -783,7 +783,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i]);
     rows_of_all += leaf_stats[i].base_rows;
   }
-  // For two tables without a condition, their sizes tell enough, unless one is so much larger that it matters whether its keys are in order.
+  // For two tables without a condition, their sizes tell enough.
   const auto filtered = [](const QueryStats& leaf) { return leaf.rows < leaf.base_rows; };
   double largest = 0.0, second = 0.0;
   bool in_memory = false;
@@ -793,8 +793,13 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     largest = std::max(largest, leaf.base_rows);
   }
   const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
-  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && (std::ranges::any_of(leaf_stats, filtered) || (in_memory && largest >= kFarMoreRows * second))) {
+  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
+  } else if (n == 2 && many_rows && in_memory && largest >= kFarMoreRows * second) {
+    // But if one is so much larger, it can have keys in order. Nothing else that the look finds counts here.
+    for (size_t i = 0; i < n; ++i)
+      if (auto seen = EstimateQueryStats(leaves[i].query, compared[i], true);
+          std::ranges::any_of(seen.col_neighbours, [](const auto& c) { return c && c->count_up; })) leaf_stats[i] = std::move(seen);
   }
   // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.
   const auto counted = [&](size_t leaf, size_t col_idx) {
@@ -810,6 +815,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       const auto field = LeafField(leaves[m.leaf], m.col_idx);
       if (const auto& known = leaf_stats[m.leaf].col_neighbours; field < known.size()) m.neighbours = known[field].value_or(Neighbours{});
+      // The join has no short way for numbers that became decimals.
+      m.neighbours.count_up = m.neighbours.count_up && detail::IntegerKey(leaves[m.leaf].columns[m.col_idx].type);
     }
     for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
@@ -1077,7 +1084,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         const bool array = kept.base_rows >= 0.9 * places && kept.base_rows <= 1.1 * places &&
                            (places <= 2.0 * kept.rows || 4.0 * places <= std::min(probe_rows, kMaxArrayBytes));
         if (!array) return kBuildCost;
-        const bool in_order = neighbours.count_up && kept.rows >= kept.base_rows;
+        // No join can keep more rows than that.
+        const bool in_order = neighbours.count_up && kept.rows >= kept.base_rows && kept.rows < std::numeric_limits<uint32_t>::max();
         return in_order ? std::min(kArrayBuildCost, kInOrderCost + kFetchCost * probe_rows / kept.rows) : kArrayBuildCost;
       };
 
