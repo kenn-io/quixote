@@ -1009,6 +1009,10 @@ void EstimatesPrunedGroups(const std::string& dir) {
       CHECK((column.has_int_bounds ? Bounds({column.min_int, column.max_int}) : Bounds()) == surviving[c]);
       CHECK(column.null_count == (literal && groups && c == 1 ? 0 : -1));
     }
+    // A sample of every second row group stands for all of them.
+    const auto sample = scan->EstimateScan(predicates, std::vector<bool>(4, true), 5);
+    CHECK(sample->total_rows == 1000 && sample->total_groups == 10 && sample->surviving_groups % 2 == 0);
+    CHECK(sample->surviving_rows == sample->surviving_groups * 100 && sample->surviving_groups + 1 >= groups && sample->surviving_groups <= groups + 1);
     // Leaving a column out changes nothing about the others.
     for (size_t left_out = 0; left_out < total.size(); ++left_out) {
       std::vector<bool> wanted(total.size(), true);
@@ -1029,6 +1033,35 @@ void EstimatesPrunedGroups(const std::string& dir) {
   check(200, 7, {{{300, 999}}, {{-499, 200}}, {{900, 2997}}, {{-600, 99}}});
   check(-200, 3, {{{700, 999}}, {{-499, -200}}, {{2400, 2997}}, {{-200, 99}}});
   check(-500, 0, {{}, {}, {}, {}});
+}
+
+// A condition can keep every second row group, as if each file had two of them in the order of time. A sample sees both kinds, however far
+// apart its places are: 466 row groups here for the first one.
+void ASampleSeesAlternatingGroups(const std::string& dir) {
+  const auto path = (std::filesystem::path(dir) / "alternating.parquet").string();
+  constexpr int kGroups = 7456;
+  std::vector<Cell> half;
+  for (int i = 0; i < kGroups; ++i) half.emplace_back(i % 2);
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const Schema schema{{{"half", Type::Int64, false, {}}}, {}};
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {half})})), path, {.row_group_rows = 1, .page_rows = 1});
+  const auto scan = MakeScan(std::make_shared<MemoryFile>(ReadAll(path)), std::make_shared<quixote::detail::MemoryLedger>());
+  using quixote::detail::BoundExpr;
+  using quixote::detail::Op;
+  const auto column = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false});
+  for (const int64_t kind : {0, 1}) {
+    const auto value = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Int64, false});
+    value->value = kind;
+    const auto equal = std::make_shared<BoundExpr>(BoundExpr{Op::Equal, Type::Boolean, false});
+    equal->left = column;
+    equal->right = value;
+    const std::vector<std::shared_ptr<const BoundExpr>> predicates{equal};
+    CHECK(scan->EstimateScan(predicates, {false})->surviving_rows == kGroups / 2);
+    for (const size_t most : {16, 32, 64, 128, 256}) {
+      const auto rows = scan->EstimateScan(predicates, {false}, most)->surviving_rows;
+      CHECK(rows > kGroups * 0.3 && rows < kGroups * 0.7);
+    }
+  }
 }
 
 std::vector<std::byte> ManyGroups(const std::string& dir) {
@@ -1053,6 +1086,7 @@ int main(int argc, char** argv) {
   const auto scratch = MakeTestDirectory("quixote-footer");
   const auto groups = ManyGroups(scratch.string());
   RUN(EstimatesPrunedGroups(scratch.string()));
+  RUN(ASampleSeesAlternatingGroups(scratch.string()));
   RUN(DictionariesTellTheNumberOfValues(scratch.string()));
   std::filesystem::remove_all(scratch);
   const auto reference = Reference(groups);
