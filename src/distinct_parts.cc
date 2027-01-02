@@ -13,7 +13,7 @@
 
 namespace quixote::detail {
 namespace {
-constexpr size_t kSlabBytes = 1 << 20, kFirstTextBytes = 64 << 10, kMostTextBytes = 1 << 20;
+constexpr size_t kSlabBytes = 1 << 20, kFirstTextBytes = 64 << 10;
 
 struct Number {
   int64_t value;
@@ -117,16 +117,15 @@ const char* DistinctParts::Write(TextBlock& block, std::string_view text) {
   return to + sizeof(length);
 }
 
-size_t DistinctParts::NextTextBlockBytes(const Context& c) {
-  const auto number = c.text ? c.text->number + 1 : 0;
-  return std::min(kFirstTextBytes << std::min<uint64_t>(number / 4, 4), kMostTextBytes);
-}
+// Of the block of a context with this number.
+size_t DistinctParts::TextBlockBytes(uint64_t number) { return std::min(kFirstTextBytes << std::min<uint64_t>(number / 4, 4), kMostTextBytes); }
 
 const char* DistinctParts::CopyText(Context& c, std::string_view text) {
   const size_t needed = sizeof(uint32_t) + text.size();
   if (!c.text || c.text->size - c.text->used < needed) {
     const auto number = c.text ? c.text->number + 1 : 0;
-    auto* const next = NewTextBlock(std::max(needed, NextTextBlockBytes(c) - sizeof(TextBlock)));
+    auto* const next = NewTextBlock(std::max(needed, TextBlockBytes(number) - sizeof(TextBlock)));
+    c.longest = std::max(c.longest, needed);
     next->number = number;
     // This context, and the texts of all blocks that it has begun can go on here.
     next->users.store(1 + c.started, std::memory_order_relaxed);
@@ -284,7 +283,14 @@ uint64_t DistinctParts::GrowthBytes(size_t context, size_t rows, uint64_t text_b
   uint64_t bytes = needed > c.free.size() ? (needed - c.free.size() + slab - 1) / slab * slab * BlockBytes() : 0;
   if (kind_ == Kind::Text && rows) {
     text_bytes += rows * sizeof(uint32_t);
-    if (!c.text || c.text->size - c.text->used < text_bytes) bytes += text_bytes + NextTextBlockBytes(c);
+    // The end of a block stays empty if the next text does not fit there. But two blocks in a row have more texts than one has room for.
+    const auto used = [&](size_t block) { return block - std::min(block, c.longest); };
+    if (c.text) text_bytes -= std::min<uint64_t>(text_bytes, used(c.text->size - c.text->used));
+    for (uint64_t number = c.text ? c.text->number + 1 : 0; text_bytes; ++number) {
+      const auto block = std::max(TextBlockBytes(number) - sizeof(TextBlock), c.longest);
+      bytes += sizeof(TextBlock) + block;
+      text_bytes -= std::min<uint64_t>(text_bytes, std::max(used(block), block / 2));
+    }
   }
   return bytes;
 }

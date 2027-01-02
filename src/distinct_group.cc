@@ -1818,14 +1818,21 @@ std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, siz
 }
 
 uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text_bytes) const {
-  uint64_t bytes = 0;
+  uint64_t bytes = 0, of_texts = 0;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     const auto& own = workers_[worker].ops[d];
     if (op.layout.kind == DistinctParts::Kind::Text) {
       const uint64_t has = own.local ? own.local->strings().bytes() : 0;
-      if (op.partitioned.load(std::memory_order_acquire)) bytes += op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text_bytes + has);
-      else if (own.local) bytes += std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + text_bytes);
+      const bool parts = op.partitioned.load(std::memory_order_acquire);
+      const auto growth = [&](uint64_t text) -> uint64_t {
+        if (parts) return op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text + has);
+        return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + text) : 0;
+      };
+      // The texts are those of all columns together. But each column can begin another block for some of them.
+      const auto without = growth(0);
+      bytes += without + (of_texts ? DistinctParts::kMostTextBytes : 0);
+      of_texts = std::max(of_texts, growth(text_bytes) - without);
       continue;
     }
     // If another context makes partitions, all tuples move to these first.
@@ -1843,7 +1850,7 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text
     for (const auto& chunk : own.staging) missing += chunk.rows.empty();
     bytes += moves + (missing * op.chunk_rows + rows) * op.layout.row_stride;
   }
-  return bytes;
+  return bytes + of_texts;
 }
 
 DistinctState::FinalWork DistinctState::WorkToFinish() const {

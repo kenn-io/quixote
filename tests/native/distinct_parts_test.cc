@@ -359,6 +359,27 @@ void FreesAllAfterAnError() {
   }
 }
 
+// The same for texts of which only one or a few fit into a block. What stays empty there can be as much as the texts.
+void SaysWhatLongTextsTake() {
+  for (const size_t length : {60'000, 200'000, 600'000}) {
+    Counted memory;
+    DistinctParts parts(&memory, Budget(), Kind::Text, false, 1, 8, 64, 4'096);
+    uint64_t said = 0, took = 0, bytes = 0;
+    for (size_t i = 0; bytes < 30 << 20; ++i) {
+      std::vector<Row> rows;
+      for (size_t j = 0; j < (4 << 20) / length; ++j) rows.push_back({{}, 0, std::string(length - 50 * (j % 7), 'x') + std::to_string(i * 1000 + j), HashNumber(i * 1000 + j)});
+      uint64_t text_bytes = 0;
+      for (const auto& row : rows) text_bytes += row.text.size();
+      const uint64_t says = parts.GrowthBytes(0, rows.size(), text_bytes), before = memory.live;
+      Add(parts, Kind::Text, 0, rows);
+      if (i) CHECK(memory.live <= before + says + (1 << 10));  // Before the first texts nobody knows how long they are.
+      if (i) said += says, took += memory.live - before;
+      bytes += text_bytes;
+    }
+    CHECK(said < 3 * took);
+  }
+}
+
 // What a context takes with its next rows is at most what it says. The rows here are too few for a pass.
 void SaysWhatItTakes() {
   for (auto input : Inputs()) {
@@ -387,7 +408,7 @@ int main() {
       void (*run)();
     };
     for (const auto& [name, run] : {Test{"each row once", FindsEachRowOnce}, Test{"repeats do not pile up", RepeatsDoNotPileUp}, Test{"few numbers of many rows", FewNumbersOfManyRows}, Test{"texts do not pile up", TextsDoNotPileUp}, Test{"each text is worth a pass", EachTextIsWorthAPass}, Test{"texts are freed", TextsThatRepeatAreFreed}, Test{"to disk", SpillsAllRows},
-                                    Test{"without room", WithoutRoomRowsWait}, Test{"without room for texts", WithoutRoomTextsStay}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}}) {
+                                    Test{"without room", WithoutRoomRowsWait}, Test{"without room for texts", WithoutRoomTextsStay}, Test{"after an error", FreesAllAfterAnError}, Test{"growth", SaysWhatItTakes}, Test{"growth of long texts", SaysWhatLongTextsTake}}) {
       std::cerr << name << "\n";
       run();
     }

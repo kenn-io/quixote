@@ -547,6 +547,32 @@ void SetsThatFitStayInMemory() {
   CHECK(!rows.WrittenBy("SELECT sum(a), count(*), max(n) FROM (SELECT v % 40000 AS k, count(DISTINCT u) AS a, count(*) AS n FROM t GROUP BY k)", 72 << 20));
 }
 
+// The next rows have so many bytes of texts in all columns together. So two columns do not take twice as much. And in the end one context
+// gets the texts of all others.
+void TextsOfTwoColumnsCountOnce() {
+  const Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
+  const auto table = session.Sql("SELECT repeat('x', 90) || (1000000000 + i) AS u, repeat('y', 90) || (1000000000 + i) AS w FROM range(40000) t(i)").Collect();
+  const Schema schema{{{"u", Type::Utf8, false, {}}, {"w", Type::Utf8, false, {}}}, {}};
+  std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, {Col("u").CountDistinct(), Col("w").CountDistinct()}));
+  while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+  CHECK(plan);
+  const auto storage = DistinctStoragePlan(plan);
+  const auto operands = DistinctOperands(*plan, *storage);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+  std::pmr::unsynchronized_pool_resource pool;
+  DistinctState state(&pool, budget, *plan, operands, 2);
+  KernelScratch scratch(&pool);
+  const auto& first = table.batches().front();
+  CHECK(first.num_rows() >= 6000);
+  state.IngestBatch(0, scratch, Columns(first), 0, 3000, {});
+  state.IngestBatch(1, scratch, Columns(first), 3000, 3000, {});
+  for (const auto& task : state.WorkToFinish().tasks) CHECK(task.bytes >= 3000 * 100);
+  for (const auto& batch : table.batches()) state.IngestBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {});
+  CHECK(state.NumPartitions(0) && state.NumPartitions(1));
+  const auto without = state.OwnGrowthBytes(0, 1000), with = state.OwnGrowthBytes(0, 1000, 8 << 20);
+  CHECK(with >= without + (7 << 20) && with < without + (12 << 20));
+}
+
 // The texts of a column, too. Here are 35,000 of 300 bytes, each about three times, for two threads with 32 MiB. They need more than the quarter of
 // it that sets may have which do not say what they take.
 void TextsThatFitStayInMemory() {
@@ -561,6 +587,10 @@ void TextsThatFitStayInMemory() {
   CHECK(rows.WrittenBy(count, 31 << 20));  // With less than 16 MiB for each thread a few long texts are too much.
   CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v % 100), count(*) FROM t", 32 << 20));
   CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 32 << 20));  // Nobody knows how long a computed text is.
+  // The same with two columns, each of which has 20,000 texts of 250 bytes.
+  rows.answers.clear();
+  rows.stored = rows.session.Sql("SELECT v, repeat('x', 241) || (100000000 + v * 7919 % 20011) AS u, repeat('y', 241) || (100000000 + v * 104729 % 20011) AS w FROM stored ORDER BY v").Collect();
+  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT w), count(*) FROM t", 40 << 20));
   // Three times as many do not fit, but 60,000 do. If one comes at the end that is very long, these have to go to disk before it.
   hold("repeat('x', 291) || (100000000 + v)");
   CHECK(rows.WrittenBy(count, 32 << 20));
@@ -756,6 +786,7 @@ int main() {
     RUN(TheDiskIsInReachAtAnyLimit(2, false));
     RUN(TheDiskIsInReachAtAnyLimit(4, true));
     RUN(SetsThatFitStayInMemory());
+    RUN(TextsOfTwoColumnsCountOnce());
     RUN(TextsThatFitStayInMemory());
     RUN(SetsReachTheDisk(2, false));
     RUN(SetsReachTheDisk(4, true));
