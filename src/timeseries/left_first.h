@@ -39,6 +39,8 @@ class LeftFirst {
   // With what a scan on the right tests its rows. If that are both ends of the time, it leaves out the rows before and after that of all left ones.
   // A scan does not hear of a time that a view computes, if that can fail, or of an unsigned one.
   void ScanReads(std::span<const WaitingConditions::Value> values);
+  // Of the scan on the right, which waits for gate(). They get the keys of the left rows, if these are few beside its own rows.
+  void Fill(std::shared_ptr<JoinFilters> filters) { filters_ = std::move(filters); }
   // After Look() has said so: tells more about single right rows, if the left ones are few beside them and each has a range.
   const PieceFilter* pieces() const { return pieces_.get(); }
   // Looks at the rows that have come. Returns whether it is known if they are few. All contexts call this until then.
@@ -67,6 +69,7 @@ class LeftFirst {
   void Add(const Batch& batch, const QueryBudget& budget);
   void SetValues();
   void MakePieces(QueryState& query);
+  void MakeFilters(QueryState& query);
 
   const JoinPlan& join_;
   std::shared_ptr<OnlyRow> values_ = std::make_shared<OnlyRow>(std::make_shared<std::atomic<bool>>(false));
@@ -78,6 +81,7 @@ class LeftFirst {
   uint64_t right_rows_ = 0;  // of a table or a scan
   std::vector<size_t> time_places_;  // of the ends of the time
   bool scan_knows_times_ = false;
+  std::shared_ptr<JoinFilters> filters_;
   std::shared_ptr<const PieceFilter> pieces_;
   std::atomic<bool> known_{false}, looks_{false};
   // Of the context that looks.

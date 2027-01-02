@@ -2,6 +2,7 @@
 #include "left_first.h"
 #include "../nested.h"
 #include "../pipeline.h"
+#include "../runtime_filter.h"
 #include "../scan.h"
 #include "../set_ops.h"
 #include "../utf8.h"
@@ -15,6 +16,7 @@ namespace quixote::detail {
 namespace {
 using ExprPtr = std::shared_ptr<const BoundExpr>;
 constexpr size_t kMostText = 64 << 10;  // of a key that the scan compares its rows with
+constexpr uint64_t kRightRows = 16;     // To put a left row in a filter takes about as long as to test this many right ones.
 
 ExprPtr LessEqual(ExprPtr a, ExprPtr b) {
   auto out = std::make_shared<BoundExpr>(BoundExpr{Op::LessEqual, Type::Boolean, true});
@@ -152,6 +154,7 @@ bool LeftFirst::Look(QueryState& query, OutputState& left) {
   if (all) {
     SetValues();
     MakePieces(query);
+    MakeFilters(query);
   }
   {
     std::lock_guard lock(left.mutex);
@@ -210,14 +213,63 @@ void LeftFirst::Add(const Batch& batch, const QueryBudget& budget) {
 }
 
 void LeftFirst::MakePieces(QueryState& query) {
-  // To put a left row in takes about as long as to test some right ones.
-  constexpr uint64_t kRightRows = 16;
   const auto &left = join_.left.plan->schema.fields, &right = join_.right.plan->schema.fields;
   if (!ends_ || right_rows_ / kRightRows < rows_) return;
   for (const auto end : {ends_->first, ends_->last}) if (left[end].type != right[join_.asof->right_time].type) return;
   for (size_t k = 0; k < join_.left_keys.size(); ++k) if (left[join_.left_keys[k]].type != right[join_.right_keys[k]].type) return;
   try {
     pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, scan_knows_times_);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
+void LeftFirst::MakeFilters(QueryState& query) {
+  if (!filters_ || filters_->scan->EstimatedRows().value_or(0) / kRightRows < rows_) return;
+  const auto &left = join_.left.plan->schema.fields, &right = join_.right.plan->schema.fields;
+  const auto resource = std::make_shared<BudgetResource>(query.budget());
+  for (auto& [key, source_column, out] : filters_->keys) try {
+    const auto column = join_.left_keys[key];
+    const auto type = left[column].type;
+    if (type != right[join_.right_keys[key]].type) continue;
+    // Calls visit(key) for each left row that has one, until that returns false.
+    const auto each = [&](auto visit) {
+      std::array<int64_t, 1024> values;
+      for (const auto& batch : batches_) {
+        const auto& from = Columns(batch)[column];
+        const auto* valid = reinterpret_cast<const uint8_t*>(from.validity.data());
+        for (uint64_t begin = 0; begin < batch.num_rows(); begin += values.size()) {
+          const auto some = std::span(values).first(std::min<uint64_t>(values.size(), batch.num_rows() - begin));
+          ReadTimes(type, from, begin, some);
+          for (size_t i = 0; i < some.size(); ++i)
+            if ((!from.validity.size() || bits::GetBit(valid, from.offset + begin + i)) && !visit(some[i])) return;
+        }
+      }
+    };
+    int64_t low = INT64_MAX, high = INT64_MIN;
+    each([&](int64_t value) { return low = std::min(low, value), high = std::max(high, value), true; });
+    // With a few different keys the scan can leave out row groups between them, too.
+    std::pmr::vector<int64_t> different(resource.get());
+    each([&](int64_t value) {
+      const auto at = std::ranges::lower_bound(different, value);
+      if (at == different.end() || *at != value) different.insert(at, value);
+      return different.size() <= RuntimeFilter::kMaxPruningKeys;
+    });
+    const bool few = different.size() <= RuntimeFilter::kMaxPruningKeys;
+    const auto count = few ? different.size() : rows_;
+    const auto& scan = *filters_->scan;
+    const auto make = [&](uint64_t bytes, bool exact) {
+      return std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource), low, high, count, bytes, resource.get(), exact);
+    };
+    const bool exact = low <= high && RuntimeFilter::ExactWords(low, high) <= *scan.EstimatedRows() / 64;
+    auto filter = make(low <= high ? RuntimeFilter::Capacity(count, low, high, exact, filters_->keys.size(), query.budget()->state()->limit) : 0, exact);
+    each([&](int64_t value) { return filter->Insert(value), true; });
+    // If all keys that the file tells of are there, only its first and last ones can leave out something.
+    std::array<int64_t, 32> sample;
+    const auto told = scan.SampleKeyBounds(source_column, sample);
+    if (told && std::ranges::all_of(std::span(sample).first(told), [&](int64_t value) { return filter->Contains(value); })) filter = make(0, false);
+    else if (few) filter->SetPruningKeys(different);
+    out = std::move(filter);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
   }

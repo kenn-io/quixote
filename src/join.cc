@@ -1737,23 +1737,11 @@ class BuildStore {
     return true;
   }
 
-  // All scan filters of a join together stay within a share of the working
-  // budget. An exact bitmap rejects every row without a match, so it may take
-  // more than a filter that lets some of them through.
-  static uint64_t FilterShare(uint64_t limit) { return limit / 64; }
-  static uint64_t ExactFilterShare(uint64_t limit) { return limit / 32; }
-
   static uint64_t ExactWords(KeyRange range) { return RuntimeFilter::ExactWords(range.low, range.high); }
   static bool ExactFits(KeyRange range, uint64_t max_bytes) { return ExactWords(range) <= max_bytes / 8; }
 
-  // The bytes for one of a join's `filters` scan filters. Let large builds use
-  // an exact bitmap when its cost is proportional to the number of keys.
   static uint64_t FilterCapacity(size_t rows, KeyRange range, bool prefer_exact, size_t filters, QueryState& query) {
-    const uint64_t limit = query.budget()->state()->limit;
-    const auto useful = std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16));
-    const auto exact = std::min(ExactFilterShare(limit), useful) / filters;
-    if ((prefer_exact || RuntimeFilter::WorthExact(ExactWords(range), rows)) && ExactFits(range, exact)) return exact;
-    return std::min(FilterShare(limit), useful) / filters;
+    return RuntimeFilter::Capacity(rows, range.low, range.high, prefer_exact, filters, query.budget()->state()->limit);
   }
 
   // A sparse build can still reject many rows on a large scan. Prefer a
@@ -4334,7 +4322,7 @@ class GraceJoin {
     const uint64_t limit = budget_->state()->limit;
     if (!roomy_ || !owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
     for (;; LookAtKeys(store)) {
-      if (keys_ && !BuildStore::ExactFits(range_, BuildStore::ExactFilterShare(limit))) return false;
+      if (keys_ && !BuildStore::ExactFits(range_, RuntimeFilter::ExactShare(limit))) return false;
       if (ranged_ == staged_.size()) return true;
     }
   }

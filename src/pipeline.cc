@@ -965,6 +965,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       for (auto& group : groups_) group.state->AllowAppending();
     for (const JoinFilters* group = filters.get(); group && !eof_; group = group->downstream.get()) {
       for (const auto& binding : group->keys) {
+        if (!binding.filter) continue;  // The other side has too many rows for one.
         const auto& filter = *binding.filter;
         if (filter.empty()) { eof_ = true; break; }
         if (!input_->scan->NeedsRuntimeFilter(binding.source_column, filter)) continue;
@@ -7291,11 +7292,10 @@ struct ProbeKey {
   const Input* input;
   size_t column;
 };
-// Follows a probe key through projections and left-side join outputs to the scan or the host's source that
-// gives it. Removing a row early must preserve every expression that would have run on that row.
-std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
-  const JoinChild* probe = &join.left;
-  auto column = join.left_keys[key];
+// Follows a key of one side of a join through projections and left-side join outputs to the scan or the host's
+// source that gives it. Removing a row early must preserve every expression that would have run on that row.
+std::optional<ProbeKey> FindProbeKey(const JoinChild& side, size_t column) {
+  const JoinChild* probe = &side;
   for (;;) {
     const auto& plan = *probe->plan;
     if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) return {};
@@ -7319,11 +7319,11 @@ std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
     probe = &nested->left;
   }
 }
-std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
-  if (!CanFilterProbe(join.type)) return {};
+// The filters by key for the scan below one side of a join, whose rows can go if the other side does not have their keys.
+std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinChild& side, std::span<const size_t> keys) {
   std::shared_ptr<JoinFilters> filters;
-  for (size_t k = 0; k < join.left_keys.size(); ++k) {
-    const auto found = FindProbeKey(join, k);
+  for (size_t k = 0; k < keys.size(); ++k) {
+    const auto found = FindProbeKey(side, keys[k]);
     if (!found || !found->input->scan) continue;
     if (!filters) {
       filters = std::make_shared<JoinFilters>();
@@ -7337,7 +7337,7 @@ JoinBounds BindSourceBounds(const JoinPlan& join) {
   JoinBounds out;
   if (!CanFilterProbe(join.type)) return out;
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
-    const auto found = FindProbeKey(join, k);
+    const auto found = FindProbeKey(join.left, join.left_keys[k]);
     if (!found || !found->input->bounds) continue;
     // The table of a host only hears of keys that are compared as one of these.
     const auto& type = join.left.plan->values[join.left_keys[k]]->type;
@@ -8896,7 +8896,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       right->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
     }
     auto built = std::make_shared<std::atomic<bool>>(false);
-    auto probe_filters = BindRuntimeFilters(*join);
+    auto probe_filters = CanFilterProbe(join->type) ? BindRuntimeFilters(join->left, join->left_keys) : nullptr;
     if (probe_filters) probe_filters->downstream = filters;
     // A shared part does not wait for the join.
     const bool pairs = join->left_keys.empty() && !join->asof && !join->left.input->shared && (join->type == JoinType::Cross || join->type == JoinType::Inner);
@@ -8935,9 +8935,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       }
     }
     const auto right_begin = stages.size();
-    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, {}, choices, std::move(right_waiting));
+    const auto right_filters = left_first ? BindRuntimeFilters(join->right, join->right_keys) : nullptr;
+    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit, right_filters, choices, std::move(right_waiting));
     if (left_first) {
       bool waits = false;
+      if (right_filters) {
+        left_first->Fill(right_filters);
+        stages[right_begin].build_gates.push_back(left_first->gate());
+      }
       for (const auto& stage : std::span(stages).subspan(right_begin)) {
         waits |= std::ranges::find(stage.build_gates, left_first->gate()) != stage.build_gates.end();
         left_first->ScanReads(stage.waits_for);

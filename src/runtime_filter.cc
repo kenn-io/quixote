@@ -49,6 +49,13 @@ RuntimeFilter::RuntimeFilter(std::span<const int64_t> sample, size_t rows, size_
     std::pmr::memory_resource* resource)
     : RuntimeFilter(INT64_MIN, INT64_MAX, rows, max_bytes, resource, false, false, sample) {}
 
+uint64_t RuntimeFilter::Capacity(size_t rows, int64_t low, int64_t high, bool prefer_exact, size_t filters, uint64_t limit) {
+  const auto useful = std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16));
+  const auto exact = std::min(ExactShare(limit), useful) / filters, words = ExactWords(low, high);
+  if ((prefer_exact || WorthExact(words, rows)) && words <= exact / 8) return exact;
+  return std::min(limit / 64, useful) / filters;
+}
+
 void RuntimeFilter::AllocateWords(size_t count, bool defer_zero) {
   if (!count) return;
   words_ = static_cast<uint64_t*>(resource_->allocate(count * sizeof(uint64_t), alignof(uint64_t)));
