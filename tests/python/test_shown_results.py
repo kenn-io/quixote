@@ -58,7 +58,7 @@ def test_names_cannot_move_the_cursor_or_make_it_fail():
     nested = shown(pa.table({"s": [{"a\nb\x1b[2J": 1}]}))
     assert nested.split("\n")[:2] == ["s", r"struct<a\nb\x1b[2J: int64>"] and "\x1b" not in nested
     with qe.Session() as session:
-        assert repr(session.sql("SELECT 1 AS a").select(qe.col("a").alias("x\0y")).collect()) == "Result(num_rows=1, schema=[x\0y: int64])"
+        assert repr(session.sql("SELECT 1 AS a").select(qe.col("a").alias("x\0\x1b[2Jy")).collect()) == r"Result(num_rows=1, schema=[x\x00\x1b[2Jy: int64])"
 
 
 def test_a_result_outlives_its_session():

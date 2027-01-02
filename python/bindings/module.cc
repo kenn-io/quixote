@@ -1852,7 +1852,7 @@ void Bind(nb::module_& module) {
       try {
         return command::Preview(self);
       } catch (const std::exception&) {  // Arrow cannot take every name, such as one with a zero byte. To look at a result must not fail.
-        return "Result(num_rows=" + std::to_string(self.num_rows()) + ", schema=" + FormatSchemaSummary(self.schema()) + ")";
+        return "Result(num_rows=" + std::to_string(self.num_rows()) + ", schema=" + command::Visible(FormatSchemaSummary(self.schema())) + ")";
       }
     })
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
