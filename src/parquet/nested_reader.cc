@@ -224,7 +224,7 @@ struct NestedReader::Assembly {
     std::pmr::vector<LevelStep> steps;
     int16_t element = 0;    // The definition that an event with a leaf value has at least.
     int16_t previous = -1;  // The definition of the last event, on any page.
-    bool closed = true;     // The last row cannot go on in the next page.
+    bool closed = true;     // The last row cannot go on in the next page. Without lists no row can.
     // Only for text of which some rows are hidden. Then `repetitions` says after Take() which of the events with a
     // leaf value on this page are of a row to see.
     const HiddenRows* hidden;
@@ -258,7 +258,7 @@ struct NestedReader::Assembly {
     void Pass(int64_t rows, bool within) override {
       if (closed && within) Continues();
       taken = started = true;
-      closed = whole_rows;
+      closed = whole_rows || !max_rep;
       previous = INT16_MAX;  // Nobody knows. So the next page is not checked for what goes on behind a list that is not there.
       next_row += static_cast<uint64_t>(rows);
       // None of its rows is here. What is inside of a list goes on with the next number, since nobody knows how much of it there was.
@@ -291,7 +291,7 @@ struct NestedReader::Assembly {
       taken = true;
       if (definitions.empty()) return;
       if (closed && repetitions.front()) Continues();
-      closed = whole_rows;
+      closed = whole_rows || !max_rep;
       started = true;
       for (auto& step : steps) {
         if (step.is_list()) AddRows<true>(step);
