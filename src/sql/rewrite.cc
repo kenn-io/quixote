@@ -381,7 +381,7 @@ KeptDictionaries UsefulDictionaries(const Table& table) {
     done[*best] = true;
     if (more[*best] <= room) room -= more[*best];
     // `bytes` has one more for each row, which says if it is NULL.
-    else if (numbers[*best] > (bytes[*best] - table.num_rows()) / detail::TextEntries::kMostOfColumn) kept[*best].clear();
+    else if (!detail::TextEntries::FewBesideTexts(numbers[*best], bytes[*best] - table.num_rows())) kept[*best].clear();
   }
   return kept;
 }

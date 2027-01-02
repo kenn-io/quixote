@@ -136,10 +136,12 @@ struct TextEntries : NestedColumns {
   static bool WorthKeeping(uint64_t entries, uint64_t bytes, uint64_t rows) {
     return Pays(entries, rows) && bytes <= std::max<uint64_t>(1024, WidthFor(entries) * rows / 2);
   }
-  // And all of this in a table together takes at most a tenth of the table, or this many bytes in a small one. But a column always keeps numbers
-  // that take at most a quarter of its own texts with their offsets, such as 2 bytes beside 4 characters. Or a table of few narrow columns has
-  // none, and the same grouping is four times slower than with one more column. With its dictionary, a column gets larger by at most 3/8.
-  static constexpr uint64_t kMostOfTable = 10, kSmall = 16384, kMostOfColumn = 4;
+  // And all of this in a table together takes at most a tenth of the table, or this many bytes in a small one.
+  static constexpr uint64_t kMostOfTable = 10, kSmall = 16384;
+  // But a column always keeps numbers that take at most 2/7 of its own texts with their offsets. These are 2 bytes beside 3 characters, as the
+  // codes of airports and currencies have. Or a table of few narrow columns has none, and the same grouping is four times slower than with one
+  // more column. With its dictionary, a column gets larger by at most 3/7.
+  static bool FewBesideTexts(uint64_t numbers, uint64_t texts) { return 7 * numbers <= 2 * texts; }
   // For at least one row. `numbers` are of 4 bytes, and can begin anywhere.
   static std::shared_ptr<const TextEntries> Make(const std::shared_ptr<QueryBudget>&, const std::byte* numbers, uint64_t rows,
                                                  std::shared_ptr<const NestedColumns> dictionary);

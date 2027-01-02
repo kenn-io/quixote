@@ -342,12 +342,12 @@ void PartsOfARowGroup(const std::string& file) {
 }
 
 // All of the numbers and dictionaries take at most a tenth part of the table, and the longest texts come first. But a column always keeps
-// numbers that take at most a quarter of its texts. `short` and `digits` have texts of three characters, and two bytes are more than that.
-// `code` has four, and it is at the limit.
+// numbers that take at most 2/7 of its texts. `short` and `digits` have texts of two letters, and two bytes are more than that. `code` has
+// three, and it is at the limit.
 void ATenthPartOfTheTable(const std::string& file) {
   Session session(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 256 << 20);
-  (void)WriteParquet(session.Sql("SELECT i, CAST(100 + i * 31 % 900 AS VARCHAR) AS short, CAST(100 + i * 31 % 800 AS VARCHAR) AS digits, 'name ' || i % 7 AS name, "
-                                 "'a much longer text ' || i % 7 AS long, 'c' || (100 + i * 31 % 900) AS code, CAST(i % 5 AS VARCHAR) AS digit FROM range(100000) t(i)"), file);
+  (void)WriteParquet(session.Sql("SELECT i, chr(65 + i * 31 % 676 // 26) || chr(65 + i * 31 % 676 % 26) AS short, chr(97 + i * 31 % 600 // 26) || chr(97 + i * 31 % 600 % 26) AS digits, 'name ' || i % 7 AS name, "
+                                 "'a much longer text ' || i % 7 AS long, 'X' || chr(65 + i * 31 % 676 // 26) || chr(65 + i * 31 % 676 % 26) AS code, CAST(i % 5 AS VARCHAR) AS digit FROM range(100000) t(i)"), file);
   session.RegisterQuery("file", ScanParquet(session, file));
   const auto numbered = [&](const std::string& columns) {
     (void)session.Execute("CREATE OR REPLACE TABLE t AS SELECT " + columns + " FROM file");
