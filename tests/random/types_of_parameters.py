@@ -264,7 +264,7 @@ def check_against(trial: Trial, turn: Turn, cursor, other: subprocess.Popen) -> 
 
 
 def main() -> int:
-    trial = Trial(__doc__, parts=("types", "before"), more=lambda parser: parser.add_argument("--before", metavar="PYTHON", help="the Python of an environment with the version to compare with"))
+    trial = Trial(__doc__, parts=("types", "before"), more=lambda parser: parser.add_argument("--before", metavar="PYTHON", help="the Python of an environment with the version to compare with. Without it, only the part `types` runs"))
     before = trial.arguments.before
     if trial.parts == ["before"] and not before:
         sys.exit("--part before needs --before PYTHON")
