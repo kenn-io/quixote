@@ -620,11 +620,11 @@ void WrongHeaders() {
     return FileOf(kIntegers, 2, {chunk});
   };
   for (const bool version_2 : {false, true}) CheckRead(read(right, version_2), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header");
-  // The page has three items, and old versions of Arrow wrote that for the rows. No NULL can mean that nobody has counted them.
+  // The page has three items, and old versions of Arrow wrote that for the rows. Then no NULL can mean that nobody has counted them.
   for (const auto& [rows, nulls] : {std::pair{1, 1}, {0, 1}, {2, 2}, {2, 3}, {3, 1}, {2, 0}, {3, 0}, {1, 0}, {3, 2}}) {
     auto page = right;
     page.rows = rows, page.nulls = nulls;
-    if ((rows == 2 || rows == 3) && nulls <= 1) CheckRead(read(page, true), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header of Arrow 11");
+    if (rows == 3 && nulls <= 1) CheckRead(read(page, true), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header of Arrow 11");
     else Refused(read(page, true), kIntegers, {"V2 row or null count"});
   }
   // A run of eight levels more than the page has values.

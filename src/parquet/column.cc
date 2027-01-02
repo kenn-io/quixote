@@ -523,8 +523,9 @@ int32_t PageLevels::Decode(const Page& page, std::span<const uint8_t> bytes, boo
   read(repetitions, max_rep, page.repetition_bytes, page.repetition_encoding);
   read(definitions, max_def, page.definition_bytes, page.definition_encoding);
   // Until version 12, Arrow wrote the number of items for that of the rows, and such a page can begin inside of a row. It took the NULLs
-  // from the statistics, and wrote that there are none if it made no statistics. So these two say nothing, and the levels decide.
-  const bool knows_rows = page.num_rows != page.num_values, knows_nulls = page.num_nulls != 0;
+  // from the statistics, and wrote that there are none if it made no statistics. So as many rows as items says nothing,
+  // and no NULL beside that does not either. The levels decide then.
+  const bool knows_rows = page.num_rows != page.num_values, knows_nulls = page.num_nulls != 0 || knows_rows;
   if (v2 && ((knows_rows && (std::ranges::count(repetitions, 0) != page.num_rows || (!repetitions.empty() && repetitions.front() != 0))) ||
              (knows_nulls && std::ranges::count(definitions, max_def) != page.num_values - page.num_nulls)))
     Invalid("Parquet V2 row or null count disagrees with levels");
@@ -653,7 +654,7 @@ void ColumnReader::FinishPage(Page page) {
   page_left_ = page.num_values;
   // How many values there are by the header, or -1 if it does not say so. That there is no NULL can also mean that nobody has counted
   // them, see PageLevels::Decode().
-  const int32_t stated = v2 && (page.num_nulls || !nullable_) ? page.num_values - page.num_nulls : -1;
+  const int32_t stated = v2 && (page.num_nulls || !nullable_ || page.num_rows != page.num_values) ? page.num_values - page.num_nulls : -1;
   const auto disagrees = [&](uint32_t present) { return stated >= 0 && present != uint32_t(stated); };
   bool packed_levels = false;
   if (page_levels_) {
