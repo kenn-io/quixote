@@ -56,7 +56,12 @@ ORDERS = [
 GROUPS = [
     "SELECT count(*) AS c, min(id) AS i FROM t GROUP BY {k}", "SELECT count(*) AS n FROM (SELECT DISTINCT {k} FROM t) q", "SELECT g, count(DISTINCT {k}) AS c FROM t GROUP BY g",
     "SELECT count(DISTINCT {k}) AS c, count(*) AS n FROM t", "SELECT count(*) AS n FROM (SELECT {k} FROM t UNION SELECT {k} FROM u) q",
-    "SELECT count(*) AS n FROM (SELECT {k} FROM t INTERSECT SELECT {k} FROM u) q", "SELECT count(*) AS n FROM (SELECT {k} FROM t EXCEPT ALL SELECT {k} FROM u) q"]
+    "SELECT count(*) AS n FROM (SELECT {k} FROM t INTERSECT SELECT {k} FROM u) q", "SELECT count(*) AS n FROM (SELECT {k} FROM t EXCEPT ALL SELECT {k} FROM u) q",
+    # A test of a key for NULL inside of another condition. It must not go to where the key is still packed.
+    "SELECT c, {k} IS NULL AS e FROM (SELECT {k}, count(*) AS c FROM t GROUP BY {k}) q WHERE c = 2 OR {k} IS NULL",
+    "SELECT g, count(*) AS n FROM (SELECT DISTINCT g, {k} FROM t) q WHERE g = 1 OR NOT ({k} IS NULL) GROUP BY g",
+    "SELECT g, count(*) AS c FROM t GROUP BY g, {k} HAVING CASE WHEN {k} IS NOT NULL THEN g ELSE 1 END = 1",
+    "SELECT c FROM (SELECT {k}, 2::INTEGER AS c FROM t GROUP BY {k} UNION ALL SELECT {k}, g FROM u) q WHERE c = 1 OR {k} IS NULL"]
 WITH_VALUES = {
     "comparisons": ["SELECT t.id, u.id AS o, greatest(t.{k}, u.{k}) AS a, least(t.{k}, u.{k}) AS b FROM t, u ORDER BY 1, 2"],
     "orders": [
