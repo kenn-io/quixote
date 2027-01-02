@@ -1228,18 +1228,23 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto texts = static_cast<uint64_t>(std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }));
     if (budget_->state()->limit / groups_.size() >= 8 * rows * (GroupRowBytes() + 56 * texts)) return;
     may_group_ = 1;
+    PrepareMergeHooks().places.store(1, std::memory_order_relaxed);
   }
   bool MayGroup(size_t index) {
-    if (!WithFewTables() || eof_ || finished_inputs_ || groups_[index].takes_part) return true;
+    if (!WithFewTables() || eof_ || groups_[index].takes_part) return true;
     if (grouping_ >= may_group_) return false;
     ++grouping_;
     return groups_[index].takes_part = true;
   }
+  // For a context that reads no more rows, or none for now. Returns whether another one can take its place, which has to hear of that.
+  bool GivesUpPlace(size_t index) {
+    if (!WithFewTables() || !std::exchange(groups_[index].takes_part, false)) return false;
+    --grouping_;
+    return true;
+  }
   // After a step of a context that had so many rows: how many keys there are, going by how many rows had a group already.
   void ExpectTable(size_t index, uint64_t rows) {
     auto& group = groups_[index];
-    // After its groups went to disk or to partitions, the table begins again.
-    if (!group.state || group.state->size() < group.table_groups) group.grouped_rows = 0;
     group.grouped_rows += rows;
     if (!group.state || !group.state->size()) return;
     const auto groups = static_cast<double>(group.state->size());
@@ -1258,6 +1263,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       rows += group.grouped_rows;
       bytes += group.table_bytes;
       groups += group.table_groups;
+      tables += group.table_groups && !group.takes_part;  // One that reads no more keeps its table.
     }
     if (!groups) return false;
     const auto all = static_cast<double>(input_rows_known_ ? std::max(rows, input_rows_) : 8 * rows), n = static_cast<double>(tables);
@@ -1281,6 +1287,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     }
     if (fit <= may_group_) return false;
     may_group_ = static_cast<uint16_t>(fit);
+    PrepareMergeHooks().places.store(fit, std::memory_order_relaxed);
     return true;
   }
   // With little memory the partitions begin early. But to group rows in them takes several times as long as in tables that hold few
@@ -1694,16 +1701,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         if (ordered_.front_ready()) (void)output_->BlockProducer();
         return InvokeResult::Resting;
       }
-      if (!MayGroup(index)) return InvokeResult::Waiting;
       // It gave up its place in this stage when the read began. If it took one again, it would wake contexts that wait
       // for room, although there is none, and they would wake it, for as long as the read takes.
-      if (scan_ && (scan_->IsReading(index) || scan_->HasToRest(query, index)) && !(held_ && (*held_)[index].due))
+      if (scan_ && (scan_->IsReading(index) || scan_->HasToRest(query, index)) && !(held_ && (*held_)[index].due)) {
+        if (!scan_->IsReading(index) && GivesUpPlace(index)) wake_after_lock = true;
         return InvokeResult::Waiting;
+      }
       // A context that has not taken a batch yet may miss this. It is then the
       // same as before the first batch, and its slot is free.
       const bool pass = PassesGroups();
       // It only has to find out that nothing is left for it, and needs no slot for that.
       const bool ends = scan_ && !held_ && !locals_[index].finished && scan_->NextOrdinal(index) == ScanState::no_more_rows;
+      if (!ends && !MayGroup(index)) return InvokeResult::Waiting;
       if ((!plan_->aggregate || pass) && !ends) {
         std::lock_guard output_lock(output_->mutex);
         // Rows that it still holds back can be the next ones.
@@ -1896,11 +1905,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
             if (++finished_inputs_ == locals_.size()) eof_ = true;
-            if (WithFewTables()) wake_all = true;  // Those without a table have to hear of the end, too.
+            if (GivesUpPlace(index)) wake_all = true;  // Those without a place can only end now, or take what the scan has for them.
             // No more rows come for its own table.
             if (radix_) radix_->KeepRoomForOwn(index, 0);
             else if (distinct_ && spill_) spill_->next_growth[index] = 0;
             if (radix_ && FewStillRead()) radix_->InputEnds();
+          } else if (next.status == ScanStatus::Waiting && scan_->HasToRest(query, index) && GivesUpPlace(index)) {
+            wake_all = true;
           }
           if (eof_ && !active_) wake_all = true;
           if (!wake_all && ordered_waiting_ && !plan_->aggregate) {

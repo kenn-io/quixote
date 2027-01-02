@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -16,12 +18,15 @@
 #include "array_fixture.h"
 #include "grouping.h"
 #include "pipeline.h"
+#include "query.h"
 #include "quixote/sql.h"
+#include "radix_group.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "show_row.h"
 #include "test_platform.h"
 #ifdef QUIXOTE_TEST_PARQUET
+#include "parquet/file.h"
 #include "quixote/parquet.h"
 #endif
 
@@ -41,7 +46,7 @@ struct Small {
 const Table& Rows() {
   static const Table rows = [] {
     Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
-    return InBatchesOf(kBatchRows, maker.Sql("SELECT i, many, i % 5 AS few, i / 4.0 AS f, 'name ' || many AS name FROM (SELECT range AS i, (range * range + 7 * range) * 7919 % 1000003 % 2003 AS many FROM range(" + std::to_string(kRows) + ")) AS q").Collect());
+    return InBatchesOf(kBatchRows, maker.Sql("SELECT i, many, i % 5 AS few, i * 7919 % 24001 AS once, i / 4.0 AS f, 'name ' || many AS name FROM (SELECT range AS i, (range * range + 7 * range) * 7919 % 1000003 % 2003 AS many FROM range(" + std::to_string(kRows) + ")) AS q").Collect());
   }();
   return rows;
 }
@@ -52,19 +57,33 @@ const std::string kFew = "SELECT count(*) AS n, sum(s)::BIGINT AS s FROM (SELECT
 
 std::string First(const Table& table) { return ShowRow(table.batches().front(), 0); }
 
-// A table, a source that gives one batch after the other, or a file with many row groups, of which each context has to hear the end.
-enum class From { Table, Source, File };
+// A table, or a source that gives one batch after the other. A file with many row groups, of which each context has to hear the end. One
+// with three, so that most contexts have nothing to read. And the first file again, which the application reads.
+enum class From { Table, Source, File, ThreeGroups, Application };
 #ifdef QUIXOTE_TEST_PARQUET
-constexpr std::array kAll{From::Table, From::Source, From::File};
+constexpr std::array kAll{From::Table, From::Source, From::File, From::ThreeGroups, From::Application};
+struct InMemory : RandomAccessFile {
+  explicit InMemory(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    bytes.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  uint64_t size() const override { return bytes.size(); }
+  size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken&) override {
+    std::memcpy(to.data(), bytes.data() + offset, to.size());
+    return to.size();
+  }
+  std::string bytes;
+};
 #else
 constexpr std::array kAll{From::Table, From::Source};
 #endif
-std::string file;
+std::string file, three_groups;
 void Register(Session& session, From from) {
   if (from == From::Source) return session.RegisterQuery("rows", session.FromSource(std::make_shared<BatchesSource>(Rows())));
   if (from == From::Table) return session.RegisterTable("rows", Rows());
 #ifdef QUIXOTE_TEST_PARQUET
-  RegisterParquet(session, "rows", file);
+  if (from == From::Application) return session.RegisterQuery("rows", ScanParquet(session, std::vector<ParquetFile>{{.file = std::make_shared<InMemory>(file)}}));
+  RegisterParquet(session, "rows", from == From::File ? file : three_groups);
 #endif
 }
 
@@ -112,7 +131,11 @@ void AllOfThemGroupIfTheTablesAreSmall() {
   for (const auto from : {From::Table, From::Source}) {
     const auto most = [&](const std::string& sql, uint64_t limit, size_t contexts = 4) {
       size_t tables = 0;
-      for (uint64_t seed = 0; seed < 6; seed += 2) tables = std::max(tables, Run(sql, contexts, limit, seed, from).tables);
+      for (uint64_t seed = 0; seed < 6; seed += 2) {
+        const auto run = Run(sql, contexts, limit, seed, from);
+        CHECK(run.fits && run.tables);
+        tables = std::max(tables, run.tables);
+      }
       return tables;
     };
     const auto few = most(kFew, 1400 << 10, 10);
@@ -142,9 +165,75 @@ void NobodyIsForgotten() {
           try { order->RunForASlowCaller(session, session.Sql(sql), limit); } catch (const EngineError& error) {
             if (error.code() != ErrorCode::ResourceLimit) throw;
           } catch (const std::exception& error) {
-            throw std::runtime_error(std::string(error.what()) + ", " + std::to_string(limit >> 10) + " KiB, seed " + std::to_string(seed) + (from == From::File ? ", file: " : from == From::Source ? ", source: " : ", table: ") + sql);
+            throw std::runtime_error(std::string(error.what()) + ", " + std::to_string(limit >> 10) + " KiB, seed " + std::to_string(seed) + ", from " + std::to_string(int(from)) + ": " + sql);
           }
         }
+}
+
+#ifdef QUIXOTE_TEST_PARQUET
+// If the application reads the file, there are more contexts than usual, and those from `usual` on only read while requests take long.
+// Here they come first. None of them may keep the place of one that reads, neither if they never do (0) nor if requests get fast later.
+void OneThatMayNotReadTakesNoPlace() {
+  const Small small;
+  auto& limit = parquet_scan::HostReadAhead().long_wait;
+  const auto before = limit.load();
+  size_t stopped = 0;
+  for (const auto& sql : {kMany, kFew})
+    for (size_t long_steps = 0; long_steps < 40; long_steps += long_steps ? 4 : 1)
+      for (uint64_t seed = 0; seed < 4; ++seed) {
+        constexpr size_t kUsual = 2, kContexts = 6;
+        constexpr uint64_t kLimit = 1 << 20;
+        const auto [runtime, order] = ChosenOrder::Make({kUsual, 1, 64 << 20}, ChosenOrder::Calls::AreSteps);
+        order->Seed(seed);
+        limit = long_steps ? 0 : INT64_MAX;
+        Session session(runtime, kLimit);
+        Register(session, From::Application);
+        const auto query = session.Sql(sql);
+        const auto output = std::make_shared<OutputState>();
+        const auto plan = PrepareQuery(QueryAccess::Data(query), output, true, kContexts, kLimit);
+        size_t steps = 0;
+        bool extra = false;
+        const auto running = RuntimeAccess::Start(QueryAccess::Data(query).binding, [&, invoke = plan.invoke](QueryState& state, size_t index) mutable {
+          if (output->table) return InvokeResult::Finished;
+          if (index < kUsual && !extra) return InvokeResult::Waiting;
+          if (index >= kUsual && !std::exchange(extra, true)) state.Wake();
+          if (++steps == long_steps) limit = INT64_MAX;
+          const auto result = invoke(state, index);
+          if (output->table) state.Wake();
+          return output->table ? InvokeResult::Finished : result;
+        }, kLimit, [output] { output->Fail(); }, kContexts, {}, false, {}, kUsual);
+        order->RunToEnd(*running);  // Throws if all of them sleep.
+        CHECK(First(*output->table) == (sql == kFew ? "5 | 71997000" : "2003 | 71997000"));
+        output->table.reset();
+        stopped += long_steps && steps > long_steps;
+      }
+  limit = before;
+  CHECK(stopped > 40);
+}
+#endif
+
+// If all keys differ, one table is all that fits. That is so, too, after its groups went to disk and it has as many new ones. Partitions
+// would have room for more contexts, so there are none here.
+void NewKeysAfterTheDiskAreNoRepeats() {
+  const Small small;
+  PartitionedGroupingActivationGroups() = SIZE_MAX / 4;
+  const auto path = MakeTestDirectory("quixote-few-tables");
+  for (const auto from : kAll) {
+    if (from == From::Source) continue;  // Nobody knows how many rows come from there, and so how many keys.
+    for (uint64_t seed = 0; seed < 4; ++seed) {
+      const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30, path.string()}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, 400 << 10);
+      Register(session, from);
+      auto query = QueryAccess::StartCollect(session.Sql("SELECT count(*) AS n, sum(s)::BIGINT AS s FROM (SELECT once, sum(f) AS s FROM rows GROUP BY once) AS q"), {});
+      order->RunAll();
+      CHECK(First(query.Finish()) == "24000 | 71997000");
+      order->RunAll();
+      if (PrepareMergeHooks().places != 1 || !runtime->stats().total_spilled_bytes) throw std::runtime_error(std::to_string(PrepareMergeHooks().places) + " contexts could group at the same time");
+    }
+  }
+  PartitionedGroupingActivationGroups() = 0;
+  CHECK(std::filesystem::remove(path));
 }
 
 // With enough groups all contexts merge the tables together. Each divides its own first, so those without one have to come as well. Here
@@ -171,7 +260,7 @@ void AllComeToTheMerge() {
 // A query can be cancelled, fail or go to disk while some contexts still wait for their turn.
 void AnEndWhileSomeWait() {
   const Small small;
-  const std::string fails = "SELECT many, sum(CASE WHEN i = 9000 THEN 1 / (i - 9000) ELSE i END::TINYINT) AS s FROM rows GROUP BY many";
+  const std::string fails = "SELECT many, sum(CASE WHEN i = 9000 THEN 1000 ELSE few END::TINYINT) AS s FROM rows GROUP BY many";
   for (const auto from : kAll) {
     for (uint64_t steps = 0; steps < 90; steps += 3) {
       const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
@@ -214,18 +303,24 @@ int main() try {
 #ifdef QUIXOTE_TEST_PARQUET
   const auto folder = MakeTestDirectory("quixote-few-tables-file");
   file = (folder / "rows.parquet").string();
+  three_groups = (folder / "three.parquet").string();
   {
     Session session(Runtime::Make({.cpu_threads = 1}));
     WriteParquet(session.FromTable(Rows()), file, {.row_group_rows = 1200, .page_rows = kBatchRows});
+    WriteParquet(session.FromTable(Rows()), three_groups, {.row_group_rows = kRows / 3, .page_rows = kBatchRows});
   }
 #endif
   RUN(MoreContextsNeedLittleMore());
   RUN(AllOfThemGroupIfTheTablesAreSmall());
   RUN(NobodyIsForgotten());
+#ifdef QUIXOTE_TEST_PARQUET
+  RUN(OneThatMayNotReadTakesNoPlace());
+#endif
+  RUN(NewKeysAfterTheDiskAreNoRepeats());
   RUN(AllComeToTheMerge());
   RUN(AnEndWhileSomeWait());
 #ifdef QUIXOTE_TEST_PARQUET
-  CHECK(std::filesystem::remove(file) && std::filesystem::remove(folder));
+  CHECK(std::filesystem::remove(file) && std::filesystem::remove(three_groups) && std::filesystem::remove(folder));
 #endif
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
