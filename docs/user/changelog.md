@@ -194,6 +194,10 @@ Each row is from one pull request. "Before" is the code right before it, which h
   repair this (#1823).
 - **Many `count(DISTINCT …)` side by side that go to disk need many open files.** 40 of them in one query can need more than the 256 that macOS lets a process
   open by default, and then the query fails with "Too many open files". `ulimit -n 2048` in the shell before the start of the program helps (#1818).
+- **Many `count(DISTINCT …)` side by side over columns with large dictionaries** can take about three times as long as in 0.9.0 with little memory, in rare
+  cases more, or be refused. 50 of them over 60,000 rows and columns with 250,000 different values, with four threads, 64 MiB and a directory for temporary
+  files, take 4.0 and not 1.3 seconds. 70 of them with two threads and 32 MiB are refused. With 256 MiB, both are as fast as in 0.9.0. A later release will
+  repair this.
 - **With a small memory limit, fewer threads read a Parquet file at once,** so that the query is not refused. Most sorts get faster by that. A `GROUP BY` with
   16 threads and 16 MiB takes 130 and not 71 ms, and a sum with 64 MiB 9 and not 6 (#1801).
 - **`count(DISTINCT x)` of numbers that do not fit into memory** can take longer than in 0.9.0 if half of the rows share a few values and the others have one
