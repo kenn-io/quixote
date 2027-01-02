@@ -25,6 +25,11 @@ SELECT sum(i) OVER (ORDER BY i ROWS TIMESTAMP '2024-01-01' PRECEDING) FROM t
 ----
 the offset of a ROWS or GROUPS frame must be a number, not timestamp
 
+statement error Type
+SELECT cume_dist() OVER (ORDER BY i ROWS TIMESTAMP '2024-01-01' PRECEDING) FROM t
+----
+the offset of a ROWS or GROUPS frame must be a number, not timestamp
+
 # DuckDB takes true for 1.
 skipif duckdb
 statement error Type
@@ -40,3 +45,13 @@ i int32  a int32  b int32  c int32  d int32  e int64
 1        NULL     NULL     2        NULL     1
 2        1        1        3        2        3
 3        2        2        NULL     2        5
+
+# The difference of these types is a DECIMAL for its size, and still a whole number. DuckDB takes no HUGEINT here.
+skipif duckdb
+query
+SELECT i, lag(i, 2::UBIGINT - 1::BIGINT) OVER (ORDER BY i) AS a FROM t ORDER BY i
+----
+i int32  a int32
+1        NULL
+2        1
+3        2

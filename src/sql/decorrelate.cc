@@ -2993,7 +2993,8 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
 // The value of a constant integer expression, or nullopt for NULL.
 std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const std::string& what) {
   auto given = BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64);
-  if (!given.is_untyped_null && !given.has_param && !given.type.integer_bits() && !IsQuotedStringLiteral(given))
+  if (!given.is_untyped_null && !given.has_param && !given.type.integer_bits() && !(given.type.id() == TypeId::Decimal128 && IsWhole(given.type, given.whole)) &&
+      !IsQuotedStringLiteral(given))
     Fail(ast.pos, what + " must be an integer, not " + given.type.ToString(), ErrorCode::Type);
   const auto value = CoerceTo(st, std::move(given), Type::Int64, ast.pos);
   if (st.inferred_params && st.params.empty() && value.has_param) return 1;
@@ -3085,6 +3086,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     if (fn == "cume_dist") {
       if (!ast.args.empty()) Fail(ast.pos, "cume_dist takes no arguments");
+      // A frame changes nothing here, but what it says has to make sense.
+      if (ast.window->frame && ast.window->frame->unit != WindowFrame::Unit::Range) (void)BindWindowFrame(st, *ast.window, cols, std::nullopt);
       const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
       if (ast.window->order_by.empty()) {
         return {Col(n_phys).Divide(Col(n_phys)), Type::Float64, false, nullptr};

@@ -181,9 +181,30 @@ NULL    2
 NULL    2
 
 query
-SELECT k, a FROM (SELECT 'x' AS k, a FROM t) l LEFT JOIN (SELECT CASE WHEN b > 0 THEN NULL END AS k, b AS other FROM t) r USING (k) WHERE other IS NULL ORDER BY a
+SELECT k, a FROM (SELECT 1::INTEGER AS k, a FROM t) l LEFT JOIN (SELECT CASE WHEN b > 0 THEN NULL END AS k, 1 AS other FROM t) r USING (k) WHERE other IS NULL ORDER BY a
 ----
-k utf8  a int32
-x       1
-x       2
-x       2
+k int32  a int32
+1        1
+1        2
+1        2
+
+# A column that stays a bare NULL in all rounds of a recursion has no type outside of it either.
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x, NULL AS y UNION ALL SELECT n + 1, x, NULL FROM r WHERE n < 2)
+SELECT x, y FROM r UNION ALL SELECT DATE '2024-01-01', 'text' ORDER BY x NULLS FIRST
+----
+x date32    y utf8
+NULL        NULL
+NULL        NULL
+2024-01-01  text
+
+statement error Invalid
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, CASE WHEN n // (n - 2) > 99 THEN x END FROM r WHERE n < 4) SELECT x FROM r UNION ALL SELECT 'a'
+----
+division by zero
+
+# One that a round gives a value has the type of that.
+statement error Type
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, coalesce(x, n) FROM r WHERE n < 2) SELECT x FROM r UNION ALL SELECT DATE '2024-01-01'
+----
+incompatible SQL types
