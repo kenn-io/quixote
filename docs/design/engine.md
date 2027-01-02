@@ -764,8 +764,11 @@ enough. So a stream alone keeps its reservation.
 - If all other reservations belong to idle streams and the whole is still not free, the stream goes on with what
   is there. An allocation beyond that takes more as soon as it is free, or fails with `ResourceLimit`.
 - The thread that waits cannot read at the same time. So streams that it has read last are idle at once, and
-  those of other threads after 50 ms without a read. Otherwise streams that several threads read would pass
-  memory to and fro with each batch.
+  those of other threads after 30 seconds without a read. Their readers can come back before, and a stream can
+  then need its whole reservation, for example for the later part of a `UNION ALL`. If more of them had begun than fit, one could
+  fail that would only have waited otherwise. So threads with a stream each are admitted as if nothing was returned.
+- Of several streams that want to go on, each that fits does. Only if none of the others runs or will be read does the oldest
+  go on with what is there.
 - If only readers can free memory and none has read for 30 seconds, a queued request fails with `ResourceLimit` and
   names the open results. It never waits for ever. The thread that waits looks at both times, so there is no timer.
 

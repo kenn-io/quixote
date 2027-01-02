@@ -162,7 +162,9 @@ cursor gets it back before it makes more rows. This has three effects:
   nobody reads any of them for 30 seconds, it fails with a message that says how much they hold.
   Read one of them to its end, or close it as soon as you have enough rows, as
   `with connection.cursor() as cursor:` does.
-- **A cursor that another thread reads** gives its memory back only after 50 ms without a read.
+- **A cursor that another thread reads** gives its memory back only after 30 seconds without a
+  read. So if each of your threads reads a cursor of its own, a new query waits until one of them
+  is done.
 
 The same is true for `stream()` in Python and `Stream()` in C++. One case can still wait for
 ever: a query reads rows that another library takes from an open result of the same database,

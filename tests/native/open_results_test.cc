@@ -3,8 +3,11 @@
 // goes on.
 
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <numeric>
 #include <random>
+#include <semaphore>
 #include <thread>
 
 #include "array_fixture.h"
@@ -29,7 +32,7 @@ constexpr int64_t kRows = 400'000;
 // Only the test moves this clock. The threads that wait look at it every millisecond.
 std::atomic<int64_t> clock_now{1};
 void Forward(std::chrono::nanoseconds time) { clock_now += time.count(); }
-constexpr auto kUntilIdle = 50ms;
+constexpr auto kUntilIdle = 30s;
 constexpr auto kPatience = 30s;
 
 struct Engine {
@@ -70,6 +73,23 @@ struct Open {
   }
 };
 template <class Work> void OnAnotherThread(Work&& work) { std::thread(std::forward<Work>(work)).join(); }
+// A thread that stays, so that no other one can be taken for it.
+class Worker {
+ public:
+  Worker() : thread_([this] {
+    for (std::function<void()> work; (work = Next()); done_.release()) work();
+  }) {}
+  ~Worker() { Begin({}), thread_.join(); }
+  void Begin(std::function<void()> work) { work_ = std::move(work), begun_.release(); }
+  void End() { done_.acquire(); }
+  void Do(std::function<void()> work) { Begin(std::move(work)), End(); }
+
+ private:
+  std::function<void()> Next() { return begun_.acquire(), std::move(work_); }
+  std::binary_semaphore begun_{0}, done_{0};
+  std::function<void()> work_;
+  std::thread thread_;
+};
 bool Works(const Engine& engine) { return engine.session.Sql("SELECT 1 AS one").Collect().num_rows() == 1; }
 
 // Each query may use a quarter of the memory. One thread opens more than four, and then reads them in any order.
@@ -118,7 +138,7 @@ struct Full {
   }
 };
 
-// Another thread reads them, and can come back any moment. So they keep their memory for a while.
+// Another thread reads them, and can come back any moment. So they keep their memory for long.
 void AResultThatIsReadKeepsItsMemory() {
   Full full;
   auto query = QueryAccess::StartCollect(full.engine.session.Sql("SELECT 1 AS one"), {});
@@ -318,6 +338,33 @@ void ManyQueriesWait() {
   CHECK(open.ReadAll() == kRows);
 }
 
+// Six results with a thread for each. They begin with little, and keep much later. Once some have got that far, the next one needs more
+// than they leave. It has to wait until they are done, as if it had not begun. If it went on with too little, it would fail, and without
+// results that give memory back it would have worked.
+void AReaderWaitsForOtherReaders() {
+  Engine engine;
+  constexpr int64_t kLater = 700'000;
+  const auto sql = "SELECT range AS x FROM range(" + std::to_string(kRows) + ") UNION ALL SELECT x FROM (SELECT range * 7919 % " + std::to_string(kLater) +
+                   " AS x FROM range(" + std::to_string(kLater) + ") ORDER BY x)";
+  std::array<Worker, 6> workers;
+  std::vector<Open> open;
+  open.reserve(workers.size());
+  for (size_t i = 0; i < workers.size(); ++i) {
+    workers[i].Do([&] {
+      open.push_back({engine.session.Sql(sql).Stream({.memory_limit = 24 * M}), kRows + kLater});
+      CHECK(open[i].Read());
+    });
+    Forward(kUntilIdle);  // Nobody has read the others for so long that they give their memory to the next one.
+  }
+  // A tenth of a second between two reads, which is nothing. Whoever gets no memory comes again later.
+  for (size_t i = 0; i < 5; ++i) {
+    workers[i].Do([&] { while (open[i].rows <= kRows && open[i].stream.WaitFor(20ms)) CHECK(open[i].Read()); });
+    Forward(100ms);
+  }
+  for (const size_t i : {0, 1, 2, 3, 4, 5}) workers[i].Begin([&, i] { CHECK(open[i].ReadAll() == kRows + kLater); });
+  for (auto& worker : workers) worker.End();
+}
+
 // The budget itself.
 void GivingBackAndTakingBack() {
   auto ledger = std::make_shared<MemoryLedger>();
@@ -439,9 +486,11 @@ int main() {
   for (const bool in_turns : {false, true}) RUN(AReaderGoesOnWithLess(in_turns));
   RUN(NewsFromOutsideComeWhileSomebodyReads());
   RUN(ManyQueriesWait());
+  RUN(AReaderWaitsForOtherReaders());
   RUN(GivingBackAndTakingBack());
   // Nobody else is there to move it: each look takes two milliseconds.
   settings.now = [] { return clock_now.fetch_add(2'000'000); };
+  settings.until_idle = 500'000'000;
   settings.patience = 1'000'000'000;
   for (const uint32_t seed : {1, 2, 3}) for (const bool large_limits : {false, true}) RUN(ManyThreads(seed, large_limits));
 }

@@ -45,9 +45,10 @@ std::atomic<int64_t>& LookTime();
 // An open result that nobody reads gives back the memory it does not use if another query waits for memory. In nanoseconds. Tests
 // change these and move the clock.
 struct IdleTimes {
-  // So long after the last read, if another thread reads it than the one that waits. A reader who comes sooner keeps the memory, so
-  // nothing is given back and taken again for each batch. The thread that waits cannot read meanwhile.
-  std::atomic<int64_t> until_idle{50'000'000};
+  // So long after the last read, if another thread reads it than the one that waits. Such a reader can come back, and then the result can
+  // need all that it was promised. If more results began meanwhile, one could fail that would only have waited before. The thread that
+  // waits cannot come back, so what it has read last gives back at once.
+  std::atomic<int64_t> until_idle{30'000'000'000};
   // So long a query waits if only open results are in its way and nobody reads any of them. Then it fails.
   std::atomic<int64_t> patience{30'000'000'000};
   // How often somebody looks whether one of these times is over, because nothing else happens then. This one is real time. The
