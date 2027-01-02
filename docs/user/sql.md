@@ -121,6 +121,26 @@ Only `read_parquet` also takes:
 glob. Glob matches are read in sorted path order. Without `union_by_name`, a query fails if it
 reads a column that the files do not all have with one type.
 
+## Take a first look at a table
+
+`SUMMARIZE 'sales/*.parquet'` has one row for each column, with the smallest and largest value,
+the number of different values, the average, the standard deviation, the number of rows and the
+percentage of `NULL`. It also takes the name of a table or a query:
+
+```sql
+SUMMARIZE SELECT price, region FROM 'sales/*.parquet' WHERE year = 2026;
+SELECT column_name, null_percentage FROM (SUMMARIZE sales) WHERE null_percentage > 0;
+```
+
+- The columns have the names that DuckDB gives them: `column_name`, `column_type`, `min`, `max`,
+  `approx_unique`, `avg`, `std`, `count` and `null_percentage`. The values are texts, except for
+  the two counts and the percentage. Lists, structs and maps have no smallest and largest value here.
+- `approx_unique` is the exact number of different values, where DuckDB estimates it. That takes
+  memory for each of them, as `count(DISTINCT x)` does. For a large table with many columns of
+  different values, name the columns that you want to see, as in the first example.
+- There is no `q25`, `q50` and `q75`. An exact quantile has to keep all values of a column in
+  memory. Write `SELECT median(price) FROM sales` for the columns where you need it.
+
 ## Query Vortex files
 
 Use `FROM read_vortex('sales.vortex')` to read a file, a directory, a glob pattern, a list of
@@ -205,6 +225,8 @@ each statement takes effect when it finishes; a later failure does not undo it.
   `BLOOM_FILTER_FALSE_POSITIVE_RATIO` and `BLOOM_FILTER_MAX_BYTES`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
+- `SUMMARIZE name`, `SUMMARIZE query` and `SUMMARIZE 'file.parquet'`
+  (see [Take a first look at a table](#take-a-first-look-at-a-table))
 - `SHOW TABLES`, `DESCRIBE name`, `DESCRIBE query`, `DESCRIBE 'file.parquet'`,
   `EXPLAIN query` and `EXPLAIN ANALYZE query`
 
