@@ -2,11 +2,10 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include "executor.h"
 #include "join.h"
 #include "quixote/runtime.h"
-#include "spill.h"
+#include "one_spill_file.h"
 #ifdef QUIXOTE_TEST_TBB
 #include "quixote/tbb.h"
 #include "tbb/executor.h"
@@ -21,8 +20,6 @@ inline std::shared_ptr<quixote::Runtime> MakeTestRuntime(quixote::RuntimeOptions
   quixote::detail::PartLimits().rows_per_part = 2;
   // The tables of most tests have a few rows. Their queries still have to run on all threads.
   quixote::detail::RowsPerContext() = 1;
-  // As if the process had too many files open: all temporary ones are regions of a single file then.
-  if (std::getenv("QUIXOTE_TEST_ONE_SPILL_FILE")) quixote::detail::TestSpillLimits().own_files = 0, quixote::detail::TestSpillLimits().region_bytes = 64 << 10;
 #ifdef QUIXOTE_TEST_TBB
   return quixote::MakeTbbRuntime(options);
 #else

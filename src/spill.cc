@@ -247,14 +247,18 @@ SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger, bool* full) : ledger_
   fd_ = directory.Create(full);
 #else
   auto* const shared = directory.Shared();
-  bool crowded = shared && own_files.load(std::memory_order_relaxed) >= MostOwnFiles();
+  // It counts before it is there, so that several threads at once do not make too many.
+  bool crowded = own_files.fetch_add(1, std::memory_order_relaxed) >= MostOwnFiles() && shared;
   if (!crowded) {
-    fd_ = directory.Create(full, shared ? &crowded : nullptr);
-    if (!crowded) {
-      own_files.fetch_add(1, std::memory_order_relaxed);
-      return;
+    try {
+      fd_ = directory.Create(full, shared ? &crowded : nullptr);
+    } catch (...) {
+      own_files.fetch_sub(1, std::memory_order_relaxed);
+      throw;
     }
+    if (!crowded) return;
   }
+  own_files.fetch_sub(1, std::memory_order_relaxed);
   regions_ = std::make_unique<SharedSpillFile::Regions>(*shared);
   fd_ = shared->fd();
 #endif

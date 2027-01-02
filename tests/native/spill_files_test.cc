@@ -2,7 +2,7 @@
 // A process may only have so many files open. If it has too many temporary ones, further ones are regions of a single file. Nobody must notice that.
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -109,19 +109,19 @@ void EachHasItsOwnBytes() {
   Need(!disk.SharedBytes() && !disk.ledger->stats().spilled_bytes, "the disk has not got its space back");
 }
 
-// Threads append to the same files at once, and each reads what it has written.
+// Threads append to the same files at once.
 void ThreadsWriteTogether() {
   const Limits limits(0);
   const Disk disk;
   std::array<std::optional<SpillFile>, 3> files;
   for (auto& file : files) file.emplace(disk.ledger);
-  std::atomic<int> wrong{0};
+  struct Part { size_t file; uint64_t at; std::vector<std::byte> bytes; };
+  std::array<std::vector<Part>, 4> written;
   {
     std::vector<std::jthread> threads;
-    for (unsigned t = 0; t < 4; ++t)
+    for (unsigned t = 0; t < written.size(); ++t)
       threads.emplace_back([&, t] {
-        struct Part { size_t file; uint64_t at; std::vector<std::byte> bytes; };
-        std::vector<Part> parts;
+        auto& parts = written[t];
         std::mt19937 random(t);
         for (unsigned i = 0; i < 200; ++i) {
           auto bytes = Bytes(1 + random() % 7000, t * 1000 + i);
@@ -129,13 +129,16 @@ void ThreadsWriteTogether() {
           const auto at = files[file]->AppendShared(bytes, 1);
           parts.push_back({file, at, std::move(bytes)});
         }
-        for (const auto& part : parts) {
-          std::vector<std::byte> got(part.bytes.size());
-          files[part.file]->Read(part.at, got);
-          wrong += got != part.bytes;
-        }
       });
   }
+  // Only now, so that it also finds what somebody has written over later.
+  int wrong = 0;
+  for (const auto& parts : written)
+    for (const auto& part : parts) {
+      std::vector<std::byte> got(part.bytes.size());
+      files[part.file]->Read(part.at, got);
+      wrong += got != part.bytes;
+    }
   Need(!wrong, std::to_string(wrong) + " parts have other bytes");
 }
 
@@ -214,6 +217,9 @@ void OneQueryWithManyCounts() {
 int main() {
   // Whoever has started this program can have left files open. The limits here are on the numbers.
   for (int fd = STDERR_FILENO + 1; fd < 1024; ++fd) ::close(fd);
+  // The engine does not use the single file then.
+  rlimit longest;
+  if (::getrlimit(RLIMIT_FSIZE, &longest) != 0 || longest.rlim_cur != RLIM_INFINITY) return std::puts("skipped: this process may not write long files"), 0;
   RUN(EachHasItsOwnBytes());
   RUN(ThreadsWriteTogether());
   RUN(AChildTakesNothingAway());
