@@ -5340,7 +5340,7 @@ class JoinState {
             const JoinPlan& plan, std::size_t contexts, const OutputState& output, const JoinFilters* filters = nullptr)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
         coded_mask_(output.accepts_coded_text), counted_mask_(output.counted_text),
-        store_(std::in_place, plan, resource_.get(), budget_->state()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
+        store_(std::in_place, plan, resource_.get(), budget_->state()), matched_build_(resource_.get()), locals_(contexts, resource_.get()), takers_(resource_.get()),
         filter_non_throwing_(FilterNeverThrows(plan)),
         left_in_memory_(plan.left.input->table || (plan.left.input->scan && plan.left.input->scan->IsInMemory())),
         tests_runs_(plan.filter && plan.right_keys.empty() && PairFilter::Takes(*plan.filter)),
@@ -5364,6 +5364,53 @@ class JoinState {
   void SetOnlyRow(std::shared_ptr<OnlyRow> row) { only_row_ = std::move(row); }
   void SetBuildRange(std::shared_ptr<BuildRange> range) { build_range_ = std::move(range); }
 
+  // Whether the step before this one can join its rows itself, see TakesRows.
+  bool TakesRowsHere() const { return takes_rows_.load(std::memory_order_acquire); }
+  // Joins the rows of `batch` and gives what comes out to the next step. It needs no lock: nobody else looks at the scratch space of
+  // this context, and the build side no longer changes.
+  void TakeRows(QueryState& query, std::size_t index, const Batch& batch, OutputState& output, TakesRows& next) {
+    if (filter_only_) {
+      std::optional<Batch> some;
+      {
+        ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+        phase.rows = batch.num_rows();
+        if (output.op) output.op->ProbeInput(batch.num_rows());
+        if (!HandsOnAll(batch)) some = TakeColumns(batch);
+      }
+      output.CountOutput(batch.num_rows());
+      next.Take(query, index, some ? *some : batch);
+      return;
+    }
+    auto& own = takers_[index];
+    if (!own) own = std::allocate_shared<ProbeContext>(ResourceAllocator<ProbeContext>(resource_), resource_.get());
+    auto& p = *own;
+    const auto all = static_cast<uint32_t>(batch.num_rows());
+    const bool membership = LeftOnly(plan_.type);
+    const bool whole = !membership && all <= kMaxHandOnRows;
+    if (output.op) output.op->ProbeInput(all);
+    p.left = batch;
+    p.most = taker_most_;
+    p.share = taker_share_;
+    for (p.begin = 0; p.begin < all; p.begin += p.count) {
+      p.whole_batch = whole;
+      p.pieces = KeepUnmatchedLeft(plan_.type) || copied_.nested;
+      p.count = std::min(whole || membership ? kMaxHandOnRows : kPairs, all - p.begin);
+      p.lane = p.probed = p.staying = p.taken = 0;
+      do {
+        {
+          ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+          if (output.op) phase.rows = p.count - p.lane;
+          ExpandUnfiltered(p, query, false);
+        }
+        if (!p.pending) continue;
+        output.CountOutput(p.pending->num_rows());
+        next.Take(query, index, *p.pending);
+        p.pending.reset();
+      } while (!p.Done());
+    }
+    p.left.reset();
+  }
+
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (!built) {
@@ -5385,6 +5432,7 @@ class JoinState {
           if (store_->row_count() >= RangeSearch::kFewest)
             if (auto terms = RangeTerms::Find(plan_)) range_.emplace(plan_, std::move(*terms), resource_, budget_, locals_.size());
           output.Hold(resource_, store_->OwnedBytes(*budget_));
+          PrepareToTake(output);
           if (only_row_ && store_->row_count() == 1) only_row_->Set(plan_.right.plan->schema, store_->FirstRow());
           // This reads each row, and the caller may have the lock. So it is a phase of its own, and the left side waits for that.
           if (build_range_ && build_range_->Wants(store_->row_count())) build_phase_.store(BuildPhase::Range, std::memory_order_release);
@@ -5696,14 +5744,10 @@ class JoinState {
         while (left.batch && !output.Full() && forwarded_count < taken.size()) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           std::optional<Batch> forwarded;
-          if (plan_.output_columns.empty() && plan_.schema.fields.size() == left.batch->schema().fields.size()) {
+          if (HandsOnAll(*left.batch)) {
             forwarded = left.TakeBatch(&wake_producer);
           } else {
-            const auto probe = Columns(*left.batch);
-            std::pmr::vector<Column> projected(resource_.get());
-            projected.reserve(plan_.schema.fields.size());
-            for (auto col : plan_.output_columns) projected.push_back(probe[col]);
-            forwarded = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
+            forwarded = TakeColumns(*left.batch);
             taken[forwarded_count] = left.TakeBatch(&wake_producer);
             wake_producer |= IsForeign(*taken[forwarded_count], *budget_);
           }
@@ -5870,7 +5914,6 @@ class JoinState {
           else local.count = std::max<uint64_t>(1, LongestFit(local.count, share_, bytes));
         } else if (!plan_.filter && !RightOnly(plan_.type) && !position_ && current_->num_rows() &&
                    (store_->HasAtMostOnePartner() || (store_->IsEmptyKeyless() && KeepUnmatchedLeft(plan_.type)))) {
-          constexpr uint32_t kMaxHandOnRows = 65536;
           const auto all = static_cast<uint32_t>(current_->num_rows());
           const bool one_row = store_->IsSingleKeylessRow() || store_->IsEmptyKeyless();
           const uint64_t left_bytes = uint64_t{all} * copied_.left_fixed + copied_.LeftBytes(*current_, 0, all);
@@ -5984,7 +6027,19 @@ class JoinState {
     filter_only_ = true;
     store_.reset();
     locals_.clear();
+    takes_rows_.store(true, std::memory_order_release);
     built = true;
+  }
+  // What it hands on of a batch then: all of it, or some of its columns as they are.
+  bool HandsOnAll(const Batch& batch) const {
+    return plan_.output_columns.empty() && plan_.schema.fields.size() == batch.schema().fields.size();
+  }
+  Batch TakeColumns(const Batch& batch) const {
+    const auto columns = Columns(batch);
+    std::pmr::vector<Column> taken(resource_.get());
+    taken.reserve(plan_.schema.fields.size());
+    for (const auto c : plan_.output_columns) taken.push_back(columns[c]);
+    return MakeSinkBatch(budget_, plan_.schema, batch.num_rows(), taken);
   }
   // Every probe range and every range of build rows has published its own buffers. Freeing the
   // build side of a large join takes many milliseconds, and it can run host code or the cancel
@@ -6009,8 +6064,23 @@ class JoinState {
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
+    takers_.clear();
     if (!early) announce();
     return InvokeResult::Finished;
+  }
+
+  // Once the build side is complete, and before anybody probes it. A row can have one partner at most, so what comes out of a batch has a
+  // bound, and there is memory for one batch in each context. Joins with other conditions or with build rows at the end go the usual way.
+  void PrepareToTake(const OutputState& output) {
+    if (output.taker.expired() || plan_.filter || plan_.right_keys.empty() || range_ ||
+        resource_->ledger()->spill || !store_->received_rows()) return;
+    if (!LeftOnly(plan_.type) && !((plan_.type == JoinType::Inner || plan_.type == JoinType::Left) && store_->HasUniqueKeys())) return;
+    SizeRanges(kPairs);
+    if (!plenty_) return;
+    taker_most_ = most_;
+    taker_share_ = share_;
+    takers_.resize(locals_.size());
+    takes_rows_.store(true, std::memory_order_release);
   }
 
   // Called with mutex_ held. Sets how many rows and bytes a batch of the next
@@ -6930,6 +7000,11 @@ class JoinState {
   bool tail_ = false;
   size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
+  // The same for contexts that run TakeRows, and the size of their batches. Each touches only its own.
+  std::pmr::vector<std::shared_ptr<ProbeContext>> takers_;
+  uint32_t taker_most_ = 0;
+  uint64_t taker_share_ = 0;
+  std::atomic<bool> takes_rows_{false};
   // Set under mutex_ when the join has published its last rows.
   bool ended_ = false;
   std::optional<bool> ends_without_build_rows_;  // Set under mutex_ when it is first asked.
@@ -6970,6 +7045,7 @@ class JoinState {
   // What the batches of a range copy: `build_bytes` and left_bytes_ are the
   // usual size of the columns whose rows differ. See SizeRanges.
   Copied copied_;
+  static constexpr uint32_t kMaxHandOnRows = 65536;
   static constexpr uint64_t kUnknown = uint64_t{1} << 48, kMostBytes = (uint64_t{1} << 28) - 1;
   static constexpr uint64_t kScratchBytes = sizeof(ProbeContext) + Lookup::kStack;
   bool sized_ = false;
@@ -7101,12 +7177,26 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
     std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters,
     JoinBounds bounds, std::shared_ptr<OnlyRow> only_row, std::shared_ptr<BuildRange> build_range) {
-  struct Lazy {
+  struct Lazy final : TakesRows {
     std::once_flag init;
     std::shared_ptr<JoinState> state;
     std::shared_ptr<SpillableJoinState> spill;
+    std::atomic<bool> made{false};  // whether `state` is set, for contexts that come from the step before
+    std::shared_ptr<OutputState> output;
+    bool Ready() const override {
+      if (!made.load(std::memory_order_acquire) || !state->TakesRowsHere()) return false;
+      const auto next = output->taker.lock();
+      return next && next->Ready();
+    }
+    void Take(QueryState& query, std::size_t index, const Batch& batch) override {
+      const auto next = output->taker.lock();
+      state->TakeRows(query, index, batch, *output, *next);
+    }
   };
-  return [=, steps = join_replay_steps, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
+  auto lazy = std::make_shared<Lazy>();
+  lazy->output = output;
+  left->LetTake(lazy, *output);
+  return [=, steps = join_replay_steps](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
       auto r = std::make_shared<BudgetResource>(query.budget());
       // Without a key, only a join with a range goes to disk. The others compare all pairs anyway, which they do faster in memory.
@@ -7130,6 +7220,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
       lazy->state->SetBounds(bounds);
       lazy->state->SetOnlyRow(only_row);
       lazy->state->SetBuildRange(build_range);
+      lazy->made.store(true, std::memory_order_release);
     });
     if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
     return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
