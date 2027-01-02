@@ -22,8 +22,9 @@ struct JoinFilters {
 
 // The keys of a join that are texts and that a scan on its left side gives. Once the join has all right rows in memory, it says of each
 // what a left row with a partner has to pass. The scan leaves out what the statistics of a file exclude, and tests no rows with it.
-// It reads the conditions without a lock: it opens only after the join has written them, as only a join by a single number has a
-// `probe_gate` that lets a scan begin earlier, and a scan below several joins waits for all of them.
+// Exactly one join writes each condition, the one that has made the key, and it does so before the scan opens. It can only read `above`,
+// since two joins can end their right sides at the same time. So nobody needs a lock: only a join by a single number has a `probe_gate`
+// that lets a scan begin earlier, and a scan below several joins waits for all of them.
 struct JoinTextKeys {
   struct Key {
     size_t key, source_column;
