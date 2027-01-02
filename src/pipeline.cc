@@ -2525,6 +2525,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!plan_->aggregate) {
         if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
         const auto bytes = ahead_ && result ? FollowConsumer(slice_ordinal, *result) : 0;
+        if (result && scan_ && !input_->scan->CountsReaders())
+          largest_output_bytes_ = std::max(largest_output_bytes_, bytes ? bytes : ResultBytes(*result, true));
         ordered_.Publish(slot, std::move(result), bytes);
         // This context can take the rows to the next stage at once. If they went out only when it comes here again, without
         // work, all others would be woken for them.
@@ -3174,8 +3176,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // What a row that comes out takes, without the bytes of its texts.
   uint64_t FixedRowBytes() const {
     uint64_t bytes = 1;
-    for (const auto& field : plan_->schema.fields)
-      bytes += 1 + (field.type.has_byte_offsets() ? field.type.offset_width() : (ValueBitWidth(field.type) + 7) / 8);
+    for (const auto& field : plan_->schema.fields) {
+      const auto& type = field.type;
+      bytes += 1 + (type.is_nested() ? 2 * sizeof(int64_t)
+                                     : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
+    }
     return bytes;
   }
   // Whether the texts that come out are those of the input, each at most once. Then they are no longer than what the stage reads.
@@ -3356,6 +3361,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       } else {
         ordered_.Reserve(slot, ordinal, extent);
         const auto held_bytes = ahead_ && batch ? FollowConsumer(ordinal, *batch) : 0;
+        if (batch && scan_ && !input_->scan->CountsReaders())
+          largest_output_bytes_ = std::max(largest_output_bytes_, held_bytes ? held_bytes : ResultBytes(*batch, true));
         ordered_.Publish(slot, std::move(batch), held_bytes);
       }
     }
@@ -4504,7 +4511,21 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // Whether the rows that wait for their turn leave room for one more batch.
-  bool OneMoreCanWait(size_t index) const { return !scan_ || scan_->OneMoreCanWait(index, ordered_.waiting_rows()); }
+  bool OneMoreCanWait(size_t index) const {
+    if (!scan_) return true;
+    if (input_->scan->CountsReaders()) return scan_->OneMoreCanWait(index, ordered_.waiting_rows());
+    auto& state = *budget_->state();
+    const uint64_t free = state.Available();
+    const uint64_t reserve = state.limit / 2 + output_->sink_bytes;
+    const uint64_t row_bytes = FixedRowBytes();
+    const uint64_t retained = output_->retained_rows && row_bytes > free / output_->retained_rows
+                                  ? free
+                                  : output_->retained_rows * row_bytes;
+    if (free <= reserve || free - reserve <= retained) return false;
+    const uint64_t batch_bytes = std::max<uint64_t>(largest_output_bytes_, 1);
+    const uint64_t in_flight = ordered_.FreeFirstSlots(locals_.size()) + active_ + 1;
+    return (free - reserve - retained) / batch_bytes >= in_flight;
+  }
 
   // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. If the result
   // keeps all rows anyway, contexts need not wait for each other.
@@ -7191,6 +7212,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t position_ = 0;
   uint64_t place_ = 0, taken_rows_ = 0;  // Of the current batch, and how many rows the batches had.
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
+  uint64_t largest_output_bytes_ = 0;
   bool eof_ = false, finished_ = false, ordered_waiting_ = false;
   // Whether contexts stay near the first rows that are not out yet, see ScanState::WaitsForRow(), and the first row that one of them
   // waits for.

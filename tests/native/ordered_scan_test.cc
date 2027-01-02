@@ -42,9 +42,10 @@ struct ScriptedScan : ScanPlan {
   std::vector<std::vector<Step>> scripts;
   // Leaves enough of the budget to filter a page, but not to copy eight of them into one batch.
   bool tight = false;
-  // How often each context has asked for more.
+  // How often each context has asked for more, and how often it has waited for room.
   mutable std::vector<std::atomic<size_t>> calls;
-  explicit ScriptedScan(size_t contexts) : scripts(contexts), calls(contexts) {}
+  std::vector<std::atomic<size_t>> waits;
+  explicit ScriptedScan(size_t contexts) : scripts(contexts), calls(contexts), waits(contexts) {}
   const Schema& schema() const override { return fields; }
 
   struct State : ScanState {
@@ -85,7 +86,9 @@ struct ScriptedScan : ScanPlan {
       }
       Column column{std::move(data).Freeze(), {}, 0};
       context.filters = MakeBatch(budget, plan.fields, step.rows, {&column, 1});
-      if (plan.tight) context.hoard = MutableBuffer::Allocate(budget, budget->state()->Available() - (32 << 10));
+      if (plan.tight && index == 1)
+        if (const auto free = budget->state()->Available(); free > (60 << 10))
+          context.hoard = MutableBuffer::Allocate(budget, free - (60 << 10));
       return {.status = ScanStatus::Ready, .columns = Columns(*context.filters), .rows = step.rows, .ordinal = step.ordinal,
               .last_in_group = step.last_in_group};
     }
@@ -115,6 +118,7 @@ Received Run(const std::shared_ptr<ScriptedScan>& source, const std::function<vo
   Received received;
   auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, size_t index) {
     auto result = body(state, index);
+    if (result == InvokeResult::Waiting) ++source->waits[index];
     bool wake = false;
     {
       std::lock_guard lock(output->mutex);
@@ -163,7 +167,9 @@ void ALaterGroupArrivesInOneBatch(bool tight) {
   auto source = std::make_shared<ScriptedScan>(2);
   source->tight = tight;
   source->scripts = {Group(0), Group(8 * 501)};
-  source->scripts[0][0].until = [&calls = source->calls] { return calls[1] > 8; };
+  source->scripts[0][0].until = [&calls = source->calls, &waits = source->waits, tight] {
+    return tight ? (calls[1] == 8 && waits[1] > 0) : calls[1] > 8;
+  };
   const auto received = Run(source);
   CHECK(received.values == Expected(*source));
   // Without room for a copy the rows arrive as they were read.

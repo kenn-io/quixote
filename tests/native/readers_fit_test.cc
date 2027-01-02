@@ -491,6 +491,21 @@ void LargerLimitsAreEnoughToo(const std::filesystem::path& dir) {
     }
   }
 }
+// A filtered scan that does not count its own readers checks available memory before queuing extra waiting batches,
+// so crossing the 4 MiB per-context threshold does not cause a larger limit to fail when a smaller one passes.
+void OtherSourcesFitAcrossReadAheadThreshold() {
+  std::string cols = "i";
+  for (int k = 1; k < 12; ++k) cols += ", i + " + std::to_string(k) + " AS c" + std::to_string(k);
+  const std::string sql = "SELECT " + cols + " FROM range(2500000) AS t(i) WHERE i % 10 > 0";
+  const auto [runtime, order] = ChosenOrder::Make({16, 2, 256 << 20});
+  for (uint64_t seed = 0; const uint64_t limit_mib : {60u, 64u, 72u, 96u}) {
+    order->Seed(seed);
+    order->LetSomeWait(seed++ % 2 ? 50 : 1);
+    Session session(runtime, limit_mib << 20);
+    auto stream = session.Sql(sql).Stream();
+    CHECK(order->TakeAll(stream) == 2'250'000);
+  }
+}
 // The scan of such a source does not say whether rows can wait. So a stream only lets them wait if each context has plenty of memory.
 void OtherSourcesNeedNoMore() {
   const auto [runtime, order] = ChosenOrder::Make({8, 2, 256 << 20});
@@ -536,5 +551,6 @@ int main() {
   RUN(ListsNeedTheirWholeRowGroup(dir));
   RUN(MoreContextsThanParts(dir));
   RUN(LargerLimitsAreEnoughToo(dir));
+  RUN(OtherSourcesFitAcrossReadAheadThreshold());
   RUN(OtherSourcesNeedNoMore());
 }
