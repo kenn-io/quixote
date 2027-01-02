@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "batch.h"
+#include "check.h"
 #include "join.h"
 #include "quixote/parquet.h"
 #include "quixote/query.h"
@@ -231,11 +232,52 @@ std::vector<Case> Cases() {
                        .right = "SELECT CAST(CASE WHEN i = 50 THEN " + key + " WHEN i > 50 THEN i * 2 - 2 ELSE i * 2 END AS " + type + ") AS k FROM generate_series(0, 100) AS g(i)", .types = {Inner, Semi, Anti, Full, Right}, .workers = {4}});
   return cases;
 }
+
+// Where a number stands in an unbroken row of them follows from the number, so a join of such keys needs no index and no copy of them, whether the
+// next step wants another column of their table or not. But if it does not and a scan reads the left side, the scan gets all keys and settles the join.
+void NumbersInOrder(const Files& files) {
+  const Session session(Runtime::Make({1, 1, 64 << 20}), 32 << 20);
+  const auto table = [&](const std::string& sql) { return session.FromTable(session.Sql(sql).Collect()); };
+  const auto all = table("SELECT i * 7919 % 20000 AS k, i AS u FROM generate_series(0, 19999) AS g(i)");
+  const auto in_order = table("SELECT i + 1000 AS k, i % 7 AS v FROM generate_series(0, 4999) AS g(i)");
+  const auto shuffled = table("SELECT i * 7 % 5000 + 1000 AS k, i % 7 AS v FROM generate_series(0, 4999) AS g(i)");
+  WriteParquet(all, files.Path("all"));
+  const auto peak = [](const Query& left, const Query& right, JoinType type, const std::string& column, uint64_t rows) {
+    const auto result = left.Join(right, {"k"}, {"k"}, type).Select({Col(column)}).Collect({.profile = true});
+    CHECK(result.num_rows() == rows);
+    return result.profile()->peak_working_bytes;
+  };
+  const auto few = table("SELECT i * 79 AS k, i AS u FROM generate_series(0, 99) AS g(i)");
+  for (const auto& [type, rows] : {std::pair(Inner, 63), {Left, 100}}) CHECK(peak(few, in_order, type, "u", rows) <= peak(few, in_order, type, "v", rows));
+  const auto scan = ScanParquet(session, files.Path("all"));
+  CHECK(peak(scan, in_order, Inner, "u", 5000) <= peak(scan, shuffled, Inner, "u", 5000));
+  // The third of three batches shows that the row is broken: one number is there twice, in place of the one before it or beside it, or one is
+  // missing or NULL. Then the join needs the keys of the first two after all.
+  struct Broken { std::string key; uint64_t inner, left; };
+  for (const auto& [key, inner_rows, left_rows] : std::vector<Broken>{{"i", 3000, 3000}, {"CASE i WHEN 2500 THEN 2501 ELSE i END", 3000, 3001}, {"i - i // 2500", 3000, 3001},
+                                                                      {"i + i // 2500", 2999, 3000}, {"CASE WHEN i <> 2500 THEN i END", 2999, 3000}}) {
+    std::vector<Batch> batches;
+    for (const int64_t first : {0, 1000, 2000}) {
+      const auto part = session.Sql(Series(key + " AS k", first + 1000, first)).Collect();
+      batches.insert(batches.end(), part.batches().begin(), part.batches().end());
+    }
+    CHECK(batches.size() == 3);
+    for (const size_t workers : {1, 4}) {
+      const Session other(Runtime::Make({workers, 1, 64 << 20}), 32 << 20);
+      const auto left = other.Sql(Series("i AS k, i AS u", 3000)), right = other.FromTable(Table::FromBatches(batches[0].schema(), batches));
+      for (const auto type : {Inner, Left, Right, Full}) {
+        const auto rows = left.Join(right, {"k"}, {"k"}, type).Select({Col("u")}).Filter(Col("u").IsNotNull()).Collect().num_rows();
+        if (rows != (type == Inner || type == Right ? inner_rows : left_rows)) throw std::runtime_error(key + ": " + std::to_string(rows) + " rows");
+      }
+    }
+  }
+}
 }  // namespace
 
 int main() {
   try {
     const Files files;
+    RunTest("numbers in order", [&] { NumbersInOrder(files); });
     for (const auto& test : Cases())
       RunTest(test.name.c_str(), [&] { Check(files, test); });
   } catch (const std::exception& error) {

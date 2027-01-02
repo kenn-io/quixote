@@ -15,6 +15,9 @@
 namespace quixote::detail::parquet_scan {
 // How many bytes a page may have once its values are converted: as many as one in a file. A test can set less.
 std::atomic<uint64_t>& LargestConvertedPage();
+// For tests: if it is set, it counts the texts of which NextTextBytes looks up the length. A step of a few rows must not do that for all
+// rows that are left in the page.
+std::atomic<std::atomic<uint64_t>*>& TextLengthsRead();
 // Retain successful decompressions only. An exact comparison of compressed
 // bytes also detects an in-place edit between the two reads.
 class DecodedPages {
