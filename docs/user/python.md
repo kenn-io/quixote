@@ -75,6 +75,9 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Use `with_columns(total=qe.col("fare") + qe.col("tip"))` to keep all columns and add one.
   If there is a column of this name already, the new one takes its place. `drop("tip")`
   leaves a column out.
+- If a loop computes each step from the one before it, as in `total * rate + total`, give each step
+  a `with_columns()` of its own. In a single expression every such step doubles the time to plan
+  the query, and after 18 of them it raises `ResourceLimitError`.
 - Use `qe.count_rows()` to count rows, and `head()` for the first five.
   `qe.col("fare").between(10, 20)` includes both ends.
 - Sort by names, with `descending=True` for all of them or a list such as `descending=[True, False]`.

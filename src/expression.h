@@ -657,6 +657,12 @@ struct BoundPlan {
   // How many of the last columns no expression finds by their name.
   size_t hidden = 0;
 };
+// Fails if the expressions of a call have far more nodes as trees than parts of their own, as after `e = e + e` in a loop. Each step of
+// that is kept once, but binding goes to a part as often as it stands there, and so does nearly every walk over the plan. Call it before
+// any of them. A statement has PlanWork instead.
+void CheckRepeats(std::initializer_list<std::span<const Expr>> lists);
+inline void CheckRepeats(std::span<const Expr> expressions) { CheckRepeats({expressions}); }
+inline std::span<const Expr> ListOf(const std::optional<Expr>& expression) { return expression ? std::span(&*expression, 1) : std::span<const Expr>(); }
 BoundPlan BindInput(const Schema& schema);
 // Says that `fields` has no `name`. For the second copy of a key, which a join by a shared key does not give, it says what to write.
 [[noreturn]] void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name);
