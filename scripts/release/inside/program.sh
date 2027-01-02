@@ -13,13 +13,20 @@ same() {
   if [ "$2" != "$3" ]; then echo "FAIL $1: $3"; exit 1; fi
   echo "ok   $1"
 }
-same "the version" "quixote $2" "$(quixote --version)"
-quixote "COPY (SELECT range AS a, 'shop ' || range % 3 AS b FROM range(1000)) TO 'sales.parquet'"
-same "a Parquet file, written and read" "shop 2,333" \
-  "$(quixote --format csv "SELECT b, count(*) AS n FROM 'sales.parquet' GROUP BY b ORDER BY b" | tail -n 1)"
+# ask ARGUMENT...: what the program answers. It must also end well, which a comparison of its output alone would not show.
+ask() {
+  answer=$(quixote "$@") || { echo "FAIL exit code $? of: quixote $*"; exit 1; }
+}
+ask --version
+same "the version" "quixote $2" "$answer"
+ask "COPY (SELECT range AS a, 'shop ' || range % 3 AS b FROM range(1000)) TO 'sales.parquet'"
+ask --format csv "SELECT b, count(*) AS n FROM 'sales.parquet' GROUP BY b ORDER BY b"
+same "a Parquet file, written and read" "shop 2,333" "$(echo "$answer" | tail -n 1)"
 echo "SELECT sum(a) AS s FROM 'sales.parquet'" > total.sql
-same "a file with SQL" '{"s": 499500}' "$(quixote --format jsonl total.sql)"
-same "SQL on the standard input" '{"s": 499500}' "$(quixote --format jsonl < total.sql)"
+ask --format jsonl total.sql
+same "a file with SQL" '{"s": 499500}' "$answer"
+ask --format jsonl < total.sql
+same "SQL on the standard input" '{"s": 499500}' "$answer"
 code=0
 quixote "SELECT nothing" > out.txt 2> error.txt || code=$?
 same "the exit code of an error" 1 "$code"

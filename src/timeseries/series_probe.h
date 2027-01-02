@@ -98,7 +98,10 @@ class SeriesProbe {
  private:
   InvokeResult Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
   InvokeResult Collect(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
+  InvokeResult Sift(const PieceFilter& pieces, QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
   InvokeResult Advance(QueryState& query, OutputState& output, std::atomic<bool>& built);
+  // Gives the index the batches that did not come in order, when all are there. False if a spill has them now.
+  bool AppendArrived(QueryState& query);
   InvokeResult Probe(QueryState& query, size_t context, OutputState& left, OutputState& output);
   bool Publish(OutputState& output);
   InvokeResult Finish(OutputState& output);
@@ -118,6 +121,10 @@ class SeriesProbe {
   std::atomic<bool> collecting_{true};
   // Batches of the right input that came out of order, with their place in it.
   std::pmr::vector<std::pair<uint64_t, std::optional<Batch>>> arrived_;
+  // Under the lock of the right input: how many batches contexts have taken to leave out rows, how many of these are not back yet, and
+  // whether the next step begins once they are, because all rows are there or memory is short.
+  uint64_t taken_ = 0, out_ = 0;
+  bool enough_ = false, sifted_ = false;
   // The tasks of a phase that nobody has started, and those that are not finished. The last one to finish
   // starts the next phase.
   std::atomic<size_t> available_{0}, remaining_{0};

@@ -51,7 +51,7 @@ Interrupt::~Interrupt() {
 }
 
 // Here, a second Ctrl-C ends a program that waits for its reader.
-std::size_t Interrupt::Writable(std::size_t wanted) const noexcept { return happened() ? 0 : wanted; }
+std::size_t Interrupt::Writable(std::FILE*, std::size_t wanted) const noexcept { return happened() ? 0 : wanted; }
 #else
 namespace {
 int write_end = -1;  // Of the pipe below. A signal handler may not do more than to write a byte.
@@ -61,15 +61,18 @@ struct Interrupt::State {
   std::atomic<bool> happened{false};
   int pipe[2] = {-1, -1};  // The signal handler writes into it, and the thread reads from it.
   int told[2] = {-1, -1};  // The thread closes its second end after a Ctrl-C, which poll() sees at the other one.
-  bool output_is_pipe = false;
+  bool output_is_pipe = false, errors_are_pipe = false;
   struct sigaction before {};
   std::thread thread;
 };
 
 Interrupt::Interrupt(Session& session) : state_(std::make_unique<State>()) {
   if (::pipe(state_->pipe) || ::pipe(state_->told)) throw std::system_error(errno, std::generic_category(), "cannot prepare for Ctrl-C");
-  struct stat output {};
-  state_->output_is_pipe = !::fstat(STDOUT_FILENO, &output) && (S_ISFIFO(output.st_mode) || S_ISSOCK(output.st_mode));
+  const auto is_pipe = [](int file) {
+    struct stat is {};
+    return !::fstat(file, &is) && (S_ISFIFO(is.st_mode) || S_ISSOCK(is.st_mode));
+  };
+  state_->output_is_pipe = is_pipe(STDOUT_FILENO), state_->errors_are_pipe = is_pipe(STDERR_FILENO);
   write_end = state_->pipe[1];
   state_->thread = std::thread([state = state_.get(), &session] {
     char byte = 0;
@@ -100,11 +103,11 @@ Interrupt::~Interrupt() {
   for (const int end : {state_->pipe[0], state_->pipe[1], state_->told[0]}) ::close(end);
 }
 
-std::size_t Interrupt::Writable(std::size_t wanted) const noexcept {
+std::size_t Interrupt::Writable(std::FILE* file, std::size_t wanted) const noexcept {
   if (happened()) return 0;
-  if (!state_->output_is_pipe) return wanted;
+  if (!(file == stdout ? state_->output_is_pipe : state_->errors_are_pipe)) return wanted;
   // macOS says nothing about an end that is asked for no event.
-  pollfd ends[] = {{STDOUT_FILENO, POLLOUT, 0}, {state_->told[0], POLLIN, 0}};
+  pollfd ends[] = {{::fileno(file), POLLOUT, 0}, {state_->told[0], POLLIN, 0}};
   while (::poll(ends, 2, -1) < 0 && errno == EINTR) {}
   // So many bytes fit into a pipe that is ready.
   return happened() || ends[1].revents ? 0 : std::min<std::size_t>(wanted, PIPE_BUF);

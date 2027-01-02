@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "quixote/batch.h"
+#include "quixote/query.h"
 
 namespace quixote {
 class AggregateFunction;
@@ -27,6 +28,7 @@ struct AnyAggregate {
   std::function<void(const Batch&, std::span<void* const>)> update;
   std::function<void(std::span<void* const>, std::span<void* const>)> merge;
   std::function<Batch(std::span<void* const>)> finish;
+  FunctionMetadata metadata{};
 };
 }  // namespace detail
 
@@ -80,6 +82,7 @@ struct Aggregate {
   // must not refer to the states or to AggregateRequest::memory. It can be called again for the same states, for
   // example if there is no memory for a copy of the results.
   std::function<Batch(AggregateStates<const State> states)> finish;
+  FunctionMetadata metadata{};
 };
 
 // Any Aggregate<State>.
@@ -91,6 +94,7 @@ class AggregateFunction {
                   "the state of an aggregate function needs a destructor that does not throw");
     any_.arguments = std::move(aggregate.arguments);
     any_.result = std::move(aggregate.result);
+    any_.metadata = std::move(aggregate.metadata);
     any_.state_size = sizeof(State);
     any_.state_alignment = alignof(State);
     if constexpr (!std::is_trivially_destructible_v<State>)

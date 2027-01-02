@@ -57,7 +57,7 @@ def more(file):
     for sql in STATEMENTS:
         query(file, sql)
     # DuckDB forgets the type of `l || NULL`.
-    file.answer("SELECT l || NULL AS a, NULL || l AS b, list_append(NULL, s) AS c, NULL || NULL AS d FROM t WHERE id = 1",
+    file.answer("SELECT l || NULL AS a, NULL || l AS b, list_append(NULL, s) AS c, NULL || NULL::VARCHAR AS d FROM t WHERE id = 1",
                 [("a", "list<item: int32>"), ("b", "list<item: int32>"), ("c", "list<item: utf8>"), ("d", "utf8")], [('NULL', 'NULL', '["b"]', 'NULL')])
     for call in CALLS:
         file.refused("Invalid", "division", f"SELECT {call.format(FAILING)} AS x FROM t WHERE id < 4")

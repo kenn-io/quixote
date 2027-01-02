@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "batch.h"
+#include "decimal.h"
 #include "stack_guard.h"
 #include "string_ops_view.h"
 #include "table_input.h"
@@ -1212,7 +1213,10 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
       if (batch.num_rows()) visit(batch, rows), rows += batch.num_rows();
     return rows;
   };
-  const auto rows = each([](const Batch& batch, uint64_t) { RequireCanonicalBatch(batch); });
+  const auto rows = each([](const Batch& batch, uint64_t) {
+    for (const auto& column : Columns(batch))
+      if (Dictionary(column)) throw EngineError(ErrorCode::Internal, "the texts of a dictionary cannot be joined");
+  });
   auto data = std::make_shared<BatchData>(budget, schema, rows, std::span<const Column>{});
   data->columns.reserve(schema.fields.size());
   for (size_t c = 0; c < schema.fields.size(); ++c) {
@@ -1263,11 +1267,24 @@ Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Ba
       });
       to.values = std::move(values).Freeze();
     } else {
-      const auto width = ValueBitWidth(type) / 8;
+      // Decimals can be stored as narrower numbers, in each batch with another width. Then all of them get the largest.
+      const auto full = ValueBitWidth(type) / 8;
+      const auto width_of = [&](const Column& column) { return column.value_width ? column.value_width : full; };
+      uint64_t width = 0;
+      each([&](const Batch& batch, uint64_t) { width = std::max<uint64_t>(width, width_of(Columns(batch)[c])); });
+      to.value_width = width && width < full ? static_cast<uint8_t>(width) : 0;
       auto values = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
       each([&](const Batch& batch, uint64_t before) {
         const auto& from = Columns(batch)[c];
-        std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
+        const auto widen = [&]<class Narrow>() {
+          for (uint64_t row = 0; row < batch.num_rows(); ++row) {
+            const Int128 value = LoadOffset<Narrow>(from.values.data(), from.offset + row);
+            std::memcpy(values.data() + (before + row) * width, &value, width);
+          }
+        };
+        if (const auto narrow = width_of(from); narrow == width) std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
+        else if (narrow == 4) widen.template operator()<int32_t>();
+        else widen.template operator()<int64_t>();
       });
       to.values = std::move(values).Freeze();
     }
