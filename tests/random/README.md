@@ -1,7 +1,7 @@
 ---
 type: Guide
 title: "Random tests"
-description: "Tables and groupings at random, compared with a second way to the same answer."
+description: "Tables and statements at random, compared with a second way to the same answer."
 generated: { by: claude-code/claude-opus-5-6, at: "2026-12-30T16:00:00Z" }
 ---
 
@@ -10,7 +10,7 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-30T16:00:00Z" }
 Each script here makes tables and statements at random and compares the answer of the engine with one that comes another way. They look for
 what no written test has thought of: rows that get lost where threads divide the work, or at the end of a block, or when memory gets short.
 
-They need an installed Quixote with Parquet, and `pyarrow`, `polars` and `numpy`. NumPy is not among the packages of the other tests, so
+They need an installed Quixote with Parquet, and `pyarrow`, `polars`, `numpy` and `adbc-driver-manager`. NumPy is not among the packages of the other tests, so
 `requirements.txt` names it:
 
 ```console
@@ -24,6 +24,15 @@ come back the first time. **A script that does not end is a report, too:** `time
 
 The nightly job runs each of them for some minutes, always with the same seed.
 
+`types_of_parameters.py` has a second part that the nightly job leaves out, because it needs another version of Quixote. It looks for statements that run there and
+fail here:
+
+```console
+$ uv run --no-sync python tests/random/types_of_parameters.py --part before --before ../before/.venv/bin/python --seconds 300
+```
+
+A version from before #1796 runs about one statement in 8,000 that fails since then. #1804 says which.
+
 | Script | What it compares |
 |---|---|
 | `tables_brought_along.py` | A PyArrow table or a Polars frame that a statement brings along, with the same table registered in the session. Columns of all types, chunks of all lengths, 1 to 32 threads |
@@ -35,8 +44,9 @@ The nightly job runs each of them for some minutes, always with the same seed.
 ## Do they notice a fault?
 
 A random test that finds nothing proves nothing, unless it finds a fault that somebody has planted. **Whoever adds a script or a fast way to the engine
-plants one,** in a local build that is thrown away. These twelve were tried on December 30, 2026, one at a time. Each was found within a minute, but the seventh,
-which needs one or two, and the one in `Prepare`, which needs about three:
+plants one,** in a local build that is thrown away. The first twelve were tried on December 30, 2026, one at a time. Each was found within a minute, but the seventh,
+which needs one or two, and the one in `Prepare`, which needs about three. The last five are of January 2, 2027, real ones from the work on #1796, and were found
+within a minute, too:
 
 | Planted in | Fault | Found by |
 |---|---|---|
@@ -52,3 +62,8 @@ which needs one or two, and the one in `Prepare`, which needs about three:
 | `src/join_range.cc`, `Prepare` | A NULL at the end of a range counts as the smallest number of the type | `joins_with_a_range.py` |
 | `src/join.cc`, `JoinState::Invoke` | A block of rows that is too large for a lookup is searched all the same | the same, and then the process ends |
 | `src/number_ops.cc`, `FloatLess` | NaN is not greater than all numbers | the same |
+| `src/sql/planner.cc`, `CombineSetOp` | A guessed type that fits by chance is not written down | `types_of_parameters.py` |
+| `src/sql/decorrelate.cc`, `RecordParamIndex` | The first guess stays, also if a later one says more | the same |
+| there, `map_entries` | A parameter that is a whole map counts as one of its entries | the same, with `--part before` |
+| there, `CastTo` | A cast decides what is known of a parameter already | the same, with `--part before` |
+| `src/sql/planner.cc`, `PlanForTypesAs` | `len($1)` makes a text of a parameter that is a list in another place | the same, with `--part before` |
