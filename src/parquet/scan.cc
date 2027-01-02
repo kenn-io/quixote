@@ -703,11 +703,11 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
     // By the path, as that is how a file is opened again. Somebody who knows it by another name may not depend on this one.
     std::map<std::string, Known, std::less<>> files;
   };
+  auto& open = OfThisProcess<Files>();  // Before the file, whose end may not fail.
   SharedDescriptor::MakeRoom();
-  const std::shared_ptr<LocalFile> mine(new LocalFile(part.path, false), [epoch = CurrentForkEpoch()](LocalFile* file) {
+  const std::shared_ptr<LocalFile> mine(new LocalFile(part.path, false), [&open, epoch = CurrentForkEpoch()](LocalFile* file) {
     const std::unique_ptr<LocalFile> closes_last(file);
     if (epoch != CurrentForkEpoch()) return;
-    auto& open = OfThisProcess<Files>();
     std::lock_guard lock(open.mutex);
     const auto at = open.files.find(file->path());
     if (at != open.files.end() && at->second.file.expired()) open.files.erase(at);
@@ -716,7 +716,6 @@ std::shared_ptr<LocalFile> OpenPart(const Partition& part) {
   // Nobody may let go of a file with the lock, as the last one to do so takes it again.
   auto file = mine;
   {
-    auto& open = OfThisProcess<Files>();
     std::lock_guard lock(open.mutex);
     auto& known = open.files[part.path];
     auto other = known.version == mine->version() ? known.file.lock() : nullptr;
@@ -1159,12 +1158,12 @@ class FileQueue {
     for (const auto& file : files)
       if (!file.file) paths_.push_back(&file.path);
   }
-  ~FileQueue() { Ahead().fetch_sub(opened_ - taken_, std::memory_order_relaxed); }
+  ~FileQueue() { ahead_.fetch_sub(opened_ - taken_, std::memory_order_relaxed); }
   FileQueue(const FileQueue&) = delete;
   // The next file. `footer_bytes` is a guess for its footer.
   std::unique_ptr<LocalFile> Next(size_t footer_bytes) {
     if (opened_ == taken_) Open(true);
-    Ahead().fetch_sub(1, std::memory_order_relaxed);
+    else ahead_.fetch_sub(1, std::memory_order_relaxed);
     auto file = std::move(open_[taken_++ % open_.size()]);
     if (LocalFile::kCanPrepare && !prepare_ && file->size() >= 12) {  // Shorter ones are refused unread.
       std::array<std::byte, 8> last;
@@ -1186,18 +1185,16 @@ class FileQueue {
       throw FileError(error.error(), path);  // By the name that the caller knows.
     }
     ++opened_;
-    Ahead().fetch_add(1, std::memory_order_relaxed);
     return *place;
   }
-  // How many files the queues of this process have open. Together they take no more than a fourth of what the files of all tables may, or many queries
-  // that are planned at the same time would leave nothing for those that read.
+  // How many files the queues of this process have open ahead. Together they take no more than a fourth of what the files of all tables may, or many
+  // queries that are planned at the same time would leave nothing for those that read.
   struct FilesAhead { std::atomic<size_t> count{0}; };
-  static std::atomic<size_t>& Ahead() { return OfThisProcess<FilesAhead>().count; }
-  static bool MayOpenAhead() {
+  static size_t MostAhead() {
 #if defined(_WIN32)
-    return true;
+    return SIZE_MAX;
 #else
-    return Ahead().load(std::memory_order_relaxed) < SharedDescriptor::MostOpen() / 4;
+    return SharedDescriptor::MostOpen() / 4;
 #endif
   }
   static void Prepare(const LocalFile& file, size_t footer_bytes) noexcept {
@@ -1209,14 +1206,23 @@ class FileQueue {
     file.Prepare(from, file.size() - from);
   }
   void Fill(size_t footer_bytes) noexcept {
-    try {
-      while (opened_ - taken_ < open_.size() && opened_ < paths_.size() && MayOpenAhead()) Prepare(Open(false), footer_bytes);
-    } catch (...) {
-      // Next opens this file again when it is its turn, and fails then if it must. The queue holds no
-      // other file at that time. So neither the error nor a low limit on open files is another one than
-      // without the queue.
+    while (opened_ - taken_ < open_.size() && opened_ < paths_.size()) {
+      // It counts before it is open, so that several queries at once do not take too many.
+      bool may = ahead_.fetch_add(1, std::memory_order_relaxed) < MostAhead();
+      try {
+        if (may) Prepare(Open(false), footer_bytes);
+      } catch (...) {
+        // Next opens this file again when it is its turn, and fails then if it must. The queue holds no
+        // other file at that time. So neither the error nor a low limit on open files is another one than
+        // without the queue.
+        may = false;
+      }
+      if (may) continue;
+      ahead_.fetch_sub(1, std::memory_order_relaxed);
+      return;
     }
   }
+  std::atomic<size_t>& ahead_ = OfThisProcess<FilesAhead>().count;
   std::vector<const std::string*> paths_;
   size_t opened_ = 0, taken_ = 0;
   bool prepare_ = false;

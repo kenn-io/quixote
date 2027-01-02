@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -250,6 +251,27 @@ void TwoMakeRoomAtOnce(const std::filesystem::path& folder) {
   if (failed) throw std::runtime_error(std::to_string(failed) + " of two could not open a file");
 }
 
+// Many queries are planned at the same time. Each of them opens some files ahead if their ends are not in memory, and together they have to leave enough.
+void ManyPlansAtOnce(const std::filesystem::path& folder) {
+  const auto runtime = Runtime::Make({2, 1, 1 << 30});
+  std::deque<Session> sessions;
+  for (int i = 0; i < 8; ++i) sessions.emplace_back(runtime, 4 << 20), EnableParquetSql(sessions.back());
+  std::filesystem::create_directory(folder / "plans");
+  const auto path = folder / "plans" / "0.parquet";
+  WriteParquet(sessions.front().Sql("SELECT range AS id FROM range(3)"), path.string());
+  for (int i = 1; i < 30; ++i) std::filesystem::copy_file(path, folder / "plans" / (std::to_string(i) + ".parquet"));
+  const auto sql = "SELECT count(*) AS n FROM read_parquet('" + (folder / "plans" / "*.parquet").generic_string() + "')";
+  const Room room(30);
+  std::atomic<int> failed{0};
+  std::vector<std::jthread> threads;
+  for (auto& session : sessions)
+    threads.emplace_back([&] {
+      for (int round = 0; round < 10; ++round) try { (void)session.Sql(sql); } catch (const std::exception&) { ++failed; }
+    });
+  threads.clear();
+  if (failed) throw std::runtime_error(std::to_string(failed) + " of 80 plans failed");
+}
+
 // How often this file is open.
 int TimesOpen(const std::filesystem::path& path) {
   struct stat wanted, other;
@@ -376,6 +398,7 @@ int main() {
   RUN(SomeDoNotOpen(folder));
   RUN(AChildHasItsOwnFiles(session, folder));
   RUN(TwoMakeRoomAtOnce(folder));
+  RUN(ManyPlansAtOnce(folder));
   RUN(QueriesShareTheirFiles(session, folder));
   // With a second thread a file can be opened for the first time at any moment, and that is another case.
   RUN(ANameOfAnotherQueryGoes(one_thread, folder));
