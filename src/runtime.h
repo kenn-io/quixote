@@ -94,6 +94,7 @@ class QueryState {
              std::function<void()> cancel_hook, std::size_t contexts, bool serial_start);
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
+  uint64_t execution_id() const noexcept { return execution_id_; }
   bool IsTerminal() const noexcept;
   // A different query has a CPU task, or is ready for one. A thread that idles now will soon be needed then. Any thread
   // can ask, also one that has no CPU task.
@@ -165,6 +166,10 @@ class QueryState {
   // for a wake any more then. It lives as long as the contexts, or is null if there is no such moment. Comes before the
   // query starts.
   void SetComplete(const std::atomic<bool>* complete) noexcept { complete_ = complete; }
+  void SetSnapshotMeta(std::string tag, bool visible) {
+    tag_ = tag.empty() ? nullptr : std::make_shared<const std::string>(std::move(tag));
+    visible_ = visible;
+  }
   std::size_t UsualContexts() const noexcept { return usual_contexts_; }
   bool HasExtraContexts() const noexcept { return usual_contexts_ < context_count_; }
   // How many may read for a caller that takes the rows as they come, and may want only the first ones.
@@ -289,6 +294,12 @@ class QueryState {
   bool tried_small_ = false;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
   int64_t waits_since_ = 0;
+  bool visible_ = true;
+  bool admission_ended_ = false;
+  uint64_t execution_id_ = 0;
+  std::chrono::steady_clock::time_point registered_at_{};
+  std::chrono::steady_clock::time_point admission_ended_at_{};
+  std::shared_ptr<const std::string> tag_{};
   // Of a stream. What it gives back, and when: see RuntimeState::IsIdle.
   bool has_reader_ = false;
   bool is_open_ = false;  // In RuntimeState::open_results.
@@ -345,7 +356,7 @@ struct RuntimeAccess {
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {}, std::size_t usual_contexts = SIZE_MAX,
       const std::atomic<bool>* complete = nullptr, uint64_t most = 0, bool has_reader = false,
-      std::shared_ptr<SmallBeginning> small_start = {});
+      std::string tag = {}, bool visible = true, std::shared_ptr<SmallBeginning> small_start = {});
   // With how much of the runtime's memory a query may begin if it does not find the whole.
   static uint64_t SmallPart(const SessionBinding& binding) noexcept;
   // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,

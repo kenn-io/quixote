@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // A query that does not find all of its memory free begins with a small part of it. A lookup then runs beside large queries, and one
 // that needs more begins again once it has the whole. No query may fail, give other rows or wait for longer because of that.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -117,6 +118,7 @@ void WhoNeedsMoreBeginsAgain() {
     while (world.Reserved() >= reserved + 128 * 1024) std::this_thread::yield();
     CHECK(World::Sums(world.session.Sql(kLookup).Collect()).SameRows(world.expected[0]));
     CHECK(Waits(groups) && !stream.WaitFor(0ms));
+    CHECK(std::ranges::count(world.runtime->Executions(), ExecutionState::Queued, &ExecutionInfo::state) == 2);
     large.pop_back();
     large.pop_back();
     CHECK(World::Sums(groups.Finish()).SameRows(world.expected[1]));

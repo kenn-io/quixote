@@ -65,6 +65,7 @@ struct Case {
   std::string name;
   Query query;
   uint64_t taken, skipped;
+  uint64_t more = 0;  // of a file, where each batch has a newest or an oldest row of each series, and some batches stay whole
 };
 void Check(const std::vector<Case>& cases, bool file) {
   for (const auto& test : cases) {
@@ -74,7 +75,7 @@ void Check(const std::vector<Case>& cases, bool file) {
     need(!all.rows.empty() || test.name == "no left rows", "no rows");
     need(some.rows == all.rows, "another answer");
     need(all.taken == 3000, "without it the join got " + std::to_string(all.taken) + " rows");
-    need(some.taken == test.taken, "the join got " + std::to_string(some.taken) + " rows");
+    need(some.taken >= test.taken && some.taken <= test.taken + (file ? test.more : 0), "the join got " + std::to_string(some.taken) + " rows");
     need(!file || some.skipped == test.skipped, "the scan left out " + std::to_string(some.skipped) + " row groups");
   }
 }
@@ -97,12 +98,12 @@ void TheRightSideGivesWhatCounts(Session& session) {
            {"a window without a start", window(trades, {{}, Seconds(0)}), 474, 22},
            {"a window without an end", window(trades, {Seconds(0), {}}), 1600, 6},
            {"a window whose ends are columns", ends.WindowJoin(quotes, {"k"}, {"k"}, "", "ts", sums, {Col("a"), Col("b")}), 91, 27},
-           {"the row that is valid at the start", window(trades, held({})), 474, 22},
+           {"the row that is valid at the start", window(trades, held({})), 96, 22, 378},
            {"that row if it is not too old", window(trades, held(Seconds(15))), 104, 27},
-           {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 474, 22},
-           {"the last quote", asof(trades, {}), 474, 22},
+           {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 96, 22, 378},
+           {"the last quote", asof(trades, {}), 76, 22, 398},
            {"the last quote of ten seconds", asof(trades, {.within = Seconds(10)}), 80, 27},
-           {"the next quote", asof(trades, {.forward = true}), 1600, 6},
+           {"the next quote", asof(trades, {.forward = true}), 76, 6, 1524},
            {"the next quote of ten seconds", asof(trades, {.forward = true, .within = Seconds(10)}), 81, 28},
            {"the last quote of one text", asof(one, {.within = Seconds(10)}, "sym"), 37, 28},
            {"no left rows", window(none, {Seconds(-30), Seconds(0)}), 0, 0},
@@ -129,7 +130,7 @@ void TradesFarApart(Session& session) {
       const auto all = [&] { const Few none(0); return Run(query); }();
       const auto some = Run(query);
       if (some.rows != all.rows || some.rows.size() != 10) throw std::runtime_error(name + " over " + source + ": another answer");
-      // A batch of which more than half can count stays whole.
+      // A batch of which nearly all rows can count stays whole.
       if (all.taken != 3000 || some.taken > 1500) throw std::runtime_error(name + " over " + source + ": the join got " + std::to_string(some.taken) + " rows");
     };
     const std::vector<std::string> number{"k"}, text{"sym"}, both{"sym", "k"};
@@ -139,9 +140,39 @@ void TradesFarApart(Session& session) {
       check("the last quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.within = Seconds(10)}));
       check("the next quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true, .within = Seconds(10)}));
     }
+    const auto held = [](FrameBound start) { return TimeRange{.start = std::move(start), .end = Seconds(0), .valid_at_start = true}; };
+    for (const auto& by : {number, text, both, std::vector<std::string>{}}) {
+      const auto name = std::to_string(by.size()) + " keys";
+      check("the last quote, " + name, trades.AsofJoin(quotes, by, by, "at", "ts"));
+      check("the last quote before it, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.strict = true}));
+      check("the next quote, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true}));
+      check("the next quote after it, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true, .strict = true}));
+      check("the row that is valid at the start, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", sums, held(Seconds(-30))));
+      check("a mean over time, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {Seconds(-30), Seconds(0)}));
+    }
+    // With whole seconds no row can lie between 1.5 and 1.2 seconds before the trade. The one before that still counts, whether its piece of time has
+    // others after it or not.
+    for (const int64_t at : {0, 1, 2, 3, 7, 20, 63, 64}) {
+      const auto whole = [&](const std::string& time, const std::string& from) { return session.Sql("SELECT *, (" + time + " + INTERVAL " + std::to_string(at) + " SECOND)::TIMESTAMP_S AS s FROM " + from); };
+      const auto left = whole("at", "apart").Select({Col("k"), Col("s").Alias("at")}), right = session.Sql("SELECT k, ts::TIMESTAMP_S AS ts, bid FROM " + source);
+      const FrameBound start{-1500, "millisecond"}, end{-1200, "millisecond"};
+      check("a window between two seconds", left.WindowJoin(right, number, number, "at", "ts", sums, {.start = start, .end = end, .valid_at_start = true}));
+      check("a mean between two seconds", left.WindowJoin(right, number, number, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {start, end}));
+    }
+    check("the row that is valid at a start after the end", ends.WindowJoin(quotes, number, number, "", "ts", sums, {.start = Col("b"), .end = Col("a"), .valid_at_start = true}));
+    check("the row that is valid at a start that is a column", ends.WindowJoin(quotes, number, number, "", "ts", sums, {.start = Col("a"), .end = Col("b"), .valid_at_start = true}));
     check("a quote at the same time", trades.AsofJoin(quotes, number, number, "at", "ts", {.within = Seconds(0)}));
     check("a window whose ends are columns", ends.WindowJoin(quotes, number, number, "", "ts", sums, {Col("a"), Col("b")}));
     check("rows without a time or a key", gaps.WindowJoin(quotes, text, text, "at", "ts", sums, {Seconds(-30), Seconds(30)}));
+  }
+  // A batch of which a condition leaves only one to four rows.
+  for (const int rows : {1, 2, 3, 4}) {
+    const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM file WHERE (epoch(ts)::BIGINT * 7919) % 50 < " + std::to_string(rows));
+    for (const bool forward : {false, true}) {
+      const auto query = trades.AsofJoin(quotes, {"sym"}, {"sym"}, "at", "ts", {.forward = forward});
+      const auto all = [&] { const Few none(0); return Run(query); }();
+      if (Run(query).rows != all.rows) throw std::runtime_error("batches of " + std::to_string(rows) + " rows: another answer");
+    }
   }
 }
 
@@ -303,6 +334,17 @@ void UnsignedTimes(Session& session) {
     }
 }
 
+// Small unsigned times stand for numbers near -2^63, where doubles are 1,024 apart. The ranges still have to keep their lengths, or each of them gets
+// a hundred pieces of time, and nothing is left out.
+void RangesOfSmallUnsignedTimes() {
+  Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
+  session.Execute("CREATE TABLE counted AS SELECT range::UBIGINT AS ts FROM range(20000)");
+  const auto right = session.Sql("SELECT * FROM counted"), left = session.Sql("SELECT ts AS at FROM counted WHERE ts % 1024 = 300");
+  const auto query = left.WindowJoin(right, {}, {}, "at", "ts", {CountRows().Alias("n")}, {-100, 0});
+  const auto all = [&] { const Few none(0); return Run(query); }(), some = Run(query);
+  if (some.rows != all.rows || some.rows.size() != 20 || some.taken > 6000) throw std::runtime_error("the join got " + std::to_string(some.taken) + " rows");
+}
+
 // The join reads the columns of a table in memory where they are. To leave out half of the rows makes a copy of the others. That only happens if it takes
 // less than the rows that go would have taken, or if there is room for all.
 void ACopyNeedsRoom() {
@@ -317,14 +359,26 @@ void ACopyNeedsRoom() {
   }
 }
 
-// The rows that stay can have nearly all of the bytes. Then a copy of these few takes as much as the table.
-void ACopyOfLongTextsNeedsRoom() {
+// The rows that stay can have nearly all of the bytes. Then a copy of these few takes as much as the table. What comes from a file belongs to the query,
+// so a copy only takes more than there was if the same column is there twice.
+void ACopyOfLongTextsNeedsRoom(const std::string& folder) {
+  const auto path = folder + "/texts.parquet";
   for (const auto& [mib, fewer] : {std::pair{4, false}, {64, true}}) {
     Session session(Runtime::Make({1, 1, 256 << 20}), static_cast<uint64_t>(mib) << 20);
+    EnableParquetSql(session);
     session.Execute("CREATE TABLE texts AS SELECT range AS at, repeat('x', CASE WHEN range % 1000 BETWEEN 480 AND 500 THEN 3000 ELSE 1 END) AS a FROM range(20000)");
-    const auto left = session.Sql("SELECT at FROM texts WHERE at % 1000 = 500"), right = session.Sql("SELECT * FROM texts");
-    const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").FirstValue().Alias("a")}, {-20, 0}));
-    if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
+    if (!std::filesystem::exists(path)) WriteParquet(session.Sql("SELECT * FROM texts"), path, {.row_group_rows = 2000, .page_rows = 2000});
+    const auto left = session.Sql("SELECT at FROM texts WHERE at % 1000 = 500");
+    for (const auto& source : {std::string("texts"), "read_parquet('" + path + "')"}) {
+      const auto right = session.Sql("SELECT at, a, a AS b FROM " + source);
+      const auto got = Run(left.WindowJoin(right, {}, {}, "at", "at", {Col("a").FirstValue().Alias("a"), Col("b").LastValue().Alias("b")}, {-20, 0}));
+      if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error(source + ", " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
+    }
+    // The same for a struct. It has no buffer of its own, as the texts lie below it, and its first field has none either.
+    if (!std::filesystem::exists(path + ".structs")) WriteParquet(session.Sql("SELECT at, {'none': '', 'a': a} AS s FROM texts"), path + ".structs", {.row_group_rows = 2000, .page_rows = 2000});
+    const auto structs = session.Sql("SELECT at, s AS a, s AS b FROM read_parquet('" + path + ".structs')");
+    const auto got = Run(left.AsofJoin(structs, {}, {}, "at", "at", {.within = FrameBound{20}}));
+    if (got.rows.size() != 20 || (got.taken < 15'000) != fewer) throw std::runtime_error("structs, " + std::to_string(mib) + " MiB: the join got " + std::to_string(got.taken) + " rows");
   }
 }
 
@@ -379,8 +433,9 @@ int main() {
   RUN(TheRestGoesToDisk(dir.generic_string()));
   RUN(AViewOfTheTime(tables.session));
   RUN(UnsignedTimes(tables.session));
+  RUN(RangesOfSmallUnsignedTimes());
   RUN(ACopyNeedsRoom());
-  RUN(ACopyOfLongTextsNeedsRoom());
+  RUN(ACopyOfLongTextsNeedsRoom(dir.generic_string()));
   RUN(AStreamCountsAsLarge(tables.session));
   RUN(ALimitFreesTheLeftRows());
 }

@@ -10,6 +10,8 @@ namespace quixote::detail {
 // A function that the host computes (Session::RegisterFunction).
 struct HostFunction : ScalarFunction {
   std::string name;
+  std::vector<std::string> parameter_types;
+  std::string return_type;
 };
 
 // A plan step that adds the result of one call to its rows, as the last column. It is a step

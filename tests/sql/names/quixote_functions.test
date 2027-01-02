@@ -1,0 +1,105 @@
+# quixote_functions(): SQL introspection of built-in scalar, aggregate, window, and table functions.
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query nosort
+DESCRIBE SELECT * FROM quixote_functions()
+----
+column_name utf8     column_type utf8     null utf8  key utf8
+function_name        utf8                 NO         ""
+function_type        utf8                 NO         ""
+origin               utf8                 NO         ""
+parameters           list<item: utf8>     NO         ""
+parameter_types      list<item: utf8>     NO         ""
+optional_parameters  list<item: boolean>  NO         ""
+varargs              utf8                 YES        ""
+return_type          utf8                 YES        ""
+description          utf8                 YES        ""
+examples             list<item: utf8>     NO         ""
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query
+SELECT DISTINCT function_type FROM quixote_functions() WHERE origin = 'builtin' ORDER BY function_type
+----
+function_type utf8
+aggregate
+scalar
+table
+window
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query nosort
+SELECT function_name, function_type,
+       array_to_string(parameters, ',') AS params,
+       array_to_string(parameter_types, ',') AS types
+FROM quixote_functions()
+WHERE function_name = 'log'
+----
+function_name utf8  function_type utf8  params utf8  types utf8
+log                 scalar              value        numeric
+log                 scalar              base,value   numeric,numeric
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query
+SELECT function_name, function_type,
+       array_to_string(parameters, ',') AS params,
+       varargs, return_type
+FROM quixote_functions()
+WHERE function_name IN ('coalesce', 'round', 'row_number', 'quixote_functions')
+ORDER BY function_name
+----
+function_name utf8  function_type utf8  params utf8   varargs utf8  return_type utf8
+coalesce            scalar              value         any           any
+quixote_functions   table               ""            NULL          NULL
+round               scalar              value,digits  NULL          numeric
+row_number          window              ""            NULL          int64
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query
+SELECT optional_parameters FROM quixote_functions() WHERE function_name = 'round'
+----
+optional_parameters list<item: boolean>
+[false, true]
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query
+SELECT function_type FROM quixote_functions()
+WHERE function_name = 'range'
+GROUP BY function_type
+ORDER BY function_type
+----
+function_type utf8
+scalar
+table
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query
+SELECT n, k FROM quixote_functions() AS f(n, k) WHERE n = 'pi'
+----
+n utf8  k utf8
+pi      scalar
+
+# DuckDB names its built-in function catalog duckdb_functions().
+skipif duckdb
+query
+SELECT return_type FROM main.quixote_functions() WHERE function_name = 'pi'
+----
+return_type utf8
+float64
+
+# Passing positional or named arguments is rejected.
+statement error Invalid
+SELECT * FROM quixote_functions(1)
+----
+takes no arguments
+
+statement error Invalid
+SELECT * FROM quixote_functions(name => 'pi')
+----
+takes no arguments
