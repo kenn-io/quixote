@@ -1587,17 +1587,15 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   JoinByKeysWithNulls(multi, leaves);
 
   // Check once whether any multi-leaf join predicate can throw (syntactically or via
-  // implicit binding casts); if so, keep FROM-order joins and skip OR/IN pushdown so
-  // extracted filters cannot discard rows before a throwing join condition executes.
-  const bool has_throwing_multi =
-      !st.inferred_params && HasThrowingMultiLeafPred(st, multi, leaves);
+  // implicit binding casts); if so, keep FROM-order joins and skip IN pushdown.
+  const auto freedom = st.inferred_params ? JoinFreedom::None : FreedomOf(st, multi, leaves);
 
-  // Apply sound per-leaf OR factors only when every multi-leaf predicate (both the OR
-  // disjunction and all other join conditions) is guaranteed non-throwing and the target
-  // leaf has no potentially throwing computations that the new filter would run ahead of.
-  if (!st.inferred_params && !has_throwing_multi) {
+  // Apply sound per-leaf OR factors only when the target leaf has no potentially throwing
+  // computations that the new filter would run ahead of. It does not matter whether another part
+  // of the OR can fail: the factors drop a row only if each arm is false for it without that part.
+  if (freedom != JoinFreedom::None) {
     std::vector<std::vector<ExprAst>> factors(leaves.size()), further(leaves.size());
-    PassConditionsToGroups(preds, multi, leaves, further);
+    if (freedom == JoinFreedom::All) PassConditionsToGroups(preds, multi, leaves, further);
     for (const auto& pi : multi) {
       if (pi.synthetic_key_only || pi.ast.kind != ExprKind::Binary || pi.ast.text != "or") continue;
       auto leaf_filters = ExtractOrLeafFilters(st, pi.ast, leaves);
@@ -1636,7 +1634,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     bool deferred_prior_subquery = false;
     for (const auto& p : subquery_preds) {
       const auto& outer_names = p.subquery && p.subquery->on_scope ? p.subquery->on_scope->join : all_leaf_cols;
-      if (!st.inferred_params && !has_throwing_multi && !deferred_prior_subquery &&
+      if (freedom == JoinFreedom::All && !deferred_prior_subquery &&
           p.kind == ExprKind::InSubquery && !p.flag && p.args.size() == 1 &&
           p.args[0].kind != ExprKind::Tuple && !ContainsSubquery(p.args[0])) {
         std::set<size_t> deps;
@@ -1663,7 +1661,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   // Pass 3: cost-based DPccp join ordering and tree materialization (keep original
   // connected FROM order during parameter inference or when a multi-leaf predicate can throw).
   return OrderAndExecuteInnerJoins(st, std::move(leaves), std::move(multi), leftover_preds,
-                                   has_throwing_multi || st.inferred_params != nullptr);
+                                   freedom != JoinFreedom::All);
 }
 
 // Restrict join rewrites to scans of plain columns with non-throwing

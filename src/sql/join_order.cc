@@ -76,22 +76,6 @@ bool CanSafelyPushFilterOntoLeaf(const Query& query) {
   return std::ranges::all_of(plan.predicates, safe) && std::ranges::all_of(plan.values, safe);
 }
 
-bool HasThrowingMultiLeafPred(PlannerState& st,
-                              const std::vector<MultiLeafPred>& multi,
-                              const std::vector<Relation>& leaves) {
-  std::vector<ColumnRef> combined;
-  for (const auto& leaf : leaves) {
-    combined.insert(combined.end(), leaf.columns.begin(), leaf.columns.end());
-  }
-  for (const auto& pi : multi) {
-    if (pi.synthetic_key_only) continue;
-    auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
-                       Type::Boolean, pi.ast.pos);
-    if (!IsNonThrowingBound(combined, pb.expr, detail::Overflow::MayHide)) return true;
-  }
-  return false;
-}
-
 namespace {
 bool MayOverflow(const std::vector<std::shared_ptr<const detail::BoundExpr>>& expressions) {
   return std::ranges::any_of(expressions, [](const auto& e) { return detail::MayOverflow(*e); });
@@ -194,6 +178,28 @@ bool CanFailInside(const Query& query) {
   const auto& data = detail::QueryAccess::Data(query);
   std::unordered_set<const detail::Input*> seen;
   return CanFailInside({data.input, data.plan}, seen);
+}
+
+JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<Relation>& leaves) {
+  std::vector<ColumnRef> combined;
+  for (const auto& leaf : leaves) {
+    combined.insert(combined.end(), leaf.columns.begin(), leaf.columns.end());
+  }
+  auto freedom = JoinFreedom::All;
+  for (const auto& pi : multi) {
+    if (pi.synthetic_key_only) continue;
+    auto pb = CoerceTo(st, BindExpr(st, pi.ast, combined, nullptr, nullptr, Type::Boolean),
+                       Type::Boolean, pi.ast.pos);
+    if (IsNonThrowingBound(combined, pb.expr, detail::Overflow::MayHide)) continue;
+    // Another order or size of the sides can make a table compute an integer for a row that the keys of a join dropped before.
+    if (std::ranges::any_of(leaves, [](const auto& leaf) { return MayOverflow(leaf.query); })) return JoinFreedom::None;
+    // A text of upper() that takes more than 2 GiB is no reason to keep an order. A time plus an interval is one, although it fails only
+    // far out, too: it mostly stands in a range of times, and the cost of another order does not know how few rows meet that.
+    const auto plan = detail::BindFilter(detail::BindInput(ColumnsFor(combined, pb.expr)), pb.expr);
+    if (std::ranges::any_of(plan.predicates, [](const auto& p) { return !p || detail::CanFailOnAnyRow(*p, detail::Overflow::MayHide); }))
+      freedom = JoinFreedom::Filters;
+  }
+  return freedom;
 }
 
 bool KeepLeft(const PlannerState& st, const Query& left, const Query& right, JoinType type,

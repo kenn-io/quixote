@@ -49,11 +49,10 @@ struct MultiLeafPred {
   std::set<size_t> rhs_deps;
 };
 
-// True if any non-synthetic multi-leaf predicate can throw (either syntactically
-// or via an implicit cast added during binding/unification).
-bool HasThrowingMultiLeafPred(PlannerState& st,
-                              const std::vector<MultiLeafPred>& multi,
-                              const std::vector<Relation>& leaves);
+// What the conditions over several tables allow for an inner join of `leaves`: nothing that could bring an error which the written order does
+// not have, only filters taken from an OR, as one of them can fail, or also another order of the joins.
+enum class JoinFreedom { None, Filters, All };
+JoinFreedom FreedomOf(PlannerState& st, const std::vector<MultiLeafPred>& multi, const std::vector<Relation>& leaves);
 
 struct OrLeafFilters {
   std::vector<ExprAst> filters;
