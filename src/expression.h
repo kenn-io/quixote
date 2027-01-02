@@ -569,8 +569,10 @@ struct BoundExpr {
 // An integer that overflows in +, -, * or unary minus is an error, but only if the query needs the result. So whoever
 // computes such an operator later, for fewer rows or not at all, can ask whether anything else in it fails: Overflow::MayHide.
 // Whoever computes it earlier or for more rows must not: an error on a row that a WHERE or a CASE leaves out is wrong.
+// The same can hold for a time to which a constant interval is added, as it only leaves its type far outside of the times that data has. But
+// whoever gives a condition to an earlier step has to say so: TimesMayHide for these alone, and AllMayHide for both.
 // Accepted also leaves out decimals that become too large. It is for whoever takes that error for a much faster plan.
-enum class Overflow { Fails, MayHide, Accepted };
+enum class Overflow { Fails, TimesMayHide, MayHide, AllMayHide, Accepted };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   CheckStack();
