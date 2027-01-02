@@ -5,12 +5,15 @@ CREATE TABLE t (a INTEGER, b INTEGER, z INTEGER)
 statement count 2
 INSERT INTO t VALUES (1, 2, 3), (4, 5, 6)
 
-# An item without an aggregate is a key of GROUP BY ALL. So o.b is there, but a LATERAL in the subquery cannot read it.
+# An item without an aggregate is a key of GROUP BY ALL. So o.b is there, but a LATERAL in the subquery cannot read it. DuckDB can.
+skipif duckdb
 statement error NotImplemented
 SELECT EXISTS (SELECT 1 FROM t x, LATERAL (SELECT o.b FROM t) v) AS found, o.a FROM t o GROUP BY ALL
 ----
 a subquery cannot read 'o.b' in FROM
 
+# DuckDB can answer this, too.
+skipif duckdb
 statement error NotImplemented
 SELECT o.a, 1 + (SELECT count(*) FROM t x, LATERAL (SELECT o.b FROM t) v) AS n, count(*) FROM t o GROUP BY ALL
 ----
@@ -27,17 +30,22 @@ SELECT o.a, count(*) FROM t o GROUP BY ALL HAVING EXISTS (SELECT 1 FROM t x, LAT
 ----
 column 'o.b' must appear in the GROUP BY clause or be used in an aggregate function
 
-# A subquery in parentheses is one expression of a grouping set, not a list of them.
+# A subquery in parentheses is one expression of a grouping set, not a list of them. DuckDB takes it there.
+skipif duckdb
 statement error NotImplemented
 SELECT count(*) FROM t GROUP BY CUBE ((SELECT [1, 2][2]))
 ----
 subqueries in grouping sets are not supported
 
+# DuckDB takes this one, too.
+skipif duckdb
 statement error NotImplemented
 SELECT count(*) FROM t GROUP BY CUBE (z, (SELECT (SELECT a)))
 ----
 subqueries in grouping sets are not supported
 
+# And this one.
+skipif duckdb
 statement error NotImplemented
 SELECT count(*) FROM t GROUP BY ROLLUP ((WITH w AS (SELECT 1 AS n) SELECT n FROM w), z)
 ----
