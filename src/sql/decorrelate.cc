@@ -2122,9 +2122,10 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
 }
 
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
-  // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one.
+  // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one. And nobody who gives a list to
+  // a function of texts means the brackets and commas that a CAST writes.
   const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
-  if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
+  if (!val.is_untyped_null && (((val.type.is_binary() || val.type.is_nested()) && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
     Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
   const auto* quoted = IsQuotedStringLiteral(val) && (target.integer_bits() || target.is_floating()) ? val.literal_ast : nullptr;
   auto converted = CastTo(st, std::move(val), target, pos, false);

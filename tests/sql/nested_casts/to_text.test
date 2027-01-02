@@ -65,6 +65,16 @@ SELECT coalesce(tags, 'none') FROM places
 ----
 incompatible SQL types
 
+statement error Type
+SELECT upper(tags) FROM places
+----
+use CAST
+
+statement error Type
+SELECT id FROM places WHERE place LIKE '%x%'
+----
+use CAST
+
 # DuckDB reads such a text, too.
 skipif duckdb
 statement error Type

@@ -70,6 +70,8 @@ class NestedWriter {
       }
       text_ += named ? '}' : ')';
     } else {
+      const auto size = type.is_binary() ? FormattedBlobSize(value.text) : value.text.size();
+      if (size > most_ - std::min(most_, text_.size())) return false;  // before anybody makes it
       AppendScalar(type, value);
     }
     return text_.size() <= most_;
