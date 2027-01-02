@@ -1766,6 +1766,33 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
     }
     return {result, {name + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::ListVector) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const auto op = static_cast<ListVectorOp>(node.value);
+    const char* const name = op == kVecInnerProduct ? "list_inner_product"
+                           : op == kVecNegativeInnerProduct ? "list_negative_inner_product"
+                           : op == kVecCosineSimilarity ? "list_cosine_similarity"
+                           : op == kVecCosineDistance ? "list_cosine_distance"
+                           : op == kVecDistance ? "list_distance"
+                                                : "list_norm";
+    if (!left.field.type.is_list()) throw EngineError(ErrorCode::Type, std::string(name) + " requires a list");
+    const auto& item = left.field.type.value_field().type;
+    if (!item.is_floating()) throw EngineError(ErrorCode::Type, std::string(name) + " requires a list of floating-point numbers");
+    result->left = left.expr;
+    result->value = node.value;
+    result->type = item;
+    result->nullable = left.field.nullable || op == kVecCosineSimilarity || op == kVecCosineDistance;
+    std::string label = std::string(name) + "(" + left.field.name;
+    if (op != kVecNorm) {
+      if (!node.right) throw EngineError(ErrorCode::Invalid, std::string(name) + " requires two lists");
+      const auto right = Bind(*node.right, input, false, extract);
+      if (!right.field.type.is_list() || right.field.type.value_field().type != item)
+        throw EngineError(ErrorCode::Type, std::string(name) + " requires two lists with elements of the same floating-point type");
+      result->right = right.expr;
+      result->nullable = result->nullable || right.field.nullable;
+      label += ", " + right.field.name;
+    }
+    return {result, {label + ")", result->type, result->nullable}};
+  }();
   if (node.op == Op::ListReduce) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     const auto op = static_cast<Op>(node.value);
     const char* const name = op == Op::Count ? "list_count" : op == Op::Sum ? "list_sum" : op == Op::Avg ? "list_avg" : op == Op::Min ? "list_min"
