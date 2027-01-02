@@ -133,6 +133,8 @@ class Rewriter {
     const auto& first = *stages.back();
     const auto& scan = *child.input->scan;
     if (const auto kind = Classify(first); kind != StageKind::Project && kind != StageKind::Aggregate) return child;
+    // Right below a limit, the list is computed later too: see LimitBeforeSelect.
+    if (!first.aggregate && (first.row_limit || (stages.size() > 1 && stages[stages.size() - 2]->row_limit && stages[stages.size() - 2]->order.empty()))) return child;
     const auto width = scan.schema().fields.size();
     if (!std::ranges::any_of(std::views::iota(size_t{0}, width), [&](size_t c) { return scan.ComesAsNumbers(c); })) return child;
     // A scan has a shorter way for one kind of length of a column that nothing else reads, but not if it is a key: see ProjectByteLengths.
@@ -160,8 +162,16 @@ class Rewriter {
     };
     // Below a sort with a small limit, all but its keys is computed later, for the rows that are left: see TopKBeforeSelect.
     const auto* const limit = stages.size() > 2 ? stages[stages.size() - 3] : nullptr;
-    const auto* const sort = limit && limit->row_limit && *limit->row_limit + limit->row_offset <= kLateTopKMaxRows ? stages[stages.size() - 2] : nullptr;
-    const auto comes_later = [&](size_t v) { return sort && !sort->order.empty() && std::ranges::find(sort->order, v, &BoundPlan::OrderKey::column) == sort->order.end(); };
+    const auto* const sort = limit && limit->row_limit ? stages[stages.size() - 2] : nullptr;
+    const bool few = sort && *limit->row_limit + limit->row_offset <= kLateTopKMaxRows;
+    std::vector<bool> carried(width);  // With a larger limit, only what the query returns as it is goes through the sort.
+    for (const auto& value : first.values) if (IsColumn(*value)) carried[value->column] = true;
+    const auto comes_later = [&](size_t v) {
+      if (!sort || sort->order.empty() || std::ranges::find(sort->order, v, &BoundPlan::OrderKey::column) != sort->order.end()) return false;
+      bool all = true;
+      VisitColumnRefs(*first.values[v], [&](size_t c) { all = all && carried[c]; });
+      return few || all;
+    };
     auto stage = std::make_shared<BoundPlan>(first);
     for (auto& key : stage->keys) key = column(key);
     for (size_t v = 0; v < stage->values.size(); ++v) {
@@ -265,6 +275,7 @@ EntryResults ComputeEntries(const QueryState* query, const std::shared_ptr<Query
   const auto& type = value.value->type;
   const uint64_t rows = used ? used->size() : count;
   KernelScratch scratch(resource);
+  scratch.query = query;
   std::vector<Batch> parts;
   std::vector<uint64_t> ends;  // of the parts
   for (uint64_t done = 0; done < rows; ends.push_back(done)) {
@@ -386,7 +397,18 @@ void ReadEntryValues(JoinChild& root, std::vector<SharedProducer>& producers) {
   }
 }
 
-Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& of_null, const Column& rows,
+void ConditionsOnTexts(const ScanPlan& scan, BoundPlan& plan) {
+  const auto values = scan.EntryValues();
+  if (values.empty() || plan.predicates.empty()) return;
+  const auto& fields = scan.schema().fields;
+  std::vector<ExprPtr> columns;
+  for (size_t c = 0; c < fields.size() - values.size(); ++c) columns.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, fields[c].type, fields[c].nullable, c}));
+  for (const auto& value : values) columns.push_back(value.original);
+  ExprCopies copies;
+  for (auto& condition : plan.predicates) condition = ReplaceColumns(condition, columns, false, copies);
+}
+
+Column ValuesOfUsedEntries(const QueryState* query, const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& of_null, const Column& rows,
                            uint64_t count, std::optional<std::span<const uint32_t>> selection, bool compact) {
   const auto& dictionary = *rows.children;
   const auto* const numbers = rows.values.data() + rows.offset * sizeof(uint32_t);
@@ -405,7 +427,7 @@ Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetRes
   const uint64_t asked = selection ? selection->size() : count;
   std::pmr::vector<uint32_t> used(resource);
   const auto values_of_rows = [&](const auto& place_of) {
-    const auto results = ComputeEntries(nullptr, budget, resource, value, of_null, entries, dictionary.length, std::span<const uint32_t>(used));
+    const auto results = ComputeEntries(query, budget, resource, value, of_null, entries, dictionary.length, std::span<const uint32_t>(used));
     if (!results.texts) return RowsOf(budget, value.value->type, results, rows, count, selection, compact, false, place_of);
     // Steps such as a join remember something for each dictionary that they see, so these few texts do not become another one.
     std::pmr::vector<uint32_t> places(compact ? asked : count, UINT32_MAX, resource);
@@ -425,7 +447,7 @@ Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetRes
     // Most of these rows have an entry of their own.
     if (!selection || compact) {
       CountsOfEntryValues().values.fetch_add(asked, std::memory_order_relaxed);
-      return ValuesOfTexts(budget, resource, value, rows, entries.offset_width, count, selection);
+      return ValuesOfTexts(query, budget, resource, value, rows, entries.offset_width, count, selection);
     }
     used.reserve(asked);
     each([&](uint32_t number) { used.push_back(number); });
@@ -445,10 +467,11 @@ Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetRes
   });
 }
 
-Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint8_t offset_width,
+Column ValuesOfTexts(const QueryState* query, const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint8_t offset_width,
                      uint64_t count, std::optional<std::span<const uint32_t>> selection) {
   const auto plan = PlanOf(value);
   KernelScratch scratch(resource);
+  scratch.query = query;
   const StringColumnView view(texts);
   const auto text_of = [&](uint64_t i) { return view.Get(selection ? size_t{(*selection)[i]} : i); };
   const uint64_t asked = selection ? selection->size() : count;
@@ -461,6 +484,7 @@ Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource*
   // The texts on the way to a value of a fixed size can be long.
   FixedValues values(budget, value.value->type, asked);
   for (uint64_t done = 0; done < asked;) {
+    if (query && query->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "query cancelled");
     const auto step = StepOf(asked - done, budget->state()->limit, value, [&](uint64_t i) { return text_of(done + i); });
     values.Add(values_of(done, step), step);
     done += step;
@@ -469,7 +493,7 @@ Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource*
 }
 
 Column ValueOfNull(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value) {
-  return ValuesOfTexts(budget, resource, value, MakeStrings(budget, 1, 4, [](size_t) -> StringValue { return {}; }), 4, 1, {});
+  return ValuesOfTexts(nullptr, budget, resource, value, MakeStrings(budget, 1, 4, [](size_t) -> StringValue { return {}; }), 4, 1, {});
 }
 
 Column ValuesOfRows(const std::shared_ptr<QueryBudget>& budget, const EntryValue& value, const EntryResults& results, const Column& rows, uint64_t count) {

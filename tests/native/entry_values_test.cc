@@ -30,6 +30,11 @@ const std::vector<std::string> kQueries{
     "SELECT upper(d) AS x, length(e) AS y, i FROM t WHERE v % 3 = 1 ORDER BY x, y, i",
     "SELECT count(*) AS n, sum(u.i) AS s FROM t JOIN u ON upper(t.d) = upper(u.name)",
     "SELECT t.i, u.v FROM t LEFT JOIN u ON lower(t.d) = u.name AND t.i = u.i",
+    // The other side of these joins has few rows, and the scan gets conditions from them.
+    "SELECT count(*) AS n, sum(t.i) AS s FROM t JOIN (SELECT DISTINCT v % 7 AS x FROM u) w ON length(t.d) = w.x",
+    "SELECT w.i, w.v FROM (SELECT * FROM u WHERE i < 30) w WHERE EXISTS (SELECT 1 FROM (SELECT d, i, length(d) AS l FROM t) x WHERE x.d = w.name AND x.l > w.v % 9)",
+    "SELECT w.i, w.v FROM (SELECT * FROM u WHERE i < 30) w WHERE NOT EXISTS (SELECT 1 FROM (SELECT d, i, strpos(d, '1') AS l FROM t) x WHERE x.d = w.name AND x.l > w.v % 9)",
+    "SELECT upper(d) AS k, count(*) AS n FROM t GROUP BY k HAVING max(length(d)) > 2 AND min(strpos(e, '1')) < 3",
     "SELECT i, row_number() OVER (PARTITION BY upper(d) ORDER BY i) AS r FROM t",
     "SELECT k, count(*) AS n FROM (SELECT upper(d) AS k FROM t UNION ALL SELECT lower(e) FROM t UNION ALL SELECT name FROM u) q GROUP BY k",
     "SELECT upper(d) AS x, e || '!' AS y FROM t",
@@ -62,6 +67,19 @@ void TheSameAsPlainTexts(size_t threads) {
       if (both.numbers.Sql(sql).schema() != both.texts.Sql(sql).schema()) throw std::runtime_error("another type than with plain texts: " + sql);
     }
   }
+}
+
+// A table can have a column whose name is that of the added one without its zero byte.
+void ColumnsWithNumbersAsNames() {
+  Coded coded({.rows = 600, .words = 20}, 77);
+  coded.table.schema.fields[2].name = "4";
+  coded.table.schema.fields[3].name = "5";
+  const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
+  Session numbers(runtime, uint64_t{1} << 28), texts(runtime, uint64_t{1} << 28);
+  coded.AddTo(numbers, "t");
+  texts.RegisterTable("t", numbers.Sql("SELECT * FROM t").Collect());
+  for (const std::string sql : {"SELECT upper(d) AS k, max(\"4\") AS a, min(\"5\") AS b, max(length(e)) AS c FROM t GROUP BY k", "SELECT upper(d) AS \"4\", \"5\", length(e) AS \"6\" FROM t WHERE \"4\" < 50"})
+    CHECK(Both::Lines(numbers, sql) == Both::Lines(texts, sql));
 }
 
 // Here the table has many times as many rows as a step, so the later ones read the values of all entries.
@@ -102,7 +120,9 @@ void OnceForEachEntry() {
   CHECK(computed(few, "SELECT upper(d) AS x FROM t") == std::pair(uint64_t{40}, uint64_t{1}));
   // Nothing for what the query computes later, for the rows that are left, and for what is known without a text.
   CHECK(computed(few, "SELECT upper(d) AS x, i FROM t ORDER BY i LIMIT 5") == std::pair(uint64_t{0}, uint64_t{0}));
-  // But with a limit as large as this, it is not later.
+  CHECK(computed(few, "SELECT upper(d) AS x FROM t LIMIT 5 OFFSET 7") == std::pair(uint64_t{0}, uint64_t{0}));
+  // But with a limit as large as this, it is not later, unless the query returns the text too.
+  CHECK(computed(few, "SELECT d, upper(d) AS x, i FROM t ORDER BY i LIMIT 16385") == std::pair(uint64_t{0}, uint64_t{0}));
   CHECK(computed(few, "SELECT upper(d) AS x, i FROM t ORDER BY i LIMIT 16384") == std::pair(uint64_t{0}, uint64_t{0}));
   CHECK(computed(few, "SELECT upper(d) AS x, i FROM t ORDER BY i LIMIT 16385") == std::pair(uint64_t{40}, uint64_t{1}));
   // Each batch has a dictionary of its own here, and is read in many steps, because the texts are long.
@@ -281,7 +301,7 @@ void AnEntryThatNoRowHas() {
   std::memcpy(copy.data(), numbers.data(), numbers.size() * sizeof(uint32_t));
   detail::Column rows(std::move(copy).Freeze());
   rows.children = dictionary;
-  const auto values = detail::ValuesOfUsedEntries(budget, &resource, value, of_null, rows, numbers.size(), {}, false);
+  const auto values = detail::ValuesOfUsedEntries(nullptr, budget, &resource, value, of_null, rows, numbers.size(), {}, false);
   for (size_t row = 0; row < numbers.size(); ++row) {
     std::string want;
     const auto entry = *text(numbers[row]);
@@ -297,6 +317,7 @@ int main() {
     RUN(TheSameAsPlainTexts(4));
     RUN(TheSameAsPlainTextsFromLists(1));
     RUN(TheSameAsPlainTextsFromLists(4));
+    RUN(ColumnsWithNumbersAsNames());
     RUN(OnceForEachEntry());
     RUN(LongEntriesInLittleMemory());
     RUN(ValuesThatGrow());

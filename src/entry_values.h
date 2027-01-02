@@ -15,6 +15,9 @@ namespace quixote::detail {
 // Lets a scan compute functions of a text, such as upper(t) as a key, as columns of its own (ScanPlan::WithEntryValues). If the texts come
 // as the numbers of dictionary entries, it does that once for each entry. The steps behind it see a column like any other.
 void ReadEntryValues(JoinChild& root, std::vector<SharedProducer>& producers);
+// A join can give its scan a condition on such a column, when its other side is there. The scan cannot test it, so the condition reads the text
+// again. `plan` is the first stage above the scan.
+void ConditionsOnTexts(const ScanPlan& scan, BoundPlan& plan);
 
 // The values of an expression for some entries of a dictionary.
 struct EntryResults {
@@ -28,10 +31,10 @@ struct EntryResults {
 // The values for the rows of a column with numbers of entries, as long as nobody has them for all entries. Rows outside of `selection` get any
 // value. With `compact` the column has only those inside. An entry that no row has is not computed.
 // `of_null` is the value of NULL.
-Column ValuesOfUsedEntries(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& of_null, const Column& rows,
+Column ValuesOfUsedEntries(const QueryState* query, const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& of_null, const Column& rows,
                            uint64_t count, std::optional<std::span<const uint32_t>> selection, bool compact);
 // The same for each row by itself, also of a column without numbers. With a selection, the column has only the rows inside.
-Column ValuesOfTexts(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint8_t offset_width,
+Column ValuesOfTexts(const QueryState* query, const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value, const Column& texts, uint8_t offset_width,
                      uint64_t count, std::optional<std::span<const uint32_t>> selection);
 // In the first row.
 Column ValueOfNull(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const EntryValue& value);

@@ -2043,19 +2043,20 @@ class State final : public ScanState {
     const bool compact = selection && gathered;
     if (!detail::Dictionary(texts)) {
       if (compact) *gathered = true;
-      return ValuesOfTexts(budget_, &resource_, value, texts, texts.offset_width, c.count, compact ? selection : std::nullopt);
+      return ValuesOfTexts(c.query, budget_, &resource_, value, texts, texts.offset_width, c.count, compact ? selection : std::nullopt);
     }
     const auto& dictionaries = output.early ? c.first_dicts : c.later_dicts;
     const auto* const dictionary = output.at < dictionaries.size() ? dictionaries[output.at].get() : nullptr;
     if (dictionary && *output.value < dictionary->values.size() && dictionary->Ascends()) {
       const auto& key = *value_keys_[static_cast<size_t>(&output - outputs_.data())];
+      const auto rows = std::min(table_->rows, end_row_);
       if (const auto* results = dictionary->values[*output.value]->Get(c.query, budget_, value, of_null_[*output.value], *dictionary->entries, selection ? selection->size() : c.count,
                                                                       c.count, key.DictRowsOfBatch(c.current.batch),
-                                                                      table_->rows - std::min(table_->rows, c.current.ordinal + c.row + c.count)))
+                                                                      rows - std::min(rows, c.current.ordinal + c.row + c.count)))
         return ValuesOfRows(budget_, value, *results, texts, c.count);
     }
     if (compact) *gathered = true;
-    return ValuesOfUsedEntries(budget_, &resource_, value, of_null_[*output.value], texts, c.count, selection, compact);
+    return ValuesOfUsedEntries(c.query, budget_, &resource_, value, of_null_[*output.value], texts, c.count, selection, compact);
   }
 
   void Outputs(Context& c, std::optional<std::span<const uint32_t>> selection = {}) {
@@ -2143,12 +2144,13 @@ class Plan final : public ScanPlan {
  public:
   explicit Plan(std::shared_ptr<const TableInMemory> table, std::span<const EntryValue> values = {})
       : table_(std::move(table)), schema_(table_->schema), entry_values_(values.begin(), values.end()) {
-    for (const auto& value : entry_values_) schema_.fields.push_back({"\0value" + std::to_string(schema_.fields.size()), value.value->type, true, {}});
+    for (const auto& value : entry_values_) schema_.fields.push_back({std::string("\0value", 6) + std::to_string(schema_.fields.size()), value.value->type, true, {}});
   }
   const Schema& schema() const override { return schema_; }
   std::shared_ptr<ScanPlan> WithEntryValues(std::span<const EntryValue> values) const override {
     return entry_values_.empty() ? std::make_shared<Plan>(table_, values) : nullptr;
   }
+  std::span<const EntryValue> EntryValues() const override { return entry_values_; }
   const char* ProfileName() const override { return "ArrowScan"; }
   std::optional<uint64_t> EstimatedRows() const override { return table_->rows; }
   bool IsInMemory() const override { return true; }
@@ -2239,7 +2241,7 @@ class Plan final : public ScanPlan {
         for (size_t v = 0; v < entry_values_.size(); ++v)
           if (const auto c = table_->schema.fields.size() + v; c < wanted.size() && wanted[c]) {
             const auto& texts = all[entry_values_[v].column];
-            all[c] = ValuesOfTexts(budget, &resource, entry_values_[v], texts, texts.offset_width, count, {});
+            all[c] = ValuesOfTexts(nullptr, budget, &resource, entry_values_[v], texts, texts.offset_width, count, {});
           }
         out.push_back({piece, MakeUncheckedBatch(budget, schema_, count, all)});
         missing -= count;

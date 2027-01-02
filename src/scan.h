@@ -399,6 +399,8 @@ class ScanPlan {
   // The same scan with one more column for each of these values, behind its own ones. Where the texts come as the numbers of dictionary entries,
   // it computes a value once for each entry, and a value that is a text comes as such a number again. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithEntryValues(std::span<const EntryValue>) const { return {}; }
+  // Those of this scan, in the order of their columns. These are the last ones of the schema.
+  virtual std::span<const EntryValue> EntryValues() const { return {}; }
   // The same scan with fewer fields in its nested columns, which have the types from Narrowed(). `parts` has one entry for each
   // column. Null if the scan cannot do that.
   virtual std::shared_ptr<ScanPlan> WithParts(std::span<const Parts> /*parts*/) const { return {}; }
