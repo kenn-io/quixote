@@ -300,7 +300,19 @@ struct SessionBinding {
   std::shared_ptr<Runtime> runtime;
   std::shared_ptr<SessionState> session;
 };
+struct DiagnosticsSnapshot {
+  bool runtime_diagnostics = false;
+  uint64_t query_memory_limit = 0;
+  std::size_t cpu_threads = 0;
+  std::size_t io_threads = 0;
+  uint64_t memory_limit = 0;
+  uint64_t kept_memory_limit = 0;
+  bool spill_enabled = false;
+  uint64_t max_spill_bytes = 0;
+  MemoryStats memory{};
+};
 struct RuntimeAccess {
+  static DiagnosticsSnapshot SnapshotDiagnostics(const SessionBinding& binding);
   static ActiveStatements& Statements(const Session& session);
   static const SessionState* State(const Session& session) noexcept;
   // Throws if the session or its runtime is closed. The lock of the statements is held.

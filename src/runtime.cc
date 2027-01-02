@@ -6,6 +6,7 @@
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
+#include "sql/functions_catalog.h"
 #include "host_aggregate.h"
 #include "host_function.h"
 #include "table_function.h"
@@ -27,6 +28,7 @@
 #include "quixote/error.h"
 #include "task_trace.h"
 #include "temporal.h"
+#include "utf8_check.h"
 
 namespace quixote::detail {
 
@@ -39,6 +41,7 @@ struct SessionState {
   uint64_t limit;
   bool default_limit = false;  // Nobody has set it. See BudgetState::most.
   bool closed = false;
+  std::atomic<bool> runtime_diagnostics{false};
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
 };
@@ -637,6 +640,7 @@ struct RuntimeState : MemoryObserver {
           WaitsLocked(*query, look.Time());
           continue;
         }
+        query->budget_->state()->may_stay_open = query->has_reader_;
         if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
@@ -1442,7 +1446,7 @@ struct RuntimeState : MemoryObserver {
     Pump();
     {
       std::unique_lock lock(mutex);
-      changed.wait(lock, [&] { return queries.empty() && !asking_helpers; });
+      changed.wait(lock, [&] { return queries.empty() && !asking_helpers && !waiting_handovers; });
     }
     cpu->Close();
     io->Close();
@@ -1578,6 +1582,8 @@ struct RuntimeState : MemoryObserver {
   uint64_t next_execution_id = 1;
   bool closed = false, external_cpu_submitting = false;
   bool handed_over = false;  // A task of HandOverLocked is on its way and has not started.
+  bool waiting_handover = false;  // A waiting thread was asked to run due cleanups while CPU and I/O were full.
+  std::size_t waiting_handovers = 0;
   std::shared_ptr<RuntimeState> kept_by_itself;  // see CloseElsewhere
 };
 thread_local const RuntimeState::Frame* RuntimeState::Frame::current_ = nullptr;
@@ -1788,10 +1794,35 @@ void QueryState::Cancel() noexcept {
 
 void QueryState::CancelAsync() noexcept {
   if (IsForkedChild()) return;
-  std::unique_lock lock(runtime_->mutex);
-  if (!registered_) return;
-  runtime_->CancelLocked(*this);
-  runtime_->PumpTasksLocked(lock);
+  auto* const rt = runtime_.get();
+  bool need_waiting = false;
+  {
+    std::unique_lock lock(rt->mutex);
+    if (!registered_) return;
+    rt->CancelLocked(*this);
+    rt->PumpTasksLocked(lock);
+    if (rt->CleanupDueLocked() && !rt->handed_over && !rt->waiting_handover) {
+      rt->waiting_handover = true;
+      ++rt->waiting_handovers;
+      need_waiting = true;
+    }
+  }
+  if (!need_waiting) return;
+  bool submitted = false;
+  try {
+    submitted = rt->waiting->Submit([rt] {
+      std::unique_lock lock(rt->mutex);
+      rt->waiting_handover = false;
+      rt->Pump(lock, nullptr);
+      lock.lock();
+      if (--rt->waiting_handovers == 0) rt->changed.notify_all();
+    });
+  } catch (...) {}
+  if (!submitted) {
+    std::lock_guard lock(rt->mutex);
+    rt->waiting_handover = false;
+    if (--rt->waiting_handovers == 0) rt->changed.notify_all();
+  }
 }
 
 bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }
@@ -2256,6 +2287,19 @@ std::vector<ExecutionInfo> Session::Executions() const {
 }
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
 
+void Session::SetRuntimeDiagnostics(bool allow) {
+  if (runtime_->state_->IsForkedChild()) {
+    throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+  }
+  const auto lock = runtime_->state_->statements.Lock();
+  detail::RuntimeAccess::CheckOpen(*this);
+  state_->runtime_diagnostics.store(allow, std::memory_order_release);
+}
+
+bool Session::runtime_diagnostics() const noexcept {
+  return state_->runtime_diagnostics.load(std::memory_order_acquire);
+}
+
 void Session::RegisterTable(std::string name, Table table) {
   detail::CatalogAccess::RegisterWithKey(*this, std::move(name), std::move(table), {});
 }
@@ -2339,11 +2383,35 @@ void Session::RegisterCatalog(std::string name,
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
 
+namespace {
+void CheckFunctionMetadata(const FunctionMetadata& metadata) {
+  const auto check = [](std::string_view text, const char* field) {
+    if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()))
+      throw EngineError(ErrorCode::Invalid, std::string("function metadata ") + field + " must be valid UTF-8");
+  };
+  if (metadata.description) check(*metadata.description, "description");
+  for (const auto& ex : metadata.examples) check(ex, "example");
+}
+
+std::string FormatCheckedType(const Type& type, const char* role) {
+  std::string text = type.ToString();
+  if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()))
+    throw EngineError(ErrorCode::Invalid, std::string("function ") + role + " type must be valid UTF-8");
+  return text;
+}
+}  // namespace
+
 void Session::RegisterFunction(std::string name, ScalarFunction function) {
   if (function.arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
   if (!function.open) throw EngineError(ErrorCode::Invalid, "missing host function");
+  CheckFunctionMetadata(function.metadata);
+  std::vector<std::string> parameter_types;
+  parameter_types.reserve(function.arguments.size());
+  for (const auto& arg : function.arguments) parameter_types.push_back(FormatCheckedType(arg, "parameter"));
+  std::string return_type = FormatCheckedType(function.result, "return");
   sql::CheckFunctionName(*this, name);
-  state_->catalog->RegisterFunction({std::move(function), std::move(name)});
+  state_->catalog->RegisterFunction(
+      {std::move(function), std::move(name), std::move(parameter_types), std::move(return_type)});
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
@@ -2353,16 +2421,26 @@ void Session::RegisterAggregate(std::string name, AggregateFunction function) {
   if (any.arguments.empty()) throw EngineError(ErrorCode::Invalid, "an aggregate function needs at least one argument");
   if (!any.create || !any.update || !any.merge || !any.finish)
     throw EngineError(ErrorCode::Invalid, "an aggregate function needs create, update, merge and finish");
+  CheckFunctionMetadata(any.metadata);
+  std::vector<std::string> parameter_types;
+  parameter_types.reserve(any.arguments.size());
+  for (const auto& arg : any.arguments) parameter_types.push_back(FormatCheckedType(arg, "parameter"));
+  std::string return_type = FormatCheckedType(any.result, "return");
   sql::CheckFunctionName(*this, name);
-  state_->catalog->RegisterAggregate({std::move(name), std::move(any)});
+  state_->catalog->RegisterAggregate(
+      {std::move(name), std::move(any), std::move(parameter_types), std::move(return_type)});
 }
 
 bool Session::UnregisterAggregate(std::string_view name) { return state_->catalog->UnregisterAggregate(name); }
 
 void Session::RegisterTableFunction(std::string name, TableFunction function) {
+  CheckFunctionMetadata(function.metadata);
   sql::CheckFunctionName(*this, name);
   sql::CheckTableFunction(name, function);
-  state_->catalog->RegisterTableFunction({std::move(name), std::move(function)});
+  std::vector<std::string> parameter_types;
+  parameter_types.reserve(function.parameters.size());
+  for (const auto& param : function.parameters) parameter_types.push_back(FormatCheckedType(param.type, "parameter"));
+  state_->catalog->RegisterTableFunction({std::move(name), std::move(function), std::move(parameter_types)});
 }
 
 bool Session::UnregisterTableFunction(std::string_view name) {
@@ -2391,6 +2469,12 @@ std::vector<CatalogEntry> Session::ListTables() const {
   return out;
 }
 
+std::vector<FunctionInfo> Session::ListFunctions() const {
+  return detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement&) {
+    return sql::ListFunctions(state_->catalog->Snapshot());
+  });
+}
+
 Schema Session::GetTableSchema(std::string_view name) const {
   return detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement& statement) {
     const auto snapshot = state_->catalog->Snapshot();
@@ -2402,6 +2486,24 @@ Schema Session::GetTableSchema(std::string_view name) const {
 }
 
 namespace detail {
+DiagnosticsSnapshot RuntimeAccess::SnapshotDiagnostics(const SessionBinding& binding) {
+  const auto& rt = *binding.runtime->state_;
+  const auto& sess = *binding.session;
+  DiagnosticsSnapshot out;
+  out.runtime_diagnostics = sess.runtime_diagnostics.load(std::memory_order_acquire);
+  out.query_memory_limit = sess.limit;
+  if (out.runtime_diagnostics) {
+    out.cpu_threads = rt.options.cpu_threads;
+    out.io_threads = rt.options.io_threads;
+    out.memory_limit = rt.options.memory_limit;
+    out.kept_memory_limit = binding.runtime->kept_memory_limit();
+    out.spill_enabled = rt.ledger->spill != nullptr;
+    out.max_spill_bytes = rt.ledger->max_spill_bytes;
+    out.memory = rt.ledger->stats();
+  }
+  return out;
+}
+
 ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }
 const SessionState* RuntimeAccess::State(const Session& session) noexcept { return session.state_.get(); }
 bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return session.runtime_->state_->IsForkedChild(); }

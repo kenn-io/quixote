@@ -122,6 +122,8 @@ Do not rely on it for anything else, even where it works:
 - a condition beside one that reads another table or has a subquery
 - what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
+- a date or time plus an interval that leaves its type, such as one past the year 294,247 in microseconds
+  or 2262 in nanoseconds. If a join drops that row, there can be an error or none
 - a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
   `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
@@ -601,7 +603,9 @@ A window appends a value to each input row. All supported types can partition an
 order rows. Null partition keys group together. Equal order keys form a peer
 group, including equal nulls and NaNs. Within a tie, navigation and row
 numbering follow input order. Add a unique order key when that order matters.
-Use a final sort to choose the order of the result.
+Use a final sort to choose the order of the result. Without one, the rows can come in
+any order: functions over whole partitions, such as `sum(x) OVER (PARTITION BY k)`,
+often need no sort at all.
 
 `row_number()`, `rank()` and `dense_rank()` start at one in each partition.
 Peers share a rank. After a tie, rank skips the occupied positions and dense

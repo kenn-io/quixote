@@ -102,11 +102,12 @@ set(quixote_compiled_for_size
   src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
   src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
   src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
-  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc src/sql/information_schema.cc
+  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
+  src/sql/functions_catalog.cc src/sql/information_schema.cc
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/publish_file.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/left_first.cc src/timeseries/piece_filter.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/query.cc src/query_work.cc src/column_pruning.cc src/filter_pushdown.cc src/group_look.cc src/table_source.cc src/series.cc src/shared_subplan.cc src/known_totals.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/merge_parts.cc src/run_writer.cc src/restored_order.cc src/spill.cc src/window.cc src/window_frame.cc src/partition_totals.cc src/quantile.cc src/collected.cc src/join.cc src/pair_filter.cc src/join_range.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/left_first.cc src/timeseries/piece_filter.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/timeseries/gaps.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/needed_parts.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/distinct_parts.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -116,7 +117,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/column_range.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/summarize.cc src/sql/table_functions.cc
+  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/diagnostics.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/summarize.cc src/sql/table_functions.cc
   # Last, because most linkers keep the first copy.
   ${quixote_compiled_for_size})
 add_library(Quixote::core ALIAS quixote_core)
@@ -1433,6 +1434,10 @@ if(BUILD_TESTING)
   target_include_directories(catalog_function_test PRIVATE src tests/support)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)
   add_test(NAME catalog_function COMMAND catalog_function_test)
+  add_executable(function_signatures_test tests/native/function_signatures_test.cc)
+  target_include_directories(function_signatures_test PRIVATE src tests/support)
+  target_link_libraries(function_signatures_test PRIVATE Quixote::core)
+  add_test(NAME function_signatures COMMAND function_signatures_test "${CMAKE_CURRENT_SOURCE_DIR}/src/sql")
   set_tests_properties(catalog_function PROPERTIES LABELS core TIMEOUT 20)
   add_executable(cancel_token_test tests/native/cancel_token_test.cc tests/support/failing_new.cc)
   target_include_directories(cancel_token_test PRIVATE src tests/support)
@@ -1553,6 +1558,15 @@ if(BUILD_TESTING)
   target_link_libraries(query_alone_test PRIVATE Quixote::core)
   add_test(NAME query_alone COMMAND query_alone_test)
   set_tests_properties(query_alone PROPERTIES LABELS core TIMEOUT 120)
+  add_executable(few_tables_test tests/native/few_tables_test.cc)
+  target_include_directories(few_tables_test PRIVATE src tests/support)
+  target_link_libraries(few_tables_test PRIVATE Quixote::core)
+  if(QUIXOTE_BUILD_PARQUET)
+    target_link_libraries(few_tables_test PRIVATE Quixote::parquet)
+    target_compile_definitions(few_tables_test PRIVATE QUIXOTE_TEST_PARQUET=1)
+  endif()
+  add_test(NAME few_tables COMMAND few_tables_test)
+  set_tests_properties(few_tables PROPERTIES LABELS core)
   add_executable(growing_groups_test tests/native/growing_groups_test.cc)
   target_include_directories(growing_groups_test PRIVATE src tests/support)
   target_link_libraries(growing_groups_test PRIVATE Quixote::core)
@@ -1653,7 +1667,7 @@ if(BUILD_TESTING)
   add_test(NAME swiss_table COMMAND swiss_table_test)
   set_tests_properties(swiss_table PROPERTIES LABELS core TIMEOUT 20)
   set(quixote_multithreaded_core_tests runtime query sort window_frame unnest parallel scan grouping join)
-  foreach(name executor runtime submission completion_wait query sort window_frame unnest cancellation lifecycle release_function parallel scan grouping distinct_group distinct_parts join sink)
+  foreach(name executor runtime submission completion_wait query sort window_frame partition_totals unnest cancellation lifecycle release_function parallel scan grouping distinct_group distinct_parts join sink)
     add_executable(${name}_test tests/native/${name}_test.cc)
     target_include_directories(${name}_test PRIVATE src tests/support)
     target_link_libraries(${name}_test PRIVATE Quixote::core)
@@ -1661,6 +1675,9 @@ if(BUILD_TESTING)
     set_tests_properties(${name} PROPERTIES LABELS core TIMEOUT 20)
     if(name STREQUAL "release_function")
       quixote_ends_if_stuck(${name} 20)
+    endif()
+    if(name STREQUAL "partition_totals")
+      target_link_libraries(${name}_test PRIVATE ${CMAKE_DL_LIBS})  # for stands_at_wakes.h
     endif()
     if(name IN_LIST quixote_multithreaded_core_tests)
       set_tests_properties(${name} PROPERTIES PROCESSORS 4)
@@ -1967,6 +1984,11 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME database COMMAND database_test)
   set_tests_properties(database PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
+  add_executable(diagnostics_test tests/native/diagnostics_test.cc)
+  target_include_directories(diagnostics_test PRIVATE src tests/support)
+  target_link_libraries(diagnostics_test PRIVATE Quixote::core)
+  add_test(NAME diagnostics COMMAND diagnostics_test)
+  set_tests_properties(diagnostics PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
   add_executable(sql_merge_test tests/native/sql_merge_test.cc)
   target_include_directories(sql_merge_test PRIVATE src tests/support)
   target_link_libraries(sql_merge_test PRIVATE Quixote::core)

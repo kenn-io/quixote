@@ -314,7 +314,7 @@ class Pusher {
     const bool selects = Computes(stage) && !stage.aggregate && stage.distinct == BoundPlan::Distinct::None;
     const auto converts = [&](const auto& value) { return value->op != Op::Column && ConvertsColumn(*value); };
     if (!LetsThrough(stage) &&
-        !(selects && std::ranges::all_of(stage.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide) || converts(e); }))) return below;
+        !(selects && std::ranges::all_of(stage.values, [&](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide) || converts(e); }))) return below;
     for (const auto& condition : conditions.exprs) {
       if (selects) {
         bool some = false;
@@ -344,7 +344,7 @@ class Pusher {
  private:
   // Whether these need not be computed for a row that a later step drops. If one of them can fail, its error is none there.
   bool CanSkip(const std::vector<ExprPtr>& exprs) const {
-    return fails_ || std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::MayHide); });
+    return fails_ || std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e, Overflow::AllMayHide); });
   }
 
   // The rows of a shared part that its readers want so far, or null if one of them wants all. `expr` leaves out conditions

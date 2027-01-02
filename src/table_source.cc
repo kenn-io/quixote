@@ -368,7 +368,7 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
   };
   // A row reaches a filter once it has passed those before it.
   for (const auto& predicate : plan.predicates) {
-    if (!IsNonThrowingScanExpr(*predicate, Overflow::MayHide)) break;
+    if (!IsNonThrowingScanExpr(*predicate, Overflow::AllMayHide)) break;
     add(add, *predicate);
   }
   std::vector<ScanRequest::Filter> filters;

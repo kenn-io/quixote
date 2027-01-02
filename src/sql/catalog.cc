@@ -318,8 +318,9 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database,
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
-  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}};
-  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
+  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}, {}};
+  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_,
+          enabled_formats_};
 }
 
 std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const { return detail::FindHost(hosts, catalog); }
@@ -554,6 +555,7 @@ void SessionCatalog::Close() noexcept {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
+  std::shared_ptr<const EnabledFormats> enabled_formats;
   std::lock_guard lock(admission_);
   closed_ = true;
   {
@@ -564,6 +566,7 @@ void SessionCatalog::Close() noexcept {
   functions.swap(functions_);
   table_functions.swap(table_functions_);
   aggregates.swap(aggregates_);
+  enabled_formats.swap(enabled_formats_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
 }
@@ -575,8 +578,18 @@ FileFormatSqlHooks SessionCatalog::GetFormatHooks(std::string_view format) {
 }
 
 void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks) {
-  std::lock_guard lock(hooks_mutex_);
-  format_hooks_[std::move(format)] = std::move(hooks);
+  std::shared_ptr<const EnabledFormats> previous;
+  std::lock_guard admission(admission_);
+  auto next = std::make_shared<EnabledFormats>();
+  {
+    std::lock_guard lock(hooks_mutex_);
+    format_hooks_[std::move(format)] = std::move(hooks);
+    next->reserve(format_hooks_.size());
+    for (const auto& [name, entry] : format_hooks_) {
+      if (entry.scan) next->push_back(name);
+    }
+  }
+  if (!closed_) previous = std::exchange(enabled_formats_, std::move(next));
 }
 
 std::shared_ptr<const OpenedFiles> SessionCatalog::FindOpened(const std::string& format, const std::vector<std::string>& paths,

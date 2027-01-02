@@ -247,6 +247,99 @@ void CancelQueuedInAdmission() {
   t1.join();
   CHECK(r1.has_value() && *r1 == 1);
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+
+  // Even when every CPU and I/O worker is occupied, cancelling a queued query must complete
+  // immediately without running cleanup/destructors on the cancelling thread.
+  {
+    auto tight_rt = MakeTestRuntime({1, 1, kLimit});
+    Session tight_session(tight_rt, kLimit);
+    std::latch cpu_entered(1), io_entered(1);
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool release_workers = false;
+    auto wait_release = [&] {
+      std::unique_lock lock(gate_mu);
+      gate_cv.wait(lock, [&] { return release_workers; });
+    };
+    auto blocker = detail::RuntimeAccess::Start(
+        tight_session,
+        [&](detail::QueryState& qs, std::size_t ctx) {
+          qs.StartIO(ctx, [&] {
+            io_entered.count_down();
+            wait_release();
+          });
+          cpu_entered.count_down();
+          wait_release();
+          return detail::InvokeResult::Finished;
+        },
+        kLimit, {}, 1);
+    io_entered.wait();
+    cpu_entered.wait();
+
+    struct DestroySpy {
+      std::mutex* dtor_mu;
+      std::condition_variable* dtor_cv;
+      bool* allow_dtor;
+      std::atomic<bool>* dtor_entered;
+      std::thread::id* dtor_tid;
+      ~DestroySpy() {
+        *dtor_tid = std::this_thread::get_id();
+        dtor_entered->store(true, std::memory_order_release);
+        std::unique_lock lock(*dtor_mu);
+        dtor_cv->wait(lock, [&] { return *allow_dtor; });
+      }
+    };
+    std::mutex dtor_mu;
+    std::condition_variable dtor_cv;
+    bool allow_dtor = false;
+    std::atomic<bool> dtor_entered{false};
+    std::thread::id dtor_tid{};
+
+    CancelSource cancel_busy;
+    std::optional<ErrorCode> busy_code;
+    std::thread t_busy([&] {
+      Query q_busy = tight_session.Sql("SELECT 2");
+      busy_code = ExpectError([&] { (void)q_busy.Collect({.memory_limit = kLimit, .cancel = cancel_busy.token()}); });
+    });
+    const auto tight_ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(tight_session));
+    while (tight_ledger->waiting.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+
+    // Also queue a query whose cleanup destructor blocks until after Cancel() returns, proving
+    // cancellation stays nonblocking and runs cleanup off the cancelling thread while CPU and I/O are full.
+    CancelSource cancel_spy;
+    auto spy_query = detail::RuntimeAccess::Start(
+        detail::RuntimeAccess::Bind(tight_session),
+        [spy = std::make_shared<DestroySpy>(&dtor_mu, &dtor_cv, &allow_dtor, &dtor_entered, &dtor_tid)](
+            detail::QueryState&, std::size_t) {
+          (void)spy;
+          return detail::InvokeResult::Finished;
+        },
+        kLimit, {}, 1, {}, false, {}, SIZE_MAX, nullptr, 0, false, {}, true, cancel_spy.token());
+    while (tight_ledger->waiting.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+
+    // Both Cancel() calls return without blocking on the occupied pools or on DestroySpy's destructor.
+    const auto cancel_tid = std::this_thread::get_id();
+    cancel_busy.Cancel();
+    cancel_spy.Cancel();
+    {
+      std::lock_guard lock(dtor_mu);
+      allow_dtor = true;
+    }
+    dtor_cv.notify_all();
+    t_busy.join();
+    CHECK(busy_code == ErrorCode::Cancelled);
+    CHECK(ExpectError([&] { spy_query->Wait(); }) == ErrorCode::Cancelled);
+    CHECK(dtor_entered.load(std::memory_order_acquire));
+    CHECK(dtor_tid != cancel_tid);
+
+    {
+      std::lock_guard lock(gate_mu);
+      release_workers = true;
+    }
+    gate_cv.notify_all();
+    blocker->Wait();
+    CHECK(tight_rt->stats().active_reserved_bytes == 0 && tight_rt->stats().working_live_bytes == 0);
+  }
 }
 
 void CancelDuringStreamNext() {
