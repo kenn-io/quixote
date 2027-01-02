@@ -24,7 +24,7 @@ The other engines are in their newest releases of 29 December 2026, or of the 27
 [0.7.0 unpacks Zstd faster on a Mac](changelog.md#faster-070). On the server, 0.8.0 takes a few percent less time than 0.6.0 for ClickBench with every number
 of threads, and DuckDB takes as long as before. Most other totals changed by a few percent, and so did those of engines whose version is the same
 as before, so we do not call that a gain. What [0.7.1](changelog.md#faster-071), [0.7.2](changelog.md#faster-072), [0.8.0](changelog.md#faster-080),
-[0.9.0](changelog.md#faster-090) and [0.10.0](changelog.md#faster-0100) make faster
+[0.9.0](changelog.md#faster-090) and [0.10.1](changelog.md#faster-0101) make faster
 are mostly tables in memory, the first queries of a program, joins with a range, distinct counts, views over many files and queries with a spill directory.
 
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-light.svg#only-light)

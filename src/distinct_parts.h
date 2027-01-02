@@ -127,6 +127,8 @@ class DistinctParts {
     }
     return false;
   }
+  // Whether a context makes a pass now. For tests.
+  bool AnyIsBusy() const;
   // Instead: all rows, one block after the other, to write them to disk. No context adds any then. A row can come twice if there is
   // no memory for a lookup.
   std::optional<Rows> NextToSpill();
@@ -205,6 +207,8 @@ class DistinctParts {
   void Free(TextBlock* block);
   void Leave(TextBlock* block);
   void LeaveTexts(Block& block);
+  void TakeTextsAlong(Block& block);
+  uint64_t UnkeptTextBytes() const;
   size_t Share(size_t part) const;
   bool IsDue(size_t part, size_t waiting);
   bool TextsPileUp(size_t part, size_t waiting) const;
