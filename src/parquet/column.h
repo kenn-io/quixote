@@ -62,13 +62,17 @@ struct PageLevels {
   // Use the levels of a new page, and keep only the definitions of the events
   // to read a row for. Without lists around the leaf these are all events.
   virtual void Take() {}
-  // A page was passed by its header alone, which says how many rows it has.
-  virtual void Pass(int64_t /*rows*/) {}
+  // A page was passed, in which so many rows begin. Its header says so, or its repetition levels, and nothing else of it was looked at.
+  // `within` says that it goes on with a row of the page before.
+  virtual void Pass(int64_t /*rows*/, bool /*within*/) {}
+  int64_t to_pass = 0;      // So many rows more are not needed.
   bool taken = false;       // Whether there was a page since somebody has set this to false. It can have no value to read.
   bool whole_rows = false;  // Whether the page ends where a row does. If not, nobody knows before the next one.
   std::pmr::vector<int16_t> definitions, repetitions;
   int16_t max_def, max_rep;
   int32_t Decode(const Page&, std::span<const uint8_t> bytes, bool v2);
+  // How many rows begin in a page. `bytes` are its repetition levels.
+  std::pair<int64_t, bool> CountRows(const Page&, std::span<const uint8_t> bytes) const;
 };
 
 class NestedReader;
@@ -211,6 +215,12 @@ class ColumnReader {
   uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   bool AdvanceDecoder(size_t& quantum);
+  // How many bytes of the page are unpacked, and goes on until there are so many, or all.
+  size_t Unpacked() const;
+  bool Unpack(size_t end);
+  // If nobody may need a row of this page, unpacks the levels at its start to find out. Returns whether the page was passed, or is unpacked now.
+  bool LookAtStart();
+  bool PassPage(const Page& page, std::span<const uint8_t> start);
   void FinishDecoded();
   void CheckDictionary(const Page&) const;
   void LoadPage(Page);
@@ -236,7 +246,7 @@ class ColumnReader {
   std::shared_ptr<NestedReader> assembled_;
   int64_t nested_offset_ = 0;
   PageLevels* page_levels_ = nullptr;
-  bool dropped_ = false;
+  bool dropped_ = false, looked_ = false;  // Whether the page was dropped, and whether LookAtStart has been there.
   int32_t expected_booleans_ = -1;
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,
                      std::optional<std::span<const uint32_t>> selection = {});

@@ -297,6 +297,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
       if (!rows_left_) return true;
     }
     if (decoding_) {
+      if (page_levels_ && page_levels_->to_pass && LookAtStart()) continue;
       if (!AdvanceDecoder(decode_bytes)) return false;
       FinishDecoded();
       continue;
@@ -326,7 +327,8 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
       if (page_levels_) {
         rows_left_ -= page.num_values;
         dropped_ = true;
-        page_levels_->Pass(page.num_rows);
+        page_levels_->whole_rows = true;
+        page_levels_->Pass(page.num_rows, false);
       } else {
         page_left_ = page.num_values;
       }
@@ -337,6 +339,84 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
 
 bool ColumnReader::InPackedPage() const { return decoding_ && encoded_.type != format::PageType::DICTIONARY_PAGE; }
 
+size_t ColumnReader::Unpacked() const {
+  // The levels of a V2 page are not packed with the values.
+  const bool v2 = encoded_.type == format::PageType::DATA_PAGE_V2;
+  const size_t apart = v2 ? size_t(encoded_.repetition_bytes) + size_t(encoded_.definition_bytes) : 0;
+  return codec_ == Codec::Gzip ? apart + gzip_->produced() : codec_ == Codec::Zstd ? apart + decoder_.produced()
+       : codec_ == Codec::Brotli ? decoded_.size() - brotli_->left() : apart + block_decoder_.produced();
+}
+
+bool ColumnReader::Unpack(size_t end) {
+  bool done = false;
+  for (end = std::min(end, decoded_.size()); !done && Unpacked() < end;) {
+    size_t quantum = end - Unpacked();
+    done = AdvanceDecoder(quantum);
+  }
+  return done;
+}
+
+bool ColumnReader::LookAtStart() {
+  if (std::exchange(looked_, true) || encoded_.type == format::PageType::DICTIONARY_PAGE) return false;
+  const std::span bytes(reinterpret_cast<const uint8_t*>(decoded_.data()), decoded_.size());
+  size_t levels = encoded_.repetition_bytes;
+  bool all = false;
+  if (encoded_.type != format::PageType::DATA_PAGE_V2) {
+    uint32_t length = 0;
+    levels = sizeof(length);
+    if (bytes.size() < levels) return false;
+    all = Unpack(levels);
+    std::memcpy(&length, bytes.data(), sizeof(length));
+    levels = std::min(levels + length, bytes.size());
+    all = Unpack(levels) || all;
+  }
+  if (!PassPage(encoded_, bytes.first(levels))) {
+    if (all) FinishDecoded();
+    return all;
+  }
+  decoding_ = false;
+  decoded_ = {};
+  encoded_ = {};
+  return true;
+}
+
+bool ColumnReader::PassPage(const Page& page, std::span<const uint8_t> start) {
+  if (!page_levels_->max_rep) return false;
+  if (page.type != format::PageType::DATA_PAGE_V2) {
+    // Whoever reads all of the page finds out what is wrong with it.
+    uint32_t length = 0;
+    if (page.repetition_encoding != format::Encoding::RLE || start.size() < sizeof(length)) return false;
+    std::memcpy(&length, start.data(), sizeof(length));
+    if (length > start.size() - sizeof(length)) return false;
+    start = start.subspan(sizeof(length), length);
+  }
+  const auto [rows, within] = page_levels_->CountRows(page, start);
+  if (rows > page_levels_->to_pass) return false;
+  page_levels_->whole_rows = page.type == format::PageType::DATA_PAGE_V2 && page.num_rows < page.num_values;
+  seen_data_ = dropped_ = true;
+  rows_left_ -= page.num_values;
+  page_levels_->Pass(rows, within);
+  return true;
+}
+
+std::pair<int64_t, bool> PageLevels::CountRows(const Page& page, std::span<const uint8_t> bytes) const {
+  RleDecoder decoder;
+  decoder.Reset(bytes, std::bit_width(unsigned(max_rep)));
+  std::array<int16_t, 512> some;
+  int64_t rows = 0;
+  bool within = false;
+  for (int32_t at = 0; at < page.num_values;) {
+    const auto part = std::span(some).first(std::min<size_t>(page.num_values - at, some.size()));
+    decoder.Read(part);
+    if (!at) within = part.front() != 0;
+    uint32_t begun = 0;
+    for (const auto level : part) begun += !level;
+    rows += begun;
+    at += static_cast<int32_t>(part.size());
+  }
+  return {rows, within};
+}
+
 bool ColumnReader::UnpackStart(uint32_t rows) {
   const auto& page = encoded_;
   const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
@@ -344,23 +424,10 @@ bool ColumnReader::UnpackStart(uint32_t rows) {
   if (!decoding_ || page.type == format::PageType::DICTIONARY_PAGE || page_levels_ || type_ == Type::Boolean ||
       (!indices && (page.encoding != format::Encoding::PLAIN || physical_.fixed))) return false;
   const size_t all = decoded_.size();
-  // Levels of this kind are not packed with the values.
-  const size_t apart = v2 ? size_t(page.repetition_bytes) + size_t(page.definition_bytes) : 0;
-  const auto produced = [&] {
-    return codec_ == Codec::Gzip ? apart + gzip_->produced() : codec_ == Codec::Zstd ? apart + decoder_.produced()
-         : codec_ == Codec::Brotli ? all - brotli_->left() : apart + block_decoder_.produced();
-  };
-  bool done = false;
-  const auto unpack = [&](size_t end) {
-    for (end = std::min(end, all); !done && produced() < end;) {
-      size_t quantum = end - produced();
-      done = AdvanceDecoder(quantum);
-    }
-  };
-  size_t levels = apart;
+  size_t levels = v2 ? size_t(page.repetition_bytes) + size_t(page.definition_bytes) : 0;
   if (!v2 && nullable_) {
     if (page.definition_encoding == format::Encoding::RLE) {
-      unpack(sizeof(uint32_t));
+      Unpack(sizeof(uint32_t));
       uint32_t length = 0;
       if (all >= sizeof(length)) std::memcpy(&length, decoded_.data(), sizeof(length));
       levels = sizeof(length) + size_t{length};
@@ -370,8 +437,7 @@ bool ColumnReader::UnpackStart(uint32_t rows) {
   size_t value = kLargestValue;
   // Of texts, nobody knows how long these are. If they are more than twice as long as all on average, they end in the zeros.
   if (!indices && type_.has_byte_offsets()) value = 2 * (all / std::max(1, page.num_values) + sizeof(uint32_t));
-  unpack(levels + kHeaders + (size_t(prefix_) + rows) * value);
-  unpacked_ = done ? all : produced();
+  unpacked_ = Unpack(levels + kHeaders + (size_t(prefix_) + rows) * value) ? all : Unpacked();
   std::memset(decoded_.data() + unpacked_, 0, all - unpacked_);
   FinishDecoded();
   return true;
@@ -471,6 +537,7 @@ void ColumnReader::LoadPage(Page page) {
         block_decoder_.Begin(codec, input, output);
       }
       decoding_ = true;
+      looked_ = false;
       return;
     }
     page.data = std::move(decoded).Freeze();
@@ -663,6 +730,8 @@ void ColumnReader::FinishPage(Page page) {
   page_left_ = page.num_values;
   bool packed_levels = false;
   if (page_levels_) {
+    page_left_ = 0;
+    if (page_levels_->to_pass && !std::exchange(looked_, false) && PassPage(page, {data, v2 ? size_t(page.repetition_bytes) : page_.size()})) return;
     levels_bytes = page_levels_->Decode(page, {data, page_.size()}, v2);
     page_levels_->whole_rows = v2 && page.num_rows < page.num_values;  // See PageInput::SetRepeated().
     page_levels_->Take();

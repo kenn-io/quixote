@@ -252,9 +252,11 @@ struct NestedReader::Assembly {
       return row;
     }
     void Drop(bool all) { for (auto& step : steps) step.Drop(all ? step.end() : step.from); }
-    void Pass(int64_t rows) override {
-      if (!closed) Invalid("a Parquet page was passed inside of a row");
+    void Pass(int64_t rows, bool within) override {
+      if (closed && within) Invalid("a Parquet page continues a row that has ended");
       taken = true;
+      closed = whole_rows;
+      previous = INT16_MAX;  // Nobody knows. So the next page is not checked for what goes on behind a list that is not there.
       next_row += static_cast<uint64_t>(rows);
       // None of its rows is here. What is inside of a list goes on with the next number, since nobody knows how much of it there was.
       for (auto& step : steps) {
@@ -500,7 +502,9 @@ struct NestedReader::Assembly {
     at_least = std::max(at_least, levels.begun());
     levels.Drop(passes);
     levels.taken = false;
-    if (!reader.Prepare(input, quantum, passes && levels.closed ? static_cast<uint64_t>(end - levels.begun()) : 0)) computing = reader.decoding();
+    levels.to_pass = passes ? end - levels.begun() : 0;
+    // The header of a page does not say whether the page goes on with the row before.
+    if (!reader.Prepare(input, quantum, levels.closed ? static_cast<uint64_t>(levels.to_pass) : 0)) computing = reader.decoding();
     leaf.position += std::exchange(levels.values_passed, 0);
     return false;
   }
