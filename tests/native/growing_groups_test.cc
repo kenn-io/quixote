@@ -16,6 +16,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 #include "array_fixture.h"
 #include "batches_source.h"
@@ -604,6 +607,15 @@ void TextsThatFitStayInMemory() {
 // after that can be more as well: here are 40 counts of short texts, and for each of them both threads keep a table of 384 KiB. Then nothing waits.
 // If it did, the query would write nothing again and again.
 void ALongTextWaitsOnlyForSetsWithRows() {
+#ifndef _WIN32
+  // Each count has files of its own, 16 or more. A process on macOS may open only 256 at first.
+  rlimit files{};
+  CHECK(!getrlimit(RLIMIT_NOFILE, &files));
+  if (files.rlim_cur < 2048) {
+    files.rlim_cur = std::min<rlim_t>(2048, files.rlim_max);
+    CHECK(!setrlimit(RLIMIT_NOFILE, &files));
+  }
+#endif
   Rows rows(2, false, 60'000);
   std::string columns, counts;
   for (int c = 0; c < 40; ++c) {
