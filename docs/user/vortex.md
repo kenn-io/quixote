@@ -42,7 +42,7 @@ with SQL, returning two rows: west with 200 and east with 120.
 - **[SQL](sql.md#query-vortex-files).** Use `read_vortex('sales.vortex')`,
   `read_vortex(['a.vortex', 'b.vortex'])`, `read_vortex('directory/')`, a glob pattern
   such as `read_vortex('sales/*.vortex')`, or a string parameter, `read_vortex(?)`. A bare
-  `FROM 'sales.vortex'` invokes the Parquet reader. Python's
+  `FROM 'sales.vortex'` is an error that names `read_vortex()`. Python's
   `session.register(name, path)` and `tables={"t": path}` choose Vortex when
   every entry is a `.vortex` file, a pattern for such files, or a directory containing
   `.vortex` files and no `.parquet` files.
@@ -66,13 +66,15 @@ with SQL, returning two rows: west with 200 and east with 120.
   unsupported column such as a decimal of 256 bits, select the other columns
   explicitly.
 - **Types.** `LargeUtf8`, `LargeBinary`, and `LargeList` read back as `Utf8`,
-  `Binary`, and `List`. [Fixed-size lists](semantics.md#fixed-size-lists) read as `List`. Numeric nested columns work. The writer rejects structs,
-  lists, and maps containing strings or binary values.
+  `Binary`, and `List`. [Fixed-size lists](semantics.md#fixed-size-lists) read as `List`. Numeric nested columns work. The writer rejects lengths
+  of time, and structs, lists, and maps containing strings or binary values.
 - **Writes.** Quixote writes to a temporary file and publishes it only after the
   write succeeds. `sink_vortex` and its alias `write_vortex` refuse to replace an
   existing file unless you pass `overwrite=True`. In SQL,
   `COPY (SELECT * FROM sales) TO 'out.vortex' (FORMAT VORTEX)` replaces it, unless you add
-  `OVERWRITE false`. Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
+  `OVERWRITE false`. The file has the permissions that a
+  [Parquet file](parquet.md) would have: the usual ones if it is new, and those of the old
+  file if it replaces one. Vortex chooses its own encodings. `COPY` rejects a `COMPRESSION` option.
 
 ## What the scan can skip
 

@@ -1007,31 +1007,32 @@ void LeavesRoomForBatchesOfTheNextStep() {
     }
 }
 
-// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight.
+// The same for a join on disk with many threads. One of them makes the batches, and each row finds eight. The result takes more memory
+// than the limit, so the next step keeps as many batches as it may.
 void LeavesRoomBehindAJoinOnDisk() {
   const auto directory = MakeTestDirectory("quixote-join-room");
   enum class Where { Memory, Disk, TooLittle };
   // All rows or the error for too little memory, but never fewer rows, and nothing stays behind.
-  const auto run = [&](int columns, std::size_t kept, uint64_t kib) {
+  const auto rows_of = [](int columns, int64_t step, int64_t count) {
     Schema schema;
     for (int c = 0; c < columns; ++c) schema.fields.push_back({c ? "c" + std::to_string(c) : "k", Type::Int64, true, {}});
-    const auto rows_of = [&](int64_t step, int64_t count) {
-      std::vector<Cell> keys(count), values(count);
-      std::iota(values.begin(), values.end(), 0);
-      for (int64_t i = 0; i < count; ++i) keys[i] = i * step % 2500;
-      std::vector<std::vector<Cell>> cells(columns, values);
-      cells[0] = std::move(keys);
-      return Table::FromBatches(schema, {FixtureBatch(schema, cells)});
-    };
+    std::vector<Cell> keys(count), values(count);
+    std::iota(values.begin(), values.end(), 0);
+    for (int64_t i = 0; i < count; ++i) keys[i] = i * step % 2500;
+    std::vector<std::vector<Cell>> cells(columns, values);
+    cells[0] = std::move(keys);
+    return Table::FromBatches(schema, {FixtureBatch(schema, cells)});
+  };
+  const auto run = [&](const Table& probe, const Table& build, std::size_t kept, uint64_t kib) {
     auto runtime = MakeTestRuntime({128, 1, 64 << 20, directory});
     bool enough = true;
     {
       Session session(runtime, kib << 10);
       uint64_t rows = 0;
       try {
-        QueryAccess::StartSink(session.FromTable(rows_of(7, 10000)).Join(session.FromTable(rows_of(1, 20000)), {"k"}, {"k"}),
+        QueryAccess::StartSink(session.FromTable(probe).Join(session.FromTable(build), {"k"}, {"k"}),
             [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(kept, rows); }, 1).Finish();
-        CHECK(rows == 80000);
+        CHECK(rows == 8 * probe.num_rows());
       } catch (const EngineError& error) {
         CHECK(error.code() == ErrorCode::ResourceLimit);
         enough = false;
@@ -1039,18 +1040,34 @@ void LeavesRoomBehindAJoinOnDisk() {
     }
     const auto stats = runtime->stats();
     CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
-    return !enough ? Where::TooLittle : stats.total_spilled_bytes ? Where::Disk : Where::Memory;
+    const auto where = !enough ? Where::TooLittle : stats.total_spilled_bytes ? Where::Disk : Where::Memory;
+    // If a check fails, these lines say what each join did.
+    std::fprintf(stderr, "  %zu columns, %llu rows, %zu batches kept, %llu KiB: %s\n", probe.schema().fields.size(),
+                 static_cast<unsigned long long>(probe.num_rows()), kept, static_cast<unsigned long long>(kib),
+                 where == Where::Memory ? "in memory" : where == Where::Disk ? "on disk" : "too little memory");
+    return where;
   };
-  CHECK(run(8, 127, 2400) == Where::Disk);
+  const auto build = rows_of(8, 1, 20000), probe = rows_of(8, 7, 4000), one_row = rows_of(8, 7, 1);
+  CHECK(run(probe, build, 127, 2400) == Where::Disk);
   // The smallest limits with which it stays in memory leave the least room: 24 KiB for each thread. They differ by a few KiB
-  // between systems. If many threads are interrupted at the same time, one of these limits can be too small.
+  // between systems. The join decides before it reads the left side, so one row is enough to find them. If many threads are
+  // interrupted at the same time, one of these limits can be too small.
   uint64_t kib = 3008;
-  while (kib < 4096 && run(8, 127, kib) != Where::Memory) kib += 16;
-  CHECK(kib > 3008 && kib < 4096);
-  CHECK(run(8, 127, 8192) == Where::Memory);
+  while (kib < 4096 && run(one_row, build, 127, kib) != Where::Memory) kib += 32;
+  CHECK(kib > 3008);
+  while (kib < 4096 && run(probe, build, 127, kib) != Where::Memory) kib += 32;
+  CHECK(kib < 4096);
+  CHECK(run(probe, build, 127, 8192) == Where::Memory);
   // Without any row, a batch of 24 columns takes 3 KiB. The next step keeps so many that this is more than an eighth
-  // of the limit.
-  CHECK(run(12, 180, 2400) == Where::Disk);
+  // of the limit. The join has room for two for each thread: one that waits for its turn, and one in the next step. With TBB all
+  // threads have one that waits, so the next step gets no more than one for each. With the plain pool fewer wait, and it takes
+  // more in the next step to need that room.
+#ifdef QUIXOTE_TEST_TBB
+  constexpr std::size_t many = 127;
+#else
+  constexpr std::size_t many = 175;
+#endif
+  CHECK(run(rows_of(12, 7, 4000), rows_of(12, 1, 20000), many, 2400) == Where::Disk);
   std::filesystem::remove(directory);
 }
 

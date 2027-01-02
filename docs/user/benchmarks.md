@@ -14,15 +14,17 @@ These are the versions of Quixote on this page. We measure a machine again when 
 
 | Machine | TPC-H | ClickBench |
 | --- | --- | --- |
-| Server | 0.8.0, and 0.6.0 in first runs | 0.6.0 |
+| Server | 0.8.0 | 0.8.0, and 0.6.0 in first runs |
 | Mini-PC | 0.8.0, and 0.6.0 at SF 100 | 0.8.0 |
 | Laptop | 0.7.2 | 0.7.2 |
 
 The other engines are in their newest releases of 29 December 2026, or of the 27th beside Quixote 0.6.0.
 
 **Later releases changed little here.** On the laptop, 0.7.2 takes less time than 0.6.0 for TPC-H on V1 files, because
-[0.7.0 unpacks Zstd faster on a Mac](changelog.md#faster-070). Most other totals changed by a few percent, and so did those of engines whose version is the same
-as before, so we do not call that a gain. What [0.7.1](changelog.md#faster-071), [0.7.2](changelog.md#faster-072) and [0.8.0](changelog.md#faster-080) make faster
+[0.7.0 unpacks Zstd faster on a Mac](changelog.md#faster-070). On the server, 0.8.0 takes a few percent less time than 0.6.0 for ClickBench with every number
+of threads, and DuckDB takes as long as before. Most other totals changed by a few percent, and so did those of engines whose version is the same
+as before, so we do not call that a gain. What [0.7.1](changelog.md#faster-071), [0.7.2](changelog.md#faster-072), [0.8.0](changelog.md#faster-080),
+[0.9.0](changelog.md#faster-090) and [0.10.0](changelog.md#faster-0100) make faster
 are mostly tables in memory, the first queries of a program, joins with a range, distinct counts, views over many files and queries with a spill directory.
 
 ![Total time on the server with 64 threads, on TPC-H SF 100 and on ClickBench, for each engine and both sets of files](assets/totals-on-the-server-light.svg#only-light)
@@ -45,15 +47,16 @@ All tables: [server](benchmarks-details.md#tpc-h-sf-100-on-a-server), [mini-PC](
 
 ## ClickBench
 
-Here it is close, and ClickHouse wins on some machines.
+Here it is close, and who is ahead depends on the machine and the number of threads.
 
 ![ClickBench: how much less time the faster one of Quixote and ClickHouse takes, on three machines](assets/clickbench-by-machine-light.svg#only-light)
 ![ClickBench: how much less time the faster one of Quixote and ClickHouse takes, on three machines](assets/clickbench-by-machine-dark.svg#only-dark)
 
 ClickHouse is ahead on the laptop. In a warm session with the V1 files it takes <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 clickhouse-local -->5.44 s<!-- /benchmarks --> there, and Quixote SQL <!-- benchmarks: time clickbench/m5max/warm-session/v1 18 quixote-sql-open -->6.21 s<!-- /benchmarks -->.
-ClickHouse is also ahead on the server with 8 and 16 threads. If each query runs in a new process, the two are about even on the server. DuckDB and DataFusion take longer than both on every machine.
+On the server, ClickHouse is ahead with 8 threads. With 16 the two are about even, and with 32 and 64 Quixote is ahead. If each query runs in a
+new process, they are about even with 64 threads, too. DuckDB and DataFusion take longer than both on every machine.
 
-Even where Quixote has the lower total, on the server with 64 threads, ClickHouse is the fastest engine at <!-- benchmarks: wins clickbench/epyc-7763/warm-session/v1 64 clickhouse-local -->10<!-- /benchmarks --> of the 43 queries on V1 files. [Which ones](benchmarks-details.md#clickbench-on-a-server).
+Even where Quixote has the lower total, on the server with 64 threads, ClickHouse is the fastest engine at <!-- benchmarks: wins clickbench/epyc-7763/warm-session/v1 64 clickhouse-local -->9<!-- /benchmarks --> of the 43 queries on V1 files. [Which ones](benchmarks-details.md#clickbench-on-a-server).
 
 These are not the official ClickBench files, so do not compare times with the public table.
 
@@ -62,7 +65,7 @@ All tables: [server](benchmarks-details.md#clickbench-on-a-server), [mini-PC](be
 
 ## What else to know
 
-- **First runs.** With a new process for each query, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.25 times as long as<!-- /benchmarks --> Quixote SQL on TPC-H (server, V1). [More](benchmarks-details.md#what-a-first-run-adds).
+- **First runs.** With a new process for each query, DuckDB 2.0.1 takes <!-- benchmarks: ratio tpch-100/epyc-7763/first-run/v1 64 duckdb-metadata-cache quixote-sql-open -->2.40 times as long as<!-- /benchmarks --> Quixote SQL on TPC-H (server, V1). [More](benchmarks-details.md#what-a-first-run-adds).
 - **Settings.** Engines run with their defaults. We change one only if the whole suite gets faster. No engine may reuse a result.
   [All settings](benchmarks-details.md#settings).
 - **Builds.** Quixote is the package from PyPI. Only the times of 0.6.0 on the server and the mini-PC are from a build of our own, within 3% of the package on the server.

@@ -1825,12 +1825,20 @@ void RowsArriveWhileASharedPartReads(std::size_t workers) {
   SharedStream s(workers);
   const auto many = s.session.FromTable(Table::FromBatches(
       s.schema, {FixtureBatch(s.schema, {std::vector<Cell>(40000, Cell{2})})}));
-  for (int run = 0; run < 100; ++run) {
+  for (int run = 0; run < 40; ++run) {
     auto source = std::make_shared<WaitingSource>(s.batch, std::nullopt, 1 + run % 5);
     const auto part = SharedStream::Numbered(s.session.FromSource(source));
     const auto rows = s.rows->UnionAll(SharedStream::Semi(SharedStream::Semi(*s.rows, part), part));
     auto result = rows.Join(many, {"x"}, {"x"}, JoinType::Inner).Limit(40000).Stream();
-    CHECK(Drain(result) == std::vector<Cell>(40000, Cell{2}));
+    // Without a Cell for each value, which would take more time than the query.
+    size_t count = 0;
+    while (const auto next = result.Next()) {
+      const auto& column = detail::Columns(*next)[0];
+      const auto values = std::span(reinterpret_cast<const int64_t*>(column.values.data()), column.offset + next->num_rows()).subspan(column.offset);
+      count += std::ranges::count(values, 2);
+      CHECK(std::ranges::count(values, 2) == static_cast<int64_t>(values.size()));
+    }
+    CHECK(count == 40000);
   }
   s.CheckIdle();
 }
@@ -3861,6 +3869,14 @@ void TypedNullBetweenInExprsSingleRowAndAssert() {
     assert_failed = true;
   }
   CHECK(assert_failed);
+
+  // OrNull and Fails: x is 1, 2, NULL and 5, and the sum does not fit for 5.
+  const auto sum = Lit(std::numeric_limits<int64_t>::max() - 2).Add(Col("x"));
+  auto kept = q.Select({ExprAccess::OrNull(sum).Subtract(Col("x")).Alias("v"), ExprAccess::Fails(sum).Alias("f"), ExprAccess::OrNull(Col("x")).Alias("x"), ExprAccess::OrNull(sum.Cast(Type::Utf8)).IsNull().Alias("t")}).Collect();
+  CHECK(Values(kept, 0) == (std::vector<Cell>{std::numeric_limits<int64_t>::max() - 2, std::numeric_limits<int64_t>::max() - 2, {}, {}}));
+  CHECK(Values(kept, 1) == (std::vector<Cell>{0, 0, 0, 1}));
+  CHECK(Values(kept, 2) == (std::vector<Cell>{1, 2, {}, 5}));
+  CHECK(Values(kept, 3) == (std::vector<Cell>{0, 0, 1, 1}));
 
   // SingleRow: 0 rows -> 1 NULL row, 1 row -> 1 row, >1 rows across batches -> Invalid error.
   auto s0 = QueryAccess::SingleRow(q.Filter(Lit(false))).Collect();

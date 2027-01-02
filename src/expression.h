@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <functional>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -48,6 +49,7 @@ enum class Op {
   Between,
   InExprs,
   Assert,
+  OrNull, Fails,  // the operand, which is null on a row on which it fails, and whether it fails there
   // A column that the files have and that cannot be read. The query fails if it computes this. Until then nothing can go
   // wrong with it, so it is pruned like any other column, and filters pass it.
   Unreadable,
@@ -160,6 +162,7 @@ enum class Op {
   ParseBlob,
   FormatBlob,
   DecodeUtf8,
+  FormatNested,  // a list, struct or map as text
   ParseBoolean,
   CountDistinct,
   SumDistinct,
@@ -294,6 +297,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatDecimal:
     case Op::ParseBlob:
     case Op::FormatBlob:
+    case Op::FormatNested:
     case Op::Lower:
     case Op::Upper:
     case Op::LPad:
@@ -323,6 +327,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseBoolean:
     case Op::ParseBlob:
     case Op::FormatBlob:
+    case Op::FormatNested:
     case Op::DecodeUtf8:
     case Op::DateAddDays:
     case Op::DateTrunc:
@@ -464,6 +469,8 @@ struct ExprAccess {
   // Expr::Round, where a number exactly in the middle goes to the even digit.
   static Expr RoundEven(const Expr& value, int32_t digits) { return Make({Op::RoundEven, {}, digits, Type::Int64, value.node_}); }
   static Expr Assert(Expr condition, std::string message);
+  static Expr OrNull(Expr value) { return Make({.op = Op::OrNull, .left = value.node_}); }
+  static Expr Fails(Expr value) { return Make({.op = Op::Fails, .type = Type::Boolean, .left = value.node_}); }
   static Expr Unreadable(Type type, std::string message) { return Make({Op::Unreadable, std::move(message), 0, std::move(type)}); }
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   // One of the operators that take any number of values, as a balanced tree of two each.
@@ -653,9 +660,13 @@ struct BoundPlan {
 BoundPlan BindInput(const Schema& schema);
 // Says that `fields` has no `name`. For the second copy of a key, which a join by a shared key does not give, it says what to write.
 [[noreturn]] void ThrowUnknown(std::string message, std::span<const Field> fields, const std::string& name);
+// Whether an expression has an aggregate, such as a sum, in it.
+bool ContainsReduction(const ExprNode& node);
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates);
 inline BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) { return BindFilter(input, std::span(&predicate, 1)); }
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
+// Whether a cast of SQL writes a list, a struct or a map as a text, also one inside of another value.
+bool CastWritesNested(const Type& from, const Type& to);
 // Whether two bound expressions compute the same value. Membership lists and
 // regular expressions compare by identity, so equal ones can compare unequal.
 bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_ptr<const BoundExpr>&);
@@ -699,8 +710,16 @@ BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
 bool CanFailOnAnyRow(const BoundExpr&, Overflow overflow = Overflow::Fails);
 // The largest value, without its sign, that an integer expression can have by its types and literals.
 Int128 LargestInteger(const BoundExpr&);
+// Whether the expression has no more than `room` nodes, where a shared one counts each time. A pass that puts expressions
+// in place of columns needs a limit: each of some nested selects can use a column twice.
+bool IsShort(const BoundExpr&, int& room);
 // Whether an integer can overflow in the expression, and whether that is all that can go wrong.
 bool MayOverflow(const BoundExpr&);
+// The least and the greatest value that a column has, or nothing if that is not known for sure.
+using ColumnBounds = std::function<std::optional<std::pair<int64_t, int64_t>>(size_t column)>;
+// The same if the columns have such bounds, and those of an integer that the expression gives. Not for unsigned ones.
+bool MayOverflow(const BoundExpr&, const ColumnBounds&);
+std::optional<std::pair<int64_t, int64_t>> BoundsOf(const BoundExpr&, const ColumnBounds&);
 inline bool OnlyOverflows(const BoundExpr& e) { return MayOverflow(e) && !CanFailOnAnyRow(e, Overflow::MayHide); }
 // Whether a part of the expression makes the list of a series. Such a list can need any amount of memory, so a CASE has it
 // computed only for the rows that take it.
@@ -744,6 +763,9 @@ struct ScanProjection {
   std::vector<size_t> coded_text;
   // Bitmask of stage output columns whose downstream consumer accepts dictionary-encoded text.
   uint64_t accepts_coded_text = 0;
+  // See OutputState::gathers_text. And the physical columns of those which no other slot needs as text.
+  std::vector<bool> gathers_text;
+  std::vector<size_t> gathered_text;
   // Those of them whose filter slots may have the numbers too, because all conditions on them can do with these.
   std::vector<size_t> coded_filters;
   // Physical columns whose output slots only COUNT reads. It needs to know where they are NULL, and not their values. A
@@ -770,6 +792,10 @@ struct ScanProjection {
   // So many of the rows are in memory at once in the next stage, and it cannot do with fewer. To work on them it takes as much
   // again, and so many bytes.
   uint64_t consumer_rows = 0, consumer_bytes = 0;
+  // Each batch goes to another stage on its own, which costs a few microseconds and wakes threads. So a scan can copy small ones
+  // into one. If that stage can keep them, this is how many tables of the query share the memory for such copies, or 0.
+  bool hands_on = false;
+  uint32_t kept_tables = 0;
   // The consumer takes the rows before this one, in the order of the file.
   uint64_t end_row = UINT64_MAX;
   // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The

@@ -70,7 +70,15 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   must not get shorter or change meanwhile. If it gets shorter, the operating system ends
   the program with a bus error (`SIGBUS`), in Quixote as in PyArrow itself.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
-  column and `.alias("name")` to name an output.
+  column. A keyword names an output, as in `select("city", total=qe.col("fare") + qe.col("tip"))`,
+  and so does `.alias("total")`. `agg()` takes names in the same way.
+- Use `with_columns(total=qe.col("fare") + qe.col("tip"))` to keep all columns and add one.
+  If there is a column of this name already, the new one takes its place. `drop("tip")`
+  leaves a column out.
+- Use `qe.count_rows()` to count rows, and `head()` for the first five.
+  `qe.col("fare").between(10, 20)` includes both ends.
+- Sort by names, with `descending=True` for all of them or a list such as `descending=[True, False]`.
+  Or give a key its own direction: `sort(qe.SortKey("fare", descending=True), "city")`.
 - Build typed literals with `qe.lit()` or typed helpers. `qe.lit()` maps Python
   `int` to Int64, `float` to Float64, `bool` to Boolean, `str` to Utf8, `bytes` to Binary,
   `datetime.date` to Date32, `datetime.time` to Time64 in microseconds,
@@ -115,8 +123,13 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `arg_max("price")` and `arg_min("price")`. See [Aggregates](semantics.md#aggregates).
 - Read `query.schema` (and `query.schema.names`) or call `query.explain()` to
   inspect a plan before execution. Call `collect()`, `to_arrow()`, `to_polars()`
-  or `stream()` to read results. Use `sink_parquet(path)` or
+  or `stream()` to read results, or `collect().rows()` for
+  [Python values](#read-rows-as-python-values). Use `sink_parquet(path)` or
   `write_parquet(path)` to write them to a file.
+- Print a collected `Result` to look at it. `print(result)` shows its first ten rows under
+  the names and types of the columns, and how many rows there are. Long values are cut, and so
+  are the columns that do not fit on a line of 120 characters. `repr(result)` is the same text,
+  so a log that has the result in it has data of these rows, too.
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.
@@ -135,6 +148,22 @@ Pass `memory_limit` to `collect()`, `to_arrow()`, `to_polars()` or `stream()`
 to override the session's query budget. Byte limits accept integers or strings
 such as `"64 MiB"`. Set `max_contexts=1` to run with one execution context.
 
+## Read rows as Python values
+
+For a few rows you need neither PyArrow nor Polars:
+
+```python
+--8<-- "examples/rows.py"
+```
+
+Each row is a tuple. A null is `None`, and the other values are those of Python, such as `Decimal`,
+`date`, `datetime`, `timedelta` and `bytes`. A list stays a list, a struct is a `dict`, and a map is a
+list of pairs. For many rows use `to_arrow()` or `to_polars()`: here every value becomes an object of
+its own, which takes more time and memory.
+
+Python's times have no nanoseconds, so a time that has some is an error. Cast the column to
+microseconds first, as in `.cast(qe.Type.timestamp("us"))`, or use Arrow.
+
 ## Runtimes, sessions and limits
 
 Importing `quixote` does not start any worker threads. The first top-level call
@@ -150,7 +179,9 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits. A query that is alone can get up to half
+  all of it while they run. A stream that you do not read at the moment
+  [lends what it does not use](adbc.md#several-open-cursors) to other queries. A query that is
+  alone can get up to half
 
 **A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
 that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of
@@ -255,17 +286,22 @@ Two values cost more than they seem to:
 
 - **A small limit makes queries slower than none.** Keep at least 32 MiB for each
   thread. With 1 MiB for all of them, queries take more than half as long again.
-- **Zero can end the process in a small container.** The C library then holds back
-  some of what queries have freed, no limit counts that, and the system stops a
-  process that exceeds the memory of its container.
+- **With zero, each query gets its memory from the system again.** That makes short
+  queries slower: a join of 30 ms can take twice as long. Use zero if the memory
+  matters more, such as for a process that runs few queries beside others. While
+  queries run, the runtime still uses up to 4 MiB for each thread again.
+
+In both cases the C library can keep small pieces of memory, in our tests up to
+250 MiB with 64 threads.
 
 The runtime reserves addresses for this memory, far more than it can ever use:
 16 TiB with 64 threads and a `memory_limit` of 64 GiB, and never more than 32 TiB.
 No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
 column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
-instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
+instead (`RSS` or `RES`).
 If the program crashes, neither these addresses nor the rows in them are in its
-core dump on Linux.
+core dump on Linux. Small blocks of query data and the data of your own program
+still can be, so treat a dump as if it had your rows.
 
 ## Match rows by time
 

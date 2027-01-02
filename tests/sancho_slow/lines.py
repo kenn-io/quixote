@@ -12,6 +12,15 @@ def end_of_time(time, clock: Type) -> int:
     return time if clock.name == "instant" else zones.end(clock.zone, zones.checked(time))
 
 
+def known_at(time, clock: Type, period: tuple[int, int, str] | None) -> int:
+    """When a row is known, apart from the delay of its table: at the end of its time, or if that begins a period, at the end of the last day of this."""
+    if period is None:
+        return end_of_time(time, clock)
+    months, days, zone = period
+    first = time if clock.name == "date" else zones.local(zone, time)[0]
+    return zones.end(zone, zones.checked(add_months(first, months) + days - 1))
+
+
 # Rows of another table (6.1)
 
 CUTS = {
@@ -37,12 +46,19 @@ def cut_rows(rows: list, bounds: list[tuple], time, known_at) -> list:
     return kept
 
 
-def valid_row(rows: list, bounds: list[tuple], time, known_at, most: int | None):
-    """The last row up to the beginning of a cut, of those that all its other bounds keep, or None. `rows` are in their order, and at most `most` nanoseconds old then."""
+def has_no_range(bounds: list[tuple]) -> bool:
+    """Whether a cut has a bound that is missing, or ends before it starts. Then it keeps no row, also none that was valid before."""
     given = dict(bounds)
     begins, ends = given.get("from", given.get("after")), given.get("through", given.get("before"))
-    if None in given.values() or ends is not None and compare(ends, begins) < 0:
+    return None in given.values() or begins is not None and ends is not None and compare(ends, begins) < 0
+
+
+def valid_row(rows: list, bounds: list[tuple], time, known_at, most: int | None):
+    """The last row up to the beginning of a cut, of those that all its other bounds keep, or None. `rows` are in their order, and at most `most` nanoseconds old then."""
+    if has_no_range(bounds):
         return None
+    given = dict(bounds)
+    begins = given.get("from", given.get("after"))
     others = [(word, value) for word, value in bounds if word not in ("from", "after")]
     there = [row for row in cut_rows(rows, others, time, known_at) if time(row) is not None and compare(time(row), begins) <= 0]
     return there[-1] if there and (most is None or begins - time(there[-1]) <= most) else None

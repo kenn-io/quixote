@@ -121,7 +121,7 @@ class Anywhere:
         with self.among({others or "": columns}):
             after = ")"
             exact = self.exact[id(columns)] if kind == "float" else []
-            name = self.pick(["min", "max", "first", "last", "arg_min", "arg_max", *(["count", "sum", "mean", "mean"] if kind == "duration" else ["count", "sum", "sum", "sum"] if kind in ("int", "decimal") else ["count", "sum", "sum", "mean", "mean"] if exact else [])])
+            name = self.pick(["min", "max", "first", "last", "arg_min", "arg_max", *(["any", "every"] * 2 if kind == "bool" else []), *(["count", "sum", "mean", "mean"] if kind == "duration" else ["count", "sum", "sum", "sum"] if kind in ("int", "decimal") else ["count", "sum", "sum", "mean", "mean"] if exact else [])])
             if kind in ("bool", "float") and self.one_in(4):
                 before, self.adding = self.adding, False
                 small, some = ([f"{others}.{column}" if others else column for column in numbers] for numbers in self.numbers[id(columns)])
@@ -136,7 +136,8 @@ class Anywhere:
             window = self.pick(WINDOWS) if self.keys is None and not others or self.one_in(8) else ""
             within = f" within {in_brackets([self.value(self.pick(['text', 'text', 'int', 'instant'])) for _ in range(self.pick([1, 1, 2]))]) if not self.one_in(6) else 'all'}" if self.one_in(5 if not others else 12) else ""
             where = f" where {self.value('bool')}" if self.one_in(4) else ""
-        return f"{name}({window}{', '.join(arguments)}{within}{where}{after}"
+            distinct = "distinct " if name == "count" and self.one_in(2) else ""
+        return f"{name}({distinct}{window}{', '.join(arguments)}{within}{where}{after}"
 
     def columns_of(self, many: str, kind: str | None = None):
         """Of what `many` has written, all columns or those of a type."""

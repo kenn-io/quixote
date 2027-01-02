@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "batch.h"
+#include "decimal.h"
 #include "stack_guard.h"
 #include "string_ops_view.h"
 #include "table_input.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -257,7 +259,7 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
         ValidateRequired(f.type.fields()[i], c.children->columns[i], begin, stop-begin);
     }
   };
-  if (!c.children) {
+  if (!c.children || !f.type.is_nested()) {
     // Nothing below depends on where a null is, so 64 rows take one step.
     const auto* bits = reinterpret_cast<const uint8_t*>(c.validity.data());
     auto row = start;
@@ -338,13 +340,13 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Timestamp:
     case TypeId::kTime64:
     case TypeId::kDuration:
-    case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
+    case TypeId::Int64: bytes = CheckedSize(end, 8); break;
     case TypeId::UInt32:
     case TypeId::Float32:
     case TypeId::Int32:
     case TypeId::kTime32:
-    case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
-    case TypeId::Decimal128: bytes = CheckedSize(static_cast<std::size_t>(end), column.value_width ? column.value_width : 16); break;
+    case TypeId::Date32: bytes = CheckedSize(end, 4); break;
+    case TypeId::Decimal128: bytes = CheckedSize(end, column.value_width ? column.value_width : 16); break;
     case TypeId::kLargeUtf8:
     case TypeId::kLargeBinary:
     case TypeId::Binary:
@@ -354,7 +356,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
         if (!sink) throw EngineError(ErrorCode::Internal, "private dictionary keys cannot be published");
         if (column.children->type != field.type || column.children->columns.size() != 1)
           throw EngineError(ErrorCode::Invalid, "dictionary column differs from schema");
-        bytes = CheckedSize(static_cast<std::size_t>(end), sizeof(uint32_t));
+        bytes = CheckedSize(end, sizeof(uint32_t));
         break;
       }
       if (column.offset_width != field.type.offset_width())
@@ -362,12 +364,14 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
       if (!rows && !end && !column.offsets.size()) break;
       if (column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
         throw EngineError(ErrorCode::Invalid, "truncated UTF-8 offsets");
-      bytes = check_offsets ? ValidateOffsets(column, end, false) : StringOffset(column, end);
+      const int64_t text_bytes = check_offsets ? ValidateOffsets(column, end, false) : StringOffset(column, end);
+      if (text_bytes < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 offset");
+      bytes = CheckedSize(static_cast<uint64_t>(text_bytes));
       break;
     }
-    case TypeId::Int8: case TypeId::UInt8: bytes = end; break;
+    case TypeId::Int8: case TypeId::UInt8: bytes = CheckedSize(end); break;
     case TypeId::Int16: case TypeId::UInt16: bytes = CheckedSize(end, 2); break;
-    case TypeId::Boolean: bytes = bitmap_size; break;
+    case TypeId::Boolean: bytes = CheckedSize(bitmap_size); break;
     default: throw EngineError(ErrorCode::Type, "unsupported column type");
   }
   if (column.values.size() < bytes ||
@@ -578,6 +582,34 @@ DictCanonicalizer::StepResult DictCanonicalizer::Step(size_t context) {
       ? StepResult::Done : StepResult::Waiting;
 }
 
+namespace {
+// Copies numbers that fit into the other width, from any address. Compilers make vector code of a loop with a constant number of steps, if
+// they know that a store changes no number that is still to be read.
+template <class From, class To>
+void CopyNumbers(const std::byte* __restrict from, size_t count, To* __restrict to) {
+  constexpr size_t kBlock = 64;
+  const auto copy = [&](size_t i) {
+    From number;
+    std::memcpy(&number, from + i * sizeof(From), sizeof(From));
+    to[i] = static_cast<To>(number);
+  };
+  size_t i = 0;
+  for (; count - i >= kBlock; i += kBlock)
+    for (size_t k = 0; k < kBlock; ++k) copy(i + k);
+  for (; i < count; ++i) copy(i);
+}
+}  // namespace
+
+std::shared_ptr<const TextEntries> TextEntries::Make(const std::shared_ptr<QueryBudget>& budget, const std::byte* numbers, uint64_t rows,
+                                                     std::shared_ptr<const NestedColumns> dictionary) {
+  const auto width = WidthFor(dictionary->length);
+  auto narrow = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
+  if (width == 1) CopyNumbers<uint32_t>(numbers, rows, reinterpret_cast<uint8_t*>(narrow.data()));
+  else CopyNumbers<uint32_t>(numbers, rows, reinterpret_cast<uint16_t*>(narrow.data()));
+  // Not allocated through the resource of the dictionary, which can be that of a query that has ended.
+  return std::make_shared<const TextEntries>(budget->state()->ledger, std::move(narrow).Freeze(), width, rows, std::move(dictionary));
+}
+
 struct BatchData {
   BatchData(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
             uint64_t rows, std::span<const Column> source)
@@ -781,7 +813,9 @@ Batch MakeProjectedBatch(const std::shared_ptr<QueryBudget>& budget, const Schem
 std::span<const Column> Columns(const Batch& batch) { return BatchAccess::Get(batch).columns; }
 namespace {
 bool Charged(const Column& column, const auto& budget) {
+  const auto* entries = TextEntriesOf(column);
   return column.values.ChargedTo(budget) && column.validity.ChargedTo(budget) && column.offsets.ChargedTo(budget) &&
+         (!entries || entries->numbers.ChargedTo(budget)) &&
          (!column.children || std::ranges::all_of(column.children->columns, [&](const Column& c) { return Charged(c, budget); }));
 }
 }  // namespace
@@ -794,8 +828,10 @@ uint64_t OwnedBytes(const Column& column, const QueryBudget& budget) {
   uint64_t bytes = 0;
   for (const auto* buffer : {&column.values, &column.validity, &column.offsets})
     if (!buffer->shared() && buffer->ChargedTo(budget)) bytes += buffer->capacity();
-  if (column.children.use_count() == 1)
+  if (column.children.use_count() == 1) {
     for (const auto& child : column.children->columns) bytes += OwnedBytes(child, budget);
+    if (const auto* entries = TextEntriesOf(column); entries && entries->numbers.ChargedTo(budget)) bytes += entries->numbers.capacity();
+  }
   return bytes;
 }
 uint64_t OwnedBytes(const Batch& batch, const QueryBudget& budget) {
@@ -829,6 +865,9 @@ TableInputLease::TableInputLease(std::shared_ptr<MemoryLedger> ledger, Table inp
         if (owner.first) owners.push_back(owner);
       }
       if (column.children) for (const auto& c : column.children->columns) self(self, c);
+      // Without the dictionary, which is smaller and belongs to many batches.
+      if (const auto* entries = TextEntriesOf(column))
+        if (const auto owner = entries->numbers.ForeignOwner(ledger_.get()); owner.first) owners.push_back(owner);
     };
     for (const auto& col : Columns(batch)) visit(visit, col);
     std::sort(owners.begin(), owners.end(), [](const auto& a, const auto& b) {
@@ -850,8 +889,248 @@ TableInputLease::~TableInputLease() {
   ledger_->counters.imported_logical_bytes -= imported_;
 }
 
+namespace {
+// Whether the entries have the text that the rows have. Only for builds with checks: it reads all of it.
+[[maybe_unused]] bool EntriesFit(const Column& column, uint64_t rows) {
+  if (!TextEntriesOf(column)) return true;
+  const auto& entries = *TextEntriesOf(column);
+  if (entries.numbers.size() < (column.offset + rows) * entries.width) return false;
+  for (uint64_t row = 0; row < rows; ++row) {
+    const auto text = StringAt(column, row);
+    const auto number = entries.Number(column.offset + row);
+    if (text && (number >= entries.dictionary->length || StringAt(entries.dictionary->columns.front(), number) != text)) return false;
+  }
+  return true;
+}
+
+bool PaysAsNumbers(const QueryBudget& budget, const Column& column, uint64_t rows, size_t threads) {
+  const auto* entries = TextEntriesOf(column);
+  if (!entries || !TextEntries::Pays(entries->dictionary->length, std::max(rows, entries->dictionary_rows / threads))) return false;
+  // The texts take no room in the query, because they stay in the table. So they have to do where all threads together
+  // would need more than a sixteenth of the limit for one column of numbers, or where the query needs its memory already.
+  const auto& memory = *budget.state();
+  return (column.offset + rows) * sizeof(uint32_t) <= memory.limit / threads / 16 && memory.Used() <= memory.limit / 2;
+}
+
+// The column as the readers of group keys want it: see Dictionary in utf8.h. The dictionary stays that of the table.
+Column Numbers(const std::shared_ptr<QueryBudget>& budget, const Column& column, Buffer validity, uint64_t rows) {
+  const auto& entries = *TextEntriesOf(column);
+  auto wide = MutableBuffer::Allocate(budget, CheckedSize(column.offset + rows, sizeof(uint32_t)));
+  auto* out = reinterpret_cast<uint32_t*>(wide.data()) + column.offset;
+  const auto* numbers = entries.numbers.data() + column.offset * entries.width;
+  if (entries.width == 1) CopyNumbers<uint8_t>(numbers, rows, out);
+  else CopyNumbers<uint16_t>(numbers, rows, out);
+  Column result(std::move(wide).Freeze(), std::move(validity), column.offset);
+  result.children = entries.dictionary;
+  return result;
+}
+}  // namespace
+
+StoredNumbers::~StoredNumbers() { if (budget_) budget_->RemoveSpare(this); }
+
+void StoredNumbers::Close() noexcept {
+  if (budget_) budget_->RemoveSpare(this);
+  budget_.reset();
+  for (const auto& entries : made_) entries->open = false;
+  made_.clear();
+}
+
+void StoredNumbers::GiveBack() noexcept {
+  std::lock_guard lock(mutex_);
+  gave_back_ = true;
+  for (const auto& entries : made_) entries->Settle(0);
+  made_.clear();
+  columns_.clear();
+}
+
+std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<QueryBudget>& budget, size_t column, const std::byte* numbers, uint64_t rows,
+                                                       const std::shared_ptr<const NestedColumns>& given) {
+  if (!rows || given->length > TextEntries::kMost) return {};
+  return Keep(budget, [&] { auto common = Common(budget, column, given);
+    return common ? TextEntries::Make(budget, numbers, rows, std::move(common)) : nullptr;
+  });
+}
+
+std::shared_ptr<const TextEntries> StoredNumbers::Keep(const std::shared_ptr<QueryBudget>& budget,
+                                                       const std::function<std::shared_ptr<const TextEntries>()>& make) {
+  {
+    std::lock_guard lock(mutex_);
+    if (gave_back_) return {};
+  }
+  std::shared_ptr<const TextEntries> entries;
+  try {
+    entries = make();
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    GiveBack();  // The texts alone have to do, and can need what the others have.
+  }
+  if (!entries) return {};
+  entries->open = true;
+  bool first = false;
+  {
+    std::lock_guard lock(mutex_);
+    if (gave_back_) return {};
+    made_.push_back(entries);
+    first = !std::exchange(budget_, budget->state());
+  }
+  if (first) budget->state()->AddSpare(this, [](void* self) noexcept { static_cast<StoredNumbers*>(self)->GiveBack(); });
+  return entries;
+}
+
+namespace {
+// A copy of a dictionary that the application owns, or the same one if it is not the application's. The table must not keep more of an
+// Arrow table alive than it shows, and that can be all other columns. A query reads only those entries that a row has, and so nobody has
+// looked at the others yet. Null if one of them does not fit the texts.
+std::shared_ptr<const NestedColumns> OwnDictionary(const std::shared_ptr<QueryBudget>& budget, const std::shared_ptr<const NestedColumns>& given) {
+  const auto& from = given->columns.front();
+  if (!from.values.FromApplication() && !from.offsets.FromApplication() && !from.validity.FromApplication()) return given;
+  const auto copy = [&]<class Offset>() -> std::shared_ptr<const NestedColumns> {
+    const auto start_of = [starts = from.offsets.data() + from.offset * sizeof(Offset)](uint64_t entry) {
+      return static_cast<uint64_t>(LoadOffset<Offset>(starts, entry));
+    };
+    const auto begin = start_of(0);
+    for (uint64_t i = 0; i < given->length; ++i) if (start_of(i) > start_of(i + 1)) return {};
+    const auto bytes = start_of(given->length) - begin;
+    if (begin > from.values.size() || bytes > from.values.size() - begin) return {};
+    // So many bytes would pay only for more rows than that, and nobody knows yet whether they come: see WorthKeeping.
+    if (constexpr uint64_t kMostBytes = 64 << 20; bytes > kMostBytes) return {};
+    auto offsets = MutableBuffer::Allocate(budget, CheckedSize(given->length + 1, sizeof(Offset)));
+    for (uint64_t i = 0; i <= given->length; ++i) reinterpret_cast<Offset*>(offsets.data())[i] = static_cast<Offset>(start_of(i) - begin);
+    auto values = MutableBuffer::Allocate(budget, bytes);
+    if (bytes) std::memcpy(values.data(), from.values.data() + begin, bytes);
+    Column texts(std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), sizeof(Offset));
+    if (from.validity.size()) {
+      const auto* const valid = reinterpret_cast<const uint8_t*>(from.validity.data());
+      auto validity = MutableBuffer::Allocate(budget, (given->length + 7) / 8);
+      std::memset(validity.data(), 0, validity.size());
+      for (uint64_t i = 0; i < given->length; ++i)
+        if (bits::GetBit(valid, from.offset + i)) validity.data()[i / 8] |= std::byte(1U << (i % 8));
+      texts.validity = std::move(validity).Freeze();
+    }
+    return NestedColumns::MakeDictionary(budget, given->type, given->length, std::move(texts));
+  };
+  return from.offset_width == 8 ? copy.template operator()<int64_t>() : copy.template operator()<int32_t>();
+}
+}  // namespace
+
+std::shared_ptr<const NestedColumns> StoredNumbers::Common(const std::shared_ptr<QueryBudget>& budget, size_t column,
+                                                           const std::shared_ptr<const NestedColumns>& given) {
+  const auto bytes = [](const NestedColumns& dictionary) {
+    const auto& texts = dictionary.columns.front();
+    return static_cast<uint64_t>(StringOffset(texts, texts.offset + dictionary.length) - StringOffset(texts, texts.offset));
+  };
+  const auto same_texts = [](const NestedColumns& a, const NestedColumns& b) {
+    for (uint64_t i = 0; i < a.length; ++i)
+      if (StringAt(a.columns.front(), i) != StringAt(b.columns.front(), i)) return false;
+    return true;
+  };
+  const auto is_given = [&](const Known& known) { return !known.given.owner_before(given) && !given.owner_before(known.given); };
+  std::shared_ptr<const NestedColumns> found, own;
+  for (size_t seen = 0;;) {
+    std::vector<std::shared_ptr<const NestedColumns>> alike;
+    {
+      std::lock_guard lock(mutex_);
+      if (columns_.size() <= column) columns_.resize(column + 1);
+      auto& all = columns_[column];
+      // Most batches have the one of the batch before, or of another thread.
+      for (auto known = all.rbegin(); known != all.rend(); ++known) if (is_given(*known)) return known->kept;
+      if (own && !found)
+        for (; seen < all.size(); ++seen)
+          if (const auto& kept = all[seen].kept; kept->length == own->length && bytes(*kept) == bytes(*own)) alike.push_back(kept);
+      if (own && (found || alike.empty())) {
+        if (!found) found = own;
+        // A part of a row group that is done leaves its place to the next one.
+        const auto free = std::ranges::find_if(all, [&](const Known& known) { return known.kept == found && known.given.expired(); });
+        if (free != all.end()) free->given = given;
+        else all.push_back({given, found});
+        return found;
+      }
+    }
+    // Not under the lock, because a dictionary can have many entries. Meanwhile another thread can add the same one.
+    if (!own && !(own = OwnDictionary(budget, given))) return {};
+    for (const auto& kept : alike) if (same_texts(*kept, *own)) {
+      found = kept;
+      break;
+    }
+  }
+}
+
+namespace {
+// The texts of a column that has the numbers of dictionary entries.
+template <class Offset, class EntryOffset>
+Column TextsOfEntries(const std::shared_ptr<QueryBudget>& budget, const Column& column, uint64_t rows) {
+  const auto& entries = *Dictionary(column);
+  // Both can begin anywhere if they come from an Arrow table.
+  const auto entry_of = [numbers = column.values.data() + column.offset * sizeof(uint32_t)](uint64_t row) -> uint64_t {
+    uint32_t number;
+    std::memcpy(&number, numbers + row * sizeof(number), sizeof(number));
+    return number;
+  };
+  const auto start_of = [starts = entries.offsets.data() + entries.offset * sizeof(EntryOffset)](uint64_t entry) {
+    return static_cast<uint64_t>(LoadOffset<EntryOffset>(starts, entry));
+  };
+  const auto* const valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  const auto size_of = [&](uint64_t row) -> uint64_t {
+    return valid && !bits::GetBit(valid, column.offset + row) ? 0 : start_of(entry_of(row) + 1) - start_of(entry_of(row));
+  };
+  auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, sizeof(Offset)));
+  auto* const ends = reinterpret_cast<Offset*>(offsets.data());
+  uint64_t total = 0;
+  for (uint64_t row = 0; row < rows; ++row) {
+    ends[row] = static_cast<Offset>(total);
+    total += size_of(row);
+  }
+  if (total > static_cast<uint64_t>(std::numeric_limits<Offset>::max()))
+    throw EngineError(ErrorCode::ResourceLimit, "byte data exceeds 32-bit offsets");
+  ends[rows] = static_cast<Offset>(total);
+  auto bytes = MutableBuffer::Allocate(budget, total);
+  // Most texts are short. A block of constant size takes no call, and may reach over the end of a text, but not of a buffer.
+  constexpr uint64_t kBlock = 16;
+  const auto* const from = entries.values.data();
+  auto* const to = bytes.data();
+  const uint64_t from_size = entries.values.size();
+  for (uint64_t row = 0; row < rows; ++row) {
+    const auto at = static_cast<uint64_t>(ends[row]), size = static_cast<uint64_t>(ends[row + 1]) - at;
+    if (!size) continue;  // There can be anything under a null, and no entry at all.
+    const auto start = start_of(entry_of(row));
+    if (size <= kBlock && start + kBlock <= from_size && at + kBlock <= total) std::memcpy(to + at, from + start, kBlock);
+    else std::memcpy(to + at, from + start, size);
+  }
+  Column texts(std::move(bytes).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), sizeof(Offset));
+  if (valid && !column.offset) {
+    texts.validity = column.validity;
+  } else if (valid) {
+    auto bitmap = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+    std::memset(bitmap.data(), 0, bitmap.size());
+    for (uint64_t row = 0; row < rows; ++row)
+      if (bits::GetBit(valid, column.offset + row)) bitmap.data()[row / 8] |= std::byte(1U << (row % 8));
+    texts.validity = std::move(bitmap).Freeze();
+  }
+  return texts;
+}
+
+Column TextsOfEntries(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Column& column, uint64_t rows) {
+  const bool wide = Dictionary(column)->offset_width == 8;
+  if (type.offset_width() == 8) return wide ? TextsOfEntries<int64_t, int64_t>(budget, column, rows) : TextsOfEntries<int64_t, int32_t>(budget, column, rows);
+  return wide ? TextsOfEntries<int32_t, int64_t>(budget, column, rows) : TextsOfEntries<int32_t, int32_t>(budget, column, rows);
+}
+}  // namespace
+
+Batch StoreTexts(const std::shared_ptr<QueryBudget>& budget, const Batch& batch, StoredNumbers& numbers) {
+  const auto given = Columns(batch);
+  if (std::ranges::none_of(given, [](const auto& column) { return Dictionary(column) != nullptr; })) return batch;
+  const auto rows = batch.num_rows();
+  return BuildBatch(budget, batch.schema(), rows, [&](size_t c) {
+    const auto& column = given[c];
+    if (!Dictionary(column)) return column;
+    auto stored = TextsOfEntries(budget, batch.schema().fields[c].type, column, rows);
+    stored.children = numbers.Keep(budget, c, column.values.data() + column.offset * sizeof(uint32_t), rows, column.children);
+    return stored;
+  });
+}
+
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input, bool check, std::span<const uint8_t> needed) {
+                  const Batch& input, bool check, std::span<const Needed> needed, size_t threads) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
 
@@ -859,7 +1138,7 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
     Column result{column.values.ImportInto(budget->state()->ledger, owners),
                        column.validity.ImportInto(budget->state()->ledger, owners), column.offset, 0,
                        column.offsets.ImportInto(budget->state()->ledger, owners), column.offset_width};
-    if (column.children) {
+    if (column.children && !HasTextEntries(column)) {
       // ImportInto rebinds the same immutable buffers to this ledger.
       auto children = AllocateChildren(budget, column.children->type, column.children->length);
       for (const auto& c : column.children->columns) children->columns.push_back(self(self, c));
@@ -871,13 +1150,144 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   auto data = std::make_shared<BatchData>(budget, schema, input.num_rows(), std::span<const Column>{});
   data->columns.reserve(schema.fields.size());
   for (size_t i = 0; i < schema.fields.size(); ++i) {
-    if (!needed.empty() && !needed[i]) {
+    assert(EntriesFit(Columns(input)[i], input.num_rows()));
+    if (!needed.empty() && needed[i] == Needed::No) {
       data->columns.emplace_back();
+      continue;
+    }
+    if (!needed.empty() && needed[i] == Needed::AsNumbers && PaysAsNumbers(*budget, Columns(input)[i], input.num_rows(), threads)) {
+      const auto& column = Columns(input)[i];
+      data->columns.push_back(Numbers(budget, column, column.validity.ImportInto(budget->state()->ledger, owners), input.num_rows()));
       continue;
     }
     auto column = import(import, Columns(input)[i]);
     if (check) ValidateColumn(schema.fields[i], input.num_rows(), column, false);
+    if (!needed.empty() && needed[i] == Needed::AsStored)
+      if (const auto* entries = TextEntriesOf(Columns(input)[i])) {
+        auto own = std::make_shared<const TextEntries>(budget->state()->ledger, entries->numbers.ImportInto(budget->state()->ledger, owners),
+                                                       entries->width, entries->dictionary_rows, entries->dictionary);
+        own->open = true;
+        column.children = std::move(own);
+      }
     data->columns.push_back(std::move(column));
+  }
+  return BatchAccess::Make(std::move(data));
+}
+
+namespace {
+// Sets bits from `to` on, where they are zero. They are those of `from` from `offset` on, or all ones if it has no bits.
+void AppendBits(std::byte* bits, uint64_t to, const Buffer& from, uint64_t offset, uint64_t count) {
+  for (uint64_t done = 0, taken = 0; done < count; done += taken) {
+    const auto shift = (to + done) % 8, place = offset + done, skip = place % 8;
+    taken = std::min(8 - shift, count - done);
+    unsigned next = 0xFF;
+    if (from.size()) {
+      next = std::to_integer<unsigned>(from.data()[place / 8]) >> skip;
+      if (skip + taken > 8) next |= std::to_integer<unsigned>(from.data()[place / 8 + 1]) << (8 - skip);
+    }
+    bits[(to + done) / 8] |= static_cast<std::byte>((next & ((1U << taken) - 1)) << shift);
+  }
+}
+
+MutableBuffer ZeroBits(const std::shared_ptr<QueryBudget>& budget, uint64_t count) {
+  auto bits = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  std::fill_n(bits.data(), bits.size(), std::byte{});
+  return bits;
+}
+}  // namespace
+
+bool CopiesFit(const BudgetState& budget, uint64_t tables, uint64_t rows, double row_bytes) {
+  return static_cast<double>(rows) * (row_bytes + 64) <= static_cast<double>(std::max(budget.limit.load(std::memory_order_relaxed), budget.most)) / 4 / static_cast<double>(tables);
+}
+
+uint64_t JoinedBytes(const BudgetState& budget) {
+  return std::min<uint64_t>(1 << 20, std::max(budget.limit.load(std::memory_order_relaxed), budget.most) / 256);
+}
+
+Batch JoinBatches(const std::shared_ptr<QueryBudget>& budget, std::span<const Batch> batches, std::span<const Needed> needed) {
+  const auto& schema = batches.front().schema();
+  // Calls visit(batch, the number of rows before it), and returns how many rows there are. A batch without rows need not have buffers.
+  const auto each = [&](const auto& visit) {
+    uint64_t rows = 0;
+    for (const auto& batch : batches)
+      if (batch.num_rows()) visit(batch, rows), rows += batch.num_rows();
+    return rows;
+  };
+  const auto rows = each([](const Batch& batch, uint64_t) {
+    for (const auto& column : Columns(batch))
+      if (Dictionary(column)) throw EngineError(ErrorCode::Internal, "the texts of a dictionary cannot be joined");
+  });
+  auto data = std::make_shared<BatchData>(budget, schema, rows, std::span<const Column>{});
+  data->columns.reserve(schema.fields.size());
+  for (size_t c = 0; c < schema.fields.size(); ++c) {
+    auto& to = data->columns.emplace_back();
+    if (!needed.empty() && needed[c] == Needed::No) continue;
+    const auto& type = schema.fields[c].type;
+    bool nulls = false;
+    each([&](const Batch& batch, uint64_t) { nulls = nulls || Columns(batch)[c].validity.size(); });
+    if (nulls) {
+      auto validity = ZeroBits(budget, rows);
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        AppendBits(validity.data(), before, from.validity, from.offset, batch.num_rows());
+      });
+      to.validity = std::move(validity).Freeze();
+    }
+    if (type.has_byte_offsets()) {
+      const auto join = [&]<class Offset>() {
+        uint64_t bytes = 0;
+        const auto range = [&](const Batch& batch) {
+          const auto& from = Columns(batch)[c];
+          return std::pair(StringOffset(from, from.offset), StringOffset(from, from.offset + batch.num_rows()));
+        };
+        each([&](const Batch& batch, uint64_t) { const auto [begin, end] = range(batch); bytes += static_cast<uint64_t>(end - begin); });
+        if (bytes > static_cast<uint64_t>(std::numeric_limits<Offset>::max())) throw EngineError(ErrorCode::Internal, "joined texts are too long");
+        auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, sizeof(Offset)));
+        auto texts = MutableBuffer::Allocate(budget, bytes);
+        auto* ends = reinterpret_cast<Offset*>(offsets.data());
+        ends[0] = 0;
+        each([&](const Batch& batch, uint64_t before) {
+          const auto& from = Columns(batch)[c];
+          const auto [begin, end] = range(batch);
+          const auto shift = static_cast<Offset>(ends[before] - static_cast<Offset>(begin));
+          for (uint64_t row = 1; row <= batch.num_rows(); ++row) ends[before + row] = static_cast<Offset>(LoadOffset<Offset>(from.offsets.data(), from.offset + row) + shift);
+          if (end > begin) std::memcpy(texts.data() + ends[before], from.values.data() + begin, static_cast<size_t>(end - begin));
+        });
+        to.values = std::move(texts).Freeze();
+        to.offsets = std::move(offsets).Freeze();
+        to.offset_width = sizeof(Offset);
+      };
+      if (type.offset_width() == 8) join.template operator()<int64_t>();
+      else join.template operator()<int32_t>();
+    } else if (type == Type::Boolean) {
+      auto values = ZeroBits(budget, rows);
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        AppendBits(values.data(), before, from.values, from.offset, batch.num_rows());
+      });
+      to.values = std::move(values).Freeze();
+    } else {
+      // Decimals can be stored as narrower numbers, in each batch with another width. Then all of them get the largest.
+      const auto full = ValueBitWidth(type) / 8;
+      const auto width_of = [&](const Column& column) { return column.value_width ? column.value_width : full; };
+      uint64_t width = 0;
+      each([&](const Batch& batch, uint64_t) { width = std::max<uint64_t>(width, width_of(Columns(batch)[c])); });
+      to.value_width = width && width < full ? static_cast<uint8_t>(width) : 0;
+      auto values = MutableBuffer::Allocate(budget, CheckedSize(rows, width));
+      each([&](const Batch& batch, uint64_t before) {
+        const auto& from = Columns(batch)[c];
+        const auto widen = [&]<class Narrow>() {
+          for (uint64_t row = 0; row < batch.num_rows(); ++row) {
+            const Int128 value = LoadOffset<Narrow>(from.values.data(), from.offset + row);
+            std::memcpy(values.data() + (before + row) * width, &value, width);
+          }
+        };
+        if (const auto narrow = width_of(from); narrow == width) std::memcpy(values.data() + before * width, from.values.data() + from.offset * width, batch.num_rows() * width);
+        else if (narrow == 4) widen.template operator()<int32_t>();
+        else widen.template operator()<int64_t>();
+      });
+      to.values = std::move(values).Freeze();
+    }
   }
   return BatchAccess::Make(std::move(data));
 }
@@ -888,11 +1298,17 @@ uint64_t ExportBatch(const Batch& batch) {
   uint64_t bytes = 0;
   auto visit = [&](auto& self, const Column& column) -> void {
     bytes += column.values.Export() + column.validity.Export() + column.offsets.Export();
-    if (column.children) {
-      for (const auto& c : column.children->columns) self(self, c);
+    const auto nested = [&](const NestedColumns& columns) {
+      for (const auto& c : columns.columns) self(self, c);
       // Those of a table that came straight from Arrow were never exported, but they are not of this query.
-      const auto described = column.children->resource->Export();
-      if (column.children->resource->SameBudget(*data.resource)) bytes += described;
+      const auto described = columns.resource->Export();
+      if (columns.resource->SameBudget(*data.resource)) bytes += described;
+    };
+    if (const auto* entries = TextEntriesOf(column)) {
+      bytes += entries->numbers.Export();
+      nested(*entries->dictionary);
+    } else if (column.children && !HasTextEntries(column)) {
+      nested(*column.children);
     }
   };
   for (const auto& col : data.columns) visit(visit, col);

@@ -98,11 +98,20 @@ fails. Cast an operand first if a result can be larger: `qe.col("a").cast(qe.Typ
 or `CAST(a AS BIGINT) + b` in SQL. A `TRY_CAST` of that sum to `INTEGER` gives `NULL` where
 it is too large, but `TRY_CAST(a + b AS BIGINT)` still fails, because `a + b` comes first.
 
-A value that fails is an error only if a row needs it. Within one `SELECT` you can rely on this:
+A value that fails is an error only if a row needs it. You can rely on this:
 
 - The select list, `GROUP BY` and `ORDER BY` compute nothing for a row that a join or `WHERE` drops.
   There is one exception: with a declared primary key, a number that does not fit in an
   aggregate can be an error also for a row that the join drops.
+- A filter outside of a subquery drops its rows before the subquery computes a value for them,
+  also above a `UNION`, `GROUP BY`, `DISTINCT` or `ORDER BY`. This needs a condition that cannot
+  fail itself and has no subquery. Above a `GROUP BY`, only what it says about the keys counts. There
+  and above a `DISTINCT`, it can compare a floating-point number with constants and do nothing else
+  with it, and it must not read a list or a struct. If it reads values that the subquery computes, it
+  must be short: with these written out, at most 100 columns, constants and operators. It does not
+  reach through a `LIMIT`, `EXCEPT` or `INTERSECT`, into a recursive query, to the values that a
+  window function or a function of your application reads, or into the side of an outer join that
+  gives NULLs to a row without a partner.
 - The conditions in `WHERE` on the same table can stand in any order.
 - A column of a subquery that nobody reads is not computed.
 - A `CASE` computes nothing for a branch that it does not take, except for an aggregate, a
@@ -111,16 +120,16 @@ A value that fails is an error only if a row needs it. Within one `SELECT` you c
 Do not rely on it for anything else, even where it works:
 
 - a condition beside one that reads another table or has a subquery
-- what a subquery computes, if only a filter, a join, `IN` or `EXISTS` outside of it drops the row
+- what a subquery computes, if only a join, `IN` or `EXISTS` outside of it drops the row
 - a row or a group that only `HAVING` or `LIMIT` leaves out
 - a value that nobody reads, if it is that of a scalar subquery that reads the outer row, of a
   `sum(DISTINCT x)` without other aggregates, or of an aggregate beside one that you registered
 
 Put the filter where the value is computed, or use `TRY_CAST`, `a // nullif(b, 0)` or a larger
-type. If `s` is a number only where `g = 0`, then
-`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t ORDER BY g) WHERE g = 0` fails, and
-`SELECT CAST(s AS INTEGER) AS x FROM t WHERE g = 0` works. In Python and C++, call `filter`
-before the step that computes the value.
+type. If `s` is a number only for the groups in `u`, then
+`SELECT x FROM (SELECT g, CAST(s AS INTEGER) AS x FROM t) q WHERE g IN (SELECT g FROM u)` fails,
+and `SELECT CAST(s AS INTEGER) AS x FROM t WHERE g IN (SELECT g FROM u)` works. In Python and
+C++, call `filter` before the step that computes the value.
 
 A sum of integers is added up exactly, also in a window. If the total does not fit
 into 64 bits, the query fails, whatever the order of the rows. To get such a total,
@@ -770,7 +779,8 @@ where you can.
 its symbol at or before the trade's time. It keeps every left row once, in its
 order, and the right columns are null where there is no such row. The keys in `by`
 are there once. The time of the right row is a column too, with the suffix if it
-has the same name, so that you can tell how old the match is.
+has the same name, so that you can tell how old the match is. In SQL, write
+[`ASOF JOIN`](sql.md#the-nearest-row-in-time).
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
@@ -836,6 +846,12 @@ into memory. The last digits of a
 floating-point sum or average can depend on the order of the left rows and on how they
 are divided into batches.
 
+**With few left rows, a long table on the right costs little.** Up to about a million of them, the join reads the left side
+first. Of the right one it then takes only the times and keys that these rows need. Of a file that says which times each of
+its row groups has, it reads only those row groups. The same holds for `asof_join()`, and most of all with `within`: without
+that, the match can be as old as you like, so only the later rows are left out. `valid_at_start=True` and `time_mean()` also
+need an older row.
+
 **`valid_at_start=True` also takes the row that was still valid when the range begins:** the last one before the
 start, unless one lies exactly there. A quote holds until the next one comes, so a range in which
 nothing arrives still has a price:
@@ -869,8 +885,9 @@ series comes, or until the end of the range. Only `window_join()` has it, and th
   does not change comes out as it is. Of several rows with one time the last one counts.
 - The time cannot be a date yet.
 
-The left rows can be in any order. If they are many, it is quicker to sort them by time
-first: `news.sort("ts").window_join(...)`. In any other order the join goes through the
+The left rows can be in any order. It costs little if only neighboring rows are mixed up, as in
+a file that several programs wrote. If many rows come in no order at all, it is quicker to sort
+them by time first: `news.sort("ts").window_join(...)`. Otherwise the join goes through the
 right rows again for each batch of left rows.
 
 ### Missing rows of a series
@@ -980,10 +997,10 @@ RuntimeOptions::DefaultQueryMemoryLimit(runtime->memory_limit()))`.
   the caller. Keeping earlier batches does not block the next pull.
 - A stream keeps the rows of a file in order, and its threads read ahead for
   that. If you take batches faster than one thread reads them, this uses up to
-  16 MiB for each thread. If you take them slowly, little is read ahead. Nothing
-  is read ahead if the budget has less than 64 MiB for each thread. Then a
-  stream or `collect()` of a file with large row groups hardly gets faster with
-  more threads.
+  16 MiB for each thread, and together at most a quarter of the budget. If you
+  take them slowly, little is read ahead. With less than 64 MiB for each thread,
+  a file with large row groups gets faster with more threads only up to a point.
+  The same is true of a `collect()` whose result takes most of the budget.
 - `to_arrow()` hands over the buffers without copying, so an Arrow table still counts
   toward `held_bytes` until you release it. `to_polars()` does the same where Polars
   can use the buffers, as for integers. Polars copies the types that it stores in
@@ -1059,7 +1076,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 | Import has no `Runtime` or `Session` | Check `quixote.__file__` in the interpreter you run. Use an isolated environment with `quixote-engine`; the unrelated `quixote` distribution shares the import name. |
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
-| A query never starts, and there is no message | Three or four streams or cursors have rows that you have not read, and each keeps the memory limit of its query. Read them to the end, close them, or lower the [limit of each query](adbc.md#several-open-cursors). |
+| "3 open results hold 6.1 GiB of memory, and nobody has read any of them for 30 seconds" | Streams or cursors have rows that you have not read, and a new query has no room beside what they hold. Read one to its end, close it, or lower the [limit of each query](adbc.md#several-open-cursors). |
 | "stream input has already been executed" | A stream or a reader, such as a PyArrow `RecordBatchReader`, runs once, because its rows are gone after that. Make a new reader and import that, or `register()` the reader before its first query, which keeps the rows. The old reader imported again gives no rows, and no error. A table, a `ChunkedArray`, a batch or a frame can run any number of times. |
 | "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | Texts of a Parquet file come back as bytes | The file does not say that they are text. Read it with [`binary_as_string=True`](parquet.md). |
@@ -1070,7 +1087,7 @@ have changed. A pattern without a match and a directory without `.parquet` files
 
 Sorts, the sorts of [windows](#window-functions), hash joins, joins by a range, as-of joins, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. So can a part of a query that is evaluated once and read several times, such as a `WITH` query with a window. It takes no more than half of the spill byte limit, and keeps the rest of its rows in memory. Without a directory, the parts that are kept only to save time get a quarter of the memory limit together. A join or a filter with more rows than that is computed again for each of its readers, if there are at most four, and `explain()` says so in its last lines. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
-Sorts, grouped aggregates and `count(DISTINCT)` go to disk only when their next step does not fit into the budget. A hash join keeps the rows of one side until its end,
+Sorts, grouped aggregates and `count(DISTINCT)` go to disk only when their next step does not fit into the budget. A sort with up to twice as many rows as fit often writes only a part of them. A hash join keeps the rows of one side until its end,
 so it leaves room for the rest of the query and goes to disk a little earlier. `count(DISTINCT)` over texts or with texts as group keys goes there from a quarter of the budget on. On disk
 a query takes several times as long ([#1297](https://github.com/kenn-io/quixote/issues/1297)). So if your data fit into memory with little to spare, it can be faster without a directory.
 

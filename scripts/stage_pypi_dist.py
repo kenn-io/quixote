@@ -44,7 +44,7 @@ def verify_checksums(candidate: Path) -> None:
     actual_files = {
         path.relative_to(candidate).as_posix()
         for path in candidate.rglob("*")
-        if path.is_file() and path.name != "SHA256SUMS"
+        if path.is_file() and path != sums_path
     }
     if set(recorded) != actual_files:
         raise ValueError("SHA256SUMS file list does not match candidate contents")
@@ -132,7 +132,7 @@ def stage_pypi_dist(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", type=Path, required=True, help="Downloaded quixote-alpha-candidate directory")
+    parser.add_argument("--candidate", type=Path, required=True, help="Downloaded quixote-release-bundle directory")
     parser.add_argument("--output", type=Path, required=True, help="New directory for PyPI upload distributions")
     parser.add_argument("--revision", required=True, help="Expected Git commit SHA")
     parser.add_argument("--tag", default=None, help="Optional Git tag (must equal v<version>)")

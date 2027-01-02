@@ -1,19 +1,20 @@
 ---
 type: Guide
 title: "Installation"
-description: "Install the Quixote Python package, ADBC driver, or C++20 SDK."
+description: "Install the Quixote Python package, command line program, ADBC driver, or C++20 SDK."
 generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 ---
 
 # Installation
 
-Install Quixote as a Python package, ADBC driver, or C++ SDK. Put
-`quixote-engine` in its own virtual environment and import it as `quixote`. An
-unrelated web framework uses the same import name.
+Install Quixote as a Python package, a program for the command line, an ADBC
+driver, or a C++ SDK. Put the package `quixote-engine` in its own virtual
+environment and import it as `quixote`. An unrelated web framework uses the same
+import name.
 
 ## Python wheel
 
-Release 0.8.0 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
+Release 0.10.0 has wheels for CPython 3.11 through 3.15 on Linux with x86-64 or ARM
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64. Linux on
 ARM (`aarch64`) is, for example, AWS Graviton or a Linux container on a Mac.
 The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
@@ -58,6 +59,21 @@ uv run --no-project --python .venv/bin/python python -I examples/getting_started
 
 The standard wheel and source build omit Vortex. To read or write
 [Vortex files](vortex.md), build the optional Vortex component.
+
+## Command line program
+
+To run SQL from a terminal or a script, take the program `quixote` from the
+[latest release](https://github.com/kenn-io/quixote/releases/latest). It is one file and
+does not need Python. The Python package has it, too. With `uv`, you can run it without
+an installation:
+
+```sh
+uvx quixote-engine "SELECT 42 AS answer"
+```
+
+The package named `quixote` on PyPI is another project, so do not run `uvx quixote`.
+
+See [Command line](command.md) for each system, and for what the program can do.
 
 ## ADBC driver
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "../join.h"
+#include "left_first.h"
 #include "series_index.h"
 
 namespace quixote::detail {
@@ -33,6 +34,8 @@ class SeriesProbe {
   SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const JoinPlan& plan,
               SeriesColumns right, size_t contexts, SeriesStepRows steps);
   virtual ~SeriesProbe() = default;
+  // Before the first Invoke. The join then begins with its left rows.
+  void BeginWith(std::shared_ptr<LeftFirst> left) { left_first_ = std::move(left); }
   InvokeResult Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right, OutputState& output,
                       std::atomic<bool>& built);
 
@@ -95,7 +98,10 @@ class SeriesProbe {
  private:
   InvokeResult Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
   InvokeResult Collect(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
+  InvokeResult Sift(const PieceFilter& pieces, QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
   InvokeResult Advance(QueryState& query, OutputState& output, std::atomic<bool>& built);
+  // Gives the index the batches that did not come in order, when all are there. False if a spill has them now.
+  bool AppendArrived(QueryState& query);
   InvokeResult Probe(QueryState& query, size_t context, OutputState& left, OutputState& output);
   bool Publish(OutputState& output);
   InvokeResult Finish(OutputState& output);
@@ -106,6 +112,7 @@ class SeriesProbe {
   void TryIndex(Work&& work);
   bool Spill(QueryState& query, bool ordered);
 
+  std::shared_ptr<LeftFirst> left_first_;
   const bool spill_early_;
   std::unique_ptr<SeriesSpill> spill_;  // Set before the flag.
   std::atomic<bool> spilled_{false};
@@ -114,6 +121,10 @@ class SeriesProbe {
   std::atomic<bool> collecting_{true};
   // Batches of the right input that came out of order, with their place in it.
   std::pmr::vector<std::pair<uint64_t, std::optional<Batch>>> arrived_;
+  // Under the lock of the right input: how many batches contexts have taken to leave out rows, how many of these are not back yet, and
+  // whether the next step begins once they are, because all rows are there or memory is short.
+  uint64_t taken_ = 0, out_ = 0;
+  bool enough_ = false, sifted_ = false;
   // The tasks of a phase that nobody has started, and those that are not finished. The last one to finish
   // starts the next phase.
   std::atomic<size_t> available_{0}, remaining_{0};
@@ -136,5 +147,5 @@ class SeriesProbe {
 // Runs a SeriesProbe that `make` creates for each execution.
 using MakeSeriesProbe = std::function<std::shared_ptr<SeriesProbe>(std::shared_ptr<BudgetResource>, std::shared_ptr<QueryBudget>)>;
 Invocation RunSeriesProbe(MakeSeriesProbe make, std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
-                          std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built);
+                          std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built, std::shared_ptr<LeftFirst> left_first);
 }  // namespace quixote::detail

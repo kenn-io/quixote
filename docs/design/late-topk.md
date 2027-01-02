@@ -136,9 +136,9 @@ hold:
   `LIMIT 0`, which stops its inputs instead, or for a positive offset with
   `K + OFFSET` above 2,048 rows. Those queries stay eager.
 - When streaming (or feeding a downstream stage) with disk spilling enabled on
-  the runtime, keep the spill-capable `Sort`/`TopK` plan unless all output
-  columns are fixed-width and `K` fetched rows plus gather state fit within
-  `limit / 4`.
+  the runtime, `K` fetched rows of fixed-width columns plus gather state fit
+  within `limit / 4`. With a text or nested column nobody knows that before, so
+  another stage takes the place of the gather (see "With a spill directory").
 - The scan stage does not receive join runtime filters.
 
 Stages after the limit, such as a final projection, are unaffected. They
@@ -179,6 +179,27 @@ charged to the query budget.
 
 `OFFSET` is applied by the key top-K exactly as the fused stage applies it
 today. Only the K rows after the offset are fetched.
+
+#### With a spill directory
+
+The gather keeps all K rows in memory until they go out. A query with a directory
+must not fail because of that: the few best rows can have by far the longest texts,
+and neither the average length nor the footer tells. So if the rows do not go to a
+collected result, which has to hold them anyway, and have a text or nested column,
+stage 4 is split:
+
+- A small stage behind the key top-K publishes the positions and opens the gate.
+- The fetched rows go to a top-K stage with the keys of the query and the limit K.
+  It writes to disk when it has to, like that of a single pass. Equal keys keep the
+  order of the source in both top-K stages.
+
+The two steps need some room beside each other. With a limit of less than 4 MiB for
+each thread, one pass is taken instead.
+
+It sorts K rows once more, which takes little beside the reads. An upper bound of the
+fetched texts was tried instead. Large chunks of a file often have a dictionary and
+plain pages, and then the footer only tells that a text is not longer than its chunk.
+Ten rows of ClickBench could take 3.5 GB by that, and really take a few KB.
 
 ### Source positions
 
@@ -255,7 +276,8 @@ the file.
 ### Profiles
 
 The profile shows the rewrite: the key top-K keeps its `TopK` operator name,
-and the fetch and gather stages add `Fetch` and `RankGather` operators. Tests
+and the fetch and gather stages add `Fetch` and `RankGather` operators. With a second
+top-K stage in place of the gather, `Fetch` stands between two `TopK` operators. Tests
 use this to confirm the rewrite applied.
 
 ## Verification
@@ -329,7 +351,19 @@ two-phase plan, so it also helps queries that filter on their only payload.
 
 The bound applies when the first sort key is a plain integer, date, timestamp,
 text or binary column, or a decimal of up to 18 digits stored in at most eight
-bytes. No predicate or projected value may be able to raise an error, because
+bytes. It also applies when the key is a conversion of such a column that never
+goes down when the column goes up, or never goes up: `epoch_ms(t * 1000)`, a cast
+to a wider type, `-x`, `date_trunc`, a time to its day. `WayBack` in
+`src/column_range.h` takes each new bound back to the column, by the same list of
+conversions as for conditions. If several values of the column give the same key,
+as with `date_trunc`, the scan keeps all of them that are as good as the bound, and
+the top-K drops the rest.
+
+The conversion must not fail for any value between the bounds that the file states
+for the column. Without statistics these are the first and the last value of the
+type, so `date_trunc` and products of a `BIGINT` get no bound there.
+
+No predicate or projected value may be able to raise an error, because
 skipping a row would hide it. While the worst row's key is null there is no
 bound. Floating-point keys never publish one. Scans that receive join filters or
 share pages with another scan ignore the bound, and so does the Vortex scan.
@@ -350,7 +384,7 @@ but it reads the sort key again. `FetchPays` compares the two:
 - **Cost of a column.** Its compressed size, which has to be decompressed, plus
   its size without compression, which has to be decoded.
 - **Rows that the top-K gets.** Each costs about half of decoding it. That
-  matters if the scan cannot leave out rows, as with a computed sort key: then
+  matters if the scan cannot leave out rows, as with a key that is a `DOUBLE`: then
   one pass hands on all of them. A text key only excludes row groups.
 - **Filters.** Each is taken to keep a fifth of the rows. Only the logarithm of
   that counts.
@@ -399,10 +433,7 @@ Implemented decisions for the items originally left to the builder:
   set on the Phase 1 key scan.
 - **Eligibility threshold:** `kLateTopKMaxRows = 16384`, and `FetchPays` below
   that. For a scan without `ScanPlan::CostsOf`, `kLateTopKMaxRatio = 64` (1/64 of
-  `ScanPlan::EstimatedRows()`). When
-  streaming with disk spilling enabled, only fixed-width projections whose
-  fetched payload and gather state fit within `limit / 4` rewrite; otherwise
-  the spill-capable `Sort`/`TopK` plan is retained.
+  `ScanPlan::EstimatedRows()`).
 - **Proxy plan and lifetime:** `DeferredFetchPlan` reads the published sorted
   positions under `SharedFetchPositions::mutex`, calls `base->FetchPositions`,
   and stores the concrete `ScanPlan` in `SharedFetchPositions::opened` so it

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "quixote/interchange.h"
 #include "quixote/error.h"
+#include "quixote/sql.h"
 #include "array_fixture.h"
 #include "interchange/internal.h"
 #include "interchange/table_scan.h"
@@ -764,11 +765,54 @@ void AColumnThatCannotBeRead() {
   const auto read = ImportReadable(&types.value, values, unread);
   CHECK(unread == expected && Values(Table::FromBatches(read.schema(), {read}), 1) == (std::vector<Cell>{5, 6}));
 
-  // Without any other column there is nothing to wait for.
+  // Without any other column there are still rows, which can be counted. Who asks for all columns gets the error.
   Owned<ArrowSchema> alone;
-  ExportArray(FixtureBatch({{schema.fields[1]}, {}}, {{4}}), &alone.value, &values.value);
+  ExportArray(FixtureBatch({{schema.fields[1]}, {}}, {{4, {}, 5}}), &alone.value, &values.value);
   change(alone.value.children[0]);
-  CHECK(refused([&] { (void)ImportReadable(&alone.value, values, unread); }));
+  CHECK(refused([&] { (void)ImportArray(&alone.value, &values.value); }) && alone.value.release && values.value.release);
+  const auto counted = ImportReadable(&alone.value, values, unread);
+  CHECK(unread == (detail::UnreadColumns{{0, "b", "interval_day_time", why, false}}) && counted.schema().fields.empty() && counted.num_rows() == 3);
+
+  // Unread Arrow columns preserve their Arrow nullability flag in both DESCRIBE and information_schema.columns.
+  {
+    const auto noop_release = [](ArrowSchema* s) { s->release = nullptr; };
+    ArrowSchema c0{"l", "id", nullptr, 0, 0, nullptr, nullptr, noop_release, nullptr};
+    ArrowSchema c1{"tin", "req_iv", nullptr, 0, 0, nullptr, nullptr, noop_release, nullptr};
+    ArrowSchema c2{"tin", "opt_iv", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, noop_release, nullptr};
+    ArrowSchema c3{"l", "rating", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, noop_release, nullptr};
+    ArrowSchema* children[] = {&c0, &c1, &c2, &c3};
+    ArrowSchema root{"+s", "", nullptr, 0, 4, children, nullptr, noop_release, nullptr};
+    detail::UnreadColumns arrow_unread;
+    const auto readable = ReadSchema(&root, &arrow_unread);
+    CHECK(arrow_unread.size() == 2 && !arrow_unread[0].nullable && arrow_unread[1].nullable);
+    auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+    Session session(runtime, 8 << 20);
+    detail::CatalogAccess::RegisterWithKey(session, "arrow_unread",
+                                           Table::FromBatches(readable, {FixtureBatch(readable, {{1}, {5}})}),
+                                           {}, std::make_shared<const detail::UnreadColumns>(std::move(arrow_unread)));
+    const auto utf8_col = [](const Table& table, size_t col) {
+      std::vector<std::string> out;
+      for (const auto& batch : table.batches()) {
+        const auto& data = detail::Columns(batch)[col];
+        const auto* offsets = reinterpret_cast<const int32_t*>(data.offsets.data());
+        const auto* bytes = reinterpret_cast<const char*>(data.values.data());
+        for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+          const auto i = data.offset + r;
+          out.emplace_back(bytes + offsets[i], static_cast<size_t>(offsets[i + 1] - offsets[i]));
+        }
+      }
+      return out;
+    };
+    const auto cols = session.Sql("SELECT column_name, ordinal_position, is_nullable "
+                                  "FROM information_schema.columns "
+                                  "WHERE table_name = 'arrow_unread' ORDER BY ordinal_position").Collect();
+    CHECK(utf8_col(cols, 0) == (std::vector<std::string>{"id", "req_iv", "opt_iv", "rating"}));
+    CHECK(Values(cols, 1) == (std::vector<Cell>{1, 2, 3, 4}));
+    CHECK(utf8_col(cols, 2) == (std::vector<std::string>{"NO", "NO", "YES", "YES"}));
+    const auto desc = session.Execute("DESCRIBE arrow_unread").table;
+    CHECK(desc && utf8_col(*desc, 2) == (std::vector<std::string>{"NO", "NO", "YES", "YES"}));
+    runtime->Close();
+  }
 }
 
 // Whoever describes a type goes down into it. With an extension type on the outside, that is the first thing that happens, so the

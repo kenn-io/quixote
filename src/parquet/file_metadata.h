@@ -7,7 +7,9 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include "bloom_filter.h"
 #include "file.h"
+#include "held_bytes.h"
 #include "scan.h"
 #include "dremel.h"
 
@@ -77,9 +79,13 @@ struct ColumnRange {
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   int64_t data_pages = 0;  // Zero if the footer does not tell.
+  IndexBlock offset_index;  // As in Indexes(), for those who only want to know about how many pages there are.
   int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
   // The chunk begins with a dictionary, and the footer says that every data page has the numbers of its entries.
   bool all_coded = false;
+  bool full_dictionary = false;  // The same, or the list of encodings has no other one for values.
+  // Nobody says so, and the list has PLAIN as well. That can be the encoding of the dictionary itself, or of pages that do not use it.
+  bool plain_or_dictionary = false;
   void Validate(int64_t rows, int64_t footer_start) const;
   bool operator==(const ColumnRange&) const = default;
 };
@@ -88,6 +94,10 @@ struct ColumnIndexes {
   int64_t data_offset = 0;
   bool operator==(const ColumnIndexes&) const = default;
 };
+
+// For tests: if it is set, it counts how often somebody decodes what a footer says of a column in a row group. That takes longer than to
+// work with it, so a scan must not do it for all columns again and again.
+std::atomic<std::atomic<uint64_t>*>& EntriesDecoded();
 
 // The metadata of the selected columns of one file. A footer describes every
 // column of every row group, and a query reads few of them. This keeps the
@@ -99,7 +109,7 @@ class FooterColumns {
   // Where a column's leaves are in `positions`, and what decides how to read their bounds. A column that the
   // file does not have has no leaves.
   struct Source {
-    struct Leaf { size_t slot; bool type_order; uint32_t fixed_length; };  // The last one as in ValueEncoding.
+    struct Leaf { size_t slot; bool type_order; uint32_t fixed_length; BloomType bloom_type = BloomType::None; };  // The last one as in ValueEncoding.
     Type type;
     std::vector<Leaf> leaves;
     ValueEncoding encoding{0, false};  // Of a column that is not nested.
@@ -113,9 +123,9 @@ class FooterColumns {
   // Every chunk has been checked.
   FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources> sources,
                 std::vector<int64_t> rows, std::vector<uint32_t> positions, MadeUpColumns made_up,
-                std::shared_ptr<MemoryLedger> ledger)
+                std::shared_ptr<MemoryLedger> ledger, bool has_bloom = false)
       : FooterColumns(std::move(footer), footer_bytes, std::move(sources), std::move(rows), std::move(positions),
-                      std::move(made_up), std::move(ledger), nullptr) {}
+                      std::move(made_up), std::move(ledger), nullptr, has_bloom, {}) {}
   // The same with more columns, whose leaves are among those of `all`.
   FooterColumns(const std::shared_ptr<const FooterColumns>& all, std::span<const Source> more);
   // The same with other leaves for its columns, which are among those of `all`.
@@ -124,7 +134,8 @@ class FooterColumns {
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
-  size_t footer_bytes() const { return footer_bytes_; }
+  // Adds to `held` all that this keeps in memory, and later what it decodes more. Call it once, before other threads have this.
+  void CountIn(std::shared_ptr<HeldBytes> held) const;
   // Whether the file ends with this footer, byte for byte.
   bool IsFooterOf(const File&) const;
   const MadeUpColumn* MadeUp(size_t column) const { return made_up_.empty() ? nullptr : made_up_[column].get(); }
@@ -134,6 +145,9 @@ class FooterColumns {
     return kept ? kept->ranges[group] : ReadRange(column, group);
   }
   ColumnIndexes Indexes(size_t column, size_t group) const;
+  bool has_bloom() const noexcept { return has_bloom_; }
+  BloomCache* bloom_cache() const noexcept { return bloom_cache_.get(); }
+  BloomDescriptor Bloom(size_t column, size_t group) const;
   // The leaves of a nested column.
   std::vector<ColumnRange> Nested(size_t column, size_t group) const;
   // The size of a column in a row group, with its leaves. The number of data pages is a guess from the size if the
@@ -151,7 +165,8 @@ class FooterColumns {
   // `counted` holds the same footer, and its bytes are part of the memory that it has reported.
   FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
                 std::vector<int64_t> rows, std::vector<uint32_t> positions, MadeUpColumns,
-                std::shared_ptr<MemoryLedger>, std::shared_ptr<const FooterColumns> counted);
+                std::shared_ptr<MemoryLedger>, std::shared_ptr<const FooterColumns> counted,
+                bool has_bloom, std::shared_ptr<BloomCache> bloom_cache);
   struct Column {
     std::vector<ColumnRange> ranges;
     // The bounds side by side. In the footer they are too far apart to go through quickly.
@@ -176,7 +191,10 @@ class FooterColumns {
   size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
   std::optional<MetadataCharge> charge_;
+  mutable std::shared_ptr<HeldBytes> held_;  // See CountIn.
   std::unique_ptr<std::atomic<const Column*>[]> columns_;
+  bool has_bloom_ = false;
+  std::shared_ptr<BloomCache> bloom_cache_;
 };
 
 struct RowGroup {
@@ -188,6 +206,7 @@ struct RowGroup {
   size_t file_index = 0;
   ColumnRange Column(size_t c) const { return footer->Range(c, index); }
   ColumnIndexes Indexes(size_t c) const { return footer->Indexes(c, index); }
+  BloomDescriptor Bloom(size_t c) const { return footer->Bloom(c, index); }
   std::vector<ColumnRange> Nested(size_t c) const { return footer->Nested(c, index); }
   // For a column that the file does not have, or null. No bytes of the file belong to such a column.
   const MadeUpColumn* MadeUp(size_t c) const { return footer->MadeUp(c); }
@@ -238,6 +257,7 @@ class FooterReader {
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns, also those that cannot be read.
 // With the columns of a `table`, every file must have those instead or a value for them.
+// With `each_whole`, and neither a projection nor a table, each file has its own columns, as if it was alone.
 struct TableFile {
   std::string_view name;  // for errors, also without a `table`
   const std::map<std::string, Value>* values = nullptr;  // see ParquetFile
@@ -245,11 +265,13 @@ struct TableFile {
   size_t number = 0;  // its place in the list
   // What it calls each column of the scan, if not all files do that alike, see CommonColumns. Otherwise a column has the same name.
   const std::vector<std::optional<std::string>>* names = nullptr;
+  const std::string* path = nullptr;  // As the query has it, for `filename_column`.
 };
+// With a `filename_column`, a last column of this name holds the path of each file.
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
                                         const TableColumns* table = nullptr, std::span<const TableFile> table_files = {},
-                                        bool binary_as_string = false);
+                                        bool binary_as_string = false, bool each_whole = false, const std::string& filename_column = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
@@ -267,7 +289,8 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
 bool ContradictoryRanges(const ScanProjection&);
 // A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
 Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
-std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
+// Of a column of this type. Nothing for UINT64 if it has numbers beyond INT64_MAX.
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding, const Type&);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // Which values that sort oddly are in a dictionary. It can have entries that no row uses. So this shows what a column does not have,

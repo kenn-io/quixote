@@ -172,16 +172,20 @@ class ListReduction {
     ForLists([&](uint64_t row, auto run) {
       uint64_t bytes = 0, valid = 0;
       ForElements(run, [&](uint64_t i, bool is) {
-        if (is && bytes <= most) bytes += ReadString(elements_, i)->size() + (valid++ ? separator.size() : 0);
+        if (!is || bytes > most) return;
+        const uint64_t add = static_cast<uint64_t>(ReadString(elements_, i)->size()) +
+                             (valid++ ? static_cast<uint64_t>(separator.size()) : 0);
+        bytes = add > most - bytes ? most + 1 : bytes + add;
       });
       if (!valid) {
         if (expr_.length && !run.size) SetValid(row);
         return;
       }
       if (bytes > most) return Fail(row);
+      const std::size_t alloc = CheckedSize(bytes);
       SetValid(row);
-      if (!bytes) return;
-      char* const text = out_.built.Allocate(bytes);
+      if (!alloc) return;
+      char* const text = out_.built.Allocate(alloc);
       char* to = text;
       bool follows = false;
       ForElements(run, [&](uint64_t i, bool is) {
@@ -189,7 +193,7 @@ class ListReduction {
         if (std::exchange(follows, true)) to = std::ranges::copy(separator, to).out;
         to = std::ranges::copy(*ReadString(elements_, i), to).out;
       });
-      out_.strings[row] = {text, bytes};
+      out_.strings[row] = {text, alloc};
     });
   }
 

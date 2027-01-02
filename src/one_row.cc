@@ -131,8 +131,22 @@ bool NeverHolds(const BoundExpr& e) {
 }
 }  // namespace
 
+bool IsPlainNumber(const Type& type) {
+  return (type.integer_bits() && !type.is_unsigned_integer()) || type.is_date() || type.id() == TypeId::Timestamp;
+}
+
+ExprPtr NumberOrNull(const Type& type, std::optional<Int128> number) {
+  if (!number) return Null(type);
+  const auto most = (Int128{1} << (ValueBitWidth(type) - 1)) - 1;
+  return std::make_shared<BoundExpr>(BoundExpr{Op::Literal, type, false, 0, static_cast<int64_t>(std::clamp(*number, -most - 1, most))});
+}
+
 void OnlyRow::Set(const Schema& schema, std::span<const Column> columns) {
   for (auto& [column, value] : values_) value = Constant(schema.fields[column].type, columns[column]);
+}
+
+void OnlyRow::SetValue(size_t column, ExprPtr value) {
+  for (auto& [wanted, known] : values_) if (wanted == column) known = value;
 }
 
 ExprPtr OnlyRow::Value(size_t column) const {
@@ -140,12 +154,16 @@ ExprPtr OnlyRow::Value(size_t column) const {
   return found == values_.end() ? nullptr : found->second;
 }
 
+std::vector<WaitingConditions::Value> WaitingConditions::Read() const {
+  std::vector<Value> read;
+  for (const auto& expr : exprs)
+    VisitColumnRefs(*expr, [&](size_t c) { if (c >= kFirstValue) read.push_back(values[c - kFirstValue]); });
+  return read;
+}
+
 std::vector<std::shared_ptr<std::atomic<bool>>> WaitingConditions::Gates() const {
   std::vector<std::shared_ptr<std::atomic<bool>>> gates;
-  for (const auto& expr : exprs)
-    VisitColumnRefs(*expr, [&](size_t c) {
-      if (c >= kFirstValue && std::ranges::find(gates, values[c - kFirstValue].row->gate()) == gates.end()) gates.push_back(values[c - kFirstValue].row->gate());
-    });
+  for (const auto& value : Read()) if (std::ranges::find(gates, value.row->gate()) == gates.end()) gates.push_back(value.row->gate());
   return gates;
 }
 

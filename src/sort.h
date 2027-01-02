@@ -46,6 +46,9 @@ struct SortStepRows {
   std::size_t piece = 256 << 10;
   // The addresses of all input batches, for the output, take this part of the free memory at most. Zero makes no list of them.
   double addresses = 1.0 / 16;
+  // A sort that just misses its memory divides its batches to write only the last rows to disk. To divide smaller batches than this, on
+  // average, takes longer than to write all rows. So it does that then.
+  std::size_t divided = 32 << 10;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
@@ -56,10 +59,17 @@ inline uint64_t SampledRow(uint64_t index, double stride) {
   return static_cast<uint64_t>((double(index) + double(mixed >> 32) * 0x1p-32) * stride);
 }
 inline thread_local SortStepRows sort_step_rows;
+// The most bytes that the marks of a sort have taken (see SortState::Mark), for tests.
+std::atomic<uint64_t>& MostBytesOfMarks();
 // The least memory of a query in which each context keeps a heap of its own, if the sort can use the disk. With texts it takes
 // four times as much, as nobody knows how long they are. Each sort reads it once. Tests set less.
 std::atomic<uint64_t>& HeapsBytes();
 
+// How often a sort has kept the first rows in memory and written the others to disk, for tests.
+std::atomic<uint64_t>& SortsSplit();
+// How many batches the sorts have looked at to add up their rows or bytes, or to find one that takes memory, for tests. There can be very
+// many, so a sort must not do that for each step.
+std::atomic<uint64_t>& BatchesAddedUp();
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
                       const Schema& schema, std::span<const Batch> batches,
                       std::span<const SortRow> rows, bool preserve_narrow_decimals = false);
