@@ -9,6 +9,9 @@ A case is slower if its best time and its best processor time both are, by more 
 the best of all tries still are. Times of a few ms say little. Times are compared only where both releases answer. It ends with 1 if a case
 is slower, if any run gives another number, or if the new release refuses what the old one always answers.
 
+A query that waits for something takes longer without more processor time, and so does one that other work on the machine holds up. So the
+end of each group names the case that took longest by its time alone. Look at it if its factor is large, above all at its longest run.
+
 The groups: `memory` has all sizes with enough memory, `beside` the count beside other aggregates and by a key with few and with many
 groups, `disk` small limits with a directory for temporary files, and `refused` the same limits without one.
 """
@@ -85,6 +88,10 @@ def best(runs: list[tuple]) -> tuple[float, float] | None:
     return (min(run[0] for run in answered), min(run[1] for run in answered)) if answered else None
 
 
+def longer(old: float, new: float) -> bool:
+    return new > max(WORSE * old, old + 2)
+
+
 def judge(old: list[tuple], new: list[tuple]) -> str:
     """What is wrong with the runs of the new release, or nothing. To answer what was refused is never wrong."""
     if len({run[2] for run in old + new} - {REFUSED}) > 1:
@@ -92,7 +99,13 @@ def judge(old: list[tuple], new: list[tuple]) -> str:
     if any(run[2] == REFUSED for run in new) and all(run[2] != REFUSED for run in old):
         return "REFUSED"
     before, now = best(old), best(new)
-    return "slower" if before and now and now[0] > max(WORSE * before[0], before[0] + 2) and now[1] > WORSE * before[1] else ""
+    return "slower" if before and now and longer(before[0], now[0]) and now[1] > WORSE * before[1] else ""
+
+
+def describe(case: tuple) -> str:
+    kind, different, order, threads, limit, directory, query = case
+    return (f"{kind if kind == 'number' else kind + ' letters':10} {different:9,} different, {order:7} {query}, {threads:2} threads, "
+            f"{f'{limit} MiB' if limit else 'default'}{' and a directory' if directory else ''}")
 
 
 def main(old: str, new: str, *groups: str) -> int:
@@ -108,7 +121,7 @@ def main(old: str, new: str, *groups: str) -> int:
     print(f"count(DISTINCT x) over {ROWS:,} rows, ms: {names[0]} and {names[1]}", flush=True)
     bad = count = 0
     for group in groups or GROUPS:
-        ratios = []
+        ratios: list[tuple] = []
         for case in cases(group):
             count += 1
             runs: tuple[list, list] = ([], [])
@@ -117,21 +130,23 @@ def main(old: str, new: str, *groups: str) -> int:
                 for at in (0, 1) if attempt % 2 == 0 else (1, 0):
                     more, to_disk[at] = ask(sides[at], case)
                     runs[at].extend(more)
-                if (says := judge(*runs)) in ("", "WRONG"):
+                says, before, now = judge(*runs), best(runs[0]), best(runs[1])
+                if says == "WRONG" or not says and not (before and now and longer(before[0], now[0])):
                     break
-            before, now = map(best, runs)
             if before and now:
-                ratios.append(now[0] / before[0])
+                ratios.append((now[0] / before[0], before[0], now[0], describe(case)))
             if says:
                 bad += 1
-                kind, different, order, threads, limit, directory, query = case
                 times = f"{before[0]:6.0f} {now[0]:6.0f}  x{now[0] / before[0]:.2f}" if before and now else "no times"
                 found = " and ".join("/".join(sorted({str(run[2]) for run in side})) for side in runs)
-                print(f"{says:7} {kind if kind == 'number' else kind + ' letters':10} {different:9,} different, {order:7} {query}, {threads:2} threads, "
-                      f"{f'{limit} MiB' if limit else 'default'}: {times}, to disk per run {to_disk[0]} and {to_disk[1]} MiB, {found}", flush=True)
+                print(f"{says:7} {describe(case)}: {times}, to disk per run {to_disk[0]} and {to_disk[1]} MiB, {found}", flush=True)
         ratios.sort()
         print(f"{group}: {len(ratios)} cases that both answer", end="")
-        print(f", the middle one takes {ratios[len(ratios) // 2]:.2f} times as long, the best {ratios[0]:.2f}, the worst {ratios[-1]:.2f}" if ratios else "", flush=True)
+        if ratios:
+            worst, wall, wall_now, which = ratios[-1]
+            print(f", the middle one takes {ratios[len(ratios) // 2][0]:.2f} times as long, the best {ratios[0][0]:.2f}")
+            print(f"        by its time alone, the worst took {worst:.2f} times as long, {wall:.0f} and {wall_now:.0f} ms: {which}", end="")
+        print(flush=True)
     for side in sides:
         side.stdin.close()
         side.wait()

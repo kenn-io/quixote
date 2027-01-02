@@ -420,7 +420,7 @@ bool IsReady(const Field& field, bool in_table) {
 // Whether a query only hands on columns of a table or a stream, without a look at any row. Then a step takes a few
 // microseconds, however many rows it has, and to wake a second thread for the next one takes longer.
 bool HasNoWorkForRows(const Input& input, const BoundPlan& plan) {
-  if (!input.table && !input.source && !input.open) return false;
+  if (!input.table && !input.HasSource() && !input.open) return false;
   for (auto stage = &plan; stage; stage = stage->upstream.get())
     if (!PassesOn(*stage)) return false;
   // A stream is checked as a whole, also the columns that the query leaves out.
@@ -564,7 +564,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, MostMemory(data, options, !collect), !collect, options.tag);
+      counts.usual, &execution->output->complete, MostMemory(data, options, !collect), !collect, options.tag, true, options.cancel);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -576,6 +576,10 @@ Query Session::FromTable(Table table) const {
 }
 Query Session::FromSource(std::shared_ptr<BatchSource> source) const {
   if (!source) throw EngineError(ErrorCode::Invalid, "missing batch source");
+  return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
+}
+Query Session::FromSource(std::shared_ptr<PollBatchSource> source) const {
+  if (!source) throw EngineError(ErrorCode::Invalid, "missing poll batch source");
   return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
 }
 Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions options) const {
@@ -1118,7 +1122,7 @@ class PlanText {
       return names[static_cast<unsigned>(input.join->type)];
     }
     if (input.iterate) return input.iterate->distinct ? "recursive union" : "recursive union all";
-    return input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
+    return input.table ? "table" : input.scan ? "scan" : input.HasSource() || input.open ? "stream" : "working table";
   }
   void Visit(const detail::Input& input) {
     detail::CheckStack();
@@ -1413,7 +1417,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
       }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
-      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options), false, options.tag);
+      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options), false, options.tag, true, options.cancel);
   return SinkExecution(std::move(execution));
 }
 

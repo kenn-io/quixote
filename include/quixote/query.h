@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <variant>
 #include <vector>
 #include "quixote/batch.h"
 #include "quixote/cancel_token.h"
@@ -17,13 +18,69 @@
 #include "quixote/value.h"
 
 namespace quixote {
-namespace detail { struct Input; struct CallPlan; }
+namespace detail { struct Input; struct CallPlan; struct PollLease; }
 class QUIXOTE_EXPORT BatchSource {
  public:
   BatchSource() = default;
   virtual ~BatchSource() = default;
   virtual const Schema& schema() const = 0;
   virtual std::optional<Batch> Next() = 0;
+  virtual void RequestCancel() noexcept = 0;
+ private:
+  friend struct detail::Input;
+  std::atomic<bool> used_{false};
+};
+
+// EXPERIMENTAL: this class, PollBatchSource, BatchPending, BatchEnd, BatchPoll and
+// Session::FromSource(std::shared_ptr<PollBatchSource>) can still change.
+// Move-only, one-shot wake token passed to PollBatchSource::PollNext().
+// Thread-safe: Wake() may be called from any thread, before or after PollNext() returns.
+// After Wake(), the token is empty (`!wake`) and another Wake() does nothing.
+// Dropping `wake` without calling Wake() is allowed if PollNext() returned a Batch or
+// BatchEnd{}, or after RequestCancel(). Dropping a live SourceWake without calling Wake()
+// after PollNext() returned BatchPending{} (when not cancelled) fails the query
+// asynchronously on an engine worker thread, never on the caller's thread.
+class QUIXOTE_EXPORT SourceWake {
+ public:
+  SourceWake() = default;
+  SourceWake(SourceWake&& other) noexcept;
+  SourceWake& operator=(SourceWake&& other) noexcept;
+  SourceWake(const SourceWake&) = delete;
+  SourceWake& operator=(const SourceWake&) = delete;
+  ~SourceWake();
+
+  void Wake() noexcept;
+  explicit operator bool() const noexcept;
+
+ private:
+  friend struct detail::PollLease;
+  explicit SourceWake(std::shared_ptr<detail::PollLease> lease) noexcept;
+  std::shared_ptr<detail::PollLease> lease_;
+};
+
+struct BatchPending {};
+struct BatchEnd {};
+using BatchPoll = std::variant<BatchPending, Batch, BatchEnd>;
+
+// EXPERIMENTAL: this class and Session::FromSource(std::shared_ptr<PollBatchSource>) can
+// still change. Non-blocking, wake-driven batch source mirroring BatchSource.
+// Each instance can be used by one execution only; a second execution fails with
+// ErrorCode::Invalid. Unlike BatchSource (whose Next() runs on a dedicated waiting thread
+// and may block), PollNext() runs on an engine worker thread without holding any engine
+// lock and must not block. When no batch is ready yet, retain `wake` and return
+// BatchPending{}; the query parks without holding a thread until `wake.Wake()` is called.
+//
+// Memory: while waiting on BatchPending{}, the query keeps its memory reservation. By
+// default a query reserves a quarter of the runtime's memory, so four or five idle
+// waiting queries block every other query (including `SELECT 1`). Set
+// ExecutionOptions::memory_limit low (or use a small session limit) when many poll
+// queries may wait at the same time.
+class QUIXOTE_EXPORT PollBatchSource {
+ public:
+  PollBatchSource() = default;
+  virtual ~PollBatchSource() = default;
+  virtual const Schema& schema() const = 0;
+  virtual BatchPoll PollNext(SourceWake wake) = 0;
   virtual void RequestCancel() noexcept = 0;
  private:
   friend struct detail::Input;
@@ -124,6 +181,9 @@ struct ExecutionOptions {
   bool profile = false;
   // Optional caller-supplied label reported in ExecutionInfo::tag while the query runs.
   std::string tag{};
+  // EXPERIMENTAL: this field can still change.
+  // Cancels only this execution when its CancelSource cancels, leaving the rest of the session running.
+  CancelToken cancel = {};
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full, RightSemi, RightAnti };
 // One end of a window frame, counted from the current row: a negative offset lies

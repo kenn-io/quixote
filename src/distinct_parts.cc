@@ -108,6 +108,30 @@ void DistinctParts::LeaveTexts(Block& block) {
   }
 }
 
+// The rows of this block no longer hold the common blocks, which have the texts of all partitions. But if they are long, and the copy is not small
+// beside what is free, they stay there: nobody has asked for its memory.
+void DistinctParts::TakeTextsAlong(Block& block) {
+  const std::span texts(reinterpret_cast<Text*>(block.rows), block.count);
+  size_t bytes = 0;
+  for (const auto& text : texts) bytes += sizeof(uint32_t) + text.View().size();
+  if (bytes > budget_->state()->Room() / 16 / contexts_.size()) return;
+  auto* const own = NewTextBlock(bytes);
+  own->users.store(1, std::memory_order_relaxed);
+  for (auto& text : texts) text.bytes = Write(*own, text.View());
+  LeaveTexts(block);
+  block.first_text = own;
+  block.last_text = own->number;
+}
+
+uint64_t DistinctParts::UnkeptTextBytes() const {
+  const auto texts = text_bytes_.load(std::memory_order_relaxed);
+  return texts - std::min(texts, kept_text_bytes_.load(std::memory_order_relaxed));
+}
+
+bool DistinctParts::AnyIsBusy() const {
+  return std::ranges::any_of(parts_, [](const Part& part) { return part.busy.load(std::memory_order_acquire); });
+}
+
 const char* DistinctParts::Write(TextBlock& block, std::string_view text) {
   const auto length = static_cast<uint32_t>(text.size());
   auto* const to = reinterpret_cast<char*>(&block) + block.used;
@@ -156,6 +180,11 @@ void DistinctParts::Send(Context& c, size_t p, bool may_pass) {
   if (kind_ == Kind::Text && c.text) {
     block.first_text = c.first_texts[p];
     block.last_text = c.text->number;
+    // The system can stop a thread in the middle of a pass. Until it goes on, the rows that wait for it would hold all texts that come meanwhile.
+    if (block.count && part.busy.load(std::memory_order_relaxed) && UnkeptTextBytes() >= budget_->state()->Room() / 8) {
+      TakeTextsAlong(block);
+      c.first_texts[p] = block.first_text;  // If the next step throws, this context still has the rows, and adds no more.
+    }
   }
   size_t waiting = 0;
   {
@@ -329,9 +358,8 @@ bool DistinctParts::IsDue(size_t p, size_t waiting) {
 // Whether the rows that wait take much of the memory with their texts. Then a pass is worth it also for few of them. To look at all that
 // is kept once more costs far less than the disk.
 bool DistinctParts::TextsPileUp(size_t p, size_t waiting) const {
-  if (kind_ != Kind::Text || !room_ || waiting < std::max(block_rows_, KeptRows(p) / 8)) return false;
-  const auto texts = text_bytes_.load(std::memory_order_relaxed), kept = kept_text_bytes_.load(std::memory_order_relaxed);
-  return waiting_bytes_.load(std::memory_order_relaxed) + texts - std::min(texts, kept) >= budget_->state()->Room() / 4;
+  return kind_ == Kind::Text && waiting >= std::max(block_rows_, KeptRows(p) / 8) &&
+      waiting_bytes_.load(std::memory_order_relaxed) + UnkeptTextBytes() >= budget_->state()->Room() / 4;
 }
 
 // One repeat for so many different rows makes a pass worth it. A pass reads only the hashes of the texts that are kept. So it takes

@@ -364,6 +364,32 @@ bool DecimalCommonFits(Type a, Type b) {
   return std::max(ap - as, bp - bs) + std::max(as, bs) <= 38;
 }
 
+std::optional<Type> CommonNumberType(const Type& a, const Type& b) {
+  if (a.is_floating() || b.is_floating()) {
+    if (a == Type::Float32 && b == Type::Float32) return Type::Float32;
+    return Type::Float64;
+  }
+  if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
+    const int ap = a.id() == TypeId::Decimal128 ? a.precision() : IntegerDecimalDigits(a);
+    const int as = a.id() == TypeId::Decimal128 ? a.scale() : 0;
+    const int bp = b.id() == TypeId::Decimal128 ? b.precision() : IntegerDecimalDigits(b);
+    const int bs = b.id() == TypeId::Decimal128 ? b.scale() : 0;
+    const int scale = std::max(as, bs);
+    const int digits = std::max(ap - as, bp - bs) + scale;
+    if (digits > 38) return {};
+    return Type::Decimal128(digits, scale);
+  }
+  // Both integers
+  if (a.is_unsigned_integer() == b.is_unsigned_integer())
+    return a.integer_bits() >= b.integer_bits() ? a : b;
+  const auto& with_sign = a.is_unsigned_integer() ? b : a;
+  const auto& without = a.is_unsigned_integer() ? a : b;
+  for (Type t : {Type::Int8, Type::Int16, Type::Int32, Type::Int64}) {
+    if (t.integer_bits() >= with_sign.integer_bits() && t.integer_bits() > without.integer_bits()) return t;
+  }
+  return Type::Decimal128(20, 0);
+}
+
 Type CommonSqlType(Type a, Type b, Position pos) {
   if (a == b) return a;
   if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;
@@ -409,32 +435,8 @@ Type CommonSqlType(Type a, Type b, Position pos) {
     return Type::Time(detail::TicksPerSecond(a.unit()) >= detail::TicksPerSecond(b.unit()) ? a.unit() : b.unit());
   if (!IsNumeric(a) || !IsNumeric(b))
     Fail(pos, "incompatible SQL types: " + a.ToString() + " and " + b.ToString(), ErrorCode::Type);
-  if (a.is_floating() || b.is_floating()) {
-    if (a == Type::Float32 && b == Type::Float32) return Type::Float32;
-    return Type::Float64;
-  }
-  if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
-    const int ap = a.id() == TypeId::Decimal128 ? a.precision() : IntegerDecimalDigits(a);
-    const int as = a.id() == TypeId::Decimal128 ? a.scale() : 0;
-    const int bp = b.id() == TypeId::Decimal128 ? b.precision() : IntegerDecimalDigits(b);
-    const int bs = b.id() == TypeId::Decimal128 ? b.scale() : 0;
-    const int scale = std::max(as, bs);
-    const int digits = std::max(ap - as, bp - bs) + scale;
-    if (digits > 38) {
-      Fail(pos, "no exact common type for " + a.ToString() + " and " + b.ToString() +
-                    "; it would need more than 38 decimal digits", ErrorCode::Type);
-    }
-    return Type::Decimal128(digits, scale);
-  }
-  // Both integers
-  if (a.is_unsigned_integer() == b.is_unsigned_integer())
-    return a.integer_bits() >= b.integer_bits() ? a : b;
-  if (a.is_unsigned_integer()) std::swap(a, b);
-  // a is signed, b is unsigned
-  for (Type t : {Type::Int8, Type::Int16, Type::Int32, Type::Int64}) {
-    if (t.integer_bits() >= a.integer_bits() && t.integer_bits() > b.integer_bits()) return t;
-  }
-  return Type::Decimal128(20, 0);
+  if (auto type = CommonNumberType(a, b)) return std::move(*type);
+  Fail(pos, "no exact common type for " + a.ToString() + " and " + b.ToString() + "; it would need more than 38 decimal digits", ErrorCode::Type);
 }
 
 Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast, bool try_cast) {

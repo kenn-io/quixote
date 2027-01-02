@@ -288,7 +288,7 @@ class RadixGroupState {
   RadixGroupState(const RadixGroupState&) = delete;
   RadixGroupState& operator=(const RadixGroupState&) = delete;
 
-  static bool Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter);
+  static bool Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix);
   static bool SupportsDirectDict(const BoundPlan& plan,
                                  std::span<const std::shared_ptr<const NestedColumns>> key_dictionaries);
   static uint64_t DirectDictBytes(const BoundPlan& plan,

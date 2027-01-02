@@ -19,6 +19,7 @@ class CancelledTokens {
 
  private:
   friend class CancelSource;
+  friend class ::quixote::CancelSource;
   std::shared_ptr<CancelState> first_;
 };
 
@@ -26,14 +27,20 @@ class CancelledTokens {
 class CancelSource {
  public:
   CancelSource() : CancelSource(CancelToken{}) {}
-  // The token also counts as cancelled as soon as `outer` is. To run its callbacks then, cancel this source in
-  // a callback of `outer`.
+  // The token also counts as cancelled as soon as `outer` (or `extra`) is. To run its callbacks then, cancel
+  // this source in a callback of each parent.
   explicit CancelSource(const CancelToken& outer);
+  CancelSource(const CancelToken& outer, const CancelToken& extra);
+  static bool HasSource(const CancelToken& token) noexcept { return token.state_ != nullptr; }
+  static bool SameSource(const CancelToken& a, const CancelToken& b) noexcept { return a.state_ == b.state_; }
   const CancelToken& token() const noexcept { return token_; }
   // From now on the token is cancelled. The first call adds it to `to_tell`. Does not allocate, and can be
   // called under a lock.
   void Cancel(CancelledTokens& to_tell) noexcept;
-  // From now on the token stays as it is, whatever happens to `outer`.
+  // From now on the token stays as it is, whatever happens to `outer`. If an outer token was already
+  // cancelled before this completed, the token becomes cancelled and is added to `to_tell`.
+  void End(CancelledTokens& to_tell) noexcept;
+  // Same as End(to_tell) followed by to_tell.Tell(); call with no lock held.
   void End() noexcept;
 
  private:

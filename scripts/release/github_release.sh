@@ -64,9 +64,14 @@ releases=$(gh api "repos/$repository/releases" --jq ".[] | select(.tag_name == \
 say "GitHub has no release or draft of it yet${releases:+: $releases}" [ -z "$releases" ]
 for workflow in ci.yml docs.yml wheels.yml windows.yml sanitizers.yml; do
   # A label on a pull request starts more runs of its commit, which end as skipped.
-  state=$(gh run list --repo "$repository" --workflow "$workflow" --commit "$commit" --limit 20 --json status,conclusion \
-    --jq '[.[] | select(.conclusion != "skipped")][0] | "\(.status) \(.conclusion)"')
-  say "$workflow: ${state:-no answer}" [ "$state" = "completed success" ]
+  # GitHub sometimes gives an empty list to the first question, although there is a run.
+  for _ in 1 2 3; do
+    state=$(gh run list --repo "$repository" --workflow "$workflow" --commit "$commit" --limit 20 --json status,conclusion \
+      --jq '[.[] | select(.conclusion != "skipped")][0] // empty | "\(.status) \(.conclusion)"')
+    [ -z "$state" ] || break
+    sleep 2
+  done
+  say "$workflow: ${state:-no run}" [ "$state" = "completed success" ]
 done
 # The programs that the run of publish.yml has built at the tag. publish_check.sh has tried them and left them here.
 programs=$work/staged/candidate/command

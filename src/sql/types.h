@@ -41,6 +41,8 @@ TimestampValue AddIntervalToTimestamp(TimestampValue ts, int64_t value, std::str
 
 // Unifies two SQL types for binary operations, CASE arms, COALESCE, and set operations.
 Type CommonSqlType(Type a, Type b, Position pos);
+// The same for two different types of numbers. Nothing if it would need more than 38 digits.
+std::optional<Type> CommonNumberType(const Type& a, const Type& b);
 // Exact decimal type for an integer operand (e.g. Int32 -> Decimal128(10, 0)); nullopt otherwise.
 std::optional<Type> IntegerAsDecimal(Type t);
 // True unless a and b are decimal/integer types whose common decimal needs over 38 digits.
