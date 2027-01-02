@@ -134,12 +134,16 @@ class Rewriter {
     if (const auto kind = Classify(first); kind != StageKind::Project && kind != StageKind::Aggregate) return child;
     const auto width = scan.schema().fields.size();
     if (!std::ranges::any_of(std::views::iota(size_t{0}, width), [&](size_t c) { return scan.ComesAsNumbers(c); })) return child;
-    // A scan has a shorter way for the length of a column that nothing else reads.
+    // A scan has a shorter way for one kind of length of a column that nothing else reads, but not if it is a key: see ProjectByteLengths.
     std::vector<bool> read(width);
-    const auto operand = [&](const ExprPtr& value) -> const BoundExpr& { return first.aggregate && IsReductionOfOne(*value) ? *value->left : *value; };
-    for (const auto* list : {&first.keys, &first.values})
-      for (const auto& e : *list)
-        if (!IsLengthOfColumn(operand(e))) VisitColumnRefs(*e, [&](size_t c) { read[c] = true; });
+    std::vector<std::optional<Op>> length(width);
+    const auto note = [&](const BoundExpr& e) { VisitColumnRefs(e, [&](size_t c) { read[c] = true; }); };
+    for (const auto& key : first.keys) note(*key);
+    for (const auto& value : first.values) {
+      const auto& operand = first.aggregate && IsReductionOfOne(*value) ? *value->left : *value;
+      if (const auto c = IsLengthOfColumn(operand) ? operand.left->column : width; c == width || length[c].value_or(operand.op) != operand.op) note(*value);
+      else length[c] = operand.op;
+    }
 
     std::vector<EntryValue> found;
     const auto column = [&](const ExprPtr& e) -> ExprPtr {
@@ -471,12 +475,12 @@ Column ValuesOfRows(const std::shared_ptr<QueryBudget>& budget, const EntryValue
 }
 
 const EntryResults* SharedEntryResults::Get(const QueryState* query, const std::shared_ptr<QueryBudget>& budget, const EntryValue& value,
-                                            const Column& of_null, const NestedColumns& entries, uint64_t asked, uint64_t count, uint64_t all_rows) {
+                                            const Column& of_null, const NestedColumns& entries, uint64_t asked, uint64_t count, uint64_t all_rows, uint64_t to_come) {
   if (const auto* ready = Ready()) return ready;
   const auto all_asked = asked_.fetch_add(asked, std::memory_order_relaxed) + asked, seen = seen_.fetch_add(count, std::memory_order_relaxed) + count;
   if (state_.load(std::memory_order_relaxed) != State::None || all_asked < entries.length) return nullptr;
   // As many of the other rows will want it, for what these show.
-  const auto left = all_rows - std::min(all_rows, seen);
+  const auto left = std::min(to_come, all_rows - std::min(all_rows, seen));
   if (double(left) * double(all_asked) <= double(entries.length) * double(seen)) return nullptr;
   auto none = State::None;
   if (!state_.compare_exchange_strong(none, State::Busy, std::memory_order_acquire)) return nullptr;
@@ -488,9 +492,16 @@ const EntryResults* SharedEntryResults::Get(const QueryState* query, const std::
     if (bytes_of_lists_->fetch_add(taken_, std::memory_order_relaxed) + taken_ <= budget->state()->limit / 16 && takes <= double(budget->state()->Available()) / 4) {
       auto resource = std::make_shared<BudgetResource>(budget);
       results_ = ComputeEntries(query, budget, resource.get(), value, of_null, texts, entries.length, {});
-      CountsOfEntryValues().lists.fetch_add(1, std::memory_order_relaxed);
-      state_.store(State::Ready, std::memory_order_release);
-      return &results_;
+      // Some letters get longer in the other case. Then the list takes more than was thought.
+      const auto bytes_of = [](const Column& column) { return column.values.capacity() + column.offsets.capacity() + column.validity.capacity(); };
+      const uint64_t has = bytes_of(results_.values) + (results_.texts ? bytes_of(results_.texts->columns.front()) : 0);
+      const auto before = std::exchange(taken_, has);
+      if (bytes_of_lists_->fetch_add(has - before, std::memory_order_relaxed) + (has - before) <= budget->state()->limit / 16) {
+        CountsOfEntryValues().lists.fetch_add(1, std::memory_order_relaxed);
+        state_.store(State::Ready, std::memory_order_release);
+        return &results_;
+      }
+      results_ = {};
     }
   } catch (const EngineError& error) {
     // An entry that no row has must not fail a query. If a row has it, that fails where the row is.

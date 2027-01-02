@@ -103,6 +103,10 @@ void OnceForEachEntry() {
   // Nothing for what the query computes later, for the rows that are left, and for what is known without a text.
   CHECK(computed(few, "SELECT upper(d) AS x, i FROM t ORDER BY i LIMIT 5") == std::pair(uint64_t{0}, uint64_t{0}));
   CHECK(computed(few, "SELECT count(*) FILTER (WHERE d IS NULL) AS n, sum(length(e)) AS l FROM t") == std::pair(uint64_t{0}, uint64_t{0}));
+  // A scan has a shorter way for one kind of length alone, but not for both and not for a key.
+  CHECK(computed(few, "SELECT sum(length(d)) AS a, max(length(d)) AS b FROM t") == std::pair(uint64_t{0}, uint64_t{0}));
+  CHECK(computed(few, "SELECT sum(length(d)) AS a, max(octet_length(d)) AS b FROM t").second >= 1);
+  CHECK(computed(few, "SELECT length(d) AS k, count(*) AS n FROM t GROUP BY k") == std::pair(uint64_t{40}, uint64_t{1}));
   // With an entry for four rows it pays, with one more it does not.
   const Coded above(table(150000, 37500), 2), below(table(150000, 37501), 3);
   CHECK(computed(above, key).second == 1);
@@ -112,6 +116,8 @@ void OnceForEachEntry() {
   // A filter leaves too few rows for a whole dictionary. Then only the entries of these rows are computed.
   const auto [values, lists] = computed(few, "SELECT upper(d) AS k, count(*) AS n FROM t WHERE i < 30 GROUP BY k");
   CHECK(values && values <= 30 && !lists);
+  // Nor does a list pay for the last rows of the table, although as many of them pass the filter as there are entries.
+  CHECK(computed(Coded(table(100000, 2000), 5), "SELECT upper(d) AS k, count(*) AS n FROM t WHERE i >= 97000 GROUP BY k").second == 0);
 }
 
 // The 40 entries have about 4 MB. With as little memory as that, the query takes those that it needs one after the other.
@@ -197,6 +203,32 @@ void LongConstants() {
   }
 }
 
+// Some letters take two bytes, and three in upper case. A list counts with what it has in the end, and goes if that is too much.
+void LettersThatGrow() {
+  Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}));
+  session.RegisterTable("x", session.Sql("SELECT 'a' AS s").Collect());
+  const auto query = session.Sql("SELECT upper(s) AS r FROM x");
+  const auto expression = detail::QueryAccess::Data(query).plan->values.front();
+  const detail::EntryValue value{0, expression, expression};
+  std::string large;
+  for (int i = 0; i < 1000; ++i) large += "\u023f";
+  for (const uint64_t mib : {4, 8}) {
+    const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), mib << 20);
+    detail::BudgetResource resource(budget);
+    const auto dictionary = detail::NestedColumns::MakeDictionary(budget, Type::Utf8, 100, detail::MakeStrings(budget, 100, 4, [&](size_t) { return detail::StringValue(large); }));
+    const auto of_null = detail::ValueOfNull(budget, &resource, value);
+    const auto bytes = std::make_shared<std::atomic<uint64_t>>(0);
+    {
+      detail::SharedEntryResults shared(bytes);
+      // The texts have 200 kB, and the values 300 kB. A sixteenth of the memory is 256 or 512 KiB.
+      const auto* const results = shared.Get(nullptr, budget, value, of_null, *dictionary, 1000, 1000, 100000, 100000);
+      CHECK((results != nullptr) == (mib == 8));
+      CHECK(results ? *bytes >= 300000 && detail::StringAt(results->texts->columns.front(), 0)->size() == 3000 : *bytes == 0);
+    }
+    CHECK(*bytes == 0);
+  }
+}
+
 // All lists of a scan together take a part of the memory, and not each of them.
 void ListsShareTheirMemory() {
   const auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
@@ -209,8 +241,8 @@ void ListsShareTheirMemory() {
     (void)session.Sql("SELECT max(upper(d)) AS a, max(lower(d)) AS b, max(reverse(d)) AS c FROM t").Collect();
     return lists.load();
   };
-  // One takes about 50 kB.
-  CHECK(lists_with(uint64_t{1} << 28) == 3 && lists_with(2 << 20) == 2 && lists_with(1 << 20) == 1);
+  // One needs room for about 50 kB, and takes 30 in the end.
+  CHECK(lists_with(2 << 20) == 3 && lists_with(1280 << 10) == 2 && lists_with(1 << 20) == 1);
 }
 
 // The value of one entry does not fit into the memory. That must not matter if no row has the entry.
@@ -229,7 +261,7 @@ void AnEntryThatNoRowHas() {
   const auto dictionary = detail::NestedColumns::MakeDictionary(budget, Type::Utf8, 100, detail::MakeStrings(budget, 100, 4, text));
   const auto of_null = detail::ValueOfNull(budget, &resource, value);
   detail::SharedEntryResults shared(std::make_shared<std::atomic<uint64_t>>(0));
-  for (int again = 0; again < 2; ++again) CHECK(!shared.Get(nullptr, budget, value, of_null, *dictionary, 1000, 1000, 100000));
+  for (int again = 0; again < 2; ++again) CHECK(!shared.Get(nullptr, budget, value, of_null, *dictionary, 1000, 1000, 100000, 100000));
   const std::vector<uint32_t> numbers{1, 99, 1, 0, 2};
   auto copy = detail::MutableBuffer::Allocate(budget, numbers.size() * sizeof(uint32_t));
   std::memcpy(copy.data(), numbers.data(), numbers.size() * sizeof(uint32_t));
@@ -256,6 +288,7 @@ int main() {
     RUN(ValuesThatGrow());
     RUN(AnEntryThatNoRowHas());
     RUN(LongConstants());
+    RUN(LettersThatGrow());
     RUN(ListsShareTheirMemory());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

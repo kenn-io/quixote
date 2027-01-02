@@ -48,9 +48,9 @@ class SharedEntryResults {
   SharedEntryResults& operator=(const SharedEntryResults&) = delete;
   // Some of the `count` rows that a thread works on want the value, `asked` of them. Of all rows, `all_rows` have this dictionary, `entries`. Null if
   // the values are not there, because too few rows wanted them so far, or too few will, or because there is no memory for them. Then nobody
-  // asks again.
+  // asks again. At most `to_come` rows of the table are left behind these.
   const EntryResults* Get(const QueryState* query, const std::shared_ptr<QueryBudget>& budget, const EntryValue& value, const Column& of_null, const NestedColumns& entries,
-                          uint64_t asked, uint64_t count, uint64_t all_rows);
+                          uint64_t asked, uint64_t count, uint64_t all_rows, uint64_t to_come);
   const EntryResults* Ready() const { return state_.load(std::memory_order_acquire) == State::Ready ? &results_ : nullptr; }
 
  private:

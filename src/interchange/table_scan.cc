@@ -2047,7 +2047,8 @@ class State final : public ScanState {
     if (dictionary && *output.value < dictionary->values.size() && dictionary->Ascends()) {
       const auto& key = *value_keys_[static_cast<size_t>(&output - outputs_.data())];
       if (const auto* results = dictionary->values[*output.value]->Get(c.query, budget_, value, of_null_[*output.value], *dictionary->entries, selection ? selection->size() : c.count,
-                                                                      c.count, key.DictRowsOfBatch(c.current.batch)))
+                                                                      c.count, key.DictRowsOfBatch(c.current.batch),
+                                                                      table_->rows - std::min(table_->rows, c.current.ordinal + c.row + c.count)))
         return ValuesOfRows(budget_, value, *results, texts, c.count);
     }
     if (compact) *gathered = true;
