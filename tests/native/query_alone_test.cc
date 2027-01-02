@@ -136,6 +136,92 @@ void ItGetsMoreBeforeItFails() {
   }
 }
 
+// Its reader may never take the last rows. So it gets a step less, and a second and a third one still find their quarters, also if the
+// first one goes on using all that it has got.
+void AStreamGetsMoreToo() {
+  const Machine machine;
+  const uint64_t limit = 64 * kMiB, quarter = limit / 4, most = Most(limit) - limit / 16;
+  const Rows rows(4, limit);
+  const auto all = rows.Run(rows.set, kGroups);
+  CHECK(all.written > 0);
+  const auto open = [&](const Session& session) { return session.Sql(kGroups).Stream({.profile = true}); };
+  {
+    auto set = open(rows.set);
+    while (set.Next()) {}
+    CHECK(set.profile()->peak_reserved_bytes == quarter && set.profile()->total_spilled_bytes > 0);
+  }
+  std::vector<ResultStream> streams;
+  std::vector<RowSums> sums(3);
+  const auto read = [&](size_t i) {
+    const auto batch = streams[i].Next();
+    if (batch) sums[i].Add(*batch);
+    return batch.has_value();
+  };
+  for (size_t i = 0; i < 3; ++i) {
+    streams.push_back(open(rows.usual));
+    CHECK(read(i));
+  }
+  // One thread has them open and can still run a query beside them.
+  CHECK(rows.set.Sql("SELECT 1 AS one").Collect().num_rows() == 1);
+  for (bool any = true; any;) {
+    any = false;
+    for (size_t i = 0; i < 3; ++i) any |= read(i);
+  }
+  for (const auto& one : sums) CHECK(one.SameRows(*all.sums));
+  const auto first = *streams[0].profile();
+  CHECK(first.peak_reserved_bytes > quarter && first.peak_reserved_bytes <= most && !first.total_spilled_bytes);
+  CHECK(rows.runtime->stats().peak_reserved_bytes <= limit && rows.runtime->stats().active_reserved_bytes == 0);
+}
+
+// Each of them is read by a thread of its own, which can come back for the rest at any time. So nobody gives anything back, and what
+// the first ones have got they keep. A third one has to find its quarter, also if the program keeps some results.
+void ThreeStreamsFitHoweverTheyGrow() {
+  const Machine machine;
+  const Rows rows(4, 64 * kMiB, true, 400'000);
+  const auto expected = *rows.Run(rows.set, kGroups).sums;
+  std::optional<Table> kept;
+  std::atomic<int> opened{0}, wrong{0};
+  std::atomic<bool> all_open{false};
+  std::vector<std::thread> readers;
+  for (int i = 0; i < 3; ++i) {
+    if (i == 2) kept = rows.set.Sql("SELECT v + 1 AS a FROM t").Collect();
+    readers.emplace_back([&] {
+      auto stream = rows.usual.Sql(kGroups).Stream();
+      const bool has_rows = stream.WaitFor(std::chrono::seconds(10));
+      ++opened;
+      while (!all_open) std::this_thread::yield();
+      RowSums sums;
+      while (const auto batch = has_rows ? stream.Next() : std::nullopt) sums.Add(*batch);
+      wrong += !sums.SameRows(expected);
+    });
+    while (opened <= i) std::this_thread::yield();
+  }
+  const auto held = rows.runtime->stats().held_bytes;
+  all_open = true;
+  for (auto& reader : readers) reader.join();
+  CHECK(wrong == 0 && held > 2 * kMiB && held < 4 * kMiB);
+}
+
+// A stream that nobody reads has lent its memory to a query that has ended since. It will want all of it back, so another stream
+// must not take it for good.
+void AStreamLeavesWhatOthersHaveLent() {
+  const Machine machine;
+  const uint64_t limit = 64 * kMiB, large = 40 * kMiB;
+  const Rows rows(4, limit, true, 400'000);
+  const auto expected = *rows.Run(rows.set, kGroups).sums;
+  auto lender = rows.set.Sql("SELECT range AS x FROM range(3000000)").Stream({.memory_limit = large});
+  uint64_t read = lender.Next()->num_rows();
+  CHECK(rows.set.Sql("SELECT 1 AS one").Collect({.memory_limit = large}).num_rows() == 1);
+  CHECK(rows.runtime->stats().active_reserved_bytes < limit - large);
+  auto stream = rows.usual.Sql(kGroups).Stream({.profile = true});
+  RowSums sums;
+  sums.Add(*stream.Next());
+  while (const auto batch = lender.Next()) read += batch->num_rows();
+  CHECK(read == 3'000'000);
+  while (const auto batch = stream.Next()) sums.Add(*batch);
+  CHECK(sums.SameRows(expected) && stream.profile()->peak_reserved_bytes <= limit - large);
+}
+
 // The same query, and what it reserves at most when it runs like that.
 void WhoGetsNoMore() {
   const auto reserved = [](const Rows& rows, const Session& session, const std::string& sql) { return rows.Run(session, sql).reserved; };
@@ -153,10 +239,6 @@ void WhoGetsNoMore() {
   }
   const Machine machine;
   const Rows rows(4, limit);
-  // Whoever takes the rows of a stream may never take the last one.
-  auto stream = rows.usual.Sql(kGroups).Stream({.profile = true});
-  while (stream.Next()) {}
-  CHECK(stream.profile()->peak_reserved_bytes == quarter && stream.profile()->total_spilled_bytes > 0);
   // A source of the application can run a query itself.
   Session session(rows.runtime, quarter);
   RuntimeAccess::LetQueriesGrow(session);
@@ -313,6 +395,9 @@ int main() {
   try {
     RUN(ItGetsMoreBeforeItGoesToDisk());
     RUN(ItGetsMoreBeforeItFails());
+    RUN(AStreamGetsMoreToo());
+    RUN(ThreeStreamsFitHoweverTheyGrow());
+    RUN(AStreamLeavesWhatOthersHaveLent());
     RUN(WhoGetsNoMore());
     RUN(OthersComeAtAnyTime());
     RUN(FourProcessesDoNotTakeTooMuch());

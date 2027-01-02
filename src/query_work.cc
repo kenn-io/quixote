@@ -389,6 +389,11 @@ std::size_t WorthThreads(std::optional<QueryWork> work, std::size_t threads, std
 
 double EnoughWork(std::size_t threads) { return static_cast<double>(threads) * static_cast<double>(threads) * kMergingThread; }
 
+std::size_t ThreadsWithRoom(const QueryData& query, std::size_t threads, uint64_t limit) {
+  const auto most = std::max<uint64_t>(limit / kJoinThreadBytes, 1);
+  return threads > most && HasJoin(query) ? most : threads;
+}
+
 std::optional<QueryWork> EstimateWork(const QueryData& query, double enough) {
   const auto part = Work(enough).Of(*query.input, *query.plan);
   return part ? std::optional(QueryWork{part->seconds, part->merges}) : std::nullopt;

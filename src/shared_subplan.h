@@ -111,6 +111,8 @@ size_t HostReads(const QueryData& query, size_t most);
 // Whether any part of `query` runs code of the application: a source, a function, or a file that it reads. Such code can wait for
 // another query.
 bool CallsApplication(const QueryData& query);
+// Whether a join is anywhere in it.
+bool HasJoin(const QueryData& query);
 // Whether any part of `query` reads `input`, also in the steps of recursions.
 bool ReadsInput(const QueryData& query, const Input& input);
 // The parts of a recursion's step to keep from round to round (IteratePlan::kept).

@@ -12,6 +12,7 @@ class Decoder {
  public:
   void Begin(ParquetCompression codec, std::span<const std::byte> input, std::span<std::byte> output);
   bool Advance(size_t& quantum);
+  size_t produced() const { return produced_; }
  private:
   uint32_t ReadLittle(unsigned bytes);
   size_t Lz4Length(size_t nibble);

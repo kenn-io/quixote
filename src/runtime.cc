@@ -632,6 +632,7 @@ struct RuntimeState : MemoryObserver {
           WaitsLocked(*query, look.Time());
           continue;
         }
+        query->budget_->state()->may_stay_open = query->has_reader_;
         if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
