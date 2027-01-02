@@ -798,10 +798,11 @@ result.
   still runs then. That one has few threads, and for a stream it collects all rows before the first. So nothing
   begins later than without a small start, and only work is lost that would not have been done yet.
 - **The rule: at any time, exactly those requests hold their whole reservation that would hold it without small parts,** apart
-  from the one step that it takes to stop. Two things make it hold. First, whoever would fit if the small parts were not there makes them stop, the youngest first: a request of any age,
-  one that tries itself, and a stream that wants back what it has lent. A stream that can only get a part of that makes all of them
-  stop. Second, until they have stopped, nobody behind that one gets any memory. Who may begin with a small part is a question
-  of its own, below. Its answer can make a request wait until it may try, but it never takes memory from anybody.
+  from the one step that it takes to stop. Two things make it hold. First, whoever would fit if the small parts were not there makes
+  them stop, the youngest first: a request of any age, one that tries itself, and a stream that wants back what it has lent. A stream
+  that can only get a part of that makes all of them stop. Second, until they have stopped, nobody behind that one gets any memory.
+  Who may begin with a small part is a question of its own, below. Its answer can make a request wait until it may try, but it never
+  takes memory from anybody.
   Check each change here against this rule. `SmallPartsDelayNobody` in `tests/native/small_start_test.cc` does: it plays random
   histories in two runtimes, one without small parts, and compares after each step who has how much.
 - Rows that are there are the caller's: they count in H from then on, in a table and in a stream, also before the caller comes for them.
