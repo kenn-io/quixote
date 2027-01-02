@@ -322,7 +322,7 @@ void BoundsBesideTexts() {
     // With ESCAPE, and a regular expression from the beginning of the text on. The bounds of k are "ant" and "bee".
     const auto escaped = [](const std::string& pattern) { return "k LIKE '" + pattern + "' ESCAPE '!'"; };
     const auto regex = [](const std::string& pattern) { return "regexp_matches(k, '" + pattern + "')"; };
-    for (const auto& condition : Lines{escaped("key!_%"), escaped("ab!%%z"), escaped("b\xc3\xa4!_%"), escaped("an"), escaped("a!!%"), "k ILIKE '1!_b%' ESCAPE '!'",
+    for (const auto& condition : Lines{escaped("key!_%"), escaped("ab!%%z"), escaped("b\xc3\xa4!_%"), escaped("an"), escaped("a!!%"), "k ILIKE '1!_b%' ESCAPE '!'", "k ILIKE '1%' ESCAPE '!'",
                                          regex("^c"), regex("^bz+"), regex("^b\xc3\xa4+"), regex("^ab{2}"), regex("^(ab)"), regex("(^ab)c*"), regex("^a\\.n"), regex("^an$"), regex("^z|^y") + " AND id > 3",
                                          "(" + regex("e") + " AND id > 3) OR id = 9"})
       Same(Ask({nothing}, "SELECT id FROM t WHERE " + condition), {}, condition);

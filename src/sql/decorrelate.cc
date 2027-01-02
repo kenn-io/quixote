@@ -4256,7 +4256,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // Ignoring the case of other characters takes the folding table of the regex.
         const bool ascii = std::ranges::all_of(pat_node.name, [](char c) { return static_cast<unsigned char>(c) < 0x80; });
         const bool escapes = !ast.extra.empty() && pat_node.name.find(ast.extra[0]) != std::string::npos;
-        if (escapes || (ast.flag2 && !ascii)) {
+        // One with ESCAPE has always been a regex, which can skip row groups by how the text begins if that is no letter.
+        if (escapes || (ast.flag2 && (!ascii || !ast.extra.empty()))) {
           res = lhs.expr.RegexpLike(detail::LikeToRegex(pat_node.name, escapes ? ast.extra[0] : '\0', ast.flag2));
         } else {
           res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr)) : lhs.expr.Like(pat_node.name);
