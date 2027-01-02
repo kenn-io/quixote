@@ -1201,7 +1201,7 @@ class IntegerIndex {
     if (!slots_.empty()) {
       if (slot_partitions_ > 1) {
         // All partitions go through the same rows in the same order, and each writes the links of its own keys.
-        if (slots_need_next_) next_touch_.Share({next.data(), next.size()});
+        if (slots_need_next_) next_touch_.Share({next.data(), next.size()}, [&] { return query.IsTerminal(); });
         const auto total = slots_.size();
         const auto s_begin = total * partition / slot_partitions_;
         const auto s_end = total * (partition + 1) / slot_partitions_;

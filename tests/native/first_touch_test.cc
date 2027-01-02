@@ -36,6 +36,22 @@ void TouchesEachPage() {
   CHECK(std::ranges::all_of(visits, [](int count) { return count == 1; }));
 }
 
+void KeepsTheValues() {
+  std::vector<uint32_t> values(40000, 7);
+  FirstTouch touch;
+  touch.Share(values, [] { return false; });
+  CHECK(std::ranges::all_of(values, [](uint32_t value) { return value == 7; }));
+}
+
+// A query that is cancelled does not go through the rest of a large array.
+void Stops() {
+  std::vector<uint32_t> values(200000);  // 1 large page and 13 blocks.
+  FirstTouch touch;
+  int asked = 0;
+  touch.Share(values, [&] { return ++asked == 3; });
+  CHECK(asked == 3);
+}
+
 // Each thread writes its share of the values, which lie all over the array, while others may still touch it.
 void KeepsWhatThreadsWrite() {
   constexpr uint32_t kValues = 100000, kThreads = 4;
@@ -45,7 +61,7 @@ void KeepsWhatThreadsWrite() {
   std::vector<std::jthread> threads;
   for (uint32_t thread = 0; thread < kThreads; ++thread)
     threads.emplace_back([&, thread] {
-      touch.Share(values);
+      touch.Share(values, [] { return false; });
       for (uint32_t i = kValues; i-- > 0;)
         if (i % 8 == thread) std::atomic_ref(values[i]).store(i, std::memory_order_relaxed);
     });
@@ -54,11 +70,13 @@ void KeepsWhatThreadsWrite() {
   CHECK(memory.front() == 7 && memory.back() == 7);
 
   FirstTouch none;
-  none.Share({});
+  none.Share({}, [] { return false; });
 }
 }  // namespace
 
 int main() {
   TouchesEachPage();
+  KeepsTheValues();
+  Stops();
   KeepsWhatThreadsWrite();
 }

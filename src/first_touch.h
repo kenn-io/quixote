@@ -17,14 +17,16 @@ class FirstTouch {
 
   // Every thread calls this before it writes to `values`, and the values stay as they are. No thread waits for the
   // others, which may still be at their last blocks. These are at the start of the array: go through it from the end.
-  // Other threads may write already, but only with atomic operations.
-  void Share(std::span<uint32_t> values) noexcept {
+  // Other threads may write already, but only with atomic operations. It ends early once `stop` says so.
+  template <class Stop>
+  void Share(std::span<uint32_t> values, Stop&& stop) {
     if (values.empty()) return;
     const auto begin = reinterpret_cast<uintptr_t>(values.data()), first = begin & ~uintptr_t{kPage - 1};
     const size_t bytes = begin + values.size_bytes() - first;
-    for (size_t step; (step = next_.fetch_add(1, std::memory_order_relaxed)) < Steps(bytes);)
+    for (size_t step; !stop() && (step = next_.fetch_add(1, std::memory_order_relaxed)) < Steps(bytes);)
       ForPages(step, bytes, [&](size_t offset) {
-        // A write for the system in any case, and no compiler makes a read of it. Only a zero becomes a zero.
+        // A write for the system in any case, also if it finds something else than zero. It changes nothing, and
+        // nothing depends on what it finds, which in new memory can be anything.
         uint32_t zero = 0;
         std::atomic_ref(values[(std::max(first + offset, begin) - begin) / sizeof(uint32_t)])
             .compare_exchange_strong(zero, 0, std::memory_order_relaxed);
