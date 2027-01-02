@@ -2691,12 +2691,13 @@ BoundPlan BindInput(const Schema& schema) {
   return plan;
 }
 
+bool IsWholeColumn(const BoundExpr& value) { return value.op == Op::EncodeKey || value.op == Op::DecodeKey || value.op == Op::SeriesParts; }
+
 // Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
-// values here. Making or reading a key, and the parts of a series, are the whole value of a column and go into no other
-// expression.
+// values here.
 static bool NeedsStage(const BoundPlan& input) {
   return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
-         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey || value->op == Op::SeriesParts; });
+         std::ranges::any_of(input.values, [](const auto& value) { return IsWholeColumn(*value); });
 }
 
 BoundPlan BindFilter(const BoundPlan& input, std::span<const Expr> predicates) {
