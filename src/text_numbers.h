@@ -147,9 +147,12 @@ class ColumnNumbers {
     std::pmr::vector<uint32_t> slots;  // of `fresh`, from one
   };
   ColumnNumbers(const Table& table, size_t column, const std::shared_ptr<QueryBudget>& budget, size_t contexts);
+  // What a context may have for the numbers of a column. All of them together take a sixteenth of the query's memory.
+  uint64_t Share() const noexcept { return budget_->state()->limit.load(std::memory_order_relaxed) / contexts_ / 16; }
   bool FitsInMemory(uint64_t rows) const noexcept;
   std::optional<Column> TryRead(const Batch& batch, size_t context);
   template <class Offset> NumberedTexts::Added Number(Maker& maker, const Column& texts, uint64_t rows, uint32_t* numbers);
+  // Null if the steps behind this one would have to remember too much for all the dictionaries that a query sees while its texts are added.
   std::shared_ptr<const NestedColumns> Entries(const std::shared_ptr<NumberedTexts>& texts, uint32_t highest);
 
   const std::shared_ptr<QueryBudget> budget_;
@@ -162,7 +165,8 @@ class ColumnNumbers {
   std::atomic<bool> makes_{false};
   std::shared_ptr<NumberedTexts> texts_;
   std::vector<std::unique_ptr<Maker>> makers_;
-  std::mutex mutex_;  // For the next one, once for each batch.
+  std::mutex mutex_;  // For the next ones, once for each batch.
+  uint64_t given_entries_ = 0;
   std::vector<std::pair<std::shared_ptr<NumberedTexts>, std::shared_ptr<const NestedColumns>>> entries_;
 };
 }  // namespace quixote::detail

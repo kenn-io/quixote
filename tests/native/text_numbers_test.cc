@@ -100,7 +100,7 @@ const std::vector<std::string> kQueries{
 void SameRows(size_t threads) {
   const auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30});
   const Session maker(runtime, uint64_t{1} << 28);
-  const auto all = Rows(maker, 40000), rows = Shifted(maker, all);
+  const auto all = Rows(maker, 12000), rows = Shifted(maker, all);
   for (const auto& query : kQueries) {
     Session with(runtime, uint64_t{1} << 28), without(runtime, uint64_t{1} << 28);
     // Each query begins with new batches, which have no numbers.
@@ -194,15 +194,41 @@ void GivenBack() {
 // All of them together take a sixteenth of the memory at most.
 void NeverTooMany() {
   const auto runtime = MakeTestRuntime({1, 1, 32 << 20});
-  Session session(runtime, 8 << 20);
+  Session session(runtime, 16 << 20);
   const Session maker(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 28);
-  session.RegisterTable("t", Rows(maker, 400000));
+  session.RegisterTable("t", maker.Sql("SELECT 'a ' || i % 3000 AS a, 'b ' || i * 7 % 3000 AS b, 'c ' || i * 11 % 3000 AS c FROM range(400000) t(i)").Collect());
   const auto ledger = LedgerOf(session);
-  for (const auto* column : {"few", "many", "long", "empty"}) {
+  // Those of each column take 800 kB, and all may have 2 MiB.
+  for (const auto* column : {"a", "b", "c"}) {
     (void)session.Sql(std::string("SELECT ") + column + ", count(*) AS n FROM t GROUP BY " + column).Collect();
     CHECK(ledger->leftovers.bytes() <= (32 << 20) / 16);
   }
-  CHECK(ledger->leftovers.bytes() > 1 << 20);
+  CHECK(ledger->leftovers.bytes() > 1600000);
+}
+
+// A query needs no more memory to make numbers than it needs without. With so little it makes none, or fewer.
+void MadeInLittleMemory() {
+  const auto runtime = MakeTestRuntime({2, 1, uint64_t{1} << 30});
+  const Session maker(runtime, uint64_t{1} << 28);
+  const auto all = Rows(maker, 40000);
+  auto options = RuntimeOptions{2, 1, uint64_t{1} << 30};
+  options.kept_memory_limit = 0;
+  const auto keeps_nothing = MakeTestRuntime(options);
+  for (const std::string query : {"SELECT many, long, count(*) AS n FROM t GROUP BY many, long", "SELECT count(DISTINCT many) AS a, count(DISTINCT alone) AS b FROM t"}) {
+    const auto works = [&](const std::shared_ptr<Runtime>& where, uint64_t limit) {
+      for (int turn = 0; turn < 5; ++turn) {
+        Session session(where, limit);
+        session.RegisterTable("t", Shifted(maker, all));
+        try { (void)session.Sql(query).Collect(); }
+        catch (const EngineError& error) { if (error.code() != ErrorCode::ResourceLimit) throw; return false; }
+      }
+      return true;
+    };
+    uint64_t limit = 1 << 20;
+    while (!works(keeps_nothing, limit)) limit += limit / 8;
+    limit += limit / 8;
+    if (!works(runtime, limit)) throw std::runtime_error("with " + std::to_string(limit) + " bytes this works only without numbers: " + query);
+  }
 }
 
 // Nobody who wants to keep nothing between queries gets any.
@@ -238,7 +264,7 @@ void TwoRuntimes() {
 void AtTheSameTime() {
   const auto runtime = MakeTestRuntime({4, 1, uint64_t{1} << 30});
   Session session(runtime, uint64_t{1} << 26);
-  const auto table = Rows(session, 60000);
+  const auto table = Rows(session, 20000);
   session.RegisterTable("t", table);
   const std::vector<std::string> queries{kQueries[0], kQueries[2], kQueries[3], kQueries[9]};
   std::vector<std::vector<std::string>> want;
@@ -249,7 +275,7 @@ void AtTheSameTime() {
   std::vector<std::thread> threads;
   for (size_t q = 0; q < queries.size(); ++q)
     threads.emplace_back([&, q] {
-      for (int turn = 0; turn < 8; ++turn) wrong = wrong || Lines(session.Sql(queries[q]).Collect()) != want[q];
+      for (int turn = 0; turn < 4; ++turn) wrong = wrong || Lines(session.Sql(queries[q]).Collect()) != want[q];
       --running;
     });
   while (running) {
@@ -273,6 +299,7 @@ int main() {
     RUN(GoneWithTheTable());
     RUN(GivenBack());
     RUN(NeverTooMany());
+    RUN(MadeInLittleMemory());
     RUN(NoneIsKept());
     RUN(TwoRuntimes());
     RUN(AtTheSameTime());

@@ -221,14 +221,17 @@ std::unique_ptr<ColumnNumbers> ColumnNumbers::Of(const Table& table, size_t colu
 bool ColumnNumbers::FitsInMemory(uint64_t rows) const noexcept {
   // As PaysAsNumbers in batch.cc.
   const auto& memory = *budget_->state();
-  return rows * sizeof(uint32_t) <= memory.limit / contexts_ / 16 && memory.Used() <= memory.limit / 2;
+  return rows * sizeof(uint32_t) <= Share() && memory.Used() <= memory.limit / 2;
 }
 
 template <class Offset>
 NumberedTexts::Added ColumnNumbers::Number(Maker& maker, const Column& texts, uint64_t rows, uint32_t* numbers) {
   constexpr uint32_t kFresh = uint32_t{1} << 31;  // in a number: its place in `fresh`
   const auto [store, count] = texts_->known();
-  const uint64_t most_recent = std::bit_floor(std::clamp<uint64_t>(budget_->state()->limit / contexts_ / 16 / sizeof(Maker::Recent), 256, 16384));
+  // Half of what the numbers leave is for the recent texts, and half for the new ones with their slots, which grow in steps.
+  const auto share = (Share() - rows * sizeof(uint32_t)) / 2;
+  const uint64_t most_recent = std::bit_floor(std::clamp<uint64_t>(share / sizeof(Maker::Recent), 1, 16384));
+  const uint64_t most_fresh = share / (4 * sizeof(NumberedTexts::New));
   if (const auto wanted = std::min(most_recent, std::bit_ceil(std::max<uint64_t>(1024, uint64_t{count} * 4))); maker.recent.size() < wanted) {
     maker.recent.clear();
     maker.recent.resize(wanted);
@@ -272,7 +275,7 @@ NumberedTexts::Added ColumnNumbers::Number(Maker& maker, const Column& texts, ui
     const auto hash = HashText64(text);
     auto number = store ? store->Find(text, hash) : NumberedTexts::kNone;
     if (number == NumberedTexts::kNone) {
-      if (maker.fresh.empty()) fresh_slots(1024);
+      if (maker.fresh.empty()) fresh_slots(256);
       const auto mask = maker.slots.size() - 1;
       auto at = hash & mask;
       for (; maker.slots[at]; at = (at + 1) & mask)
@@ -280,6 +283,7 @@ NumberedTexts::Added ColumnNumbers::Number(Maker& maker, const Column& texts, ui
       if (!maker.slots[at]) {
         // If more than half of the texts are new, numbers save nothing.
         if (maker.fresh.size() >= std::max<uint64_t>(4096, row / 2 + 1024)) return NumberedTexts::Added::TooMany;
+        if (maker.fresh.size() >= most_fresh) return NumberedTexts::Added::NoMemory;
         maker.fresh.push_back({text, hash});
         maker.slots[at] = static_cast<uint32_t>(maker.fresh.size());
         number = kFresh | (maker.slots[at] - 1);
@@ -312,6 +316,8 @@ std::shared_ptr<const NestedColumns> ColumnNumbers::Entries(const std::shared_pt
   if (entries && highest < entries->length) return entries;
   const auto [store, count] = texts->known();
   assert(highest < count);
+  if (given_entries_ + count > Share() / sizeof(uint64_t)) return {};
+  given_entries_ += count;
   const auto& ledger = budget_->state()->ledger;
   const auto view = [&](const auto* data, uint64_t length) { return Buffer::Import(ledger, std::const_pointer_cast<NumberedTexts::Store>(store), std::as_bytes(std::span(data, length))); };
   entries = NestedColumns::MakeDictionary(budget_, type_, count, Column(view(store->bytes(), static_cast<uint64_t>(store->starts()[count])), {}, 0, 0, view(store->starts(), count + 1), sizeof(int32_t)));
@@ -347,7 +353,7 @@ std::optional<Column> ColumnNumbers::TryRead(const Batch& batch, size_t context)
   const auto allocate = [&] { return MutableBuffer::Allocate(budget_, CheckedSize(rows, sizeof(uint32_t))); };
   if (const NumberedPiece::Reading reading(*piece); reading) {
     auto entries = Entries(reading.texts(), reading.highest());
-    if (!pays(*entries)) return {};
+    if (!entries || !pays(*entries)) return {};
     auto wide = allocate();
     auto* const out = reinterpret_cast<uint32_t*>(wide.data());
     const auto copy = [&]<class From>(From) {
@@ -389,7 +395,7 @@ std::optional<Column> ColumnNumbers::TryRead(const Batch& batch, size_t context)
   const auto text_bytes = ColumnRangeBytes(type_, texts, 0, rows) - rows;
   if (FewBesideTexts(TextEntries::WidthFor(uint64_t{highest} + 1) * rows, text_bytes)) std::exchange(attempt.piece, nullptr)->Keep(texts_, numbers, rows, highest);
   else std::exchange(attempt.piece, nullptr)->GiveUp(true);
-  if (!pays(*entries)) return {};
+  if (!entries || !pays(*entries)) return {};
   return column(std::move(wide), std::move(entries));
 }
 }  // namespace quixote::detail
