@@ -211,6 +211,18 @@ WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, CASE WHEN 
 ----
 division by zero
 
+# A text in quotes takes every type that x could have, and is a value all the same. The NULL of x goes on to y one round later. DuckDB has
+# no such column to put a value into.
+skipif duckdb
+query
+WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x, NULL AS y, NULL AS z UNION ALL SELECT n + 1, coalesce(x, '7'), x, z FROM r WHERE n < 3) SELECT x, y, z FROM r UNION ALL SELECT 8, 9, DATE '2024-01-01' ORDER BY x NULLS FIRST, y NULLS FIRST
+----
+x int64  y int64  z date32
+NULL     NULL     NULL
+7        NULL     NULL
+7        7        NULL
+8        9        2024-01-01
+
 # One that a round gives a value has the type of that.
 statement error Type
 WITH RECURSIVE r AS (SELECT 1 AS n, NULL AS x UNION ALL SELECT n + 1, coalesce(x, n) FROM r WHERE n < 2) SELECT x FROM r UNION ALL SELECT DATE '2024-01-01'
