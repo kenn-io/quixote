@@ -1102,6 +1102,21 @@ Int128 ValueWithinBounds(const ColumnRange& stats, ValueEncoding encoding) {
   return 0;
 }
 
+namespace {
+// The statistics of the columns of a condition: those of a row group, or without one what all of the file have in common. One type for
+// both, or Matches() would be there twice.
+struct StatsOfFilters {
+  std::span<const size_t> filters;
+  const FileLayout& file;
+  const RowGroup* group = nullptr;
+  GroupStats* kept = nullptr;
+  ColumnRange operator()(size_t slot) const {
+    if (kept) return kept->Column(filters[slot]);
+    return group ? group->Column(filters[slot]) : *file.columns->TogetherOf(filters[slot])->shared;
+  }
+};
+}  // namespace
+
 std::vector<std::shared_ptr<const BoundExpr>> ThatMayExclude(const FileLayout& file, std::span<const size_t> filters,
                                                               std::span<const std::shared_ptr<const BoundExpr>> predicates) {
   std::vector<std::shared_ptr<const BoundExpr>> out(predicates.begin(), predicates.end());
@@ -1112,7 +1127,7 @@ std::vector<std::shared_ptr<const BoundExpr>> ThatMayExclude(const FileLayout& f
       known = known && together && together->shared;
     });
     if (!known) return false;
-    const auto possible = Matches(*expr, file, 2, filters, [&](size_t slot) { return *file.columns->TogetherOf(filters[slot])->shared; });
+    const auto possible = Matches(*expr, file, 2, filters, StatsOfFilters{filters, file});
     return possible && *possible;
   });
   return out;
@@ -1120,7 +1135,7 @@ std::vector<std::shared_ptr<const BoundExpr>> ThatMayExclude(const FileLayout& f
 
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
-  const auto stats_at = [&](size_t slot) { return kept ? kept->Column(filters[slot]) : group.Column(filters[slot]); };
+  const StatsOfFilters stats_at{filters, file, &group, kept};
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     // A condition behind this one counts too, unless this one can fail: then its rows have to be computed.
