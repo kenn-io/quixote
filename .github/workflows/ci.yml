@@ -90,6 +90,23 @@ jobs:
               command = [word for word in shlex.split(unit["command"]) if not word.startswith("-DQUIXOTE_WITH_")]
               subprocess.run([*command, "-fsyntax-only"], cwd=unit["directory"], check=True)
           PY
+      - name: Check changed C++ files for use-after-move
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+          if uv run --no-sync python scripts/check_use_after_move.py \
+              --build-dir build/parquet \
+              --base FETCH_HEAD \
+              --list-only | grep -q .; then
+            if ! command -v clang-tidy >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -qq --no-install-recommends clang-tidy
+            fi
+            uv run --no-sync python scripts/check_use_after_move.py \
+              --build-dir build/parquet \
+              --base FETCH_HEAD \
+              --jobs 4
+          fi
       - name: Audit native SIMD instruction emission
         run: |
           uv run --no-sync python -m benchmarks.tpch.simd_audit \

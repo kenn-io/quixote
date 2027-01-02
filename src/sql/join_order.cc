@@ -1258,6 +1258,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       const uint32_t all = num_masks - 1u;
       if (pairs <= kMaxPairsTwice && RangesDecide(equiv_classes, direct_eqs, local_to_global[all])) {
         const auto usual = std::move(dp);
+        dp.clear();
         in_shared_range = true;
         find_order();
         // What an order costs by the estimate in use.

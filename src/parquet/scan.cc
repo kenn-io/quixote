@@ -1331,24 +1331,28 @@ struct BoundMetadata {
     };
     std::exception_ptr differs;
     const bool compare = !table && files.size() > 1;  // Files with the same columns need no more than this first look.
-    try {
-      decoded = decode(compare ? footers : std::move(footers), columns, table);
-    } catch (const EngineError& error) {
-      if (!compare || (error.code() != ErrorCode::Invalid && error.code() != ErrorCode::NotImplemented)) throw;
-      differs = std::current_exception();
-    }
-    if (differs || !join(table)) {
-      if (!compare) throw EngineError(ErrorCode::Internal, "a Parquet file does not have the types of its table");
-      decoded.clear();
-      auto common = Compare(decode(footers, std::nullopt, nullptr, true), table_files, columns, options.union_by_name, differs);
-      std::vector<std::string> names;
-      for (const auto& column : common.columns) names.push_back(column.name);
-      std::optional<TableColumns> all;
-      if (options.union_by_name) all = TableColumns::OfFiles(std::move(common.columns), ledger);
-      for (size_t f = 0; f < files.size(); ++f) table_files[f].names = &common.names[f];
-      decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr);
-      if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
-      data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
+    if (!compare) {
+      decoded = decode(std::move(footers), columns, table);
+      if (!join(table)) throw EngineError(ErrorCode::Internal, "a Parquet file does not have the types of its table");
+    } else {
+      try {
+        decoded = decode(footers, columns, table);
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::Invalid && error.code() != ErrorCode::NotImplemented) throw;
+        differs = std::current_exception();
+      }
+      if (differs || !join(table)) {
+        decoded.clear();
+        auto common = Compare(decode(footers, std::nullopt, nullptr, true), table_files, columns, options.union_by_name, differs);
+        std::vector<std::string> names;
+        for (const auto& column : common.columns) names.push_back(column.name);
+        std::optional<TableColumns> all;
+        if (options.union_by_name) all = TableColumns::OfFiles(std::move(common.columns), ledger);
+        for (size_t f = 0; f < files.size(); ++f) table_files[f].names = &common.names[f];
+        decoded = decode(std::move(footers), std::move(names), all ? &*all : nullptr);
+        if (!join(all ? &*all : nullptr)) throw EngineError(ErrorCode::Internal, "Parquet files have other types than before");
+        data.unread = columns || common.left_out.empty() ? nullptr : std::make_shared<const UnreadColumns>(std::move(common.left_out));
+      }
     }
     if (!filename.empty()) {
       const auto check = [&](const std::string& column) {

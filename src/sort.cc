@@ -1007,7 +1007,10 @@ class SortState {
           if (batch && output_->op) output_->op->Input(batch->num_rows());
           eof = !batch && source.finished;
           together = batch && source.has_batch.load(std::memory_order_relaxed) && DropsTogether();
-          if (together) TakeAll(source, std::move(batch), batch_ordinal, &wake_producer);
+          if (together) {
+            TakeAll(source, std::move(batch), batch_ordinal, &wake_producer);
+            batch.reset();
+          }
         }
         if (together) {
           DropTogether(query);
