@@ -35,14 +35,50 @@ SELECT DATE '2024-01-01' UNION ALL SELECT CASE WHEN a > 1 THEN NULL ELSE a END F
 incompatible SQL types: date32 and int32
 
 query
+SELECT 1 IN (NULL || NULL, 2) AS i, (NULL || NULL || 'x')::VARCHAR AS s, CASE WHEN a = 1 THEN 1 ELSE NULL || NULL END AS n, 1 + (NULL || NULL) AS p FROM t WHERE a = 1
+----
+i boolean  s utf8  n int64  p int64
+NULL       NULL    1        NULL
+
+query
 SELECT coalesce(NULL || NULL, 3) AS n, coalesce(NULL || NULL, 'x') AS s, coalesce(NULL || NULL, DATE '2024-01-01') AS d
 ----
 n int64  s utf8  d date32
 3        x       2024-01-01
 
-# A condition that fails is not passed over.
+query rowsort
+SELECT 'x' AS s UNION ALL SELECT CASE WHEN a IN (b, 7) OR CAST(b AS VARCHAR) = '5' THEN NULL END FROM t WHERE a = 1
+----
+s utf8
+x
+NULL
+
+# What gives it a type still computes the condition, and so a condition that fails is not passed over.
 statement error Invalid
-SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END FROM t
+SELECT DATE '2024-01-01' UNION ALL SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END FROM t
+----
+division by zero
+
+# DuckDB does not compute this one.
+skipif duckdb
+statement error Invalid
+SELECT coalesce(n, DATE '2024-01-01') FROM (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END AS n FROM t) s
+----
+division by zero
+
+statement error Invalid
+WITH s AS (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END AS n FROM t) SELECT n FROM s UNION ALL SELECT NULL UNION ALL SELECT 'x'
+----
+division by zero
+
+statement error Invalid
+SELECT n FROM (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END AS n FROM t) s JOIN (SELECT 'x' AS n) u USING (n)
+----
+division by zero
+
+# In the VALUES of another type, and for a row that no condition drops.
+statement error Invalid
+SELECT x FROM (VALUES (CASE WHEN 1 % 0 = 0 THEN NULL END), (NULL)) v(x) UNION ALL SELECT DATE '2024-01-01'
 ----
 division by zero
 
@@ -71,3 +107,12 @@ statement error Invalid
 SELECT max(b) FROM t GROUP BY 1
 ----
 GROUP BY cannot reference an aggregate or window expression
+
+# A column of bare NULLs is an INTEGER where nothing else gives it a type, whatever computes it. abs() makes a BIGINT of it in DuckDB.
+skipif duckdb
+query
+SELECT typeof(sum(n)) = typeof(sum(i)) AS s, typeof(sum(abs(n))) = typeof(sum(abs(i))) AS a, typeof(min(n)) = typeof(min(i)) AS m, typeof(median(n)) = typeof(median(i)) AS d
+FROM (SELECT CASE WHEN a > 1 THEN NULL END AS n, NULL::INTEGER AS i FROM t) s
+----
+s boolean  a boolean  m boolean  d boolean
+true       true       true       true

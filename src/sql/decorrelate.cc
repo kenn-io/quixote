@@ -2002,22 +2002,6 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
 }
 
 namespace {
-// A condition that has to be computed even if nobody needs its result could fail. One of these cannot.
-bool NeverFails(const detail::ExprNode& node) {
-  detail::CheckStack();
-  switch (node.op) {
-    case detail::Op::Column: case detail::Op::Literal: case detail::Op::TypedNull:
-      return true;
-    case detail::Op::Equal: case detail::Op::NotEqual: case detail::Op::Less: case detail::Op::LessEqual: case detail::Op::IsDistinctFrom:
-    case detail::Op::And: case detail::Op::Or:
-      return NeverFails(*node.left) && NeverFails(*node.right);
-    case detail::Op::Not: case detail::Op::IsNull: case detail::Op::IsNotNull: case detail::Op::IsIn:
-      return NeverFails(*node.left);
-    default:
-      return false;
-  }
-}
-
 // True when an untyped-null expression contains no conditions or operands that
 // could throw if discarded (e.g. bare NULL or COALESCE(NULL, NULL)).
 bool IsPureUntypedNullNode(const detail::ExprNode& node) {
@@ -2030,12 +2014,6 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
     case detail::Op::Least:
     case detail::Op::NullIf:
       return node.left && node.right && IsPureUntypedNullNode(*node.left) && IsPureUntypedNullNode(*node.right);
-    case detail::Op::IfElse:
-      return NeverFails(*node.left) && IsPureUntypedNullNode(*node.right) && IsPureUntypedNullNode(*node.otherwise);
-    case detail::Op::SimpleCase:
-      for (size_t i = 0; i + 1 < node.fields.size(); i += 2)
-        if (!NeverFails(*node.fields[i].second) || !IsPureUntypedNullNode(*node.fields[i + 1].second)) return false;
-      return NeverFails(*node.left) && IsPureUntypedNullNode(*node.otherwise);
     case detail::Op::ListElement: case detail::Op::StructField:
       return node.left && (node.left->op == detail::Op::ListPack || node.left->op == detail::Op::StructPack) &&
              std::ranges::all_of(node.left->fields, [](const auto& value) { return IsPureUntypedNullNode(*value.second); });
@@ -2117,6 +2095,11 @@ bool IsPureUntypedNullExpr(const Expr& expr) {
   return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
 }
 
+Expr BareNullOf(const ColumnRef& c) {
+  if (c.plain_null) return LitNull(Type::Int32);
+  return IfElse(Col(c.physical).IsNull(), LitNull(Type::Int32), LitNull(Type::Int32));
+}
+
 // CAST, which can also do what SQL does not do on its own.
 BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
   RecordParamType(st, val, target);
@@ -2168,7 +2151,7 @@ bool HasUntypedParam(const BoundVal& val) {
 
 // For an argument that nothing else gives a type: a column that is a bare NULL has one of its own, INTEGER.
 void KeepColumnType(const PlannerState& st, BoundVal& val) {
-  if (!st.inferred_params && detail::ExprAccess::Get(val.expr).op == detail::Op::Column) val.is_untyped_null = false;
+  if (!st.inferred_params && val.null_column) val.is_untyped_null = false;
 }
 
 BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback) {
@@ -3448,7 +3431,9 @@ BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type>
     return {Col(c.physical), c.type, true, nullptr, c.untyped_params, true};
   }
   // A column that is a bare NULL takes the type of what it meets, as the NULL itself does.
-  return {Col(c.physical), c.type, c.untyped_null, nullptr};
+  BoundVal value{c.untyped_null && !c.plain_null ? BareNullOf(c) : Col(c.physical), c.type, c.untyped_null, nullptr};
+  value.null_column = c.untyped_null;
+  return value;
 }
 
 BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, std::optional<Type> expected_type) {
@@ -3954,9 +3939,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           lists.push_back(std::move(r));
           return JoinLists(st, std::move(lists), at, op, false);
         }
-        // Two of them are neither, and stay a NULL without a type.
-        if (!expected_type && !st.inferred_params && l.is_untyped_null && r.is_untyped_null && IsPureUntypedNullExpr(l.expr) && IsPureUntypedNullExpr(r.expr))
-          return {LitNull(Type::Int32), Type::Int32, true, nullptr};
+        // Two of them are neither, and the result has no type yet, as each of them. But a parameter is a text here.
+        if (l.is_untyped_null && r.is_untyped_null && !HasUntypedParam(l) && !HasUntypedParam(r)) {
+          auto null = Coalesce({std::move(l.expr), std::move(r.expr)});
+          if (expected_type) return {RewriteUntypedNullExpr(std::move(null), *expected_type), *expected_type, false, nullptr};
+          return {std::move(null), Type::Int32, true, nullptr};
+        }
         l = CoerceTo(st, std::move(l), Type::Utf8, ast.pos);
         r = CoerceTo(st, std::move(r), Type::Utf8, ast.pos);
         return {l.expr.Concat(r.expr), Type::Utf8, false, nullptr};

@@ -101,7 +101,7 @@ VALUES = [
     "SELECT id, (SELECT t.v + sum(w) FROM u WHERE u.k < t.k GROUP BY t.v) AS a FROM t",
     "SELECT id, (SELECT t.v FROM u WHERE u.k < t.k GROUP BY 1) AS a FROM t",
     "SELECT id, (SELECT sum(w) FROM u WHERE u.k < t.k GROUP BY t.k, u.k ORDER BY u.k DESC, t.v LIMIT 1) AS a FROM t",
-    "SELECT id, (SELECT max(w) FROM u WHERE u.k < t.k GROUP BY t.k HAVING count(*) > t.id) AS a FROM t",
+    "SELECT id, (SELECT max(w) FROM u WHERE u.k < t.k GROUP BY t.k HAVING count(*) > t.id - 2) AS a FROM t",
     "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k < t.k GROUP BY t.k)",
     "SELECT t.id, l.c FROM t, LATERAL (SELECT count(*) AS c FROM u WHERE u.k < t.k GROUP BY t.k) l",
     "SELECT k, count(*) AS n FROM t GROUP BY k HAVING 1 < (SELECT max(t.v) FROM u WHERE u.k = 1 GROUP BY 1)",

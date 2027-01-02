@@ -412,7 +412,7 @@ Unnested UnnestSubquery(PlannerState& st, Relation& outer, const QueryAst& sub, 
     c.physical = physical;
     ExprAst item = PhysicalColumn(physical, sub.pos);
     // A bare NULL takes the type of what it is compared with.
-    if (c.untyped_null && !st.inferred_params) item.kind = ExprKind::Null;
+    if (c.plain_null && !st.inferred_params) item.kind = ExprKind::Null;
     s.items.push_back(Item(std::move(item), c.name));
     inner.push_back(std::move(c));
   }
