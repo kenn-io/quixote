@@ -374,7 +374,7 @@ bool ColumnReader::LookAtStart() {
     if (all) FinishDecoded();
     return all;
   }
-  decoding_ = false;
+  decoding_ = looked_ = false;
   decoded_ = {};
   encoded_ = {};
   return true;

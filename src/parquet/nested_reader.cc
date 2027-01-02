@@ -571,14 +571,29 @@ bool NestedReader::owns_decoder() const {
 
 bool NestedReader::computing() const { return assembly_->computing; }
 
-std::vector<FileRange> NestedReader::Rest(const PageInput& input) const {
+bool NestedReader::passes() const { return assembly_->open && assembly_->passes; }
+
+std::vector<NestedReader::LeafRest> NestedReader::Rest(const PageInput& input) const {
   const auto& a = *assembly_;
-  std::vector<FileRange> rest;
-  for (size_t i = 0; i < a.leaves.size(); ++i) {
+  std::vector<LeafRest> rest;
+  const size_t count = a.order.size(), first = a.open ? a.at : 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto at = a.order[(first + i) % count];
+    const auto& range = a.leaves[at].range;
     // Nobody has checked the place of a leaf yet that was not read before.
-    if (const auto& range = a.leaves[i].range; range.offset < 0 || range.length < 0 || range.length > a.footer - std::min(range.offset, a.footer)) continue;
-    const auto& own = a.open && a.order[a.at] == i ? input : a.leaves[i].input;
-    rest.push_back({own.next_offset(), own.part_end()});
+    if (range.offset < 0 || range.length < 0 || range.length > a.footer - std::min(range.offset, a.footer)) continue;
+    const auto& own = a.open && i == 0 ? input : a.leaves[at].input;
+    const FileRange left{own.next_offset(), own.part_end()};
+    if (left.size() <= 0) continue;
+    // Nobody knows how long the pages are if the file does not tell how many there are. Most have up to a megabyte.
+    const auto dictionary = std::clamp<int64_t>(range.dictionary_bytes, 0, range.length);
+    const auto values = range.length - dictionary;
+    const auto page = (range.data_pages > 0 ? values / range.data_pages : int64_t{1} << 20) + static_cast<int64_t>(PageInput::kLookahead);
+    auto soon = page + std::max<int64_t>(range.offset + dictionary - left.begin, 0);
+    // A leaf that had its turn already goes on behind these rows.
+    if (a.open && a.passes && a.rows && first + i < count)
+      soon = std::max(soon, range.offset + dictionary + static_cast<int64_t>(static_cast<double>(values) * static_cast<double>(a.end) / static_cast<double>(a.rows)) + page - left.begin);
+    rest.push_back({left, page, std::min(soon, left.size())});
   }
   return rest;
 }
@@ -595,6 +610,9 @@ bool NestedReader::Prepare(PageInput& input, size_t& quantum, uint64_t skip_rows
     // Nobody needs the rest of the column.
     if (a.passes && a.end == a.rows) a.at = a.order.size();
     else input = std::move(a.leaves[a.leader].input);
+  } else if (a.passes && a.begin + static_cast<int64_t>(std::min<uint64_t>(skip_rows, INT32_MAX)) < a.end) {
+    // It has passed rows that somebody needs now. Nobody asks so: what a scan skips only gets more while it waits.
+    throw EngineError(ErrorCode::Internal, "fewer rows of a nested column are to be passed than before");
   }
   while (a.at < a.order.size()) {
     const auto index = a.order[a.at];
