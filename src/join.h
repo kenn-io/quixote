@@ -82,6 +82,7 @@ struct JoinReplaySteps {
   std::atomic<size_t>* lanes = nullptr;     // The most that did.
   bool (*part_fails)() = nullptr;           // Whether there is no memory for the next rows of such a partition.
   void (*batch_waits)() = nullptr;          // Called by a context that has a batch of such a partition and no lock.
+  bool (*batch_fails)() = nullptr;          // Whether there is no memory for the next batch of such a partition.
 };
 inline thread_local JoinReplaySteps join_replay_steps;
 // For tests, as long as it lives: the joins of this thread go to disk.

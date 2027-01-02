@@ -3984,7 +3984,6 @@ class GraceJoin {
   static constexpr uint32_t kEmitRows = 4 * kPairs;
   static constexpr size_t kFramesAhead = 2;      // in each of several partitions that the join works on
   static constexpr uint64_t kShareOfLanes = 2;  // These take half of what others leave.
-  static constexpr size_t kFirstLanes = 4;
   // If so many contexts wait for room for a batch, the next step is slower than the join. Then nobody takes more rows. Otherwise all contexts
   // would have a batch in the end, and get up for each place that becomes free.
   static constexpr size_t kMostBlocked = 4;
@@ -4061,14 +4060,12 @@ class GraceJoin {
   // probe rows, and nobody waits for the turn of its rows. See SideBySide().
   struct Lane : Active {
     Lane(Partition p, uint64_t bytes, const Active& sizes, BudgetResource* r)
-        : Active(r), part(std::move(p)), need(bytes), build_bytes(part.build ? part.build->size() : 0), probe_bytes(part.probe ? part.probe->size() : 0), frames(r) {
+        : Active(r), part(std::move(p)), need(bytes), frames(r) {
       matches = sizes.matches;
       others = sizes.others;
     }
     Partition part;
     const uint64_t need;   // of memory, for the chunk
-    const uint64_t build_bytes, probe_bytes;  // in the files
-    uint64_t frames_read = 0;  // of the probe side
     bool ready = false;    // whether the index is there
     bool starved = false;  // whether there was no memory for its rows
     std::pmr::deque<Batch> frames;  // that have been read and nobody has taken: of the build side until all are in the chunk, then of the probe side
@@ -4275,7 +4272,6 @@ class GraceJoin {
       return SplitStep(q, index, lock);
     }
     if (!buffer_.frames.empty()) return Flush(q, index);
-    if (side_by_side_ && !all_probed_) for (const auto& part : parts_) if (part.probe) all_probed_ += part.probe->size();
     if (side_by_side_ && !a.chunk && !a.build_reader.offset())
       if (const auto result = SideBySide(q, index, local(index), out, lock)) return *result;
     if (parts_.empty()) {
@@ -4351,7 +4347,10 @@ class GraceJoin {
   // on itself: each step but the last one returns Ready, or comes back from its read. Returns nothing if the partition that comes next has to go the
   // usual way, and no other is at work: it is too large for that, or the rows without a key are in it.
   std::optional<InvokeResult> SideBySide(QueryState& q, size_t index, ProbeContext& p, OutputState& out, std::unique_lock<std::mutex>& lock) {
-    for (; hands_.size() < all_contexts_;) hands_.emplace_back(r_);
+    if (hands_.empty()) {
+      hands_.reserve(all_contexts_);
+      for (size_t i = 0; i < all_contexts_; ++i) hands_.emplace_back(r_);
+    }
     auto& hand = hands_[index];
     if (hand.loads) return Load(q, index, hand, p, out.op, lock);
     if (p.tail) return GiveOutTail(q, hand, p, out, lock);
@@ -4372,7 +4371,7 @@ class GraceJoin {
       if (WantsRead(*lane)) return ReadAhead(q, index, lane);
       if (!lane->frames.empty()) {
         TakeFrame(hand, lane, p);
-        if (WantsRead(*lane)) q.WakeForWork(1);
+        WakeNext(q, *lane);
         return InvokeResult::Ready;
       }
     }
@@ -4381,8 +4380,12 @@ class GraceJoin {
 
   // Whether to read more probe rows of a partition. That goes on while there is memory, or if nobody has any.
   bool WantsRead(const Lane& lane) const {
-    return !lane.probe_done && !lane.reading && lane.frames.size() < kFramesAhead && (!frames_out_ || (!starved_ && !Pressure(0)));
+    return !lane.probe_done && !lane.reading && lane.frames.size() < kFramesAhead &&
+        (!frames_out_ || (!starved_ && budget_->state()->Room() / 4 >= ReadBytes()));
   }
+
+  // Whoever takes something from a partition wakes another context if something is left.
+  void WakeNext(QueryState& q, const Lane& lane) const { if (!lane.frames.empty() || WantsRead(lane)) q.WakeForWork(1); }
 
   // What the chunk of a partition takes, about. Each block of rows has a few columns of its own.
   uint64_t Need(const Partition& part) const {
@@ -4398,19 +4401,9 @@ class GraceJoin {
     const auto& part = parts_.back();
     // An order of the rows of each key pays here, and that takes memory of its own.
     if (HasRange() && part.keys.RowsOfAKey() >= RangeSearch::kMany) return false;
-    uint64_t all = Need(part), there = 0, own = r_->live(), probe = part.probe ? part.probe->size() : 0;
-    for (const auto& lane : lanes_) {
-      all += lane->need, there += lane->ready ? lane->need : 0;
-      own += lane->build_bytes, probe += lane->probe_bytes;
-    }
-    // The next steps can keep the rows that come out, such as those of a whole result or of a sort. How much that takes shows after some rows.
-    // Until then only a few partitions are at work.
-    const auto& state = *budget_->state();
-    const auto used = state.Used(), others = used - std::min(used, own);
-    if (lanes_.empty() && !probed_) others_at_first_ = others;
-    if (probed_ < all_probed_ / 32) return lanes_.size() < kFirstLanes && all <= (state.Room() + there) / kShareOfLanes;
-    const auto kept = static_cast<double>(others - std::min(others, others_at_first_)) / static_cast<double>(std::max<uint64_t>(probed_, 1));
-    return static_cast<double>(all) + kept * static_cast<double>(probe) <= static_cast<double>((state.Room() + there) / kShareOfLanes);
+    uint64_t all = Need(part), there = 0;
+    for (const auto& lane : lanes_) all += lane->need, there += lane->ready ? lane->need : 0;
+    return all <= (budget_->state()->Room() + there) / kShareOfLanes;
   }
 
   // Takes one more partition.
@@ -4467,9 +4460,8 @@ class GraceJoin {
       if (TrackMatchedRight(plan_.type)) lane.right_hits.Resize(lane.chunk->row_count());
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
-      return GiveBack(q, hand, lock);
+      return GiveBack(hand, lock);
     }
-    lane.part.build.reset();
     lock.lock();
     hand.loads = false;
     hand.lane.reset();
@@ -4484,72 +4476,101 @@ class GraceJoin {
 
   // The partition did not fit after all. The rows are still in their files, so it goes the usual way, in chunks if it has to. So do all others
   // that have not begun.
-  InvokeResult GiveBack(QueryState& q, Hand& hand, std::unique_lock<std::mutex>& lock) {
+  InvokeResult GiveBack(Hand& hand, std::unique_lock<std::mutex>& lock) {
     const auto lane = std::exchange(hand.lane, nullptr);
     hand.loads = false;
+    lock.lock();
+    GiveBack(lane, lock);
+    return InvokeResult::Ready;
+  }
+  void GiveBack(const std::shared_ptr<Lane>& lane, std::unique_lock<std::mutex>& lock) {
+    side_by_side_ = false;
+    // Only once its memory is free: then it can come next, and has to fit.
+    lock.unlock();
     lane->chunk.reset();
     lane->frames.clear();
     lock.lock();
-    side_by_side_ = false;
     parts_.push_back(std::move(lane->part));
     std::erase(lanes_, lane);
-    return InvokeResult::Ready;
   }
 
   InvokeResult BuildPart(QueryState& q, const std::shared_ptr<Lane>& of, ProbeContext& p, ProfileSlot* op, std::unique_lock<std::mutex>& lock) {
     const auto lane = of;  // `of` is in lanes_.
     const auto task = lane->next_build++;
     lock.unlock();
-    {
+    bool starved = false;
+    try {
+      if (steps_.part_fails && steps_.part_fails()) throw EngineError(ErrorCode::ResourceLimit, "refused by a test");
       ProfileScope build(op, "HashJoin.Build", ProfilePhase::Build);
       lane->chunk->Build(task, p.lookup, q);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      starved = true;
     }
     lock.lock();
     if (q.IsTerminal()) return InvokeResult::Cancelled;
-    if (++lane->built == lane->building) {
-      lane->ready = true;
-      EndIfDone(q, *lane, lock);
+    lane->starved |= starved;
+    if (++lane->built < lane->building) return InvokeResult::Ready;
+    if (lane->starved) {
+      GiveBack(lane, lock);
+      return InvokeResult::Ready;
     }
+    lane->ready = true;
+    EndIfDone(q, *lane, lock);
     return InvokeResult::Ready;
   }
 
-  // How many bytes to read at once, so that a read is worth its task. But just one frame if its rows need much more memory than on disk.
-  uint64_t ReadBytes(const Schema& schema) const {
-    return RowsGrow(schema) ? 0 : std::clamp<uint64_t>(budget_->state()->limit / 128, 64 << 10, 1 << 20);
+  // For somebody who finds no memory: partitions whose chunk is there but that nobody has begun to probe go back. Returns whether there were any.
+  bool MakeRoom(std::unique_lock<std::mutex>& lock) {
+    bool any = false;
+    for (;;) {
+      const auto at = std::ranges::find_if(lanes_, [](const auto& lane) { return lane->ready && lane->part.build && !lane->users && !lane->emitting; });
+      if (at == lanes_.end()) return any;
+      const auto lane = *at;
+      lane->ready = false;  // So nobody begins with it meanwhile.
+      GiveBack(lane, lock);
+      any = true;
+    }
   }
 
+  // How many bytes to read at once, so that a read is worth its task.
+  uint64_t ReadBytes() const { return std::clamp<uint64_t>(budget_->state()->limit / 128, 64 << 10, 1 << 20); }
+  // But just one frame if its rows need much more memory than on disk.
+  uint64_t ReadBytes(const Schema& schema) const { return RowsGrow(schema) ? 0 : ReadBytes(); }
+
   InvokeResult ReadAhead(QueryState& q, size_t index, const std::shared_ptr<Lane>& lane) {
+    lane->part.build.reset();  // It cannot go back any more.
     lane->reading = true;
     ++lane->users;
     ++frames_out_;
+    WakeNext(q, *lane);
     q.StartIO(index, [this, &q, lane] {
       std::pmr::deque<Batch> frames(r_);
-      bool starved = false;
+      bool starved = false, ended = false;
       try {
+        if (steps_.part_fails && steps_.part_fails()) throw EngineError(ErrorCode::ResourceLimit, "refused by a test");
         const auto begin = lane->probe_reader.offset();
         do {
           // Small pieces come as one batch. What the join makes of a batch is one, too, and small ones take more memory than their rows.
           auto frame = NextRows(lane->probe_reader, *lane->part.probe, left_schema_);
-          if (!frame) break;
+          if ((ended = !frame)) break;
           frames.push_back(std::move(*frame));
         } while (lane->probe_reader.offset() - begin < ReadBytes(left_schema_));
       } catch (const EngineError& error) {
-        // Others have rows, and give back their memory soon. Then somebody reads on.
         if (error.code() != ErrorCode::ResourceLimit) throw;
-        std::lock_guard lock(mutex_);
-        if (frames_out_ == 1 && frames.empty()) throw;
-        starved = true;
+        std::unique_lock lock(mutex_);
+        // If others have rows, they give back their memory soon, and then somebody reads on. Otherwise it tries again once.
+        if (frames_out_ == 1 && frames.empty() && !MakeRoom(lock) && std::exchange(lane->starved, true)) throw;
+        starved = frames_out_ > 1;
       }
       std::unique_lock lock(mutex_);
       lane->reading = false;
       --lane->users;
       --frames_out_;
       starved_ = starved;
-      if (!starved && frames.empty()) lane->probe_done = true;
+      if (ended) lane->probe_done = true;
       frames_out_ += frames.size();
-      lane->frames_read += frames.size();
       for (auto& frame : frames) lane->frames.push_back(std::move(frame));
-      if (const auto work = frames.size() + WantsRead(*lane)) q.WakeForWork(work - 1);
       EndIfDone(q, *lane, lock);
     });
     return InvokeResult::Ready;
@@ -4577,13 +4598,15 @@ class GraceJoin {
   InvokeResult ProbeFrame(QueryState& q, size_t index, Hand& hand, ProbeContext& p, ProfileSlot* op, std::unique_lock<std::mutex>& lock) {
     lock.unlock();
     auto& lane = *hand.lane;
-    {
+    try {
       ProfileScope probe(op, "HashJoin.Probe", ProfilePhase::Probe);
-      if (!std::exchange(hand.sized, true)) {
+      if (!hand.sized) {
         if (op) probe.rows = p.count;
         SizePairs(lane, hand.matches, *p.left);
         hand.hits.assign(TrackMatchedLeft(plan_) ? p.count : 0, std::byte{});
+        hand.sized = true;
       }
+      if (steps_.batch_fails && steps_.batch_fails()) throw EngineError(ErrorCode::ResourceLimit, "refused by a test");
       if (p.lane < p.count || !p.candidates.empty()) {
         FindPairs(q, index, lane, hand.matches, hand.hits, p);
         if (p.pending && steps_.batch_waits) steps_.batch_waits();
@@ -4593,6 +4616,12 @@ class GraceJoin {
         if (steps_.batch_waits) steps_.batch_waits();
         return InvokeResult::Ready;
       }
+    } catch (const EngineError& error) {
+      // There was no memory for a batch. Its pairs are still there, so it can try again if another partition makes room.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      lock.lock();
+      if (!MakeRoom(lock)) throw;
+      return InvokeResult::Ready;
     }
     // All batches of the frame are out now. Until then the partition has to stay: the join ends with the last one.
     p.left.reset();
@@ -4600,7 +4629,6 @@ class GraceJoin {
     hand.whole = false;
     --lane.users;
     --frames_out_;
-    probed_ += lane.probe_reader.offset() / lane.frames_read;  // About the bytes of this frame.
     starved_ = false;
     EndIfDone(q, lane, lock);
     return InvokeResult::Ready;
@@ -4608,7 +4636,9 @@ class GraceJoin {
 
   // Hands `p.pending` on, in this thread if the next step can take it here.
   InvokeResult GiveOut(QueryState& q, size_t index, Hand& hand, ProbeContext& p, OutputState& out, std::unique_lock<std::mutex>& lock) {
+    const auto unblock = [&] { if (std::exchange(hand.blocked, false)) --blocked_; };  // It takes more rows itself.
     if (const auto next = out.taker.lock(); next && next->Ready()) {
+      unblock();
       lock.unlock();
       const auto batch = *std::exchange(p.pending, std::nullopt);
       out.CountOutput(batch.num_rows());
@@ -4625,7 +4655,7 @@ class GraceJoin {
       out.PushBatch(*std::exchange(p.pending, std::nullopt));
       out.Notify();
     }
-    if (std::exchange(hand.blocked, false) && blocked_-- == kMostBlocked) q.WakeForWork(1);
+    unblock();
     return InvokeResult::Ready;
   }
 
@@ -5666,8 +5696,6 @@ class GraceJoin {
   std::pmr::vector<Hand> hands_;  // One for each context.
   size_t frames_out_ = 0;  // Frames of probe rows that are here, and reads that bring some.
   size_t blocked_ = 0;     // Contexts that wait for room for a batch.
-  // The bytes of all probe rows, and of those that are done. What others had when the first partition began. See NextFits().
-  uint64_t all_probed_ = 0, probed_ = 0, others_at_first_ = 0;
   bool starved_ = false;   // There was no memory for a frame, so nobody reads before another one is done.
   std::mutex& mutex_;
 };

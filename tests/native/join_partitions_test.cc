@@ -55,6 +55,9 @@ struct Joins {
     // Each key has a few rows on both sides, and some have them on one side only. Some rows have no key.
     Table("a", "SELECT range AS i, CASE WHEN range % 37 > 0 THEN range * 7919 % 1100 END AS k, 'left ' || range AS s FROM range(2400)");
     Table("b", "SELECT range AS n, CASE WHEN range % 41 > 0 THEN range * 104729 % 1300 END AS k, 'right ' || range AS u FROM range(2000)");
+    // So long that each partition comes in several blocks.
+    Table("long", "SELECT i, k, repeat(s, 150) AS s FROM a");
+    Table("one_key", "SELECT i, CAST(7 AS BIGINT) AS k, repeat(s, 2) AS s FROM long");  // All of these are in the same partition.
   }
   void Table(const std::string& name, const std::string& sql) {
     tables.emplace_back(name, source.Sql(sql).Collect());
@@ -127,14 +130,19 @@ void NoBatchIsLate(Joins& joins) {
   CHECK(lanes >= 3);
 }
 
+const std::vector<std::string> kLongJoins{"SELECT l.i, l.s, b.n FROM long AS l JOIN b ON l.k = b.k AND b.n % 5 = 0", "SELECT l.i, l.s, b.n FROM long AS l LEFT JOIN b ON l.k = b.k AND b.n % 5 = 0",
+                                          "SELECT sum(l.i + b.n) AS t, max(l.s) AS s FROM long AS l JOIN b ON l.k = b.k"};
+
 // Whoever calls the join takes rows only when all threads sleep. Then one more wake must find nothing to do.
 void NobodySleepsBesideWork(Joins& joins) {
   const OnDisk on_disk;
-  for (const auto& sql : kJoins) {
+  auto all = kJoins;
+  all.insert(all.end(), kLongJoins.begin(), kLongJoins.end());
+  for (const auto& sql : all) {
     const auto rows = joins.InMemory(sql).size();
     for (const size_t contexts : {3, 7, 16}) {
       const auto [runtime, order] = joins.Start(contexts);
-      const uint64_t memory = contexts << 20;
+      const uint64_t memory = contexts << 21;
       Session session(runtime, memory);
       joins.AddTo(session);
       for (uint64_t seed = 0; seed < 4; ++seed) {
@@ -146,8 +154,35 @@ void NobodySleepsBesideWork(Joins& joins) {
   }
 }
 
+// Each context that has a batch stands still with it until none of the others can go on, and all of these do the same. So in the end as many
+// stand there as the join can keep busy at once, if it wakes somebody for everything that there is to do.
+void AllContextsFindWork(Joins& joins) {
+  const OnDisk on_disk;
+  static size_t standing, most;
+  static ChosenOrder* order;
+  join_replay_steps.batch_waits = [] {
+    most = std::max(most, ++standing);
+    order->RunOthers();
+    --standing;
+  };
+  for (const std::string& sql : {kLongJoins[2], kJoins[11], std::string("SELECT sum(o.i + b.n) AS t, max(o.s) AS s FROM one_key AS o JOIN b ON o.k = b.k")}) {
+    const auto want = joins.InMemory(sql);
+    constexpr size_t kContexts = 8;
+    const auto [runtime, chosen] = joins.Start(kContexts);
+    order = chosen;
+    Session session(runtime, kContexts << 21);
+    joins.AddTo(session);
+    for (uint64_t seed = 0; seed < 10; ++seed) {
+      order->Seed(seed);
+      standing = most = 0;
+      CHECK(Joins::Take(*order, session.Sql(sql).Stream()) == want);
+      if (most != kContexts) throw std::runtime_error("seed " + std::to_string(seed) + ": only " + std::to_string(most) + " at once: " + sql);
+    }
+  }
+}
+
 // If there is no memory for a partition after all, it goes back, and the join goes on with one partition after the other. No row may be lost
-// then or come twice, and the query does not fail.
+// then or come twice, and the query does not fail. That can happen when rows come from the disk, and when several contexts make the index.
 void APartitionGoesBack(Joins& joins) {
   const OnDisk on_disk;
   for (const auto& sql : kJoins) {
@@ -166,6 +201,56 @@ void APartitionGoesBack(Joins& joins) {
     }
     Fails::at = SIZE_MAX;
   }
+}
+
+// If there is no memory for a batch, partitions that nobody has begun to probe go back, and their memory is there for it. Only if there is none
+// of these, the query fails, as it does with one partition after the other.
+void OthersMakeRoomForABatch(Joins& joins) {
+  const OnDisk on_disk;
+  join_replay_steps.batch_fails = Fails::Now;
+  join_replay_steps.part_fails = nullptr;
+  size_t worked = 0;
+  for (const auto& sql : kJoins) {
+    const auto want = joins.InMemory(sql);
+    const auto [runtime, order] = joins.Start(5);
+    Session session(runtime, kMemory);
+    joins.AddTo(session);
+    for (size_t i = 0; i < 12; ++i) {
+      order->Seed(i);
+      Fails::at = i, Fails::asked = 0;
+      try {
+        if (Joins::Take(*order, session.Sql(sql).Stream()) != want) throw std::runtime_error("batch " + std::to_string(i) + ": " + sql);
+        ++worked;
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        order->RunAll();
+      }
+    }
+    Fails::at = SIZE_MAX;
+  }
+  std::cout << "  " << worked << " of " << 12 * kJoins.size() << " worked" << std::endl;
+  CHECK(worked);
+}
+
+// Only large partitions have an index that several contexts make. Here one task of it finds no memory.
+void AnIndexOfSeveralTasksGoesBack(const std::filesystem::path& dir) {
+  const OnDisk on_disk;
+  Session source(MakeTestRuntime({1, 1, 1 << 30}), 512 << 20);
+  const auto left = source.Sql("SELECT range * 389 AS k, range AS i FROM range(5000)").Collect(), right = source.Sql("SELECT range AS k, range AS n FROM range(700000)").Collect();
+  const auto [runtime, order] = ChosenOrder::Make({4, 2, 1 << 30, dir / "spill"});
+  Session session(runtime, 256 << 20);
+  // Not in SQL, which would make the index of the smaller side.
+  session.RegisterQuery("j", session.FromTable(left).Join(session.FromTable(right), {"k"}, {"k"}));
+  size_t asked = 0;
+  for (const auto at : {SIZE_MAX, size_t{8}, size_t{19}, size_t{30}, size_t{41}, size_t{52}, size_t{63}}) {
+    order->Seed(at);
+    Fails::at = at, Fails::asked = 0;
+    const auto rows = Joins::Take(*order, session.Sql("SELECT count(*) AS c, sum(n - i) AS s FROM j").Stream());
+    if (at == SIZE_MAX) asked = Fails::asked;
+    CHECK(rows.size() == 1 && rows.front() == "1800 | 628210800");
+  }
+  std::cout << "  " << asked << " steps" << std::endl;
+  CHECK(asked >= 64);  // Two to read each partition, and two for its index.
 }
 
 // The caller can cancel at any time. Then the query ends, and nothing stays: no memory and no file.
@@ -207,6 +292,9 @@ int main() {
   Joins joins(dir);
   RUN(NoBatchIsLate(joins));
   RUN(NobodySleepsBesideWork(joins));
+  RUN(AllContextsFindWork(joins));
   RUN(APartitionGoesBack(joins));
+  RUN(OthersMakeRoomForABatch(joins));
+  RUN(AnIndexOfSeveralTasksGoesBack(dir));
   RUN(CanceledInTheMiddle(joins));
 }
