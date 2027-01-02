@@ -4,6 +4,7 @@
 #include <map>
 #include "parquet/file.h"
 #include "parquet_files.h"
+#include "path_text.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
 #include "run_test.h"
@@ -18,7 +19,8 @@ using Lines = std::vector<std::string>;
 struct Files : Directory {
   Session session{MakeTestRuntime({.cpu_threads = 2})};
   Files() { EnableParquetSql(session); }
-  std::string Path(const std::string& name) const { return (dir / name).generic_string(); }
+  // As a pattern gives it, so with the separators of the system.
+  std::string Path(const std::string& name) const { return detail::PathText((dir / name).make_preferred()); }
   std::string Put(const std::string& name, const std::string& sql) const {
     WriteParquet(session.Sql(sql), Path(name));
     return Path(name);
@@ -55,7 +57,7 @@ void EachRowHasThePathOfItsFile() {
   CHECK(Names(files.session.Sql("SELECT * FROM read_parquet('" + b + "', filename => 'From')")) == (Lines{"x", "s", "From"}));
   CHECK(Names(files.session.Sql("SELECT * FROM read_parquet('" + b + "', filename => false)")) == (Lines{"x", "s"}));
   // A statement that reads the same files with and without it.
-  CHECK(files.Ask("SELECT n.filename FROM " + all + " AS n JOIN read_parquet('" + files.Path("*.parquet") + "') AS p ON n.x = p.x WHERE p.s = 'one'") == Lines{a});
+  CHECK(files.Ask("SELECT n.filename, p.* FROM " + all + " AS n JOIN read_parquet('" + files.Path("*.parquet") + "') AS p ON n.x = p.x WHERE p.s = 'one'") == Lines{a + "|1|one"});
 }
 
 // The paths are as the query has them, also if they are relative.
