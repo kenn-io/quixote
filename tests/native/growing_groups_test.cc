@@ -34,6 +34,10 @@
 #include "test_platform.h"
 #include "utf8.h"
 
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#endif
+
 using namespace quixote;
 using namespace quixote::detail;
 
@@ -604,6 +608,13 @@ void TextsThatFitStayInMemory() {
 // after that can be more as well: here are 40 counts of short texts, and for each of them both threads keep a table of 384 KiB. Then nothing waits.
 // If it did, the query would write nothing again and again.
 void ALongTextWaitsOnlyForSetsWithRows() {
+#if !defined(_WIN32)
+  // Each of the counts has files of its own on disk, more than the 256 that macOS lets a process open by default.
+  rlimit files;
+  CHECK(::getrlimit(RLIMIT_NOFILE, &files) == 0);
+  files.rlim_cur = std::max(files.rlim_cur, std::min<rlim_t>(2048, files.rlim_max));
+  CHECK(::setrlimit(RLIMIT_NOFILE, &files) == 0);
+#endif
   Rows rows(2, false, 60'000);
   std::string columns, counts;
   for (int c = 0; c < 40; ++c) {

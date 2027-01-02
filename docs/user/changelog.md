@@ -188,6 +188,12 @@ Each row is from one pull request. "Before" is the code right before it, which h
   and up to 2.5 times if they come round in the same order. With four threads, a limit of 16 MiB and 4 million rows of 60 letters, 2 million different
   texts in no order take 4.3 and not 3.1 seconds, and 200,000 in turn 5.9 and not 2.4. With 64 MiB they are not slower. A later release will repair this
   (#1772).
+- **Without a directory for temporary files, `count(DISTINCT x)` of many long texts can be refused in some runs** with a limit of about 10 to 20 MiB for each
+  thread, where 0.9.0 always answered: 200,000 different texts of 60 letters with four threads and 64 MiB, for example. With less memory it works more often
+  than in 0.9.0, and with more than 20 MiB for each thread it was never refused in our tests. Run it again, or give it more memory. A later release will
+  repair this (#1823).
+- **Many `count(DISTINCT …)` side by side that go to disk need many open files.** 40 of them in one query can need more than the 256 that macOS lets a process
+  open by default, and then the query fails with "Too many open files". `ulimit -n 2048` in the shell before the start of the program helps (#1818).
 - **With a small memory limit, fewer threads read a Parquet file at once,** so that the query is not refused. Most sorts get faster by that. A `GROUP BY` with
   16 threads and 16 MiB takes 130 and not 71 ms, and a sum with 64 MiB 9 and not 6 (#1801).
 - **`count(DISTINCT x)` of numbers that do not fit into memory** can take longer than in 0.9.0 if half of the rows share a few values and the others have one
