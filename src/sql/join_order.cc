@@ -790,13 +790,14 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   // row seems to have a partner in any other table, and the join that drops nothing looks like the best one to begin with.
   if (n > 2 && many_rows) {
     constexpr double kFarTooMany = 8;
+    std::set<std::pair<size_t, size_t>> looked;  // Of a key without repeats, another look for its next partner would say the same.
     const auto check = [&](size_t leaf, size_t col_idx, size_t other) {
       auto& stats = leaf_stats[leaf];
       const auto field = LeafField(leaves[leaf], col_idx);
       if (field >= stats.col_ndv.size()) return;
       stats.col_most.resize(stats.col_ndv.size());
       auto &values = stats.col_ndv[field], &most = stats.col_most[field];
-      if (std::min(values.value_or(stats.base_rows), most.value_or(stats.base_rows)) < kFarTooMany * std::max(1.0, leaf_stats[other].base_rows)) return;
+      if (std::min(values.value_or(stats.base_rows), most.value_or(stats.base_rows)) < kFarTooMany * std::max(1.0, leaf_stats[other].base_rows) || !looked.emplace(leaf, field).second) return;
       if (const auto count = CountValues(leaves[leaf].query, leaves[leaf].columns[col_idx].physical, st.statement.file_looks)) {
         values = std::min(*count, values.value_or(*count));
         most = std::min(*count, most.value_or(*count));
