@@ -678,14 +678,14 @@ struct RuntimeState : MemoryObserver {
     lock ? PumpTasksLocked(*lock) : PumpTasks();
   }
 
-  // A small part of the memory for a query that does not find the whole. All of these together are not more than what four queries with
-  // the usual limit leave. And the largest query that has waited for longer, `waits_most`, still fits beside them once all others have
-  // ended, so however many small ones come, it gets its turn.
+  // A small part of the memory for a query that does not find the whole. All of these together are a little less than what four queries with
+  // the usual limit leave. And the older query with the largest limit, `wants_most`, whether it waits or may have to begin again, still fits
+  // beside them and what callers hold, once all others have ended. So however many small ones come, it gets its turn.
   //
-  // The rows of a small stream can stay for ever. So it begins only if, beside what it and all other streams can keep, there is room for
-  // whoever wants the most: an older query that waits or may have to begin again, `wants_most`, or a stream that has to get back what it
-  // has lent or never had. Queries that run and end by themselves are not in the way of these, who have to wait for them anyway.
-  bool FindSmallPartLocked(const QueryState& query, MemoryLedger::Commitments promised, uint64_t waits_most, uint64_t wants_most, OpenLook& look) noexcept {
+  // The rows of a small stream can stay for ever. So it begins only if there is room for that one, or for a stream that has to get back what
+  // it has lent or never had, beside all that it and the other streams can keep. Queries that run and end by themselves are not in the way of
+  // these, who have to wait for them anyway.
+  bool FindSmallPartLocked(const QueryState& query, MemoryLedger::Commitments promised, uint64_t wants_most, OpenLook& look) noexcept {
     const auto bytes = query.small_bytes_, all = options.memory_limit, small = Plus(small_bytes, bytes);
     // One small part less than what these four leave. Programs nearly always hold some results, and if the next large query lacked just
     // their bytes, a small one would have to stop each time a large one begins, and wait behind all of those.
@@ -707,7 +707,7 @@ struct RuntimeState : MemoryObserver {
       const auto [keep, lacks] = *look.streams;
       if (Plus(Plus(promised.held, keep), Plus(std::max(lacks, wants_most), bytes)) > all) return false;
     }
-    return Plus(Plus(promised.held, waits_most), small) <= all && FindMemoryLocked(query, bytes, Plus(promised.held, promised.reserved), false, look);
+    return Plus(Plus(promised.held, wants_most), small) <= all && FindMemoryLocked(query, bytes, Plus(promised.held, promised.reserved), false, look);
   }
 
   // Who gets memory, the oldest first, and each that fits.
@@ -729,7 +729,7 @@ struct RuntimeState : MemoryObserver {
     auto promised = ledger->commitments();
     // The largest limit of a query before this one that waits, and the same with those that try with a small part and may have to begin again.
     // Not what it reserves: results that callers hold count against the limit.
-    uint64_t waits_most = 0, wants_most = 0;
+    uint64_t wants_most = 0;
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission && !query->begins_again_ && !query->begun_small_) continue;
       if (query->cancel_token_.cancelled()) {
@@ -787,9 +787,8 @@ struct RuntimeState : MemoryObserver {
           WaitsLocked(*query, look.Time());
           return;
         }
-        const bool small = !fits && !query->begins_again_ && FindSmallPartLocked(*query, promised, waits_most, wants_most, look);
+        const bool small = !fits && !query->begins_again_ && FindSmallPartLocked(*query, promised, wants_most, look);
         if (query->begins_again_ || (!fits && !small)) {
-          waits_most = std::max(waits_most, query->limit_);
           wants_most = std::max(wants_most, query->limit_);
           KeepWaitingLocked(*query, look);
           continue;

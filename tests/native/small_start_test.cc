@@ -306,6 +306,7 @@ void AQueryThatStillTriesCountsToo() {
   large.clear();
   last.reset();
   CHECK(older->WaitFor(10s));
+  older->Wait();  // Throws if it has failed.
   while (stream.Next()) {}
 }
 
@@ -624,7 +625,7 @@ void AResultCountsBeforeTheCallerHasIt() {
   }
 }
 
-// Each of them may use all of the memory. Both try with a small part, and then only one after the other can go on. So while a query
+// Each of them may use nearly all of the memory. Both try with a small part, and then only one after the other can go on. So while a query
 // waits it must not keep anything that the other one needs.
 void TwoThatWantAllOfTheMemory() {
   const std::string sql = "SELECT count(*) AS n FROM (" + kGroups + ")";
@@ -632,8 +633,8 @@ void TwoThatWantAllOfTheMemory() {
   StepByStep world(8 * kMiB);
   const auto reserved = [&] { return world.runtime->stats().active_reserved_bytes; };
   const auto before = reserved();
-  // The caller holds the first result for a moment, and that takes some bytes.
-  constexpr uint64_t limit = kAll - 1024;
+  // There is room for both small parts beside one of them, and for the first result, which the caller holds for a moment.
+  constexpr uint64_t limit = kAll - 4 * kMiB;
   auto first = QueryAccess::StartCollect(world.session->Sql(sql), {.memory_limit = limit});
   auto second = QueryAccess::StartCollect(world.session->Sql(sql), {.memory_limit = limit});
   CHECK(reserved() == before + 2 * kMiB);
@@ -685,24 +686,39 @@ void ABatchThatIsGoneIsGone() {
 }
 
 // What the program keeps counts against the limit of a query that begins, and not only against what it reserves. So no small query begins
-// beside an older one that could then not begin any more.
+// beside an older one that could then not begin any more, whether that waits or still tries.
 void ResultsAreNotInTheWayOfAnOlderLimit() {
-  for (const bool stream : {false, true}) {
+  for (const bool stream : {false, true}) for (const bool older_tries : {false, true}) {
     StepByStep world(8 * kMiB);
     const auto held = world.runtime->stats().held_bytes;
-    const auto older = RuntimeAccess::Start(RuntimeAccess::Bind(*world.session), Waits, kAll - held, {}, 1, 64 * kMiB);
+    const auto older = RuntimeAccess::Start(RuntimeAccess::Bind(*world.session), Waits, kAll - held, {}, 1, 64 * kMiB, false, {}, SIZE_MAX, nullptr, 0, false, {}, true,
+                                            {}, older_tries ? std::make_shared<Tries>() : nullptr);
     std::optional<Collection> table;
     std::optional<ResultStream> rows;
     if (stream) rows = world.session->Sql(kLookup).Stream();
     else table = QueryAccess::StartCollect(world.session->Sql(kLookup));
     world.order->RunAll();
     world.End();
-    CHECK(!older->WaitFor(0ms));  // It has not failed.
-    if (stream) CHECK(rows->Next()->num_rows() == 1);
-    else CHECK(table->Finish().num_rows() == 1);
+    // It has not failed, and has all of its memory.
+    const bool good = !older->WaitFor(0ms) && world.runtime->stats().active_reserved_bytes >= 64 * kMiB;
+    const auto got = stream ? rows->Next()->num_rows() : table->Finish().num_rows();
     older->Cancel();
     world.order->RunAll();
+    CHECK(good && got == 1);
   }
+}
+
+// Rows that nobody has fetched go when the result is closed, also if the query was over long before. The handle can live on.
+void AClosedResultKeepsNothing() {
+  StepByStep world(8 * kMiB);
+  const auto held = world.runtime->stats().held_bytes;
+  auto stream = world.session->Sql(kLookup).Stream();
+  auto table = QueryAccess::StartCollect(world.session->Sql(kLookup));
+  world.order->RunAll();
+  CHECK(world.runtime->stats().held_bytes > held);
+  stream.Close();
+  table.Close();
+  CHECK(world.runtime->stats().held_bytes == held);
 }
 
 // It comes to its end just when it has to stop for another query. A table goes to the caller, and then it is out of the way. The rows of
@@ -934,6 +950,7 @@ int main(int argc, char** argv) {
     RUN(SmallStreamsLeaveRoomForAnOlderQuery());
     RUN(ABatchThatIsGoneIsGone());
     RUN(ResultsAreNotInTheWayOfAnOlderLimit());
+    RUN(AClosedResultKeepsNothing());
     RUN(AStreamThatHasToStopCannotEnd());
     RUN(ATokenCancelsItWhereverItIs());
     RUN(ALongOneGetsAllOfItsMemory());

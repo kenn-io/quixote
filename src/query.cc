@@ -85,6 +85,7 @@ struct StreamData {
     if (eof) return;
     query->Cancel();
     try { query->Wait(); } catch (...) {}
+    output->Fail();  // A query that was over already had nothing to cancel, and can have left rows here.
     source.reset();
     FinishProfile();
   }
