@@ -248,7 +248,7 @@ class OpenedSource final : public BatchSource {
       source.swap(source_);
       // RequestCancel() can still be on its way here, and finds nobody then.
       if (failed || (query && query->IsTerminal())) cancel_.Cancel(to_tell);
-      else cancel_.End();
+      else cancel_.End(to_tell);
     }
     to_tell.Tell();
   }

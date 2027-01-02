@@ -190,6 +190,54 @@ void TakesTheSchemaOfATable() {
   Throws(ErrorCode::Type, "batch schema differs from table", [&] { WithSchema(out, loose); });
 }
 
+// Large texts of more than 2 GiB become several batches for a table whose offsets have 32 bits. The texts stay where they are:
+// nothing here could read them, because only their first byte is there.
+void DividesWhatOffsetsOf32BitsCannotCount() {
+  Fixture f;
+  constexpr int64_t gib = int64_t{1} << 30;
+  const auto owner = std::make_shared<std::byte>();
+  const auto texts = Buffer::Import(f.ledger, owner, {owner.get(), static_cast<size_t>(6 * gib)});
+  const auto split = [&](const Type& to, const Type& from, const Column& column, uint64_t rows) {
+    const Schema source{{{"a", from}}, {}};
+    return WithSchema(Table::FromBatches(source, {MakeBatch(f.source, source, rows, std::span(&column, 1))}), {{{"a", to}}, {}});
+  };
+  const auto sizes = [](const Table& table) {
+    std::vector<uint64_t> out;
+    for (const auto& batch : table.batches()) out.push_back(batch.num_rows());
+    return out;
+  };
+  // The first row is not part of the column. The third of the others is null.
+  const Column large(texts, Values<uint8_t>(f.source, {0b110111}), 1, 0, Values<int64_t>(f.source, {0, 5, gib, 2 * gib, 2 * gib, 4 * gib, 6 * gib - 7}), 8);
+  const auto expect_error = [&](const Type& to, const Type& from, const Column& column, uint64_t rows) {
+    Throws(ErrorCode::ResourceLimit, "a value is too large for 32-bit offsets", [&] { split(to, from, column, rows); });
+  };
+  expect_error(Type::Utf8, Type::LargeUtf8(), large, 5);
+  const auto out = split(Type::Utf8, Type::LargeUtf8(), large, 3);
+  CHECK((sizes(out) == std::vector<uint64_t>{3}));
+  auto last = large;
+  last.offsets = Values<int64_t>(f.source, {0, 5, gib, 2 * gib, 2 * gib, 3 * gib, 5 * gib - 1});
+  const auto parts = split(Type::Utf8, Type::LargeUtf8(), last, 5);
+  CHECK((sizes(parts) == std::vector<uint64_t>{3, 1, 1}));
+  const auto column = [](const Table& table, size_t batch) { return Columns(table.batches()[batch])[0]; };
+  CHECK((Read<int32_t>(column(parts, 0).offsets, 4) == std::vector<int32_t>{0, gib - 5, 2 * gib - 5, 2 * gib - 5}));
+  CHECK((Read<int32_t>(column(parts, 2).offsets, 2) == std::vector<int32_t>{0, INT32_MAX}));
+  CHECK(column(parts, 0).values.data() == texts.data() + 5 && column(parts, 2).values.data() == texts.data() + 3 * gib);
+  CHECK((Read<uint8_t>(column(parts, 0).validity, 1)[0] & 7) == 0b011);
+  // The same texts inside a struct, and as the items of lists: two in each of the first two, and one in the last.
+  const auto pair = [](const Type& text) { return Type::Struct({{"t", text}}); };
+  Column rows;
+  rows.offset = 1;
+  auto whole = last;
+  whole.offset = 0;
+  rows.children = NestedColumns::Make(f.source, pair(Type::LargeUtf8()), 6, [&](size_t) { return whole; });
+  CHECK((sizes(split(pair(Type::Utf8), pair(Type::LargeUtf8()), rows, 5)) == std::vector<uint64_t>{3, 1, 1}));
+  const auto from = Type::List(Type::LargeUtf8()), to = Type::List(Type::Utf8);
+  const auto lists = split(to, from, ListOf(f.source, from, last, 5, {0, 2, 4, 5}), 3);
+  CHECK((sizes(lists) == std::vector<uint64_t>{1, 1, 1}));
+  CHECK((Read<int32_t>(column(lists, 1).offsets, 2) == std::vector<int32_t>{0, 2}));
+  CHECK((Read<int32_t>(column(lists, 1).children->columns[0].offsets, 3) == std::vector<int32_t>{0, 0, gib}));
+}
+
 // Columns without anything inside are searched 64 rows at a time, in whatever row they begin.
 void FindsEachNullOfARequiredColumn() {
   Fixture f;
@@ -272,6 +320,7 @@ int main() {
     CopiesAListLongerThanARun();
     HidesWhatANullStructHas();
     TakesTheSchemaOfATable();
+    DividesWhatOffsetsOf32BitsCannotCount();
     FindsEachNullOfARequiredColumn();
     StopsAtTheLimits();
     StopsWithItsQuery();

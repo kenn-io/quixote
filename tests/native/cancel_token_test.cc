@@ -79,6 +79,155 @@ void AnEndedTokenStaysAsItIs() {
   CHECK(!ended.token().cancelled() && calls == 0);
 }
 
+// Ending a child whose outer token was already cancelled preserves cancellation and fires retained callbacks.
+void EndedChildWithCancelledOuterFiresRetainedCallback() {
+  quixote::CancelSource outer;
+  detail::CancelSource child(outer.token());
+  std::atomic<int> calls{0};
+  const auto held = child.token().OnCancel([&] { ++calls; });
+  outer.Cancel();
+  child.End();
+  CHECK(child.token().cancelled());
+  CHECK(calls.load() == 1);
+  // A second End() or Cancel() is a no-op and does not re-run callbacks.
+  child.End();
+  Cancel(child);
+  CHECK(child.token().cancelled() && calls.load() == 1);
+}
+
+// Concurrent outer Cancel() and child End() must never lose a callback, let observed cancellation
+// disappear, or disagree with the final state.
+void ConcurrentEndAndOuterCancelNeverLoseCallbacks() {
+  for (int run = 0; run < 2000; ++run) {
+    quixote::CancelSource outer;
+    quixote::CancelSource extra;
+    const bool use_two_parents = (run & 1) != 0;
+    detail::CancelSource child = use_two_parents ? detail::CancelSource(outer.token(), extra.token())
+                                                 : detail::CancelSource(outer.token());
+    const CancelToken token = child.token();
+    std::atomic<int> calls{0};
+    const auto held = token.OnCancel([&] { ++calls; });
+    std::latch start{3};
+    std::atomic<bool> done_cancel{false}, done_end{false};
+    std::atomic<bool> saw_cancelled{false}, disappeared{false};
+    std::thread canceller([&] {
+      start.arrive_and_wait();
+      if (use_two_parents) extra.Cancel();
+      else outer.Cancel();
+      done_cancel.store(true, std::memory_order_release);
+    });
+    std::thread ender([&] {
+      start.arrive_and_wait();
+      child.End();
+      done_end.store(true, std::memory_order_release);
+    });
+    std::thread reader([&] {
+      start.arrive_and_wait();
+      bool ever_true = false;
+      while (!done_cancel.load(std::memory_order_acquire) || !done_end.load(std::memory_order_acquire)) {
+        if (token.cancelled()) ever_true = true;
+        else if (ever_true) disappeared.store(true, std::memory_order_relaxed);
+      }
+      saw_cancelled.store(ever_true, std::memory_order_release);
+    });
+    canceller.join();
+    ender.join();
+    reader.join();
+    const bool final_cancelled = token.cancelled();
+    CHECK(!disappeared.load(std::memory_order_acquire));
+    if (saw_cancelled.load(std::memory_order_acquire)) CHECK(final_cancelled);
+    CHECK(calls.load() == (final_cancelled ? 1 : 0));
+  }
+
+  // Multi-level chain: ending an intermediate token concurrently with root cancellation keeps
+  // observations on both intermediate and leaf tokens monotonic and consistent with callbacks.
+  for (int run = 0; run < 1000; ++run) {
+    quixote::CancelSource root;
+    detail::CancelSource mid(root.token());
+    detail::CancelSource leaf(mid.token());
+    const CancelToken mid_token = mid.token();
+    const CancelToken leaf_token = leaf.token();
+    std::atomic<int> mid_calls{0}, leaf_calls{0};
+    const auto hold_mid = mid_token.OnCancel([&] { ++mid_calls; });
+    const auto hold_leaf = leaf_token.OnCancel([&] { ++leaf_calls; });
+    std::latch start{4};
+    std::atomic<bool> done_cancel{false}, done_mid{false}, done_leaf{false};
+    std::atomic<bool> saw_mid{false}, saw_leaf{false}, mid_gone{false}, leaf_gone{false};
+    std::thread canceller([&] {
+      start.arrive_and_wait();
+      root.Cancel();
+      done_cancel.store(true, std::memory_order_release);
+    });
+    std::thread end_mid([&] {
+      start.arrive_and_wait();
+      mid.End();
+      done_mid.store(true, std::memory_order_release);
+    });
+    std::thread end_leaf([&] {
+      start.arrive_and_wait();
+      leaf.End();
+      done_leaf.store(true, std::memory_order_release);
+    });
+    std::thread reader([&] {
+      start.arrive_and_wait();
+      bool ever_mid = false, ever_leaf = false;
+      while (!done_cancel.load(std::memory_order_acquire) || !done_mid.load(std::memory_order_acquire) ||
+             !done_leaf.load(std::memory_order_acquire)) {
+        if (mid_token.cancelled()) ever_mid = true;
+        else if (ever_mid) mid_gone.store(true, std::memory_order_relaxed);
+        if (leaf_token.cancelled()) ever_leaf = true;
+        else if (ever_leaf) leaf_gone.store(true, std::memory_order_relaxed);
+      }
+      saw_mid.store(ever_mid, std::memory_order_release);
+      saw_leaf.store(ever_leaf, std::memory_order_release);
+    });
+    canceller.join();
+    end_mid.join();
+    end_leaf.join();
+    reader.join();
+    const bool final_mid = mid_token.cancelled();
+    const bool final_leaf = leaf_token.cancelled();
+    CHECK(!mid_gone.load(std::memory_order_acquire));
+    CHECK(!leaf_gone.load(std::memory_order_acquire));
+    if (saw_mid.load(std::memory_order_acquire)) CHECK(final_mid);
+    if (saw_leaf.load(std::memory_order_acquire)) CHECK(final_leaf);
+    CHECK(mid_calls.load() == (final_mid ? 1 : 0));
+    CHECK(leaf_calls.load() == (final_leaf ? 1 : 0));
+  }
+}
+
+// Keeping both direct parents ensures a child still sees an ancestor's cancellation when a
+// descendant parent finishes normally first and notification is delayed.
+void AncestorAndDescendantParentsStayIndependent() {
+  for (const bool ancestor_first : {true, false}) {
+    detail::CancelSource a;
+    detail::CancelSource b(a.token());
+    detail::CancelSource c = ancestor_first
+        ? detail::CancelSource(a.token(), b.token())
+        : detail::CancelSource(b.token(), a.token());
+    const CancelToken ct = c.token();
+    std::atomic<int> calls{0};
+    const auto held = ct.OnCancel([&] { ++calls; });
+
+    // Descendant B finishes normally before A is cancelled.
+    b.End();
+    CHECK(!b.token().cancelled());
+    CHECK(!ct.cancelled());
+
+    // Cancel A without delivering callbacks yet (delayed notification).
+    detail::CancelledTokens delayed;
+    a.Cancel(delayed);
+    CHECK(!b.token().cancelled());
+    CHECK(ct.cancelled());
+
+    // Ending C while A is cancelled (even before A's callbacks run) marks C cancelled and runs C's callback.
+    c.End();
+    CHECK(ct.cancelled());
+    CHECK(calls.load() == 1);
+    delayed.Tell();
+  }
+}
+
 void TokensWithoutASourceStayQuiet() {
   const CancelToken never;
   int calls = 0;
@@ -195,6 +344,9 @@ int main() {
     RUN(CallbacksRunOnce());
     RUN(ADecisionRunsNoCallback());
     RUN(AnEndedTokenStaysAsItIs());
+    RUN(EndedChildWithCancelledOuterFiresRetainedCallback());
+    RUN(ConcurrentEndAndOuterCancelNeverLoseCallbacks());
+    RUN(AncestorAndDescendantParentsStayIndependent());
     RUN(TokensWithoutASourceStayQuiet());
     RUN(TakenBackCallbacksDoNotRun());
     RUN(TakingBackWaitsForARunningCallback());

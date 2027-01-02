@@ -30,9 +30,11 @@ class CallStep {
     // RequestCancel() of this step.
     bool wake = false;
     Dropped dropped;
-    const auto result = Prepare(wake, dropped);
+    CancelledTokens to_tell;
+    const auto result = Prepare(wake, dropped, to_tell);
     // The others first: what goes here can wait for them.
     if (wake) query.Wake();
+    to_tell.Tell();
     dropped = {};
     if (result) return *result;
     // Nobody else touches rows_ and position_ while calling_ is set.
@@ -89,7 +91,7 @@ class CallStep {
   // Everything before a call. Returns nothing when this context is to make one: it has rows
   // then, and calling_ keeps the others away. Otherwise returns what the context does next.
   // `wake` says whether others can go on.
-  std::optional<InvokeResult> Prepare(bool& wake, Dropped& dropped) {
+  std::optional<InvokeResult> Prepare(bool& wake, Dropped& dropped, CancelledTokens& to_tell) {
     std::lock_guard lock(mutex_);
     if (calling_) return while_calling_;
     {
@@ -115,7 +117,7 @@ class CallStep {
     if (!ended_) return InvokeResult::Waiting;
     const std::scoped_lock both(cancel_mutex_, output_->mutex);
     dropped.evaluator = std::move(evaluator_);
-    cancel_.End();
+    cancel_.End(to_tell);
     output_->finished = true;
     output_->Notify();
     wake = true;

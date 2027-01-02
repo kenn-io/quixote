@@ -1283,6 +1283,7 @@ void DistinctState::AddPlain(size_t worker, size_t d, bool parts, size_t taken, 
   auto& wo = w.ops[d];
   auto& op = operands_[d];
   const auto kind = *op.layout.kind;
+  if (!HasRows()) has_rows_.store(true, std::memory_order_relaxed);
   for (size_t i = 0; kind == DistinctParts::Kind::Text && i < taken; ++i)
     if (w.texts[i].size() > max_row_text_) throw EngineError(ErrorCode::ResourceLimit, "distinct row text exceeds 4 GiB");
   if (parts) {
@@ -1937,11 +1938,24 @@ std::optional<GrowthRoom::Taken> DistinctState::MakeRoom(size_t d, size_t p, siz
   return room;
 }
 
-uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows) const {
-  uint64_t bytes = 0;
+uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text_bytes) const {
+  uint64_t bytes = 0, of_texts = 0;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
     const auto& own = workers_[worker].ops[d];
+    if (op.layout.kind == DistinctParts::Kind::Text) {
+      const uint64_t has = own.local ? own.local->strings().bytes() : 0;
+      const bool parts = op.partitioned.load(std::memory_order_acquire);
+      const auto growth = [&](uint64_t text) -> uint64_t {
+        if (parts) return op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text + has);
+        return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + text) : 0;
+      };
+      // The texts are those of all columns together. But each column can begin another block for some of them.
+      const auto without = growth(0);
+      bytes += without + (of_texts ? DistinctParts::kMostTextBytes : 0);
+      of_texts = std::max(of_texts, growth(text_bytes) - without);
+      continue;
+    }
     // If another context makes partitions, all tuples move to these first.
     const uint64_t moves = own.local ? own.local->size() * op.layout.row_stride : 0;
     if (!op.partitioned.load(std::memory_order_acquire)) {
@@ -1957,7 +1971,7 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows) const {
     for (const auto& chunk : own.staging) missing += chunk.rows.empty();
     bytes += moves + (missing * op.chunk_rows + rows) * op.layout.row_stride;
   }
-  return bytes;
+  return bytes + of_texts;
 }
 
 DistinctState::FinalWork DistinctState::WorkToFinish() const {
@@ -1965,12 +1979,14 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
   FinalWork work;
   for (size_t d = 0; d < operands_.size(); ++d) {
     const auto& op = operands_[d];
-    uint64_t own = 0;
+    const bool texts = op.layout.kind == DistinctParts::Kind::Text;
+    uint64_t own = 0, own_text = 0;
     for (size_t i = 0; i < workers_.size(); ++i) {
       const auto& local = workers_[i].ops[d].local;
       if (!local) continue;
       own += local->size();
-      if (op.parts) work.chunk_bytes += op.parts->GrowthBytes(i, local->size());
+      if (texts) own_text += local->strings().bytes();
+      if (op.parts) work.chunk_bytes += op.parts->GrowthBytes(i, local->size(), op.layout.kind == DistinctParts::Kind::Text ? local->strings().bytes() : 0);
       if (op.num_partitions) work.chunk_bytes += std::min(local->size(), op.num_partitions + local->size() / op.chunk_rows) * op.chunk_rows * op.layout.row_stride;
     }
     if (op.parts) {
@@ -1991,7 +2007,8 @@ DistinctState::FinalWork DistinctState::WorkToFinish() const {
       const auto& first = workers_[0].ops[d].local;
       const auto more = own - (first ? first->size() : 0);
       work.tuples += own;
-      work.tasks.push_back({first ? first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1), own});
+      const auto bytes = first ? texts ? first->strings().GrowthBytes(more) : first->GrowthBytes(more, false) : DistinctTable::BytesFor(more, key_count_ + 1);
+      work.tasks.push_back({bytes + own_text, own});
       continue;
     }
     for (size_t p = 0; p < op.num_partitions; ++p) {
@@ -2470,6 +2487,7 @@ DistinctTable* DistinctState::NextSpillTable(size_t d, size_t& drain_rows) {
 
 void DistinctState::ResetAfterSpill() {
   if (room_) KeepFree(room_->kept());
+  has_rows_.store(false, std::memory_order_relaxed);
   for (auto& op : operands_) {
     op.partitions.clear();
     op.partitioned.store(false, std::memory_order_relaxed);
@@ -2490,6 +2508,7 @@ void DistinctState::ResetAfterSpill() {
     for (auto& wo : ws.ops) {
       wo.local.reset();
       wo.local_rows = 0;
+      wo.next_look = 0;
       wo.staging.clear();
       wo.local_flushed = false;
       wo.dictionary = 0;

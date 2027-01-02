@@ -146,6 +146,7 @@ struct NumericPartitionTestHooks {
   std::atomic<size_t> input_flushes{0};
   std::atomic<size_t> buffered_disk_fallbacks{0};
   std::atomic<size_t> first_set_files{0}, last_set_files{0};  // what the sets of distinct aggregates were divided into when they first went to disk
+  std::atomic<size_t> set_writes{0};                          // how often they went there
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 
@@ -703,9 +704,13 @@ struct GroupContext {
   bool bitmap = false;
   size_t pairs_seen = 0;  // See Pipeline::LookAtKeys.
   bool takes_part = false;  // Whether this context has one of the places for those that group. See Pipeline::MayGroup.
-  // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, and how many keys there seem to be in all.
+  // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, how many keys there seem to be in all, which is
+  // infinite if nobody can say it, and which share of the rows of its last step started a group.
   uint64_t grouped_rows = 0, table_groups = 0, table_bytes = 0;
-  double keys = 0;
+  double keys = 0, new_share = 0;
+  // Its rows and groups when it had half as many, and whether these said how many groups it has now.
+  uint64_t half_rows = 0, half_groups = 0;
+  bool as_expected = false;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -718,8 +723,9 @@ struct GroupContext {
     input_rows = 0;
     counted = 0;
     read_rows = kept_rows = 0;
-    grouped_rows = table_groups = table_bytes = 0;
-    keys = 0;
+    grouped_rows = table_groups = table_bytes = half_rows = half_groups = 0;
+    keys = new_share = 0;
+    as_expected = false;
     bitmap = false;
   }
 };

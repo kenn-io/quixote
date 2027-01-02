@@ -313,8 +313,8 @@ class SessionCatalog {
                  const std::function<bool()>& cancelled = {});
   // INSERT, bulk ingest, UPDATE and DELETE publish through the session as CREATE and
   // DROP do, so a closed session cannot change a shared catalog.
-  // Rows appended to a table take its schema: they may differ in which fields may be null and in metadata. A null
-  // where the table allows none throws Invalid.
+  // Rows appended to a table take its schema, if SameColumns() says that they can. A null where the table allows none
+  // throws Invalid.
   DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
                                        DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {},
                                        const std::function<Table(const RegisteredScan&)>& materialize_scan = {});
