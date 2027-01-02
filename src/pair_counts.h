@@ -26,16 +26,27 @@ class PairCounts {
   // `pairs` is the first of the two steps, and `count` counts its groups by all keys but the last one, which is x.
   static bool Takes(const BoundPlan& pairs, const BoundPlan& count);
   // That pays if each key has 64 of all rows at least, and if a table of the keys fits into the cache of a context. But rows with the same
-  // key often lie together, and then a context finds few keys where it is now and others later. So two of them have to find the same
-  // ones, at different places. This is what one has found: the hashes of the keys of its pairs, in order and each once.
+  // key often lie together, and then a context finds few keys where it is now and others later. So two of them compare what they have
+  // found at different places: the hashes of the keys of its pairs, in order and each once.
   struct KeySample {
     std::pmr::vector<uint64_t> hashes;
-    double keys = 0;  // How many there are, by how many of them it has met once and twice.
+    // How many there are, going by how many of them it has met once and twice. But the share of pairs whose key it has met once is also
+    // how likely the next pair has a new key. If that is more than a little, as with what people search for, there is no end to them.
+    // Then this is infinite.
+    double keys = 0;
   };
   static KeySample Sample(const GroupState& pairs, size_t keys, std::pmr::memory_resource* memory);
+  // What both say together: how many keys there are, going by how many of those of one context the other one has met as well. That is
+  // infinite if it contradicts what each of them has found.
+  struct Together {
+    double keys;
+    bool apart;  // They have hardly any in common, so most keys are still to come.
+  };
+  static Together Compare(const KeySample& a, const KeySample& b);
   // `rows` is zero if nobody knows it. Then it goes by these pairs.
-  static bool CanBeFew(const KeySample& sample, size_t pairs, uint64_t rows);
-  static bool SameKeys(const KeySample& a, const KeySample& b);
+  static bool AreFew(double keys, size_t pairs, uint64_t rows) {
+    return keys <= kMostKeys && keys * kRowsEach <= static_cast<double>(std::max<uint64_t>(rows, 8 * pairs));
+  }
 
   PairCounts(std::pmr::memory_resource* resource, std::shared_ptr<QueryBudget> budget, const BoundPlan& pairs, const BoundPlan& count,
              size_t contexts, size_t partitions, size_t block_rows);

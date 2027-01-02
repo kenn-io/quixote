@@ -18,6 +18,7 @@
 #include "pair_counts.h"
 #include "pipeline.h"
 #include "quixote/sql.h"
+#include "radix_group.h"
 #include "run_test.h"
 #include "runtime_factory.h"
 #include "show_row.h"
@@ -155,18 +156,50 @@ void WhenItIsUsed() {
   };
   const auto few = [&](const auto& key, uint64_t rows) {
     const auto a = sample(key, 0), b = sample(key, 50'000);
-    return PairCounts::AreFew(a.keys, kPairs, rows) && PairCounts::AreFew(b.keys, kPairs, rows) && PairCounts::AreFew(PairCounts::KeysOfBoth(a, b), kPairs, rows);
+    return PairCounts::AreFew(a.keys, kPairs, rows) && PairCounts::AreFew(b.keys, kPairs, rows) && PairCounts::AreFew(PairCounts::Compare(a, b).keys, kPairs, rows);
   };
+  // Then most keys are still to come, and their pairs are better divided by the keys.
+  const auto apart = [&](const auto& key) { return PairCounts::Compare(sample(key, 0), sample(key, 50'000)).apart; };
   const auto one_of = [](int64_t keys) { return [keys](int64_t, int64_t random) { return random % keys; }; };
-  CHECK(few(one_of(1), 10'000'000) && few(one_of(100), 10'000'000) && few(one_of(8'000), 10'000'000) && !few(one_of(40'000), 10'000'000) && !few(one_of(10'000'000), 1'000'000'000));
-  CHECK(few(one_of(5'000), 400'000) && !few(one_of(5'000), 200'000));
-  CHECK(few(one_of(300), 0) && !few(one_of(5'000), 0));  // Nobody knows how many rows come.
+  CHECK(few(one_of(1), 10'000'000) && few(one_of(100), 10'000'000) && few(one_of(2'000), 10'000'000) && !few(one_of(8'000), 10'000'000) && !few(one_of(10'000'000), 1'000'000'000));
+  CHECK(few(one_of(2'000), 160'000) && !few(one_of(2'000), 100'000));
+  CHECK(few(one_of(300), 0) && !few(one_of(2'000), 0));  // Nobody knows how many rows come.
   const auto unequal = [](int64_t, int64_t random) { return random % 10 ? random % 10 : 100 + random / 10 % (1 + random / 100'000 % 400); };
   CHECK(few(unequal, 1'000'000));
   CHECK(!few([](int64_t, int64_t random) { return random % 10 ? 0 : random; }, 1'000'000'000));  // Every tenth has a key of its own.
   // Rows with the same key lie together, as many as each of the users of a shop has. A context sees few of these.
   for (const int64_t together : {10, 100, 1'000}) CHECK(!few([=](int64_t row, int64_t) { return row / together; }, 1'000'000'000));
   CHECK(!few([](int64_t row, int64_t random) { return random % 5 ? row / 100 : -1; }, 1'000'000'000));
+  CHECK(apart([](int64_t row, int64_t) { return row / 10; }) && apart([](int64_t row, int64_t random) { return random % 5 ? row / 100 : -1; }));
+  CHECK(!apart(one_of(1)) && !apart(one_of(100)) && !apart(one_of(3'000)) && !apart(unequal));
+  CHECK(!apart([](int64_t row, int64_t) { return row / 1'000; }));  // Eight of them say too little.
+}
+
+// Each key has five pairs, and they lie together. So a context meets every key several times and could take them for few. Two contexts see
+// that they have none in common. Then the keys choose the partition of a pair, and each partition counts its keys for good.
+void KeysThatLieTogetherAreMany() {
+  const Small small;
+  PartitionedGroupingActivationGroups() = 400;
+  PartitionHooks().chunk_rows = 64;
+  constexpr int64_t kKeys = 6'000;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT range // 5 * 1000003 AS k, range * 1000000007 AS number, 'value ' || range AS text FROM range(" + std::to_string(5 * kKeys) + ")").Collect());
+  for (const std::string x : {"number", "text"})
+    for (uint64_t seed = 0; seed < 6; ++seed) {
+      const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(seed);
+      Session session(runtime, 512 << 20);
+      session.RegisterTable("rows", rows);
+      auto query = QueryAccess::StartCollect(session.Sql("SELECT k, count(DISTINCT " + x + ") AS n FROM rows GROUP BY k"), {.profile = true});
+      order->RunAll();
+      const auto result = query.Finish();
+      order->RunAll();
+      CHECK(result.num_rows() == kKeys && !CountsPairs(result));
+      const auto profile = *result.profile();
+      const auto counts = std::ranges::find(profile.operators, "Distinct", &OperatorProfile::name)->rows_out;
+      if (counts != kKeys) throw std::runtime_error(std::to_string(counts) + " counts for " + std::to_string(kKeys) + " keys, by " + x + ", seed " + std::to_string(seed));
+    }
+  PartitionedGroupingActivationGroups() = PartitionHooks().chunk_rows = 0;
 }
 
 const std::vector<std::string> kQueries{"SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text", "SELECT long_text, flag, count(DISTINCT v_small) AS n FROM rows WHERE r % 7 > 0 GROUP BY long_text, flag ORDER BY n DESC LIMIT 5",
@@ -296,6 +329,7 @@ int main() try {
   RUN(EveryKindOfKeyAndValue());
   RUN(ManyKeysAfterAll());
   RUN(WhenItIsUsed());
+  RUN(KeysThatLieTogetherAreMany());
   RUN(AllJoinInOnceThereAreSets());
   RUN(NobodyIsForgotten());
   RUN(AnEndInTheMiddle());

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <limits>
 #include <utility>
 
 #include "distinct_group.h"
@@ -32,10 +33,12 @@ bool PairCounts::Takes(const BoundPlan& pairs, const BoundPlan& count) {
 }
 
 PairCounts::KeySample PairCounts::Sample(const GroupState& pairs, size_t keys, std::pmr::memory_resource* memory) {
-  constexpr size_t kPairs = 8192;
+  constexpr size_t kPairs = 16384;
+  constexpr double kNewShare = 0.05;
   KeySample sample{std::pmr::vector<uint64_t>(memory)};
   auto& hashes = sample.hashes;
   for (size_t id = 0, step = std::max<size_t>(1, pairs.size() / kPairs); id < pairs.size(); id += step) hashes.push_back(pairs.RadixKeyHash(id, keys));
+  const auto pairs_seen = hashes.size();
   std::ranges::sort(hashes);
   double once = 0, twice = 0;
   size_t kept = 0;
@@ -46,15 +49,14 @@ PairCounts::KeySample PairCounts::Sample(const GroupState& pairs, size_t keys, s
     hashes[kept++] = hashes[first];
   }
   hashes.resize(kept);
-  sample.keys = static_cast<double>(kept) + once * once / (2 * std::max(1.0, twice));  // Chao's estimate.
+  // The latter is the estimate of Good and Turing, the former that of Chao.
+  sample.keys = once <= kNewShare * static_cast<double>(pairs_seen) ? static_cast<double>(kept) + once * once / (2 * std::max(1.0, twice)) : std::numeric_limits<double>::infinity();
   return sample;
 }
 
-bool PairCounts::CanBeFew(const KeySample& sample, size_t pairs, uint64_t rows) {
-  return sample.keys <= kMostKeys && sample.keys * kRowsEach <= static_cast<double>(std::max<uint64_t>(rows, 8 * pairs));
-}
-
-bool PairCounts::SameKeys(const KeySample& a, const KeySample& b) {
+PairCounts::Together PairCounts::Compare(const KeySample& a, const KeySample& b) {
+  constexpr size_t kFew = 32;  // With fewer keys it can be a matter of luck.
+  constexpr auto kNobodyKnows = std::numeric_limits<double>::infinity();
   size_t both = 0;
   for (size_t i = 0, j = 0; i < a.hashes.size() && j < b.hashes.size();) {
     const auto x = a.hashes[i], y = b.hashes[j];
@@ -62,8 +64,12 @@ bool PairCounts::SameKeys(const KeySample& a, const KeySample& b) {
     i += x <= y;
     j += y <= x;
   }
-  // If both have met the same keys at random, each has missed some, but together they have no more than each of them foretells.
-  return static_cast<double>(a.hashes.size() + b.hashes.size() - both) <= std::max(a.keys, b.keys) * 9 / 8;
+  const auto least = std::min(a.hashes.size(), b.hashes.size());
+  const bool apart = least >= kFew && 4 * both < least;
+  if (!both) return {kNobodyKnows, apart};
+  const auto each = std::max(a.keys, b.keys), all = static_cast<double>(a.hashes.size()) * static_cast<double>(b.hashes.size()) / static_cast<double>(both);
+  // If that is far more than each of them expects, the keys are not spread over the rows.
+  return {all <= 2 * each ? std::max(each, all) : kNobodyKnows, apart};
 }
 
 PairCounts::PairCounts(std::pmr::memory_resource* resource, std::shared_ptr<QueryBudget> budget, const BoundPlan& pairs, const BoundPlan& count,

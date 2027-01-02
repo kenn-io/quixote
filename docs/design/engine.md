@@ -418,7 +418,8 @@ adds up the pairs of all partitions that it finishes in one table. With more gro
 tables of all contexts have most of them, and to put these together takes longer than two
 steps. Then the first step makes the pairs of keys and `x`
 distinct. There are two ways to divide them into partitions, and a sample chooses. If at least
-a tenth of its pairs have a key that no other pair has, there are many keys. Then the keys
+a tenth of its pairs have a key that no other pair has, there are many keys. That is also so if
+two contexts have met different keys, see below. Then the keys
 alone choose the partition of a pair (`RadixGroupState::DivideByPrefix`), each partition counts
 its pairs for good, and the second step passes the counts on. Else the whole pair chooses the
 partition, its rows wait until the input ends if there is memory for them, and the second step
@@ -430,10 +431,12 @@ they are few, each key gets a number (`PairCounts`), and the pairs of that numbe
 go to the same sets as in one step. A context finds the number of a key in a small table of
 its own, and asks for one only if the key is new there. Rows with the same key often lie
 together, as those of a user do, so a context can see few keys at first and millions later.
-So two contexts compare the keys that they have met at different places. If one has met most
-of those of the other, the keys are few. If they have hardly any in common, nobody knows, and
-the pairs become groups as before. That is also so with a directory for the disk, because
-these sets do not write themselves out.
+So two contexts compare the keys that they have met at different places
+(`Pipeline::LookAtKeys`). If one has met most of those of the other, the keys are few. If they
+have hardly any in common, most are still to come, and the keys choose the partitions. And if
+many pairs have a key that came once, as with what people search for, nobody knows how many
+follow, and the sample of one context decides as above. With a directory for the disk the
+sets are not used, because these do not write themselves out.
 
 If the keys choose, a key with very many pairs would keep one context busy while the others
 wait. Its partition is crowded: from then on its rows go to further partitions, which all

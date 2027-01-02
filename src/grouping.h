@@ -156,6 +156,7 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> tables{0};  // How many contexts had groups, in the last merge.
   std::atomic<size_t> empty_sources{0};  // How many without groups have come to a merge of all contexts.
   std::atomic<size_t> places{0};  // How many contexts could group at the same time, in the end, if that began with one.
+  std::atomic<size_t> joined{0};  // How many contexts have given rows to PairCounts.
   // All contexts begin a table, however little memory there is. For tests that say which of them gets which rows.
   std::atomic<bool> all_begin{false};
 };
@@ -700,7 +701,7 @@ struct GroupContext {
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
   bool bitmap = false;
-  size_t pairs_seen = 0;  // See Pipeline::HasFewKeys.
+  size_t pairs_seen = 0;  // See Pipeline::LookAtKeys.
   bool takes_part = false;  // Whether this context has one of the places for those that group. See Pipeline::MayGroup.
   // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, and how many keys there seem to be in all.
   uint64_t grouped_rows = 0, table_groups = 0, table_bytes = 0;

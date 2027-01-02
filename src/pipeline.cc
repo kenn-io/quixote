@@ -2162,7 +2162,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           } else if (pair_counts_active_.load(std::memory_order_acquire)) {
             ProfileScope build(output_->op, "GroupBy.Pairs", ProfilePhase::Build);
             auto& pairs = *pair_counts_;
-            if (!pairs.HasTaken(index)) pairs.Take(index, groups_[index]);
+            if (!pairs.HasTaken(index)) {
+              pairs.Take(index, groups_[index]);
+              PrepareMergeHooks().joined.fetch_add(1, std::memory_order_relaxed);
+            }
             pairs.Add(index, local.scratch, columns, begin, count, selection);
           } else {
           auto& group = *groups_[index].state;
@@ -2280,7 +2283,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
-    const bool few_keys = counts_pairs_ && !reduced && HasFewKeys(index);
+    const bool few_keys = prefix_ && groups_.size() > 1 && !reduced && LookAtKeys(index);
     const bool many_groups = census_ && !reduced && !few_keys && CountGroups(index, rows_added);
     const uint64_t next_growth = numeric ? numeric->GrowthBytes(spill_->input_rows)
                                  : spillable && has_distinct_ && distinct_->Asks() ? distinct_->OwnGrowthBytes(index, spill_->input_rows) : 0;
@@ -2389,7 +2392,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           if (cfg && input_rows_known_ && RadixGroupState::TablesNeedLess(*plan_, g, groups_.size(), *cfg, static_cast<uint64_t>(groups),
                                                                          GroupRowBytes(), headroom)) cfg.reset();
           // Tuples whose first keys are counted next are better divided by these if they are many.
-          const bool divides = prefix_ && cfg && RadixGroupState::ManyPrefixes(g, prefix_->keys.size(), resource_.get());
+          const bool divides = prefix_ && cfg && (keys_apart_.load(std::memory_order_relaxed) || RadixGroupState::ManyPrefixes(g, prefix_->keys.size(), resource_.get()));
           // Other rows wait for the end if there is memory for all of them. If almost every row starts a group, they take less
           // than their groups, so without a spill directory they wait in any case. With one they wait in the form in
           // which they go to disk. If any groups will do, only a few are made. And some aggregates, such as a median, keep values
@@ -5057,29 +5060,32 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  // Whether the pairs of this context have so few keys that PairCounts is the faster way, and another context has found the same keys. It
-  // looks once it has so many pairs, and not with every batch. Call it without the lock.
-  bool HasFewKeys(size_t index) {
+  // Looks at the keys of the pairs of this context, once it has some and then whenever it has twice as many, and compares them with what
+  // another context has found. Returns whether they are so few that PairCounts is the faster way. Call it without the lock.
+  bool LookAtKeys(size_t index) {
     if (pair_counts_active_.load(std::memory_order_relaxed) || radix_active_.load(std::memory_order_relaxed)) return false;
     auto& group = groups_[index];
-    if (!group.state || group.state->size() <= std::max(group.pairs_seen, DistinctState::SmallSetRows().load(std::memory_order_relaxed))) return false;
+    // Many contexts together soon have enough pairs for partitions. That must not come first.
+    const auto enough = std::min<size_t>(DistinctState::SmallSetRows().load(std::memory_order_relaxed), 65536 / groups_.size());
+    if (!group.state || group.state->size() <= std::max(group.pairs_seen, enough)) return false;
     // A bit for each pair is faster.
     if (group.state->DistinctWords()) return false;
     const auto pairs = group.state->size();
     group.pairs_seen = 2 * pairs;
     auto sample = PairCounts::Sample(*group.state, prefix_->keys.size(), resource_.get());
-    if (!PairCounts::CanBeFew(sample, pairs, input_rows_known_ ? input_rows_ : 0)) return false;
     std::shared_ptr<const PairCounts::KeySample> other;
     {
       std::lock_guard lock(key_sample_mutex_);
-      other = key_sample_context_ == index ? nullptr : key_sample_;
+      if (key_sample_context_ != index) other = key_sample_;
       if (!other) {
         key_sample_ = std::allocate_shared<const PairCounts::KeySample>(ResourceAllocator<PairCounts::KeySample>(resource_), std::move(sample));
         key_sample_context_ = index;
         return false;
       }
     }
-    return PairCounts::SameKeys(sample, *other);
+    const auto together = PairCounts::Compare(sample, *other);
+    if (together.apart) keys_apart_.store(true, std::memory_order_relaxed);
+    return counts_pairs_ && !keys_apart_.load(std::memory_order_relaxed) && PairCounts::AreFew(together.keys, pairs, input_rows_known_ ? input_rows_ : 0);
   }
   // Returns whether others that waited for a place among those that group can go on now. Here nobody needs a table of pairs.
   bool StartPairCounts() {
@@ -6860,13 +6866,14 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::optional<GroupCensus> census_;  // If the partitions can start early.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
-  // Takes the place of the groups if they have few keys, see HasFewKeys.
+  // Takes the place of the groups if they have few keys, see LookAtKeys.
   std::shared_ptr<PairCounts> pair_counts_;
   std::atomic<bool> pair_counts_active_{false};
   // What the first context has found, and which one that was.
   std::mutex key_sample_mutex_;
   std::shared_ptr<const PairCounts::KeySample> key_sample_;
   size_t key_sample_context_ = SIZE_MAX;
+  std::atomic<bool> keys_apart_{false};  // Two contexts have met different keys.
   bool counts_pairs_ = false;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
   const GroupTopK* GroupLimit() const { return std::get_if<GroupTopK>(&pruning_); }
