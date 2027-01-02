@@ -5,6 +5,7 @@
 #include <exception>
 #include <functional>
 #include <list>
+#include <memory_resource>
 #include <optional>
 #include <vector>
 
@@ -311,8 +312,21 @@ struct DiagnosticsSnapshot {
   uint64_t max_spill_bytes = 0;
   MemoryStats memory{};
 };
+struct ExecutionSnapshotRow {
+  uint64_t execution_id = 0;
+  uint64_t session_id = 0;
+  ExecutionState state = ExecutionState::Queued;
+  uint64_t elapsed_ns = 0;
+  uint64_t admission_wait_ns = 0;
+  uint64_t memory_limit = 0;
+  uint64_t reserved_bytes = 0;
+  std::shared_ptr<const std::string> tag;
+};
 struct RuntimeAccess {
   static DiagnosticsSnapshot SnapshotDiagnostics(const SessionBinding& binding);
+  static void SnapshotExecutions(const SessionBinding& binding,
+                                 std::pmr::vector<ExecutionSnapshotRow>& out,
+                                 bool include_tag);
   static ActiveStatements& Statements(const Session& session);
   static const SessionState* State(const Session& session) noexcept;
   // Throws if the session or its runtime is closed. The lock of the statements is held.
