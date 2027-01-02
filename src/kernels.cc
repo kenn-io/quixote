@@ -53,6 +53,7 @@ StringPool::Entry StringPool::Copy(std::string_view text, size_t hash) {
       capacity = std::max(capacity, doubled);
     }
     blocks_.emplace_back(capacity);
+    block_bytes_ += capacity;
     block_used_ = 0;
   }
   // Keep the block at its final size. Inserting through a polymorphic
@@ -105,12 +106,6 @@ size_t StringPool::GrowthBytes(size_t count) const {
   size_t bytes = pages * kPageSize * sizeof(Entry);
   bytes += 3 * (pages_.size() + pages) * sizeof(pages_[0]) + 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
   if (indexed_ + count >= slots_.size() / 8 * 5) bytes += 6 * (indexed_ + count) * sizeof(slots_[0]);
-  return bytes;
-}
-
-size_t StringPool::BlockBytes() const {
-  size_t bytes = 0;
-  for (const auto& block : blocks_) bytes += block.size();
   return bytes;
 }
 

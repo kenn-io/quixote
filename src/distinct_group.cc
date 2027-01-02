@@ -1954,11 +1954,11 @@ uint64_t DistinctState::OwnGrowthBytes(size_t worker, size_t rows, uint64_t text
       const bool parts = op.partitioned.load(std::memory_order_acquire);
       const auto growth = [&](uint64_t text) -> uint64_t {
         if (parts) return op.parts->GrowthBytes(worker, rows + (own.local ? own.local->size() : 0), text + has);
-        return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + text) : 0;
+        return own.local ? std::max<uint64_t>(has + own.local->size() * op.layout.row_stride, own.local->strings().GrowthBytes(rows) + own.local->strings().TextGrowthBytes(text)) : 0;
       };
-      // The texts are those of all columns together. But each column with partitions can begin another block for some of them.
+      // The texts are those of all columns together. But each column can begin another block for some of them, and `without` can have one already.
       const auto without = growth(0);
-      bytes += without + (of_texts && parts ? op.parts->NextTextBlockBytes(worker) : 0);
+      bytes += without + (!of_texts ? 0 : parts ? op.parts->NextTextBlockBytes(worker, 1) : StringPool::kLastBlock);
       of_texts = std::max(of_texts, growth(text_bytes) - without);
       continue;
     }

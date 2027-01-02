@@ -33,6 +33,7 @@
 #include "radix_group.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "string_ops_view.h"
 #include "swiss_table.h"
 #include "test_platform.h"
 #include "utf8.h"
@@ -381,6 +382,64 @@ void ContextsSayWhatTheyTakeNext() {
   }
 }
 
+// The same for several columns of texts. They share the bytes of a batch, but each can begin a larger block for its part, and leave the end of the last
+// one empty. Here also with partitions from the second batch on.
+void ColumnsOfTextsSayWhatTheyTakeNext() {
+  const Session session(MakeTestRuntime({1, 1, uint64_t{1} << 30}), uint64_t{1} << 29);
+  DistinctState::SmallSetRows() = 10;
+  for (const bool divided : {false, true}) {
+    DistinctState::OwnTextBytes() = divided ? 0 : 1 << 30;
+    for (const size_t columns : {2, 5})
+      for (const auto& [text, rows] : {std::pair<std::string, size_t>{"repeat('x', 90)", 900}, {"repeat('x', 900)", 290}, {"repeat('x', 900)", 580}, {"repeat('x', 21900)", 150},
+                                       {"repeat('x', CASE WHEN i % 2 = 0 THEN 33000 ELSE 1 END)", 60}}) {
+        Schema schema;
+        std::vector<Expr> counts;
+        std::string select;
+        for (size_t c = 0; c < columns; ++c) {
+          const auto name = "c" + std::to_string(c);
+          schema.fields.push_back({name, Type::Utf8, false, {}});
+          counts.push_back(Col(name).CountDistinct());
+          select += (c ? ", " : "") + text + " || (1000000000 + i * 7919) AS " + name;
+        }
+        std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {}, counts));
+        while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+        CHECK(plan);
+        const auto storage = DistinctStoragePlan(plan);
+        const auto operands = DistinctOperands(*plan, *storage);
+        const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+        Measured memory;
+        std::pmr::unsynchronized_pool_resource pool;
+        DistinctState state(&memory, budget, *plan, operands, 2);
+        state.KeepFree(uint64_t{1} << 30);
+        KernelScratch scratch(&pool);
+        size_t steps = 0;
+        bool begun = false;
+        for (size_t from = 0; from < 50 * rows && memory.live() < columns * (6 << 20);) {
+          // First a few rows: later the room to move them to partitions would be as much as the others take.
+          const auto to = from + (from ? rows : 4);
+          const auto table = session.Sql("SELECT " + select + " FROM range(" + std::to_string(std::exchange(from, to)) + ", " + std::to_string(to) + ") t(i)").Collect();
+          for (const auto& batch : table.batches()) {
+            uint64_t bytes = 0;
+            for (const auto& column : Columns(batch))
+              for (size_t row = 0; row < batch.num_rows(); ++row) bytes += StringColumnView(column).Get(row)->size();
+            const auto partitions = state.NumPartitions(0);
+            const uint64_t asked = state.OwnGrowthBytes(0, batch.num_rows(), bytes), before = memory.live();
+            memory.Mark();
+            state.IngestBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {});
+            if (!std::exchange(begun, true) || partitions != state.NumPartitions(0)) continue;  // As above.
+            CHECK(divided == (partitions > 0));
+            ++steps;
+            if (const auto took = memory.most() - before; took > asked + (64 << 10))  // One batch can begin some chunks of rows more than its share.
+              throw std::runtime_error(std::to_string(columns) + " columns of " + text + (divided ? " with" : " without") + " partitions: asked for " + std::to_string(asked) + " bytes and took " + std::to_string(took));
+          }
+        }
+        CHECK(steps);
+      }
+  }
+  DistinctState::SmallSetRows() = 8192;
+  DistinctState::OwnTextBytes() = 16 << 20;
+}
+
 // A lookup that grows several times with one batch, by one step or by two.
 void LookupsAskForEverySize() {
   for (const uint64_t memory : {0, 1 << 20, 1 << 30})
@@ -582,8 +641,8 @@ void TextsOfTwoColumnsCountOnce() {
   const auto with_long = last_merge();
   state.IngestBatch(1, scratch, Columns(larger_texts.batches().front()), 0, 50, {});
   CHECK(last_merge() >= with_long + 50 * 30'000);
-  const auto own = state.OwnGrowthBytes(0, 1000);
-  CHECK(!state.NumPartitions(0) && state.OwnGrowthBytes(0, 1000, 8 << 20) <= own + (8 << 20));  // Without partitions nobody begins a block.
+  // Until there are partitions, short texts take hardly more than their bytes.
+  CHECK(!state.NumPartitions(0) && state.OwnGrowthBytes(0, 1000, 8 << 20) < state.OwnGrowthBytes(0, 1000) + (9 << 20));
   for (const auto& batch : table.batches()) state.IngestBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {});
   CHECK(state.NumPartitions(0) && state.NumPartitions(1));
   const auto without = state.OwnGrowthBytes(0, 1000), with = state.OwnGrowthBytes(0, 1000, 8 << 20);
@@ -848,6 +907,7 @@ int main() {
     RUN(GroupsOfSeveralThreadsAreCounted());
     RUN(SummariesTakeWhatIsExpected());
     RUN(ContextsSayWhatTheyTakeNext());
+    RUN(ColumnsOfTextsSayWhatTheyTakeNext());
     RUN(LookupsAskForEverySize());
     RUN(WaitingRowsAskForEnough());
     RUN(GroupsThatFitStayInMemory());

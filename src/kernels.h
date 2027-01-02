@@ -105,8 +105,14 @@ class StringPool {
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
-  // What the blocks of its strings take, with the ends that stayed empty. Another pool that gets the same strings takes about as much.
-  size_t BlockBytes() const;
+  // What the blocks of its strings take, with the ends that stay empty. Another pool that gets the same strings takes about as much.
+  size_t BlockBytes() const { return block_bytes_; }
+  // What so many more bytes of strings take, if as much stays empty as so far.
+  uint64_t TextGrowthBytes(uint64_t text_bytes) const {
+    return bytes_ ? static_cast<uint64_t>(static_cast<double>(text_bytes) * static_cast<double>(block_bytes_) / static_cast<double>(bytes_)) : text_bytes;
+  }
+  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;  // A string of more than half of that has a block of its own.
+
  private:
   struct Entry {
     size_t hash;
@@ -124,13 +130,13 @@ class StringPool {
   // its entries or keeping room for twice as many distinct strings.
   static constexpr size_t kPageSize = 4096;
   const Entry& At(size_t id) const { return pages_[id / kPageSize][id % kPageSize]; }
-  static constexpr size_t kFirstBlock = 1024, kLastBlock = size_t{1} << 16;
   Entry Copy(std::string_view text, size_t hash);
   int64_t Insert(std::string_view text, size_t hash, size_t slot);
   void Grow();
 
   std::pmr::vector<std::pmr::vector<char>> blocks_;
   size_t block_used_ = 0;  // Bytes written in the last block.
+  size_t block_bytes_ = 0;
   // One more than the ID, or zero. Keep a hash byte in the high bits until
   // the IDs need them. A mismatch saves a load of the entry on collisions.
   // Appended strings have no slot.
