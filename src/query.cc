@@ -97,6 +97,38 @@ struct StreamData {
     }
     query->CallerAsks(output->caller_waits);
   }
+  // While it lives, the caller takes rows or waits for some. In between, an open result can give memory back.
+  class Reading {
+   public:
+    explicit Reading(QueryState& query) noexcept : query_(query) { query_.BeginRead(); }
+    ~Reading() { query_.EndRead(took); }
+    Reading(const Reading&) = delete;
+    Reading& operator=(const Reading&) = delete;
+    bool took = false;
+
+   private:
+    QueryState& query_;
+  };
+  using Time = std::chrono::steady_clock::time_point;
+  // Waits until `done` holds, with the lock of the output, or until `end`. If the query has no memory to run with, nobody tells this
+  // thread when that may be different. So it looks now and then.
+  template <class Done>
+  bool WaitForOutput(std::unique_lock<std::mutex>& lock, std::optional<Time> end, Done done) const {
+    for (;;) {
+      if (!query->WaitsForMemory()) {
+        if (end) return output->changed.wait_until(lock, *end, done);
+        output->changed.wait(lock, done);
+        return true;
+      }
+      // Before it waits, since a caller can come for a few milliseconds at a time.
+      lock.unlock();
+      query->LookForMemory();
+      lock.lock();
+      const auto look = std::chrono::steady_clock::now() + query->LookTime();
+      if (output->changed.wait_until(lock, end ? std::min(look, *end) : look, done)) return true;
+      if (end && std::chrono::steady_clock::now() >= *end) return false;
+    }
+  }
   std::function<void()> Canceller() const {
     return [query = std::weak_ptr(query)] {
       if (const auto live = query.lock()) live->Cancel();
@@ -528,7 +560,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -1195,9 +1227,10 @@ bool ResultStream::WaitFor(std::chrono::milliseconds duration) {
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
   const auto deadline = std::chrono::steady_clock::now() + duration;
   auto& output = *data_->output;
+  const detail::StreamData::Reading reading(*data_->query);
   data_->AskForRows();
   std::unique_lock lock(output.mutex);
-  if (!output.changed.wait_until(lock, deadline, [&] { return data_->HasAnswer(); })) return false;
+  if (!data_->WaitForOutput(lock, deadline, [&] { return data_->HasAnswer(); })) return false;
   if (!output.failed && output.batch) return true;
   // Terminal pulls drain accepted work. Keep that wait inside the deadline so
   // callers can continue checking signals while a cancelled producer settles.
@@ -1212,10 +1245,11 @@ std::optional<Batch> ResultStream::Next() {
   try {
     auto& output = *data_->output;
     bool wake = true;
+    detail::StreamData::Reading reading(*data_->query);
     data_->AskForRows();
     {
       std::unique_lock lock(output.mutex);
-      output.changed.wait(lock, [&] { return data_->HasAnswer(); });
+      data_->WaitForOutput(lock, {}, [&] { return data_->HasAnswer(); });
       if (!output.failed && output.batch) {
         data_->query->TransferOutput(*output.batch);
         result = output.TakeBatch();
@@ -1224,6 +1258,7 @@ std::optional<Batch> ResultStream::Next() {
           wake = output.Count() <= output.max_buffered / 2 && std::exchange(output.producer_blocked, false);
       }
     }
+    reading.took = result.has_value();
     if (result) {
       data_->query->CallerGotRows();
       if (wake) data_->query->WakeBusy(true);
@@ -1386,7 +1421,7 @@ bool Collection::WaitFor(std::chrono::milliseconds duration) {
   const auto deadline = std::chrono::steady_clock::now() + duration;
   auto& output = *data_->output;
   std::unique_lock lock(output.mutex);
-  if (!output.changed.wait_until(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
+  if (!data_->WaitForOutput(lock, deadline, [&] { return output.failed || output.table.has_value(); })) return false;
   if (!output.failed) return true;
   lock.unlock();
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -1402,7 +1437,7 @@ Table Collection::Finish() {
     QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_begin, data_->query.get());)
     {
       std::unique_lock lock(output.mutex);
-      output.changed.wait(lock, [&] { return output.failed || output.table.has_value(); });
+      data_->WaitForOutput(lock, {}, [&] { return output.failed || output.table.has_value(); });
       QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_ready, data_->query.get());)
       if (!output.failed) {
         data_->handed_over = data_->query->TransferOutput(*output.table);
