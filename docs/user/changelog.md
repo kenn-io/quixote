@@ -49,6 +49,14 @@ one in time. With little memory, queries use all their threads in most cases whe
 - **`COPY … (BLOOM_FILTER_COLUMNS (id))`** writes Bloom filters for columns of whole numbers, texts or binary data. A later search with `=` or `IN` then
   skips the parts of the file that cannot have the value. Python and C++ can do it, too. Without the option, files are as before (#1608).
 
+### New in Python { #python-0100 }
+
+- **Methods that other libraries have, too:** `q.head()`, `q.with_columns(total=col("fare") + col("tip"))`, `q.drop("tip")` and `col("fare").between(10,
+  20)`. `select()` and `agg()` also take the name of an output as a keyword, as in `q.select(total=…)`, and `sort()` takes a `SortKey` for each column,
+  such as `qe.SortKey("fare", descending=True)` (#1735).
+- **Errors say what to write instead** for `select("*")`, `sort("-fare")`, `qe.count()` and `col("shop.name")`, and a join of columns with different types
+  names the column and both types (#1735).
+
 ### New in C++ { #cpp-0100 }
 
 - **`Database`** lets several sessions share tables and views in memory. `Database::Make(runtime)` makes one, and `db->Connect()` a session of it (#1718).
@@ -101,6 +109,8 @@ Each change was measured against the code right before it, mostly on workstation
 - **`LIKE 'abc%z'`** skips the parts of a file that cannot have a match, as `LIKE 'abc%'` does: an example takes 2.7 and not 13.9 ms (#1730). So do `LIKE …
   ESCAPE` and regular expressions that begin with `^`, as in `regexp_matches(key, '^evt_049_')` (#1736). The report is by
   [@chicagobuss](https://github.com/chicagobuss), too.
+- **`LEFT JOIN r … WHERE r.k IS NULL`** is as fast as `NOT EXISTS`, which means the same. With 20 rows for each key and 8 threads, an example takes 16 and
+  not 53 ms from files, and 19 and not 37 ms in memory. The idea is from [@chicagobuss](https://github.com/chicagobuss) (#1757).
 - **On a Mac,** files that pandas wrote take up to 13 % less time if they are in memory, and a query over 1,000 small files 20 to 27 % less (#1732).
 - **The first start after a boot,** or in a new container, takes 11 to 16 % less time with the packages for Linux. They read half as much of the library
   from the disk (#1699). On a machine with 64 cores, each start is a millisecond faster (#1663).
@@ -140,8 +150,8 @@ Each row is from one pull request. "Before" is the code right before it, which h
   million rows take 13 MiB with one thread and 161 with 16, and took more than 600. Such a query needed a limit of 1 GiB, and now works from 2 MiB on
   (#1719).
 - **Queries that read Parquet files and then sort, join or group** have more of their memory for that, because a scan gives its memory back once it has
-  read everything. An as-of join of 40 columns with four threads, tried 1,000 times with limits from 400 to 1,350 KiB, was refused once and not 55 times
-  (#1738).
+  read everything. An as-of join of 40 columns with four threads, tried 1,000 times with limits from 400 to 1,350 KiB, was refused 55 times before, and now
+  not once (#1738, #1751).
 - **Columns with lists in Parquet files** can be read with little memory also by many threads. An example with 800,000 rows works with 24 MiB, as with one
   thread. With 8 threads and more it needed 192 (#1702).
 - **`kept_memory_limit=0`** gives the memory back after each query. It left it to the C library before, which kept it: after a join of 5 million rows, a
