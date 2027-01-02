@@ -571,8 +571,19 @@ void LoadKey(const Column& col, const Type& type, uint32_t start, uint32_t n, in
     case 4: return lanes.has_sign ? load(int32_t{}, 4) : load(uint32_t{}, 4);
     default: break;
   }
-  if (lanes.gap) return load(int64_t{}, 16);
-  std::memcpy(dest, values, n * sizeof(int64_t));
+  if (!lanes.gap) {
+    std::memcpy(dest, values, n * sizeof(int64_t));
+    return;
+  }
+  // The lower half is the whole number, unless one from Arrow has more digits than its type. What is below a NULL does not count.
+  int64_t beyond = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    dest[i] = swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128));
+    beyond |= swiss_util::SafeLoadAs<int64_t>(values + i * sizeof(Int128) + sizeof(int64_t)) ^ (dest[i] >> 63);
+  }
+  if (beyond) [[unlikely]]
+    for (uint32_t i = 0; i < n; ++i)
+      if (Valid(col, start + i)) Lane64(swiss_util::SafeLoadAs<Int128>(values + i * sizeof(Int128)), type);
 }
 
 // Validate the interior as well as the endpoints. The immutable batch can
