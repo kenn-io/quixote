@@ -171,6 +171,37 @@ void NobodyMissesABlockOfAJoin(const std::filesystem::path& dir) {
     }
   }
 }
+// Scans whose rows go out in order, in front of a join on disk and beside one. A context can have a part of a file that nobody else reads, and
+// wait for the turn of its rows while the join has no work for it.
+void ScansInOrderAroundAJoinOnDisk(const std::filesystem::path& dir) {
+  JoinsOnDisk joins(16);
+  const auto path = (dir / "parts.parquet").generic_string();
+  WriteParquet(joins.source.Sql("SELECT range AS i, range * 7919 % 250 AS k, repeat('a', 300) || range AS s FROM range(12000)"), path, {.row_group_rows = 400, .page_rows = 50});
+  const auto right = joins.Make("SELECT range AS n, range * 104729 % 251 AS k, repeat('b', 100) AS u FROM range(3000)");
+  EnableParquetSql(joins.source);
+  joins.source.RegisterTable("b", right);
+  const auto file = "'" + path + "'";
+  const std::string few = "SELECT i, k, s FROM " + file + " WHERE i % 97 > 20", joined = "SELECT a.i, a.s, b.n FROM (" + few + ") AS a JOIN b ON a.k = b.k";
+  const auto other = "SELECT i, s, k FROM " + file + " WHERE i % 89 > 85";
+  for (const std::string& sql : {joined + " LIMIT 3000", "SELECT a.i, a.s, b.n FROM (" + few + ") AS a LEFT JOIN b ON a.k = b.k AND b.n > a.i LIMIT 2000",
+                                 "SELECT * FROM (" + joined + " UNION ALL " + other + ") AS u LIMIT 5500", "SELECT * FROM (" + other + " UNION ALL " + joined + ") AS u LIMIT 3000", joined + " UNION ALL " + other, other + " UNION ALL " + joined + " UNION ALL " + other,
+                                 "SELECT i, count(*) AS c FROM (" + joined + " UNION ALL " + other + ") AS u GROUP BY i"}) {
+    const auto rows = joins.source.Sql(sql).Collect().num_rows();
+    for (const size_t contexts : {3, 6}) {
+      for (const uint64_t memory : {4 << 20, 32 << 20}) {
+        const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 128 << 20, dir / "spill"});
+        Session session(runtime, memory);
+        EnableParquetSql(session);
+        session.RegisterTable("b", right);
+        for (uint64_t seed = 0; seed < 3; ++seed) {
+          order->Seed(seed);
+          try { CHECK(order->RunForASlowCaller(session, session.Sql(sql), memory) == rows); }
+          catch (const std::exception& error) { throw std::runtime_error(sql + ", " + std::to_string(contexts) + " contexts, " + std::to_string(memory >> 20) + " MiB, seed " + std::to_string(seed) + ": " + error.what()); }
+        }
+      }
+    }
+  }
+}
 // Most blocks are small here, and a step above takes the rows. So 16 contexts do not need many more steps than 4.
 void FewLookAtSmallBlocksOfAJoin(const std::filesystem::path& dir) {
   JoinsOnDisk joins(1024);
@@ -204,4 +235,5 @@ int main() {
   RUN(RowsGoOutWhileAnotherOneReads(dir));
   RUN(NobodyMissesABlockOfAJoin(dir));
   RUN(FewLookAtSmallBlocksOfAJoin(dir));
+  RUN(ScansInOrderAroundAJoinOnDisk(dir));
 }

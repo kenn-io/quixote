@@ -17,7 +17,8 @@ namespace quixote {
 class Batch;
 namespace detail {
 class ActiveStatements;
-// A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy.
+// A context that is Resting waits too, but not for the turn of its rows, or for the caller to take some. See QueryState::WakeBusy. One that
+// has rows, or a part of a file, that nobody else can take on must not return it.
 enum class InvokeResult { Ready, Waiting, Resting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
