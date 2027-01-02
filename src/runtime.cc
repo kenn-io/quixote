@@ -730,7 +730,7 @@ struct RuntimeState : MemoryObserver {
         const auto needed = query->begins_again_ ? query->budget_->state()->given_back.load(std::memory_order_relaxed) : query->reservation_;
         const bool fits = (!query->small_bytes_ || query->begins_again_ || !begin_small_with) &&
                           FindMemoryLocked(*query, needed, Plus(Plus(held, reserved), missing), query->has_reader_, look);
-        if (query->begins_again_ && fits && query->budget_->TakeBack(false)) {
+        if (query->begins_again_ && fits && query->budget_->TakeRest()) {
           EndAgainLocked(*query);
           EndAdmissionLocked(*query);
           if (query->has_reader_) OpenLocked(*query);

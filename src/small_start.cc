@@ -30,7 +30,7 @@ class SmallStart::Run {
     }
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (done_.load(std::memory_order_acquire)) return context || collect_ ? InvokeResult::Finished : HandOver();
-    if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Open(query);
+    if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Open(query, context);
     if (std::exchange(gate_.Held(context), false)) {
       if (query.MustBeginAgain()) gate_.Close();
       if (gate_.Leave()) return End(query);
@@ -77,13 +77,15 @@ class SmallStart::Run {
   // With a few megabytes for all, each context more only brings the query sooner to the point where it has to begin again.
   static constexpr uint64_t kBytesForEach = 2 << 20;
 
-  InvokeResult Open(QueryState& query) {
+  InvokeResult Open(QueryState& query, size_t context) {
     const auto source = source_.lock();
     if (!source) throw EngineError(ErrorCode::Cancelled, "query cancelled");  // Nobody wants the result any more.
     auto output = std::make_shared<OutputState>();
     Set(output, PrepareQuery(*source, output, true, few_, limit_));
     gate_.Open();
-    if (few_ > 1) query.Wake();
+    // Nearly always the first context does this. Only if all have been woken before it ran, another one can come first, and then the
+    // first one may sleep already.
+    if (few_ > 1 || context) query.Wake();
     return InvokeResult::Ready;
   }
   // No context is inside, and the caller owns everything here.

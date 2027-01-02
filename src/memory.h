@@ -294,8 +294,8 @@ class QueryBudget {
   void GiveBack(uint64_t additional_bytes) noexcept;
   bool TakeBack(bool what_is_there) noexcept;
   // For a query that begins with a small part of its memory: `rest` is what it lacks. TakeRest() gives it that, if it is free, and
-  // what the callers hold counts for that as for a query that has not begun. BeginAgain() leaves it only what it still uses, so that
-  // TakeBack() can give it the whole. EndSmall() leaves it a little beside that for good. See BudgetState::begins_small.
+  // what the callers hold counts for that as for a query that has not begun. BeginAgain() leaves it only what it still uses, and then
+  // TakeRest() gives it the whole. EndSmall() leaves it a little beside that for good. See BudgetState::begins_small.
   void BeginSmall(uint64_t rest) noexcept;
   bool TakeRest() noexcept;
   void StopSmall() noexcept { state_->too_small.store(true, std::memory_order_release); }  // As if that were not enough.

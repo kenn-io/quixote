@@ -469,6 +469,25 @@ void SmallPartsDelayNobody(uint32_t seed) {
   CHECK(tried > 50);
 }
 
+// The query gets all of its memory just when it begins to try. Its contexts are woken for that, and nobody may be left asleep.
+void TheMemoryComesAtOnce() {
+  World world(2, kAll / 2);
+  std::atomic<bool> ends{false};
+  for (int i = 0; i < 3000; ++i) {
+    ends = false;
+    const auto large = RuntimeAccess::Start(world.session, [&](QueryState&, size_t) { return ends ? InvokeResult::Finished : InvokeResult::Waiting; }, kAll - kMiB);
+    std::thread other([&] {
+      ends = true;
+      large->Wake();
+    });
+    auto lookup = QueryAccess::StartCollect(world.session.Sql(kLookup));
+    const bool in_time = lookup.WaitFor(10s);
+    other.join();
+    CHECK(in_time && lookup.Finish().num_rows() == 1);
+    large->Wait();
+  }
+}
+
 // A long query can do with little memory, but only a few threads run it then. It begins for real at the same moment as if it had waited.
 void ALongOneGetsAllOfItsMemory() {
   for (const bool stream : {false, true}) {
@@ -510,7 +529,7 @@ void AnErrorComesAtOnce() {
       if (stream) Read(query.Stream());
       else query.Collect();
       CHECK(false);
-    } catch (const EngineError& error) { CHECK(error.code() != ErrorCode::ResourceLimit && error.code() != ErrorCode::Internal); }
+    } catch (const EngineError& error) { CHECK(std::string(error.what()).find("invalid cast") != std::string::npos); }
   }
 }
 
@@ -554,8 +573,8 @@ void SomeWaitForAllOfTheirMemory() {
 }
 
 // Large queries come and go while threads run small ones and others that need more. All of them end, with the right rows.
-void ManyThreads() {
-  World world(8);
+void ManyThreads(size_t threads, uint64_t limit) {
+  World world(threads, limit);
   std::atomic<bool> ends{false};
   std::thread holders([&] {
     std::mt19937 random(7);
@@ -605,12 +624,14 @@ int main() {
     RUN(AnOlderOneThatTriesIsNotInTheWay());
     RUN(AStreamGetsItsMemoryBack());
     for (const uint32_t seed : {1, 2, 3, 4}) RUN(SmallPartsDelayNobody(seed));
+    RUN(TheMemoryComesAtOnce());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());
     RUN(AnErrorComesAtOnce());
     RUN(ItCanBeCancelledAtAnyTime());
     RUN(SomeWaitForAllOfTheirMemory());
-    RUN(ManyThreads());
+    RUN(ManyThreads(8, kLimit));
+    RUN(ManyThreads(2, kAll / 2));
   } catch (const std::exception& e) {
     std::cerr << e.what() << "\n";
     return 1;
