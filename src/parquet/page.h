@@ -41,6 +41,8 @@ struct Page {
   Buffer data;
   int32_t type = 0, encoding = 0, num_values = 0, uncompressed_size = 0;
   int32_t definition_encoding = 0, repetition_encoding = 0, num_rows = 0, num_nulls = 0;
+  // Without statistics for a column, parquet-java 1.15 to 1.17 wrote this for `num_nulls` into each of its V2 pages.
+  static constexpr int32_t kNobodyCounted = -1;
   int32_t definition_bytes = 0, repetition_bytes = 0;
   bool compressed = true, skipped = false;
   bool late = false;  // A dictionary that was put off, now read for a data page after it.
