@@ -76,6 +76,45 @@ SELECT n FROM (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END AS n FROM t) s JOI
 ----
 division by zero
 
+# In the rows of a subquery, whether it reads the query around it or not.
+statement error Invalid
+SELECT 1 IN (SELECT CASE WHEN a % (a - 1) = 0 THEN NULL END FROM t)
+----
+division by zero
+
+statement error Invalid
+SELECT 'x' = ANY (SELECT CASE WHEN t.a % (t.a - t.a) = 0 THEN NULL END FROM t WHERE t.a >= o.a) FROM t o
+----
+division by zero
+
+# In both parts of a recursion.
+statement error Invalid
+WITH RECURSIVE r AS (SELECT CASE WHEN a % (a - a) = 0 THEN NULL END AS x, 1 AS n FROM t UNION ALL SELECT 'x', n + 1 FROM r WHERE n < 2) SELECT * FROM r
+----
+division by zero
+
+statement error Invalid
+WITH RECURSIVE r AS (SELECT 'x' AS x, 1 AS n UNION ALL SELECT CASE WHEN n % (n - n) = 0 THEN NULL END, n + 1 FROM r WHERE n < 2) SELECT * FROM r
+----
+division by zero
+
+# A key of a grouping has no type either.
+query rowsort
+SELECT CASE WHEN a > 1 THEN NULL END AS x, count(*) AS n FROM t GROUP BY x UNION ALL SELECT 'x', 1 UNION ALL SELECT NULL || NULL AS x, count(*) FROM t GROUP BY x
+----
+x utf8  n int64
+NULL    3
+NULL    3
+x       1
+
+query rowsort
+SELECT NULL AS x FROM t GROUP BY ROLLUP (x) UNION ALL SELECT DATE '2024-01-01'
+----
+x date32
+2024-01-01
+NULL
+NULL
+
 # In the VALUES of another type, and for a row that no condition drops.
 statement error Invalid
 SELECT x FROM (VALUES (CASE WHEN 1 % 0 = 0 THEN NULL END), (NULL)) v(x) UNION ALL SELECT DATE '2024-01-01'
@@ -111,7 +150,7 @@ GROUP BY cannot reference an aggregate or window expression
 # A column of bare NULLs is an INTEGER where nothing else gives it a type, whatever computes it. abs() makes a BIGINT of it in DuckDB.
 skipif duckdb
 query
-SELECT typeof(sum(n)) = typeof(sum(i)) AS s, typeof(sum(abs(n))) = typeof(sum(abs(i))) AS a, typeof(min(n)) = typeof(min(i)) AS m, typeof(median(n)) = typeof(median(i)) AS d
+SELECT typeof(sum(n)) = typeof(sum(i)) AS s, typeof(min(abs(n))) = typeof(min(abs(i))) AS a, typeof(min(n)) = typeof(min(i)) AS m, typeof(median(n)) = typeof(median(i)) AS d
 FROM (SELECT CASE WHEN a > 1 THEN NULL END AS n, NULL::INTEGER AS i FROM t) s
 ----
 s boolean  a boolean  m boolean  d boolean

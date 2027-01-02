@@ -3715,7 +3715,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
         const UnnestScope scope(st, &unnest_calls);
         return BindExpr(st, resolved_group_by[i], rel.columns);
       }();
-      const bool key_untyped = kb.is_untyped_null && st.inferred_params && st.params.empty();
+      const bool key_untyped = kb.is_untyped_null;
       std::vector<size_t> key_untyped_params;
       if (key_untyped) CollectUntypedParams(kb, key_untyped_params);
       if (kb.is_untyped_null) kb = DefaultUntypedNull(st, std::move(kb), Type::Int32);
@@ -4910,13 +4910,14 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
   for (auto& c : rows.columns) {
     c.physical = st.FreshCol();
     c.nullable = true;
+    c.plain_null = false;
   }
   const auto seed = [&] {
     std::vector<Expr> proj;
     for (size_t i = 0; i < rows.columns.size(); ++i) {
       const auto& from = first.columns[i];
       const auto& to = rows.columns[i];
-      proj.push_back((from.untyped_null ? LitNull(to.type) : Col(from.physical)).Alias(to.physical));
+      proj.push_back((from.untyped_null ? RewriteUntypedNullExpr(BareNullOf(from), to.type) : Col(from.physical)).Alias(to.physical));
     }
     return first.query.Select(std::move(proj));
   };
@@ -5024,7 +5025,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
       if (from.untyped_null && to.untyped_null)
         for (const auto param : from.untyped_params) AppendUniqueParam(to.untyped_params, param);
       // An untyped column takes the type that is recorded here when the statement is planned to run.
-      auto value = null ? LitNull(to.type) : Col(from.physical);
+      auto value = from.untyped_null ? RewriteUntypedNullExpr(BareNullOf(from), to.type) : null ? LitNull(to.type) : Col(from.physical);
       if (!null && !detail::SameValues(from.type, to.type)) {
         if (!CanStandFor(from.type, to.type))
           Fail(op->pos, "column '" + names[i] + "' of the recursive query '" + cte.name + "' is " + to.type.ToString() +

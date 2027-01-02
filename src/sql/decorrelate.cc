@@ -3446,7 +3446,11 @@ BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, st
     }
     return {Col(gk.physical), gk.type, true, nullptr, gk.untyped_params, true};
   }
-  return {Col(gk.physical), gk.type, false, nullptr};
+  ColumnRef key;
+  key.physical = gk.physical;
+  key.type = gk.type;
+  key.untyped_null = gk.untyped_null;
+  return BindColumnRef(st, key, expected_type);
 }
 
 BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -6186,7 +6190,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
       auto pb = BindExpr(st, probe_elems[j], rel.columns);
       BoundVal yb = BindColumnRef(st, inner.columns[j], std::nullopt);
       if (inner.columns[j].untyped_null) {
-        yb.expr = LitNull(inner.columns[j].type);
+        yb.expr = BareNullOf(inner.columns[j]);
         yb.is_untyped_null = true;
         yb.untyped_params = inner.columns[j].untyped_params;
       }
@@ -6416,7 +6420,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
         auto pb = BindExpr(st, probe_elems[j], rel.columns);
         BoundVal yb = BindColumnRef(st, inner.columns[j], std::nullopt);
         if (inner.columns[j].untyped_null) {
-          yb.expr = LitNull(inner.columns[j].type);
+          yb.expr = BareNullOf(inner.columns[j]);
           yb.is_untyped_null = true;
           yb.untyped_params = inner.columns[j].untyped_params;
         }
@@ -6497,7 +6501,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -6792,7 +6796,7 @@ ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -7095,7 +7099,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
     auto pb = BindExpr(st, probe_ast, rel.columns);
     BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
     if (inner.columns[0].untyped_null) {
-      yb.expr = LitNull(inner.columns[0].type);
+      yb.expr = BareNullOf(inner.columns[0]);
       yb.is_untyped_null = true;
       yb.untyped_params = inner.columns[0].untyped_params;
     }
@@ -7453,7 +7457,7 @@ bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprA
   auto pb = BindExpr(st, probe_ast, rel.columns);
   BoundVal yb = BindColumnRef(st, inner.columns[0], std::nullopt);
   if (inner.columns[0].untyped_null) {
-    yb.expr = LitNull(inner.columns[0].type);
+    yb.expr = BareNullOf(inner.columns[0]);
     yb.is_untyped_null = true;
     yb.untyped_params = inner.columns[0].untyped_params;
   }

@@ -645,6 +645,7 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
             stmt.set_sql_query(sql)
             schema_handle = stmt.execute_schema()
             assert [f.type for f in pa.Schema._import_from_c(schema_handle.address)] == types
+            assert cur.adbc_prepare(sql).field(0).type == (pa.string() if value is None else pa.int32())
             cur.execute(sql, pa.record_batch([pa.array([value], pa.string() if value is None else pa.int32())], names=["p"]))
             assert [f.type for f in cur.fetch_arrow_table().schema] == types
 
