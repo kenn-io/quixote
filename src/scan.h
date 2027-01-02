@@ -362,9 +362,11 @@ class ScanPlan {
   // Predicate column indices must be in scan schema coordinates. `wanted` has an entry for
   // each column of the schema. The bounds of a column that is not wanted stay unknown,
   // because reading them from a large footer takes most of the time to plan a join.
+  // Who needs only a rough number asks for a sample of at most `most_groups` row groups from all over the scan, as there can be
+  // many thousands. Then the surviving rows and groups are scaled up to the whole scan, and bounds can be too narrow.
   virtual std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/,
-      const std::vector<bool>& /*wanted*/) const {
+      const std::vector<bool>& /*wanted*/, size_t /*most_groups*/ = SIZE_MAX) const {
     return {};
   }
   // What the metadata alone say of all rows, so that a query need not read them. It fails like a scan if a file is no longer

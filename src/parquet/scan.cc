@@ -1752,8 +1752,13 @@ class Plan final : public ScanPlan {
     }
     return all;
   }
-  // Which row groups can have a row for the predicates, and have any at all.
-  std::vector<bool> Survivors(std::span<const std::shared_ptr<const BoundExpr>> predicates) const {
+  // The row group of a sample that stands for the `step` ones from this one on. Not always the first of them: those of each file can
+  // come in the same order, for example by time. It can be behind the last one.
+  static size_t Sampled(size_t from, size_t step) {
+    return from + static_cast<size_t>((BloomHashAvalanche(from / step) >> 32) * step >> 32);
+  }
+  // Which row groups can have a row for the predicates, and have any at all. It looks at one of each `step`.
+  std::vector<bool> Survivors(std::span<const std::shared_ptr<const BoundExpr>> predicates, size_t step = 1) const {
     std::vector<size_t> identity(metadata.schema.fields.size());
     std::iota(identity.begin(), identity.end(), size_t{0});
     ScanProjection proj;
@@ -1762,7 +1767,9 @@ class Plan final : public ScanPlan {
     proj.predicates = predicates;
     std::vector<bool> survives(metadata.groups.size());
     if (predicates.empty() || !ContradictoryRanges(proj))
-      for (size_t g = 0; g < metadata.groups.size(); ++g) {
+      for (size_t from = 0; from < metadata.groups.size(); from += step) {
+        const auto g = Sampled(from, step);
+        if (g >= metadata.groups.size()) continue;
         const auto& group = metadata.groups[g];
         survives[g] = (predicates.empty() || MayMatch(Layout(group), group, identity, predicates)) && VisibleRows(group) > 0;
       }
@@ -1956,10 +1963,11 @@ class Plan final : public ScanPlan {
   }
   std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> predicates,
-      const std::vector<bool>& wanted) const override {
+      const std::vector<bool>& wanted, size_t most_groups) const override {
     ScanFilterEstimate out;
     const size_t ncols = metadata.schema.fields.size();
     out.total_groups = metadata.groups.size();
+    const auto step = std::max<size_t>(1, out.total_groups / most_groups + (out.total_groups % most_groups != 0));
     out.columns.resize(ncols);
 
     auto supports_int_bounds = [](Type t, ValueEncoding enc) {
@@ -1982,23 +1990,34 @@ class Plan final : public ScanPlan {
       }
     };
 
-    // Several estimates go through the same columns.
+    // Several estimates go through the same columns. A sample is not worth to decode them for all row groups.
     const auto keep = [&](size_t c) {
+      if (step > 1) return;
       if (file) metadata.columns->Keep(c);
       else for (const auto& part : bound->parts) part->layout.columns->Keep(c);
     };
     for (const auto& predicate : predicates) VisitColumnRefs(*predicate, keep);
     out.total_rows = *EstimatedRows();
     std::vector<bool> survives(metadata.groups.size());
+    double scale = 1;  // from the sample to all rows
     if (positions) {
       out.surviving_rows = positions->size();
       out.surviving_groups = out.surviving_rows ? out.total_groups : 0;
     } else {
-      survives = Survivors(predicates);
-      for (size_t g = 0; g < survives.size(); ++g) {
+      survives = Survivors(predicates, step);
+      uint64_t seen = 0;
+      for (size_t from = 0; from < survives.size(); from += step) {
+        const auto g = Sampled(from, step);
+        if (g >= survives.size()) continue;
+        seen += VisibleRows(metadata.groups[g]);
         if (!survives[g]) continue;
         ++out.surviving_groups;
         out.surviving_rows += VisibleRows(metadata.groups[g]);
+      }
+      if (step > 1 && seen) {
+        scale = static_cast<double>(out.total_rows) / static_cast<double>(seen);
+        out.surviving_rows = static_cast<uint64_t>(std::llround(static_cast<double>(out.surviving_rows) * scale));
+        out.surviving_groups = std::min(out.total_groups, out.surviving_groups * step);
       }
     }
 
@@ -2017,7 +2036,9 @@ class Plan final : public ScanPlan {
       if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
       auto dst = out.columns[c];
       bool total = true, surviving = any;  // Until the bounds of a row group are not known.
-      for (size_t g = 0; g < metadata.groups.size() && (total || surviving); ++g) {
+      for (size_t from = 0; from < metadata.groups.size() && (total || surviving); from += step) {
+        const auto g = Sampled(from, step);
+        if (g >= metadata.groups.size()) continue;
         const auto& group = metadata.groups[g];
         if (group.rows <= 0 || (!total && !survives[g])) continue;
         const auto& layout = Layout(group);
@@ -2052,7 +2073,7 @@ class Plan final : public ScanPlan {
             if (hidden && count > 0) count = static_cast<int64_t>(double(count) * VisibleRows(group) / group.rows);
             nulls = count < 0 || nulls < 0 ? -1 : nulls + count;
           }
-          out.columns[c].null_count = nulls;
+          out.columns[c].null_count = nulls > 0 && step > 1 ? static_cast<int64_t>(static_cast<double>(nulls) * scale) : nulls;
         });
     return out;
   }
