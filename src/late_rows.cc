@@ -78,17 +78,19 @@ void LateRows::TakeIn(size_t context, GroupState& groups) {
   late.Reset();
 }
 
-std::optional<LateRows::Parts> LateRows::Divide(size_t context, const GroupState& groups, std::span<const Column> input, uint64_t begin, uint64_t count) {
+std::optional<LateRows::Parts> LateRows::Divide(size_t context, GroupState& groups, std::span<const Column> input, uint64_t begin, uint64_t count) {
   auto& own = contexts_[context];
   if (own.gave_up || !count) return {};
   const auto& key = *plan_.keys.front();
   const auto& column = input[key.column];
+  groups.MaterializeDistinct();
   const auto keys = groups.OrderedKeys();
   if (column.validity.size() || keys.size() != groups.size()) {
     own.gave_up = true;
     return {};
   }
   const auto last = keys.empty() ? std::nullopt : std::optional(keys.back());
+  if (!own.rows && last) own.earlier = {keys.front(), *last};
   const auto* values = column.values.data() + (column.offset + begin) * (key.type == Type::Int64 ? 8 : 4);
   return key.type == Type::Int64 ? Divide<int64_t>(own, values, last, count) : Divide<int32_t>(own, values, last, count);
 }
@@ -153,10 +155,12 @@ std::optional<LateRows::Parts> LateRows::Divide(Own& own, const std::byte* keys,
 
 void LateRows::Tell(size_t context) {
   auto& own = contexts_[context];
-  if (!own.last) return;
-  own.ranges.push_back(*own.last);
-  own.last.reset();
-  ++ranges_told_;
+  for (auto* range : {&own.earlier, &own.last}) {
+    if (!*range) continue;
+    own.ranges.push_back(**range);
+    range->reset();
+    ++ranges_told_;
+  }
 }
 
 bool LateRows::Overlap() {

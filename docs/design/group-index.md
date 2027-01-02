@@ -52,6 +52,17 @@ and that tells how large the tables become. Then as many contexts join as have r
 twice as many each time (`Pipeline::MayGroup`). The hash partitions wait as long as the
 tables fit, because for a few thousand groups they take several times as long.
 
+Keys in order need no lookup. Each context appends its groups, and these need no merge
+if the batches of all contexts follow one another. The smallest and the largest keys of the
+row groups of a file, or some keys of a table, show beforehand if that cannot be
+(`Pipeline::OutOfOrder`). A few rows may be at another place, as where a sorted file was
+changed later, or where the files of two days overlap a little (`LateRows`). Each context
+keeps the rows that do not fit into its order in groups of their own, at most one row in
+32. After the input these groups are added to the others, and so are those where two
+batches have keys in common, at most one group in 16. With more of them the partitions
+take less time. This is for a single key that is a whole number or a date, and not for a
+query that may write to a disk.
+
 The November 16 decision supersedes the earlier choice to avoid SwissTable
 in the initial numeric grouping implementation (provenance in
 [slice4-grouping-provenance.json](slice4-grouping-provenance.json)). Reuse the

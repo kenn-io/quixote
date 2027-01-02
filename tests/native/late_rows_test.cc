@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Groups over keys that are in order but for a few rows. The few go to groups of their own, and after the input to the others.
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "check.h"
 #include "chosen_order.h"
 #include "late_rows.h"
@@ -127,12 +128,15 @@ void WhichKeysCountAsInOrder() {
   Steps steps;
   Session one(MakeTestRuntime({1, 1, 512 << 20}), 384 << 20);
   for (const auto& [name, change, stays] : kKinds)
-    for (const auto type : {Type::Int64, Type::Int32}) {
+    for (const auto& type : {Type::Int64, Type::Int32}) {
       auto keys = InOrder();
       change(keys);
+      // Counts of keys that are near each other have arrays instead, in which every key has its place.
+      if (type == Type::Int64) for (auto& key : keys) *key *= 100'003;
       const auto rows = Rows(keys, type);
       steps.session.RegisterTable("t", rows), one.RegisterTable("t", rows);
-      for (const auto& aggregates : {kAggregates[0], kAggregates[3]})
+      for (const auto& aggregates : {kAggregates[0], kAggregates[3], kAggregates[1]}) {
+        if (type == Type::Int32 && aggregates == kAggregates[1]) continue;
         for (int i = 0; i < 4; ++i) {
           const auto sql = Sql("t", aggregates);
           const auto result = steps.Run(sql);
@@ -140,6 +144,7 @@ void WhichKeysCountAsInOrder() {
           if (stays && (!Did(result, "GroupBy.LateRows") || Did(result, "GroupBy.Merge") || Did(result, "GroupBy.RadixBuild"))) throw std::runtime_error(std::string("not in order: ") + name);
           if (!stays && !Did(result, "GroupBy.RadixBuild")) throw std::runtime_error(std::string("no partitions: ") + name);
         }
+      }
     }
 }
 
@@ -162,6 +167,25 @@ void ManyGroupsNeedNoMerge() {
         if (Lines(result) != Lines(one.Sql(sql).Collect())) throw std::runtime_error("other groups with " + std::to_string(overlap) + ": " + sql);
         if ((Did(result, "GroupBy.LateRows") && !Did(result, "GroupBy.Merge")) != (overlap < 10'000)) throw std::runtime_error(std::to_string(overlap) + ": " + sql);
       }
+  }
+}
+
+// Of a source nobody knows the order. Here two batches after each other have half of their keys in common, and the next two go on behind them. So
+// a context can meet its keys in order although the groups of all have to be merged. Their batches show it in time for partitions.
+void BatchesOfASourceShowThatTheyOverlap() {
+  const Small small(1'500);
+  Steps steps;
+  Keys keys;
+  for (int64_t r = 0; r < 12 * kBatchRows; ++r) keys.push_back(r / (2 * kBatchRows) * 2 * kBatchRows + r / kBatchRows % 2 * kBatchRows / 2 + r % kBatchRows);
+  const auto rows = Rows(keys, Type::Int64);
+  Session one(MakeTestRuntime({1, 1, 512 << 20}), 384 << 20);
+  one.RegisterTable("t", rows);
+  const auto expected = Lines(one.Sql(Sql("t", kAggregates[3])).Collect());
+  for (int i = 0; i < 20; ++i) {
+    steps.session.RegisterQuery("s", steps.session.FromSource(std::make_shared<BatchesSource>(rows)));
+    const auto result = steps.Run(Sql("s", kAggregates[3]));
+    CHECK(Lines(result) == expected);
+    if (!Did(result, "GroupBy.RadixBuild")) throw std::runtime_error("no partitions, run " + std::to_string(i));
   }
 }
 
@@ -190,6 +214,8 @@ void FromAFile() {
   const auto directory = MakeTestDirectory("quixote-late-rows");
   const auto file = (directory / "rows.parquet").string();
   auto kinds = kKinds;
+  // The row groups have no keys in common, so that groups can be dropped as soon as one ends. A sum can still miss a late row then.
+  kinds.push_back({"rows moved inside of their row groups", [](Keys& keys) { for (size_t r = 100; r + 900 < keys.size(); r += 150) if (r / kBatchRows == (r + 900) / kBatchRows) std::swap(keys[r], keys[r + 900]); }, true});
   kinds.push_back({"one batch in no order", [](Keys& keys) { std::swap(keys[700], keys[5'000]), std::ranges::shuffle(keys.end() - kBatchRows, keys.end(), std::mt19937_64(3)); }, false});
   for (const size_t groups : {100, 1'000'000}) {
     const Small small(groups);
@@ -207,6 +233,39 @@ void FromAFile() {
         }
       CHECK(std::filesystem::remove(file));
     }
+  }
+  // Each row group has all keys in order, and two batches of them are in one. So only the threads can find that they have the same keys.
+  {
+    const Small small(300);
+    Steps steps;
+    EnableParquetSql(steps.session);
+    Session one(MakeTestRuntime({1, 1, 512 << 20}), 384 << 20);
+    EnableParquetSql(one);
+    Keys keys;
+    for (int64_t r = 0; r < 4 * kRows; ++r) keys.push_back(r % (2 * kBatchRows) * 5);
+    WriteParquet(one.FromTable(Rows(keys, Type::Int64)), file, {.row_group_rows = 2 * kBatchRows, .page_rows = kBatchRows});
+    for (const auto& aggregates : {kAggregates[0], kAggregates[3]}) {
+      const auto result = steps.Run(Sql("'" + file + "'", aggregates));
+      CHECK(Lines(result) == Lines(one.Sql(Sql("'" + file + "'", aggregates)).Collect()));
+      CHECK(Did(result, "GroupBy.RadixBuild") && !Did(result, "GroupBy.Merge"));
+    }
+    CHECK(std::filesystem::remove(file));
+  }
+  // The sum of a key and its late row can need more than eight bytes.
+  {
+    const Small small;
+    Steps steps;
+    EnableParquetSql(steps.session);
+    Session one(MakeTestRuntime({1, 1, 512 << 20}), 384 << 20);
+    EnableParquetSql(one);
+    const std::string large = "(SELECT CASE WHEN r % 1000 = 7 THEN (r + 5000) % 12000 // 10 ELSE r // 10 END AS k, (CASE WHEN r // 4000 % 2 = 0 THEN 1 ELSE -1 END * 950000000000000000)::DECIMAL(18, 0) AS d FROM (SELECT range AS r FROM range(12000)) AS q) AS t";
+    WriteParquet(one.Sql("SELECT k, d FROM " + large), file, {.row_group_rows = kBatchRows, .page_rows = kBatchRows});
+    for (const std::string condition : {"", " HAVING sum(d) > 9000000000000000000", " HAVING sum(d) < -9000000000000000000"}) {
+      const auto sql = Sql("'" + file + "'", kAggregates[0], condition);
+      const auto result = steps.Run(sql);
+      CHECK(Lines(result) == Lines(one.Sql(sql).Collect()) && result.num_rows() > 0);
+    }
+    CHECK(std::filesystem::remove(file));
   }
   CHECK(std::filesystem::remove(directory));
 }
@@ -304,6 +363,7 @@ int main() try {
   RUN(WhatRangesSay());
   RUN(WhichKeysCountAsInOrder());
   RUN(ManyGroupsNeedNoMerge());
+  RUN(BatchesOfASourceShowThatTheyOverlap());
   RUN(EveryAggregate());
 #ifdef QUIXOTE_TEST_PARQUET
   RUN(FromAFile());

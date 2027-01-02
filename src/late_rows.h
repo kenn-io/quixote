@@ -26,10 +26,10 @@ class LateRows {
     std::span<const std::pair<uint32_t, uint32_t>> in_order;
     std::span<const uint32_t> late;
   };
-  // Divides a batch between the groups of a context, whose keys are in order or which has none, and its late rows. Nothing if all rows go
-  // into the groups: because their keys are in order, or because so many are not that this context gives up. Then its groups take in the
-  // late ones after the batch.
-  std::optional<Parts> Divide(size_t context, const GroupState& groups, std::span<const Column> input, uint64_t begin, uint64_t count);
+  // Divides a batch between the groups of a context, whose keys are in order or which has none, and its late rows. Bits for keys in a narrow
+  // range, which come from a batch before, become such groups. Nothing if all rows go into the groups: because their keys are in order, or
+  // because so many are not that this context gives up. Then its groups take in the late ones after the batch.
+  std::optional<Parts> Divide(size_t context, GroupState& groups, std::span<const Column> input, uint64_t begin, uint64_t count);
   GroupState& Late(size_t context);
   // Whether a context had late rows since it began with a row group. Then the groups of that are not complete at its end.
   void BeginRange(size_t context) { contexts_[context].late_in_range = false; }
@@ -76,7 +76,7 @@ class LateRows {
     GroupContext late, left;
     uint64_t rows = 0, late_rows = 0;
     bool gave_up = false, late_in_range = false;
-    std::optional<std::pair<int64_t, int64_t>> last;  // Of the last batch.
+    std::optional<std::pair<int64_t, int64_t>> earlier, last;  // Of what came before the first batch here, and of the last one.
     std::pmr::vector<int64_t> ends;
     std::pmr::vector<uint32_t> tails, before;
     std::pmr::vector<std::pair<uint32_t, uint32_t>> parts;

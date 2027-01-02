@@ -2294,7 +2294,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             } else if (has_distinct_ ||
                 !group.AccumulateDense(columns, begin, count, selection,
                                        std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                       groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider)) {
+                                       groups_.size(), (input_rows_known_ ? input_rows_ : kUnknownRows) / groups_.size(), wider, late_ && !selection && !late_->GaveUp(index))) {
               // An out-of-domain key can expand one membership bit into a full
               // hash entry, and a key out of order the sums of all before it. Keep
               // these for the disk writer before that jump.
