@@ -5533,13 +5533,17 @@ static BoundVal BindLimit(PlannerState& st, const OpenLimit& limit) {
 // Nothing for NULL.
 static std::optional<uint64_t> ValueOfLimit(PlannerState& st, const OpenLimit& limit) {
   const auto& ast = *limit.value;
-  const auto bound = BindLimit(st, limit);
-  if (bound.is_untyped_null || detail::ExprAccess::Get(bound.expr).op == detail::Op::TypedNull) return {};
+  const auto unknown_before = st.param_refs_seen;
+  auto bound = BindLimit(st, limit);
+  if (detail::ExprAccess::Get(bound.expr).op == detail::Op::TypedNull) return {};
+  // What is in a NULL can still fail: [NULL][1 % 0].
+  if (bound.is_untyped_null) bound.expr = RewriteUntypedNullExpr(std::move(bound.expr), bound.type = Type::Int64);
   const auto refuse = [&](const std::string& given, ErrorCode code) {
     Fail(ast.pos, (ast.kind == ExprKind::Param ? "parameter $" + std::to_string(ast.param_index) : std::string("the number")) + " after " + limit.clause +
                       " must be a whole number from 0 on, not " + given, code);
   };
   if (!bound.type.integer_bits()) refuse("a value of type " + bound.type.ToString(), ErrorCode::Type);
+  if (st.param_refs_seen != unknown_before) return {};  // A parameter without a value yet says nothing about the number.
   const auto value = FoldConstant(st.session, bound.expr, bound.type);
   if (!value) return {};
   const auto number = detail::ExprAccess::Get(*value).value;
@@ -5557,10 +5561,12 @@ std::optional<StatementAst> WithLimits(StatementState& statement, const Session&
   return ParseAgain(stmt, NamesOf(statement.catalog.aggregates), limits);
 }
 
+// Before there is a state to plan with. An expression can have now() in it, so the rest of the statement has to get the same `time_us`.
 static std::optional<StatementAst> WithLimits(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
-                                              const std::vector<BoundParam>& params) {
+                                              const std::vector<BoundParam>& params, std::optional<int64_t>& time_us) {
   if (stmt.open_limits.empty()) return {};
-  StatementState statement(active, &stmt);
+  StatementState statement(active, &stmt, time_us);
+  if (!std::ranges::all_of(stmt.open_limits, [](const OpenLimit& limit) { return limit.value->kind == ExprKind::Param; })) time_us = statement.time_us;
   return WithLimits(statement, session, stmt, params);
 }
 
@@ -5611,7 +5617,7 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver,
                     std::optional<int64_t> statement_time_us) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    const auto limited = WithLimits(statement, session, stmt, params);
+    const auto limited = WithLimits(statement, session, stmt, params, statement_time_us);
     return PlanAs(statement, session, limited ? *limited : stmt, tables, params, resolver, statement_time_us);
   });
 }
@@ -5703,8 +5709,9 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
     // One for the types and the plan: a reader that the caller has can be opened once.
     const auto cached = CachedResolver(resolver);
     const auto bound = BindValues(statement, session, parsed, tables, cached, params);
-    const auto limited = WithLimits(statement, session, parsed, bound);
-    return PlanAs(statement, session, limited ? *limited : parsed, tables, bound, cached, std::nullopt);
+    std::optional<int64_t> time_us;
+    const auto limited = WithLimits(statement, session, parsed, bound, time_us);
+    return PlanAs(statement, session, limited ? *limited : parsed, tables, bound, cached, time_us);
   });
 }
 
@@ -6093,9 +6100,9 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
 
 static Query PlanExplainedAs(const detail::ActiveStatement& active, const Session& session, const StatementAst& stmt,
                              const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
-                             const TableResolver& resolver) {
+                             const TableResolver& resolver, std::optional<int64_t> time_us) {
   const auto cached = CachedResolver(resolver);
-  StatementState statement(active, &stmt);
+  StatementState statement(active, &stmt, time_us);
   PlannerState st{session, statement, tables, params};
   st.table_resolver = cached ? &cached : nullptr;
   return PlanQuery(st, *std::get<ExplainAst>(stmt.body).query).query;
@@ -6107,8 +6114,9 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver) {
   if (!std::holds_alternative<ExplainAst>(stmt.body)) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    const auto limited = WithLimits(statement, session, stmt, params);
-    return PlanExplainedAs(statement, session, limited ? *limited : stmt, tables, params, resolver);
+    std::optional<int64_t> time_us;
+    const auto limited = WithLimits(statement, session, stmt, params, time_us);
+    return PlanExplainedAs(statement, session, limited ? *limited : stmt, tables, params, resolver, time_us);
   });
 }
 
@@ -6283,7 +6291,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     return {collect(q, options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
-    Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver);
+    Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver, statement_time_us);
     if (!ex->analyze) {
       check_cancelled();
       return {MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit)}}), -1};
@@ -6516,7 +6524,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
   bool error_stands = false;
   return detail::WithCleanup([&] {
-    const auto limited = WithLimits(statement, session, stmt, params);
+    const auto limited = WithLimits(statement, session, stmt, params, statement_time_us);
     auto result = ExecuteAs(statement, session, limited ? *limited : stmt, tables, options, params, stopped, resolver,
                             statement_time_us, error_stands);
     // One that writes has decided when it published.
@@ -6897,6 +6905,7 @@ std::vector<std::optional<Type>> PlanForTypes(
 void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
   detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
     StatementState statement(active, &stmt);
+    if (stmt.param_count == 0) (void)WithLimits(statement, session, stmt, params);  // for an error in them, such as LIMIT -1
     auto types = PlanForTypesAs(statement, session, stmt, {}, params, nullptr);
     if (!params.empty() || stmt.param_count == 0) return types;
     std::vector<BoundParam> typed_nulls(stmt.param_count);

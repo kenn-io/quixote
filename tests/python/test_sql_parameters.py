@@ -106,6 +106,17 @@ def test_a_limit_is_computed_from_values(session):
         for limit, rows in ((0, 1), (1, 2), (None, 3)):
             cursor.execute("SELECT range FROM range(3) LIMIT ? + 1", (limit,))
             assert len(cursor.fetchall()) == rows
+        # The columns of a result are known before the values are, whatever the limit would be without them.
+        def columns(statement):
+            cursor.adbc_statement.set_sql_query(statement)
+            schema = cursor.adbc_statement.execute_schema()
+            return pa.Schema._import_from_c(schema.address).names
+
+        assert columns("SELECT 1 AS a LIMIT coalesce(?, -1)") == ["a"]
+        assert columns("CREATE TABLE c AS SELECT 1 AS a LIMIT coalesce(?, -1)") == ["Count"]
+        for limit in ("-1", "2.0"):
+            with pytest.raises(Exception, match="the number after LIMIT must be a whole number from 0 on"):
+                columns(f"CREATE TABLE c AS SELECT 1 AS a LIMIT {limit}")
 
 
 @pytest.mark.parametrize("names", [["1+2"], ["k + 1000 * k", "abs(k) - 17", "upper('some text that is longer than a short one')"]], ids=len)

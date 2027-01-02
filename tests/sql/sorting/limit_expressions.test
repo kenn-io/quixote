@@ -11,11 +11,10 @@ x int64
 1
 
 query
-SELECT x FROM five ORDER BY x LIMIT (2) OFFSET 2 * 2 - 1
+SELECT x FROM five ORDER BY x LIMIT (1) OFFSET 2 * 2 - 1
 ----
 x int64
 3
-4
 
 query
 SELECT x FROM five ORDER BY x OFFSET 1 + 1 ROWS FETCH NEXT (1 + 1) ROWS ONLY
@@ -75,11 +74,19 @@ n int64  last int64
 3        4
 
 query
-(SELECT x FROM five ORDER BY x LIMIT 1 + 1) UNION ALL SELECT 9 ORDER BY x LIMIT 3 - 1 OFFSET 2 - 1
+(SELECT x FROM five ORDER BY x LIMIT 1 + 1) UNION ALL (SELECT 9 + x FROM five ORDER BY x LIMIT 2 + 2) ORDER BY x LIMIT 6 // 2 OFFSET 2 - 1
 ----
 x int64
 1
 9
+10
+
+# The time in a limit is that of the whole statement.
+query
+SELECT (SELECT count(*) FROM (SELECT 1 FROM range(1000) LIMIT CAST(epoch_us(now()) % 1000 AS BIGINT)) q) = epoch_us(now()) % 1000 AS same
+----
+same boolean
+true
 
 statement ok
 CREATE VIEW first_2 AS SELECT x FROM five ORDER BY x LIMIT 1 + 1
@@ -138,6 +145,12 @@ statement error Invalid
 CREATE VIEW wrong AS SELECT x FROM five LIMIT x
 ----
 LIMIT cannot read a column: x
+
+# Also if the value would be NULL. DuckDB gives NULL for an element at the place NULL.
+statement error Invalid
+SELECT x FROM five LIMIT [NULL][1 // 0]
+----
+division
 
 statement error Invalid
 SELECT x FROM five LIMIT count(*)
