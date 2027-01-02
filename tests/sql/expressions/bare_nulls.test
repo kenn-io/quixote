@@ -87,6 +87,21 @@ SELECT 'x' = ANY (SELECT CASE WHEN t.a % (t.a - t.a) = 0 THEN NULL END FROM t WH
 ----
 division by zero
 
+# A subquery that gives one value for each row of the query around it has no type either, with and without an aggregate.
+query
+SELECT o.b, coalesce((SELECT CASE WHEN u.b > 1 THEN NULL END FROM t u WHERE u.b = o.b), DATE '2024-01-01') AS d, coalesce((SELECT CASE WHEN count(*) > 9 THEN NULL END FROM t u WHERE u.b < o.b), 'none') AS s FROM t o ORDER BY o.b
+----
+b int32  d date32    s utf8
+5        2024-01-01  none
+10       2024-01-01  none
+20       2024-01-01  none
+
+query
+SELECT typeof(NULL || NULL) = typeof(NULL) AS same, typeof(from_hex(NULL)) AS hex
+----
+same boolean  hex utf8
+true          BLOB
+
 # In both parts of a recursion.
 statement error Invalid
 WITH RECURSIVE r AS (SELECT CASE WHEN a % (a - a) = 0 THEN NULL END AS x, 1 AS n FROM t UNION ALL SELECT 'x', n + 1 FROM r WHERE n < 2) SELECT * FROM r

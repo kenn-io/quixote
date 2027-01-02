@@ -4994,7 +4994,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto arg = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
         const auto& arg_node = detail::ExprAccess::Get(arg.expr);
         if (arg.is_untyped_null || arg_node.op == detail::Op::TypedNull)
-          return {LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
+          return {arg.is_untyped_null ? RewriteUntypedNullExpr(arg.expr, Type::Binary()) : LitNull(Type::Binary()), Type::Binary(), false, nullptr};  // from_hex(NULL) is NULL
         if (arg_node.op != detail::Op::Literal || !arg.type.is_text())
           Fail(ast.pos, "from_hex requires a constant string", ErrorCode::NotImplemented);
         const auto& hex = arg_node.name;
@@ -6014,7 +6014,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // Bind post-agg expression where each aggregate resolves to its physical column in post_cols!
     // Reuse genv (its aggs vector already has the same aggregates).
     auto val_bv = BindExpr(st, post_expr_ast, post_cols, &genv);
-    const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+    const bool val_untyped = val_bv.is_untyped_null;
     std::vector<size_t> val_untyped_params;
     if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
     if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
@@ -6041,7 +6041,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
   auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
-  const bool val_untyped = val_bv.is_untyped_null && st.inferred_params && st.params.empty();
+  const bool val_untyped = val_bv.is_untyped_null;
   std::vector<size_t> val_untyped_params;
   if (val_untyped) CollectUntypedParams(val_bv, val_untyped_params);
   if (val_bv.is_untyped_null) val_bv = DefaultUntypedNull(st, std::move(val_bv), Type::Int32);
