@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "batch.h"
 #include "decimal.h"
+#include "simd_filter.h"
 #include "stack_guard.h"
 #include "string_ops_view.h"
 #include "table_input.h"
@@ -701,13 +702,38 @@ Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
 }
 
 namespace {
-// Whether a column of type `from` has the buffers of a column of type `to`, with the same names inside structs.
-bool SameLayout(const Type& to, const Type& from) {
-  if (to == from) return true;
-  if (!to.is_nested() || to.id() != from.id() || to.keys_sorted() != from.keys_sorted()) return false;
+// Whether values of type `from` can be values of type `to`, with the same names inside structs. The entries of a map are a
+// struct whose `names` do not matter.
+bool SameKind(const Type& to, const Type& from, bool names = true) {
+  CheckStack();
+  if (to == from || (to.is_text() && from.is_text()) || (to.is_binary() && from.is_binary())) return true;
+  if (!to.is_nested() || (to.id() != from.id() && !(to.is_list() && from.is_list())) || (to.keys_sorted() && !from.keys_sorted())) return false;
   return std::ranges::equal(to.fields(), from.fields(), [&](const Field& a, const Field& b) {
-    return (a.name == b.name || to.has_list_offsets()) && SameLayout(a.type, b.type);
+    return (!names || a.name == b.name || to.has_list_offsets()) && SameKind(a.type, b.type, to.id() != TypeId::kMap);
   });
+}
+
+// For two types of the same kind: whether their columns have the same buffers.
+bool SameOffsets(const Type& to, const Type& from) {
+  CheckStack();
+  return to == from || (to.offset_width() == from.offset_width() &&
+      std::ranges::equal(to.fields(), from.fields(), [](const Field& a, const Field& b) { return SameOffsets(a.type, b.type); }));
+}
+
+// Whether the offsets of `type` can count what these rows of a column of type `from` have.
+bool OffsetsReach(const Type& type, const Type& from, const Column& column, uint64_t first, uint64_t rows) {
+  CheckStack();
+  if (!rows || SameOffsets(type, from)) return true;
+  auto begin = column.offset + first;
+  if (type.has_byte_offsets() || type.has_list_offsets()) {
+    const auto start = static_cast<uint64_t>(StringOffset(column, begin));
+    rows = static_cast<uint64_t>(StringOffset(column, begin + rows)) - start;
+    begin = start;
+    if (type.offset_width() == 4 && rows > INT32_MAX) return false;
+  }
+  for (std::size_t i = 0; i < type.fields().size(); ++i)
+    if (!OffsetsReach(type.fields()[i].type, from.fields()[i].type, column.children->columns[i], begin, rows)) return false;
+  return true;
 }
 
 // The column with `type` for the types that it has inside.
@@ -717,6 +743,66 @@ Column Retyped(const std::shared_ptr<QueryBudget>& budget, const Column& column,
   for (std::size_t i = 0; i < type.fields().size(); ++i)
     children->columns.push_back(Retyped(budget, column.children->columns[i], type.fields()[i].type));
   auto result = column;
+  result.children = std::move(children);
+  return result;
+}
+
+template <class To, class From>
+void CopyOffsets(const std::byte* from, uint64_t count, To* to) {
+  const auto start = LoadOffset<From>(from, 0);
+  for (uint64_t i = 0; i < count; ++i) to[i] = static_cast<To>(LoadOffset<From>(from, i) - start);
+}
+
+// The bits from `first` on. They are copied only if they begin inside a byte.
+Buffer BitsFrom(const std::shared_ptr<QueryBudget>& budget, const Buffer& bits, uint64_t first, uint64_t count) {
+  if (!bits.size() || !count) return {};
+  if (first % 8 == 0) return bits.Slice(first / 8, (count + 7) / 8);
+  auto out = MutableBuffer::Allocate(budget, (count + 7) / 8);
+  for (uint64_t at = 0; at < count; at += 64) {
+    const auto some = static_cast<unsigned>(std::min<uint64_t>(64, count - at));
+    const auto word = ValidityMask(reinterpret_cast<const uint8_t*>(bits.data()), first + at, some);
+    std::memcpy(out.data() + at / 8, &word, (some + 7) / 8);
+  }
+  return std::move(out).Freeze();
+}
+
+// These rows of a column of type `from`, with the offsets of `type`.
+Column WithOffsets(const std::shared_ptr<QueryBudget>& budget, const Column& column, const Type& from, const Type& type,
+                   uint64_t first, uint64_t rows) {
+  CheckStack();
+  if (SameOffsets(type, from)) {
+    auto result = Retyped(budget, column, type);
+    result.offset += first;
+    return result;
+  }
+  auto begin = column.offset + first, count = rows;
+  Column result;
+  result.offset_width = type.offset_width();
+  result.validity = BitsFrom(budget, column.validity, begin, rows);
+  if (type.has_byte_offsets() || type.has_list_offsets()) {
+    count = 0;
+    if (rows) {
+      const auto* starts = column.offsets.data() + begin * column.offset_width;
+      auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, type.offset_width()));
+      const auto copy = [&]<class To>(To* to) {
+        if (column.offset_width == 8) CopyOffsets<To, int64_t>(starts, rows + 1, to);
+        else CopyOffsets<To, int32_t>(starts, rows + 1, to);
+      };
+      if (type.offset_width() == 8) copy(reinterpret_cast<int64_t*>(offsets.data()));
+      else copy(reinterpret_cast<int32_t*>(offsets.data()));
+      result.offsets = std::move(offsets).Freeze();
+      const auto end = static_cast<uint64_t>(StringOffset(column, begin + rows));
+      begin = static_cast<uint64_t>(StringOffset(column, begin));
+      count = end - begin;
+    }
+    if (type.has_byte_offsets()) {
+      if (count) result.values = column.values.Slice(begin, count);
+      return result;
+    }
+  }
+  auto children = AllocateChildren(budget, type, count);
+  for (std::size_t i = 0; i < type.fields().size(); ++i)
+    children->columns.push_back(WithOffsets(budget, column.children->columns[i], from.fields()[i].type, type.fields()[i].type, count ? begin : 0, count));
   result.children = std::move(children);
   return result;
 }
@@ -759,7 +845,7 @@ std::optional<Type> TypeForBoth(const Type& a, const Type& b, bool keep_lengths)
 
 bool SameColumns(const Schema& to, const Schema& from) {
   return std::ranges::equal(to.fields, from.fields, [](const Field& a, const Field& b) {
-    return a.name == b.name && SameLayout(a.type, b.type);
+    return a.name == b.name && SameKind(a.type, b.type);
   });
 }
 
@@ -767,20 +853,34 @@ Table WithSchema(const Table& table, const Schema& schema) {
   const auto count = schema.fields.size();
   const auto& from = table.schema().fields;
   for (std::size_t i = 0; i < count; ++i)
-    if (i >= from.size() || !SameLayout(schema.fields[i].type, from[i].type))
+    if (i >= from.size() || !SameKind(schema.fields[i].type, from[i].type))
       throw EngineError(ErrorCode::Type, "batch schema differs from table");
   const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
   std::pmr::vector<Batch> batches(std::pmr::new_delete_resource());
   batches.reserve(table.batches().size());
+  const auto reach = [&](const Batch& batch, uint64_t first, uint64_t rows) {
+    for (std::size_t i = 0; i < count; ++i)
+      if (!OffsetsReach(schema.fields[i].type, from[i].type, Columns(batch)[i], first, rows)) return false;
+    return true;
+  };
   for (const auto& batch : table.batches()) {
-    // The columns were checked when the batch was made, but not against these null rules.
-    std::vector<Column> columns;
-    columns.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      columns.push_back(Retyped(budget, Columns(batch)[i], schema.fields[i].type));
-      ValidateRequired(schema.fields[i], columns.back(), 0, batch.num_rows());
-    }
-    batches.push_back(BatchAccess::Make(std::make_shared<BatchData>(budget, schema, batch.num_rows(), columns)));
+    uint64_t first = 0;
+    do {
+      auto rows = batch.num_rows() - first;
+      while (!reach(batch, first, rows)) {
+        if (rows == 1) throw EngineError(ErrorCode::ResourceLimit, "a value is too large for 32-bit offsets");
+        rows = (rows + 1) / 2;
+      }
+      // The columns were checked when the batch was made, but not against these null rules.
+      std::vector<Column> columns;
+      columns.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        columns.push_back(WithOffsets(budget, Columns(batch)[i], from[i].type, schema.fields[i].type, first, rows));
+        ValidateRequired(schema.fields[i], columns.back(), 0, rows);
+      }
+      batches.push_back(BatchAccess::Make(std::make_shared<BatchData>(budget, schema, rows, columns)));
+      first += rows;
+    } while (first < batch.num_rows());
   }
   return MakeTable(schema, {}, std::move(batches));
 }

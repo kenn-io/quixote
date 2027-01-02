@@ -1,4 +1,4 @@
-"""Rows appended with adbc_ingest take the schema of the table: only names, types and real nulls count."""
+"""Rows appended with adbc_ingest take the schema of the table: only names, kinds of values and real nulls count."""
 import pyarrow as pa
 import pytest
 
@@ -74,6 +74,81 @@ def test_a_null_where_the_table_allows_none_is_refused(cur, first, second):
     assert stored(cur).num_rows == first.num_rows + 1
 
 
+TEXTS = ["a", None, "", "Grüße", "a text that is longer than the others", None, "b", "c", "d", "e"]
+LISTS = [["x", None], None, [], ["y"], ["zz", "", "z"], [None], ["a"], None, ["b", "c"], []]
+MAPS = [[("b", "1"), ("a", None)], None, [], [("c", "")], *[[("k", "v")]] * 6]
+
+
+def struct_of(text, texts):
+    return pa.struct([pa.field("n", I64), pa.field("s", text), pa.field("l", texts)])
+
+
+STRUCTS = [None if i == 3 else {"n": i, "s": s, "l": l} for i, (s, l) in enumerate(zip(TEXTS, LISTS, strict=True))]
+SMALL_STRUCT = struct_of(pa.string(), pa.list_(pa.string()))
+LARGE_STRUCT = struct_of(pa.large_string(), pa.large_list(pa.large_string()))
+
+
+# Polars, for example, calls every text and every list large.
+@pytest.mark.parametrize("one, other, values", [
+    (pa.string(), pa.large_string(), TEXTS),
+    (pa.binary(), pa.large_binary(), [None if v is None else v.encode() for v in TEXTS]),
+    (pa.list_(pa.string()), pa.large_list(pa.string()), LISTS),
+    (pa.list_(pa.string()), pa.list_(pa.field("element", pa.large_string())), LISTS),
+    (pa.list_(pa.string()), pa.large_list(pa.large_string()), LISTS),
+    (SMALL_STRUCT, LARGE_STRUCT, STRUCTS),
+    (pa.list_(SMALL_STRUCT), pa.large_list(LARGE_STRUCT), [STRUCTS[:4], None, [], STRUCTS[4:], [None], *[STRUCTS[:1]] * 5]),
+    (pa.map_(pa.string(), pa.string()), pa.map_(pa.large_string(), pa.large_string()), MAPS),
+], ids=["text", "bytes", "list", "text-in-list", "both", "struct", "list-of-structs", "map"])
+@pytest.mark.parametrize("turned", [False, True], ids=["to-first", "to-second"])
+def test_the_table_keeps_its_offsets(cur, one, other, values, turned):
+    typ, sent = (other, one) if turned else (one, other)
+    first, second = table(typ, values), table(sent, values)
+    cur.adbc_ingest("t", first, mode="create")
+    want = list(values)
+    # Slices begin in the middle of a byte of the validity bitmap, behind a whole one, and without any row.
+    for part, mode in ((second, "append"), (second.slice(3, 4), "create_append"), (second.slice(9), "append"),
+                       (second.slice(5, 0), "append"), (pa.concat_tables([second.slice(1, 2), second.slice(2)]), "append")):
+        assert cur.adbc_ingest("t", part, mode=mode) == part.num_rows
+        want += part["v"].to_pylist()
+    result = stored(cur)
+    assert result.schema.field("v").type.equals(typ, check_metadata=True)
+    result.validate(full=True)
+    assert result["v"].to_pylist() == want
+
+
+def test_rows_of_other_offsets_are_a_table_of_their_own_memory(cur):
+    """So many rows are not copied together with those before them."""
+    values = [None if i % 7 == 0 else f"text {i}" for i in range(100_000)]
+    cur.adbc_ingest("t", table(pa.string(), values), mode="create")
+    sent = table(pa.large_string(), values)
+    cur.adbc_ingest("t", sent.slice(12_345), mode="append")
+    del sent
+    cur.execute("SELECT count(*), count(v), count(DISTINCT v), max(v) FROM t")
+    rest = values[12_345:]
+    assert cur.fetchone() == (100_000 + len(rest), sum(v is not None for v in values + rest),
+                              len(set(values) - {None}), max(v for v in values if v))
+
+
+def test_sorted_keys_are_a_promise_of_the_table(cur):
+    plain, ordered = (pa.map_(pa.string(), I64, keys_sorted=keys) for keys in (False, True))
+    rows = [[("a", 1), ("b", 2)], None]
+    cur.adbc_ingest("t", table(plain, rows), mode="create")
+    cur.adbc_ingest("t", table(ordered, rows), mode="append")
+    assert stored(cur)["v"].to_pylist() == rows * 2
+    cur.adbc_ingest("t", table(ordered, rows), mode="replace")
+    with pytest.raises(adbc_dbapi.Error, match="ingest data does not match the schema of t"):
+        cur.adbc_ingest("t", table(plain, rows), mode="append")
+
+
+def test_a_null_among_other_offsets_is_refused(cur):
+    strict = pa.list_(pa.field("item", pa.string(), nullable=False))
+    cur.adbc_ingest("t", table(strict, [["a"]]), mode="create")
+    with pytest.raises(adbc_dbapi.Error, match="ingest into t: non-nullable field contains nulls"):
+        cur.adbc_ingest("t", table(pa.large_list(pa.large_string()), [["b"], ["c", None]]), mode="append")
+    cur.adbc_ingest("t", table(pa.large_list(pa.large_string()), [["b"]]), mode="append")
+    assert stored(cur)["v"].to_pylist() == [["a"], ["b"]]
+
+
 @pytest.mark.parametrize("second", [
     table(pa.int32(), [2]),
     table(I64, [2]).rename_columns(["w"]),
@@ -82,6 +157,20 @@ def test_a_null_where_the_table_allows_none_is_refused(cur, first, second):
 def test_other_columns_are_refused(cur, second):
     cur.adbc_ingest("t", table(I64, [1]), mode="create")
     with pytest.raises(adbc_dbapi.Error) as raised:
+        cur.adbc_ingest("t", second, mode="append")
+    assert raised.value.status_code.name == "ALREADY_EXISTS"
+
+
+@pytest.mark.parametrize("first, second", [
+    (table(pa.string(), ["1"]), table(pa.large_binary(), [b"1"])),
+    (table(pa.list_(I64), [[1]]), table(pa.large_list(pa.int32()), [[1]])),
+    (table(I64, [1]), table(pa.duration("s"), [1])),
+    (table(pa.duration("s"), [1]), table(I64, [1])),
+    (table(pa.list_(I64), [[1]]), table(pa.large_list(pa.duration("s")), [[1]])),
+], ids=["text-and-bytes", "other-items", "number-and-duration", "duration-and-number", "durations-in-list"])
+def test_other_kinds_of_values_are_refused(cur, first, second):
+    cur.adbc_ingest("t", first, mode="create")
+    with pytest.raises(adbc_dbapi.Error, match="ingest data does not match the schema of t") as raised:
         cur.adbc_ingest("t", second, mode="append")
     assert raised.value.status_code.name == "ALREADY_EXISTS"
 

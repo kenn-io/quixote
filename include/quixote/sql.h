@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -156,6 +157,37 @@ struct CreateTableRequest {
   bool or_replace = false;
 };
 
+// EXPERIMENTAL: this can still change. Filters passed when Quixote enumerates a catalog's schemas, tables or
+// columns. Empty means any. Values are spelled as in the query; a catalog matches names by its own rules.
+struct CatalogListFilter {
+  std::optional<std::string> schema = {};
+  std::optional<std::string> table = {};
+};
+
+// EXPERIMENTAL: this can still change. One schema returned by Catalog::ListSchemas or CatalogTransaction::ListSchemas.
+struct CatalogSchemaInfo {
+  std::string name;
+};
+
+// EXPERIMENTAL: this can still change. One table or view returned by ListTables.
+struct CatalogTableInfo {
+  std::string schema;
+  std::string name;
+  CatalogObjectKind kind = CatalogObjectKind::Table;
+  bool insertable = false;
+  // For a view, its SQL definition when the catalog shares it.
+  std::optional<std::string> view_definition = {};
+};
+
+// EXPERIMENTAL: this can still change. One table or view and its columns returned by ListColumns.
+struct CatalogTableColumns {
+  std::string schema;
+  std::string name;
+  CatalogObjectKind kind = CatalogObjectKind::Table;
+  bool insertable = false;
+  Schema table_schema;
+};
+
 // EXPERIMENTAL: this can still change. What a catalog gives to one statement, so that all tables of the statement
 // are from one moment. All calls come on the thread that plans or runs the statement, without a lock of Quixote. One
 // can come inside another: if an answer needs SQL, such as that of a view, the tables in it are looked up here before
@@ -200,6 +232,15 @@ class QUIXOTE_EXPORT CatalogTransaction {
   virtual void Commit(const CancelToken& cancel);
   // Drops all that is staged, after TableWriter::Abandon() if there is a writer whose Finish() was not called.
   virtual void Rollback() noexcept;
+  // EXPERIMENTAL: these can still change. Called instead of Catalog::List* when Catalog::SupportsListing() is true
+  // and BeginStatement() returned this object, so metadata discovery and table lookups in one statement see one
+  // snapshot. Call `emit` with batches of entries; stop when `emit` returns false.
+  virtual void ListSchemas(const BindContext& context, const CatalogListFilter& filter,
+                           const std::function<bool(std::span<const CatalogSchemaInfo>)>& emit);
+  virtual void ListTables(const BindContext& context, const CatalogListFilter& filter,
+                          const std::function<bool(std::span<const CatalogTableInfo>)>& emit);
+  virtual void ListColumns(const BindContext& context, const CatalogListFilter& filter,
+                           const std::function<bool(std::span<const CatalogTableColumns>)>& emit);
 };
 
 // Tables that the host looks up when SQL names them (Session::RegisterCatalog).
@@ -220,6 +261,19 @@ class QUIXOTE_EXPORT Catalog {
   // Do not keep a shared pointer to the session in the catalog: the session keeps the catalog, so neither
   // of them would end.
   virtual std::optional<Query> ResolveTable(const BindContext& context, const TableName& name);
+  // EXPERIMENTAL: this can still change. Return true to let information_schema, catalog-scoped SHOW TABLES and ADBC
+  // GetObjects enumerate this catalog through ListSchemas/ListTables/ListColumns (or through the CatalogTransaction
+  // returned by BeginStatement()). When false (the default), Quixote never calls BeginStatement() or List* for
+  // metadata discovery.
+  virtual bool SupportsListing() const noexcept;
+  // EXPERIMENTAL: these can still change. Call `emit` with batches of entries and stop when `emit` returns false.
+  // Listing names should not open data files or resolve row sources. Honor `context.cancel()` while waiting.
+  virtual void ListSchemas(const BindContext& context, const CatalogListFilter& filter,
+                           const std::function<bool(std::span<const CatalogSchemaInfo>)>& emit);
+  virtual void ListTables(const BindContext& context, const CatalogListFilter& filter,
+                          const std::function<bool(std::span<const CatalogTableInfo>)>& emit);
+  virtual void ListColumns(const BindContext& context, const CatalogListFilter& filter,
+                           const std::function<bool(std::span<const CatalogTableColumns>)>& emit);
 };
 
 struct SqlExecutionResult {

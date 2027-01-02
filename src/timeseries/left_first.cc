@@ -2,6 +2,7 @@
 #include "left_first.h"
 #include "../nested.h"
 #include "../pipeline.h"
+#include "../runtime_filter.h"
 #include "../scan.h"
 #include "../set_ops.h"
 #include "../utf8.h"
@@ -15,6 +16,7 @@ namespace quixote::detail {
 namespace {
 using ExprPtr = std::shared_ptr<const BoundExpr>;
 constexpr size_t kMostText = 64 << 10;  // of a key that the scan compares its rows with
+constexpr uint64_t kRightRows = 16;     // To put a left row in a filter takes about as long as to test this many right ones.
 
 ExprPtr LessEqual(ExprPtr a, ExprPtr b) {
   auto out = std::make_shared<BoundExpr>(BoundExpr{Op::LessEqual, Type::Boolean, true});
@@ -91,9 +93,9 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     const auto from = match.left_start.value_or(match.left_time), to = match.left_end.value_or(match.left_time);
     out->AddNumbers(from, match.right_time, first, from == to ? all->end : std::nullopt);
     if (from != to) out->AddNumbers(to, match.right_time, {}, all->end);
-    const auto last = all->end ? to : from;
-    if (first) out->ends_ = PieceFilter::Ends{from, last, *first, all->end};
-    else if (all->start) out->ends_ = PieceFilter::Ends{from, last, *all->start, all->end, PieceFilter::Ends::Beyond::Newest};
+    out->ends_ = PieceFilter::Ends{all->start ? from : to, all->end ? to : from, first, all->end};
+    // Of the rows before the start only the last one counts then. Without a start all do.
+    if (!first && all->start) out->ends_->add_to_first = all->start, out->ends_->beyond = PieceFilter::Ends::Beyond::Newest;
   } else {
     // Nothing on this side of the time counts, and on the other one only what is near enough, if the join says how near.
     const auto within = match.within ? std::optional(Int128{*match.within}) : std::nullopt;
@@ -103,6 +105,7 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     out->ends_ = PieceFilter::Ends{match.left_time, match.left_time, match.forward ? Int128{0} : -distance, match.forward ? distance : Int128{0},
                                    within ? PieceFilter::Ends::Beyond::Nothing : match.forward ? PieceFilter::Ends::Beyond::Oldest : PieceFilter::Ends::Beyond::Newest};
   }
+  out->times_ = out->numbers_.size();
   for (const auto& number : out->numbers_) {
     if (number.add_to_first) out->time_places_.push_back(number.place);
     if (number.add_to_last) out->time_places_.push_back(number.place + 1);
@@ -153,6 +156,7 @@ bool LeftFirst::Look(QueryState& query, OutputState& left) {
   if (all) {
     SetValues();
     MakePieces(query);
+    MakeFilters(query);
   }
   {
     std::lock_guard lock(left.mutex);
@@ -211,14 +215,96 @@ void LeftFirst::Add(const Batch& batch, const QueryBudget& budget) {
 }
 
 void LeftFirst::MakePieces(QueryState& query) {
-  // To put a left row in takes about as long as to test some right ones.
-  constexpr uint64_t kRightRows = 16;
   const auto &left = join_.left.plan->schema.fields, &right = join_.right.plan->schema.fields;
   if (!ends_ || right_rows_ / kRightRows < rows_) return;
   for (const auto end : {ends_->first, ends_->last}) if (left[end].type != right[join_.asof->right_time].type) return;
   for (size_t k = 0; k < join_.left_keys.size(); ++k) if (left[join_.left_keys[k]].type != right[join_.right_keys[k]].type) return;
   try {
     pieces_ = PieceFilter::Make(std::make_shared<BudgetResource>(query.budget()), join_.left.plan->schema, join_.left_keys, *ends_, batches_, right_rows_, scan_knows_times_);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
+// If the range of time leaves only a few rows of the row groups that the scan reads. For a filter it has to read the keys of all of them.
+std::optional<LeftFirst::TimeRange> LeftFirst::ShortTimeRange() const {
+  if (!scan_knows_times_ || !time_column_) return {};
+  const auto& scan = *filters_->scan;
+  const auto& field = scan.schema().fields[*time_column_];
+  const auto column = std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, *time_column_});
+  Int128 from = INT64_MIN, to = INT64_MAX;
+  for (const auto& number : std::span(numbers_).first(times_)) {
+    if (number.add_to_first) from = std::max(from, number.first + *number.add_to_first);
+    if (number.add_to_last) to = std::min(to, number.last + *number.add_to_last);
+  }
+  const std::vector conditions{LessEqual(NumberOrNull(field.type, from), column), LessEqual(column, NumberOrNull(field.type, to))};
+  std::vector<bool> wanted(scan.schema().fields.size());
+  wanted[*time_column_] = true;
+  const auto estimate = scan.EstimateScan(conditions, wanted);
+  if (!estimate || !estimate->columns[*time_column_].has_int_bounds) return {};
+  const Int128 first = estimate->columns[*time_column_].min_int, last = estimate->columns[*time_column_].max_int;
+  if (std::min(to, last) - std::max(from, first) >= (last - first) / 8) return {};
+  return TimeRange{conditions, estimate->surviving_rows};
+}
+
+void LeftFirst::MakeFilters(QueryState& query) {
+  if (!filters_ || filters_->scan->EstimatedRows().value_or(0) / kRightRows < rows_) return;
+  const auto &left = join_.left.plan->schema.fields, &right = join_.right.plan->schema.fields;
+  const auto resource = std::make_shared<BudgetResource>(query.budget());
+  const auto short_range = ShortTimeRange();
+  for (auto& [key, source_column, out] : filters_->keys) try {
+    const auto column = join_.left_keys[key];
+    const auto type = left[column].type;
+    if (type != right[join_.right_keys[key]].type) continue;
+    const auto& scan = *filters_->scan;
+    // Calls visit(key) for each left row that has one, until that returns false.
+    const auto each = [&](auto visit) {
+      std::array<int64_t, 1024> values;
+      for (const auto& batch : batches_) {
+        const auto& from = Columns(batch)[column];
+        const auto* valid = reinterpret_cast<const uint8_t*>(from.validity.data());
+        for (uint64_t begin = 0; begin < batch.num_rows(); begin += values.size()) {
+          const auto some = std::span(values).first(std::min<uint64_t>(values.size(), batch.num_rows() - begin));
+          ReadTimes(type, from, begin, some);
+          for (size_t i = 0; i < some.size(); ++i)
+            if ((!from.validity.size() || bits::GetBit(valid, from.offset + begin + i)) && !visit(some[i])) return;
+        }
+      }
+    };
+    int64_t low = INT64_MAX, high = INT64_MIN;
+    each([&](int64_t value) { return low = std::min(low, value), high = std::max(high, value), true; });
+    // With a few different keys the scan can leave out row groups between them, too.
+    std::pmr::vector<int64_t> different(resource.get());
+    each([&](int64_t value) {
+      const auto at = std::ranges::lower_bound(different, value);
+      if (at == different.end() || *at != value) different.insert(at, value);
+      return different.size() <= RuntimeFilter::kMaxPruningKeys;
+    });
+    const bool few = different.size() <= RuntimeFilter::kMaxPruningKeys;
+    if (short_range) {
+      // It is still worth it if whole row groups have none of the keys, as in a file that is in their order. One key tells.
+      if (!few || different.empty()) continue;
+      const auto& field = scan.schema().fields[source_column];
+      const auto source = std::make_shared<const BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, source_column});
+      const auto one = NumberOrNull(field.type, different[different.size() / 2]);
+      auto conditions = short_range->conditions;
+      conditions.push_back(LessEqual(one, source)), conditions.push_back(LessEqual(source, one));
+      const auto estimate = scan.EstimateScan(conditions, std::vector<bool>(scan.schema().fields.size()));
+      if (!estimate || estimate->surviving_rows > short_range->rows / 2) continue;
+    }
+    const auto count = few ? different.size() : rows_;
+    const auto make = [&](uint64_t bytes, bool exact) {
+      return std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource), low, high, count, bytes, resource.get(), exact);
+    };
+    const bool exact = low <= high && RuntimeFilter::ExactWords(low, high) <= *scan.EstimatedRows() / 64;
+    auto filter = make(low <= high ? RuntimeFilter::Capacity(count, low, high, exact, filters_->keys.size(), query.budget()->state()->limit) : 0, exact);
+    each([&](int64_t value) { return filter->Insert(value), true; });
+    // If all keys that the file tells of are there, only its first and last ones can leave out something.
+    std::array<int64_t, 32> sample;
+    const auto told = scan.SampleKeyBounds(source_column, sample);
+    if (told && std::ranges::all_of(std::span(sample).first(told), [&](int64_t value) { return filter->Contains(value); })) filter = make(0, false);
+    else if (few) filter->SetPruningKeys(different);
+    out = std::move(filter);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
   }

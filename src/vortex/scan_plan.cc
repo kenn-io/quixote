@@ -649,6 +649,7 @@ class State final : public ScanState {
     const auto matches = CompactMasks(rows, reinterpret_cast<std::byte*>(selection.data()),
         [&](uint64_t row, unsigned lanes) {
           uint64_t mask = UINT64_MAX >> (64 - lanes);
+          if (work.any_key) return mask;
           for (const auto& key : keys_) {
             const auto& column = c.slice[c.pushed ? key.pushed_position : key.position];
             const auto offset = column.offset + row;
@@ -659,6 +660,8 @@ class State final : public ScanState {
           }
           return mask;
         });
+    if (work.any_key) return std::span<const uint32_t>(selection).first(matches);
+    work.keys_tested += rows, work.keys_left_out += rows - matches;
     if (auto* scan = work.scan_profile) {
       ProfileSlot::Add(scan->op.runtime_filter_rows_in, rows);
       ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, rows - matches);
