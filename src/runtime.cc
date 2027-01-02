@@ -557,6 +557,12 @@ struct RuntimeState : MemoryObserver {
     query.wake_state_.fetch_add(2);
     WakeLocked(query);
   }
+  // One that tries gives its small part back, and begins again at its place in the queue.
+  void HasToStopLocked(QueryState& query) noexcept {
+    query.has_to_stop_ = true;
+    query.budget_->StopSmall();
+    TellSmallLocked(query);
+  }
   // A small part is never the only thing in the way of anybody: a query that waits for `bytes` beside the `taken` ones, one that tries
   // itself and wants the rest, or a stream that wants back what it has lent. If it would be, those that try stop and begin again at their
   // place in the queue, the youngest first and no more of them than it takes. So nobody waits for longer than if they had waited themselves.
@@ -570,9 +576,7 @@ struct RuntimeState : MemoryObserver {
         !FindMemoryLocked(query, bytes, taken - std::min(taken, others), leaves_room, look)) return false;
     for (auto other = queries.rbegin(); other != queries.rend(); ++other) {
       if (!(*other)->begun_small_ || other->get() == &query) continue;
-      (*other)->has_to_stop_ = true;
-      (*other)->budget_->StopSmall();
-      TellSmallLocked(**other);
+      HasToStopLocked(**other);
       taken -= std::min(taken, (*other)->small_bytes_);
       if (FindMemoryLocked(query, bytes, taken, leaves_room, look)) break;
     }
@@ -612,8 +616,12 @@ struct RuntimeState : MemoryObserver {
       return true;
     });
     if (others_stop) return {};
-    // If nobody will free any, it goes on with what there is. That can be enough.
+    // If nobody will free any, it goes on with what there is. That can be enough. Small parts are not among what is in the way then.
     if (first && OnlyReadersFreeLocked(*first, look)) {
+      if (small_starts) {
+        for (const auto& other : queries) if (other->begun_small_) HasToStopLocked(*other);
+        return {};
+      }
       missing -= first->budget_->state()->given_back.load(std::memory_order_relaxed);
       EachOpen([&](QueryState& other) {
         if (&other != first && IsIdle(other, *first, look.Time()) && Unused(other)) (void)GiveBackLocked(other, look);

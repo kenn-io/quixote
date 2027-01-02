@@ -445,6 +445,7 @@ class Crowd {
       if (one.ends) return InvokeResult::Finished;
       if (!std::exchange(one.has_all, true)) one.used = MutableBuffer::Allocate(query.budget(), uses);
       one.served = true;
+      one.had = query.budget()->state()->reservation.load();
       return InvokeResult::Waiting;
     }, bytes, stream, tries && may_try_ ? std::make_shared<Tries>() : nullptr);
     if (stream) one.query->BeginRead();
@@ -472,16 +473,20 @@ class Crowd {
   size_t size() const { return all_.size(); }
   bool IsStream(size_t place) const { return all_[place]->stream; }
   // What each of them has got: S, a stream with the rows that its reader wants, s, one whose reader waits for more, -, one that has not
-  // begun, and Q and ., the same for other queries.
+  // begun, and Q and ., the same for other queries. And how much memory those had that have gone on, when they did.
   std::string State() const {
     std::string out;
     for (const auto& one : all_) out += one->stream ? one->served ? 'S' : one->has_all ? 's' : '-' : one->has_all ? 'Q' : '.';
+    for (const auto& one : all_) if (one->served) out += " " + std::to_string(one->had / kUnit);
     return out;
   }
+  // Sizes are multiples of this.
+  static constexpr uint64_t kUnit = 64 << 10;
 
  private:
   struct One {
     bool stream = false, has_all = false, served = false, taken = false, ends = false;
+    uint64_t had = 0;
     MutableBuffer used;
     std::shared_ptr<QueryState> query;
   };
@@ -519,7 +524,7 @@ void SmallPartsDelayNobody(uint32_t seed) {
     if (!with.size() || (with.size() < 12 && random() % 2)) {
       // Sizes that fill the memory exactly, or nearly so, are the hard ones. What they use is never such a sum: a small start has its
       // contexts outside of its memory, and some hundred bytes more or less must not decide.
-      constexpr uint64_t kUnit = 64 << 10;
+      constexpr auto kUnit = Crowd::kUnit;
       const uint64_t bytes = (random() % 3 ? kAll / 8 * (1 + random() % 7) : kMiB * (2 + random() % 250)) + (random() % 3 ? 0 : random() % 32 * kUnit);
       const auto uses = bytes / 8 / kUnit * (random() % 8) * kUnit + (kUnit >> 4);
       const bool stream = random() % 2, tries = random() % 3;
@@ -614,6 +619,26 @@ void AResultCountsBeforeTheCallerHasIt() {
   CHECK(there.held_bytes - before.held_bytes == rows.HandedOver() && rows.HandedOver() >= table.num_rows() * sizeof(int64_t));
   CHECK(there.active_reserved_bytes == before.active_reserved_bytes);
   CHECK(world.runtime->stats().held_bytes == there.held_bytes);
+}
+
+// It is the same for the rows of a stream: as long as nobody has taken the last ones, they count as the memory of the query.
+void UnreadRowsCountUntilSomebodyTakesThem() {
+  for (const auto& sql : {kLookup, kSomeRows}) {
+    StepByStep world(8 * kMiB);
+    const auto before = world.runtime->stats();
+    auto stream = world.session->Sql(sql).Stream();
+    for (bool more = true; more;) {
+      world.order->RunAll();
+      const auto stats = world.runtime->stats();
+      const auto reserved = stats.active_reserved_bytes - before.active_reserved_bytes;
+      const auto batch = stream.Next();
+      more = batch.has_value();
+      // What is handed over was among it.
+      if (more) CHECK(reserved >= world.runtime->stats().held_bytes - stats.held_bytes && reserved >= batch->num_rows() * sizeof(int64_t));
+    }
+    world.order->RunAll();
+    CHECK(world.runtime->stats().active_reserved_bytes == before.active_reserved_bytes);
+  }
 }
 
 // It comes to its end just when it has to stop for another query. A table goes to the caller, and then it is out of the way. The rows of
@@ -793,6 +818,7 @@ int main(int argc, char** argv) {
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(TheMemoryComesAtOnce());
     RUN(AResultCountsBeforeTheCallerHasIt());
+    RUN(UnreadRowsCountUntilSomebodyTakesThem());
     RUN(AStreamThatHasToStopCannotEnd());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());

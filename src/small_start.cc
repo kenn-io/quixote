@@ -135,7 +135,8 @@ class SmallStart::Run {
     // From then on only the caller has a batch, so its memory goes with it.
     for (; !rows_.empty() && !output_->Full(); rows_.pop_front())
       if (rows_.front().num_rows()) output_->PushBatch(std::move(rows_.front()));
-    const bool all = rows_.empty();
+    // Like every stream, it ends when the caller has taken the last one. Until then its memory is that of the query.
+    const bool all = rows_.empty() && !output_->batch;
     if (all) output_->finished = true;
     output_->Notify();
     return all ? InvokeResult::Finished : output_->BlockProducer();
