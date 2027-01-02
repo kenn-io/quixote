@@ -56,5 +56,16 @@ Column PackCells(const std::shared_ptr<QueryBudget>&, const Type&, size_t count,
 Column NullColumn(const std::shared_ptr<QueryBudget>&, Type, size_t count);
 Vector EvaluateNested(KernelScratch&, size_t slot, const BoundExpr&, std::span<const Column>,
                       uint64_t begin, uint64_t count, Selection);
+std::optional<Vector> TryEvaluateNestedDistinct(KernelScratch&, size_t slot, const BoundExpr&, std::span<const Column>,
+                                                uint64_t begin, uint64_t count, Selection,
+                                                std::optional<Vector>& eval_left, std::optional<Vector>& eval_right);
+std::optional<Vector> TryEvaluateNestedIn(KernelScratch&, size_t slot, const BoundExpr&, std::span<const Column>,
+                                          uint64_t begin, uint64_t count, Selection,
+                                          std::optional<Vector>& eval_left,
+                                          std::pmr::vector<std::optional<Vector>>& eval_cands);
+Vector EvaluateNestedSimpleCase(KernelScratch&, size_t slot, const BoundExpr&, std::span<const Column>,
+                                uint64_t begin, uint64_t count, Selection, bool narrow_decimals);
+uint64_t ConstantNestedCacheWork(const KernelScratch&) noexcept;
+size_t ConstantNestedCacheSize(const KernelScratch&) noexcept;
 uint64_t ColumnRangeBytes(const Type&, const Column&, uint64_t start, uint64_t count);
 }  // namespace quixote::detail

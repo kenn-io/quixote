@@ -7,10 +7,12 @@
 #include "nested_copy.h"
 #include "kernels_ext.h"
 #include "nested_key.h"
+#include "runtime.h"
 #include "simd_filter.h"
 #include <algorithm>
 #include <cmath>
 #include <ranges>
+#include <unordered_map>
 
 namespace quixote::detail {
 CellValue CellAt(const Type& type, const Vector& v, uint64_t row) {
@@ -660,30 +662,272 @@ static void Narrow(NestedRow& list, Int128 first, Int128 last) {
   list.row += skip;
 }
 
-// Compares the rows of two columns, which cannot fail. `out` has room for the validity.
+namespace {
+bool IsNestedColumn(const Vector& v) { return v.nested_column && !v.nested_rows && !v.packed_fields && !v.errors; }
+
+// Calls `fn` for each row, or each selected one.
+template <class Fn>
+void ForRows(uint64_t count, const Selection& selection, const Fn& fn) {
+  if (selection) for (const uint64_t row : *selection) fn(row);
+  else for (uint64_t row = 0; row < count; ++row) fn(row);
+}
+
+struct StoredSide {
+  const Column* column = nullptr;
+  const uint8_t* validity = nullptr;
+  uint64_t offset = 0;
+  uint64_t step = 1;  // 0 for a 1-row constant, 1 for a column
+  bool const_null = false;
+
+  bool is_stored() const noexcept { return column != nullptr || const_null; }
+  bool is_constant() const noexcept { return step == 0 || const_null; }
+  bool valid(uint64_t row) const noexcept {
+    if (const_null) return false;
+    return !validity || bits::GetBit(validity, static_cast<int64_t>(offset + step * row));
+  }
+  uint64_t row_at(uint64_t row) const noexcept { return offset + step * row; }
+};
+}  // namespace
+
+class ConstantNestedCache {
+ public:
+  struct Entry {
+    std::weak_ptr<const BoundExpr> owner;
+    bool constant = false;
+    bool failed = false;
+    std::optional<Column> column;
+  };
+
+  explicit ConstantNestedCache(std::pmr::memory_resource* resource) : entries_(resource) {}
+
+  uint64_t work() const noexcept { return work_; }
+  size_t size() const noexcept { return entries_.size(); }
+
+  const Entry* Lookup(KernelScratch& scratch, const std::shared_ptr<const BoundExpr>& expr) {
+    if (!expr || expr->op == Op::Column || !expr->type.is_nested() || scratch.parts || !scratch.query) return nullptr;
+    work_ += entries_.empty() ? 1 : 1 + entries_.bucket_size(entries_.bucket(expr.get()));
+    if (const auto it = entries_.find(expr.get()); it != entries_.end()) {
+      if (!it->second.owner.expired()) return (it->second.constant && !it->second.failed) ? &it->second : nullptr;
+      entries_.erase(it);
+    }
+    if (entries_.size() >= next_purge_) {
+      work_ += entries_.size();
+      std::erase_if(entries_, [](const auto& kv) { return kv.second.owner.expired(); });
+      next_purge_ = std::max<size_t>(256, entries_.size() * 2);
+    }
+
+    Entry built{.owner = expr, .constant = !ReadsColumns(*expr) && !IsWholeColumn(*expr)};
+    if (!built.constant || expr->op == Op::TypedNull) {
+      auto [it, _] = entries_.insert_or_assign(expr.get(), std::move(built));
+      return it->second.constant ? &it->second : nullptr;
+    }
+
+    // Evaluate row 0 in isolation so KeptResults and parent slots are unaffected.
+    struct Guard {
+      KernelScratch& scratch;
+      size_t saved_next;
+      std::unique_ptr<KeptResults, DeleteKeptResults> saved_reuse;
+      ~Guard() {
+        scratch.next = saved_next;
+        scratch.reuse = std::move(saved_reuse);
+      }
+    } guard{scratch, scratch.next, std::move(scratch.reuse)};
+
+    const Vector v = Evaluate(scratch, *expr, {}, 0, 1, std::nullopt);
+    if (v.errors && bits::GetBit(v.errors, 0)) {
+      built.failed = true;
+    } else if (IsValid(v, 0)) {
+      const CellValue cell = CellAt(expr->type, v, 0);
+      built.column = PackCells(scratch.query->budget(), expr->type, 1, [&](size_t) { return cell; }, scratch.query);
+    }
+    auto [it, _] = entries_.insert_or_assign(expr.get(), std::move(built));
+    return it->second.failed ? nullptr : &it->second;
+  }
+
+ private:
+  std::pmr::unordered_map<const BoundExpr*, Entry> entries_;
+  size_t next_purge_ = 256;
+  uint64_t work_ = 0;
+};
+
+void DeleteConstantNestedCache::operator()(ConstantNestedCache* cache) const noexcept { delete cache; }
+uint64_t ConstantNestedCacheWork(const KernelScratch& scratch) noexcept {
+  return scratch.constant_nested ? scratch.constant_nested->work() : 0;
+}
+size_t ConstantNestedCacheSize(const KernelScratch& scratch) noexcept {
+  return scratch.constant_nested ? scratch.constant_nested->size() : 0;
+}
+
+namespace {
+const ConstantNestedCache::Entry* TryConstantNested(KernelScratch& scratch, const std::shared_ptr<const BoundExpr>& expr) {
+  if (!expr || expr->op == Op::Column || !expr->type.is_nested() || scratch.parts || !scratch.query) return nullptr;
+  if (!scratch.constant_nested)
+    scratch.constant_nested.reset(new ConstantNestedCache(scratch.slots.get_allocator().resource()));
+  return scratch.constant_nested->Lookup(scratch, expr);
+}
+
+StoredSide StoredFromEntry(const ConstantNestedCache::Entry& entry) noexcept {
+  return entry.column ? StoredSide{.column = &*entry.column, .step = 0} : StoredSide{.step = 0, .const_null = true};
+}
+
+StoredSide StoredFromVector(const Vector& v) noexcept {
+  return IsNestedColumn(v) ? StoredSide{.column = v.nested_column, .validity = v.validity, .offset = v.offset}
+                           : StoredSide{};
+}
+
+// Compares the rows of two stored columns or cached 1-row constants, which cannot fail.
 template <class Slot>
-static void CompareStored(const BoundExpr& expr, const Vector& a, const Vector& b, uint64_t count, Selection selection,
-                          Slot& out, Vector& result, std::pmr::memory_resource* resource, const QueryState* query) {
-  const NestedOrder order(expr.left->type, *a.nested_column, *b.nested_column, resource, query);
-  const auto compare = [&](uint64_t x, uint64_t y) {
+void CompareStoredSides(const BoundExpr& expr, const StoredSide& a, const StoredSide& b, uint64_t count,
+                        Selection selection, Slot& out, Vector& result, std::pmr::memory_resource* resource,
+                        const QueryState* query) {
+  out.values.resize(count);
+  result.kind = Vector::Integers;
+  result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  if (a.const_null || b.const_null) {
+    out.validity.assign((count + 7) / 8, 0);
+    result.validity = out.validity.data();
+    return;
+  }
+  const NestedOrder order(expr.left->type, *a.column, *b.column, resource, query);
+  auto* const dst = out.values.data();
+  const auto compare = [&](uint64_t x, uint64_t y) -> int64_t {
     switch (expr.op) {
       case Op::Less: return order.Compare(x, y) < 0;
       case Op::LessEqual: return order.Compare(x, y) <= 0;
       default: return order.Equal(x, y) == (expr.op == Op::Equal);
     }
   };
-  out.values.resize(count);
-  result.kind = Vector::Integers;
-  result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  if (a.is_constant() && b.is_constant()) {
+    const int64_t ans = compare(0, 0);
+    ForRows(count, selection, [&](uint64_t row) { dst[row] = ans; });
+    return;
+  }
+  const uint64_t a_off = a.offset, b_off = b.offset, a_step = a.step, b_step = b.step;
+  if (!a.validity && !b.validity) {
+    const auto run = [&](auto&& cmp) {
+      if (selection) {
+        for (const uint64_t row : *selection) dst[row] = cmp(a_off + a_step * row, b_off + b_step * row);
+      } else {
+        uint64_t x = a_off, y = b_off;
+        for (uint64_t row = 0; row < count; ++row, x += a_step, y += b_step) dst[row] = cmp(x, y);
+      }
+    };
+    if (expr.op == Op::Equal) run([&](uint64_t x, uint64_t y) { return order.Equal(x, y); });
+    else if (expr.op == Op::NotEqual) run([&](uint64_t x, uint64_t y) { return !order.Equal(x, y); });
+    else if (expr.op == Op::Less) run([&](uint64_t x, uint64_t y) { return order.Compare(x, y) < 0; });
+    else run([&](uint64_t x, uint64_t y) { return order.Compare(x, y) <= 0; });
+    return;
+  }
+  out.validity.assign((count + 7) / 8, 0);
   result.validity = out.validity.data();
-  const auto one = [&](uint64_t row) {
-    const bool valid = IsValid(a, row) && IsValid(b, row);
-    out.values[row] = valid && compare(a.offset + row, b.offset + row);
-    if (valid) bits::SetBitTo(out.validity.data(), row, true);
-  };
-  if (selection) for (const auto row : *selection) one(row);
-  else for (uint64_t row = 0; row < count; ++row) one(row);
+  ForRows(count, selection, [&](uint64_t row) {
+    const bool valid = a.valid(row) && b.valid(row);
+    dst[row] = valid && compare(a_off + a_step * row, b_off + b_step * row);
+    if (valid) bits::SetBitTo(out.validity.data(), static_cast<int64_t>(row), true);
+  });
 }
+
+// Shared arm evaluation and matching for SimpleCase over nested or scalar operands.
+struct SimpleCaseMatcher {
+  const BoundExpr& expr;
+  const ConstantNestedCache::Entry* op_const = nullptr;
+  Vector op_vec;
+  StoredSide op_side;
+  Vector else_vec;
+  std::pmr::vector<Vector> vecs;
+  std::pmr::vector<StoredSide> when_sides;
+  std::pmr::vector<std::optional<NestedOrder>> orders;
+  bool any_errors = false;
+
+  SimpleCaseMatcher(KernelScratch& scratch, const BoundExpr& e, std::span<const Column> batch,
+                    uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals = false)
+      : expr(e),
+        vecs(e.fields.size(), scratch.slots.get_allocator().resource()),
+        when_sides(e.fields.size() / 2, scratch.slots.get_allocator().resource()),
+        orders(scratch.slots.get_allocator().resource()) {
+    auto eval = [&](const BoundExpr& sub) { return Evaluate(scratch, sub, batch, begin, count, selection, narrow_decimals); };
+    auto* resource = scratch.slots.get_allocator().resource();
+    const bool nested_op = expr.left->type.is_nested();
+    const bool active_rows = count > 0 && (!selection || !selection->empty());
+    op_const = (nested_op && active_rows) ? TryConstantNested(scratch, expr.left) : nullptr;
+    if (!op_const) op_vec = eval(*expr.left);
+    op_side = op_const ? StoredFromEntry(*op_const) : StoredFromVector(op_vec);
+    else_vec = eval(*expr.otherwise);
+    any_errors = (!op_const && op_vec.errors) || else_vec.errors;
+    const size_t arms = expr.fields.size() / 2;
+    orders.resize(arms);
+    bool needs_op_vec = false;
+    for (size_t k = 0; k < arms; ++k) {
+      const auto* w_const = (nested_op && active_rows && op_side.is_stored())
+                                ? TryConstantNested(scratch, expr.fields[2 * k])
+                                : nullptr;
+      if (w_const) {
+        when_sides[k] = StoredFromEntry(*w_const);
+      } else {
+        vecs[2 * k] = eval(*expr.fields[2 * k]);
+        any_errors = any_errors || vecs[2 * k].errors;
+        if (nested_op && op_side.is_stored()) when_sides[k] = StoredFromVector(vecs[2 * k]);
+      }
+      if (nested_op && op_side.is_stored() && when_sides[k].is_stored() &&
+          !op_side.const_null && !when_sides[k].const_null) {
+        orders[k].emplace(expr.left->type, *op_side.column, *when_sides[k].column, resource, scratch.query);
+      } else if (!when_sides[k].is_stored()) {
+        needs_op_vec = true;
+      }
+      vecs[2 * k + 1] = eval(*expr.fields[2 * k + 1]);
+      any_errors = any_errors || vecs[2 * k + 1].errors;
+    }
+    if (op_const && needs_op_vec && !op_side.const_null) {
+      op_vec = eval(*expr.left);
+      any_errors = any_errors || op_vec.errors;
+    }
+  }
+
+  // Returns the winning THEN arm index (0..arms-1), or -1 for ELSE; sets `failed` on an arm/operand error.
+  int Match(uint64_t row, StopCheck& stop, bool& failed) const {
+    const bool op_err = !op_const && op_vec.errors && bits::GetBit(op_vec.errors, row);
+    const bool op_null = !op_err && !(op_const ? op_side.valid(row) : IsValid(op_vec, row));
+    const size_t arms = when_sides.size();
+    for (size_t k = 0; k < arms; ++k) {
+      if (!when_sides[k].is_stored()) return MatchFallback(row, k, op_err, op_null, stop, failed);
+      if (op_null || !when_sides[k].valid(row)) continue;
+      if (op_err) { failed = true; return -1; }
+      if (orders[k]->Equal(op_side.row_at(row), when_sides[k].row_at(row))) return static_cast<int>(k);
+    }
+    return -1;
+  }
+
+  [[gnu::noinline]] int MatchFallback(uint64_t row, size_t start_k, bool op_err, bool op_null,
+                                      StopCheck& stop, bool& failed) const {
+    const auto& op_type = expr.left->type;
+    const size_t arms = when_sides.size();
+    for (size_t k = start_k; k < arms; ++k) {
+      if (when_sides[k].is_stored()) {
+        if (op_null || !when_sides[k].valid(row)) continue;
+        if (op_err) { failed = true; return -1; }
+        if (orders[k]->Equal(op_side.row_at(row), when_sides[k].row_at(row))) return static_cast<int>(k);
+        continue;
+      }
+      const auto& w = vecs[2 * k];
+      const bool w_err = w.errors && bits::GetBit(w.errors, row);
+      const bool w_null = !w_err && !IsValid(w, row);
+      if (op_null || w_null) continue;
+      if (op_err || w_err) { failed = true; return -1; }
+      const auto& wt = expr.fields[2 * k]->type;
+      bool eq = false;
+      if (op_type.is_nested()) eq = CellsEqual(op_type, CellAt(op_type, op_vec, row), CellAt(wt, w, row), &stop);
+      else if (op_type.has_byte_offsets()) eq = *ReadString(op_vec, row) == *ReadString(w, row);
+      else if (op_type.is_floating())
+        eq = FloatCompare(FloatValue(ReadLane(op_vec, row), op_type), FloatValue(ReadLane(w, row), wt)) == 0;
+      else if (op_type.id() == TypeId::Decimal128)
+        eq = CompareDecimal(ReadLane(op_vec, row), op_type.scale(), ReadLane(w, row), wt.scale()) == 0;
+      else eq = ReadLane(op_vec, row) == ReadLane(w, row);
+      if (eq) return static_cast<int>(k);
+    }
+    return -1;
+  }
+};
+}  // namespace
 
 namespace {
 // The lengths of the lists in a column, from its offsets alone. A NULL list can
@@ -717,13 +961,6 @@ Vector ListLengths(const Vector& lists, uint64_t count, Selection selection, Ker
   return result;
 }
 
-// Calls `fn` for each row, or each selected one.
-template <class Fn>
-void ForRows(uint64_t count, const Selection& selection, const Fn& fn) {
-  if (selection) for (const uint64_t row : *selection) fn(row);
-  else for (uint64_t row = 0; row < count; ++row) fn(row);
-}
-
 // Stores in `out` which rows hold `valid`, and returns the bitmap, or null if all do.
 template <class Fn>
 const uint8_t* StoreValid(uint64_t count, const Selection& selection, std::pmr::vector<uint8_t>& out, const Fn& valid) {
@@ -747,9 +984,6 @@ const uint8_t* StoreValid(uint64_t count, const Selection& selection, std::pmr::
   }
   return all ? nullptr : out.data();
 }
-
-// Other nested vectors are rows of a column, encoded, or parts of other vectors.
-bool IsNestedColumn(const Vector& v) { return v.nested_column && !v.nested_rows && !v.packed_fields && !v.errors; }
 
 // The value at(row) of `column` for each row, or nothing where that is negative. Then a zero is stored, and not some
 // other value, which could be from a row that a filter removed.
@@ -1020,48 +1254,22 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     return result;
   }
   if (expr.op == Op::SimpleCase) {
-    const auto op_vec = operand(*expr.left);
-    const auto else_vec = operand(*expr.otherwise);
-    std::pmr::vector<Vector> vecs(resource);
-    vecs.reserve(expr.fields.size());
-    for (const auto& field : expr.fields) vecs.push_back(operand(*field));
+    const SimpleCaseMatcher matcher(scratch, expr, batch, begin, count, selection);
     auto& out = scratch.slots[slot];
     out.validity.assign((count + 7) / 8, 0);
     out.errors.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
     nested.rows.resize(count);
     result.nested_rows = nested.rows.data();
-    const auto& op_type = expr.left->type;
-    const size_t arms = vecs.size() / 2;
-    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
-      const auto row = selection ? (*selection)[j] : j;
-      auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
-      const bool op_err = error(op_vec);
-      const bool op_null = !op_err && !IsValid(op_vec, row);
+    StopCheck stop(scratch.query, "comparison of nested values cancelled");
+    ForRows(count, selection, [&](uint64_t row) {
       bool failed = false;
-      const Vector* winner = nullptr;
-      for (size_t k = 0; k < arms; ++k) {
-        const auto& w = vecs[2 * k];
-        const bool w_err = error(w);
-        const bool w_null = !w_err && !IsValid(w, row);
-        if (op_null || w_null) continue;
-        if (op_err || w_err) { failed = true; break; }
-        const auto& wt = expr.fields[2 * k]->type;
-        bool eq = false;
-        if (op_type.is_nested()) eq = CellsEqual(op_type, CellAt(op_type, op_vec, row), CellAt(wt, w, row));
-        else if (op_type.has_byte_offsets()) eq = *ReadString(op_vec, row) == *ReadString(w, row);
-        else if (op_type.is_floating())
-          eq = FloatCompare(FloatValue(ReadLane(op_vec, row), op_type), FloatValue(ReadLane(w, row), wt)) == 0;
-        else if (op_type.id() == TypeId::Decimal128)
-          eq = CompareDecimal(ReadLane(op_vec, row), op_type.scale(), ReadLane(w, row), wt.scale()) == 0;
-        else eq = ReadLane(op_vec, row) == ReadLane(w, row);
-        if (eq) { winner = &vecs[2 * k + 1]; break; }
-      }
-      if (!failed && !winner) winner = &else_vec;
+      const int arm = matcher.Match(row, stop, failed);
+      const Vector& winner = arm >= 0 ? matcher.vecs[2 * arm + 1] : matcher.else_vec;
       CellValue value;
       if (!failed) {
-        failed = error(*winner);
-        if (!failed) value = CellAt(expr.type, *winner, row);
+        failed = winner.errors && bits::GetBit(winner.errors, row);
+        if (!failed) value = CellAt(expr.type, winner, row);
       }
       if (failed) {
         bits::SetBitTo(out.errors.data(), row, true);
@@ -1069,7 +1277,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       }
       bits::SetBitTo(out.validity.data(), row, failed || value.valid);
       if (!failed && value.valid) nested.rows[row] = value.nested;
-    }
+    });
     return result;
   }
   if (expr.op == Op::ListAgg || expr.op == Op::FirstKept) {
@@ -1083,8 +1291,22 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     EvaluateCollected(expr, collected, count, selection, out, scratch.query, nested.rows);
     return result;
   }
-  const auto a = operand(*expr.left);
-  const auto b = expr.right ? operand(*expr.right) : Vector{};
+  const bool compares_active = ComparesNested(expr) && count > 0 && (!selection || !selection->empty());
+  const auto* const_a = compares_active ? TryConstantNested(scratch, expr.left) : nullptr;
+  const auto* const_b = compares_active ? TryConstantNested(scratch, expr.right) : nullptr;
+  Vector a = const_a ? Vector{} : operand(*expr.left);
+  Vector b = (!expr.right || const_b) ? Vector{} : operand(*expr.right);
+  if (compares_active) {
+    const StoredSide side_a = const_a ? StoredFromEntry(*const_a) : StoredFromVector(a);
+    const StoredSide side_b = const_b ? StoredFromEntry(*const_b) : StoredFromVector(b);
+    if (side_a.is_stored() && side_b.is_stored()) {
+      auto& out = scratch.slots[slot];
+      CompareStoredSides(expr, side_a, side_b, count, selection, out, result, resource, scratch.query);
+      return result;
+    }
+    if (const_a) a = operand(*expr.left);
+    if (const_b) b = operand(*expr.right);
+  }
   const auto c = expr.otherwise ? operand(*expr.otherwise) : Vector{};
   // NULLIF keeps the first value but can need another type to compare it.
   std::pmr::vector<Vector> compared(resource);
@@ -1107,10 +1329,6 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   if (item && !item->is_nested() && IsNestedColumn(a) && !b.errors && a.nested_column->children->length)
     return expr.op == Op::MapGet ? ValueForKey(expr, a, b, count, selection, out, nested) : ValueInLists(expr, a, b, count, selection, out);
   out.validity.assign((count + 7) / 8, 0);
-  if (ComparesNested(expr) && a.nested_column && b.nested_column) {
-    CompareStored(expr, a, b, count, selection, out, result, resource, scratch.query);
-    return result;
-  }
   out.errors.assign((count + 7) / 8, 0);
   result.validity = out.validity.data();
   if (expr.type.is_nested()) {
@@ -1229,6 +1447,188 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     else if (result.strings) out.strings[row] = value.text;
     else if (result.kind == Vector::Decimal128) out.decimals[row] = value.number;
     else out.values[row] = int64_t(value.number);
+  }
+  return result;
+}
+
+std::optional<Vector> TryEvaluateNestedDistinct(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
+                                                std::span<const Column> batch, uint64_t begin, uint64_t count,
+                                                Selection selection, std::optional<Vector>& eval_left,
+                                                std::optional<Vector>& eval_right) {
+  if (count == 0 || (selection && selection->empty())) {
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    return Vector{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
+  }
+
+  auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
+  const auto* const_a = TryConstantNested(scratch, expr.left);
+  const StoredSide side_a = const_a ? StoredFromEntry(*const_a) : StoredFromVector(*(eval_left = operand(*expr.left)));
+  if (!side_a.is_stored()) return std::nullopt;
+  const auto* const_b = TryConstantNested(scratch, expr.right);
+  const StoredSide side_b = const_b ? StoredFromEntry(*const_b) : StoredFromVector(*(eval_right = operand(*expr.right)));
+  if (!side_b.is_stored()) return std::nullopt;
+
+  auto* resource = scratch.slots.get_allocator().resource();
+  const bool negated = expr.value != 0;
+  auto& out = scratch.slots[slot];
+  out.values.assign(count, 0);
+  Vector result{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
+  auto* const dst = out.values.data();
+  if (side_a.const_null || side_b.const_null) {
+    const StoredSide& other = side_a.const_null ? side_b : side_a;
+    ForRows(count, selection, [&](uint64_t row) { dst[row] = (!other.valid(row)) == negated; });
+    return result;
+  }
+  const NestedOrder order(expr.left->type, *side_a.column, *side_b.column, resource, scratch.query);
+  if (side_a.is_constant() && side_b.is_constant()) {
+    const int64_t ans = order.Equal(0, 0) == negated;
+    ForRows(count, selection, [&](uint64_t row) { dst[row] = ans; });
+    return result;
+  }
+  const uint64_t a_off = side_a.offset, b_off = side_b.offset, a_step = side_a.step, b_step = side_b.step;
+  if (!side_a.validity && !side_b.validity) {
+    ForRows(count, selection, [&](uint64_t row) { dst[row] = order.Equal(a_off + a_step * row, b_off + b_step * row) == negated; });
+    return result;
+  }
+  ForRows(count, selection, [&](uint64_t row) {
+    const bool lv = side_a.valid(row), rv = side_b.valid(row);
+    const bool eq = (!lv && !rv) || (lv && rv && order.Equal(a_off + a_step * row, b_off + b_step * row));
+    dst[row] = eq == negated;
+  });
+  return result;
+}
+
+std::optional<Vector> TryEvaluateNestedIn(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
+                                          std::span<const Column> batch, uint64_t begin, uint64_t count,
+                                          Selection selection, std::optional<Vector>& eval_left,
+                                          std::pmr::vector<std::optional<Vector>>& eval_cands) {
+  const uint64_t active = selection ? selection->size() : count;
+  if (active == 0) {
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    out.validity.assign((count + 7) / 8, 0);
+    return Vector{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data()), out.validity.data()};
+  }
+  // Packing and indexing many 1-row constants only pays off once a batch has enough rows to amortize setup.
+  if (active < 64 && expr.fields.size() > 16 && !scratch.constant_nested) return std::nullopt;
+
+  auto* resource = scratch.slots.get_allocator().resource();
+  auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
+  const auto* const_l = TryConstantNested(scratch, expr.left);
+  const StoredSide left_side = const_l ? StoredFromEntry(*const_l) : StoredFromVector(*(eval_left = operand(*expr.left)));
+  if (!left_side.is_stored()) return std::nullopt;
+
+  const size_t n = expr.fields.size();
+  std::pmr::vector<StoredSide> cand_sides(n, resource);
+  eval_cands.resize(n);
+  for (size_t k = 0; k < n; ++k) {
+    if (const auto* c = TryConstantNested(scratch, expr.fields[k])) cand_sides[k] = StoredFromEntry(*c);
+    else cand_sides[k] = StoredFromVector(*(eval_cands[k] = operand(*expr.fields[k])));
+    if (!cand_sides[k].is_stored()) return std::nullopt;
+  }
+
+  auto& out = scratch.slots[slot];
+  out.values.assign(count, 0);
+  auto* const dst = out.values.data();
+  if (left_side.const_null) {
+    out.validity.assign((count + 7) / 8, 0);
+    return Vector{Vector::Integers, reinterpret_cast<const std::byte*>(dst), out.validity.data()};
+  }
+  struct CandOrder {
+    NestedOrder order;
+    StoredSide side;
+  };
+  std::pmr::vector<CandOrder> orders(resource);
+  orders.reserve(n);
+  bool any_null_const = false, any_cand_nullable = false;
+  for (size_t k = 0; k < n; ++k) {
+    if (cand_sides[k].const_null) { any_null_const = true; continue; }
+    any_cand_nullable = any_cand_nullable || cand_sides[k].validity != nullptr;
+    orders.push_back({NestedOrder(expr.left->type, *left_side.column, *cand_sides[k].column, resource, scratch.query),
+                      cand_sides[k]});
+  }
+  if (!left_side.validity && !any_null_const && !any_cand_nullable) {
+    ForRows(count, selection, [&](uint64_t row) {
+      const uint64_t lr = left_side.row_at(row);
+      for (const auto& c : orders)
+        if (c.order.Equal(lr, c.side.row_at(row))) { dst[row] = 1; return; }
+    });
+    return Vector{Vector::Integers, reinterpret_cast<const std::byte*>(dst)};
+  }
+  out.validity.assign((count + 7) / 8, 0);
+  ForRows(count, selection, [&](uint64_t row) {
+    if (!left_side.valid(row)) return;
+    const uint64_t lr = left_side.row_at(row);
+    bool has_null = any_null_const;
+    for (const auto& c : orders) {
+      if (!c.side.valid(row)) { has_null = true; continue; }
+      if (c.order.Equal(lr, c.side.row_at(row))) {
+        dst[row] = 1;
+        bits::SetBitTo(out.validity.data(), static_cast<int64_t>(row), true);
+        return;
+      }
+    }
+    if (!has_null) bits::SetBitTo(out.validity.data(), static_cast<int64_t>(row), true);
+  });
+  return Vector{Vector::Integers, reinterpret_cast<const std::byte*>(dst), out.validity.data()};
+}
+
+Vector EvaluateNestedSimpleCase(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
+                                std::span<const Column> batch, uint64_t begin, uint64_t count, Selection selection,
+                                bool narrow_decimals) {
+  const SimpleCaseMatcher matcher(scratch, expr, batch, begin, count, selection, narrow_decimals);
+  auto& out = scratch.slots[slot];
+  const bool string = expr.type.has_byte_offsets();
+  const bool decimal = expr.type.id() == TypeId::Decimal128;
+  Vector result;
+  if (string) {
+    out.strings.assign(count, std::string_view{});
+    result.strings = out.strings.data();
+  } else if (decimal) {
+    out.decimals.resize(count);
+    result.kind = Vector::Decimal128;
+    result.values = reinterpret_cast<const std::byte*>(out.decimals.data());
+  } else {
+    out.values.resize(count);
+    result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
+    result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  }
+  if (expr.nullable) {
+    out.validity.assign((count + 7) / 8, 0);
+    result.validity = out.validity.data();
+  }
+  if (decimal || matcher.any_errors) out.errors.assign((count + 7) / 8, 0);
+
+  StopCheck stop(scratch.query, "comparison of nested values cancelled");
+  const auto rows = selection ? selection->size() : count;
+  for (size_t j = 0; j < rows; ++j) {
+    const uint64_t row = selection ? (*selection)[j] : j;
+    bool failed = false;
+    const int arm = matcher.Match(row, stop, failed);
+    const Vector& winner = arm >= 0 ? matcher.vecs[2 * arm + 1] : matcher.else_vec;
+    const Type& winner_type = arm >= 0 ? expr.fields[2 * arm + 1]->type : expr.otherwise->type;
+    bool valid = false;
+    if (!failed) {
+      if (winner.errors && bits::GetBit(winner.errors, row)) {
+        failed = true;
+      } else if (IsValid(winner, row)) {
+        valid = true;
+        if (string) out.strings[row] = *ReadString(winner, row);
+        else if (decimal) {
+          const auto value = ReadLane(winner, row);
+          if (value == 0 || winner_type.scale() == expr.type.scale()) out.decimals[row] = value;
+          else failed = !ConvertNumeric(value, winner_type, expr.type, out.decimals[row]);
+        } else {
+          out.values[row] = static_cast<int64_t>(ReadLane(winner, row));
+        }
+      }
+    }
+    if (failed) {
+      bits::SetBitTo(out.errors.data(), row, true);
+      result.errors = out.errors.data();
+    }
+    if (result.validity) bits::SetBitTo(out.validity.data(), row, valid || failed);
   }
   return result;
 }
