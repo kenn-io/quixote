@@ -41,6 +41,13 @@ the skewed integer key was 17% slower at 18 threads on the M5 Max, compared
 with 130% slower when every allocation took the mutex. That loss, four slower
 ClickBench queries and slower string-key groupings that spill are accepted.
 
+With little memory for the number of contexts, only one of them begins a table. If the
+keys come in no order, the table of each context gets nearly all groups, so many
+contexts could fail where one does not. After a step it shows how often keys repeat,
+and that tells how large the tables become. Then as many contexts join as have room,
+twice as many each time (`Pipeline::MayGroup`). The hash partitions wait as long as the
+tables fit, because for a few thousand groups they take several times as long.
+
 The November 16 decision supersedes the earlier choice to avoid SwissTable
 in the initial numeric grouping implementation (provenance in
 [slice4-grouping-provenance.json](slice4-grouping-provenance.json)). Reuse the

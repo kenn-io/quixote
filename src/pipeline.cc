@@ -1228,13 +1228,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     const auto texts = static_cast<uint64_t>(std::ranges::count_if(plan_->keys, [](const auto& e) { return InternedGroupKey(e->type); }));
     if (budget_->state()->limit / groups_.size() >= 8 * rows * (GroupRowBytes() + 56 * texts)) return;
     may_group_ = 1;
-    if (spill_ && bounded_input_groups_) std::ranges::fill(spill_->next_growth, 0);
   }
   bool MayGroup(size_t index) {
     if (!WithFewTables() || eof_ || finished_inputs_ || groups_[index].takes_part) return true;
     if (grouping_ >= may_group_) return false;
     ++grouping_;
-    if (spill_ && bounded_input_groups_ && !radix_) spill_->next_growth[index] = OwnTableGrowth(index);
     return groups_[index].takes_part = true;
   }
   // After a step of a context that had so many rows: how many keys there are, going by how many rows had a group already.
