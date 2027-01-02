@@ -82,6 +82,30 @@ def test_what_both_looks_say(monkeypatch, tmp_path, first, second, says):
     assert [line.split()[0] for line in found] == says
 
 
+def test_a_release_whose_process_ends(tmp_path):
+    """The new release ends at a query without a word. That is an error of this query, and the next one is asked in a new process."""
+    answers = """#!{python}
+import json, os, sys
+print(json.dumps("{name}"), flush=True)
+for line in sys.stdin:
+    if "{name}" == "0.2" and json.loads(line) == "CRASH":
+        os._exit(7)
+    print(json.dumps(([(100, 100, [["7"]])], None)), flush=True)
+"""
+    pythons = []
+    for name in ("0.1", "0.2"):
+        pythons.append(tmp_path / name)
+        pythons[-1].write_text(answers.format(python=sys.executable, name=name))
+        pythons[-1].chmod(0o755)
+    releases = changed_queries.Releases(tuple(map(str, pythons)), tmp_path, 1)
+    assert releases.names == ["0.1", "0.2"]
+    (old, new), errors = releases.ask("CRASH")
+    assert old == [[100, 100, [["7"]]]] and new == [] and errors == [None, "the process ended with 7"]
+    runs, errors = releases.ask("another")
+    assert runs[0] == runs[1] != [] and errors == [None, None]
+    releases.close()
+
+
 def test_the_same_number_in_different_types_is_the_same_answer():
     assert changed_queries.plain(100) == changed_queries.plain(Decimal("100.00")) == changed_queries.plain(100.0) == "100"
     assert changed_queries.plain(0.1 + 0.2) == changed_queries.plain(0.3) == changed_queries.plain(Decimal("0.3"))

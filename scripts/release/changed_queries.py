@@ -33,14 +33,15 @@ COLUMNS = {
     "orders": ["o_orderkey", "o_custkey", "o_orderdate", "o_totalprice", "o_orderpriority"],
     "customer": ["c_custkey", "c_nationkey", "c_name"],
     "part": ["p_partkey", "p_name", "p_brand", "p_size"],
-    "supplier": ["s_suppkey", "s_nationkey"],
+    "supplier": ["s_suppkey", "s_nationkey", "s_acctbal"],
     "partsupp": ["ps_partkey", "ps_suppkey", "ps_supplycost"],
     "nation": ["n_nationkey", "n_name", "n_regionkey"],
     "region": ["r_regionkey", "r_name"],
 }
 ROWS_IN_A_GROUP = 65_536  # Of Parquet files, as in those of the generator.
-# With NULL in a key, these ask for something else than the other ways of their question.
+# With NULL in a key or a name, these ask for something else than the other ways of their question.
 OTHERWISE_WITH_NULLS = {
+    ("a join by a text", "by number"),
     ("no partner", "NOT IN"), ("the last order of each customer", "arg_max"), ("the last order of each customer", "join with max"),
     ("the last order of each customer", "NOT EXISTS"), ("above the average", "window"),
 }
@@ -57,6 +58,9 @@ def questions() -> dict[str, dict[str, str]]:
     modes = "sum(CASE WHEN l_shipmode = '{}' THEN l_quantity {}END)"
     last = "SELECT count(*) AS n, sum(o_totalprice) AS s FROM "
     few_parts = "p_brand = 'Brand#11' AND p_size < 10"
+    weights = "(VALUES ('AIR', 1), ('MAIL', 2)) AS v(m, weight)"
+    weighted = "SELECT count(*) AS n, sum(weight * l_extendedprice) AS s, sum(s_acctbal) AS a FROM"
+    named = "(SELECT c_name AS name FROM customer WHERE c_nationkey < 5) AS f"
     out = {
         "two tables": {
             "comma": f"{lines} lineitem, orders WHERE l_orderkey = o_orderkey AND {early}",
@@ -78,6 +82,23 @@ def questions() -> dict[str, dict[str, str]]:
         "two sides and one condition": {
             order: f"{lines} {tables} WHERE l_partkey = p_partkey AND l_suppkey = s_suppkey AND p_name LIKE '%green%'"
             for order, tables in (("large first", "lineitem, part, supplier"), ("small first", "supplier, part, lineitem"))
+        },
+        "a join by a text": {
+            "by number": f"{last} orders JOIN customer ON o_custkey = c_custkey WHERE c_nationkey < 5",
+            "text above number": f"{last} orders JOIN customer ON o_custkey = c_custkey JOIN {named} ON c_name = name",
+            "text below number": f"{last} orders JOIN (SELECT c_custkey FROM customer JOIN {named} ON c_name = name) AS c ON o_custkey = c_custkey",
+            "text, number, text": f"{last} orders JOIN customer ON o_custkey = c_custkey JOIN {named} ON c_name = name JOIN nation ON c_nationkey = n_nationkey "
+                                  "JOIN (SELECT n_name AS again FROM nation) AS m ON n_name = again",
+            "IN by text": f"{last} orders JOIN customer ON o_custkey = c_custkey WHERE c_name IN (SELECT name FROM {named})",
+        },
+        # The values of both small tables are used. If a query only asks for a partner, the engine does not join at all.
+        "a join by a text and one by a number": {
+            "conditions": "SELECT count(*) AS n, sum(CASE l_shipmode WHEN 'AIR' THEN 1 ELSE 2 END * l_extendedprice) AS s, sum(s_acctbal) AS a FROM lineitem JOIN supplier ON l_suppkey = s_suppkey "
+                          "WHERE s_nationkey = 3 AND l_shipmode IN ('AIR', 'MAIL')",
+            "number first": f"{weighted} lineitem JOIN supplier ON l_suppkey = s_suppkey JOIN {weights} ON l_shipmode = m WHERE s_nationkey = 3",
+            "text first": f"{weighted} lineitem JOIN {weights} ON l_shipmode = m JOIN supplier ON l_suppkey = s_suppkey WHERE s_nationkey = 3",
+            "small ones first": f"{weighted} {weights}, supplier, lineitem WHERE l_shipmode = m AND l_suppkey = s_suppkey AND s_nationkey = 3",
+            "subquery": f"{weighted} (SELECT * FROM lineitem JOIN supplier ON l_suppkey = s_suppkey WHERE s_nationkey = 3) AS x JOIN {weights} ON l_shipmode = m",
         },
         "no partner": {
             "NOT EXISTS": customers + "WHERE NOT EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey)",
@@ -253,17 +274,28 @@ class Releases:
     """Both releases, each in a process of its own, over the tables in one form."""
 
     def __init__(self, pythons: tuple[str, str], folder: pathlib.Path, threads: int):
-        self.sides = [subprocess.Popen([python, "-I", __file__, "work", str(folder), str(threads)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for python in pythons]
+        self.commands = [[python, "-I", __file__, "work", str(folder), str(threads)] for python in pythons]
+        self.sides = [subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for command in self.commands]
         self.names = [json.loads(side.stdout.readline()) for side in self.sides]
 
-    def ask(self, sql: str) -> tuple[list, list]:
-        """The runs of both releases and their errors, if any. Up to three tries until the new one is not slower."""
+    def run(self, at: int, sql: str) -> tuple[list, str | None]:
+        """The runs of one release and its error, if any. If its process ends, that is one, and a new process takes its place."""
+        side = self.sides[at]
+        print(json.dumps(sql), file=side.stdin, flush=True)
+        if line := side.stdout.readline():
+            return tuple(json.loads(line))
+        code = side.wait()
+        self.sides[at] = subprocess.Popen(self.commands[at], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.sides[at].stdout.readline()
+        return [], f"the process ended with {code}"
+
+    def ask(self, sql: str) -> tuple[tuple[list, list], list]:
+        """The runs of both releases and their errors. Up to three tries until the new one is not slower."""
         runs: tuple[list, list] = ([], [])
         errors = [None, None]
         for attempt in range(3):  # Chance does not strike the same side three times.
             for at in (0, 1) if attempt % 2 == 0 else (1, 0):
-                print(json.dumps(sql), file=self.sides[at].stdin, flush=True)
-                more, errors[at] = json.loads(self.sides[at].stdout.readline())
+                more, errors[at] = self.run(at, sql)
                 runs[at].extend(more)
             if any(errors) or not slower(*runs):
                 break
