@@ -97,13 +97,17 @@ endif()
 # Code for what only some queries have, such as a MERGE, an UNNEST or a program in Sancho. It runs once for each of them and is
 # compiled for size. A file belongs here if simple queries never reach it, and if it has no loop over rows and uses no inline
 # function of ours that such loops elsewhere use. The linker keeps only one copy of that for all, and it could be the slow one.
+# In src/sql that is the rule: a new file there is found and compiled for size, unless it is named here because each simple
+# query is planned with it or because it has a loop over rows.
+set(quixote_sql_for_speed
+  src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
+  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/table_functions.cc)
+file(GLOB quixote_sql_for_size CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src/sql/*.cc")
+list(REMOVE_ITEM quixote_sql_for_size ${quixote_sql_for_speed})
 set(quixote_compiled_for_size
   src/composed_reductions.cc src/struct_fields.cc src/entry_values.cc src/late_overflow.cc src/semi_joins.cc src/join_conditions.cc
   src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
-  src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
-  src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
-  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
-  src/sql/functions_catalog.cc src/sql/information_schema.cc
+  ${quixote_sql_for_size}
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/publish_file.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
@@ -116,8 +120,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/nested_text.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/column_range.cc
-  src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/decorrelate.cc src/sql/diagnostics.cc src/sql/planner.cc src/sql/rewrite.cc src/sql/series.cc src/sql/summarize.cc src/sql/table_functions.cc
+  ${quixote_sql_for_speed}
   # Last, because most linkers keep the first copy.
   ${quixote_compiled_for_size})
 add_library(Quixote::core ALIAS quixote_core)

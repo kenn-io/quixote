@@ -74,7 +74,8 @@ void AnyContextDecidesAlike() {
     auto [runtime, order] = ChosenOrder::Make({2, 1, 512 << 20});
     Session session(runtime, 384 << 20);
     session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<TwoFrequentKeys>(options))));
-    auto stream = session.Sql("SELECT k, count(*) AS n FROM t" + where + " GROUP BY k").Stream({.max_contexts = 2, .profile = true});
+    // With a second aggregate, the keys go into a hash table and not into an array.
+    auto stream = session.Sql("SELECT k, count(*) AS n, max(k) AS m FROM t" + where + " GROUP BY k").Stream({.max_contexts = 2, .profile = true});
     order->TakeAll(stream);
     PartitionedGroupingActivationGroups() = 0;
     return MadePartitions(stream.profile());
