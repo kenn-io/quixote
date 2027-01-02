@@ -72,7 +72,7 @@ struct Outcome {
 
 // Of this file, or of the one with this path.
 Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const std::function<Query(Query)>& above, uint64_t ahead = 200,
-            const std::filesystem::path& path = {}) {
+            const std::filesystem::path& path = {}, size_t contexts = 4) {
   ReadAheadSettings().query_bytes = 1 << 20;
   ReadAheadSettings().ahead_bytes = ahead;
   auto runtime = MakeTestRuntime({1, 1, 256 << 20});  // The contexts take turns in the same order each time.
@@ -83,7 +83,7 @@ Outcome Ask(const std::shared_ptr<const Bytes>& file, size_t available, const st
     const auto ledger = RuntimeAccess::Ledger(RuntimeAccess::Bind(session));
     const auto plan = path.empty() ? parquet_scan::MakeScan(in_memory, ledger, {}, kPage / 2)
                                    : parquet_scan::MakeScan(std::vector<parquet_scan::ScanFile>{{.path = path.string()}}, ledger, {}, kPage / 2);
-    auto stream = above(QueryAccess::Make(session, std::make_shared<Input>(plan))).Stream({.max_contexts = 4, .profile = true});
+    auto stream = above(QueryAccess::Make(session, std::make_shared<Input>(plan))).Stream({.max_contexts = contexts, .profile = true});
     out.cells.resize(stream.schema().fields.size());
     while (const auto batch = stream.Next())
       for (size_t c = 0; c < out.cells.size(); ++c) Append(out.cells[c], *batch, c);
@@ -302,6 +302,17 @@ void EmptyPages(bool version_2) {
 }
 }  // namespace
 
+// Three row groups for five or eight contexts. So that all of them end together, more parts are needed than one or two of each. But if the pages
+// are not in memory, a reader for each part would walk to them, so there are as many as without that.
+void MorePartsOnlyInMemory(const KindRows& rows, const PageLayout& layout) {
+  const auto file = MakeFile(rows.columns, layout);
+  for (const auto& [contexts, usual] : {std::pair<size_t, int64_t>{5, 0}, {8, 6}}) {
+    const auto in_memory = Ask(file, SIZE_MAX, kAll, 1 << 20, {}, contexts), elsewhere = Ask(file, 0, kAll, 1 << 20, {}, contexts);
+    CHECK(in_memory == elsewhere && in_memory.error.empty());
+    CHECK(in_memory.parts > std::max<int64_t>(3, usual) && elsewhere.parts == usual);
+  }
+}
+
 int main() {
   for (const bool other : {false, true}) {
     const auto rows = ShortPages(other, 5 + other);
@@ -323,6 +334,7 @@ int main() {
   std::vector<PageColumn> few;
   for (const size_t c : {0, 1, 12, 25, 40}) few.push_back(std::move(rows.columns[c]));
   rows.columns = std::move(few);
+  RUN(MorePartsOnlyInMemory(ShortPages(false, 9), {.group_rows = kGroup, .page_rows = kPage, .page_counts = true}));
   RUN(DamagedPages(rows, {.group_rows = kGroup, .page_rows = kPage, .page_counts = true}));
   for (auto& column : rows.columns) column.page_rows = kPage;
   RUN(WrongRows(rows, false));

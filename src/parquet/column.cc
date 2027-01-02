@@ -522,9 +522,11 @@ int32_t PageLevels::Decode(const Page& page, std::span<const uint8_t> bytes, boo
   };
   read(repetitions, max_rep, page.repetition_bytes, page.repetition_encoding);
   read(definitions, max_def, page.definition_bytes, page.definition_encoding);
-  if (v2 && (std::ranges::count(repetitions, 0) != page.num_rows ||
-             std::ranges::count(definitions, max_def) != page.num_values - page.num_nulls ||
-             (!repetitions.empty() && repetitions.front() != 0)))
+  // Until version 12, Arrow wrote the number of items for that of the rows, and such a page can begin inside of a row. It took the NULLs
+  // from the statistics, and wrote that there are none if it made no statistics. So these two say nothing, and the levels decide.
+  const bool knows_rows = page.num_rows != page.num_values, knows_nulls = page.num_nulls != 0;
+  if (v2 && ((knows_rows && (std::ranges::count(repetitions, 0) != page.num_rows || (!repetitions.empty() && repetitions.front() != 0))) ||
+             (knows_nulls && std::ranges::count(definitions, max_def) != page.num_values - page.num_nulls)))
     Invalid("Parquet V2 row or null count disagrees with levels");
   return static_cast<int32_t>(size - bytes.size());
 }
@@ -649,6 +651,10 @@ void ColumnReader::FinishPage(Page page) {
   }
   seen_data_ = true;
   page_left_ = page.num_values;
+  // How many values there are by the header, or -1 if it does not say so. That there is no NULL can also mean that nobody has counted
+  // them, see PageLevels::Decode().
+  const int32_t stated = v2 && (page.num_nulls || !nullable_) ? page.num_values - page.num_nulls : -1;
+  const auto disagrees = [&](uint32_t present) { return stated >= 0 && present != uint32_t(stated); };
   bool packed_levels = false;
   if (page_levels_) {
     levels_bytes = page_levels_->Decode(page, {data, page_.size()}, v2);
@@ -687,7 +693,7 @@ void ColumnReader::FinishPage(Page page) {
       Invalid("unexpected Parquet Boolean levels");
     boolean_rle_ = page.encoding == format::Encoding::RLE;
     boolean_offset_ = 0;
-    expected_booleans_ = v2 ? page.num_values - page.num_nulls : -1;
+    expected_booleans_ = stated;
     borrowed_ = false;
     plain_bytes_ = bytes - levels_bytes;
     if (page.encoding == format::Encoding::PLAIN) {
@@ -741,7 +747,7 @@ void ColumnReader::FinishPage(Page page) {
       throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet encoding of values with a fixed length");
     }
     if (decoded.size()) values = {reinterpret_cast<const uint8_t*>(decoded.data()), decoded.size()};
-    if (!fills_page() || (v2 && present != uint32_t(page.num_values - page.num_nulls)))
+    if (!fills_page() || disagrees(present))
       Invalid("the values of a Parquet page do not fit its size");
     const auto each = sizeof(uint32_t) + physical_.fixed_length();
     if (present) replace(present, each, [&](std::byte* dest) { AddLengths(values, dest); });
@@ -759,8 +765,7 @@ void ColumnReader::FinishPage(Page page) {
     borrowed_ = false;
     if (page.encoding == format::Encoding::DELTA_LENGTH_BYTE_ARRAY) {
       delta_.Reset(values, 32, page.num_values);
-      if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
-        Invalid("Parquet delta count disagrees with V2 null count");
+      if (disagrees(delta_.remaining())) Invalid("Parquet delta count disagrees with V2 null count");
       delta_strings_ = delta_.End();
       return;
     }
@@ -776,8 +781,7 @@ void ColumnReader::FinishPage(Page page) {
     case format::Encoding::BYTE_STREAM_SPLIT: {
       const auto present = CountPresent(page_left_);
       plain_bytes_ = bytes - levels_bytes;
-      if ((v2 && present != page.num_values - page.num_nulls) ||
-          uint64_t(present) * width != static_cast<uint32_t>(plain_bytes_))
+      if (disagrees(present) || uint64_t(present) * width != static_cast<uint32_t>(plain_bytes_))
         Invalid("Parquet BYTE_STREAM_SPLIT size disagrees with definition levels");
       plain_ = data + levels_bytes;
       if (!present) break;
@@ -788,8 +792,7 @@ void ColumnReader::FinishPage(Page page) {
       if ((type_.is_floating() && !physical_.integers) || encoding_.big_endian || physical_.stored_big_endian || width > 8)
         Invalid("Parquet delta encoding requires integer storage");
       delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, static_cast<unsigned>(width * 8), page.num_values);
-      if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
-        Invalid("Parquet delta count disagrees with V2 null count");
+      if (disagrees(delta_.remaining())) Invalid("Parquet delta count disagrees with V2 null count");
       delta_active_ = true;
       break;
     case format::Encoding::PLAIN:

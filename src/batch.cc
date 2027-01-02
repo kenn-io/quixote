@@ -246,6 +246,17 @@ bool HasRequiredBitmap(const Field& f, const Column& c) {
   return false;
 }
 
+bool AllSet(const uint8_t* bits, uint64_t begin, uint64_t end) {
+  for (; begin < end && begin % 8; ++begin) if (!bits::GetBit(bits, begin)) return false;
+  for (; end - begin >= 64; begin += 64) {
+    uint64_t word;
+    std::memcpy(&word, bits + begin / 8, sizeof word);
+    if (word != UINT64_MAX) return false;
+  }
+  for (; begin < end; ++begin) if (!bits::GetBit(bits, begin)) return false;
+  return true;
+}
+
 // Validate required fields only on ranges visible through every ancestor.
 void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t count) {
   if (!count || !HasRequiredBitmap(f, c)) return;
@@ -261,18 +272,9 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
     }
   };
   if (!c.children || !f.type.is_nested()) {
-    // Nothing below depends on where a null is, so 64 rows take one step.
-    const auto* bits = reinterpret_cast<const uint8_t*>(c.validity.data());
-    auto row = start;
-    bool valid = true;
-    for (; row < end && row % 8; ++row) valid &= bits::GetBit(bits, row);
-    for (; end - row >= 64; row += 64) {
-      uint64_t word;
-      std::memcpy(&word, bits + row / 8, sizeof word);
-      valid &= word == UINT64_MAX;
-    }
-    for (; row < end; ++row) valid &= bits::GetBit(bits, row);
-    if (!valid) throw EngineError(ErrorCode::Invalid, "non-nullable field contains nulls");
+    // Nothing below depends on where a null is.
+    if (!AllSet(reinterpret_cast<const uint8_t*>(c.validity.data()), start, end))
+      throw EngineError(ErrorCode::Invalid, "non-nullable field contains nulls");
     return;
   }
   uint64_t begin = start;
@@ -883,6 +885,48 @@ Table WithSchema(const Table& table, const Schema& schema) {
     } while (first < batch.num_rows());
   }
   return MakeTable(schema, {}, std::move(batches));
+}
+
+void DropIdleBits(std::span<Column> columns, uint64_t rows) {
+  for (auto& column : columns)
+    if (column.validity.size() && AllSet(reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset, column.offset + rows))
+      column.validity = {};
+}
+
+Table WithoutIdleBits(const std::shared_ptr<MemoryLedger>& ledger, const Table& table) {
+  const auto with_bits = [](std::span<const Column> columns) {
+    return std::ranges::count_if(columns, [](const auto& column) { return column.validity.size() != 0; });
+  };
+  const auto batches = table.batches();
+  std::vector<std::pair<size_t, std::vector<Column>>> changed;
+  for (size_t b = 0; b < batches.size(); ++b) {
+    const auto before = Columns(batches[b]);
+    if (!with_bits(before)) continue;
+    std::vector<Column> columns(before.begin(), before.end());
+    DropIdleBits(columns, batches[b].num_rows());
+    if (with_bits(columns) != with_bits(before)) changed.emplace_back(b, std::move(columns));
+  }
+  if (changed.empty()) return table;
+  // A query that comes meanwhile can wait for what this does not need in the end.
+  struct Notice {
+    MemoryLedger& ledger;
+    ~Notice() { ledger.NotifyRelease(); }
+  } const after_the_budget{*ledger};
+  const auto described = Add(sizeof(BatchData), Add(SchemaBytes(table.schema()), CheckedSize(table.schema().fields.size() + 1, sizeof(Column))));
+  const auto runtime = ledger->observer.lock();
+  const auto budget = runtime ? runtime->TryReserve(Add(CheckedSize(changed.size() + 1, Add(described, 1024)), CheckedSize(batches.size(), sizeof(Batch)))) : nullptr;
+  if (!budget) return table;
+  try {
+    const auto resource = std::make_shared<BudgetResource>(budget);
+    std::pmr::vector<Batch> out(batches.begin(), batches.end(), resource.get());
+    for (const auto& [b, columns] : changed) out[b] = MakeUncheckedBatch(budget, table.schema(), batches[b].num_rows(), columns);
+    auto result = MakeTable(table.schema(), resource, std::move(out));
+    ExportTableBuffers(result);
+    return result;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return table;
+  }
 }
 
 uint64_t ExportTableBuffers(const Table& table) {

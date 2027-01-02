@@ -438,8 +438,8 @@ detail::FileScanOptions OptionsOf(const TableRefAst& ref) {
   for (size_t i = PathArguments(ref).size(), first = i; i < ref.func_args.size(); ++i) {
     const auto& [name, pos] = ref.arg_names[i];
     const auto option = detail::FoldAscii(name);
-    if (option != "binary_as_string" && option != "filename" && option != "union_by_name")
-      Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string, filename, union_by_name");
+    if (option != "binary_as_string" && option != "filename" && option != "hive_partitioning" && option != "union_by_name")
+      Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string, filename, hive_partitioning, union_by_name");
     for (size_t before = first; before < i; ++before)
       if (detail::FoldAscii(ref.arg_names[before].text) == option) Fail(pos, "read_parquet gets '" + option + "' twice");
     const auto& value = ref.func_args[i];
@@ -454,7 +454,7 @@ detail::FileScanOptions OptionsOf(const TableRefAst& ref) {
       continue;
     }
     if (value.kind != ExprKind::Boolean) Fail(value.pos, option + " is TRUE or FALSE");
-    (option == "union_by_name" ? options.union_by_name : options.binary_as_string) = value.flag;
+    (option == "union_by_name" ? options.union_by_name : option == "hive_partitioning" ? options.hive_partitioning : options.binary_as_string) = value.flag;
   }
   return options;
 }
@@ -6720,7 +6720,10 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       detail::ThrowCancelled();
     }
     Table table = running.Finish();
-    if (stored) SettleEntries(table);
+    if (stored) {
+      SettleEntries(table);
+      table = detail::WithoutIdleBits(detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)), table);
+    }
     error_stands = false;
     run.held += running.HandedOver();
     return table;

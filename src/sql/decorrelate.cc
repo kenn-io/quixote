@@ -1315,6 +1315,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT
     case Op::ListOrder:
     case Op::ListFlatten:
     case Op::ListMeet:
+    case Op::ListVector:
     case Op::ListZip:
     case Op::StructPack:
     case Op::Add:
@@ -2992,6 +2993,48 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
   return false;
 }
 
+// A name or a number as in the query, or three dots for anything longer.
+std::string WrittenAs(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Number) return ast.text;
+  if (ast.kind == ExprKind::Unary && ast.text == "-" && ast.args[0].kind == ExprKind::Number) return "-" + ast.args[0].text;
+  if (ast.kind != ExprKind::Column) return "...";
+  const auto name = [](const std::string& text) {
+    const bool plain = std::ranges::all_of(text, [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+    return plain ? text : '"' + text + '"';
+  };
+  return (ast.qualifier.empty() ? "" : name(ast.qualifier) + ".") + name(ast.text);
+}
+
+// Refuses to compare a column of texts with numbers, such as the `month` of a folder month=05: nobody can say whether '05' is meant as a
+// text or as a number. The error has the comparison of the query as it would be for numbers. `first` is the value of the first operand
+// of `ast`, and `others` are the values of the others.
+QUIXOTE_OWN_FRAME void RefuseTextBesideNumber(const ExprAst& ast, const BoundVal& first, std::span<const BoundVal> others) {
+  const auto is_text = [&](size_t i, const BoundVal& value) {
+    return ast.args[i].kind == ExprKind::Column && ast.args[i].physical.empty() && !value.is_untyped_null && value.type.is_text();
+  };
+  const auto is_number = [](const BoundVal& value) { return !value.is_untyped_null && IsNumeric(value.type); };
+  const auto refuse = [&](size_t i, std::span<const BoundVal> numbers, const std::string& before, const std::string& after) {
+    const bool whole = std::ranges::all_of(numbers, [&](const BoundVal& value) { return !is_number(value) || value.type.integer_bits(); });
+    const auto name = WrittenAs(ast.args[i]);
+    const auto other = i ? first.type : std::ranges::find_if(numbers, is_number)->type;
+    Fail(ast.pos,
+         "incompatible SQL types: " + (i ? other : first.type).ToString() + " and " + (i ? others[0].type : other).ToString() + ". " + name +
+             " is a text; to compare it as a number, write " + before + "CAST(" + name + " AS " +
+             (whole ? "BIGINT" : "DOUBLE") + ")" + after,
+         ErrorCode::Type);
+  };
+  if (is_text(0, first) && std::ranges::any_of(others, is_number)) {
+    if (ast.kind == ExprKind::InList) {
+      std::string list;
+      for (size_t i = 1; i < ast.args.size() && i < 10; ++i) list += (i == 1 ? "" : ", ") + (i == 9 ? "..." : WrittenAs(ast.args[i]));
+      refuse(0, others, "", (ast.flag ? " NOT IN (" : " IN (") + list + ")");
+    }
+    if (ast.kind == ExprKind::Between) refuse(0, others, "", std::string(ast.flag ? " NOT BETWEEN " : " BETWEEN ") + (ast.flag2 ? "SYMMETRIC " : "") + WrittenAs(ast.args[1]) + " AND " + WrittenAs(ast.args[2]));
+    refuse(0, others, "", " " + ast.text + " " + WrittenAs(ast.args[1]));
+  }
+  if (others.size() == 1 && is_number(first) && is_text(1, others[0])) refuse(1, {&first, 1}, WrittenAs(ast.args[0]) + " " + ast.text + " ", "");
+}
+
 // Infers a comparison type across a probe and candidate list independently of candidate order,
 // so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
 // Returns nullopt when exact mixed-scale Decimal128 comparison is needed (no 38-digit common decimal).
@@ -3783,6 +3826,68 @@ std::optional<BoundVal> BindListOrder(PlannerState& st, const std::string& fn, c
   return BoundVal{std::move(ordered), list.type, false, nullptr, {}, list.has_param, list.untyped_parts};
 }
 
+// Vector inner product, distance, cosine similarity/distance, and L2 norm on numeric lists.
+std::optional<BoundVal> BindListVector(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                       const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                       std::vector<WindowBinding>* windows) {
+  const auto match = [&](std::string_view suffix) {
+    return (fn.starts_with("list_") && fn.substr(5) == suffix) ||
+           (fn.starts_with("array_") && fn.substr(6) == suffix);
+  };
+  std::optional<detail::ListVectorOp> op;
+  if (match("inner_product") || match("dot_product")) op = detail::kVecInnerProduct;
+  else if (match("negative_inner_product") || match("negative_dot_product")) op = detail::kVecNegativeInnerProduct;
+  else if (match("cosine_similarity")) op = detail::kVecCosineSimilarity;
+  else if (match("cosine_distance")) op = detail::kVecCosineDistance;
+  else if (match("distance")) op = detail::kVecDistance;
+  else if (match("norm")) op = detail::kVecNorm;
+  if (!op) return std::nullopt;
+
+  const bool unary = (*op == detail::kVecNorm);
+  const size_t expected = unary ? 1 : 2;
+  if (ast.args.size() != expected) {
+    Fail(ast.pos, fn + (unary ? " requires 1 list" : " requires 2 lists"));
+  }
+
+  std::vector<BoundVal> lists;
+  lists.reserve(expected);
+  bool has_double = false;
+  bool has_float = false;
+  bool has_param = false;
+  for (size_t i = 0; i < expected; ++i) {
+    auto arg = BindExpr(st, ast.args[i], cols, group_env, windows);
+    has_param = has_param || arg.has_param;
+    if (!arg.is_untyped_null) {
+      if (!arg.type.is_list()) Fail(ast.args[i].pos, fn + " requires a list, got " + arg.type.ToString(), ErrorCode::Type);
+      const bool open_elem = HasNoType(PartOf(arg.untyped_parts, ""));
+      if (!open_elem) {
+        const auto& item = arg.type.value_field().type;
+        if (!IsNumeric(item)) Fail(ast.args[i].pos, fn + " requires a list of numbers, got " + arg.type.ToString(), ErrorCode::Type);
+        if (item == Type::Float64) has_double = true;
+        else if (item == Type::Float32) has_float = true;
+      }
+    }
+    lists.push_back(std::move(arg));
+  }
+
+  // Matches DuckDB: FLOAT[] stays FLOAT (including with integer/decimal/empty/NULL literals),
+  // DOUBLE[] promotes to DOUBLE, and integer/decimal/empty/NULL-only calls use DOUBLE.
+  const Type target = has_double ? Type::Float64 : has_float ? Type::Float32 : Type::Float64;
+  for (size_t i = 0; i < expected; ++i) {
+    const auto pos = ast.args[i].pos;
+    if (lists[i].is_untyped_null) {
+      lists[i] = CoerceTo(st, std::move(lists[i]), Type::List(target), pos);
+    } else if (HasNoType(PartOf(lists[i].untyped_parts, "")) || lists[i].type.value_field().type != target) {
+      const Type dst = lists[i].type.offset_width() == 8 ? Type::LargeList(target) : Type::List(target);
+      lists[i] = CastTo(st, std::move(lists[i]), dst, pos, false);
+    }
+  }
+
+  auto expr = unary ? detail::ExprAccess::ListVector(std::move(lists[0].expr), *op)
+                    : detail::ExprAccess::ListVector(std::move(lists[0].expr), std::move(lists[1].expr), *op);
+  return BoundVal{std::move(expr), target, false, nullptr, {}, has_param};
+}
+
 // list_zip(a, b, ...): the first elements of all lists in one struct, then the second ones, and so on.
 BoundVal BindListZip(PlannerState& st, const std::string& fn, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                      GroupEnv* group_env, std::vector<WindowBinding>* windows) {
@@ -4306,6 +4411,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       // Comparisons
       if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
+      if (!op.starts_with("is_")) RefuseTextBesideNumber(ast, l, {&r, 1});
       NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
@@ -4351,6 +4457,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
       CompareAsSeconds(st, std::array{&ops[0], &ops[1], &ops[2]}, ast.pos);
+      RefuseTextBesideNumber(ast, ops[0], std::span(ops).subspan(1));
       NarrowComparisonLiterals(ops[0], std::span(ops).subspan(1));
       // As in DuckDB, a quoted bound takes the common type of the other typed operands:
       // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
@@ -4495,6 +4602,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr res = ticks->In();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
+      RefuseTextBesideNumber(ast, probe, items);
       Expr res = IsOneOf(st, std::move(probe), std::move(items), ast.pos);
       return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
     }();
@@ -5415,6 +5523,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (auto series = BindSeriesList(st, fn, ast, cols, group_env, windows)) return std::move(*series);
       if (auto value = BindListAggregate(st, fn, ast, cols, group_env, windows)) return std::move(*value);
       if (auto value = BindListOrder(st, fn, ast, cols, group_env, windows)) return std::move(*value);
+      if (auto value = BindListVector(st, fn, ast, cols, group_env, windows)) return std::move(*value);
       if (fn == "list_zip" || fn == "array_zip") return BindListZip(st, fn, ast, cols, group_env, windows);
       if (fn == "list_concat" || fn == "list_cat" || fn == "array_concat" || fn == "array_cat") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, fn + " requires at least 1 argument");

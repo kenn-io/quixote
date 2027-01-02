@@ -217,6 +217,7 @@ enum class Op {
   ListOrder,     // the same elements in another order, or each value once, as the ListOrders in `value` say
   ListFlatten,   // the elements of the lists in a list
   ListMeet,      // of two lists: whether they share a value and the like, see ListsMeet
+  ListVector,    // inner product, distance, cosine similarity/distance, or L2 norm on numeric lists, see ListVectorOp
   ListZip,       // the first elements of all lists in one struct, then the second ones; to the end of the shortest list if `value` is 1
   MapEntries,    // a map as a list of structs
   // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
@@ -243,6 +244,15 @@ enum ListsMeet : int64_t {
   kFirstHasAny,  // whether the first list has any value of the second one
   kFirstHasAll,  // or all of them
   kListsShare,   // the values that both have, once each, in the order of the first one
+};
+// The value of an Op::ListVector.
+enum ListVectorOp : int64_t {
+  kVecInnerProduct,
+  kVecNegativeInnerProduct,
+  kVecCosineSimilarity,
+  kVecCosineDistance,
+  kVecDistance,
+  kVecNorm,
 };
 inline bool IsLeaf(Op op) { return op <= Op::TypedNull; }
 // Whether the value is a number of digits after the point, to which it rounds. A negative one counts those before it.
@@ -504,6 +514,8 @@ struct ExprAccess {
   static Expr ListOrder(Expr list, int64_t orders) { return Make({Op::ListOrder, {}, orders, {}, list.node_}); }
   static Expr ListFlatten(Expr lists) { return Make({Op::ListFlatten, {}, 0, {}, lists.node_}); }
   static Expr ListMeet(Expr first, Expr second, ListsMeet how) { return Make({Op::ListMeet, {}, how, {}, first.node_, second.node_}); }
+  static Expr ListVector(Expr first, Expr second, ListVectorOp how) { return Make({Op::ListVector, {}, how, {}, first.node_, second.node_}); }
+  static Expr ListVector(Expr first, ListVectorOp how) { return Make({Op::ListVector, {}, how, {}, first.node_}); }
   // Each list has the name that its elements get as a field.
   static Expr ListZip(std::vector<std::pair<std::string, Expr>> lists, bool to_shortest);
   static Expr MapEntries(Expr map) { return Make({Op::MapEntries, {}, 0, {}, map.node_}); }
@@ -819,6 +831,7 @@ struct ScanProjection {
   // The consumer takes no more than this many of the rows that pass the filter, the first ones in the order of the file. The
   // scan may skip those behind them.
   uint64_t wanted_rows = UINT64_MAX;
+  bool stops_early = false;  // A limit follows, and nobody knows how many rows of the file it needs, as behind a join.
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

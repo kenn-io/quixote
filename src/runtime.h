@@ -102,6 +102,7 @@ struct PollLease {
   };
   explicit PollLease(std::weak_ptr<QueryState> q) noexcept : query(std::move(q)) {}
   static SourceWake MakeWake(std::shared_ptr<PollLease> lease) noexcept;
+  bool IsDone() const noexcept { return state.load(std::memory_order_acquire) == kDone; }
   std::weak_ptr<QueryState> query;
   std::atomic<uint8_t> state{kInPoll};
   std::atomic<bool> woken{false};
@@ -110,6 +111,9 @@ struct PollLease {
 // Retires a PollLease on stage stop or cancellation. If the lease was in kWaiting,
 // releases its external wait registration on the query. Safe to call multiple times or with null.
 void RetirePollLease(const std::shared_ptr<PollLease>& lease) noexcept;
+
+// RetirePollLease() calls this as the first thing, if a test sets it: a thread can stand still there.
+inline constinit void (*before_retire)() noexcept = nullptr;
 
 // Each QueryState::Wake() calls this as the last thing, if a test sets it.
 inline constinit void (*after_wake)() noexcept = nullptr;
