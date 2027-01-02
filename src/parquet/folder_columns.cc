@@ -17,6 +17,8 @@ namespace {
 // Hive and all others write a missing value like this.
 constexpr std::string_view kMissing = "__HIVE_DEFAULT_PARTITION__";
 
+[[noreturn]] void Fail(const std::string& what) { throw EngineError(ErrorCode::Invalid, what); }
+
 // %C3%A3 stands for two bytes. If the result is no text, the folder was not written that way.
 std::string WithoutPercents(std::string_view written) {
   std::string text;
@@ -30,8 +32,13 @@ std::string WithoutPercents(std::string_view written) {
       text += written[i];
     }
   }
-  const bool valid = ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()) && text.find('\0') == std::string::npos;
-  return valid ? text : std::string(written);
+  const auto valid = [](std::string_view s) { return ValidUtf8(reinterpret_cast<const uint8_t*>(s.data()), s.size()) && s.find('\0') == s.npos; };
+  if (valid(text)) return text;
+  if (valid(written)) return std::string(written);
+  // Linux takes any bytes as a name.
+  text.clear();
+  for (const char c : written) text += static_cast<unsigned char>(c) < 0x80 ? c : '?';
+  Fail("hive_partitioning: a folder has the name or value '" + text + "', where the signs shown as ? are not valid UTF-8");
 }
 
 struct Part {
@@ -82,7 +89,6 @@ std::optional<int32_t> DayOf(std::string_view text) {
   return static_cast<int32_t>(std::chrono::sys_days(date).time_since_epoch().count());
 }
 
-[[noreturn]] void Fail(const std::string& what) { throw EngineError(ErrorCode::Invalid, what); }
 }  // namespace
 
 FolderColumns ColumnsOfFolders(std::span<const std::string_view> paths, bool union_by_name) {

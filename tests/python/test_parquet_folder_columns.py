@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """`hive_partitioning`: each folder such as `year=2024` in the path of a file is a column."""
 import datetime as dt
+import os
+import sys
 
 import pytest
 
@@ -77,6 +79,17 @@ def test_types_over_all_files(session, put, folders, kind, values):
     found = ask(session, f"SELECT k FROM {read(files)} ORDER BY nr")
     assert str(found.schema.field("k").type) == kind
     assert found["k"].to_pylist() == (folders if values is None else values)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux takes any bytes as a name")
+def test_a_folder_that_is_no_text(session, tmp_path):
+    folder = os.fsencode(tmp_path) + b"/k=a\xff"
+    os.mkdir(folder)
+    pq.write_table(pa.table({"x": [1]}), tmp_path / "a.parquet")
+    os.rename(tmp_path / "a.parquet", folder + b"/a.parquet")
+    assert ask(session, f"SELECT x FROM '{tmp_path}/**/*.parquet'").num_rows == 1
+    with pytest.raises(ValueError, match=r"a folder has the name or value 'a\?', where the signs shown as \? are not valid UTF-8"):
+        session.sql(f"SELECT x FROM {read(f'{tmp_path}/**/*.parquet')}")
 
 
 def test_what_is_no_column(session, put):
