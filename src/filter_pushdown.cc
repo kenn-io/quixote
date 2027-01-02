@@ -298,8 +298,8 @@ bool DoesNothing(const BoundPlan& stage) {
 
 class Pusher {
  public:
-  // `fails` tells that a value below a condition can fail.
-  explicit Pusher(bool fails, Asked asked = {}) : fails_(fails), asked_(std::move(asked)) {}
+  // `fails` tells that a value below a condition can fail, and `copies` whether a grouping has so many rows that a copy of a condition can pay.
+  explicit Pusher(bool fails, Asked asked = {}, bool copies = true) : fails_(fails), copies_(copies), asked_(std::move(asked)) {}
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false).part; }
 
   // What the conditions on the left rows of a join say about its right rows. Those that fail it have keys that no left row has.
@@ -508,7 +508,7 @@ class Pusher {
     }
     Placed out{{std::move(input), part.plan}, {}};
     for (size_t o = 0; o < above; ++o) out.tested.push_back(origins[o].tested);
-    if (Computes(*stages.back().plan)) {
+    if (copies_ && Computes(*stages.back().plan)) {
       auto own = stages.back().plan->predicates;
       auto& more = stages.back().more.first;
       own.insert(own.end(), more.begin(), more.end());
@@ -818,7 +818,7 @@ class Pusher {
 
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
   std::unordered_map<const SharedResult*, Wanted> wanted_;
-  const bool fails_;
+  const bool fails_, copies_;
   Asked asked_;
   bool recursion_ = false;  // Its rounds can read any shared part, and nobody looks into them here.
 };
@@ -837,20 +837,22 @@ bool ReadsManyRows(const Input& input) {
   return rows && rows >= RowsWorthFiltering();
 }
 
-// Whether there is a grouping or a window with partitions of many rows below a condition. `tested` says that one is above this part. Most
-// plans have none, and small queries notice what it takes to look for a place for each condition.
-bool GroupsBelowCondition(const JoinChild& part, bool tested) {
+// Whether there is such a step below a condition: a grouping of many rows, or a window with partitions. `tested` says that a condition is above
+// this part. Most plans have none, and small queries notice what it takes to look for a place for each condition.
+enum class Step { Grouping, Window };
+bool IsBelowCondition(Step step, const JoinChild& part, bool tested) {
   CheckStack();
   for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
-    if (tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None || (stage->window && stage->window->partition_keys)))
-      return ReadsManyRows(*part.input);
+    // However few rows there are, or if nobody knows: to sort them takes longer than to test them.
+    if (step == Step::Window && tested && stage->window && stage->window->partition_keys) return true;
+    if (step == Step::Grouping && tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None)) return ReadsManyRows(*part.input);
     tested = tested || !stage->predicates.empty();
   }
   if (const auto* join = part.input->join.get())
-    return GroupsBelowCondition(join->left, tested || Tests(join->right.plan.get())) ||
-           GroupsBelowCondition(join->right, tested || Tests(join->left.plan.get()));
+    return IsBelowCondition(step, join->left, tested || Tests(join->right.plan.get())) ||
+           IsBelowCondition(step, join->right, tested || Tests(join->left.plan.get()));
   if (const auto* both = part.input->set_op.get())
-    return GroupsBelowCondition(both->left, tested) || GroupsBelowCondition(both->right, tested);
+    return IsBelowCondition(step, both->left, tested) || IsBelowCondition(step, both->right, tested);
   return false;
 }
 
@@ -1251,9 +1253,13 @@ void PushFiltersBelowGroupings(JoinChild& root, std::vector<SharedProducer>& pro
   Asked asked;
   const bool fails = FailsBelowCondition(root, false, asked) ||
       std::ranges::any_of(producers, [&](const auto& p) { return FailsBelowCondition({p.input, p.plan}, true, asked); });
-  if (!fails && !GroupsBelowCondition(root, false) &&
-      std::ranges::none_of(producers, [](const auto& p) { return GroupsBelowCondition({p.input, p.plan}, true); })) return;
-  Pusher pusher(fails, std::move(asked));
+  const auto below = [&](Step step) {
+    return IsBelowCondition(step, root, false) ||
+           std::ranges::any_of(producers, [&](const auto& p) { return IsBelowCondition(step, {p.input, p.plan}, true); });
+  };
+  const bool copies = fails || below(Step::Grouping);
+  if (!copies && !below(Step::Window)) return;
+  Pusher pusher(fails, std::move(asked), copies);
   root = pusher.Run(root);
   // A part comes before those that read it.
   for (auto& producer : std::views::reverse(producers)) {

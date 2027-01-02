@@ -155,9 +155,13 @@ const std::vector<Case> kCases = {
     {"SELECT n, place FROM (SELECT day, n, rank() OVER (PARTITION BY day ORDER BY n) AS place FROM " + kDaily + ") WHERE day = 5", {{8, 1}}, {1, 8}},
     {"SELECT day, place FROM (SELECT day, shop, rank() OVER (PARTITION BY day ORDER BY count(*), shop) AS place FROM sales GROUP BY day, shop) WHERE day = 5 AND place > 2",
      {{5, 3}, {5, 4}}, {4, 8}},
-    {"SELECT shop, place FROM (SELECT day, shop, count(*) AS n, row_number() OVER (PARTITION BY count(*), day ORDER BY shop) AS place FROM sales GROUP BY day, shop) WHERE n = 2 AND day = 5 AND place > 2",
-     {{2, 3}, {3, 4}}, {4, 8}},
-    {"SELECT day, n FROM (SELECT day, n, rank() OVER (PARTITION BY n ORDER BY day) AS place FROM " + kDaily + ") WHERE n = 8 AND place < 3", {{0, 8}, {1, 8}}, {25, kRows}},
+    {"SELECT shop, place FROM (SELECT day, shop, count(*) AS n, row_number() OVER (PARTITION BY count(*), day ORDER BY shop) AS place FROM sales WHERE price <> 5 GROUP BY day, shop) WHERE n = 2 AND day = 5 AND place > 2",
+     {{3, 3}}, {3, 7}},
+    {"SELECT day, n FROM (SELECT day, n, rank() OVER (PARTITION BY n ORDER BY day) AS place FROM (SELECT day, count(day) AS n FROM sales GROUP BY day)) WHERE n = 8 AND place < 3",
+     {{0, 8}, {1, 8}}, {24, kRows}},
+    // Both zeros are one partition, and a comparison says the same of both.
+    {"SELECT max(place) FROM (SELECT zero, row_number() OVER (PARTITION BY zero ORDER BY price) AS place FROM sales) WHERE zero = 0.0e0", {{200}}, {kRows, kRows}},
+    {"SELECT max(place) FROM (SELECT zero, row_number() OVER (PARTITION BY zero ORDER BY price) AS place FROM sales) WHERE zero > 0.0e0", {{null}}, {0, 0}},
     // It goes past several windows if all divide the rows by this key, and past a shared one for all readers together.
     {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY day ORDER BY price) AS a, row_number() OVER (PARTITION BY shop, day ORDER BY price DESC) AS b"
      " FROM sales) WHERE day = 5 AND a = 1 AND b = 2", {{5}}, {8, 8}},
@@ -171,6 +175,9 @@ const std::vector<Case> kCases = {
     {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY shop ORDER BY price) AS place FROM sales) WHERE day = 5 AND place = 2", {{5}}, {kRows}},
     {"SELECT price FROM (SELECT day, price, row_number() OVER (PARTITION BY day ORDER BY price) AS a, row_number() OVER (PARTITION BY shop ORDER BY price) AS b"
      " FROM sales) WHERE day = 5 AND a = 1 AND b = 2", {{5}}},
+    // atan2 tells 0.0 from -0.0. The last one of the 67 rows with 0.0 is the 199th of their partition.
+    {"SELECT count(*), max(place), min(n) FROM (SELECT zero, row_number() OVER (PARTITION BY zero ORDER BY price) AS place, count(*) OVER (PARTITION BY zero) AS n FROM sales)"
+     " WHERE atan2(zero, -1.0e0) = atan2(0.0e0, -1.0e0)", {{67, 199, 200}}, {67, kRows}},
     // The window leaves out the key that it makes of a list, and then the place of a row is the column with its number.
     {"SELECT max(price) FROM (SELECT price, row_number() OVER (PARTITION BY [day] ORDER BY price) AS place FROM sales) WHERE place = 1", {{24}}, {25, kRows}},
     {"SELECT max(place) FROM (SELECT day + 1 AS next, row_number() OVER (PARTITION BY day // 7 ORDER BY price) AS place FROM sales) WHERE next = 1", {{50}}, {8, kRows}},
@@ -213,7 +220,7 @@ const std::vector<Failure> kFailures = {
 }  // namespace
 
 int main() {
-  detail::RowsWorthFiltering() = 1;
+  const auto usual = detail::RowsWorthFiltering().exchange(1);
   int wrong = 0;
   for (const size_t threads : {1, 3}) {
     Session session(MakeTestRuntime({threads, 1, 64 << 20}), 32 << 20);
@@ -249,5 +256,12 @@ int main() {
     expect_failure("window join", sales.WindowJoin(sales, {"tenant"}, {"tenant"}, "price", "price", {Col("amount").Sum().Alias("around")}, {-50, 0})
         .GroupBy({Col("day")}, {Col("around").Max().Alias("most")}).Filter(Col("day").Equal(Lit(int64_t{5}))), "overflow");
   }
+  // For a few rows a window saves the sort as well. For a grouping it does not pay to look.
+  detail::RowsWorthFiltering() = usual;
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  session.Execute(kSales);
+  for (const auto& [sql, grouped] : std::vector<std::pair<std::string, std::vector<uint64_t>>>{
+           {"SELECT day, price FROM " + kLast + " WHERE day = 5 AND place = 1", {8}}, {"SELECT * FROM " + kDaily + " WHERE day = 5", {kRows}}})
+    CHECK(Run(session, sql).grouped == grouped);
   return wrong != 0;
 }
