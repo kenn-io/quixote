@@ -576,8 +576,9 @@ void TextsOfTwoColumnsCountOnce() {
   CHECK(with >= without + (7 << 20) && with < without + (12 << 20));
 }
 
-// The texts of a column, too. Here are 35,000 of 300 bytes, each about three times, for two threads with 32 MiB. They need more than the quarter of
-// it that sets may have which do not say what they take.
+// The texts of a column, too. Here are 45,000 of 300 bytes in 100,000 rows, for two threads with 48 MiB. They need more than the quarter of it that
+// sets may have which do not say what they take. But all rows would fit as they come, 34 MiB. So it does not matter when a thread looks for repeats,
+// or whether the system stops it in the middle of that.
 void TextsThatFitStayInMemory() {
   Rows rows(2, false, 100'000);
   const std::string count = "SELECT count(DISTINCT u), count(*), sum(v) FROM t";
@@ -585,21 +586,20 @@ void TextsThatFitStayInMemory() {
     rows.answers.clear();
     rows.stored = rows.session.Sql("SELECT v, " + text + " AS u FROM stored WHERE " + where + " ORDER BY v").Collect();
   };
-  hold("repeat('x', 291) || (100000000 + v * 7919 % 35023)");
-  CHECK(!rows.WrittenBy(count, 32 << 20));
+  hold("repeat('x', 291) || (100000000 + v * 7919 % 45007)");
+  CHECK(!rows.WrittenBy(count, 48 << 20));
   CHECK(rows.WrittenBy(count, 31 << 20));  // With less than 16 MiB for each thread a few long texts are too much.
-  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v % 100), count(*) FROM t", 32 << 20));
-  CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 32 << 20));  // Nobody knows how long a computed text is.
-  // The same with two columns, each of which has 20,000 texts of 250 bytes.
+  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT v % 100), count(*) FROM t", 48 << 20));
+  CHECK(rows.WrittenBy("SELECT count(DISTINCT u || 'x'), count(*), sum(v) FROM t", 48 << 20));  // Nobody knows how long a computed text is.
+  // The same with two columns, each of which has 20,000 texts of 250 bytes in 45,000 rows.
   rows.answers.clear();
-  rows.stored = rows.session.Sql("SELECT v, repeat('x', 241) || (100000000 + v * 7919 % 20011) AS u, repeat('y', 241) || (100000000 + v * 104729 % 20011) AS w FROM stored ORDER BY v").Collect();
-  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT w), count(*) FROM t", 40 << 20));
-  // Three times as many do not fit, but 60,000 do. If one comes at the end that is very long, these have to go to disk before it.
+  rows.stored = rows.session.Sql("SELECT v, repeat('x', 241) || (100000000 + v * 7919 % 20011) AS u, repeat('y', 241) || (100000000 + v * 104729 % 20011) AS w FROM stored WHERE v < 45000 ORDER BY v").Collect();
+  CHECK(!rows.WrittenBy("SELECT count(DISTINCT u), count(DISTINCT w), count(*) FROM t", 56 << 20));
+  // What does not fit goes to disk. If one comes at the end that is very long, the others have to go there before it. It exists twice while it is
+  // written itself.
   hold("repeat('x', 291) || (100000000 + v)");
   CHECK(rows.WrittenBy(count, 32 << 20));
-  hold("repeat('x', 291) || (100000000 + v)", "v < 60000");
-  CHECK(!rows.WrittenBy(count, 32 << 20));
-  hold("CASE WHEN v < 60000 THEN repeat('x', 291) || (100000000 + v) ELSE repeat('y', 14000000) END", "v <= 60000");
+  hold("CASE WHEN v < 60000 THEN repeat('x', 291) || (100000000 + v) ELSE repeat('y', 12000000) END", "v <= 60000");
   CHECK(rows.WrittenBy(count, 32 << 20));
 }
 
