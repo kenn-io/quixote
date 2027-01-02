@@ -81,7 +81,7 @@ SELECT g.shop FROM (SELECT NULL AS shop) s JOIN (SELECT DISTINCT shop::INTEGER A
 shop int32
 
 query
-SELECT s.shop FROM (SELECT DISTINCT shop::INTEGER AS shop FROM sales) s JOIN (SELECT DISTINCT NULL AS shop FROM sales) g ON s.shop = g.shop WHERE g.shop LIKE 'n%'
+SELECT s.shop FROM (SELECT DISTINCT shop::INTEGER AS shop FROM sales) s JOIN (SELECT DISTINCT NULL AS shop FROM sales) g ON s.shop = g.shop WHERE g.shop = 'north'
 ----
 shop int32
 
