@@ -488,8 +488,8 @@ int main() {
   RUN(ManyQueriesWait());
   RUN(AReaderWaitsForOtherReaders());
   RUN(GivingBackAndTakingBack());
-  // Nobody else is there to move it: each look takes two milliseconds.
-  settings.now = [] { return clock_now.fetch_add(2'000'000); };
+  // Nobody else is there to move it: each look takes 20 milliseconds.
+  settings.now = [] { return clock_now.fetch_add(20'000'000); };
   settings.until_idle = 500'000'000;
   settings.patience = 1'000'000'000;
   for (const uint32_t seed : {1, 2, 3}) for (const bool large_limits : {false, true}) RUN(ManyThreads(seed, large_limits));
