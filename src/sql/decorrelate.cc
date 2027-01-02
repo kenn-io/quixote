@@ -1095,10 +1095,11 @@ std::string ComparedText(const ExprAst& a) {
 }  // namespace
 
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
-  // Two names that end in another word are two columns, or fields, whatever their qualifiers are. A query that groups by the columns of a wide table
-  // compares each with each, and to look all of them up takes long.
-  if (a.kind == ExprKind::Column && b.kind == ExprKind::Column && a.physical.empty() && b.physical.empty() &&
-      (a.text.size() != b.text.size() || detail::FoldAscii(a.text) != detail::FoldAscii(b.text))) return false;
+  // Two names that end in another word are two columns, or fields, whatever their qualifiers are, and so are two physical names. A query that groups
+  // by the columns of a wide table compares each with each, and to look all of them up takes long.
+  if (a.kind == ExprKind::Column && b.kind == ExprKind::Column && a.physical.empty() == b.physical.empty()) {
+    if (!a.physical.empty() ? a.physical != b.physical : a.text.size() != b.text.size() || detail::FoldAscii(a.text) != detail::FoldAscii(b.text)) return false;
+  }
   if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
     if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
   }
