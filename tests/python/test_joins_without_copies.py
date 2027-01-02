@@ -13,11 +13,11 @@ def test_two_long_rows_that_stay(how, others, is_sorted):
     table = pa.table({"k": ["1", "2"], "t": ["a" * 300_000, "b" * 300_000]})
     with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime, query_memory_limit=(1500 if is_sorted else 1000) << 10) as session:
         rows = session.from_arrow(table)
-        # The query pays for what a sort makes. Without a LIMIT, the sort would hand on these long rows one by one.
+        # The query pays for what a sort makes. Without a LIMIT, or with one thread, the sort would hand on these long rows one by one.
         rows = rows.sort("k").limit(2) if is_sorted else rows
         # With EXISTS in SQL, a filter after the join would copy the rows again.
         joined = rows.join(session.from_arrow(pa.table({"k": others})), on="k", how=how)
-        batches = list(pa.RecordBatchReader.from_stream(joined.stream()))
+        batches = list(pa.RecordBatchReader.from_stream(joined.stream(max_contexts=8)))
         assert len(batches) == 1 and pa.Table.from_batches(batches).equals(table)
         if not is_sorted:
             assert batches[0]["t"].buffers()[2].address == table["t"].chunk(0).buffers()[2].address
