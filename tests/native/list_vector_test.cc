@@ -13,12 +13,15 @@
 
 #include "batch.h"
 #include "check.h"
+#include "expression.h"
+#include "kernels_visit.h"
 #include "memory.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
 #include "run_test.h"
+#include "runtime.h"
 
 using namespace quixote;
 
@@ -264,19 +267,48 @@ void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
   CHECK(top.num_rows() == 10);
 }
 
-void TestCancellationOnLargeList() {
+void TestCancellationOnEveryOp() {
   auto rt = MakeTestRuntime();
-  Session s(rt, 128ULL << 20);
+  Session s(rt, 64ULL << 20);
 
-  auto stream = s.Sql("SELECT list_norm(range(100000))").Stream();
-  s.Cancel();
-  bool cancelled = false;
+  const Type list_type = Type::List(Type::Float32);
+  Batch batch = MakeFloat32ListBatch(list_type, {{1.0f, 2.0f, 3.0f}}, {true});
+  const Schema schema = batch.schema();
+
+  const std::vector<Expr> ops{
+      detail::ExprAccess::ListVector(Col("v"), Col("v"), detail::kVecInnerProduct),
+      detail::ExprAccess::ListVector(Col("v"), Col("v"), detail::kVecNegativeInnerProduct),
+      detail::ExprAccess::ListVector(Col("v"), Col("v"), detail::kVecCosineSimilarity),
+      detail::ExprAccess::ListVector(Col("v"), Col("v"), detail::kVecCosineDistance),
+      detail::ExprAccess::ListVector(Col("v"), Col("v"), detail::kVecDistance),
+      detail::ExprAccess::ListVector(Col("v"), detail::kVecNorm),
+  };
+
+  size_t stopped = 0;
+  const auto run = detail::RuntimeAccess::Start(s, [&](detail::QueryState& query, size_t) {
+    const auto evaluate = [&](const Expr& fn) {
+      const auto plan = detail::BindSelect(detail::BindInput(schema), {fn});
+      detail::BudgetResource resource(query.budget());
+      detail::KernelScratch scratch(&resource);
+      scratch.query = &query;
+      (void)detail::Evaluate(scratch, *plan.values.front(), detail::Columns(batch), 0, 1, {});
+    };
+    for (const auto& op : ops) evaluate(op);
+    query.Cancel();
+    for (const auto& op : ops) {
+      try {
+        evaluate(op);
+      } catch (const EngineError& e) {
+        stopped += (e.code() == ErrorCode::Cancelled);
+      }
+    }
+    return detail::InvokeResult::Finished;
+  });
   try {
-    while (stream.Next()) {}
-  } catch (const EngineError& e) {
-    cancelled = (e.code() == ErrorCode::Cancelled);
+    run->Wait();
+  } catch (const EngineError&) {
   }
-  CHECK(cancelled);
+  CHECK(stopped == ops.size());
 }
 
 }  // namespace
@@ -286,5 +318,5 @@ int main() {
   RUN(TestScalarFallbackAndCrossJoinBroadcast());
   RUN(TestSignbitAndClamping());
   RUN(TestConstantQueryVectorDoesNotBlowMemoryBudget());
-  RUN(TestCancellationOnLargeList());
+  RUN(TestCancellationOnEveryOp());
 }

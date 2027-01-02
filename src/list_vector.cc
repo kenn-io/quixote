@@ -195,6 +195,37 @@ T NormSq(const std::byte* a, uint64_t n, StopCheck& stop) {
 }
 
 template <class T>
+T Norm(const std::byte* a, uint64_t n, StopCheck& stop) {
+  const T ns = NormSq<T>(a, n, stop);
+  if (std::isfinite(ns) && ns >= std::numeric_limits<T>::min()) return std::sqrt(ns);
+  // Slow path: zero vector, subnormal/underflowed sum of squares, overflowed finite values, or Inf/NaN.
+  T max_a = T(0);
+  bool has_inf = false;
+  for (uint64_t i = 0; i < n; i += kElementBlock) {
+    const uint64_t len = std::min(kElementBlock, n - i);
+    stop.Add(len * sizeof(T));
+    for (uint64_t j = 0; j < len; ++j) {
+      const T xa = std::abs(LoadFloatAt<T>(a, i + j));
+      if (std::isnan(xa)) return std::numeric_limits<T>::quiet_NaN();
+      if (std::isinf(xa)) has_inf = true;
+      else if (xa > max_a) max_a = xa;
+    }
+  }
+  if (has_inf) return std::numeric_limits<T>::infinity();
+  if (max_a == T(0)) return T(0);
+  T scaled = T(0);
+  for (uint64_t i = 0; i < n; i += kElementBlock) {
+    const uint64_t len = std::min(kElementBlock, n - i);
+    stop.Add(len * sizeof(T));
+    for (uint64_t j = 0; j < len; ++j) {
+      const T q = LoadFloatAt<T>(a, i + j) / max_a;
+      scaled += q * q;
+    }
+  }
+  return max_a * std::sqrt(scaled);
+}
+
+template <class T>
 T DistSq(const std::byte* a, const std::byte* b, uint64_t n, StopCheck& stop) {
   T s[kLanes] = {};
   T tail = T(0);
@@ -208,15 +239,19 @@ T DistSq(const std::byte* a, const std::byte* b, uint64_t n, StopCheck& stop) {
 
 template <class T>
 T CosineFromAccum(const std::byte* a, const std::byte* b, uint64_t n, T dot, T na, T nb, StopCheck& stop) {
-  const double prod = static_cast<double>(na) * static_cast<double>(nb);
-  const double denom = (std::isfinite(prod) && prod > 0.0)
-                           ? std::sqrt(prod)
-                           : std::sqrt(static_cast<double>(na)) * std::sqrt(static_cast<double>(nb));
-  if (std::isfinite(dot) && std::isfinite(denom) && denom > 0.0) {
-    const T sim = static_cast<T>(static_cast<double>(dot) / denom);
-    return std::max(T(-1), std::min(T(1), sim));
+  constexpr T kMinNormal = std::numeric_limits<T>::min();
+  constexpr double kMinNormalD = std::numeric_limits<double>::min();
+  if (std::isfinite(dot) && std::isfinite(na) && std::isfinite(nb) && na >= kMinNormal && nb >= kMinNormal) {
+    const double prod = static_cast<double>(na) * static_cast<double>(nb);
+    const double denom = (std::isfinite(prod) && prod >= kMinNormalD)
+                             ? std::sqrt(prod)
+                             : std::sqrt(static_cast<double>(na)) * std::sqrt(static_cast<double>(nb));
+    if (std::isfinite(denom) && denom > 0.0) {
+      const T sim = static_cast<T>(static_cast<double>(dot) / denom);
+      return std::max(T(-1), std::min(T(1), sim));
+    }
   }
-  // Slow path: zero vector, NaN/Inf, or finite values whose squares overflowed/underflowed.
+  // Slow path: zero vector, NaN/Inf, or finite values whose squares overflowed, underflowed, or subnormalized.
   T max_a = T(0), max_b = T(0);
   for (uint64_t i = 0; i < n; i += kElementBlock) {
     const uint64_t len = std::min(kElementBlock, n - i);
@@ -243,7 +278,7 @@ T CosineFromAccum(const std::byte* a, const std::byte* b, uint64_t n, T dot, T n
     }
   }
   const double sprod = static_cast<double>(sna) * static_cast<double>(snb);
-  const double sdenom = (std::isfinite(sprod) && sprod > 0.0)
+  const double sdenom = (std::isfinite(sprod) && sprod >= kMinNormalD)
                             ? std::sqrt(sprod)
                             : std::sqrt(static_cast<double>(sna)) * std::sqrt(static_cast<double>(snb));
   if (!(sdenom > 0.0) || !std::isfinite(sdot) || !std::isfinite(sdenom)) return std::numeric_limits<T>::quiet_NaN();
@@ -331,12 +366,16 @@ class FloatListInput {
   bool HasNull(uint64_t row, StopCheck& stop) {
     if (is_const_) return const_has_null_;
     const auto run = flat_->runs[row];
-    if (cached_valid_ && run.first == cached_first_ && run.size == cached_size_) return cached_has_null_;
+    if (cached_valid_ && run.first == cached_first_ && run.size == cached_size_) {
+      cached_repeated_ = true;
+      return cached_has_null_;
+    }
     cached_valid_ = true;
     cached_first_ = run.first;
     cached_size_ = run.size;
     cached_has_null_ = HasNullInRun(flat_->elements, run, stop);
     cached_has_norm_sq_ = false;
+    cached_repeated_ = false;
     return cached_has_null_;
   }
 
@@ -360,8 +399,7 @@ class FloatListInput {
     const auto run = flat_->runs[row];
     if (cached_valid_ && run.first == cached_first_ && run.size == cached_size_) {
       if (cached_has_norm_sq_) return cached_norm_sq_;
-      // Compute and cache only once a repeat run is seen.
-      if (repeat_count_++ > 0) {
+      if (cached_repeated_) {
         cached_norm_sq_ = NormSq<T>(bytes, n, stop);
         cached_has_norm_sq_ = true;
         return cached_norm_sq_;
@@ -373,7 +411,7 @@ class FloatListInput {
     cached_size_ = run.size;
     cached_has_null_ = false;
     cached_has_norm_sq_ = false;
-    repeat_count_ = 0;
+    cached_repeated_ = false;
     return std::nullopt;
   }
 
@@ -392,8 +430,8 @@ class FloatListInput {
   uint64_t cached_size_ = 0;
   bool cached_has_null_ = false;
   bool cached_has_norm_sq_ = false;
+  bool cached_repeated_ = false;
   T cached_norm_sq_ = T(0);
-  uint64_t repeat_count_ = 0;
 };
 
 template <class T>
@@ -462,13 +500,13 @@ Vector ComputeTyped(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
       const uint64_t n = left.Size(row);
       if (n == 0) return set_value(row, T(0));
       const std::byte* a = left.Bytes(row, stop);
-      set_value(row, std::sqrt(NormSq<T>(a, n, stop)));
+      set_value(row, Norm<T>(a, n, stop));
     });
   } else {
     for_rows([&](uint64_t row) {
       stop.Add(sizeof(ListRun));
+      if ((!left.Failed(row) && !left.Has(row)) || (!right.Failed(row) && !right.Has(row))) return;
       if (left.Failed(row) || right.Failed(row)) return fail_row(row);
-      if (!left.Has(row) || !right.Has(row)) return;
       const uint64_t na = left.Size(row);
       const uint64_t nb = right.Size(row);
       if (na != nb) return fail_row(row);
@@ -546,14 +584,14 @@ std::string ListVectorFailure(KernelScratch& scratch, const BoundExpr& expr, std
 
   const auto rv = Evaluate(scratch, *expr.right, batch, begin, count, Selection(rows));
   const FlatLists right(scratch, *expr.right, rv, count, Selection(rows));
+  if (HasNullInRun(left.elements, left.runs[row], stop)) return name + ": left argument cannot contain NULL values";
+  if (HasNullInRun(right.elements, right.runs[row], stop)) return name + ": right argument cannot contain NULL values";
   const uint64_t na = left.runs[row].size;
   const uint64_t nb = right.runs[row].size;
   if (na != nb) {
     return name + ": list dimensions must be equal, got left length '" + std::to_string(na) + "' and right length '" +
            std::to_string(nb) + "'";
   }
-  if (HasNullInRun(left.elements, left.runs[row], stop)) return name + ": left argument cannot contain NULL values";
-  if (HasNullInRun(right.elements, right.runs[row], stop)) return name + ": right argument cannot contain NULL values";
   return name + ": invalid list argument";
 }
 
