@@ -213,16 +213,17 @@ T Norm(const std::byte* a, uint64_t n, StopCheck& stop) {
   }
   if (has_inf) return std::numeric_limits<T>::infinity();
   if (max_a == T(0)) return T(0);
-  T scaled = T(0);
+  double scaled = 0.0;
+  const double scale = static_cast<double>(max_a);
   for (uint64_t i = 0; i < n; i += kElementBlock) {
     const uint64_t len = std::min(kElementBlock, n - i);
     stop.Add(len * sizeof(T));
     for (uint64_t j = 0; j < len; ++j) {
-      const T q = LoadFloatAt<T>(a, i + j) / max_a;
+      const double q = static_cast<double>(LoadFloatAt<T>(a, i + j)) / scale;
       scaled += q * q;
     }
   }
-  return max_a * std::sqrt(scaled);
+  return static_cast<T>(scale * std::sqrt(scaled));
 }
 
 template <class T>
@@ -256,16 +257,18 @@ T Distance(const std::byte* a, const std::byte* b, uint64_t n, StopCheck& stop) 
   }
   if (has_inf) return std::numeric_limits<T>::infinity();
   if (max_d == T(0)) return T(0);
-  T scaled = T(0);
+  double scaled = 0.0;
+  const double scale = static_cast<double>(max_d);
   for (uint64_t i = 0; i < n; i += kElementBlock) {
     const uint64_t len = std::min(kElementBlock, n - i);
     stop.Add(len * sizeof(T));
     for (uint64_t j = 0; j < len; ++j) {
-      const T q = (LoadFloatAt<T>(a, i + j) - LoadFloatAt<T>(b, i + j)) / max_d;
+      const double q =
+          (static_cast<double>(LoadFloatAt<T>(a, i + j)) - static_cast<double>(LoadFloatAt<T>(b, i + j))) / scale;
       scaled += q * q;
     }
   }
-  return max_d * std::sqrt(scaled);
+  return static_cast<T>(scale * std::sqrt(scaled));
 }
 
 template <class T>
@@ -299,24 +302,26 @@ T CosineFromAccum(const std::byte* a, const std::byte* b, uint64_t n, T dot, T n
     }
   }
   if (max_a == T(0) || max_b == T(0)) return std::numeric_limits<T>::quiet_NaN();
-  T sdot = T(0), sna = T(0), snb = T(0);
+  double sdot = 0.0, sna = 0.0, snb = 0.0;
+  const double scale_a = static_cast<double>(max_a);
+  const double scale_b = static_cast<double>(max_b);
   for (uint64_t i = 0; i < n; i += kElementBlock) {
     const uint64_t len = std::min(kElementBlock, n - i);
     stop.Add(len * sizeof(T));
     for (uint64_t j = 0; j < len; ++j) {
-      const T xa = LoadFloatAt<T>(a, i + j) / max_a;
-      const T xb = LoadFloatAt<T>(b, i + j) / max_b;
+      const double xa = static_cast<double>(LoadFloatAt<T>(a, i + j)) / scale_a;
+      const double xb = static_cast<double>(LoadFloatAt<T>(b, i + j)) / scale_b;
       sdot += xa * xb;
       sna += xa * xa;
       snb += xb * xb;
     }
   }
-  const double sprod = static_cast<double>(sna) * static_cast<double>(snb);
+  const double sprod = sna * snb;
   const double sdenom = (std::isfinite(sprod) && sprod >= kMinNormalD)
                             ? std::sqrt(sprod)
-                            : std::sqrt(static_cast<double>(sna)) * std::sqrt(static_cast<double>(snb));
+                            : std::sqrt(sna) * std::sqrt(snb);
   if (!(sdenom > 0.0) || !std::isfinite(sdot) || !std::isfinite(sdenom)) return std::numeric_limits<T>::quiet_NaN();
-  const T sim = static_cast<T>(static_cast<double>(sdot) / sdenom);
+  const T sim = static_cast<T>(sdot / sdenom);
   return std::max(T(-1), std::min(T(1), sim));
 }
 

@@ -265,6 +265,30 @@ void TestSignbitAndClamping() {
   CHECK(ReadDoubles(ext, 7)[0] == 0.0);
   CHECK(std::abs(ReadDoubles(ext, 8)[0] - 1e-10) < 1e-22);
   CHECK(ReadDoubles(ext, 9)[0] == 0.0);
+
+  // Mixed-magnitude FLOAT vectors reaching the scaling fallback keep small contributions via double accumulation.
+  std::vector<float> mixed_a(kDim, 1e16f);
+  mixed_a[0] = 1e20f;
+  std::vector<float> mixed_b(kDim, 0.0f);
+  mixed_b[0] = 1e20f;
+  std::vector<float> mixed_z(kDim, 0.0f);
+  Batch mixed_batch = MakeFloat32ListBatch(Type::List(Type::Float32), {mixed_a, mixed_b, mixed_z}, {true, true, true});
+  s.RegisterTable("mixed_vec", Table::FromBatches(mixed_batch.schema(), {mixed_batch}));
+  const auto mixed = s.Sql(
+      "SELECT list_norm(a.v) AS na, "
+      "       list_distance(a.v, z.v) AS da, "
+      "       list_cosine_similarity(a.v, b.v) AS sim, "
+      "       list_cosine_distance(a.v, b.v) AS cdist "
+      "FROM mixed_vec a, mixed_vec b, mixed_vec z "
+      "WHERE a.id = 0 AND b.id = 1 AND z.id = 2")
+                         .Collect();
+  const double want_norm = static_cast<double>(static_cast<float>(1e20 * std::sqrt(1.0 + 383.0 * 1e-8)));
+  const double want_sim = static_cast<double>(static_cast<float>(1.0 / std::sqrt(1.0 + 383.0 * 1e-8)));
+  const double want_cdist = static_cast<double>(1.0f - static_cast<float>(want_sim));
+  CHECK(ReadDoubles(mixed, 0)[0] == want_norm);
+  CHECK(ReadDoubles(mixed, 1)[0] == want_norm);
+  CHECK(ReadDoubles(mixed, 2)[0] == want_sim && want_sim < 1.0);
+  CHECK(ReadDoubles(mixed, 3)[0] == want_cdist && want_cdist > 1e-6);
 }
 
 void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
@@ -339,7 +363,9 @@ void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
                               .Collect();
   CHECK(null_param.num_rows() == 1);
   CHECK(null_param.schema().fields[0].type == Type::Float32);
-  CHECK(detail::Columns(null_param.batches()[0])[0].validity.data() != nullptr);
+  const auto& null_col = detail::Columns(null_param.batches()[0])[0];
+  CHECK(null_col.validity.data() != nullptr);
+  CHECK(!detail::bits::GetBit(reinterpret_cast<const uint8_t*>(null_col.validity.data()), null_col.offset));
 
   // Scalar subquery query vector returns exact self-similarity 1.0 for id = 7.
   const auto subq = s.Sql(
@@ -349,20 +375,35 @@ void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
   CHECK(subq.num_rows() == 1);
   CHECK(ReadDoubles(subq, 1)[0] == 1.0);
 
-  // Under a tight budget, a dimension mismatch against a large CAST literal still reports Invalid (not ResourceLimit).
+  // Under a tight budget, a dimension mismatch against a large constant list whose elements still need
+  // conversion reports Invalid (not ResourceLimit), and an element conversion failure is still preserved.
   std::vector<std::vector<float>> bad_rows(kBatchRows, std::vector<float>(kDim, 1.0f));
   bad_rows[kBatchRows - 1].pop_back();  // 383 != 384 on the last row
   Batch bad_batch = MakeFloat32ListBatch(Type::List(Type::Float32), bad_rows, std::vector<bool>(kBatchRows, true));
   s.RegisterTable("bad_docs", Table::FromBatches(bad_batch.schema(), {bad_batch}));
+  const auto bad_dim_query =
+      s.Sql("SELECT list_cosine_similarity(v, CAST(" + param_list + " AS FLOAT[])) FROM bad_docs", f64_params);
   bool got_invalid = false;
   try {
-    (void)s.Sql("SELECT list_cosine_similarity(v, CAST(" + lit + " AS FLOAT[])) FROM bad_docs")
-        .Collect({.memory_limit = 4ULL << 20});
+    (void)bad_dim_query.Collect({.memory_limit = 4ULL << 20});
   } catch (const EngineError& e) {
     got_invalid = (e.code() == ErrorCode::Invalid &&
                    std::string_view(e.what()).find("list dimensions must be equal") != std::string_view::npos);
   }
   CHECK(got_invalid);
+
+  std::vector<Value> bad_cast_params(kDim, Value::Utf8("1.0"));
+  bad_cast_params[0] = Value::Utf8("not_a_float");
+  const auto bad_cast_query =
+      s.Sql("SELECT list_cosine_similarity(v, CAST(" + param_list + " AS FLOAT[])) FROM bad_docs", bad_cast_params);
+  bool got_cast_error = false;
+  try {
+    (void)bad_cast_query.Collect({.memory_limit = 4ULL << 20});
+  } catch (const EngineError& e) {
+    got_cast_error = (e.code() == ErrorCode::Invalid &&
+                      std::string_view(e.what()).find("list dimensions must be equal") == std::string_view::npos);
+  }
+  CHECK(got_cast_error);
 }
 
 void TestCancellationOnEveryOp() {
