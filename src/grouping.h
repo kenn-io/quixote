@@ -163,6 +163,9 @@ struct NumericPartitionTestHooks {
   std::atomic<size_t> first_set_files{0}, last_set_files{0};  // what the sets of distinct aggregates were divided into when they first went to disk
   std::atomic<size_t> set_writes{0};                          // how often they went there
   std::atomic<size_t> set_reads{0};                           // how many tasks read them back
+  std::atomic<size_t> pre_partition_batches{0};               // batches begun before numeric partitions existed and finished after
+  std::atomic<uint64_t> pre_partition_growth{0};              // GrowthToCome() after such a batch
+  std::atomic<uint64_t> pre_partition_first_frames{0};        // one context's first-frame growth at that moment
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 
@@ -181,6 +184,8 @@ PrepareMergeTestHooks& PrepareMergeHooks();
 std::atomic<size_t>& ParallelSpillFrames();
 // Lets a test hold a context that has collected the values of a batch and has not yet looked at what the next one can add.
 std::function<void()>& AfterCollecting();
+// Lets a test hold a context whose batch began before numeric partitions existed, before it takes the state lock.
+std::function<void()>& BeforeGroupStateLock();
 // The decoded text a scan can hold of a column with 32-bit offsets. A test
 // sets less, to let a small budget keep a large table.
 std::atomic<uint64_t>& LargestTextBatch();

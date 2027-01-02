@@ -133,6 +133,70 @@ void WaitingRowsLeaveRoom() {
   CHECK(std::filesystem::remove(path));
 }
 
+// One thread begins a batch before numeric partitions exist, and is held while the other thread creates them. When the first
+// thread finishes its pre-partition batch, the growth held for upcoming batches must still include its first frames.
+void PrePartitionBatchKeepsItsFirstFrames() {
+  constexpr uint64_t kLimit = 16 << 20;
+  constexpr int64_t kRows = 4000;
+  const auto path = MakeTestDirectory("quixote-pre-partition-growth");
+  const Schema schema{{{"k", Type::Int64}, {"v", Type::Int64}}};
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows;) {
+    std::vector<Cell> k, v;
+    for (const auto end = row + 500; row < end; ++row) k.push_back((row * 7919 % kRows) * 1'000'003), v.push_back(row);
+    batches.push_back(FixtureBatch(schema, {std::move(k), std::move(v)}));
+  }
+  const auto table = Table::FromBatches(schema, batches);
+  auto& hooks = detail::NumericPartitionHooks();
+  struct Reset {
+    detail::NumericPartitionTestHooks& hooks;
+    size_t groups;
+    uint64_t headroom;
+    size_t max_rows;
+    bool all_begin;
+    ~Reset() {
+      detail::BeforeGroupStateLock() = nullptr;
+      detail::PartitionedGroupingActivationGroups() = groups;
+      hooks.headroom_per_context = headroom;
+      hooks.max_rows = max_rows;
+      detail::PrepareMergeHooks().all_begin = all_begin;
+    }
+  } reset{hooks, detail::PartitionedGroupingActivationGroups().exchange(300),
+          hooks.headroom_per_context.exchange(1), hooks.max_rows.exchange(64),
+          detail::PrepareMergeHooks().all_begin.exchange(true)};
+  hooks.numeric_activations.store(0, std::memory_order_relaxed);
+  hooks.pre_partition_batches.store(0, std::memory_order_relaxed);
+  hooks.pre_partition_growth.store(0, std::memory_order_relaxed);
+  hooks.pre_partition_first_frames.store(0, std::memory_order_relaxed);
+  {
+    auto [runtime, order] = ChosenOrder::Make({2, 1, 64 << 20, path, 64 << 20}, ChosenOrder::Calls::AreSteps);
+    Session session(runtime, kLimit);
+    size_t entered = 0;
+    detail::BeforeGroupStateLock() = [&, order = order] {
+      if (++entered == 1) {
+        while (!hooks.numeric_activations.load(std::memory_order_relaxed)) {
+          if (!order->RunSteps(1)) break;
+        }
+      }
+    };
+    auto stream = session.FromSource(schema, [&](const ScanRequest&) { return std::make_shared<BatchesSource>(table); },
+                                     {.estimated_rows = 100'000'000})
+        .GroupBy({Col("k")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s")})
+        .Stream({.max_contexts = 2});
+    CHECK(order->TakeAll(stream) == uint64_t(kRows));
+  }
+  const size_t activations = hooks.numeric_activations.load(std::memory_order_relaxed);
+  const size_t pre_batches = hooks.pre_partition_batches.load(std::memory_order_relaxed);
+  const uint64_t first_frames = hooks.pre_partition_first_frames.load(std::memory_order_relaxed);
+  const uint64_t held_growth = hooks.pre_partition_growth.load(std::memory_order_relaxed);
+  if (activations != 1 || pre_batches != 1 || !first_frames || held_growth < 2 * first_frames)
+    throw std::runtime_error("pre-partition growth check failed: activations=" + std::to_string(activations) +
+                             " pre_batches=" + std::to_string(pre_batches) +
+                             " held=" + std::to_string(held_growth) +
+                             " first_frames=" + std::to_string(first_frames));
+  CHECK(std::filesystem::remove(path));
+}
+
 // A join makes the rows of a sort on disk, and takes the memory that it finds free. The sort has to write its rows and to
 // merge its runs with what is left, and then it must not write the same rows again and again.
 void ASortGoesOnBesideAJoin(int rows, int keys, const std::vector<uint64_t>& limits, const std::vector<uint64_t>& seeds) {
@@ -237,6 +301,7 @@ int main() {
     CountsNeedRoomToo();
     ArraysLeaveRoomForTheirGroups();
     WaitingRowsLeaveRoom();
+    PrePartitionBatchKeepsItsFirstFrames();
     ASortGoesOnBesideAJoin(2000, 667, {740, 820, 1010}, {1, 2, 3});
     ASortGoesOnBesideAJoin(5000, 833, {1700}, {3});
     SeveralHeapsGoToDiskTogether();
