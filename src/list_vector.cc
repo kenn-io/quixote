@@ -238,15 +238,49 @@ T DistSq(const std::byte* a, const std::byte* b, uint64_t n, StopCheck& stop) {
 }
 
 template <class T>
+T Distance(const std::byte* a, const std::byte* b, uint64_t n, StopCheck& stop) {
+  const T ds = DistSq<T>(a, b, n, stop);
+  if (std::isfinite(ds) && ds >= std::numeric_limits<T>::min()) return std::sqrt(ds);
+  // Slow path: identical vectors, subnormal/underflowed squared differences, overflowed finite differences, or Inf/NaN.
+  T max_d = T(0);
+  bool has_inf = false;
+  for (uint64_t i = 0; i < n; i += kElementBlock) {
+    const uint64_t len = std::min(kElementBlock, n - i);
+    stop.Add(len * sizeof(T));
+    for (uint64_t j = 0; j < len; ++j) {
+      const T d = std::abs(LoadFloatAt<T>(a, i + j) - LoadFloatAt<T>(b, i + j));
+      if (std::isnan(d)) return std::numeric_limits<T>::quiet_NaN();
+      if (std::isinf(d)) has_inf = true;
+      else if (d > max_d) max_d = d;
+    }
+  }
+  if (has_inf) return std::numeric_limits<T>::infinity();
+  if (max_d == T(0)) return T(0);
+  T scaled = T(0);
+  for (uint64_t i = 0; i < n; i += kElementBlock) {
+    const uint64_t len = std::min(kElementBlock, n - i);
+    stop.Add(len * sizeof(T));
+    for (uint64_t j = 0; j < len; ++j) {
+      const T q = (LoadFloatAt<T>(a, i + j) - LoadFloatAt<T>(b, i + j)) / max_d;
+      scaled += q * q;
+    }
+  }
+  return max_d * std::sqrt(scaled);
+}
+
+template <class T>
 T CosineFromAccum(const std::byte* a, const std::byte* b, uint64_t n, T dot, T na, T nb, StopCheck& stop) {
   constexpr T kMinNormal = std::numeric_limits<T>::min();
   constexpr double kMinNormalD = std::numeric_limits<double>::min();
+  constexpr double kMinSafeDot =
+      static_cast<double>(kMinNormal) / static_cast<double>(std::numeric_limits<T>::epsilon());
   if (std::isfinite(dot) && std::isfinite(na) && std::isfinite(nb) && na >= kMinNormal && nb >= kMinNormal) {
     const double prod = static_cast<double>(na) * static_cast<double>(nb);
     const double denom = (std::isfinite(prod) && prod >= kMinNormalD)
                              ? std::sqrt(prod)
                              : std::sqrt(static_cast<double>(na)) * std::sqrt(static_cast<double>(nb));
-    if (std::isfinite(denom) && denom > 0.0) {
+    if (std::isfinite(denom) && denom > 0.0 &&
+        (denom >= 1.0 || std::abs(static_cast<double>(dot)) >= kMinSafeDot * static_cast<double>(n))) {
       const T sim = static_cast<T>(static_cast<double>(dot) / denom);
       return std::max(T(-1), std::min(T(1), sim));
     }
@@ -526,7 +560,7 @@ Vector ComputeTyped(KernelScratch& scratch, size_t slot, const BoundExpr& expr, 
           set_value(row, -Dot<T>(a, b, na, stop));
           return;
         case kVecDistance:
-          set_value(row, std::sqrt(DistSq<T>(a, b, na, stop)));
+          set_value(row, Distance<T>(a, b, na, stop));
           return;
         case kVecCosineSimilarity:
         case kVecCosineDistance: {
@@ -571,23 +605,30 @@ std::string ListVectorFailure(KernelScratch& scratch, const BoundExpr& expr, std
                               uint64_t begin, uint64_t count, uint64_t row) {
   const auto op = static_cast<ListVectorOp>(expr.value);
   const std::string name = ListVectorName(op);
-  const uint32_t rows[1] = {static_cast<uint32_t>(row)};
   StopCheck stop(scratch.query, kListsCancelled);
 
   scratch.next = 0;
-  const auto lv = Evaluate(scratch, *expr.left, batch, begin, count, Selection(rows));
-  const FlatLists left(scratch, *expr.left, lv, count, Selection(rows));
+  const bool left_const = IsPureConstantList(*expr.left);
+  const uint64_t left_count = left_const ? 1 : count;
+  const uint32_t left_rows[1] = {left_const ? 0u : static_cast<uint32_t>(row)};
+  const uint64_t left_row = left_const ? 0 : row;
+  const auto lv = Evaluate(scratch, *expr.left, batch, begin, left_count, Selection(left_rows));
+  const FlatLists left(scratch, *expr.left, lv, left_count, Selection(left_rows));
   if (op == kVecNorm) {
-    if (HasNullInRun(left.elements, left.runs[row], stop)) return name + ": argument cannot contain NULL values";
+    if (HasNullInRun(left.elements, left.runs[left_row], stop)) return name + ": argument cannot contain NULL values";
     return name + ": invalid list argument";
   }
 
-  const auto rv = Evaluate(scratch, *expr.right, batch, begin, count, Selection(rows));
-  const FlatLists right(scratch, *expr.right, rv, count, Selection(rows));
-  if (HasNullInRun(left.elements, left.runs[row], stop)) return name + ": left argument cannot contain NULL values";
-  if (HasNullInRun(right.elements, right.runs[row], stop)) return name + ": right argument cannot contain NULL values";
-  const uint64_t na = left.runs[row].size;
-  const uint64_t nb = right.runs[row].size;
+  const bool right_const = IsPureConstantList(*expr.right);
+  const uint64_t right_count = right_const ? 1 : count;
+  const uint32_t right_rows[1] = {right_const ? 0u : static_cast<uint32_t>(row)};
+  const uint64_t right_row = right_const ? 0 : row;
+  const auto rv = Evaluate(scratch, *expr.right, batch, begin, right_count, Selection(right_rows));
+  const FlatLists right(scratch, *expr.right, rv, right_count, Selection(right_rows));
+  if (HasNullInRun(left.elements, left.runs[left_row], stop)) return name + ": left argument cannot contain NULL values";
+  if (HasNullInRun(right.elements, right.runs[right_row], stop)) return name + ": right argument cannot contain NULL values";
+  const uint64_t na = left.runs[left_row].size;
+  const uint64_t nb = right.runs[right_row].size;
   if (na != nb) {
     return name + ": list dimensions must be equal, got left length '" + std::to_string(na) + "' and right length '" +
            std::to_string(nb) + "'";

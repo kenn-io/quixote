@@ -189,10 +189,15 @@ void TestScalarFallbackAndCrossJoinBroadcast() {
     const auto cs = ReadDoubles(tbl, 1);
     const auto cd = ReadDoubles(tbl, 2);
     CHECK(cs.size() == 4);
-    // Row x=3 has dv=[3,4] == qv=[3,4] -> cs == 1.0, cd == 0.0
+    // Verify independent expected cosine similarity and distance for every varying row.
     CHECK(cs[2] == 1.0);
     CHECK(cd[2] == 0.0);
-    for (size_t i = 0; i < 4; ++i) CHECK(std::abs((cs[i] + cd[i]) - 1.0) < 1e-12);
+    for (size_t i = 0; i < 4; ++i) {
+      const double x = static_cast<double>(i + 1);
+      const double expected = (3.0 * x + 4.0 * (x + 1.0)) / (5.0 * std::sqrt(x * x + (x + 1.0) * (x + 1.0)));
+      CHECK(std::abs(cs[i] - expected) < 1e-12);
+      CHECK(std::abs(cd[i] - (1.0 - expected)) < 1e-12);
+    }
   }
 }
 
@@ -228,6 +233,38 @@ void TestSignbitAndClamping() {
     CHECK(sims[i] == 1.0);
     CHECK(dists[i] == 0.0 && !std::signbit(dists[i]));
   }
+
+  // Distinct proportional FLOAT vectors whose dot / sqrt(na * nb) rounds to 1.0000001f (> 1.0f) before clamping.
+  const auto prop = s.Sql(
+      "SELECT list_cosine_similarity(CAST([4097, 4099] AS FLOAT[]), CAST([4097 * 5, 4099 * 5] AS FLOAT[])) AS sim, "
+      "       list_cosine_distance(CAST([4097, 4099] AS FLOAT[]), CAST([4097 * 5, 4099 * 5] AS FLOAT[])) AS dist")
+                        .Collect();
+  const auto psim = ReadDoubles(prop, 0);
+  const auto pdist = ReadDoubles(prop, 1);
+  CHECK(psim[0] == 1.0);
+  CHECK(pdist[0] == 0.0 && !std::signbit(pdist[0]));
+
+  // Extreme magnitudes: list_distance scales like list_norm; tiny-product cosine preserves non-zero similarity.
+  const auto ext = s.Sql(
+      "SELECT list_distance([1e200], [0.0]) AS d_big, "
+      "       list_norm([1e200]) AS n_big, "
+      "       list_distance([1e-200], [0.0]) AS d_small, "
+      "       list_norm([1e-200]) AS n_small, "
+      "       list_distance([1e300], [1e300]) AS d_zero, "
+      "       list_distance([1e308], [-1e308]) AS d_inf, "
+      "       list_cosine_similarity(CAST([2e-19, 0] AS FLOAT[]), CAST([2e-29, 2e-19] AS FLOAT[])) AS c_tiny_f, "
+      "       list_cosine_similarity(CAST([2e-19, 0] AS FLOAT[]), CAST([0, 2e-19] AS FLOAT[])) AS c_orth_f, "
+      "       list_cosine_similarity([2e-154, 0.0], [2e-164, 2e-154]) AS c_tiny_d, "
+      "       list_cosine_similarity([2e-154, 0.0], [0.0, 2e-154]) AS c_orth_d")
+                       .Collect();
+  CHECK(ReadDoubles(ext, 0)[0] == ReadDoubles(ext, 1)[0]);
+  CHECK(ReadDoubles(ext, 2)[0] == ReadDoubles(ext, 3)[0]);
+  CHECK(ReadDoubles(ext, 4)[0] == 0.0);
+  CHECK(std::isinf(ReadDoubles(ext, 5)[0]));
+  CHECK(std::abs(ReadDoubles(ext, 6)[0] - 1e-10) < 1e-15);
+  CHECK(ReadDoubles(ext, 7)[0] == 0.0);
+  CHECK(std::abs(ReadDoubles(ext, 8)[0] - 1e-10) < 1e-22);
+  CHECK(ReadDoubles(ext, 9)[0] == 0.0);
 }
 
 void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
@@ -311,6 +348,21 @@ void TestConstantQueryVectorDoesNotBlowMemoryBudget() {
                         .Collect();
   CHECK(subq.num_rows() == 1);
   CHECK(ReadDoubles(subq, 1)[0] == 1.0);
+
+  // Under a tight budget, a dimension mismatch against a large CAST literal still reports Invalid (not ResourceLimit).
+  std::vector<std::vector<float>> bad_rows(kBatchRows, std::vector<float>(kDim, 1.0f));
+  bad_rows[kBatchRows - 1].pop_back();  // 383 != 384 on the last row
+  Batch bad_batch = MakeFloat32ListBatch(Type::List(Type::Float32), bad_rows, std::vector<bool>(kBatchRows, true));
+  s.RegisterTable("bad_docs", Table::FromBatches(bad_batch.schema(), {bad_batch}));
+  bool got_invalid = false;
+  try {
+    (void)s.Sql("SELECT list_cosine_similarity(v, CAST(" + lit + " AS FLOAT[])) FROM bad_docs")
+        .Collect({.memory_limit = 4ULL << 20});
+  } catch (const EngineError& e) {
+    got_invalid = (e.code() == ErrorCode::Invalid &&
+                   std::string_view(e.what()).find("list dimensions must be equal") != std::string_view::npos);
+  }
+  CHECK(got_invalid);
 }
 
 void TestCancellationOnEveryOp() {
