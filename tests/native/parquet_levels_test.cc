@@ -3,6 +3,7 @@
 // at all, or have levels that say something wrong. The files are built here, value by value.
 #include <functional>
 
+#include "parquet/nested_reader.h"
 #include "parquet_kinds.h"
 #include "run_test.h"
 #include "runtime_factory.h"
@@ -281,6 +282,43 @@ void CheckFieldsAlone(const std::shared_ptr<const Bytes>& file, const Field& fie
   CheckFields(file, innermost, what);
   CheckFields(file, all, what + ", with the structs around them");  // They are read once then, inside of the largest one.
 }
+// Reads `count` rows from `first` on. Those before them are passed by their levels, as far as they fill whole pages.
+std::vector<std::string> ReadSome(const std::shared_ptr<const Bytes>& file, const Field& field, size_t first, size_t count) {
+  Session session(MakeTestRuntime({.cpu_threads = 2}));
+  const auto table = ScanParquet(session, {InMemory(file)}, {.columns = {{.name = field.name, .type = field.type, .nullable = field.nullable}}, .row_number_column = "row"})
+                         .Filter(Col("row").GreaterEqual(Lit(static_cast<int64_t>(first))).And(Col("row").Less(Lit(static_cast<int64_t>(first + count)))))
+                         .Select({Col(field.name)}).Collect();
+  std::vector<std::string> out;
+  for (const auto& batch : table.batches())
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) out.push_back(Show(field, At(detail::Columns(batch)[0], field.type, r), false));
+  return out;
+}
+// A nested column comes in pieces. These have less than usual: a few bytes, or a few rows, or one.
+struct SmallPieces {
+  SmallPieces(int64_t bytes, int64_t rows, int64_t few_rows) { Set(bytes, rows, few_rows); }
+  ~SmallPieces() {
+    const detail::parquet_scan::PieceLimits usual;
+    Set(usual.bytes, usual.rows, usual.few_rows);
+  }
+  static void Set(int64_t bytes, int64_t rows, int64_t few_rows) {
+    auto& limits = detail::parquet_scan::NestedPieces();
+    limits.bytes = bytes, limits.rows = rows, limits.few_rows = few_rows;
+  }
+};
+// The sizes take turns from file to file.
+void CheckPieces(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<std::string>& rows, const std::string& what) {
+  static size_t turn = 0;
+  const auto [bytes, most, few] = std::array{std::tuple{1, 32768, 1}, std::tuple{1 << 20, 3, 1}, std::tuple{60, 32768, 5}}[turn++ % 3];
+  const SmallPieces pieces(bytes, most, few);
+  const auto check = [&](const std::vector<std::string>& got, size_t first, size_t count) {
+    if (std::ranges::equal(got, std::span(rows).subspan(first, count))) return;
+    std::fprintf(stderr, "%s: wrong rows from %zu on, %zu of them for %zu, in pieces of %d bytes and %d rows\n", what.c_str(), first, got.size(), count, bytes, most);
+    CHECK(false);
+  };
+  check(Read(file, field), 0, rows.size());
+  if (const auto first = turn * 7 % rows.size(); turn % 2) check(ReadSome(file, field, first, 1), first, 1);
+  else check(ReadSome(file, field, first / 2, rows.size() - first), first / 2, rows.size() - first);
+}
 void CheckRead(const std::shared_ptr<const Bytes>& file, const Field& field, const std::vector<Value>& rows, const std::string& what) {
   CheckFieldsAlone(file, field, rows, what);
   std::vector<std::string> expected;
@@ -288,6 +326,7 @@ void CheckRead(const std::shared_ptr<const Bytes>& file, const Field& field, con
   const auto got = Read(file, field);
   if (got == expected) {
     CHECK(Read(file, field, true) == expected);
+    CheckPieces(file, field, expected, what);
     return;
   }
   const auto at = static_cast<size_t>(std::ranges::mismatch(got, expected).in1 - got.begin());
@@ -624,11 +663,11 @@ void WrongHeaders() {
     return FileOf(kIntegers, 2, {chunk});
   };
   for (const bool version_2 : {false, true}) CheckRead(read(right, version_2), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header");
-  // The page has three items, and old versions of Arrow wrote that for the rows. No NULL can mean that nobody has counted them.
+  // The page has three items, and old versions of Arrow wrote that for the rows. Then no NULL can mean that nobody has counted them.
   for (const auto& [rows, nulls] : {std::pair{1, 1}, {0, 1}, {2, 2}, {2, 3}, {3, 1}, {2, 0}, {3, 0}, {1, 0}, {3, 2}}) {
     auto page = right;
     page.rows = rows, page.nulls = nulls;
-    if ((rows == 2 || rows == 3) && nulls <= 1) CheckRead(read(page, true), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header of Arrow 11");
+    if (rows == 3 && nulls <= 1) CheckRead(read(page, true), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header of Arrow 11");
     else Refused(read(page, true), kIntegers, {"V2 row or null count"});
   }
   // Nobody has counted the NULLs if it is -1, but no other number below zero says anything.

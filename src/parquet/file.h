@@ -111,6 +111,10 @@ class Windows {
   void Clear() noexcept;
   bool empty() const;
   bool Has(const FileRange& range) const;
+  // How many bytes from there on are here without a gap.
+  int64_t Ahead(int64_t offset) const;
+  // Lets those go of which nothing is needed any more.
+  void Keep(std::span<const FileRange> needed);
   size_t bytes() const;
   // Copies what comes first of `to`, and returns how much.
   size_t Take(int64_t offset, std::span<std::byte> to);

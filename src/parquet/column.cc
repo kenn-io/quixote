@@ -283,17 +283,21 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     return true;
   }
   if (assembled_) {
-    if (!assembled_->Prepare(input, decode_bytes)) return false;
-    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+    if (page_left_ || !rows_left_) return true;
+    if (!assembled_->Prepare(input, decode_bytes, skip_rows)) return false;
+    page_left_ = static_cast<int32_t>(assembled_->rows());
+    skipped_page_ = assembled_->skipped();
+    nested_offset_ = 0;
     return true;
   }
-  while (!page_left_) {
+  while (!page_left_ && !(page_levels_ && page_levels_->taken)) {
     if (page_levels_ && seen_data_) {
       // All events of a page can lack a value. Then nothing reads the page.
-      CheckPageEnd();
+      if (!dropped_) CheckPageEnd();
       if (!rows_left_) return true;
     }
     if (decoding_) {
+      if (page_levels_ && page_levels_->to_pass && LookAtStart()) continue;
       if (!AdvanceDecoder(decode_bytes)) return false;
       FinishDecoded();
       continue;
@@ -320,13 +324,98 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     if (skipped_page_) {
       if (page.num_values > rows_left_) Invalid("Parquet page exceeds its declared row count");
       seen_data_ = true;
-      page_left_ = page.num_values;
+      if (page_levels_) {
+        rows_left_ -= page.num_values;
+        dropped_ = true;
+        page_levels_->whole_rows = true;
+        page_levels_->Pass(page.num_rows, false);
+      } else {
+        page_left_ = page.num_values;
+      }
     } else LoadPage(std::move(page));
   }
   return true;
 }
 
 bool ColumnReader::InPackedPage() const { return decoding_ && encoded_.type != format::PageType::DICTIONARY_PAGE; }
+
+size_t ColumnReader::Unpacked() const {
+  // The levels of a V2 page are not packed with the values.
+  const bool v2 = encoded_.type == format::PageType::DATA_PAGE_V2;
+  const size_t apart = v2 ? size_t(encoded_.repetition_bytes) + size_t(encoded_.definition_bytes) : 0;
+  return codec_ == Codec::Gzip ? apart + gzip_->produced() : codec_ == Codec::Zstd ? apart + decoder_.produced()
+       : codec_ == Codec::Brotli ? decoded_.size() - brotli_->left() : apart + block_decoder_.produced();
+}
+
+bool ColumnReader::Unpack(size_t end) {
+  bool done = false;
+  for (end = std::min(end, decoded_.size()); !done && Unpacked() < end;) {
+    size_t quantum = end - Unpacked();
+    done = AdvanceDecoder(quantum);
+  }
+  return done;
+}
+
+bool ColumnReader::LookAtStart() {
+  if (std::exchange(looked_, true) || encoded_.type == format::PageType::DICTIONARY_PAGE) return false;
+  const std::span bytes(reinterpret_cast<const uint8_t*>(decoded_.data()), decoded_.size());
+  size_t levels = encoded_.repetition_bytes;
+  bool all = false;
+  if (encoded_.type != format::PageType::DATA_PAGE_V2) {
+    uint32_t length = 0;
+    levels = sizeof(length);
+    if (bytes.size() < levels) return false;
+    all = Unpack(levels);
+    std::memcpy(&length, bytes.data(), sizeof(length));
+    levels = std::min(levels + length, bytes.size());
+    all = Unpack(levels) || all;
+  }
+  if (!PassPage(encoded_, bytes.first(levels))) {
+    if (all) FinishDecoded();
+    return all;
+  }
+  decoding_ = looked_ = false;
+  decoded_ = {};
+  encoded_ = {};
+  return true;
+}
+
+bool ColumnReader::PassPage(const Page& page, std::span<const uint8_t> start) {
+  if (!page_levels_->max_rep) return false;
+  if (page.type != format::PageType::DATA_PAGE_V2) {
+    // Whoever reads all of the page finds out what is wrong with it.
+    uint32_t length = 0;
+    if (page.repetition_encoding != format::Encoding::RLE || start.size() < sizeof(length)) return false;
+    std::memcpy(&length, start.data(), sizeof(length));
+    if (length > start.size() - sizeof(length)) return false;
+    start = start.subspan(sizeof(length), length);
+  }
+  const auto [rows, within] = page_levels_->CountRows(page, start);
+  if (rows > page_levels_->to_pass) return false;
+  page_levels_->whole_rows = page.type == format::PageType::DATA_PAGE_V2 && page.num_rows < page.num_values;
+  seen_data_ = dropped_ = true;
+  rows_left_ -= page.num_values;
+  page_levels_->Pass(rows, within);
+  return true;
+}
+
+std::pair<int64_t, bool> PageLevels::CountRows(const Page& page, std::span<const uint8_t> bytes) const {
+  RleDecoder decoder;
+  decoder.Reset(bytes, std::bit_width(unsigned(max_rep)));
+  std::array<int16_t, 512> some;
+  int64_t rows = 0;
+  bool within = false;
+  for (int32_t at = 0; at < page.num_values;) {
+    const auto part = std::span(some).first(std::min<size_t>(page.num_values - at, some.size()));
+    decoder.Read(part);
+    if (!at) within = part.front() != 0;
+    uint32_t begun = 0;
+    for (const auto level : part) begun += !level;
+    rows += begun;
+    at += static_cast<int32_t>(part.size());
+  }
+  return {rows, within};
+}
 
 bool ColumnReader::UnpackStart(uint32_t rows) {
   const auto& page = encoded_;
@@ -335,23 +424,10 @@ bool ColumnReader::UnpackStart(uint32_t rows) {
   if (!decoding_ || page.type == format::PageType::DICTIONARY_PAGE || page_levels_ || type_ == Type::Boolean ||
       (!indices && (page.encoding != format::Encoding::PLAIN || physical_.fixed))) return false;
   const size_t all = decoded_.size();
-  // Levels of this kind are not packed with the values.
-  const size_t apart = v2 ? size_t(page.repetition_bytes) + size_t(page.definition_bytes) : 0;
-  const auto produced = [&] {
-    return codec_ == Codec::Gzip ? apart + gzip_->produced() : codec_ == Codec::Zstd ? apart + decoder_.produced()
-         : codec_ == Codec::Brotli ? all - brotli_->left() : apart + block_decoder_.produced();
-  };
-  bool done = false;
-  const auto unpack = [&](size_t end) {
-    for (end = std::min(end, all); !done && produced() < end;) {
-      size_t quantum = end - produced();
-      done = AdvanceDecoder(quantum);
-    }
-  };
-  size_t levels = apart;
+  size_t levels = v2 ? size_t(page.repetition_bytes) + size_t(page.definition_bytes) : 0;
   if (!v2 && nullable_) {
     if (page.definition_encoding == format::Encoding::RLE) {
-      unpack(sizeof(uint32_t));
+      Unpack(sizeof(uint32_t));
       uint32_t length = 0;
       if (all >= sizeof(length)) std::memcpy(&length, decoded_.data(), sizeof(length));
       levels = sizeof(length) + size_t{length};
@@ -361,8 +437,7 @@ bool ColumnReader::UnpackStart(uint32_t rows) {
   size_t value = kLargestValue;
   // Of texts, nobody knows how long these are. If they are more than twice as long as all on average, they end in the zeros.
   if (!indices && type_.has_byte_offsets()) value = 2 * (all / std::max(1, page.num_values) + sizeof(uint32_t));
-  unpack(levels + kHeaders + (size_t(prefix_) + rows) * value);
-  unpacked_ = done ? all : produced();
+  unpacked_ = Unpack(levels + kHeaders + (size_t(prefix_) + rows) * value) ? all : Unpacked();
   std::memset(decoded_.data() + unpacked_, 0, all - unpacked_);
   FinishDecoded();
   return true;
@@ -462,6 +537,7 @@ void ColumnReader::LoadPage(Page page) {
         block_decoder_.Begin(codec, input, output);
       }
       decoding_ = true;
+      looked_ = false;
       return;
     }
     page.data = std::move(decoded).Freeze();
@@ -473,7 +549,10 @@ void ColumnReader::LoadPage(Page page) {
 // before transposing or publishing any subset of the page.
 uint32_t ColumnReader::CountPresent(uint32_t rows) const {
   if (!nullable_ || !rows) return rows;
-  if (page_levels_) return std::ranges::count(std::span(page_levels_->definitions).first(rows), page_levels_->max_def);
+  if (page_levels_) {
+    const auto& definitions = page_levels_->definitions;
+    return std::ranges::count(std::span(definitions).subspan(definitions.size() - page_left_, rows), page_levels_->max_def);
+  }
   auto levels = definitions_;
   if (levels.SkipValues(rows)) return rows;
   if (levels.SkipNulls(rows)) return 0;
@@ -523,8 +602,9 @@ int32_t PageLevels::Decode(const Page& page, std::span<const uint8_t> bytes, boo
   read(repetitions, max_rep, page.repetition_bytes, page.repetition_encoding);
   read(definitions, max_def, page.definition_bytes, page.definition_encoding);
   // Until version 12, Arrow wrote the number of items for that of the rows, and such a page can begin inside of a row. It took the NULLs
-  // from the statistics, and wrote that there are none if it made no statistics. So these two say nothing, and the levels decide.
-  const bool knows_rows = page.num_rows != page.num_values, knows_nulls = page.num_nulls > 0;
+  // from the statistics, and wrote that there are none if it made no statistics. So as many rows as items says nothing,
+  // and no NULL beside that does not either. The levels decide then. They also do if nobody has counted the NULLs.
+  const bool knows_rows = page.num_rows != page.num_values, knows_nulls = page.num_nulls > 0 || (page.num_nulls == 0 && knows_rows);
   if (v2 && ((knows_rows && (std::ranges::count(repetitions, 0) != page.num_rows || (!repetitions.empty() && repetitions.front() != 0))) ||
              (knows_nulls && std::ranges::count(definitions, max_def) != page.num_values - page.num_nulls)))
     Invalid("Parquet V2 row or null count disagrees with levels");
@@ -653,12 +733,17 @@ void ColumnReader::FinishPage(Page page) {
   page_left_ = page.num_values;
   // How many values there are by the header, or -1 if it does not say so. That there is no NULL can also mean that nobody has counted
   // them, see PageLevels::Decode().
-  const int32_t stated = v2 && (page.num_nulls > 0 || !nullable_) ? page.num_values - std::max(page.num_nulls, 0) : -1;
+  const bool counted = page.num_nulls > 0 || (page.num_nulls == 0 && page.num_rows != page.num_values);
+  const int32_t stated = v2 && (counted || !nullable_) ? page.num_values - std::max(page.num_nulls, 0) : -1;
   const auto disagrees = [&](uint32_t present) { return stated >= 0 && present != uint32_t(stated); };
   bool packed_levels = false;
   if (page_levels_) {
+    page_left_ = 0;
+    if (page_levels_->to_pass && !std::exchange(looked_, false) && PassPage(page, {data, v2 ? size_t(page.repetition_bytes) : page_.size()})) return;
     levels_bytes = page_levels_->Decode(page, {data, page_.size()}, v2);
+    page_levels_->whole_rows = v2 && page.num_rows < page.num_values;  // See PageInput::SetRepeated().
     page_levels_->Take();
+    dropped_ = false;
     page_left_ = page_levels_->definitions.size();
     rows_left_ -= page.num_values - page_left_;
   } else if (nullable_) {
@@ -1024,7 +1109,7 @@ Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, Rea
     return {constant_, {}, 0, PrivateWidth()};
   }
   if (assembled_) {
-    if (count > page_left_) Invalid("invalid nested Parquet read count");
+    if (count > page_left_ || skipped_page_) Invalid("invalid nested Parquet read count");
     auto col = assembled_->column();
     col.offset += nested_offset_;
     nested_offset_ += count;
@@ -1242,7 +1327,13 @@ void ColumnReader::SkipFilterRows(uint32_t count, std::pmr::vector<int16_t>& lev
 
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
-  if (assembled_) { (void)Read(count, levels); return; }
+  if (assembled_) {
+    if (count > page_left_) Invalid("invalid nested Parquet read count");
+    nested_offset_ += count;
+    rows_left_ -= count;
+    page_left_ -= count;
+    return;
+  }
   // The end of a page of a nested column is checked, so its last values must be passed. See Prepare().
   if (CanSkipUnread(count) && !page_levels_) {
     rows_left_ -= count;

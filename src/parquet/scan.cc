@@ -599,6 +599,22 @@ bool Windows::empty() const {
   std::lock_guard lock(mutex_);
   return windows_.empty();
 }
+int64_t Windows::Ahead(int64_t offset) const {
+  std::lock_guard lock(mutex_);
+  auto end = offset;
+  for (bool more = true; more;) {
+    more = false;
+    for (const auto& window : windows_)
+      if (const auto last = window.begin + std::ssize(window.bytes); window.begin <= end && last > end) end = last, more = true;
+  }
+  return end - offset;
+}
+void Windows::Keep(std::span<const FileRange> needed) {
+  std::lock_guard lock(mutex_);
+  std::erase_if(windows_, [&](const Window& window) {
+    return std::ranges::none_of(needed, [&](const FileRange& range) { return range.begin < window.begin + std::ssize(window.bytes) && window.begin < range.end; });
+  });
+}
 bool Windows::Has(const FileRange& range) const {
   std::lock_guard lock(mutex_);
   return std::ranges::any_of(windows_, [&](const Window& window) {
@@ -739,9 +755,8 @@ struct ColumnCursor {
   ColumnReader reader;
 };
 // About what a reader takes. `passing` is the part of `all` that the next stage takes for a batch, once it has that. A batch of
-// `rows` rows takes `batch` with its texts. `shared` of that is a part of a nested column, which the reader holds until the end of its
-// row group.
-struct ReaderNeeds { uint64_t all = 0, passing = 0, batch = 0, rows = 1, shared = 0; };
+// `rows` rows takes `batch` with its texts.
+struct ReaderNeeds { uint64_t all = 0, passing = 0, batch = 0, rows = 1; };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
       : decoder(budget), columns(resource), chunks(resource), needed_all(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource), entries(resource), tellable(resource) {}
@@ -948,12 +963,14 @@ class State final : public ScanState {
   void ReadPending(Context&);
   void ReadHostPages(Context&);
   void FetchIndexes(QueryState&, Context&, const RowGroup&, std::span<const size_t> columns, size_t bounds);
-  int64_t WindowBytes(const Context&) const;
+  int64_t WindowBytes(const Context&, int64_t most = 0) const;
+  // The next parts of a nested column. Returns how many bytes it may have at most.
+  int64_t PlanNested(const Context& context, size_t column, bool ends_early, size_t pending, std::vector<FileRange>& wanted, std::vector<FileRange>& urgent) const;
   bool SkipsIndex(const Context&) const;
   // The places in `selected_` of the columns whose bounds can leave out pages.
   std::vector<size_t> Bounded(const Context&) const;
   void FetchRanges(QueryState&, Context&, std::vector<FileRange> wanted, std::span<const FileRange> urgent,
-                   std::span<const FileRange> needed, int64_t room);
+                   std::span<const FileRange> needed, int64_t room, size_t exact = 0);
   template <class Body> void StartStorageRead(QueryState&, std::size_t, Context&, Body body);
   // What the statistics say of all that the query needs to know of the rows of a row group: nothing, or something, or more together
   // with some dictionaries, or enough.
@@ -1651,57 +1668,45 @@ class Plan final : public ScanPlan {
     if (column.data_pages) return column.data_pages;
     return group.indexed && column.offset_index.valid(Layout(group).footer_start) ? column.offset_index.length / 18 : 0;
   }
-  // About what the values of a leaf take for a whole row group once they are decoded.
-  static double LeafBytes(const NestedLeaf& leaf, const ColumnRange& column) {
-    const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
-    const auto& type = leaf.path.type;
-    const auto values = positive(column.values);
-    if (!type.has_byte_offsets()) return values * ValueBitWidth(type) / 8;
-    // A text in a dictionary is in the file only once. If the file does not tell how long they are together, this is a guess.
-    constexpr double kUsualText = 32;
-    const auto texts = column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes)
-        : leaf.encoding.fixed ? values * static_cast<double>(leaf.encoding.fixed_length())
-        : std::max(positive(column.uncompressed_bytes), values * kUsualText);
-    return values * type.offset_width() + texts;
-  }
-  // What it takes to put a leaf of a nested column into lists and structs: for each of these around it, whether a row is there, and
-  // where the items of a list begin. Each item of a page writes a place, and only the first of a row keeps it. And the levels of a
-  // page say where each item belongs. The first number is for all of that while the leaf is read, the second one for what stays and
-  // does not belong to the leaf before as well. Nobody knows how many lists there are inside of others: at most one for each item.
-  std::pair<double, double> PlacesOf(const RowGroup& group, size_t c, size_t leaf, double rows, double items, double pages) const {
-    const auto& leaves = Layout(group).leaves[c];
-    const auto& path = leaves[leaf].path.children;
+  // What the levels of a leaf of a nested column take, for a piece of `rows` rows and the page where it ends: for each of the lists and
+  // structs around the leaf, whether a row is there, and where the items of a list begin. And the levels of the page say where each item
+  // belongs. Nobody knows how many lists there are inside of others: at most one for each item.
+  double PlacesOf(const RowGroup& group, size_t c, size_t leaf, double rows, double items, double pages) const {
     const auto* type = &Layout(group).schema.fields[c].type;
-    const double page = items / pages;
-    double all = 2 * sizeof(int16_t) * page, own = 0;
-    bool shared = leaf > 0;
-    for (size_t depth = 0; depth < path.size(); ++depth) {
+    const double page = items / pages, more = items / static_cast<double>(std::max<int64_t>(group.rows, 1)) * rows;
+    double bytes = 2 * sizeof(int16_t) * page;
+    for (const auto child : Layout(group).leaves[c][leaf].path.children) {
       const bool list = type->has_list_offsets();
-      const auto bytes = (list ? sizeof(int64_t) + 1 : 1) * (rows + page);
-      all += bytes;
-      if (!shared) own += bytes;
-      if (list) rows = std::max(rows, items);
-      const auto& before = leaves[leaf ? leaf - 1 : 0].path.children;
-      shared = shared && depth < before.size() && before[depth] == path[depth];
-      type = &type->fields()[path[depth]].type;
+      bytes += (list ? sizeof(int64_t) + 1 : 1) * (rows + page);
+      if (list) rows = std::max(rows, more);
+      type = &type->fields()[child].type;
     }
-    return {all, own};
+    return bytes;
+  }
+  // About how many rows a piece of a nested column has. See NestedReader.
+  double RowsOfPiece(const RowGroup& group, size_t c, const std::vector<ColumnRange>& ranges) const {
+    double bytes = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) bytes += LeafBytes(Layout(group).leaves[c][i], ranges[i]);
+    const auto each = bytes / static_cast<double>(std::max<int64_t>(group.rows, 1));
+    const auto& limits = NestedPieces();
+    const auto most = static_cast<double>(std::min(group.rows, limits.rows.load(std::memory_order_relaxed)));
+    return std::max(std::min(each > 0 ? static_cast<double>(limits.bytes.load(std::memory_order_relaxed)) / each : most, most), 1.0);
   }
   // About what a reader holds while it goes through a part of a row group with so many rows: of each column a page and
   // the values of a batch, and the dictionary. A batch ends with the first page that does. That page is gone before the next
   // column needs one, and those of the columns with larger pages stay. The first `early` columns are read for the conditions,
   // and only their own pages limit such a batch. The others then get it in parts if their pages are smaller.
-  // A nested column is put together for the whole row group, one leaf after the other. A leaf comes in pieces, which are there
-  // until all of them have been copied to one place.
+  // A nested column comes in pieces, and each of its leaves keeps its page from one piece to the next.
   ReaderNeeds ReaderBytes(const RowGroup& group, std::span<const size_t> columns, size_t early, uint64_t rows) const {
     const auto positive = [](int64_t n) { return static_cast<double>(std::max<int64_t>(n, 0)); };
     const auto all = static_cast<double>(std::max<int64_t>(group.rows, 1));
     // A page takes `growth` times as much once its values are converted. Each column is read from the footer once: to decode its entry
     // takes longer than all of this.
     struct Seen { ColumnRange column; double pages, width; bool text; double growth, nested; };
-    double bytes = 0, largest = 0, passing = 0, texts = 0, pieces = 0, places = 0, shared = 0;
+    double bytes = 0, largest = 0, passing = 0, texts = 0, parts = 0, places = 0;
     std::vector<Seen> seen;
     const auto visit = [&](const ColumnRange& column, double pages, size_t width, bool text, double growth, double nested = 0) { seen.push_back({column, pages, static_cast<double>(width), text, growth, nested}); };
+    auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     const auto look = [&](std::span<const size_t> of) {
       seen.clear();
       for (const auto c : of) {
@@ -1710,15 +1715,16 @@ class Plan final : public ScanPlan {
         if (type.is_nested()) {
           const auto& leaves = Layout(group).leaves[c];
           const auto ranges = group.Nested(c);
-          double read = 0;
+          const auto piece_rows = RowsOfPiece(group, c, ranges);
+          batch = std::min(batch, piece_rows);
           for (size_t i = 0; i < ranges.size(); ++i) {
             const auto pages = std::max(positive(ranges[i].data_pages), 1.0);
-            visit(ranges[i], pages, 0, false, 1.0, LeafBytes(leaves[i], ranges[i]));
-            const auto [all_places, own] = PlacesOf(group, c, i, all, positive(ranges[i].values), pages);
-            places += own;
-            read = std::max(read, all_places);
+            // The values of this leaf in a piece. They come in several parts, which are there until all of them have been copied to one place.
+            const auto values = LeafBytes(leaves[i], ranges[i]) / all * piece_rows;
+            visit(ranges[i], pages, 0, false, 1.0, std::max(values, 1.0));
+            parts = std::max(parts, values);
+            places += PlacesOf(group, c, i, piece_rows, positive(ranges[i].values), pages);
           }
-          places += read;
         } else {
           const auto& encoding = Layout(group).encodings[c];
           const auto growth = encoding.fixed ? (sizeof(uint32_t) + double(encoding.fixed_length())) / encoding.fixed : 1;
@@ -1729,11 +1735,10 @@ class Plan final : public ScanPlan {
       }
     };
     double zstd = 0, brotli = 0, gzip = 0;  // The working memory of these. All columns share the first one.
-    auto batch = static_cast<double>(std::min<uint64_t>(rows, 32768));
     early = std::min(early, columns.size());
     for (const auto of : {columns.first(early), columns.subspan(early)}) {
       look(of);
-      for (const auto& [column, pages, width, text, growth, nested] : seen) batch = std::min(batch, all / pages);
+      for (const auto& [column, pages, width, text, growth, nested] : seen) if (!nested) batch = std::min(batch, all / pages);
       for (const auto& [column, pages, width, text, growth, nested] : seen) {
         const auto stored = positive(column.length), size = growth * std::max(stored, positive(column.uncompressed_bytes));
         const auto dictionary = stored ? size * std::min(positive(column.dictionary_bytes) / stored, 1.0) : 0;
@@ -1747,21 +1752,19 @@ class Plan final : public ScanPlan {
         if (column.codec == Codec::Zstd) zstd = static_cast<double>(ZSTD_estimateDCtxSize());
         if (column.codec == Codec::Gzip) gzip += sizeof(parquet_gzip::Decoder);
         if (column.codec == Codec::Brotli) brotli += sizeof(parquet_brotli::Decoder) + std::min(3 * size / pages, 24.0 * (1 << 20));
-        if (all / pages > batch) bytes += page;
+        if (nested || all / pages > batch) bytes += page;
         else largest = std::max(largest, page);
-        // Two batches exist while the stage after this one works on the first. Those of a nested column are parts of it.
-        const auto values = nested ? nested / all * batch : batch * width;
-        bytes += dictionary + values + (nested ? nested : values);
-        if (nested && !early) shared += values;  // A condition copies the rows that it leaves.
-        if (pages > 1 || positive(column.values) > 32768) pieces = std::max(pieces, nested);  // More than one piece.
+        // Two batches exist while the stage after this one works on the first.
+        const auto values = nested ? nested : batch * width;
+        bytes += dictionary + 2 * values;
         passing += values;
         if (text) texts += (column.logical_string_bytes >= 0 ? positive(column.logical_string_bytes) : size) / all * batch;
       }
     }
     // A damaged footer can say anything.
-    bytes += texts + largest + pieces + places + zstd + gzip + brotli;
+    bytes += texts + largest + parts + places + zstd + gzip + brotli;
     const auto whole = [](double n) { return static_cast<uint64_t>(std::min(n, 1e15)); };
-    return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1), whole(shared)};
+    return {whole(bytes), whole(passing), whole(passing + texts), std::max<uint64_t>(whole(batch), 1)};
   }
   // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
   // boundary between them, and each part decodes the dictionaries again.
@@ -3386,7 +3389,7 @@ ReaderNeeds State::Needs(const Range& range) const {
   const auto made = needs.rows * made_row_bytes_;
   needs.all += made;
   needs.batch += made;
-  if (batch_waits_) needs.all += needs.batch - needs.shared;
+  if (batch_waits_) needs.all += needs.batch;
   return needs;
 }
 
@@ -5775,15 +5778,16 @@ bool State::SkipsIndex(const Context& context) const {
 }
 
 // How much a context can read ahead now, or nothing if that is too little to be worth it. The windows that it has count.
-// The rest of its share is for decoding, pages that it holds and the stages after this one.
-int64_t State::WindowBytes(const Context& context) const {
+// The rest of its share is for decoding, pages that it holds and the stages after this one. `most` can allow more than usual.
+int64_t State::WindowBytes(const Context& context, int64_t most) const {
   constexpr int64_t kLeast = 256 << 10;
   const auto& state = *budget_->state();
   std::lock_guard lock(state.ledger->mutex);
-  // Fewer can be allowed now than still read what they have begun.
-  const auto readers = std::max<size_t>(allowed_.load(std::memory_order_relaxed), counts_->readers.load(std::memory_order_relaxed));
+  // Fewer can be allowed now than still read what they have begun, and more than the scan has parts.
+  const auto readers = std::max(std::min(allowed_.load(std::memory_order_relaxed), contexts_.size()), size_t{counts_->readers.load(std::memory_order_relaxed)});
   const int64_t share = (state.reservation - state.Used()) / readers / 4;
-  const auto bytes = std::min(share, HostReadAhead().window.load()) - static_cast<int64_t>(context.windows->bytes());
+  const int64_t window = HostReadAhead().window;
+  const auto bytes = std::min(share, window ? std::max(window, most) : 0) - static_cast<int64_t>(context.windows->bytes());
   return bytes < kLeast ? 0 : bytes;
 }
 
@@ -5791,23 +5795,30 @@ int64_t State::WindowBytes(const Context& context) const {
 // what else is wanted must not hold back the rows of this one. Without room or memory for them, the reads that follow ask
 // for each range alone.
 void State::FetchRanges(QueryState& query, Context& context, std::vector<FileRange> wanted, std::span<const FileRange> urgent,
-                        std::span<const FileRange> needed, int64_t room) {
+                        std::span<const FileRange> needed, int64_t room, size_t exact) {
   constexpr int64_t kSmall = 64 << 10;
   // Of the whole scan at the same time, unless it has more contexts.
   constexpr size_t kAtOnce = 32;
   const auto& limits = HostReadAhead();
+  const auto can_wait = [&](const FileRange& request) {
+    return std::ranges::none_of(urgent, [&](const FileRange& range) { return range.begin < request.end && request.begin < range.end; });
+  };
   const auto plan = [&](int64_t always, int64_t gap) {
     auto requests = PlanRequests(wanted, always, gap, limits.request);
-    std::erase_if(requests, [&](const FileRange& request) {
-      return std::ranges::none_of(urgent, [&](const FileRange& range) { return range.begin < request.end && request.begin < range.end; });
-    });
+    std::erase_if(requests, can_wait);
     int64_t bytes = 0;
     for (const auto& request : requests) bytes += request.size();
     if (bytes > room) requests.clear();
     return requests;
   };
+  // What lies between two of the first `exact` ranges was read before, or is read later. So no request brings it along.
+  auto parts = PlanRequests({wanted.begin(), wanted.begin() + static_cast<std::ptrdiff_t>(exact)}, 0, 0, limits.request);
+  std::erase_if(parts, can_wait);
+  for (const auto& part : parts) room -= part.size();
+  wanted.erase(wanted.begin(), wanted.begin() + static_cast<std::ptrdiff_t>(exact));
   auto requests = plan(kSmall, limits.cheap);
   if (requests.empty()) requests = plan(0, 0);
+  if (room >= 0) requests.insert(requests.end(), parts.begin(), parts.end());
   try {
     context.host->Fetch(requests, needed, budget_, std::clamp<size_t>(kAtOnce / threads_, 1, 8),
                         [&](size_t helpers, const std::function<void()>& work) { query.ShareHostCall(helpers, work); });
@@ -5840,6 +5851,48 @@ void State::FetchIndexes(QueryState& query, Context& context, const RowGroup& gr
 
 static bool NeedsNoFile(const ColumnReader& reader) { return reader.made_up() || reader.constant(); }
 
+// A nested column reads a page of each of its leaves for every piece. So all leaves get the next parts of them together, and a part is as large as
+// what is left of the leaf beside what is left of the others. Then all of them run out at about the same row. Before rows that it passes, it reads one
+// leaf after the other instead.
+int64_t State::PlanNested(const Context& context, size_t column, bool ends_early, size_t pending, std::vector<FileRange>& wanted, std::vector<FileRange>& urgent) const {
+  const auto& input = context.columns[column].input;
+  const auto& nested = *context.columns[column].reader.nested_reader();
+  auto rest = nested.Rest(input);
+  std::erase_if(rest, [&](const auto& leaf) { return leaf.range.begin < 0 || leaf.range.end > context.file->size(); });
+  int64_t all = 0, soon = 0, held = 0;
+  std::vector<int64_t> ahead;
+  for (const auto& leaf : rest) {
+    all += leaf.range.size(), soon += leaf.soon;
+    held += ahead.emplace_back(std::min(context.windows->Ahead(leaf.range.begin), leaf.range.size()));
+  }
+  if (rest.empty()) return 0;
+  const int64_t cheap = HostReadAhead().cheap;
+  // If all rows are read, each leaf can have a long request. Otherwise a few pages do, and nobody knows whether more are needed.
+  const bool reads_all = context.allow_chunk_read && !ends_early;
+  const auto room = WindowBytes(context, reads_all || nested.passes() ? static_cast<int64_t>(rest.size()) * HostReadAhead().request.load() : soon) / static_cast<int64_t>(pending);
+  const auto part = std::min(static_cast<double>(room + held) / static_cast<double>(all), 1.0);
+  auto left = room;
+  for (size_t i = 0; i < rest.size() && left > 0; ++i) {
+    const auto& [range, page, needs] = rest[i];
+    // Whole pages, or the leaf has to ask for the other half of the last one before the others need anything.
+    const int64_t pages = std::llround(static_cast<double>(range.size()) * part / static_cast<double>(page));
+    auto target = nested.passes() ? std::max(needs, cheap) : part == 1.0 ? range.size() : std::max(needs, pages * page);
+    if (target + cheap / 2 > range.size()) target = range.size();  // The rest would be a request of its own.
+    // What it has still lasts for a while. To fill up each bit would take many requests.
+    if (i && ahead[i] >= needs && ahead[i] > target / 2) continue;
+    auto size = target - ahead[i];
+    if (!i) size = std::max(size, static_cast<int64_t>(input.read_size()) - ahead[i]);
+    size = std::min(size, left);
+    if (size <= 0) continue;
+    wanted.push_back({range.begin + ahead[i], range.begin + ahead[i] + size});
+    // Perhaps the query ends with these rows. Then a second request for the leaf can wait until somebody needs it.
+    urgent.push_back(wanted.back());
+    if (!reads_all && !nested.passes()) urgent.back().end = std::min(urgent.back().end, std::max(range.begin + needs, urgent.back().begin + 1));
+    left -= size;
+  }
+  return room;
+}
+
 // The pages that the waiting columns need now, and those that they need later in this row group, as far as there is
 // memory. A column that nobody waits for is read later, because perhaps no row of it is needed. It comes along if it is
 // small and lies beside the others.
@@ -5848,30 +5901,42 @@ void State::ReadHostPages(Context& context) {
   const auto& group = plan_.metadata.groups[context.group];
   const int64_t cheap = HostReadAhead().cheap;
   std::vector<FileRange> wanted, urgent, needed;
+  bool has_nested = false;
+  for (size_t i = 0; i < context.columns.size(); ++i) {
+    const auto& [input, reader] = context.columns[i];
+    if (NeedsNoFile(reader)) continue;
+    if (const auto* nested = reader.nested_reader()) {
+      has_nested = true;
+      for (const auto& leaf : nested->Rest(input)) needed.push_back(leaf.range);
+      continue;
+    }
+    const auto& chunk = context.chunks[i];
+    const auto begin = input.pending() ? input.read_offset() : 0;
+    needed.push_back({std::max(chunk.offset, begin), chunk.offset + chunk.length});
+  }
+  std::erase_if(needed, [&](const FileRange& range) { return range.begin < 0 || range.end <= range.begin || range.end > context.file->size(); });
   auto room = WindowBytes(context);
   if (!room && !context.windows->empty()) {
-    context.windows->Clear();
+    // The other leaves of a nested column still need what they have.
+    if (has_nested) context.windows->Keep(needed);
+    else context.windows->Clear();
     room = WindowBytes(context);
   }
   const auto pending = std::ranges::count_if(context.columns, [](const auto& column) { return column.input.pending(); });
   const auto each = room / std::max<int64_t>(pending, 1);
+  const bool ends_early = end_row_.load(std::memory_order_relaxed) < group.ordinal + static_cast<uint64_t>(context.end);
+  int64_t nested_room = 0;
+  for (size_t i = 0; has_nested && i < context.columns.size(); ++i)
+    if (context.columns[i].input.pending() && context.columns[i].reader.nested_reader())
+      nested_room += PlanNested(context, i, ends_early, static_cast<size_t>(pending), wanted, urgent);
+  const auto planned = wanted.size();
   for (size_t i = 0; room && i < context.columns.size(); ++i) {
-    if (NeedsNoFile(context.columns[i].reader)) continue;
-    const auto& input = context.columns[i].input;
-    const auto& chunk = context.chunks[i];
-    // A nested column is put together for the whole row group, one leaf after the other.
-    auto leaves = plan_.schema().fields[selected_[i]].type.is_nested() ? group.Nested(selected_[i]) : std::vector<ColumnRange>{chunk};
-    const auto begin = input.pending() ? input.read_offset() : 0;
-    // The reader looks at a leaf only when it gets there. So a later one can still be damaged.
-    std::erase_if(leaves, [&](const ColumnRange& leaf) {
-      return leaf.offset < 0 || leaf.length < 0 || leaf.offset > context.file->size() || leaf.length > context.file->size() - leaf.offset;
-    });
-    for (const auto& leaf : leaves)
-      if (leaf.offset + leaf.length > begin) needed.push_back({std::max(leaf.offset, begin), leaf.offset + leaf.length});
-    if (!input.pending()) continue;
+    const auto& [input, reader] = context.columns[i];
+    if (NeedsNoFile(reader) || !input.pending() || reader.nested_reader()) continue;
+    const auto begin = input.read_offset();
     urgent.push_back({begin, begin + static_cast<int64_t>(input.read_size())});
     // What comes next in the chunk. With locations, that is only the rest of this page or of a dictionary.
-    const auto most = context.allow_chunk_read || leaves.size() > 1 ? each : std::min(each, cheap);
+    const auto most = context.allow_chunk_read ? each : std::min(each, cheap);
     wanted.push_back({begin, std::max(urgent.back().end, begin + std::min(input.part_end() - begin, most))});
     auto left = most - wanted.back().size();
     const auto add = [&](int64_t offset, int64_t size) {
@@ -5881,10 +5946,6 @@ void State::ReadHostPages(Context& context) {
       else wanted.push_back({offset, offset + size});
       return left > 0;
     };
-    if (leaves.size() > 1) {
-      for (const auto& leaf : leaves) if (leaf.offset >= input.part_end() && !add(leaf.offset, leaf.length)) break;
-      continue;
-    }
     if (!context.allow_chunk_read) continue;
     for (const auto& page : input.locations()) {
       if (page.offset < wanted.back().end || page.first_row >= context.end) continue;
@@ -5896,7 +5957,7 @@ void State::ReadHostPages(Context& context) {
   }
   if (room && context.allow_chunk_read && !context.selection && context.row == context.begin && !context.split) {
     auto spare = room;
-    for (const auto& range : wanted) spare -= range.size();
+    for (size_t i = planned; i < wanted.size(); ++i) spare -= wanted[i].size();
     spare = std::min(spare, cheap);
     for (size_t i = eager_columns_; i < context.chunks.size(); ++i) {
       const auto& chunk = context.chunks[i];
@@ -5907,7 +5968,7 @@ void State::ReadHostPages(Context& context) {
       spare -= late.size();
     }
   }
-  if (room) FetchRanges(query, context, std::move(wanted), urgent, needed, room);
+  if (room || nested_room) FetchRanges(query, context, std::move(wanted), urgent, needed, room + nested_room, planned);
   for (auto& column : context.columns) {
     if (query.IsTerminal() || PastEnd(context)) return;
     if (column.input.pending()) context.host->Read(column.input.read_offset(), column.input.read_buffer());
