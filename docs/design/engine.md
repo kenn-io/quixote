@@ -355,6 +355,15 @@ block has texts of many partitions and is free only when all of them have made a
 first partition that is due begins a round for all. Texts take far more memory than numbers,
 so the longer they are, the fewer repeats it takes for a pass.
 
+Sets that can go to disk ask for memory before they grow (`GrowthRoom`), and an eighth of the
+limit stays free to write them. So a count that fits stays in memory. For texts this works
+because a slice of rows for a context never has more of them than a sixteenth of its share.
+When those that wait take a quarter of what is free, a few rows are enough for a pass. Some
+sets of texts do not ask and go to disk once they have a quarter of the limit: if the texts
+are computed or have a key beside them, and with less than 16 MiB for each context. The same
+holds once a single text is longer than a slice may be, because then there has to be room for
+the next one.
+
 For a count beside other keys or aggregates there are two ways. A grouping with
 `count(DISTINCT x)` and other aggregates runs in one step, with a set of
 values for each group, or in two: by the keys and `x` first, and then by the keys
