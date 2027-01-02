@@ -234,6 +234,7 @@ std::vector<Expr> Outputs(nb::args values, nb::kwargs named, Expr (*expression)(
 }
 std::unique_ptr<PyQuery> WithColumns(const PyQuery& self, nb::args values, nb::kwargs named) {
   auto added = Outputs(values, named, Named);
+  detail::CheckRepeats(added);
   for (const auto& expression : added)
     if (detail::ContainsReduction(detail::ExprAccess::Get(expression)))
       throw nb::value_error("with_columns() keeps all rows, and an aggregate has one value for many: pass it to window() for a value in each row, or to select()");

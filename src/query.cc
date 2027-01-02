@@ -584,6 +584,7 @@ Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions 
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
 
 Query Query::Filter(Expr predicate) const {
+  detail::CheckRepeats(std::span(&predicate, 1));
   return Query(detail::QueryData::Derive(data_, [predicate = std::move(predicate)](const auto& plan) {
     return detail::BindFilter(plan, predicate);
   }));
@@ -592,6 +593,7 @@ Query detail::QueryAccess::Filter(const Query& query, std::vector<Expr> predicat
   return Query(QueryData::Derive(query.data_, [predicates = std::move(predicates)](const auto& plan) { return BindFilter(plan, predicates); }));
 }
 Query Query::Select(std::vector<Expr> expressions) const {
+  detail::CheckRepeats(expressions);
   return Query(detail::QueryData::Derive(data_, [expressions = std::move(expressions)](const auto& plan) {
     return detail::BindSelect(plan, expressions);
   }));
@@ -600,6 +602,7 @@ Query Query::Distinct() const {
   return Query(detail::QueryData::Derive(data_, detail::BindDistinct));
 }
 Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
+  detail::CheckRepeats({keys, aggregates});
   return detail::QueryAccess::GroupBy(*this, std::move(keys), std::move(aggregates), std::nullopt);
 }
 namespace {
@@ -643,6 +646,7 @@ std::vector<Expr> SharedOnce(const Schema& joined, const Schema& left, const std
 
 Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                   JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
+  detail::CheckRepeats(detail::ListOf(residual_filter));
   return Query(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
     return detail::BindJoin(std::move(a), std::move(b), left_keys, right_keys, type, residual_filter, right_suffix);
   }));
@@ -652,6 +656,7 @@ Query Query::JoinUsing(Query right, std::vector<std::string> keys, JoinType type
   // The others have the columns of one side, or no keys.
   if (keys.empty() || (type != JoinType::Inner && type != JoinType::Left && type != JoinType::Right && type != JoinType::Full))
     return Join(std::move(right), keys, keys, type, std::move(residual_filter), std::move(right_suffix));
+  detail::CheckRepeats(detail::ListOf(residual_filter));
   const auto names = PrivateNames(keys.size(), schema().fields, right.schema().fields, right_suffix);
   const Query joined(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
     return detail::BindJoin(std::move(a), std::move(b), keys, keys, type, residual_filter, right_suffix, names);
@@ -694,6 +699,7 @@ Query Compose(const Query& query, const std::vector<Expr>& expressions, bool (*i
 }  // namespace
 Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {
+  detail::CheckRepeats({aggregates, detail::ListOf(range.start.offset), detail::ListOf(range.end.offset)});
   return detail::QueryAccess::WindowJoin(*this, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(aggregates), std::move(range));
 }
 Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std::vector<std::string> left_keys, std::vector<std::string> right_keys, std::string left_time,
@@ -988,6 +994,7 @@ Query Query::FillGaps(std::string time, std::vector<std::string> series, FrameBo
 }
 Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                     std::vector<Expr> expressions, WindowFrame frame) const {
+  detail::CheckRepeats(expressions);
   if (detail::ComposesReductions(expressions, detail::IsWindowFunction))
     return Compose(*this, expressions, detail::IsWindowFunction, "window outputs require an alias",
                    [&](const std::string& name) { detail::ThrowUnknown("unknown field: ", schema().fields, name); },

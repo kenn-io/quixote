@@ -102,7 +102,8 @@ set(quixote_compiled_for_size
   src/distinct_steps.cc src/distinct_join.cc src/profile_export.cc
   src/sql/merge.cc src/sql/unnest.cc src/sql/unnest_calls.cc src/sql/host_calls.cc
   src/sql/host_write.cc src/sql/lateral_conditions.cc src/sql/math_functions.cc
-  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc src/sql/information_schema.cc
+  src/sql/date_functions.cc src/sql/text_functions.cc src/sql/interval.cc src/sql/source_text.cc
+  src/sql/functions_catalog.cc src/sql/information_schema.cc
   src/sancho/syntax.cc src/sancho/values.cc src/sancho/functions.cc src/sancho/days.cc src/sancho/known.cc
   src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/publish_file.cc src/memory.cc src/batch.cc src/list_column.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
@@ -1433,6 +1434,10 @@ if(BUILD_TESTING)
   target_include_directories(catalog_function_test PRIVATE src tests/support)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)
   add_test(NAME catalog_function COMMAND catalog_function_test)
+  add_executable(function_signatures_test tests/native/function_signatures_test.cc)
+  target_include_directories(function_signatures_test PRIVATE src tests/support)
+  target_link_libraries(function_signatures_test PRIVATE Quixote::core)
+  add_test(NAME function_signatures COMMAND function_signatures_test "${CMAKE_CURRENT_SOURCE_DIR}/src/sql")
   set_tests_properties(catalog_function PROPERTIES LABELS core TIMEOUT 20)
   add_executable(cancel_token_test tests/native/cancel_token_test.cc tests/support/failing_new.cc)
   target_include_directories(cancel_token_test PRIVATE src tests/support)
