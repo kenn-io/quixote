@@ -168,6 +168,11 @@ void NumbersInOrder(const std::shared_ptr<Runtime>& runtime) {
   // Nor for numbers that became decimals.
   Run(session, {"CREATE TABLE sales_of_decimals AS SELECT customer::DECIMAL(20, 0) AS customer FROM sales"});
   Check(session, {{.sql = "SELECT sum(country) AS n FROM sales_of_decimals, (SELECT i::DECIMAL(20, 0) AS i, country FROM numbers) AS n WHERE i = customer", .built = std::vector<uint64_t>{400}}});
+  // Nor if the join would have to make the rows that it keeps, because something is computed or dropped. The planner cannot know that this condition drops none.
+  for (const std::string made : {"SELECT i::BIGINT + 0 AS i, country FROM numbers", "SELECT i, country + 1 AS country FROM numbers", "SELECT i, country FROM numbers WHERE country >= 0"})
+    Check(session, {{.sql = "SELECT sum(country) AS n FROM sales, (" + made + ") AS n WHERE i = customer", .built = std::vector<uint64_t>{400}},
+                    {.sql = "SELECT sum(country) AS n FROM sales, (" + made + ") AS n WHERE i = customer AND year = 1", .built = std::vector<uint64_t>{200}}});
+  Check(session, {{.sql = "SELECT sum(country) AS n FROM sales, (SELECT country, i AS number FROM (SELECT i, country FROM numbers)) AS n WHERE number = customer", .built = std::vector<uint64_t>{40000}}});
   // The planner looks at 16 rows at a time, which are in several batches here, and at some of them twice.
   Run(session, {"CREATE TABLE two_sales AS SELECT 77 + range AS customer, range AS year FROM range(2)"});
   std::vector<Batch> parts;
@@ -186,6 +191,14 @@ void NumbersInOrder(const std::shared_ptr<Runtime>& runtime) {
 // the last order. That looks like a key with a row for each number, which the join could look up in an array that is quick to fill. But it is
 // not, and the lines would only fill the memory. So the join keeps the small side, whatever the order of the tables. Of a table with such a key
 // it keeps the large one.
+// With a directory for temporary files, a join sets memory aside for the rows that it keeps before it looks for their order. Then it may write all of them to disk.
+void NumbersInOrderAndADirectory(const std::string& dir) {
+  Session session(MakeTestRuntime({.cpu_threads = 2, .io_threads = 1, .memory_limit = 256 << 20, .spill_directory = dir}), 128 << 20);
+  Run(session, {"CREATE TABLE sales AS SELECT range * 7919 % 40000 AS customer, range % 2 AS year FROM range(400)", "CREATE TABLE numbers AS SELECT range AS i, range % 7 AS country FROM range(40000)"});
+  Check(session, {{.sql = "SELECT sum(country) AS n FROM sales, numbers WHERE i = customer", .built = std::vector<uint64_t>{400}},
+                  {.sql = "SELECT sum(country) AS n FROM sales, numbers WHERE i = customer AND year = 1", .built = std::vector<uint64_t>{200}}});
+}
+
 void ManyLinesOfAnOrder(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
   Run(session, {"CREATE TABLE lines AS SELECT range // 32 * 32 + range % 32 // 4 AS id, range % 7 AS amount FROM range(40000)", "CREATE TABLE tickets AS SELECT range AS id, range % 7 AS amount FROM range(40000)",
@@ -245,5 +258,6 @@ int main() {
   RUN(ManyLinesOfAnOrder(runtime));
   RUN(NothingFailsWhilePlanning(runtime));
   RUN(FilesAsBefore(runtime, dir.generic_string()));
+  RUN(NumbersInOrderAndADirectory(dir.string()));
   CHECK(wrong == 0);
 }

@@ -801,7 +801,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
   size_t current = 0;
   uint64_t piece_rows = 0, piece_passed = 0, place = 0;
   Columns count_up(fields.size());
-  for (size_t c = 0; c < fields.size(); ++c) count_up[c] = detail::IntegerKey(fields[c].type);
+  for (size_t c = 0; c < fields.size(); ++c) count_up[c] = input.table && detail::IntegerKey(fields[c].type);
   const auto finish_piece = [&] {
     if (!piece_rows) return;
     const double passed = static_cast<double>(piece_passed) / static_cast<double>(piece_rows);
@@ -1141,6 +1141,12 @@ void AddUniqueRanks(const BoundPlan& stage, std::vector<std::vector<size_t>>& un
   }
 }
 
+// Whether a step gives the rows of its input as they are. A join can keep those of a table in memory without a copy of them.
+bool GivesItsInput(const BoundPlan& stage) {
+  return stage.predicates.empty() && stage.distinct == BoundPlan::Distinct::None &&
+         std::ranges::all_of(stage.values, [](const auto& value) { return value->op == Op::Column; });
+}
+
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo) {
   detail::CheckStack();
   const PlanMemoKey key{&input, &plan};
@@ -1209,6 +1215,9 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       if (stage.single_row || stage.unnest || stage.host_groups || (stage.aggregate && stage.keys.empty())) stats.col_most.clear();
       stats.looked_at = false;
     }
+    if (!GivesItsInput(stage))
+      for (auto& column : stats.col_neighbours)
+        if (column) column->count_up = false;
 
     if (stage.single_row) {
       stats.rows = 1.0;

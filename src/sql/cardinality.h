@@ -25,7 +25,8 @@ using ValueRange = std::pair<double, double>;  // The least and the greatest val
 // How the values of a column differ from those of the rows beside them, as far as the planner has looked at a table in memory.
 struct Neighbours {
   double alike = 1.0;     // How many rows that stand together have the same value on average, such as the lines of an order.
-  bool count_up = false;  // Each value is one more than the one before it, such as the numbers of customers.
+  // Each value is one more than the one before it, such as the numbers of customers, and the rows are those of a table in memory as they are.
+  bool count_up = false;
 };
 
 struct QueryStats {

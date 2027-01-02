@@ -793,10 +793,12 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     largest = std::max(largest, leaf.base_rows);
   }
   bool only_order = false;
+  // Then a join sets memory aside for all rows that it keeps before it looks whether their keys are in order.
+  const bool may_spill = n && detail::RuntimeAccess::Ledger(detail::QueryAccess::Data(leaves.front().query).binding)->spill;
   const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
   if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
-  } else if (n == 2 && many_rows && in_memory && largest >= kFarMoreRows * second) {
+  } else if (n == 2 && many_rows && in_memory && largest >= kFarMoreRows * second && !may_spill) {
     // But if one is so much larger, it can have keys in order. Nothing else that the look finds counts here.
     only_order = true;
     for (size_t i = 0; i < n; ++i)
@@ -818,7 +820,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       const auto field = LeafField(leaves[m.leaf], m.col_idx);
       if (const auto& known = leaf_stats[m.leaf].col_neighbours; field < known.size()) m.neighbours = known[field].value_or(Neighbours{});
       // The join has no short way for numbers that became decimals.
-      m.neighbours.count_up = m.neighbours.count_up && detail::IntegerKey(leaves[m.leaf].columns[m.col_idx].type);
+      m.neighbours.count_up = m.neighbours.count_up && !may_spill && detail::IntegerKey(leaves[m.leaf].columns[m.col_idx].type);
     }
     for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
