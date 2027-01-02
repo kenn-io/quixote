@@ -36,6 +36,11 @@
 #include <utility>
 
 namespace quixote::detail {
+KeyTrialLimits& KeyTrials() {
+  static KeyTrialLimits limits;
+  return limits;
+}
+
 namespace {
 bool LeftOnly(JoinType type) {
   return type == JoinType::LeftSemi || type == JoinType::LeftAnti;
@@ -1806,6 +1811,7 @@ class BuildStore {
     bitmap->SetPruningKeys(values);
     if (!filters.scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
     binding.filter = std::move(bitmap);
+    filters.trial_rows.reset();
     return true;
   }
 

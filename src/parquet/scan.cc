@@ -4906,12 +4906,13 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     // A top-K without a filter keeps every row until the key is read first.
     // Somebody has to list the rows, also if they all pass: without a condition of the query that is this step.
-    const bool tests_keys = !work.runtime_filters.empty() && !(work.any_key && !work.filter_plan->predicates.empty());
+    const bool tests_keys = !work.runtime_filters.empty() && (work.TestsKeys() || work.filter_plan->predicates.empty());
     if (context.encoded_filter || tests_keys || (cutoff_ && predicates_.empty()) ||
         (deferred && integer_membership_ && string_filters_.empty())) {
       ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
     }
+    for (auto& trial : work.key_trials) trial.rest -= std::min<uint64_t>(trial.rest, count);
     if (!deferred) {
       context.row += count;
       CountFound(first_row + count, count);
@@ -5313,12 +5314,18 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
           word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
       };
       if (word && membership) intersect(membership_column_, *integer_membership_);
-      if constexpr (measure) tested += std::popcount(word);
-      for (const auto& binding : work.runtime_filters) {
-        if (!word || work.any_key) break;
-        intersect(binding.column, *binding.filter);
+      if constexpr (measure) {
+        auto rows = std::popcount(word);
+        tested += rows;
+        for (size_t k = 0; k < work.runtime_filters.size() && word; ++k) {
+          if (work.Rests(k)) continue;
+          intersect(work.runtime_filters[k].column, *work.runtime_filters[k].filter);
+          const auto left = std::popcount(word);
+          if (k < work.key_trials.size()) work.key_trials[k].tested += rows, work.key_trials[k].left_out += rows - left;
+          rows = left;
+        }
+        retained += rows;
       }
-      if constexpr (measure) retained += std::popcount(word);
       if (word && left)
         word &= PairMask(left + start * sizeof(int32_t), right + start * sizeof(int32_t),
                          sizeof(int32_t), lanes, true);
@@ -5328,15 +5335,20 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
     if constexpr (measure) {
-      work.keys_tested += tested, work.keys_left_out += tested - retained;
       if (auto* op = work.scan_profile) {
         ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
         ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
       }
     }
   };
-  if (!work.runtime_filters.empty() && !work.any_key) select.template operator()<true>();
-  else select.template operator()<false>();
+  if (work.TestsKeys()) {
+    select.template operator()<true>();
+  } else if (context.encoded_filter || !ranges.view().empty() || membership || left) {
+    select.template operator()<false>();
+  } else {
+    for (uint32_t row = 0; row < count; ++row) selection[row] = row;
+    matches = count;
+  }
   return {prefix, matches};
 }
 

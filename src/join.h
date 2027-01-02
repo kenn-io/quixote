@@ -5,6 +5,12 @@
 #include "pipeline.h"
 
 namespace quixote::detail {
+// When a scan stops to test keys. Tests set less.
+struct KeyTrialLimits {
+  std::atomic<uint64_t> rows{1 << 15};
+};
+KeyTrialLimits& KeyTrials();
+
 // Per execution. The join writes filters before opening the left stage gate.
 struct JoinKeyFilter {
   size_t key, source_column;
@@ -13,8 +19,10 @@ struct JoinKeyFilter {
 struct JoinFilters {
   std::shared_ptr<const ScanPlan> scan;
   std::vector<JoinKeyFilter> keys;
-  // If the join tests the keys of all rows itself, a thread stops to use them after this many rows of which nearly all passed.
-  std::optional<uint64_t> trial_rows = {};
+  // If the join compares the keys of all rows itself, a thread looks after so many rows if at least one in `worth` had none of the keys.
+  // If not, it does without the filter for a while. Nothing if the scan has to test every row, because nobody does after it.
+  std::optional<uint64_t> trial_rows = KeyTrials().rows.load();
+  uint64_t worth = 32;
   TreePtr<const JoinFilters> downstream;
   // Only a build scan that can prove full coverage has a separate probe gate.
   std::shared_ptr<std::atomic<bool>> probe_gate;
