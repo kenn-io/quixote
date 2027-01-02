@@ -1141,6 +1141,56 @@ void ColumnReader::CheckPageEnd() const {
   }
 }
 
+namespace {
+// Of a page with NULLs, all rows are read if at least one of so many is wanted.
+constexpr uint32_t kReadAllRows = 4;
+
+// A bit for each of at most 64 levels, which are 0 or 1.
+uint64_t LevelBits(const int16_t* levels, size_t count) {
+  uint64_t bits = 0;
+  size_t i = 0;
+  for (; i + 4 <= count; i += 4) {
+    uint64_t four;
+    std::memcpy(&four, levels + i, sizeof(four));
+    // Each factor moves one of the levels to its place in the four highest bits, and no two of the other products meet.
+    bits |= (four * 0x1000200040008000) >> 60 << i;
+  }
+  for (; i < count; ++i) bits |= uint64_t(levels[i]) << i;
+  return bits;
+}
+
+// The values of the rows that have one lie next to each other in front. This moves each to its row and writes 0 for a NULL. `valid`,
+// if there is one, gets a bit for each row that has a value. It begins with the last row, since no value has to go forward to its
+// place. There is no branch for each row, because nobody can guess where a few NULLs are.
+template <class Word>
+void SpreadValues(Word* values, size_t present, std::span<const int16_t> levels, std::byte* valid = nullptr) {
+  using Part = std::conditional_t<sizeof(Word) == 1, uint8_t, std::conditional_t<sizeof(Word) == 2, uint16_t,
+               std::conditional_t<sizeof(Word) == 4, uint32_t, uint64_t>>>;
+  for (size_t end = levels.size(); end;) {
+    const size_t begin = (end - 1) / 64 * 64, rows = end - begin;
+    const auto bits = LevelBits(levels.data() + begin, rows);
+    if (valid) std::memcpy(valid + begin / 8, &bits, (rows + 7) / 8);
+    auto* const to = values + begin;
+    if (bits == UINT64_MAX >> (64 - rows)) {
+      present -= rows;
+      std::memmove(to, values + present, rows * sizeof(Word));
+    } else if (!bits) {
+      std::memset(to, 0, rows * sizeof(Word));
+    } else {
+      for (size_t i = rows; i-- > 0;) {
+        const auto is = bits >> i & 1;
+        present -= is;
+        std::array<Part, sizeof(Word) / sizeof(Part)> parts;
+        std::memcpy(&parts, values + present, sizeof(Word));
+        for (auto& part : parts) part &= static_cast<Part>(uint64_t{0} - is);
+        std::memcpy(to + i, &parts, sizeof(Word));
+      }
+    }
+    end = begin;
+  }
+}
+}  // namespace
+
 template <class Word>
 Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers& buffers) {
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet read count");
@@ -1157,7 +1207,7 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
   auto values = buffers.values.size() ? std::move(buffers.values) :
       MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
   auto* decoded = reinterpret_cast<Word*>(values.data());
-  int present = ReadLevels(count, levels);
+  const int present = ReadLevels(count, levels);
   const bool has_nulls = present != static_cast<int>(count);
   MutableBuffer validity;
   std::byte* valid = nullptr;
@@ -1165,18 +1215,10 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
     validity = buffers.validity.size() ? std::move(buffers.validity) :
         MutableBuffer::Allocate(budget_, (count + 7) / 8);
     valid = validity.data();
-    std::memset(valid, 0, validity.size());
   }
   ReadValues(decoded, present);
   CheckDecimals(decoded, present);
-  if (has_nulls) {
-    for (int i = count; i-- > 0;) {
-      if (levels[i]) {
-        decoded[i] = decoded[--present];
-        valid[i / 8] |= std::byte(1U << (i % 8));
-      } else decoded[i] = 0;
-    }
-  }
+  if (has_nulls) SpreadValues(decoded, present, levels, valid);
   if (delta_active_ && page_left_ == count && delta_.remaining())
     Invalid("Parquet delta count disagrees with definition levels");
   page_left_ -= count;
@@ -1276,6 +1318,26 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
     valid_bits = validity.data();
     std::memset(valid_bits, 0, validity.size());
   }
+  // To read all rows and to leave some out takes less time than to look for the value of each row, unless most rows are left out.
+  if (has_nulls && !delta_active_ && selection.size() >= count / kReadAllRows) {
+    auto all = MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
+    auto* const rows = reinterpret_cast<Word*>(all.data());
+    ReadValues(rows, present);
+    SpreadValues(rows, present, levels);
+    for (size_t begin = 0; begin < selection.size(); begin += 64) {
+      const auto some = selection.subspan(begin, std::min<size_t>(64, selection.size() - begin));
+      uint64_t bits = 0;
+      for (size_t i = 0; i < some.size(); ++i) {
+        decoded[begin + i] = rows[some[i]];
+        bits |= uint64_t(levels[some[i]]) << i;
+      }
+      std::memcpy(valid_bits + begin / 8, &bits, (some.size() + 7) / 8);
+    }
+    CheckDecimals(decoded, selection.size());
+    page_left_ -= count;
+    rows_left_ -= count;
+    return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};
+  }
   const std::byte* dictionary = nullptr;
   if (plain_) {
     if (int64_t(present) * encoding_.bytes > plain_bytes_)
@@ -1343,10 +1405,20 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
     };
     if (selected < selection.size() && selection[selected] < count) {
       if (has_nulls) {
+        // First the place of the value of each row, for some rows at a time. Then the loop over the selected rows has no branch
+        // for the others.
+        std::array<int, 64> places;
         int packed = 0;
-        for (int i = 0; i < count; ++i) {
-          gather(i, packed, levels[i] != 0);
-          packed += levels[i];
+        for (uint32_t begin = 0; begin < count && selected < selection.size(); begin += places.size()) {
+          const auto n = std::min<uint32_t>(places.size(), count - begin);
+          for (uint32_t i = 0; i < n; ++i) {
+            places[i] = packed;
+            packed += levels[begin + i];
+          }
+          while (selected < selection.size() && selection[selected] < begin + n) {
+            const auto row = selection[selected];
+            gather(row, places[row - begin], levels[row] != 0);
+          }
         }
       } else {
         while (selected < selection.size() && selection[selected] < count) {
