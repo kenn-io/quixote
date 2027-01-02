@@ -93,9 +93,9 @@ std::shared_ptr<LeftFirst> LeftFirst::Make(const JoinPlan& join, uint64_t limit,
     const auto from = match.left_start.value_or(match.left_time), to = match.left_end.value_or(match.left_time);
     out->AddNumbers(from, match.right_time, first, from == to ? all->end : std::nullopt);
     if (from != to) out->AddNumbers(to, match.right_time, {}, all->end);
-    const auto last = all->end ? to : from;
-    if (first) out->ends_ = PieceFilter::Ends{from, last, *first, all->end};
-    else if (all->start) out->ends_ = PieceFilter::Ends{from, last, *all->start, all->end, PieceFilter::Ends::Beyond::Newest};
+    out->ends_ = PieceFilter::Ends{all->start ? from : to, all->end ? to : from, first, all->end};
+    // Of the rows before the start only the last one counts then. Without a start all do.
+    if (!first && all->start) out->ends_->add_to_first = all->start, out->ends_->beyond = PieceFilter::Ends::Beyond::Newest;
   } else {
     // Nothing on this side of the time counts, and on the other one only what is near enough, if the join says how near.
     const auto within = match.within ? std::optional(Int128{*match.within}) : std::nullopt;

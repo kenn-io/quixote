@@ -22,8 +22,7 @@ class PieceFilter {
   // The ends of the range of a left row: columns with its times, and what is added to them. An as-of join looks for a row from one moment on.
   struct Ends {
     size_t first, last;
-    Int128 add_to_first;
-    std::optional<Int128> add_to_last;  // Nothing if the range has no end.
+    std::optional<Int128> add_to_first, add_to_last;  // Nothing for an end that the range does not have.
     // What a left row takes from before or after its range: nothing, the newest row before it, or the oldest one after it. Of a piece that no
     // range touches that can only be the newest or the oldest one of a series.
     enum class Beyond : uint8_t { Nothing, Newest, Oldest } beyond = Beyond::Nothing;

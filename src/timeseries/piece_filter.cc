@@ -72,7 +72,7 @@ double Length(int64_t first, int64_t last) { return static_cast<double>(static_c
 // its first time alone then.
 template <class Visit>
 void ForEachRange(const Schema& schema, const PieceFilter::Ends& ends, std::span<const Column> columns, uint64_t rows, Visit visit) {
-  const auto to_first = static_cast<int64_t>(ends.add_to_first), to_last = static_cast<int64_t>(ends.add_to_last.value_or(0));
+  const auto to_first = static_cast<int64_t>(ends.add_to_first.value_or(0)), to_last = static_cast<int64_t>(ends.add_to_last.value_or(0));
   std::array<int64_t, kStep> first, last;
   std::array<uint8_t, kStep> valid;
   for (uint64_t begin = 0; begin < rows; begin += kStep) {
@@ -82,7 +82,7 @@ void ForEachRange(const Schema& schema, const PieceFilter::Ends& ends, std::span
     ReadTimes(schema.fields[ends.first].type, columns[ends.first], begin, std::span(first).first(count));
     ReadTimes(schema.fields[ends.last].type, columns[ends.last], begin, std::span(last).first(count));
     for (size_t i = 0; i < count; ++i) {
-      first[i] = Add(first[i], to_first), last[i] = ends.add_to_last ? Add(last[i], to_last) : INT64_MAX;
+      first[i] = ends.add_to_first ? Add(first[i], to_first) : INT64_MIN, last[i] = ends.add_to_last ? Add(last[i], to_last) : INT64_MAX;
       if (ends.beyond == PieceFilter::Ends::Beyond::Newest) last[i] = std::max(first[i], last[i]);
       valid[i] &= uint8_t(first[i] <= last[i]);
     }
@@ -116,7 +116,7 @@ std::optional<size_t> CountSeries(const Schema& schema, std::span<const size_t> 
 
 std::shared_ptr<const PieceFilter> PieceFilter::Make(const std::shared_ptr<BudgetResource>& resource, const Schema& schema, std::span<const size_t> keys,
                                                      const Ends& ends, std::span<const Batch> batches, uint64_t right_rows, bool inside) {
-  for (const auto add : {ends.add_to_first, ends.add_to_last.value_or(0)}) if (add != static_cast<int64_t>(add)) return nullptr;
+  for (const auto add : {ends.add_to_first.value_or(0), ends.add_to_last.value_or(0)}) if (add != static_cast<int64_t>(add)) return nullptr;
   const bool takes_one = ends.beyond != Ends::Beyond::Nothing;
   inside = inside && !takes_one;  // The scan then knows one end only.
   uint64_t ranges = 0;
