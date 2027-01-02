@@ -584,6 +584,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
       for (size_t r = 0; r < bound_rows.size(); ++r) {
         CollectUntypedParams(bound_rows[r][c], col_untyped_params);
       }
+      if (col_untyped_params.size() > 1) st.types_depend = true;
     }
     const Type fallback =
         (!col_untyped_params.empty() && st.inferred_params && st.params.empty()) ? st.placeholder_type : Type::Int32;
@@ -1934,6 +1935,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
       const Type common = lc->untyped_null ? rc->type
                         : rc->untyped_null ? lc->type
                                            : CommonSqlType(lc->type, rc->type, ref.pos);
+      if (lc->untyped_null && rc->untyped_null) st.types_depend = true;
       if (lc->untyped_null && !rc->untyped_null) RecordParamTypeIndices(st, lc->untyped_params, common);
       if (rc->untyped_null && !lc->untyped_null) RecordParamTypeIndices(st, rc->untyped_params, common);
       std::string lk = st.FreshCol("__uk");
@@ -5378,6 +5380,7 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     if (rc.untyped_null && !lc.untyped_null && !open) RecordParamTypeIndices(st, rc.untyped_params, target);
     std::vector<size_t> out_untyped_params;
     if (lc.untyped_null && rc.untyped_null) {
+      st.types_depend = true;
       for (size_t idx : lc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
       for (size_t idx : rc.untyped_params) AppendUniqueParam(out_untyped_params, idx);
     }
@@ -5733,8 +5736,10 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
       if (to.untyped_null && !from.untyped_null) RecordParamTypeIndices(st, to.untyped_params, from.type);
       if (from.untyped_null && !to.untyped_null) RecordParamTypeIndices(st, from.untyped_params, to.type);
       const bool null = from.untyped_null || to.untyped_null;
-      if (from.untyped_null && to.untyped_null)
+      if (from.untyped_null && to.untyped_null) {
+        st.types_depend = true;
         for (const auto param : from.untyped_params) AppendUniqueParam(to.untyped_params, param);
+      }
       // An untyped column takes the type that is recorded here when the statement is planned to run.
       auto value = from.untyped_null ? RewriteUntypedNullExpr(BareNullOf(from), to.type) : null ? LitNull(to.type) : Col(from.physical);
       if (!null && !detail::SameValues(from.type, to.type)) {
@@ -6642,12 +6647,11 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     out.profile = false;  // A statement that returns no rows has no place for one, and it would take memory beside the limit.
     return out;
   };
-  auto collect = [&](const Query& q, const ExecutionOptions& opts, bool stored = false) -> Table {
+  auto collect = [&](const Query& q, ExecutionOptions opts, bool stored = false) -> Table {
     check_cancelled();
+    opts.cancel = active.token();
     auto running = detail::QueryAccess::StartCollect(q, opts, stored);
     error_stands = true;
-    // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
-    const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) {
       running.Cancel();
       (void)running.Finish();
@@ -6686,7 +6690,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
           return detail::InvokeResult::Ready;
         }, detail::RuntimeAccess::MemoryLimit(binding, rest().memory_limit), {},
         std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})),
-        {}, false, {}, SIZE_MAX, nullptr, 0, false, options.tag);
+        {}, false, {}, SIZE_MAX, nullptr, 0, false, options.tag, true, active.token());
     // `make` can use what is on the stack of the caller, so nothing may still run after an exception.
     struct Drain {
       detail::QueryState& query;
@@ -6698,7 +6702,6 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     {
       const Drain drain{*running};
       error_stands = true;
-      const auto on_cancel = active.token().OnCancel([running] { running->Cancel(); });
       if (cancelled()) running->Cancel();
       running->Wait();
       error_stands = false;
@@ -6928,9 +6931,10 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       for (const auto& col : cp->bloom_filter_columns)
         write_options.bloom_filter_columns.push_back(schema.fields[StoredColumn(schema, col, taken, "COPY", cp->pos)].name);
     }
-    auto running = hooks.write(planned, cp->path, write_options, options, cancelled);
+    ExecutionOptions copy_opts = options;
+    copy_opts.cancel = active.token();
+    auto running = hooks.write(planned, cp->path, write_options, copy_opts, cancelled);
     error_stands = true;
-    const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
     (void)running.Finish();
     return {std::nullopt, -1};
@@ -6943,7 +6947,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
                                      const std::map<std::string, Query>& tables, const ExecutionOptions& options,
                                      const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                      const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
-  detail::ActiveStatement statement(session, script);
+  detail::ActiveStatement statement(session, script, script ? CancelToken{} : options.cancel);
   const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
   const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
@@ -6976,7 +6980,7 @@ SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const 
                                  const ExecutionOptions& options, const TableResolver& resolver, const ParamValues& params) {
   // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
   // one or between two of them counts.
-  const detail::ActiveStatement script(session);
+  const detail::ActiveStatement script(session, nullptr, options.cancel);
   const auto statements = ParseScript(text, HostAggregatesOf(session));
   if (statements.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
   if (!params.empty()) {
@@ -7187,6 +7191,9 @@ struct InferencePassResult {
   std::vector<std::vector<Type>> candidates;
   std::vector<std::optional<Type>> insert_types;
   std::vector<std::optional<Type>> defaults;
+  bool types_depend = false;
+  bool open_elements = false;
+  bool unbound = false;  // A table needs a value, such as the path of a file, so the statement cannot be planned as a whole.
 };
 
 InferencePassResult RunInferencePass(StatementState& statement, const Session& session, const StatementAst& stmt,
@@ -7195,13 +7202,15 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
                                      Type placeholder_type,
                                      const std::vector<std::optional<BoundParam>>* known_params = nullptr,
                                      const TableResolver* resolver = nullptr,
-                                     bool* stopped = nullptr) {  // If given, an error in the statement ends the pass and not the call.
+                                     bool* stopped = nullptr,  // If given, an error in the statement ends the pass and not the call.
+                                     bool settle_elements = false) {
   InferencePassResult out;
   out.candidates.resize(stmt.param_count);
   PlannerState st{session, statement, tables, params};
   st.ends_at_unknown = true;
   st.inferring_types = true;
   st.table_resolver = resolver;
+  st.settle_elements = settle_elements;
   if (params.empty()) {
     st.inferred_params = &out.candidates;
     st.placeholder_type = placeholder_type;
@@ -7246,22 +7255,26 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
   }
   out.insert_types = std::move(st.inferred_insert_types);
   out.defaults = std::move(st.inferred_param_defaults);
+  out.types_depend = st.types_depend;
+  out.open_elements = st.open_elements;
+  out.unbound = unbound;
   return out;
 }
 
-std::vector<std::optional<Type>> PlanForTypesAs(
-    StatementState& statement, const Session& session, const StatementAst& stmt,
-    const std::map<std::string, Query>& tables,
-    const std::vector<BoundParam>& params,
-    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
-  // With bound values, validate with them; otherwise infer parameter types from their uses.
-  if (!params.empty()) {
-    const auto limited = WithLimits(session, stmt, params);
-    (void)RunInferencePass(statement, session, limited ? *limited : stmt, tables, params, Type::Int32, known_params, resolver);
-    return std::vector<std::optional<Type>>(stmt.param_count);
-  }
+struct FoundTypes {
+  std::vector<std::optional<Type>> types;
+  std::vector<bool> certain;  // A place takes only this type. The others are guesses.
+  std::vector<std::vector<Type>> others;  // What other places take. It does not have the shape of the type that was found.
+  bool depend = false;  // Whether the type of one can follow from that of another.
+  bool open_elements = false;
+  bool unbound = false;
+};
 
-  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver, stopped);
+FoundTypes FindTypes(StatementState& statement, const Session& session, const StatementAst& stmt, const std::map<std::string, Query>& tables,
+                     const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped,
+                     bool settle_elements = false) {
+  const std::vector<BoundParam> params;
+  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params, resolver, stopped, settle_elements);
 
   // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
   // re-plan with a different placeholder type. Candidates that vary with the placeholder
@@ -7278,7 +7291,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
   if (needs_probe) {
     for (Type probe : {Type::Utf8, Type::Date32, Type::Int64}) {
       try {
-        pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params, resolver);
+        pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params, resolver, nullptr, settle_elements);
         break;
       } catch (const EngineError&) {
       }
@@ -7286,7 +7299,11 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     }
   }
 
-  std::vector<std::optional<Type>> inferred(stmt.param_count);
+  FoundTypes found{std::vector<std::optional<Type>>(stmt.param_count), std::vector<bool>(stmt.param_count), std::vector<std::vector<Type>>(stmt.param_count)};
+  auto& inferred = found.types;
+  found.open_elements = pass1.open_elements;
+  found.unbound = pass1.unbound;
+  found.depend = pass1.types_depend || std::ranges::any_of(pass1.defaults, [](const auto& type) { return type && type->is_nested(); });
   for (size_t i = 0; i < stmt.param_count; ++i) {
     // A default that is a list, a struct or a map comes from a place that takes nothing else, and only what is in it is open. len($1) and
     // $1::VARCHAR would take a text, and $1::VARCHAR[] a list, but it also has a place beside {'a': NULL}.
@@ -7295,22 +7312,134 @@ std::vector<std::optional<Type>> PlanForTypesAs(
     // Tier 1: real type constraints (invariant under changing the placeholder type).
     for (const Type& t : pass1.candidates[i]) {
       if (pass2 && std::ranges::find(pass2->candidates[i], t) == pass2->candidates[i].end()) continue;
-      if (!fits(t)) continue;
+      if (!fits(t)) {
+        found.others[i].push_back(t);
+        continue;
+      }
       inferred[i] = t;
       break;
     }
     // Tier 2: INSERT destination column type.
-    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i] && fits(*pass1.insert_types[i])) {
-      inferred[i] = pass1.insert_types[i];
+    if (!inferred[i] && i < pass1.insert_types.size() && pass1.insert_types[i]) {
+      if (fits(*pass1.insert_types[i])) inferred[i] = pass1.insert_types[i];
+      else found.others[i].push_back(*pass1.insert_types[i]);
     }
+    found.certain[i] = inferred[i].has_value();
     // Tier 3: generic fallback default (e.g. IS NULL, bare SELECT item).
     if (!inferred[i] && i < pass1.defaults.size() && pass1.defaults[i]) {
       inferred[i] = pass1.defaults[i];
     }
   }
   for (const auto& limit : stmt.limit_params)
-    if (auto& type = inferred[static_cast<size_t>(limit.index) - 1]; !type) type = Type::Int64;
-  return inferred;
+    if (const size_t i = static_cast<size_t>(limit.index) - 1; !inferred[i]) {
+      inferred[i] = Type::Int64;
+      found.certain[i] = true;
+    }
+  return found;
+}
+
+std::vector<std::optional<Type>> PlanForTypesAs(
+    StatementState& statement, const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables,
+    const std::vector<BoundParam>& params,
+    const std::vector<std::optional<BoundParam>>* known_params, const TableResolver* resolver, bool* stopped) {
+  // With bound values, validate with them; otherwise infer parameter types from their uses.
+  if (!params.empty()) {
+    const auto limited = WithLimits(session, stmt, params);
+    (void)RunInferencePass(statement, session, limited ? *limited : stmt, tables, params, Type::Int32, known_params, resolver);
+    return std::vector<std::optional<Type>>(stmt.param_count);
+  }
+
+  const auto found = FindTypes(statement, session, stmt, tables, known_params, resolver, stopped);
+  if (stmt.param_count == 0 || (stopped && *stopped)) return found.types;
+  const auto typed_null = [](const std::optional<Type>& type) {
+    BoundParam param;
+    param.type = type.value_or(Type::Int32);
+    param.is_null = param.unknown = true;
+    return param;
+  };
+
+  // A parameter can have to fit another one, as in coalesce($1, $2), and only the other is beside something with a type. So those
+  // that are certain are given, and the rest take their types from them. If none is certain, one guess decides: hex($1) asks for a text.
+  auto given = known_params ? *known_params : std::vector<std::optional<BoundParam>>{};
+  given.resize(stmt.param_count);
+  auto last = found;
+  bool failed = false;
+  for (int round = 0; found.depend && round < 4; ++round) {  // $1 can depend on $2, and that on $3.
+    bool more = false;
+    size_t open = 0;
+    for (size_t i = 0; i < given.size(); ++i) {
+      if (given[i]) continue;
+      if (last.certain[i]) {
+        given[i] = typed_null(last.types[i]);
+        more = true;
+      } else {
+        ++open;
+      }
+    }
+    for (const bool nested : {false, true}) {
+      if (more || open < 2) break;
+      for (size_t i = 0; i < given.size(); ++i) {
+        if (given[i] || !last.types[i] || last.types[i]->is_nested() != nested || *last.types[i] == Type::Int32) continue;
+        given[i] = typed_null(last.types[i]);
+        more = true;
+        if (nested) break;  // A list or a struct can have open parts, which this one can fill.
+      }
+    }
+    if (!more || !open) break;
+    try {
+      auto next = FindTypes(statement, session, stmt, tables, &given, resolver, nullptr);
+      for (size_t i = 0; i < given.size(); ++i) if (given[i]) next.types[i] = last.types[i];
+      last = std::move(next);
+    } catch (const EngineError&) {
+      statement.Check();
+      failed = true;
+      break;
+    }
+  }
+
+  // What is open can also be a part of a type, and that part says too little about what its place takes: beside {'a': 1, 'b': NULL},
+  // coalesce($1) also takes a DOUBLE for a, or a struct without b. So where types disagree, the statement is planned with them.
+  if (found.unbound)  // Then nothing can check a guess for a lookup in a list either.
+    return found.open_elements ? FindTypes(statement, session, stmt, tables, known_params, resolver, stopped, true).types : last.types;
+  const bool changed = last.types != found.types;
+  if (!changed && !failed && !found.open_elements && std::ranges::all_of(last.others, [](const auto& types) { return types.empty(); })) return found.types;
+  const auto plans = [&](const std::vector<std::optional<Type>>& types) {
+    std::vector<BoundParam> with;
+    for (size_t i = 0; i < types.size(); ++i)
+      with.push_back(known_params && i < known_params->size() && (*known_params)[i] ? *(*known_params)[i] : typed_null(types[i]));
+    try {
+      (void)PlanForTypesAs(statement, session, stmt, tables, with, known_params, resolver);
+      return true;
+    } catch (const EngineError&) {
+      statement.Check();
+      return false;
+    }
+  };
+  if (plans(last.types)) return last.types;
+  if (changed && plans(found.types)) return found.types;
+  // Each parameter with one of its types, in all combinations up to a limit, because each one plans the whole statement.
+  for (size_t number = 1; number <= 8; ++number) {
+    auto types = last.types;
+    size_t rest = number;
+    for (size_t i = 0; i < types.size(); ++i) {
+      const auto& others = last.others[i];
+      if (const auto which = rest % (others.size() + 1)) types[i] = others[which - 1];
+      rest /= others.size() + 1;
+    }
+    if (rest) break;
+    if (plans(types)) return types;
+  }
+  // $1 = ANY($2), hex($1), -$1: the guess for hex is a text, which the minus does not take. Integers in the list fit all three.
+  if (found.open_elements) {
+    try {
+      const auto types = FindTypes(statement, session, stmt, tables, known_params, resolver, nullptr, true).types;
+      if (plans(types)) return types;
+    } catch (const EngineError&) {
+      statement.Check();
+    }
+  }
+  return found.types;
 }
 }  // namespace
 
