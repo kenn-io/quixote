@@ -1825,7 +1825,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     } else if (scan_) {
       if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
         const auto chosen = choice_ ? choice_->ScanFilters() : std::span<const ScanKeyFilter>{};
-        scan_work.runtime_filters = chosen.empty() ? JoinFiltersFor(local) : chosen;
+        scan_work.runtime_filters = chosen.empty() ? runtime_filters_ : chosen;
+        scan_work.any_key = TestsInVain(local);
         scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
         scan_work.filter_plan = plan_.get();
         scan_work.scratch = &local.scratch;
@@ -1944,7 +1945,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           borrowed_output = true;
         }
       }
-      if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty() || !runtime_filters_.empty())) {
+      if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty())) {
         const auto selected = next.selection ? *next.selection :
             SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
         source_rows = selected;
@@ -2761,7 +2762,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (scan_->HasToRest(query, index)) return InvokeResult::Waiting;
     std::optional<ProfileScope> work_phase;
     if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
-      scan_work.runtime_filters = JoinFiltersFor(local);
+      scan_work.runtime_filters = runtime_filters_;
+      scan_work.any_key = TestsInVain(local);
       scan_work.fused_reduction = false;
       scan_work.filter_plan = plan_.get();
       scan_work.scratch = &local.scratch;
@@ -2810,7 +2812,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::optional<std::span<const uint32_t>> source_rows;
     bool hydrated_compacted = false;
     remaining -= count;
-    if (next.selection || !plan_->predicates.empty() || !runtime_filters_.empty()) {
+    if (next.selection || !plan_->predicates.empty()) {
       const auto selected = next.selection ? *next.selection :
           SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
       source_rows = selected;
@@ -2990,10 +2992,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       return true;
     });
   }
-  // The filters of a join for the next rows of a scan. If it can do without them, they stop once nearly all rows passed.
-  std::span<const ScanKeyFilter> JoinFiltersFor(const Local& local) const {
-    if (join_filters_ && join_filters_->trial_rows && local.keys_tested >= *join_filters_->trial_rows && local.keys_left_out < local.keys_tested / 8) return {};
-    return runtime_filters_;
+  // Whether nearly all rows of a scan pass the filters of a join that can do without them.
+  bool TestsInVain(const Local& local) const {
+    return join_filters_ && join_filters_->trial_rows && local.keys_tested >= *join_filters_->trial_rows && local.keys_left_out < local.keys_tested / 8;
   }
   // Whether the next step takes small batches as one, and there is memory for it.
   bool GathersRows() const {

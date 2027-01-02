@@ -4746,7 +4746,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
     // A top-K without a filter keeps every row until the key is read first.
-    if (context.encoded_filter || !work.runtime_filters.empty() || (cutoff_ && predicates_.empty()) ||
+    // Somebody has to list the rows, also if they all pass: without a condition of the query that is this step.
+    const bool tests_keys = !work.runtime_filters.empty() && !(work.any_key && !work.filter_plan->predicates.empty());
+    if (context.encoded_filter || tests_keys || (cutoff_ && predicates_.empty()) ||
         (deferred && integer_membership_ && string_filters_.empty())) {
       ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
@@ -5154,7 +5156,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       if (word && membership) intersect(membership_column_, *integer_membership_);
       if constexpr (measure) tested += std::popcount(word);
       for (const auto& binding : work.runtime_filters) {
-        if (!word) break;
+        if (!word || work.any_key) break;
         intersect(binding.column, *binding.filter);
       }
       if constexpr (measure) retained += std::popcount(word);
@@ -5174,7 +5176,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
   };
-  if (!work.runtime_filters.empty()) select.template operator()<true>();
+  if (!work.runtime_filters.empty() && !work.any_key) select.template operator()<true>();
   else select.template operator()<false>();
   return {prefix, matches};
 }

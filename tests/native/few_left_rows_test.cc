@@ -397,13 +397,15 @@ void TheScanStopsToTestKeys(const std::string& folder) {
   };
   Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
   EnableParquetSql(session);
-  // The keys are far apart, so their smallest and their largest one do not say that no other is there. From row 6000 on there are others.
-  session.Execute("CREATE TABLE memory AS SELECT (range % 5) * 1000 + CASE WHEN range < 6000 THEN 0 ELSE range % 3 END AS k, range // 5 AS ts, range % 7 AS bid, 't' || range AS note FROM range(9000)");
+  // From row 6000 on there are other keys between those of the left rows. All keys and times of the file lie between the smallest and the largest ones
+  // that the join can take, so the scan has nothing else to test.
+  session.Execute("CREATE TABLE memory AS SELECT greatest((range % 5) * 1000 - CASE WHEN range < 6000 THEN 0 ELSE range % 3 END, 0) AS k, range // 5 AS ts, range % 7 AS bid, 't' || range AS note FROM range(9000)");
   const auto path = folder + "/stops.parquet";
   WriteParquet(session.Sql("SELECT * FROM memory"), path, {.row_group_rows = 1000, .page_rows = 500});
   const auto left = session.Sql("SELECT range * 1000 AS k, 300 * range + 590 AS at FROM range(5)"), right = session.Sql("SELECT * FROM read_parquet('" + path + "')"),
-             odd = session.Sql("SELECT * FROM read_parquet('" + path + "') WHERE bid <> 3");
-  for (const auto& quotes : {right, odd}) {
+             odd = session.Sql("SELECT * FROM read_parquet('" + path + "') WHERE bid <> 3"),
+             joined = session.Sql("SELECT q.* FROM read_parquet('" + path + "') q JOIN (SELECT range AS b FROM range(6)) ON bid = b");
+  for (const auto& quotes : {right, odd, joined}) {
     const auto query = left.WindowJoin(quotes, {"k"}, {"k"}, "at", "ts", {CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("note").LastValue().Alias("note")}, {-1700, 300});
     const auto all = [&] { const Few none(0); return Run(query); }();
     for (const uint64_t rows : {0, 700, 1'000'000}) {
