@@ -4,9 +4,12 @@
 #include "adbc/internal.h"
 
 #include <algorithm>
+#include <chrono>
 
+#include "active_statement.h"
 #include "nanoarrow/nanoarrow.h"
 #include "sql/catalog.h"
+#include "utf8_check.h"
 
 #ifndef QUIXOTE_ADBC_VERSION
 #define QUIXOTE_ADBC_VERSION "unknown"
@@ -208,10 +211,10 @@ void AppendColumn(ArrowArray* column, const quixote::Field& field, int32_t ordin
   Finish(column);
 }
 
-void AppendTable(ArrowArray* table, const detail::StoredCatalogObject& entry, const Schema& schema,
+void AppendTable(ArrowArray* table, std::string_view name, CatalogObjectKind kind, const Schema& schema,
                  const ObjectFilter& filter) {
-  AppendString(table->children[0], entry.name);
-  AppendString(table->children[1], KindName(entry.kind()));
+  AppendString(table->children[0], name);
+  AppendString(table->children[1], KindName(kind));
   auto* columns = table->children[2];
   auto* constraints = table->children[3];
   if (filter.depth == ADBC_OBJECT_DEPTH_TABLES) {
@@ -227,6 +230,24 @@ void AppendTable(ArrowArray* table, const detail::StoredCatalogObject& entry, co
     Finish(constraints);
   }
   Finish(table);
+}
+
+void CheckUtf8(std::string_view text, std::string_view what) {
+  if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size())) {
+    throw EngineError(ErrorCode::Invalid, "catalog returned invalid UTF-8 in " + std::string(what));
+  }
+}
+
+std::optional<std::string> ExactPattern(const std::optional<std::string>& pattern) {
+  if (!pattern || pattern->find_first_of("%_") != std::string::npos) return std::nullopt;
+  return pattern;
+}
+
+bool MatchesTableType(const ObjectFilter& filter, CatalogObjectKind kind) {
+  if (!filter.table_types) return true;
+  const auto kind_name = KindName(kind);
+  return std::any_of(filter.table_types->begin(), filter.table_types->end(),
+                     [&](const std::string& t) { return t == kind_name; });
 }
 
 }  // namespace
@@ -330,74 +351,219 @@ void ExportCount(std::optional<int64_t> count, ArrowArrayStream* out) {
   Publish(schema, array, out);
 }
 
-void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArrayStream* out) {
-  // The snapshot owns the names and schemas until the Arrow result is built.
-  const auto snapshot = detail::CatalogAccess::Get(session)->Snapshot();
-  struct Object {
-    const detail::StoredCatalogObject& entry;
-    bool is_temp;
-  };
-  std::map<std::string_view, std::map<std::string_view, std::vector<Object>>> schemas;
-  schemas["quixote"]["main"];
-  schemas["quixote"]["temp"];
-  auto index = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
-    for (const auto& [_, entry] : *version) {
-      auto& tables = schemas[entry.catalog][entry.schema];
-      if (filter.depth == ADBC_OBJECT_DEPTH_TABLES || filter.depth == ADBC_OBJECT_DEPTH_ALL)
-        tables.push_back({entry, is_temp});
-    }
-  };
-  index(snapshot.main, false);
-  index(snapshot.temp, true);
+void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArrayStream* out,
+                const std::function<bool()>& cancelled) {
+  detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& active) {
+    auto check_cancel = [&] {
+      if (cancelled && cancelled()) detail::ThrowCancelled();
+      active.Check();
+    };
+    check_cancel();
 
-  SchemaOwner schema;
-  ObjectsSchema(&schema.value);
-  ArrayOwner array;
-  StartArray(schema, array);
-  auto* root = &array.value;
-  for (const auto& [catalog, db_schemas] : schemas) {
-    if (!Matches(filter.catalog, catalog)) continue;
-    AppendString(root->children[0], catalog);
-    auto* schema_list = root->children[1];
-    if (filter.depth == ADBC_OBJECT_DEPTH_CATALOGS) {
-      AppendNull(schema_list);
-      Finish(root);
-      continue;
+    // The snapshot owns local names/schemas and registered host catalog pointers until the Arrow result is built.
+    const auto snapshot = detail::CatalogAccess::Get(session)->Snapshot();
+    struct TableItem {
+      std::string name;
+      CatalogObjectKind kind = CatalogObjectKind::Table;
+      Schema schema;
+    };
+    std::map<std::string, std::map<std::string, std::vector<TableItem>>> catalogs;
+
+    // 1. Local catalog ("quixote")
+    const std::string local_catalog = snapshot.main_catalog->default_catalog();
+    if (Matches(filter.catalog, local_catalog)) {
+      auto& local_schemas = catalogs[local_catalog];
+      local_schemas[snapshot.main_catalog->default_schema()];
+      local_schemas[snapshot.temp_catalog->default_schema()];
+      auto index_local = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
+        for (const auto& [_, entry] : *version) {
+          if (!Matches(filter.catalog, entry.catalog)) continue;
+          auto& tables = catalogs[entry.catalog][entry.schema];
+          if (filter.depth != ADBC_OBJECT_DEPTH_TABLES && filter.depth != ADBC_OBJECT_DEPTH_ALL) continue;
+          if (!Matches(filter.db_schema, entry.schema)) continue;
+          if (!Matches(filter.table_name, entry.name)) continue;
+          if (!MatchesTableType(filter, entry.kind())) continue;
+          Schema table_schema;
+          if (filter.depth == ADBC_OBJECT_DEPTH_ALL) {
+            if (entry.kind() == CatalogObjectKind::View) {
+              try {
+                auto listed = snapshot;
+                listed.hosts = nullptr;
+                listed.only_listed = true;
+                listed.table_functions = nullptr;
+                table_schema = sql::ResolveCatalogObjectSchema(session, active, std::move(listed), entry, is_temp);
+              } catch (const EngineError& error) {
+                if (error.code() == ErrorCode::Cancelled) throw;
+                // Like Session::ListTables, retain the stored schema for a broken view.
+                table_schema = entry.table_schema();
+              }
+            } else {
+              table_schema = entry.table_schema();
+            }
+          }
+          tables.push_back({entry.name, entry.kind(), std::move(table_schema)});
+        }
+      };
+      index_local(snapshot.main, false);
+      index_local(snapshot.temp, true);
     }
-    auto* schema_item = schema_list->children[0];
-    for (const auto& [db_schema, tables] : db_schemas) {
-      if (!Matches(filter.db_schema, db_schema)) continue;
-      AppendString(schema_item->children[0], db_schema);
-      auto* table_list = schema_item->children[1];
-      if (filter.depth == ADBC_OBJECT_DEPTH_DB_SCHEMAS) {
-        AppendNull(table_list);
-        Finish(schema_item);
+
+    // 2. Opted-in external catalogs
+    if (snapshot.hosts) {
+      const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+      detail::StatementReads reads{now_us};
+      reads.hosts.push_back(snapshot.hosts);
+      struct ReadsScope {
+        const detail::ActiveStatement& active;
+        detail::StatementReads* previous;
+        ReadsScope(const detail::ActiveStatement& a, detail::StatementReads* r)
+            : active(a), previous(a.SetReads(r)) {}
+        ~ReadsScope() { active.SetReads(previous); }
+      } const reads_scope(active, &reads);
+
+      const auto exact_schema = ExactPattern(filter.db_schema);
+      const auto exact_table =
+          (filter.depth == ADBC_OBJECT_DEPTH_TABLES || filter.depth == ADBC_OBJECT_DEPTH_ALL)
+              ? ExactPattern(filter.table_name)
+              : std::nullopt;
+
+      for (const auto& [_, entry] : *snapshot.hosts) {
+        if (!entry || !entry->catalog) continue;
+        if (!entry->catalog->SupportsListing()) continue;
+        if (!Matches(filter.catalog, entry->name)) continue;
+        check_cancel();
+        CheckUtf8(entry->name, "catalog name");
+        auto& db_schemas = catalogs[entry->name];
+        if (filter.depth == ADBC_OBJECT_DEPTH_CATALOGS) continue;
+
+        auto read_it = reads.catalogs.insert(reads.catalogs.end(), {entry->catalog});
+        detail::WithCleanup(
+            [&] {
+              read_it->transaction = active.AskHost([&](const BindContext& ctx) {
+                return entry->catalog->BeginStatement(ctx);
+              });
+            },
+            [&] { reads.catalogs.erase(read_it); });
+        read_it->beginning = false;
+        CatalogTransaction* const tx = read_it->transaction.get();
+
+        auto run_listing = [&](const auto& fn) {
+          struct ListingGuard {
+            bool& flag;
+            explicit ListingGuard(bool& f) : flag(f) { flag = true; }
+            ~ListingGuard() { flag = false; }
+          };
+          active.AskHost([&](const BindContext& ctx) {
+            const ListingGuard guard(read_it->listing);
+            fn(ctx);
+            return 0;
+          });
+        };
+
+        CatalogListFilter schema_filter;
+        schema_filter.schema = exact_schema;
+        run_listing([&](const BindContext& ctx) {
+          const auto emit = [&](std::span<const CatalogSchemaInfo> batch) -> bool {
+            check_cancel();
+            for (const auto& info : batch) {
+              CheckUtf8(info.name, "schema name");
+              if (Matches(filter.db_schema, info.name)) db_schemas[info.name];
+            }
+            return true;
+          };
+          if (tx) tx->ListSchemas(ctx, schema_filter, emit);
+          else entry->catalog->ListSchemas(ctx, schema_filter, emit);
+        });
+
+        if (filter.depth == ADBC_OBJECT_DEPTH_TABLES) {
+          CatalogListFilter table_filter{exact_schema, exact_table};
+          run_listing([&](const BindContext& ctx) {
+            const auto emit = [&](std::span<const CatalogTableInfo> batch) -> bool {
+              check_cancel();
+              for (const auto& info : batch) {
+                CheckUtf8(info.schema, "schema name");
+                CheckUtf8(info.name, "table name");
+                if (!Matches(filter.db_schema, info.schema)) continue;
+                auto& tables = db_schemas[info.schema];
+                if (!Matches(filter.table_name, info.name)) continue;
+                if (!MatchesTableType(filter, info.kind)) continue;
+                tables.push_back({info.name, info.kind, {}});
+              }
+              return true;
+            };
+            if (tx) tx->ListTables(ctx, table_filter, emit);
+            else entry->catalog->ListTables(ctx, table_filter, emit);
+          });
+        } else if (filter.depth == ADBC_OBJECT_DEPTH_ALL) {
+          CatalogListFilter col_filter{exact_schema, exact_table};
+          run_listing([&](const BindContext& ctx) {
+            const auto emit = [&](std::span<const CatalogTableColumns> batch) -> bool {
+              check_cancel();
+              for (const auto& info : batch) {
+                CheckUtf8(info.schema, "schema name");
+                CheckUtf8(info.name, "table name");
+                if (!Matches(filter.db_schema, info.schema)) continue;
+                auto& tables = db_schemas[info.schema];
+                if (!Matches(filter.table_name, info.name)) continue;
+                if (!MatchesTableType(filter, info.kind)) continue;
+                for (const auto& field : info.table_schema.fields) {
+                  CheckUtf8(field.name, "column name");
+                  CheckUtf8(field.type.ToString(), "column type");
+                }
+                tables.push_back({info.name, info.kind, info.table_schema});
+              }
+              return true;
+            };
+            if (tx) tx->ListColumns(ctx, col_filter, emit);
+            else entry->catalog->ListColumns(ctx, col_filter, emit);
+          });
+        }
+
+        for (auto& [_, tables] : db_schemas) {
+          std::ranges::sort(tables, [](const TableItem& a, const TableItem& b) {
+            return std::tie(a.name, a.kind) < std::tie(b.name, b.kind);
+          });
+        }
+      }
+    }
+
+    SchemaOwner schema;
+    ObjectsSchema(&schema.value);
+    ArrayOwner array;
+    StartArray(schema, array);
+    auto* root = &array.value;
+    for (const auto& [catalog, db_schemas] : catalogs) {
+      AppendString(root->children[0], catalog);
+      auto* schema_list = root->children[1];
+      if (filter.depth == ADBC_OBJECT_DEPTH_CATALOGS) {
+        AppendNull(schema_list);
+        Finish(root);
         continue;
       }
-      for (const auto& [entry, is_temp] : tables) {
-        if (!Matches(filter.table_name, entry.name)) continue;
-        if (filter.table_types) {
-          const auto kind = KindName(entry.kind());
-          if (std::none_of(filter.table_types->begin(), filter.table_types->end(),
-                           [&](const std::string& t) { return t == kind; })) continue;
+      auto* schema_item = schema_list->children[0];
+      for (const auto& [db_schema, tables] : db_schemas) {
+        if (!Matches(filter.db_schema, db_schema)) continue;
+        AppendString(schema_item->children[0], db_schema);
+        auto* table_list = schema_item->children[1];
+        if (filter.depth == ADBC_OBJECT_DEPTH_DB_SCHEMAS) {
+          AppendNull(table_list);
+          Finish(schema_item);
+          continue;
         }
-        std::optional<Schema> resolved;
-        if (filter.depth == ADBC_OBJECT_DEPTH_ALL && entry.kind() == CatalogObjectKind::View) {
-          try {
-            resolved = sql::ResolveListedSchema(session, snapshot, entry, is_temp);
-          } catch (const EngineError&) {
-            // Like Session::ListTables, retain the stored schema for a broken view.
-          }
+        for (const auto& item : tables) {
+          AppendTable(table_list->children[0], item.name, item.kind, item.schema, filter);
         }
-        AppendTable(table_list->children[0], entry, resolved ? *resolved : entry.table_schema(), filter);
+        Finish(table_list);
+        Finish(schema_item);
       }
-      Finish(table_list);
-      Finish(schema_item);
+      Finish(schema_list);
+      Finish(root);
     }
-    Finish(schema_list);
-    Finish(root);
-  }
-  Publish(schema, array, out);
+    Publish(schema, array, out);
+    return 0;
+  });
 }
 
 }  // namespace quixote::adbc

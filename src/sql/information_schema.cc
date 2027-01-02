@@ -19,6 +19,7 @@
 #include "quixote/error.h"
 #include "scan.h"
 #include "sql/catalog.h"
+#include "utf8_check.h"
 
 namespace quixote::sql {
 namespace {
@@ -32,6 +33,51 @@ CellValue OptTextCell(const std::optional<std::string>& text) noexcept {
 CellValue Int32Cell(int32_t value) noexcept { return {true, value, {}, {}}; }
 CellValue OptInt32Cell(std::optional<int32_t> value) noexcept {
   return value ? Int32Cell(*value) : CellValue{};
+}
+
+void CheckHostUtf8(std::string_view text, std::string_view what) {
+  if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size())) {
+    throw EngineError(ErrorCode::Invalid, "catalog returned invalid UTF-8 in " + std::string(what));
+  }
+}
+
+bool MatchesCatalogHint(const InformationSchemaHint& hint, std::string_view catalog) {
+  if (!hint.catalogs) return true;
+  if (hint.fold_catalogs) {
+    const auto folded = detail::FoldAscii(catalog);
+    return std::ranges::find(*hint.catalogs, folded) != hint.catalogs->end();
+  }
+  return std::ranges::find(*hint.catalogs, catalog) != hint.catalogs->end();
+}
+
+bool MatchesSchemaHint(const InformationSchemaHint& hint, std::string_view schema) noexcept {
+  return !hint.schema || *hint.schema == schema;
+}
+
+bool MatchesTableHint(const InformationSchemaHint& hint, std::string_view table) noexcept {
+  return !hint.table || *hint.table == table;
+}
+
+bool HitRowCap(const InformationSchemaHint& hint, size_t count) noexcept {
+  return hint.max_rows && count >= *hint.max_rows;
+}
+
+template <class Fn>
+void ForEachOptedInHostCatalog(const detail::ActiveStatement& active,
+                               const detail::CatalogSnapshot& snapshot,
+                               bool include_temp,
+                               const InformationSchemaHint& hint,
+                               const HostCatalogLister& host_lister,
+                               Fn&& fn) {
+  if (!include_temp || snapshot.only_listed || !snapshot.hosts || !host_lister.with_catalog) return;
+  for (const auto& [_, entry] : *snapshot.hosts) {
+    if (!entry || !entry->catalog) continue;
+    if (!MatchesCatalogHint(hint, entry->name)) continue;
+    if (!entry->catalog->SupportsListing()) continue;
+    active.Check();
+    CheckHostUtf8(entry->name, "catalog name");
+    if (!fn(*entry)) break;
+  }
 }
 
 std::shared_ptr<detail::QueryBudget> MetadataBudget(size_t nrows, size_t ncols, size_t text_bytes) {
@@ -116,7 +162,9 @@ std::optional<int32_t> DatetimePrecisionOf(const Type& type) noexcept {
 
 // --- 1. information_schema.schemata -----------------------------------------
 
-Table BuildSchemata(const detail::CatalogSnapshot& snapshot, bool include_temp) {
+Table BuildSchemata(const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
+                    bool include_temp, const InformationSchemaHint& hint,
+                    const HostCatalogLister& host_lister) {
   Schema schema{{
       {"catalog_name", Type::Utf8, false, {}},
       {"schema_name", Type::Utf8, false, {}},
@@ -126,7 +174,9 @@ Table BuildSchemata(const detail::CatalogSnapshot& snapshot, bool include_temp) 
       {"default_character_set_name", Type::Utf8, true, {}},
       {"sql_path", Type::Utf8, true, {}},
   }};
-  if (snapshot.only_listed) return Table::FromBatches(std::move(schema), {});
+  if (snapshot.only_listed || hint.unsatisfiable || HitRowCap(hint, 0)) {
+    return Table::FromBatches(std::move(schema), {});
+  }
 
   struct Row {
     std::string catalog;
@@ -134,20 +184,49 @@ Table BuildSchemata(const detail::CatalogSnapshot& snapshot, bool include_temp) 
   };
   std::vector<Row> rows;
   std::set<std::pair<std::string, std::string>> seen;
-  auto add = [&](std::string catalog, std::string name) {
+  auto add = [&](std::string catalog, std::string name) -> bool {
+    if (!MatchesCatalogHint(hint, catalog) || !MatchesSchemaHint(hint, name)) return true;
+    if (HitRowCap(hint, rows.size())) return false;
     if (seen.emplace(detail::FoldAscii(catalog), detail::FoldAscii(name)).second) {
       rows.push_back({std::move(catalog), std::move(name)});
     }
+    return !HitRowCap(hint, rows.size());
   };
   const auto& main_cat = *snapshot.main_catalog;
   add(main_cat.default_catalog(), "information_schema");
   add(main_cat.default_catalog(), main_cat.default_schema());
-  for (const auto& [_, obj] : *snapshot.main) add(obj.catalog, obj.schema);
-  if (include_temp) {
+  for (const auto& [_, obj] : *snapshot.main) {
+    if (!add(obj.catalog, obj.schema)) break;
+  }
+  if (include_temp && !HitRowCap(hint, rows.size())) {
     const auto& temp_cat = *snapshot.temp_catalog;
     add(temp_cat.default_catalog(), temp_cat.default_schema());
-    for (const auto& [_, obj] : *snapshot.temp) add(obj.catalog, obj.schema);
+    for (const auto& [_, obj] : *snapshot.temp) {
+      if (!add(obj.catalog, obj.schema)) break;
+    }
   }
+  if (!HitRowCap(hint, rows.size())) {
+    ForEachOptedInHostCatalog(active, snapshot, include_temp, hint, host_lister,
+                              [&](const detail::RegisteredCatalog& entry) -> bool {
+      if (HitRowCap(hint, rows.size())) return false;
+      CatalogListFilter filter;
+      filter.schema = hint.schema;
+      host_lister.with_catalog(entry.catalog, entry.name, [&](const BindContext& ctx, CatalogTransaction* tx) {
+        const auto emit = [&](std::span<const CatalogSchemaInfo> batch) -> bool {
+          active.Check();
+          for (const auto& info : batch) {
+            CheckHostUtf8(info.name, "schema name");
+            if (!add(entry.name, info.name)) return false;
+          }
+          return !HitRowCap(hint, rows.size());
+        };
+        if (tx) tx->ListSchemas(ctx, filter, emit);
+        else entry.catalog->ListSchemas(ctx, filter, emit);
+      });
+      return !HitRowCap(hint, rows.size());
+    });
+  }
+  if (rows.empty()) return Table::FromBatches(std::move(schema), {});
   std::ranges::sort(rows, [](const Row& a, const Row& b) {
     return std::tie(a.catalog, a.schema) < std::tie(b.catalog, b.schema);
   });
@@ -167,7 +246,9 @@ Table BuildSchemata(const detail::CatalogSnapshot& snapshot, bool include_temp) 
 
 // --- 2. information_schema.tables -------------------------------------------
 
-Table BuildTables(const detail::CatalogSnapshot& snapshot, bool include_temp) {
+Table BuildTables(const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
+                  bool include_temp, const InformationSchemaHint& hint,
+                  const HostCatalogLister& host_lister) {
   Schema schema{{
       {"table_catalog", Type::Utf8, false, {}},
       {"table_schema", Type::Utf8, false, {}},
@@ -182,7 +263,9 @@ Table BuildTables(const detail::CatalogSnapshot& snapshot, bool include_temp) {
       {"is_typed", Type::Utf8, false, {}},
       {"commit_action", Type::Utf8, true, {}},
   }};
-  if (snapshot.only_listed) return Table::FromBatches(std::move(schema), {});
+  if (snapshot.only_listed || hint.unsatisfiable || HitRowCap(hint, 0)) {
+    return Table::FromBatches(std::move(schema), {});
+  }
 
   struct Row {
     std::string catalog;
@@ -195,11 +278,43 @@ Table BuildTables(const detail::CatalogSnapshot& snapshot, bool include_temp) {
   std::vector<Row> rows;
   rows.reserve(snapshot.main->size() + (include_temp ? snapshot.temp->size() : 0));
   ForEachLocalObject(snapshot, include_temp, [&](const detail::StoredCatalogObject& obj, bool is_temp) {
+    if (HitRowCap(hint, rows.size())) return;
+    if (!MatchesCatalogHint(hint, obj.catalog) || !MatchesSchemaHint(hint, obj.schema) ||
+        !MatchesTableHint(hint, obj.name)) {
+      return;
+    }
     const auto type = TableTypeOf(obj, is_temp);
     std::optional<std::string> commit_action;
     if (type == "LOCAL TEMPORARY") commit_action = "PRESERVE";
     rows.push_back({obj.catalog, obj.schema, obj.name, type, IsInsertable(obj) ? "YES" : "NO", std::move(commit_action)});
   });
+  if (!HitRowCap(hint, rows.size())) {
+    ForEachOptedInHostCatalog(active, snapshot, include_temp, hint, host_lister,
+                              [&](const detail::RegisteredCatalog& entry) -> bool {
+      if (HitRowCap(hint, rows.size())) return false;
+      CatalogListFilter filter{hint.schema, hint.table};
+      host_lister.with_catalog(entry.catalog, entry.name, [&](const BindContext& ctx, CatalogTransaction* tx) {
+        const auto emit = [&](std::span<const CatalogTableInfo> batch) -> bool {
+          active.Check();
+          for (const auto& info : batch) {
+            CheckHostUtf8(info.schema, "schema name");
+            CheckHostUtf8(info.name, "table name");
+            if (!MatchesSchemaHint(hint, info.schema) || !MatchesTableHint(hint, info.name)) continue;
+            if (HitRowCap(hint, rows.size())) return false;
+            const std::string_view type = info.kind == CatalogObjectKind::View ? "VIEW" : "BASE TABLE";
+            const std::string_view insertable =
+                (info.kind != CatalogObjectKind::View && info.insertable) ? "YES" : "NO";
+            rows.push_back({entry.name, info.schema, info.name, type, insertable, std::nullopt});
+            if (HitRowCap(hint, rows.size())) return false;
+          }
+          return !HitRowCap(hint, rows.size());
+        };
+        if (tx) tx->ListTables(ctx, filter, emit);
+        else entry.catalog->ListTables(ctx, filter, emit);
+      });
+      return !HitRowCap(hint, rows.size());
+    });
+  }
   if (rows.empty()) return Table::FromBatches(std::move(schema), {});
 
   size_t text_bytes = 0;
@@ -225,7 +340,9 @@ Table BuildTables(const detail::CatalogSnapshot& snapshot, bool include_temp) {
 Table BuildColumns(const Session& session, const detail::ActiveStatement& active,
                    const detail::CatalogSnapshot& snapshot, bool include_temp,
                    const FileMetadataInspector& inspect_file,
-                   const ListedViewResolver& resolve_view) {
+                   const ListedViewResolver& resolve_view,
+                   const InformationSchemaHint& hint,
+                   const HostCatalogLister& host_lister) {
   Schema schema{{
       {"table_catalog", Type::Utf8, false, {}},
       {"table_schema", Type::Utf8, false, {}},
@@ -272,7 +389,9 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
       {"generation_expression", Type::Utf8, true, {}},
       {"is_updatable", Type::Utf8, false, {}},
   }};
-  if (snapshot.only_listed) return Table::FromBatches(std::move(schema), {});
+  if (snapshot.only_listed || hint.unsatisfiable || HitRowCap(hint, 0)) {
+    return Table::FromBatches(std::move(schema), {});
+  }
 
   struct Row {
     std::string catalog;
@@ -290,6 +409,11 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
   };
   std::vector<Row> rows;
   ForEachLocalObject(snapshot, include_temp, [&](const detail::StoredCatalogObject& obj, bool is_temp) {
+    if (HitRowCap(hint, rows.size())) return;
+    if (!MatchesCatalogHint(hint, obj.catalog) || !MatchesSchemaHint(hint, obj.schema) ||
+        !MatchesTableHint(hint, obj.name)) {
+      return;
+    }
     active.Check();
     Schema obj_schema;
     std::shared_ptr<const detail::UnreadColumns> owned_unread;
@@ -327,6 +451,7 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
     const size_t total = obj_schema.fields.size() + others;
     const std::string_view updatable = IsInsertable(obj) ? "YES" : "NO";
     for (size_t i = 0, other = 0; i < total; ++i) {
+      if (HitRowCap(hint, rows.size())) break;
       const auto ordinal = static_cast<int32_t>(i + 1);
       if (other < others && (*unread)[other].place == i) {
         const auto& col = (*unread)[other++];
@@ -342,6 +467,41 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
                       NumericScaleOf(field.type), DatetimePrecisionOf(field.type), updatable});
     }
   });
+  if (!HitRowCap(hint, rows.size())) {
+    ForEachOptedInHostCatalog(active, snapshot, include_temp, hint, host_lister,
+                              [&](const detail::RegisteredCatalog& entry) -> bool {
+      if (HitRowCap(hint, rows.size())) return false;
+      CatalogListFilter filter{hint.schema, hint.table};
+      host_lister.with_catalog(entry.catalog, entry.name, [&](const BindContext& ctx, CatalogTransaction* tx) {
+        const auto emit = [&](std::span<const CatalogTableColumns> batch) -> bool {
+          active.Check();
+          for (const auto& info : batch) {
+            CheckHostUtf8(info.schema, "schema name");
+            CheckHostUtf8(info.name, "table name");
+            if (!MatchesSchemaHint(hint, info.schema) || !MatchesTableHint(hint, info.name)) continue;
+            const std::string_view updatable =
+                (info.kind != CatalogObjectKind::View && info.insertable) ? "YES" : "NO";
+            for (size_t i = 0; i < info.table_schema.fields.size(); ++i) {
+              if (HitRowCap(hint, rows.size())) return false;
+              const auto& field = info.table_schema.fields[i];
+              CheckHostUtf8(field.name, "column name");
+              std::string data_type = field.type.ToString();
+              CheckHostUtf8(data_type, "column type");
+              rows.push_back({entry.name, info.schema, info.name, field.name, static_cast<int32_t>(i + 1),
+                              field.nullable ? "YES" : "NO", std::move(data_type),
+                              NumericPrecisionOf(field.type), NumericRadixOf(field.type),
+                              NumericScaleOf(field.type), DatetimePrecisionOf(field.type), updatable});
+            }
+            if (HitRowCap(hint, rows.size())) return false;
+          }
+          return !HitRowCap(hint, rows.size());
+        };
+        if (tx) tx->ListColumns(ctx, filter, emit);
+        else entry.catalog->ListColumns(ctx, filter, emit);
+      });
+      return !HitRowCap(hint, rows.size());
+    });
+  }
   if (rows.empty()) return Table::FromBatches(std::move(schema), {});
 
   size_t text_bytes = 0;
@@ -375,7 +535,9 @@ Table BuildColumns(const Session& session, const detail::ActiveStatement& active
 
 // --- 4. information_schema.views --------------------------------------------
 
-Table BuildViews(const detail::CatalogSnapshot& snapshot, bool include_temp) {
+Table BuildViews(const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
+                 bool include_temp, const InformationSchemaHint& hint,
+                 const HostCatalogLister& host_lister) {
   Schema schema{{
       {"table_catalog", Type::Utf8, false, {}},
       {"table_schema", Type::Utf8, false, {}},
@@ -388,7 +550,9 @@ Table BuildViews(const detail::CatalogSnapshot& snapshot, bool include_temp) {
       {"is_trigger_deletable", Type::Utf8, false, {}},
       {"is_trigger_insertable_into", Type::Utf8, false, {}},
   }};
-  if (snapshot.only_listed) return Table::FromBatches(std::move(schema), {});
+  if (snapshot.only_listed || hint.unsatisfiable || HitRowCap(hint, 0)) {
+    return Table::FromBatches(std::move(schema), {});
+  }
 
   struct Row {
     std::string catalog;
@@ -398,12 +562,43 @@ Table BuildViews(const detail::CatalogSnapshot& snapshot, bool include_temp) {
   };
   std::vector<Row> rows;
   ForEachLocalObject(snapshot, include_temp, [&](const detail::StoredCatalogObject& obj, bool) {
+    if (HitRowCap(hint, rows.size())) return;
+    if (!MatchesCatalogHint(hint, obj.catalog) || !MatchesSchemaHint(hint, obj.schema) ||
+        !MatchesTableHint(hint, obj.name)) {
+      return;
+    }
     const auto* view = std::get_if<detail::ViewCatalogEntry>(&obj.payload);
     if (!view) return;
     std::optional<std::string> def;
     if (!view->sql.empty()) def = view->sql;
     rows.push_back({obj.catalog, obj.schema, obj.name, std::move(def)});
   });
+  if (!HitRowCap(hint, rows.size())) {
+    ForEachOptedInHostCatalog(active, snapshot, include_temp, hint, host_lister,
+                              [&](const detail::RegisteredCatalog& entry) -> bool {
+      if (HitRowCap(hint, rows.size())) return false;
+      CatalogListFilter filter{hint.schema, hint.table};
+      host_lister.with_catalog(entry.catalog, entry.name, [&](const BindContext& ctx, CatalogTransaction* tx) {
+        const auto emit = [&](std::span<const CatalogTableInfo> batch) -> bool {
+          active.Check();
+          for (const auto& info : batch) {
+            if (info.kind != CatalogObjectKind::View) continue;
+            CheckHostUtf8(info.schema, "schema name");
+            CheckHostUtf8(info.name, "table name");
+            if (info.view_definition) CheckHostUtf8(*info.view_definition, "view definition");
+            if (!MatchesSchemaHint(hint, info.schema) || !MatchesTableHint(hint, info.name)) continue;
+            if (HitRowCap(hint, rows.size())) return false;
+            rows.push_back({entry.name, info.schema, info.name, info.view_definition});
+            if (HitRowCap(hint, rows.size())) return false;
+          }
+          return !HitRowCap(hint, rows.size());
+        };
+        if (tx) tx->ListTables(ctx, filter, emit);
+        else entry.catalog->ListTables(ctx, filter, emit);
+      });
+      return !HitRowCap(hint, rows.size());
+    });
+  }
   if (rows.empty()) return Table::FromBatches(std::move(schema), {});
 
   size_t text_bytes = 0;
@@ -569,11 +764,15 @@ std::optional<Table> BuildInformationSchemaTable(const Session& session,
                                                  std::string_view folded_name,
                                                  bool include_temp,
                                                  const FileMetadataInspector& inspect_file,
-                                                 const ListedViewResolver& resolve_view) {
-  if (folded_name == "schemata") return BuildSchemata(snapshot, include_temp);
-  if (folded_name == "tables") return BuildTables(snapshot, include_temp);
-  if (folded_name == "columns") return BuildColumns(session, active, snapshot, include_temp, inspect_file, resolve_view);
-  if (folded_name == "views") return BuildViews(snapshot, include_temp);
+                                                 const ListedViewResolver& resolve_view,
+                                                 const InformationSchemaHint& hint,
+                                                 const HostCatalogLister& host_lister) {
+  if (folded_name == "schemata") return BuildSchemata(active, snapshot, include_temp, hint, host_lister);
+  if (folded_name == "tables") return BuildTables(active, snapshot, include_temp, hint, host_lister);
+  if (folded_name == "columns") {
+    return BuildColumns(session, active, snapshot, include_temp, inspect_file, resolve_view, hint, host_lister);
+  }
+  if (folded_name == "views") return BuildViews(active, snapshot, include_temp, hint, host_lister);
   if (folded_name == "table_constraints") return BuildTableConstraints(snapshot, include_temp);
   if (folded_name == "key_column_usage") return BuildKeyColumnUsage(active, snapshot, include_temp, inspect_file);
   return std::nullopt;

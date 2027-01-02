@@ -19,6 +19,7 @@
 #include "plan_work.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
+#include "sql/information_schema.h"
 #include "sql/host_write.h"
 #include "sql/types.h"
 #include "stack_guard.h"
@@ -417,6 +418,8 @@ struct PlannerState {
   // PlanForTypes probes a second placeholder type to distinguish real Int32 constraints
   // from placeholder artifacts across arbitrary expressions and composite types.
   Type placeholder_type = Type::Int32;
+  // Per-SELECT filter and LIMIT hints for information_schema.* references in FROM.
+  std::unordered_map<const TableRefAst*, InformationSchemaHint> info_schema_hints;
   // INSERT destination column types (Tier 2, applied after Tier 1 constraints and before
   // Tier 3 generic defaults).
   std::vector<std::optional<Type>> inferred_insert_types;

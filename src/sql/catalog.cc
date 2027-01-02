@@ -322,12 +322,22 @@ CatalogSnapshot SessionCatalog::Snapshot() const {
   return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
 }
 
+std::shared_ptr<const RegisteredCatalog> CatalogSnapshot::FindHostEntry(std::string_view catalog) const {
+  return detail::FindHostEntry(hosts, catalog);
+}
+
 std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const { return detail::FindHost(hosts, catalog); }
 
-std::shared_ptr<Catalog> FindHost(const std::shared_ptr<const HostCatalogs>& hosts, std::string_view catalog) {
+std::shared_ptr<const RegisteredCatalog> FindHostEntry(const std::shared_ptr<const HostCatalogs>& hosts,
+                                                       std::string_view catalog) {
   if (!hosts) return {};
   const auto found = hosts->find(FoldAscii(catalog));
   return found == hosts->end() ? nullptr : found->second;
+}
+
+std::shared_ptr<Catalog> FindHost(const std::shared_ptr<const HostCatalogs>& hosts, std::string_view catalog) {
+  const auto found = FindHostEntry(hosts, catalog);
+  return found ? found->catalog : nullptr;
 }
 
 void SessionCatalog::CheckOpen() const {
@@ -519,7 +529,8 @@ bool SessionCatalog::Remove(std::shared_ptr<const Map>& entries, std::string_vie
 }
 
 void SessionCatalog::RegisterHost(std::string_view name, std::shared_ptr<Catalog> catalog) {
-  Put(hosts_, name, std::move(catalog));
+  auto entry = std::make_shared<const RegisteredCatalog>(RegisteredCatalog{std::string(name), std::move(catalog)});
+  Put(hosts_, name, std::move(entry));
 }
 bool SessionCatalog::UnregisterHost(std::string_view name) { return Remove(hosts_, name); }
 

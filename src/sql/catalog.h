@@ -224,8 +224,14 @@ class DatabaseCatalog {
   Version entries_;
 };
 
+// One registered host catalog, preserving the display casing given to Session::RegisterCatalog.
+struct RegisteredCatalog {
+  std::string name;
+  std::shared_ptr<Catalog> catalog;
+};
+
 // The catalogs that the host provides (Session::RegisterCatalog), by case-folded name. Null stands for none.
-using HostCatalogs = std::map<std::string, std::shared_ptr<Catalog>>;
+using HostCatalogs = std::map<std::string, std::shared_ptr<const RegisteredCatalog>>;
 
 // By case-folded name. Null stands for none.
 using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
@@ -248,6 +254,7 @@ struct CatalogRead {
   std::shared_ptr<Catalog> catalog;
   std::shared_ptr<CatalogTransaction> transaction = {};  // What Catalog::BeginStatement() has returned. Can be nothing.
   bool beginning = true;
+  bool listing = false;
   HostTables tables = {};
 };
 // What a statement shares with those that the host plans on its thread and session to find an answer, such as the
@@ -259,6 +266,8 @@ struct StatementReads {
   std::list<CatalogRead> catalogs = {};
 };
 
+std::shared_ptr<const RegisteredCatalog> FindHostEntry(const std::shared_ptr<const HostCatalogs>& hosts,
+                                                       std::string_view catalog);
 std::shared_ptr<Catalog> FindHost(const std::shared_ptr<const HostCatalogs>& hosts, std::string_view catalog);
 
 // One consistent view of a session's temporary and main schemas, its host functions and
@@ -272,6 +281,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
   bool only_listed = false;  // Asks no catalog of the host, also none that a statement around this one reads.
+  std::shared_ptr<const RegisteredCatalog> FindHostEntry(std::string_view catalog) const;
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
