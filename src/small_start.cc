@@ -87,6 +87,9 @@ class SmallStart::Run {
     if (IsMoreWork(*source, kMostSeconds)) return Again(query);
     auto output = std::make_shared<OutputState>();
     Set(output, PrepareQuery(*source, output, true, few_, limit_));
+    // Then this pipeline is as good as the real one. Where only small queries run, nearly each of them gets its memory in the middle, and
+    // to begin again each time would cost a third of all work. A stream does not go on: it would have to keep all of its rows.
+    if (collect_ && few_ == contexts_) query.GoOnWithTheWhole();
     gate_.Open();
     // Nearly always the first context does this. Only if all have been woken before it ran, another one can come first, and then the
     // first one may sleep already.

@@ -205,6 +205,8 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   // could stay for ever, so it lets go of them and begins again.
   bool MustBeginAgain() const noexcept;
   void BeginAgain() noexcept;
+  // If it gets the whole while it tries, it goes on, because all of its contexts run already. Comes before the others begin.
+  void GoOnWithTheWhole() noexcept { goes_on_ = true; }
   bool EndSmallStart() noexcept;
   bool WaitsToBeginAgain() const noexcept { return gave_back_.load(std::memory_order_acquire); }
   void SetExtra(std::size_t usual) noexcept { wanted_contexts_ = usual_contexts_ = std::min(usual, context_count_); }
@@ -366,6 +368,7 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   std::shared_ptr<BudgetState> small_state_;  // While its contexts run that. Changes under the lock when none of them does.
   bool begun_small_ = false;  // And has not got the whole. In RuntimeState::small_starts.
   bool has_to_stop_ = false;  // While it tries: somebody needs its small part.
+  bool goes_on_ = false;      // See GoOnWithTheWhole().
   bool begins_again_ = false;  // Waits for the whole since then. In RuntimeState::queued.
 };
 

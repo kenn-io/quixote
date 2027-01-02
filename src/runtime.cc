@@ -806,8 +806,8 @@ struct RuntimeState : MemoryObserver {
         const auto [held, reserved] = promised;
         const auto held_free = held >= options.memory_limit ? 0 : options.memory_limit - held;
         if (query->begun_small_) {
-          // When its turn comes, it gets the whole and begins again with that, at the same moment as if it had waited. It can be a large
-          // one, and a few threads with little memory are slow. Nothing is lost that it would have had otherwise.
+          // When its turn comes, it gets the whole, at the same moment as if it had waited. Then it begins again or, if all its contexts
+          // run already, goes on. It can be a large one, and a few threads are slow. Nothing is lost that it would have had otherwise.
           const auto rest = query->small_state_->given_back.load(std::memory_order_relaxed);
           if (query->limit_ <= held_free && !begin_small_with &&
               FindMemoryLocked(*query, rest, Plus(Plus(held, reserved), missing), query->has_reader_, look) && query->budget_->TakeRest()) {
@@ -2013,7 +2013,7 @@ void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
 }
 
 bool QueryState::MustBeginAgain() const noexcept {
-  return small_state_->too_small.load(std::memory_order_acquire) || !small_state_->begins_small.load(std::memory_order_acquire);
+  return small_state_->too_small.load(std::memory_order_acquire) || (!goes_on_ && !small_state_->begins_small.load(std::memory_order_acquire));
 }
 
 void QueryState::BeginAgain() noexcept {

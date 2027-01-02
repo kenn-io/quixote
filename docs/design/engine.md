@@ -795,8 +795,9 @@ result.
   waits for its whole reservation at its old place in the queue. Then it runs the real pipeline, which was
   prepared at submission and has not been touched. A query that waits holds nothing, so two that want all of R take turns.
 - It gets the whole reservation at the moment when it would have got it without this, also if the small pipeline
-  still runs then. That one has few threads, and for a stream it collects all rows before the first. So nothing
-  begins later than without a small start, and only work is lost that would not have been done yet.
+  still runs then. If that one has as many contexts as the real one, it goes on with the whole. That is so from R/256 = 2 MiB
+  for each context on. Otherwise, and for a stream, which would have to keep all rows before the first, the real
+  one begins. So nothing is later than without a small start, and only work is lost that would not have been done yet.
 - **The rule: at any time, exactly those requests hold their whole reservation that would hold it without small parts,** apart
   from the one step that it takes to stop. Two things make it hold. First, whoever would fit if the small parts were not there makes
   them stop, the youngest first: a request of any age, one that tries itself, and a stream that wants back what it has lent. A stream

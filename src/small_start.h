@@ -13,8 +13,9 @@ struct QueryData;
 // A query that does not find all of its memory free can begin with a small part of it. Most small queries never need more, so a lookup
 // does not wait for the large ones beside it. The contexts first run a pipeline of their own, with an output that nobody else sees. If
 // that comes to its end, its rows are the result. If it needs more, all of it goes, and the query waits at its old place in the queue for
-// the whole. As soon as it has that, also if the small pipeline still runs, the contexts run its real pipeline, which nothing has
-// touched. So it never begins later than without the small start. See QueryState::BeginAgain.
+// the whole. As soon as it has that, the contexts run its real pipeline, which nothing has touched. If the small pipeline still runs then
+// and uses all contexts, as with much memory, it goes on with the whole. So a query is never later than without the small start. See
+// QueryState::BeginAgain.
 //
 // So the query must be able to run twice: it calls no code of the application, reads no source that can be read only once, and writes
 // nothing. And a stream hands out its first row only when it has all of them.

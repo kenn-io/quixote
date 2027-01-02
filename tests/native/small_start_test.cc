@@ -506,8 +506,8 @@ void SmallPartsDelayNobody(uint32_t seed) {
 
 // A runtime in which the test runs the steps, with a query that has all memory but `left`.
 struct StepByStep {
-  explicit StepByStep(uint64_t left) {
-    std::tie(runtime, order) = ChosenOrder::Make({2, 1, kAll});
+  explicit StepByStep(uint64_t left, size_t threads = 2) {
+    std::tie(runtime, order) = ChosenOrder::Make({threads, 1, kAll});
     session.emplace(runtime, kLimit);
     session->RegisterTable("t", World::Made().small);
     session->RegisterTable("large", World::Made().large);
@@ -644,6 +644,25 @@ void TheMemoryComesAtOnce() {
     world.order->RunAll(2);
     CHECK(lookup.WaitFor(0ms) && lookup.Finish().num_rows() == 1);
   }
+}
+
+// If all of its contexts run already, it goes on when it gets the whole. Otherwise it would do its work twice.
+void WhoRunsOnAllThreadsGoesOn() {
+  int went_on = 0;
+  for (size_t steps = 0; steps < 60; ++steps) {
+    StepByStep world(8 * kMiB, 1);
+    auto groups = QueryAccess::StartCollect(world.session->Sql(kGroups));
+    const auto again = SmallStart::begun_again.load();
+    world.order->RunSteps(steps);
+    const bool tries = SmallStart::begun_again == again && world.runtime->stats().active_reserved_bytes == kAll - 7 * kMiB;
+    world.large->Cancel();
+    world.order->RunAll();
+    CHECK(World::Sums(groups.Finish()).SameRows(World::Made().expected[1]));
+    if (!tries) continue;
+    CHECK(SmallStart::begun_again == again);
+    ++went_on;
+  }
+  CHECK(went_on > 1);
 }
 
 // The rows of a result never count as free, also if the caller comes late. As soon as they are there, they are the caller's, and when the
@@ -1021,6 +1040,7 @@ int main(int argc, char** argv) {
     RUN(ThoseThatTryGetAQuarterOfTheThreads());
     RUN(ALargeOneDoesNotTry());
     RUN(TheMemoryComesAtOnce());
+    RUN(WhoRunsOnAllThreadsGoesOn());
     RUN(AResultCountsBeforeTheCallerHasIt());
     RUN(TwoThatWantAllOfTheMemory());
     RUN(SmallStreamsLeaveRoomForAnOlderQuery());
