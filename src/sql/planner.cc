@@ -497,12 +497,13 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     }
     bound_rows.push_back(std::move(br));
   }
+  std::vector<std::shared_ptr<const Untyped>> open_parts(ncols);
   for (size_t c = 0; !given && c < ncols; ++c) {
     std::vector<std::pair<const BoundVal*, Position>> values;
     for (size_t r = 0; r < rows.size(); ++r) values.emplace_back(&bound_rows[r][c], rows[r][c].pos);
     const auto nested = [](const auto& v) { return !v.first->is_untyped_null && v.first->type.is_nested(); };
     if (std::ranges::any_of(values, nested)) {
-      unified[c] = CommonResultType(values);
+      unified[c] = CommonResultType(values, &open_parts[c]);
       continue;
     }
     for (const auto& [v, vpos] : values)
@@ -532,6 +533,7 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
     const bool whole = !given && std::ranges::all_of(bound_rows, [&](const auto& row) { return row[c].whole; });
     out_cols.push_back({"", "", name, name, phys, t, true, false, !unified[c], whole, std::move(col_untyped_params)});
     out_cols.back().plain_null = !unified[c] && std::ranges::all_of(bound_rows, [&](const auto& row) { return IsPureUntypedNullExpr(row[c].expr); });
+    out_cols.back().untyped_parts = std::move(open_parts[c]);
   }
 
   // Rows of literals that follow each other become one table. Every other row is a branch of a union, and the

@@ -5901,6 +5901,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
     rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true,
                            inner.columns[0].untyped_null, inner.columns[0].whole, inner.columns[0].untyped_params});
+    rel.columns.back().untyped_parts = inner.columns[0].untyped_parts;
     return PhysicalColumn(phys, sq_ast.pos);
   }
 

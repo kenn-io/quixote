@@ -29,6 +29,16 @@ SELECT (SELECT count(*) FROM (SELECT [NULL] INTERSECT SELECT [NULL::DATE]) t) AS
 i int64  e int64
 1        1
 
+# From VALUES and from a subquery in the place of a value, too.
+query nosort
+SELECT l, r FROM (VALUES ([], {'a': NULL}), ([NULL], NULL)) v(l, r) UNION ALL SELECT (SELECT ['x']), (SELECT {'a': NULL}) UNION ALL VALUES ([], {'a': true})
+----
+l list<item: utf8>  r struct<a: boolean>
+[]                  {a: NULL}
+[NULL]              NULL
+["x"]               {a: NULL}
+[]                  {a: true}
+
 # A condition that fails still fails.
 statement error Invalid
 SELECT [CASE WHEN range % (range - range) = 0 THEN NULL END] AS l FROM range(2) UNION ALL SELECT [DATE '2024-01-01']
