@@ -38,6 +38,13 @@ class RuntimeFilter {
   // Whether an exact map of `words` is worth its memory for `rows` keys. Small
   // maps fit in L1. Avoid a large sparse map for a few keys.
   static bool WorthExact(uint64_t words, size_t rows) { return words <= 4096 || words <= rows / 2 + 1; }
+  // All scan filters of a join together stay within a share of the working
+  // budget. An exact bitmap rejects every row without a match, so it may take
+  // more than a filter that lets some of them through.
+  static uint64_t ExactShare(uint64_t limit) { return limit / 32; }
+  // The bytes for one of a join's `filters` scan filters. Let large builds use
+  // an exact bitmap when its cost is proportional to the number of keys.
+  static uint64_t Capacity(size_t rows, int64_t low, int64_t high, bool prefer_exact, size_t filters, uint64_t limit);
   void ClearRange(size_t begin, size_t end);
   void Insert(int64_t key);
   // Exact maps count newly inserted keys in [low, high]. A caller using

@@ -489,6 +489,8 @@ struct CopyAst {
 
 struct ShowTablesAst {
   Position pos{};
+  std::string scope_first;
+  std::string scope_second;
 };
 
 struct DescribeAst {

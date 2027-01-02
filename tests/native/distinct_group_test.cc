@@ -250,6 +250,10 @@ void ShortTextsCountOnce() {
               if (n % 3 == 1) text.append(n % 7, '\0');
               if (n % 3 == 2) text.insert(0, n / 3 % 15, 'x');
               if (n == 0) text.clear();
+              // In later batches, when the texts of the first ones are known: some texts with one more zero, and one of 16 bytes with which
+              // another one begins.
+              if (b >= batches / 2 && n % 3 == 1) text.push_back('\0');
+              if (n == 2) text = std::string(b >= batches / 2 ? 16 : 20, 'p');
               const bool present = !nulls || (b * batch + i) % 11 != 4, chosen = !filter || i % 5 != 2;
               texts.push_back(present ? std::optional(text) : std::nullopt);
               if (chosen) selected.push_back(static_cast<uint32_t>(i));
@@ -297,6 +301,14 @@ void TextsThatComeAgainStay() {
     uint64_t limit = uint64_t{1} << 30;
     bool divided = false;  // At the end.
   };
+  const auto column = [](const auto& budget, const std::vector<size_t>& values, size_t length) {
+    return MakeStrings(budget, values.size(), 4, [&](size_t i) -> StringValue {
+      thread_local std::string text;
+      text = std::to_string(values[i]);
+      text.insert(0, length - text.size(), '0');
+      return text;
+    });
+  };
   const auto check = [&](const Case& c) {
     const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), c.limit);
     BudgetResource resource(budget);
@@ -309,12 +321,7 @@ void TextsThatComeAgainStay() {
       for (size_t context = 0; context < c.contexts; ++context) {
         std::vector<size_t> values;
         for (size_t i = begin; i < begin + batch; ++i) values.push_back((c.in_turn ? i : random()) % c.different);
-        const auto texts = MakeStrings(budget, batch, 4, [&](size_t i) -> StringValue {
-          thread_local std::string text;
-          text = std::to_string(values[i]);
-          text.insert(0, c.length - text.size(), '0');
-          return text;
-        });
+        const auto texts = column(budget, values, c.length);
         different.insert(values.begin(), values.end());
         state.CountInput(context, batch);
         state.IngestBatch(context, scratch, {&texts, 1}, 0, batch, {});
@@ -338,6 +345,22 @@ void TextsThatComeAgainStay() {
   check({.different = 20'000, .rows = 20'000, .partitions = true, .input_rows = 100'000});
   check({.different = 20'000, .rows = 40'000, .partitions = true, .length = 1'000});
   check({.different = 20'000, .rows = 40'000, .partitions = true, .limit = 16 << 20});
+  // Once its set has gone to disk, a context decides again from the start.
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), uint64_t{1} << 30);
+  BudgetResource resource(budget);
+  DistinctState state(&resource, budget, *plan, operands, 2, 1'000'000);
+  KernelScratch scratch(&resource);
+  std::mt19937_64 random(7);
+  for (const auto& [rows, different] : {std::pair{40'000, 12'000}, std::pair{10'000, 1'000'000}}) {
+    std::vector<size_t> values;
+    for (int i = 0; i < rows; ++i) values.push_back(random() % static_cast<size_t>(different));
+    const auto texts = column(budget, values, 20);
+    CHECK(!state.NumPartitions(0));
+    state.CountInput(0, static_cast<uint64_t>(rows));
+    state.IngestBatch(0, scratch, {&texts, 1}, 0, static_cast<uint64_t>(rows), {});
+    CHECK(!state.NumPartitions(0) == (different == 12'000));
+    if (different == 12'000) state.ResetAfterSpill();
+  }
 }
 
 // Flushing a worker's local distinct table into partitions packs a row's text columns with 32-bit
