@@ -2,6 +2,7 @@
 #include "merge_parts.h"
 #include "pipeline.h"
 #include "sort.h"
+#include "text_ranks.h"
 #include "window.h"
 #include "masked_reduce.h"
 #include "nested.h"
@@ -1193,16 +1194,21 @@ class SortState {
       sorted_ = ranks_->Step(order_.rows);
       if (sorted_) ranks_.reset();
     } else if (keys_ || (!compared_ && KeyOrder::Supports(order_keys_))) {
-      if (!keys_) keys_.emplace(resource_.get(), order_keys_, RunBatches(), std::span<const uint64_t>(batch_numbers_), order_rows_);
       const bool parallel = contexts_ > 1 && (input_finished_ || (external_ && external_->flush && external_->together));
-      const auto status = keys_->Step(order_.rows, parallel);
-      if (keys_->has_index()) claims_.Needs(0);
-      if (status == KeyOrder::Status::Parallel) {
-        order_remaining_.store(keys_->slices(), std::memory_order_relaxed);
-        order_available_.store(keys_->slices(), std::memory_order_release);
+      const auto share = [&](const KeyOrder& order) {
+        order_remaining_.store(order.slices(), std::memory_order_relaxed);
+        order_available_.store(order.slices(), std::memory_order_release);
         query.Wake();
         return InvokeResult::Ready;
+      };
+      if (!keys_) {
+        if (!RankTexts(parallel)) return share(text_ranks_->order());
+        if (text_ranks_ && !text_ranks_->done()) return InvokeResult::Ready;
+        keys_.emplace(resource_.get(), text_ranks_ ? text_ranks_->keys() : std::span<const KeyOrder::Key>(order_keys_), RunBatches(), std::span<const uint64_t>(batch_numbers_), order_rows_);
       }
+      const auto status = keys_->Step(order_.rows, parallel);
+      if (keys_->has_index()) claims_.Needs(0);
+      if (status == KeyOrder::Status::Parallel) return share(*keys_);
       sorted_ = status == KeyOrder::Status::Sorted;
       compared_ = status == KeyOrder::Status::TooLarge;
       if (compared_) keys_.reset();
@@ -1229,9 +1235,29 @@ class SortState {
                       std::tie(batch_numbers_[left.batch], left.row) < std::tie(batch_numbers_[right.batch], right.row));
       });
     }
-    if (sorted_) claims_.Needs(0);
+    if (sorted_) claims_.Needs(0), text_ranks_.reset();
     if (sorted_ && !heap_ && !external_ && plan_->row_limit) KeepIndex(*plan_->row_limit);
     return InvokeResult::Ready;
+  }
+
+  // A step to give the texts of the keys their ranks, if they come from dictionaries and there is memory for it. False if all contexts
+  // have slices to do before the next one.
+  bool RankTexts(bool parallel) {
+    try {
+      if (!asked_for_ranks_) {
+        asked_for_ranks_ = true;
+        // A run goes to disk at once. It has the memory that it needs, and no more.
+        if (external_ && external_->flush) return true;
+        text_ranks_ = TextRanks::For(budget_, order_keys_, batches_, cut_.rows, order_rows_, [&](uint64_t bytes) {
+          return SortMemory{*budget_, input_->channel.get()}.Free(claims_.OthersNeed()) / 2 >= BytesToOrder() + bytes;
+        });
+      }
+      return !text_ranks_ || text_ranks_->done() || text_ranks_->Step(parallel) != KeyOrder::Status::Parallel;
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      text_ranks_.reset();
+      return true;
+    }
   }
 
   // Makes the index as small as that of a heap, because the output needs room, too.
@@ -1267,7 +1293,7 @@ class SortState {
       slice = available;
     }
     ProfileScope phase(output_->op, "Sort.Radix");
-    if (!keys_->RunSlice(slice - 1)) return InvokeResult::Ready;
+    if (!(keys_ ? *keys_ : text_ranks_->order()).RunSlice(slice - 1)) return InvokeResult::Ready;
     slice = 0;
     // Context zero can resume Step once all writes are visible.
     if (order_remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) query.Wake();
@@ -2276,6 +2302,8 @@ class SortState {
   void ForgetOrder() {
     ranks_.reset();
     keys_.reset();
+    text_ranks_.reset();
+    asked_for_ranks_ = false;
     order_ = RowOrder(resource_.get());
     indexed_batches_ = 0;
     if (!heap_) next_row_ = 0;  // A heap is in the middle of a batch.
@@ -3665,6 +3693,8 @@ class SortState {
   // The keys for `keys_`, which orders the rows unless a key's type or a batch's
   // size is beyond it. `compared_` says this run fell back to comparing rows.
   std::vector<KeyOrder::Key> order_keys_;
+  std::unique_ptr<TextRanks> text_ranks_;  // Until the rows are in order.
+  bool asked_for_ranks_ = false;
   std::optional<KeyOrder> keys_;
   std::atomic<std::size_t> order_available_{0}, order_remaining_{0};
   std::vector<std::size_t> order_slices_;  // For each context, one more than the slice it works on.
@@ -4526,16 +4556,18 @@ KeyOrder::KeyOrder(std::pmr::memory_resource* resource, std::span<const Key> key
   for (const auto& key : keys) {
     // A decimal is one signed word until a batch stores it sixteen bytes wide.
     Kind kind = Kind::Signed;
-    if (key.type.has_byte_offsets()) kind = Kind::Text;
+    if (key.type.has_byte_offsets()) kind = key.ranks.empty() ? Kind::Text : Kind::Rank;
     else if (key.type == Type::Float32) kind = Kind::Float32;
     else if (key.type == Type::Float64) kind = Kind::Float64;
     else if (key.type == Type::UInt64) kind = Kind::Unsigned;
     keys_.push_back({key, kind, false});
+    if (kind == Kind::Rank) keys_.back().low = 0, keys_.back().high = key.most_rank;
   }
 }
 
 // The word of an integer value, as an ascending key orders it.
-uint64_t KeyOrder::IntegerWord(const KeyState& state, const Column& column, uint64_t row) {
+uint64_t KeyOrder::IntegerWord(const KeyState& state, std::size_t batch, const Column& column, uint64_t row) {
+  if (state.kind == Kind::Rank) return state.key.ranks[batch][Load<uint32_t>(column, row)];
   if (state.kind == Kind::Unsigned) return Load<uint64_t>(column, row);
   return uint64_t(int64_t(Value(state.key.type, column, row))) ^ kSignBit;
 }
@@ -4543,7 +4575,7 @@ uint64_t KeyOrder::IntegerWord(const KeyState& state, const Column& column, uint
 // Dense signed columns can reduce the stored values before converting
 // just the two bounds to the unsigned words used by Pack.
 void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end) {
-  if (begin == end) return;
+  if (begin == end || state.kind == Kind::Rank) return;  // The ranks are known.
   const auto type = state.key.type.id();
   if (!column.validity.size() && (type == TypeId::Int32 || type == TypeId::Date32 || type == TypeId::kTime32)) {
     const auto* data = column.values.data() + (column.offset + begin) * sizeof(int32_t);
@@ -4568,7 +4600,7 @@ void KeyOrder::Measure(KeyState& state, const Column& column, uint64_t begin, ui
   }
   for (auto row = begin; row < end; ++row) {
     if (!Valid(column, row)) continue;
-    const auto word = IntegerWord(state, column, row);
+    const auto word = IntegerWord(state, 0, column, row);
     state.low = std::min(state.low, word);
     state.high = std::max(state.high, word);
   }
@@ -4644,7 +4676,7 @@ uint64_t KeyOrder::SharedWord(const Entry& entry, uint32_t index) const {
     if (state.has_nulls && !Valid(column, entry.row)) {
       field = state.key.nulls_first ? 0 : uint64_t{1} << state.bits;
     } else {
-      const auto value = IntegerWord(state, column, entry.row);
+      const auto value = IntegerWord(state, entry.batch, column, entry.row);
       field = state.key.descending ? state.high - value : value - state.low;
       if (state.has_nulls && state.key.nulls_first) field |= uint64_t{1} << state.bits;
     }
@@ -4668,6 +4700,7 @@ uint64_t KeyOrder::Word(const Entry& entry, uint32_t index, uint32_t part) const
   switch (kind) {
     case Kind::Signed: word = uint64_t(int64_t(Value(key.type, column, entry.row))) ^ kSignBit; break;
     case Kind::Unsigned: word = Load<uint64_t>(column, entry.row); break;
+    case Kind::Rank: word = IntegerWord(keys_[index], entry.batch, column, entry.row); break;
     case Kind::Float32: word = FloatWord(Load<float>(column, entry.row)); break;
     case Kind::Float64: word = FloatWord(Load<double>(column, entry.row)); break;
     case Kind::WideDecimal: {
@@ -5294,7 +5327,7 @@ KeyOrder::Status KeyOrder::Step(std::pmr::vector<SortRow>& input_index, bool par
         // An integer key is worth measuring where it can share a word: with a neighbour, or with its own
         // null flag.
         const auto integer = [&](std::size_t k) {
-          return k < keys_.size() && (keys_[k].kind == Kind::Signed || keys_[k].kind == Kind::Unsigned);
+          return k < keys_.size() && (keys_[k].kind == Kind::Signed || keys_[k].kind == Kind::Unsigned || keys_[k].kind == Kind::Rank);
         };
         bool measure = false;
         for (std::size_t k = 0; k < keys_.size(); ++k) {

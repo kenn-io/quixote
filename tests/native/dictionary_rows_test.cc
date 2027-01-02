@@ -29,6 +29,7 @@
 #include "sort.h"
 #include "sql/catalog.h"
 #include "test_platform.h"
+#include "text_ranks.h"
 
 namespace {
 const std::vector<std::string> kSorts{
@@ -285,6 +286,28 @@ void LongTextsDoNotMakeShortSteps() {
   check("SELECT t.i, t.d || 'x' AS e FROM t LEFT JOIN u ON t.i = u.i ORDER BY t.v, t.i LIMIT 50", false);
 }
 
+// With few words for many rows, a sort gives each word a rank and compares these. With less memory it compares the texts, or goes to disk.
+void SortsByRanks(size_t threads) {
+  const auto directory = MakeTestDirectory("dictionary-rows");
+  auto runtime = MakeTestRuntime({threads, 1, uint64_t{1} << 30, directory});
+  {
+    // Each batch has dictionaries of its own, where a word can be null and can be there twice.
+    const Coded coded({.rows = 3000, .batches = 4, .words = 40}, 5);
+    for (const uint64_t limit : {uint64_t{64} << 20, uint64_t{2} << 20, uint64_t{1} << 20}) {
+      const Both both(coded, runtime, limit);
+      for (const std::string sql : {"SELECT d, e, i FROM t ORDER BY d DESC NULLS FIRST, i", "SELECT e, i FROM t ORDER BY v, e, d NULLS FIRST, i DESC",
+                                    "SELECT i, row_number() OVER (PARTITION BY d ORDER BY i) AS n FROM t"}) {
+        const auto before = detail::SortsWithRanks().load();
+        both.Check(sql);
+        const auto sorts = detail::SortsWithRanks().load() - before;
+        CHECK(limit == uint64_t{64} << 20 ? sorts == 1 : sorts <= 1);
+      }
+    }
+  }
+  std::error_code ignored;
+  std::filesystem::remove_all(directory, ignored);
+}
+
 // The texts of all rows have about 20 MB. The sort has to keep all rows, but the result does not.
 void SortsTakeNumbersFromJoins() {
   auto runtime = MakeTestRuntime({1, 1, uint64_t{1} << 30});
@@ -338,6 +361,8 @@ int main() {
     RUN(JoinsThatWriteToDisk());
     RUN(JoinsHandOnTheOtherColumns());
     RUN(SortsTakeNumbersFromJoins());
+    RUN(SortsByRanks(1));
+    RUN(SortsByRanks(4));
     RUN(LongTextsDoNotMakeShortSteps());
     RUN(ABatchThatIsDoneWakesNobody());
   } catch (const std::exception& e) {

@@ -280,7 +280,14 @@ inline constexpr uint64_t kLateTopKMaxRows = 16384;
 // Each step or slice visits at most `quantum` rows or batches.
 class KeyOrder {
  public:
-  struct Key { std::size_t column; Type type; bool descending, nulls_first; };
+  struct Key {
+    std::size_t column;
+    Type type;
+    bool descending, nulls_first;
+    // If a text key has TextRanks: for each batch the rank of each entry of its dictionary, and the greatest of all.
+    std::span<const uint32_t* const> ranks = {};
+    uint32_t most_rank = 0;
+  };
   struct Entry { uint64_t word; uint32_t batch, row; };
   enum class Status : uint8_t { Working, Parallel, Sorted, TooLarge };
   // Whether every key has a type this sorts.
@@ -325,7 +332,7 @@ class KeyOrder {
  private:
   // Rows to order by word `part` of `key`.
   struct Range { std::size_t begin, end; uint32_t key, part; };
-  enum class Kind : uint8_t { Signed, Unsigned, Float32, Float64, WideDecimal, Text };
+  enum class Kind : uint8_t { Signed, Unsigned, Float32, Float64, WideDecimal, Text, Rank };
   struct KeyState {
     Key key;
     Kind kind;
@@ -340,7 +347,7 @@ class KeyOrder {
   };
   enum class Phase : uint8_t { Inspect, Measure, Number, OrderBatches, Build, Walk, Fill, Count, Scatter, Copy, Find, Runs, Done };
 
-  static uint64_t IntegerWord(const KeyState& state, const Column& column, uint64_t row);
+  static uint64_t IntegerWord(const KeyState& state, std::size_t batch, const Column& column, uint64_t row);
   static void Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end);
   void Pack();
   // Calls visit(batch, row, count) for these rows of the source order.
