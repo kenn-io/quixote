@@ -1310,11 +1310,6 @@ std::pair<Int128, Int128> IntegerBounds(const BoundExpr& e, int depth = 0, const
 // once per use, saturating. A BETWEEN of nested types binds its probe once but puts it in several
 // comparisons, so this can be far above the physical node count; see the Op::Between case in Bind.
 uint64_t SaturatingNodes(const BoundExpr& e);
-[[noreturn]] void ThrowRepeats() {
-  throw EngineError(ErrorCode::ResourceLimit,
-                    "an expression repeats its parts too often. It uses the same part several times, and that part does so again. Compute the "
-                    "inner part as a column in a select of its own, and use that column instead");
-}
 // Whether 2^46 rows, more than any query reads, cannot take a sum of this operand out of 64 bits.
 bool SumAlwaysFits(const BoundExpr& e) {
   return e.type.integer_bits() && LargestInteger(e) <= Int128{1} << 16;
@@ -1813,9 +1808,7 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
       // Charge that size, so a probe that is itself a large such tree (nested types wrapped in a list,
       // say, nested in turn) is capped here rather than exploding in a downstream walk.
       auto between = node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high);
-      const auto nodes = SaturatingNodes(*between);
-      ChargePlanWork(nodes);
-      if (!current_plan_work && nodes > max_plan_work) ThrowRepeats();  // CheckRepeats sees one probe.
+      ChargePlanWork(SaturatingNodes(*between));
       return {std::move(between), inside};
     }
     PromoteLengths({{&left, 1}, {&low, 1}, {&high, 1}});
@@ -3070,17 +3063,20 @@ size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   for (const auto& field : node.fields) uses += ComputedUses(*field.second, input);
   return uses;
 }
+// How often the first part of a node is planned. A BETWEEN of lists or structs compares it with both ends, and a symmetric one twice. Nobody
+// knows the types yet, but others are not nested so deep that it matters.
+int TimesRead(const ExprNode& node) { return !node.left ? 0 : node.op != Op::Between ? 1 : node.value ? 4 : 2; }
 // Whether the expressions have at most `most` nodes as trees. Nearly every call of the API asks this about a few nodes, so it takes no memory.
 // It also says no if it would have to remember more nodes than have room here.
-bool FewNodes(std::span<const Expr> expressions, size_t most) {
+bool FewNodes(std::initializer_list<std::span<const Expr>> lists, size_t most) {
   std::array<const ExprNode*, 64> open;
   size_t count = 0, nodes = 0;
-  for (const auto& e : expressions) {
+  for (const auto& expressions : lists) for (const auto& e : expressions) {
     open[count++] = &ExprAccess::Get(e);
     while (count) {
       const auto& node = *open[--count];
-      if (++nodes > most || count + 3 > open.size()) return false;
-      if (node.left) open[count++] = node.left.get();
+      if (++nodes > most || count + 6 > open.size()) return false;
+      for (int i = TimesRead(node); i > 0; --i) open[count++] = node.left.get();
       if (node.right) open[count++] = node.right.get();
       if (node.otherwise) open[count++] = node.otherwise.get();
       if (node.fields.empty()) continue;
@@ -3092,24 +3088,30 @@ bool FewNodes(std::span<const Expr> expressions, size_t most) {
 }
 }  // namespace
 
-void CheckRepeats(std::span<const Expr> expressions) {
+void CheckRepeats(std::initializer_list<std::span<const Expr>> lists) {
   if (current_plan_work) return;  // A statement has a budget for all of its planning.
   const auto most = max_plan_work;
-  if (FewNodes(expressions, most)) return;
-  constexpr auto kMost = uint64_t{1} << 62;
+  if (FewNodes(lists, most)) return;
+  constexpr auto kMost = uint64_t{1} << 60;
   std::unordered_map<const ExprNode*, uint64_t> parts;
   const auto count = [&](const auto& self, const ExprNode& node) -> uint64_t {
     CheckStack();
     if (const auto known = parts.find(&node); known != parts.end()) return known->second;
     uint64_t nodes = 1;
-    for (const auto* part : {&node.left, &node.right, &node.otherwise}) if (*part) nodes = std::min(nodes + self(self, **part), kMost);
+    if (const auto times = TimesRead(node)) nodes += times * self(self, *node.left);
+    for (const auto* part : {&node.right, &node.otherwise}) if (*part) nodes += self(self, **part);
+    nodes = std::min(nodes, kMost);
     for (const auto& field : node.fields) nodes = std::min(nodes + self(self, *field.second), kMost);
     return parts.emplace(&node, nodes).first->second;
   };
   uint64_t nodes = 0;
-  for (const auto& e : expressions) nodes = std::min(nodes + count(count, ExprAccess::Get(e)), kMost);
+  for (const auto& expressions : lists)
+    for (const auto& e : expressions) nodes = std::min(nodes + count(count, ExprAccess::Get(e)), kMost);
   // An expression that is only long has as many parts of its own.
-  if (nodes > most && nodes / kPlanWorkPerExpression > parts.size()) ThrowRepeats();
+  if (nodes > most && nodes / kPlanWorkPerExpression > parts.size())
+    throw EngineError(ErrorCode::ResourceLimit,
+                      "an expression repeats its parts too often. It uses the same part several times, and that part does so again. Compute the "
+                      "inner part as a column in a select of its own, and use that column instead");
 }
 
 namespace {

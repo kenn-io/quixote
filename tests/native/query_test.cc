@@ -3236,23 +3236,40 @@ void ExpressionsThatRepeatTheirPartsAreRefused() {
   catch (const EngineError& e) { refused = e.code() == ErrorCode::ResourceLimit; }
   CHECK(refused);
 
+  const auto refuses = [](const std::function<Query()>& call) {
+    try { (void)call(); }
+    catch (const EngineError& e) { return e.code() == ErrorCode::ResourceLimit && std::string(e.what()).find("repeats its parts") != std::string::npos; }
+    return false;
+  };
+  // That also holds for the different places of one call.
+  CHECK(rows.GroupBy({eight.Alias("g")}, {CountRows().Alias("n")}).Collect().num_rows() == 2);
+  CHECK(refuses([&] { return rows.GroupBy({eight.Alias("g")}, {eight.Sum().Alias("n")}); }));
+  CHECK(refuses([&] { return rows.WindowJoin(rows, {}, {}, "k", "k", {eight.Sum().Alias("s")}, {doubled(8, Col("k")), Col("k")}); }));
+  // An end of the range without any column is searched for one. That is an error of another kind, unless it is refused before.
+  const auto number = doubled(10, Lit(int64_t{0}));
+  CHECK(refuses([&] { return rows.WindowJoin(rows, {}, {}, "k", "k", {CountRows().Alias("s")}, {number, 0}); }));
+  CHECK(refuses([&] { return rows.WindowJoin(rows, {}, {}, "k", "k", {CountRows().Alias("s")}, {0, number}); }));
+
   // A BETWEEN of lists has its first part once, and compares it twice.
+  const auto flag = [](bool value) { return ListPack({Lit(value)}); };
   const auto nested = [&](int times) {
     Expr e = ListPack({n.Greater(Lit(int64_t{3}))});
-    for (int i = 0; i < times; ++i) e = ListPack({quixote::detail::ExprAccess::Between(e, ListPack({Lit(false)}), ListPack({Lit(true)}))});
-    return rows.Select({e.ListLength().Alias("n")});
+    for (int i = 0; i < times; ++i) e = ListPack({quixote::detail::ExprAccess::Between(e, flag(false), flag(true))});
+    return e.ListLength();
   };
-  CHECK(nested(3).Collect().num_rows() == 2);
-  refused = false;
-  try { (void)nested(40); }
-  catch (const EngineError& e) { refused = e.code() == ErrorCode::ResourceLimit; }
-  CHECK(refused);
+  CHECK(rows.Select({nested(3).Alias("n")}).Collect().num_rows() == 2);
+  CHECK(refuses([&] { return rows.Select({nested(40).Alias("n")}); }));
+  // Each of these fits alone, and the sum of them does not.
+  CHECK(rows.Select({nested(5).Alias("n")}).Collect().num_rows() == 2);
+  CHECK(refuses([&] { return rows.Select({doubled(5, nested(5)).Alias("n")}); }));
 
   // An expression that is only long stays allowed, also if it uses some of its parts several times, and a short one that uses a part often.
   CHECK(Values(rows.Select({Greatest(std::vector(150, n.Add(n))).Alias("most")}).Collect(), 0) == (std::vector<Cell>{6, 8}));
-  std::vector<Expr> different, shared;
+  std::vector<Expr> different, shared, flags;
   for (int64_t i = 0; i < 400; ++i) different.push_back(n.Add(Lit(i)).Modulo(Lit(int64_t{7})));
   CHECK(rows.Select({Greatest(different).Alias("most")}).Collect().num_rows() == 2);
+  for (int64_t i = 0; i < 400; ++i) flags.push_back(n.Greater(Lit(i)));
+  CHECK(rows.Filter(quixote::detail::ExprAccess::Between(ListPack(flags), flag(false), ListPack(std::vector(5, Lit(true))))).Collect().num_rows() == 2);
   for (int i = 0; i < 4; ++i) shared.push_back(Greatest(different).Add(Lit(int64_t{i})));
   CHECK(Values(rows.Select({Greatest(shared).Alias("most")}).Collect(), 0) == (std::vector<Cell>{9, 9}));
 }

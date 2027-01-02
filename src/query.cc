@@ -552,7 +552,7 @@ Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions 
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
 
 Query Query::Filter(Expr predicate) const {
-  detail::CheckRepeats(predicate);
+  detail::CheckRepeats(std::span(&predicate, 1));
   return Query(detail::QueryData::Derive(data_, [predicate = std::move(predicate)](const auto& plan) {
     return detail::BindFilter(plan, predicate);
   }));
@@ -570,8 +570,7 @@ Query Query::Distinct() const {
   return Query(detail::QueryData::Derive(data_, detail::BindDistinct));
 }
 Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
-  detail::CheckRepeats(keys);
-  detail::CheckRepeats(aggregates);
+  detail::CheckRepeats({keys, aggregates});
   return detail::QueryAccess::GroupBy(*this, std::move(keys), std::move(aggregates), std::nullopt);
 }
 namespace {
@@ -615,7 +614,7 @@ std::vector<Expr> SharedOnce(const Schema& joined, const Schema& left, const std
 
 Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                   JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
-  if (residual_filter) detail::CheckRepeats(*residual_filter);
+  detail::CheckRepeats(detail::ListOf(residual_filter));
   return Query(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
     return detail::BindJoin(std::move(a), std::move(b), left_keys, right_keys, type, residual_filter, right_suffix);
   }));
@@ -625,7 +624,7 @@ Query Query::JoinUsing(Query right, std::vector<std::string> keys, JoinType type
   // The others have the columns of one side, or no keys.
   if (keys.empty() || (type != JoinType::Inner && type != JoinType::Left && type != JoinType::Right && type != JoinType::Full))
     return Join(std::move(right), keys, keys, type, std::move(residual_filter), std::move(right_suffix));
-  if (residual_filter) detail::CheckRepeats(*residual_filter);
+  detail::CheckRepeats(detail::ListOf(residual_filter));
   const auto names = PrivateNames(keys.size(), schema().fields, right.schema().fields, right_suffix);
   const Query joined(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
     return detail::BindJoin(std::move(a), std::move(b), keys, keys, type, residual_filter, right_suffix, names);
@@ -668,8 +667,7 @@ Query Compose(const Query& query, const std::vector<Expr>& expressions, bool (*i
 }  // namespace
 Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {
-  detail::CheckRepeats(aggregates);
-  for (const auto* bound : {&range.start, &range.end}) if (bound->offset) detail::CheckRepeats(*bound->offset);
+  detail::CheckRepeats({aggregates, detail::ListOf(range.start.offset), detail::ListOf(range.end.offset)});
   return detail::QueryAccess::WindowJoin(*this, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(aggregates), std::move(range));
 }
 Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std::vector<std::string> left_keys, std::vector<std::string> right_keys, std::string left_time,
