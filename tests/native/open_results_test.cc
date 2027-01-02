@@ -160,6 +160,9 @@ void AskingIsNotReading() {
   Full full;
   auto query = QueryAccess::StartCollect(full.engine.session.Sql("SELECT 1 AS one"), {});
   for (int i = 0; i < 3; ++i) {
+    // This thread is not their reader either, although it asks, and waits for a query of its own.
+    for (auto& one : full.open)
+      while (!one.stream.WaitFor(1ms)) {}
     CHECK(!query.WaitFor(2ms));
     Forward(kUntilIdle / 3);
     OnAnotherThread([&] {
@@ -192,11 +195,27 @@ void AQueryFailsIfOnlyReadersCouldHelp() {
     message = error.what();
   }
   CHECK(message.starts_with("4 open results hold ") && message.find("MiB of memory, and nobody has read any of them for 30 seconds") != std::string::npos);
+  CHECK(message.find("the program keeps") == std::string::npos);
   // None of them has lost anything, and when one is over, there is room.
   CHECK(full.engine.reserved() == full.engine.limit);
   CHECK(full.open[0].ReadAll() == kRows);
   CHECK(full.engine.Numbers(1).Collect({.memory_limit = limit}).num_rows() == 1);
   for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
+}
+
+// What the program has got counts too, and only the program can let go of it.
+void TheErrorNamesWhatTheProgramKeeps() {
+  Full full(Large);
+  Forward(kUntilIdle);  // So that they let this query begin.
+  const auto kept = full.engine.Numbers(kRows).Collect({.memory_limit = 12 * M});
+  const auto held = full.engine.runtime->stats().held_bytes;
+  CHECK(held > 2 * M);
+  auto query = QueryAccess::StartCollect(full.engine.Numbers(1), {.memory_limit = full.engine.limit - held - full.engine.used() + M});
+  CHECK(!query.WaitFor(5ms));
+  Forward(kPatience);
+  std::string message;
+  try { (void)query.Finish(); } catch (const EngineError& error) { message = error.what(); }
+  CHECK(message.find(", the program keeps ") != std::string::npos && message.find(", let go of rows that you no longer need, or give") != std::string::npos);
 }
 
 // A query that runs, and ends when the test says so.
@@ -365,6 +384,29 @@ void AReaderWaitsForOtherReaders() {
   for (auto& worker : workers) worker.End();
 }
 
+// One that went on with less than it was promised asks again after a rest. If a query runs then, it waits for that.
+void AReaderWithLessAsksAgain() {
+  Engine engine;
+  Open small{engine.Numbers().Stream({.memory_limit = 50 * M})};
+  CHECK(small.Read());
+  {
+    Open large{engine.Sorted(1'400'000).Stream({.memory_limit = 50 * M}), 1'400'000};
+    CHECK(large.Read() && engine.used() > 15 * M);
+    while (small.rows < kRows / 2) CHECK(small.Read());
+    large.stream.Close();
+  }
+  const auto has = engine.reserved();
+  if (has > 45 * M) return;  // It was still at work when the memory came free, and has all of it again.
+  // This one fits beside that and the batch that the reader holds, so nobody asks the result for memory.
+  Running running(engine, engine.limit - has - M);
+  running.body.entered.wait();
+  // What is finished comes out. Then it waits, and does not go on with less again.
+  while (small.stream.WaitFor(20ms)) CHECK(small.Read());
+  CHECK(small.rows < kRows);
+  running.End();
+  CHECK(small.ReadAll() == kRows);
+}
+
 // The budget itself.
 void GivingBackAndTakingBack() {
   auto ledger = std::make_shared<MemoryLedger>();
@@ -481,12 +523,14 @@ int main() {
   RUN(AResultThatIsReadKeepsItsMemory());
   RUN(AskingIsNotReading());
   RUN(AQueryFailsIfOnlyReadersCouldHelp());
+  RUN(TheErrorNamesWhatTheProgramKeeps());
   RUN(AReaderWaitsForQueriesThatRun());
   RUN(TwoThatNeverFitTogetherTakeTurns());
   for (const bool in_turns : {false, true}) RUN(AReaderGoesOnWithLess(in_turns));
   RUN(NewsFromOutsideComeWhileSomebodyReads());
   RUN(ManyQueriesWait());
   RUN(AReaderWaitsForOtherReaders());
+  RUN(AReaderWithLessAsksAgain());
   RUN(GivingBackAndTakingBack());
   // Nobody else is there to move it: each look takes 20 milliseconds.
   settings.now = [] { return clock_now.fetch_add(20'000'000); };

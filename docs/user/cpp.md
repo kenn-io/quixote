@@ -129,6 +129,21 @@ much it may keep, or to zero to keep none. See
 [memory between queries](python.md#memory-between-queries) for the default and
 for when the memory goes back.
 
+Call `Runtime::Executions()` or `Session::Executions()` from any thread to list
+in-flight queries as `ExecutionInfo` snapshots. Each entry reports a runtime-unique
+`execution_id` (matching `ResultStream::execution_id()`, which stays valid after
+EOF or `Close()`), `session_id` (matching `Session::id()`), `state` (`Queued`,
+`Admitted`, or `Stopping`), `elapsed_ns` (since registration), `admission_wait_ns`
+(time spent waiting for initial memory admission before starting), `memory_limit`
+(the execution's current working-memory budget), `reserved_bytes` (working-memory
+bytes currently reserved for this execution in the runtime's admission ledger, zero
+while queued or once released during cleanup), and the optional
+`ExecutionOptions::tag` string. When an unread open result gives unused memory back,
+`reserved_bytes` drops to what it still holds and rises again when memory is
+restored; the execution stays `Admitted` even while waiting to get its memory back.
+Entries in one list are read as active queries are walked and do not represent a
+single simultaneous instant.
+
 ## Share an in-memory database
 
 Use `Database::Make(runtime)` and `db->Connect()` to open several sessions

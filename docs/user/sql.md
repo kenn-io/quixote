@@ -232,6 +232,9 @@ each statement takes effect when it finishes; a later failure does not undo it.
   (see [Take a first look at a table](#take-a-first-look-at-a-table))
 - `SHOW TABLES`, `DESCRIBE name`, `DESCRIBE query`, `DESCRIBE 'file.parquet'`,
   `EXPLAIN query` and `EXPLAIN ANALYZE query`
+- `information_schema` views over the session's local catalog: `schemata`, `tables`,
+  `columns`, `views`, `table_constraints` and `key_column_usage` (declared keys report
+  `enforced = 'NO'`)
 
 `TEMPORARY` and `DESC` are other spellings of `TEMP` and `DESCRIBE`. `OR REPLACE` puts the
 new table or view in place of an old one, and `IF NOT EXISTS` keeps the old one as it is.
@@ -351,7 +354,11 @@ column in `CREATE TABLE`, and work in casts:
   common, the cast is an error, also with `TRY_CAST`.
 - `TRY_CAST` makes only the element or field null that it cannot convert. A map
   becomes null if one of its keys cannot be converted.
-- There is no cast between nested types and text, and no array of a fixed size.
+- `CAST(tags AS VARCHAR)` writes a list, a struct or a map as text, such as `[cafe, bar]`,
+  `{'x': 1, 'y': 2}` and `{key=value}`, for a program that has no nested values. As in DuckDB,
+  a value has quotes only where it could be taken for something else, as in `['a,b', '']`. There
+  is no way back from such a text, and no JSON yet.
+- There is no array of a fixed size.
   `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
 
 `unnest(list)` gives a row for each element of a list, and the rest of the row repeats:

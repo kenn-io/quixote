@@ -1199,6 +1199,17 @@ const Field* SameField(std::span<const Field> fields, std::string_view name, int
   return same == fields.end() ? nullptr : &*same;
 }
 
+// The elements of a list, the key and the value of a map, or the fields of a struct.
+std::span<const Field> PartsOf(const Type& type) {
+  return type.id() == TypeId::kMap ? type.fields().front().type.fields() : type.fields();
+}
+
+// What a cast of two lists, maps or structs puts into part `i` of the new one. Null if that is a new field of a struct.
+const Field* CastSource(const Type& from, const Type& to, size_t i, int64_t mode) {
+  const auto source = PartsOf(from);
+  return to.id() == TypeId::kStruct ? SameField(source, PartsOf(to)[i].name, mode) : &source[i];
+}
+
 Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
   return ExprAccess::Make({Op::Cast, {}, mode, type, ExprAccess::Node(value)});
 }
@@ -1217,8 +1228,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   // The entries stay in their order, which other keys can break: 2 and 10 as text.
   if (maps && to.keys_sorted() && !(from.keys_sorted() && from.key_field().type == to.key_field().type))
     fail(": its keys may not be in order");
-  const auto source = maps ? from.fields().front().type.fields() : from.fields();
-  const auto target = maps ? to.fields().front().type.fields() : to.fields();
+  const auto source = PartsOf(from), target = PartsOf(to);
   BoundPlan parts;
   for (const auto& field : source) {
     auto part = std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, field.type, field.nullable});
@@ -1229,7 +1239,7 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   std::vector<TreePtr<const BoundExpr>> casts;
   bool found = false;
   for (size_t i = 0; i < target.size(); ++i) {
-    const auto* part = structs ? SameField(source, target[i].name, mode) : &source[i];
+    const auto* part = CastSource(from, to, i, mode);
     const auto bind = [&](const Expr& value) { return Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false); };
     const auto cast = [&] {
       try {
@@ -2362,7 +2372,8 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type == node.type) return left;
     const bool try_cast = (node.value & kCastTries) != 0;
-    result->part_casts = PartCasts(left.field.type, node.type, node.value);
+    if (node.type.is_text()) result->op = Op::FormatNested;
+    else result->part_casts = PartCasts(left.field.type, node.type, node.value);
     result->left = left.expr;
     result->value = node.value;
     result->type = binding.field.type = node.type;
@@ -2650,6 +2661,17 @@ BoundPlan StageInput(const BoundPlan& input) {
   return plan;
 }
 }  // namespace
+
+bool CastWritesNested(const Type& from, const Type& to) {
+  CheckStack();
+  if (!from.is_nested()) return false;
+  if (!to.is_nested()) return to.is_text();
+  if (from.id() != to.id() && !(from.is_list() && to.is_list())) return false;
+  const auto parts = PartsOf(to);
+  for (size_t i = 0; i < parts.size(); ++i)
+    if (const auto* part = CastSource(from, to, i, kCastOfSql); part && CastWritesNested(part->type, parts[i].type)) return true;
+  return false;
+}
 
 bool IsWindowFunction(Op op) { return ReadsFrame(op) || (op >= Op::RowNumber && op <= Op::Lead) || op == Op::EwmMean || op == Op::TimeMean; }
 bool IsReduction(Op op) { return IsAggregate(op) || op == Op::CallAggregate; }

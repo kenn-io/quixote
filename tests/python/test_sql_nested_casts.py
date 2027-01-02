@@ -122,6 +122,21 @@ def test_python_nested_casts(session):
     assert pa.table(query.select(qe.struct_(a=qe.lit(2)).cast(pair).alias("x")).collect())["x"].to_pylist()[0] == {"a": 2}
 
 
+def test_what_becomes_a_text_without_a_cast_is_found_as_the_cast_finds_it():
+    """Arrow has structs with a and A, and maps whose parts have other names than key and value."""
+    both = pa.struct([("a", pa.int64()), ("A", pa.list_(pa.int64()))])
+    named = pa.map_(pa.field("value", pa.int64(), False), pa.field("key", pa.list_(pa.int64())))
+    with qe.Session() as session:
+        session.register("t", pa.table({"s": pa.array([{"a": 0, "A": [1]}], both), "m": pa.array([[(1, [2])]], named)}))
+        for value, type in (("s", 'STRUCT("A" VARCHAR)'), ("m", "MAP(BIGINT, VARCHAR)")):
+            with pytest.raises(TypeError, match="use CAST"):
+                session.sql(f"SELECT map_extract(MAP {{CAST({value} AS {type}): 7}}, {value}) FROM t")
+            assert session.sql(f"SELECT map_extract(MAP {{CAST({value} AS {type}): 7}}, CAST({value} AS {type})) FROM t").collect().rows() == [(7,)]
+        # Nothing nested becomes a text here.
+        for value, type in (("s", 'STRUCT("a" VARCHAR)'), ("m", "MAP(VARCHAR, BIGINT[])")):
+            assert session.sql(f"SELECT map_extract(MAP {{CAST({value} AS {type}): 7}}, {value}) FROM t").collect().rows() == [(7,)]
+
+
 def test_defaults_of_lag_beside_sorted_maps(session):
     # The default comes from another map, so the result promises no order of its keys. Their fields still cannot be null in the table.
     key = pa.struct([pa.field("a", pa.int64(), nullable=False)])

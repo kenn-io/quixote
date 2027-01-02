@@ -2245,7 +2245,10 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
         if (columns) throw EngineError(error.code(), why);
         const bool map = IsMap(root.field), list = IsList(root.field) || root.field.repetition_type == format::FieldRepetitionType::REPEATED;
         const bool is_struct = !root.children.empty() && !list && !map;
-        left_out.push_back({index, name, list ? "list" : map ? "map" : is_struct ? "struct" : TypeInFile(root.field), std::move(why), is_struct});
+        const bool nullable = root.field.repetition_type == format::FieldRepetitionType::OPTIONAL;
+        left_out.push_back({.place = index, .name = name,
+                            .type = list ? "list" : map ? "map" : is_struct ? "struct" : TypeInFile(root.field),
+                            .why = std::move(why), .is_struct = is_struct, .nullable = nullable});
         continue;
       }
       if (!plan->ids_by_name) throw;
