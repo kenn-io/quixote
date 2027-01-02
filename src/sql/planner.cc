@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "sql/rewrite.h"
 #include "sql/cardinality.h"
+#include "sql/information_schema.h"
 #include "sql/interval.h"
 #include "sql/join_order.h"
 #include "batch.h"
@@ -911,6 +912,16 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
     }
     Fail(ref.pos, "unknown temporary table or view: " + ref.name);
+  }
+  if (folded_schema == "information_schema" &&
+      (folded_catalog.empty() || folded_catalog == detail::FoldAscii(main_catalog.default_catalog()))) {
+    if (auto table = BuildInformationSchemaTable(st.session, st.statement.active, st.catalog, folded_name,
+                                                 st.allow_temp_in_view)) {
+      std::vector<ColumnRef> cols;
+      Query q = RenameToFresh(st, st.session.FromTable(std::move(*table)), disp_qual, cols, aliases);
+      return {std::move(q), std::move(cols)};
+    }
+    Fail(ref.pos, "unknown table or view: " + ref.schema + "." + ref.name);
   }
   if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
     return ExpandStoredObject(st, LookUpHostTable(st, ref), true, disp_qual, aliases, ref.pos);
@@ -5350,6 +5361,9 @@ DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string&
   const auto folded_schema = detail::FoldAscii(schema);
   if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog()))
     RefuseWrite(cat, catalog, pos);
+  if (folded_schema == "information_schema") {
+    Fail(pos, "information_schema is read-only");
+  }
   if (folded_schema == "temp") return {cat.temp, "temp", true};
   if (temporary) {
     if (!schema.empty()) Fail(pos, "temporary objects cannot name schema: " + schema);
@@ -5698,6 +5712,9 @@ std::string VisibleSchema(const detail::SessionCatalog& cat, const std::string& 
   if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog()))
     RefuseWrite(cat, catalog, pos);
   const auto folded_schema = detail::FoldAscii(schema);
+  if (folded_schema == "information_schema") {
+    Fail(pos, "information_schema is read-only");
+  }
   const bool temp_only = folded_schema == "temp";
   const bool main_only = !schema.empty() && !temp_only;
   if (main_only && folded_schema != detail::FoldAscii(cat.database->default_schema())) {

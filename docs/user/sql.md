@@ -207,6 +207,9 @@ each statement takes effect when it finishes; a later failure does not undo it.
   (see [Declare a primary key](#declare-a-primary-key))
 - `SHOW TABLES`, `DESCRIBE name`, `DESCRIBE query`, `DESCRIBE 'file.parquet'`,
   `EXPLAIN query` and `EXPLAIN ANALYZE query`
+- `information_schema` views over the session's local catalog: `schemata`, `tables`,
+  `columns`, `views`, `table_constraints` and `key_column_usage` (declared keys report
+  `enforced = 'NO'`)
 
 `TEMPORARY` and `DESC` are other spellings of `TEMP` and `DESCRIBE`. `OR REPLACE` puts the
 new table or view in place of an old one, and `IF NOT EXISTS` keeps the old one as it is.
