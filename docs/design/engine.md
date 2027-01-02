@@ -806,11 +806,12 @@ times R/4. So a second and a third query begin as if the first had not grown.
 The three quarters are for other processes, which do not know of each other: what one was
 promised shows only when it uses it. By default four queries together have 80 % of the
 machine, in one process or in four. So a query gets more only if it can be alone on the
-machine, and less than a half if other programs use much memory. Memory is never taken back,
+machine, and less than a half if other programs use much memory. What a query uses is never taken back,
 because a stage that has decided to stay in memory cannot always go to disk later. That is
-why a query must come to its end by itself to get more. A stream can stay open for ever, and code of the
-application can start another query and wait for it. Whatever is chosen when the pipeline is
-prepared goes by the first budget.
+why a query that runs code of the application gets no more: the code can start another query and wait for it.
+A stream can stay open for ever, but an idle one returns what it does not use. It can still use all of
+it, so it gets up to 7/16. Two more queries with R/4 each then fit beside it, and R/16 is left for what
+callers hold. Whatever is chosen when the pipeline is prepared goes by the first budget.
 
 Track compressed input, decoded pages, scratch, blocking-operator state, queued
 output and prepared writer pages separately. Spilling comes later.

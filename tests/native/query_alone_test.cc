@@ -135,6 +135,43 @@ void ItGetsMoreBeforeItFails() {
   }
 }
 
+// Its reader may never take the last rows. So it gets a step less, and a second and a third one still find their quarters, also if the
+// first one goes on using all that it has got.
+void AStreamGetsMoreToo() {
+  const Machine machine;
+  const uint64_t limit = 64 * kMiB, quarter = limit / 4, most = Most(limit) - limit / 16;
+  const Rows rows(4, limit);
+  const auto all = rows.Run(rows.set, kGroups);
+  CHECK(all.written > 0);
+  const auto open = [&](const Session& session) { return session.Sql(kGroups).Stream({.profile = true}); };
+  {
+    auto set = open(rows.set);
+    while (set.Next()) {}
+    CHECK(set.profile()->peak_reserved_bytes == quarter && set.profile()->total_spilled_bytes > 0);
+  }
+  std::vector<ResultStream> streams;
+  std::vector<RowSums> sums(3);
+  const auto read = [&](size_t i) {
+    const auto batch = streams[i].Next();
+    if (batch) sums[i].Add(*batch);
+    return batch.has_value();
+  };
+  for (size_t i = 0; i < 3; ++i) {
+    streams.push_back(open(rows.usual));
+    CHECK(read(i));
+  }
+  // One thread has them open and can still run a query beside them.
+  CHECK(rows.set.Sql("SELECT 1 AS one").Collect().num_rows() == 1);
+  for (bool any = true; any;) {
+    any = false;
+    for (size_t i = 0; i < 3; ++i) any |= read(i);
+  }
+  for (const auto& one : sums) CHECK(one.SameRows(*all.sums));
+  const auto first = *streams[0].profile();
+  CHECK(first.peak_reserved_bytes > quarter && first.peak_reserved_bytes <= most && !first.total_spilled_bytes);
+  CHECK(rows.runtime->stats().peak_reserved_bytes <= limit && rows.runtime->stats().active_reserved_bytes == 0);
+}
+
 // The same query, and what it reserves at most when it runs like that.
 void WhoGetsNoMore() {
   const auto reserved = [](const Rows& rows, const Session& session, const std::string& sql) { return rows.Run(session, sql).reserved; };
@@ -152,10 +189,6 @@ void WhoGetsNoMore() {
   }
   const Machine machine;
   const Rows rows(4, limit);
-  // Whoever takes the rows of a stream may never take the last one.
-  auto stream = rows.usual.Sql(kGroups).Stream({.profile = true});
-  while (stream.Next()) {}
-  CHECK(stream.profile()->peak_reserved_bytes == quarter && stream.profile()->total_spilled_bytes > 0);
   // A source of the application can run a query itself.
   Session session(rows.runtime, quarter);
   RuntimeAccess::LetQueriesGrow(session);
@@ -311,6 +344,7 @@ int main() {
   try {
     RUN(ItGetsMoreBeforeItGoesToDisk());
     RUN(ItGetsMoreBeforeItFails());
+    RUN(AStreamGetsMoreToo());
     RUN(WhoGetsNoMore());
     RUN(OthersComeAtAnyTime());
     RUN(FourProcessesDoNotTakeTooMuch());
