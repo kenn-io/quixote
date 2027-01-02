@@ -1374,6 +1374,7 @@ bool IsFoldableScalar(const detail::ExprNode& n, size_t& seen, int64_t own = INT
     case Op::ParseBlob:
     case Op::FormatBlob:
     case Op::DecodeUtf8:
+    case Op::FormatNested:
       break;
     default:
       return false;

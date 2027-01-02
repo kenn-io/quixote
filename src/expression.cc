@@ -2337,7 +2337,8 @@ Binding BindNode(const ExprNode& node, const BoundPlan& input, bool reduction, c
   if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type == node.type) return left;
     const bool try_cast = (node.value & kCastTries) != 0;
-    result->part_casts = PartCasts(left.field.type, node.type, node.value);
+    if (node.type.is_text()) result->op = Op::FormatNested;
+    else result->part_casts = PartCasts(left.field.type, node.type, node.value);
     result->left = left.expr;
     result->value = node.value;
     result->type = binding.field.type = node.type;

@@ -162,6 +162,7 @@ enum class Op {
   ParseBlob,
   FormatBlob,
   DecodeUtf8,
+  FormatNested,  // a list, struct or map as text
   ParseBoolean,
   CountDistinct,
   SumDistinct,
@@ -296,6 +297,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatDecimal:
     case Op::ParseBlob:
     case Op::FormatBlob:
+    case Op::FormatNested:
     case Op::Lower:
     case Op::Upper:
     case Op::LPad:
@@ -325,6 +327,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::ParseBoolean:
     case Op::ParseBlob:
     case Op::FormatBlob:
+    case Op::FormatNested:
     case Op::DecodeUtf8:
     case Op::DateAddDays:
     case Op::DateTrunc:
