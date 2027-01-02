@@ -362,7 +362,9 @@ Value AnyValue(const Field& field, Random& random) {
     for (const auto& child : field.type.fields()) parts.push_back(AnyValue(child, random));
   return Of(std::move(parts));
 }
-void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels) {
+// With `arrow_11`, pages of version 2 as Arrow wrote them until then: they can begin inside of a row, have the number of items for that of
+// the rows, and no NULLs if it made no statistics.
+void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels, bool arrow_11 = false) {
   for (unsigned seed = 0; seed < 25; ++seed) {
     Random random(seed);
     std::vector<Value> rows;
@@ -376,10 +378,15 @@ void PagesThatEndAnywhere(const Field& field, bool version_2, bool old_levels) {
       auto& chunk = chunks.emplace_back();
       for (size_t start = 0, stop; start < events.size(); start = stop) {
         stop = std::min<size_t>(events.size(), start + std::array{0, 1, 2, 5, 40, 2000}[random() % 6]);
-        while (version_2 && stop < events.size() && events[stop].repetition) ++stop;  // A page of version 2 starts with a row.
+        while (version_2 && !arrow_11 && stop < events.size() && events[stop].repetition) ++stop;  // A page of version 2 starts with a row.
         const Events part(events.begin() + static_cast<std::ptrdiff_t>(start), events.begin() + static_cast<std::ptrdiff_t>(stop));
         const auto levels = old_levels ? LevelCoding::Old : random() % 2 ? LevelCoding::Runs : LevelCoding::Packed;
-        chunk.Add(DataPage(PageOf(part, leaf, codings[random() % codings.size()], levels), version_2, codec), part.size());
+        auto page = PageOf(part, leaf, codings[random() % codings.size()], levels);
+        if (arrow_11) {
+          page.rows = page.count;
+          if (seed % 2) page.nulls = 0;
+        }
+        chunk.Add(DataPage(page, version_2, codec), part.size());
       }
     }
     CheckRead(FileOf(field, rows.size(), chunks, codec), field, rows, "seed " + std::to_string(seed));
@@ -652,10 +659,12 @@ void WrongHeaders() {
     return FileOf(kIntegers, 2, {chunk});
   };
   for (const bool version_2 : {false, true}) CheckRead(read(right, version_2), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header");
-  for (const auto& [rows, nulls] : {std::pair{1, 1}, {3, 1}, {2, 0}, {2, 3}}) {
+  // The page has three items, and old versions of Arrow wrote that for the rows. Then no NULL can mean that nobody has counted them.
+  for (const auto& [rows, nulls] : {std::pair{1, 1}, {0, 1}, {2, 2}, {2, 3}, {3, 1}, {2, 0}, {3, 0}, {1, 0}, {3, 2}}) {
     auto page = right;
     page.rows = rows, page.nulls = nulls;
-    Refused(read(page, true), kIntegers, {"V2 row or null count"});
+    if (rows == 3 && nulls <= 1) CheckRead(read(page, true), kIntegers, {Of({Number(1)}), Of({{}, Number(2)})}, "a header of Arrow 11");
+    else Refused(read(page, true), kIntegers, {"V2 row or null count"});
   }
   // A run of eight levels more than the page has values.
   for (const bool version_2 : {false, true}) {
@@ -687,6 +696,7 @@ int main() {
     RUN(PagesThatEndAnywhere(field, false, false));
     RUN(PagesThatEndAnywhere(field, false, true));
     RUN(PagesThatEndAnywhere(field, true, false));
+    RUN(PagesThatEndAnywhere(field, true, false, true));
   }
   for (const bool in_list : {false, true}) RUN(RequiredFieldsOfAnAbsentStruct(in_list));
   for (const auto& item : kItems) {
