@@ -74,9 +74,20 @@ struct EntryStrings {
   std::pmr::vector<uint32_t> ids;  // From one; zero for an entry that no row had yet.
 };
 
+// The entries of a dictionary in the order of their texts, for MIN and MAX of a column whose rows are numbers of them.
+struct EntryRanks {
+  static constexpr uint16_t kNull = UINT16_MAX;
+  EntryRanks(std::pmr::memory_resource* r, size_t place) : place(place), of_entry(r), entry_of(r) {}
+  size_t place;  // Of the column in the input.
+  std::weak_ptr<const NestedColumns> dictionary;
+  uint64_t rows = 0;  // That have asked for it so far. It takes many to make up for the sort.
+  bool given_up = false;  // There was no memory for it, or nobody can read all entries.
+  std::pmr::vector<uint16_t> of_entry, entry_of;  // Empty before that.
+};
+
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r)
-      : keys(r), valid(r), hashes(r), ids(r), entries(r), short_texts(r), small_keys(r) {}
+      : keys(r), valid(r), hashes(r), ids(r), entries(r), short_texts(r), small_keys(r), ranks(r), best_ranks(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
@@ -91,6 +102,9 @@ struct GroupScratch {
   }
   std::pmr::vector<ShortTexts> short_texts;  // Of each key, if it comes as plain text.
   SmallKeys small_keys;
+  std::pmr::vector<EntryRanks> ranks;  // Of each column with a dictionary that MIN or MAX reads.
+  struct BestRank { uint32_t rank, rows; };
+  std::pmr::vector<BestRank> best_ranks;  // Of each group in a batch.
   RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
   // Whether two keys are single bytes or take few values, which both have a faster way than runs. The first batch finds
   // out.
@@ -146,6 +160,7 @@ struct NumericPartitionTestHooks {
   std::atomic<size_t> input_flushes{0};
   std::atomic<size_t> buffered_disk_fallbacks{0};
   std::atomic<size_t> first_set_files{0}, last_set_files{0};  // what the sets of distinct aggregates were divided into when they first went to disk
+  std::atomic<size_t> set_writes{0};                          // how often they went there
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 
@@ -695,9 +710,13 @@ struct GroupContext {
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
   bool bitmap = false;
   bool takes_part = false;  // Whether this context has one of the places for those that group. See Pipeline::MayGroup.
-  // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, and how many keys there seem to be in all.
+  // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, how many keys there seem to be in all, which is
+  // infinite if nobody can say it, and which share of the rows of its last step started a group.
   uint64_t grouped_rows = 0, table_groups = 0, table_bytes = 0;
-  double keys = 0;
+  double keys = 0, new_share = 0;
+  // Its rows and groups when it had half as many, and whether these said how many groups it has now.
+  uint64_t half_rows = 0, half_groups = 0;
+  bool as_expected = false;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -710,8 +729,9 @@ struct GroupContext {
     input_rows = 0;
     counted = 0;
     read_rows = kept_rows = 0;
-    grouped_rows = table_groups = table_bytes = 0;
-    keys = 0;
+    grouped_rows = table_groups = table_bytes = half_rows = half_groups = 0;
+    keys = new_share = 0;
+    as_expected = false;
     bitmap = false;
   }
 };

@@ -776,6 +776,7 @@ class State final : public ScanState {
   State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
         const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys);
   ScanResult Next(QueryState&, std::size_t, uint64_t max_rows, ScanWork&) override;
+  bool IsOutOfOrder(size_t) const override;
   std::optional<uint64_t> NextOrdinal(std::size_t) const override;
   std::optional<uint64_t> WaitsForRow(std::size_t, uint64_t, std::size_t) const override;
   std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override;
@@ -840,6 +841,8 @@ class State final : public ScanState {
   void FetchIndexes(QueryState&, Context&, const RowGroup&, std::span<const size_t> columns, size_t bounds);
   int64_t WindowBytes(const Context&) const;
   bool SkipsIndex(const Context&) const;
+  // The places in `selected_` of the columns whose bounds can leave out pages.
+  std::vector<size_t> Bounded(const Context&) const;
   void FetchRanges(QueryState&, Context&, std::vector<FileRange> wanted, std::span<const FileRange> urgent,
                    std::span<const FileRange> needed, int64_t room);
   template <class Body> void StartStorageRead(QueryState&, std::size_t, Context&, Body body);
@@ -1028,6 +1031,9 @@ class State final : public ScanState {
   // the first selected column, one for each part but the first, and then those of the next column. See FindPages().
   std::pmr::map<size_t, std::pmr::vector<PageMark>> page_marks_{&resource_};
   bool search_page_bounds_ = false;
+  // Those of ScanProjection, on the places in `selected_`, and the places of their columns.
+  std::vector<std::shared_ptr<const BoundExpr>> hints_;
+  std::vector<size_t> hint_slots_;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
   const RequestTimes* times_ = nullptr;  // Of the files of the application.
@@ -2449,6 +2455,14 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     return true;
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
+  if (!plan.positions && !plan.coverage && !replay_ && !nested_selected_)
+    for (const auto& hint : projection.hints) {
+      size_t slot = selected_.size();
+      VisitColumnRefs(*hint, [&](size_t c) { slot = std::ranges::find(selected_, c) - selected_.begin(); });
+      if (slot == selected_.size()) continue;
+      hints_.push_back(RemapColumns(hint, [slot](size_t) { return slot; }));
+      hint_slots_.push_back(slot);
+    }
   if (!plan.positions && !plan.coverage && !plan.reuse && projection.summaries && keys.empty() && BindNegations()) {
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       summaries_.push_back({projection.outputs[i], (*projection.summaries)[i]});
@@ -2812,6 +2826,23 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
   return true;
 }
 
+bool State::IsOutOfOrder(size_t column) const {
+  const auto type = plan_.schema().fields[column].type;
+  if (plan_.positions || type.is_unsigned_integer() || !(type.integer_bits() || type.is_date() || type.has_unit())) return false;
+  std::optional<Int128> previous;
+  for (const auto& group : plan_.metadata.groups) {
+    const auto& layout = plan_.Layout(group);
+    const auto& stats = group.Column(column);
+    // A bound that is not a key can only reach too far.
+    const auto bounds = ExtremeNumbers(stats, layout.encodings[column], type);
+    // Of several sorted files a condition can leave one.
+    if (!bounds || !MayMatch(layout, group, selected_, predicates_)) continue;
+    if (previous && bounds->first < *previous) return true;
+    previous = bounds->second;
+  }
+  return false;
+}
+
 // The positions to fetch that lie in these rows of a group.
 std::span<const uint64_t> State::PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const {
   const std::span<const uint64_t> all = *plan_.positions;
@@ -2887,7 +2918,10 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
       if (marks) for (size_t c = 0; c < selected_.size(); ++c) (*marks)[c * (count - 1) + i - 1].row = row;
     }
   };
-  const bool filters = !predicates_.empty() || !keys.empty();
+  // A hint that excludes no row group seldom has anything to say, so the scan goes on as without it.
+  const bool filters = !predicates_.empty() || !keys.empty() || (!hints_.empty() && std::ranges::any_of(groups, [&](const RowGroup& group) {
+    return !MayMatch(plan_.Layout(group), group, selected_, hints_);
+  }));
   // How many parts the group has if a context may read so much ahead. If the pages are not known, each part walks over all of them
   // before its own, and a filter can leave so little to do that this takes longer than all the rest. `located` says that contexts
   // can find the pages at once although the group has no index.
@@ -2926,6 +2960,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, con
     stats.Begin(group);
     return (plan_.positions ? !PositionsIn(group, 0, group.rows).empty() : plan_.VisibleRows(group) > 0) &&
            MayMatch(layout, group, selected_, predicates_, &stats) && MatchesKeys(layout, group, selected_, keys) &&
+           MayMatch(layout, group, selected_, hints_, &stats) &&
            HasSummary(group, stats) != Known::Yes;
   };
   // Keep the original tickets for pruned groups so they still advance source order.
@@ -4370,7 +4405,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
         return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
       }
-      if (!MatchesKeys(layout, group, selected_, work.runtime_filters)) {
+      if (!MatchesKeys(layout, group, selected_, work.runtime_filters) || !MayMatch(layout, group, selected_, hints_)) {
         if (auto* op = ProfileScope::Current()) {
           const auto rows = plan_.VisibleRows(group, context.begin, context.end);
           if (!context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
@@ -4503,10 +4538,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.skips_index = SkipsIndex(context);
     const bool indexed = group.indexed && !context.skips_index;
     const bool use_bounds = !nested_selected_ && indexed &&
-        (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
-        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](const size_t& c) {
-          if (context.columns[&c - selected_.data()].reader.constant()) return false;
-          const auto& indexes = group.Indexes(c);
+        (search_page_bounds_ || !work.runtime_filters.empty() || (!hints_.empty() && !context.host)) && !replay_ && !context.observe_keys &&
+        std::ranges::any_of(Bounded(context), [&](size_t slot) {
+          if (context.columns[slot].reader.constant()) return false;
+          const auto& indexes = group.Indexes(selected_[slot]);
           return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
         });
     const bool seek = (context.split || (plan_.positions && !context.dense_positions && !nested_selected_)) &&
@@ -4559,7 +4594,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         try {
           FetchIndexes(query, context, group, selected_, use_bounds ? eager_columns_ : 0);
           if (use_bounds)
-            SelectPages(*context.file, layout, group, selected_, eager_columns_, predicates_, keys, selection,
+            SelectPages(*context.file, layout, group, selected_, Bounded(context), predicates_, keys,
+                        context.host ? std::span<const std::shared_ptr<const BoundExpr>>{} : hints_, selection,
                         context.begin, context.end, hidden_, !context.host ? std::function<void()>{} : [&] {
                           FetchIndexes(query, context, group, std::span(selected_).subspan(eager_columns_), 0);
                         });
@@ -4983,7 +5019,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
     // A top-K without a filter keeps every row until the key is read first.
-    if (context.encoded_filter || !work.runtime_filters.empty() || (cutoff_ && predicates_.empty()) ||
+    // Somebody has to list the rows, also if they all pass: without a condition of the query that is this step.
+    const bool tests_keys = !work.runtime_filters.empty() && !(work.any_key && !work.filter_plan->predicates.empty());
+    if (context.encoded_filter || tests_keys || (cutoff_ && predicates_.empty()) ||
         (deferred && integer_membership_ && string_filters_.empty())) {
       ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
@@ -5362,7 +5400,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
     }
   }
   size_t matches = 0;
-  auto select = [&]<bool measure>(ProfileSlot* op) {
+  auto select = [&]<bool measure>() {
     uint64_t tested = 0, retained = 0;
     for (uint32_t start = 0; start < count; start += 64) {
       const auto lanes = std::min(64u, count - start);
@@ -5391,7 +5429,7 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       if (word && membership) intersect(membership_column_, *integer_membership_);
       if constexpr (measure) tested += std::popcount(word);
       for (const auto& binding : work.runtime_filters) {
-        if (!word) break;
+        if (!word || work.any_key) break;
         intersect(binding.column, *binding.filter);
       }
       if constexpr (measure) retained += std::popcount(word);
@@ -5404,12 +5442,15 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
     if constexpr (measure) {
-      ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
-      ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
+      work.keys_tested += tested, work.keys_left_out += tested - retained;
+      if (auto* op = work.scan_profile) {
+        ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
+        ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
+      }
     }
   };
-  if (auto* op = work.scan_profile; op && !work.runtime_filters.empty()) select.template operator()<true>(op);
-  else select.template operator()<false>(nullptr);
+  if (!work.runtime_filters.empty() && !work.any_key) select.template operator()<true>();
+  else select.template operator()<false>();
   return {prefix, matches};
 }
 
@@ -5479,6 +5520,14 @@ void State::RequestCancel() noexcept {
   CancelledTokens to_tell;
   cancel_.Cancel(to_tell);
   to_tell.Tell();
+}
+
+std::vector<size_t> State::Bounded(const Context& context) const {
+  std::vector<size_t> places(eager_columns_);
+  std::iota(places.begin(), places.end(), size_t{0});
+  // An application that reads its files itself gets no further requests for the index of another column.
+  if (!context.host) for (const auto slot : hint_slots_) if (std::ranges::find(places, slot) == places.end()) places.push_back(slot);
+  return places;
 }
 
 // Whether all columns of the row group cost less than a look at its index, which would be a request of its own. Only for

@@ -259,7 +259,7 @@ class Parser {
       stmt.param_count = param_count_;
       stmt.numbered_params = seen_numbered_;
       stmt.source_pos = stmt_pos;
-      stmt.limit_params = limit_params_;
+      stmt.open_limits = open_limits_;
       stmt.text = text_;
       if (stmt_end >= stmt_start && stmt_end <= source_.size()) stmt.source_text = source_.substr(stmt_start, stmt_end - stmt_start);
       stmts.push_back(std::move(stmt));
@@ -285,7 +285,7 @@ class Parser {
     stmt.param_count = param_count_;
     stmt.numbered_params = seen_numbered_;
     stmt.source_pos = stmt_pos;
-    stmt.limit_params = limit_params_;
+    stmt.open_limits = open_limits_;
     stmt.text = text_;
     if (stmt_end >= stmt_start && stmt_end <= source_.size()) stmt.source_text = source_.substr(stmt_start, stmt_end - stmt_start);
     return stmt;
@@ -350,7 +350,7 @@ class Parser {
     param_count_ = 0;
     seen_qmark_ = false;
     seen_numbered_ = false;
-    limit_params_.clear();
+    open_limits_.clear();
   }
 
   // The number of the parameter at this place, from 1.
@@ -855,10 +855,17 @@ class Parser {
   }
 
   ShowTablesAst ParseShow() {
-    const Position p = Peek().pos;
+    ShowTablesAst s;
+    s.pos = Peek().pos;
     ExpectKw("show");
     ExpectKw("tables");
-    return ShowTablesAst{p};
+    if (MatchKw("from") || MatchKw("in")) {
+      s.scope_first = ParseIdent();
+      if (MatchSym(".")) {
+        s.scope_second = ParseIdent();
+      }
+    }
+    return s;
   }
 
   DescribeAst ParseDescribe() {
@@ -1228,7 +1235,7 @@ class Parser {
       const size_t saved_params = param_count_;
       const bool saved_qmark = seen_qmark_;
       const bool saved_numbered = seen_numbered_;
-      const size_t saved_limits = limit_params_.size();
+      const size_t saved_limits = open_limits_.size();
       Advance();  // '('
       ExprAst first = ParseExpr();
       if (MatchSym(",")) {
@@ -1246,7 +1253,7 @@ class Parser {
       param_count_ = saved_params;
       seen_qmark_ = saved_qmark;
       seen_numbered_ = saved_numbered;
-      limit_params_.resize(saved_limits);
+      open_limits_.resize(saved_limits);
     }
     return {ParseExpr()};
   }
@@ -1402,40 +1409,34 @@ class Parser {
         q.order_by.push_back(std::move(ord));
       } while (MatchSym(","));
     }
-    // Nothing if it is a parameter that has no value, or NULL.
-    auto parse_nonneg_u64 = [&](const char* clause) -> std::optional<uint64_t> {
-      const auto& t = Peek();
-      if (t.kind == TokKind::Param) {
-        const auto pos = t.pos;
-        const auto index = TakeParam();
-        if (limits_) return limits_->at(static_cast<size_t>(index) - 1);
-        limit_params_.push_back({index, pos, clause});
-        return {};
+    // Nothing if it is NULL, or an expression whose value is not known yet.
+    auto parse_count = [&](const char* clause) -> std::optional<uint64_t> {
+      auto value = ParseExpr();
+      if (value.kind == ExprKind::Number && !value.flag) {
+        uint64_t v = 0;
+        auto [end, ec] = std::from_chars(value.text.data(), value.text.data() + value.text.size(), v);
+        if (ec != std::errc{} || end != value.text.data() + value.text.size())
+          Fail(value.pos, "invalid LIMIT/OFFSET count: " + value.text);
+        return v;
       }
-      if (t.kind != TokKind::Number || t.is_float || !t.folded.empty())
-        Fail(t.pos, "expected nonnegative integer for LIMIT/OFFSET");
-      uint64_t v = 0;
-      auto [end, ec] = std::from_chars(t.text.data(), t.text.data() + t.text.size(), v);
-      if (ec != std::errc{} || end != t.text.data() + t.text.size())
-        Fail(t.pos, "invalid LIMIT/OFFSET count: " + t.text);
-      Advance();
-      return v;
+      open_limits_.push_back({std::make_shared<const ExprAst>(std::move(value)), clause});
+      return limits_ ? limits_->at(open_limits_.size() - 1) : std::nullopt;
     };
     bool seen_limit = false, seen_offset = false;
     for (int i = 0; i < 2; ++i) {
       if (!seen_limit && MatchKw("limit")) {
         seen_limit = true;
         if (MatchKw("all")) { q.limit = std::nullopt; }
-        else { q.limit = parse_nonneg_u64("LIMIT"); }
+        else { q.limit = parse_count("LIMIT"); }
       } else if (!seen_offset && MatchKw("offset")) {
         seen_offset = true;
-        q.offset = parse_nonneg_u64("OFFSET").value_or(0);
+        q.offset = parse_count("OFFSET").value_or(0);
         MatchKw("rows") || MatchKw("row");
       } else if (!seen_limit && MatchKw("fetch")) {
         seen_limit = true;
         if (!MatchKw("first") && !MatchKw("next"))
           Fail(Peek().pos, "expected FIRST or NEXT after FETCH");
-        q.limit = parse_nonneg_u64("FETCH");
+        q.limit = parse_count("FETCH");
         if (!MatchKw("rows") && !MatchKw("row")) Fail(Peek().pos, "expected ROW or ROWS in FETCH");
         ExpectKw("only");
       } else {
@@ -3068,7 +3069,7 @@ class Parser {
   const bool has_for_ = std::ranges::any_of(tokens_, [](const Token& t) { return t.kind == TokKind::Ident && t.folded == "for"; });
   bool seen_qmark_ = false;
   bool seen_numbered_ = false;
-  std::vector<LimitParam> limit_params_;
+  std::vector<OpenLimit> open_limits_;
   const LimitValues* limits_;
 };
 
@@ -3130,8 +3131,10 @@ StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggreg
 
 StatementAst ParseAgain(const StatementAst& statement, HostAggregateNames host_aggregates, const LimitValues& limits) {
   const auto begin = statement.source_pos.offset;
-  return Parser(statement.text, Tokenize(*statement.text, begin, begin + statement.source_text.size()), std::move(host_aggregates),
-                &limits).ParseSingle();
+  auto again = Parser(statement.text, Tokenize(*statement.text, begin, begin + statement.source_text.size()), std::move(host_aggregates),
+                      &limits).ParseSingle();
+  again.open_limits.clear();
+  return again;
 }
 
 std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates) {

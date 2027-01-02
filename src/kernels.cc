@@ -108,6 +108,26 @@ size_t StringPool::GrowthBytes(size_t count) const {
   return bytes;
 }
 
+void StringPool::InternAll(std::span<const std::string_view> texts, std::span<const uint64_t> hashes) {
+  constexpr size_t kAhead = 64, kLarge = 4096;
+  for (size_t first = 0; first < texts.size(); first += kAhead) {
+    const auto count = std::min(kAhead, texts.size() - first);
+    if (size_ >= kLarge) {
+      // Each step needs what the one before has loaded: the slot, then the entry, then the bytes of its string.
+      std::array<uint32_t, kAhead> places;
+      for (size_t i = 0; i < count; ++i) PrefetchSlot(hashes[first + i]);
+      for (size_t i = 0; i < count; ++i) places[i] = PrefetchCandidate(hashes[first + i]);
+      for (size_t i = 0; i < count; ++i)
+        if (places[i]) {
+          const auto known = Get(places[i] - 1);
+          __builtin_prefetch(known.data(), 0, 1);
+          if (known.size() > 64) __builtin_prefetch(known.data() + 64, 0, 1);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) Intern(texts[first + i], hashes[first + i]);
+  }
+}
+
 void StringPool::Grow() {
   std::pmr::vector<uint32_t> slots(slots_.empty() ? 32 : CheckedSize(slots_.size(), 2), slots_.get_allocator());
   const auto mask = slots.size() - 1;

@@ -135,7 +135,7 @@ int64_t HostWrite::Write(const Query& rows, const Schema& schema, std::vector<si
   RuntimeAccess::CheckExternal(RuntimeAccess::Bind(statement_.session()));
   // Tells the host that nobody waits for its rows any more: the statement was cancelled, or its query has failed. Nobody
   // looks at the query while this thread is in a call of the host.
-  const CancelSource stop(statement_.token());
+  const detail::CancelSource stop(statement_.token());
   const auto tell = [stop = stop]() mutable {
     CancelledTokens to_tell;
     stop.Cancel(to_tell);
@@ -156,8 +156,8 @@ int64_t HostWrite::Write(const Query& rows, const Schema& schema, std::vector<si
   std::exception_ptr refused;  // what the host has thrown
   try {
     // Somebody can have closed the session, which also cancels the statement.
+    options.cancel = statement_.token();
     auto stream = WithCleanup([&] { return QueryAccess::StartStream(rows, options, tell); }, check_cancelled);
-    const auto on_cancel = statement_.token().OnCancel(QueryAccess::CancelHandle(stream));
     check_cancelled();
     const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
     while (const auto batch = stream.Next()) {

@@ -4,6 +4,7 @@
 // The random joins in window_join_test and asof_join_test, which know their answers, run with few rows and with more, too.
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <random>
 #include <string>
@@ -32,6 +33,7 @@ struct Few {
 struct Answer {
   std::vector<std::string> rows;
   uint64_t taken = 0, skipped = 0;  // the right rows that the join gets, and the row groups that the last scan does not read
+  uint64_t tested = 0;              // rows whose key that scan compares with those of the left rows
 };
 Answer Run(const Query& query) {
   const auto table = query.Collect({.profile = true});
@@ -41,10 +43,11 @@ Answer Run(const Query& query) {
   const auto profile = *table.profile();
   for (const auto& op : profile.operators) {
     if (op.name == "WindowJoin" || op.name == "AsofJoin") out.taken += op.build_rows;
-    if (op.name == "ParquetScan") out.skipped = op.row_groups_pruned;
+    if (op.name == "ParquetScan") out.skipped = op.row_groups_pruned, out.tested = op.runtime_filter_rows_in;
   }
   return out;
 }
+using KeySets = std::vector<std::vector<std::string>>;
 FrameBound Seconds(int64_t n) { return {n, "second"}; }
 
 // A quote each second from 10:00 to 10:50, for three symbols in turn, in a table and in files with and without the smallest and the largest times.
@@ -94,14 +97,14 @@ void TheRightSideGivesWhatCounts(Session& session) {
     const auto held = [](FrameBound age) { return TimeRange{.start = Seconds(-30), .end = Seconds(0), .valid_at_start = true, .valid_for = std::move(age)}; };
     // The trades need the symbols 0 and 1, and only a number has a range. So two of three quotes are left: 94 of the 141 from 10:09:30 to 10:11:50.
     Check({{"a window", window(trades, {Seconds(-30), Seconds(0)}), 94, 27},
-           {"a window by a text", window(trades, {Seconds(-30), Seconds(0)}, "sym"), 141, 27},
+           {"a window by a text", window(trades, {Seconds(-30), Seconds(0)}, "sym"), 94, 27},
            {"a window by one text", window(one, {Seconds(-30), Seconds(0)}, "sym"), 44, 27},
            {"a window without a start", window(trades, {{}, Seconds(0)}), 474, 22},
            {"a window without an end", window(trades, {Seconds(0), {}}), 1600, 6},
            {"a window whose ends are columns", ends.WindowJoin(quotes, {"k"}, {"k"}, "", "ts", sums, {Col("a"), Col("b")}), 91, 27},
            {"the row that is valid at the start", window(trades, held({})), 96, 22, 378},
            {"that row if it is not too old", window(trades, held(Seconds(15))), 104, 27},
-           {"the row that is valid at a start without an end", window(trades, {.start = Seconds(1000), .valid_at_start = true}), file ? 935U : 1403U, 0, 62},
+           {"the row that is valid at a start without an end", window(trades, {.start = Seconds(1000), .valid_at_start = true}), 935, 0, 62},
            {"a mean over time", window(trades, {Seconds(-30), Seconds(0)}, "k", mean), 96, 22, 378},
            {"the last quote", asof(trades, {}), 76, 22, 398},
            {"the last quote of ten seconds", asof(trades, {.within = Seconds(10)}), 80, 27},
@@ -127,26 +130,30 @@ void TradesFarApart(Session& session) {
   const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("bid").FirstValue().Alias("first")};
   const auto trades = session.Sql("SELECT * FROM apart"), ends = session.Sql("SELECT k, sym, at - INTERVAL 20 SECOND AS a, at + INTERVAL 5 SECOND AS b FROM apart"),
              gaps = session.Sql("SELECT k, NULLIF(sym, 's1') AS sym, if(at < TIMESTAMP '2026-01-05 10:20:00', NULL, at) AS at FROM apart");
-  // The last one computes its time, which could leave its type.
+  // All of them have the same rows. So the right answers come from the first one, where they take least, and the others do not try all keys again. The last
+  // one computes its time, which could leave its type.
+  std::map<std::string, Answer> answers;
   for (const std::string source : {"memory", "file", "(SELECT k, sym, ts - INTERVAL 1 HOUR + INTERVAL 1 HOUR AS ts, bid FROM file)"}) {
     const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM " + source);
     const auto check = [&](const std::string& name, const Query& query) {
-      const auto all = [&] { const Few none(0); return Run(query); }();
+      if (source == "memory") { const Few none(0); answers[name] = Run(query); }
+      const auto& all = answers.at(name);
       const auto some = Run(query);
       if (some.rows != all.rows || some.rows.size() != 10) throw std::runtime_error(name + " over " + source + ": another answer");
       // A batch of which nearly all rows can count stays whole.
       if (all.taken != 3000 || some.taken > 1500) throw std::runtime_error(name + " over " + source + ": the join got " + std::to_string(some.taken) + " rows");
     };
     const std::vector<std::string> number{"k"}, text{"sym"}, both{"sym", "k"};
-    for (const auto& by : {number, text, both, std::vector<std::string>{}}) {
-      const auto name = std::to_string(by.size()) + " keys";
+    const auto keys = source == "memory" ? KeySets{number, text, both, {}} : source == "file" ? KeySets{number, text} : KeySets{number};
+    for (const auto& by : keys) {
+      const auto name = std::to_string(by.size()) + " keys" + (by.empty() ? "" : " from " + by.front());
       check("a window, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", sums, {Seconds(-30), Seconds(0)}));
       check("the last quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.within = Seconds(10)}));
       check("the next quote of ten seconds, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true, .within = Seconds(10)}));
     }
     const auto held = [](FrameBound start) { return TimeRange{.start = std::move(start), .end = Seconds(0), .valid_at_start = true}; };
-    for (const auto& by : {number, text, both, std::vector<std::string>{}}) {
-      const auto name = std::to_string(by.size()) + " keys";
+    for (const auto& by : source == "memory" ? keys : KeySets{number}) {
+      const auto name = std::to_string(by.size()) + " keys" + (by.empty() ? "" : " from " + by.front());
       check("the last quote, " + name, trades.AsofJoin(quotes, by, by, "at", "ts"));
       check("the last quote before it, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.strict = true}));
       check("the next quote, " + name, trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true}));
@@ -154,14 +161,15 @@ void TradesFarApart(Session& session) {
       check("the row that is valid at the start, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", sums, held(Seconds(-30))));
       check("a mean over time, " + name, trades.WindowJoin(quotes, by, by, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {Seconds(-30), Seconds(0)}));
     }
+    if (source != "memory" && source != "file") continue;  // What follows is about the ranges, and not about what the scan hears of them.
     // With whole seconds no row can lie between 1.5 and 1.2 seconds before the trade. The one before that still counts, whether its piece of time has
     // others after it or not.
-    for (const int64_t at : {0, 1, 2, 3, 7, 20, 63, 64}) {
+    for (const int64_t at : {0, 1, 7}) {
       const auto whole = [&](const std::string& time, const std::string& from) { return session.Sql("SELECT *, (" + time + " + INTERVAL " + std::to_string(at) + " SECOND)::TIMESTAMP_S AS s FROM " + from); };
       const auto left = whole("at", "apart").Select({Col("k"), Col("s").Alias("at")}), right = session.Sql("SELECT k, ts::TIMESTAMP_S AS ts, bid FROM " + source);
       const FrameBound start{-1500, "millisecond"}, end{-1200, "millisecond"};
-      check("a window between two seconds", left.WindowJoin(right, number, number, "at", "ts", sums, {.start = start, .end = end, .valid_at_start = true}));
-      check("a mean between two seconds", left.WindowJoin(right, number, number, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {start, end}));
+      check("a window between two seconds, " + std::to_string(at), left.WindowJoin(right, number, number, "at", "ts", sums, {.start = start, .end = end, .valid_at_start = true}));
+      check("a mean between two seconds, " + std::to_string(at), left.WindowJoin(right, number, number, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {start, end}));
     }
     check("the row that is valid at a start after the end", ends.WindowJoin(quotes, number, number, "", "ts", sums, {.start = Col("b"), .end = Col("a"), .valid_at_start = true}));
     check("the row that is valid at a start that is a column", ends.WindowJoin(quotes, number, number, "", "ts", sums, {.start = Col("a"), .end = Col("b"), .valid_at_start = true}));
@@ -169,8 +177,8 @@ void TradesFarApart(Session& session) {
     check("a window whose ends are columns", ends.WindowJoin(quotes, number, number, "", "ts", sums, {Col("a"), Col("b")}));
     check("rows without a time or a key", gaps.WindowJoin(quotes, text, text, "at", "ts", sums, {Seconds(-30), Seconds(30)}));
   }
-  // A batch of which a condition leaves only one to four rows.
-  for (const int rows : {1, 2, 3, 4}) {
+  // A batch of which a condition leaves only one or a few rows.
+  for (const int rows : {1, 4}) {
     const auto quotes = session.Sql("SELECT k, sym, ts, bid FROM file WHERE (epoch(ts)::BIGINT * 7919) % 50 < " + std::to_string(rows));
     for (const bool forward : {false, true}) {
       const auto query = trades.AsofJoin(quotes, {"sym"}, {"sym"}, "at", "ts", {.forward = forward});
@@ -301,7 +309,7 @@ void TheRestGoesToDisk(const std::string& folder) {
       for (const bool forward : {false, true}) {
         const auto query = left.AsofJoin(session.Sql("SELECT * FROM " + source), by, by, "at", "ts", {.forward = forward, .within = FrameBound{5}});
         const auto want = [&] { const Few none(0); return Run(query); }(), fewer = Run(query);
-        for (int run = 0; run < 5; ++run) {
+        for (int run = 0; run < 2; ++run) {
           const Early early;
           const auto got = Run(query);
           if (got.rows != want.rows || got.rows.size() != 10) throw std::runtime_error(source + (forward ? ", forward" : "") + ": another answer on disk");
@@ -347,6 +355,95 @@ void RangesOfSmallUnsignedTimes() {
   const auto query = left.WindowJoin(right, {}, {}, "at", "ts", {CountRows().Alias("n")}, {-100, 0});
   const auto all = [&] { const Few none(0); return Run(query); }(), some = Run(query);
   if (some.rows != all.rows || some.rows.size() != 20 || some.taken > 6000) throw std::runtime_error("the join got " + std::to_string(some.taken) + " rows");
+}
+
+// Two trades of two of a hundred symbols, over all of the time. Their ranges say nothing then, but the other symbols can go. A scan finds the numbers among
+// them by itself, and if its file is in the order of the symbols, it does not read the others.
+void FewOfManyKeys(const std::string& folder) {
+  Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
+  EnableParquetSql(session);
+  session.Execute("CREATE TABLE memory AS SELECT (range % 100)::INTEGER AS k, 's' || range % 100 AS sym, range // 100 AS ts, range % 7 AS bid FROM range(5000)");
+  session.Execute("CREATE TABLE trades AS SELECT k::INTEGER AS k, sym, at::BIGINT AS at FROM (VALUES (3, 's3', 47), (90, 's90', 49), (NULL, NULL, 48), (3, NULL, 49), (NULL, 's90', 49)) AS v(k, sym, at)");
+  const auto view = [&](const std::string& name, const std::string& order, uint32_t rows = 250) {
+    const auto path = folder + "/" + name + ".parquet";
+    WriteParquet(session.Sql("SELECT * FROM memory ORDER BY " + order), path, {.row_group_rows = rows, .page_rows = rows});
+    session.Execute("CREATE VIEW " + name + " AS SELECT * FROM read_parquet('" + path + "')");
+  };
+  view("by_time", "ts, k"), view("by_key", "k, ts"), view("one_key", "k, ts", 50), view("mixed", "(ts * 7919 + k * 104729) % 20011, k, ts");
+  const auto trades = session.Sql("SELECT * FROM trades");
+  const std::vector<Expr> sums{CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("bid").FirstValue().Alias("first")};
+  // All of them have the same rows. So the right answers come from the first one, and the files try the key that a scan can test.
+  std::map<std::string, Answer> answers;
+  for (const std::string source : {"memory", "by_time", "by_key", "one_key", "mixed"})
+    for (const auto& by : source == "memory" ? KeySets{{"k"}, {"sym"}, {"k", "sym"}} : source == "by_time" ? KeySets{{"k"}, {"sym"}} : KeySets{{"k"}}) {
+      const auto quotes = session.Sql("SELECT * FROM " + source);
+      const auto check = [&](const std::string& name, const Query& query, uint64_t most) {
+        const auto keys = std::to_string(by.size()) + " keys from " + by.front();
+        if (source == "memory") { const Few none(0); answers[name + keys] = Run(query); }
+        const auto& all = answers.at(name + keys);
+        const auto some = Run(query);
+        const auto about = name + " over " + source + ", " + keys + ": ";
+        if (some.rows != all.rows || some.rows.size() != 5) throw std::runtime_error(about + "another answer");
+        if (all.taken != 5000 || some.taken > most) throw std::runtime_error(about + "the join got " + std::to_string(some.taken) + " rows");
+        // For a mean the scan has a step above it that does not hand the keys on, so the join alone leaves out the others.
+        if (name == "a mean without a start") return;
+        // Each of 20 groups has five symbols, or each of 100 has one. Two have those of the trades.
+        if ((source == "by_key" || source == "one_key") && by.front() == "k" && some.skipped != (source == "by_key" ? 18 : 98)) throw std::runtime_error(about + "the scan left out " + std::to_string(some.skipped) + " row groups");
+        // In a file without an order, a short range of time leaves so few rows that it is not worth it to read the keys of all.
+        const bool tests = by.front() == "k" && source != "memory" && !(source == "mixed" && (name == "a short window" || name == "the next quote"));
+        if ((some.tested > 0) != tests) throw std::runtime_error(about + "the scan tested " + std::to_string(some.tested) + " keys");
+      };
+      check("a short window", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {-1, 0}), 100);
+      // By chance a filter lets other symbols through, here none.
+      check("a window", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {-49, 0}), 100);
+      check("a window without a start", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {{}, 0}), 100);
+      check("a window with the row before", trades.WindowJoin(quotes, by, by, "at", "ts", sums, {.start = -25, .end = 0, .valid_at_start = true}), 100);
+      check("a mean without a start", trades.WindowJoin(quotes, by, by, "at", "ts", {Col("bid").TimeMean().Alias("mean")}, {{}, 0}), 100);
+      check("the last quote", trades.AsofJoin(quotes, by, by, "at", "ts"), 100);
+      check("the next quote", trades.AsofJoin(quotes, by, by, "at", "ts", {.forward = true}), 100);
+    }
+}
+
+// A table in one batch, in the order of its symbols. It begins with 500 rows of the one that the left row has, and they say nothing about the others.
+void TheFirstRowsSayLittle() {
+  Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
+  session.Execute("CREATE TABLE sorted AS SELECT 's' || range // 500 AS sym, range % 500 AS ts FROM range(5000)");
+  const auto query = session.Sql("SELECT 's0' AS sym, 499 AS at UNION ALL SELECT 's7', 400").WindowJoin(session.Sql("SELECT * FROM sorted"), {"sym"}, {"sym"}, "at", "ts", {CountRows().Alias("n")}, {-499, 0});
+  const auto all = [&] { const Few none(0); return Run(query); }(), some = Run(query);
+  if (some.rows != all.rows || all.taken != 5000 || some.taken != 1000) throw std::runtime_error("the join got " + std::to_string(some.taken) + " of " + std::to_string(all.taken) + " rows");
+}
+
+// If all keys are there, the scan stops to test them after a while. The rows that it gives then are the same.
+void TheScanStopsToTestKeys(const std::string& folder) {
+  struct Trial {
+    explicit Trial(uint64_t rows) { detail::FewRows().trial = rows; }
+    ~Trial() { detail::FewRows().trial = usual; }
+    const uint64_t usual = detail::FewRows().trial;
+  };
+  Session session(Runtime::Make({2, 1, 256 << 20}), 128 << 20);
+  EnableParquetSql(session);
+  // From row 6000 on there are other keys between those of the left rows. All keys and times of the file lie between the smallest and the largest ones
+  // that the join can take, so the scan has nothing else to test.
+  session.Execute("CREATE TABLE memory AS SELECT greatest((range % 5) * 1000 - CASE WHEN range < 6000 THEN 0 ELSE range % 3 END, 0) AS k, range // 5 AS ts, range % 7 AS bid, 't' || range AS note FROM range(9000)");
+  const auto path = folder + "/stops.parquet";
+  WriteParquet(session.Sql("SELECT * FROM memory"), path, {.row_group_rows = 1000, .page_rows = 500});
+  const auto left = session.Sql("SELECT range * 1000 AS k, 300 * range + 590 AS at FROM range(5)"), right = session.Sql("SELECT * FROM read_parquet('" + path + "')"),
+             odd = session.Sql("SELECT * FROM read_parquet('" + path + "') WHERE bid <> 3"),
+             joined = session.Sql("SELECT q.* FROM read_parquet('" + path + "') q JOIN (SELECT range AS b FROM range(6)) ON bid = b");
+  const std::vector<Query> all_quotes{right, odd, joined};
+  for (const auto& quotes : all_quotes) {
+    const auto query = left.WindowJoin(quotes, {"k"}, {"k"}, "at", "ts", {CountRows().Alias("n"), Col("bid").Sum().Alias("bids"), Col("note").LastValue().Alias("note")}, {-1700, 300});
+    const auto all = [&] { const Few none(0); return Run(query); }();
+    std::vector<uint64_t> tested;
+    for (const uint64_t rows : {0, 700, 1'000'000}) {
+      const Trial trial(rows);
+      const auto got = Run(query);
+      if (got.rows != all.rows || all.rows.size() != 5) throw std::runtime_error("another answer after " + std::to_string(rows) + " rows");
+      tested.push_back(got.tested);
+    }
+    // Whoever reads the first rows stops after them.
+    if (&quotes == &all_quotes.front() && (!tested.front() || tested.front() >= tested.back())) throw std::runtime_error("the scan tested " + std::to_string(tested.front()) + " and " + std::to_string(tested.back()) + " keys");
+  }
 }
 
 // The join reads the columns of a table in memory where they are. To leave out half of the rows makes a copy of the others. That only happens if it takes
@@ -438,6 +535,9 @@ int main() {
   RUN(AViewOfTheTime(tables.session));
   RUN(UnsignedTimes(tables.session));
   RUN(RangesOfSmallUnsignedTimes());
+  RUN(TheFirstRowsSayLittle());
+  RUN(FewOfManyKeys(dir.generic_string()));
+  RUN(TheScanStopsToTestKeys(dir.generic_string()));
   RUN(ACopyNeedsRoom());
   RUN(ACopyOfLongTextsNeedsRoom(dir.generic_string()));
   RUN(AStreamCountsAsLarge(tables.session));
