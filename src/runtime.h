@@ -84,6 +84,8 @@ class QueryState {
   // Leaves those alone that rest. For what happens with each batch: there can be many that rest, and they would find nothing. With
   // `one`, it starts one of them if nobody else waits, because rows can be ready that somebody has to hand on.
   void WakeBusy(bool one = false) noexcept { WakeWaiting(one ? Whom::BusyOrOne : Whom::Busy); }
+  // And up to `more` of those that rest, if there is work for so many.
+  void WakeBusyAnd(std::size_t more) noexcept { WakeWaiting(Whom::Busy, more); }
   // While the first `size` contexts run a part of the query by themselves, such as a round of a recursion, what one of them
   // does there is news for these alone. As long as this lives, a Wake() on this thread starts only them. All others would get
   // up, find nothing and sleep again, which can take far longer than the part. Whoever brings news for others too, such as
@@ -177,8 +179,8 @@ class QueryState {
   friend struct RuntimeState;
   void WakeTeam(std::size_t size) noexcept;
   enum class Whom { All, Busy, BusyOrOne };
-  void WakeWaiting(Whom whom) noexcept;
-  void WakeAll(Whom whom) noexcept;
+  void WakeWaiting(Whom whom, std::size_t more = 0) noexcept;
+  void WakeAll(Whom whom, std::size_t more) noexcept;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
   std::shared_ptr<RuntimeState> runtime_;
   std::shared_ptr<SessionState> session_;

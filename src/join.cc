@@ -4178,7 +4178,7 @@ class GraceJoin {
                       Local local, std::unique_lock<std::mutex>& lock) {
     ProfileScope replay(out.op);
     if (building_) {
-      if (next_build_ == building_) return InvokeResult::Waiting;
+      if (next_build_ == building_) return Idle();
       const auto task = next_build_++;
       auto& lookup = local(index).lookup;
       lock.unlock();
@@ -4190,14 +4190,14 @@ class GraceJoin {
       if (q.IsTerminal()) return InvokeResult::Cancelled;
       if (++built_ == building_) {
         next_build_ = built_ = building_ = 0;
-        q.Wake();
+        q.WakeBusy();
       }
       return InvokeResult::Ready;
     }
     if (probing_) return ProbeRange(q, contexts_ == 1 ? 0 : index, local(contexts_ == 1 ? 0 : index), out, lock);
     if (emitting_) return EmitRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
     if (JoinFlush(q, index)) return InvokeResult::Ready;
-    if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
+    if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return Idle();
     if (flush_due_) return Flush(q, index);
     auto& p = local(0);
     if (p.pending) {
@@ -4286,14 +4286,16 @@ class GraceJoin {
         if (!search_->PrepareNow(chunk_->batches(), static_cast<uint32_t>(chunk_->row_count()), budget_->state()->Room(), q)) search_.reset();
       }
       probing_ = true;
-      q.Wake();
-      if (contexts_ > 1 && !Pressure(0)) return ReadProbe(q, index, part);
+      const bool reads_on = contexts_ > 1 && !Pressure(0);
+      // One context for each range. This one takes the first of them, unless it reads on.
+      q.WakeBusyAnd((probe_frame_->num_rows() - 1) / ProbeRows() + reads_on);
+      if (reads_on) return ReadProbe(q, index, part);
       return InvokeResult::Ready;
     }
     if (!probe_done_ && part.probe) return ReadProbe(q, index, part);
     if (tail_ < right_hits_.size()) {
       emitting_ = true;
-      q.Wake();
+      q.WakeBusyAnd((right_hits_.size() - tail_ - 1) / kEmitRows);
       return InvokeResult::Ready;
     }
     search_.reset();
@@ -4316,6 +4318,10 @@ class GraceJoin {
   }
 
  private:
+  // What a context returns if there is nothing to do for it. With many of them, most parts have work for only a few. The others rest, and
+  // each wake says how many of them it needs. With little memory one context does it all, and whoever is awake goes on for it the soonest.
+  InvokeResult Idle() const { return contexts_ > 1 ? InvokeResult::Resting : InvokeResult::Waiting; }
+
   // A bitmap in the probe scan can settle some joins without an index. The last
   // row shows whether it does. Until then keep a build that is small beside the
   // limit, because other operators need memory too. Rows borrowed from Arrow
@@ -4535,7 +4541,7 @@ class GraceJoin {
     q.StartIO(index, [this, &q, work = std::move(work)]() mutable {
       work();
       io_ = false;
-      q.Wake();
+      q.WakeBusy();
     });
     return InvokeResult::Ready;
   }
@@ -4629,7 +4635,7 @@ class GraceJoin {
     const bool counts_keys = build && HasRange();
     ++assigning_;
     if (contexts_ > 1) {
-      if (!flush_due_ && (!staged_.empty() || !(build ? build_eof_ : probe_eof_))) q.Wake();
+      if (!flush_due_ && (!staged_.empty() || !(build ? build_eof_ : probe_eof_))) q.WakeBusyAnd(1);
       lock.unlock();
     }
 
@@ -4809,7 +4815,7 @@ class GraceJoin {
     unwritten_ = kPartitions + 1;
     next_bucket_ = 0;
     q.StartIO(index, [this, &q] { WriteBuckets(q); });
-    if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.Wake();
+    if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.WakeBusyAnd(flush_helpers_ + 1);
     return InvokeResult::Ready;
   }
 
@@ -4856,7 +4862,7 @@ class GraceJoin {
         flush_.frames.clear();
         flush_.rows.clear();
         writing_ = false;
-        q.Wake();
+        q.WakeBusy();
       }
     }
   }
@@ -4916,7 +4922,7 @@ class GraceJoin {
     if (count == 1) chunk_->Build(0, p.lookup, q);
     else building_ = count;
     if (q.IsTerminal()) return InvokeResult::Cancelled;
-    if (building_) q.Wake();
+    if (building_) q.WakeBusyAnd(building_ - 1);
     if (TrackMatchedRight(plan_.type)) right_hits_.Resize(chunk_->row_count());
     if (part.build_rows && TrackMatchedLeft(plan_))
       next_hits_.emplace(r_->ledger());
@@ -5055,12 +5061,12 @@ class GraceJoin {
         p.left.reset();
         if (published_ == probe_frame_->num_rows()) probing_ = false;
       }
-      q.Wake();
+      q.WakeBusy();
       return InvokeResult::Ready;
     }
     const bool fresh = !p.left;
     if (fresh) {
-      if (position_ == probe_frame_->num_rows()) return InvokeResult::Waiting;
+      if (position_ == probe_frame_->num_rows()) return Idle();
       p.left = probe_frame_;
       p.begin = position_;
       if (steps_.together && position_ != published_) ++*steps_.together;
@@ -5166,10 +5172,10 @@ class GraceJoin {
       tail_bytes_ -= p.tail_bytes;
       tail_published_ = p.tail_end;
       if (tail_published_ == right_hits_.size()) emitting_ = false;
-      q.Wake();
+      q.WakeBusy();
       return InvokeResult::Ready;
     }
-    if (tail_ == right_hits_.size()) return InvokeResult::Waiting;
+    if (tail_ == right_hits_.size()) return Idle();
     // Gathering a few thousand narrow rows costs less than handing them over.
     // Every context can hold a range, so bound them by the limit. A row takes
     // its build columns, a null for each left column, and gathering scratch.

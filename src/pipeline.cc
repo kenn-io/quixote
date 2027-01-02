@@ -2091,7 +2091,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     if (spillable && collects_numbers_ && groups_[index].state && spill_->memory.size() >= GroupHeadroom() / 6)
       if ((collected = groups_[index].state->RoomForCollected(CollectedWidth() * spill_->input_rows, spill_->input_rows)))
         collected->more += groups_[index].key_storage->NextBlock();
-    bool wake_all = false;
+    bool wake_all = false, wake_one = false;
     {
       StateLock lock(*this);
       if (spillable && collects_numbers_) spill_->collected[index] = collected;
@@ -2242,7 +2242,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (locals_[index].apart.empty()) --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-      if ((!scan_ && OthersMayWait()) || (eof_ && !active_)) wake_all = true;
+      if (eof_ && !active_) wake_all = true;
+      else if (!scan_ && OthersMayWait()) wake_one = true;
       else if (!scan_) owes_wake = true;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() && !distinct_ && !spillable &&
@@ -2257,6 +2258,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     if (wake_all) query.Wake();
+    else if (wake_one) query.WakeBusyAnd(1);
     else if (turn_moved) query.WakeBusy();
     return InvokeResult::Ready;
   }
@@ -9053,10 +9055,11 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     OutputState* deferred_wake = nullptr;
     size_t blocked_hop_consumer = SIZE_MAX;
     bool asked_for_room = false;  // whether somebody waited for room when that stage was asked
+    bool rests = false, is_blocked = false;
     const auto go_up_to = [&](size_t stage) { while (!visits.empty() && stage >= visits.back().end) visits.pop_back(); };
     auto flush_deferred = [&] {
       if (deferred_wake) {
-        if (deferred_wake->has_batch.load(std::memory_order_acquire)) query.Wake();
+        if (deferred_wake->has_batch.load(std::memory_order_acquire)) query.WakeBusyAnd(1);
         deferred_wake = nullptr;
       }
     };
@@ -9110,6 +9113,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         const UseOfRows use(query, stage);
         return invoke(query, visits.empty() ? index : visits.back().seat);
       }();
+      if (result == InvokeResult::Resting) rests = true, result = InvokeResult::Waiting;
       flush_deferred();
       owes |= TakeOwedWake();
       if (stage.producer) result = stage.producer->Publish(query, result);
@@ -9131,7 +9135,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const bool will_hop = result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
           hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
           !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index);
-      if (stage_done || (published && !will_hop)) query.Wake();
+      if (stage_done) query.Wake();
+      else if (published && !will_hop) query.WakeBusyAnd(1);
       if (will_hop) {
         ++hops;
         deferred_wake = stage.output.get();
@@ -9146,6 +9151,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (query.IsTerminal()) return InvokeResult::Cancelled;
       const bool blocked = result == InvokeResult::OutputBlocked;
       if (blocked && !visits.empty()) visits.back().blocked = true;
+      is_blocked |= blocked;
       if (stage.output->consumer != SIZE_MAX && stage.output->has_batch.load(std::memory_order_acquire) &&
           !query.HasOutstandingIO(index)) {
         const bool asked = stage.output->consumer == blocked_hop_consumer;
@@ -9186,7 +9192,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (stage.parts && result == InvokeResult::Waiting) visits.push_back({&stage, i, i, index, true, false});
     }
     flush_deferred();
-    return InvokeResult::Waiting;
+    return rests && !is_blocked ? InvokeResult::Resting : InvokeResult::Waiting;
   };
   return {[turn = std::move(turn), owes = false](QueryState& query, std::size_t index) mutable {
     bool passes = false;
@@ -9198,7 +9204,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     if (owes && (!back || RunsAStep())) {
       owes = false;
       if (back) owes_wake = true;
-      else if (passes || result == InvokeResult::Ready) query.Wake();
+      else if (passes || result == InvokeResult::Ready) query.WakeBusyAnd(1);
     }
     return result;
   }, limit, false, std::move(cancel)};

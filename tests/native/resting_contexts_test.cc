@@ -3,6 +3,7 @@
 // rows of others must go out without delay.
 #include "check.h"
 #include "chosen_order.h"
+#include "join.h"
 #include "parquet/file.h"
 #include "pipeline.h"
 #include "query.h"
@@ -10,12 +11,14 @@
 #include "quixote/sql.h"
 #include "run_test.h"
 #include "runtime_factory.h"
+#include "show_row.h"
 #include "test_platform.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -133,6 +136,65 @@ void RowsGoOutWhileAnotherOneReads(const std::filesystem::path& dir) {
     CHECK(rows == 2 * kRows);
   }
 }
+// A join on disk works on one part after the other, and a block of its rows has work for a few contexts. The others rest until a later
+// block needs them.
+struct JoinsOnDisk {
+  explicit JoinsOnDisk(uint32_t rows) { join_replay_steps.always = true, join_replay_steps.context_bytes = 1, join_replay_steps.rows = rows; }
+  ~JoinsOnDisk() { join_replay_steps = {}; }
+  Session source{MakeTestRuntime({1, 1, 256 << 20}), 64 << 20};
+  Table Make(const std::string& sql) { return source.Sql(sql).Collect(); }
+};
+// None may miss a block. Here each row has twelve partners, and about 200 pairs make a batch. So a block has many ranges of 16 rows.
+void NobodyMissesABlockOfAJoin(const std::filesystem::path& dir) {
+  constexpr uint64_t kMemory = 32 << 20;
+  JoinsOnDisk joins(16);
+  const auto left = joins.Make("SELECT range AS i, range * 7919 % 250 AS k, repeat('a', 300) AS s FROM range(3000)");
+  const auto right = joins.Make("SELECT range AS n, range * 104729 % 251 AS k, repeat('b', 300) AS u FROM range(3000)");
+  joins.source.RegisterTable("a", left);
+  joins.source.RegisterTable("b", right);
+  const std::string joined = "SELECT a.i, a.s, b.n, b.u FROM a JOIN b ON a.k = b.k";
+  for (const std::string& sql : {joined, std::string("SELECT a.i, a.s, b.n FROM a LEFT JOIN b ON a.k = b.k AND b.n > 2000"), std::string("SELECT a.i, a.s, b.n, b.u FROM a FULL JOIN b ON a.k = b.k AND a.i > b.n"),
+                                 std::string("SELECT * FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.k = b.k AND b.n > a.i + 2900)"), joined + " UNION ALL SELECT k, s, i, s FROM a"}) {
+    const auto rows = joins.source.Sql("SELECT count(*) AS c FROM (" + sql + ") AS j").Collect();
+    for (const size_t contexts : {4, 16}) {
+      const auto [runtime, order] = ChosenOrder::Make({contexts, 1, 128 << 20, dir / "spill"});
+      Session session(runtime, kMemory);
+      session.RegisterTable("a", left);
+      session.RegisterTable("b", right);
+      const auto query = session.Sql(sql);
+      for (uint64_t seed = 0; seed < 3; ++seed) {
+        order->Seed(seed);
+        try { CHECK(std::to_string(order->RunForASlowCaller(session, query, kMemory)) == ShowRow(rows.batches()[0], 0)); }
+        catch (const std::exception& error) { throw std::runtime_error(sql + ", " + std::to_string(contexts) + " contexts, seed " + std::to_string(seed) + ": " + error.what()); }
+      }
+      CHECK(runtime->stats().total_spilled_bytes);
+    }
+  }
+}
+// Most blocks are small here, and a step above takes the rows. So 16 contexts do not need many more steps than 4.
+void FewLookAtSmallBlocksOfAJoin(const std::filesystem::path& dir) {
+  JoinsOnDisk joins(1024);
+  const auto left = joins.Make("SELECT range AS i, range * 7919 % 3001 AS k, 'text ' || range AS s FROM range(6000)");
+  const auto right = joins.Make("SELECT range AS n, range * 104729 % 4001 AS k, 'other ' || range AS u FROM range(4000)");
+  const std::string joined = "SELECT a.i, a.s, b.n, b.u FROM a JOIN b ON a.k = b.k";
+  for (const std::string& sql : {"SELECT s, count(*) AS c, sum(n) AS t FROM (" + joined + ") AS j GROUP BY s", joined + " ORDER BY b.u, a.i"}) {
+    size_t steps[2]{};
+    for (const bool many : {false, true}) {
+      const auto [runtime, order] = ChosenOrder::Make({many ? size_t{16} : size_t{4}, 1, 64 << 20, dir / "spill"});
+      Session session(runtime, 4 << 20);
+      session.RegisterTable("a", left);
+      session.RegisterTable("b", right);
+      for (uint64_t seed = 0; seed < 4; ++seed) {
+        order->Seed(seed);
+        auto stream = session.Sql(sql).Stream();
+        order->TakeAll(stream);
+      }
+      steps[many] = order->steps();
+    }
+    std::cout << "  " << steps[0] << " steps with 4 contexts, " << steps[1] << " with 16: " << sql << std::endl;
+    CHECK(steps[1] < 3 * steps[0]);
+  }
+}
 }  // namespace
 
 int main() {
@@ -140,4 +202,6 @@ int main() {
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   RUN(TheOthersRestWhileAFewRead(dir));
   RUN(RowsGoOutWhileAnotherOneReads(dir));
+  RUN(NobodyMissesABlockOfAJoin(dir));
+  RUN(FewLookAtSmallBlocksOfAJoin(dir));
 }
