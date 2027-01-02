@@ -670,7 +670,7 @@ constexpr uint64_t kMostText = 1 << 20;            // Bytes. Reading more takes 
 // Counts the different values of a column in pieces of a table.
 class ValueCount {
  public:
-  explicit ValueCount(std::pmr::memory_resource* memory) : seen_(kSlots, memory) {}
+  explicit ValueCount(std::pmr::memory_resource* memory, size_t rows = kPieces * kPieceRows) : seen_(2 * rows, memory) {}
   // Ends as soon as `text` is more than kMostText. Then the count is good for nothing.
   void Add(const Type& type, const detail::Column& column, size_t piece, uint64_t row, uint64_t rows, uint64_t& text) {
     if (type.has_byte_offsets()) {
@@ -708,13 +708,26 @@ class ValueCount {
     else return {};
     return most * kRowsPerValue <= all ? std::optional(most) : std::nullopt;
   }
+  // About how many there are, also if that is many. The fewer values come in one piece alone, the fewer are missing (Chao's estimate again).
+  // If each one does, it has no more than the rows that stand together there, as far as anybody can see.
+  std::optional<double> Values(double all) const {
+    if (!rows_) return {};
+    double different = 0, once = 0, twice = 0, places = 0;
+    for (const auto& value : seen_) {
+      different += value.pieces > 0;
+      once += value.pieces == 1;
+      twice += value.pieces == 2;
+      places += value.pieces;
+    }
+    const double apart = all * places / static_cast<double>(rows_);
+    return places > different ? std::min(apart, different + once * (once - 1) / (2 * (twice + 1))) : apart;
+  }
   // How many of the rows that it has seen have the same value, on average. These are neighbours, so it is more than one for a key that only some
   // rows share, if they stand together.
   double Run() const { return static_cast<double>(rows_) / static_cast<double>(std::max<uint64_t>(1, different_)); }
 
  private:
   static constexpr double kRun = 8, kRowsPerValue = 4;
-  static constexpr size_t kSlots = 2 * kPieces * kPieceRows;
   struct Value {
     uint64_t hash = 0;
     uint32_t last_piece = 0, pieces = 0;
@@ -722,8 +735,8 @@ class ValueCount {
   void Add(std::string_view bytes, size_t piece) {
     ++rows_;
     const auto hash = detail::HashText64(bytes);
-    auto slot = hash % kSlots;
-    while (seen_[slot].pieces && seen_[slot].hash != hash) slot = (slot + 1) % kSlots;
+    auto slot = hash % seen_.size();
+    while (seen_[slot].pieces && seen_[slot].hash != hash) slot = (slot + 1) % seen_.size();
     auto& value = seen_[slot];
     different_ += !value.pieces;
     if (value.pieces && value.last_piece == piece) return;
@@ -1468,6 +1481,54 @@ QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> c
   memo.look = look;
   memo.files = files;
   return EstimatePlan(*data.input, *data.plan, std::move(wanted), memo);
+}
+
+std::optional<double> CountValues(const Query& query, const std::string& column, FileLooks& looks) {
+  const auto& data = detail::QueryAccess::Data(query);
+  const auto& fields = data.plan->schema.fields;
+  auto c = static_cast<size_t>(std::ranges::find(fields, column, &Field::name) - fields.begin());
+  if (c == fields.size()) return {};
+  for (const auto* stage = data.plan.get(); stage; stage = stage->upstream.get()) {
+    if (stage->aggregate || stage->distinct != BoundPlan::Distinct::None || stage->ExtendsRows() || stage->single_row || stage->row_limit) return {};
+    if (!stage->order.empty()) continue;
+    if (stage->values[c]->op != Op::Column) return {};
+    c = stage->values[c]->column;
+  }
+  const auto& input = *data.input;
+  const bool in_memory = detail::IsInMemory(input);
+  const auto& type = input.schema.fields[c].type;
+  if (type.is_nested() || type == Type::Boolean || (!in_memory && !input.scan)) return {};
+  constexpr uint32_t kRows = 8192;
+  Columns wanted(input.schema.fields.size());
+  wanted[c] = true;
+  if (!in_memory) {
+    const auto known = std::ranges::find_if(looks.values, [&](const auto& one) { return one.scan == input.scan && one.column == c; });
+    if (known != looks.values.end()) return known->count;
+  }
+  std::optional<double> out;
+  try {
+    std::pmr::monotonic_buffer_resource memory;
+    ValueCount values(&memory, kRows);
+    uint64_t text = 0;
+    if (in_memory) {
+      const auto all = detail::RowsInMemory(input);
+      std::vector<uint64_t> begins(kPieces);
+      for (uint64_t piece = 0; piece < kPieces; ++piece) begins[piece] = all * piece / kPieces;
+      const auto add = [&](size_t piece, std::span<const detail::Column> columns, uint64_t row, uint64_t rows) {
+        if (text <= kMostText) values.Add(type, columns[c], piece, row, rows, text);
+      };
+      const bool looked = detail::VisitSomeRows(input, wanted, begins, kRows / kPieces, add);
+      if (looked && text <= kMostText) out = values.Values(static_cast<double>(all));
+    } else if (const auto all = input.scan->EstimatedRows(); all && looks.values.size() < FileLooks::kMostValues) {
+      const auto places = input.scan->ReadSome(wanted, {}, kRows / 8, MemoryOfFileLook().load(std::memory_order_relaxed));
+      for (size_t piece = 0; piece < places.size() && text <= kMostText; ++piece) values.Add(type, places[piece].columns[c], piece, 0, places[piece].rows, text);
+      if (places.size() > 1 && text <= kMostText) out = values.Values(static_cast<double>(*all));
+    }
+  } catch (const std::exception&) {
+    out.reset();  // If it matters, the query fails by itself.
+  }
+  if (!in_memory) looks.values.push_back({input.scan, c, out});
+  return out;
 }
 
 std::atomic<uint64_t>& RowsWorthAFileLook() {

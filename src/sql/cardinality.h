@@ -93,7 +93,19 @@ struct FileLooks {
     std::pair<uint32_t, uint32_t> seen;
   };
   std::vector<One> done;
+  // How many different values a column of a file has, see CountValues. None if the look has failed.
+  struct Values {
+    std::shared_ptr<const void> scan;
+    size_t column;
+    std::optional<double> count;
+  };
+  static constexpr size_t kMostValues = 16;  // A few keys with a better number beside many with a bad one can make the order worse.
+  std::vector<Values> values;
 };
+// About how many different values a column of a table or a file has, from a few thousand of its rows. With gaps between its numbers the
+// bounds of a key tell nothing about that. None if the column is computed, or if nobody can look at it. At most as many as there are rows,
+// and so many if no value comes twice.
+std::optional<double> CountValues(const Query& query, const std::string& column, FileLooks& looks);
 // But among three tables or more, a bad order can first join two that have little to do with each other. Then fewer rows are worth a look
 // as well, if two of the tables have so many pairs.
 inline constexpr double kPairsWorthALook = 1e7;

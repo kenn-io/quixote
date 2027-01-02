@@ -804,6 +804,35 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true, &st.statement.file_looks);
       if (leaf_stats[i].seen.first) leaves[i].query = detail::QueryAccess::WithSeen(leaves[i].query, leaf_stats[i].seen);
     }
+  // The bounds of a key say how many values it has at most. If its numbers have gaps, that can be a thousand times too many. Then hardly a
+  // row seems to have a partner in any other table, and the join that drops nothing looks like the best one to begin with.
+  if (n > 2 && many_rows) {
+    constexpr double kFarTooMany = 8;
+    std::set<std::pair<size_t, size_t>> looked;  // Of a key without repeats, another look for its next partner would say the same.
+    const auto check = [&](size_t leaf, size_t col_idx, size_t other) {
+      auto& stats = leaf_stats[leaf];
+      const auto field = LeafField(leaves[leaf], col_idx);
+      if (field >= stats.col_ndv.size()) return;
+      stats.col_most.resize(stats.col_ndv.size());
+      auto &values = stats.col_ndv[field], &most = stats.col_most[field];
+      if (std::min(values.value_or(stats.base_rows), most.value_or(stats.base_rows)) < kFarTooMany * std::max(1.0, leaf_stats[other].base_rows) || !looked.emplace(leaf, field).second) return;
+      if (const auto count = CountValues(leaves[leaf].query, leaves[leaf].columns[col_idx].physical, st.statement.file_looks)) {
+        values = std::min(*count, values.value_or(*count));
+        most = std::min(*count, most.value_or(*count));
+      }
+    };
+    for (const auto& ec : equiv_classes)
+      for (const auto& a : ec.members)
+        for (const auto& b : ec.members) if (a.leaf != b.leaf) check(a.leaf, a.col_idx, b.leaf);
+    for (size_t i = 0; i < multi.size(); ++i) {
+      const auto& ast = multi[i].ast;
+      if (in_equiv_class[i] || ast.kind != ExprKind::Binary || ast.text != "=" || ast.args.size() != 2) continue;
+      const auto a = ResolveUniqueLeafColumn(ast.args[0], leaves), b = ResolveUniqueLeafColumn(ast.args[1], leaves);
+      if (!a || !b || a->leaf == b->leaf) continue;
+      check(a->leaf, a->col_idx, b->leaf);
+      check(b->leaf, b->col_idx, a->leaf);
+    }
+  }
   // The number of values of a column, if somebody has counted them. Otherwise it is a guess, as for the key of a grouping.
   const auto counted = [&](size_t leaf, size_t col_idx) {
     auto values = LookupLeafColMost(leaves[leaf], leaf_stats[leaf], col_idx);

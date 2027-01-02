@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -148,6 +149,50 @@ void ManyLinesOfAnOrder(const std::shared_ptr<Runtime>& runtime) {
       Check(session, {{.sql = "SELECT sum(amount) AS n FROM " + from + " ON l.id = o.id WHERE year = 1", .built = std::vector<uint64_t>{kept}}});
 }
 
+// The bounds of a key with gaps would allow a value of its own for each sale. Then hardly a sale would seem to have one of the 150 buyers, and
+// the join that drops nothing would come before the one with two fifths of the items. But a key with a value for each row has as many as that, and a few of them are worth to begin with.
+void KeysWithGaps(const std::shared_ptr<Runtime>& runtime, const std::string& folder) {
+  for (const std::string key : {"{}", "{} * 1000", "{} * 7919 % 1000003 * 9007199254", "'key ' || {} * 1000"})
+    for (const bool files : {false, true}) {
+      Session session(runtime, 128 << 20);
+      const auto of = [&](const std::string& column) { auto text = key; return text.replace(text.find("{}"), 2, "(" + column + ")"); };
+      for (const auto& [table, rows] : std::vector<std::pair<std::string, std::string>>{
+               {"sales", "SELECT " + of("range * 13 % 20000") + " AS id, " + of("range * 7 % 1000") + " AS item, " + of("range % 150") + " AS buyer FROM range(20000)"},
+               {"items", "SELECT " + of("range") + " AS item, range % 5 AS size FROM range(1000)"}, {"buyers", "SELECT " + of("range") + " AS buyer, range % 50 AS age FROM range(150)"},
+               {"returned", "SELECT " + of("range * 199") + " AS id FROM range(100)"}}) {
+        Run(session, {"CREATE TABLE " + table + " AS " + rows});
+        if (!files) continue;
+        EnableParquetSql(session);
+        const auto file = "'" + folder + "/gaps-" + table + ".parquet'";
+        std::filesystem::remove(folder + "/gaps-" + table + ".parquet");
+        Run(session, {"COPY " + table + " TO " + file, "DROP TABLE " + table, "CREATE VIEW " + table + " AS SELECT * FROM " + file});
+      }
+      Check(session, {{.sql = "SELECT sum(age) AS n FROM sales, buyers, items WHERE sales.buyer = buyers.buyer AND sales.item = items.item AND size < 2", .joins = 2, .most_joined = 8000},
+                      {.sql = "SELECT sum(age) AS n FROM sales, buyers, returned WHERE sales.buyer = buyers.buyer AND sales.id = returned.id", .joins = 2, .most_joined = 100}});
+    }
+}
+
+void CountsOfValues(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  MakeTables(session);
+  Run(session, {"CREATE TABLE lines AS SELECT range // 4 * 1000 AS id, CASE WHEN range % 2 = 0 THEN 0 ELSE range END AS many_zeros, NULL::BIGINT AS nothing FROM range(20000)"});
+  const auto count = [&](const std::string& sql, const std::string& column) {
+    sql::FileLooks looks;
+    return sql::CountValues(session.Sql(sql), column, looks);
+  };
+  for (const auto& [sql, column, values] : std::vector<std::tuple<std::string, std::string, double>>{
+           {"SELECT * FROM sales", "item", 1000}, {"SELECT price, buyer AS b FROM sales WHERE item = 3 ORDER BY price", "b", 1500}, {"SELECT * FROM sales", "day", 500},
+           {"SELECT * FROM buyers", "name", 4000}, {"SELECT * FROM sales", "receipt", 20000},
+           // Each one has the four rows that stand together.
+           {"SELECT * FROM lines", "id", 5000}}) {
+    const auto got = count(sql, column);
+    if (!got || *got < 0.75 * values || *got > 1.25 * values) throw std::runtime_error(column + ": " + std::to_string(got.value_or(-1)) + " values");
+  }
+  CHECK(count("SELECT * FROM lines", "many_zeros").value_or(0) > 5000);
+  CHECK(!count("SELECT * FROM lines", "nothing") && !count("SELECT item + 1 AS item FROM sales", "item") && !count("SELECT * FROM sales LIMIT 10", "item") &&
+        !count("SELECT item, count(*) AS n FROM sales GROUP BY item", "item") && !count("SELECT * FROM sales WHERE item IN (SELECT item FROM items LIMIT 3)", "none"));
+}
+
 // Planning reads values that the query may never compute, and rows that it may never need.
 void NothingFailsWhilePlanning(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -195,6 +240,8 @@ int main() {
   RUN(ColumnsWithAConstantAdded(runtime));
   RUN(ConsecutiveKeys(runtime));
   RUN(ManyLinesOfAnOrder(runtime));
+  RUN(KeysWithGaps(runtime, dir.generic_string()));
+  RUN(CountsOfValues(runtime));
   RUN(NothingFailsWhilePlanning(runtime));
   RUN(FilesAsBefore(runtime, dir.generic_string()));
   CHECK(wrong == 0);
