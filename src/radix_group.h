@@ -126,7 +126,10 @@ struct PartitionTestHooks {
   // keys share one. And how many rows became groups in the first round, and how many partitions needed a second one.
   std::atomic<bool> group_all{false};
   std::atomic<uint32_t> choice_mask{UINT32_MAX};
-  std::atomic<uint64_t> chosen_rows{0}, second_rounds{0};
+  // The same for GroupTheBestPrefixes, and how many rows became groups in its second rounds.
+  std::atomic<uint64_t> chosen_rows{0}, second_rounds{0}, rows_again{0};
+  // CountPrefixes finds no memory for the counts of this partition.
+  std::atomic<size_t> uncounted_partition{SIZE_MAX};
 };
 PartitionTestHooks& PartitionHooks();
 
@@ -178,6 +181,9 @@ class GroupCensus {
 // How many groups `rows` rows have, if `seen` of them have `groups`. Of n keys that are all as likely, k rows meet about
 // n * (1 - exp(-k / n)). In another order of the keys the number can be far off, so it may only decide about speed.
 double ExpectedGroups(double groups, double seen, double rows);
+// The two steps of that: how many keys there are, which is infinite if none came twice, and how many of them so many rows have.
+double ExpectedKeys(double groups, double seen);
+double GroupsOfKeys(double keys, double rows);
 
 // High-cardinality hash-partitioned grouping state.
 //
@@ -322,6 +328,8 @@ class RadixGroupState {
   // If `groups_stay`, the groups of all partitions are in memory in the end, and
   // not only those that a limit keeps.
   void Defer(std::optional<uint64_t> input_rows = {}, uint64_t cheap_bytes = 0, bool groups_stay = false);
+  // What one context takes for the rows that it has not handed on yet, if each partition gets some.
+  uint64_t StagingBytes() const { return num_partitions_ * (chunk_rows_ * layout_.row_stride + (layout_.text_offsets.empty() ? 0 : 4096)); }
   bool Deferring() const { return deferring_.load(std::memory_order_relaxed); }
   // What so many rows take while they wait after Defer, or nothing if rows of this plan do not wait.
   // `text` is the average of their keys.
@@ -439,10 +447,22 @@ class RadixGroupState {
   // in the crowded partition and in a further one. So once all workers are flushed, all contexts together look up the tuples of the
   // crowded partitions in the further ones, and those that are there too count only there. JoinCounts adds up what both have counted.
   void DivideByPrefix(size_t keys, const GroupState& seen, uint64_t headroom_bytes);
+  // After that, and before the rows wait: only the prefixes with the most tuples are wanted, by their count, which is the value of
+  // `limit`. See GroupTheBestPrefixes. Returns whether that can be.
+  bool CountTheBest(const BoundPlan& count, const GroupTopK& limit);
   // Whether that pays: if at least a tenth of these tuples have a prefix that no other has. Else each partition counts the tuples
   // that it has of a prefix, and the next stage adds these counts up, which are few. How many prefixes there will be does not show
   // in the first tuples if a few of them are frequent.
   static bool ManyPrefixes(const GroupState& seen, size_t keys, std::pmr::memory_resource* memory);
+  // Whether the counts of a partition, which CountPrefixes has made, are those of whole prefixes. It says the same for as long as
+  // the limit drops some of them, whatever another partition lacks.
+  bool HasWholePrefixes(size_t p) const {
+    return dividing_keys_ != SIZE_MAX && p < num_partitions_ && !crowded_[p].load(std::memory_order_relaxed) && partitions_[p].counts_done;
+  }
+  // Whether that will be so for all partitions. Those of a crowded one and the further ones need all of their tuples at the same time.
+  bool EachHasWholePrefixes() const {
+    return dividing_keys_ != SIZE_MAX && std::ranges::none_of(crowded_, [](const auto& crowded) { return crowded.load(std::memory_order_relaxed); });
+  }
   // Under the pipeline's lock, for each call of the pipeline: whether all of these lookups are done, or there are none.
   bool LookedUp();
   // Under the lock: a step, or SIZE_MAX if there is none for now.
@@ -623,6 +643,8 @@ class RadixGroupState {
       // Whether a hash can have a mark, by some of its bits. So most rows need no look at the counts.
       std::array<uint64_t, 1024> bits{};
       StagedChunk picked;
+      // Only for prefixes: in the second round, those with at least so many rows had their turn before.
+      uint32_t before = UINT32_MAX;
     };
     std::shared_ptr<Choice> choice;
     bool no_choice = false;  // There was no memory for the counts.
@@ -645,6 +667,7 @@ class RadixGroupState {
     // The counts of the tuples that CountPrefixes has seen.
     std::shared_ptr<GroupState> counts;
     size_t counted = 0;
+    bool counts_done = false;  // The counts have taken the place of the tuples.
     // Of a crowded partition, whether a further one has the tuple too. CountPrefixes first leaves these out: it has checked
     // so many tuples, and kept so many of them.
     std::pmr::vector<uint8_t> elsewhere;
@@ -707,6 +730,22 @@ class RadixGroupState {
   // rows as any other hash, they are the best. Else all other rows become groups, too. Like the others it takes steps.
   // All rows become groups also if a sum could overflow in one that is left out, because the query then has to fail.
   bool GroupTheBest(size_t p, const GroupTopK& limit, size_t max_rows);
+  // Before both of these: whether there is memory for the counts and for a group of each row beside them. Then `choice` is there.
+  bool BeginChoice(size_t p);
+  // Merges what the contexts had grouped before there were partitions. Returns whether that was all.
+  bool MergeAllPartials(size_t p, size_t max_rows);
+  // Once all rows are in groups, or are not wanted.
+  void DropQueue(size_t p);
+  // The same for the prefixes with the most different tuples, as in `SELECT a, count(DISTINCT b) ... ORDER BY 2 DESC LIMIT 10`. All
+  // tuples of a prefix are in this partition. It cannot have more different ones than rows, so first this counts the rows of each,
+  // by a hash of the prefix. The tuples of those with the most rows become groups, and are counted. Then all others with fewer rows
+  // than the last of the best has tuples cannot win. Those with more have their turn in a second round, which is the last.
+  bool CanChoosePrefixes(size_t p) const;
+  bool GroupTheBestPrefixes(size_t p, size_t max_rows);
+  // The hash of the prefix of a waiting row, the same as GroupState::RadixKeyHash(id, dividing_keys_) of its group.
+  uint64_t PrefixHash(const StagedRows& chunk, size_t row) const;
+  // Counts the next tuples of a partition for their prefixes. Returns false if there is no memory for the counts.
+  bool CountTuples(size_t p, const BoundPlan& count, size_t max_rows);
   // Makes room in the table of a partition for so many groups in all.
   void ReserveGroups(size_t p, size_t groups);
   // Calls `take` with the rows of each chunk.
@@ -721,7 +760,8 @@ class RadixGroupState {
                   Selection, size_t rows);
   // What groups with so many bytes take, to be compared with their rows. If all groups stay, this counts the room in their table
   // too, which takes up to twice as much as what is in it.
-  uint64_t TableBytes(uint64_t group_bytes) const { return groups_stay_ ? 2 * group_bytes : group_bytes; }
+  // If only the best prefixes are wanted, most rows never become groups. So they can wait unless most of them repeat a group.
+  uint64_t TableBytes(uint64_t group_bytes) const { return groups_stay_ || wanted_ ? 2 * group_bytes : group_bytes; }
   void CheckPartition(size_t p, size_t queued);
   void DeferChunk(WorkerState& w, size_t p);
   // Adds the rows of a chunk to the block where they wait, and empties the chunk. Returns whether the block is full.
@@ -770,6 +810,9 @@ class RadixGroupState {
   unsigned part_shift_;
   // How many of the first keys choose the partition of a row. See DivideByPrefix.
   size_t dividing_keys_ = SIZE_MAX;
+  // See CountTheBest. The plan belongs to the pipeline.
+  const BoundPlan* wanted_count_ = nullptr;
+  std::optional<GroupTopK> wanted_;
   std::atomic<bool> uncounted_{false};  // Whether CountPrefixes has left the tuples of a partition as they are.
   // The further partitions are behind the others, and a last one is for the counts of all of these. `crowded_` has a flag for each of
   // the others.

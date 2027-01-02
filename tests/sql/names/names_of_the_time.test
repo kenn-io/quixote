@@ -1,0 +1,30 @@
+# current_date, current_timestamp and localtimestamp are the time, unless a table has such a column. With two of them nobody knows
+# which one is meant, and that is not the time either.
+statement ok
+CREATE TABLE a AS SELECT 1 AS id, DATE '2020-01-01' AS "current_date", TIMESTAMPTZ '2020-01-01 00:00:00+00' AS "current_timestamp", TIMESTAMP '2020-01-01' AS "localtimestamp"
+
+query
+SELECT current_date, localtimestamp FROM a WHERE localtimestamp = TIMESTAMP '2020-01-01'
+----
+current_date date32  localtimestamp timestamp(us)
+2020-01-01           2020-01-01 00:00:00
+
+statement error Invalid
+SELECT localtimestamp FROM a JOIN a AS b ON a.id = b.id
+----
+ambiguous
+
+statement error Invalid
+SELECT current_date FROM a JOIN a AS b ON a.id = b.id
+----
+ambiguous
+
+statement error Invalid
+SELECT a.id FROM a JOIN a AS b ON a.id = b.id WHERE current_timestamp + INTERVAL 1 DAY > TIMESTAMPTZ '2021-01-01 00:00:00+00'
+----
+ambiguous
+
+statement error Invalid
+SELECT count(*) FROM a JOIN a AS b ON a.id = b.id GROUP BY a.id HAVING localtimestamp IS NOT NULL
+----
+ambiguous

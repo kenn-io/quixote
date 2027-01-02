@@ -430,7 +430,7 @@ bool HasNoWorkForRows(const Input& input, const BoundPlan& plan) {
 }
 }  // namespace
 
-std::size_t InputContexts(const QueryData& data, ExecutionOptions options, bool collect) {
+std::size_t InputContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
   // Tests want contexts that race, also those that find nothing to do.
@@ -503,13 +503,13 @@ struct Contexts {
   std::optional<double> seconds = {};
 };
 // What a sink does with the rows is not in the estimate. It has contexts of its own for that.
-Contexts QueryContexts(const QueryData& data, ExecutionOptions options, bool collect) {
+Contexts QueryContexts(const QueryData& data, const ExecutionOptions& options, bool collect) {
   auto usual = InputContexts(data, options, collect);
   std::optional<double> seconds;
   const bool can_take_fewer = usual > kFewestThreads && !options.max_contexts && RowsPerContext() == kRowsPerContext;
   // To count them takes up to some milliseconds on a large machine, once in a process.
   if (const auto cores = can_take_fewer ? PhysicalCores() : 0; cores > kFewestThreads) {
-    const auto work = EstimateWork(data);
+    const auto work = EstimateWork(data, EnoughWork(std::min(usual, cores)));
     const auto worth = WorthThreads(work, usual, cores);
     if (work && worth < std::min(usual, cores)) seconds = work->seconds;
     usual = worth;
@@ -535,7 +535,7 @@ uint64_t MostMemory(const QueryData& data, const ExecutionOptions& options) {
   return most && !CallsApplication(data) ? most : 0;
 }
 
-std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
+std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, const ExecutionOptions& options,
                                            bool collect, std::function<void()> on_stop = {}, bool stored = false) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
@@ -560,7 +560,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler,
-      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect);
+      counts.usual, &execution->output->complete, collect ? MostMemory(data, options) : 0, !collect, options.tag);
   execution->cancel->query = execution->query;
   return execution;
 }
@@ -584,6 +584,7 @@ Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions 
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
 
 Query Query::Filter(Expr predicate) const {
+  detail::CheckRepeats(std::span(&predicate, 1));
   return Query(detail::QueryData::Derive(data_, [predicate = std::move(predicate)](const auto& plan) {
     return detail::BindFilter(plan, predicate);
   }));
@@ -592,6 +593,7 @@ Query detail::QueryAccess::Filter(const Query& query, std::vector<Expr> predicat
   return Query(QueryData::Derive(query.data_, [predicates = std::move(predicates)](const auto& plan) { return BindFilter(plan, predicates); }));
 }
 Query Query::Select(std::vector<Expr> expressions) const {
+  detail::CheckRepeats(expressions);
   return Query(detail::QueryData::Derive(data_, [expressions = std::move(expressions)](const auto& plan) {
     return detail::BindSelect(plan, expressions);
   }));
@@ -600,6 +602,7 @@ Query Query::Distinct() const {
   return Query(detail::QueryData::Derive(data_, detail::BindDistinct));
 }
 Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
+  detail::CheckRepeats({keys, aggregates});
   return detail::QueryAccess::GroupBy(*this, std::move(keys), std::move(aggregates), std::nullopt);
 }
 namespace {
@@ -643,6 +646,7 @@ std::vector<Expr> SharedOnce(const Schema& joined, const Schema& left, const std
 
 Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                   JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
+  detail::CheckRepeats(detail::ListOf(residual_filter));
   return Query(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
     return detail::BindJoin(std::move(a), std::move(b), left_keys, right_keys, type, residual_filter, right_suffix);
   }));
@@ -652,6 +656,7 @@ Query Query::JoinUsing(Query right, std::vector<std::string> keys, JoinType type
   // The others have the columns of one side, or no keys.
   if (keys.empty() || (type != JoinType::Inner && type != JoinType::Left && type != JoinType::Right && type != JoinType::Full))
     return Join(std::move(right), keys, keys, type, std::move(residual_filter), std::move(right_suffix));
+  detail::CheckRepeats(detail::ListOf(residual_filter));
   const auto names = PrivateNames(keys.size(), schema().fields, right.schema().fields, right_suffix);
   const Query joined(Joined(data_, right.data_, [&](detail::JoinChild a, detail::JoinChild b) {
     return detail::BindJoin(std::move(a), std::move(b), keys, keys, type, residual_filter, right_suffix, names);
@@ -694,6 +699,7 @@ Query Compose(const Query& query, const std::vector<Expr>& expressions, bool (*i
 }  // namespace
 Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {
+  detail::CheckRepeats({aggregates, detail::ListOf(range.start.offset), detail::ListOf(range.end.offset)});
   return detail::QueryAccess::WindowJoin(*this, right, std::move(left_keys), std::move(right_keys), std::move(left_time), std::move(right_time), std::move(aggregates), std::move(range));
 }
 Query detail::QueryAccess::WindowJoin(const Query& left, const Query& right, std::vector<std::string> left_keys, std::vector<std::string> right_keys, std::string left_time,
@@ -887,6 +893,10 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
+    if (field.type != fields[i].type && field.name != fields[i].name)
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at column " + std::to_string(i + 1) + ": '" + field.name + "' is " +
+          field.type.ToString() + " in the first query, and '" + fields[i].name + "' is " + fields[i].type.ToString() +
+          " in the second. Columns go together by their place, not by their name. Select them in the same order, or cast one of them");
     if (field.type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name + ": " + field.type.ToString() +
           " in the first query, and " + fields[i].type.ToString() + " in the second. Cast one of them");
@@ -984,6 +994,7 @@ Query Query::FillGaps(std::string time, std::vector<std::string> series, FrameBo
 }
 Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                     std::vector<Expr> expressions, WindowFrame frame) const {
+  detail::CheckRepeats(expressions);
   if (detail::ComposesReductions(expressions, detail::IsWindowFunction))
     return Compose(*this, expressions, detail::IsWindowFunction, "window outputs require an alias",
                    [&](const std::string& name) { detail::ThrowUnknown("unknown field: ", schema().fields, name); },
@@ -1280,6 +1291,9 @@ std::optional<QueryProfile> ResultStream::profile() const {
     if (auto result = completion->Get()) return *result;
   return {};
 }
+uint64_t ResultStream::execution_id() const noexcept {
+  return (data_ && data_->query) ? data_->query->execution_id() : 0;
+}
 std::shared_ptr<detail::ProfileCompletion> detail::QueryAccess::Completion(const ResultStream& stream) {
   return stream.data_ ? stream.data_->completion : nullptr;
 }
@@ -1287,11 +1301,11 @@ void ResultStream::Close() { if (data_) data_->Close(); }
 }  // namespace quixote
 
 namespace quixote::detail {
-Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions options, bool stored) {
+Collection QueryAccess::StartCollect(const Query& query, const ExecutionOptions& options, bool stored) {
   RuntimeAccess::CheckExternal(query.data_->binding);
   return Collection(StartExecution(query.data_, options, true, {}, stored));
 }
-ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<void()> on_stop) {
+ResultStream QueryAccess::StartStream(const Query& query, const ExecutionOptions& options, std::function<void()> on_stop) {
   return ResultStream(StartExecution(query.data_, options, false, std::move(on_stop)));
 }
 void QueryAccess::End(ResultStream& stream) {
@@ -1309,7 +1323,7 @@ const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }
 const std::shared_ptr<const QueryData>& QueryAccess::Share(const Query& query) { return query.data_; }
 Query QueryAccess::Of(std::shared_ptr<const QueryData> data) { return Query(std::move(data)); }
 
-SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
+SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, const ExecutionOptions& options,
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
@@ -1381,7 +1395,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
         ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
       }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler,
-      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options));
+      counts.usual, nullptr, overlap.calls_application ? 0 : MostMemory(data, options), false, options.tag);
   return SinkExecution(std::move(execution));
 }
 

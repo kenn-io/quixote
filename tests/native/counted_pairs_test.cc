@@ -141,7 +141,7 @@ void EachPairCountsOnce() {
 }
 
 // Only many keys choose the partitions of their pairs. If few keys come next, their pairs wait until the input ends, and each
-// partition counts those that it has.
+// partition counts those that it has. Here the values are texts, because numbers of few keys go to sets, see PairCounts.
 void FewKeysDoNotDivideThePairs() {
   const auto many = [](const auto& key) {
     const Schema schema{{{"k", Type::Int64, false, {}}, {"u", Type::Int64, false, {}}}, {}};
@@ -166,7 +166,7 @@ void FewKeysDoNotDivideThePairs() {
   constexpr int64_t kPairs = 40'000, kFew = 20, kMany = 10'000;
   Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
   const auto rows = [&](int64_t keys) {
-    return InBatchesOf(500, maker.Sql("SELECT range * 7919 % " + std::to_string(keys) + " * 100000000003 AS k, range * 100000000003 AS u FROM range(" + std::to_string(kPairs) + ")").Collect());
+    return InBatchesOf(500, maker.Sql("SELECT range * 7919 % " + std::to_string(keys) + " * 100000000003 AS k, 'value ' || range AS u FROM range(" + std::to_string(kPairs) + ")").Collect());
   };
   const auto few_keys = rows(kFew), many_keys = rows(kMany);
   for (uint64_t seed = 0; seed < 5; ++seed) {

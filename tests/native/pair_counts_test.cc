@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT
+// `count(DISTINCT x)` by few keys, where x is a number: each key gets a number, and the pairs of both go to sets. See PairCounts.
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "array_fixture.h"
+#include "batches_source.h"
+#include "check.h"
+#include "chosen_order.h"
+#include "distinct_group.h"
+#include "grouping.h"
+#include "pair_counts.h"
+#include "pipeline.h"
+#include "quixote/sql.h"
+#include "run_test.h"
+#include "runtime_factory.h"
+#include "show_row.h"
+#include "test_platform.h"
+#ifdef QUIXOTE_TEST_PARQUET
+#include "quixote/parquet.h"
+#endif
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+constexpr int64_t kRows = 12'000, kBatchRows = 300;
+
+// A context keeps 100 pairs of its own, and a step takes one batch.
+struct Small {
+  ~Small() {
+    DistinctState::SmallSetRows() = pairs;
+    ReadAheadSettings().step_rows = rows;
+  }
+  const size_t pairs = DistinctState::SmallSetRows().exchange(100);
+  const uint64_t rows = ReadAheadSettings().step_rows.exchange(kBatchRows);
+};
+
+// The keys take few values, and some are missing. Those that start with `v` are values. Each pair comes about twice.
+const Table& Rows() {
+  static const Table rows = [] {
+    Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+    return InBatchesOf(kBatchRows, maker.Sql(
+        "SELECT r, 'phone ' || r % 37 AS text, CASE WHEN r % 41 > 2 THEN repeat('a long name ', 9) || r % 41 END AS long_text, CASE WHEN r % 29 > 0 THEN r % 29 END AS number, "
+        "(r % 23 * 100000000000003)::DECIMAL(30, 2) AS wide, CASE r % 7 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE r % 7 / 4.0 END AS point, "
+        "DATE '2026-01-01' + (r % 31)::INTEGER AS day, r % 2 = 0 AS flag, "
+        "CASE WHEN x % 11 > 0 THEN x * 1000000007 END AS v_large, (x - 2500)::INTEGER AS v_small, CASE x % 9 WHEN 0 THEN 'NaN'::DOUBLE WHEN 1 THEN -0.0::DOUBLE WHEN 2 THEN 0.0::DOUBLE ELSE x / 8.0 END AS v_point, "
+        "DATE '2000-01-01' + x::INTEGER AS v_day, TIMESTAMP '2026-01-01' + INTERVAL 1 SECOND * x AS v_time, (x / 100.0)::DECIMAL(12, 2) AS v_decimal, NULL::BIGINT AS v_none, 'value ' || x AS v_text "
+        "FROM (SELECT range AS r, range * 7919 % 5003 AS x FROM range(" + std::to_string(kRows) + ")) AS q").Collect());
+  }();
+  return rows;
+}
+
+std::multiset<std::string> Lines(const Table& table) {
+  std::multiset<std::string> lines;
+  for (const auto& batch : table.batches()) for (uint64_t row = 0; row < batch.num_rows(); ++row) lines.insert(ShowRow(batch, row));
+  return lines;
+}
+
+enum class From { Table, Source, File };
+std::string file;
+void Register(Session& session, From from, const Table& rows = Rows()) {
+  if (from == From::Table) return session.RegisterTable("rows", rows);
+  if (from == From::Source) return session.RegisterQuery("rows", session.FromSource(std::make_shared<BatchesSource>(rows)));
+#ifdef QUIXOTE_TEST_PARQUET
+  RegisterParquet(session, "rows", file);
+#endif
+}
+#ifdef QUIXOTE_TEST_PARQUET
+constexpr std::array kAll{From::Table, From::Source, From::File};
+#else
+constexpr std::array kAll{From::Table, From::Source};
+#endif
+
+bool CountsPairs(const Table& result) {
+  return std::ranges::any_of(result.profile()->spans, [](const TraceSpan& span) { return span.name == "GroupBy.Pairs"; });
+}
+
+// The same rows as with one thread, in some orders of the steps. Returns whether the query went this way each time.
+bool Compare(const std::string& sql, From from = From::Table, const Table& rows = Rows(), uint64_t seeds = 2) {
+  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  Register(one, from, rows);
+  const auto expected = Lines(one.Sql(sql).Collect());
+  size_t here = 0;
+  for (uint64_t seed = 0; seed < seeds; ++seed) {
+    const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    if (seed % 2) order->LetSomeWait(20);
+    Session session(runtime, 512 << 20);
+    Register(session, from, rows);
+    auto query = QueryAccess::StartCollect(session.Sql(sql), {.profile = true});
+    order->RunAll();
+    const auto result = query.Finish();
+    order->RunAll();
+    if (Lines(result) != expected) throw std::runtime_error("other rows, seed " + std::to_string(seed) + ": " + sql);
+    here += CountsPairs(result);
+  }
+  return here == seeds;
+}
+
+void EveryKindOfKeyAndValue() {
+  const Small small;
+  const auto count = [](const std::string& keys, const std::string& x) { return "SELECT " + keys + ", count(DISTINCT " + x + ") AS n FROM rows GROUP BY " + keys; };
+  for (const std::string keys : {"text", "long_text", "wide", "text, flag", "number, flag", "day", "long_text, flag", "flag, point, wide IS NULL", "point"})
+    for (const auto from : kAll)
+      if (!Compare(count(keys, "v_large"), from)) throw std::runtime_error("no sets: " + keys + ", from " + std::to_string(int(from)));
+  for (const std::string x : {"v_small", "v_point", "v_day", "v_time", "v_decimal", "v_large % 1000 * 3", "CASE WHEN r % 3 > 0 THEN v_large END"})
+    if (!Compare(count("text", x))) throw std::runtime_error("no sets: " + x);
+  CHECK(Compare(count("text, flag", "v_large") + " ORDER BY n DESC, text, flag LIMIT 7"));
+  CHECK(!Compare(count("text, number", "v_large")));  // There are too many of these.
+  CHECK(Compare("SELECT text || '!' AS t, count(DISTINCT v_large) AS n FROM rows WHERE r % 5 > 0 GROUP BY t"));
+  // A row without a value counts here, once for each key.
+  CHECK(Compare("SELECT text, count(*) AS n FROM (SELECT DISTINCT text, v_large FROM rows) AS q GROUP BY text"));
+  CHECK(Compare("SELECT text, count(*) AS n FROM (SELECT DISTINCT text, v_small FROM rows) AS q GROUP BY text"));
+  // Nothing to count, a value that is no number, one of few, and more than one of them.
+  Compare(count("text", "v_none"));
+  CHECK(!Compare(count("text", "v_text")) && !Compare(count("text", "flag")) && !Compare(count("text", "v_small::SMALLINT")));
+  Compare("SELECT text, count(DISTINCT v_large) AS n, count(DISTINCT v_small) AS m FROM rows GROUP BY text");
+}
+
+// The first rows have few keys, and then each has one of its own. Then there are so many that all contexts add to the same counts, and
+// that they go out in several batches.
+void ManyKeysAfterAll() {
+  const Small small;
+  Session maker(MakeTestRuntime({2, 1, uint64_t{1} << 30}), 512 << 20);
+  for (const int64_t later : {700, 50'000}) {
+    const auto rows = InBatchesOf(kBatchRows, maker.Sql("SELECT 'key ' || CASE WHEN r < 6000 THEN r % 7 ELSE r % " + std::to_string(later) + " END AS text, r * 7919 % 20011 AS v FROM (SELECT range AS r FROM range(56000)) AS q").Collect());
+    CHECK(Compare("SELECT text, count(DISTINCT v) AS n FROM rows GROUP BY text", From::Table, rows));
+  }
+}
+
+// Whether few keys are in these pairs. They can be few and very unequal. It goes by the number of rows, too, and never by more keys than a
+// context finds fast.
+void WhenItIsUsed() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"u", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("u")}, {});
+  const auto few = [&](const auto& key, uint64_t rows, int64_t pairs = 8'192) {
+    std::pmr::monotonic_buffer_resource memory;
+    GroupContext context;
+    context.Init(&memory, plan);
+    constexpr std::array<uint8_t, 2> valid{1, 1};
+    for (int64_t row = 0; row < pairs; ++row) {
+      const std::array pair{int64_t(key(int64_t((uint64_t(row) * 0x9E3779B97F4A7C15) >> 24))), row * 1'000'003};
+      context.state->FindOrInsert(pair, valid, HashGroupKey(HashGroupKey(0, pair[0], true), pair[1], true));
+    }
+    return PairCounts::FewKeys(*context.state, 1, rows, &memory);
+  };
+  const auto one_of = [](int64_t keys) { return [keys](int64_t random) { return random % keys; }; };
+  CHECK(few(one_of(100), 10'000'000) && few(one_of(8'000), 10'000'000) && !few(one_of(40'000), 10'000'000) && !few(one_of(10'000'000), 1'000'000'000));
+  CHECK(few(one_of(5'000), 400'000) && !few(one_of(5'000), 200'000));
+  CHECK(few(one_of(300), 0) && !few(one_of(5'000), 0));  // Nobody knows how many rows come.
+  CHECK(few([](int64_t random) { return random % 10 ? 0 : random / 10 % 200; }, 1'000'000));
+  CHECK(!few([](int64_t random) { return random % 10 ? 0 : random; }, 1'000'000'000));  // Every tenth has a key of its own.
+}
+
+const std::vector<std::string> kQueries{"SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text", "SELECT long_text, flag, count(DISTINCT v_small) AS n FROM rows WHERE r % 7 > 0 GROUP BY long_text, flag ORDER BY n DESC LIMIT 5",
+                                        "SELECT a.text, n, m FROM (SELECT text, count(DISTINCT v_large) AS n FROM rows GROUP BY text) AS a JOIN (SELECT text, count(DISTINCT v_day) AS m FROM rows GROUP BY text) AS b ON a.text = b.text"};
+
+// Whenever all threads sleep, one more wake must find nothing to do. With little memory most contexts wait for a place first.
+void NobodyIsForgotten() {
+  const Small small;
+  for (const auto& sql : kQueries)
+    for (const auto from : kAll)
+      for (const uint64_t limit : {uint64_t{512} << 20, uint64_t{6} << 20})
+        for (uint64_t seed = 0; seed < 5; ++seed) {
+          const auto [runtime, order] = ChosenOrder::Make({5, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+          order->Seed(seed);
+          if (seed % 2) order->LetSomeWait(10);
+          Session session(runtime, limit);
+          Register(session, from);
+          try { order->RunForASlowCaller(session, session.Sql(sql), limit); } catch (const EngineError& error) {
+            if (error.code() != ErrorCode::ResourceLimit) throw;
+          } catch (const std::exception& error) {
+            throw std::runtime_error(std::string(error.what()) + ", seed " + std::to_string(seed) + ", from " + std::to_string(int(from)) + ": " + sql);
+          }
+        }
+}
+
+// Somebody cancels, a value fails, or the memory runs out at any point. Nothing is left then, and with enough memory the rows are right.
+void AnEndInTheMiddle() {
+  const Small small;
+  const std::string fails = "SELECT text, count(DISTINCT CASE WHEN r = 9000 THEN 9223372036854775807 ELSE r END + 1) AS n FROM rows GROUP BY text";
+  for (const auto from : kAll)
+    for (uint64_t steps = 0; steps < 120; steps += 3) {
+      const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+      order->Seed(steps);
+      {
+        Session session(runtime, 512 << 20);
+        Register(session, from);
+        auto stream = session.Sql(steps % 2 ? kQueries[0] : fails).Stream();
+        order->RunSteps(steps);
+        if (steps % 4) QueryAccess::CancelHandle(stream)();
+        order->RunAll();
+        CHECK(stream.WaitFor(std::chrono::milliseconds(0)));
+        if (!(steps % 2) && !(steps % 4)) {
+          bool failed = false;
+          try { while (stream.Next()) {} } catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+          CHECK(failed);
+        }
+      }
+      order->RunAll();
+      CHECK(!runtime->stats().working_live_bytes);
+    }
+  Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20);
+  one.RegisterTable("rows", Rows());
+  const auto expected = Lines(one.Sql(kQueries[0]).Collect());
+  size_t refused = 0, counted = 0;
+  for (uint64_t limit = 128 << 10; limit < 64 << 20; limit += limit / 7) {
+    const auto [runtime, order] = ChosenOrder::Make({4, 1, uint64_t{1} << 30}, ChosenOrder::Calls::AreSteps);
+    order->Seed(limit);
+    {
+      Session session(runtime, limit);
+      session.RegisterTable("rows", Rows());
+      auto query = QueryAccess::StartCollect(session.Sql(kQueries[0]), {.profile = true});
+      order->RunAll();
+      try {
+        const auto result = query.Finish();
+        CHECK(Lines(result) == expected);
+        counted += CountsPairs(result);
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        ++refused;
+      }
+      order->RunAll();
+    }
+    CHECK(!runtime->stats().working_live_bytes);
+  }
+  CHECK(refused && counted > 5);
+}
+
+void RealThreads() {
+  const Small small;
+  for (const auto& sql : kQueries) {
+    Session one(MakeTestRuntime({1, 1, uint64_t{1} << 30}), 512 << 20), many(MakeTestRuntime({6, 1, uint64_t{1} << 30}), 512 << 20);
+    for (auto* session : {&one, &many}) session->RegisterTable("rows", Rows());
+    const auto ordered = "SELECT * FROM (" + sql + ") AS q ORDER BY ALL";
+    if (sql.find("LIMIT") != std::string::npos) continue;  // Several groups tie.
+    const auto expected = Lines(one.Sql(ordered).Collect());
+    for (int i = 0; i < 10; ++i) CHECK(Lines(many.Sql(ordered).Collect()) == expected);
+  }
+}
+}  // namespace
+
+int main() try {
+#ifdef QUIXOTE_TEST_PARQUET
+  const auto folder = MakeTestDirectory("quixote-pair-counts");
+  file = (folder / "rows.parquet").string();
+  {
+    Session session(Runtime::Make({.cpu_threads = 1}));
+    WriteParquet(session.FromTable(Rows()), file, {.row_group_rows = 1200, .page_rows = kBatchRows});
+  }
+#endif
+  RUN(EveryKindOfKeyAndValue());
+  RUN(ManyKeysAfterAll());
+  RUN(WhenItIsUsed());
+  RUN(NobodyIsForgotten());
+  RUN(AnEndInTheMiddle());
+  RUN(RealThreads());
+#ifdef QUIXOTE_TEST_PARQUET
+  CHECK(std::filesystem::remove(file) && std::filesystem::remove(folder));
+#endif
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

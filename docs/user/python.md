@@ -75,6 +75,9 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Use `with_columns(total=qe.col("fare") + qe.col("tip"))` to keep all columns and add one.
   If there is a column of this name already, the new one takes its place. `drop("tip")`
   leaves a column out.
+- If a loop computes each step from the one before it, as in `total * rate + total`, give each step
+  a `with_columns()` of its own. In a single expression every such step doubles the time to plan
+  the query, and after 18 of them it raises `ResourceLimitError`.
 - Use `qe.count_rows()` to count rows, and `head()` for the first five.
   `qe.col("fare").between(10, 20)` includes both ends.
 - Sort by names, with `descending=True` for all of them or a list such as `descending=[True, False]`.
@@ -126,6 +129,10 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   or `stream()` to read results, or `collect().rows()` for
   [Python values](#read-rows-as-python-values). Use `sink_parquet(path)` or
   `write_parquet(path)` to write them to a file.
+- Print a collected `Result` to look at it. `print(result)` shows its first ten rows under
+  the names and types of the columns, and how many rows there are. Long values are cut, and so
+  are the columns that do not fit on a line of 120 characters. `repr(result)` is the same text,
+  so a log that has the result in it has data of these rows, too.
 - Convert a collected `Result` with `result.to_arrow()` or `result.to_polars()`
   (or pass it directly to `pa.table(result)` or `polars.DataFrame(result)`).
   Neither PyArrow nor Polars is required unless you call those helpers.

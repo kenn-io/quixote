@@ -234,7 +234,8 @@ std::vector<Case> Cases() {
 }
 
 // Where a number stands in an unbroken row of them follows from the number, so a join of such keys needs no index and no copy of them, whether the
-// next step wants another column of their table or not. But if it does not and a scan reads the left side, the scan gets all keys and settles the join.
+// next step wants another column of their table or not. But if it does not and the left side is a scan that tests keys, the scan gets all of them and
+// settles the join. Below a LIMIT it does not test them, and neither if the key is computed.
 void NumbersInOrder(const Files& files) {
   const Session session(Runtime::Make({1, 1, 64 << 20}), 32 << 20);
   const auto table = [&](const std::string& sql) { return session.FromTable(session.Sql(sql).Collect()); };
@@ -251,11 +252,17 @@ void NumbersInOrder(const Files& files) {
   for (const auto& [type, rows] : {std::pair(Inner, 63), {Left, 100}}) CHECK(peak(few, in_order, type, "u", rows) <= peak(few, in_order, type, "v", rows));
   const auto scan = ScanParquet(session, files.Path("all"));
   CHECK(peak(scan, in_order, Inner, "u", 5000) <= peak(scan, shuffled, Inner, "u", 5000));
+  const auto many = table("SELECT i + 1000 AS k, i % 7 AS v FROM generate_series(0, 99999) AS g(i)");
+  const auto mixed = table("SELECT i * 7 % 100000 + 1000 AS k, i % 7 AS v FROM generate_series(0, 99999) AS g(i)");
+  for (const auto& left : {scan.Limit(100), scan.Select({Col("k").Add(Lit(int64_t{0})).Alias("k"), Col("u")})}) {
+    const auto found = left.Join(many, {"k"}, {"k"}, Inner).Collect().num_rows();
+    CHECK(peak(left, many, Inner, "u", found) < peak(left, mixed, Inner, "u", found) / 2);
+  }
   // The third of three batches shows that the row is broken: one number is there twice, in place of the one before it or beside it, or one is
   // missing or NULL. Then the join needs the keys of the first two after all.
-  struct Broken { std::string key; uint64_t inner, left; };
-  for (const auto& [key, inner_rows, left_rows] : std::vector<Broken>{{"i", 3000, 3000}, {"CASE i WHEN 2500 THEN 2501 ELSE i END", 3000, 3001}, {"i - i // 2500", 3000, 3001},
-                                                                      {"i + i // 2500", 2999, 3000}, {"CASE WHEN i <> 2500 THEN i END", 2999, 3000}}) {
+  struct Broken { std::string key; uint64_t inner, left, right; };
+  for (const auto& [key, inner_rows, left_rows, right_rows] : std::vector<Broken>{
+           {"i", 3000, 3000, 3000}, {"CASE i WHEN 2500 THEN 2501 ELSE i END", 3000, 3001, 3000}, {"i - i // 2500", 3000, 3001, 3000}, {"i + i // 2500", 2999, 3000, 3000}, {"CASE WHEN i <> 2500 THEN i END", 2999, 3000, 3000}}) {
     std::vector<Batch> batches;
     for (const int64_t first : {0, 1000, 2000}) {
       const auto part = session.Sql(Series(key + " AS k", first + 1000, first)).Collect();
@@ -266,8 +273,12 @@ void NumbersInOrder(const Files& files) {
       const Session other(Runtime::Make({workers, 1, 64 << 20}), 32 << 20);
       const auto left = other.Sql(Series("i AS k, i AS u", 3000)), right = other.FromTable(Table::FromBatches(batches[0].schema(), batches));
       for (const auto type : {Inner, Left, Right, Full}) {
-        const auto rows = left.Join(right, {"k"}, {"k"}, type).Select({Col("u")}).Filter(Col("u").IsNotNull()).Collect().num_rows();
-        if (rows != (type == Inner || type == Right ? inner_rows : left_rows)) throw std::runtime_error(key + ": " + std::to_string(rows) + " rows");
+        // A row of the right side without a partner has no u.
+        const auto join = left.Join(right, {"k"}, {"k"}, type).Select({Col("u")});
+        const auto rows = join.Collect().num_rows(), with_left = join.Filter(Col("u").IsNotNull()).Collect().num_rows();
+        const auto expected = type == Inner ? inner_rows : type == Left ? left_rows : type == Right ? right_rows : left_rows + right_rows - inner_rows;
+        if (rows != expected || with_left != (type == Inner || type == Right ? inner_rows : left_rows))
+          throw std::runtime_error(key + ": " + std::to_string(rows) + " rows, " + std::to_string(with_left) + " with a left one");
       }
     }
   }

@@ -5414,6 +5414,7 @@ void PartitionedGroupsHandedToSpill(bool text_aggregate) {
 }
 
 int main(int argc, char** argv) {
+  quixote::detail::PrepareMergeHooks().all_begin = true;  // These tests say which context gets which rows, or count on tables in all of them.
   try {
     // Registered separately so the sanitizer run keeps each test within its timeout.
     if (argc > 1 && std::string_view(argv[1]) == "distinct-failures") {

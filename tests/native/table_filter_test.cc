@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// A filter over a table in memory takes its rows without a lock. It puts the few rows that it leaves of each batch together before it
-// hands them on. Here the steps run in many orders, and the batches have all sizes.
+// A stage that only filters a table in memory, or takes columns of it, takes its rows without a lock. It puts small batches, such as the
+// few rows that a filter leaves of each, together before it hands them on. Here the steps run in many orders, and the batches have all sizes.
 #include <algorithm>
 #include <functional>
 #include <iostream>
@@ -106,7 +106,7 @@ void EachRowOnce() {
   const auto table = Numbered({0, 1, 3, 250, 0, 0, 2500, 40, 40, 40, 1, 0});
   struct Filter { std::string sql; std::function<bool(int64_t)> keeps; };
   for (const uint64_t step : {100, 4000})
-    for (const auto& [sql, keeps] : std::vector<Filter>{{"k % 50 = 3", [](int64_t k) { return k % 50 == 3; }}, {"k < 0", [](int64_t) { return false; }},
+    for (const auto& [sql, keeps] : std::vector<Filter>{{"", [](int64_t) { return true; }}, {"k % 50 = 3", [](int64_t k) { return k % 50 == 3; }}, {"k < 0", [](int64_t) { return false; }},
              {"k >= 0", [](int64_t) { return true; }}, {"k BETWEEN 200 AND 2700", [](int64_t k) { return k >= 200 && k <= 2700; }},
              {"k >= (SELECT max(id) FROM z)", [](int64_t k) { return k >= 4; }}}) {
       std::vector<std::string> wanted;
@@ -116,7 +116,7 @@ void EachRowOnce() {
       ForEachOrder(sql, [&](size_t contexts, uint64_t seed) {
         const StepRows rows(step);
         Fixture f(contexts, seed, table);
-        const auto got = f.Run("SELECT k, s, n, count(*) FROM t JOIN z ON k % 5 = id WHERE " + sql + " GROUP BY ALL").first;
+        const auto got = f.Run("SELECT k, s, n, count(*) FROM t JOIN z ON k % 5 = id" + (sql.empty() ? "" : " WHERE " + sql) + " GROUP BY ALL").first;
         if (got != wanted) std::cerr << got.size() << " rows, and not " << wanted.size() << ": " << (got.empty() ? "" : got.front()) << "\n";
         CHECK(got == wanted);
       }, 2);
@@ -134,6 +134,13 @@ void FewRowsGoOnTogether() {
       // Each context hands on one batch first, then two together, then four.
       CHECK(batches < 30);
     });
+  // The table has small batches itself.
+  ForEachOrder("no condition", [&](size_t contexts, uint64_t seed) {
+    const StepRows rows(100);
+    Fixture f(contexts, seed, table);
+    const auto [got, batches] = f.Run("SELECT k, n, count(*) FROM t JOIN z ON k % 5 = id GROUP BY ALL");
+    CHECK(got.size() == 6000 && batches < 30);
+  });
 }
 
 // One context fails. Until the runtime hears of that, all others go on, as far as they can. The filter must not end then, or the
@@ -172,29 +179,31 @@ void AnErrorIsNotTheEnd() {
 // The caller takes rows only when all threads sleep. Nobody may sleep beside work then, and no row may be lost on the way.
 void ASlowCaller() {
   const auto table = Numbered(std::vector<int64_t>(40, 100));
-  for (const auto& [filter, count] : std::vector<std::pair<std::string, uint64_t>>{{"k % 50 < 2", 160}, {"k % 2 = 0", 2000}, {"k >= 0", 4000}})
+  for (const auto& [filter, count] : std::vector<std::pair<std::string, uint64_t>>{{" WHERE k % 50 < 2", 160}, {" WHERE k % 2 = 0", 2000}, {" WHERE k >= 0", 4000}, {"", 4000}})
     ForEachOrder(filter, [&](size_t contexts, uint64_t seed) {
       const StepRows rows(100);
       Fixture f(contexts, seed, table);
-      CHECK(f.order.RunForASlowCaller(f.session, f.session.Sql("SELECT k, n, count(*) FROM t JOIN z ON k % 5 = id WHERE " + filter + " GROUP BY ALL"), kMemory) == count);
+      CHECK(f.order.RunForASlowCaller(f.session, f.session.Sql("SELECT k, n, count(*) FROM t JOIN z ON k % 5 = id" + filter + " GROUP BY ALL"), kMemory) == count);
     });
 }
 
 void AnEarlyEnd() {
   const auto table = Numbered(std::vector<int64_t>(40, 100));
-  const std::string sql = "SELECT k, n, count(*) FROM t JOIN z ON k % 5 = id WHERE k % 50 < 2 GROUP BY ALL";
-  ForEachOrder("an early end", [&](size_t contexts, uint64_t seed) {
-    const StepRows rows(100);
-    Fixture f(contexts, seed, table);
-    CHECK(f.Run(sql + " LIMIT 3").first.size() == 3);
-    {
-      const auto stream = f.session.Sql(sql).Stream();
-      f.order.RunSteps(3 + 2 * seed);
-      QueryAccess::CancelHandle(stream)();
-      f.order.RunAll();
-    }
-    CHECK(f.Run(sql).first.size() == 160);
-  });
+  for (const auto& [filter, count] : std::vector<std::pair<std::string, uint64_t>>{{" WHERE k % 50 < 2", 160}, {"", 4000}}) {
+    const auto sql = "SELECT k, n, count(*) FROM t JOIN z ON k % 5 = id" + filter + " GROUP BY ALL";
+    ForEachOrder("an early end" + filter, [&](size_t contexts, uint64_t seed) {
+      const StepRows rows(100);
+      Fixture f(contexts, seed, table);
+      CHECK(f.Run(sql + " LIMIT 3").first.size() == 3);
+      {
+        const auto stream = f.session.Sql(sql).Stream();
+        f.order.RunSteps(3 + 2 * seed);
+        QueryAccess::CancelHandle(stream)();
+        f.order.RunAll();
+      }
+      CHECK(f.Run(sql).first.size() == count);
+    });
+  }
 }
 
 // The texts that pass in one step would take more than the memory of the query. So the stage takes one batch after the other here.
@@ -219,6 +228,7 @@ void BatchesWithoutBuffers() {
         const StepRows rows(step);
         Fixture f(contexts, seed, Table::FromBatches(some.schema(), batches));
         const auto copies = std::ranges::count_if(batches, [](const Batch& batch) { return batch.num_rows() > 0; });
+        CHECK(f.Run("SELECT count(*), count(s), sum(n) FROM t JOIN z ON k % 5 = id").first == std::vector<std::string>{copies ? std::to_string(1000 * copies) + " | " + std::to_string(857 * copies) + " | " + std::to_string(20000 * copies) : "0 | 0 | NULL"});
         const auto got = f.Run("SELECT s, n, count(*) FROM t JOIN z ON k % 5 = id WHERE k IN (3, 23) AND s IS DISTINCT FROM 'text 1' GROUP BY ALL").first;
         // The text of row 23 is missing.
         CHECK(got == (copies ? std::vector<std::string>{"'text 3' | 30 | " + std::to_string(copies), "NULL | 30 | " + std::to_string(copies)} : std::vector<std::string>{}));

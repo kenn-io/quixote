@@ -2,12 +2,14 @@
 // What the planner makes of a statement, seen in EXPLAIN and in the number of rows that each join keeps in memory. The
 // answers are in tests/sql, where most of these statements are again: subqueries/reused_groups, subqueries/settled_conditions,
 // aggregates/ranked_groups and joins/selective_groups.
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "filter_pushdown.h"
 #include "plans.h"
 #include "quixote/parquet.h"
 #include "run_test.h"
@@ -176,6 +178,49 @@ void ASiteRestrictsBothSidesOfAJoin(const std::shared_ptr<Runtime>& runtime) {
   Check(session, {{sql + "1", {}, {{1, 1, 2, 2}}, {}, 4}, {sql + "7", {}, {{0, 0, 0, 0}}, {}, 4}});
 }
 
+// A condition on a column also holds for what the join compares it with. A grouping on that side then gets fewer rows, in whatever order the tables
+// are joined. A scan gets no such condition: it learns from the join which keys there are.
+void ConditionsReachGroupings(const std::shared_ptr<Runtime>& runtime) {
+  Session session(runtime, 128 << 20);
+  Run(session, {"CREATE TABLE b AS SELECT range AS k, range % 10 AS x, range % 10 AS y, (range % 10)::DOUBLE AS f, 'n' || range % 10 AS s FROM range(1000)",
+                "CREATE TABLE c AS SELECT range * 7 % 1000 AS k, range % 50 AS e FROM range(1000)",
+                "CREATE TABLE e AS SELECT range AS e, range % 10 AS x, (range % 10)::INTEGER AS i, (range % 10)::DOUBLE AS f, 'n' || range % 10 AS s FROM range(50)"});
+  const std::string groups = "(SELECT k, x, f, s, max(y) AS y FROM b GROUP BY k, x, f, s) AS g";
+  const auto below = [&](const std::string& from, const std::string& where, int times) {
+    Check(session, {{"SELECT count(*) AS n FROM " + from + " WHERE " + where, {{"] -> filter", times}}}});
+  };
+  const std::string three = "c JOIN e ON c.e = e.e JOIN " + groups + " ON c.k = g.k AND ";
+  for (const std::string where : {"e.x < 3", "e.x = 3", "3 > e.x", "e.x IN (1, 2)", "e.x BETWEEN 1 AND 2", "e.x = 1 OR e.x > 7", "e.x % 2 = 1", "e.x IS NOT NULL AND e.x <> 4"}) below(three + "e.x = g.x", where, 1);
+  below(three + "g.x = e.x", "e.x < 3", 1);
+  below(three + "e.s = g.s", "e.s < 'n3'", 1);
+  below("e JOIN " + groups + " ON e.x = g.x", "e.x < 3", 1);
+  below("e, " + groups, "e.x < 3 AND e.x = g.x", 1);
+  below("e JOIN (SELECT DISTINCT k, x FROM b) AS g ON e.x = g.x", "e.x < 3", 1);
+  // By way of another table, and for two groupings.
+  below("e JOIN c ON e.x = c.e JOIN " + groups + " ON c.e = g.x", "e.x < 3", 1);
+  below("e JOIN " + groups + " ON e.x = g.x JOIN (SELECT DISTINCT x FROM b) AS h ON g.x = h.x", "e.x < 3", 2);
+  // It is there already, or is none for this side alone.
+  below(three + "e.x = g.x", "e.x < 3 AND g.x < 3", 1);
+  for (const std::string where : {"e.x < e.i", "e.e < 3", "e.x < g.y", "c.k < e.x"}) below(three + "e.x = g.x", where, 0);
+  // Equal numbers can differ, another type can have other values, and NULL is not equal to NULL elsewhere.
+  below(three + "e.f = g.f", "e.f < 3", 0);
+  below(three + "e.i = g.x", "e.i < 3", 0);
+  below(three + "e.x IS NOT DISTINCT FROM g.x", "e.x < 3", 0);
+  below(three + "e.x <= g.x", "e.x < 3", 0);
+  // It can fail, or makes a text for each row.
+  below(three + "e.x = g.x", "10 // e.x > 2", 0);
+  below(three + "e.s = g.s", "upper(e.s) < 'N3'", 0);
+  // Below the grouping, the condition leaves 300 of the 1,000 rows of b.
+  const auto usual = detail::RowsWorthFiltering().exchange(1);
+  const auto profile = *session.Sql("SELECT count(*) AS n FROM " + three + "e.x = g.x WHERE e.x < 3").Collect({.profile = true}).profile();
+  detail::RowsWorthFiltering() = usual;
+  const auto grouped = std::ranges::find(profile.operators, "GroupBy", &OperatorProfile::name);
+  CHECK(grouped != profile.operators.end() && grouped->rows_in == 300);
+  // The rows of a join without matches are there as well.
+  below("e LEFT JOIN " + groups + " ON e.x = g.x", "e.x < 3", 0);
+  below("e JOIN b ON e.x = b.x", "e.x < 3", 0);
+}
+
 // A join keeps the smaller table in memory, whichever comes first, also if its condition can fail: it is tested on the same pairs in either order.
 void TheOrderOfTheTablesDoesNotMatter(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime, 128 << 20);
@@ -222,6 +267,8 @@ void EventsNearAFewTimes(const std::shared_ptr<Runtime>& runtime, const std::str
            {file, {5000}}, {"(SELECT f.* FROM " + file + " JOIN (SELECT * FROM few WHERE id < 15) g ON g.id = f.id) f", {15, 5000}},
            {"(SELECT * FROM " + file + " WHERE id IN (SELECT id FROM few WHERE id < 15)) f", {15, 5000}}})
     Check(session, {{"SELECT count(*) AS n FROM " + from + " JOIN many_file m " + both, {}, built, {}, {}, {{"259"}}}});
+  // A time to which an interval is added can leave its type, too, but no data has such a time. So the smaller side stays in memory.
+  Check(session, {{"SELECT count(*) AS n FROM (SELECT * FROM few_file WHERE id <> 7 AND ts < ts + INTERVAL 5 HOUR) f JOIN many_file m " + both, {}, {{19}}, {}, {}, {{"259"}}}});
   Check(session, {{"SELECT count(*) AS n FROM few_file f JOIN many_file m " + both + " AND f.n * 2 - f.n * 2 = m.id - m.id", {}, {{5000}}, {}, {}, {{"259"}}}});
   // A file with statistics and a series say what their numbers are. If none of them can overflow, the smaller side stays in memory. The series is as
   // long as the table `few`, but its times come as seconds.
@@ -338,6 +385,7 @@ int main() {
   RUN(ConditionsMoveIntoLateral(runtime));
   RUN(LateralThatReadsNothingOutside(runtime));
   RUN(ASiteRestrictsBothSidesOfAJoin(runtime));
+  RUN(ConditionsReachGroupings(runtime));
   RUN(TheOrderOfTheTablesDoesNotMatter(runtime));
   RUN(EventsNearAFewTimes(runtime, dir.generic_string()));
   RUN(SelectiveGroupsAreBuilt(runtime, dir.generic_string()));

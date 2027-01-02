@@ -25,7 +25,10 @@ InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState&
 InvokeResult SeriesProbe::Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
   auto available = available_.load(std::memory_order_relaxed);
   do {
-    if (!available) return Collect(query, right, output, built);
+    if (!available) {
+      const auto* pieces = left_first_ ? left_first_->pieces() : nullptr;
+      return pieces ? Sift(*pieces, query, right, output, built) : Collect(query, right, output, built);
+    }
   } while (!available_.compare_exchange_weak(available, available - 1, std::memory_order_acquire, std::memory_order_relaxed));
   {
     ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
@@ -71,6 +74,65 @@ bool SeriesProbe::Spill(QueryState& query, bool ordered) {
   return true;
 }
 
+bool SeriesProbe::AppendArrived(QueryState& query) {
+  std::ranges::sort(arrived_, {}, [](const auto& batch) { return batch.first; });
+  for (auto& [place, batch] : arrived_) {
+    TryIndex([&] { index_->Append(budget_, *batch); });
+    if (!failed_) batch.reset();  // The index may have made a wider copy.
+    if ((failed_ || ShortOfMemory()) && Spill(query, true)) return false;
+  }
+  arrived_.clear();
+  return true;
+}
+
+// Several contexts take rows and leave out those that no left row takes. The last one to come back gives the others to the index.
+InvokeResult SeriesProbe::Sift(const PieceFilter& pieces, QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
+  bool wake = false, any = false, last = false, finished = false;
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
+    while (!last) {
+      std::optional<Batch> batch;
+      uint64_t place = 0;
+      {
+        std::lock_guard in(right.mutex);
+        if (sifted_) break;
+        if (!enough_) batch = right.TakeBatch(&wake, &place);
+        finished = !batch && !enough_ && right.finished;
+        if (batch) {
+          if (right.ordered_output) place = taken_;
+          ++taken_, ++out_;
+        } else {
+          last = sifted_ = !out_ && (finished || enough_);
+          break;
+        }
+      }
+      any = true;
+      bool full = false;
+      try {
+        if (auto some = pieces.Select(budget_, resource_, plan_.right.plan->schema, plan_.right_keys, plan_.asof->right_time, *batch)) batch = std::move(some);
+      } catch (const EngineError& error) {
+        // The batch stays as it is.
+        if (error.code() != ErrorCode::ResourceLimit) throw;
+        full = true;
+      }
+      full = CanSpill() && (full || ShortOfMemory());
+      if (output.op) output.op->BuildInput(batch->num_rows());
+      std::lock_guard in(right.mutex);
+      if (batch->num_rows()) arrived_.emplace_back(place, std::move(*batch));
+      --out_;
+      enough_ |= full;
+    }
+    if (last && !finished) {
+      std::ranges::sort(arrived_, {}, [](const auto& batch) { return batch.first; });
+      if (Spill(query, right.ordered_output)) return InvokeResult::Ready;
+    }
+    if (last && !AppendArrived(query)) return InvokeResult::Ready;
+  }
+  if (last) return Advance(query, output, built);
+  if (wake) query.Wake();
+  return any ? InvokeResult::Ready : InvokeResult::Waiting;
+}
+
 // One context at a time takes rows. The index gets them in their order, at the end if they do not come in it.
 InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
   // Whoever clears the flag has the index to itself. After an error it stays cleared, because the index
@@ -94,15 +156,7 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
       if (!right.ordered_output || failed_) arrived_.emplace_back(place, std::move(*batch));
       if ((failed_ || ShortOfMemory()) && Spill(query, right.ordered_output)) return InvokeResult::Ready;
     }
-    if (finished && !arrived_.empty()) {
-      std::ranges::sort(arrived_, {}, [](const auto& batch) { return batch.first; });
-      for (auto& [place, batch] : arrived_) {
-        TryIndex([&] { index_->Append(budget_, *batch); });
-        if (!failed_) batch.reset();  // The index may have made a wider copy.
-        if ((failed_ || ShortOfMemory()) && Spill(query, true)) return InvokeResult::Ready;
-      }
-      arrived_.clear();
-    }
+    if (finished && !AppendArrived(query)) return InvokeResult::Ready;
   }
   if (finished) return Advance(query, output, built);
   collecting_.store(true, std::memory_order_release);

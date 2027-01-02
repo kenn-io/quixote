@@ -145,6 +145,7 @@ struct NumericPartitionTestHooks {
   std::atomic<size_t> numeric_activations{0};
   std::atomic<size_t> input_flushes{0};
   std::atomic<size_t> buffered_disk_fallbacks{0};
+  std::atomic<size_t> first_set_files{0}, last_set_files{0};  // what the sets of distinct aggregates were divided into when they first went to disk
 };
 NumericPartitionTestHooks& NumericPartitionHooks();
 
@@ -152,6 +153,11 @@ NumericPartitionTestHooks& NumericPartitionHooks();
 struct PrepareMergeTestHooks {
   std::atomic<size_t> serial_headroom_spills{0};
   std::atomic<size_t> parallel_headroom_spills{0};
+  std::atomic<size_t> tables{0};  // How many contexts had groups, in the last merge.
+  std::atomic<size_t> empty_sources{0};  // How many without groups have come to a merge of all contexts.
+  std::atomic<size_t> places{0};  // How many contexts could group at the same time, in the end, if that began with one.
+  // All contexts begin a table, however little memory there is. For tests that say which of them gets which rows.
+  std::atomic<bool> all_begin{false};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
 // Counts the frames of groups that other contexts than the first one have written to disk.
@@ -684,6 +690,8 @@ struct GroupContext {
   uint32_t settled = 0;
   uint32_t batches = 0;
   uint64_t input_rows = 0;
+  // The rows that this context has read since then, before any filter. All contexts count them once they are in its groups.
+  uint64_t new_read = 0;
   // For the GroupCensus: the groups that it has, the rows that this context has read
   // since, before any filter, and those that were left to group.
   size_t counted = 0;
@@ -693,6 +701,10 @@ struct GroupContext {
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
   bool bitmap = false;
   size_t pairs_seen = 0;  // See Pipeline::HasFewKeys.
+  bool takes_part = false;  // Whether this context has one of the places for those that group. See Pipeline::MayGroup.
+  // See Pipeline::ExpectTable: the rows that it has grouped, its groups and their bytes, and how many keys there seem to be in all.
+  uint64_t grouped_rows = 0, table_groups = 0, table_bytes = 0;
+  double keys = 0;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -705,6 +717,8 @@ struct GroupContext {
     input_rows = 0;
     counted = 0;
     read_rows = kept_rows = 0;
+    grouped_rows = table_groups = table_bytes = 0;
+    keys = 0;
     bitmap = false;
   }
 };

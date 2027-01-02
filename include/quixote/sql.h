@@ -30,6 +30,39 @@ struct CatalogEntry {
   Schema table_schema;
 };
 
+// EXPERIMENTAL: FunctionKind, FunctionOrigin, FunctionParameter and FunctionInfo can still change.
+enum class FunctionKind : uint8_t { Scalar, Aggregate, Window, Table };
+
+enum class FunctionOrigin : uint8_t { Builtin, Registered };
+
+struct FunctionParameter {
+  std::string name;
+  // Concrete Quixote type name from Type::ToString() (such as "int64", "utf8", "date32")
+  // or one of the fixed generic type names for polymorphic built-ins:
+  //   any, numeric, integer, float, text, binary, temporal, interval, list, struct, map, lambda
+  std::string type;
+  bool optional = false;
+};
+
+// One signature of a callable SQL function returned by Session::ListFunctions().
+// Several entries with the same name represent overloads. Entries are ordered by
+// ASCII case-folded name, then kind (Scalar, Aggregate, Window, Table), then
+// declaration or registration order.
+struct FunctionInfo {
+  std::string name;
+  FunctionKind kind = FunctionKind::Scalar;
+  FunctionOrigin origin = FunctionOrigin::Builtin;
+  std::vector<FunctionParameter> parameters;
+  // Non-empty when repeated arguments are accepted (trailing, or before a
+  // trailing flag such as list_zip's truncate_longest); uses the same concrete
+  // or generic type names as FunctionParameter::type.
+  std::optional<std::string> varargs{};
+  // Empty for table functions.
+  std::optional<std::string> return_type{};
+  std::optional<std::string> description{};
+  std::vector<std::string> examples{};
+};
+
 // The name of a table in a host's catalog, spelled as in the statement. Valid during the call that gets it.
 struct TableName {
   std::string_view schema, table;
