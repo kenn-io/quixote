@@ -113,7 +113,8 @@ Each change was measured against the code right before it, mostly on workstation
   not 53 ms from files, and 19 and not 37 ms in memory. The idea is from [@chicagobuss](https://github.com/chicagobuss) (#1757).
 - **On a Mac,** files that pandas wrote take up to 13 % less time if they are in memory, and a query over 1,000 small files 20 to 27 % less (#1732).
 - **The first start after a boot,** or in a new container, takes 11 to 16 % less time with the packages for Linux. They read half as much of the library
-  from the disk (#1699). On a machine with 64 cores, each start is a millisecond faster (#1663).
+  from the disk (#1699). For the new program on Linux, the same order of its code saves 22 to 27 %: a query over four small files takes 165 and not 226 ms
+  (#1743). On a machine with 64 cores, each start is a millisecond faster (#1663).
 - **Small registered tables with categories** take only as many threads as they have work for. A `GROUP BY` over 100,000 rows takes 0.5 and not 0.8 ms with
   32 threads (#1688).
 
