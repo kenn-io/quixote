@@ -389,13 +389,17 @@ void RareCases(Chosen& chosen, const std::filesystem::path& disk) {
     CHECK(once.failed * 5 < once.runs);  // It was more than a third.
     const auto late = usual.asked * 9 / 10;  // While rows go out.
     CHECK(!sort.Run(kib << 10, disk, {late, 3}).failed && sort.Run(kib << 10, disk, {late, SIZE_MAX}).failed);
-    // The list of the batches of a table grows while rows go out. These are so few requests that a sample misses them, but nothing else
-    // asks for 31 or 63 places.
-    if (collect) for (const size_t places : {31, 63}) {
-      const uint64_t bytes = places * sizeof(Batch);
-      const auto got = sort.Run(kib << 10, disk, {.first = 1, .times = 1, .bytes = bytes, .most = bytes});
-      CHECK(got.asked && !got.failed);
+    // The list of the batches of a table grows while rows go out. These are so few requests that a sample misses them. Something else can ask
+    // for as many bytes, but before that. So it is the last request of such a size.
+    size_t grown = 0;
+    if (collect) for (const size_t places : {15, 31, 63}) {
+      Refused list{.bytes = places * sizeof(Batch), .most = places * sizeof(Batch)};
+      list.first = sort.Run(kib << 10, disk, list).asked, list.times = 1;
+      if (!list.first) continue;
+      ++grown;
+      CHECK(!sort.Run(kib << 10, disk, list).failed);
     }
+    CHECK(!collect || grown);
     tally.runs += once.runs, tally.failed += once.failed, tally.wrote += once.wrote;
   }
   // Batches without rows make no difference, also if the sort takes several at once. It must not note them.
