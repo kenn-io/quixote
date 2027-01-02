@@ -1,0 +1,54 @@
+# Keys of these types are whole numbers of 64 bits at most, and a join looks them up as such. Each expression gives another key for each i,
+# so a join by the keys finds the pairs that a join by i finds. Row 7 has no key on the left, and row 9 none on the right.
+
+statement ok
+CREATE TABLE numbers AS SELECT range::BIGINT - 40 AS i FROM range(100)
+
+foreach key i "i * 92233720368547758" i::INTEGER i::SMALLINT i::TINYINT (i+40)::UTINYINT (i+65400)::USMALLINT (i+4294967200)::UINTEGER (i+40)::UBIGINT (i+9223372036854775807::DECIMAL(38,0))::UBIGINT (i/4.0)::DECIMAL(4,2) (i/4.0)::DECIMAL(9,2) (i*16666666666666666)::DECIMAL(18,0) (i*16666666666666666/1000.0)::DECIMAL(18,3) (i*9223372036854775807::DECIMAL(38,0))::DECIMAL(38,0) "TIMESTAMP '1970-01-01' + i * INTERVAL '1' HOUR" "DATE '1970-01-01' + i::INTEGER" "(TIMESTAMP '1970-01-01' + (i + 40) * INTERVAL '1' SECOND)::TIME"
+
+# Every third row is on the right, and those of i < 0 twice.
+statement ok
+CREATE OR REPLACE TABLE l AS SELECT i, CASE WHEN i <> 7 THEN ${key} END AS k FROM numbers
+
+statement ok
+CREATE OR REPLACE TABLE r AS SELECT i, CASE WHEN i <> 9 THEN ${key} END AS k FROM numbers WHERE i % 3 = 0 UNION ALL SELECT i, ${key} AS k FROM numbers WHERE i % 3 = 0 AND i < 0
+
+query
+SELECT count(*) AS pairs, sum(l.i)::BIGINT AS l, sum(r.i)::BIGINT AS r, sum(CASE WHEN l.i = r.i THEN 0 ELSE 1 END)::BIGINT AS wrong FROM l JOIN r ON l.k = r.k
+----
+pairs int64  l int64  r int64  wrong int64
+45           15       15       0
+
+query
+SELECT count(*) AS rows, count(r.i) AS found FROM l LEFT JOIN r ON l.k = r.k
+----
+rows int64  found int64
+113         45
+
+query
+SELECT count(*) AS rows, count(l.i) AS l, count(r.i) AS r FROM l FULL JOIN r ON l.k = r.k
+----
+rows int64  l int64  r int64
+114         113      46
+
+query
+SELECT (SELECT count(*) FROM l WHERE EXISTS (SELECT 1 FROM r WHERE r.k = l.k)) AS with_one, (SELECT count(*) FROM l WHERE NOT EXISTS (SELECT 1 FROM r WHERE r.k = l.k)) AS without
+----
+with_one int64  without int64
+32              68
+
+# With a second key that tells half of them apart, and keys in order without a gap.
+query
+SELECT (SELECT count(*) FROM l JOIN r ON l.k = r.k AND l.i % 2 = r.i % 2 AND l.i % 2 = 0) AS two, (SELECT count(*) FROM l JOIN (SELECT k FROM l WHERE i BETWEEN 10 AND 30) AS s ON l.k = s.k) AS in_order
+----
+two int64  in_order int64
+22         21
+
+endloop
+
+# The sides have different types, or different scales.
+query
+SELECT (SELECT count(*) FROM l JOIN r ON l.i::DECIMAL(9,2) = r.i) AS a, (SELECT count(*) FROM l JOIN r ON l.i::DECIMAL(9,2) = r.i::DECIMAL(18,4)) AS b, (SELECT count(*) FROM l JOIN r ON l.i::DECIMAL(9,0) = r.i::DECIMAL(38,2)) AS c, (SELECT count(*) FROM l JOIN r ON (l.i + 40)::UBIGINT = r.i + 40) AS d, (SELECT count(*) FROM l JOIN r ON (l.i / 2.0)::DECIMAL(9,1) = r.i) AS e
+----
+a int64  b int64  c int64  d int64  e int64
+46       46       46       46       22

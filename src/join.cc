@@ -550,18 +550,35 @@ struct KeyRange {
   void Include(int64_t value) { low = std::min(low, value); high = std::max(high, value); }
 };
 
-bool IntegerKey(Type type) {
-  return type == Type::Int32 || type == Type::Date32 || type == Type::Int64;
+// Whether 64 bits hold each value of the type, so that two keys are equal if these are. Both sides of a join have the same
+// type. A UBIGINT from 2^63 on is a negative number then, on both sides.
+bool IntegerKey(const Type& type) {
+  return KeyLanes::Of(type) || type == Type::UInt64 || (type.id() == TypeId::Decimal128 && type.precision() <= 18);
 }
 
-void LoadKey(const Column& col, Type type, uint32_t start, uint32_t n, int64_t* dest) {
-  const auto offset = col.offset + start;
-  if (type == Type::Int64) {
-    std::memcpy(dest, col.values.data() + offset * 8, n * 8);
-  } else {
-    const auto* values = col.values.data() + offset * 4;
-    for (uint32_t i = 0; i < n; ++i) dest[i] = swiss_util::SafeLoadAs<int32_t>(values + 4 * i);
+// The bytes of each key, 4 or 8, if the column has them as signed numbers of that size. Otherwise zero.
+unsigned SignedLanes(const Column& col, const Type& type) {
+  if (type.id() == TypeId::Decimal128) return col.value_width;
+  if (type == Type::UInt64) return 8;
+  const auto lanes = *KeyLanes::Of(type);
+  return lanes.has_sign && lanes.width >= 4 ? lanes.width : 0;
+}
+
+void LoadKey(const Column& col, const Type& type, uint32_t start, uint32_t n, int64_t* dest) {
+  const auto load = [&]<class T>(T, size_t stride) {
+    const auto* values = col.values.data() + (col.offset + start) * stride;
+    for (uint32_t i = 0; i < n; ++i) dest[i] = swiss_util::SafeLoadAs<T>(values + i * stride);
+  };
+  switch (SignedLanes(col, type)) {
+    case 8: std::memcpy(dest, col.values.data() + (col.offset + start) * 8, n * 8); return;
+    case 4: return load(int32_t{}, 4);
+    default: break;
   }
+  if (type.id() == TypeId::Decimal128) return load(int64_t{}, 16);  // The lower half is the whole number.
+  const auto lanes = *KeyLanes::Of(type);
+  if (lanes.width == 4) return load(uint32_t{}, 4);
+  if (lanes.width == 2) return lanes.has_sign ? load(int16_t{}, 2) : load(uint16_t{}, 2);
+  return lanes.has_sign ? load(int8_t{}, 1) : load(uint8_t{}, 1);
 }
 
 // Validate the interior as well as the endpoints. The immutable batch can
@@ -1342,15 +1359,24 @@ class IntegerIndex {
   // that goes for the first one.
   bool ProbeSequence(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start, uint32_t count, Lookup& s) const {
     const auto& col = Columns(batch)[columns.front()];
-    const bool wide = batch.schema().fields[columns.front()].type == Type::Int64;
+    const auto& type = batch.schema().fields[columns.front()].type;
+    auto width = SignedLanes(col, type);
+    const auto* values = col.values.data() + (col.offset + start) * width;
+    std::optional<swiss_util::TempVectorHolder<IntegerLanes>> loaded;
+    if (!width) {
+      auto* const keys = loaded.emplace(&s.workspace, 1).mutable_data()->first.data();
+      LoadKey(col, type, start, count, keys);
+      values = reinterpret_cast<const std::byte*>(keys);
+      width = 8;
+    }
+    const bool wide = width == 8;
     const auto low = wide ? range_.low : std::max<int64_t>(range_.low, INT32_MIN);
     const auto high = wide ? range_.high : std::min<int64_t>(range_.high, INT32_MAX);
     if (low > high) return false;
-    const unsigned width = wide ? 8 : 4;
-    const RangeColumn keys{col.values.data() + col.offset * width,
-                           col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr, col.offset, width, low, high};
+    const RangeColumn keys{values, col.validity.size() ? reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr,
+                           col.offset + start, width, low, high};
     uint64_t any = 0;
-    for (uint32_t i = 0; i < count; i += 64) any |= s.partners[i / 64] = RangeMask(keys, start + i, std::min(64u, count - i));
+    for (uint32_t i = 0; i < count; i += 64) any |= s.partners[i / 64] = RangeMask(keys, i, std::min(64u, count - i));
     if (!any) return false;
     const auto fill = [&]<class T>() {
       for (uint32_t i = 0; i < count; i += 64) {
@@ -1361,15 +1387,15 @@ class IntegerIndex {
           std::fill_n(groups, n, missing);
           continue;
         }
-        const auto* const values = keys.data + size_t(start + i) * sizeof(T);
         for (uint32_t j = 0; j < n; ++j) {
-          const auto place = uint64_t(int64_t(swiss_util::SafeLoadAs<T>(values + j * sizeof(T)))) - uint64_t(range_.low);
+          const auto place = uint64_t(int64_t(swiss_util::SafeLoadAs<T>(values + (i + j) * sizeof(T)))) - uint64_t(range_.low);
           groups[j] = mask >> j & 1 ? static_cast<uint32_t>(place) : missing;
         }
       }
     };
     if (wide) fill.template operator()<int64_t>();
     else fill.template operator()<int32_t>();
+    loaded.reset();
     if (paired_) {
       swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
       auto& lanes = *storage.mutable_data();
@@ -1384,12 +1410,12 @@ class IntegerIndex {
 
   bool ProbeSlots(const Batch& batch, std::size_t column, uint32_t start, uint32_t count, Lookup& s) const {
     const auto& col = Columns(batch)[column];
-    const auto type = batch.schema().fields[column].type;
+    const auto& type = batch.schema().fields[column].type;
     const auto find = [&](const int64_t* keys) { return LookupJoinSlots(slots_, range_.low, std::span(keys, count), s.groups.data()); };
     // Most columns can be read where they are.
     const auto* values = col.values.data() + (col.offset + start) * 8;
     bool any;
-    if (type == Type::Int64 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
+    if (SignedLanes(col, type) == 8 && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) {
       any = find(reinterpret_cast<const int64_t*>(values));
     } else {
       swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
@@ -4687,7 +4713,7 @@ class GraceJoin {
       const auto key_type = schema.fields[filter_key_].type;
       const auto key = [&](uint32_t i) -> int64_t {
         if (key_type == Type::Int64) return Read<int64_t>(col, i);
-        return IntegerKey(key_type) ? Read<int32_t>(col, i) : static_cast<int64_t>(KeyValue(key_type, col, i));
+        return static_cast<int64_t>(KeyValue(key_type, col, i));
       };
       std::array<int64_t, 256> values;
       size_t count = 0;
