@@ -159,6 +159,7 @@ struct NumericPartitionTestHooks {
   std::atomic<size_t> numeric_activations{0};
   std::atomic<size_t> input_flushes{0};
   std::atomic<size_t> buffered_disk_fallbacks{0};
+  std::atomic<size_t> most_replays{0};  // How many contexts have merged groups from disk at the same time, at most.
   std::atomic<size_t> first_set_files{0}, last_set_files{0};  // what the sets of distinct aggregates were divided into when they first went to disk
   std::atomic<size_t> set_writes{0};                          // how often they went there
   std::atomic<size_t> set_reads{0};                           // how many tasks read them back
