@@ -317,9 +317,17 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database,
 }
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
+  std::vector<std::string> formats;
+  {
+    std::lock_guard hooks_lock(hooks_mutex_);
+    for (const auto& [name, hooks] : format_hooks_) {
+      if (hooks.scan) formats.push_back(name);
+    }
+  }
   std::lock_guard lock(admission_);
-  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}};
-  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
+  if (closed_) return {temp, database, EmptyVersion(), EmptyVersion(), {}, {}, {}, {}, {}};
+  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_,
+          std::move(formats)};
 }
 
 std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const { return detail::FindHost(hosts, catalog); }

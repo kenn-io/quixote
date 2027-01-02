@@ -28,6 +28,7 @@
 #include "quixote/error.h"
 #include "task_trace.h"
 #include "temporal.h"
+#include "utf8_check.h"
 
 namespace quixote::detail {
 
@@ -1889,9 +1890,21 @@ void Session::RegisterCatalog(std::string name,
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
 
+namespace {
+void CheckFunctionMetadata(const FunctionMetadata& metadata) {
+  const auto check = [](std::string_view text, const char* field) {
+    if (!detail::ValidUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()))
+      throw EngineError(ErrorCode::Invalid, std::string("function metadata ") + field + " must be valid UTF-8");
+  };
+  if (metadata.description) check(*metadata.description, "description");
+  for (const auto& ex : metadata.examples) check(ex, "example");
+}
+}  // namespace
+
 void Session::RegisterFunction(std::string name, ScalarFunction function) {
   if (function.arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
   if (!function.open) throw EngineError(ErrorCode::Invalid, "missing host function");
+  CheckFunctionMetadata(function.metadata);
   sql::CheckFunctionName(*this, name);
   state_->catalog->RegisterFunction({std::move(function), std::move(name)});
 }
@@ -1903,6 +1916,7 @@ void Session::RegisterAggregate(std::string name, AggregateFunction function) {
   if (any.arguments.empty()) throw EngineError(ErrorCode::Invalid, "an aggregate function needs at least one argument");
   if (!any.create || !any.update || !any.merge || !any.finish)
     throw EngineError(ErrorCode::Invalid, "an aggregate function needs create, update, merge and finish");
+  CheckFunctionMetadata(any.metadata);
   sql::CheckFunctionName(*this, name);
   state_->catalog->RegisterAggregate({std::move(name), std::move(any)});
 }
@@ -1910,6 +1924,7 @@ void Session::RegisterAggregate(std::string name, AggregateFunction function) {
 bool Session::UnregisterAggregate(std::string_view name) { return state_->catalog->UnregisterAggregate(name); }
 
 void Session::RegisterTableFunction(std::string name, TableFunction function) {
+  CheckFunctionMetadata(function.metadata);
   sql::CheckFunctionName(*this, name);
   sql::CheckTableFunction(name, function);
   state_->catalog->RegisterTableFunction({std::move(name), std::move(function)});
@@ -1942,9 +1957,9 @@ std::vector<CatalogEntry> Session::ListTables() const {
 }
 
 std::vector<FunctionInfo> Session::ListFunctions() const {
-  detail::RuntimeAccess::CheckOpen(*this);
-  state_->catalog->CheckOpen();
-  return sql::ListFunctions(state_->catalog->Snapshot());
+  return detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement&) {
+    return sql::ListFunctions(state_->catalog->Snapshot());
+  });
 }
 
 Schema Session::GetTableSchema(std::string_view name) const {

@@ -2224,8 +2224,8 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
         if (!ref.func_args.empty()) Fail(ref.pos, "table function 'quixote_functions' takes no arguments");
         std::vector<ColumnRef> cols;
         const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
-        Query q = RenameToFresh(st, st.session.FromTable(BuildFunctionsTable(st.catalog)),
-                                ref.alias.empty() ? fn : ref.alias, cols, aliases);
+        Query scan = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(MakeFunctionsScan(st.catalog)));
+        Query q = RenameToFresh(st, std::move(scan), ref.alias.empty() ? fn : ref.alias, cols, aliases);
         return {std::move(q), std::move(cols)};
       }
       if (auto series = PlanSeries(st, ref)) return std::move(*series);

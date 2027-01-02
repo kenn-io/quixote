@@ -3,6 +3,7 @@
 #include "sql/functions_catalog.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -18,6 +19,7 @@
 #include "host_function.h"
 #include "memory.h"
 #include "quixote/error.h"
+#include "scan.h"
 #include "table_function.h"
 
 namespace quixote::sql {
@@ -36,7 +38,7 @@ S|ifnull,nvl|value:a,fallback:a|a
 S|nullif|a:a,b:a|a
 S|if,iff|condition:B,then_value:a,else_value:a|a
 S|typeof|value:a|U
-S|grouping|column:a,*a|I
+S|grouping|*a|I
 S|abs,floor,ceil,ceiling|value:n|n
 S|round,trunc|value:n,digits:i?|n
 S|round_even,roundbankers|value:n,digits:i|n
@@ -58,7 +60,7 @@ S|year,month,day,hour,minute,second,dow,dayofweek,weekday,isodow,doy,dayofyear,w
 S|millisecond,microsecond|value:d|I
 S|millisecond,microsecond|value:v|I
 S|epoch|value:d|F
-S|date_part,datepart|unit:t,value:d|n
+S|date_part,datepart,extract|unit:t,value:d|n
 S|date_trunc|unit:t,value:d|d
 S|date_add|value:d,delta:v|d
 S|date_add_days|value:d,days:i|d
@@ -68,7 +70,7 @@ S|dayname,monthname|value:d|U
 S|last_day|value:d|D
 S|strftime|value:d,format:t|U
 S|strftime|format:t,value:d|U
-S|strptime,try_strptime|value:t,format:t|P
+S|strptime,try_strptime|value:t,format:t|d
 S|make_date|year:i,month:i,day:i|D
 S|make_time|hour:i,minute:i,second:n|T
 S|make_timestamp|year:i,month:i,day:i,hour:i,minute:i,second:n|P
@@ -97,6 +99,7 @@ S|split_part|value:t,delimiter:t,index:i|t
 S|left,right,repeat|value:t,count:i|t
 S|lpad,rpad|value:t,length:i,pad:t?|t
 S|strpos,instr|value:t,needle:t|I
+S|position|needle:t,value:t|I
 S|ascii|value:t|3
 S|chr|code:i|U
 S|translate|value:t,from:t,to:t|t
@@ -127,7 +130,10 @@ S|list_slice,array_slice|value:l,start:i,stop:i|l
 S|list_slice,array_slice|value:t,start:i,stop:i|t
 S|list_contains,array_contains,list_has,array_has|list:l,value:a|B
 S|list_position,list_indexof,array_position,array_indexof|list:l,value:a|I
-S|list_zip,array_zip,list_concat,list_cat,array_concat,array_cat|first:l,*l|l
+S|list_concat,list_cat,array_concat,array_cat|first:l,*l|l
+S|list_zip,array_zip|first:l,*l|l
+S|list_zip,array_zip|first:l,truncate_longest:B|l
+S|list_zip,array_zip|first:l,second:l,truncate_longest:B|l
 S|list_prepend,array_prepend|value:a,list:l|l
 S|array_push_front,list_append,array_append,array_push_back|list:l,value:a|l
 S|flatten,list_distinct,array_distinct,list_reverse,array_reverse|value:l|l
@@ -152,22 +158,28 @@ S|map_extract,element_at|value:m,key:a|a
 S|range,generate_series|stop:i|l
 S|range,generate_series|start:i,stop:i,step:i?|l
 S|range,generate_series|start:d,stop:d,step:v|l
-A|count|value:a?|I
+A|count|value:a|I
 A|sum|value:n|n
 A|sum|value:v|v
 A|avg|value:n|F
 A|avg|value:v|v
 A|min,max,any_value,first,last|value:a|a
 A|bool_and,bool_or|value:B|B
-A|stddev,stddev_samp,stddev_pop,var_samp,variance,var_pop,median|value:n|F
+A|stddev,stddev_samp,stddev_pop,var_samp,variance,var_pop|value:n|F
+A|median|value:a|a
 A|bit_and,bit_or,bit_xor|value:i|i
 A|count_if,countif|condition:B|I
 A|arg_max,argmax,max_by,arg_min,argmin,min_by|value:a,ordering:a|a
 A|corr,covar_pop,covar_samp,regr_slope|y:n,x:n|F
 A|regr_count|y:n,x:n|I
-A|quantile,quantile_cont,percentile_cont|value:n,fraction:f|F
-A|quantile_disc,percentile_disc|value:n,fraction:f|n
-A|string_agg,group_concat,listagg|value:t,separator:t?|U
+A|quantile,quantile_disc|value:a,fraction:n|a
+A|quantile_cont|value:n,fraction:n|n
+A|quantile_cont|value:d,fraction:n|d
+A|percentile_cont|fraction:n|n
+A|percentile_cont|fraction:n|d
+A|percentile_disc|fraction:n|a
+A|string_agg,group_concat,listagg|value:t,separator:t?|t
+A|string_agg,group_concat,listagg|value:b,separator:t?|b
 A|list,array_agg|value:a|l
 W|row_number,rank,dense_rank||I
 W|percent_rank,cume_dist||F
@@ -179,7 +191,7 @@ T|quixote_functions||
 T|range,generate_series|stop:i|
 T|range,generate_series|start:i,stop:i,step:i?|
 T|range,generate_series|start:d,stop:d,step:v|
-T|unnest|value:l,*l|
+T|unnest|value:l|
 T|read_parquet|path:t,binary_as_string:B?,union_by_name:B?|
 T|read_parquet|paths:l,binary_as_string:B?,union_by_name:B?|
 T|read_vortex|path:t|
@@ -327,6 +339,10 @@ std::vector<FunctionInfo> ListFunctions(const detail::CatalogSnapshot& snapshot)
       const std::string_view name =
           comma == std::string_view::npos ? names.substr(npos) : names.substr(npos, comma - npos);
       npos = comma == std::string_view::npos ? names.size() : comma + 1;
+      if (kind == FunctionKind::Table && name.starts_with("read_")) {
+        const auto fmt = name.substr(5);
+        if (std::ranges::find(snapshot.enabled_formats, fmt) == snapshot.enabled_formats.end()) continue;
+      }
       FunctionInfo info;
       info.name.assign(name);
       info.kind = kind;
@@ -374,13 +390,15 @@ std::vector<FunctionInfo> ListFunctions(const detail::CatalogSnapshot& snapshot)
   return out;
 }
 
-Table BuildFunctionsTable(const detail::CatalogSnapshot& snapshot) {
+namespace {
+
+constexpr const char* kKindNames[4] = {"scalar", "aggregate", "window", "table"};
+
+Schema FunctionsSchema() {
   static constexpr const char* kColNames[10] = {
       "function_name", "function_type", "origin", "parameters", "parameter_types",
       "optional_parameters", "varargs", "return_type", "description", "examples",
   };
-  static constexpr const char* kKindNames[4] = {"scalar", "aggregate", "window", "table"};
-
   const auto list_utf8 = Type::List(Type::Utf8);
   const auto list_bool = Type::List(Type::Boolean);
   Schema schema;
@@ -389,73 +407,156 @@ Table BuildFunctionsTable(const detail::CatalogSnapshot& snapshot) {
     const Type& t = (i == 3 || i == 4 || i == 9) ? list_utf8 : (i == 5 ? list_bool : Type::Utf8);
     schema.fields.push_back({kColNames[i], t, i >= 6 && i <= 8, {}});
   }
+  return schema;
+}
 
-  const auto funcs = ListFunctions(snapshot);
-  if (funcs.empty()) return Table::FromBatches(std::move(schema), {});
-
-  size_t total_bytes = 64 * 1024;
-  size_t total_params = 0, total_examples = 0;
-  for (const auto& f : funcs) {
-    total_bytes += f.name.size() + 32;
-    if (f.varargs) total_bytes += f.varargs->size();
-    if (f.return_type) total_bytes += f.return_type->size();
-    if (f.description) total_bytes += f.description->size();
-    total_params += f.parameters.size();
-    total_examples += f.examples.size();
-    for (const auto& p : f.parameters) total_bytes += p.name.size() + p.type.size() + 16;
-    for (const auto& ex : f.examples) total_bytes += ex.size() + 8;
-  }
+detail::Column BuildFunctionColumn(const std::shared_ptr<detail::QueryBudget>& budget,
+                                   const Schema& schema, const std::vector<FunctionInfo>& funcs,
+                                   std::span<const size_t> rows, size_t col) {
+  const size_t n = rows.size();
   constexpr size_t kMaxInt32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
-  if (total_params > kMaxInt32 || total_examples > kMaxInt32)
-    throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
-
-  const size_t n = funcs.size();
-  std::vector<TextCell> col_text(n);
-  std::vector<int32_t> param_ends(n + 1), ex_ends(n + 1);
-  std::vector<TextCell> pnames, ptypes, exs;
-  std::vector<uint8_t> popts;
-  pnames.reserve(total_params);
-  ptypes.reserve(total_params);
-  popts.reserve(total_params);
-  exs.reserve(total_examples);
-  for (size_t i = 0; i < n; ++i) {
-    for (const auto& p : funcs[i].parameters) {
-      pnames.push_back(TextCell::Of(p.name));
-      ptypes.push_back(TextCell::Of(p.type));
-      popts.push_back(p.optional ? 1 : 0);
+  if (col == 3 || col == 4 || col == 9) {
+    std::vector<int32_t> ends(n + 1);
+    std::vector<TextCell> items;
+    size_t total = 0;
+    for (size_t r : rows) total += col == 9 ? funcs[r].examples.size() : funcs[r].parameters.size();
+    if (total > kMaxInt32)
+      throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
+    items.reserve(total);
+    for (size_t i = 0; i < n; ++i) {
+      const auto& f = funcs[rows[i]];
+      if (col == 9) {
+        for (const auto& ex : f.examples) items.push_back(TextCell::Of(ex));
+      } else {
+        for (const auto& p : f.parameters) items.push_back(TextCell::Of(col == 3 ? p.name : p.type));
+      }
+      ends[i + 1] = static_cast<int32_t>(items.size());
     }
-    param_ends[i + 1] = static_cast<int32_t>(pnames.size());
-    for (const auto& ex : funcs[i].examples) exs.push_back(TextCell::Of(ex));
-    ex_ends[i + 1] = static_cast<int32_t>(exs.size());
+    return BuildListColumn(budget, schema.fields[col].type, ends, items.size(), BuildUtf8Column(budget, items));
+  }
+  if (col == 5) {
+    std::vector<int32_t> ends(n + 1);
+    size_t total = 0;
+    for (size_t r : rows) total += funcs[r].parameters.size();
+    if (total > kMaxInt32)
+      throw EngineError(ErrorCode::ResourceLimit, "quixote_functions() list column exceeds the 32-bit offset limit");
+    const size_t bitmap = (total + 7) / 8;
+    auto values = detail::MutableBuffer::Allocate(budget, std::max<size_t>(1, bitmap));
+    if (bitmap) std::memset(values.data(), 0, bitmap);
+    auto* bits = reinterpret_cast<uint8_t*>(values.data());
+    size_t bit_idx = 0;
+    for (size_t i = 0; i < n; ++i) {
+      for (const auto& p : funcs[rows[i]].parameters) {
+        if (p.optional) bits[bit_idx >> 3] |= static_cast<uint8_t>(1u << (bit_idx & 7));
+        ++bit_idx;
+      }
+      ends[i + 1] = static_cast<int32_t>(bit_idx);
+    }
+    return BuildListColumn(budget, schema.fields[col].type, ends, total, detail::Column{std::move(values).Freeze()});
+  }
+  std::vector<TextCell> cells(n);
+  for (size_t i = 0; i < n; ++i) {
+    const auto& f = funcs[rows[i]];
+    if (col == 0) cells[i] = TextCell::Of(f.name);
+    else if (col == 1) cells[i] = TextCell::Of(kKindNames[static_cast<uint8_t>(f.kind)]);
+    else if (col == 2) cells[i] = TextCell::Of(f.origin == FunctionOrigin::Builtin ? "builtin" : "registered");
+    else if (col == 6) cells[i] = TextCell::Opt(f.varargs);
+    else if (col == 7) cells[i] = TextCell::Opt(f.return_type);
+    else cells[i] = TextCell::Opt(f.description);
+  }
+  return BuildUtf8Column(budget, cells);
+}
+
+class FunctionsScanState final : public detail::ScanState {
+ public:
+  FunctionsScanState(const Schema& schema, const std::vector<FunctionInfo>& funcs,
+                     std::shared_ptr<detail::QueryBudget> budget, const detail::ScanProjection& projection,
+                     size_t contexts)
+      : schema_(schema), funcs_(funcs), budget_(std::move(budget)),
+        filtering_(projection.filtering), filters_(projection.filters), outputs_(projection.outputs),
+        contexts_(contexts) {}
+
+  detail::ScanResult Next(detail::QueryState&, size_t index, uint64_t max_rows, detail::ScanWork&) override {
+    size_t begin = next_row_.load(std::memory_order_relaxed);
+    size_t count = 0;
+    for (;;) {
+      if (begin >= funcs_.size()) return {detail::ScanStatus::Finished, {}, 0, 0};
+      count = static_cast<size_t>(std::min<uint64_t>(max_rows, funcs_.size() - begin));
+      if (next_row_.compare_exchange_weak(begin, begin + count, std::memory_order_relaxed)) break;
+    }
+    auto& c = contexts_[index];
+    c.begin = begin;
+    c.rows = count;
+    c.indices.resize(count);
+    for (size_t i = 0; i < count; ++i) c.indices[i] = begin + i;
+    const auto& cols = filtering_ ? filters_ : outputs_;
+    c.first.clear();
+    c.first.reserve(cols.size());
+    for (size_t col : cols) c.first.push_back(BuildFunctionColumn(budget_, schema_, funcs_, c.indices, col));
+    return {detail::ScanStatus::Ready, c.first, count, begin};
   }
 
-  const auto budget = std::make_shared<detail::QueryBudget>(
-      std::make_shared<detail::MemoryLedger>(), total_bytes * 4 + 1024 * 1024);
-  auto batch = detail::BuildBatch(budget, schema, n, [&](size_t col) -> detail::Column {
-    if (col == 3) return BuildListColumn(budget, list_utf8, param_ends, pnames.size(), BuildUtf8Column(budget, pnames));
-    if (col == 4) return BuildListColumn(budget, list_utf8, param_ends, ptypes.size(), BuildUtf8Column(budget, ptypes));
-    if (col == 5) {
-      const size_t bitmap = (popts.size() + 7) / 8;
-      auto values = detail::MutableBuffer::Allocate(budget, std::max<size_t>(1, bitmap));
-      if (bitmap) std::memset(values.data(), 0, bitmap);
-      auto* bits = reinterpret_cast<uint8_t*>(values.data());
-      for (size_t i = 0; i < popts.size(); ++i)
-        if (popts[i]) bits[i >> 3] |= static_cast<uint8_t>(1u << (i & 7));
-      return BuildListColumn(budget, list_bool, param_ends, popts.size(), detail::Column{std::move(values).Freeze()});
+  std::optional<std::span<const detail::Column>> BorrowOutput(size_t index, uint32_t) override {
+    auto& c = contexts_[index];
+    if (!filtering_) return std::span<const detail::Column>(c.first);
+    c.out.clear();
+    c.out.reserve(outputs_.size());
+    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, c.indices, col));
+    return std::span<const detail::Column>(c.out);
+  }
+
+  detail::ScanOutput Hydrate(size_t index, uint32_t, std::span<const uint32_t> selection) override {
+    auto& c = contexts_[index];
+    if (selection.empty()) {
+      c.out.assign(outputs_.size(), detail::Column{});
+      return {c.out, true};
     }
-    if (col == 9) return BuildListColumn(budget, list_utf8, ex_ends, exs.size(), BuildUtf8Column(budget, exs));
-    for (size_t i = 0; i < n; ++i) {
-      const auto& f = funcs[i];
-      if (col == 0) col_text[i] = TextCell::Of(f.name);
-      else if (col == 1) col_text[i] = TextCell::Of(kKindNames[static_cast<uint8_t>(f.kind)]);
-      else if (col == 2) col_text[i] = TextCell::Of(f.origin == FunctionOrigin::Builtin ? "builtin" : "registered");
-      else if (col == 6) col_text[i] = TextCell::Opt(f.varargs);
-      else if (col == 7) col_text[i] = TextCell::Opt(f.return_type);
-      else col_text[i] = TextCell::Opt(f.description);
-    }
-    return BuildUtf8Column(budget, col_text);
-  });
-  return Table::FromBatches(std::move(schema), {std::move(batch)});
+    c.selected.resize(selection.size());
+    for (size_t i = 0; i < selection.size(); ++i) c.selected[i] = c.begin + selection[i];
+    c.out.clear();
+    c.out.reserve(outputs_.size());
+    for (size_t col : outputs_) c.out.push_back(BuildFunctionColumn(budget_, schema_, funcs_, c.selected, col));
+    return {c.out, true};
+  }
+
+ private:
+  struct alignas(64) Context {
+    size_t begin = 0, rows = 0;
+    std::vector<size_t> indices, selected;
+    std::vector<detail::Column> first, out;
+  };
+  const Schema& schema_;
+  const std::vector<FunctionInfo>& funcs_;
+  std::shared_ptr<detail::QueryBudget> budget_;
+  bool filtering_;
+  std::vector<size_t> filters_, outputs_;
+  std::atomic<size_t> next_row_{0};
+  std::vector<Context> contexts_;
+};
+
+class FunctionsScanPlan final : public detail::ScanPlan {
+ public:
+  explicit FunctionsScanPlan(std::vector<FunctionInfo> funcs)
+      : schema_(FunctionsSchema()), funcs_(std::move(funcs)) {}
+  const Schema& schema() const override { return schema_; }
+  const char* ProfileName() const override { return "Functions"; }
+  bool IsInMemory() const override { return true; }
+  std::optional<uint64_t> EstimatedRows() const override { return funcs_.size(); }
+  std::unique_ptr<detail::ScanState> Open(std::shared_ptr<detail::QueryBudget> budget,
+                                          const detail::ScanProjection& projection, size_t contexts,
+                                          std::span<const detail::ScanKeyFilter>) const override {
+    return std::make_unique<FunctionsScanState>(schema_, funcs_, std::move(budget), projection, contexts);
+  }
+
+ private:
+  const Schema schema_;
+  const std::vector<FunctionInfo> funcs_;
+};
+
+}  // namespace
+
+std::shared_ptr<detail::ScanPlan> MakeFunctionsScan(const detail::CatalogSnapshot& snapshot) {
+  return std::make_shared<FunctionsScanPlan>(ListFunctions(snapshot));
 }
 
 }  // namespace quixote::sql

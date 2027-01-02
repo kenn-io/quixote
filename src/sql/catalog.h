@@ -269,6 +269,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
   std::shared_ptr<const HostAggregates> aggregates;
+  std::vector<std::string> enabled_formats;
   bool only_listed = false;  // Asks no catalog of the host, also none that a statement around this one reads.
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
@@ -367,7 +368,7 @@ class SessionCatalog {
   std::shared_ptr<const HostFunctions> functions_;
   std::shared_ptr<const HostTableFunctions> table_functions_;
   std::shared_ptr<const HostAggregates> aggregates_;
-  std::mutex hooks_mutex_;
+  mutable std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
   // What is taken out goes into `dropped`, to be released after the lock.
   void Drop(std::list<KeptFiles::Entry>::iterator entry, std::list<KeptFiles::Entry>& dropped) noexcept;

@@ -15,6 +15,8 @@
 #include <vector>
 
 #include "active_statement.h"
+#include "batch.h"
+#include "utf8.h"
 #include "quixote/aggregate_function.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -41,6 +43,23 @@ void Check(bool ok, const char* expr, int line, const std::string& detail = {}) 
 
 #define CHECK(expr) Check(static_cast<bool>(expr), #expr, __LINE__)
 #define CHECK_MSG(expr, msg) Check(static_cast<bool>(expr), #expr, __LINE__, (msg))
+
+std::vector<std::string> Utf8Rows(const Table& table) {
+  std::vector<std::string> out;
+  for (const auto& batch : table.batches()) {
+    const auto cols = detail::Columns(batch);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      std::string line;
+      for (size_t c = 0; c < cols.size(); ++c) {
+        if (c > 0) line.push_back('|');
+        const auto s = detail::StringAt(cols[c], r);
+        line += s ? std::string(*s) : "null";
+      }
+      out.push_back(std::move(line));
+    }
+  }
+  return out;
+}
 
 struct ProbeOutcome {
   bool parsed = false;
@@ -93,6 +112,8 @@ bool PlannerKnowsScalar(const Session& session, const std::string& name) {
       "SELECT 1 + " + name + "(NULL, NULL)",
       "SELECT 1 + " + name + "(NULL, NULL, NULL)",
       "SELECT " + name + "([1], lambda x: x > 0)",
+      "SELECT 1 + " + name + "('a' IN 'abc')",
+      "SELECT 1 + " + name + "(year FROM current_date)",
   };
   for (const auto& sql : calls) {
     const auto r = ProbeSql(session, sql);
@@ -160,7 +181,34 @@ const std::set<std::string>& AllowedBuiltinTypes() {
 void TestBuiltinDriftAndContract(const std::filesystem::path& sql_dir) {
   auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
   Session session(rt, 16 * 1024 * 1024);
+
+  auto has_table_func = [](const std::vector<FunctionInfo>& list, std::string_view name) {
+    return std::ranges::any_of(list, [&](const FunctionInfo& f) {
+      return f.kind == FunctionKind::Table && f.name == name;
+    });
+  };
+  // Disabled file readers must not appear before their format hooks are enabled.
+  const auto plain = session.ListFunctions();
+  CHECK(!has_table_func(plain, "read_parquet"));
+  CHECK(!has_table_func(plain, "read_vortex"));
+  CHECK(session.Sql("SELECT * FROM quixote_functions() WHERE function_name IN ('read_parquet', 'read_vortex')")
+            .Collect().num_rows() == 0);
+
+  detail::FileFormatSqlHooks dummy_hooks;
+  dummy_hooks.scan = [](const Session&, const std::vector<std::string>&, const detail::FileScanOptions&) -> Query {
+    throw std::runtime_error("dummy scan must not be called");
+  };
+  detail::CatalogAccess::SetFormatHooks(session, "parquet", dummy_hooks);
+  const auto with_parquet = session.ListFunctions();
+  CHECK(has_table_func(with_parquet, "read_parquet"));
+  CHECK(!has_table_func(with_parquet, "read_vortex"));
+  CHECK(session.Sql("SELECT DISTINCT function_name FROM quixote_functions() WHERE function_name LIKE 'read_%'")
+            .Collect().num_rows() == 1);
+
+  detail::CatalogAccess::SetFormatHooks(session, "vortex", dummy_hooks);
   const auto funcs = session.ListFunctions();
+  CHECK(has_table_func(funcs, "read_parquet"));
+  CHECK(has_table_func(funcs, "read_vortex"));
   CHECK(!funcs.empty());
 
   const auto& allowed_types = AllowedBuiltinTypes();
@@ -232,6 +280,157 @@ void TestBuiltinDriftAndContract(const std::filesystem::path& sql_dir) {
                 "planner knows table function missing from functions_catalog.cc: " + cand);
     }
   }
+}
+
+void TestSignatureAccuracy() {
+  auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
+  Session session(rt, 16 * 1024 * 1024);
+  const auto funcs = session.ListFunctions();
+
+  auto find_all = [&](std::string_view name, FunctionKind kind) {
+    std::vector<const FunctionInfo*> out;
+    for (const auto& f : funcs) {
+      if (f.name == name && f.kind == kind) out.push_back(&f);
+    }
+    return out;
+  };
+  auto expect_fail = [&](const std::string& sql) {
+    bool failed = false;
+    try {
+      (void)session.Sql(sql).Collect();
+    } catch (const EngineError&) {
+      failed = true;
+    }
+    CHECK_MSG(failed, "expected SQL failure: " + sql);
+  };
+  auto expect_type = [&](const std::string& sql, const Type& expected) {
+    const auto tbl = session.Sql(sql).Collect();
+    CHECK_MSG(tbl.schema().fields.size() == 1 && tbl.schema().fields[0].type == expected,
+              sql + " returned " + (tbl.schema().fields.empty() ? "<none>" : tbl.schema().fields[0].type.ToString()) +
+                  ", expected " + expected.ToString());
+  };
+
+  // count: 1 required argument (count() fails).
+  expect_fail("SELECT count()");
+  expect_type("SELECT count(1)", Type::Int64);
+  expect_type("SELECT count(*)", Type::Int64);
+  const auto count_sigs = find_all("count", FunctionKind::Aggregate);
+  CHECK(count_sigs.size() == 1 && count_sigs[0]->parameters.size() == 1 && !count_sigs[0]->parameters[0].optional);
+
+  // unnest (Table): 1 required list argument, not variadic.
+  expect_fail("SELECT * FROM unnest([1], [2])");
+  CHECK(session.Sql("SELECT * FROM unnest([1, 2])").Collect().num_rows() == 2);
+  const auto unnest_sigs = find_all("unnest", FunctionKind::Table);
+  CHECK(unnest_sigs.size() == 1 && unnest_sigs[0]->parameters.size() == 1 && !unnest_sigs[0]->varargs.has_value());
+
+  // grouping: 0+ arguments.
+  expect_type("SELECT grouping() FROM (SELECT 1 AS x) GROUP BY x", Type::Int64);
+  const auto grouping_sigs = find_all("grouping", FunctionKind::Scalar);
+  CHECK(grouping_sigs.size() == 1 && grouping_sigs[0]->parameters.empty() && grouping_sigs[0]->varargs == "any");
+
+  // list_zip: trailing boolean overload.
+  CHECK(session.Sql("SELECT list_zip([1, 2], true)").Collect().num_rows() == 1);
+  CHECK(session.Sql("SELECT list_zip([1, 2], [3], true)").Collect().num_rows() == 1);
+  const auto zip_sigs = find_all("list_zip", FunctionKind::Scalar);
+  CHECK(std::ranges::any_of(zip_sigs, [](const FunctionInfo* f) {
+    return !f->parameters.empty() && f->parameters.back().type == "boolean";
+  }));
+
+  // quantile, median, string_agg, strptime, percentile_*, position, extract.
+  expect_type("SELECT quantile(CAST(42 AS SMALLINT), 0.5)", Type::Int16);
+  const auto quantile_sigs = find_all("quantile", FunctionKind::Aggregate);
+  CHECK(quantile_sigs.size() == 1 && quantile_sigs[0]->return_type == "any");
+
+  expect_type("SELECT median('hello')", Type::Utf8);
+  const auto median_sigs = find_all("median", FunctionKind::Aggregate);
+  CHECK(median_sigs.size() == 1 && median_sigs[0]->return_type == "any");
+
+  expect_type("SELECT string_agg(CAST('abc' AS BLOB))", Type::Binary());
+  const auto stragg_sigs = find_all("string_agg", FunctionKind::Aggregate);
+  CHECK(std::ranges::any_of(stragg_sigs, [](const FunctionInfo* f) { return f->return_type == "binary"; }));
+
+  expect_type("SELECT strptime('2026-01-01 00:00:00+00', '%Y-%m-%d %H:%M:%S%z')", Type::TimestampUtc());
+  const auto strptime_sigs = find_all("strptime", FunctionKind::Scalar);
+  CHECK(strptime_sigs.size() == 1 && strptime_sigs[0]->return_type == "temporal");
+
+  expect_type("SELECT position('a' IN 'abc')", Type::Int64);
+  CHECK(find_all("position", FunctionKind::Scalar).size() == 1);
+
+  expect_type("SELECT extract(year FROM current_date)", Type::Int64);
+  CHECK(find_all("extract", FunctionKind::Scalar).size() == 1);
+
+  expect_type("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY 1)", Type::Float64);
+  expect_type("SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY 'a')", Type::Utf8);
+  const auto pdisc_sigs = find_all("percentile_disc", FunctionKind::Aggregate);
+  CHECK(pdisc_sigs.size() == 1 && pdisc_sigs[0]->parameters.size() == 1 && pdisc_sigs[0]->return_type == "any");
+}
+
+void TestMemoryAccountingAndUtf8Validation() {
+  // Materializing quixote_functions() must respect the runtime/session memory limit and avoid imported memory.
+  {
+    auto tight_rt = MakeTestRuntime({1, 1, 8 * 1024});
+    Session tight(tight_rt, 8 * 1024);
+    bool resource_limited = false;
+    try {
+      (void)tight.Sql("SELECT * FROM quixote_functions()").Collect();
+    } catch (const EngineError& e) {
+      resource_limited = e.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(resource_limited);
+  }
+  {
+    auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
+    Session session(rt, 16 * 1024 * 1024);
+    {
+      const auto tbl = session.Sql("SELECT * FROM quixote_functions()").Collect();
+      CHECK(tbl.num_rows() > 0);
+      const auto st = rt->stats();
+      CHECK(st.imported_logical_bytes == 0);
+      CHECK(st.held_bytes > 0);
+    }
+    CHECK(rt->stats().held_bytes == 0);
+  }
+
+  // Malformed UTF-8 in FunctionMetadata must be rejected at registration time.
+  auto rt = MakeTestRuntime({1, 1, 64 * 1024 * 1024});
+  Session session(rt, 16 * 1024 * 1024);
+  const std::string bad_utf8("\xFF\xFE", 2);
+
+  auto expect_invalid = [](auto fn) {
+    bool rejected = false;
+    try {
+      fn();
+    } catch (const EngineError& e) {
+      rejected = e.code() == ErrorCode::Invalid;
+    }
+    return rejected;
+  };
+
+  ScalarFunction sfn;
+  sfn.arguments = {Type::Int64};
+  sfn.result = Type::Int64;
+  sfn.open = [](const CallRequest&) -> std::shared_ptr<FunctionEvaluator> { return {}; };
+  sfn.metadata.description = bad_utf8;
+  CHECK(expect_invalid([&] { session.RegisterFunction("bad_scalar_desc", sfn); }));
+  sfn.metadata.description = "valid";
+  sfn.metadata.examples = {bad_utf8};
+  CHECK(expect_invalid([&] { session.RegisterFunction("bad_scalar_ex", sfn); }));
+
+  struct EmptyState {};
+  Aggregate<EmptyState> afn;
+  afn.arguments = {Type::Int64};
+  afn.result = Type::Int64;
+  afn.create = [](const AggregateRequest&) { return EmptyState{}; };
+  afn.update = [](const Batch&, AggregateStates<EmptyState>) {};
+  afn.merge = [](AggregateStates<EmptyState>, AggregateStates<EmptyState>) {};
+  afn.finish = [](AggregateStates<const EmptyState>) -> Batch { throw std::runtime_error("unreachable"); };
+  afn.metadata.description = bad_utf8;
+  CHECK(expect_invalid([&] { session.RegisterAggregate("bad_agg_desc", afn); }));
+
+  TableFunction tfn;
+  tfn.bind = [](const BindContext&, const TableFunctionCall&) -> Query { throw std::runtime_error("unreachable"); };
+  tfn.metadata.examples = {bad_utf8};
+  CHECK(expect_invalid([&] { session.RegisterTableFunction("bad_tf_ex", tfn); }));
 }
 
 void TestRegisteredFunctionsAndMetadata() {
@@ -315,13 +514,24 @@ void TestRegisteredFunctionsAndMetadata() {
     CHECK(registered[3].examples.size() == 2);
   }
 
-  // Verify quixote_functions() returns identical registered rows without calling any host callback.
+  // Verify quixote_functions() returns identical registered rows and metadata without calling any host callback.
   const auto q = session.Sql(
-      "SELECT function_name, function_type, origin, return_type, description, "
-      "list_length(parameters) AS nparams, list_length(examples) AS nex "
+      "SELECT function_name, function_type, origin, "
+      "array_to_string(parameters, ',') AS params, "
+      "array_to_string(parameter_types, ',') AS types, "
+      "array_to_string(list_transform(optional_parameters, lambda b: CASE WHEN b THEN 'true' ELSE 'false' END), ',') AS opts, "
+      "varargs, return_type, description, "
+      "array_to_string(examples, ' ; ') AS exs "
       "FROM quixote_functions() WHERE origin = 'registered' ORDER BY lower(function_name), function_type");
   const auto tbl = q.Collect();
-  CHECK(tbl.num_rows() == 4);
+  const auto rows = Utf8Rows(tbl);
+  const std::vector<std::string> expected = {
+      "acme_read|table|registered|source,limit_rows|utf8,int64|false,true|null|null|Reads rows from a custom source|SELECT * FROM acme_read('feed')",
+      "Acme_Score|scalar|registered|arg1,arg2|int64,utf8|false,false|null|float64|Scores an id with a label|SELECT acme_score(1, 'hi')",
+      "Acme_Score|table|registered|source,limit_rows|utf8,int64|false,true|null|null|Reads rows from a custom source|SELECT * FROM acme_read('feed')",
+      "acme_sketch|aggregate|registered|arg1|float64|false|null|int64|Counts sketches|SELECT acme_sketch(v) FROM t ; SELECT acme_sketch(v) FILTER (WHERE v > 0) FROM t",
+  };
+  CHECK_MSG(rows == expected, rows.empty() ? "empty" : rows[0]);
 
   // Planning-time snapshot: registering a new function after Sql() does not change the planned query.
   session.RegisterFunction("acme_later", scalar);
@@ -334,6 +544,8 @@ void TestRegisteredFunctionsAndMetadata() {
   CHECK(session.UnregisterAggregate("acme_sketch"));
   CHECK(session.UnregisterTableFunction("acme_read"));
   CHECK(session.UnregisterTableFunction("acme_score"));
+  const auto after_unreg = session.ListFunctions();
+  CHECK(std::ranges::none_of(after_unreg, [](const FunctionInfo& f) { return f.origin == FunctionOrigin::Registered; }));
   CHECK(session.Sql("SELECT * FROM quixote_functions() WHERE origin = 'registered'").Collect().num_rows() == 0);
 
   // Registering a host function named quixote_functions must be rejected as a built-in.
@@ -370,15 +582,22 @@ void TestDatabaseSessionsAndClosedSession() {
   CHECK(s1->Sql("SELECT * FROM quixote_functions() WHERE function_name = 'acme_only_s1'").Collect().num_rows() == 1);
   CHECK(s2->Sql("SELECT * FROM quixote_functions() WHERE function_name = 'acme_only_s1'").Collect().num_rows() == 0);
 
-  // Closed session rejects ListFunctions() and quixote_functions().
+  // Closed session rejects both ListFunctions() and SQL quixote_functions().
   s1->Close();
-  bool closed_threw = false;
+  bool closed_cpp = false;
   try {
     (void)s1->ListFunctions();
   } catch (const EngineError& e) {
-    closed_threw = e.code() == ErrorCode::Invalid;
+    closed_cpp = e.code() == ErrorCode::Invalid;
   }
-  CHECK(closed_threw);
+  CHECK(closed_cpp);
+  bool closed_sql = false;
+  try {
+    (void)s1->Sql("SELECT * FROM quixote_functions()").Collect();
+  } catch (const EngineError& e) {
+    closed_sql = e.code() == ErrorCode::Invalid;
+  }
+  CHECK(closed_sql);
 }
 
 }  // namespace
@@ -388,6 +607,8 @@ int main(int argc, char** argv) {
       ? std::filesystem::path(argv[1])
       : std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "src" / "sql";
   TestBuiltinDriftAndContract(sql_dir);
+  TestSignatureAccuracy();
+  TestMemoryAccountingAndUtf8Validation();
   TestRegisteredFunctionsAndMetadata();
   TestDatabaseSessionsAndClosedSession();
   if (g_failures) {
