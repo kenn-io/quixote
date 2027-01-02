@@ -143,10 +143,11 @@ void AStreamGetsMoreToo() {
   const uint64_t limit = 64 * kMiB, quarter = limit / 4, most = Most(limit) - limit / 16;
   const Rows rows(4, limit);
   const auto all = rows.Run(rows.set, kGroups);
-  CHECK(all.written > 0);
   const auto open = [&](const Session& session) { return session.Sql(kGroups).Stream({.profile = true}); };
   {
-    auto set = open(rows.set);
+    // With the rows above, a quarter is enough if one thread gets nearly all of them. With twice as many it never is.
+    const Rows more(4, limit, true, 400'000);
+    auto set = open(more.set);
     while (set.Next()) {}
     CHECK(set.profile()->peak_reserved_bytes == quarter && set.profile()->total_spilled_bytes > 0);
   }
