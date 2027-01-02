@@ -3,6 +3,7 @@
 // order. Several files that are each sorted by the same key are not.
 #include "array_fixture.h"
 #include "check.h"
+#include "chosen_order.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "radix_group.h"
@@ -107,6 +108,21 @@ void ATableShowsItsOrder() {
   Partitions(session, "(SELECT k + 1 AS k, v FROM t) AS q", again);
 }
 
+// 60,000 groups are enough here, so nobody gets to the last rows, on which the condition fails. A look at some rows must not get there either.
+void ALookDoesNotFail() {
+  const FewGroups few;
+  constexpr int64_t rows = 12 * kBatchRows;
+  const auto table = Rows([](int64_t r) { return Cell(r); }, Type::Int64, 0, rows);
+  for (uint64_t seed = 0; seed < 4; ++seed) {
+    const auto [runtime, order] = ChosenOrder::Make({3, 1, 512 << 20}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    Session session(runtime, 256 << 20);
+    session.RegisterTable("t", table);
+    auto stream = session.Sql("SELECT k FROM t WHERE v + " + std::to_string(INT64_MAX - rows + kBatchRows) + " > 0 GROUP BY k LIMIT 60000").Stream();
+    CHECK(order->TakeAll(stream) == 60000);
+  }
+}
+
 // The threads also count the groups of all of them together, and make partitions before one has as many as it may keep. Here each
 // gets about 80,000 of the 131,072. Keys fall for the first time near the end, where the threads would keep what they have.
 void TheCountOfAllGroupsGoesByItToo() {
@@ -151,6 +167,7 @@ void FilesShowTheirOrder() {
 
 int main() try {
   RUN(ATableShowsItsOrder());
+  RUN(ALookDoesNotFail());
   RUN(TheCountOfAllGroupsGoesByItToo());
 #ifdef QUIXOTE_TEST_PARQUET
   RUN(FilesShowTheirOrder());

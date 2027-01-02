@@ -2675,12 +2675,12 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
 bool State::IsOutOfOrder(size_t column) const {
   const auto type = plan_.schema().fields[column].type;
   if (plan_.positions || type.is_unsigned_integer() || !(type.integer_bits() || type.is_date() || type.has_unit())) return false;
-  std::optional<int64_t> previous;
+  std::optional<Int128> previous;
   for (const auto& group : plan_.metadata.groups) {
     const auto& layout = plan_.Layout(group);
     const auto& stats = group.Column(column);
-    // A bound that is not exact can only reach too far.
-    const auto bounds = stats.exact_bounds ? IntegerBounds(stats, layout.encodings[column], type) : std::nullopt;
+    // A bound that is not a key can only reach too far.
+    const auto bounds = ExtremeNumbers(stats, layout.encodings[column], type);
     // Of several sorted files a condition can leave one.
     if (!bounds || !MayMatch(layout, group, selected_, predicates_)) continue;
     if (previous && bounds->first < *previous) return true;
