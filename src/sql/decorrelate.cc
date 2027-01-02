@@ -3347,6 +3347,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
 
 // A date at a time of the day.
 BoundVal AtTime(BoundVal date, BoundVal time, Position pos) {
+  // A DATE64 from outside can have a time of the day itself. Only its day counts here.
+  if (date.type != Type::Date32) date = {date.expr.Cast(Type::Date32), Type::Date32, false, nullptr};
   const Type type = Type::Timestamp(time.type.unit() == TimeUnit::Nano ? TimeUnit::Nano : TimeUnit::Micro);
   auto since_midnight = time.expr.Subtract(LitTicks(0, time.type));
   return {SqlCast(std::move(date.expr), date.type, type, pos).Add(since_midnight.Cast(Type::Duration(type.unit()))), type, false, nullptr};
