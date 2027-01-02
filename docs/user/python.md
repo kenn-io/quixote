@@ -175,7 +175,9 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
   much of it is free at the moment does not matter. In a container below 480 MiB it is less,
   because Python and Arrow need room too: 96 MiB stay free, or half of the container
 - default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
-  all of it while they run, also while a stream waits. A query that is alone can get up to half
+  all of it while they run. A stream that you do not read at the moment
+  [lends what it does not use](adbc.md#several-open-cursors) to other queries. A query that is
+  alone can get up to half
 
 **A query that is alone gets more.** When a quarter is not enough, a `collect()` or a query
 that writes a file or a table asks for more before it goes to disk or fails. It gets up to half of
