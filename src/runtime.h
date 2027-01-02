@@ -308,7 +308,7 @@ class QueryState : public std::enable_shared_from_this<QueryState> {
   std::atomic<bool> terminal_{false};
   const std::atomic<bool>* complete_ = nullptr;  // see SetComplete()
   std::atomic<bool>* failed_reads_ = nullptr;    // see ForgiveReads()
-  bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
+  bool hook_needed_ = false, hook_running_ = false, hook_called_ = false, hook_on_worker_only_ = false;
   bool published_ = false;
   bool serial_start_;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.

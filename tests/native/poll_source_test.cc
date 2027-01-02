@@ -530,6 +530,36 @@ void TestCancelLimitAndAbandon() {
     CHECK_MSG(src->CancelThread() != host_drop_thread,
               "RequestCancel ran on the host thread that dropped SourceWake");
   }
+
+  // 3e. Dropping SourceWake then cancelling another session on the same runtime before workers step
+  // must NOT invoke RequestCancel on the external cancelling thread.
+  {
+    auto [co_rt, co_order] = ChosenOrder::Make({2, 1, 64ULL << 20}, ChosenOrder::Calls::AreSteps);
+    Session s1(co_rt, 16ULL << 20);
+    Session s2(co_rt, 16ULL << 20);
+    auto src = std::make_shared<ScriptedPollSource>(Int64Schema());
+    auto stream = s1.FromSource(src).Stream();
+    co_order->RunAll();
+    CHECK(src->HasWake());
+    {
+      auto abandoned = src->TakeWake();
+      // Destroy abandoned token without waking.
+    }
+    // Cancel an unrelated session before any worker steps: source must stay untouched.
+    s2.Cancel();
+    CHECK_MSG(!src->Cancelled(),
+              "RequestCancel ran inline during unrelated session.Cancel() before workers stepped");
+    co_order->RunAll();
+    CHECK(src->Cancelled());
+    bool invalid = false;
+    try {
+      (void)stream.Next();
+    } catch (const EngineError& e) {
+      invalid = e.code() == ErrorCode::Invalid &&
+                std::string(e.what()).find("SourceWake") != std::string::npos;
+    }
+    CHECK(invalid);
+  }
   CHECK(rt->stats().held_bytes == 0);
 }
 

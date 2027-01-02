@@ -1211,7 +1211,7 @@ bool CallsApplication(const QueryData& query) {
     left.pop_back();
     if (!seen.insert(node).second) continue;
     const auto& input = *node->input;
-    if (input.source || input.open || (input.scan && input.scan->ReadsHostFiles())) return true;
+    if (input.HasSource() || input.open || (input.scan && input.scan->ReadsHostFiles())) return true;
     for (const auto* step = node->plan.get(); step; step = step->upstream.get()) if (step->call) return true;
     ForEachInput(*node, [&](const QueryData& below) { left.push_back(&below); });
     if (node->IsRecursion()) left.push_back(input.iterate->step.get());

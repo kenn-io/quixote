@@ -1120,9 +1120,10 @@ struct RuntimeState : MemoryObserver {
 
   void MemoryChanged() noexcept override { PumpTasks(); }
 
-  static bool IsDue(const QueryState& query) noexcept {
-    return query.phase_ == QueryState::Phase::Stopping && !query.hook_running_ &&
-           (query.pending_ == 0 || (query.hook_needed_ && !query.hook_called_));
+  static bool IsDue(const QueryState& query, bool on_worker = true) noexcept {
+    if (query.phase_ != QueryState::Phase::Stopping || query.hook_running_) return false;
+    if (query.hook_needed_ && !query.hook_called_) return on_worker || !query.hook_on_worker_only_;
+    return query.pending_ == 0;
   }
   bool CleanupDueLocked() const noexcept {
     return stopping_queries && std::ranges::any_of(queries, [](const auto& query) { return IsDue(*query); });
@@ -1136,13 +1137,13 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Claims the next query whose cancel hook or cleanup is due.
-  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
+  std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook, bool on_worker) noexcept {
     // Whoever claims one passes on the rest. All CPU workers read this in each turn, so it changes only if it
     // has to.
     if (cleanup_due.load(std::memory_order_relaxed)) cleanup_due.store(false, std::memory_order_relaxed);
     std::shared_ptr<QueryState> next;
     if (stopping_queries) {
-      const auto found = std::ranges::find_if(queries, [](const auto& query) { return IsDue(*query); });
+      const auto found = std::ranges::find_if(queries, [&](const auto& query) { return IsDue(*query, on_worker); });
       if (found != queries.end()) next = *found;
     }
     if (next) {
@@ -1150,6 +1151,7 @@ struct RuntimeState : MemoryObserver {
       if (call_hook) {
         next->hook_called_ = true;
         next->hook_running_ = true;
+        next->hook_on_worker_only_ = false;
       } else {
         next->phase_ = QueryState::Phase::Finalizing;
         --stopping_queries;
@@ -1162,13 +1164,14 @@ struct RuntimeState : MemoryObserver {
 
   // Admits queries and starts tasks. With `clean`, it returns the next query whose hook or cleanup is due.
   std::shared_ptr<QueryState> PumpLocked(std::unique_lock<std::mutex>& lock, bool clean, bool& call_hook) noexcept {
-    auto cleanup = clean ? NextCleanupLocked(call_hook) : nullptr;
+    const bool on_worker = OnWorker();
+    auto cleanup = clean ? NextCleanupLocked(call_hook, on_worker) : nullptr;
     if (cleanup) return cleanup;
     AdmitLocked();
     for (;;) {
       if (kept_contexts && cpu_inflight <= cpu_away) FreeKeptContexts();
       // Admission or the preceding submission may have failed a query.
-      if (clean) cleanup = NextCleanupLocked(call_hook);
+      if (clean) cleanup = NextCleanupLocked(call_hook, on_worker);
       if (cleanup) return cleanup;
       bool launched = false;
       if (io_ready.first && io_inflight < io->capacity()) {
@@ -1181,7 +1184,7 @@ struct RuntimeState : MemoryObserver {
           catch (...) { FailLocked(query, std::current_exception()); }
         } else LaunchLocked(*query.registry_position_, index, false, lock);
         launched = true;
-        if (clean) cleanup = NextCleanupLocked(call_hook);
+        if (clean) cleanup = NextCleanupLocked(call_hook, on_worker);
         if (cleanup) return cleanup;
       }
       auto* ready = cpu_unassigned.first ? cpu_unassigned.first : cpu_assigned.first;
@@ -1299,6 +1302,7 @@ struct RuntimeState : MemoryObserver {
       if (cleanup && slots) ++*slots;
       // A hook or a destructor of the host can go on for long, and a hook can even wait for another query.
       if (cleanup) GoAwayLocked(lock, slots == &cpu_inflight, claimed);
+      else if (CleanupDueLocked()) HandOverLocked();
       assert(EachDueIsToldLocked());
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
@@ -1785,7 +1789,10 @@ void QueryState::FailFromExternalWait(std::exception_ptr error) noexcept {
   {
     std::unique_lock lock(runtime_->mutex);
     if (external_waiting_) --external_waiting_;
-    if (error) runtime_->FailLocked(*this, std::move(error));
+    if (error) {
+      runtime_->FailLocked(*this, std::move(error));
+      if (hook_needed_ && !hook_called_) hook_on_worker_only_ = true;
+    }
     runtime_->PumpTasksLocked(lock);
   }
   error = nullptr;  // Destroy after releasing runtime_->mutex.
