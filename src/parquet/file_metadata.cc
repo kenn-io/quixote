@@ -484,8 +484,13 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     prefix = std::string_view(expr.text).substr(0, expr.text.find_first_of("%_"));
     whole = prefix.size() == expr.text.size();
   }
+  if (expr.op == Op::RegexpLike) {  // Also LIKE with ESCAPE.
+    const auto& beginning = BeginningOf(*expr.regex);
+    prefix = beginning.text;
+    whole = beginning.whole;
+  }
   const bool starts_with = expr.op == Op::StartsWith ? column->type.has_byte_offsets() : !prefix.empty();
-  if (expr.op == Op::EndsWith || expr.op == Op::Contains || (expr.op == Op::Like && !starts_with))
+  if (expr.op == Op::EndsWith || expr.op == Op::Contains || ((expr.op == Op::Like || expr.op == Op::RegexpLike) && !starts_with))
     return stats.null_count != rows;
   if (!comparison && expr.op != Op::IsIn && !starts_with) return {};
   const auto* operand = reversed ? expr.left.get() : expr.right.get();
