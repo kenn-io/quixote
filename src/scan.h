@@ -143,9 +143,11 @@ class ScanState {
   virtual bool HasToRest(const QueryState&, std::size_t /*context*/) const { return false; }
   // The same, and the only reason is that there is no room. Then the scan wakes the query as soon as there is.
   virtual bool HasNoRoom(std::size_t /*context*/) const { return false; }
+  // Whether the scan bounds its readers and waiting rows against the query memory limit on its own.
+  virtual bool BoundsMemory() const { return false; }
   // Whether `rows` rows that this context and others have read can wait for their turn, and one more batch, beside all that the
-  // readers need. Only the context itself asks.
-  virtual bool OneMoreCanWait(std::size_t /*context*/, uint64_t /*rows*/) const { return true; }
+  // readers need. Only the context itself asks. Empty if the scan leaves that check to the stage.
+  virtual std::optional<bool> OneMoreCanWait(std::size_t /*context*/, uint64_t /*rows*/) const { return std::nullopt; }
   // The caller takes the rows as they come, and may want only the first ones. Comes before the first pull.
   virtual void CallerMayStop() {}
   // Called before the first pull. A scan without metadata bounds may check

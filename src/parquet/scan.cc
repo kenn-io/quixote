@@ -782,7 +782,8 @@ class State final : public ScanState {
   bool HasNoRoom(std::size_t index) const override {
     return index < contexts_.size() && contexts_[index].rests && contexts_[index].rests == counts_->room.load(std::memory_order_seq_cst);
   }
-  bool OneMoreCanWait(std::size_t index, uint64_t rows) const override;
+  bool BoundsMemory() const override { return true; }
+  std::optional<bool> OneMoreCanWait(std::size_t index, uint64_t rows) const override;
   void CallerMayStop() override { caller_may_stop_ = true; }
   size_t Readers(const QueryState&) const;
   bool IsSurplus(const QueryState&, std::size_t index) const;
@@ -2879,7 +2880,7 @@ bool State::HasRoom(uint64_t needed, uint64_t starting, const ReaderNeeds& needs
   return state.reservation < state.limit;
 }
 
-bool State::OneMoreCanWait(size_t index, uint64_t rows) const {
+std::optional<bool> State::OneMoreCanWait(size_t index, uint64_t rows) const {
   if (index >= contexts_.size()) return true;  // It gets no rows.
   const uint64_t limit = budget_->state()->limit;
   const auto& needs = contexts_[index].needs;

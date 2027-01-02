@@ -1201,6 +1201,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   ScanResult NextScanned(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) {
+    if (!scan_->BoundsMemory()) max_rows = OutputRowCap(max_rows);
     if (texts_) {
       auto& taken = texts_->taken[index] = texts_->Next();
       const auto share = static_cast<double>(MakingShare());
@@ -2300,6 +2301,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (!plan_->aggregate) {
         if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
         const auto bytes = ahead_ && result ? FollowConsumer(slice_ordinal, *result) : 0;
+        if (result && scan_ && !scan_->BoundsMemory())
+          largest_output_bytes_ = std::max(largest_output_bytes_, bytes ? bytes : ResultBytes(*result, true));
         ordered_.Publish(slot, std::move(result), bytes);
         // This context can take the rows to the next stage at once. If they went out only when it comes here again, without
         // work, all others would be woken for them.
@@ -2906,9 +2909,18 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // What a row that comes out takes, without the bytes of its texts.
   uint64_t FixedRowBytes() const {
     uint64_t bytes = 1;
-    for (const auto& field : plan_->schema.fields)
-      bytes += 1 + (field.type.has_byte_offsets() ? field.type.offset_width() : (ValueBitWidth(field.type) + 7) / 8);
+    for (const auto& field : plan_->schema.fields) {
+      const auto& type = field.type;
+      bytes += 1 + (type.is_nested() ? 2 * sizeof(int64_t)
+                                     : type.has_byte_offsets() ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
+    }
     return bytes;
+  }
+  // Rows that a single step can project without exceeding its share of the query budget.
+  uint64_t OutputRowCap(uint64_t most) const {
+    if (!most || plan_->aggregate || (plan_->predicates.empty() && !MadeRowBytes())) return most;
+    const uint64_t share = budget_->state()->limit / 8 / locals_.size();
+    return std::clamp<uint64_t>(share / FixedRowBytes(), 1, most);
   }
   // Whether the texts that come out are those of the input, each at most once. Then they are no longer than what the stage reads.
   bool HandsOnTexts() const {
@@ -3533,8 +3545,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
     }
     if (eof_) return {};
-    auto count = std::min<uint64_t>(spillable ? remaining : ReadAheadSettings().step_rows.load(std::memory_order_relaxed),
-                                    current_->num_rows() - position_);
+    const uint64_t step = spillable ? remaining : OutputRowCap(ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
+    auto count = std::min<uint64_t>(step, current_->num_rows() - position_);
     if (count && KeepsRows()) {
       count = texts_->alone ? 0 : RowsWithRoom(index, *current_, position_, count, next_ordinal_);
       if (!count) return {};
@@ -3576,6 +3588,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // If the next stage takes rows in any order, it gets the batches as they are once the query has much of its memory.
       work.joined = unbound_ && joined_rows_ && (output_->kept_tables || !MemoryIsShort());
       if (work.joined) most = joined_rows_;
+      if (!plan_->aggregate) most = std::min(most, step);
     }
     const size_t most_batches = work.joined ? 1024 : 33;
     const auto joined_bytes = [&](const Batch& batch) { return static_cast<double>(batch.num_rows()) * joined_row_bytes_ + static_cast<double>(NeededTexts(batch)); };
@@ -3816,7 +3829,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // How many rows each context can leave behind that wait for their turn.
   uint64_t RowsHeldBack() const {
     constexpr uint64_t batch = 32768;
-    const double row = texts_ ? texts_->scanned_row.load(std::memory_order_relaxed) : 0;
+    double row = texts_ ? texts_->scanned_row.load(std::memory_order_relaxed) : 0;
+    if (scan_ && !scan_->BoundsMemory() && !plan_->aggregate && (!plan_->predicates.empty() || MadeRowBytes() > 0))
+      row += static_cast<double>(FixedRowBytes());
     return row * batch > static_cast<double>(MakingShare()) ? static_cast<uint64_t>(static_cast<double>(MakingShare()) / row) : batch;
   }
 
@@ -4079,7 +4094,22 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   }
 
   // Whether the rows that wait for their turn leave room for one more batch.
-  bool OneMoreCanWait(size_t index) const { return !scan_ || scan_->OneMoreCanWait(index, ordered_.waiting_rows()); }
+  bool OneMoreCanWait(size_t index) const {
+    if (!scan_) return true;
+    if (const auto ok = scan_->OneMoreCanWait(index, ordered_.waiting_rows())) return *ok;
+    auto& state = *budget_->state();
+    const uint64_t row_bytes = FixedRowBytes();
+    const uint64_t step = OutputRowCap(ReadAheadSettings().step_rows.load(std::memory_order_relaxed));
+    const uint64_t batch_bytes = std::max(step * row_bytes, largest_output_bytes_);
+    const uint64_t free = state.Available();
+    const uint64_t retained = output_->retained_rows && row_bytes > free / output_->retained_rows
+                                  ? free
+                                  : output_->retained_rows * row_bytes;
+    const uint64_t reserve = state.limit / 8 + output_->sink_bytes;
+    if (free <= reserve || free - reserve <= retained) return false;
+    const uint64_t in_flight = ordered_.FreeFirstSlots(locals_.size()) + active_ + 1;
+    return (free - reserve - retained) / std::max<uint64_t>(batch_bytes, 1) >= in_flight;
+  }
 
   // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. If the result
   // keeps all rows anyway, contexts need not wait for each other.
@@ -6810,6 +6840,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   uint64_t position_ = 0;
   uint64_t place_ = 0, taken_rows_ = 0;  // Of the current batch, and how many rows the batches had.
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
+  uint64_t largest_output_bytes_ = 0;
   bool eof_ = false, finished_ = false, ordered_waiting_ = false;
   // Whether contexts stay near the first rows that are not out yet, see ScanState::WaitsForRow(), and the first row that one of them
   // waits for.
