@@ -602,8 +602,8 @@ void TheMemoryComesAtOnce() {
   }
 }
 
-// The rows of a result never count as free, also if its caller takes his time.
-void AResultCountsUntilTheCallerHasIt() {
+// The rows of a result never count as free, also if the caller comes late. The query is over then, and they are the caller's.
+void AResultCountsBeforeTheCallerHasIt() {
   StepByStep world(8 * kMiB);
   const auto before = world.runtime->stats();
   auto rows = QueryAccess::StartCollect(world.session->Sql(kSomeRows));
@@ -611,11 +611,9 @@ void AResultCountsUntilTheCallerHasIt() {
   CHECK(rows.WaitFor(0ms));
   const auto there = world.runtime->stats();
   const auto table = rows.Finish();
-  const auto taken = world.runtime->stats();
-  const auto bytes = taken.held_bytes - before.held_bytes;
-  CHECK(bytes >= table.num_rows() * sizeof(int64_t));
-  CHECK(there.active_reserved_bytes - before.active_reserved_bytes >= bytes && there.held_bytes == before.held_bytes);
-  CHECK(taken.active_reserved_bytes == before.active_reserved_bytes);
+  CHECK(there.held_bytes - before.held_bytes == rows.HandedOver() && rows.HandedOver() >= table.num_rows() * sizeof(int64_t));
+  CHECK(there.active_reserved_bytes == before.active_reserved_bytes);
+  CHECK(world.runtime->stats().held_bytes == there.held_bytes);
 }
 
 // It comes to its end just when it has to stop for another query. A table goes to the caller, and then it is out of the way. The rows of
@@ -794,7 +792,7 @@ int main(int argc, char** argv) {
     IdleTimeSettings().look = 50'000'000;
     RUN(StreamsGoOnInTheOrderInWhichTheyBegan());
     RUN(TheMemoryComesAtOnce());
-    RUN(AResultCountsUntilTheCallerHasIt());
+    RUN(AResultCountsBeforeTheCallerHasIt());
     RUN(AStreamThatHasToStopCannotEnd());
     RUN(ALongOneGetsAllOfItsMemory());
     RUN(SmallOnesAreNotInTheWayOfALargeOne());

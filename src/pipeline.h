@@ -297,6 +297,7 @@ struct OutputState {
   uint64_t held_at_most = 0;
   std::atomic<uint64_t> held_batches{0};
   std::atomic<bool> holds{false};
+  uint64_t handed_over = 0;  // How many bytes of `table` count as the caller's already, before the caller comes for it. See SmallStart.
 };
 
 // When and how far an ordered scan reads ahead, how far a scan divides row groups, how it takes the rows of a source

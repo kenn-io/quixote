@@ -1485,7 +1485,7 @@ Table Collection::Finish() {
       data_->WaitForOutput(lock, {}, [&] { return output.failed || output.table.has_value(); });
       QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_ready, data_->query.get());)
       if (!output.failed) {
-        data_->handed_over = data_->query->TransferOutput(*output.table);
+        data_->handed_over = output.handed_over + data_->query->TransferOutput(*output.table);
         result = std::move(output.table);
         output.table.reset();
       }

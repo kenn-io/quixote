@@ -29,10 +29,7 @@ class SmallStart::Run {
       return invoke(query, context);
     }
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    if (done_.load(std::memory_order_acquire)) {
-      if (collect_) return InvokeResult::Waiting;  // Until the caller has the table, its memory is that of the query.
-      return context ? InvokeResult::Finished : HandOver();
-    }
+    if (done_.load(std::memory_order_acquire)) return context || collect_ ? InvokeResult::Finished : HandOver();
     if (!begun_.load(std::memory_order_relaxed) && !begun_.exchange(true)) return Open(query, context);
     if (std::exchange(gate_.Held(context), false)) {
       if (query.MustBeginAgain()) gate_.Close();
@@ -98,11 +95,15 @@ class SmallStart::Run {
       std::lock_guard lock(small_output_->mutex);
       table.swap(small_output_->table);
     }
+    // The query ends before the caller comes for the table, so its memory is that of the caller from now on. Otherwise it would count
+    // nowhere until then. With many clients, a query that waited for its caller instead would cost half of the throughput.
+    const auto handed_over = table && collect_ && !query.IsTerminal() ? query.TransferOutput(*table) : 0;
     if (table && query.EndSmallStart()) {
       if (collect_) {
         std::lock_guard lock(output_->mutex);
         if (output_->failed) return InvokeResult::Cancelled;
         output_->table = std::move(table);
+        output_->handed_over = handed_over;
         output_->finished = true;
         output_->Notify();
       } else {
