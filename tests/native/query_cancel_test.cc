@@ -316,6 +316,7 @@ void SessionExecuteCancellationAndPlanning() {
   auto catalog = std::make_shared<BlockingCatalog>();
   std::latch in_resolve{1};
   std::atomic<int> callback_ran{0};
+  std::atomic<bool> saw_cancelled{false};
   catalog->resolve = [&](const BindContext& context, const TableName&) -> std::optional<Query> {
     std::latch stopped{1};
     const auto cb = context.cancel().OnCancel([&] {
@@ -324,7 +325,7 @@ void SessionExecuteCancellationAndPlanning() {
     });
     in_resolve.count_down();
     stopped.wait();
-    CHECK(context.cancel().cancelled());
+    saw_cancelled.store(context.cancel().cancelled(), std::memory_order_release);
     return std::nullopt;
   };
   session.RegisterCatalog("ext", catalog);
@@ -352,6 +353,7 @@ void SessionExecuteCancellationAndPlanning() {
   cancel_ext.Cancel();
   t_ext.join();
   CHECK(ext_code == ErrorCode::Cancelled);
+  CHECK(saw_cancelled.load(std::memory_order_acquire));
   CHECK(callback_ran.load() == 1);
   CHECK(!sibling_source->cancelled());
 
@@ -393,12 +395,13 @@ void NestedExecutePreservesBothParents() {
   {
     CancelSource outer_cancel, inner_cancel;
     std::latch in_inner{1};
+    std::atomic<bool> saw_cancelled{false};
     inner_cat->resolve = [&](const BindContext& ctx, const TableName&) -> std::optional<Query> {
       std::latch stopped{1};
       const auto cb = ctx.cancel().OnCancel([&] { stopped.count_down(); });
       in_inner.count_down();
       stopped.wait();
-      CHECK(ctx.cancel().cancelled());
+      saw_cancelled.store(ctx.cancel().cancelled(), std::memory_order_release);
       return std::nullopt;
     };
     outer_cat->resolve = [&](const BindContext&, const TableName&) -> std::optional<Query> {
@@ -415,6 +418,7 @@ void NestedExecutePreservesBothParents() {
     outer_cancel.Cancel();
     t.join();
     CHECK(code == ErrorCode::Cancelled);
+    CHECK(saw_cancelled.load(std::memory_order_acquire));
     CHECK(!inner_cancel.cancelled());
   }
 
@@ -422,12 +426,13 @@ void NestedExecutePreservesBothParents() {
   {
     CancelSource outer_cancel, inner_cancel;
     std::latch in_inner{1};
+    std::atomic<bool> saw_cancelled{false};
     inner_cat->resolve = [&](const BindContext& ctx, const TableName&) -> std::optional<Query> {
       std::latch stopped{1};
       const auto cb = ctx.cancel().OnCancel([&] { stopped.count_down(); });
       in_inner.count_down();
       stopped.wait();
-      CHECK(ctx.cancel().cancelled());
+      saw_cancelled.store(ctx.cancel().cancelled(), std::memory_order_release);
       return std::nullopt;
     };
     outer_cat->resolve = [&](const BindContext& ctx, const TableName&) -> std::optional<Query> {
@@ -435,6 +440,7 @@ void NestedExecutePreservesBothParents() {
         (void)session.Execute("SELECT * FROM inner_c.s.t", {}, {.cancel = inner_cancel.token()});
       });
       CHECK(inner_code == ErrorCode::Cancelled);
+      CHECK(saw_cancelled.load(std::memory_order_acquire));
       CHECK(!ctx.cancel().cancelled());
       return session.FromTable(Table::FromBatches(kNumbers, {FixtureBatch(kNumbers, {{77}})}));
     };

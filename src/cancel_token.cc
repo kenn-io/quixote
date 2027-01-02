@@ -33,6 +33,7 @@ struct CancelState {
   bool HasAncestor(const CancelState* target) const noexcept {
     for (const CancelState* state = this; state; state = state->outer.get()) {
       if (state == target) return true;
+      if (state->ended) return false;
       if (state->extra_outer && state->extra_outer->HasAncestor(target)) return true;
     }
     return false;

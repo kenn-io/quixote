@@ -14,6 +14,8 @@
 #include "profile.h"
 #include "query.h"
 #include "quixote/vortex.h"
+#include "runtime.h"
+#include "shared_subplan.h"
 #include "sink.h"
 #include "vortex/file_sink.h"
 #include "vortex/publish.h"

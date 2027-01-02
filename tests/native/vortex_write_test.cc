@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // WriteVortex publishes a complete file or nothing, charges the batch in flight
 // to the writing query, and never lets a later scan see a replaced file's footer.
+#include "quixote/cancel_token.h"
 #include "quixote/vortex.h"
 #include "batch.h"
 #include "memory.h"
@@ -202,6 +203,80 @@ void AbortFreesTheBatches() {
       CHECK(stats.working_live_bytes == 0 && stats.held_bytes == 0);
     }
   }
+}
+
+void PerWriteCancelSource() {
+  TempDir dir;
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto data = Ids(session, 1000).Collect();
+
+  // Pre-cancelled token on an open session fails before creating any file.
+  {
+    CancelSource pre;
+    pre.Cancel();
+    const auto path = dir.File("pre_cancelled.vortex");
+    ExpectThrows([&] { WriteVortex(session.FromTable(data), path, {}, {.cancel = pre.token()}); },
+                 ErrorCode::Cancelled);
+    CHECK(OnlyFile(dir, ""));
+  }
+
+  // Cancelling a paused write through its own CancelSource leaves no file and keeps the session usable.
+  {
+    CancelSource write_cancel;
+    const auto path = dir.File("live_cancelled.vortex");
+    auto source = std::make_shared<PausingSource>(data);
+    bool cancelled = false;
+    std::thread writer([&] {
+      try {
+        WriteVortex(session.FromSource(source), path, {}, {.cancel = write_cancel.token()});
+      } catch (const EngineError& e) {
+        cancelled = e.code() == ErrorCode::Cancelled;
+      }
+    });
+    source->WaitPaused();
+    write_cancel.Cancel();
+    writer.join();
+    CHECK(cancelled);
+    CHECK(OnlyFile(dir, ""));
+    CHECK(session.Sql("SELECT 1").Collect().num_rows() == 1);
+  }
+
+  // Cancelling an overwrite through a per-write CancelSource preserves the existing file.
+  {
+    const auto path = dir.File("keep_original.vortex");
+    WriteVortex(Ids(session, 50), path);
+    const auto original = FileBytes(path);
+    CancelSource overwrite_cancel;
+    auto source = std::make_shared<PausingSource>(data);
+    bool cancelled = false;
+    std::thread writer([&] {
+      try {
+        WriteVortex(session.FromSource(source), path, {.overwrite = true}, {.cancel = overwrite_cancel.token()});
+      } catch (const EngineError& e) {
+        cancelled = e.code() == ErrorCode::Cancelled;
+      }
+    });
+    source->WaitPaused();
+    overwrite_cancel.Cancel();
+    writer.join();
+    CHECK(cancelled);
+    CHECK(OnlyFile(dir, "keep_original.vortex"));
+    CHECK(FileBytes(path) == original);
+  }
+
+  // Closed session takes precedence over a pre-cancelled token.
+  {
+    Session closed_session(runtime, 32 << 20);
+    auto q = Ids(closed_session, 10);
+    closed_session.Close();
+    CancelSource pre;
+    pre.Cancel();
+    ExpectThrows([&] { WriteVortex(q, dir.File("closed.vortex"), {}, {.cancel = pre.token()}); },
+                 ErrorCode::Invalid);
+    CHECK(OnlyFile(dir, "keep_original.vortex"));
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
 void CancelLeavesNoFile() {
@@ -474,6 +549,7 @@ int main() {
   RUN(FailureLeavesNoFile(session));
   RUN(AbortFreesTheBatches());
   RUN(CancelLeavesNoFile());
+  RUN(PerWriteCancelSource());
   RUN(WaitsForAReadAfterALimit());
   RUN(SmallBudget());
   RUN(CancelledOverwriteKeepsOriginal());
