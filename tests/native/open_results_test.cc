@@ -150,8 +150,9 @@ void AResultThatIsReadKeepsItsMemory() {
   }
   Forward(kUntilIdle);
   CHECK(query.Finish().num_rows() == 1);
-  // It takes two of them, since each keeps a little. The others have given nothing back.
-  CHECK(full.engine.reserved() > full.engine.limit / 2 && full.engine.reserved() < 3 * full.engine.limit / 4);
+  // It takes two of them, since each keeps a little, or only one if no other has come to rest yet. Then the query begins with a small part.
+  // The others have given nothing back.
+  CHECK(full.engine.reserved() > full.engine.limit / 2 && full.engine.reserved() < 7 * full.engine.limit / 8);
   for (auto& one : full.open) CHECK(one.ReadAll() == kRows);
 }
 

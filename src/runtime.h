@@ -285,6 +285,8 @@ class QueryState {
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
   bool serial_start_;
+  // Whether it has begun with a small part of its memory, now or before. Set before its contexts run, and apart from what its reader writes.
+  bool tried_small_ = false;
   std::atomic<bool> waits_{false};  // In MemoryLedger::waiting. Changes under the lock.
   int64_t waits_since_ = 0;
   // Of a stream. What it gives back, and when: see RuntimeState::IsIdle.

@@ -689,7 +689,7 @@ struct RuntimeState : MemoryObserver {
         if (small) {
           query->budget_->BeginSmall(query->reservation_ - query->small_bytes_);
           query->small_state_ = query->budget_->state();
-          query->begun_small_ = true;
+          query->begun_small_ = query->tried_small_ = true;
           if (!query->waits_) query->waits_since_ = look.Time();  // If it has to begin again, it has waited from here on.
           ++small_starts;
           small_bytes += query->small_bytes_;
@@ -845,7 +845,7 @@ struct RuntimeState : MemoryObserver {
                 const ReleaseScope scope(completion.released);
                 completion.result = context.invoke(*query, index);
               }
-              if (query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed) || query->gave_back_.load(std::memory_order_relaxed)) break;
+              if (query->IsTerminal() || cleanup_due.load(std::memory_order_relaxed) || (query->tried_small_ && query->WaitsToBeginAgain())) break;
               if (completion.result == InvokeResult::Waiting || completion.result == InvokeResult::Resting ||
                   completion.result == InvokeResult::OutputBlocked) {
                 if (completion.released.empty() && !query->HasOutstandingIO(index) &&
